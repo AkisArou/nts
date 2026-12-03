@@ -349,7 +349,7 @@ pub(super) struct Value {
 }
 
 #[derive(Debug, Clone)]
-enum Watch {
+pub(super) enum Watch {
     Load { slot: Slot, into: Node },
     Store { slot: Slot, from: Node },
 }
@@ -402,6 +402,12 @@ pub(super) struct Graph {
 }
 
 impl Graph {
+    /// The solved constraints, also used to replay aliases arriving from a
+    /// publication boundary. This reader cannot add edges or merge classes.
+    pub(super) fn flow_from(&self, node: Node) -> (&BTreeSet<Node>, &[Watch]) {
+        (&self.copies[node], &self.watches[node])
+    }
+
     pub(super) fn new(work_limit: usize, edge_limit: usize) -> Self {
         Self {
             event: None,

@@ -5,7 +5,7 @@ use super::super::{
     BinOp, BlockId, Callee, HirType, ManagedType, OpKind, Program, Terminator, ValueId, cfg, facts,
     own, reachable, regions, runtime, verify,
 };
-use super::graph::{Graph, Instance, Node, OUTSIDE, Object, ObjectInfo, Slot};
+use super::graph::{Graph, Instance, Node, OUTSIDE, Object, ObjectInfo, Slot, Watch};
 use super::lifetime::{self, Bound, Exposure};
 use super::outcomes;
 use super::report::{
@@ -2618,6 +2618,7 @@ struct Builder<'p> {
     allocations: Vec<Allocation>,
     roots: Vec<(Node, Exposure)>,
     outside_results: Vec<Node>,
+    outside_inputs: BTreeMap<Node, (Object, Option<&'p HirType>)>,
     #[cfg(test)]
     outside_entries: BTreeSet<usize>,
     calls: Vec<(usize, usize, ValueId)>,
@@ -2727,7 +2728,7 @@ pub(super) fn array_growth(program: &Program, limits: Limits) -> ArrayGrowthFact
     }
 
     let graph = &build.graph;
-    let resized = resized_objects(&build);
+    let resized = resized_objects(&build, graph.work_limit.saturating_sub(graph.work));
 
     // Each emitted allocation instruction has one layout, including when
     // only one calling context reaches the resize.
@@ -2898,22 +2899,20 @@ fn array_fields(
     projected
 }
 
-fn resized_objects(build: &Builder<'_>) -> BTreeSet<Object> {
+fn resized_objects(build: &Builder<'_>, outside_budget: usize) -> BTreeSet<Object> {
     let graph = &build.graph;
     let program = build.program;
     let mut resized = BTreeSet::new();
+    let mut subjects = BTreeSet::new();
     let mut opaque = BTreeSet::new();
     for (context, body) in build.contexts.iter().enumerate() {
         let func = &program.funcs[body.function];
         for (&id, &node) in &body.values {
             let op = &func.value(id).kind;
             if let Some(array) = super::super::resized_array(func, op) {
-                resized.extend(
-                    graph.values[build.value(context, array)]
-                        .objects
-                        .iter()
-                        .copied(),
-                );
+                let subject = build.value(context, array);
+                subjects.insert(subject);
+                resized.extend(graph.values[subject].objects.iter().copied());
             }
             if let OpKind::Call { callee, args, .. } = op
                 && graph
@@ -2941,22 +2940,20 @@ fn resized_objects(build: &Builder<'_>) -> BTreeSet<Object> {
             .push(node);
     }
     include_contained(graph, &contained, &mut opaque);
+    let opaque_outside = opaque.contains(&OUTSIDE);
     resized.extend(opaque);
 
-    // The sentinel follows the values the outside can supply, including host
-    // parameters and closure captures. A weak class can merge an outside
-    // parameter with local allocations. The sentinel stays on the dataflow
-    // path that received the parameter even when a local site represents the
-    // class. That path can resize any array the program exposed to the host.
+    if !opaque_outside && !subjects.is_empty() {
+        if let Some(reached) = OutsideAliases::solve(build, &contained, &subjects, outside_budget) {
+            resized.extend(reached);
+            return resized;
+        }
+    }
+
+    // Unknown routes and exhausted queries take the whole publication set.
+    // Do not publish a prefix of a capped walk.
     if resized.contains(&OUTSIDE) {
-        // A host can retain and pass back a result even when the graph knows
-        // all the writes to its slots. Keep those slot facts and follow the
-        // returned references, including those held by a carrier or promise.
-        let mut returned = build
-            .outside_results
-            .iter()
-            .flat_map(|&node| graph.values[node].objects.iter().copied())
-            .collect();
+        let mut returned = result_publications(build);
         include_contained(graph, &contained, &mut returned);
         resized.extend(returned);
         for body in &build.contexts {
@@ -2976,6 +2973,404 @@ fn resized_objects(build: &Builder<'_>) -> BTreeSet<Object> {
     }
 
     resized
+}
+
+fn result_publications(build: &Builder<'_>) -> BTreeSet<Object> {
+    build
+        .outside_results
+        .iter()
+        .flat_map(|&node| build.graph.values[node].objects.iter().copied())
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum OutsideObject {
+    Published(Object),
+    /// Host-created instances of a concrete receiver layout. Different
+    /// entries can receive the same instance and see one another's stores.
+    Receiver(usize),
+    Array,
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum OutsidePlace {
+    Value(Node),
+    Slot(usize),
+}
+
+/// Replay the part of the solved graph that can feed a resize. A fact is
+/// one value or slot and one possible outside identity. The graph encodes
+/// the slot paths, so cycles and aliases never enumerate paths as strings.
+struct OutsideAliases<'a, 'p> {
+    build: &'a Builder<'p>,
+    remaining: usize,
+    demanded: BTreeSet<Node>,
+    publications: BTreeSet<Object>,
+    arrays: BTreeSet<Object>,
+    object_layouts: BTreeMap<Object, BTreeSet<usize>>,
+    published_layouts: Vec<BTreeSet<Object>>,
+    receivers: Vec<Vec<usize>>,
+    slots: BTreeMap<(OutsideObject, Slot), usize>,
+    edges: BTreeMap<OutsidePlace, BTreeSet<OutsidePlace>>,
+    facts: BTreeMap<OutsidePlace, BTreeSet<OutsideObject>>,
+    pending: VecDeque<(OutsidePlace, OutsideObject)>,
+}
+
+impl<'a, 'p> OutsideAliases<'a, 'p> {
+    fn solve(
+        build: &'a Builder<'p>,
+        contained: &BTreeMap<Object, Vec<Node>>,
+        subjects: &BTreeSet<Node>,
+        budget: usize,
+    ) -> Option<BTreeSet<Object>> {
+        let graph = &build.graph;
+        let mut walk = Self {
+            build,
+            remaining: budget,
+            demanded: BTreeSet::new(),
+            publications: result_publications(build),
+            arrays: BTreeSet::new(),
+            object_layouts: BTreeMap::new(),
+            published_layouts: vec![BTreeSet::new(); build.program.layouts.len()],
+            receivers: vec![Vec::new(); build.program.layouts.len()],
+            slots: BTreeMap::new(),
+            edges: BTreeMap::new(),
+            facts: BTreeMap::new(),
+            pending: VecDeque::new(),
+        };
+        walk.demand(subjects)?;
+        walk.charge(graph.objects.len())?;
+        walk.publications.extend(
+            graph
+                .escapes
+                .iter()
+                .flat_map(|&node| graph.values[node].objects.iter().copied()),
+        );
+        walk.publications.extend(
+            graph
+                .objects
+                .iter()
+                .enumerate()
+                .filter_map(|(object, info)| info.open.then(|| graph.representative(object))),
+        );
+        include_contained(graph, contained, &mut walk.publications);
+        walk.index_layouts()?;
+
+        for (&node, &(_, ty)) in &build.outside_inputs {
+            if walk.demanded.contains(&node) {
+                walk.seed(node, ty)?;
+            }
+        }
+        for (index, &node) in build.globals.iter().enumerate() {
+            if walk.demanded.contains(&node) && graph.values[node].objects.contains(&OUTSIDE) {
+                let global = &build.program.globals[index];
+                walk.seed(node, global.exported.then_some(&global.ty))?;
+            }
+        }
+        // An open receiver's actual slot can feed an ordinary load even
+        // when no host alias was needed to identify the receiver.
+        for ((object, slot), &node) in &graph.slots {
+            if walk.demanded.contains(&node) && graph.objects[*object].open {
+                for alias in walk.incoming(OutsideObject::Published(*object), slot) {
+                    walk.insert(OutsidePlace::Value(node), alias)?;
+                }
+            }
+        }
+        while let Some((place, object)) = walk.pending.pop_front() {
+            if let OutsidePlace::Value(node) = place {
+                if subjects.contains(&node) && object == OutsideObject::Unknown {
+                    return None;
+                }
+                walk.replay(node, object)?;
+            }
+            let edges = walk.edges.get(&place).cloned().unwrap_or_default();
+            for into in edges {
+                walk.insert(into, object)?;
+            }
+        }
+        Some(
+            subjects
+                .iter()
+                .flat_map(|&node| {
+                    walk.facts
+                        .get(&OutsidePlace::Value(node))
+                        .into_iter()
+                        .flatten()
+                })
+                .filter_map(|&object| match object {
+                    OutsideObject::Published(object) => Some(object),
+                    _ => None,
+                })
+                .collect(),
+        )
+    }
+
+    fn charge(&mut self, work: usize) -> Option<()> {
+        self.remaining = self.remaining.checked_sub(work)?;
+        Some(())
+    }
+
+    /// Slice through copies and loads. An outside base may add a new
+    /// store-to-load edge, so a demanded load also asks for the stores
+    /// to its slot. Replay still checks the receiver before joining them.
+    fn demand(&mut self, subjects: &BTreeSet<Node>) -> Option<()> {
+        let graph = &self.build.graph;
+        self.charge(graph.values.len())?;
+        let mut copies = vec![Vec::new(); graph.values.len()];
+        let mut loads = BTreeMap::<Node, Vec<(Node, &Slot)>>::new();
+        let mut stores = BTreeMap::<&Slot, Vec<(Node, Node)>>::new();
+        for node in 0..graph.values.len() {
+            let (out, watches) = graph.flow_from(node);
+            self.charge(out.len() + watches.len())?;
+            for &into in out {
+                copies[into].push(node);
+            }
+            for watch in watches {
+                match watch {
+                    Watch::Load { slot, into } => {
+                        loads.entry(*into).or_default().push((node, slot))
+                    }
+                    Watch::Store { slot, from } => {
+                        stores.entry(slot).or_default().push((node, *from))
+                    }
+                }
+            }
+        }
+        let mut pending: Vec<_> = subjects.iter().copied().collect();
+        while let Some(node) = pending.pop() {
+            self.charge(1)?;
+            if !self.demanded.insert(node) {
+                continue;
+            }
+            pending.extend(&copies[node]);
+            for &(base, slot) in loads.get(&node).into_iter().flatten() {
+                pending.push(base);
+                for (writer, source) in stores.remove(slot).into_iter().flatten() {
+                    pending.extend([writer, source]);
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn index_layouts(&mut self) -> Option<()> {
+        let build = self.build;
+        let graph = &build.graph;
+        for (at, layout) in build.program.layouts.iter().enumerate() {
+            self.charge(1 + layout.interfaces.len())?;
+            for ty in layout.base.iter().chain(&layout.interfaces) {
+                if let Some(&parent) = build.layouts.get(ty) {
+                    self.receivers[parent].push(at);
+                }
+            }
+            for &ty in &layout.types {
+                let access = &build.program.interface_access;
+                for receiver in access
+                    .prefix_receivers(ty)
+                    .into_iter()
+                    .flatten()
+                    .chain(access.other_receivers(ty).into_iter().flatten())
+                {
+                    self.charge(1)?;
+                    if let Some(&child) = build.layouts.get(receiver) {
+                        self.receivers[at].push(child);
+                    }
+                }
+            }
+        }
+        for allocation in &build.allocations {
+            self.charge(1)?;
+            let object = graph.representative(allocation.object);
+            if allocation.backing {
+                continue;
+            }
+            let func = &build.program.funcs[build.contexts[allocation.context].function];
+            let ty = &func.value(ValueId(allocation.id.value)).ty;
+            self.index_type(object, ty);
+        }
+        for &(object, ty) in build.outside_inputs.values() {
+            self.charge(1)?;
+            if let Some(ty) = ty {
+                self.index_type(graph.representative(object), ty);
+            }
+        }
+        Some(())
+    }
+
+    fn index_type(&mut self, object: Object, ty: &HirType) {
+        let published = self.publications.contains(&object);
+        match self.payload_type(ty) {
+            HirType::Managed(ManagedType::Object(ty)) => {
+                if let Some(&layout) = self.build.layouts.get(ty) {
+                    self.object_layouts
+                        .entry(object)
+                        .or_default()
+                        .insert(layout);
+                    if published {
+                        self.published_layouts[layout].insert(object);
+                    }
+                }
+            }
+            HirType::Managed(ManagedType::Array(_)) | HirType::Erased if published => {
+                self.arrays.insert(object);
+            }
+            _ => {}
+        }
+    }
+
+    fn payload_type<'t>(&self, mut ty: &'t HirType) -> &'t HirType {
+        while let HirType::PossiblyUndefined(payload) = ty {
+            ty = payload;
+        }
+        ty
+    }
+
+    fn seed(&mut self, node: Node, ty: Option<&HirType>) -> Option<()> {
+        let place = OutsidePlace::Value(node);
+        match ty.map(|ty| self.payload_type(ty)) {
+            Some(HirType::Managed(ManagedType::Object(ty))) => {
+                let Some(&layout) = self.build.layouts.get(ty) else {
+                    return self.insert(place, OutsideObject::Unknown);
+                };
+                let mut pending = vec![layout];
+                let mut seen = BTreeSet::new();
+                while let Some(receiver) = pending.pop() {
+                    self.charge(1)?;
+                    if !seen.insert(receiver) {
+                        continue;
+                    }
+                    self.insert(place, OutsideObject::Receiver(receiver))?;
+                    for object in self.published_layouts[receiver].clone() {
+                        self.insert(place, OutsideObject::Published(object))?;
+                    }
+                    pending.extend(&self.receivers[receiver]);
+                }
+            }
+            Some(HirType::Managed(ManagedType::Array(_))) => {
+                self.insert(place, OutsideObject::Array)?;
+                for object in self.arrays.clone() {
+                    self.insert(place, OutsideObject::Published(object))?;
+                }
+            }
+            _ => self.insert(place, OutsideObject::Unknown)?,
+        }
+        Some(())
+    }
+
+    /// An emitted typed field has a storage contract. Its compiled writes
+    /// flow below. Erased fields and collection elements can also be filled
+    /// by an outside writer that the typed storage cannot constrain.
+    fn incoming(&self, receiver: OutsideObject, slot: &Slot) -> BTreeSet<OutsideObject> {
+        let layouts: &[usize];
+        let known;
+        match receiver {
+            OutsideObject::Published(object) => {
+                known = self
+                    .object_layouts
+                    .get(&object)
+                    .map_or_else(Vec::new, |set| set.iter().copied().collect::<Vec<_>>());
+                layouts = &known;
+            }
+            OutsideObject::Receiver(ref layout) => layouts = std::slice::from_ref(layout),
+            _ => return BTreeSet::from([OutsideObject::Unknown]),
+        }
+        if layouts.is_empty() || !matches!(slot, Slot::Field(_)) {
+            return BTreeSet::from([OutsideObject::Unknown]);
+        }
+        layouts
+            .iter()
+            .map(|&layout| {
+                let ty = self.build.field_slots[layout]
+                    .iter()
+                    .position(|field| field == slot)
+                    .map(|field| &self.build.program.layouts[layout].fields[field].ty)
+                    .map(|ty| self.payload_type(ty));
+                match ty {
+                    Some(HirType::Managed(ManagedType::Object(ty))) => self
+                        .build
+                        .layouts
+                        .get(ty)
+                        .map_or(OutsideObject::Unknown, |&layout| {
+                            OutsideObject::Receiver(layout)
+                        }),
+                    Some(HirType::Managed(ManagedType::Array(_))) => OutsideObject::Array,
+                    _ => OutsideObject::Unknown,
+                }
+            })
+            .collect()
+    }
+
+    fn insert(&mut self, place: OutsidePlace, object: OutsideObject) -> Option<()> {
+        self.charge(1)?;
+        if self.facts.entry(place).or_default().insert(object) {
+            self.pending.push_back((place, object));
+        }
+        Some(())
+    }
+
+    fn connect(&mut self, from: OutsidePlace, into: OutsidePlace) -> Option<()> {
+        self.charge(1)?;
+        if self.edges.entry(from).or_default().insert(into) {
+            if let OutsidePlace::Value(node) = from {
+                for &object in &self.build.graph.values[node].objects {
+                    if object != OUTSIDE {
+                        self.insert(into, OutsideObject::Published(object))?;
+                    }
+                }
+            }
+            for object in self.facts.get(&from).cloned().unwrap_or_default() {
+                self.insert(into, object)?;
+            }
+        }
+        Some(())
+    }
+
+    fn slot(&mut self, receiver: OutsideObject, slot: &Slot) -> Option<OutsidePlace> {
+        let key = (receiver, slot.clone());
+        if let Some(&index) = self.slots.get(&key) {
+            return Some(OutsidePlace::Slot(index));
+        }
+        let index = self.slots.len();
+        self.slots.insert(key.clone(), index);
+        let place = OutsidePlace::Slot(index);
+        let graph = &self.build.graph;
+        if let OutsideObject::Published(object) = receiver
+            && let Some(&node) = graph.slots.get(&(object, key.1))
+        {
+            let value = OutsidePlace::Value(node);
+            self.connect(value, place)?;
+            self.connect(place, value)?;
+        }
+        for object in self.incoming(receiver, slot) {
+            self.insert(place, object)?;
+        }
+        Some(place)
+    }
+
+    fn replay(&mut self, node: Node, object: OutsideObject) -> Option<()> {
+        let (copies, watches) = self.build.graph.flow_from(node);
+        self.charge(copies.len() + watches.len())?;
+        for &into in copies {
+            if self.demanded.contains(&into) {
+                self.insert(OutsidePlace::Value(into), object)?;
+            }
+        }
+        for watch in watches {
+            match watch {
+                Watch::Load { slot, into } if self.demanded.contains(into) => {
+                    let slot = self.slot(object, slot)?;
+                    self.connect(slot, OutsidePlace::Value(*into))?;
+                }
+                Watch::Store { slot, from } if self.demanded.contains(from) => {
+                    let slot = self.slot(object, slot)?;
+                    self.connect(OutsidePlace::Value(*from), slot)?;
+                }
+                _ => {}
+            }
+        }
+        Some(())
+    }
 }
 
 fn include_contained(
@@ -3436,6 +3831,7 @@ impl<'p> Builder<'p> {
             allocations: Vec::new(),
             roots: Vec::new(),
             outside_results: Vec::new(),
+            outside_inputs: BTreeMap::new(),
             #[cfg(test)]
             outside_entries: BTreeSet::new(),
             calls: Vec::new(),
@@ -3605,7 +4001,7 @@ impl<'p> Builder<'p> {
 
     fn outside(&mut self, context: usize, value: Node, label: String) {
         self.roots.push((value, Exposure::Outside(label.clone())));
-        self.graph.object(
+        let object = self.graph.object(
             ObjectInfo {
                 label,
                 site: None,
@@ -3619,6 +4015,7 @@ impl<'p> Builder<'p> {
             // The entry summary owns slots. The sentinel carries its outside
             // provenance along dataflow, independently of weak class unions.
             self.graph.insert(value, OUTSIDE);
+            self.outside_inputs.insert(value, (object, None));
         }
         self.graph
             .payload(value, ValueFact::Unknown(Unknown::ExternalValue));
@@ -3635,6 +4032,12 @@ impl<'p> Builder<'p> {
                     value,
                     format!("{}:parameter:{slot}", self.contexts[context].key),
                 );
+                if self.purpose == Purpose::ArrayLayout {
+                    self.outside_inputs
+                        .get_mut(&value)
+                        .expect("outside parameter")
+                        .1 = Some(&function.value(id).ty);
+                }
             } else {
                 self.graph
                     .payload(value, ValueFact::Unknown(Unknown::ExternalValue));
