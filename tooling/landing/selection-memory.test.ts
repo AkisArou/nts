@@ -36,13 +36,15 @@ test("each caller's selection reserves under one key, at the rank its code names
   const shell = { CARGO_TARGET_DIR: "/elsewhere", [PRIORITY_ENV]: "full-check", KEPT: "yes" };
   const service = selectionJob("service", "a".repeat(40), "/landing/target", shell);
   const dry = selectionJob("dry-run", "c".repeat(40), "/tree/target", shell);
-  assert.deepEqual([service.request, dry.request], [
+  const owed = selectionJob("owed-tests", "c".repeat(40), "/tree/target", shell);
+  assert.deepEqual([service.request, dry.request, owed.request], [
     { key: SELECTION_KEY, what: `landing selection of ${"a".repeat(12)}` },
     { key: SELECTION_KEY, what: `landing selection of ${"c".repeat(12)} (--dry-run)` },
+    { key: SELECTION_KEY, what: `landing selection of ${"c".repeat(12)} (--owed-tests)` },
   ]);
-  assert.deepEqual([service.env[PRIORITY_ENV], dry.env[PRIORITY_ENV]], ["landing", "agent"],
+  assert.deepEqual([service.env[PRIORITY_ENV], dry.env[PRIORITY_ENV], owed.env[PRIORITY_ENV]], ["landing", "agent", "agent"],
     "the shell's rank never reaches it");
-  assert.deepEqual([service.env.CARGO_TARGET_DIR, dry.env.CARGO_TARGET_DIR], ["/landing/target", "/tree/target"]);
+  assert.deepEqual([service.env.CARGO_TARGET_DIR, dry.env.CARGO_TARGET_DIR, owed.env.CARGO_TARGET_DIR], ["/landing/target", "/tree/target", "/tree/target"]);
   assert.equal(service.env.KEPT, "yes");
   assert.equal(shell[PRIORITY_ENV], "full-check", "the caller's environment is not changed");
   assert.ok(rankOf(SELECTION_RANK.service) < rankOf("culprit-search") && rankOf("culprit-search") < rankOf(SELECTION_RANK["dry-run"]),

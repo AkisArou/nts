@@ -4,11 +4,12 @@ import type {SpawnSyncReturns} from 'node:child_process';
 import {hostFault,startTransientUnit,transientUnit,transientUnitFault,userManager,userManagerAnswers,userManagerFailure,UserBusUnreachableError,UserManagerSignalError,type TransientUnitSpawn,type UserManagerSpawn} from './user-manager.ts';
 import {instrumentPolicy} from './step-result.ts';
 import {HostStateError} from './host-state.ts';
-import {chmodSync,writeFileSync} from 'node:fs';
+import {chmodSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {testScratch} from './test-scratch.ts';
 import {testEnvironment} from './test-environment.ts';
 import {ToolingInstrumentError} from './step-result.ts';
+import {spawnTest} from './test-wait.ts';
 
 type Answer={status:number|null;signal?:NodeJS.Signals|null;stdout?:string;stderr?:string;error?:Error};
 function scripted(...answers:Answer[]):{spawn:UserManagerSpawn;calls:string[][]}{
@@ -160,6 +161,60 @@ test('an asynchronous transient unit rejects with the bus fault its own output s
   const result=await refused.ended;
   assert.notEqual(result.status,0,'an unknown option is the manager client\'s refusal, not a fault');
   assert.equal(seen,result.stderr,'both the caller and the owner read the whole output');
+});
+
+test('a foreground scope relays standard streams and keeps its completion and manager verdict separate', t => {
+  const bin = testScratch(t, 'transient-scope-foreground'), calls = join(bin, 'calls');
+  writeFileSync(join(bin, 'systemd-run'), `#!/bin/sh
+printf '%s\\n' "$2" >> "$TEST_CALLS"
+case "$2" in
+  missing-bus)
+    echo 'Failed to connect to user scope bus via local transport: No such file or directory' >&2
+    exit 1 ;;
+  attempt-1)
+    echo 'Failed to start transient scope unit: Connection timed out' >&2
+    exit 1 ;;
+  attempt-2)
+    read -r line
+    printf 'payload: %s\\n' "$line"
+    echo 'Failed to query unit state: Connection timed out' >&2
+    printf '1\\n' >&3
+    exit 1 ;;
+esac
+exit 2
+`, { mode: 0o755 });
+  const source = `import { startTransientUnit, TRANSIENT_COMPLETION_FD, UserBusUnreachableError } from ${JSON.stringify(new URL('./user-manager.ts', import.meta.url).href)};
+const { child, ended } = startTransientUnit([process.argv[1]], { forwardOutput: true });
+let completion = "";
+child.stdio[TRANSIENT_COMPLETION_FD].on("data", chunk => { completion += String(chunk); });
+try {
+  const { status, stderr } = await ended;
+  console.log(JSON.stringify({ status, stderr, completion }));
+} catch (error) {
+  if (!(error instanceof UserBusUnreachableError)) throw error;
+  console.log(JSON.stringify({ phase: error.phase, kind: error.kind, completion }));
+}`;
+  const caller = testEnvironment();
+  const run = (mode: string) => {
+    const result = spawnTest(process.execPath, ['--input-type=module', '-e', source, mode], {
+      env: { ...caller, PATH: `${bin}:${caller.PATH}`, TEST_CALLS: calls },
+      input: 'caller input\n', encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const lines = result.stdout.trimEnd().split('\n');
+    return { stdout: lines.slice(0, -1), verdict: JSON.parse(lines.at(-1)!), stderr: result.stderr };
+  };
+  const missing = run('missing-bus');
+  assert.match(missing.stderr, /Failed to connect to user scope bus.*No such file or directory/);
+  assert.deepEqual(missing.verdict, { status: 1, stderr: missing.stderr, completion: '' });
+  const first = run('attempt-1');
+  assert.match(first.stderr, /Failed to start transient scope unit: Connection timed out/);
+  assert.deepEqual(first.verdict, { phase: 'tooling-setup', kind: 'user-manager', completion: '' });
+  const second = run('attempt-2');
+  assert.deepEqual(second.stdout, ['payload: caller input']);
+  assert.equal(second.stderr, 'Failed to query unit state: Connection timed out\n');
+  assert.deepEqual(second.verdict, { status: 1, stderr: second.stderr, completion: '1\n' });
+  assert.equal(readFileSync(calls, 'utf8'), 'missing-bus\nattempt-1\nattempt-2\n', 'each requested attempt launches once');
 });
 
 test('the liveness wait returns when the manager answers, and past its bound is a named fault, never a pass',async()=>{

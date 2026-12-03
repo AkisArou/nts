@@ -20,6 +20,8 @@ import {describePool,Pool,PoolRetry,type PoolOptions} from './pool.ts';
 import {TreeOwnershipUnavailable} from './tree-users.ts';
 import {hostObservations} from '../gate/host-observations.ts';
 import {ownMemory} from '../gate/test-memory.ts';
+import { SelectionInfrastructureError } from '../gate/owed-range.ts';
+import { COST_HISTORY_NAME } from '../gate/step-scheduling.ts';
 import { fixture } from './run-fixture.ts';
 import { runLanding, type RunOptions } from './run.ts';
 import { recordedHost, rerunIn } from './rerun.ts';
@@ -29,8 +31,10 @@ import { FIXTURE_DEPENDENCY_CACHE } from '../gate/cache-capabilities.ts';
 import { copyModuleClosure } from '../gate/module-closure-fixture.ts';
 import { STEPS } from '../gate/step-table.mjs';
 import { REVIEWED_TEST_TIMING } from '../gate/test-timing-reviewed.ts';
-import { runTreeChecks, treeCheckSteps } from './dry-run.ts';
-import type { StepRow } from './selection.ts';
+import { runOwedTests, runTreeChecks, selectProof, treeCheckSteps } from './dry-run.ts';
+import { holdSelection } from './selection-memory.ts';
+import { landingSelection, machineBudget, type StepRow } from './selection.ts';
+import { ruleSelect } from './rules.ts';
 import { fileLockDeadline, lockFileSync } from "../differential/file-lock.ts";
 import { spawnTest, waitFor } from "../gate/test-wait.ts";
 
@@ -425,6 +429,194 @@ test("a dry run runs exactly the owed landing steps the step table marks treeOnl
   assert.deepEqual(treeCheckSteps(landing("test-host", "tooling"), [{ name: "test-host" }, { name: "tooling", treeOnly: true }]), ["tooling"]);
   const rows = new Map((STEPS as readonly StepRow[]).map(row => [row.name, row]));
   for (const step of ["test-host", "test-timing", "tooling-types", "old-paths"]) assert.equal(rows.get(step)?.treeOnly, true, step);
+});
+
+test("--owed-tests refuses mixed modes and shell tooling scopes before acting", t => {
+  const c = cli(t);
+  assert.match(c.run(["HEAD", "--dry-run", "--owed-tests"]).out, /usage: check\.ts <commit> --owed-tests/);
+  for (const variable of ["NTS_TOOLING_FILES", "NTS_TOOLING_DEFERRED"]) {
+    const ran = c.run(["HEAD", "--owed-tests"], c.s.root, { [variable]: "tooling/a.test.ts" });
+    assert.equal(ran.status, 2, ran.out);
+    assert.match(ran.out, new RegExp(`verdict-policy overrides are not allowed.*${variable}`));
+  }
+  assert.deepEqual(c.queue.waiting(), []);
+});
+
+test("a proof of the root commit names its missing parent and exits 3 before selection", t => {
+  const c = cli(t), root = c.s.git(["rev-parse", "HEAD"]);
+  for (const [mode, label] of [["--owed-tests", "owed tooling tests"], ["--dry-run", "tree checks"]] as const) {
+    const ran = c.run([root, mode]);
+    assert.equal(ran.status, 3, ran.out);
+    assert.ok(ran.out.includes(`${label} NOT RUN: proof of ${root.slice(0, 12)} could not run: git rev-parse`), ran.out);
+    assert.ok(ran.out.includes(`${root}^^{commit}`), ran.out);
+    assert.doesNotMatch(ran.out, /selecting owed tooling tests|runs now|runs tooling/);
+  }
+  assert.deepEqual(c.queue.waiting(), []);
+});
+
+test("a scope launch failure holds the proof while a scoped FAIL keeps exit 1", t => {
+  const { s } = cli(t), bin = join(s.dir, "bin"), launcher = join(bin, "systemd-run");
+  mkdirSync(bin);
+  const env = { ...s.env, PATH: `${bin}:${s.env.PATH}` };
+  const proof = JSON.stringify(new URL("./dry-run.ts", import.meta.url).href);
+  const child = `import {reportScopedProofResult} from ${proof}; reportScopedProofResult(1); process.exitCode = 1;`;
+  const source = `import {runScopedProof} from ${proof};
+process.exitCode = await runScopedProof("--owed-tests", [process.execPath, "--input-type=module", "-e", ${JSON.stringify(child)}]);`;
+  const run = (body: string) => {
+    writeFileSync(launcher, "#!/bin/sh\n" + body, { mode: 0o755 });
+    return spawnTest(process.execPath, ["--input-type=module", "-e", source], { env, encoding: "utf8" });
+  };
+  const refused = run("echo 'Failed to connect to user scope bus via local transport: No such file or directory' >&2\nexit 1\n");
+  assert.equal(refused.status, 3, refused.stdout + refused.stderr);
+  assert.match(refused.stderr, /Failed to connect to user scope bus via local transport: No such file or directory/);
+  assert.match(refused.stdout, /owed tooling tests NOT RUN: scope launcher returned no proof result \(exit 1\)/);
+  const failed = run('shift\nexec "$@"\n');
+  assert.equal(failed.status, 1, failed.stdout + failed.stderr);
+  assert.doesNotMatch(failed.stdout + failed.stderr, /NOT RUN/);
+  const invalid = spawnTest(process.execPath, ["--input-type=module", "-e", `import {runScopedProof} from ${proof};
+process.exitCode = await runScopedProof("--owed-tests", [${JSON.stringify("invalid\0argument")}]);`], { env, encoding: "utf8" });
+  assert.equal(invalid.status, 3, invalid.stdout + invalid.stderr);
+  assert.match(invalid.stdout, /NOT RUN: scope launcher could not start: .*null bytes/);
+});
+
+test("selection admission and instrument failures hold the proof but a rule refusal stays a refusal", async t => {
+  const { s } = cli(t), target = join(s.dir, "target"), costs = join(target, "gate-costs");
+  mkdirSync(costs, { recursive: true });
+  const history = join(costs, COST_HISTORY_NAME);
+  writeFileSync(history, "{");
+  const lines: string[] = [];
+  t.mock.method(console, "log", (line: string) => { lines.push(line); });
+  const admission = await selectProof("--owed-tests",
+    () => holdSelection("owed-tests", "a".repeat(40), target, { env: { NTS_GATE_COSTS_DIR: costs } }),
+    () => assert.fail("admission failed before selection"));
+  assert.equal(admission, 3);
+  assert.equal(lines.pop(), `landing: owed tooling tests NOT RUN: selection admission failed: invalid scheduling history in ${history}`);
+
+  let releases = 0;
+  const acquire = async () => ({ id: "fixture", inherited: false, env: {}, release: () => { releases++; }, closed: Promise.resolve() });
+  const select = (error: Error) => selectProof("--owed-tests", acquire, () => { throw error; });
+  assert.equal(await select(new SelectionInfrastructureError("worktree add exited 75: resource unavailable")), 3);
+  assert.match(lines.pop()!, /NOT RUN: selection infrastructure failed: worktree add exited 75: resource unavailable/);
+  assert.equal(await select(Error("broken rule self-test")), 2);
+  assert.match(lines.pop()!, /selection refused: broken rule self-test/);
+  assert.equal(releases, 2);
+});
+
+function midFileToolingFailure(file: string): string {
+  const shell = readFileSync(new URL("../gate/all.sh", import.meta.url), "utf8");
+  const wrapper = /^tooling_tests\(\) \{\n[\s\S]*?^\}/m.exec(shell)?.[0];
+  assert.ok(wrapper, "the test uses the gate's actual tooling log filter");
+  // The passing-assertion-then-exit arm produces no failing-assertions heading.
+  return `node() {
+  cat <<'REPORT'
+✔ completed before death
+ℹ tests 1
+tooling file FAIL: ${file}; process terminated mid-file (status 7); 1 completed assertion(s), 0 failure(s) retained
+tooling file  1.0 s from  0.1 s  ${file} (failed)
+REPORT
+  return 1
+}
+${wrapper}
+tooling_tests
+`;
+}
+
+test("the owed-test proof passes the landing selector's exact files and slow deferrals to the runner at agent rank", async t => {
+  const { s, landing, queue } = cli(t);
+  const input = "tooling/subject.ts", failed = "tooling/subject.test.ts";
+  const compiler = "tooling/gate/artifact-reuse.test.ts", slow = "tooling/slow.test.ts";
+  const base = s.commit({
+    "tooling/gate/owed.mjs": `
+      export const allSteps = () => ["tooling", "build"];
+      export const selfTest = () => null;
+      export const owed = () => [{name: "subject", paths: [], arms: [], steps: ["tooling"]}];
+      export const gateSteps = () => ["tooling"];
+      export const toolingOwed = () => ${JSON.stringify([slow, failed, compiler])};
+    `,
+    "tooling/gate/run.mjs": 'process.stdout.write(JSON.stringify({tooling:[]}));\n',
+    "tooling/gate/tooling-slow.json": JSON.stringify({ version: 1, files: [{ path: slow, seconds: 100 }] }),
+    [input]: "export const subject = 0;\n",
+    [failed]: "", [compiler]: "", [slow]: "",
+  }, "tooling proof base");
+  const tip = s.commit({ [input]: "export const subject = 1;\n" }, "change with owed tests");
+  const selected = ruleSelect(s.root, join(landing, "costs.json"), machineBudget(32))(base, tip, [input]);
+  assert.deepEqual(selected.tooling, { files: [compiler, failed], deferred: [slow] });
+  const requests: RunOptions[] = [], lines: string[] = [];
+  t.mock.method(console, "log", (line: string) => { lines.push(line); });
+  const run = (commit: string, selection = selected) => runOwedTests(s.root, s.root, commit, selection, new AbortController().signal, {
+    home: landing, caller: s.env,
+    runSteps: async request => {
+      requests.push(request);
+      mkdirSync(request.run, { recursive: true });
+      const failureLog = join(request.run, "tooling.log");
+      const wrapped = spawnTest("sh", ["-c", midFileToolingFailure(failed)], {
+        cwd: s.root, encoding: "utf8", env: { ...s.env, NTS_GATE_RUN_DIR: request.run },
+      });
+      assert.equal(wrapped.status, 1, wrapped.stderr);
+      assert.match(wrapped.stdout, /ℹ tests 1/);
+      assert.ok(!wrapped.stdout.includes(failed), "the filtered log drops the file verdict without an assertion failure");
+      writeFileSync(failureLog, wrapped.stdout);
+      return { state: "red", message: "tooling FAIL", run: request.run, wall_s: 1,
+        steps: [{ name: "tooling", verdict: "FAIL", log: failureLog }], pending: [], refresh: [] };
+    },
+  });
+  assert.equal(await run(tip), 1, lines.join("\n"));
+  const [request] = requests;
+  assert.equal(request!.commit, tip);
+  assert.equal(request!.priority, "agent");
+  assert.deepEqual(request!.steps, ["build", "tooling"]);
+  assert.equal(JSON.stringify(request!.tooling), JSON.stringify(selected.tooling));
+  assert.match(request!.run, /\/owed-tests-/);
+  assert.match(lines.join("\n"), /worker proof only\. The landing runs its own tooling step\./);
+  assert.match(lines.join("\n"), /tooling file .*tooling\/subject\.test\.ts \(failed\)/);
+  assert.match(lines.join("\n"), /tooling file FAIL: tooling\/subject\.test\.ts; process terminated mid-file/);
+  assert.equal(await run(base), 3);
+  assert.match(lines.at(-1)!, /HEAD .* is not/);
+  assert.equal(await run(tip, { ...selected, selection: { ...selected.selection, landing: [] } }), 0);
+  writeFileSync(join(s.root, "README.md"), "uncommitted source\n");
+  assert.equal(await run(tip), 3);
+  assert.match(lines.at(-1)!, /uncommitted changes/);
+  assert.equal(requests.length, 1, "an inexact tree or empty scope starts no runner");
+  assert.deepEqual(queue.waiting(), []);
+  assert.deepEqual(queue.results(), []);
+});
+
+test("a tooling retry names the file that failed in the final attempt", async t => {
+  const f = fixture(t), caller = oracleWorkspaceEnvironment(t, f.cache), home = join(f.own, "landing");
+  const failed = "tooling/retry.test.ts", prior = "tooling/first-attempt.test.ts";
+  writeFileSync(join(f.tree, ".gitignore"), "target/\n");
+  const git = (...args: string[]) => execFileSync("git", gitArguments(args), {
+    cwd: f.tree, env: { ...f.options([]).env, GIT_CONFIG_GLOBAL: "/dev/null" }, encoding: "utf8",
+  }).trim();
+  git("add", ".");
+  git("-c", "user.name=retry control", "-c", "user.email=retry@example.invalid", "commit", "-qm", "tooling retry inputs");
+  const tip = git("rev-parse", "HEAD");
+  const script = join(f.own, "tooling-retry.sh");
+  writeFileSync(script, `
+if [ "$(basename "$NTS_GATE_RUN_DIR")" != attempt-2 ]; then
+  printf '%s\\n' 'tooling file  1.0 s from  0.1 s  ${prior} (failed)' >"$NTS_GATE_RUN_DIR/tooling-tests.raw.log"
+  printf '{"version":1,"verdict":"INSTRUMENT","kind":"memory-pressure","step":"tooling","attempt":"%s","reason":"retry control"}\\n' "$NTS_GATE_STEP_ATTEMPT" >"$NTS_GATE_STEP_RESULT"
+  exit 75
+fi
+${midFileToolingFailure(failed)}`);
+  f.control("tooling", `exec sh ${JSON.stringify(script)}`);
+  const tooling = { files: [failed], deferred: [] };
+  const selection = landingSelection({
+    owed: { steps: ["tooling"] }, paths: [failed], catalogue: ["tooling"], table: { tooling: { form: "as-is" } },
+    inCorpus: () => false, rows: new Map(), cost: () => ({ cpu: 1, measured: false, source: "fixture" }), budget: machineBudget(32), tooling,
+  });
+  const lines: string[] = [];
+  t.mock.method(console, "log", (line: string) => { lines.push(line); });
+  const status = await runOwedTests(f.tree, f.tree, tip, { selection, tooling }, new AbortController().signal, {
+    home, caller, owned: f.options([]).owned,
+    runSteps: options => runLanding({ ...options, target: f.target }),
+  });
+  const out = lines.join("\n");
+  assert.equal(status, 1, out);
+  assert.match(out, /memory pressure kept tooling from measuring/);
+  assert.match(out, /attempt-2\/tooling\.log/);
+  assert.match(out, /tooling file FAIL: tooling\/retry\.test\.ts; process terminated mid-file/);
+  assert.ok(!out.includes(prior), out);
 });
 
 /**

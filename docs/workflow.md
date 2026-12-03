@@ -246,9 +246,12 @@ group CPU counters, or a runnable or uninterruptible thread restarts its
 window. An endpoint that stays silent and inactive is reported as an
 instrument failure naming its revision.
 
-**A tooling-only change proves with its focused tests and `check.ts <commit>
---dry-run`**, without `inner.ts`; the dry run runs the change's owed tree
-checks (below). `inner.ts --no-agree` is for a
+**A tooling-only change proves with both `check.ts <commit> --dry-run` and
+`check.ts <commit> --owed-tests`**, without `inner.ts`. The dry run runs the
+owed tree checks (below). The owed-tests command runs the selected landing
+tooling files with the landing's slow-list deferrals in the clean pool tree
+at the commit, at agent rank. The landing runs its own tooling step.
+`inner.ts --no-agree` is for a
 change to `compiler/`, `runtime/`, `tests/`, a Cargo file or a Rust crate.
 
 The decisions log is append-only: dated entries go at its end, and a correction
@@ -3961,3 +3964,9 @@ death; an absent timestamp remains explicit after forced termination.
   shows green cannot refuse the landing. The timing lint is such a step,
   `test-timing`, rather than a whole-tree assertion inside the tooling suite
   ([log](records/notebooks/decisions-log.md#a-dry-run-runs-the-owed-tree-checks-11-29)).
+
+- **Tooling changes prove their owed tests before landing.** The worker runs
+  `--dry-run` for the tree audits and `--owed-tests` for the landing's tooling
+  selection, with its slow-list deferrals and scoped runner. Both proofs run
+  at agent rank. The landing runs its own tooling step
+  ([log](records/notebooks/decisions-log.md#tooling-changes-prove-their-owed-tests-before-landing-12-03)).

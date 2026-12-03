@@ -5811,3 +5811,23 @@ The count instrument and compile recorder share benchmark discovery, source
 identity and cell scheduling. The compile recorder owns the compile outcome
 tables. Updating those tables alone, as in `58a22f3923`, leaves the count
 instrument's identity unchanged.
+## Tooling changes prove their owed tests before landing (12-03)
+
+On 2026-12-03 the coordinator approved #1344. Three tooling landings passed
+their dry runs and then failed on owed tests absent from the workers'
+focused runs. The landing tooling steps took 53.145 s for #1337, 46.268 s
+for #1330 and 239.401 s for #1329.
+
+The summaries from `~/.cache/nts-landing/runs/` are retained byte-for-byte in
+`~/.cache/nts-scratch/1344/landing-timing/`.
+
+| Issue | Raw summary relative to the retained directory | SHA-256 |
+|---|---|---|
+| #1337 | `81732c1fe55a-1796297882127/summary.json` | `4cfa10da3940709075fceea952de99a74b43211877101d99574582b957acce3d` |
+| #1330 | `eceba39ff9f9-1796298034572/summary.json` | `76ddc9774afa3ee128828ad9822d13c0ef78c1d5645ac267bdb83723bb52a7b9` |
+| #1329 | `b606d09d5c1a-1796298338946/summary.json` | `c77e9c0eb4ba7790a58260a3beddce5db71890c8f54b99a0dd156fae909a2f66` |
+
+The tooling-only proof uses both `check.ts <commit> --dry-run` for the
+tree audits and `check.ts <commit> --owed-tests` for the tests. The latter
+uses the landing selection, slow-list deferrals and tooling runner at agent
+rank in the caller's clean pool tree. The landing runs its own tooling step.

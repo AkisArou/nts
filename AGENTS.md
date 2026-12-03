@@ -240,11 +240,10 @@ confirm and re-record the outcome under the records policy, then prove the
 resulting commit. The full check submits its automatic record updates through
 the [Records workflow](docs/workflow.md#records).
 
-**A tooling-only change proves with its focused tests and `node
-tooling/landing/check.ts <commit> --dry-run`**, without `inner.ts`. The
-dry run runs the change's owed tree checks (the source audits such as
-test-host and test-timing) at the commit, in your clean pool tree, and exits
-0 only when they pass. Tooling-only means every path is tooling TypeScript, a tooling script or
+**A tooling-only change proves with both `node tooling/landing/check.ts <commit>
+--dry-run` and `node tooling/landing/check.ts <commit> --owed-tests`**, without
+`inner.ts`. They run the owed tree checks and tooling tests at the commit in
+your clean pool tree. Tooling-only means every path is tooling TypeScript, a tooling script or
 docs; Rust under `tooling/` (any Cargo package's directory) is not. Its
 landing owes the tree checks and the tooling test files its change reaches
 (the tests whose declared imports and readers include a changed path), less

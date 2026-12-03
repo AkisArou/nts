@@ -118,23 +118,48 @@ export function transientUnit(args:readonly string[],options:Omit<SpawnSyncOptio
   if(fault)throw transientUnitError(args,fault);
   return result;
 }
+export const TRANSIENT_COMPLETION_FD = 3;
+type TransientUnitOptions = Omit<SpawnOptions, 'stdio'> & (
+  { stdin?: 'pipe'; forwardOutput?: false } | { stdin?: never; forwardOutput: true }
+);
+
+function capture(stream: Readable, forward?: Writable): () => string {
+  if (forward) {
+    const chunks: Buffer[] = [];
+    stream.on('data', (chunk: Buffer) => { chunks.push(chunk); });
+    stream.pipe(forward, { end: false });
+    return () => Buffer.concat(chunks).toString('utf8');
+  }
+  let text = '';
+  stream.setEncoding('utf8').on('data', (chunk: string) => { text += chunk; });
+  return () => text;
+}
+
 /** `systemd-run --user args` as a child whose output its caller also reads:
  * `ended` settles with its result, or rejects with the
- * UserBusUnreachableError its own output shows (transientUnitFault). */
-export function startTransientUnit(args:readonly string[],options:Omit<SpawnOptions,'stdio'>&{stdin?:'pipe'}={}):{child:ChildProcessByStdio<null|Writable,Readable,Readable>;ended:Promise<TransientUnitResult>}{
-  const {stdin,...spawnOptions}=options,argv=['--user',...args];
-  const child=stdin==='pipe'
-    ?spawnChild('systemd-run',argv,{...spawnOptions,stdio:['pipe','pipe','pipe']})
-    :spawnChild('systemd-run',argv,{...spawnOptions,stdio:['ignore','pipe','pipe']});
-  let stdout='',stderr='';
-  child.stdout.setEncoding('utf8').on('data',(text:string)=>{stdout+=text;});
-  child.stderr.setEncoding('utf8').on('data',(text:string)=>{stderr+=text;});
+ * UserBusUnreachableError its own output shows (transientUnitFault).
+ * A foreground caller inherits stdin and gets byte-for-byte output relays
+ * so the owner can still classify manager diagnostics. It can read a
+ * payload completion separately on TRANSIENT_COMPLETION_FD. */
+export function startTransientUnit(args:readonly string[],options:TransientUnitOptions={}):{child:ChildProcessByStdio<null|Writable,Readable,Readable>;ended:Promise<TransientUnitResult>}{
+  const {stdin,forwardOutput,...spawnOptions}=options,argv=['--user',...args];
+  const child = forwardOutput
+    ? spawnChild('systemd-run', argv, { ...spawnOptions, stdio: ['inherit', 'pipe', 'pipe', 'pipe'] }) as ChildProcessByStdio<null, Readable, Readable>
+    : stdin==='pipe'
+      ? spawnChild('systemd-run',argv,{...spawnOptions,stdio:['pipe','pipe','pipe']})
+      : spawnChild('systemd-run',argv,{...spawnOptions,stdio:['ignore','pipe','pipe']});
+  const stdout = capture(child.stdout, forwardOutput ? process.stdout : undefined);
+  const stderr = capture(child.stderr, forwardOutput ? process.stderr : undefined);
+  let payloadReported = false;
+  if (forwardOutput) child.stdio[TRANSIENT_COMPLETION_FD]!.on('data', () => { payloadReported = true; });
   const ended=new Promise<TransientUnitResult>((resolve,reject)=>{
     let error:Error|undefined;
     child.once('error',failure=>{error=failure;});
     child.once('close',(status,signal)=>{
-      const result:TransientUnitResult={status,signal,stdout,stderr,...(error?{error}:{})};
-      const fault=transientUnitFault(result);
+      const result:TransientUnitResult={status,signal,stdout:stdout(),stderr:stderr(),...(error?{error}:{})};
+      // The payload owns any output once it has written on its completion
+      // pipe. Its caller validates that report against the exit status.
+      const fault=payloadReported ? undefined : transientUnitFault(result);
       if(fault)reject(transientUnitError(args,fault));else resolve(result);
     });
   });

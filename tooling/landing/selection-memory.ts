@@ -6,8 +6,8 @@
 // machine's line like any other job: under one stable key, whose measured
 // history in the tree it selects for says what it still takes, at the rank
 // its caller's code names. The landing service's selection is a landing's;
-// an agent's `check.ts --dry-run` is an agent's, so a landing's selection
-// goes ahead of it in the line.
+// the dry-run and owed-tests proofs select at an agent's rank, behind a
+// waiting landing.
 //
 // The selection ends before the work it chose starts, which is admitted on
 // its own: a landing's slice keeps its headroom for the whole time the
@@ -15,24 +15,24 @@
 import { admitJob, type JobAdmission, type JobRequest } from "../gate/job-admission.ts";
 import { PRIORITY_ENV, type Priority } from "../gate/ranks.ts";
 
-/** Who selects: the landing service, or an agent's `--dry-run`. */
-export type SelectionCaller = "service" | "dry-run";
+/** Who selects: the landing service or one of the worker proof modes. */
+export type SelectionCaller = "service" | "dry-run" | "owed-tests";
 
 /** The selection's name in the scheduling history, the same for every caller. */
 export const SELECTION_KEY = "landing-selection";
 
 /** Each caller's rank, from its own code, never from the shell it was started in. */
-export const SELECTION_RANK = { service: "landing", "dry-run": "agent" } as const satisfies Record<SelectionCaller, Priority>;
+export const SELECTION_RANK = { service: "landing", "dry-run": "agent", "owed-tests": "agent" } as const satisfies Record<SelectionCaller, Priority>;
 
 /**
  * The job a selection starts as: its key (a whole job: the selection is one
  * process and its endpoint workers), what it says in the line, and the
  * environment it starts in -- `env` with the caller's rank and the target
  * whose history measures it (the tree it selects for: the landing tree's for
- * the service, the agent's own for `--dry-run`).
+ * the service, the agent's own for worker proofs).
  */
 export function selectionJob(caller: SelectionCaller, commit: string, target: string, env: NodeJS.ProcessEnv = process.env): { request: JobRequest; env: NodeJS.ProcessEnv } {
-  const what = `landing selection of ${commit.slice(0, 12)}${caller === "service" ? "" : " (--dry-run)"}`;
+  const what = `landing selection of ${commit.slice(0, 12)}${caller === "service" ? "" : ` (--${caller})`}`;
   return { request: { key: SELECTION_KEY, what }, env: { ...env, CARGO_TARGET_DIR: target, [PRIORITY_ENV]: SELECTION_RANK[caller] } };
 }
 
