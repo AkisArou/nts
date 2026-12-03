@@ -344,18 +344,6 @@
   {
     "file": "tooling/gate/scopes/step-scope.ts",
     "source": "statSync(`${CGROUP}${group}`, { bigint: true })",
-    "count": 2,
-    "issue": 873
-  },
-  {
-    "file": "tooling/gate/scopes/step-scope.ts",
-    "source": "statSync(`${CGROUP}${this.group}`, { bigint: true })",
-    "count": 3,
-    "issue": 873
-  },
-  {
-    "file": "tooling/gate/scopes/step-scope.ts",
-    "source": "statSync(`${CGROUP}${this.group}`,{bigint:true})",
     "count": 1,
     "issue": 873
   },

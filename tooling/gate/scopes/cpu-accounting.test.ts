@@ -33,11 +33,12 @@ child.stdout.once('data',()=>{writeFileSync(ready,'');const stop=()=>{if(existsS
   await waitFor('half a CPU second in the live scope',()=>scope.cpuCounters().usageUsec>=baseline+500_000);
   writeFileSync(release,'');assert.deepEqual(await closed,[0,null],error);
   const proof=await scope.drain();drained=true;
-  assert.equal(proof.cpu_measure,STEP_CPU_MEASURE);assert.ok(proof.cpu.usageUsec>=baseline+500_000);
+  const cpu=proof.cpu;assert.ok(cpu,'a scope its run left alone drains with its final counters');
+  assert.equal(proof.cpu_measure,STEP_CPU_MEASURE);assert.ok(cpu.usageUsec>=baseline+500_000);
   const gnu=parseGnuTime(readFileSync(time,'utf8'))!;
-  const measured=measuredStepTime(proof.cpu,1,gnu);
+  const measured=measuredStepTime(cpu,1,gnu);
   assert.ok(measured.cpu-gnu.cpu>=0.4,`unreaped CPU was lost by GNU time: ${JSON.stringify(measured)}`);
-  assert.ok(Math.abs(measured.cpu*1e6-proof.cpu.usageUsec)<=1,'recording tolerance is one microsecond');
+  assert.ok(Math.abs(measured.cpu*1e6-cpu.usageUsec)<=1,'recording tolerance is one microsecond');
 });
 
 test('the retained parent counts CPU burned in its sibling worker slice',async t=>{
@@ -58,7 +59,8 @@ test('the retained parent counts CPU burned in its sibling worker slice',async t
   writeFileSync(release,'');
   const result=await ended;assert.deepEqual([result.status,result.signal],[0,null],result.stderr);
   const proof=await scope.drain();drained=true;
-  assert.equal(proof.group,scope.group);assert.ok(proof.cpu.usageUsec>=workerCpu,JSON.stringify({parent:proof.cpu.usageUsec,worker:workerCpu}));
+  const cpu=proof.cpu;assert.ok(cpu,'a scope its run left alone drains with its final counters');
+  assert.equal(proof.group,scope.group);assert.ok(cpu.usageUsec>=workerCpu,JSON.stringify({parent:cpu.usageUsec,worker:workerCpu}));
 });
 
 

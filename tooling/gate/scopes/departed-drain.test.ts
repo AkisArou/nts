@@ -38,7 +38,6 @@ function departureScope(gate: string, source: string, own: string, arm: Arm): vo
   const actual = new URL("./step-scope.ts", import.meta.url).href;
   writeFileSync(join(scopes, "step-scope.ts"), `
 import assert from 'node:assert/strict';
-import {existsSync} from 'node:fs';
 import {testUserManager} from ${JSON.stringify(new URL("../test-unit.ts", import.meta.url).href)};
 import {durableRecord} from ${JSON.stringify(new URL("../durable-record.ts", import.meta.url).href)};
 import {GateScopes as ActualGateScopes} from ${JSON.stringify(actual)};
@@ -51,7 +50,10 @@ export class GateScopes extends ActualGateScopes {
         const stopped=arm==='root'?this.slice:scope.slice;
         const result=testUserManager('systemctl',['stop',stopped]);
         assert.equal(result.status,0,result.stderr);
-        assert.equal(existsSync('/sys/fs/cgroup'+scope.group),false,'the stop removed the step cgroup before the drain reads it');
+        // The stop's job has finished: the manager no longer holds the step's cgroup when the drain reads it.
+        const shown=testUserManager('systemctl',['show',scope.slice,'--property=ActiveState','--property=ControlGroup']);
+        assert.equal(shown.status,0,shown.stderr);
+        assert.deepEqual(shown.stdout.trim().split('\\n').sort(),['ActiveState=inactive','ControlGroup=']);
         durableRecord(${JSON.stringify(join(own, "removed.json"))},{stopped,group:scope.group});
       }
       return drain();

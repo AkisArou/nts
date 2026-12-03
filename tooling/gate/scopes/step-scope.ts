@@ -119,9 +119,9 @@ function reapPreviousRoot(previous: RunOwner): void {
   const group = control("show", previous.slice, "--property=ControlGroup", "--value");
   if (!group) return;
   if (!group.startsWith("/") || !group.endsWith(`/${previous.slice}`) || group.split("/").includes("..")) throw new Error("prior gate root has a foreign cgroup");
-  const identity = statSync(`${CGROUP}${group}`, { bigint: true });
+  const identity = acquireCgroup(group);
   if (previous.scope) {
-    if (group !== previous.scope.group || String(identity.dev) !== previous.scope.device || String(identity.ino) !== previous.scope.inode) throw new Error("prior gate root identity changed");
+    if (group !== previous.scope.group || identity.device !== previous.scope.device || identity.inode !== previous.scope.inode) throw new Error("prior gate root identity changed");
   } else if (populated(group)) throw new Error("an unproved prior setup root acquired processes");
   if (populated(group)) control("kill", "--kill-whom=all", "--signal=SIGKILL", previous.slice);
   const deadline = performance.now() + DRAIN_HANG_MS, sleeper = new Int32Array(new SharedArrayBuffer(4));
@@ -129,8 +129,8 @@ function reapPreviousRoot(previous: RunOwner): void {
     if (performance.now() > deadline) throw new Error("prior gate root drain timed out");
     Atomics.wait(sleeper, 0, 0, 10);
   }
-  const drained = statSync(`${CGROUP}${group}`, { bigint: true });
-  if (drained.dev !== identity.dev || drained.ino !== identity.ino) throw new Error("prior gate root changed while draining");
+  const drained = acquireCgroup(group);
+  if (drained.device !== identity.device || drained.inode !== identity.inode) throw new Error("prior gate root changed while draining");
   control("stop", previous.slice);
 }
 
@@ -404,7 +404,7 @@ export function readOwnedRootPressure(acquired:RootIdentity,identity:()=>RootIde
 /** The identity of a cgroup that exists now: the only way to acquire one, so
  * a path never seen present can never later read as departed. */
 export function acquireCgroup(group:string):RootIdentity{
-  const value=statSync(`${CGROUP}${group}`,{bigint:true});
+  const value = statSync(`${CGROUP}${group}`, { bigint: true });
   return {group,device:String(value.dev),inode:String(value.ino)};
 }
 /** The acquired cgroup's identity now, or undefined once its path is gone. */
