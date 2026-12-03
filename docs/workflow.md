@@ -945,12 +945,12 @@ supervisor entry leaves the installed supervisor in place. A controller
 handoff leaves the independent units running. The next controller adopts any
 finished probe, retains the saved range observations and probe receipts, and
 captures current main before resuming an interrupted culprit search. An
-interrupted probe leaves a receipt without a verdict. A fresh confirmation of
-a request without a verdict measures again. A red starting probe supplies
-evidence through the proof at that pin. After a green starting probe, the
-search can measure one newer tip and saves that choice before launching the
-probe. Stop the active measurement with
-`systemctl --user stop nts-full-check-gate`.
+interrupted probe leaves a receipt without a verdict. A repeated request
+measures again and the search retains the interrupted receipt when it saves
+the replacement. A red starting probe supplies evidence through the proof at
+that pin. After a green starting probe, the search can measure one newer tip
+and saves that choice before launching the probe. Stop the active measurement
+with `systemctl --user stop nts-full-check-gate`.
 
 The landing receipt names the checked commit and tree, actual outcomes and
 coverage, environment identity, producer profile and binary identities.

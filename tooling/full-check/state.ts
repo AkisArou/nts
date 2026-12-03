@@ -238,6 +238,8 @@ export type State = {
   measurement?: ActiveMeasurement;
   /** An interrupted search can replay its exact probes, including fresh proof runs. */
   searching?: { part: Part; commit: string; run: string; probes: Record<string, Probe>;
+    /** Receipts replaced at a replay slot remain evidence until the search ends. */
+    supersededProbes?: Probe[];
     start?: string; decision?: string; reach?: Record<string, Reach[]> };
   culpritAction?: CulpritAction;
   /**
@@ -266,6 +268,10 @@ export type State = {
   task_history_since?: string;
   now?: Doing;
 };
+
+export function searchProbeReceipts(search: State["searching"]): Probe[] {
+  return search ? [...Object.values(search.probes), ...search.supersededProbes ?? []] : [];
+}
 
 export function emptyState(): State {
   return { version: STATE_VERSION, core: {}, wide: {}, culprits: [], probes: [], tasks: [], task_sequence: 0 };

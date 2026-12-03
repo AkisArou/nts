@@ -313,12 +313,15 @@ test("a restarted culprit search adopts its exact fresh probe without measuring 
   void abandoned;
 });
 
-test("an interrupted starting probe is retained and cannot stand in for fresh proof at the old pin", async t => {
+for (const mode of ["ordinary", "fresh", "held parent"] as const) test(`an interrupted probe is remeasured and retained through ${mode}`, async t => {
+  const ordinary = mode === "ordinary";
   const repo = repository(t), steps = ["gate-inputs"], gate = fakeGate(repo, { all: ["build", ...steps], wide: [] });
   const units = stubUnits(), queue = stubQueue(), options = { units, queue };
   const good = repo.commit({ "src.txt": "green" }, "green");
   assert.equal(await cycle(harness(repo, gate, options)), "core");
-  const red = repo.commit({ "RED/gate-inputs": "broken", "LOG/gate-inputs": "compiler/sample.ts newly owes the full gate: unplaced input\n" }, "breaks the census\n\nFixes #101");
+  const parent = ordinary ? repo.commit({ "src.txt": "still green" }, "green parent") : good;
+  const culprit = repo.commit({ "RED/gate-inputs": "broken", "LOG/gate-inputs": "compiler/sample.ts newly owes the full gate: unplaced input\n" }, "breaks the census\n\nFixes #101");
+  const red = ordinary ? repo.commit({ "src.txt": "still red" }, "red core tip") : culprit;
   const measured = gate.run(red, ["build", ...steps], "core");
   assert.deepEqual(measured.failures, { "gate-inputs": ["compiler/sample.ts"] });
   const state = readState(repo.layout.state), old = detached(harness(repo, gate, options), red);
@@ -326,19 +329,28 @@ test("an interrupted starting probe is retained and cannot stand in for fresh pr
   state.searching = { part: "core", commit: red, run: measured.run, start: red, probes: {} };
   writeState(repo.layout.state, state);
 
+  const start = units.start.bind(units);
+  if (ordinary) units.start = spec => {
+    const error = start(spec);
+    const active = readState(repo.layout.state).measurement!;
+    if (!error && active.request.commit === red) units.finish(spec.name, () => runMeasurementJob(active, red, gate));
+    return error;
+  };
   const abandoned = cycle(old);
-  await waitFor("the fresh starting probe to launch", () => units.running(TEST_MEASUREMENT));
+  await waitFor("the probe that will lose its worker to launch", () => units.running(TEST_MEASUREMENT));
   const active = readState(repo.layout.state).measurement!;
-  assert.equal(active.request.commit, red);
-  assert.equal(active.request.options.reuseLanding, false);
+  assert.equal(active.request.commit, ordinary ? parent : red);
+  assert.equal(active.request.options.reuseLanding, ordinary);
   assert.ok(typeof active.owner !== "string");
+  const { slot } = active.owner;
   const main = repo.commit({ "landing.txt": "unrelated" }, "advance main while the probe is active");
   units.finish(TEST_MEASUREMENT, () => {});
+  units.start = start;
 
   const adopting = detached(harness(repo, gate, options), main);
   adopting.restartTarget = () => main;
   assert.equal(await cycle(adopting), "restart");
-  const adopted = readState(repo.layout.state), interrupted = adopted.searching?.probes[active.owner.slot];
+  const adopted = readState(repo.layout.state), interrupted = adopted.searching?.probes[slot];
   assert.equal(adopted.measurement, undefined);
   assert.ok(interrupted);
   assert.equal(interrupted.verdict, "skip");
@@ -347,20 +359,43 @@ test("an interrupted starting probe is retained and cannot stand in for fresh pr
   assert.equal(controllerRunReferences(adopted, repo.layout.runs).get(basename(interrupted.run)), "controller's active culprit probe");
 
   const requests: { commit: string; steps: readonly string[]; reuseLanding: boolean | undefined }[] = [];
+  let parentState: State | undefined;
   const run = gate.run.bind(gate);
   gate.run = (commit, requested, label, lastGreen, options) => {
+    const observed = run(commit, requested, label, lastGreen, options);
     if (label === "core-probe") requests.push({ commit, steps: requested, reuseLanding: options?.reuseLanding });
-    return run(commit, requested, label, lastGreen, options);
+    if (label === "core-probe" && commit === parent && options?.reuseLanding === false) {
+      parentState = readState(repo.layout.state);
+      if (mode === "held parent") {
+        return { commit, run: observed.run, verdict: "held", steps: { "gate-inputs": "HELD" }, reasons: { "gate-inputs": "fixture parent hold" } };
+      }
+    }
+    return observed;
   };
   const resumed = measuredInline(harness(repo, gate, options), main);
   assert.equal(await cycle(resumed), "core");
   assert.deepEqual(requests, [
-    { commit: main, steps, reuseLanding: false }, { commit: red, steps, reuseLanding: true },
-    { commit: red, steps, reuseLanding: false }, { commit: good, steps, reuseLanding: false },
+    { commit: main, steps, reuseLanding: false }, { commit: culprit, steps, reuseLanding: true },
+    ...(ordinary ? [{ commit: parent, steps, reuseLanding: true }] : []),
+    { commit: culprit, steps, reuseLanding: false }, { commit: parent, steps, reuseLanding: false },
   ]);
-  assert.deepEqual(readState(repo.layout.state).culprits.map(finding => finding.commit), [red]);
-  assert.equal(resumed.submitted.length, 1);
-  assert.equal(repo.git.run(["rev-parse", `${resumed.submitted[0]!.commit}^`]), main);
+  assert.ok(parentState);
+  assert.equal(parentState.searching?.probes[slot]?.verdict, ordinary ? "green" : "red");
+  assert.deepEqual(parentState.searching?.supersededProbes, [interrupted]);
+  assert.equal(controllerRunReferences(parentState, repo.layout.runs).get(basename(interrupted.run)), "controller's active culprit probe");
+  const finished = readState(repo.layout.state);
+  if (mode === "held parent") {
+    const search = finished.core.last_run?.search;
+    assert.match(search?.result ?? "", /^held: .* the parent of .* could not be measured: .*fixture parent hold/);
+    assert.ok(search?.probe_runs?.includes(interrupted.run));
+    assert.equal(controllerRunReferences(finished, repo.layout.runs).get(basename(interrupted.run)), "controller's held culprit search");
+    assert.deepEqual(finished.culprits, []);
+    assert.deepEqual(resumed.submitted, []);
+  } else {
+    assert.deepEqual(finished.culprits.map(finding => finding.commit), [culprit]);
+    assert.equal(resumed.submitted.length, 1);
+    assert.equal(repo.git.run(["rev-parse", `${resumed.submitted[0]!.commit}^`]), main);
+  }
   assert.equal(verified(repo), good);
   void abandoned;
 });
