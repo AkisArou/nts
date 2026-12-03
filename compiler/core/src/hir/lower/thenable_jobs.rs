@@ -1017,7 +1017,7 @@ impl FuncBuilder<'_> {
             Some(syntax::AWAIT_EXPRESSION | syntax::RETURN_STATEMENT) => {
                 self.children(id).first().copied()
             }
-            Some(syntax::CALL_EXPRESSION) => self.arguments_of(id).first().copied(),
+            _ if self.call_site(id).is_some() => self.arguments_of(id).first().copied(),
             _ => Some(id),
         }
     }

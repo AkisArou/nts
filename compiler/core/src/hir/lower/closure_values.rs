@@ -1090,32 +1090,4 @@ impl FuncBuilder<'_> {
         }
         Ok((self.coerce(value, &held, capture.at)?, held))
     }
-
-    pub(super) fn arguments_of(&self, id: NodeId) -> Vec<NodeId> {
-        let children = self.children(id);
-        if self.kind_of(id) == Some(syntax::TAGGED_TEMPLATE_EXPRESSION) {
-            let Some(&template) = children.last().filter(|_| children.len() > 1) else {
-                return Vec::new();
-            };
-            // The first argument is the template object. Its substitutions
-            // are separate arguments and run after that object is available.
-            return std::iter::once(template)
-                .chain(self.children(template).into_iter().filter_map(|span| {
-                    (self.kind_of(span) == Some(syntax::TEMPLATE_SPAN))
-                        .then(|| self.children(span).first().copied())
-                        .flatten()
-                }))
-                .collect();
-        }
-        children
-            .into_iter()
-            .skip(1)
-            .filter(|child| !syntax::is_type_node(self.kind_of(*child).unwrap_or(0)))
-            // `f?.(x)` puts the `?.` among the children the way `f<T>(x)` puts
-            // its type argument there. Both are punctuation and neither is an
-            // argument; lowering this one reported "a question dot token is not
-            // supported", which is true and says nothing.
-            .filter(|child| self.kind_of(*child) != Some(syntax::QUESTION_DOT_TOKEN))
-            .collect()
-    }
 }

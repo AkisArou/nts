@@ -1,9 +1,9 @@
-//! Resolve a `CallExpression` target, choose its entry route, and finish a typed call result.
+//! Resolve an invocation target, choose its entry route, and finish a typed call result.
 
 use super::{
     Callee, Diagnostic, FuncBuilder, HirType, Lent, ManagedType, MemberKey, NodeId, OpKind,
-    PropertyKey, Settled, TypeId, TypeKind, ValueId, is_a_dynamic_import, members_of,
-    signature_key, spelling_of, syntax,
+    PropertyKey, Settled, TypeId, TypeKind, ValueId, call_site::CallSite, is_a_dynamic_import,
+    members_of, signature_key, spelling_of, syntax,
 };
 
 impl FuncBuilder<'_> {
@@ -244,37 +244,23 @@ impl FuncBuilder<'_> {
         )
     }
 
-    /// Whether a call is written `f?.(x)`.
-    ///
-    /// Asked before the target lookup in [`Self::lower_call`], because an
-    /// optional call is on a *value* and the frontend has no single target to
-    /// resolve it to.
-    pub(super) fn is_optional_call(&self, id: NodeId) -> bool {
-        self.children(id)
-            .iter()
-            .any(|child| self.kind_of(*child) == Some(syntax::QUESTION_DOT_TOKEN))
-    }
-
-    pub(super) fn is_call_expression(&self, id: NodeId) -> bool {
-        self.kind_of(id).is_some_and(syntax::is_call_expression)
-    }
-
     pub(super) fn lower_call(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
-        if let Some(callee) = self.children(id).first().copied() {
-            self.check_value_identity(callee)?;
-            // A namespace export may hold a closure. Its value read already
-            // evaluates the qualification, so only a direct call does it here.
-            if !self.computed_namespace_callee(callee) {
-                self.check_class_binding(callee)?;
-            }
-            if self.ambient_in_member_key(callee)
-                && self
-                    .children(callee)
-                    .first()
-                    .is_some_and(|&receiver| self.builtin_global_reference(receiver).is_some())
-            {
-                self.evaluate_selected_member_key(callee)?;
-            }
+        let site = self
+            .call_site(id)
+            .ok_or_else(|| self.unsupported(id, "a call with no callee"))?;
+        let callee = site.callee;
+        self.check_value_identity(callee)?;
+        // A namespace export may hold a closure. Its value read already
+        // evaluates the qualification, so only a direct call does it here.
+        if !self.computed_namespace_callee(callee) {
+            self.check_class_binding(callee)?;
+        }
+        if self.ambient_in_member_key(callee)
+            && site
+                .member(self)
+                .is_some_and(|member| self.builtin_global_reference(member.receiver).is_some())
+        {
+            self.evaluate_selected_member_key(callee)?;
         }
         // `import(...)`: a call whose callee is the keyword, which nothing below
         // can name -- it read as "a computed callee", which is what 624 of the
@@ -297,13 +283,13 @@ impl FuncBuilder<'_> {
             .cloned()
             .or_else(|| self.a_raising_body_carries_this_call(id).err());
         let Some(check) = check else {
-            return self.lower_call_dispatch(id);
+            return self.lower_call_dispatch(site);
         };
         if !self.is_in_catch(check.primary) {
             return Err(check);
         }
         let enclosing = self.catch.raising_check.replace(check);
-        let lowered = self.lower_call_dispatch(id);
+        let lowered = self.lower_call_dispatch(site);
         let check = std::mem::replace(&mut self.catch.raising_check, enclosing);
         match check {
             Some(check) => Err(check),
@@ -311,22 +297,59 @@ impl FuncBuilder<'_> {
         }
     }
 
+    fn namespace_invocation(&self, site: CallSite) -> bool {
+        let Some(member) = site.member(self) else {
+            return false;
+        };
+        let declared = self
+            .snapshot
+            .call_targets
+            .get(&site.id)
+            .and_then(|target| target.callee);
+        self.ambient_member_kind(member.access)
+            == Some(nts_semantic_schema::AmbientMemberKind::Namespace)
+            || self.ambient_key_namespace_export(member.access).is_some()
+            || if member.indexed {
+                self.namespace_export_symbol(member.access).is_some()
+            } else {
+                declared.is_some_and(|callee| {
+                    self.kind_of(callee) == Some(syntax::FUNCTION_DECLARATION)
+                        && (self.names_a_namespace(member.receiver)
+                            || self.declared_in_namespace_of(member.receiver, callee))
+                })
+            }
+    }
+
+    /// The indexed invocation reads a function from storage. Tuple positions
+    /// can carry checker symbols even though their values are loaded from storage.
+    pub(super) fn invokes_indexed_value(&self, site: CallSite) -> bool {
+        site.member(self).is_some_and(|member| member.indexed)
+            && !self.namespace_invocation(site)
+            && (!self.names_a_property(site.callee)
+                || !self
+                    .snapshot
+                    .call_targets
+                    .get(&site.id)
+                    .and_then(|target| target.callee)
+                    .is_some_and(|decl| {
+                        matches!(
+                            self.kind_of(decl),
+                            Some(syntax::METHOD_DECLARATION | syntax::METHOD_SIGNATURE)
+                        )
+                    }))
+    }
+
     #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
-    fn lower_call_dispatch(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
-        if self.is_optional_call(id) {
+    fn lower_call_dispatch(&mut self, site: CallSite) -> Result<ValueId, Diagnostic> {
+        let id = site.id;
+        if site.optional {
             return self.lower_optional_call(id);
         }
         let Some(target) = self.snapshot.call_targets.get(&id) else {
             return Err(self.unresolved_call(id));
         };
-
-        let children = self.children(id);
-        let callee_node = *children
-            .first()
-            .ok_or_else(|| self.unsupported(id, "a call with no callee"))?;
-        // Explicit type arguments are flattened in among the arguments, so
-        // `f<number>(x)` would otherwise lower `number` as a value.
-        let arguments = self.arguments_of(id);
+        let callee_node = site.callee;
+        let arguments = site.arguments(self);
 
         // `super(...)` and `super.method()`. The base is known statically -- a
         // class extends at most one -- so both are ordinary static calls with
@@ -335,21 +358,15 @@ impl FuncBuilder<'_> {
         if self.kind_of(callee_node) == Some(syntax::SUPER_KEYWORD) {
             return self.lower_super(id, "constructor", &arguments);
         }
-        if matches!(
-            self.kind_of(callee_node),
-            Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION)
-        ) {
-            let parts = self.children(callee_node);
-            if let [target, member] = parts.as_slice()
-                && self.kind_of(*target) == Some(syntax::SUPER_KEYWORD)
-            {
-                let key = self.required_access_key(callee_node, "")?;
-                let name = key.public_name().ok_or_else(|| {
-                    self.unsupported(*member, "a `super` method with a non-string key")
-                })?;
-                self.evaluate_selected_member_key(callee_node)?;
-                return self.lower_super(id, name, &arguments);
-            }
+        if let Some(member) = site.member(self)
+            && self.kind_of(member.receiver) == Some(syntax::SUPER_KEYWORD)
+        {
+            let key = self.required_access_key(member.access, "")?;
+            let name = key.public_name().ok_or_else(|| {
+                self.unsupported(member.key, "a `super` method with a non-string key")
+            })?;
+            self.evaluate_selected_member_key(member.access)?;
+            return self.lower_super(id, name, &arguments);
         }
 
         // The calls that are not calls, in one place.
@@ -410,29 +427,11 @@ impl FuncBuilder<'_> {
         // `JsonValue.Parse(x)` — a function a namespace declares. The thing
         // before the dot is a namespace, which has no value to be a receiver,
         // so this is a call to the function, as `Parse(x)` would be.
-        let member = self.through_assertions(callee_node);
-        let in_namespace = self.ambient_member_kind(member)
-            == Some(nts_semantic_schema::AmbientMemberKind::Namespace)
-            || self.ambient_key_namespace_export(member).is_some()
-            || self.kind_of(member) == Some(syntax::ELEMENT_ACCESS_EXPRESSION)
-                && self.namespace_export_symbol(member).is_some()
-            || target
-                .callee
-                .is_some_and(|callee| self.kind_of(callee) == Some(syntax::FUNCTION_DECLARATION))
-                && self.kind_of(callee_node) == Some(syntax::PROPERTY_ACCESS_EXPRESSION)
-                && self.children(callee_node).first().is_some_and(|object| {
-                    self.names_a_namespace(*object)
-                        || target
-                            .callee
-                            .is_some_and(|callee| self.declared_in_namespace_of(*object, callee))
-                });
-
-        // `c.advance()` — a method call. The receiver becomes the first
-        // argument, which is what a method is once it is explicit.
+        let in_namespace = self.namespace_invocation(site);
         if !in_namespace && self.names_a_property(callee_node) {
             return self.lower_method_call(id, callee_node, &arguments);
         }
-        if !in_namespace && self.kind_of(member) == Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
+        if !in_namespace && site.member(self).is_some_and(|member| member.indexed) {
             return self.lower_closure_call(id, callee_node, &arguments);
         }
 

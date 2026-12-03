@@ -402,14 +402,13 @@ impl FuncBuilder<'_> {
     /// Semantic member access. String-only analyses project this through
     /// `member_access`; dispatch and field identities keep the full key.
     pub(super) fn member_access_key(&self, access: NodeId) -> Option<(NodeId, PropertyKey)> {
-        let parts = self.children(access);
-        let (object, member) = (*parts.first()?, *parts.last()?);
-        let key = match self.kind_of(access)? {
-            syntax::PROPERTY_ACCESS_EXPRESSION => self.property_key(member)?,
-            syntax::ELEMENT_ACCESS_EXPRESSION => self.checked_expression_key(member)?,
-            _ => return None,
+        let member = self.member_reference(access)?;
+        let key = if member.indexed {
+            self.checked_expression_key(member.key)?
+        } else {
+            self.property_key(member.key)?
         };
-        Some((object, key))
+        Some((member.receiver, key))
     }
 
     pub(super) fn member_read_from(&self, id: NodeId) -> Option<String> {
@@ -798,22 +797,16 @@ impl FuncBuilder<'_> {
         self.constant_member_name(expression).map(PropertyKey::Name)
     }
 
-    pub(super) fn access_key(&self, mut at: NodeId, public_fallback: &str) -> Option<PropertyKey> {
-        if self.kind_of(at) == Some(syntax::CALL_EXPRESSION)
-            && let Some(callee) = self.children(at).first()
-        {
-            at = *callee;
-        }
-        match self.kind_of(at) {
-            Some(syntax::PROPERTY_ACCESS_EXPRESSION) => self
-                .children(at)
-                .last()
-                .and_then(|name| self.property_key(*name)),
-            Some(syntax::ELEMENT_ACCESS_EXPRESSION) => self
-                .children(at)
-                .last()
-                .and_then(|index| self.checked_expression_key(*index)),
-            _ => Some(PropertyKey::Name(public_fallback.to_owned())),
+    pub(super) fn access_key(&self, at: NodeId, public_fallback: &str) -> Option<PropertyKey> {
+        let member = if let Some(site) = self.call_site(at) {
+            site.member(self)
+        } else {
+            self.member_reference(at)
+        };
+        match member {
+            Some(member) if member.indexed => self.checked_expression_key(member.key),
+            Some(member) => self.property_key(member.key),
+            None => Some(PropertyKey::Name(public_fallback.to_owned())),
         }
     }
 

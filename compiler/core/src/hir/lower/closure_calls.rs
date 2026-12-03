@@ -67,7 +67,7 @@ impl FuncBuilder<'_> {
     /// from `f` ended the program where node catches it -- a declared `f`, a
     /// `function` expression, and the same through a bound function's body.
     pub(super) fn through_call_or_apply(&self, call: NodeId) -> Option<NodeId> {
-        let callee = self.through_assertions(*self.children(call).first()?);
+        let callee = self.through_assertions(self.call_site(call)?.callee);
         let (function, name) = self.member_access(callee)?;
         let member = *self.children(callee).last()?;
         let ty = *self.snapshot.node_types.get(&function)?;

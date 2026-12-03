@@ -442,15 +442,13 @@ fn immutable_initializer(probe: &FuncBuilder, source: NodeId) -> Option<NodeId> 
 /// resolved a method signature. Exception analysis must use that same answer,
 /// including the retyped receiver of a structural specialization.
 pub(super) fn stored_call(probe: &FuncBuilder, call: NodeId) -> bool {
-    if !probe.is_call_expression(call) {
-        return false;
-    }
-    let Some(callee) = probe.children(call).first().copied() else {
+    let Some(reference) = probe.call_site(call).and_then(|site| site.member(probe)) else {
         return false;
     };
-    let Some((receiver, member)) = probe.member_access_key(probe.through_assertions(callee)) else {
+    let Some(member) = probe.access_key(reference.access, "") else {
         return false;
     };
+    let receiver = reference.receiver;
     let effective = probe
         .node(receiver)
         .symbol

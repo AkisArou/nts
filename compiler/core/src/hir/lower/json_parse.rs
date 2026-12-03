@@ -103,10 +103,7 @@ pub(super) fn typed_parse(probe: &FuncBuilder<'_>, id: NodeId) -> Option<TypedPa
         _ => return None,
     };
     let call = probe.through_parentheses(*probe.children(id).get(operand_at)?);
-    if probe.kind_of(call) != Some(syntax::CALL_EXPRESSION) {
-        return None;
-    }
-    let callee = *probe.children(call).first()?;
+    let callee = probe.call_site(call)?.callee;
     let (global, member) = probe.builtin_global_member(callee)?;
     if global.name != "JSON" || member != "parse" {
         return None;
@@ -314,7 +311,7 @@ fn observers(snapshot: &SemanticSnapshot, probe: &FuncBuilder<'_>) -> Observers 
         };
         let id = NodeId(index);
         match kind {
-            syntax::CALL_EXPRESSION => call_observers(snapshot, probe, id, &mut add),
+            _ if probe.call_site(id).is_some() => call_observers(snapshot, probe, id, &mut add),
             syntax::FOR_IN_STATEMENT => {
                 if let Some([_, _, Some(object), _]) = probe.child_slots::<4>(id) {
                     add(object, false, "`for...in`");
@@ -536,10 +533,11 @@ fn literal_constant(
                 Some(syntax::PROPERTY_ACCESS_EXPRESSION) => {
                     probe.children(parent).first() == Some(reference) && primitive(parent)
                 }
-                Some(syntax::CALL_EXPRESSION) => {
-                    let Some(callee) = probe.children(parent).first().copied() else {
+                _ if probe.call_site(parent).is_some() => {
+                    let Some(site) = probe.call_site(parent) else {
                         return false;
                     };
+                    let callee = site.callee;
                     callee != *reference
                         && (probe.console_method(callee).is_some()
                             || probe.builtin_global_member(callee).is_some_and(

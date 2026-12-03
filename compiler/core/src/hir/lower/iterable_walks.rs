@@ -569,14 +569,13 @@ impl FuncBuilder<'_> {
     /// the wrong sequence.
     pub(super) fn sequence_source(&self, sequence: NodeId) -> (NodeId, Option<&'static str>) {
         let plain = (sequence, None);
-        if self.kind_of(sequence) != Some(syntax::CALL_EXPRESSION)
-            || !self.arguments_of(sequence).is_empty()
-        {
-            return plain;
-        }
-        let Some(callee) = self.children(sequence).first().copied() else {
+        let Some(site) = self.call_site(sequence) else {
             return plain;
         };
+        if !site.arguments(self).is_empty() {
+            return plain;
+        }
+        let callee = site.callee;
         if self.kind_of(callee) != Some(syntax::PROPERTY_ACCESS_EXPRESSION) {
             return plain;
         }

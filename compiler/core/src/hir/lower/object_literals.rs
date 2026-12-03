@@ -37,9 +37,8 @@ impl FuncBuilder<'_> {
         }
         let parent = self.syntactic_parent(id)?;
         let target = match self.kind_of(parent) {
-            Some(syntax::CALL_EXPRESSION | syntax::NEW_EXPRESSION) => {
-                let at = self.children(parent).iter().position(|c| *c == id)?;
-                let argument = at.checked_sub(1)?;
+            _ if self.invocation(parent).is_some() => {
+                let argument = self.arguments_of(parent).iter().position(|c| *c == id)?;
                 let signature = self.snapshot.call_targets.get(&parent)?.signature;
                 let signature = self.snapshot.signatures.get(signature.0 as usize)?;
                 signature.parameters.get(argument)?.ty

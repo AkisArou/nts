@@ -1,0 +1,131 @@
+//! The source reference and arguments of an invocation.
+
+use super::{FuncBuilder, NodeId, syntax};
+
+#[derive(Clone, Copy)]
+pub(super) struct CallSite {
+    pub(super) id: NodeId,
+    pub(super) callee: NodeId,
+    pub(super) optional: bool,
+    pub(super) construct: bool,
+    template: Option<NodeId>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MemberReference {
+    pub(super) access: NodeId,
+    pub(super) receiver: NodeId,
+    pub(super) key: NodeId,
+    pub(super) indexed: bool,
+    pub(super) optional: bool,
+}
+
+impl CallSite {
+    pub(super) fn member(self, probe: &FuncBuilder) -> Option<MemberReference> {
+        probe.member_reference(probe.through_assertions(self.callee))
+    }
+
+    pub(super) fn arguments(self, probe: &FuncBuilder) -> Vec<NodeId> {
+        if let Some(template) = self.template {
+            // The template object is the first argument. Each substitution is
+            // an independent argument, evaluated at this invocation.
+            return std::iter::once(template)
+                .chain(probe.children(template).into_iter().filter_map(|span| {
+                    if probe.kind_of(span) == Some(syntax::TEMPLATE_SPAN) {
+                        probe.node(span).children.first().copied()
+                    } else {
+                        None
+                    }
+                }))
+                .collect();
+        }
+        probe
+            .children(self.id)
+            .into_iter()
+            .skip(1)
+            .filter(|&node| {
+                probe.kind_of(node).is_some_and(|kind| {
+                    !syntax::is_type_node(kind) && kind != syntax::QUESTION_DOT_TOKEN
+                })
+            })
+            .collect()
+    }
+}
+
+impl FuncBuilder<'_> {
+    /// Calls, tagged templates and construction share the invocation view.
+    /// A tag supplies a template object followed by its substitutions.
+    pub(super) fn invocation(&self, id: NodeId) -> Option<CallSite> {
+        let kind = self.kind_of(id)?;
+        if !syntax::is_call_expression(kind) && kind != syntax::NEW_EXPRESSION {
+            return None;
+        }
+        let children = &self.node(id).children;
+        let &callee = children.first()?;
+        let tagged = kind == syntax::TAGGED_TEMPLATE_EXPRESSION;
+        let template = if tagged {
+            let &template = children.last().filter(|_| children.len() > 1)?;
+            Some(template)
+        } else {
+            None
+        };
+        let optional = kind == syntax::CALL_EXPRESSION
+            && children
+                .get(1)
+                .is_some_and(|&child| self.kind_of(child) == Some(syntax::QUESTION_DOT_TOKEN));
+        Some(CallSite {
+            id,
+            callee,
+            optional,
+            construct: kind == syntax::NEW_EXPRESSION,
+            template,
+        })
+    }
+
+    pub(super) fn call_site(&self, id: NodeId) -> Option<CallSite> {
+        self.invocation(id).filter(|site| !site.construct)
+    }
+
+    pub(super) fn is_optional_call(&self, id: NodeId) -> bool {
+        self.call_site(id).is_some_and(|site| site.optional)
+    }
+
+    pub(super) fn arguments_of(&self, id: NodeId) -> Vec<NodeId> {
+        self.invocation(id)
+            .map_or_else(Vec::new, |site| site.arguments(self))
+    }
+
+    pub(super) fn template_argument_site(&self, template: NodeId) -> Option<NodeId> {
+        if !matches!(
+            self.kind_of(template),
+            Some(syntax::NO_SUBSTITUTION_TEMPLATE_LITERAL | syntax::TEMPLATE_EXPRESSION)
+        ) {
+            return None;
+        }
+        let site = self.call_site(self.node(template).parent?)?;
+        (site.template == Some(template)).then_some(site.id)
+    }
+
+    pub(super) fn member_reference(&self, access: NodeId) -> Option<MemberReference> {
+        let indexed = match self.kind_of(access)? {
+            syntax::PROPERTY_ACCESS_EXPRESSION => false,
+            syntax::ELEMENT_ACCESS_EXPRESSION => true,
+            _ => return None,
+        };
+        let children = &self.node(access).children;
+        let (receiver, key, optional) = match children.as_slice() {
+            &[receiver, key] => (receiver, key, false),
+            &[receiver, dot, key] if self.kind_of(dot) == Some(syntax::QUESTION_DOT_TOKEN) => {
+                (receiver, key, true)
+            }
+            _ => return None,
+        };
+        Some(MemberReference {
+            access,
+            receiver,
+            key,
+            indexed,
+            optional,
+        })
+    }
+}

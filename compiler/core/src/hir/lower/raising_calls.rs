@@ -106,15 +106,7 @@ impl FuncBuilder<'_> {
         if !self.printers.at(node).is_empty() {
             return self.check_child_calls(node, handled, deferred);
         }
-        if matches!(
-            self.kind_of(node),
-            Some(
-                syntax::CALL_EXPRESSION
-                    | syntax::NEW_EXPRESSION
-                    | syntax::TAGGED_TEMPLATE_EXPRESSION
-            )
-        ) && self.calls_compiled_code(node)
-        {
+        if self.invocation(node).is_some() && self.calls_compiled_code(node) {
             // The statement probe already assigned this check to an inner
             // source handler. The lazy module's rejection edge is outside it.
             if !self.catch.module_raising_sites.is_empty()
@@ -177,7 +169,7 @@ impl FuncBuilder<'_> {
                 return Some((node, format!("through a closure, and {holder}")));
             }
             let why = self.why_no_raising_copy(node);
-            if self.is_call_expression(node)
+            if self.call_site(node).is_some()
                 && self.is_in_catch(self.location(node))
                 && let Some(sites) = deferred.as_mut()
             {
@@ -275,13 +267,13 @@ impl FuncBuilder<'_> {
     /// Whether `node` is `xs.sort(compare)` or `xs.toSorted(compare)` on an
     /// array: the calls [`Self::lower_sort_with`] makes into the comparator.
     fn sorts_with_a_comparator(&self, node: NodeId) -> bool {
-        if self.kind_of(node) != Some(syntax::CALL_EXPRESSION) || self.arguments_of(node).is_empty()
-        {
-            return false;
-        }
-        let Some(&callee) = self.children(node).first() else {
+        let Some(site) = self.call_site(node) else {
             return false;
         };
+        if site.arguments(self).is_empty() {
+            return false;
+        }
+        let callee = site.callee;
         if self.kind_of(callee) != Some(syntax::PROPERTY_ACCESS_EXPRESSION) {
             return false;
         }
@@ -393,7 +385,7 @@ impl FuncBuilder<'_> {
     /// sentence, which is the reason they exist.
     fn calls_a_closure(&self, call: NodeId) -> bool {
         !erased_calls::inline_method(self, call)
-            && self.is_call_expression(call)
+            && self.call_site(call).is_some()
             && self.reason_without_a_leaf(call).is_some_and(|why| {
                 why == THROUGH_A_FUNCTION_VALUE || why == A_FUNCTION_WRITTEN_AS_A_VALUE
             })
@@ -636,9 +628,10 @@ impl FuncBuilder<'_> {
     /// a reader which call this is -- and a member's own text is all the node
     /// carries, so the two halves are read separately and joined.
     fn spelled_callee(&self, call: NodeId) -> String {
-        let Some(callee) = self.children(call).first().copied() else {
+        let Some(site) = self.invocation(call) else {
             return "the call".to_owned();
         };
+        let callee = site.callee;
         if let Some(text) = self
             .node(callee)
             .text
@@ -807,11 +800,9 @@ impl FuncBuilder<'_> {
     /// The receiver emission will use, including a structural copy's aliases.
     /// Slot seeding reads this same adapter before numbering dispatch families.
     pub(super) fn method_receiver_at(&self, call: NodeId) -> Option<(TypeId, MemberKey)> {
-        if !self.is_call_expression(call) {
-            return None;
-        }
-        let access = self.children(call).first().copied()?;
-        let (receiver, key) = self.member_access_key(self.through_assertions(access))?;
+        let member = self.call_site(call)?.member(self)?;
+        let receiver = member.receiver;
+        let key = self.access_key(member.access, "")?;
         let effective = self
             .node(receiver)
             .symbol
@@ -1105,7 +1096,7 @@ impl FuncBuilder<'_> {
         if self.hierarchy.access_families.at(node).next().is_some() {
             return None;
         }
-        let calls = self.is_call_expression(node);
+        let calls = self.call_site(node).is_some();
         // Static calls still lower to the checker's bound (#915). Keep that
         // same answer here until lowering selects the constructor argument.
         if calls

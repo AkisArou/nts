@@ -713,7 +713,7 @@ pub(super) fn raising_callees_of(
     // bound's member the checker resolved ([`FuncBuilder::members_run_at_each_argument`]).
     if let Some(groups) = probe
         .members_run_at_each_argument(node)
-        .filter(|_| probe.is_call_expression(node))
+        .filter(|_| probe.call_site(node).is_some())
     {
         callees.extend(groups.into_iter().flat_map(|group| match group {
             ArgumentMembers::Named(members) => members,
@@ -1478,33 +1478,20 @@ pub(super) fn a_value_held_call(
     if a_value_held_callee(snapshot, probe, CalleeOrigin::GetterResultOf(call)) {
         return true;
     }
-    let Some(callee) = probe
-        .children(call)
-        .first()
-        .map(|callee| probe.through_assertions(*callee))
-    else {
+    let Some(site) = probe.call_site(call) else {
         return false;
     };
+    if probe.invokes_indexed_value(site) {
+        return true;
+    }
+    let callee = probe.through_assertions(site.callee);
     match probe.node(callee).symbol {
         Some(symbol) => a_value_held_callee(
             snapshot,
             probe,
             CalleeOrigin::Symbol(probe.denoted_symbol(symbol).0),
         ),
-        None if probe.is_call_expression(callee) => true,
-        None => {
-            probe.kind_of(callee) == Some(syntax::ELEMENT_ACCESS_EXPRESSION)
-                && !snapshot
-                    .call_targets
-                    .get(&call)
-                    .and_then(|target| target.callee)
-                    .is_some_and(|at| {
-                        matches!(
-                            probe.kind_of(at),
-                            Some(syntax::METHOD_DECLARATION | syntax::METHOD_SIGNATURE)
-                        )
-                    })
-        }
+        None => probe.call_site(callee).is_some(),
     }
 }
 

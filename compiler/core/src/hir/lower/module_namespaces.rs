@@ -25,11 +25,9 @@ pub(super) fn module_jobs(
 
 /// Whether a node is `import(...)`: a call whose callee is the keyword.
 pub(super) fn is_a_dynamic_import(probe: &FuncBuilder, id: NodeId) -> bool {
-    probe.kind_of(id) == Some(syntax::CALL_EXPRESSION)
-        && probe
-            .children(id)
-            .first()
-            .is_some_and(|callee| probe.kind_of(*callee) == Some(syntax::IMPORT_KEYWORD))
+    probe
+        .call_site(id)
+        .is_some_and(|site| probe.kind_of(site.callee) == Some(syntax::IMPORT_KEYWORD))
 }
 
 /// The module an `import(...)` names, and its namespace type: the checker's

@@ -38,32 +38,23 @@ impl FuncBuilder<'_> {
         callee_node: NodeId,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
-        let parts = self.children(callee_node);
-
-        // `a?.b()` -- three children, because the `?.` is a token of its own
-        // between the receiver and the member. Handled before the two-child
-        // destructure below rather than falling through it, which is where it
-        // used to land and be refused by name.
-        if let [receiver_node, dot, member] = parts.as_slice()
-            && self.node(*dot).kind == NodeKind::Syntax(syntax::QUESTION_DOT_TOKEN)
-        {
-            let (receiver_node, member) = (*receiver_node, *member);
+        let member = self.member_reference(callee_node).ok_or_else(|| {
+            self.unsupported(
+                callee_node,
+                "a method callee that is not a receiver and a member",
+            )
+        })?;
+        let (receiver_node, key) = (member.receiver, member.key);
+        if member.optional {
             if let Some(&receiver) = self.chain_present.get(&callee_node) {
-                return self.lower_method_on(id, receiver, receiver_node, member, arguments, None);
+                return self.lower_method_on(id, receiver, receiver_node, key, arguments, None);
             }
             if self.pending_chain(receiver_node) {
                 return self.lower_chain(id);
             }
-            return self.lower_optional_method_call(id, receiver_node, member, arguments);
+            return self.lower_optional_method_call(id, receiver_node, key, arguments);
         }
-
-        let [receiver_node, member] = parts.as_slice() else {
-            return Err(self.unsupported(
-                callee_node,
-                "a method callee that is not a receiver and a member",
-            ));
-        };
-        let (receiver_node, member) = (*receiver_node, *member);
+        let member = key;
         // A **call** is a link too, and it short-circuits with the rest of the
         // chain. Without this, `a?.p.m()` and `a?.m().m2()` lowered as a call
         // on the absent value and aborted the compiled program.

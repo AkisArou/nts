@@ -733,21 +733,17 @@ fn pushed_element_type(probe: &FuncBuilder, name_node: NodeId) -> Option<HirType
         let Some(call) = probe.node(access).parent else {
             continue;
         };
-        if probe.kind_of(call) != Some(syntax::CALL_EXPRESSION) {
-            continue;
-        }
-        let children = probe.children(call);
-        let [callee, arguments @ ..] = children.as_slice() else {
+        let Some(site) = probe.call_site(call) else {
             continue;
         };
-        if *callee != access {
+        if site.callee != access {
             continue;
         }
-        for argument in arguments {
+        for argument in site.arguments(probe) {
             // A type the checker did not record, or one that disagrees with a
             // sibling, leaves the name exactly as unrepresentable as it was.
             // Answering anything here would be inventing a width.
-            let ty = probe.type_of(*argument)?;
+            let ty = probe.type_of(argument)?;
             match &settled {
                 Some(known) if *known != ty => return None,
                 Some(_) => {}

@@ -941,10 +941,7 @@ pub(super) fn initializer_function(
     // numbers.
     //
     // `NEW_EXPRESSION` for the same reason: `= new Thing()` binds an instance.
-    if matches!(
-        probe.kind_of(*initializer),
-        Some(syntax::CALL_EXPRESSION | syntax::NEW_EXPRESSION)
-    ) {
+    if probe.invocation(*initializer).is_some() {
         return None;
     }
     // `impl.upper` is a property access and carries no symbol of its own -- the

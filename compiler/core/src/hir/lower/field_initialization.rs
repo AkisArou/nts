@@ -273,14 +273,9 @@ fn own_field(
 
 fn called(probe: &FuncBuilder<'_>, access: NodeId) -> bool {
     probe.node(access).parent.is_some_and(|parent| {
-        matches!(
-            probe.kind_of(parent),
-            Some(
-                syntax::CALL_EXPRESSION
-                    | syntax::NEW_EXPRESSION
-                    | syntax::TAGGED_TEMPLATE_EXPRESSION
-            )
-        ) && probe.children(parent).first() == Some(&access)
+        probe
+            .invocation(parent)
+            .is_some_and(|site| site.callee == access)
     })
 }
 
@@ -305,8 +300,9 @@ fn stored_whole(probe: &FuncBuilder<'_>, value: NodeId) -> bool {
 /// `super(...)`: the base constructor, which [`base_exposes`] answers for.
 fn constructs_the_base(probe: &FuncBuilder<'_>, keyword: NodeId) -> bool {
     probe.node(keyword).parent.is_some_and(|call| {
-        probe.kind_of(call) == Some(syntax::CALL_EXPRESSION)
-            && probe.children(call).first() == Some(&keyword)
+        probe
+            .call_site(call)
+            .is_some_and(|site| site.callee == keyword)
     })
 }
 

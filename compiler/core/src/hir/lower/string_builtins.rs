@@ -7,21 +7,6 @@ use super::{
 };
 
 impl FuncBuilder<'_> {
-    pub(super) fn template_argument_site(&self, template: NodeId) -> Option<NodeId> {
-        if !matches!(
-            self.kind_of(template),
-            Some(syntax::NO_SUBSTITUTION_TEMPLATE_LITERAL | syntax::TEMPLATE_EXPRESSION)
-        ) {
-            return None;
-        }
-        let call = self.node(template).parent?;
-        if self.kind_of(call) != Some(syntax::TAGGED_TEMPLATE_EXPRESSION) {
-            return None;
-        }
-        let children = self.children(call);
-        (children.first() != Some(&template) && children.last() == Some(&template)).then_some(call)
-    }
-
     /// Cooked literal pieces in source order. An empty piece
     /// is a real string; raw-string access remains a separate named boundary.
     fn template_cooked(&self, token: NodeId) -> Result<nts_semantic_schema::JsText, Diagnostic> {

@@ -1206,16 +1206,9 @@ pub(super) fn functions_used_as_values(
     // 29 corpora, indistinguishable from the blunt rule it exists to avoid. The
     // measurement is what said so: two rules with the same number are one rule.
     let mut excluded: rustc_hash::FxHashSet<NodeId> = rustc_hash::FxHashSet::default();
-    for (index, node) in snapshot.nodes.iter().enumerate() {
-        if matches!(
-            node.kind,
-            NodeKind::Syntax(
-                syntax::CALL_EXPRESSION
-                    | syntax::NEW_EXPRESSION
-                    | syntax::TAGGED_TEMPLATE_EXPRESSION
-            )
-        ) {
-            let id = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
+    for index in 0..snapshot.nodes.len() {
+        let id = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
+        if let Some(site) = probe.invocation(id) {
             // **The callee's own name, which for a member call is the member.**
             // `check.same(x)` has a property access in the callee position, so
             // excluding the callee *node* left the identifier `same` inside it reading
@@ -1235,9 +1228,7 @@ pub(super) fn functions_used_as_values(
             // for other reasons, which is exactly why the rule must not rest on them
             // -- an under-approximation here is a wrapper closure with no raising
             // body, which is a run-time escape rather than a refusal.
-            let Some(callee) = probe.children(id).first().copied() else {
-                continue;
-            };
+            let callee = site.callee;
             match probe.kind_of(callee) {
                 Some(syntax::IDENTIFIER) => {
                     excluded.insert(callee);

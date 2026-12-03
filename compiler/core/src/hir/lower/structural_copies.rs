@@ -191,11 +191,9 @@ pub(super) fn member_symbols(
 pub(super) fn planned_callee(probe: &FuncBuilder, call: NodeId) -> Option<NodeId> {
     let constructor = match probe.kind_of(call) {
         Some(syntax::NEW_EXPRESSION) => probe.referenced_constructor(call),
-        Some(syntax::CALL_EXPRESSION)
-            if probe
-                .children(call)
-                .first()
-                .is_some_and(|callee| probe.kind_of(*callee) == Some(syntax::SUPER_KEYWORD)) =>
+        _ if probe
+            .call_site(call)
+            .is_some_and(|site| probe.kind_of(site.callee) == Some(syntax::SUPER_KEYWORD)) =>
         {
             probe.super_constructor(call)
         }
@@ -434,8 +432,9 @@ fn reached_beyond_its_calls(probe: &FuncBuilder, declaration: NodeId) -> bool {
             Some(syntax::IDENTIFIER) if at != name && !names.contains(&at) => {
                 probe.node(at).symbol.map(|it| probe.denoted_symbol(it)) == Some(symbol)
                     && !probe.node(at).parent.is_some_and(|parent| {
-                        probe.kind_of(parent) == Some(syntax::CALL_EXPRESSION)
-                            && probe.children(parent).first() == Some(&at)
+                        probe
+                            .call_site(parent)
+                            .is_some_and(|site| site.callee == at)
                     })
             }
             _ => false,
@@ -665,7 +664,7 @@ impl StructuralPlanner<'_, '_> {
         };
         let parameters: Vec<TypeId> = signature.parameters.iter().map(|p| p.ty).collect();
         let arguments = probe.arguments_of(call);
-        let positional = probe.kind_of(call) == Some(syntax::CALL_EXPRESSION)
+        let positional = probe.call_site(call).is_some()
             && !arguments
                 .iter()
                 .any(|argument| probe.kind_of(*argument) == Some(syntax::SPREAD_ELEMENT));
@@ -840,9 +839,7 @@ fn calls_under_constructing(
         // nothing. Third omission in the same shape, after the accessor in this
         // walk and the accessor in `throwing_symbols`' -- and every one of them
         // was found by running a program the census called compiled.
-        Some(
-            syntax::CALL_EXPRESSION | syntax::NEW_EXPRESSION | syntax::TAGGED_TEMPLATE_EXPRESSION,
-        ) => into.push(id),
+        _ if probe.invocation(id).is_some() => into.push(id),
         // **An accessor is a call, and an assignment to one is not a call node.**
         // `call_within` draws exactly this line for a `try` and has since 6 of 29
         // cases declined without it; this walk did not, so a body that writes a

@@ -32,11 +32,7 @@ impl Effects {
                     nested: false,
                 });
             }
-            if !matches!(
-                probe.kind_of(at),
-                Some(syntax::CALL_EXPRESSION | syntax::NEW_EXPRESSION)
-            ) || authored_body(probe, at).is_some()
-            {
+            if probe.invocation(at).is_none() || authored_body(probe, at).is_some() {
                 continue;
             }
             // Unknown calls can mutate their receiver and anything reachable
@@ -115,7 +111,7 @@ fn fresh_owners(
             depth + 1,
         );
     }
-    if probe.kind_of(value) != Some(syntax::CALL_EXPRESSION) {
+    if probe.call_site(value).is_none() {
         return None;
     }
     let declaration = probe.implementation_of(probe.snapshot.call_targets.get(&value)?.callee?);

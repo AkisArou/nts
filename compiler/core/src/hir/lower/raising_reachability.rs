@@ -434,18 +434,9 @@ pub(super) fn walk_one_declaration(
             }
             reached.extend(symbols.into_iter().map(Reached::Body));
         }
-        if matches!(
-            kind,
-            Some(
-                syntax::CALL_EXPRESSION
-                    | syntax::NEW_EXPRESSION
-                    | syntax::TAGGED_TEMPLATE_EXPRESSION
-            )
-        ) {
+        if let Some(site) = probe.invocation(at) {
             // `f.call(r)` reaches `f` ([`FuncBuilder::through_call_or_apply`]).
-            let callee = probe
-                .through_call_or_apply(at)
-                .or_else(|| probe.children(at).first().copied());
+            let callee = probe.through_call_or_apply(at).or(Some(site.callee));
             // **`super(…)` is a call to the base's constructor, and the `super`
             // keyword carries no symbol.** So it read as an *unresolved* callee,
             // which puts its caller in the set at once -- and since a class now
@@ -554,7 +545,7 @@ pub(super) fn walk_one_declaration(
             // matches `Box` only structurally. One edge per argument the program's
             // copies bind, so the declaration answers for every copy it has
             // ([`FuncBuilder::members_run_at_each_argument`]).
-            if kind == Some(syntax::CALL_EXPRESSION)
+            if !site.construct
                 && let Some(groups) = probe.members_run_at_each_argument(at)
             {
                 reach_argument_members(snapshot, probe, groups, reached);
@@ -1173,13 +1164,17 @@ pub(super) fn a_call_that_can_raise(
             ArgumentMembers::Unresolved => false,
         });
     }
-    if a_value_held_callee(snapshot, probe, CalleeOrigin::GetterResultOf(call)) {
+    if a_value_held_callee(snapshot, probe, CalleeOrigin::GetterResultOf(call))
+        || probe
+            .call_site(call)
+            .is_some_and(|site| probe.invokes_indexed_value(site))
+    {
         return true;
     }
     // `f.call(r)` can raise what `f` can ([`FuncBuilder::through_call_or_apply`]).
     let Some(callee) = probe
         .through_call_or_apply(call)
-        .or_else(|| probe.children(call).first().copied())
+        .or_else(|| probe.invocation(call).map(|site| site.callee))
     else {
         return false;
     };
@@ -1298,14 +1293,13 @@ pub(super) fn a_value_held_callee(
     let symbol = match callee {
         CalleeOrigin::Symbol(symbol) => symbol,
         CalleeOrigin::GetterResultOf(call) => {
-            return probe.is_call_expression(call)
-                && probe.children(call).first().is_some_and(|callee| {
-                    let access = probe.through_assertions(*callee);
-                    probe
-                        .accessors_run_by(access)
-                        .into_iter()
-                        .any(|declaration| probe.kind_of(declaration) == Some(syntax::GET_ACCESSOR))
-                });
+            return probe.call_site(call).is_some_and(|site| {
+                let access = probe.through_assertions(site.callee);
+                probe
+                    .accessors_run_by(access)
+                    .into_iter()
+                    .any(|declaration| probe.kind_of(declaration) == Some(syntax::GET_ACCESSOR))
+            });
         }
     };
     snapshot.symbols.get(symbol as usize).is_some_and(|record| {
@@ -1422,14 +1416,8 @@ pub(super) fn calls_guarded_by_a_try(
         // including it would make a copy for a callee this `try` cannot catch.
         let mut pending = regions;
         while let Some(at) = pending.pop() {
-            if matches!(
-                probe.kind_of(at),
-                Some(
-                    syntax::CALL_EXPRESSION
-                        | syntax::NEW_EXPRESSION
-                        | syntax::TAGGED_TEMPLATE_EXPRESSION
-                )
-            ) || probe.reads_an_accessor(at)
+            if probe.invocation(at).is_some()
+                || probe.reads_an_accessor(at)
                 || probe.data_view_property_can_raise(at)
                 || !probe.implicit_printer_callees(at).is_empty()
                 || !probe.implicit_iterator_callees(at).is_empty()

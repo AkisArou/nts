@@ -135,11 +135,10 @@ impl Functions {
         calls
             .iter()
             .map(|call| {
-                let arguments = probe.arguments_of(*call);
-                if probe.kind_of(*call) != Some(syntax::CALL_EXPRESSION)
-                    || arguments
-                        .iter()
-                        .any(|at| probe.kind_of(*at) == Some(syntax::SPREAD_ELEMENT))
+                let arguments = probe.call_site(*call)?.arguments(probe);
+                if arguments
+                    .iter()
+                    .any(|at| probe.kind_of(*at) == Some(syntax::SPREAD_ELEMENT))
                 {
                     return None;
                 }
@@ -187,8 +186,9 @@ fn function_is_closed(
         .all(|reference| {
             *reference == name
                 || walk::parent(probe.snapshot, *reference).is_some_and(|call| {
-                    probe.kind_of(call) == Some(syntax::CALL_EXPRESSION)
-                        && probe.children(call).first() == Some(reference)
+                    probe
+                        .call_site(call)
+                        .is_some_and(|site| site.callee == *reference)
                         && probe
                             .snapshot
                             .call_targets

@@ -313,8 +313,8 @@ pub(super) fn guarded_regions(probe: &FuncBuilder<'_>, at: NodeId) -> Vec<NodeId
     {
         return vec![head, body];
     }
-    if probe.kind_of(at) == Some(syntax::CALL_EXPRESSION) {
-        let arguments = probe.arguments_of(at);
+    if let Some(site) = probe.call_site(at) {
+        let arguments = site.arguments(probe);
         if let [_, callback] = arguments.as_slice()
             && probe.inlines_as_a_callback(*callback)
             && let Some(body) = probe.children(*callback).last()

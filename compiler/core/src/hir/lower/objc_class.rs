@@ -660,20 +660,24 @@ impl FuncBuilder<'_> {
                     // `title = property("")` runs nothing: it declares a
                     // property or a signal (`lower/gobject.rs`). What it is
                     // given is held to this rule all the same.
-                    Some(syntax::CALL_EXPRESSION) if self.gobject_intrinsic(node).is_some() => {
+                    _ if self.call_site(node).is_some()
+                        && self.gobject_intrinsic(node).is_some() =>
+                    {
                         pending.extend(self.arguments_of(node));
                     }
-                    Some(
-                        syntax::CALL_EXPRESSION
-                        | syntax::NEW_EXPRESSION
-                        | syntax::TAGGED_TEMPLATE_EXPRESSION
-                        | syntax::PROPERTY_ACCESS_EXPRESSION
-                        | syntax::ELEMENT_ACCESS_EXPRESSION
-                        | syntax::THIS_KEYWORD
-                        | syntax::AWAIT_EXPRESSION
-                        | syntax::YIELD_EXPRESSION
-                        | syntax::DELETE_EXPRESSION,
-                    ) => {
+                    kind if self.invocation(node).is_some()
+                        || matches!(
+                            kind,
+                            Some(
+                                syntax::PROPERTY_ACCESS_EXPRESSION
+                                    | syntax::ELEMENT_ACCESS_EXPRESSION
+                                    | syntax::THIS_KEYWORD
+                                    | syntax::AWAIT_EXPRESSION
+                                    | syntax::YIELD_EXPRESSION
+                                    | syntax::DELETE_EXPRESSION
+                            )
+                        ) =>
+                    {
                         return Err(self.unsupported(
                             node,
                             "a field initialiser of a class extending a foreign class (Objective-C, `GObject` or a composable Windows Runtime class) that calls, reads a member or reads `this`: it runs as the runtime makes the instance, before the instance holds its fields, so anything it reaches could reach the half-made instance",

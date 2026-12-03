@@ -19,13 +19,9 @@ use super::{
 pub(super) fn bound_functions(probe: &FuncBuilder, closures: &mut Vec<ClosureInfo>) {
     for at in 0..probe.snapshot.nodes.len() {
         let site = NodeId(u32::try_from(at).unwrap_or(u32::MAX));
-        if probe.kind_of(site) != Some(syntax::CALL_EXPRESSION) {
-            continue;
-        }
         let Some((receiver, method)) = probe
-            .children(site)
-            .first()
-            .and_then(|callee| probe.member_access(*callee))
+            .call_site(site)
+            .and_then(|site| probe.member_access(site.callee))
         else {
             continue;
         };

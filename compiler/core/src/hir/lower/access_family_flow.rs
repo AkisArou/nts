@@ -339,7 +339,7 @@ impl<'p, 's> Graph<'p, 's> {
                     self.transfer(self.expression(*body, literals), self.result(at));
                 }
             }
-            Some(syntax::CALL_EXPRESSION | syntax::NEW_EXPRESSION) => self.call(at, literals),
+            _ if self.probe.invocation(at).is_some() => self.call(at, literals),
             Some(
                 syntax::AS_EXPRESSION
                 | syntax::TYPE_ASSERTION_EXPRESSION
@@ -446,7 +446,7 @@ impl<'p, 's> Graph<'p, 's> {
         // The first argument is received by the underlying function's `this`
         // contract, not by the library wrapper's callable receiver contract.
         let function = probe.through_call_or_apply(at).or_else(|| {
-            let callee = probe.through_assertions(*probe.children(at).first()?);
+            let callee = probe.through_assertions(probe.call_site(at)?.callee);
             let (function, name) = probe.member_access(callee)?;
             let member = *probe.children(callee).last()?;
             let ty = *probe.snapshot.node_types.get(&function)?;

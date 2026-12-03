@@ -23,13 +23,8 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn is_array_construction(&self, id: NodeId) -> bool {
-        matches!(
-            self.kind_of(id),
-            Some(syntax::CALL_EXPRESSION | syntax::NEW_EXPRESSION)
-        ) && self
-            .children(id)
-            .first()
-            .is_some_and(|callee| self.is_standard_array_constructor(*callee))
+        self.invocation(id)
+            .is_some_and(|site| self.is_standard_array_constructor(site.callee))
     }
 
     /// The same singleton rule that emits the guard also seeds raising copies.
@@ -1631,8 +1626,9 @@ impl FuncBuilder<'_> {
                         .and_then(|text| text.as_utf8())
                 }) == Some("fill")
                 && self.syntactic_parent(access).is_some_and(|call| {
-                    self.kind_of(call) == Some(syntax::CALL_EXPRESSION)
-                        && self.arguments_of(call).len() == 1
+                    self.call_site(call).is_some_and(|site| {
+                        site.callee == access && site.arguments(self).len() == 1
+                    })
                 })
         });
         if filled_at_once {
@@ -1738,7 +1734,7 @@ impl FuncBuilder<'_> {
                         .return_type,
                 )
             }
-            Some(syntax::CALL_EXPRESSION) => {
+            _ if self.call_site(at).is_some() => {
                 let position = self.arguments_of(at).iter().position(|arg| *arg == id)?;
                 let signature = self.snapshot.call_targets.get(&at)?.signature;
                 let parameter = self

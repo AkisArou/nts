@@ -574,10 +574,9 @@ impl FuncBuilder<'_> {
         while let Some((node, in_arrow)) = pending.pop() {
             let kind = self.kind_of(node);
             match kind {
-                Some(syntax::CALL_EXPRESSION)
-                    if self.children(node).first().is_some_and(|callee| {
-                        self.kind_of(*callee) == Some(syntax::SUPER_KEYWORD)
-                    }) =>
+                _ if self.call_site(node).is_some_and(|site| {
+                    self.kind_of(site.callee) == Some(syntax::SUPER_KEYWORD)
+                }) =>
                 {
                     return Err((node, NOT_FOLLOWED));
                 }
@@ -611,11 +610,8 @@ impl FuncBuilder<'_> {
     fn is_super_call_statement(&self, statement: NodeId) -> bool {
         self.children(statement).first().is_some_and(|expression| {
             let call = self.through_assertions(*expression);
-            self.kind_of(call) == Some(syntax::CALL_EXPRESSION)
-                && self
-                    .children(call)
-                    .first()
-                    .is_some_and(|callee| self.kind_of(*callee) == Some(syntax::SUPER_KEYWORD))
+            self.call_site(call)
+                .is_some_and(|site| self.kind_of(site.callee) == Some(syntax::SUPER_KEYWORD))
         })
     }
 }

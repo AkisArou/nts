@@ -730,12 +730,10 @@ impl Summaries<'_, '_> {
                 _ => false,
             };
         }
-        if kind != Some(syntax::CALL_EXPRESSION) {
-            return false;
-        }
-        let Some(callee) = self.probe.children(at).first().copied() else {
+        let Some(site) = self.probe.call_site(at) else {
             return false;
         };
+        let callee = site.callee;
         // Only a provided global: a local parameter or declaration with the
         // same spelling is a program callee and may invoke a stored callback.
         if !self.provided_global(callee)
@@ -974,14 +972,13 @@ impl Summaries<'_, '_> {
         let Some(call) = self.probe.syntactic_parent(at) else {
             return false;
         };
-        if self.probe.kind_of(call) != Some(syntax::CALL_EXPRESSION)
-            || self.probe.arguments_of(call).first() != Some(&at)
-        {
-            return false;
-        }
-        let Some(callee) = self.probe.children(call).first().copied() else {
+        let Some(site) = self.probe.call_site(call) else {
             return false;
         };
+        if site.arguments(self.probe).first() != Some(&at) {
+            return false;
+        }
+        let callee = site.callee;
         let Some((object, member)) = self.probe.member_access(callee) else {
             return false;
         };
@@ -1010,15 +1007,7 @@ impl Summaries<'_, '_> {
     }
 
     fn call(&self, at: NodeId, kind: Option<u16>, into: &mut Vec<Event>) {
-        if matches!(
-            kind,
-            Some(
-                syntax::CALL_EXPRESSION
-                    | syntax::NEW_EXPRESSION
-                    | syntax::TAGGED_TEMPLATE_EXPRESSION
-            )
-        ) || self.probe.reads_an_accessor(at)
-        {
+        if self.probe.invocation(at).is_some() || self.probe.reads_an_accessor(at) {
             let mut bodies = raising_callees_of(self.probe.snapshot, self.probe, at);
             if kind == Some(syntax::NEW_EXPRESSION) {
                 // An explicit constructor's class also owns instance fields.
@@ -1048,7 +1037,7 @@ impl Summaries<'_, '_> {
                 && !self.runtime_operation(at, kind);
             // A value's signature may happen to name another initializer with
             // the same type. It does not establish that value's identity.
-            if kind == Some(syntax::CALL_EXPRESSION)
+            if self.probe.call_site(at).is_some()
                 && super::a_value_held_call(self.probe.snapshot, self.probe, at)
             {
                 bodies.clear();

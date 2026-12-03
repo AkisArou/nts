@@ -112,9 +112,9 @@ pub(super) fn added_keys(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> Ad
                     | syntax::DELETE_EXPRESSION
                     | syntax::FOR_IN_STATEMENT
                     | syntax::FOR_OF_STATEMENT
-                    | syntax::CALL_EXPRESSION
             )
-        ) {
+        ) && probe.call_site(id).is_none()
+        {
             continue;
         }
         let children = probe.children(id);
@@ -155,13 +155,14 @@ pub(super) fn added_keys(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> Ad
                 }
                 added.deleted.extend(deleted.assigned);
             }
-            Some(syntax::CALL_EXPRESSION) => {
-                let [callee, arguments @ ..] = children.as_slice() else {
+            _ => {
+                let Some(site) = probe.call_site(id) else {
                     continue;
                 };
-                let Some((object, member)) = probe.member_access(*callee) else {
+                let Some((object, member)) = probe.member_access(site.callee) else {
                     continue;
                 };
+                let arguments = site.arguments(probe);
                 let global = probe.checked_global_reference(object);
                 match (
                     global.as_ref().map(|global| global.name.as_str()),
@@ -198,7 +199,6 @@ pub(super) fn added_keys(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> Ad
                     _ => {}
                 }
             }
-            _ => {}
         }
     }
     added
@@ -249,24 +249,23 @@ pub(super) fn presence_keys(
     // false for a property that is there and says nothing while doing it.
     for index in 0..snapshot.nodes.len() {
         let id = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
-        if probe.kind_of(id) != Some(syntax::CALL_EXPRESSION) {
-            continue;
-        }
-        let children = probe.children(id);
-        let [callee, rest @ ..] = children.as_slice() else {
+        let Some(site) = probe.call_site(id) else {
             continue;
         };
-        if probe.kind_of(*callee) != Some(syntax::PROPERTY_ACCESS_EXPRESSION) {
-            continue;
-        }
-        let parts = probe.children(*callee);
-        let [_, member] = parts.as_slice() else {
+        let Some(member) = site.member(probe) else {
             continue;
         };
-        if probe.literal_name(*member).as_deref() != Some("hasOwn") {
+        if member.indexed
+            || member.optional
+            || probe.literal_name(member.key).as_deref() != Some("hasOwn")
+        {
             continue;
         }
-        if let Some(key) = rest.get(1).and_then(|key| probe.literal_key(*key)) {
+        if let Some(key) = site
+            .arguments(probe)
+            .get(1)
+            .and_then(|key| probe.literal_key(*key))
+        {
             keys.insert(key);
         }
     }

@@ -332,8 +332,8 @@ fn input_of(probe: &FuncBuilder<'_>, at: NodeId) -> Option<NodeId> {
                         .find(|child| probe.kind_of(*child) != Some(syntax::ASTERISK_TOKEN))
                 })?
         }
-        syntax::CALL_EXPRESSION => {
-            let callee = *probe.children(at).first()?;
+        _ if probe.call_site(at).is_some() => {
+            let callee = probe.call_site(at)?.callee;
             if probe.kind_of(callee) != Some(syntax::PROPERTY_ACCESS_EXPRESSION) {
                 return None;
             }

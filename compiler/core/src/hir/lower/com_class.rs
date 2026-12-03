@@ -237,10 +237,9 @@ impl FuncBuilder<'_> {
         self.children(body).first().is_some_and(|first| {
             self.kind_of(*first) == Some(syntax::EXPRESSION_STATEMENT)
                 && self.children(*first).first().is_some_and(|call| {
-                    self.kind_of(*call) == Some(syntax::CALL_EXPRESSION)
-                        && self.children(*call).first().is_some_and(|callee| {
-                            self.kind_of(*callee) == Some(syntax::SUPER_KEYWORD)
-                        })
+                    self.call_site(*call).is_some_and(|site| {
+                        self.kind_of(site.callee) == Some(syntax::SUPER_KEYWORD)
+                    })
                 })
         })
     }

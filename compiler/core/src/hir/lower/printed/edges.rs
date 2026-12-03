@@ -304,10 +304,11 @@ impl Plan {
 /// inspection, property-key primitive formatting or future `ToPrimitive` work.
 fn conversion_inputs(probe: &FuncBuilder<'_>, node: NodeId) -> Vec<NodeId> {
     match probe.kind_of(node) {
-        Some(syntax::CALL_EXPRESSION | syntax::NEW_EXPRESSION) => {
-            let Some(callee) = probe.children(node).first().copied() else {
+        _ if probe.invocation(node).is_some() => {
+            let Some(site) = probe.invocation(node) else {
                 return Vec::new();
             };
+            let callee = site.callee;
             let global = probe.builtin_global_reference(callee);
             let name = global.as_ref().map(|global| global.name.as_str());
             let builtin_string = name == Some("String")

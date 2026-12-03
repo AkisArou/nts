@@ -62,13 +62,9 @@ pub(super) fn reactions(probe: &FuncBuilder, closures: &mut Vec<ClosureInfo>) {
 /// could name a site one reader subscribes and the other does not guard, and
 /// that is a `throw` that ends the program where node rejects.
 pub(super) fn a_reaction_site(probe: &FuncBuilder, site: NodeId) -> bool {
-    if probe.kind_of(site) != Some(syntax::CALL_EXPRESSION) {
-        return false;
-    }
     probe
-        .children(site)
-        .first()
-        .and_then(|callee| probe.member_access(*callee))
+        .call_site(site)
+        .and_then(|site| probe.member_access(site.callee))
         .is_some_and(|(receiver, method)| {
             matches!(method.as_str(), "then" | "catch" | "finally")
                 && matches!(

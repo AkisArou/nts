@@ -705,11 +705,13 @@ impl FuncBuilder<'_> {
             // `f(null)` and `new Element(v, null)` — the parameter it fills.
             // The signature is the checker's answer after overload resolution,
             // so this is exact rather than a guess at which overload.
-            Some(syntax::CALL_EXPRESSION | syntax::NEW_EXPRESSION) => {
-                let at = self
-                    .children(parent)
-                    .iter()
-                    .position(|child| *child == id)?;
+            _ if self.invocation(parent).is_some() => {
+                let site = self.invocation(parent)?;
+                let at = if site.callee == id {
+                    0
+                } else {
+                    1 + site.arguments(self).iter().position(|child| *child == id)?
+                };
                 // The callee rather than an argument: `new Array(6).fill(0)`
                 // reaches here from the `new`, and what the whole call is
                 // expected to be is what its receiver is expected to be. A

@@ -215,7 +215,7 @@ fn uses_are_closed(
                     };
                     pending.push(alias);
                 }
-                Some(syntax::CALL_EXPRESSION) => {
+                _ if probe.call_site(parent).is_some() => {
                     let Some(callee) = probe
                         .snapshot
                         .call_targets
@@ -475,7 +475,7 @@ pub(super) fn produced(
             }
             _ => return None,
         }
-    } else if kind == syntax::CALL_EXPRESSION {
+    } else if probe.call_site(argument).is_some() {
         let target = probe.snapshot.call_targets.get(&argument)?;
         let callee = target.callee?;
         if probe.kind_of(callee) != Some(syntax::FUNCTION_DECLARATION) {
@@ -531,12 +531,10 @@ fn primitive(ty: &HirType) -> bool {
 /// existing primitive-method paths, or refused. It cannot dispatch a user
 /// function value. One fact for prediction, try analysis and body verification.
 pub(super) fn inline_method(probe: &FuncBuilder<'_>, call: NodeId) -> bool {
-    if probe.kind_of(call) != Some(syntax::CALL_EXPRESSION) {
-        return false;
-    }
-    let Some(callee) = probe.children(call).first().copied() else {
+    let Some(site) = probe.call_site(call) else {
         return false;
     };
+    let callee = site.callee;
     if probe.kind_of(callee) != Some(syntax::PROPERTY_ACCESS_EXPRESSION) {
         return false;
     }

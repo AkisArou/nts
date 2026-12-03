@@ -158,11 +158,8 @@ impl FuncBuilder<'_> {
         let mut subtree = Vec::new();
         self.subtree(constructor, &mut subtree);
         !subtree.iter().any(|node| {
-            self.kind_of(*node) == Some(syntax::CALL_EXPRESSION)
-                && self
-                    .children(*node)
-                    .first()
-                    .is_some_and(|callee| self.kind_of(*callee) == Some(syntax::SUPER_KEYWORD))
+            self.call_site(*node)
+                .is_some_and(|site| self.kind_of(site.callee) == Some(syntax::SUPER_KEYWORD))
         })
     }
 

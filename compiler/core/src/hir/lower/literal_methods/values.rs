@@ -110,8 +110,9 @@ fn legacy_faces(
         let parent = walk::parent(probe.snapshot, expression);
         if parent.is_some_and(|parent| {
             probe.kind_of(parent) == Some(syntax::TYPE_OF_EXPRESSION)
-                || (probe.kind_of(parent) == Some(syntax::CALL_EXPRESSION)
-                    && probe.children(parent).first() == Some(&expression))
+                || probe
+                    .call_site(parent)
+                    .is_some_and(|site| site.callee == expression)
         }) || supplies
             .allocated_receiver(probe, receiver, 0)
             .is_some_and(|owners| owners.as_slice() == [face])
@@ -267,7 +268,7 @@ fn consume_value(
             };
             pending.push((walk::denoted(probe.snapshot, symbol), current));
         }
-        Some(syntax::CALL_EXPRESSION) if current == Value::Receiver => {
+        _ if current == Value::Receiver && probe.call_site(parent).is_some() => {
             let Some(callee) = probe
                 .snapshot
                 .call_targets

@@ -562,10 +562,7 @@ impl<'a> FuncBuilder<'a> {
         let Some(parent) = self.node(id).parent else {
             return false;
         };
-        if self.kind_of(parent) != Some(syntax::CALL_EXPRESSION) {
-            return false;
-        }
-        self.children(parent).first() == Some(&id)
+        self.call_site(parent).is_some_and(|site| site.callee == id)
     }
 
     /// The nearest ancestor of a given kind.
