@@ -1458,6 +1458,9 @@ pub(super) fn a_value_held_call(
     probe: &FuncBuilder,
     call: NodeId,
 ) -> bool {
+    if probe.computed_template_uses_value(call) {
+        return true;
+    }
     if probe.reads_an_accessor(call) {
         return false;
     }

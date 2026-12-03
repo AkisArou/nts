@@ -496,6 +496,7 @@ pub(super) fn walk_one_declaration(
             let constructs = kind == Some(syntax::NEW_EXPRESSION);
             reached.push(
                 match named {
+                    _ if probe.computed_template_uses_value(at) => Reached::Elsewhere,
                     _ if a_value_held_callee(snapshot, probe, CalleeOrigin::GetterResultOf(at)) => {
                         Reached::Elsewhere
                     }
@@ -1020,7 +1021,8 @@ pub(super) fn a_copy_can_contain(
     // and the caller's `try` compiled with no handler edge because
     // `throwing_symbols` does not see a parameter-held callee: the `TypeError`
     // escaped, which is the wrong answer that record was written to catch and did.
-    if probe.array_constructor_may_raise(call)
+    if probe.computed_template_uses_value(call)
+        || probe.array_constructor_may_raise(call)
         || !a_call_that_can_raise(snapshot, probe, throwing, call)
     {
         return true;

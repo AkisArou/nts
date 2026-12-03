@@ -7,6 +7,20 @@ use super::{
 };
 
 impl FuncBuilder<'_> {
+    fn computed_template_qualification(&self, tag: NodeId) -> bool {
+        self.value_receiver_chain(tag)
+            .any(|access| self.computed_member_key(access).is_some())
+    }
+
+    pub(super) fn computed_template_uses_value(&self, template: NodeId) -> bool {
+        self.kind_of(template) == Some(syntax::TAGGED_TEMPLATE_EXPRESSION)
+            && self.children(template).first().is_some_and(|&tag| {
+                let tag = self.through_assertions(tag);
+                self.computed_template_qualification(tag)
+                    && self.namespace_export_symbol(tag).is_none()
+            })
+    }
+
     /// Cooked literal pieces and substitutions in source order. An empty piece
     /// is a real string; raw-string access remains a separate named boundary.
     fn template_cooked(&self, token: NodeId) -> Result<nts_semantic_schema::JsText, Diagnostic> {
@@ -66,9 +80,7 @@ impl FuncBuilder<'_> {
         self.check_value_identity(tag)?;
         self.a_raising_body_carries_this_call(id)?;
         let bare = self.through_assertions(tag);
-        let computed = self
-            .value_receiver_chain(bare)
-            .any(|access| self.computed_member_key(access).is_some());
+        let computed = self.computed_template_qualification(bare);
         let tag = if computed || self.snapshot.ambient_values.contains_key(&bare) {
             bare
         } else {
