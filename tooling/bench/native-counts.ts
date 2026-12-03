@@ -307,7 +307,8 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
       if (execFileSync(bench, ["--help"], { cwd: root, env, encoding: "utf8" }).includes("--count-driver <file>"))
         inputs = { root, driver: COUNT_DRIVER };
       else {
-        launcher = countProbeLauncher(root, candidateBlob, COUNT_DRIVER, env);
+        // The gate's run temporary also reclaims the launcher if the step is killed.
+        launcher = countProbeLauncher(root, candidateBlob, COUNT_DRIVER, env, scratch);
         inputs = { root, launcher };
       }
       recordProvenance = () => durableRecord(join(output!, "provenance.json"), {
@@ -329,10 +330,6 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
     reservation = await admitJob({ key: "native-counts", what: `native counts at ${commit.slice(0, 12)}, ${lanes} rows at once` }, { report: line => console.error(line) });
     const measured = await runCells(order.map(path => ({ path, backend: "native-counts" })), lanes, cell => countRow(bench!, cell.path, output!, digest, env, () => observations.now(), replay.get(cell.path), "", inputs),
       { ended: (_, row) => console.log(`counted ${row.path} in ${row.wall_s.toFixed(0)} s: ${[...row.observations].map(([backend, one]) => `${backend} ${one.kind}`).join(", ")}`) });
-    if (launcher && launcher.redirects() === 0) {
-      const failure = measured.flatMap(row => [...row.observations.values()]).find(one => one.kind === "failed");
-      hold(`the historical adapter ran no controller driver redirects${failure ? `: ${failure.reason}` : ""}`);
-    }
     const byPath = new Map(measured.map(row => [row.path, row]));
     // A selection compares its own rows alone, and is never a snapshot.
     const baseOf = (backend: CountBackend) => {

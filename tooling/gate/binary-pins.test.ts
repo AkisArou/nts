@@ -25,7 +25,7 @@ import {scratchRepo} from '../landing/scratch-repo.ts';
 import {linkFixtureInputs} from '../conformance/fixture-workspace.ts';
 import {sourceDigest} from '../bench/source-identity.ts';
 import {benchmarkIdentities} from '../bench/build-records.ts';
-import {readSnapshots} from '../records/native-counts.ts';
+import {readSnapshots,type CountVerdict} from '../records/native-counts.ts';
 import {gateEnvironment} from './canonical-environment.ts';
 import {gateFixtureMemory,writeGateFixtureScript} from './fixed-members-fixture.ts';
 import {ownMemoryEnv,withoutHanded} from './test-memory.ts';
@@ -143,6 +143,9 @@ test('the controller prepares a verified seed and runs count probes in the histo
   mkdirSync(caseDir,{recursive:true});
   old.git(['init','-q','-b','main'],history);
   writeFileSync(join(caseDir,'case.ts'),'export const run = () => 1;\n');
+  const launchCase=join(history,'benchmarks/cases/startup-empty');
+  mkdirSync(launchCase);
+  writeFileSync(join(launchCase,'case.ts'),'export {};\n');
   copyModuleClosure([fixtureInput(new URL('../bench/native-counts.ts',import.meta.url),{
     dataNamespaces:{'benchmarks/cases':'historical seed fixture'},
   })],history);
@@ -250,7 +253,8 @@ if(${base !== 'seed'}){
 }
 const rows=[
   {version:1,status:'header',source_digest:${JSON.stringify(namedDigest)}},
-  {version:1,status:'counted',row,cells:{'nts C':{instructions:12,reps:1},'nts LLVM':{instructions:9,reps:1}}}
+  row==='startup-empty'?{version:1,status:'launch',row}:
+    {version:1,status:'counted',row,cells:{'nts C':{instructions:12,reps:1},'nts LLVM':{instructions:9,reps:1}}}
 ];
 writeFileSync(args[args.indexOf('--counts')+1],rows.map(value=>JSON.stringify(value)).join('\\n')+'\\n');
 `));
@@ -289,13 +293,53 @@ writeFileSync(args[args.indexOf('--counts')+1],rows.map(value=>JSON.stringify(va
   assert.equal(provenance.driver.redirects,undefined);
   assert.equal(provenance.snapshot,snapshot.fingerprint);
   assert.equal(old.git(['status','--porcelain'],tree),'');
+
+  const launchOutput=join(f.cache,'launch-only','native-counts');
+  const launcherPath=join(f.cache,'legacy-launcher'),legacyBench=join(f.cache,'legacy-nts-bench');
+  writeFileSync(legacyBench,`#!${process.execPath}\n`+generatedJavaScript(`
+import assert from 'node:assert/strict';
+import {existsSync,writeFileSync} from 'node:fs';
+import {dirname,join,relative} from 'node:path';
+const args=process.argv.slice(2);
+if(args[0]==='--help'){
+  process.stdout.write('nts-bench --count\\n');
+  process.exit(0);
+}
+assert.equal(args.at(-1),'startup-empty');
+assert.equal(args.includes('--count-driver'),false);
+const launcher=process.env.PATH.split(':')[0];
+assert.match(relative(process.env.TMPDIR,launcher),/^native-counts-[^/]+\\/nts-count-probe-[^/]+$/);
+assert.ok(existsSync(join(launcher,'node')));
+const receipt=process.env.NTS_COUNT_PROBE_REDIRECT_RECEIPT;
+assert.match(relative(launcher,receipt),/^row-[^/]+\\/redirects$/);
+assert.ok(existsSync(dirname(receipt)));
+writeFileSync(${JSON.stringify(launcherPath)},launcher);
+const rows=[
+  {version:1,status:'header',source_digest:${JSON.stringify(measuredDigest)}},
+  {version:1,status:'launch',row:'startup-empty'},
+];
+writeFileSync(args[args.indexOf('--counts')+1],rows.map(value=>JSON.stringify(value)).join('\\n')+'\\n');
+`),{mode:0o700});
+  const launch=execute('launch-only',[process.execPath,join(controller,'tooling/bench/native-counts.ts'),
+    '--probe',measured,'--base',base,'--snapshot-digest',snapshot.fingerprint,'--output',launchOutput,
+    '--bench',legacyBench,'startup-empty'],'native-counts',base);
+  assert.equal(launch.result.status,0,launch.result.stdout+launch.result.stderr);
+  assert.equal(existsSync(readFileSync(launcherPath,'utf8')),false);
+  assert.equal(existsSync(join(launchOutput,'snapshot')),false);
+  assert.equal(JSON.parse(readFileSync(join(launchOutput,'provenance.json'),'utf8')).driver.redirects,0);
+  const launchVerdict=JSON.parse(readFileSync(join(launchOutput,'verdict.json'),'utf8')) as CountVerdict;
+  assert.equal(launchVerdict.verdict,'pass');
+  assert.deepEqual(launchVerdict.backends.map(({backend,unmeasured})=>[backend,unmeasured]),
+    ['c','llvm'].map(backend=>[backend,[{path:'benchmarks/cases/startup-empty',text:'a launch row, never counted'}]]));
+  assert.equal(old.git(['status','--porcelain'],tree),'');
+
   const previousFingerprint='d'.repeat(64);
   const replaced=measure('replaced-base',measuredDigest,base,previousFingerprint);
   assert.notEqual(replaced.result.status,0);
   assert.match(readFileSync(join(replaced.run,'native-counts.log'),'utf8'),new RegExp(`snapshot digest ${snapshot.fingerprint}, expected ${previousFingerprint}`));
   const refused=measure('wrong-binary',previousDigest);
   assert.notEqual(refused.result.status,0,refused.result.stdout+refused.result.stderr);
-  assert.match(readFileSync(join(refused.run,'native-counts.log'),'utf8'),/symbol-keyed-map: nts-bench was built from sources other than this commit's/);
+  assert.match(readFileSync(join(refused.run,'native-counts.log'),'utf8'),/(startup-empty|symbol-keyed-map): nts-bench was built from sources other than this commit's/);
   assert.equal(existsSync(join(refused.run,'native-counts','snapshot')),false);
 
   const runner=[process.execPath,join(gate,'run.mjs'),'--count-seed'];

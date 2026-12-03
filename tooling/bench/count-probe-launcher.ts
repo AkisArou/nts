@@ -24,7 +24,7 @@ export function requireCountCheckout(root: string, commit: string): void {
 }
 
 export function countProbeLauncher(root: string, candidateBlob: string, driver: string, env: NodeJS.ProcessEnv,
-  temporary = join("/run/user", String(process.getuid?.()))) {
+  temporary: string) {
   const node = hostTool("node", env);
   const path = env.PATH;
   if (!path) throw new ToolingInstrumentError("tooling-setup", "historical count launcher needs the original Node PATH");
