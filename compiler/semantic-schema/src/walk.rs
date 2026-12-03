@@ -19,6 +19,29 @@
 //! moving lowering state, which is not what this buys.
 
 use crate::schema::{NodeData, NodeId, NodeKind, SemanticSnapshot, SymbolId};
+use crate::syntax;
+
+/// The value expression inside parentheses and type-only wrappers.
+#[must_use]
+pub fn through_value_wrappers(
+    snapshot: &SemanticSnapshot,
+    mut expression: NodeId,
+) -> Option<NodeId> {
+    for _ in 0..snapshot.nodes.len() {
+        let node = snapshot.nodes.get(expression.0 as usize)?;
+        expression = *match node.kind {
+            NodeKind::Syntax(
+                syntax::PARENTHESIZED_EXPRESSION
+                | syntax::AS_EXPRESSION
+                | syntax::NON_NULL_EXPRESSION
+                | syntax::SATISFIES_EXPRESSION,
+            ) => node.children.first()?,
+            NodeKind::Syntax(syntax::TYPE_ASSERTION_EXPRESSION) => node.children.last()?,
+            _ => return Some(expression),
+        };
+    }
+    None
+}
 
 /// A named semantic child slot, using the schema's shared presence layout.
 #[must_use]

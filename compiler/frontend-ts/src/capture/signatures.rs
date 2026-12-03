@@ -4,6 +4,7 @@ use nts_frontend_tsrs::{self as native, Signature};
 use nts_semantic_schema::{
     AmbientAccess, AmbientMember, AmbientMemberKind, CallTarget, ConstantValue, NodeId, NodeKind,
     ParameterRecord, SignatureId, SignatureRecord, SnapshotError, SymbolId, TypePredicate, syntax,
+    walk::through_value_wrappers,
 };
 
 use super::{Capture, arena_index, symbols::semantic_name};
@@ -58,34 +59,14 @@ impl<'p> Capture<'p, '_> {
         Ok(id)
     }
 
-    fn through_value_wrappers(&self, mut expression: NodeId) -> Option<NodeId> {
-        while matches!(
-            self.snapshot.nodes[expression.0 as usize].kind,
-            NodeKind::Syntax(
-                syntax::PARENTHESIZED_EXPRESSION
-                    | syntax::AS_EXPRESSION
-                    | syntax::TYPE_ASSERTION_EXPRESSION
-                    | syntax::NON_NULL_EXPRESSION
-                    | syntax::SATISFIES_EXPRESSION
-            )
-        ) {
-            let outer = &self.snapshot.nodes[expression.0 as usize];
-            expression = *if outer.kind == NodeKind::Syntax(syntax::TYPE_ASSERTION_EXPRESSION) {
-                outer.children.last()?
-            } else {
-                outer.children.first()?
-            };
-        }
-        Some(expression)
-    }
-
     fn ambient_member_receiver(&self, access: NodeId) -> Option<NodeId> {
         let mut expression = access;
         while let NodeKind::Syntax(
             syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION,
         ) = self.snapshot.nodes[expression.0 as usize].kind
         {
-            expression = self.through_value_wrappers(
+            expression = through_value_wrappers(
+                &self.snapshot,
                 *self.snapshot.nodes[expression.0 as usize]
                     .children
                     .first()?,
@@ -139,7 +120,7 @@ impl<'p> Capture<'p, '_> {
         let Some(callee) = self.snapshot.nodes[call.0 as usize]
             .children
             .first()
-            .and_then(|&node| self.through_value_wrappers(node))
+            .and_then(|&node| through_value_wrappers(&self.snapshot, node))
         else {
             return original;
         };

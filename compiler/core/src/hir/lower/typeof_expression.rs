@@ -127,25 +127,8 @@ impl FuncBuilder<'_> {
     /// "a function value" no raising entry could carry, and held the program-wide
     /// raising gate off (`blockers/a-call-on-a-cast-in-a-closure-holds-the-raising-
     /// gate-off`, react-gtk's `connectController`).
-    pub(super) fn through_assertions(&self, mut node: NodeId) -> NodeId {
-        for _ in 0..32 {
-            if !matches!(
-                self.kind_of(node),
-                Some(
-                    syntax::PARENTHESIZED_EXPRESSION
-                        | syntax::AS_EXPRESSION
-                        | syntax::NON_NULL_EXPRESSION
-                        | syntax::SATISFIES_EXPRESSION
-                )
-            ) {
-                return node;
-            }
-            match self.children(node).first() {
-                Some(inner) => node = *inner,
-                None => return node,
-            }
-        }
-        node
+    pub(super) fn through_assertions(&self, node: NodeId) -> NodeId {
+        nts_semantic_schema::walk::through_value_wrappers(self.snapshot, node).unwrap_or(node)
     }
 
     /// Whether a `typeof` operand has nothing to evaluate.

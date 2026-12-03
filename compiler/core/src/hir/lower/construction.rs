@@ -421,7 +421,13 @@ impl FuncBuilder<'_> {
             return Some(());
         }
         // An inherited data write can create a property on the receiver.
-        if self.writes_value_at(access) {
+        // An inherited setter instead invokes the declaring class's accessor.
+        if self.writes_value_at(access)
+            && !record
+                .declarations
+                .iter()
+                .any(|&member| self.kind_of(member) == Some(syntax::SET_ACCESSOR))
+        {
             return None;
         }
         let (_, key) = self.member_access_key(access)?;

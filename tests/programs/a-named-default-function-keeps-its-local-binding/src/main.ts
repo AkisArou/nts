@@ -1,2 +1,3 @@
-export default function supplier(n: number): number { return n + 4; }
-export function control() { return supplier(6); }
+import { arm as throughAlias, control as direct } from "./provider.js";
+export function arm() { return throughAlias(); }
+export function control() { return direct(); }
