@@ -548,14 +548,11 @@ pub fn emit_for_census<'a>(
         );
     }
     let templates = nts_core::hir::templates::present(program);
-    // Decided once: every allocation must name the descriptor the same answer
-    // chose, and the C backend asks the same `Cycles`.
-    let cycles = &program.cycle_graph;
     let mut bodies = String::new();
     let mut kept = std::collections::BTreeSet::new();
     for func in program.native_funcs() {
         let body_pool = pool.for_body(&func.name);
-        match function(program, cycles, func, platform, templates, &body_pool) {
+        match function(program, func, platform, templates, &body_pool) {
             Ok(rendered) => {
                 kept.insert(func.name.as_str());
                 let _ = writeln!(bodies, "\n{rendered}");
@@ -1687,6 +1684,8 @@ fn typed_array_descriptors(
         );
         let length = nts_core::hir::layout::LENGTH_OFFSET;
         let items = nts_core::hir::layout::ELEMENTS_OFFSET;
+        // The loop enters only for a nonempty array and stops at its length.
+        let address = element_address("%slot", "ptr", "%items", "%index", true, false);
         let _ = writeln!(
             out,
             "define internal void @__nts_typed_slots_{tag}(ptr %object) {{\nentry:\n\
@@ -1697,8 +1696,7 @@ fn typed_array_descriptors(
              \x20 %empty = icmp eq i32 %length, 0\n\
              \x20 br i1 %empty, label %done, label %loop\nloop:\n\
              \x20 %index = phi i32 [ 0, %entry ], [ %next, %step ]\n\
-             \x20 %wide = zext i32 %index to i64\n\
-             \x20 %slot = getelementptr inbounds ptr, ptr %items, i64 %wide\n\
+             \x20 {address}\n\
              \x20 %child = load ptr, ptr %slot\n\
              \x20 %live = icmp ne ptr %child, null\n\
              \x20 br i1 %live, label %release, label %step\nrelease:\n\
@@ -2083,10 +2081,59 @@ fn guarded_slot(helper: &str, operands: &[Operand<'_>]) -> Option<String> {
         .then(|| format!("add i32 {}, 0", index.value))
 }
 
+/// Address an unsigned runtime slot at pointer width. LLVM sign-extends a
+/// narrow GEP index, which gives the wrong offset for a slot with bit 31 set
+/// and costs extensions in loops even over small arrays.
+fn element_address(
+    at: &str,
+    element: &str,
+    base: &str,
+    slot: &str,
+    inbounds: bool,
+    nonnegative: bool,
+) -> String {
+    let bounds = if inbounds { " inbounds" } else { "" };
+    let nonnegative = if nonnegative { " nneg" } else { "" };
+    format!(
+        "{at}.wide = zext{nonnegative} i32 {slot} to i64\n  \
+         {at} = getelementptr{bounds} {element}, ptr {base}, i64 {at}.wide"
+    )
+}
+
+/// Local arrays whose allocated extent stays fixed below the slot's sign bit.
+fn small_fixed_arrays(func: &Func) -> Vec<bool> {
+    let readers = nts_core::hir::ArrayReaders::new();
+    func.values
+        .iter()
+        .enumerate()
+        .map(|(index, op)| {
+            let OpKind::ArrayNew { length, .. } = op.kind else {
+                return false;
+            };
+            let extent = func.value(length);
+            let small = match (&extent.kind, &extent.ty) {
+                (OpKind::ConstInt(length), _) => (0..=i128::from(i32::MAX)).contains(length),
+                (OpKind::ConstFloat(length), HirType::Float { bits: 64 }) => {
+                    (0.0..=f64::from(i32::MAX)).contains(length)
+                }
+                (_, HirType::Int { bits: 1..=31, .. }) => true,
+                _ => false,
+            };
+            small
+                && nts_core::hir::allocated_length_is_exact(
+                    func,
+                    &readers,
+                    ValueId(u32::try_from(index).expect("HIR value index fits u32")),
+                    true,
+                )
+        })
+        .collect()
+}
+
 /// The address of an array's element block, and the index into it.
 ///
-/// Leaves `%out.blk` holding the address of the `elements` field and `%out.i`
-/// holding the checked index, which the caller loads and indexes through.
+/// Leaves `%out.block` holding the element base and `%out.i` holding the
+/// unsigned 32-bit slot.
 fn index_lines(
     platform: Platform,
     func: &Func,
@@ -4457,7 +4504,6 @@ fn global_spelling(name: &str) -> String {
 #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
 fn function(
     program: &Emission<'_>,
-    cycles: &nts_core::hir::Cycles,
     func: &Func,
     platform: Platform,
     templates: bool,
@@ -4556,12 +4602,21 @@ fn function(
     // Rendering first is what makes the answer available: a successor may be
     // emitted before its predecessor (any back edge), so the exit label cannot
     // be discovered while writing in order.
+    let small_fixed_arrays = small_fixed_arrays(func);
     let mut rendered = Vec::with_capacity(func.blocks.len());
     for block in &func.blocks {
         let mut lines = Vec::new();
         let mut suspension_slots = Vec::new();
         for value in &block.ops {
-            let line = operation(program, cycles, func, *value, platform, templates, pool)?;
+            let line = operation(
+                program,
+                &small_fixed_arrays,
+                func,
+                *value,
+                platform,
+                templates,
+                pool,
+            )?;
             if !line.is_empty() {
                 let sites = program
                     .census
@@ -4942,7 +4997,7 @@ fn dispatch_constant(
 )]
 fn operation(
     program: &Emission<'_>,
-    cycles: &nts_core::hir::Cycles,
+    small_fixed_arrays: &[bool],
     func: &Func,
     value: ValueId,
     platform: Platform,
@@ -5145,7 +5200,7 @@ fn operation(
                 }
             )
         }
-        _ => return memory_operation(program, cycles, func, value, &out, platform),
+        _ => return memory_operation(program, small_fixed_arrays, func, value, &out, platform),
     })
 }
 
@@ -5514,59 +5569,61 @@ fn element_access(
     func: &Func,
     value: ValueId,
     out: &str,
+    small_fixed_arrays: &[bool],
 ) -> Result<String, Diagnostic> {
-    let op = &func.values[value.0 as usize];
-    let out = out.to_owned();
-    Ok(match &op.kind {
+    let (array, index, checked, stored) = match func.value(value).kind {
         OpKind::ArrayGet {
             array,
             index,
             checked,
-        } => {
-            // The element type, from the array. Not from the result and not
-            // from the value: the descriptor was built from the element type,
-            // so it is the only one that describes the memory. `verify`
-            // requires the read and the write to agree with it, which is why
-            // there is no conversion here any more -- there used to be two, and
-            // the one on the write took its type from the *stored value* and
-            // put `store i64` into an array of doubles.
-            let element = ty_of(array_element(func, *array)?, func)?;
-            let mut lines = index_lines(platform, func, &out, *array, *index, *checked, false)?;
-            lines.push(format!(
-                "{out}.at = getelementptr {element}, ptr {out}.block, i32 {out}.i"
-            ));
-            lines.push(format!(
-                "{out} = load {element}, ptr {out}.at{}",
-                tbaa(element)
-            ));
-            lines.join("\n  ")
-        }
+        } => (array, index, checked, None),
         OpKind::ArraySet {
             array,
             index,
             value,
             checked,
-        } => {
-            let element = ty_of(array_element(func, *array)?, func)?;
-            let growing = *checked && nts_core::hir::array_write_may_grow(func, *array);
-            let mut lines = index_lines(platform, func, &out, *array, *index, *checked, growing)?;
-            lines.push(format!(
-                "{out}.at = getelementptr {element}, ptr {out}.block, i32 {out}.i"
-            ));
-            lines.push(format!(
-                "store {element} {}, ptr {out}.at{}",
-                name(*value),
-                tbaa(element)
-            ));
-            lines.join("\n  ")
-        }
-        other => {
+        } => (array, index, checked, Some(value)),
+        ref other => {
             return Err(refuse(
                 func,
                 &format!("the operation {other:?}, which is not an element access"),
             ));
         }
-    })
+    };
+    // The descriptor describes memory with the array's element type. HIR
+    // verification makes both the load and the store agree with it.
+    let element = ty_of(array_element(func, array)?, func)?;
+    let growing = stored.is_some() && checked && nts_core::hir::array_write_may_grow(func, array);
+    let mut lines = index_lines(platform, func, out, array, index, checked, growing)?;
+    // A successful check or HIR proof names an element in the current array
+    // allocation. index_lines loads its base after any growth. A view's bytes
+    // can point into its backing buffer, so leave that GEP plain.
+    let inbounds = matches!(
+        func.value(array).ty,
+        HirType::Managed(nts_core::hir::ManagedType::Array(_))
+    );
+    // The check or HIR proof bounds the slot by the current extent. For a
+    // small fixed allocation that extent is known below 2^31, so the slot
+    // cannot have its sign bit set. LLVM can keep the signed induction that
+    // produced it, as in the paired reads of the arrays benchmark.
+    let nonnegative = inbounds && small_fixed_arrays[array.0 as usize];
+    lines.push(element_address(
+        &format!("{out}.at"),
+        element,
+        &format!("{out}.block"),
+        &format!("{out}.i"),
+        inbounds,
+        nonnegative,
+    ));
+    lines.push(match stored {
+        Some(value) => format!(
+            "store {element} {}, ptr {out}.at{}",
+            name(value),
+            tbaa(element)
+        ),
+        None => format!("{out} = load {element}, ptr {out}.at{}", tbaa(element)),
+    });
+    Ok(lines.join("\n  "))
 }
 
 /// Counting, and module-scope storage.
@@ -6674,7 +6731,7 @@ fn payload_into(func: &Func, out: &str, bits: &str, want: &HirType) -> Result<St
 /// something sits, and none of the arithmetic does.
 fn memory_operation(
     program: &Emission<'_>,
-    cycles: &nts_core::hir::Cycles,
+    small_fixed_arrays: &[bool],
     func: &Func,
     value: ValueId,
     out: &str,
@@ -6708,10 +6765,10 @@ fn memory_operation(
         // implementation nothing routes to reads exactly like one that was never
         // written, and this file has had that happen with `Suspend` itself.
         | OpKind::PromiseSubscribe { .. } => {
-            return allocation(program, cycles, func, value, &out, platform);
+            return allocation(program, &program.cycle_graph, func, value, &out, platform);
         }
         OpKind::ArrayGet { .. } | OpKind::ArraySet { .. } => {
-            return element_access(platform, func, value, &out);
+            return element_access(platform, func, value, &out, small_fixed_arrays);
         }
         OpKind::NativeLocal { .. } | OpKind::NativeMalloc { .. } | OpKind::NativeFree { .. }
         | OpKind::NativePointerBits { .. }
