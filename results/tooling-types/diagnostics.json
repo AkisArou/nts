@@ -6,7 +6,7 @@
         "compiler/codegen/jvm/generate-members.ts"
       ],
       "counts": {},
-      "source": "sha256:035b5089aec22434a344dae98ee0526fdedb102141c7e0e44eeb3acd150aac10"
+      "source": "sha256:93e11ccfcf8609eb38dbc466929066b0dc765215c71b1e49f1996ee37ccb2e81"
     },
     "runtime/node/tsconfig.bindings.json": {
       "modules": [
@@ -58,7 +58,7 @@
         "runtime/node/util/bindings.node.mjs": 2,
         "runtime/node/zlib/bindings.node.mjs": 113
       },
-      "source": "sha256:ccd76f2e81b9267e8e6231964d9c68fdc14462b61f8e310fbbc8a994ef2b067b"
+      "source": "sha256:62d86468a5bf0142656ec1fe0cdd826227c2d4aeceb02e31c6840f5b8edd2f98"
     },
     "runtime/web-platform/test/wpt/tsconfig.json": {
       "modules": [
@@ -137,7 +137,7 @@
       "counts": {
         "runtime/web-platform/test/wpt/harness.ts": 38
       },
-      "source": "sha256:e5c2561c8692b6bd01424577765b7bccf4fb5eb6fdfde469e4e93d859d57841a"
+      "source": "sha256:e0eada49126f4abd5f0b4cc8887c2ec9f71d6303a04952a64165f7f1ac4aa391"
     },
     "tooling/conformance/ecmascript/icu-compiled/tsconfig.c.json": {
       "modules": [
@@ -160,7 +160,7 @@
         "tooling/conformance/ecmascript/icu-compiled/src/c.ts"
       ],
       "counts": {},
-      "source": "sha256:07947993830a57c7ef34b68fff78f266f4a11bb23a0a1ec6536914b08598ba0c"
+      "source": "sha256:cd51979d138cc9d2bdeda4891693718dfe86e451240c115f11e4ae21d6a775b0"
     },
     "tooling/conformance/ecmascript/icu-compiled/tsconfig.jvm.json": {
       "modules": [
@@ -180,14 +180,14 @@
         "tooling/conformance/ecmascript/icu-compiled/src/jvm.ts"
       ],
       "counts": {},
-      "source": "sha256:351835e63ccb00a8f29c7e249af29694da64028db4871ef442522b459810d379"
+      "source": "sha256:16598eff5bf548234e5e2d8837de3b5b05c08923378ba158e38115a8c562aac3"
     },
     "tooling/differential/runtime-paths/tsconfig.json": {
       "modules": [
         "tooling/differential/runtime-paths/main.ts"
       ],
       "counts": {},
-      "source": "sha256:77b703e70476c5e03b10944f52d04c5eb539795ce4106031676bdc3f49ece042"
+      "source": "sha256:22404a3331082f755e967cbbe24e29b498d58152c2f261edde705a7e96cb6a99"
     },
     "tooling/tsconfig.json": {
       "modules": [
@@ -1160,6 +1160,7 @@
         "tooling/gate/tooling-slice.ts",
         "tooling/gate/tooling-test-runner.ts",
         "tooling/gate/tooling-test-worker.ts",
+        "tooling/gate/tooling-type-checker.ts",
         "tooling/gate/tooling-type-projects.ts",
         "tooling/gate/tooling-type-records.ts",
         "tooling/gate/tooling-types.test.ts",
@@ -1510,7 +1511,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:2bccc323d9e935248989efe2296d9821fabc3e48f8c789de1193ec4bb5521132"
+      "source": "sha256:e3c52675903fa2a45fd730b23624583b381e94f97e6f657a856b2c79703413dd"
     }
   }
 }
