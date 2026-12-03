@@ -408,8 +408,11 @@ fn assert_published_jvm_entries(config: &str, closures: usize) {
         let body = &layout.contexts[context];
         let function = &program.funcs[body.function];
         assert_eq!(
-            layout.outside_results.contains(&body.result),
-            function.return_type.may_hold_a_reference(),
+            layout.outside_results.get(&body.result).copied(),
+            function
+                .return_type
+                .may_hold_a_reference()
+                .then_some(&function.return_type),
             "{}",
             function.name
         );
