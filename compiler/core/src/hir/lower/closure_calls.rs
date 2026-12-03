@@ -649,13 +649,11 @@ impl FuncBuilder<'_> {
         // showed as `call.closure[2] %0(%0) : f64` against an entry returning
         // `erased`, and C would have compiled.
         let ClosureEntry(slot) = callee;
-        // What a typed call here would pass, kept before anything is erased:
-        // `type_signature_calls` makes this site one where every closure that
-        // can arrive agrees with it. Only the ordinary entry -- a raising call
-        // keeps the uniform raising one.
-        let written = (Some(slot) == self.hierarchy.erased_call_slot)
-            .then(|| args.clone())
-            .filter(|args| this.is_none() && !args.is_empty());
+        // Save the written arguments for the typed entry. Its signature
+        // proof also establishes that every possible callee ignores `this`.
+        // A raising call keeps the uniform raising entry.
+        let written = (Some(slot) == self.hierarchy.erased_call_slot && !args.is_empty())
+            .then(|| args.clone());
         let width = self.hierarchy.erased_call_arity;
         let mut erased = Vec::with_capacity(width + crate::hir::UNIFORM_ARGUMENTS);
         let mut args = args.into_iter();

@@ -4,7 +4,7 @@ function template(): TemplateStringsArray { return keepTemplate`x`; }
 function tag(_s: TemplateStringsArray): number { return 7; }
 interface ControlReceiver {
     value: number;
-    method(this: ControlReceiver): number;
+    method: (this: ControlReceiver) => number;
 }
 function method(this: ControlReceiver): number { return this.value; }
 const controlReceiver: ControlReceiver = { value: 17, method };
