@@ -61,7 +61,7 @@ export function repository(t: TestContext): Repository {
   return { root, dir, origin, git, layout: layout(join(root, "cache")), commit };
 }
 
-export type FakeGate = Gate & { measured: { commit: string; steps: string[]; label: string; rank: Priority; tooling?: readonly string[]; countBase?: string }[] };
+export type FakeGate = Gate & { measured: { commit: string; steps: string[]; label: string; rank: Priority; tooling?: readonly string[]; countBase?: string; countController?: string }[] };
 
 /**
  * The stand-in gate. Like pinned.sh it checks the measured commit out in the
@@ -85,7 +85,8 @@ export function fakeGate(repo: Repository, options: { all?: string[]; wide?: str
     steps: () => ({ all, wide }),
     run(commit, steps, label, _lastGreen, options): Measurement {
       measured.push({ commit, steps: [...steps], label, rank: options?.rank ?? FULL_CHECK_RANK, ...(options?.tooling ? { tooling: [...options.tooling] } : {}),
-        ...(options?.countBase ? { countBase: options.countBase } : {}) });
+        ...(options?.countBase ? { countBase: options.countBase } : {}),
+        ...(options?.countController ? { countController: options.countController } : {}) });
       const tree = repo.layout.tree;
       if (repo.git.ok(["-C", tree, "rev-parse", "--git-dir"])) new Git(tree, repo.git.env).run(["checkout", "--detach", "-q", "--force", commit]);
       else repo.git.run(["worktree", "add", "--detach", "-q", tree, commit]);

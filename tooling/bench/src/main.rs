@@ -402,7 +402,12 @@ fn run() -> Result<()> {
         let counting = Counting {
             cpu: execution::count_cpu()?,
             out: out.clone(),
-            driver: root.join("tooling/bench/count-driver.ts"),
+            driver: match args.count_driver.as_deref() {
+                Some(path) => Utf8Path::new(path)
+                    .canonicalize_utf8()
+                    .with_context(|| format!("locating the count driver {path}"))?,
+                None => root.join("tooling/bench/count-driver.ts"),
+            },
         };
         let mut counts = CountsFile::create(args.counts.as_deref())?;
         // The sources this binary was built from: a reader holds them to the

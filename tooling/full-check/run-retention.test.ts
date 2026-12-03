@@ -179,6 +179,30 @@ test('the sweep removes sealed run input directories without following symlinks'
   }finally{makeRemovable(f.cache);}
 });
 
+test('a cached mixed probe retains both subruns and releases them together',t=>{
+  const f=fixture(t), root=f.run('core-probe-mixed-counts'), candidate=join(root,'candidate'), combined=join(root,'combined');
+  mkdirSync(candidate);mkdirSync(combined);
+  for(const name of ['summary.json','tooling.log','tooling-tests.raw.log']){
+    const file=join(candidate,name);writeFileSync(file,name);at(file,4);
+    const link=join(combined,name);symlinkSync('../candidate/'+name,link);
+    const old=new Date(NOW-4*DAY);lutimesSync(link,old,old);
+  }
+  const counts=join(root,'native-counts.log');writeFileSync(counts,'count evidence');at(counts,4);
+  at(candidate,4);at(combined,4);at(root,4);
+  const state=emptyState();
+  state.probes.push({key:'mixed',step:'tooling',run:combined,verdict:'red',at:'2026-11-20T11:00:00Z'});
+  f.retention.references=()=>controllerRunReferences(state,f.paths.runs);
+  f.run('unreferenced');
+  assert.match(sweep(f.count().removable,f.cache)[0]!,/^swept .*\/unreferenced/);
+  assert.equal(readFileSync(join(combined,'tooling.log'),'utf8'),'tooling.log');
+  assert.equal(readFileSync(join(combined,'tooling-tests.raw.log'),'utf8'),'tooling-tests.raw.log');
+  assert.equal(readFileSync(join(combined,'summary.json'),'utf8'),'summary.json');
+  assert.equal(readFileSync(counts,'utf8'),'count evidence');
+  state.probes=[];
+  assert.match(sweep(f.count().removable,f.cache)[0]!,/^swept .*\/core-probe-mixed-counts/);
+  assert.equal(existsSync(root),false);
+});
+
 test('settled records, finished searches and references outside the run root release their folders',()=>{
   const state=emptyState(), base=runRecord('/cache/nts-full-check/runs2/red','red');
   state.core.last_run={...base,search:{result:'explained',at:base.at,probe_runs:['/cache/nts-full-check/runs/old-probe']}};

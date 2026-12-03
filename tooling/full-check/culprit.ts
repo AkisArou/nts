@@ -37,6 +37,23 @@
 //     skip` does, and a culprit hidden among skipped candidates is reported as
 //     a range.
 
+import { NATIVE_COUNTS } from "./counts.ts";
+
+/** Counts compare candidate artifacts using the controller's measurement code.
+ * The other steps test the candidate's own rules, fixtures and tooling. */
+export function probeInstruments(steps: readonly string[], controller: string | undefined) {
+  const counts = controller !== undefined && steps.includes(NATIVE_COUNTS);
+  return {
+    candidate: counts ? steps.filter(step => step !== NATIVE_COUNTS) : steps,
+    counts: counts ? [NATIVE_COUNTS] : [],
+  };
+}
+
+/** Native-count verdicts are reusable only with the same instrument and base. */
+export function countProbeKey(controller: string | undefined, snapshot: string | undefined) {
+  return JSON.stringify([controller, snapshot]);
+}
+
 /** `blocked`: the line could not be built, because `blockedBy`'s revert does not apply; nothing was run. */
 export type ProbeVerdict = "red" | "green" | "skip" | "blocked";
 

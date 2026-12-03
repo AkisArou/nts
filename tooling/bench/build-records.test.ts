@@ -401,6 +401,27 @@ test("compile cells run on their lanes at once, come back in their order, and st
   assert.deepEqual(tried, ["a", "b"], "no cell starts after the one that threw");
 });
 
+test("a token error stops dispatch and drains an already running cell before returning", async () => {
+  const { runCells } = await import("./build-records.ts");
+  const cells = ["a", "b", "c"].map(path => ({ path, backend: "c" }));
+  const started = Promise.withResolvers<void>(), stopped = Promise.withResolvers<void>();
+  const tried: string[] = [];
+  let drained = false;
+  await assert.rejects(runCells(cells, 2, async cell => {
+    tried.push(cell.path);
+    started.resolve();
+    await stopped.promise;
+    drained = true;
+  }, { token: async (cell, signal) => {
+    if (cell.path === "a") return () => {};
+    await started.promise;
+    signal.addEventListener("abort", () => stopped.resolve(), { once: true });
+    throw Error("benchmark token failed");
+  } }), /benchmark token failed/);
+  assert.deepEqual(tried, ["a"]);
+  assert.equal(drained, true);
+});
+
 test("the records job is one key whatever its lanes, so every run's peak measures the next", async () => {
   const { recordsJob } = await import("./build-records.ts");
   assert.deepEqual([recordsJob(1, "one"), recordsJob(4, "four")], [

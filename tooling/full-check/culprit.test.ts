@@ -20,8 +20,17 @@ import {fileInput, fixtureInput} from "../gate/reader-inputs/main.ts";
 import {fixtureEnvironment} from "../gate/test-environment.ts";
 import {testScratch} from "../gate/test-scratch.ts";
 import {spawnTest} from "../gate/test-wait.ts";
-import { aim, aimedAt, bisect, reachesAny, search as searchAtMain, takenOut, type Main, type Measure, type Probe, type SearchInput } from "./culprit.ts";
+import { aim, aimedAt, bisect, countProbeKey, probeInstruments, reachesAny, search as searchAtMain, takenOut, type Main, type Measure, type Probe, type SearchInput } from "./culprit.ts";
 import { assertFramedSearch, elevenTwentySix, GOOD, STEPS, undeclaredReader, type History } from "./culprit-history-fixture.ts";
+
+test("a culprit's native counts use the controller instrument while tooling tests the candidate", () => {
+  const steps = ["tooling", "native-counts", "llvm"];
+  const controller = "a".repeat(40), next = "b".repeat(40);
+  assert.deepEqual(probeInstruments(steps, controller), { candidate: ["tooling", "llvm"], counts: ["native-counts"] });
+  assert.deepEqual(probeInstruments(steps, undefined), { candidate: steps, counts: [] });
+  assert.notEqual(countProbeKey(controller, "/verified"), countProbeKey(next, "/verified"));
+  assert.notEqual(countProbeKey(controller, "/verified"), countProbeKey(controller, "/earlier"));
+});
 
 /** Existing histories keep main at their tip unless a control moves it. */
 function search(input: SearchInput, measure: Measure, main: Omit<Main, "range" | "reach"> & Partial<Pick<Main, "range" | "reach">> = {

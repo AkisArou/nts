@@ -149,10 +149,13 @@ import {startTreeWalker} from './tree-walker.ts';
 const HARNESS = dirname(fileURLToPath(import.meta.url));
 const BUILD = fileURLToPath(new URL('./build.ts',import.meta.url));
 const args = process.argv.slice(2);
-// The controller's seed runs its current build and pin recipe in the locked
-// historical checkout. The measured tree still supplies the count step.
-const seedCommit = args[0] === '--count-seed' ? args.splice(0,2)[1] ?? '' : undefined;
-const ROOT = seedCommit === undefined ? resolve(HARNESS, "../..") : process.cwd();
+// The count-only routes run the controller's gate on a locked historical
+// checkout. Culprit comparisons also use the controller's count step.
+const countMode = args[0] === '--count-seed' || args[0] === '--count-probe' ? args.shift() : undefined;
+const countCommand = countMode === '--count-probe' ? args.shift() : undefined;
+const countSnapshot = countMode === '--count-probe' ? args.shift() : undefined;
+const countCommit = countMode === undefined ? undefined : args.shift() ?? '';
+const ROOT = countCommit === undefined ? resolve(HARNESS, "../..") : process.cwd();
 const HERE = join(ROOT,'tooling/gate');
 process.chdir(ROOT);
 
@@ -319,12 +322,19 @@ function usage(message) {
 // work: a name that matches nothing used to select nothing and print `green`.
 // ---------------------------------------------------------------------------
 function checkTable() {
-  const listed = spawnSync("sh", [join(HERE, "all.sh"), "--list"], { encoding: "utf8" });
-  if (listed.status !== 0) usage(`all.sh --list exited ${listed.status}:\n${listed.stderr}`);
-  const names = listed.stdout.split("\n").filter(Boolean);
+  let names;
+  if (countMode === '--count-probe') {
+    // This runner launches the controller's count command directly.
+    if (!BY_NAME.has(NATIVE_COUNTS_STEP)) usage("the controller has no native-counts step");
+    names = [NATIVE_COUNTS_STEP];
+  } else {
+    const listed = spawnSync("sh", [join(HERE, "all.sh"), "--list"], { encoding: "utf8" });
+    if (listed.status !== 0) usage(`all.sh --list exited ${listed.status}:\n${listed.stderr}`);
+    names = listed.stdout.split("\n").filter(Boolean);
+  }
   const inShell = new Set(names);
-  const missingRow = seedCommit === undefined ? names.filter((n) => !BY_NAME.has(n)) : [];
-  const missingStep = (seedCommit === undefined ? STEPS.map((s) => s.name) : [NATIVE_COUNTS_STEP]).filter((n) => !inShell.has(n));
+  const missingRow = countCommit === undefined ? names.filter((n) => !BY_NAME.has(n)) : [];
+  const missingStep = (countCommit === undefined ? STEPS.map((s) => s.name) : [NATIVE_COUNTS_STEP]).filter((n) => !inShell.has(n));
   if (missingRow.length || missingStep.length) {
     usage(
       "all.sh and run.mjs disagree about the steps:\n" +
@@ -340,9 +350,13 @@ function checkTable() {
 
 function requested() {
   const raw = argSteps.length ? argSteps.join(" ") : env.NTS_GATE_STEPS;
-  if (seedCommit !== undefined) {
-    if (!/^[0-9a-f]{40}$/.test(seedCommit) || raw !== NATIVE_COUNTS_STEP || env.NTS_COUNT_BASE !== 'seed')
-      usage('--count-seed needs the measured commit and a native-counts seed request');
+  if (countCommit !== undefined) {
+    const seed = countMode === '--count-seed';
+    const base = env.NTS_COUNT_BASE;
+    if (!/^[0-9a-f]{40}$/.test(countCommit) || raw !== NATIVE_COUNTS_STEP || !base || (base === 'seed') !== seed)
+      usage(`${countMode} needs the measured commit and a native-counts ${seed ? 'seed request' : 'comparison base'}`);
+    if (!seed && countCommand !== resolve(HARNESS, "../bench/native-counts.ts")) usage('--count-probe requires the pinned controller count command');
+    if (!seed && !/^[0-9a-f]{64}$/.test(countSnapshot ?? "")) usage('--count-probe requires the verified snapshot digest');
     return [NATIVE_COUNTS_STEP];
   }
   if (raw === undefined || raw.trim() === "") return STEPS.map((s) => s.name);
@@ -440,7 +454,8 @@ let programOracleReference;
 /** @typedef {ExecutableIdentity & {pinned?:string,pin_lock?:import('./binary-pins.ts').PinTiming,
  * bundle?:{sha256:string,members:Record<string,string>}}} CompilerIdentity */
 /** @type {{commit?:string|null,dirty?:number|null,node?:string,nts?:CompilerIdentity,nts_suite?:ExecutableIdentity,
- * count_seed?:{commit:string,harness:string,build_recipe_sha256:string}}} */
+ * count_seed?:{commit:string,harness:string,build_recipe_sha256:string},
+ * count_probe?:{commit:string,harness:string,build_recipe_sha256:string}}} */
 const identities = {};
 /** @type {string[]} */
 let plan = [];
@@ -1278,7 +1293,9 @@ function start(step, slots, rider = false) {
   const timeFile = join(RUN_DIR, `${step.name}.gnu-time`);
   rmSync(join(RUN_DIR, `${step.name}.instrument.json`), { force: true });
   const fd = openSync(log, "w");
-  let cmd = ["sh", join(HERE, "all.sh"), "--call", step.name];
+  let cmd = countCommand !== undefined && step.name === NATIVE_COUNTS_STEP
+    ? [process.execPath, countCommand, "--probe", countCommit ?? "", "--snapshot-digest", countSnapshot ?? ""]
+    : ["sh", join(HERE, "all.sh"), "--call", step.name];
   if (existsSync("/usr/bin/time")) cmd = ["/usr/bin/time", "-f", "%e %U %S %M", "-o", timeFile, ...cmd];
   if (!step.favoured && FAVOURED_PLANNED()) cmd = ["nice", "-n", "5", ...cmd];
   const launch = scope.command(cmd[0], cmd.slice(1));
@@ -1951,7 +1968,7 @@ identities.commit = git("rev-parse", "HEAD");
 const dirty = git("status", "--porcelain", "--untracked-files=no");
 identities.dirty = dirty === null ? null : dirty.split("\n").filter(Boolean).length;
 let doctestSetupFailure;
-let seedSetupFailure;
+let countSetupFailure;
 let preparedCompilerFailure;
 if (preparedCompiler !== undefined) {
   try {
@@ -1967,13 +1984,13 @@ if (preparedCompiler !== undefined) {
     identities.nts_suite = {path: suiteBin, sha256: null};
   }
 }
-if(seedCommit!==undefined){
+if(countCommit!==undefined){
   const harness = git('-C',resolve(HARNESS,'../..'),'rev-parse','HEAD');
   const recipe = sha256(BUILD);
-  if(identities.commit!==seedCommit || identities.dirty!==0)
-    seedSetupFailure=`native counts held: expected a clean checkout of ${seedCommit}, found ${identities.commit ?? 'no commit'} with ${identities.dirty ?? 'unknown'} tracked edits`;
-  else if(!harness || !recipe)seedSetupFailure='native counts held: the controller build recipe has no identity';
-  else identities.count_seed={commit:seedCommit,harness,build_recipe_sha256:recipe};
+  if(identities.commit!==countCommit || identities.dirty!==0)
+    countSetupFailure=`native counts held: expected a clean checkout of ${countCommit}, found ${identities.commit ?? 'no commit'} with ${identities.dirty ?? 'unknown'} tracked edits`;
+  else if(!harness || !recipe)countSetupFailure='native counts held: the controller build recipe has no identity';
+  else identities[countMode === '--count-seed' ? 'count_seed' : 'count_probe']={commit:countCommit,harness,build_recipe_sha256:recipe};
 }
 if(!preparedCompilerFailure&&plan.includes('doctests')){
   try{
@@ -1982,7 +1999,7 @@ if(!preparedCompilerFailure&&plan.includes('doctests')){
   }catch(error){if(isCommandExit(error))throw error;doctestSetupFailure=String(error);}
 }
 // The workspace test step pins its compiler after Cargo refreshes it.
-if (!seedSetupFailure && !plan.includes("build") && !testCompiler && preparedCompiler === undefined) identify();
+if (!countSetupFailure && !plan.includes("build") && !testCompiler && preparedCompiler === undefined) identify();
 // **Every setting that changes how hard a step runs, at the top of the log.**
 // On 2026-10-06 a wrapper exported NTS_JOBS=1-2 and RUST_TEST_THREADS=1-2 and
 // the logs never said so: `tests` took 690 s instead of 450 and `test262-cases`
@@ -2009,7 +2026,7 @@ function settings() {
 // The run's scopes and its registration come before anything of it runs:
 // every step's slice is under the run's own, and the run's entry in the
 // machine's line is measured as that slice. Without either, no step can run.
-let setupFailure=preparedCompilerFailure??seedSetupFailure??doctestSetupFailure, dependencySealFailure;
+let setupFailure=preparedCompilerFailure??countSetupFailure??doctestSetupFailure, dependencySealFailure;
 try { if(!setupFailure)scopes = new GateScopes(env, { rank: PRIORITY, ownerFile: join(ROOT, "target/gate-scope-owner.json") }); }
 catch (error) {if(isCommandExit(error))throw error; setupFailure = `step scope setup failed: ${error.message}`; }
 if(diagnosticsFailure)setupFailure=`host observation setup failed: ${diagnosticsFailure}`;

@@ -210,6 +210,7 @@ export async function runCells<Cell extends { path: string; backend: string }, O
   assert.ok(Number.isSafeInteger(lanes) && lanes >= 1, `compile lanes are a whole number of at least 1, not ${lanes}`);
   const outcomes: Outcome[] = new Array(cells.length), stop = new AbortController();
   let failure: { error: unknown } | undefined;
+  const failed = (error: unknown) => { failure ??= { error }; stop.abort(); };
   const cellToken: CaseToken = (entry, signal) => token(cells[Number(entry)]!, signal);
   const feed = createFeed(cells.map((_, index) => String(index)), { token: cellToken });
   const lane = async (index: number) => {
@@ -223,12 +224,13 @@ export async function runCells<Cell extends { path: string; backend: string }, O
         outcomes[taken.cell] = outcome;
         ended(cells[taken.cell]!, outcome);
       } catch (error) {
-        failure ??= { error };
-        stop.abort();
+        failed(error);
       } finally { await releaseToken(taken.release); }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(lanes, cells.length) }, (_, index) => lane(index)));
+  // Admission and token-release errors must drain the other lanes too:
+  // callers own sources and output directories for their whole lifetime.
+  await Promise.all(Array.from({ length: Math.min(lanes, cells.length) }, (_, index) => lane(index).catch(failed)));
   if (failure) throw failure.error;
   return outcomes;
 }

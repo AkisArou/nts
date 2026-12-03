@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 
 pub(super) const USAGE: &str = "Usage: nts-bench [--root <tree>] [--sitting <dir>] [case ...]
        nts-bench [--root <tree>] --group <name>
-       nts-bench [--root <tree>] --count [--out <dir>] [--counts <file>] [case ...]
+       nts-bench [--root <tree>] --count [--count-driver <file>] [--out <dir>] [--counts <file>] [case ...]
        nts-bench [--root <tree>] --render [run.json]
        nts-bench --help
 
@@ -36,6 +36,8 @@ pub(super) struct Arguments {
     pub(super) out: Option<String>,
     /// `--count` only: where each row's structured counts go, one JSON line a row.
     pub(super) counts: Option<String>,
+    /// `--count` only: the instruction-count driver supplied by the measuring controller.
+    pub(super) count_driver: Option<String>,
     pub(super) command: Command,
 }
 
@@ -47,6 +49,7 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> Result<Arguments>
     let mut group = None;
     let mut out = None;
     let mut counts = None;
+    let mut count_driver = None;
     let mut command = None;
     let mut cases = Vec::new();
     while let Some(arg) = args.next() {
@@ -58,6 +61,7 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> Result<Arguments>
             "--group" => value(&mut args, "--group", "a name", &mut group)?,
             "--out" => value(&mut args, "--out", "a path", &mut out)?,
             "--counts" => value(&mut args, "--counts", "a path", &mut counts)?,
+            "--count-driver" => value(&mut args, "--count-driver", "a path", &mut count_driver)?,
             "--render" => {
                 let path = args.peek().is_some_and(|next| !next.starts_with('-'));
                 let path = path.then(|| args.next().expect("peeked render path"));
@@ -84,6 +88,9 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> Result<Arguments>
     if (out.is_some() || counts.is_some()) && !matches!(command, Some(Command::Count(_))) {
         bail!("`--out` and `--counts` belong to --count");
     }
+    if count_driver.is_some() && !matches!(command, Some(Command::Count(_))) {
+        bail!("`--count-driver` belongs to --count");
+    }
     if sitting.is_some() && (command.is_some() || journal.is_some()) {
         bail!(
             "`--sitting` combines only with measurement; not --count, --render, --help or --journal"
@@ -96,6 +103,7 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> Result<Arguments>
         group,
         out,
         counts,
+        count_driver,
         command: match command {
             Some(Command::Count(_)) => Command::Count(cases),
             command => command.unwrap_or(Command::Measure(cases)),
@@ -152,6 +160,19 @@ mod tests {
                 .to_string();
             assert_eq!(error, format!("unknown option `{flag}`"));
         }
+    }
+
+    #[test]
+    fn count_driver_is_an_explicit_input_of_count_mode() {
+        let args = parse(argv(&[
+            "--count",
+            "--count-driver",
+            "/controller/driver.ts",
+        ]))
+        .expect("count mode accepts an explicit driver");
+        assert_eq!(args.count_driver.as_deref(), Some("/controller/driver.ts"));
+        assert!(parse(argv(&["--count-driver", "/controller/driver.ts"])).is_err());
+        assert!(parse(argv(&["--count", "--count-driver"])).is_err());
     }
 
     #[test]

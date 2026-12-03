@@ -1,11 +1,11 @@
 // A measurement: gate steps at one commit, run the way the full run runs them
 // in the full check's own tree and target, in the gate's canonical environment.
-// The controller's runner handles historical count seeds. Other measurements
-// use pinned.sh and the candidate's runner.
+// The controller's runner handles count seeds and culprit count comparisons.
+// Other steps use pinned.sh and the candidate's runner.
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { NATIVE_COUNT_PROTOCOL, PLATFORM_PROGRAMS, PLATFORMS_UNRUN_OK, unrunPlatforms, type UnrunPolicy } from "../gate/verdict-policy.ts";
@@ -40,6 +40,11 @@ import { newJob, readOutcome, writeOutcome, type Job, type Outcome, type Units, 
 import { Git } from "./git.ts";
 import { layout as defaultLayout } from "./layout.ts";
 import { NATIVE_COUNTS } from "./counts.ts";
+import { probeInstruments } from "./culprit.ts";
+
+const COUNT_PROBE_ENTRY = relative(fileURLToPath(new URL("../..", import.meta.url)),
+  fileURLToPath(new URL("../bench/native-counts.ts", import.meta.url)));
+export const MIXED_PROBE_CANDIDATE = "candidate";
 
 /**
  * The ledger a measured candidate's own code reserves in, an owned value
@@ -100,7 +105,7 @@ type Summary = {
   identities?: { commit?: string };
   environment?: { canonical?: boolean };
   executed?: string[];
-  steps?: { name: string; verdict: string; reason?: string; accepted?: boolean; instrument?: unknown }[];
+  steps?: { name: string; verdict: string; reason?: string; accepted?: boolean; instrument?: unknown; origin?: unknown }[];
 };
 
 const PLATFORM_STEPS = new Set(Object.values(PLATFORM_PROGRAMS).map(programs => programs.step));
@@ -289,6 +294,44 @@ export function readMeasuredRun(run: string, commit: string, steps: readonly str
   return { commit, run, ...read, verdict: verdictOf(read.steps) };
 }
 
+/** A mixed probe keeps the candidate's step receipts beside the count
+ * report. The two runner summaries remain the underlying observations. */
+function combineProbe(candidate: Measurement, counts: Measurement, requested: readonly string[]): Measurement {
+  if (candidate.verdict === "interrupted") return candidate;
+  if (counts.verdict === "interrupted") return counts;
+  const steps = { ...candidate.steps, ...counts.steps };
+  const reasons = { ...candidate.reasons, ...counts.reasons };
+  const verdict = verdictOf(steps);
+  const summaryOf = (run: string): Summary => {
+    try { return JSON.parse(readFileSync(join(run, "summary.json"), "utf8")) as Summary; }
+    catch { return {}; }
+  };
+  const sources = [candidate, counts].map(measurement => ({ measurement, summary: summaryOf(measurement.run) }));
+  const rows = new Map(sources.flatMap(({ measurement, summary }) =>
+    (summary.steps ?? []).map(row => [row.name, { ...row, origin: row.origin ?? { run: measurement.run } }] as const)));
+  const failures = { ...readFailureIdentities(candidate.run, Object.keys(candidate.steps).filter(step => steps[step] === "FAIL")),
+    ...candidate.failures, ...counts.failures };
+  const run = join(counts.run, "combined");
+  mkdirSync(run, { recursive: true });
+  for (const { measurement } of sources) {
+    for (const file of [...Object.keys(measurement.steps).map(step => `${step}.log`),
+      ...(measurement.steps.tooling ? [TOOLING_RAW_LOG] : []), ...(measurement === counts ? [NATIVE_COUNTS] : [])]) {
+      const path = join(measurement.run, file);
+      if (existsSync(path)) symlinkSync(relative(run, path), join(run, file));
+    }
+  }
+  writeFileSync(join(run, "summary.json"), JSON.stringify({
+    identities: sources[1]!.summary.identities ?? { commit: counts.commit },
+    environment: { canonical: sources.every(({ summary }) => summary.environment?.canonical === true) },
+    verdict, requested, executed: sources.flatMap(({ summary }) => summary.executed ?? []),
+    wall_s: sources.reduce((sum, { summary }) => sum + (summary.wall_s ?? 0), 0),
+    steps: requested.map(name => steps[name] === "HELD" || !rows.has(name)
+      ? { name, verdict: steps[name] === "HELD" ? "NOT RUN" : steps[name], reason: reasons[name] } : rows.get(name)),
+  }, null, 2) + "\n");
+  return { commit: counts.commit, run, verdict, steps, reasons, ...(candidate.reused ? { reused: candidate.reused } : {}),
+    ...(Object.keys(failures).length ? { failures } : {}) };
+}
+
 export type Gate = {
   /** Every step the commit's all.sh defines, and the wide ones its owed.mjs names. */
   steps(commit: string): { all: string[]; wide: string[] };
@@ -305,9 +348,13 @@ export type Gate = {
  * NTS_TOOLING_FILES; a candidate whose collector takes no list runs every file.
  * `countBase`: the snapshot the `native-counts` step compares with, or `seed`
  * for an explicit seeding, passed as the code-owned NTS_COUNT_BASE.
+ * `countController`: the pinned controller revision for a culprit count probe.
+ * `countSnapshot`: the fingerprint the count probe must actually read.
  * The controller declares the protocol for this step even if the base is missing.
  */
-export type RunOptions = { reuseLanding?: boolean; rank?: Priority; tooling?: readonly string[]; countBase?: string; censusReverts?: readonly string[] };
+export type RunOptions = { reuseLanding?: boolean; rank?: Priority; tooling?: readonly string[]; countBase?: string;
+  countController?: string; countSnapshot?: string; censusReverts?: readonly string[] };
+type CountMode = { kind: "seed" } | { kind: "probe"; snapshot: string };
 
 /** The rank every full-check run has unless its controller names another, and every candidate knows. */
 export const FULL_CHECK_RANK: Priority = "full-check";
@@ -544,7 +591,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
     return { ...policy, baseline: { ...policy.baseline, "tooling-types": types } };
   };
   /** `label` names the run's kind: its peak is kept under that kind's key (measure-command.ts's runKey). */
-  const launch = (commit: string, run: string, label: string, steps: readonly string[], bounds?: RunBounds, probeContract = false, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[], countBase?: string, countSeed = false, inventory?: InventoryPolicy) => {
+  const launch = (commit: string, run: string, label: string, steps: readonly string[], bounds?: RunBounds, probeContract = false, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[], countBase?: string, countMode?: CountMode, inventory?: InventoryPolicy) => {
     mkdirSync(run, { recursive: true });
     const selected = nodeToolchain(pin(controller, commit), options.env ?? process.env, options.nodeInstallations);
     // Hold pinned.sh's existing tree lock through setup, candidate import and
@@ -587,7 +634,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       }
       if (bounds === undefined) return prepared;
       // A runner older than its step lifecycle publishes none to bound.
-      if (!countSeed && !existsSync(join(layout.tree, "tooling/gate/run-lifecycle.ts"))) bounds = { ...bounds, lifecycle_s: null };
+      if (!countMode && !existsSync(join(layout.tree, "tooling/gate/run-lifecycle.ts"))) bounds = { ...bounds, lifecycle_s: null };
       // A candidate's own ledger reads the rank: one that predates the rank
       // asked for would refuse it, so ask the candidate's own table first.
       let placed = rank;
@@ -658,10 +705,12 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       const measure = fileURLToPath(new URL("./measure-command.ts", import.meta.url));
       log(`full check run bounds: stalled ${bounds.stall_s} s, ${bounds.lifecycle_s === null ? "no lifecycle bound (the runner publishes none)" : `no step progress ${bounds.lifecycle_s} s`}, `
         + `${bounds.cpu_s === null ? "no CPU bound (no measured basis)" : `CPU ${bounds.cpu_s} cpu-s`}; at the ${placed} rank; logs ${run}`);
+      const countArguments = countMode?.kind === "probe" ? ["--count-probe", join(controller, COUNT_PROBE_ENTRY), countMode.snapshot]
+        : countMode?.kind === "seed" ? ["--count-seed"] : [];
       return candidateCommand(selected.node, {
         tree: layout.tree, run, owned: { ...ranked, NTS_TOOLING_SLICE: slice, ...(toolingFiles ? { NTS_TOOLING_FILES: toolingFiles } : {}),
           ...countEnvironment, ...inventoryEnvironment }, standalone: true,
-        command: ['sh', pinned, '--environment-ready', ...(countSeed ? ['--count-seed'] : []), commit],
+        command: ['sh', pinned, '--environment-ready', ...countArguments, commit],
       }, launcher, { output: out, treeLock: lock.fd, supervisor: [selected.node, measure, String(bounds.stall_s), bounds.lifecycle_s === null ? "none" : String(bounds.lifecycle_s),
         bounds.cpu_s === null ? "none" : String(bounds.cpu_s), run, slice, placed, runKey(label)] });
       });
@@ -674,16 +723,17 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       finally { if (out !== undefined) closeSync(out); lock.close(); }
     }
   };
-  const measure = (commit: string, steps: readonly string[], label: string, lastGreen?: RunRecord, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[], countBase?: string, inventory?: InventoryPolicy): Measurement => {
+  const measure = (commit: string, steps: readonly string[], label: string, lastGreen?: RunRecord, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[], countBase?: string, inventory?: InventoryPolicy, ownedRun?: { path: string; snapshot?: string }): Measurement => {
     if (!steps.length) throw new Error("no steps to run: an empty NTS_GATE_STEPS is every step");
-    const run = join(layout.runs, `${label}-${commit.slice(0, 12)}-${stamp()}`);
+    const run = ownedRun?.path ?? join(layout.runs, `${label}-${commit.slice(0, 12)}-${stamp()}`);
     log(`measuring ${steps.join(" ")} at ${commit.slice(0, 12)}; logs ${run}`);
     let result:ReturnType<typeof spawnSync>;
     try {
       const file = join(controller, "tooling/gate/times.tsv");
       const bounds = fullCheckBound(lastGreen, steps, existsSync(file) ? readFileSync(file, "utf8") : "", host().machineWidth());
-      const countSeed = label === "count-seed" && steps.length === 1 && steps[0] === NATIVE_COUNTS && countBase === "seed";
-      result = launch(commit, run, label, steps, bounds, false, rank, tooling, countBase, countSeed, inventory);
+      const countMode: CountMode | undefined = ownedRun?.snapshot ? { kind: "probe", snapshot: ownedRun.snapshot }
+        : label === "count-seed" && steps.length === 1 && steps[0] === NATIVE_COUNTS && countBase === "seed" ? { kind: "seed" } : undefined;
+      result = launch(commit, run, label, steps, bounds, false, rank, tooling, countBase, countMode, inventory);
     }
     catch(error) {
       const reason=String(error);log(reason);
@@ -738,7 +788,9 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
     },
     run(commit, steps, label, lastGreen, reuse) {
       const rank = reuse?.rank ?? FULL_CHECK_RANK;
-      const evidenceRun = join(layout.runs, `${label}-evidence-${commit.slice(0, 12)}-${stamp()}`);
+      const plan = probeInstruments(steps, reuse?.countController);
+      const countRun = plan.counts.length ? join(layout.runs, `${label}-${commit.slice(0, 12)}-${stamp()}-counts`) : undefined;
+      const evidenceRun = countRun ? join(countRun, "evidence") : join(layout.runs, `${label}-evidence-${commit.slice(0, 12)}-${stamp()}`);
       let inventory: InventoryPolicy | undefined;
       if (steps.includes("gate-inputs") && reuse?.censusReverts?.length) {
         try { inventory = censusPolicy(commit, reuse.censusReverts, rank); }
@@ -749,7 +801,8 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
         }
       }
       const measureAt = (execute: readonly string[], previous?: RunRecord) => {
-        const ran = measure(commit, execute, label, previous, rank, reuse?.tooling, reuse?.countBase, inventory);
+        const ran = measure(commit, execute, label, previous, rank, reuse?.tooling, reuse?.countBase, inventory,
+          countRun ? { path: join(countRun, MIXED_PROBE_CANDIDATE) } : undefined);
         if (ran.verdict !== "interrupted" && inventory?.unavailableRevert && ran.steps["gate-inputs"] === "FAIL") {
           ran.steps["gate-inputs"] = "HELD";
           ran.reasons["gate-inputs"] = inventory.unavailableRevert;
@@ -757,24 +810,33 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
         }
         return ran;
       };
-      if (!reuse?.reuseLanding) return measureAt(steps, lastGreen);
-      let contract: VerdictContract, tree: string;
-      try {
-        const probe = launch(commit, evidenceRun, "evidence", [], undefined, true);
-        if (probe.error || probe.signal || probe.status !== 0) throw Error(`candidate contract probe failed; see ${evidenceRun}`);
-        const value: unknown = JSON.parse(readFileSync(join(evidenceRun, "verdict-contract.json"), "utf8"));
-        if (!validContract(value)) throw Error("candidate contract probe wrote an invalid identity");
-        contract = value;
-        tree = treeOf({ root: layout.tree, env: options.env }, commit);
-      } catch (error) {
-        log(`core landing reuse unavailable: ${String(error)}`);
-        return measureAt(steps, lastGreen);
-      }
-      return measureWithLanding({
-        home: options.landingHome ?? LANDING_HOME, commit, tree, contract,
-        requested: steps, evidenceRun, lastGreen, log,
-        measure: measureAt,
-      });
+      const measureCandidate = (requested: readonly string[]) => {
+        if (!reuse?.reuseLanding) return measureAt(requested, lastGreen);
+        let contract: VerdictContract, tree: string;
+        try {
+          const probe = launch(commit, evidenceRun, "evidence", [], undefined, true);
+          if (probe.error || probe.signal || probe.status !== 0) throw Error(`candidate contract probe failed; see ${evidenceRun}`);
+          const value: unknown = JSON.parse(readFileSync(join(evidenceRun, "verdict-contract.json"), "utf8"));
+          if (!validContract(value)) throw Error("candidate contract probe wrote an invalid identity");
+          contract = value;
+          tree = treeOf({ root: layout.tree, env: options.env }, commit);
+        } catch (error) {
+          log(`core landing reuse unavailable: ${String(error)}`);
+          return measureAt(requested, lastGreen);
+        }
+        return measureWithLanding({
+          home: options.landingHome ?? LANDING_HOME, commit, tree, contract,
+          requested, evidenceRun, lastGreen, log, measure: measureAt,
+        });
+      };
+      if (!countRun) return measureCandidate(plan.candidate);
+      if (git.commit("HEAD") !== reuse?.countController || !reuse?.countBase || reuse.countBase === "seed" || !reuse.countSnapshot)
+        return heldMeasurement(commit, evidenceRun, steps, "culprit count probes need their pinned controller revision and a verified comparison base");
+      const candidate = plan.candidate.length ? measureCandidate(plan.candidate) : undefined;
+      if (candidate?.verdict === "interrupted") return candidate;
+      const counts = measure(commit, plan.counts, label, lastGreen, rank, undefined, reuse.countBase, undefined,
+        { path: countRun, snapshot: reuse.countSnapshot });
+      return candidate ? combineProbe(candidate, counts, steps) : counts;
     },
   };
 }

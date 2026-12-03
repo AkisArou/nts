@@ -8,8 +8,8 @@ import {generatedJavaScript} from '../gate/generated-javascript.ts';
 // another commit or from a non-canonical environment vouches for nothing.
 import assert from "node:assert/strict";
 import type {SpawnSyncReturns} from "node:child_process";
-import { existsSync,mkdirSync,mkdtempSync, readdirSync, readFileSync, rmSync,utimesSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync,mkdirSync,mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync,utimesSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { test,type TestContext } from "node:test";
 import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effects.ts";
 import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, type Gate, type MeasurementRequest } from "./measure.ts";
@@ -21,6 +21,7 @@ import {PassThrough} from "node:stream";
 import { fullCheckStatus, liveMeasurement, statusText } from "./service.ts";
 import { selectController } from "./controller.ts";
 import { emptyState, readState } from "./state.ts";
+import { controllerRunReferences } from "./run-retention.ts";
 import { childSlice } from "../gate/tooling-slice.ts";
 import { OOM_SCORE, placeForOom, RANK_SLICES } from "../gate/ranks.ts";
 import {scratchRepo} from "../landing/scratch-repo.ts";
@@ -418,9 +419,13 @@ function observedGate(t:TestContext,parentSlice?:string){
     assert.equal(request.command.at(-1),at);
     const outcome=variants.get(at)?.run?.(request)??0;
     const completed=typeof outcome==="number"?spawnResult(outcome):outcome;
-    if(completed.status!==null&&completed.status!==124&&completed.signal===null)writeFileSync(join(request.run,"summary.json"),JSON.stringify({
-      identities:{commit:at},environment:{canonical:true},steps:[{name:"tooling",verdict:completed.status===0?"PASS":"FAIL"}],
-    }));
+    if(completed.status!==null&&completed.status!==124&&completed.signal===null){
+      const selected=request.owned.NTS_GATE_STEPS?.split(" ")??[];
+      writeFileSync(join(request.run,"summary.json"),JSON.stringify({
+        identities:{commit:at},environment:{canonical:true},executed:selected,
+        steps:selected.map(name=>({name,verdict:completed.status===0?"PASS":"FAIL"})),
+      }));
+    }
     return completed;
   };
   repo.absent.add("/.cargo/config");
@@ -582,6 +587,40 @@ test("full-check measurements declare the native count protocol independently of
       assert.deepEqual(command?.slice(1), [join(f.controller, "tooling/gate/pinned.sh"), "--environment-ready", commit]);
     }
   }
+});
+
+test("a mixed probe uses the controller gate for counts and the candidate gate for tooling", t => {
+  const f = observedGate(t);
+  const { commit } = f.add("99.1.0", { run: request => {
+    const step = request.owned.NTS_GATE_STEPS!;
+    writeFileSync(join(request.run, step + ".log"), step + "\n");
+    if (step === "tooling") writeFileSync(join(request.run, TOOLING_RAW_LOG), "raw failure evidence\n");
+    return step === "native-counts" ? 1 : 0;
+  } });
+  const controller = f.add("99.1.0").commit;
+  const steps = ["tooling", "native-counts"];
+  const countSnapshot = "b".repeat(64);
+  const result = f.gate.run(commit, steps, "core-probe", undefined, { countController: controller, countBase: "/store/base", countSnapshot });
+  assert.deepEqual(result.steps, { tooling: "PASS", "native-counts": "FAIL" }, f.lines.join("\n"));
+  const launches = f.launches.filter(call => call.kind === "run");
+  assert.deepEqual(launches.map(call => call.request!.command.slice(2)), [
+    ["--environment-ready", commit],
+    ["--environment-ready", "--count-probe", join(f.controller, "tooling/bench/native-counts.ts"), countSnapshot, commit],
+  ]);
+  assert.deepEqual(launches.map(call => call.request!.owned.NTS_GATE_STEPS), steps);
+  assert.equal(launches[1]!.request!.command[1], join(f.controller, "tooling/gate/pinned.sh"));
+  const state = emptyState();
+  state.probes.push({ step: "tooling", run: result.run, key: "mixed", verdict: "green", at: "2026-11-06T12:00:00Z" });
+  const retained = dirname(result.run);
+  assert.deepEqual([...controllerRunReferences(state, f.paths.runs).keys()], [basename(retained)]);
+  assert.equal(dirname(launches[0]!.request!.run), retained);
+  assert.equal(launches[1]!.request!.run, retained);
+  for (const [file, text] of [["tooling.log", "tooling\n"], ["native-counts.log", "native-counts\n"], [TOOLING_RAW_LOG, "raw failure evidence\n"]]) {
+    const path = resolve(result.run, readlinkSync(join(result.run, file!)));
+    assert.ok(path.startsWith(retained + "/"));
+    assert.equal(readFileSync(path, "utf8"), text);
+  }
+  for (const call of launches) assert.ok(existsSync(join(call.request!.run, "summary.json")));
 });
 
 test('the real pinned wrapper preserves the tree lock across candidate environment creation and consumes its handoff',t=>{

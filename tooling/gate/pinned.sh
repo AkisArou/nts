@@ -69,17 +69,27 @@ fi
 # own copies (missing node_modules, a dangling submodule link) gated three steps
 # red for nothing the change did.
 root=$(dirname -- "$(git --no-optional-locks -C "$(dirname -- "$0")" rev-parse --path-format=absolute --git-common-dir)")
-count_seed=
-if [ "${1:-}" = --count-seed ]; then
-  count_seed=1
-  shift
-fi
+count_mode=
+count_command=
+count_snapshot=
+case "${1:-}" in
+  --count-seed) count_mode=$1; shift ;;
+  --count-probe)
+    count_mode=$1
+    count_command=${2:?gate: --count-probe needs the controller count command}
+    count_snapshot=${3:?gate: --count-probe needs the verified snapshot digest}
+    shift 3 ;;
+esac
 commit=${1:-HEAD}
 # The rest are passed to all.sh (step names); the commit is not one.
 [ $# -gt 0 ] && shift
-if [ -n "$count_seed" ]; then
-  if [ "$#" -ne 0 ] || [ "${NTS_GATE_STEPS:-}" != native-counts ] || [ "${NTS_COUNT_BASE:-}" != seed ]; then
+if [ -n "$count_mode" ]; then
+  if [ "$count_mode" = --count-seed ] && { [ "$#" -ne 0 ] || [ "${NTS_GATE_STEPS:-}" != native-counts ] || [ "${NTS_COUNT_BASE:-}" != seed ]; }; then
     echo 'gate: --count-seed needs the measured commit and a native-counts seed request' >&2
+    exit 2
+  fi
+  if [ "$count_mode" = --count-probe ] && { [ "$#" -ne 0 ] || [ "${NTS_GATE_STEPS:-}" != native-counts ] || [ -z "${NTS_COUNT_BASE:-}" ] || [ "$NTS_COUNT_BASE" = seed ]; }; then
+    echo 'gate: --count-probe needs the measured commit and a native-counts comparison base' >&2
     exit 2
   fi
   commit=$(git --no-optional-locks -C "$pinned_launcher" rev-parse --verify "$commit^{commit}")
@@ -162,9 +172,9 @@ prepare_compiler() {
     CARGO_TARGET_DIR="$target" node "$pinned_launcher/tooling/gate/admit.ts" --key pinned-build --what "pinned compiler preparation $sha" -- "$@"
   fi
 }
-# A seed measures verified as a baseline under the controller's recipe.
-# Candidates otherwise own their preparation recipe and selected doctest graph.
-if [ -n "$count_seed" ]; then
+# Seeds and count probes build the measured sources with the controller's
+# release recipe. Other steps use the candidate's preparation recipe.
+if [ -n "$count_mode" ]; then
   prepare_compiler node "$pinned_launcher/tooling/gate/build.ts" --profile release --gate
 elif [ -f "$tree/tooling/gate/build.ts" ]; then
   prepare_compiler node "$tree/tooling/gate/build.ts" --profile release --gate "$@"
@@ -172,8 +182,10 @@ else
   prepare_compiler node "$pinned_launcher/tooling/gate/cargo.ts" build --release -q
 fi
 export NTS_CHECKERS=1 NTS_BIN="$target/release/nts" NTS_SUITE_BIN="$target/release/nts-suite" CARGO_TARGET_DIR="$target"
-if [ -n "$count_seed" ]; then
-  node "$pinned_launcher/tooling/gate/run.mjs" --count-seed "$commit"
+if [ "$count_mode" = --count-probe ]; then
+  node "$pinned_launcher/tooling/gate/run.mjs" "$count_mode" "$count_command" "$count_snapshot" "$commit"
+elif [ "$count_mode" = --count-seed ]; then
+  node "$pinned_launcher/tooling/gate/run.mjs" "$count_mode" "$commit"
 else
   sh tooling/gate/all.sh "$@"
 fi

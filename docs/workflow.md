@@ -812,7 +812,9 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   A count binary not built from the measured commit's sources is refused.
 - **The base rule.** The controller declares `NTS_COUNT_PROTOCOL=1` and names
   the step's base in `NTS_COUNT_BASE`. The core and every culprit probe use
-  verified's snapshot, and cached probe verdicts are keyed by that verified.
+  verified's snapshot. Cached and resumed count probes bind the digest of
+  the two backend snapshots and verdict they read, along with the pinned
+  controller revision. A different digest at execution holds the probe.
   A base whose files name another revision, or whose rows were measured off its history,
   is refused. Verified with no usable snapshot (never accepted, lost or
   unreadable) is measured again first, explicitly seeded, never compared
@@ -823,6 +825,18 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   and executable digests. The verified checkout supplies the count step,
   which checks the count binary's embedded source identity against that
   revision. A core uses the candidate's preparation recipe and runner.
+  Culprit count probes use the pinned controller's count driver, bands and
+  comparison against the candidate's compiler, runtime and benchmark
+  sources. The count driver identity includes the controller's actual driver
+  blob and the candidate's linked benchmark harness. An incompatible driver
+  holds the probe with both identities. An older harness has a private Node
+  launcher that redirects only its exact count-driver command. Its benchmark
+  root, working directory and other Node calls use the candidate checkout.
+  The report records both driver blobs, the launcher digest and its redirect
+  count. A reported native count requires evidence of its redirect. Other
+  culprit steps use the candidate's runner, including tooling tests that
+  exercise its landing selection rules. A mixed probe keeps both runs
+  together so their evidence follows the retained verdict.
   Every release workspace build includes `nts-bench`, including the nightly
   benchmark preparation. The gate leases it beside `nts` and records its
   digest as a bundle member. Before anything is verified, the first core

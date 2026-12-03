@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, renameSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { testScratch } from "../gate/test-scratch.ts";
@@ -10,8 +10,10 @@ import { gitArguments } from "../gate/git-arguments/main.ts";
 import { completedStep, ToolingInstrumentError } from "../gate/step-result.ts";
 import { acceptsLegacyNativeCountsSkip, LEGACY_NATIVE_COUNTS_SKIP } from "../gate/verdict-policy.ts";
 import { spawnTest } from "../gate/test-wait.ts";
+import { scratchRepo } from "../landing/scratch-repo.ts";
+import { COUNT_DRIVER_ENTRY, countProbeLauncher } from "./count-probe-launcher.ts";
 import { COUNT_BACKENDS, writeSnapshots, type CountSnapshot } from "../records/native-counts.ts";
-import { COUNT_DRIVER_REPLAY_COMPATIBILITY, chosenBase, comparisonLines, compatibleCountDriverTree, countReplayRequests, readBands, readBase, rowObservations } from "./native-counts.ts";
+import { COUNT_DRIVER_REPLAY_COMPATIBILITY, chosenBase, comparisonLines, compatibleCountDriverTree, countDriverIdentity, countReplayRequests, countRow, readBands, readBase, requireProbeDriver, rowObservations } from "./native-counts.ts";
 
 const DIGEST = "d".repeat(64);
 const header = (digest = DIGEST) => JSON.stringify({ version: 1, status: "header", source_digest: digest });
@@ -38,12 +40,79 @@ test("replay requests only the comparable case and backend cells", () => {
     rows: backend === "c" ? [cell(event, 60167), cell(other, 89, { source: "d".repeat(64) })] : [cell(event, 63107)],
   }]));
   const identities = new Map([[event, identity], [other, identity], [fresh, identity]]);
+  requireProbeDriver(snapshots, identities, driver);
+  const foreign = "e".repeat(64);
+  assert.throws(() => requireProbeDriver(snapshots, identities, foreign), new RegExp(`probe driver ${foreign} differs from accepted base driver ${driver}`));
+  const changedSource = new Map([[event, { source: "f".repeat(64), driver: foreign }]]);
+  assert.throws(() => requireProbeDriver(snapshots, changedSource, foreign), new RegExp(`probe driver ${foreign} differs from accepted base driver ${driver}`));
   assert.deepEqual([...countReplayRequests(identities, snapshots)], [[event, '{"event-state.nts":60167,"event-state.ntsllvm":63107}']]);
   assert.deepEqual([...countReplayRequests(identities)], []);
   snapshots.get("c")!.rows.push(cell(event, 2));
   assert.throws(() => countReplayRequests(identities, snapshots), /duplicate replay for benchmarks\/cases\/event-state \(nts C\)/);
   snapshots.get("c")!.rows = [cell(event, 1.5)];
   assert.throws(() => countReplayRequests(identities, snapshots), /benchmarks\/cases\/event-state \(nts C\) repetitions must be a whole number/);
+});
+
+test("the historical adapter redirects only its exact executable entry and keeps the candidate's root and imports", async t => {
+  const repo = scratchRepo(t, "native-counts-launcher");
+  const env = { ...repo.env, PATH: dirname(process.execPath) + ":" + repo.env.PATH };
+  repo.commit({
+    [COUNT_DRIVER_ENTRY]: 'export const countDriver = "candidate";\n',
+    "tooling/bench/host-columns.ts": `import { countDriver } from "./count-driver.ts";
+process.stdout.write(JSON.stringify({ countDriver, cwd: process.cwd(), path: process.env.PATH }) + "\\n");
+`,
+  }, "historical bench tooling");
+  const candidateBlob = repo.git(["rev-parse", `HEAD:${COUNT_DRIVER_ENTRY}`]);
+  const driver = join(repo.dir, "controller-driver.mjs");
+  writeFileSync(driver, `process.stdout.write(JSON.stringify({ args: process.argv.slice(1), cwd: process.cwd(), path: process.env.PATH }) + "\\n");
+`);
+  const launcher = countProbeLauncher(repo.root, candidateBlob, driver, env, repo.dir);
+  const path = "benchmarks/cases/event-state", bench = join(repo.dir, "bench");
+  const makeBench = (command: string) => writeFileSync(bench, `#!/bin/sh
+set -eu
+[ "$2" = "$PWD" ] && [ "$3" = --count ]
+node "$PWD/tooling/bench/host-columns.ts"
+${command}
+printf '%s\\n' '${header()}' '{"row":"event-state","status":"counted","cells":{"nts C":{"instructions":12,"reps":1},"nts LLVM":{"absent":"test arm"}}}' > "$7"
+`, { mode: 0o700 });
+  try {
+    const count = (arm: string) => countRow(bench, path, join(repo.dir, arm), DIGEST, env, () => 0, undefined, "", { root: repo.root, launcher });
+    makeBench('node "$PWD/tooling/bench/count-driver.ts" 0 "$5/count/native" -- "$5/event-state.nts"');
+    assert.equal((await count("direct")).observations.get("c")?.kind, "counted");
+    const row = JSON.parse(readFileSync(join(repo.dir, "direct/rows/event-state.log"), "utf8"));
+    const build = join(repo.dir, "direct/build/event-state");
+    assert.deepEqual(JSON.parse(row.output[0]), { countDriver: "candidate", cwd: repo.root, path: env.PATH });
+    assert.deepEqual(JSON.parse(row.output[1]), {
+      args: [driver, "0", join(build, "count/native"), "--", join(build, "event-state.nts")], cwd: repo.root, path: env.PATH,
+    });
+    assert.equal(launcher.redirects(), 1);
+    for (const [arm, command] of [
+      ["alias", 'node "$PWD/tooling/bench/./count-driver.ts" 0 "$5/count/native" -- "$5/event-state.nts"'],
+      ["omitted", ""],
+    ]) {
+      makeBench(command!);
+      await assert.rejects(count(arm!), /count without a controller driver redirect/);
+    }
+    assert.equal(repo.git(["status", "--porcelain"]), "");
+    const entry = join(repo.root, COUNT_DRIVER_ENTRY), redirect = launcher.row();
+    writeFileSync(entry, "export const countDriver = 'different';\n");
+    const mismatch = spawnTest("node", [entry, "0", build, "--", "event-state.nts"],
+      { cwd: repo.root, env: { ...env, ...redirect.env }, encoding: "utf8" });
+    assert.equal(mismatch.status, 3);
+    assert.ok(mismatch.stderr.includes(entry) && mismatch.stderr.includes(`expected ${candidateBlob}`));
+    assert.deepEqual(redirect.redirected(), []);
+  } finally { launcher.close(); }
+  assert.ok(readdirSync(repo.dir).every(name => !name.startsWith("nts-count-probe-")));
+});
+
+test("a probe's driver identity uses the actual controller blob and the candidate harness", t => {
+  const repo = scratchRepo(t, "native-counts-driver");
+  const candidate = repo.commit({ [COUNT_DRIVER_ENTRY]: "candidate\n", "benchmarks/common/main.cpp": "adapter\n" }, "candidate");
+  const controller = repo.commit({ [COUNT_DRIVER_ENTRY]: "controller\n" }, "controller");
+  const tools = { clang: "clang", perf: "perf" };
+  const blob = repo.git(["rev-parse", `${controller}:${COUNT_DRIVER_ENTRY}`]);
+  assert.equal(countDriverIdentity(repo.root, candidate, tools, blob), countDriverIdentity(repo.root, controller, tools));
+  assert.notEqual(countDriverIdentity(repo.root, candidate, tools, blob), countDriverIdentity(repo.root, candidate, tools));
 });
 
 test("a row's structured counts become one observation per backend", () => {
@@ -120,6 +189,11 @@ test("a base that names another revision, or holds a row measured off its histor
     { version: 1, revision, base: null, verdict: "pass", backends: [], walls: { "benchmarks/cases/fib": 7 } });
   // A row measured at an ancestor of the base is its history.
   assert.deepEqual(readBase(write(two, one), root).walls, { "benchmarks/cases/fib": 7 });
+  const expected = readBase(join(store, two), root).fingerprint;
+  write(two, two);
+  const replacement = readBase(join(store, two), root).fingerprint;
+  assert.notEqual(expected, replacement);
+  assert.throws(() => readBase(join(store, two), root, expected), new RegExp(`snapshot digest ${replacement}, expected ${expected}`));
   // A row measured at a descendant is not.
   assert.throws(() => readBase(write(one, two), root), /holds a row measured at .* which is not in its history/);
   // A snapshot whose name and contents disagree is a stale-commit base.

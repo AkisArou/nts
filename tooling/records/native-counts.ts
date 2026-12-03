@@ -16,8 +16,8 @@
 // commit: the baseline moves only when a count drops past its band, so rises
 // inside the band cannot accumulate across revisions.
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { durableBytes, durableRecord } from "../gate/durable-record.ts";
 import { parseLineRecord, serializeLineRecord, type LineRecordFormat } from "../census/line-record.ts";
@@ -259,20 +259,30 @@ export function verdictOf(comparisons: readonly CountComparison[]): CountVerdict
 }
 
 /** Read and check an accepted snapshot directory: both backends, at the revision its name says. */
-export function readSnapshots(directory: string): { revision: string; snapshots: Map<CountBackend, CountSnapshot>; verdict: CountVerdict | null } {
+export function readSnapshots(directory: string) {
   const revision = hex(basename(directory), 40, `snapshot directory ${directory}'s name`);
+  const before = statSync(directory, { bigint: true, throwIfNoEntry: false });
+  const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+  const contents: (string | null)[] = [];
   const snapshots = new Map<CountBackend, CountSnapshot>();
   for (const backend of COUNT_BACKENDS) {
     const file = join(directory, `${backend}.tsv`);
     assert.ok(existsSync(file), `native counts: ${file} is missing`);
-    const snapshot = parseCountSnapshot(readFileSync(file, "utf8"));
+    const bytes = readFileSync(file);
+    contents.push(hash(bytes));
+    const snapshot = parseCountSnapshot(bytes.toString("utf8"));
     assert.equal(snapshot.metadata.backend, backend, `native counts: ${file} holds ${snapshot.metadata.backend}'s rows`);
     assert.equal(snapshot.metadata.revision, revision, `native counts: ${file} was accepted at ${snapshot.metadata.revision.slice(0, 12)}, not ${revision.slice(0, 12)}`);
     snapshots.set(backend, snapshot);
   }
   const file = join(directory, "verdict.json");
-  const verdict = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) as CountVerdict : null;
-  return { revision, snapshots, verdict };
+  const bytes = existsSync(file) ? readFileSync(file) : null;
+  contents.push(bytes === null ? null : hash(bytes));
+  const after = statSync(directory, { bigint: true });
+  assert.ok(before?.dev === after.dev && before.ino === after.ino, `native counts: snapshot ${directory} changed while being read`);
+  const verdict = bytes === null ? null : JSON.parse(bytes.toString("utf8")) as CountVerdict;
+  const fingerprint = hash(Buffer.from(JSON.stringify(contents)));
+  return { revision, snapshots, verdict, fingerprint };
 }
 
 const syncDirectory = (path: string) => { const fd = openSync(path, "r"); try { fsyncSync(fd); } finally { closeSync(fd); } };

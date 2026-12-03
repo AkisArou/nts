@@ -92,11 +92,11 @@ import { look, newJob, start, startAgain, systemdUnits, writeOutcome, type Outco
 import { admitController, CONTROLLER_FAILURES, countWithController, prepareMeasurementCode, readControllerSelection, runSupervisor, type ControllerSelection } from "./controller.ts";
 import { pruneNodeCompileCache, type NodeCacheRetention } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountResult, type Removable, type Stoppable } from "./count.ts";
-import { aim, reachesAny, searchAsync, type Measure, type Probe, type Reach } from "./culprit.ts";
+import { aim, countProbeKey, reachesAny, searchAsync, type Measure, type Probe, type Reach } from "./culprit.ts";
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {owedReach} from '../landing/selection.ts';
 import { composeReverts, firstParents, Git, revertedBy, revertsIn } from "./git.ts";
-import { FULL_CHECK_RANK, measurementResult, measurementUnit, newMeasurement, pinnedGate, readFailureIdentities, RUN_LIFECYCLE_FLOOR_S,
+import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, measurementResult, measurementUnit, newMeasurement, pinnedGate, readFailureIdentities, RUN_LIFECYCLE_FLOOR_S,
   TOOLING_RAW_LOG, type Gate, type Measurement, type MeasurementRequest } from "./measure.ts";
 import { measuring, readMeasurementProgress, type MeasurementProgress } from "./measure-command.ts";
 import { describeDiskWait } from "../gate/disk-capacity.ts";
@@ -113,6 +113,7 @@ import { DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wid
 import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchRun, type CountRecord, type Culprit, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type State } from "./state.ts";
 import { BENCH_UNIT, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
 import { acceptCounts, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
+import { readSnapshots } from "../records/native-counts.ts";
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
 const HELD_RETRY_MS = HOUR / 2;
@@ -182,7 +183,7 @@ export async function cycle(fx: Effects): Promise<Part | "records" | "benchmarks
         await finishPart(fx, state, active.owner, active.request.steps, active.job.at, m, active.request.options.countBase);
         return active.owner;
       }
-      finishProbe(fx, state, active.owner, active.request.steps, active.request.options.tooling, active.request.options.countBase, m);
+      finishProbe(fx, state, active.owner, active.request.steps, active.request.options, m);
     }
     await followCulpritAction(fx, state);
     beforeRun(fx);
@@ -988,19 +989,27 @@ function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: string)
   const occurrences = new Map<string, number>();
   return async (base, reverts, steps, fresh) => {
     if(part==="wide")beforeWideMeasurement(fx,state);
+    const result = (verdict: Probe["verdict"], run: string, failed: string[] = [], reason?: string): Probe =>
+      ({ base, reverts, steps, verdict, failed, run, ...(reason ? { reason } : {}) });
     // A count's verdict belongs to its own verified snapshot.
-    const verified = part === "core" && steps.includes(NATIVE_COUNTS) ? fx.git.commit("refs/heads/verified") : null;
+    const counts = steps.includes(NATIVE_COUNTS);
+    const verified = counts ? fx.git.commit("refs/heads/verified") : null;
     const countBase = verified ? snapshotOf(fx.layout, verified) : undefined;
+    const countController = counts ? fx.measurement?.code() ?? fx.git.commit("HEAD") ?? undefined : undefined;
+    let countProbe: Pick<MeasurementRequest["options"], "countBase" | "countController" | "countSnapshot"> = {};
+    if (counts) {
+      if (!countBase || !countController) return result("skip", "", [], "native-counts: no verified snapshot or pinned controller for the probe");
+      try { countProbe = { countBase, countController, countSnapshot: readSnapshots(countBase).fingerprint }; }
+      catch (error) { return result("skip", "", [], `native-counts: comparison base ${countBase} cannot be read: ${message(error)}`); }
+    }
     // A fresh proof is reusable only at the same call in this interrupted
     // search. A later fresh measurement on the same line still runs again.
-    const key = JSON.stringify([base, reverts, steps, fresh, countBase]);
+    const key = JSON.stringify([base, reverts, steps, fresh, counts ? countProbeKey(countController, countProbe.countSnapshot) : null]);
     const occurrence = (occurrences.get(key) ?? 0) + 1;
     occurrences.set(key, occurrence);
     const slot = `${key}:${occurrence}`;
     const resumed = state.searching?.probes[slot];
     if (resumed) return resumed;
-    const result = (verdict: Probe["verdict"], run: string, failed: string[] = [], reason?: string): Probe =>
-      ({ base, reverts, steps, verdict, failed, run, ...(reason ? { reason } : {}) });
     // The clean line: every culprit the search takes out, reverted on top.
     // One whose revert does not apply blocks it, and nothing is measured:
     // measuring with that culprit left in named one innocent commit after
@@ -1019,7 +1028,7 @@ function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: string)
     const owner = { slot, base, reverts, steps, ...(named ? { names: [...named] } : {}) };
     if (!fresh) {
       const cached = steps.map(step => step === "tooling" && files && !files.length ? { verdict: "green" as const, run: "", step }
-        : state.probes.find(p => p.key === probeCacheKey(base, reverts, step, files, countBase) && p.step === step));
+        : state.probes.find(p => p.key === probeCacheKey(base, reverts, step, { tooling: files, ...countProbe }) && p.step === step));
       if (cached.every(Boolean)) {
         const failed = steps.filter((_, k) => cached[k]!.verdict === "red");
         return { base, reverts, steps, verdict: failed.length ? "red" : "green", failed, run: cached.find(p => p!.run)?.run ?? "",
@@ -1032,26 +1041,28 @@ function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: string)
     // A step the commit does not have is not red there: a step added red is
     // found at the commit that added it. So is a red tooling file the line
     // has under no name, which a later commit added.
-    const present = steps.filter(step => all.includes(step) && !(step === "tooling" && files && !files.length));
+    const present = steps.filter(step => (all.includes(step) || step === NATIVE_COUNTS) && !(step === "tooling" && files && !files.length));
     if (!present.length) return result("green", "", []);
     // A probe outranks agents' work, below a landing (ranks.ts): the search
     // exists to restore verified, which records, benchmarks and every later
     // search wait on. The rank is this run's alone and ends with it.
     beforeRun(fx);
     if(part==="wide")beforeWideMeasurement(fx,state);
+    const options = { reuseLanding: part === "core" && !fresh, rank: CULPRIT_SEARCH_RANK,
+      ...(files?.length ? { tooling: files } : {}), ...countProbe,
+      ...(reverts.length && present.includes("gate-inputs") ? { censusReverts: reverts } : {}) };
     const m = await measureGate(fx, state, owner, fx.now().toISOString(), { commit, steps: present, label: `${part}-probe`,
-      lastGreen: state[part].last_green, options: { reuseLanding: part === "core" && !fresh, rank: CULPRIT_SEARCH_RANK,
-        ...(files?.length ? { tooling: files } : {}), ...(countBase ? { countBase } : {}),
-        ...(reverts.length && present.includes("gate-inputs") ? { censusReverts: reverts } : {}) } });
-    return finishProbe(fx, state, owner, present, files, countBase, m);
+      lastGreen: state[part].last_green, options });
+    return finishProbe(fx, state, owner, present, options, m);
   };
 }
 
 /** A cached probe verdict's key: a count's is also keyed by the snapshot it compared with. */
-function probeCacheKey(base: string, reverts: string[], step: string, files: readonly string[] | undefined, countBase: string | undefined): string {
+function probeCacheKey(base: string, reverts: string[], step: string,
+  { tooling: files, countSnapshot, countController }: Pick<MeasurementRequest["options"], "tooling" | "countSnapshot" | "countController">): string {
   const composition = probeKey(base, reverts);
   return step === "tooling" && files ? `${composition} tooling:${files.join(",")}`
-    : step === NATIVE_COUNTS && countBase ? `${composition} counts:${countBase}` : composition;
+    : step === NATIVE_COUNTS ? `${composition} counts:${countProbeKey(countController, countSnapshot)}` : composition;
 }
 
 function probeFailures(owner: ProbeMeasurement, failures: Probe["failures"]): Probe["failures"] {
@@ -1061,11 +1072,11 @@ function probeFailures(owner: ProbeMeasurement, failures: Probe["failures"]): Pr
   return { ...failures, tooling: [...new Set(failures.tooling.map(file => redNames.get(file) ?? file))].sort() };
 }
 
-function finishProbe(fx: Effects, state: State, owner: ProbeMeasurement, present: readonly string[], files: readonly string[] | undefined, countBase: string | undefined, m: Measurement): Probe {
+function finishProbe(fx: Effects, state: State, owner: ProbeMeasurement, present: readonly string[], options: MeasurementRequest["options"], m: Measurement): Probe {
   const { base, reverts, steps, slot } = owner;
   const at = fx.now().toISOString();
   for (const step of present) {
-    const key = probeCacheKey(base, reverts, step, files, countBase);
+    const key = probeCacheKey(base, reverts, step, options);
     // Imported observations are revalidated against the candidate's contract
     // on the next search, so they cannot become unqualified cached probes.
     const reused = m.reused?.includes(step);
@@ -2167,8 +2178,11 @@ export function liveMeasurement(runs: string, commit: string | undefined, active
   try { names = readdirSync(runs); } catch { return null; }
   let found: { run: string; progress: MeasurementProgress } | null = null;
   for (const name of names.filter(name => name.includes(`-${commit.slice(0, 12)}-`))) {
-    const run = join(runs, name), progress = readMeasurementProgress(run);
-    if (progress && active(progress) && (!found || progress.updated_at > found.progress.updated_at)) found = { run, progress };
+    const root = join(runs, name);
+    for (const run of [root, join(root, MIXED_PROBE_CANDIDATE)]) {
+      const progress = readMeasurementProgress(run);
+      if (progress && active(progress) && (!found || progress.updated_at > found.progress.updated_at)) found = { run, progress };
+    }
   }
   return found;
 }

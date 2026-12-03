@@ -24,14 +24,14 @@ const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(opti
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
 import type { Applier, Recorder } from "./records.ts";
 import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, countOnce, cycle, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
-import {reachesAny} from "./culprit.ts";
+import {countProbeKey,reachesAny} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
 import {CommandLifetime} from "../differential/command-entry/main.ts";
 import type {CandidateCommand} from "../landing/candidate-environment.ts";
 import {DELTA_FILE, serializeDelta} from "../records/delta.ts";
 import {refreshLine} from "../records/pending.ts";
 import {reopenIssue, type Gh} from "./revert.ts";
-import {emptyState, readCount, readState, writeState, newTask, type CountRecord, type Part} from "./state.ts";
+import {emptyState, probeKey, readCount, readState, writeState, newTask, type CountRecord, type Part} from "./state.ts";
 import {BENCH_UNIT, lowPriority, recordsUnitName} from "./unit.ts";
 import {GateResource} from "../gate/gate-resource.ts";
 import {collectFullGateCensus, FULL_GATE_RECORD, fullGateProblems, parseFullGateRecord} from "../gate/full-gate-census.ts";
@@ -58,7 +58,7 @@ import { layout as fullCheckLayout } from "./layout.ts";
 import { OOM_SCORE, rankOfSlice, readOomScore } from "../gate/ranks.ts";
 import { readMeasurementProgress } from "./measure-command.ts";
 import {snapshotOf} from './counts.ts';
-import {readSnapshots,storedRevisions} from '../records/native-counts.ts';
+import {COUNT_BACKENDS,readSnapshots,storedRevisions,writeSnapshots} from '../records/native-counts.ts';
 
 type Harness = Effects & {
   lines: string[]; queue: StubQueue; submitted: StubQueue["submitted"]; withdrawn: string[]; told: { n: number; comment: string }[]; units: StubUnits;
@@ -3725,7 +3725,13 @@ test("native counts: a red count reds the core, accepts nothing, and every probe
   const good = repo.commit({ "src.txt": "good\n" }, "good");
   await cycle(fx);
   const bad = repo.commit({ "RED/native-counts": "rose\n" }, "a count rises\n\nFixes #9");
-  repo.commit({ "x.txt": "x\n" }, "harmless");
+  const controller = repo.commit({ "x.txt": "x\n" }, "harmless");
+  const old = readState(repo.layout.state);
+  const base = snapshotOf(repo.layout, good);
+  const fingerprint = readSnapshots(base).fingerprint;
+  old.probes.push({ key: `${probeKey(bad, [])} counts:${base}`, step: "native-counts", verdict: "green",
+    run: "old-instrument", at: fx.now().toISOString() });
+  writeState(repo.layout.state, old);
   await cycle(fx);
   const state = readState(repo.layout.state);
   assert.equal(state.core.last_run?.verdict, "red");
@@ -3735,6 +3741,44 @@ test("native counts: a red count reds the core, accepts nothing, and every probe
   assert.deepEqual(state.culprits.map(c => c.commit), [bad]);
   const probes = gate.measured.filter(m => m.label === "core-probe");
   assert.ok(probes.length > 0);
-  assert.deepEqual([...new Set(probes.map(m => m.countBase))], [snapshotOf(repo.layout, good)]);
-  assert.ok(state.probes.filter(p => p.step === "native-counts").every(p => p.key.endsWith(` counts:${snapshotOf(repo.layout, good)}`)), JSON.stringify(state.probes));
+  assert.ok(probes.some(m => m.commit === bad), "the old cached green is not evidence");
+  assert.deepEqual([...new Set(probes.map(m => m.countBase))], [base]);
+  assert.deepEqual([...new Set(probes.map(m => m.countController))], [controller]);
+  assert.ok(state.probes.filter(p => p.step === "native-counts" && p.run !== "old-instrument")
+    .every(p => p.key.endsWith(` counts:${countProbeKey(controller, fingerprint)}`)), JSON.stringify(state.probes));
+});
+
+test("replacing a verified snapshot invalidates disk and interrupted-search probes at the same revision", async t => {
+  const repo = repository(t), gate = fakeGate(repo, { all: ["build", "native-counts"], wide: [] });
+  const fx = harness(repo, gate);
+  const good = repo.commit({ "src.txt": "good\n" }, "good");
+  await cycle(fx);
+  const bad = repo.commit({ "RED/native-counts": "rose\n" }, "a count rises\n\nFixes #9");
+  const controller = repo.commit({ "x.txt": "same controller\n" }, "tip");
+  const base = snapshotOf(repo.layout, good);
+  const seed = (reps: number) => writeSnapshots(repo.layout.counts, COUNT_BACKENDS.map(backend => ({
+    metadata: { version: 1, backend, revision: good },
+    rows: [{ path: "benchmarks/cases/event-state", value: { source: "a".repeat(64), driver: "b".repeat(64),
+      commit: good, instructions: 10 * reps, reps } }],
+  })), { version: 1, revision: good, base: null, verdict: "pass", backends: [], walls: {} });
+  assert.equal(seed(3), base);
+  const old = readSnapshots(base).fingerprint;
+  const recorded = gate.run(controller, ["native-counts"], "core");
+  const state = readState(repo.layout.state);
+  const steps = ["native-counts"], at = fx.now().toISOString();
+  state.core.last_run = { commit: controller, run: recorded.run, verdict: "red", failed: steps, at };
+  state.probes.push({ key: `${probeKey(bad, [])} counts:${countProbeKey(controller, old)}`, step: "native-counts",
+    verdict: "green", run: "pre-reseed-cache", at });
+  const oldSlot = JSON.stringify([controller, [], steps, true, countProbeKey(controller, old)]) + ":1";
+  state.searching = { part: "core", commit: controller, run: recorded.run, start: controller,
+    probes: { [oldSlot]: { base: controller, reverts: [], steps, verdict: "green", failed: [], run: "pre-reseed-resume" } } };
+  writeState(repo.layout.state, state);
+  assert.equal(seed(7), base);
+  assert.notEqual(readSnapshots(base).fingerprint, old);
+
+  assert.equal(await cycle(fx), "core");
+  const probes = gate.measured.filter(m => m.label === "core-probe");
+  assert.ok(probes.some(m => m.commit === controller), "the interrupted-search proof is measured again");
+  assert.ok(probes.some(m => m.commit === bad), "the old disk cache verdict is measured again");
+  assert.deepEqual(readState(repo.layout.state).culprits.map(c => c.commit), [bad]);
 });
