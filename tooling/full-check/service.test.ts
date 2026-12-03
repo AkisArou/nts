@@ -380,8 +380,9 @@ for (const mode of ["ordinary", "fresh", "held parent"] as const) test(`an inter
     { commit: culprit, steps, reuseLanding: false }, { commit: parent, steps, reuseLanding: false },
   ]);
   assert.ok(parentState);
+  assert.equal(parentState.version, 3);
   assert.equal(parentState.searching?.probes[slot]?.verdict, ordinary ? "green" : "red");
-  assert.deepEqual(parentState.searching?.supersededProbes, [interrupted]);
+  assert.deepEqual(Object.values(parentState.searching?.probes ?? {}).filter(probe => probe.run === interrupted.run), [interrupted]);
   assert.equal(controllerRunReferences(parentState, repo.layout.runs).get(basename(interrupted.run)), "controller's active culprit probe");
   const finished = readState(repo.layout.state);
   if (mode === "held parent") {

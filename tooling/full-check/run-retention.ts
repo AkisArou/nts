@@ -7,7 +7,7 @@ import {liveReclaimOwnership} from '../gate/disk-reclamation.ts';
 import {hostObservations} from '../gate/host-observations.ts';
 import {fullCheckRunCitations,readFullCheckRunCitations} from './keep.ts';
 import type {OpenIssueText} from './open-issues.ts';
-import {PARTS,heldCulpritSearch,readState,searchProbeReceipts,type Layout,type State} from './state.ts';
+import {PARTS,heldCulpritSearch,readState,type Layout,type State} from './state.ts';
 
 export type RunCitations = {
   records: readonly RegExp[];
@@ -43,7 +43,7 @@ export function controllerRunReferences(state: State, runs: string): Map<string,
   for(const probe of state.probes)keep(probe.run,'controller\'s cached culprit probe');
   if(state.searching){
     keep(state.searching.run,'controller\'s active culprit search');
-    for(const probe of searchProbeReceipts(state.searching))keep(probe.run,'controller\'s active culprit probe');
+    for(const probe of Object.values(state.searching.probes))keep(probe.run,'controller\'s active culprit probe');
   }
   keep(state.measurement?.job.outcome,'controller\'s active measurement');
   keep(state.measurement?.request.lastGreen?.run,'controller\'s measurement baseline');

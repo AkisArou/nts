@@ -113,7 +113,7 @@ import { ghIn, issueComment, makeRevert, reopenIssue, standDownComment, standDow
 import { issuesNamed } from "../tasks/links.ts";
 import { benchWithLock, FULL_MD, measureJob, publishAt, publishRecord, slowerRows, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
 import { DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, type Schedule } from "./schedule.ts";
-import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, searchProbeReceipts, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CountRecord, type Culprit, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type State } from "./state.ts";
+import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CountRecord, type Culprit, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type State } from "./state.ts";
 import { BENCH_UNIT, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
 import { acceptCounts, countApprovalFault, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
 import { COUNT_BACKENDS, absorbedCountApprovals, checkCountAcceptances, countApprovalKey, readCountAcceptancesAt, readSnapshots } from "../records/native-counts.ts";
@@ -648,7 +648,7 @@ async function findCulprit(fx: Effects, state: State, part: Part, red: RunRecord
 
 function recordCulpritSearch(fx: Effects, state: State, red: RunRecord, result: string, runs: string[] = []): void {
   const probeRuns = result.startsWith('held') ? [...new Set([
-    ...(red.search?.probe_runs ?? []), ...[...searchProbeReceipts(state.searching).map(probe => probe.run), ...runs].filter(Boolean),
+    ...(red.search?.probe_runs ?? []), ...[...Object.values(state.searching?.probes ?? {}).map(probe => probe.run), ...runs].filter(Boolean),
   ])] : [];
   red.search = { result, at: fx.now().toISOString(), ...(probeRuns.length ? {probe_runs:probeRuns} : {}) };
   delete state.searching;
@@ -1294,7 +1294,9 @@ function finishProbe(fx: Effects, state: State, owner: ProbeOwner, present: read
     // and let findCulprit pin and measure the new tip.
     if (search) {
       const previous = search.probes[slot];
-      if (previous?.run && previous.run !== result.run) (search.supersededProbes ??= []).push(previous);
+      // Older version-3 readers retain runs by enumerating this map. The run
+      // key keeps the replaced receipt visible without occupying a replay slot.
+      if (previous?.run && previous.run !== result.run) search.probes[`run:${previous.run}`] = previous;
       search.probes[slot] = result;
     }
     writeState(fx.layout.state, state);
