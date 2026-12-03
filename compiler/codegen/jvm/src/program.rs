@@ -286,7 +286,8 @@ impl<'a> JvmProgram<'a> {
         };
         facts.bases = crate::hierarchy::Bases::new(&facts);
         facts.fields = crate::hierarchy::Fields::new(&facts);
-        facts.array_fields = facts.array_field_storage();
+        facts.array_fields =
+            facts.array_field_storage(|layout, field| facts.arrays.field(layout, field));
         facts.positional = facts.positional_accesses();
         facts.declared = facts.declared_ancestry();
         facts.settle_faces();
@@ -681,12 +682,15 @@ impl<'a> JvmProgram<'a> {
             .unwrap_or_default()
     }
 
-    fn array_field_storage(&self) -> FxHashMap<(usize, usize), ArrayGrowth> {
+    fn array_field_storage(
+        &self,
+        growth: impl Fn(usize, usize) -> Option<ArrayGrowth>,
+    ) -> FxHashMap<(usize, usize), ArrayGrowth> {
         let mut fields = FxHashMap::default();
         for (index, layout) in self.program.layouts.iter().enumerate() {
             for (at, field) in layout.fields.iter().enumerate() {
                 if matches!(field.ty, HirType::Managed(ManagedType::Array(_)))
-                    && let Some(growth) = self.arrays.field(index, at)
+                    && let Some(growth) = growth(index, at)
                     && let Some(owner) =
                         self.index(crate::hierarchy::declares_field(self, layout, at))
                 {
@@ -1027,6 +1031,44 @@ fn public_global_spellings(program: &Program) -> Vec<String> {
 #[cfg(test)]
 mod member_contract_tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "inconsistent array layout for Base.items")]
+    fn inherited_array_field_rejects_conflicting_storage_answers() {
+        let layout = |id, name: &str, base| Layout {
+            types: vec![TypeId(id)],
+            name: name.to_owned(),
+            fields: vec![nts_core::hir::Field {
+                name: "items".into(),
+                ty: HirType::Managed(ManagedType::Array(Box::new(HirType::NUMBER))),
+                written: None,
+                declared_by: Some(TypeId(10)),
+                readonly: false,
+            }],
+            methods: Vec::new(),
+            interfaces: Vec::new(),
+            base,
+        };
+        let program = Program {
+            layouts: vec![
+                layout(10, "Base", None),
+                layout(20, "Derived", Some(TypeId(10))),
+            ],
+            ..Program::default()
+        };
+        let facts = JvmProgram::new(&program);
+        assert_eq!(
+            crate::hierarchy::declares_field(&facts, &program.layouts[1], 0).name,
+            "Base"
+        );
+        let _ = facts.array_field_storage(|layout, _| {
+            Some(if layout == 0 {
+                ArrayGrowth::Fixed
+            } else {
+                ArrayGrowth::Growable
+            })
+        });
+    }
 
     #[test]
     fn a_growing_alias_keeps_a_same_typed_sibling_bare() {
