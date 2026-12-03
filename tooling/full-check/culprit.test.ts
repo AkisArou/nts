@@ -241,6 +241,28 @@ test("a failed step without its targeted identity cannot look fixed alongside an
   assert.deepEqual(result.probes.map(p => p.base), [latest]);
 });
 
+for (const repeats of [true, false]) test(`a changed identity outranks missing aimed detail when the original red ${repeats ? "repeats" : "clears"}`, () => {
+  const steps = ["tests", "gate-inputs"];
+  const m = model(8, repeats ? { 2: steps } : {}), red = m.candidates.at(-1)!, latest = "f".repeat(40);
+  const failures = { tests: ["tests: standing", "tests: aimed"], "gate-inputs": ["old/path.ts"] };
+  const aimed = aim(steps, failures, [{ commit: "standing", steps: ["tests"], failures: { tests: ["tests: standing"] } }]);
+  const result = search({ ...m.input(aimed.steps), failures, targets: aimed.targets }, (base, reverts, requested, fresh) => {
+    assert.equal(fresh, true);
+    if (base === latest) return { base, reverts, steps: requested, verdict: "red", failed: requested,
+      failures: { "gate-inputs": ["new/path.ts"] }, run: "newest" };
+    const p = m.measure(base, reverts, requested, fresh);
+    return p.verdict === "red" ? { ...p, failures } : p;
+  }, { commit: () => latest, reaches: () => true, range: () => { throw Error("the changed identity cannot extend the range"); } });
+  assert.deepEqual(result.probes.map(p => [p.base, p.steps]), [[latest, steps], [red, steps]]);
+  if (repeats) {
+    assert.equal(result.kind, "held");
+    assert.match(result.reason, /changed the failure identity for gate-inputs: old .*old\/path\.ts.*current .*new\/path\.ts/);
+  } else {
+    assert.equal(result.kind, "flaky");
+    assert.deepEqual(result.steps, steps);
+  }
+});
+
 test("newest main distinguishes a standing red from a changed targeted failure", () => {
   for (const changed of [false, true]) {
     const m = model(8, { 2: ["tests"] }), latest = "f".repeat(40);
