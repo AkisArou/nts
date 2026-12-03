@@ -713,7 +713,7 @@ pub(super) fn raising_callees_of(
     // bound's member the checker resolved ([`FuncBuilder::members_run_at_each_argument`]).
     if let Some(groups) = probe
         .members_run_at_each_argument(node)
-        .filter(|_| probe.kind_of(node) == Some(syntax::CALL_EXPRESSION))
+        .filter(|_| probe.is_call_expression(node))
     {
         callees.extend(groups.into_iter().flat_map(|group| match group {
             ArgumentMembers::Named(members) => members,
@@ -1491,7 +1491,7 @@ pub(super) fn a_value_held_call(
             probe,
             CalleeOrigin::Symbol(probe.denoted_symbol(symbol).0),
         ),
-        None if probe.kind_of(callee) == Some(syntax::CALL_EXPRESSION) => true,
+        None if probe.is_call_expression(callee) => true,
         None => {
             probe.kind_of(callee) == Some(syntax::ELEMENT_ACCESS_EXPRESSION)
                 && !snapshot

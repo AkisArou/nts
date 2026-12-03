@@ -186,16 +186,11 @@ impl<'p> Capture<'p, '_> {
                 let signature = self.intern_signature(declared, false)?;
                 self.snapshot.declared_signatures.insert(id, signature);
             }
-            if matches!(
-                kind,
-                NodeKind::Syntax(
-                    syntax::CALL_EXPRESSION
-                        | syntax::NEW_EXPRESSION
-                        | syntax::TAGGED_TEMPLATE_EXPRESSION
-                )
-            ) && let Some(signature) = node.resolved_signature()
+            if let NodeKind::Syntax(kind) = kind
+                && (syntax::is_call_expression(kind) || kind == syntax::NEW_EXPRESSION)
+                && let Some(signature) = node.resolved_signature()
             {
-                let construct = kind == NodeKind::Syntax(syntax::NEW_EXPRESSION);
+                let construct = kind == syntax::NEW_EXPRESSION;
                 let target = self.runtime_callee(id, signature.declaration(), construct);
                 let callee = target.and_then(|node| self.nodes.get(&node).copied());
                 let declaration = target

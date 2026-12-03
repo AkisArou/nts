@@ -61,7 +61,7 @@ The marks are features, not tests. The measured state is in `results/`
 | `typeof`, `instanceof` | compiled | |
 | `in`, including names inherited from the prototype (`"valueOf" in {}`) | partly | a key that is not a literal the compiler can see is refused |
 | template literals | compiled | |
-| tagged templates | partly | the tag must be a plain declared function; `String.raw` is refused |
+| tagged templates | partly | uses ordinary call lowering and passes a frozen template object before the substitutions. `String.raw` is refused |
 | object and array literals: shorthand, constant computed keys, holes, methods, getters and setters | compiled | two literals of one interface type that each declare a method are refused |
 | spread in array literals (of arrays, `Set`s, `Map`s and their walks) and in object literals | compiled | a spread of an erased value is refused |
 | spread into a call | partly | an array whose length the compiler cannot see is refused |

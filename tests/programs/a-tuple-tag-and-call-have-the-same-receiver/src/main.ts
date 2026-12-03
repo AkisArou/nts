@@ -2,8 +2,12 @@ function keepTemplate(parts: TemplateStringsArray): TemplateStringsArray { retur
 function template(): TemplateStringsArray { return keepTemplate`x`; }
 
 function tag(_s: TemplateStringsArray): number { return 7; }
-function method(this: { value: number }): number { return this.value; }
-const controlReceiver = { value: 17, method };
+interface ControlReceiver {
+    value: number;
+    method(this: ControlReceiver): number;
+}
+function method(this: ControlReceiver): number { return this.value; }
+const controlReceiver: ControlReceiver = { value: 17, method };
 const receiver: [typeof tag] = [tag]; const key = 0;
 namespace Subject {
     declare const key: 0;

@@ -426,6 +426,12 @@ pub fn is_jsdoc(kind: u16) -> bool {
     (FIRST_JSDOC_NODE..=LAST_JSDOC_NODE).contains(&kind)
 }
 
+/// An invocation with a callee and arguments, including a tagged template.
+#[must_use]
+pub fn is_call_expression(kind: u16) -> bool {
+    matches!(kind, CALL_EXPRESSION | TAGGED_TEMPLATE_EXPRESSION)
+}
+
 #[must_use]
 pub fn is_type_node(kind: u16) -> bool {
     /// First normalized type-node kind: a type predicate.

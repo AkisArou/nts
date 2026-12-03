@@ -1298,7 +1298,7 @@ pub(super) fn a_value_held_callee(
     let symbol = match callee {
         CalleeOrigin::Symbol(symbol) => symbol,
         CalleeOrigin::GetterResultOf(call) => {
-            return probe.kind_of(call) == Some(syntax::CALL_EXPRESSION)
+            return probe.is_call_expression(call)
                 && probe.children(call).first().is_some_and(|callee| {
                     let access = probe.through_assertions(*callee);
                     probe

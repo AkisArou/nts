@@ -255,6 +255,10 @@ impl FuncBuilder<'_> {
             .any(|child| self.kind_of(*child) == Some(syntax::QUESTION_DOT_TOKEN))
     }
 
+    pub(super) fn is_call_expression(&self, id: NodeId) -> bool {
+        self.kind_of(id).is_some_and(syntax::is_call_expression)
+    }
+
     pub(super) fn lower_call(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         if let Some(callee) = self.children(id).first().copied() {
             self.check_value_identity(callee)?;

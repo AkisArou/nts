@@ -177,7 +177,7 @@ impl FuncBuilder<'_> {
                 return Some((node, format!("through a closure, and {holder}")));
             }
             let why = self.why_no_raising_copy(node);
-            if self.kind_of(node) == Some(syntax::CALL_EXPRESSION)
+            if self.is_call_expression(node)
                 && self.is_in_catch(self.location(node))
                 && let Some(sites) = deferred.as_mut()
             {
@@ -393,10 +393,7 @@ impl FuncBuilder<'_> {
     /// sentence, which is the reason they exist.
     fn calls_a_closure(&self, call: NodeId) -> bool {
         !erased_calls::inline_method(self, call)
-            && matches!(
-                self.kind_of(call),
-                Some(syntax::CALL_EXPRESSION | syntax::TAGGED_TEMPLATE_EXPRESSION)
-            )
+            && self.is_call_expression(call)
             && self.reason_without_a_leaf(call).is_some_and(|why| {
                 why == THROUGH_A_FUNCTION_VALUE || why == A_FUNCTION_WRITTEN_AS_A_VALUE
             })
@@ -810,7 +807,7 @@ impl FuncBuilder<'_> {
     /// The receiver emission will use, including a structural copy's aliases.
     /// Slot seeding reads this same adapter before numbering dispatch families.
     pub(super) fn method_receiver_at(&self, call: NodeId) -> Option<(TypeId, MemberKey)> {
-        if self.kind_of(call) != Some(syntax::CALL_EXPRESSION) {
+        if !self.is_call_expression(call) {
             return None;
         }
         let access = self.children(call).first().copied()?;
@@ -1108,7 +1105,7 @@ impl FuncBuilder<'_> {
         if self.hierarchy.access_families.at(node).next().is_some() {
             return None;
         }
-        let calls = matches!(self.kind_of(node), Some(syntax::CALL_EXPRESSION));
+        let calls = self.is_call_expression(node);
         // Static calls still lower to the checker's bound (#915). Keep that
         // same answer here until lowering selects the constructor argument.
         if calls
