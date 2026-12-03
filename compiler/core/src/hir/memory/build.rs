@@ -235,8 +235,16 @@ mod tests {
         let legacy = project_array_growth(&build, None, VecDeque::pop_front);
         let complete = resized_objects(&build, Some(usize::MAX), VecDeque::pop_front)
             .outside
+            .expect("the getter and resize paths must start a query")
             .expect("unbounded query must solve the getter and resize paths");
-        let capped = project_array_growth(&build, Some(complete.work - 1), VecDeque::pop_front);
+        let budget = Some(complete.work - 1);
+        let capped_answer = resized_objects(&build, budget, VecDeque::pop_front);
+        let Some(Err(reason)) = capped_answer.outside else {
+            panic!("a late cap must name the reason for taking the legacy answer");
+        };
+        assert_eq!(reason, OutsideFallback::WorkBudget);
+        eprintln!("outside array solve fell back with {reason:?}");
+        let capped = project_array_growth(&build, budget, VecDeque::pop_front);
         assert_eq!(legacy.returned(3), ArrayGrowth::Growable);
         assert_eq!(legacy.field(1, 0), Some(ArrayGrowth::Growable));
         assert_eq!(capped.values, legacy.values);
@@ -2679,7 +2687,7 @@ struct Builder<'p> {
     parameters: Vec<Vec<(ValueId, u32)>>,
     allocations: Vec<Allocation>,
     roots: Vec<(Node, Exposure)>,
-    outside_results: Vec<Node>,
+    outside_results: BTreeMap<Node, &'p HirType>,
     outside_inputs: BTreeMap<Node, (Object, Option<&'p HirType>)>,
     #[cfg(test)]
     outside_entries: BTreeSet<usize>,
@@ -2746,7 +2754,9 @@ fn solved(program: &Program, limits: Limits, purpose: Purpose) -> Builder<'_> {
                 // Add publication roots at the addon boundary when promise
                 // settlements or callback arguments (#575), or host-caught
                 // thrown references (#1316), can cross that boundary.
-                build.outside_results.push(build.contexts[context].result);
+                build
+                    .outside_results
+                    .insert(build.contexts[context].result, &function.return_type);
             }
         }
     }
@@ -2840,6 +2850,7 @@ fn project_array_growth(
         objects: resized,
         outside,
     } = resized_objects(build, outside_budget, next);
+    let outside = outside.as_ref().and_then(|answer| answer.as_ref().ok());
 
     // Each emitted allocation instruction has one layout, including when
     // only one calling context reaches the resize.
@@ -2882,9 +2893,8 @@ fn project_array_growth(
         .filter(|&object| graph.representative(object) == object)
         .map(|object| (object, classify_object(object)))
         .collect();
-    let growth =
-        |node, fields| array_value_layout(build, node, &object_growth, outside.as_ref(), fields);
-    let fields = array_fields(build, outside.as_ref(), |node| growth(node, None));
+    let growth = |node, fields| array_value_layout(build, node, &object_growth, outside, fields);
+    let fields = array_fields(build, outside, |node| growth(node, None));
     let projected = |node| growth(node, Some(&fields));
     let mut facts = ArrayGrowthFacts {
         values: program
@@ -3070,7 +3080,7 @@ fn array_fields(
 
 struct ResizeAnswer {
     objects: BTreeSet<Object>,
-    outside: Option<OutsideAnswer>,
+    outside: Option<Result<OutsideAnswer, OutsideFallback>>,
 }
 
 fn resized_objects(
@@ -3121,15 +3131,17 @@ fn resized_objects(
     let opaque_outside = opaque.contains(&OUTSIDE);
     resized.extend(opaque);
 
-    if !opaque_outside
-        && resized.contains(&OUTSIDE)
-        && let Some(budget) = outside_budget
-        && let Some(outside) = OutsideAliases::solve(build, &contained, &subjects, budget, next)
-    {
-        resized.extend(outside.resized_objects.iter().copied());
+    let outside = if !opaque_outside && resized.contains(&OUTSIDE) {
+        outside_budget
+            .map(|budget| OutsideAliases::solve(build, &contained, &subjects, budget, next))
+    } else {
+        None
+    };
+    if let Some(Ok(answer)) = &outside {
+        resized.extend(answer.resized_objects.iter().copied());
         return ResizeAnswer {
             objects: resized,
-            outside: Some(outside),
+            outside,
         };
     }
 
@@ -3157,14 +3169,14 @@ fn resized_objects(
 
     ResizeAnswer {
         objects: resized,
-        outside: None,
+        outside,
     }
 }
 
 fn result_publications(build: &Builder<'_>) -> BTreeSet<Object> {
     build
         .outside_results
-        .iter()
+        .keys()
         .flat_map(|&node| build.graph.values[node].objects.iter().copied())
         .collect()
 }
@@ -3183,6 +3195,7 @@ enum OutsideObject {
 enum OutsidePlace {
     Value(Node),
     Slot(usize),
+    ArrayPublication(Option<&'static str>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -3192,6 +3205,12 @@ enum OutsideArray {
 }
 
 type OutsideFact = (OutsidePlace, OutsideObject);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutsideFallback {
+    WorkBudget,
+    UnresolvedRoute,
+}
 
 struct OutsideAnswer {
     resized_objects: BTreeSet<Object>,
@@ -3227,7 +3246,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         subjects: &BTreeSet<Node>,
         budget: usize,
         mut next: impl FnMut(&mut VecDeque<OutsideFact>) -> Option<OutsideFact>,
-    ) -> Option<OutsideAnswer> {
+    ) -> Result<OutsideAnswer, OutsideFallback> {
         let graph = &build.graph;
         let mut walk = Self {
             build,
@@ -3286,7 +3305,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             if let OutsidePlace::Value(node) = place {
                 if subjects.contains(&node) {
                     match object {
-                        OutsideObject::Unknown => return None,
+                        OutsideObject::Unknown => return Err(OutsideFallback::UnresolvedRoute),
                         OutsideObject::Published(object) => {
                             resized_objects.insert(object);
                         }
@@ -3296,10 +3315,11 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                         OutsideObject::Receiver(_) => {}
                     }
                 }
+                walk.publish_result(node, object)?;
                 walk.replay(node, object)?;
             }
         }
-        Some(OutsideAnswer {
+        Ok(OutsideAnswer {
             resized_objects,
             resized_arrays,
             values: walk.facts,
@@ -3308,15 +3328,18 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         })
     }
 
-    fn charge(&mut self, work: usize) -> Option<()> {
-        self.remaining = self.remaining.checked_sub(work)?;
-        Some(())
+    fn charge(&mut self, work: usize) -> Result<(), OutsideFallback> {
+        self.remaining = self
+            .remaining
+            .checked_sub(work)
+            .ok_or(OutsideFallback::WorkBudget)?;
+        Ok(())
     }
 
     /// Slice through copies and loads. An outside base may add a new
     /// store-to-load edge, so a demanded load also asks for the stores
     /// to its slot. Replay still checks the receiver before joining them.
-    fn demand(&mut self, subjects: &BTreeSet<Node>) -> Option<()> {
+    fn demand(&mut self, subjects: &BTreeSet<Node>) -> Result<(), OutsideFallback> {
         let graph = &self.build.graph;
         self.charge(graph.values.len())?;
         let mut copies = vec![Vec::new(); graph.values.len()];
@@ -3352,6 +3375,11 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                 pending.push(body.result);
             }
         }
+        pending.extend(self.build.outside_results.iter().filter_map(|(&node, ty)| {
+            (matches!(Self::payload_type(ty), HirType::Erased)
+                || graph.values[node].objects.contains(&OUTSIDE))
+            .then_some(node)
+        }));
         pending.extend(graph.slots.iter().filter_map(|((_, slot), &node)| {
             (matches!(slot, Slot::Field(_)) && graph.values[node].objects.contains(&OUTSIDE))
                 .then_some(node)
@@ -3369,10 +3397,10 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                 }
             }
         }
-        Some(())
+        Ok(())
     }
 
-    fn index_layouts(&mut self) -> Option<()> {
+    fn index_layouts(&mut self) -> Result<(), OutsideFallback> {
         let build = self.build;
         let graph = &build.graph;
         // A type can name more than one layout on the published surface.
@@ -3426,7 +3454,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                 self.index_type(graph.representative(object), ty);
             }
         }
-        Some(())
+        Ok(())
     }
 
     fn index_type(&mut self, object: Object, ty: &HirType) {
@@ -3460,7 +3488,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         ty
     }
 
-    fn seed(&mut self, node: Node, ty: Option<&HirType>) -> Option<()> {
+    fn seed(&mut self, node: Node, ty: Option<&HirType>) -> Result<(), OutsideFallback> {
         let place = OutsidePlace::Value(node);
         match ty.map(Self::payload_type) {
             Some(HirType::Managed(ManagedType::Object(ty))) => {
@@ -3484,6 +3512,10 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                 self.insert(place, OutsideObject::Array(OutsideArray::Input(node)))?;
                 let classifier = self.build.array_element_family;
                 let family = classifier.and_then(|classify| classify(element));
+                self.connect(OutsidePlace::ArrayPublication(family), place)?;
+                if family.is_some() {
+                    self.connect(OutsidePlace::ArrayPublication(None), place)?;
+                }
                 if classifier.is_some() && (family.is_none() || self.arrays.contains_key(&None)) {
                     // This origin can reach an array of unknown representation.
                     // Widen the entire answer if it reaches any resize.
@@ -3495,10 +3527,37 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             }
             _ => self.insert(place, OutsideObject::Unknown)?,
         }
-        Some(())
+        Ok(())
     }
 
-    fn seed_loads(&mut self) -> Option<()> {
+    /// Host calls can feed a re-published input or field origin back into
+    /// another entry. Keep the token itself so its ABI follows the resize.
+    fn publish_result(&mut self, node: Node, object: OutsideObject) -> Result<(), OutsideFallback> {
+        if !matches!(object, OutsideObject::Array(_) | OutsideObject::Unknown) {
+            return Ok(());
+        }
+        let Some(ty) = self.build.outside_results.get(&node) else {
+            return Ok(());
+        };
+        let classifier = self.build.array_element_family;
+        let (family, object) = match Self::payload_type(ty) {
+            HirType::Managed(ManagedType::Array(element)) => {
+                let family = classifier.and_then(|classify| classify(element));
+                let object = if classifier.is_some() && family.is_none() {
+                    OutsideObject::Unknown
+                } else {
+                    object
+                };
+                (family, object)
+            }
+            HirType::Erased => (None, OutsideObject::Unknown),
+            _ if matches!(object, OutsideObject::Array(_)) => (None, OutsideObject::Unknown),
+            _ => return Ok(()),
+        };
+        self.insert(OutsidePlace::ArrayPublication(family), object)
+    }
+
+    fn seed_loads(&mut self) -> Result<(), OutsideFallback> {
         let graph = &self.build.graph;
         // The graph uses OUTSIDE in open slots even when propagation knows
         // the receiver. Read the load's storage contract at that edge:
@@ -3515,10 +3574,10 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                 }
             }
         }
-        Some(())
+        Ok(())
     }
 
-    fn seed_load(&mut self, slot: &Slot, into: Node) -> Option<()> {
+    fn seed_load(&mut self, slot: &Slot, into: Node) -> Result<(), OutsideFallback> {
         let Some(fields) = self.build.field_loads.get(&into) else {
             return self.insert(OutsidePlace::Value(into), OutsideObject::Unknown);
         };
@@ -3555,18 +3614,22 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             };
             self.insert(OutsidePlace::Value(into), alias)?;
         }
-        Some(())
+        Ok(())
     }
 
-    fn insert(&mut self, place: OutsidePlace, object: OutsideObject) -> Option<()> {
+    fn insert(
+        &mut self,
+        place: OutsidePlace,
+        object: OutsideObject,
+    ) -> Result<(), OutsideFallback> {
         self.charge(1)?;
         if self.facts.entry(place).or_default().insert(object) {
             self.pending.push_back((place, object));
         }
-        Some(())
+        Ok(())
     }
 
-    fn connect(&mut self, from: OutsidePlace, into: OutsidePlace) -> Option<()> {
+    fn connect(&mut self, from: OutsidePlace, into: OutsidePlace) -> Result<(), OutsideFallback> {
         self.charge(1)?;
         if self.edges.entry(from).or_default().insert(into) {
             if let OutsidePlace::Value(node) = from {
@@ -3580,13 +3643,17 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                 self.insert(into, object)?;
             }
         }
-        Some(())
+        Ok(())
     }
 
-    fn slot(&mut self, receiver: OutsideObject, slot: &Slot) -> Option<OutsidePlace> {
+    fn slot(
+        &mut self,
+        receiver: OutsideObject,
+        slot: &Slot,
+    ) -> Result<OutsidePlace, OutsideFallback> {
         let key = (receiver, slot.clone());
         if let Some(&index) = self.slots.get(&key) {
-            return Some(OutsidePlace::Slot(index));
+            return Ok(OutsidePlace::Slot(index));
         }
         let index = self.slots.len();
         self.slots.insert(key.clone(), index);
@@ -3599,10 +3666,10 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             self.connect(value, place)?;
             self.connect(place, value)?;
         }
-        Some(place)
+        Ok(place)
     }
 
-    fn replay(&mut self, node: Node, object: OutsideObject) -> Option<()> {
+    fn replay(&mut self, node: Node, object: OutsideObject) -> Result<(), OutsideFallback> {
         let (copies, watches) = self.build.graph.flow_from(node);
         self.charge(copies.len() + watches.len())?;
         for &into in copies {
@@ -3630,7 +3697,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                 _ => {}
             }
         }
-        Some(())
+        Ok(())
     }
 }
 
@@ -4094,7 +4161,7 @@ impl<'p> Builder<'p> {
             parameters,
             allocations: Vec::new(),
             roots: Vec::new(),
-            outside_results: Vec::new(),
+            outside_results: BTreeMap::new(),
             outside_inputs: BTreeMap::new(),
             #[cfg(test)]
             outside_entries: BTreeSet::new(),
