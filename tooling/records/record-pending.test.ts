@@ -179,7 +179,7 @@ test("it records the pending and improved rows, every other byte as it was, and 
 test("a pending fixture that cannot be measured keeps no other pending fixture from its record", t => {
   const root = tree(t), lines: string[] = [];
   const { run: record } = recorders(root);
-  const run: Runner = (args, at) => args[0] === "tooling/differential/record-oracles.ts" && args[1] === "benchmarks/cases/new" ? 1 : record(args, at);
+  const run: Runner = (args, at, kind) => args[0] === "tooling/differential/record-oracles.ts" && args[1] === "benchmarks/cases/new" ? 1 : record(args, at, kind);
   assert.equal(recordPending(root, ["oracle-counts"], run, line => lines.push(line)), 1, lines.join("\n"));
   assert.ok(lines.includes("  oracle-counts: the recorder exited 1"), lines.join("\n"));
   assert.ok(lines.includes("  recorded results/oracle-counts/tests/programs/new.json: tests/programs/new (pending)"), lines.join("\n"));

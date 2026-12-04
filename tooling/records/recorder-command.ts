@@ -11,14 +11,17 @@ import {createRecorder,type Pending,type RecordTable,type Runner} from './record
 export const RECORDER_CPU_SECONDS = 4 * 3600;
 export const RECORDER_IDLE_SECONDS = 30 * 60;
 const CASE_BOUND = fileURLToPath(new URL("../gate/case-bound.ts", import.meta.url));
-/** The command one recorder run is: node, through the supervisor. */
-export function recorderCommand(args: readonly string[]): [string, string[]] {
-  return [process.execPath, [CASE_BOUND, "--cpu", String(RECORDER_CPU_SECONDS), "--idle", String(RECORDER_IDLE_SECONDS), "--", process.execPath, ...args]];
+const ADMIT = fileURLToPath(new URL("../gate/admit.ts", import.meta.url));
+export type RecorderAdmission = 'command' | 'no-command' | { key: string };
+export type RecorderCommandTable = Readonly<Record<string, RecordTable[string] & { admission: RecorderAdmission }>>;
+
+/** Enter the line before starting the supervisor when the command has no admission of its own. */
+export function recorderCommand(kind: string, args: readonly string[], admission: RecorderAdmission): [string, string[]] {
+  if (admission === 'no-command') throw Error(`${kind}: a recorder command needs an admission owner`);
+  const bounded = [CASE_BOUND, "--cpu", String(RECORDER_CPU_SECONDS), "--idle", String(RECORDER_IDLE_SECONDS), "--", process.execPath, ...args];
+  if (admission === 'command') return [process.execPath, bounded];
+  return [process.execPath, [ADMIT, "--key", admission.key, "--what", `record ${kind}: ${args[0]}`, "--", process.execPath, ...bounded]];
 }
-const runNode = (args:string[],root:string,env:NodeJS.ProcessEnv):number => {
-  const [command, argv] = recorderCommand(args);
-  return spawnSync(command, argv, { cwd: root, stdio: "inherit", env }).status ?? 1;
-};
 
 export type RecordingRequest={kinds:readonly string[];after:{part:'core'|'wide';run:string}|null;delta:string|undefined};
 export type RecorderRequest={apply:readonly string[]}|{status:2}|RecordingRequest;
@@ -40,9 +43,15 @@ export function recorderRequest(argv:readonly string[],KINDS:readonly string[],e
  return {kinds:named.length?named:KINDS,after:after as RecordingRequest['after'],delta:delta&&resolve(delta)};
 }
 /** The entry supplies a prepared context. Library construction never prepares or samples the ambient environment. */
-export function createRecorderCommand(table:RecordTable,env:NodeJS.ProcessEnv){
+export function createRecorderCommand(table:RecorderCommandTable,env:NodeJS.ProcessEnv){
  assertSealedOracleRun(env);
- const run:Runner=(args,root)=>runNode(args,root,env),recorder=createRecorder(table,run,{environment:env});
+ const run:Runner=(args,root,kind)=>{
+  const admission=table[kind]?.admission;
+  if(!admission)throw Error(`${kind}: a recorder command needs an admission owner`);
+  const [command,argv]=recorderCommand(kind,args,admission);
+  return spawnSync(command,argv,{cwd:root,stdio:'inherit',env}).status??1;
+ };
+ const recorder=createRecorder(table,run,{environment:env});
  function command(request:RecordingRequest,root=resolve(fileURLToPath(new URL('../..',import.meta.url)))):number{
   const {after,delta}=request,kinds=request.kinds.filter(kind=>!after||recorder.partOf(kind)===after.part);
   const accepted=after?recorder.acceptedIn(root,after.run):{byKind:new Map<string,Pending[]>(),pendingByKind:new Map<string,Pending[]>(),unowned:[]};

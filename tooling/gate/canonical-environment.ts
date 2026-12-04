@@ -346,7 +346,7 @@ export async function closeOracleEntry(setupClosed:Promise<void>,fx:{
  * The preparing parent transfers its child's exit status. */
 export async function withPreparedOracle(
   main:(env:NodeJS.ProcessEnv)=>void|number|Promise<void|number>,
-  options:{entry:string;ambient?:boolean;admission?:JobRequest;owned?:NodeJS.ProcessEnv},
+  options:{entry:string;ambient?:boolean;admission?:JobRequest;admissionScope?:'setup';owned?:NodeJS.ProcessEnv},
 ):Promise<void|number>{
   const entry=process.argv[1];
   if(!entry||pathToFileURL(resolve(entry)).href!==options.entry)throw new ToolingInstrumentError('tooling-setup','oracle preparation must run at its command entry: '+options.entry);
@@ -367,13 +367,17 @@ export async function withPreparedOracle(
   try{
     const {admitJob}=await import('./job-admission.ts');
     const key='oracle-entry-'+relative(source,fileURLToPath(options.entry)).replace(/\.[^.]+$/,'').replace(/[^a-z0-9]+/g,'-');
-    const admission=await admitJob(options.admission??{key,what:'standalone oracle entry '+options.entry},{signal:abort.signal});
+    const setupOnly=options.admissionScope==='setup';
+    const admission=await admitJob(options.admission??{key,what:'standalone oracle entry '+options.entry},{
+      signal:abort.signal,...(setupOnly?{env:{...base}}:{}),
+    });
+    const closeAdmission=async()=>{try{admission.release();}finally{await admission.closed;}};
     let planned:GateEnvironment|undefined,session:NodeResolutionSession|undefined,sessionClosed:Promise<void>|undefined,childClosed:Promise<void>|undefined;
     let run:{path:string;dev:number;ino:number;uid:number}|undefined;
     registerCommandCloser('standalone oracle entry '+options.entry,{cancel:()=>abort.abort(),close:()=>closeOracleEntry(setupClosed,{
       child:()=>childClosed,
       session:async()=>{if(session){await closeNodeResolutionSession(session);await sessionClosed;}},
-      admission:async()=>{admission.release();await admission.closed;},
+      admission:closeAdmission,
       remove:()=>{
         if(run){
           const same=()=>{const actual=lstatSync(run!.path);if(!actual.isDirectory()||actual.isSymbolicLink()||actual.dev!==run!.dev||actual.ino!==run!.ino||actual.uid!==run!.uid)throw new ToolingInstrumentError('tooling-cleanup','oracle entry run directory changed: '+run!.path);};
@@ -390,7 +394,19 @@ export async function withPreparedOracle(
     const path=mkdtempSync(join(parent,'entry-')),identity=lstatSync(path);
     run={path,dev:identity.dev,ino:identity.ino,uid:identity.uid};
     planned=gateEnvironment(base,{run:path,standalone:!base[ENVIRONMENT_CONTEXT],oracleRoot:source,owned:values});
+    if(setupOnly){
+      planned.env[JOB_ENV]=admission.id;
+      // Canonical planning drops the launcher's runtime handoff. A borrowed
+      // job keeps its admission and slice for the recorder and its children.
+      if(admission.inherited&&base.NTS_TOOLING_SLICE!==undefined)planned.env.NTS_TOOLING_SLICE=base.NTS_TOOLING_SLICE;
+    }
     planned=await sealOracleRun(planned,abort.signal,(acquired,closed)=>{session=acquired;sessionClosed=closed;});
+    if(setupOnly){
+      // The session stays available, but the entry's work acquires its own
+      // jobs. A setup token in the handoff would skip those admissions.
+      if(!admission.inherited)delete planned.env[JOB_ENV];
+      await closeAdmission();
+    }
     abort.signal.throwIfAborted();assertSealedOracleRun(planned.env);
     if(!options.ambient){finishSetup();return main(planned.env);}
     const child=spawn(process.execPath,[...process.execArgv,...process.argv.slice(1)],{cwd:process.cwd(),env:planned.env,stdio:'inherit',signal:abort.signal});

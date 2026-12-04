@@ -11,7 +11,7 @@ import type {RecordRow} from './recorder-format.ts';
 export type Part='core'|'wide';
 export type Pending={kind:string;name:string;record:string};
 export type RecordCase=Omit<Pending,'kind'>;
-export type Runner=(args:string[],root:string)=>number;
+export type Runner=(args:string[],root:string,kind:string)=>number;
 /** What this records run has written so far: each record path it changed from
  * its committed bytes, with the SHA-256 of the bytes it left there. A path
  * already dirty when the run first touched it never enters the ledger. */
@@ -269,7 +269,7 @@ function recordPending(root: string, kinds: readonly string[], run: Runner = def
     const before = snapshot(root, kind, pending);
     for (const args of recorderRuns(kind, [...pending, ...changes], ledger)) {
       say(`  running: node ${args.join(" ")}`);
-      const status = run(args, root);
+      const status = run(args, root, kind);
       if (status !== 0) { say(`  ${kind}: the recorder exited ${status}`); failed += 1; }
       else family(kind).afterRun?.(args);
     }
