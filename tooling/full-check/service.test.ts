@@ -18,6 +18,8 @@ import fs, {existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSy
 import {syncBuiltinESMExports} from "node:module";
 import {basename, dirname, join} from "node:path";
 import {test, type TestContext} from "node:test";
+import { gunzipSync } from "node:zlib";
+import { fileInput } from "../gate/reader-inputs/main.ts";
 import {applyEveryRow, assertMessage, checkoutIn, fakeGate, publishEveryRun as publishFixtureRun, recording, repository as diskRepository, stubBench as fixtureBench, stubQueue, stubUnits, type FakeGate, type Repository, type StubQueue, type StubUnits} from "./repository-fixture.ts";
 import {repository} from "./repository-observations-fixture.ts";
 import type { ObservedCommand } from "./filesystem-observations-fixture.ts";
@@ -2439,6 +2441,30 @@ test("an aimed search runs only the tooling files beyond a standing culprit's ow
   assert.deepEqual(readState(repo.layout.state).culprits.map(c => c.commit), [x, y]);
   const probes = gate.measured.filter(m => m.label === "core-probe");
   assert.ok(probes.length && probes.every(m => JSON.stringify(m.tooling) === JSON.stringify(files("b"))), JSON.stringify(probes.map(m => m.tooling)));
+});
+
+test("the recorded tooling red narrows every probe to the worker-memory failure", async t => {
+  const bytes = gunzipSync(readFileSync(fileInput(new URL("./fixtures/tooling-red-1377.raw.log.gz", import.meta.url))));
+  assert.equal(createHash("sha256").update(bytes).digest("hex"), "37202208a4e875e83d5a3e4cb1c0cef72321cb235ea7eb6cbff1f91ea1d0e61a");
+  const raw = bytes.toString("utf8"), failed = "tooling/census/worker-memory.test.ts", interrupted = "tooling/gate/owed.test.mjs";
+  const identity = (log: string) => readFailureIdentities("red", ["tooling"], path => path === join("red", TOOLING_RAW_LOG) ? log : null);
+  assert.deepEqual(identity(raw), { tooling: [failed] });
+  const withoutPressure = raw.replace(/^PressureError: resident case .*\/tooling\/gate\/owed\.test\.mjs completed beside system-pressure; .*\n/m, "");
+  assert.notEqual(withoutPressure, raw);
+  assert.deepEqual(identity(withoutPressure), { tooling: [failed, interrupted] });
+
+  const repo = repository(t);
+  const gate = fakeGate(repo, { all: ["build", "tests", "tooling"] });
+  const fx = harness(repo, gate);
+  repo.commit({ [failed]: "pass\n", [interrupted]: "pass\n", "tooling/gate/unicode-version.test.ts": "todo\n" }, "good");
+  await cycle(fx);
+  const red = repo.commit({ [failed]: "fail\n", "RED/tooling": "", "LOG/tooling-raw": raw }, "worker-memory fails");
+  repo.commit({ "unrelated.txt": "unchanged tests\n" }, "unrelated");
+  await cycle(fx);
+  const probes = gate.measured.filter(m => m.label === "core-probe" && m.steps.includes("tooling"));
+  assert.ok(probes.length > 0);
+  assert.deepEqual(probes.map(m => m.tooling), probes.map(() => [failed]));
+  assert.deepEqual(readState(repo.layout.state).culprits.map(c => c.commit), [red]);
 });
 
 test("a red tooling run that names no failed file runs the whole step in its probes, and says so", async t => {

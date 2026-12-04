@@ -11,6 +11,7 @@ import type {SpawnSyncReturns} from "node:child_process";
 import { existsSync,mkdirSync,mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync,utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { test,type TestContext } from "node:test";
+import { toolingTimesReport } from "../gate/tooling-test-runner.ts";
 import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effects.ts";
 import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, type Gate, type MeasurementRequest } from "./measure.ts";
 import { MeasurementBound,measurementFailure,measuring,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runKey, runLedger, type MeasurementProgress } from "./measure-command.ts";
@@ -1032,6 +1033,15 @@ test("the tooling step's failure identity is its failed and unfinished files, fr
   assert.equal(toolingFailureIdentity(report(rows, 4)), undefined, "a report that does not add up proves nothing");
   assert.equal(toolingFailureIdentity(report([rows[1]!])), undefined, "no failed file, no identity");
   assert.equal(toolingFailureIdentity("tooling setup failed\n"), undefined, "no times report, no identity");
+});
+
+test("the tooling failure identity accepts times that fill the formatter's width", () => {
+  const file = "tooling/census/worker-memory.test.ts", wallMs = 10_000_000;
+  const report = toolingTimesReport({ version: 1, wallMs, concurrency: 2, files: [
+    { file, wallMs, startedMs: 0, passed: false },
+    { file: "tooling/gate/unicode-version.test.ts", wallMs, startedMs: 0, passed: true },
+  ] });
+  assert.deepEqual(toolingFailureIdentity(report.join("\n")), [file]);
 });
 
 test("a run's tooling failure identity is read from its runner's raw log", t => {

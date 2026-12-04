@@ -168,26 +168,26 @@ export function censusFailureIdentity(text: string): string[] | undefined {
 /** Where the tooling step's runner writes its whole output in a run (all.sh `tooling_tests`). */
 export const TOOLING_RAW_LOG = "tooling-tests.raw.log";
 
-/**
- * The tooling step's failed test files, from its runner's times report
- * (tooling-test-runner.ts `toolingTimesReport`): every file marked failed or
- * unfinished. A report whose file lines do not add up to its own counts, or
- * that names no failed file, proves no identity.
- */
+/** Failed and unfinished files from a complete toolingTimesReport. A termination
+ * with no retained failures and a matching pressure observation was held. */
 export function toolingFailureIdentity(text: string): string[] | undefined {
-  const lines = stripVTControlCharacters(text).split(/\r?\n/);
-  let total = 0, heads = 0;
-  for (const line of lines) {
+  let total = 0, rows = 0;
+  const failed = new Set<string>(), terminated = new Set<string>(), pressure = new Set<string>();
+  for (const line of stripVTControlCharacters(text).split(/\r?\n/)) {
     const head = /^tooling files: ([0-9]+) in /.exec(line);
-    if (head) { total += Number(head[1]); heads++; }
+    if (head) total += Number(head[1]);
+    const row = /^tooling file ( *[0-9.]+ s from +[0-9.]+ s| unfinished)  (\S+)( \(failed\))?$/.exec(line);
+    if (row) rows++;
+    if (row && (row[1] === " unfinished" || row[3])) failed.add(row[2]!);
+    const ended = /^tooling file FAIL: (\S+); process terminated mid-file \(status 2\); \d+ completed assertion\(s\), 0 failure\(s\) retained$/.exec(line);
+    if (ended) terminated.add(ended[1]!);
+    const held = /^PressureError: resident case (\S+) completed beside (?:aggregate|system)-pressure; its enclosing memory observation holds the run$/.exec(line);
+    if (held) pressure.add(held[1]!);
   }
-  const rows = lines.filter(line => line.startsWith("tooling file "));
-  if (!heads || rows.length !== total) return;
-  const failed = rows.flatMap(line => {
-    const match = /^tooling file +[0-9.]+ s from +[0-9.]+ s  (\S+) \(failed\)$/.exec(line) ?? /^tooling file  unfinished  (\S+)$/.exec(line);
-    return match ? [match[1]!] : [];
-  });
-  return failed.length ? [...new Set(failed)].sort() : undefined;
+  if (rows !== total) return;
+  const held = [...terminated].filter(path => pressure.has(path));
+  const files = [...failed].filter(file => !held.some(path => path === file || path.endsWith(`/${file}`)));
+  return files.length ? files.sort() : undefined;
 }
 
 function profileFailureIdentity(text: string): string[] | undefined {
