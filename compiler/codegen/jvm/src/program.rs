@@ -1314,6 +1314,96 @@ mod member_contract_tests {
     }
 
     #[test]
+    fn an_erased_carrier_publishes_its_array_element() {
+        verify_array_host(
+            "jvm-erased-array-carrier",
+            r#"
+            export function snapshot(): string[] { return ["kept"]; }
+            export function relay(xs: number[]): unknown { return [xs]; }
+            export function grow(xs: number[]): number { return xs.push(2); }
+            "#,
+            r"
+            package nts.gen;
+            import nts.rt.NtsArrayD;
+            import nts.rt.NtsArrayL;
+            public class Driver {
+                public static void main(String[] args) {
+                    NtsArrayL snapshot = Program.snapshot();
+                    NtsArrayD original = NtsArrayD.of(1);
+                    NtsArrayD.set(original, 0, 1);
+                    Object carrier = Program.relay(original).ref;
+                    Object element = carrier instanceof NtsArrayL a
+                        ? NtsArrayL.get(a, 0) : ((Object[]) carrier)[0];
+                    if (NtsArrayL.length(snapshot) != 1 || element != original
+                        || Program.grow((NtsArrayD) element) != 2
+                        || NtsArrayD.length(original) != 2) {
+                        throw new AssertionError();
+                    }
+                }
+            }
+            ",
+        );
+    }
+
+    #[test]
+    fn a_typed_carrier_preserves_its_element_family() {
+        verify_array_host(
+            "jvm-typed-array-carrier",
+            r#"
+            export function snapshot(): string[] { return ["kept"]; }
+            export function relay(xs: number[]): number[][] { return [xs]; }
+            export function grow(xs: number[]): number { return xs.push(2); }
+            "#,
+            r#"
+            package nts.gen;
+            import nts.rt.NtsArrayD;
+            public class Driver {
+                public static void main(String[] args) throws Exception {
+                    String[] snapshot = Program.snapshot();
+                    NtsArrayD original = NtsArrayD.of(1);
+                    NtsArrayD.set(original, 0, 1);
+                    Object[] carrier = Program.relay(original);
+                    if (Program.class.getMethod("relay", NtsArrayD.class) == null
+                        || !snapshot[0].equals("kept") || carrier[0] != original
+                        || Program.grow((NtsArrayD) carrier[0]) != 2
+                        || NtsArrayD.length(original) != 2) {
+                        throw new AssertionError();
+                    }
+                }
+            }
+            "#,
+        );
+    }
+
+    #[test]
+    fn a_private_carrier_does_not_publish_its_array_element() {
+        verify_array_host(
+            "jvm-private-array-carrier",
+            r#"
+            export function snapshot(): string[] { return ["kept"]; }
+            export function read(xs: number[]): number {
+                const carrier = [xs];
+                return carrier[0]!.length;
+            }
+            export function grow(xs: number[]): number { return xs.push(2); }
+            "#,
+            r#"
+            package nts.gen;
+            import nts.rt.NtsArrayD;
+            public class Driver {
+                public static void main(String[] args) {
+                    NtsArrayD original = NtsArrayD.of(1);
+                    if (!Program.snapshot()[0].equals("kept")
+                        || Program.read(new double[] {1}) != 1 || Program.grow(original) != 2) {
+                        throw new AssertionError();
+                    }
+                }
+            }
+            "#,
+        );
+    }
+
+    #[test]
     fn an_array_returned_from_a_field_can_feed_another_published_field() {
         verify_array_host(
             "jvm-array-field-relay",
