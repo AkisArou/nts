@@ -50,23 +50,22 @@ impl CallSite {
             .collect()
     }
 
-    /// Position for a fallback layout hint. An invocation that writes type
-    /// arguments gets its argument layouts from the instantiated call's own
-    /// lowering. Its checked signature does not establish a storage layout
-    /// for each argument expression evaluated in isolation.
+    /// Source child position used by fallback layout inference. Preserve the
+    /// projection of the checked syntax, including type arguments and optional
+    /// tokens. Reindexing it as a runtime argument list changes which layouts
+    /// fallback inference offers to ordinary calls and constructors.
     pub(super) fn contextual_argument(self, probe: &FuncBuilder, operand: NodeId) -> Option<usize> {
-        if self.optional
-            || probe
-                .children(self.id)
-                .into_iter()
-                .skip(1)
-                .any(|child| probe.kind_of(child).is_some_and(syntax::is_type_node))
-        {
-            return None;
+        let children = probe.children(self.id);
+        let operands = children.get(1..)?;
+        if let Some(template) = self.template {
+            let start = operands.iter().position(|&node| node == template)?;
+            let offset = self
+                .arguments(probe)
+                .iter()
+                .position(|&argument| argument == operand)?;
+            return Some(start + offset);
         }
-        self.arguments(probe)
-            .iter()
-            .position(|&argument| argument == operand)
+        operands.iter().position(|&node| node == operand)
     }
 }
 
