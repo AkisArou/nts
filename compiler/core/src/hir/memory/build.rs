@@ -3570,18 +3570,21 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
     fn publish(&mut self, ty: Option<usize>, object: OutsideObject) -> Result<(), OutsideFallback> {
         let shape = ty.map(|id| self.publication_types[id]);
         match object {
-            OutsideObject::Array(_) => {
+            OutsideObject::Array(origin) => {
                 let Some(HirType::Managed(ManagedType::Array(element))) = shape else {
                     return Err(OutsideFallback::UnresolvedRoute);
                 };
                 let classify = self.build.array_element_family;
                 let family = classify.and_then(|classify| classify(element));
-                if classify.is_some() && family.is_none() {
+                if let Some(classify) = classify
+                    && (family.is_none()
+                        || family != self.origin_element(origin).and_then(classify))
+                {
                     return Err(OutsideFallback::UnresolvedRoute);
                 }
                 self.insert(OutsidePlace::ArrayPublication(family), object)?;
             }
-            OutsideObject::Unknown if shape.is_none_or(HirType::may_hold_a_reference) => {
+            OutsideObject::Unknown if shape.is_none_or(Self::can_carry_arrays) => {
                 return Err(OutsideFallback::UnresolvedRoute);
             }
             OutsideObject::Published(object) => {
@@ -3608,6 +3611,38 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             self.publish_cell(OutsidePlace::Slot(cell), shape, &slot)?;
         }
         Ok(())
+    }
+
+    fn origin_element(&self, origin: OutsideArray) -> Option<&'p HirType> {
+        let ty = match origin {
+            OutsideArray::Input(node) => self.build.outside_inputs.get(&node)?.1?,
+            OutsideArray::Field(layout, field) => {
+                &self.build.program.layouts[layout].fields[field].ty
+            }
+        };
+        match Self::payload_type(ty) {
+            HirType::Managed(ManagedType::Array(element)) => Some(element),
+            _ => None,
+        }
+    }
+
+    fn can_carry_arrays(ty: &HirType) -> bool {
+        ty.may_hold_a_reference()
+            && !matches!(
+                ty,
+                HirType::Managed(
+                    ManagedType::String
+                        | ManagedType::BoxedBigInt
+                        | ManagedType::Template
+                        | ManagedType::Date
+                        | ManagedType::Region
+                        | ManagedType::Buffer
+                        | ManagedType::View(_)
+                        | ManagedType::AnyView
+                        | ManagedType::DataView
+                        | ManagedType::Symbol
+                )
+            )
     }
 
     fn publish_cell(
