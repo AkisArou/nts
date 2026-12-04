@@ -49,6 +49,25 @@ impl CallSite {
             })
             .collect()
     }
+
+    /// Position for a fallback layout hint. An invocation that writes type
+    /// arguments gets its argument layouts from the instantiated call's own
+    /// lowering. Its checked signature does not establish a storage layout
+    /// for each argument expression evaluated in isolation.
+    pub(super) fn contextual_argument(self, probe: &FuncBuilder, operand: NodeId) -> Option<usize> {
+        if self.optional
+            || probe
+                .children(self.id)
+                .into_iter()
+                .skip(1)
+                .any(|child| probe.kind_of(child).is_some_and(syntax::is_type_node))
+        {
+            return None;
+        }
+        self.arguments(probe)
+            .iter()
+            .position(|&argument| argument == operand)
+    }
 }
 
 impl FuncBuilder<'_> {
