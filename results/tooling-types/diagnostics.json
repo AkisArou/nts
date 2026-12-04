@@ -1378,7 +1378,7 @@
         "tooling/census/typescript-record-cli.test.ts": 22,
         "tooling/census/typescript-record.test.ts": 33,
         "tooling/census/typescript-suite.test.ts": 1,
-        "tooling/census/worker-memory.test.ts": 28,
+        "tooling/census/worker-memory.test.ts": 27,
         "tooling/chromium/app.ts": 2,
         "tooling/chromium/archive.ts": 1,
         "tooling/chromium/benchmark.ts": 25,
@@ -1517,7 +1517,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:209d7d53d2996fa561e709d7e1bf6e78047ad2c8096d5021eed84d15528138b1"
+      "source": "sha256:e853e1e21853c73eac95243fa53d9086ab23fe77d5987811b90c63f713607dc6"
     }
   }
 }
