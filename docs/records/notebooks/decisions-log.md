@@ -5881,3 +5881,44 @@ Evidence is in `~/.cache/nts-scratch/1351/`:
 | `host-hopeless-episodes.txt` | `cf24d93f4ea9adfa41e401bfdbdd32488c7abbc5d89b82d196c4a9983b8adeb3` |
 | `oom-adj-snapshot.tsv` | `0acde35bf708f6a6aa5ba0f5facbd531535de6231e689c0d51d25244108ea36c` |
 | `vm-matrix.tsv` (VM cells; the latch did not reproduce) | `ca471fcb77679e60c22b0c77432bf43a5846831164b50608b5a56b18744181e8` |
+
+## Foundations first; correctness only where it blocks them (12-04)
+
+The owner set the order: the tooling finishes first, then the foundations as
+the plan orders them, then the compiler's correctness and conformance work.
+MainClaude relayed it after discussing it with the coordinator.
+
+- **Foundations** means the best representation of each primitive, plus the
+  instruments that verify it: benchmarks, the memory census, instruction
+  counts, and the startup, size and peak-RSS rows.
+- **Correctness during the foundations:** a bug is fixed only when it lies in
+  a primitive or foundation being built, or blocks running. Blocking running
+  means the compiler crashes, a program cannot build or run, or the core is
+  red. An unrelated wrong answer is "100% expected" at this stage and waits
+  for phase 3, because correct primitives are what the rest of correctness
+  builds on. This replaces "bugs beside, by reach" (11-01).
+- **The differential program fuzzer (Q-6)** is a correctness tool. It moves
+  from the foundations' instruments to phase 3's generated-programs suite.
+- **The tooling stream** takes only what its exit criteria still need, and
+  ends by 12-07 at the latest. The exit criteria:
+  - no OOM kills for a day;
+  - no flake-caused red for 24 h, with each flake its own task;
+  - `verified` under 2 h behind for a day;
+  - the nightly benchmarks publish;
+  - the approved deletions have landed.
+
+  The tooling line count is reported, not gated. After the stream ends, a
+  tooling change that does not fix a landing blocker or a red core must not
+  grow tooling, net of its own deletions. Tests that pin a fixed defect are
+  exempt.
+
+Why the owner decided this: tooling's share of commits was 33% overall since
+August, 54% in November and 48% in the first days of December. Meanwhile the
+plan's "correctness beside the foundations" had filled the worker queue with
+compiler bugs outside the primitives.
+
+What changed on the same day:
+- The worker shares were set to tooling 60, foundations 40 and correctness 0.
+  Foundations go to 100 once the out-of-memory and flake blockers land.
+- The coordinator cancelled 71 queued assignments that meet neither
+  condition. Every one of those issues stays open.

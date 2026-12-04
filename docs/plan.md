@@ -10,14 +10,18 @@ open are in [`open-questions.md`](open-questions.md).
 
 ## Priorities
 
-- **Foundations and correctness in parallel.** The foundations (the memory
-  analysis, bounds-check placement, typed containers, strings, numbers, the
-  builtins mechanism) are the main line, until each reaches its designed
-  performance. Bugs are fixed beside them: a silent wrong answer before a
-  refusal, which is safe, and both in the order of how much real code they
-  affect. The TypeScript suite's families are measured as test262 is: their
-  failures are recorded and flip as fixes land, and they do not set the order
-  of work ([log](records/notebooks/decisions-log.md#team-and-priorities-11-01)).
+- **Foundations first; correctness only where it blocks them.** The
+  foundations (the memory analysis, bounds-check placement, typed containers,
+  strings, numbers, the builtins mechanism) and the instruments that verify
+  them are the main line, until each reaches its designed performance. While
+  they are built, a bug is fixed only when it lies in a primitive or
+  foundation being built, or blocks running: the compiler crashes, a program
+  cannot build or run, or the full check's core is red. Every other wrong
+  answer, abort, refusal or slow row is expected at this stage and waits for
+  phase 3: correct primitives are what the rest of correctness builds on. The
+  TypeScript suite's families are measured as test262 is: their failures are
+  recorded and flip as fixes land, and they do not set the order of work
+  ([log](records/notebooks/decisions-log.md#foundations-first-correctness-only-where-it-blocks-them-12-04)).
 - **Primitives before test262.** The test262 records keep gating, but no new
   test262 family starts until the foundations are solid.
 - **Native (C and LLVM) first.** The JVM and Wasm are kept in mind and designed
@@ -34,10 +38,12 @@ open are in [`open-questions.md`](open-questions.md).
 
 ## Now
 
-**Development has resumed** (user, 2026-11-17): the foundations, in the order
-below, starting with their instruments, and correctness beside them on the
-compiler side. The workflow's remaining tooling (the Tooling and Signalbox
-streams) finishes alongside.
+**Tooling finishes first, then the foundations** (user, 2026-12-04). The
+Tooling stream takes only what its exit criteria still need, and ends by
+2026-12-07 at the latest; after that, tooling work is a fix for a landing
+blocker or a red core. Then the foundations, in the order below, starting
+with their instruments. Correctness takes only what the first priority
+allows.
 
 Branches the count names from here, besides each open issue's own:
 
@@ -51,18 +57,19 @@ Branches the count names from here, besides each open issue's own:
 
 In the order they are taken. A stream contains groups for its foundations
 and coherent themes; each group contains the tasks that build it. Their
-order is their dependencies, then the ranking. Correctness keeps its
-priority even when a foundation group owns the affected representation.
+order is their dependencies, then the ranking. A bug in a representation a
+foundation group is building is that group's work, ahead of its
+performance tasks.
 
 | stream | what | when | parent issue |
 |---|---|---|---|
-| Correctness | wrong answers first, then aborts and failed builds, then refusals by reach | beside the foundations | [#467](https://github.com/AkisArou/nts/issues/467) |
-| Foundations, native first (phase 2) | each foundation at its designed performance | the main line | [#468](https://github.com/AkisArou/nts/issues/468) |
+| Tooling | the gate, the landing and full checks, the records, the memory admission | first, until its exit criteria hold | [#472](https://github.com/AkisArou/nts/issues/472) |
+| Signalbox runs nts | the agents per task and the dashboard | with the tooling | [#475](https://github.com/AkisArou/nts/issues/475) |
+| Foundations, native first (phase 2) | each foundation at its designed performance | the main line, after the tooling | [#468](https://github.com/AkisArou/nts/issues/468) |
+| Correctness | bugs in a primitive being built, and bugs that block running | beside the foundations; every other bug in phase 3 | [#467](https://github.com/AkisArou/nts/issues/467) |
 | Benchmarks and the web platform | the suites, the comparators and the web floor | through every phase | [#471](https://github.com/AkisArou/nts/issues/471) |
-| Tooling | the gate, the landing and full checks, the records, the memory admission | now | [#472](https://github.com/AkisArou/nts/issues/472) |
-| Signalbox runs nts | the agents per task and the dashboard | now | [#475](https://github.com/AkisArou/nts/issues/475) |
 | Node | `runtime/node` on Node 26 | beside the foundations | [#473](https://github.com/AkisArou/nts/issues/473) |
-| Conformance-driven development (phase 3) | the four suites on every backend | paused; its records keep gating | [#469](https://github.com/AkisArou/nts/issues/469) |
+| Conformance-driven development (phase 3) | the four suites on every backend, and the bugs the foundations did not need | after the foundations; its records keep gating | [#469](https://github.com/AkisArou/nts/issues/469) |
 | The JVM and Wasm (phase 4) | the same foundations on the JVM and WasmGC | after phase 2 | [#470](https://github.com/AkisArou/nts/issues/470) |
 | Chromium | the Chromium app | paused by the user | [#474](https://github.com/AkisArou/nts/issues/474) |
 
@@ -71,13 +78,13 @@ priority even when a foundation group owns the affected representation.
 1. **Instruments before mechanisms:** the memory census (M-1) and the memory
    rows; the Are We Fast Yet suite of fourteen against node, Bun, C++ and
    Java; the Computer Language Benchmarks Game, Octane and ARES-6; startup,
-   size and peak-RSS rows (P-2); a differential program fuzzer (Q-6). Each
-   mechanism waits only for the instruments its rows need.
+   size and peak-RSS rows (P-2). Each mechanism waits only for the
+   instruments its rows need.
 2. **Memory stages 1 and 2** ([memory](foundations/memory.md)), as soon as
    their own instruments exist: the memory rows and instruction counts for
    stage 1, the memory census for stage 2. They run beside the remaining
-   instruments (size and peak-RSS rows, per-site run-time counts, the
-   differential fuzzer) and beside **native Unicode stage 1**
+   instruments (size and peak-RSS rows, per-site run-time counts) and beside
+   **native Unicode stage 1**
    ([unicode](foundations/unicode.md)). The JVM's tables follow the
    managed-backend phase.
 3. **Typed containers:** `Map` and `Set` stored by the proven layout of their
@@ -98,15 +105,17 @@ priority even when a foundation group owns the affected representation.
 9. **Calling C** ([calling C](targets/calling-c.md)), in parallel with the
    rest: the vocabulary, the binder, the existing bindings, then the rows.
 
-### Phase 3, when it resumes
+### Phase 3, after the foundations
 
 Four suites on every backend (test262, the TypeScript conformance suite,
-TypeScript's own tests, generated programs). Representation is checked, not
-assumed, and performance is checked in three tiers: representation assertions
-at every landing, concept benchmarks by instruction counts and cross-language
-suites in the full run. Families go in order: wrong answers and invalid
-output, backend parity, refusal families by reach, early errors, decorators
-last. The language work decided for this phase is under its parent issue.
+TypeScript's own tests, and generated programs from the differential program
+fuzzer, Q-6), and the bugs the foundations did not need. Representation is
+checked, not assumed, and performance is checked in three tiers:
+representation assertions at every landing, concept benchmarks by
+instruction counts and cross-language suites in the full run. Families go in
+order: wrong answers and invalid output, backend parity, refusal families by
+reach, early errors, decorators last. The language work decided for this
+phase is under its parent issue.
 
 ### Phase 4
 
