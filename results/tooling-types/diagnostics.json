@@ -1494,7 +1494,7 @@
         "tooling/gate/owed.mjs": 163,
         "tooling/gate/owed.test.mjs": 82,
         "tooling/gate/precise-changes.test.ts": 1,
-        "tooling/gate/run.mjs": 108,
+        "tooling/gate/run.mjs": 107,
         "tooling/gate/step-bound.ts": 1,
         "tooling/gate/step-result.test.ts": 1,
         "tooling/gate/step-table.mjs": 8,
@@ -1520,7 +1520,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:9e3b60af6a7284699e29dec6f488a20d0d4808fcbfc0fba1de4f80b2066f45cb"
+      "source": "sha256:127fb51f5c12d590d106af491e6c2a702f1cb8451028d5bbb130a35945be09fa"
     }
   }
 }
