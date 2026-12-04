@@ -190,7 +190,9 @@ pub(super) fn helper(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Op
         | "nts_array_new_uninitialized"
         | "nts_array_join_str" => Helper::Makes,
         "nts_str_to_lower_case" | "nts_str_to_upper_case" => Helper::MakesOrRetains { from: 0 },
-        "nts_array_slice" => Helper::Copies { from: 0 },
+        // The reference slice allocates even for an empty or full range.
+        // It retains the selected elements in the new array.
+        "nts_array_slice" | "nts_array_slice_ref" => Helper::Copies { from: 0 },
         "nts_array_push_ref"
         | "nts_array_push_value"
         | "nts_array_unshift_ref"
@@ -205,7 +207,14 @@ pub(super) fn helper(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Op
         | "nts_array_fill_bool"
         | "nts_array_sort_str"
         | "nts_map_delete"
-        | "nts_str_append" => Helper::Grows { into: 0 },
+        // The C appends consume string 0 and return it or its grown copy.
+        // Plain append and charAt copy code units from string 1. The other
+        // appends produce code units from a scalar. Recheck this copy-only
+        // contract when string slices can share storage (#1129).
+        | "nts_str_append"
+        | "nts_str_append_char_at"
+        | "nts_str_append_char_code"
+        | "nts_str_append_number" => Helper::Grows { into: 0 },
         "nts_array_pop" | "nts_array_shift" | "nts_array_shift_ref" | "nts_array_shift_value" => {
             Helper::Takes { from: 0 }
         }
@@ -1280,7 +1289,7 @@ impl Judged<'_> {
                 }
                 Some(Helper::Grows { into: at } | Helper::Takes { from: at }) => {
                     self.allocates = true;
-                    self.appends |= name == "nts_str_append";
+                    self.appends |= super::runtime::CONSUMES_STRING.contains(&name.as_str());
                     if let Some(container) = args.get(at).copied() {
                         self.contain(container);
                     }
@@ -2108,22 +2117,27 @@ mod tests {
 
     #[test]
     fn copying_reference_elements_is_not_a_read_only_use_of_a_region_result() {
-        for element in [object(), HirType::NUMBER] {
+        for (helper, element) in [
+            ("nts_array_slice_ref", object()),
+            ("nts_array_slice", HirType::NUMBER),
+        ] {
             let references = element.may_hold_a_reference();
             let array = HirType::Managed(ManagedType::Array(Box::new(element)));
             let values = vec![
                 op(OpKind::Param(0), array.clone()),
+                op(OpKind::ConstFloat(0.0), HirType::NUMBER),
+                op(OpKind::ConstFloat(1.0), HirType::NUMBER),
                 op(
                     OpKind::Call {
-                        callee: Callee::External("nts_array_slice".to_owned()),
-                        args: vec![ValueId(0)],
+                        callee: Callee::External(helper.to_owned()),
+                        args: vec![ValueId(0), ValueId(1), ValueId(2)],
                         frame: None,
                     },
                     array,
                 ),
             ];
             let program = Program {
-                funcs: vec![func("copy", values, ValueId(1))],
+                funcs: vec![func("copy", values, ValueId(3))],
                 ..Program::default()
             };
             let shared = Shared::new(&program);
@@ -2138,17 +2152,19 @@ mod tests {
         let array = HirType::Managed(ManagedType::Array(Box::new(object())));
         let values = vec![
             op(OpKind::Param(0), array.clone()),
+            op(OpKind::ConstFloat(0.0), HirType::NUMBER),
+            op(OpKind::ConstFloat(1.0), HirType::NUMBER),
             op(
                 OpKind::Call {
-                    callee: Callee::External("nts_array_slice".to_owned()),
-                    args: vec![ValueId(0)],
+                    callee: Callee::External("nts_array_slice_ref".to_owned()),
+                    args: vec![ValueId(0), ValueId(1), ValueId(2)],
                     frame: None,
                 },
                 array,
             ),
         ];
         let program = Program {
-            funcs: vec![func("copy", values, ValueId(1))],
+            funcs: vec![func("copy", values, ValueId(3))],
             ..Program::default()
         };
         let shared = Shared::new(&program);
@@ -2160,7 +2176,10 @@ mod tests {
             },
         );
         facts.settle();
-        assert!(facts.refused[0].is_some());
+        assert_eq!(
+            facts.refused[0].as_deref(),
+            Some("copies references from outside the call")
+        );
         assert!(!facts.returns_fresh[0]);
     }
 }

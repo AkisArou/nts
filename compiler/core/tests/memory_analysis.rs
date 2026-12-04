@@ -452,16 +452,15 @@ fn json_parse() -> (hir::Prepared, hir::Prepared) {
 /// - `frame`: a parser frame, kept in the frame stack and reopened per depth.
 /// - `result`: part of the value the parse returns.
 /// - `keys`: a key list, which a later sibling's frame may take as its template.
-/// - `growth`: backing storage grown by a push, a slice or an append.
+/// - `growth`: backing storage grown by a push or an append. A reference
+///   slice's elements are part of its result allocation.
 /// - `raised`: the error path's objects and messages.
 /// - `module`: module constants, held by module slots for the whole run.
 /// - `driver`: the benchmark's own input, built once at module evaluation.
 const JSON_PARSE_SITES: &[(&str, u32, &str, &str)] = &[
     ("Frame#addKey", 11, "CallResult", "keys"),
-    ("Frame#addKey", 11, "CallStorage", "growth"),
     ("Frame#addKey", 17, "CallStorage", "growth"),
     ("Frame#finishedKeys", 11, "CallResult", "keys"),
-    ("Frame#finishedKeys", 11, "CallStorage", "growth"),
     ("Frame#open", 7, "Array", "result"),
     ("Frame#open", 13, "Array", "result"),
     ("JsonValue.arrayValue", 3, "Object", "result"),
@@ -811,6 +810,7 @@ fn json_parse_sites_each_have_a_home_and_a_proof_or_a_named_failure() {
             ((*function).to_owned(), *value, (*storage).to_owned())
         })
         .collect();
+    assert_role_proofs(report);
     assert_eq!(seen, table, "every source site has exactly one role");
     let rendered = site_table(report, JSON_PARSE_SITES, Some("/parseJsonText:"));
     print!("{rendered}");
@@ -819,8 +819,6 @@ fn json_parse_sites_each_have_a_home_and_a_proof_or_a_named_failure() {
         include_str!("memory_json_parse.tsv"),
         "json-parse's published answers moved"
     );
-
-    assert_role_proofs(report);
 
     let repeated = || {
         let prepared = json_parse().1;
@@ -846,6 +844,17 @@ fn assert_role_proofs(report: &Report) {
             format!("frame {}", scanner.context)
         );
         assert!(scanner.holders.is_empty(), "nothing holds the scanner");
+        assert!(
+            matches!(scanner.multiplicity, hir::memory::Multiplicity::One { .. }),
+            "the scanner has one instance per parse activation: {scanner:?}"
+        );
+    }
+    for parser in report
+        .functions
+        .iter()
+        .filter(|summary| summary.function == "parseJsonText")
+    {
+        assert!(!parser.may_reenter && !parser.unknown_effects, "{parser:?}");
     }
     for frames in contexts("readValue", 2) {
         assert_eq!(
