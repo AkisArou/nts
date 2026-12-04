@@ -10,7 +10,7 @@ import {fileURLToPath} from 'node:url';
 import {setTimeout as poll} from 'node:timers/promises';
 import {runAsCommand} from '../differential/command-entry/main.ts';
 import {startTransientUnit,userManager,userManagerExit,UserBusUnreachableError,UserManagerError,UserManagerSignalError,type TransientUnitResult,type UserManagerCommand,type UserManagerPhase,type UserManagerResult} from './user-manager.ts';
-import {TEST_HANG_MS,testProcessResult} from './test-wait.ts';
+import {spawnTest} from './test-wait.ts';
 import {testEnvironment} from './test-environment.ts';
 import {oomRank,oomScoreProperty,priorityOf,rankOfSlice} from './ranks.ts';
 import {commandAfterPrefixes} from './shell-commands.ts';
@@ -37,13 +37,13 @@ function rankedTestUnit(args:readonly string[],options:readonly string[]):readon
 export function testUserManager(command:UserManagerCommand,args:readonly string[],
   options:{env?:NodeJS.ProcessEnv;phase?:UserManagerPhase;once?:boolean}={}):UserManagerResult{
   const {env=testEnvironment(),phase=args[0]==='stop'||args[0]==='kill'?'tooling-cleanup':'tooling-setup',once}=options;
-  return userManager(command,args,{phase,timeoutMs:TEST_HANG_MS,once},(file,argv,spawnOptions)=>
-    testProcessResult(spawnSync(file,argv,{...spawnOptions,env}),[file,...argv].join(' ')));
+  return userManager(command,args,{phase,once},(file,argv)=>
+    spawnTest(file,argv,{env,encoding:'utf8'},[file,...argv].join(' ')));
 }
 
 type UnitAllowance={seconds:number;reason:string};
 type UnitOptions={cpuAllowance?:UnitAllowance;maxBuffer?:number};
-type UnitLaunch={unit:string;owner:string;callingUnit:string;holder:string;waits:boolean;args:readonly string[];cpuSeconds:number};
+type UnitLaunch={unit:string;owner:string;callingUnit:string;holder:string;waits:boolean;noBlock:boolean;args:readonly string[];cpuSeconds:number};
 function unitLaunch(args:readonly string[],allowance:UnitAllowance|undefined):UnitLaunch{
   const options=unitOptions(args),scope=options.includes('--scope');
   if(options.some(arg=>/^(?:--property=|-p=?)?RuntimeMax(?:Sec|USec)=/.test(arg)))
@@ -63,12 +63,15 @@ function unitLaunch(args:readonly string[],allowance:UnitAllowance|undefined):Un
   // Waiting for the launch client is separate from the unit's lifetime.
   // The manager stops the fixture even if the caller and its client die.
   const ownership=[`--property=BindsTo=${callingUnit}`,`--property=After=${callingUnit}`];
-  return {unit,owner,callingUnit,holder,waits,args:[`--description=${owner}`,...ownership,...rankedTestUnit(args,options)],cpuSeconds};
+  return {unit,owner,callingUnit,holder,waits,noBlock:options.includes('--no-block'),
+    args:[`--description=${owner}`,...ownership,...rankedTestUnit(args,options)],cpuSeconds};
 }
 
-type ManagerState=UnitState&{owner:string;subState:string;invocation?:string;cpuUsec?:number};
+type TerminalCpu={kind:'accounted';cpuUsec:number}|{kind:'CPUUsageNSec-unavailable'};
+type TerminalUnit={activeState:string;subState:string;invocation:string;cpu:TerminalCpu};
+type ManagerState=UnitState&{owner:string;subState:string;jobPending:boolean;invocation?:string;cpu?:TerminalCpu};
 function managerState(unit:string,env:NodeJS.ProcessEnv):ManagerState{
-  const shown=testUserManager('systemctl',['show',unit,'-p','LoadState','-p','ActiveState','-p','SubState','-p','ControlGroup',
+  const shown=testUserManager('systemctl',['show',unit,'--all','-p','LoadState','-p','ActiveState','-p','SubState','-p','Job','-p','ControlGroup',
     '-p','Description','-p','InvocationID','-p','CPUUsageNSec'],{env});
   if(shown.status!==0)throw Error(shown.stderr.trim()||userManagerExit(shown));
   const field=(name:string)=>{
@@ -77,11 +80,15 @@ function managerState(unit:string,env:NodeJS.ProcessEnv):ManagerState{
     return value.slice(name.length+1);
   };
   const invocation=/^InvocationID=([a-f0-9]{32})$/m.exec(shown.stdout)?.[1];
-  const cpuNs=Number(/^CPUUsageNSec=(\d+)$/m.exec(shown.stdout)?.[1]);
+  // systemctl --all prints the manager's UINT64_MAX sentinel as [not set].
+  const cpuText=/^CPUUsageNSec=(.+)$/m.exec(shown.stdout)?.[1];
+  const cpuNs=cpuText&&/^\d+$/.test(cpuText)?Number(cpuText):NaN;
+  const cpu:TerminalCpu|undefined=cpuText==='[not set]'?{kind:'CPUUsageNSec-unavailable'}:
+    Number.isSafeInteger(cpuNs)?{kind:'accounted',cpuUsec:cpuNs/1000}:undefined;
   return {loadState:field('LoadState'),activeState:field('ActiveState'),group:field('ControlGroup'),
-    owner:field('Description'),subState:field('SubState'),
+    owner:field('Description'),subState:field('SubState'),jobPending:field('Job')!=='',
     ...(invocation&&!/^0+$/.test(invocation)?{invocation}:{}),
-    ...(Number.isSafeInteger(cpuNs)?{cpuUsec:cpuNs/1000}:{})};
+    ...(cpu?{cpu}:{})};
 }
 
 function checkedManager(command:UserManagerCommand,args:readonly string[],env:NodeJS.ProcessEnv,once=false):void{
@@ -110,8 +117,9 @@ function retainAccounting({unit,holder,callingUnit}:UnitLaunch,env:NodeJS.Proces
 }
 
 type LauncherActivity={pending:boolean;pid?:number;output:number;tooMuchOutput:boolean;answer?:TransientUnitResult;failure?:unknown};
+type MonitorOptions={handOff?:boolean;entered?:()=>void;reportUnavailable?:boolean};
 async function monitorUnit(launch:UnitLaunch,env:NodeJS.ProcessEnv,activity:()=>LauncherActivity,
-  launcherClosed:Promise<void>,now:()=>number,handOff=false,entered=()=>{}):Promise<void>{
+  launcherClosed:Promise<void>,now:()=>number,{handOff,entered,reportUnavailable}:MonitorOptions={}):Promise<TerminalUnit|undefined>{
   const {unit,owner,cpuSeconds}=launch,manager=()=>managerState(unit,env);
   const budget=new TestUnitBudget(cpuSeconds,now());
   const wake=new AbortController();
@@ -123,19 +131,32 @@ async function monitorUnit(launch:UnitLaunch,env:NodeJS.ProcessEnv,activity:()=>
       if(state.failure!==undefined)throw state.failure;
       if(state.tooMuchOutput)throw Error('output exceeded its capture limit');
       const work=observed?.sample();
+      let queuedStart=false;
       if(!observed||!work||!state.pending){
         if(handOff&&!state.pending&&state.answer?.status===0)return;
         const status=manager();
         if(status.owner===owner){
           if(invocation&&invocation!==status.invocation)throw Error('owned invocation changed before accounting completed');
-          if(!invocation&&status.invocation){invocation=status.invocation;entered();}
+          if(!invocation&&status.invocation){invocation=status.invocation;entered?.();}
           if(!observed&&status.group)observed=fixtureUnitObservation(unit,status.group,manager);
+          // A no-block launch can be accepted while its start job is still
+          // waiting and systemd has allocated neither an invocation nor a cgroup.
+          queuedStart=launch.noBlock&&status.activeState==='inactive'&&status.jobPending&&!invocation;
           const terminal=status.activeState==='inactive'||status.activeState==='failed'||status.subState==='exited';
-          if(terminal&&!state.pending){
-            if(!invocation||status.cpuUsec===undefined)throw Error('terminal CPUUsageNSec is unavailable for the owned invocation');
-            const reason=budget.cpuLimit(status.cpuUsec);
-            if(reason)throw Error(reason);
-            return;
+          if(terminal&&!state.pending&&!queuedStart){
+            if(!invocation||!status.cpu)throw Error('terminal CPUUsageNSec is unavailable for the owned invocation');
+            switch(status.cpu.kind){
+              case 'accounted': {
+                const reason=budget.cpuLimit(status.cpu.cpuUsec);
+                if(reason)throw Error(reason);
+                break;
+              }
+              case 'CPUUsageNSec-unavailable':
+                if(!reportUnavailable)throw Error('terminal CPUUsageNSec is unavailable for the owned invocation');
+                break;
+              default: status.cpu satisfies never;
+            }
+            return {activeState:status.activeState,subState:status.subState,invocation,cpu:status.cpu};
           }
         }else if(invocation||(!state.pending&&launch.waits&&state.answer?.status===0)){
           throw Error('terminal CPUUsageNSec lacks the owned invocation');
@@ -151,11 +172,11 @@ async function monitorUnit(launch:UnitLaunch,env:NodeJS.ProcessEnv,activity:()=>
       }
       const reason=budget.sample(now(),state.output,work,launchProgress);
       if(reason)throw Error(observed&&!work?`cgroup departed before accounting completed; ${reason}`:
-        observed?reason:`launcher did not enter its cgroup; ${reason}`);
+        observed?reason:queuedStart?`start job did not enter its cgroup; ${reason}`:`launcher did not enter its cgroup; ${reason}`);
       if(state.pending){
         try{await poll(observed?1000:200,undefined,{signal:wake.signal});}
         catch(error){if(!wake.signal.aborted)throw error;}
-      }else await poll(200,undefined,{ref:launch.waits});
+      }else await poll(200,undefined,{ref:launch.waits||launch.noBlock});
     }
   }catch(error){
     if(error instanceof UserManagerError)throw error.within(`fixture unit ${unit}`);
@@ -178,13 +199,15 @@ function cleanupError(primary:unknown,what:string,cleanup:()=>void):unknown{
   }
 }
 
-type SyncOptions=UnitOptions&{env?:NodeJS.ProcessEnv;cwd?:string|URL};
+type SyncOptions=UnitOptions&{env?:NodeJS.ProcessEnv;cwd?:string|URL;now?:()=>number};
+type SpawnedUnit=TransientUnitResult&{completion?:Promise<TerminalUnit>};
 type UnitReply={result:Omit<TransientUnitResult,'error'>&{error?:string}}|{failure:string;phase?:UserManagerPhase;managerSignal?:boolean};
 const COMMAND=fileURLToPath(import.meta.url);
 
-/** Synchronous fixtures use the same supervisor in a private Node command. */
-export function spawnTestUnit(args:readonly string[],options:SyncOptions={},what?:string):TransientUnitResult{
-  const {env=testEnvironment(),cwd,maxBuffer=2**20,cpuAllowance}=options;
+/** Synchronous fixtures use a private supervisor. A successful --no-block
+ * launch also exposes completion after its terminal observation and cleanup. */
+export function spawnTestUnit(args:readonly string[],options:SyncOptions={},what?:string):SpawnedUnit{
+  const {env=testEnvironment(),cwd,maxBuffer=2**20,cpuAllowance,now=fixtureUnitNow}=options;
   const launch=unitLaunch(args,cpuAllowance);
   const release=retainAccounting(launch,env);
   let handedOff=false,primary:unknown;
@@ -197,17 +220,28 @@ export function spawnTestUnit(args:readonly string[],options:SyncOptions={},what
       if(reply.phase)throw reply.managerSignal?new UserManagerSignalError(reply.phase,reply.failure):new UserBusUnreachableError(reply.phase,reply.failure);
       throw Error(reply.failure);
     }
-    const {error,...result}=reply.result;
+    const {error,...fields}=reply.result;
+    const result={...fields,...(error?{error:Error(error)}:{})};
     if(!launch.waits&&result.status===0){
       handedOff=true;
       const state=()=>({pending:false,output:0,tooMuchOutput:false,answer:result});
-      void monitorUnit(launch,env,state,Promise.resolve(),fixtureUnitNow)
-        .then(release,failure=>{
+      const completion=monitorUnit(launch,env,state,Promise.resolve(),now,{reportUnavailable:launch.noBlock})
+        .then(outcome=>{
+          if(!outcome)throw Error(`fixture unit ${launch.unit}: missing terminal state after launch`);
+          return outcome;
+        })
+        .then(outcome=>{release();return outcome;},failure=>{
           const stopped=cleanupError(failure,`stopping ${launch.unit}`,()=>stopOwnedUnit(launch,env));
           throw cleanupError(stopped,`releasing ${launch.holder}`,release);
         });
+      if(launch.noBlock){
+        // The caller can still be waiting on readiness when the monitor fails.
+        // Observe the rejection now and let the caller join the original promise.
+        void completion.catch(()=>{});
+        return {...result,completion};
+      }
     }
-    return {...result,...(error?{error:Error(error)}:{})};
+    return result;
   }catch(error){primary=error;throw error;}
   finally{
     if(!handedOff){
@@ -244,7 +278,7 @@ function startGuardedUnit(launch:UnitLaunch,options:Omit<StartOptions,'cpuAllowa
   const guard=(async()=>{
     let primary:unknown,entered=false;
     try{
-      await monitorUnit(launch,env,activity,closed,now,outerAccounting&&!launch.waits,()=>{entered=true;});
+      await monitorUnit(launch,env,activity,closed,now,{handOff:outerAccounting&&!launch.waits,entered:()=>{entered=true;}});
       return await result;
     }catch(error){
       primary=error;

@@ -1,4 +1,4 @@
-import { spawnTestUnit, testUserManager } from "./test-unit.ts";
+import { spawnTestUnit, startTestUnit, testUserManager } from "./test-unit.ts";
 import assert from 'node:assert/strict';
 import {test,type TestContext} from 'node:test';
 import {chmodSync,existsSync,lstatSync,mkdirSync,readFileSync,readdirSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
@@ -16,7 +16,9 @@ import {reclaimDisk,profileMarker,ProfileMarkerError,targetProfiles,diskTrash,DI
 import {GateResource} from './gate-resource.ts';
 import {acquire,processIdentity,withLock} from '../landing/lock.ts';
 import {assertNoProcessUsers,observeTreeProcesses,processCgroup} from '../landing/tree-users.ts';
-import {spawnTest,waitFor} from './test-wait.ts';
+import {spawnTest,TEST_HANG_MS,waitFor} from './test-wait.ts';
+import {assignTestValues} from './test-environment.ts';
+import {UserBusUnreachableError,UserManagerError} from './user-manager.ts';
 import {generatedJavaScript} from './generated-javascript.ts';
 import {Pool} from '../landing/pool.ts';
 import {cargoSync} from './cargo.ts';
@@ -820,29 +822,215 @@ test('unreadable typed unit properties name the unit, property and rejected valu
   }
 });
 
-test('an activating start-pre unit owns its future executable before PID zero starts',async t=>{
+function startPreFixture(t:TestContext){
   const f=fixture(t),tree=f.tree('1'),outside=join(f.s.dir,'outside');mkdirSync(outside);
   const entry=join(tree,'entry'),prelude=join(outside,'prelude.mjs'),ready=join(outside,'ready');
   writeFileSync(entry,'#!/bin/sh\nexit 0\n',{mode:0o755});
   writeFileSync(prelude,generatedJavaScript(`import {writeFileSync,watch} from 'node:fs';watch(${JSON.stringify(outside)},()=>{});writeFileSync(${JSON.stringify(ready)},'ready');`));
+  const env=f.s.env;
+  const ctl=(...args:string[])=>{
+    const result=testUserManager('systemctl',args,{env});
+    assert.equal(result.status,0,result.stderr);
+    return result.stdout;
+  };
+  const launch=(unit:string,executable:string,properties:string[]=[],now?:()=>number,launchEnv=env)=>
+    spawnTestUnit(['--collect','--quiet','--no-block','--unit='+unit,'--working-directory='+outside,
+      '-p','LimitCORE=0','-p','Nice=19','-p','ExecStartPre='+process.execPath+' '+prelude,...properties,'--',executable],
+    {env:launchEnv,...(now?{now}:{})});
+  const holdStart=()=>{
+    const unit='nts-agent-1368-start-order-'+randomUUID()+'.service';
+    const run=startTestUnit(['--collect','--quiet','--wait','--pipe','--unit='+unit,'--service-type=oneshot',
+      '--working-directory='+outside,'-p','LimitCORE=0','-p','Nice=19','--',
+      process.execPath,'-e','require("node:fs").watch(".",()=>{});'],{env});
+    return {...observeStartPreUnit(run.ended,()=>ctl('stop',unit)),unit,ready:()=>waitFor('the ordering dependency to activate',()=>
+      /^ActiveState=activating$/m.test(ctl('show',unit,'-p','ActiveState')),{stopped:run.stopped}),
+    };
+  };
+  return {tree,outside,entry,ready,env,ctl,launch,holdStart};
+}
+
+function observeStartPreUnit<T>(completion:Promise<T>,requestStop:()=>void){
+  let settled=false,stopRequested=false,fault:{error:unknown}|undefined;
+  void completion.then(()=>{settled=true;},error=>{settled=true;fault={error};});
+  return {completion,stop:()=>{
+    if(!settled&&!stopRequested){requestStop();stopRequested=true;}
+  },stopped:()=>{
+    if(fault)throw fault.error;
+    return settled?'fixture unit ended':undefined;
+  }};
+}
+
+function acquiredStartPreUnit(started:ReturnType<typeof spawnTestUnit>,requestStop:()=>void){
+  assert.equal(started.status,0,started.stderr);
+  assert.ok(started.completion,'the no-block launch exposes its terminal outcome');
+  return observeStartPreUnit(started.completion,requestStop);
+}
+
+async function drainStartPre(primary:unknown,...cleanup:readonly (()=>unknown)[]):Promise<void>{
+  const failures=new Set<unknown>();
+  if(primary!==undefined)failures.add(primary);
+  for(const step of cleanup)try{await step();}catch(error){failures.add(error);}
+  const [first,...rest]=failures;
+  if(failures.size===1)throw first;
+  if(rest.length){
+    if(first instanceof UserManagerError&&rest.every(error=>error instanceof UserManagerError))
+      throw first.within(`fixture drain also failed (${rest.map(String).join(', ')})`);
+    throw new AggregateError([...failures],String(first));
+  }
+}
+
+test('an activating start-pre unit owns its future executable before PID zero starts',async t=>{
+  const {tree,outside,entry,ready,ctl,launch,holdStart}=startPreFixture(t);
   const alias=join(outside,'entry-alias');symlinkSync(entry,alias);
   for(const executable of [entry,alias]){
     const unit='nts-agent-709-unit-entry-'+randomUUID()+'.service';
-    const started=spawnTestUnit(['--collect','--quiet','--no-block','--unit='+unit,'--working-directory='+outside,
-      '-p','LimitCORE=0','-p','Nice=19','-p','ExecStartPre='+process.execPath+' '+prelude,'--',executable], { env:f.s.env });
-    assert.equal(started.status,0,started.stderr);
+    const blocker=holdStart();
+    let target:ReturnType<typeof acquiredStartPreUnit>|undefined,invocation:string|undefined,primary:unknown;
     try{
-      await waitFor('owned pre-exec barrier',()=>existsSync(ready));
-      const state=testUserManager('systemctl', ['show',unit,'--property=ActiveState,SubState,ExecMainPID'], { env:f.s.env });
-      assert.equal(state.status,0,state.stderr);assert.match(state.stdout,/^ActiveState=activating$/m);
-      assert.match(state.stdout,/^SubState=start-pre$/m);assert.match(state.stdout,/^ExecMainPID=0$/m);
+      await blocker.ready();
+      target=acquiredStartPreUnit(launch(unit,executable,['-p','After='+blocker.unit]),()=>ctl('stop',unit));
+      const queued=ctl('show',unit,'--all','-p','ActiveState,SubState,Job,InvocationID,CPUUsageNSec');
+      assert.match(queued,/^ActiveState=inactive$/m);
+      assert.match(queued,/^SubState=dead$/m);
+      assert.match(queued,/^Job=[1-9]\d*$/m);
+      assert.match(queued,/^InvocationID=$/m);
+      assert.match(queued,/^CPUUsageNSec=\[not set\]$/m);
+      blocker.stop();
+      await blocker.completion;
+      await waitFor('owned pre-exec barrier',()=>existsSync(ready),{stopped:target.stopped});
+      const state=ctl('show',unit,'-p','ActiveState,SubState,ExecMainPID,InvocationID');
+      assert.match(state,/^ActiveState=activating$/m);
+      assert.match(state,/^SubState=start-pre$/m);assert.match(state,/^ExecMainPID=0$/m);
+      invocation=/^InvocationID=([a-f0-9]{32})$/m.exec(state)?.[1];
+      assert.ok(invocation);
       assert.throws(()=>assertNoUnitUsers([tree],[unit]),error=>error instanceof Error&&error.message.includes('unit '+unit+' owns ExecStart path '+executable));
       assert.ok(existsSync(entry));
-    }finally{
-      const stop=testUserManager('systemctl', ['stop',unit], { env:f.s.env });assert.equal(stop.status,0,stop.stderr);
-      rmSync(ready,{force:true});
+    }catch(error){primary=error;}
+    await drainStartPre(primary,()=>target?.stop(),blocker.stop,()=>target?.completion,()=>blocker.completion,
+      ()=>rmSync(ready,{force:true}));
+    assert.ok(target);
+    const outcome=await target.completion;
+    assert.equal(outcome.activeState,'failed');
+    assert.equal(outcome.subState,'failed');
+    assert.equal(outcome.invocation,invocation);
+    const {cpu}=outcome;
+    switch(cpu.kind){
+      case 'accounted': assert.ok(cpu.cpuUsec>=0);break;
+      case 'CPUUsageNSec-unavailable': assert.deepEqual(cpu,{kind:'CPUUsageNSec-unavailable'});break;
+      default: cpu satisfies never;
     }
   }
+});
+
+test('a queued start job that never enters its cgroup expires by name',async t=>{
+  const {entry,ready,ctl,launch,holdStart}=startPreFixture(t);
+  const unit='nts-agent-1368-stalled-start-'+randomUUID()+'.service',blocker=holdStart();
+  let target:ReturnType<typeof acquiredStartPreUnit>|undefined,primary:unknown,joined=false,now=0;
+  try{
+    await blocker.ready();
+    target=acquiredStartPreUnit(launch(unit,entry,['-p','After='+blocker.unit],()=>now),()=>ctl('stop',unit));
+    assert.match(ctl('show',unit,'-p','Job'),/^Job=[1-9]\d*$/m);
+    now=TEST_HANG_MS;
+    await assert.rejects(target.completion,{message:`fixture unit ${unit}: start job did not enter its cgroup; no progress for ${TEST_HANG_MS} ms`});
+    joined=true;
+    assert.equal(existsSync(ready),false,'the start job was stopped before ExecStartPre ran');
+  }catch(error){primary=error;}
+  await drainStartPre(primary,()=>target?.stop(),blocker.stop,()=>joined?undefined:target?.completion,()=>blocker.completion);
+});
+
+function startPreManagerShim(outside:string,env:NodeJS.ProcessEnv,unit:string,
+  fault?:{monitoring:string;attempts:string}):NodeJS.ProcessEnv{
+  const bin=join(outside,'bin');mkdirSync(bin);
+  const commandEntry=new URL('../differential/command-entry/main.ts',import.meta.url).href;
+  const environment=new URL('./test-environment.ts',import.meta.url).href;
+  const fixtureUnit=new URL('./test-unit.ts',import.meta.url).href;
+  const clientPath='/usr/bin:/bin';
+  let delegatePath=clientPath;
+  if(fault){
+    const delegate=join(outside,'delegate');mkdirSync(delegate);
+    delegatePath=delegate+':'+clientPath;
+    writeFileSync(join(delegate,'systemctl'),generatedJavaScript(`#!${process.execPath}
+import {appendFileSync,existsSync,readFileSync} from 'node:fs';
+import {runAsCommand} from ${JSON.stringify(commandEntry)};
+import {testEnvironment} from ${JSON.stringify(environment)};
+import {testUserManager} from ${JSON.stringify(fixtureUnit)};
+runAsCommand(import.meta.url,()=>{
+  const args=process.argv.slice(3);
+  const fault=${JSON.stringify(fault)};
+  const target=args[0]==='show'&&args.includes(${JSON.stringify(unit)})&&args.includes('CPUUsageNSec');
+  if(target&&existsSync(fault.monitoring)&&(!existsSync(fault.attempts)||readFileSync(fault.attempts,'utf8').length<2)){
+    appendFileSync(fault.attempts,'x');
+    process.stderr.write('Failed to connect to bus: Connection refused\\n');
+    return 1;
+  }
+  const real=testUserManager('systemctl',args,{env:testEnvironment({PATH:${JSON.stringify(clientPath)}})});
+  if(real.error)throw real.error;
+  process.stdout.write(real.stdout);
+  process.stderr.write(real.stderr);
+  return real.status??1;
+});
+`),{mode:0o755});
+  }
+  writeFileSync(join(bin,'systemctl'),generatedJavaScript(`#!${process.execPath}
+import {runAsCommand} from ${JSON.stringify(commandEntry)};
+import {testEnvironment} from ${JSON.stringify(environment)};
+import {testUserManager} from ${JSON.stringify(fixtureUnit)};
+runAsCommand(import.meta.url,()=>{
+  const args=process.argv.slice(3);
+  const real=testUserManager('systemctl',args,{env:testEnvironment({PATH:${JSON.stringify(delegatePath)}})});
+  if(real.error)throw real.error;
+  const target=args[0]==='show'&&args.includes(${JSON.stringify(unit)})&&args.includes('CPUUsageNSec');
+  const stopped=${!fault}&&target&&/^ActiveState=failed$/m.test(real.stdout)&&/^Job=$/m.test(real.stdout)&&
+    /^InvocationID=[a-f0-9]{32}$/m.test(real.stdout)&&/^ControlGroup=$/m.test(real.stdout);
+  process.stdout.write(stopped?real.stdout.replace(/^CPUUsageNSec=\\d+$/m,'CPUUsageNSec=[not set]'):real.stdout);
+  process.stderr.write(real.stderr);
+  return real.status??1;
+});
+`),{mode:0o755});
+  const launchEnv={...env};
+  assignTestValues(launchEnv,{PATH:bin+':'+env.PATH});
+  return launchEnv;
+}
+
+test('a stopped start-pre invocation reports unavailable terminal CPUUsageNSec',async t=>{
+  const {outside,entry,ready,env,ctl,launch}=startPreFixture(t);
+  const unit='nts-agent-1368-unaccounted-start-'+randomUUID()+'.service';
+  // This host retains real start-pre CPU (the stopped probe measured 5,830,000 ns).
+  // Supply systemd's explicit sentinel only on the stopped invocation's snapshot.
+  const target=acquiredStartPreUnit(launch(unit,entry,[],undefined,startPreManagerShim(outside,env,unit)),()=>ctl('stop',unit));
+  let invocation:string|undefined,primary:unknown;
+  try{
+    await waitFor('the unaccounted unit to enter ExecStartPre',()=>existsSync(ready),{stopped:target.stopped});
+    const active=ctl('show',unit,'-p','SubState,InvocationID,ExecMainPID');
+    assert.match(active,/^SubState=start-pre$/m);
+    assert.match(active,/^ExecMainPID=0$/m);
+    invocation=/^InvocationID=([a-f0-9]{32})$/m.exec(active)?.[1];
+    assert.ok(invocation);
+  }catch(error){primary=error;}
+  await drainStartPre(primary,target.stop,()=>target.completion);
+  assert.deepEqual(await target.completion,{activeState:'failed',subState:'failed',invocation,cpu:{kind:'CPUUsageNSec-unavailable'}});
+});
+
+test('a no-block monitor preserves an early user-manager fault for a later join',async t=>{
+  const {outside,entry,env,ctl,launch}=startPreFixture(t);
+  const unit='nts-agent-1368-unanswered-start-'+randomUUID()+'.service';
+  const fault={monitoring:join(outside,'monitoring'),attempts:join(outside,'attempts')};
+  const started=launch(unit,entry,[],()=>{writeFileSync(fault.monitoring,'');return 0;},startPreManagerShim(outside,env,unit,fault));
+  assert.equal(started.status,0,started.stderr);
+  const completion=started.completion;
+  assert.ok(completion);
+  let joined=false,primary:unknown;
+  try{
+    await waitFor('the failed no-block monitor to stop and release its unit',()=>
+      /^LoadState=not-found$/m.test(ctl('show',unit,'-p','LoadState')));
+    await assert.rejects(completion,error=>error instanceof UserBusUnreachableError&&error.kind==='user-manager'&&error.phase==='tooling-setup'&&
+      error.message.includes(unit)&&/\(2 attempts\): Failed to connect to bus: Connection refused; then Failed to connect to bus: Connection refused/.test(error.message));
+    joined=true;
+    assert.equal(readFileSync(fault.attempts,'utf8'),'xx');
+  }catch(error){primary=error;}
+  await drainStartPre(primary,()=>{
+    if(!joined&&/^LoadState=loaded$/m.test(ctl('show',unit,'-p','LoadState')))ctl('stop',unit);
+  },()=>joined?undefined:completion);
 });
 
 test('unit paths follow outside aliases and symlink before parent components',t=>{
