@@ -2,8 +2,9 @@
 
 use super::{
     Callee, Diagnostic, FuncBuilder, HirType, Lent, ManagedType, MemberKey, NodeId, OpKind,
-    PropertyKey, Settled, TypeId, TypeKind, ValueId, call_site::CallSite, is_a_dynamic_import,
-    members_of, signature_key, spelling_of, syntax,
+    PropertyKey, Settled, TypeId, TypeKind, ValueId,
+    call_site::{CallSite, MemberReference},
+    is_a_dynamic_import, members_of, signature_key, spelling_of, syntax,
 };
 
 impl FuncBuilder<'_> {
@@ -251,6 +252,9 @@ impl FuncBuilder<'_> {
         let callee = site.callee;
         let member = site.member(self);
         self.check_value_identity(member.map_or(callee, |member| member.access))?;
+        if let Some(member) = member {
+            self.check_ambient_chain_callee(site, member)?;
+        }
         // A namespace export may hold a closure. Its value read already
         // evaluates the qualification, so only a direct call does it here.
         if !self.computed_namespace_callee(callee) {
@@ -293,6 +297,40 @@ impl FuncBuilder<'_> {
         match check {
             Some(check) => Err(check),
             None => lowered,
+        }
+    }
+
+    fn check_ambient_chain_callee(
+        &self,
+        site: CallSite,
+        member: MemberReference,
+    ) -> Result<(), Diagnostic> {
+        if self.snapshot.ambient_values.is_empty()
+            || !site.crosses_optional_chain_boundary(self, member)
+        {
+            return Ok(());
+        }
+
+        // Follow the receiver and any invocation that supplies it. Reads in
+        // the member key or arguments have their own value lowering.
+        let mut receiver = member.receiver;
+        loop {
+            let root = self
+                .value_receiver_chain(receiver)
+                .last()
+                .unwrap_or(receiver);
+            if let Some(value) = self.snapshot.ambient_values.get(&root) {
+                self.check_ambient_value(root)?;
+                let name = &self.snapshot.symbols[value.declaration.0 as usize].name;
+                return Err(self.unsupported(
+                    site.callee,
+                    &format!("a call to a member from a completed optional chain supplied by erased ambient `{name}` (see #1381)"),
+                ));
+            }
+            let Some(invocation) = self.invocation(root) else {
+                return Ok(());
+            };
+            receiver = invocation.callee;
         }
     }
 
