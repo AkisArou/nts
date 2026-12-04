@@ -707,15 +707,29 @@ impl FuncBuilder<'_> {
             // so this is exact rather than a guess at which overload.
             _ if self.invocation(parent).is_some() => {
                 let site = self.invocation(parent)?;
+                let at = if site.callee == id {
+                    0
+                } else {
+                    1 + site.arguments(self).iter().position(|child| *child == id)?
+                };
                 // The callee rather than an argument: `new Array(6).fill(0)`
                 // reaches here from the `new`, and what the whole call is
                 // expected to be is what its receiver is expected to be. A
                 // fallback only -- a caller that asked for something specific
                 // rejects an answer that is not it.
-                if site.callee == id {
+                let Some(argument) = at.checked_sub(1) else {
                     return self.contextual_type(parent, depth + 1);
+                };
+                // Map construction reads the initializer's actual entry layout.
+                // The constructor signature describes an iterable of pairs, but
+                // that type cannot supply a layout for the arrays stored in it.
+                if site.construct
+                    && self
+                        .builtin_global_reference(site.callee)
+                        .is_some_and(|global| global.name == "Map")
+                {
+                    return None;
                 }
-                let argument = site.contextual_argument(self, id)?;
                 let signature = self
                     .snapshot
                     .call_targets
