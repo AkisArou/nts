@@ -12,7 +12,7 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readdirSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
 
 interface OctaneCase {
@@ -68,6 +68,7 @@ const cases = readdirSync(casesUrl, { withFileTypes: true })
   .map((entry) => entry.name)
   .sort();
 assert.ok(cases.length > 0, "at least one Octane case must be installed");
+assert.ok(cases.includes("octane-richards"), "missing Octane Richards");
 
 for (const name of cases) {
   const module: OctaneCase = await import(new URL(`${name}/case.ts`, casesUrl).href);
@@ -81,7 +82,27 @@ for (const name of cases) {
     assert.equal(module.work(module.seed), expected);
   });
 
-  if (name === "octane-raytrace") {
+  if (name === "octane-richards") {
+    test(`${name}: pinned upstream bytes are intact in the driver`, () => {
+      const directory = new URL(`${name}/`, casesUrl);
+      const source = readFileSync(new URL("upstream/richards.js", directory));
+      assert.equal(createHash("sha256").update(source).digest("hex"),
+        "1246a64a24b931158bf01c24640343259fa74b0226e73bad630bd1f686aa0fa7");
+
+      const driver = readFileSync(new URL("workload.js", directory));
+      const begin = "// Begin vendored upstream/richards.js\n";
+      const start = driver.indexOf(begin);
+      const end = driver.indexOf("// End vendored upstream/richards.js\n");
+      assert.ok(start >= 0 && end > start);
+      assert.ok(driver.subarray(start + begin.length, end).equals(source), "embedded Richards bytes changed");
+    });
+    test(`${name}: each repetition passes the original queue and hold checks`, () => {
+      assert.equal(module.work(0), 0);
+      assert.equal(module.work(1), 1);
+      assert.equal(module.work(3), 3);
+      assert.equal(module.work(1), 1);
+    });
+  } else if (name === "octane-raytrace") {
     const benchmark = module as RayTraceCase;
     test(`${name}: Octane's original scene has diagonal brightness 2321`, () => {
       assert.equal(benchmark.renderScene(), 2321);

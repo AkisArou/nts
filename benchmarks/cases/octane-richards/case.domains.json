@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "functions": {
+    "work": {
+      "n": {
+        "min": 0,
+        "max": 8,
+        "integer": true,
+        "reason": "Each repetition is a complete upstream dispatch run with 1000 idle ticks."
+      }
+    }
+  }
+}

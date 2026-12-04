@@ -3,6 +3,7 @@
 // Discover installed rows so each program can land in its own pull request.
 // Run with: node --test benchmarks/clbg.test.ts
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
 
@@ -18,8 +19,16 @@ const cases = readdirSync(casesUrl, { withFileTypes: true })
   .map((entry) => entry.name)
   .sort();
 assert.ok(cases.length > 0, "at least one CLBG case must be installed");
+assert.ok(cases.includes("clbg-nbody"), "missing CLBG n-body");
 
 function expected(url: URL): string {
+  if (url.pathname.endsWith("/clbg-nbody/expected-1000.txt")) {
+    // See the adjacent README for the licence and the published output URL.
+    const bytes = readFileSync(url);
+    assert.equal(createHash("sha256").update(bytes).digest("hex"),
+      "76de83d6d51a74f82828547423f516e7815cfe8cfea6290a2831aa173f806de7");
+    return bytes.toString("utf8");
+  }
   const file = readFileSync(url, "utf8");
   assert.ok(file.startsWith("/*\n"), `${url}: missing licence header`);
   const end = file.indexOf("*/\n");
@@ -70,6 +79,38 @@ for (const name of cases) {
     assert.equal(benchmark.render(benchmark.seed), output);
     assert.equal(benchmark.work(benchmark.seed), value);
   });
+
+  if (name === "clbg-nbody") {
+    test(`${name}: upstream sources and embedded Java classes retain their bytes`, () => {
+      for (const [file, hash] of [
+        ["nbody.js", "0df64a10d471a8dda39f1c2f38a48d83f4719b5e284275038293fdea919d0e90"],
+        ["nbody.cpp", "3a511e1f33313327482457c98e8ab1cb68545481295dbd6501a23ec8e09db5f3"],
+        ["nbody.java", "6172dfc2c9b08f2396c176dd12174353a6463437ca53055328d73b8ddaa22084"],
+      ]) {
+        const source = readFileSync(new URL(`upstream/${file}`, directory));
+        assert.equal(createHash("sha256").update(source).digest("hex"), hash, file);
+      }
+
+      const source = readFileSync(new URL("upstream/nbody.java", directory));
+      const driver = readFileSync(new URL("ref.java", directory));
+      const begin = "// Begin vendored NBodySystem and Body from upstream/nbody.java\n";
+      const sourceStart = source.indexOf("final class NBodySystem");
+      const driverStart = driver.indexOf(begin);
+      const driverEnd = driver.indexOf("// End vendored NBodySystem and Body from upstream/nbody.java\n");
+      assert.ok(sourceStart >= 0 && driverStart >= 0 && driverEnd > driverStart);
+      assert.ok(driver.subarray(driverStart + begin.length, driverEnd).equals(source.subarray(sourceStart)),
+        "ref.java: embedded upstream bytes changed");
+    });
+
+    test(`${name}: zero steps preserve energy while integration changes it`, () => {
+      const [before, after] = benchmark.render(0).split("\n");
+      assert.equal(after, before);
+      const [initial, final, newline] = benchmark.render(1000).split("\n");
+      assert.equal(initial, before);
+      assert.notEqual(final, initial);
+      assert.equal(newline, "");
+    });
+  }
 
   if (name === "clbg-mandelbrot") {
     test(`${name}: partial PBM bytes keep row padding clear`, () => {

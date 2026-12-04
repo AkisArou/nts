@@ -267,6 +267,57 @@ between 98b3c67be and the commit that says so are void.
 least contaminated by the scheduler; a mean measures the machine's other tenants
 as much as the code.
 
+## Suite coverage
+
+The [performance plan](../docs/plan.md#benchmarks) defines the benchmark
+instrument and its workload scope.
+
+### Octane 2.0
+
+| Member or separate score | Row or exclusion |
+| --- | --- |
+| Richards | `octane-richards` measures Octane's prototype dispatcher. `awfy-richards` measures AWFY's class-based port. |
+| DeltaBlue | The [Octane file header](https://github.com/chromium/octane/blob/570ad1ccfe86e3eecba0636c8f932ac08edec517/deltablue.js) specifies GPL-2.0-or-later, outside the [plan's licence scope](../docs/plan.md#benchmarks). The constraint solver also has an `awfy-deltablue` row. |
+| Crypto | `octane-crypto` |
+| RayTrace | `octane-raytrace` |
+| EarleyBoyer | The [Octane file](https://github.com/chromium/octane/blob/570ad1ccfe86e3eecba0636c8f932ac08edec517/earley-boyer.js) is Scheme2JS output and embeds a runtime with no independent licence grant in the pinned source. The [plan's licence scope](../docs/plan.md#benchmarks) excludes unlicensed workloads. |
+| RegExp | `jetstream-regexp-octane` |
+| Splay | `octane-splay` |
+| SplayLatency | Octane's separate [GC latency score](https://chromium.github.io/octane/) uses pause samples outside the [harness's fixed-work throughput contract](#rules-the-harness-enforces). |
+| NavierStokes | `octane-navier-stokes` |
+| pdf.js | The [Octane file header](https://github.com/chromium/octane/blob/570ad1ccfe86e3eecba0636c8f932ac08edec517/pdfjs.js) specifies GPL-2.0-or-later, outside the [plan's licence scope](../docs/plan.md#benchmarks). |
+| Mandreel | The [Octane workload](https://github.com/chromium/octane/blob/570ad1ccfe86e3eecba0636c8f932ac08edec517/mandreel.js) is Emscripten output, outside the source-language workload scope also applied in the [JetStream inventory](cases/jetstream-json-stringify-inspector/inventory.json). |
+| MandreelLatency | This [separate compiler latency score](https://chromium.github.io/octane/) uses the same Emscripten output as Mandreel and falls outside the [harness's fixed-work throughput contract](#rules-the-harness-enforces). |
+| GB Emulator | The headers for [part 1](https://github.com/chromium/octane/blob/570ad1ccfe86e3eecba0636c8f932ac08edec517/gbemu-part1.js) and [part 2](https://github.com/chromium/octane/blob/570ad1ccfe86e3eecba0636c8f932ac08edec517/gbemu-part2.js) specify GPL-2.0, outside the [plan's licence scope](../docs/plan.md#benchmarks). |
+| CodeLoad | This [loading and parsing workload](https://github.com/chromium/octane/blob/570ad1ccfe86e3eecba0636c8f932ac08edec517/code-load.js) measures runtime `eval`, outside the [plan's workload scope](../docs/plan.md#benchmarks). |
+| Box2DWeb | `octane-box2d` |
+| zlib | The [Octane driver](https://github.com/chromium/octane/blob/570ad1ccfe86e3eecba0636c8f932ac08edec517/zlib.js) loads generated asm.js through `eval`, outside the [plan's workload scope](../docs/plan.md#benchmarks). |
+| TypeScript | `jetstream-typescript-octane` |
+
+### Computer Language Benchmarks Game
+
+| Member | Row |
+| --- | --- |
+| binary-trees | `clbg-binary-trees` |
+| fannkuch-redux | `clbg-fannkuch-redux` |
+| fasta | `clbg-fasta` |
+| k-nucleotide | `clbg-k-nucleotide` |
+| mandelbrot | `clbg-mandelbrot` |
+| n-body | `clbg-nbody` |
+| pidigits | `clbg-pidigits` |
+| regex-redux | `clbg-regex-redux` |
+| reverse-complement | `clbg-reverse-complement` |
+| spectral-norm | `clbg-spectral-norm` |
+
+### ARES-6
+
+| Member | Row |
+| --- | --- |
+| Air | `ares6-air` |
+| Babylon | `ares6-babylon` |
+| Basic | `ares6-basic` |
+| ML | `ares6-ml` |
+
 ## Adding a case
 
 A directory under `cases/` with `tsconfig.json`, `src/index.ts`, and:

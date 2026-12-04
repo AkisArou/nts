@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "functions": {
+    "render": {
+      "n": {
+        "min": 0,
+        "max": 4096,
+        "integer": true,
+        "reason": "Bound the number of integration steps and include the published output at 1000 steps."
+      }
+    },
+    "work": {
+      "n": {
+        "min": 0,
+        "max": 4096,
+        "integer": true,
+        "reason": "Use the same integration step range as render."
+      }
+    }
+  }
+}
