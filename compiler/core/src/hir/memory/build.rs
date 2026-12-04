@@ -3572,7 +3572,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         match object {
             OutsideObject::Array(origin) => {
                 let Some(HirType::Managed(ManagedType::Array(element))) = shape else {
-                    return Err(OutsideFallback::UnresolvedRoute);
+                    return self.publish_unknown();
                 };
                 let classify = self.build.array_element_family;
                 let family = classify.and_then(|classify| classify(element));
@@ -3580,16 +3580,16 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                     && (family.is_none()
                         || family != self.origin_element(origin).and_then(classify))
                 {
-                    return Err(OutsideFallback::UnresolvedRoute);
+                    return self.publish_unknown();
                 }
                 self.insert(OutsidePlace::ArrayPublication(family), object)?;
             }
             OutsideObject::Unknown if shape.is_none_or(Self::can_carry_arrays) => {
-                return Err(OutsideFallback::UnresolvedRoute);
+                return self.publish_unknown();
             }
             OutsideObject::Published(object) => {
                 if shape.is_none() && self.array_objects.contains(&object) {
-                    return Err(OutsideFallback::UnresolvedRoute);
+                    self.publish_unknown()?;
                 }
                 let graph = &self.build.graph;
                 for ((_, slot), &node) in graph.slots.range(
@@ -3611,6 +3611,12 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             self.publish_cell(OutsidePlace::Slot(cell), shape, &slot)?;
         }
         Ok(())
+    }
+
+    fn publish_unknown(&mut self) -> Result<(), OutsideFallback> {
+        // Every typed array entry also listens to the opaque publication.
+        // If such an entry feeds a resize, the entire replay is discarded.
+        self.insert(OutsidePlace::ArrayPublication(None), OutsideObject::Unknown)
     }
 
     fn origin_element(&self, origin: OutsideArray) -> Option<&'p HirType> {

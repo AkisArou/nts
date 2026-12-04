@@ -1404,6 +1404,98 @@ mod member_contract_tests {
     }
 
     #[test]
+    fn a_host_can_resize_arrays_extracted_from_published_carriers() {
+        let cases = [
+            (
+                "jvm-published-map",
+                r#"
+                export function wrap(xs: number[]): Map<string, number[]> {
+                    const map = new Map<string, number[]>();
+                    map.set("key", xs);
+                    return map;
+                }
+                "#,
+                r#"NtsTable.getString((NtsTable) carrier, "key").ref"#,
+            ),
+            (
+                "jvm-published-set",
+                r"
+                export function wrap(xs: number[]): Set<number[]> {
+                    const set = new Set<number[]>();
+                    set.add(xs);
+                    return set;
+                }
+                ",
+                "NtsTable.keyAtI((NtsTable) carrier, 0).ref",
+            ),
+            (
+                "jvm-published-closure",
+                "export function wrap(xs: number[]): () => number[] { return () => xs; }",
+                r#"carrier.getClass().getMethod("call").invoke(carrier)"#,
+            ),
+            (
+                "jvm-published-promise",
+                "export function wrap(xs: number[]): Promise<number[]> { return Promise.resolve(xs); }",
+                "NtsPromise.value((NtsPromise) carrier).ref",
+            ),
+            (
+                "jvm-published-two-hop-object",
+                r"
+                class Inner { constructor(public values: number[]) {} }
+                class Outer { constructor(public inner: Inner) {} }
+                export function wrap(xs: number[]): Outer { return new Outer(new Inner(xs)); }
+                ",
+                r#"field(field(carrier, "inner"), "values")"#,
+            ),
+            (
+                "jvm-published-cyclic-object",
+                r"
+                class Entry {
+                    next: Entry = this;
+                    constructor(public values: number[]) {}
+                }
+                export function wrap(xs: number[]): Entry {
+                    const head = new Entry([]);
+                    const tail = new Entry(xs);
+                    head.next = tail;
+                    tail.next = head;
+                    return head;
+                }
+                ",
+                r#"field(field(carrier, "next"), "values")"#,
+            ),
+        ];
+        let driver = r#"
+            package nts.gen;
+            import nts.rt.*;
+            public class Driver {
+                static Object field(Object owner, String name) throws Exception {
+                    var field = java.util.Arrays.stream(owner.getClass().getDeclaredFields())
+                        .filter(member -> member.getName().endsWith("$" + name + "$payload"))
+                        .findFirst().orElseThrow();
+                    field.setAccessible(true);
+                    return field.get(owner);
+                }
+                public static void main(String[] args) throws Exception {
+                    NtsArrayD original = NtsArrayD.of(1);
+                    NtsArrayD.set(original, 0, 1);
+                    Object carrier = Program.class.getMethod("wrap", NtsArrayD.class)
+                        .invoke(null, original);
+                    Object payload = PAYLOAD;
+                    if (payload != original || Program.grow((NtsArrayD) payload) != 2
+                        || NtsArrayD.length(original) != 2) throw new AssertionError();
+                }
+            }
+            "#;
+        for (name, carrier, payload) in cases {
+            let source = format!(
+                "{carrier}\nexport function grow(xs: number[]): number {{ return xs.push(2); }}"
+            );
+            verify_array_host(name, &source, &driver.replace("PAYLOAD", payload));
+        }
+    }
+
+    #[test]
     fn an_array_returned_from_a_field_can_feed_another_published_field() {
         verify_array_host(
             "jvm-array-field-relay",
