@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "functions": {
+    "work": {
+      "iterations": {
+        "max": 1200,
+        "allowNaN": true,
+        "reason": "Cap generated chain and projection sizes at the upstream seed of 1200 so the Node oracle can allocate and verify the full population within its budget."
+      }
+    }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "functions": {
+    "work": {
+      "iterations": {
+        "max": 100,
+        "allowNaN": true,
+        "reason": "Bound the number of complete scheduler runs per generated Node oracle call while retaining the timed seed of one run."
+      }
+    }
+  }
+}
