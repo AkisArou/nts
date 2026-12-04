@@ -34,9 +34,12 @@ impl CallSite {
         // the invocation to consume. A call inside the chain would skip it.
         let chain_boundary = probe.ends_an_optional_chain(member.access)
             && !probe.ends_an_optional_chain(self.callee);
-        // An assertion can promise that a callable is present. The source
-        // member still has to be read as a value when it can be absent, so a
-        // missing method throws at the call instead of taking a method slot.
+        // The member itself needs a callable type for method dispatch. A cast
+        // can supply that type for an unknown field, and a non-null assertion
+        // can narrow a possibly missing method. Both invoke the source value.
+        if chain_boundary || !probe.is_function_typed(member.access) {
+            return None;
+        }
         let may_be_absent = probe
             .snapshot
             .node_types
@@ -45,7 +48,7 @@ impl CallSite {
             .into_iter()
             .chain(probe.read_type(member.access))
             .any(|ty| probe.admits_absence(ty));
-        (!chain_boundary && !may_be_absent).then_some(member)
+        (!may_be_absent).then_some(member)
     }
 
     pub(super) fn arguments(self, probe: &FuncBuilder) -> Vec<NodeId> {
