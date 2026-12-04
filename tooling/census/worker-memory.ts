@@ -9,7 +9,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { PressureError, CaseBudgetError, ToolingInstrumentError,publishToolingFailure } from "../gate/step-result.ts";
-import {hostObservations,type HostObservations,type RetainedCgroup} from '../gate/host-observations.ts';
+import {hostObservations,isCgroupDeparture,type HostObservations,type RetainedCgroup} from '../gate/host-observations.ts';
+import {cgroupIdentity} from '../gate/scopes/step-scope.ts';
 import { recordAggregatePeak } from "../gate/case-costs.ts";
 import { checkedUnitName, childSlice, toolingSlice, unitComponent } from "../gate/tooling-slice.ts";
 import { bindsToProperties, ownUnit, rankProperties, stepWorkersSlice } from "../gate/scopes/bound-slice.ts";
@@ -344,7 +345,7 @@ export class MemoryRun {
   readonly budgetBytes: number;
   readonly directory: string;
   #workers: MemoryWorker[] = [];
-  #closed = false;
+  #close = new AbortController();
   #drain=new MemoryClose();
   #recordPeak = false;
   #scope:RetainedCgroup|undefined;
@@ -422,7 +423,7 @@ export class MemoryRun {
     }
   }
   worker(index: string | number, bytes: number) {
-    if (this.#closed) throw new Error("resident run is closed");
+    if (this.closing) throw new Error("resident run is closed");
     const limit = bytes === 0 ? this.budgetBytes : Math.min(integer(bytes, "resident worker budget"), this.budgetBytes);
     if (!/^[a-zA-Z0-9]+$/.test(String(index))) throw new Error("invalid resident worker index");
     const slice = childSlice(this.slice, residentWorkerComponent(this.#workers.length));
@@ -452,12 +453,13 @@ export class MemoryRun {
     }
     return bytes;
   }
-  /** Whether its round has ended: a closed run holds no slice and starts no worker. */
-  get closing() { return this.#closed; }
+  /** Stop acquisition before worker retirement starts. */
+  get closingSignal(): AbortSignal { return this.#close.signal; }
+  get closing() { return this.closingSignal.aborted; }
   get closed():Promise<void>{return this.#drain.closed;}
   close() {
-    if (this.#closed) return;
-    this.#closed = true;
+    if (this.closing) return;
+    this.#close.abort();
     let failure: unknown;
     for (const worker of this.#workers) {
       try { worker.close(); } catch (error) {if(isCommandExit(error))throw error; failure ??= error; }
@@ -491,9 +493,19 @@ export class MemoryWorker {
   constructor(run: MemoryRun, slice: string, group: string, bytes: number) {
     this.run = run; this.slice = slice; this.group = validGroup(slice, group, run.group); this.bytes = bytes;
   }
-  kills() { return events(this.group).kills; }
-  counters(): MemoryCounters {
-    return {...events(this.group),limitBytes:readLimits(this.group).max,
+  #removed = false;
+  get counterTerminal() { return this.#closed || this.#removed ? "slice-removed" : undefined; }
+  observe<T>(read: () => T): T | "slice-removed" {
+    if (this.counterTerminal) return this.counterTerminal;
+    try { return read(); } catch (error) {
+      if (isCommandExit(error)) throw error;
+      if (!isCgroupDeparture(error, this.group) || cgroupIdentity(this.group)) throw error;
+      this.#removed = true;
+      return "slice-removed";
+    }
+  }
+  counters(): MemoryCounters & { localOom: number } {
+    return {...events(this.group),localOom:events(this.group,true).oom,limitBytes:readLimits(this.group).max,
       ancestors:memoryAncestors(this.group,group=>({max:readLimits(group).max,oom:events(group,true).oom}))};
   }
   scope(command: string, args: readonly string[], environment: NodeJS.ProcessEnv = process.env, supervised?: StartupCommand): MemoryScope {

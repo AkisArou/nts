@@ -1,6 +1,5 @@
 // One in-flight case per kernel-bounded worker, preserving survivor verdicts.
-// A dead worker's persistent slice retains its oom_kill count until this run
-// closes. A restart starts a fresh scope and takes a new baseline per case.
+// The worker slice retains OOM evidence until its generation retires.
 //
 // Each in-flight case holds one gate token (`token`, via the feed) from its
 // dispatch until it is answered, requeued or lost, or its worker fails; a
@@ -21,7 +20,7 @@ import { admitJob, type JobAdmission } from "../gate/job-admission.ts";
 import { parseCgroupCharge as cgroupCharge } from "../gate/host-observations.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { MemoryRun, memoryCause, memoryDisposition, caseBudgetMessage, memoryEvents, type MemoryCounters, type MemoryCause } from "./worker-memory.ts";
+import { MemoryRun, memoryCause, memoryDisposition, caseBudgetMessage, type MemoryCounters, type MemoryCause } from "./worker-memory.ts";
 import {registerCommandCloser} from '../differential/command-entry/main.ts';
 import {registerCaseScope,releaseToken,type TokenRelease} from '../gate/case-context.ts';
 
@@ -69,23 +68,26 @@ type Dispatch = { path: string; ordinal: number };
 type Pressure = { dispatch?: Dispatch; cause: "aggregate-pressure" | "system-pressure"; kills: number };
 
 async function round({ jobs, memory, workerBytes, command = process.execPath, args, onRow, report = () => {}, token, recycleAfterCases, recycleAboveBytes, charge = sliceCharge }: ResidentPoolOptions,
-  work: Dispatch[], isolated: boolean, accounting:{returnedOffers:number}, indexOffset = 0): Promise<Pressure[]> {
+  work: Dispatch[], isolated: boolean, accounting:{returnedOffers:number}, indexOffset = 0) {
   const exclusive = isolated || Math.min(jobs, work.length) === 1;
-  const stop=new AbortController();
+  const signal = memory.closingSignal;
   const queue = createFeed(work.map((_, index) => String(index)), {
     token: (entry, signal) => token(work[Number(entry)]!.path, signal),
   });
   const pressure: Pressure[] = [];
   const incidents:unknown[]=[];
   const tasks: Promise<void>[] = [];
-  let idleRestarts = 0;
-  const unregister=registerCommandCloser('resident case feed',{close:()=>{stop.abort();memory.close();},closed:async()=>{await Promise.allSettled(tasks);await memory.closed;}});
+  let idleRestarts = 0, cancelled = false;
+  const countIdleRestart = () => {
+    if (++idleRestarts > work.length + jobs) throw new PressureError(`resident pressure prevented worker startup or idle admission after ${idleRestarts} restarts`);
+  };
+  const unregister=registerCommandCloser('resident case feed',{close:()=>{cancelled=true;memory.close();},closed:async()=>{await Promise.allSettled(tasks);await memory.closed;}});
   const worker = async (index: number) => {
     let again = true;
     let returned=Promise.resolve();
-    while (again) {
+    while (again && !memory.closing) {
       await returned;
-      const offered=await queue.reserve({signal:stop.signal,exited:()=>stop.signal.aborted,end:()=>{}});
+      const offered=await queue.reserve({signal,exited:()=>signal.aborted,end:()=>{}});
       if(!offered)break;
       let bound:ReturnType<MemoryRun['worker']>|undefined;
       let childClosed:Promise<void>=Promise.resolve(),draining:Promise<void>|undefined,feedFlight:Promise<unknown>=Promise.resolve();
@@ -98,13 +100,19 @@ async function round({ jobs, memory, workerBytes, command = process.execPath, ar
         if(failures.length)throw new AggregateError(failures,'resident worker generation failed to drain');
       });
       try{
+      if(memory.closing){await drain();break;}
       bound=memory.worker(index,workerBytes);
       const current=bound;
+      const counters=()=>current.observe(()=>current.counters());
+      const initial = counters();
+      if (initial === "slice-removed") {
+        report(`resident worker ${index}: ${initial}`);
+        countIdleRestart();
+        await drain();
+        continue;
+      }
       again = await new Promise<boolean>((resolve, reject) => {
-        // Include startup and waits between dispatches: an idle scope can be
-        // collateral damage from the same aggregate or system-wide killer.
-        let before: MemoryCounters = current.counters();
-        let localBefore=memoryEvents(current.group,true).oom;
+        let before = initial;
         let aggregateBefore = memory.aggregateOoms();
         const scope = current.scope(command, args(index + indexOffset));
         assignOwnedValues(scope.env,{...workerRoleValues({pool:'1',
@@ -126,19 +134,19 @@ async function round({ jobs, memory, workerBytes, command = process.execPath, ar
           if (!active) throw new Error(`worker ${index} answered without an in-flight case`);
           returnToken();
           const dispatch = active;
-          const delivered=row!==undefined;
-          // A later observation failure must not erase completed assertions.
-          if(delivered)onRow({...row,residentPressureRetries:Number(isolated)});
-          const dispatchedBefore = before;
-          const after = current.counters();
-          const aggregateAfter = memory.aggregateOoms();
-          const localAfter=memoryEvents(current.group,true).oom;
-          const cause=workerMemoryCause(before,after,localBefore,localAfter,aggregateBefore,aggregateAfter,delivered);
-          localBefore=localAfter;
           active = undefined;
-          before = after;
-          aggregateBefore = aggregateAfter;
+          const delivered=row!==undefined;
+          if(delivered)onRow({...row,residentPressureRetries:Number(isolated)});
+          const after = counters();
+          if (after === "slice-removed") {
+            if (!delivered && !memory.closing) incidents.push(new Error(`worker ${index} lost ${dispatch.path}; ${after}`));
+            return true;
+          }
+          const aggregateAfter = memory.aggregateOoms();
+          const cause=workerMemoryCause(before,after,before.localOom,after.localOom,aggregateBefore,aggregateAfter,delivered);
           if(delivered){
+            before = after;
+            aggregateBefore = aggregateAfter;
             if(cause==='own-limit'){incidents.push(new ToolingInstrumentError('tooling-setup',`resident worker for ${dispatch.path} exceeded its own ${current.bytes} byte cap beside its completed report`));return true;}
             if(cause)throw new PressureError(`resident case ${dispatch.path} completed beside ${cause}; its enclosing memory observation holds the run`);
             return row.bucket==='timeout';
@@ -150,7 +158,7 @@ async function round({ jobs, memory, workerBytes, command = process.execPath, ar
           }
           if (cause) {
             if (isolated) throw new PressureError(`resident instrument failure: isolated replay of ${dispatch.path} was killed by ${cause}, without an own-limit OOM`);
-            pressure.push({ dispatch, cause: cause as Pressure["cause"], kills: after.kills - dispatchedBefore.kills });
+            pressure.push({ dispatch, cause: cause as Pressure["cause"], kills: after.kills - before.kills });
             report(`resident pressure: requeued ${dispatch.path} after ${cause}; no verdict recorded`);
             return true;
           }
@@ -160,12 +168,13 @@ async function round({ jobs, memory, workerBytes, command = process.execPath, ar
           return true;
         };
         const fail = (error: unknown) => {
-          exited = true;
+          exited = restarting = true;
           stopped.abort();
           returnToken();
           try { current.stop(scope); } catch {}
           reject(error);
         };
+        const ending = () => exited || restarting || current.counterTerminal !== undefined;
         const dispatch=async(offer:FeedOffer)=>{
             const entry=offer.path,granted=offer.release;
             if (active !== undefined) {
@@ -174,22 +183,16 @@ async function round({ jobs, memory, workerBytes, command = process.execPath, ar
             }
             // Owned before anything here can throw, so a failure returns it.
             release = granted;
-            const group=readFileSync(scope.ready,'utf8').trim().replace(/^0::/,'');
-            await registerCaseScope((granted as TokenRelease).case,current.group,current.bytes,group);
-            if(exited||restarting){returnToken();await offer.return();return;}
-            // An OOM counted in this worker's own slice since its idle
-            // baseline: the case never runs there. Stop the scope, so its
-            // close always arrives (an `oom` the kernel counted without
-            // choosing a victim leaves the process alive), and return the
-            // case. That close classifies the move against the kept
-            // baseline: an idle pressure restart for a kill, an instrument
-            // failure for its own limit. A fresh baseline here would erase
-            // the kill and report the case lost. Another worker's
-            // aggregate OOM leaves these counters unchanged.
-            const idle = current.counters();
-            if(idle.oom!==before.oom||idle.kills!==before.kills){current.stop(scope);returnToken();await offer.return();return;}
+            if (!ending()) {
+              const group=readFileSync(scope.ready,'utf8').trim().replace(/^0::/,'');
+              await registerCaseScope((granted as TokenRelease).case,current.group,current.bytes,group);
+            }
+            if(ending()){returnToken();await offer.return();return;}
+            // Return the offer and retain the idle baseline for close to classify.
+            // An own OOM without a kill leaves the scope alive, so stop it too.
+            const idle = counters();
+            if(idle==="slice-removed"||idle.oom!==before.oom||idle.kills!==before.kills){current.stop(scope);returnToken();await offer.return();return;}
             before = idle;
-            localBefore=memoryEvents(current.group,true).oom;
             aggregateBefore = memory.aggregateOoms();
             active = work[Number(entry)]!;
             child.stdin.write(`${active.path}\n`);
@@ -198,8 +201,8 @@ async function round({ jobs, memory, workerBytes, command = process.execPath, ar
         const feed = () => {
           feedFlight=returned.then(async()=>{
             const offer=await queue.reserve({
-              end:()=>child.stdin.end(),exited:()=>exited||restarting,
-              signal:AbortSignal.any([stopped.signal,stop.signal]),
+              end:()=>child.stdin.end(),exited:ending,
+              signal:AbortSignal.any([stopped.signal,signal]),
             });
             if(!offer)return;
             try{await dispatch(offer);}
@@ -219,15 +222,11 @@ async function round({ jobs, memory, workerBytes, command = process.execPath, ar
             const answered = row.path;
             const failed = finish(row);
             const recycled = recycleAfterCases !== undefined && ++completedCases >= recycleAfterCases;
-            const held = recycleAboveBytes === undefined || failed || recycled ? 0 : charge(current.group);
-            const heavy = held > recycleAboveBytes!;
-            const restart = failed || recycled || heavy;
-            // Stop the entire scope before reuse, including any compiler child
-            // left by a timed-out command. Only this worker is replaced.
-            if (restart) {
+            const held = recycleAboveBytes === undefined || failed || recycled ? 0 : current.observe(()=>charge(current.group));
+            if (failed || recycled || held === "slice-removed" || held > recycleAboveBytes!) {
               restarting = true;
               if(recycled&&!failed)report(`resident worker ${index}: recycling after ${completedCases} completed cases`);
-              if(heavy)report(`resident worker ${index}: recycling after ${answered} left it holding ${Math.round(held/2**20)} MiB`);
+              if(typeof held==="number"&&held>recycleAboveBytes!)report(`resident worker ${index}: recycling after ${answered} left it holding ${Math.round(held/2**20)} MiB`);
               current.stop(scope);
             } else {
               void feed();
@@ -242,24 +241,31 @@ async function round({ jobs, memory, workerBytes, command = process.execPath, ar
           stopped.abort();
           try {
             const entered = current.ready(scope);
-            current.stop(scope);
-            if (active !== undefined) {
+            if (active !== undefined && !restarting) {
               restarting = finish(undefined,`controller exited ${signal??code}`);
             } else if (!restarting) {
-              const after = current.counters();
-              const cause = memoryCause(before, after, aggregateBefore, memory.aggregateOoms());
-              if (cause === "own-limit") throw new Error(`resident instrument failure: idle worker ${index} reached its own limit without an in-flight case`);
-              if (cause) {
-                if (isolated) throw new PressureError(`resident instrument failure: idle worker ${index} was killed by ${cause} in isolated replay`);
-                if (++idleRestarts > work.length + jobs) throw new PressureError(`resident pressure prevented worker startup or idle admission after ${idleRestarts} restarts`);
-                pressure.push({ cause, kills: after.kills - before.kills });
-                report(`resident pressure: idle worker ${index} killed by ${cause}; restarting without a case replay`);
-                restarting = true;
-              } else if (code !== 0 || !entered) {
-                throw new Error(`worker ${index} exited ${signal ?? code} without an in-flight case; no OOM kill recorded`);
+              const after = counters();
+              if (after !== "slice-removed") {
+                const cause = memoryCause(before, after, aggregateBefore, memory.aggregateOoms());
+                if (cause === "own-limit") throw new Error(`resident instrument failure: idle worker ${index} reached its own limit without an in-flight case`);
+                if (cause) {
+                  if (isolated) throw new PressureError(`resident instrument failure: idle worker ${index} was killed by ${cause} in isolated replay`);
+                  countIdleRestart();
+                  pressure.push({ cause, kills: after.kills - before.kills });
+                  report(`resident pressure: idle worker ${index} killed by ${cause}; restarting without a case replay`);
+                  restarting = true;
+                } else if (code !== 0 || !entered) {
+                  throw new Error(`worker ${index} exited ${signal ?? code} without an in-flight case; no OOM kill recorded`);
+                }
               }
             }
-            resolve(restarting && queue.dispatched < work.length);
+            current.stop(scope);
+            const terminal = current.counterTerminal;
+            if (terminal) {
+              report(`resident worker ${index}: ${terminal}`);
+              if (!offered.committed && !memory.closing) countIdleRestart();
+            }
+            resolve(Boolean(restarting || terminal) && !memory.closing && queue.dispatched < work.length);
           } catch (error) { reject(error); }
           // Its process is gone, so no case of this worker runs any more,
           // whichever way the classification above ended.
@@ -268,7 +274,7 @@ async function round({ jobs, memory, workerBytes, command = process.execPath, ar
         const start = async () => {
           const deadline = Date.now() + 15_000;
           while (!current.ready(scope)) {
-            if (exited) return; // close classifies startup pressure or setup failure.
+            if (ending()) return; // close classifies startup pressure or setup failure.
             if (Date.now() >= deadline) throw new Error(`resident cap: worker ${index} scope did not become ready`);
             await new Promise((resume) => setTimeout(resume, 10));
           }
@@ -290,16 +296,17 @@ async function round({ jobs, memory, workerBytes, command = process.execPath, ar
     if(incidents.length===1)throw incidents[0];
     if(incidents.length)throw new AggregateError(incidents,incidents.map(String).join('; '));
     accounting.returnedOffers+=queue.returnedOffers;
-    return pressure;
+    cancelled ||= memory.closing;
   } catch (error) {
-    stop.abort();memory.close();
+    memory.close();
     await memory.closed;
     await Promise.allSettled(tasks);
     throw error;
   } finally {
-    stop.abort();memory.close();
+    memory.close();
     await memory.closed;unregister();
   }
+  return { pressure, cancelled };
 }
 
 
@@ -341,7 +348,7 @@ export async function runMemoryWorkers(options: ResidentPoolOptions): Promise<Re
 async function rounds(options: ResidentPoolOptions, budgetBytes: number): Promise<ResidentPoolSummary> {
   const { paths, jobs, report = () => {} } = options;
   const accounting={returnedOffers:0};
-  const pressure = await round(options, paths.map((path, ordinal) => ({ path, ordinal })), false, accounting);
+  let { pressure, cancelled } = await round(options, paths.map((path, ordinal) => ({ path, ordinal })), false, accounting);
   const replays = pressure.filter((p): p is Pressure & { dispatch: Dispatch } => p.dispatch !== undefined);
   const summary: ResidentPoolSummary = {
     pressureRequeues: replays.length,
@@ -352,8 +359,8 @@ async function rounds(options: ResidentPoolOptions, budgetBytes: number): Promis
     returnedOffers:0,
   };
   for (const { dispatch } of replays.sort((a, b) => a.dispatch.ordinal - b.dispatch.ordinal)) {
-    const isolated = new MemoryRun({ budgetBytes });
-    await round({ ...options, memory: isolated, jobs: 1 }, [dispatch], true, accounting, jobs + summary.isolatedReplays);
+    if (cancelled) break;
+    ({ cancelled } = await round({ ...options, memory: new MemoryRun({ budgetBytes }), jobs: 1 }, [dispatch], true, accounting, jobs + summary.isolatedReplays));
     summary.isolatedReplays++;
   }
   summary.returnedOffers=accounting.returnedOffers;

@@ -26,7 +26,10 @@ for await (const path of createInterface({ input: process.stdin })) {
   if (path === "idle-holder") {
     const release = openSync(join(directory, "release-idle"), constants.O_RDWR);
     const released = Buffer.alloc(1);
-    held = Buffer.alloc(200 * 2 ** 20, 1);
+    // At aggregate OOM, RSS share of 768 MiB × 1000 + oom_score_adj:
+    // the holder scores at least 400/768 × 1000 + 1000 ≈ 1521, while
+    // the trigger has at most 368 MiB of charged RSS: 368/768 × 1000 + 700 ≈ 1179.
+    held = Buffer.alloc(400 * 2 ** 20, 1);
     writeFileSync("/proc/self/oom_score_adj", "1000");
     await deadlineWait(join(directory, "trigger-ready"));
     process.stdout.write(`${JSON.stringify({ path, bucket: "strict-pass", pid: process.pid })}\n`);
@@ -46,7 +49,7 @@ for await (const path of createInterface({ input: process.stdin })) {
       writeFileSync(join(directory, "trigger-ready"), "ready");
       await deadlineWait(join(directory, "idle-reported"));
     }
-    // Fits alone, but not beside the completed worker's retained 200 MiB.
+    // Fits alone, but not beside the completed worker's retained allocation.
     held = Buffer.alloc(650 * 2 ** 20, 1);
     // Released by the pool's idle-worker pressure report, or by the test's
     // handshake owner when that report never arrives.

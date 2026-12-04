@@ -3,6 +3,8 @@ import {declareOwnMembers} from '../gate/test-cgroup-members.ts';
 import {testEnvironment,testEnvironmentHandoff,fixtureEnvironment} from "../gate/test-environment.ts";
 import { hangDeadline, type HangDeadline, spawnTest, testProcessResult, TEST_HANG_MS, waitFor } from "../gate/test-wait.ts";
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer, type Socket } from "node:net";
 import { constants, closeSync, openSync, writeSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { after, afterEach, test } from "node:test";
@@ -10,13 +12,15 @@ import { fileURLToPath } from "node:url";
 import { capped } from "./attempt262.ts";
 import { useOwnMemory,ownMemory as writeOwnMemory } from "../gate/test-memory.ts";
 import { createTokenPool } from "../gate/token-pool.ts";
-import {releaseToken} from "../gate/case-context.ts";
+import {releaseToken,runWithToken} from "../gate/case-context.ts";
 import { tokenClient } from "../gate/tokens.mjs";
 import { compileSync, compileActive, memoryCause, MemoryRun, memoryRun } from "./worker-memory.ts";
 import { runMemoryWorkers } from "./worker-pool.ts";
 import { newTestScratch } from "../gate/test-scratch.ts";
 import {toolingSlice,toolingSliceArgs} from "../gate/tooling-slice.ts";
 import {systemdEnvironment} from "../gate/environment.ts";
+import {cgroupIdentity} from "../gate/scopes/step-scope.ts";
+import {processCgroup} from "../landing/tree-users.ts";
 import {randomUUID} from "node:crypto";
 
 // The pools here wait in a line of this file's own, against
@@ -75,6 +79,229 @@ test("a resident pool requires an explicit token policy before setup", async () 
   await assert.rejects(runMemoryWorkers(options as Parameters<typeof runMemoryWorkers>[0]), /resident workers require an explicit token policy/);
   assert.equal(setup, 0, "a missing token policy fails before any worker or memory setup");
   assert.equal(closed, 1, "the pool still closes the run it owns");
+});
+
+for (const owned of [true, false]) test(`finish after ${owned ? "owner retirement" : "external removal"} of the worker slice`, async t => {
+  const directory = scratch(), gate = await gatePool(1);
+  t.after(gate.close);
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  let worker: ReturnType<MemoryRun["worker"]>;
+  const memory = new class extends MemoryRun {
+    override worker(index: string | number, bytes: number) { return worker = super.worker(index, bytes); }
+  }({ budgetBytes: 192 * 2 ** 20 });
+  const rows: {path:string;pid:number}[] = [], reports: string[] = [];
+  const run = runMemoryWorkers({ paths: ["one", "two"], jobs: 1, memory, workerBytes: 96 * 2 ** 20,
+    token: gate.token, args: index => [fixture, directory, String(index)], report: line => reports.push(line),
+    onRow: row => {
+      rows.push(row);
+      if (row.path !== "one") return;
+      if (owned) worker.close();
+      else {
+        const stopped = testUserManager("systemctl", ["stop", worker.slice]);
+        assert.equal(stopped.status, 0, stopped.stderr);
+      }
+      assert.equal(cgroupIdentity(worker.group), undefined, "the group is gone before finish resumes");
+    } });
+  assert.equal((await run).pressureRequeues, 0);
+  assert.deepEqual(rows.map(row => row.path), ["one", "two"]);
+  assert.notEqual(rows[1]?.pid, rows[0]?.pid);
+  assert.deepEqual(reports.filter(line => line.includes("slice-removed")), ["resident worker 0: slice-removed"]);
+  await gate.settled();
+  assert.equal(gate.seen.release, 2);
+  assert.equal(cgroupIdentity(memory.group), undefined);
+});
+
+test("pre-dispatch slice removal returns the offer and starts a fresh worker", async t => {
+  const directory = scratch(), gate = await gatePool(1);
+  t.after(gate.close);
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  let generations = 0;
+  const memory = new class extends MemoryRun {
+    override worker(index: string | number, bytes: number) {
+      const worker = super.worker(index, bytes);
+      if (++generations === 1) {
+        const stopped = testUserManager("systemctl", ["stop", worker.slice]);
+        assert.equal(stopped.status, 0, stopped.stderr);
+        assert.equal(cgroupIdentity(worker.group), undefined, "removed before the pool reads its first counters");
+      }
+      return worker;
+    }
+  }({ budgetBytes: 192 * 2 ** 20 });
+  const rows: string[] = [], reports: string[] = [];
+  const result = await runMemoryWorkers({ paths: ["one"], jobs: 1, memory, workerBytes: 96 * 2 ** 20,
+    token: gate.token, args: index => [fixture, directory, String(index)], onRow: row => rows.push(row.path),
+    report: line => reports.push(line) });
+  assert.equal(generations, 2);
+  assert.equal(result.returnedOffers, 1);
+  assert.deepEqual(rows, ["one"]);
+  assert.deepEqual(reports.filter(line => line.includes("slice-removed")), ["resident worker 0: slice-removed"]);
+  await gate.settled();
+  assert.deepEqual(gate.seen, { request: 2, grant: 2, release: 2, cancel: 0 });
+});
+
+test("startup slice removals after the first sample exhaust the idle restart bound", async t => {
+  const directory = scratch(), gate = await gatePool(1);
+  t.after(gate.close);
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  let generations = 0;
+  const memory = new class extends MemoryRun {
+    override worker(index: string | number, bytes: number) {
+      assert.ok(++generations <= 3, "fixture reached a fourth generation without a startup verdict");
+      const worker = super.worker(index, bytes), ready = worker.ready.bind(worker);
+      let removed = false;
+      worker.ready = scope => {
+        if (!removed && ready(scope)) {
+          removed = true;
+          const stopped = testUserManager("systemctl", ["stop", worker.slice]);
+          assert.equal(stopped.status, 0, stopped.stderr);
+          assert.equal(cgroupIdentity(worker.group), undefined, "removed after the initial sample and before dispatch");
+        }
+        return false;
+      };
+      return worker;
+    }
+  }({ budgetBytes: 192 * 2 ** 20 });
+  const reports: string[] = [];
+  await assert.rejects(runMemoryWorkers({ paths: ["one"], jobs: 1, memory, workerBytes: 96 * 2 ** 20,
+    token: gate.token, args: index => [fixture, directory, String(index)], report: line => reports.push(line),
+    onRow: () => assert.fail("the case cannot run in a removed generation") }),
+  /resident pressure prevented worker startup or idle admission after 3 restarts/);
+  assert.equal(generations, 3);
+  assert.equal(reports.filter(line => line === "resident worker 0: slice-removed").length, 3);
+  await gate.settled();
+  assert.deepEqual(gate.seen, { request: 3, grant: 3, release: 3, cancel: 0 });
+});
+
+test("owner close cancels a cold offer before the broker acknowledges retirement", async t => {
+  const directory = scratch(), gate = await gatePool(1);
+  t.after(gate.close);
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  let retirement: Socket | undefined, acknowledge = false;
+  const broker = createServer(socket => {
+    socket.setEncoding("utf8");
+    let request = "";
+    socket.on("data", chunk => {
+      request += chunk;
+      if (!request.includes("\n")) return;
+      if (request.startsWith("retire held-worker ")) retirement = socket;
+      if (retirement !== socket || acknowledge) socket.end("ready\n");
+    });
+  });
+  broker.listen(0, "127.0.0.1");
+  await once(broker, "listening");
+  t.after(() => { broker.close(); });
+  const address = broker.address();
+  assert.ok(address && typeof address !== "string");
+  const receipt = Object.assign(() => {}, { case: { id: "held-worker", address: `127.0.0.1:${address.port}` } });
+  let generations = 0;
+  const memory = new class extends MemoryRun {
+    override worker(index: string | number, bytes: number) {
+      generations++;
+      const worker = super.worker(index, bytes), scope = worker.scope.bind(worker);
+      worker.scope = (...args) => runWithToken(receipt, () => scope(...args));
+      return worker;
+    }
+  }({ budgetBytes: 192 * 2 ** 20 });
+  let cold: AbortSignal | undefined, drained = false, finished = false;
+  void memory.closed.then(() => { drained = true; }, () => { drained = true; });
+  const run = runMemoryWorkers({ paths: ["hold-active", "cold"], jobs: 2, memory, workerBytes: 96 * 2 ** 20,
+    token: (path, signal) => { if (path === "cold") cold = signal; return gate.token(path, signal); },
+    args: index => [fixture, directory, String(index)], onRow: () => assert.fail("cancelled cases cannot return a row") });
+  void run.then(() => { finished = true; }, () => { finished = true; });
+  try {
+    await waitFor("one active case and one pending cold token", () => gate.waiting() === 1 && existsSync(join(directory, "busy-0")),
+      { stopped: () => finished ? "the pool ended before the cold offer queued" : undefined });
+    memory.close();
+    assert.ok(cold?.aborted, "close must abort the pending offer synchronously");
+    await waitFor("broker retirement request with the cold offer already cancelled", () => retirement !== undefined && gate.seen.cancel === 1);
+    assert.equal(drained, false, "the worker still needs its retirement acknowledgement");
+    assert.equal(gate.seen.grant, 1);
+  } finally {
+    acknowledge = true;
+    retirement?.end("ready\n");
+    memory.close();
+    await run;
+  }
+  assert.equal(generations, 1);
+  await gate.settled();
+  assert.deepEqual(gate.seen, { request: 2, grant: 1, release: 1, cancel: 1 });
+});
+
+test("external removal names the in-flight case it lost", async t => {
+  const directory = scratch(), gate = await gatePool(1);
+  t.after(gate.close);
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  let worker: ReturnType<MemoryRun["worker"]>;
+  const memory = new class extends MemoryRun {
+    override worker(index: string | number, bytes: number) { return worker = super.worker(index, bytes); }
+  }({ budgetBytes: 192 * 2 ** 20 });
+  t.after(() => { memory.close(); return memory.closed; });
+  const reports: string[] = [];
+  const run = assert.rejects(runMemoryWorkers({ paths: ["hold-lost"], jobs: 1, memory, workerBytes: 96 * 2 ** 20,
+    token: gate.token, args: index => [fixture, directory, String(index)], report: line => reports.push(line),
+    onRow: () => assert.fail("the lost case cannot return a row") }), /worker 0 lost hold-lost; slice-removed/);
+  await waitFor("hold-lost in flight", () => existsSync(join(directory, "busy-0")));
+  const stopped = testUserManager("systemctl", ["stop", worker!.slice]);
+  assert.equal(stopped.status, 0, stopped.stderr);
+  await run;
+  assert.ok(reports.includes("resident worker 0: slice-removed"));
+  await gate.settled();
+  assert.equal(gate.seen.release, 1);
+});
+
+test("a live worker's missing counter and unrelated I/O errors remain failures", async () => {
+  const memory = new MemoryRun({ budgetBytes: 192 * 2 ** 20 });
+  try {
+    const worker = memory.worker(0, 96 * 2 ** 20);
+    for (const code of ["ENOENT", "EIO"]) {
+      const fault = Object.assign(new Error(`memory.events: ${code}`), { code });
+      assert.throws(() => worker.observe(() => { throw fault; }), error => error === fault);
+    }
+  } finally { memory.close(); await memory.closed; }
+});
+
+test("owner cancellation after a pressure requeue starts no isolated work", async t => {
+  const directory = scratch(), gate = await gatePool(2);
+  t.after(gate.close);
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const workers = new Map<number, () => void>();
+  let victim: number | undefined;
+  const memory = new class extends MemoryRun {
+    override aggregateOoms() { return super.aggregateOoms() + Number(victim !== undefined); }
+    override worker(index: string | number, bytes: number) {
+      const worker = super.worker(index, bytes);
+      const counters = worker.counters.bind(worker), scope = worker.scope.bind(worker);
+      worker.counters = () => { const live = counters(); return { ...live, kills: live.kills + Number(victim === index) }; };
+      worker.scope = (...args) => { const owned = scope(...args); workers.set(Number(index), () => worker.stop(owned)); return owned; };
+      return worker;
+    }
+  }({ budgetBytes: 192 * 2 ** 20 });
+  t.after(() => { memory.close(); return memory.closed; });
+  const paths = ["delivered", "hold-victim", "hold-peer"], rows: string[] = [], requests: string[] = [], releases: string[] = [];
+  const run = runMemoryWorkers({ paths, jobs: 2, memory, workerBytes: 96 * 2 ** 20,
+    token: async (path, signal) => {
+      assert.ok(!requests.includes(path), `cancelled pool requested a replay token for ${path}`);
+      requests.push(path);
+      const release = await gate.token(path, signal);
+      return release && Object.assign(() => { releases.push(path); release(); }, release);
+    },
+    args: index => [fixture, directory, String(index)], onRow: row => rows.push(row.path),
+    report: line => { if (line.startsWith("resident pressure: requeued hold-victim")) memory.close(); },
+  });
+  const busy = [0, 1].map(index => join(directory, `busy-${index}`));
+  await waitFor("both hold cases in flight after a delivered row", () => busy.every(path => existsSync(path)));
+  assert.deepEqual(rows, ["delivered"]);
+  victim = busy.findIndex(path => readFileSync(path, "utf8") === "hold-victim");
+  assert.notEqual(victim, -1);
+  workers.get(victim)!();
+  const summary = await run;
+  assert.equal(summary.pressureRequeues, 1);
+  assert.equal(summary.isolatedReplays, 0);
+  assert.deepEqual(rows, ["delivered"]);
+  assert.deepEqual(requests.sort(), paths.sort());
+  assert.deepEqual(releases.sort(), paths);
+  await gate.settled();
+  assert.equal(gate.seen.release, 3);
 });
 
 test('a bounded resident pool recycles only after completed cases and returns every token',async t=>{
@@ -326,26 +553,15 @@ const IDLE_PRESSURE_CASE_MS = TEST_HANG_MS - 30_000;
 // that never stops its worker, well inside the test's own timeout.
 const OWN_LIMIT_SETTLE_MS = 20_000;
 
-/**
- * The idle-pressure case and the one owner of every wait in it. The idle
- * holder's completed row lets the test take the released token as its hold,
- * so its worker stays idle with 200 MiB retained; the hold's grant
- * ('idle-reported') starts the trigger's allocation, which only fits once the
- * aggregate kills the idle worker; the pool's idle-worker pressure report
- * returns the hold and releases the trigger. The owner awaits each stage by
- * name within their shared hang guard (`reportHangMs` bounds the report alone,
- * for the control). On expiry it
- * releases every party (both FIFOs, the hold, the memory run), waits for the
- * pool to settle and fails naming the stage. Its cleanup returns the hold
- * before the token pool closes, whose close waits for every held token.
- * `withholdReport` keeps the pool's report from the handshake: the control
- * that a missing report fails by name.
- */
-async function idlePressureCase(t: { after: (fn: () => unknown) => void }, { reportHangMs, withholdReport = false }: { reportHangMs?: number; withholdReport?: boolean } = {}) {
+// The holder's row releases a token that the test takes to keep the holder idle.
+// That grant starts the trigger. The idle kill report returns the hold and
+// releases the trigger. The withheld-report control skips that last handoff.
+type IdlePressureControl = { reportHangMs?: number; withholdReport?: boolean; reportFailure?: Error };
+async function idlePressureCase(t: { after: (fn: () => unknown) => void }, control: IdlePressureControl = {}) {
   const caseGuard = hangDeadline(IDLE_PRESSURE_CASE_MS), stages = hangDeadline(IDLE_PRESSURE_HANG_MS);
   const gate = await gatePool(2);
   const directory = scratch();
-  const cleanup: { returnHold?: () => Promise<void> } = {};
+  const cleanup: { returnHold?: () => Promise<void>; withheldReport?: string } = {};
   t.after(async () => {
     try { await cleanup.returnHold?.(); } finally {
       await gate.close();
@@ -353,14 +569,14 @@ async function idlePressureCase(t: { after: (fn: () => unknown) => void }, { rep
     }
   });
   const memory = new MemoryRun({ budgetBytes: 768 * 2 ** 20, id: "idle-pressure-control" });
-  return { memory, gate, outcome: idlePressureRun(directory, memory, gate, cleanup, { caseGuard, stages, reportHangMs }, withholdReport) };
+  return { memory, gate, cleanup, outcome: idlePressureRun(directory, memory, gate, cleanup, { caseGuard, stages }, control) };
 }
 
-type IdlePressureGuards = { caseGuard: HangDeadline; stages: HangDeadline; reportHangMs: number | undefined };
-async function idlePressureRun(directory: string, memory: MemoryRun, gate: Awaited<ReturnType<typeof gatePool>>, cleanup: { returnHold?: () => Promise<void> }, { caseGuard, stages, reportHangMs }: IdlePressureGuards, withholdReport: boolean) {
+async function idlePressureRun(directory: string, memory: MemoryRun, gate: Awaited<ReturnType<typeof gatePool>>, cleanup: { returnHold?: () => Promise<void>; withheldReport?: string }, { caseGuard, stages }: { caseGuard: HangDeadline; stages: HangDeadline }, { reportHangMs, withholdReport, reportFailure }: IdlePressureControl) {
   const holdStop = new AbortController();
   let hold: Promise<(() => void) | null> | undefined, returning: Promise<void> | undefined;
-  let holdGranted = false, holdClosed = false, idleReported = false;
+  let holdGranted = false, holdClosed = false, idleReported = false, holderKilled = false;
+  let holderGroup: string;
   const returnHold = () => returning ??= (async () => {
     holdStop.abort();
     const release = await hold;
@@ -389,8 +605,7 @@ async function idlePressureRun(directory: string, memory: MemoryRun, gate: Await
     onRow: row => {
       rows.push(row);
       if (row.path === "idle-holder" && hold === undefined) {
-        // Hold the released token explicitly. A priority waiter would now
-        // close this idle worker, removing the intended aggregate victim.
+        holderGroup = dirname(processCgroup(row.pid).replace(/^0::/, ""));
         hold = gate.token("fixture idle hold", holdStop.signal).then(release => {
           if (!release) return null;
           writeFileSync(join(directory, "idle-reported"), "idle");
@@ -401,7 +616,13 @@ async function idlePressureRun(directory: string, memory: MemoryRun, gate: Await
     },
     report: message => {
       reports.push(message);
-      if (!withholdReport && message.startsWith("resident pressure: idle worker ")) {
+      if (message.startsWith("resident pressure: requeued idle-trigger") || message.startsWith("resident pressure: idle worker ")) {
+        holderKilled ||= kills(holderGroup) > 0;
+        assert.ok(holderKilled, `aggregate pressure killed the wrong worker: idle holder ${holderGroup} survived (${message})`);
+      }
+      if (message.startsWith("resident pressure: idle worker ")) {
+        if (reportFailure) throw reportFailure;
+        if (withholdReport) { cleanup.withheldReport = message; return; }
         idleReported = true;
         void returnHold();
         releaseFifo("trigger");
@@ -414,14 +635,15 @@ async function idlePressureRun(directory: string, memory: MemoryRun, gate: Await
     await waitFor("the resident pool's idle-worker pressure report", () => idleReported, reportHangMs === undefined ? { deadline: stages, stopped: outcome } : { timeoutMs: Math.min(reportHangMs, stages.remaining()), stopped: outcome });
   } catch (missing) {
     // Release every party, so none of them outlives this named failure.
+    memory.close();
     releaseFifo("idle");
     releaseFifo("trigger");
     await returnHold();
-    memory.close();
     // Its own expiry is reported beside the stage's name, never instead of it.
     let unsettled: unknown;
     try { await waitFor("the released resident pool to settle", () => settled !== undefined, { deadline: caseGuard }); }
     catch (error) { unsettled = error; }
+    if (settled && "error" in settled) throw settled.error;
     throw new Error(`${(missing as Error).message}\nreports:\n${reports.join("\n")}\npool: ${unsettled === undefined ? outcome() : (unsettled as Error).message}`, { cause: missing });
   }
   await run;
@@ -451,13 +673,19 @@ test("aggregate pressure restarts an idle worker without losing or replaying its
 });
 
 test("a withheld idle-worker pressure report fails the aggregate-pressure case by its name, holding nothing", { timeout: TEST_HANG_MS }, async t => {
-  // The report's stage is bounded short: its expiry, or the pool finishing
-  // without the report reaching the handshake, is this control's answer.
-  const { memory, gate, outcome } = await idlePressureCase(t, { reportHangMs: 10_000, withholdReport: true });
+  const { memory, gate, cleanup, outcome } = await idlePressureCase(t, { reportHangMs: 10_000, withholdReport: true });
   await assert.rejects(outcome, /(?:test hung waiting for|test fixture stopped while waiting for) the resident pool's idle-worker pressure report/);
+  assert.match(cleanup.withheldReport ?? "", /^resident pressure: idle worker .* killed by aggregate-pressure;/);
   assert.equal(existsSync(join(CGROUP, memory.group)), false, "every party was released and the pool's cgroups removed");
   await gate.settled();
   assert.equal(gate.seen.release, gate.seen.grant, JSON.stringify(gate.seen));
+});
+
+test("an idle-pressure failure before withholding is surfaced unchanged", async t => {
+  const fault = new Error("fixture report callback failed before withholding");
+  const { cleanup, outcome } = await idlePressureCase(t, { withholdReport: true, reportFailure: fault });
+  await assert.rejects(outcome, error => error === fault);
+  assert.equal(cleanup.withheldReport, undefined);
 });
 
 test("a worker death without any OOM evidence is an instrument failure", async t => {
