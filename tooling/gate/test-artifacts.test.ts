@@ -7,7 +7,7 @@ import {readDoctestCalls,readInputTraceIndex,type InputIndexObservation,type Inp
 import {authenticateRustInputTrace} from './rust-input-authentication.ts';
 import {retainedFileObserverReceipt} from './file-input-observer.ts';
 import {readStepInstrument} from "./step-result.ts";
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from 'node:module';
@@ -38,6 +38,56 @@ function testsFixture(root: string): void {
   assert.equal(initialized.status, 0, initialized.stderr);
 }
 
+function runTestsHelper(root: string, trace: string, owned: NodeJS.ProcessEnv = {}): SpawnSyncReturns<string> {
+  return spawnSync(process.execPath, [join(root, "tooling/gate/tests.mjs")], {
+    cwd: root,
+    encoding: "utf8",
+    env: testEnvironment({
+      // This workspace exercises Cargo replay and never invokes the compiler.
+      NTS_BIN: join(root, "unused-nts"),
+      CARGO_TARGET_DIR: join(root, "target"), CARGO_BUILD_JOBS: "1",
+      CARGO_INCREMENTAL: undefined, NTS_TEST_PROFILE: undefined, NTS_TESTS_JOBS: "1",
+      NTS_GATE_COSTS_DIR: join(root, "costs"), NTS_RUST_INPUT_TRACE: trace, ...owned,
+    }),
+  });
+}
+
+function assertHelperOutcome(result: SpawnSyncReturns<string>, arm: string, status: number | "nonzero", outcome: RegExp): string {
+  const spawnError = result.error as NodeJS.ErrnoException | undefined;
+  const diagnostic = [
+    `tests.mjs (${arm}) exited with status ${result.status ?? "<none>"}`,
+    `signal ${result.signal ?? "<none>"}`,
+    `spawn error ${spawnError ?? "<none>"}${spawnError?.code === "ENOBUFS" ? " (output truncated by spawn buffer limit)" : ""}`,
+    "-- stdout --", result.stdout ?? "",
+    "-- stderr --", result.stderr ?? "",
+  ].join("\n");
+  assert.ok(!result.error && result.signal === null && result.status !== null, diagnostic);
+  if (status === "nonzero") assert.notEqual(result.status, 0, diagnostic);
+  else assert.equal(result.status, status, diagnostic);
+  assert.match(result.stdout, outcome, diagnostic);
+  return diagnostic;
+}
+
+function assertFailedReplay(result: SpawnSyncReturns<string>): void {
+  assertHelperOutcome(result, "failed product replay", "nonzero", /2 passed, 1 failed/);
+}
+
+test("the gate tests helper names a spawn failure before checking its outcome", () => {
+  const root = mkdtempSync(join(tmpdir(), "nts-test-helper-launch-"));
+  try {
+    const result = spawnSync(process.execPath, ["--version"], {
+      cwd: join(root, "missing"),
+      encoding: "utf8",
+    });
+    assert.throws(() => assertFailedReplay(result), (error: unknown) => {
+      assert.ok(error instanceof assert.AssertionError);
+      assert.match(error.message, /exited with status <none>/);
+      assert.match(error.message, /spawn error .*ENOENT/);
+      return true;
+    });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("the gate tests helper replays Cargo's environment from incremental nts-dev artifacts", async () => {
   const root = mkdtempSync(join(tmpdir(), "nts-test-build-env-"));
   try {
@@ -55,14 +105,9 @@ test("the gate tests helper replays Cargo's environment from incremental nts-dev
     mkdirSync(join(root,'runtime-data'));writeFileSync(join(root,'runtime-data/value'),'runtime');
     appendFileSync(join(root,'src/lib.rs'),'\n/// ```\n/// std::env::set_current_dir("runtime-data").unwrap();\n/// assert_eq!(std::fs::read_to_string("value").unwrap(), "runtime");\n/// ```\npub fn doc_input() {}\n#[test] fn runtime_input() {\nassert_eq!(std::fs::read_to_string("runtime-data/value").unwrap(), "runtime");\nassert!(std::fs::read_to_string("runtime-data/missing").is_err());\nassert_eq!(std::fs::read_dir("runtime-data").unwrap().count(), 1);\n}\n');
     const trace=join(root,'input-trace');
-    const result = spawnSync(process.execPath, [join(root, "tooling/gate/tests.mjs")], {
-      cwd: root, encoding: "utf8",
-      env: { ...testEnvironment(), CARGO_TARGET_DIR: join(root, "target"), CARGO_BUILD_JOBS: "1",
-        CARGO_INCREMENTAL: undefined, NTS_TEST_PROFILE: undefined, NTS_TESTS_JOBS: "1", NTS_GATE_COSTS_DIR: join(root, "costs"),NTS_RUST_INPUT_TRACE:trace },
-    });
-    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    const result = runTestsHelper(root, trace);
+    assertHelperOutcome(result, "successful replay", 0, /1 test binaries, 1 doctest crate\(s\): 2 passed, 0 failed/);
     assertFixtureToolchain(root);
-    assert.match(result.stdout, /1 test binaries, 1 doctest crate\(s\): 2 passed, 0 failed/);
     const cargo:{observations:InputIndexObservation[]}={observations:[]},binary:{observations:InputIndexObservation[]}={observations:[]};
     await readInputTraceIndex(join(trace,'cargo.index.jsonl.gz'),row=>{if(row.kind==='observation')cargo.observations.push(row);});
     const index=await readInputTraceIndex(join(trace,'binary-0.index.jsonl.gz'),row=>{if(row.kind==='observation')binary.observations.push(row);});
@@ -87,36 +132,35 @@ test("the gate tests helper replays Cargo's environment from incremental nts-dev
       'bool complete = drained && !errors && !output_failed && strstr(argv[command_index], "/deps/") == NULL;');
     assert.notEqual(broken,before);writeFileSync(observer,broken);
     const stepResult=join(root,'step-result.json');
-    const unmeasured=spawnSync(process.execPath,[join(root,'tooling/gate/tests.mjs')],{cwd:root,encoding:'utf8',env:testEnvironment({
-      CARGO_TARGET_DIR:join(root,'target'),CARGO_BUILD_JOBS:'1',CARGO_INCREMENTAL:undefined,NTS_TEST_PROFILE:undefined,
-      NTS_TESTS_JOBS:'1',NTS_GATE_COSTS_DIR:join(root,'costs'),NTS_RUST_INPUT_TRACE:join(root,'broken-trace'),
-      NTS_GATE_STEP:'tests',NTS_GATE_STEP_ATTEMPT:'trace-control',NTS_GATE_STEP_RESULT:stepResult})});
-    assert.equal(unmeasured.status,2,unmeasured.stdout+'\n'+unmeasured.stderr);
-    assert.match(unmeasured.stdout,/NOT MEASURED: Rust test inputs: Error: file input observer: incomplete census/);
+    const step = {NTS_GATE_STEP:'tests',NTS_GATE_STEP_ATTEMPT:'trace-control',NTS_GATE_STEP_RESULT:stepResult};
+    const unmeasured = runTestsHelper(root, join(root, "broken-trace"), step);
+    assertHelperOutcome(unmeasured, "incomplete replay census", 2, /NOT MEASURED: Rust test inputs: Error: file input observer: incomplete census/);
     const instrument=readStepInstrument(stepResult,'tests','trace-control');
     assert.ok(instrument);assert.equal(instrument.verdict,'INSTRUMENT');assert.equal(instrument.kind,'tooling-setup');
     assert.match(instrument.reason,/file input observer: incomplete census/);
     // A completed product failure remains a failure even with the same broken census.
     rmSync(stepResult);appendFileSync(join(root,'src/lib.rs'),'\n#[test] fn real_failure() { panic!("product-control"); }\n');
-    const product=spawnSync(process.execPath,[join(root,'tooling/gate/tests.mjs')],{cwd:root,encoding:'utf8',env:testEnvironment({
-      CARGO_TARGET_DIR:join(root,'target'),CARGO_BUILD_JOBS:'1',CARGO_INCREMENTAL:undefined,NTS_TEST_PROFILE:undefined,
-      NTS_TESTS_JOBS:'1',NTS_GATE_COSTS_DIR:join(root,'costs'),NTS_RUST_INPUT_TRACE:join(root,'failed-product-trace'),
-      NTS_GATE_STEP:'tests',NTS_GATE_STEP_ATTEMPT:'trace-control',NTS_GATE_STEP_RESULT:stepResult})});
-    assert.notEqual(product.status,0,product.stdout+'\n'+product.stderr);
-    assert.match(product.stdout,/2 passed, 1 failed/);assert.equal(existsSync(stepResult),false);
-    // The first pass executes doctests. Break its census too, without hiding
-    // the actual Cargo owner's failed doctest status behind the observer's 2.
+    const product = runTestsHelper(root, join(root, "failed-product-trace"), step);
+    assertFailedReplay(product);
+    assert.equal(existsSync(stepResult),false);
+    // Break the first pass census before replay. The child explains its early end on stderr.
     writeFileSync(observer,before.replace('bool complete = drained && !errors && !output_failed;',
       'bool complete = false;'));
+    const early = runTestsHelper(root, join(root, "incomplete-cargo-trace"));
+    assert.throws(() => assertFailedReplay(early), (error: unknown) => {
+      assert.ok(error instanceof assert.AssertionError);
+      assert.match(error.message, /exited with status 2/);
+      assert.match(error.message, /-- stdout --\n  Rust integration layout: 0 checked harnesses\n\n-- stderr --/);
+      assert.match(error.message, /-- stderr --\nNOT MEASURED: Rust test inputs: Error: file input observer: incomplete census/);
+      return true;
+    });
+    // The first pass executes doctests. The same broken census must preserve
+    // the Cargo owner's failed doctest status.
     appendFileSync(join(root,'src/lib.rs'),'\n/// ```\n/// panic!("doctest-product-control");\n/// ```\npub fn failing_doc_input() {}\n');
-    const doctest=spawnSync(process.execPath,[join(root,'tooling/gate/tests.mjs')],{cwd:root,encoding:'utf8',env:testEnvironment({
-      CARGO_TARGET_DIR:join(root,'target'),CARGO_BUILD_JOBS:'1',CARGO_INCREMENTAL:undefined,NTS_TEST_PROFILE:undefined,
-      NTS_TESTS_JOBS:'1',NTS_GATE_COSTS_DIR:join(root,'costs'),NTS_RUST_INPUT_TRACE:join(root,'failed-doctest-trace'),
-      NTS_GATE_STEP:'tests',NTS_GATE_STEP_ATTEMPT:'trace-control',NTS_GATE_STEP_RESULT:stepResult})});
-    assert.equal(doctest.status,1,doctest.stdout+'\n'+doctest.stderr);
-    assert.match(doctest.stdout,/test result: FAILED\. 1 passed; 1 failed/);
-    assert.match(doctest.stdout,/test-profile workspace .* exited 101/);
-    assert.match(doctest.stderr,/NOT MEASURED: Rust test inputs: Error: file input observer: incomplete census/);
+    const doctest = runTestsHelper(root, join(root, "failed-doctest-trace"), step);
+    const diagnostic = assertHelperOutcome(doctest, "failed doctest", 1, /test result: FAILED\. 1 passed; 1 failed/);
+    assert.match(doctest.stdout,/test-profile workspace .* exited 101/, diagnostic);
+    assert.match(doctest.stderr,/NOT MEASURED: Rust test inputs: Error: file input observer: incomplete census/, diagnostic);
     assert.equal(existsSync(stepResult),false);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
