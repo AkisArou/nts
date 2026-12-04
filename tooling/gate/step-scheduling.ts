@@ -305,7 +305,9 @@ export function jobPeak(history: CostHistory, key: string): number | undefined {
 /**
  * A gate run's growth still to come, for the line's register (live-admission.ts's
  * `toCome`): of each running part, its measured peak less its charge, or for a
- * part never measured UNMEASURED_GROWTH of its charge (`jobGrowth`).
+ * part never measured UNMEASURED_GROWTH of its charge (`jobGrowth`). A part
+ * that holds more than its measured peak has refuted it, and counts as never
+ * measured.
  */
 export function partsToCome(parts: Iterable<{ readonly peak: number | undefined; readonly charge: number }>): number {
   let toCome = 0;

@@ -20,11 +20,19 @@
 // runs again once (admit.ts; a gate step through its memory-pressure result).
 //
 // **The landing headroom** is what a landing is expected to take that it does
-// not hold yet: the p90 of its whole landings' measured peaks (`run-peak`
-// records written by the landing owner), less what the landing's slice holds
-// now while it holds any process, or the whole p90 while a landing only
-// waits. With fewer than LANDING_MIN_SAMPLES peaks it is the largest so far,
-// and zero before the first. The peak and what is held are one basis
+// not hold yet: the landing's protection less what the landing's slice holds
+// now. The protection is the larger of two readings of one figure, never
+// their sum. The kernel's is the landing slice's memory.low, which only the
+// landing service writes (rank-slices.ts): the landing p90 while a landing is
+// checking, zero otherwise. Every line reads it, whatever its nesting: a
+// full-check candidate admits its steps in a line of its own, whose log holds
+// no landing peak and whose waiters are never a landing's (the global OOMs of
+// 21:19Z 12-03). The line's own is the p90 of the whole landings' measured
+// peaks in its log (`run-peak` records written by the landing owner), counted
+// while the line sees a landing (its slice holds a process, or a landing
+// waits), so a failed raise never takes the headroom away. With fewer than
+// LANDING_MIN_SAMPLES peaks the p90 is the largest so far, and zero before
+// the first. The peak and what is held are one basis
 // (RUN_PEAK_BASIS): memory.stat's anon + kernel + shmem, page cache left out,
 // which the kernel can drop for anyone. A peak recorded on any other basis is
 // not a landing peak and is never counted. Until there are enough whole
@@ -34,7 +42,12 @@
 // what it is still expected to take beyond what it holds: the peak its key
 // last measured (step-scheduling.ts's `measuredPeak`) less its charge now, or
 // for a job never measured UNMEASURED_GROWTH of its charge; a gate run
-// publishes its own figure from its running steps (`toCome`). A start counts
+// publishes its own figure from its running steps (`toCome`). A job that has
+// held more than its key's peak (its sampler's figure, or its charge now) has
+// refuted that peak and counts as never measured, and never less than what it
+// has already shown it holds: the larger of its most held less its charge and
+// UNMEASURED_GROWTH of its charge (`jobGrowth`). A gate step past its own peak
+// counts the same way. A start counts
 // the growth of started jobs at its own rank or higher; lower ranks are
 // reclaimed and killed first. Other ranks account for the landing through
 // its headroom. The term is bounded by what is running: a
@@ -129,6 +142,8 @@ export type AdmissionObservation = {
   /** What the landing's slice holds (RUN_PEAK_BASIS) while it holds any process; null while it holds none. */
   landingChargeBytes: number | null;
   landingP90Bytes: number;
+  /** The landing slice's memory.low: the landing p90 while a landing is checking, zero otherwise (rank-slices.ts). */
+  landingProtectionBytes: number;
   /** Why the landing's slice could not be read, when it could not: it then counts as holding nothing, as no landing would. */
   landingUnread?: string;
   /** Every started job's growth still to come; other ranks account for landings through headroom. */
@@ -153,10 +168,16 @@ export function waiterOrder(a: Waiter, b: Waiter): number {
   return rankIndex(a.rank) - rankIndex(b.rank) || a.arrived - b.arrived || a.pid - b.pid || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
-/** What a running or waiting landing is still expected to take: its p90 less what its slice holds. */
+/**
+ * What a running or waiting landing is still expected to take: its protection
+ * less what its slice holds. The protection is the larger of the kernel's
+ * (memory.low, raised while a landing is checking) and the line's own p90
+ * while the line sees a landing; one figure read twice, never summed.
+ */
 export function landingHeadroom(observation: AdmissionObservation, waiters: readonly Waiter[]): number {
-  if (observation.landingChargeBytes !== null) return Math.max(0, observation.landingP90Bytes - observation.landingChargeBytes);
-  return waiters.some(waiter => waiter.rank === "landing") ? observation.landingP90Bytes : 0;
+  const seen = observation.landingChargeBytes !== null || waiters.some(waiter => waiter.rank === "landing");
+  const protection = Math.max(observation.landingProtectionBytes, seen ? observation.landingP90Bytes : 0);
+  return Math.max(0, protection - (observation.landingChargeBytes ?? 0));
 }
 
 /** A size as people read one: 8.0 GiB, 512.0 MiB. */
@@ -333,9 +354,10 @@ export type StartedJob = {
   toCome: number | null;
   since: string;
   /**
-   * The most it has held so far, as its sampler publishes it beside the entry
-   * (`writeSampledPeak`), merged in when read: evidence for `admit.ts
-   * --status`, never a decision's input, and never written in the entry.
+   * The most it has held so far, as its own sampler publishes it beside the
+   * entry (`writeSampledPeak`, under this start's id), merged in when read and
+   * never written in the entry. `admit.ts --status` shows it, and a decision
+   * counts it once it passes the key's peak (`jobGrowth`).
    */
   sampledPeak?: number;
 };
@@ -435,10 +457,17 @@ export function jobCharge(measure: JobMeasure, host: Pick<HostObservations, "cgr
   return sum;
 }
 
-/** One started job's growth still to come, with what it holds now. */
-export function jobGrowth(job: Pick<StartedJob, "peakBytes" | "toCome">, charge: number): number {
+/**
+ * One started job's growth still to come, with what it holds now. A job
+ * whose most held (its sampler's figure, or its charge) passed its key's
+ * peak has refuted that peak: it counts as never measured, and never less
+ * than what it has already shown it holds.
+ */
+export function jobGrowth(job: Pick<StartedJob, "peakBytes" | "toCome" | "sampledPeak">, charge: number): number {
   if (job.toCome !== null) return job.toCome;
-  return job.peakBytes === null ? Math.ceil(UNMEASURED_GROWTH * charge) : Math.max(0, job.peakBytes - charge);
+  const held = Math.max(charge, job.sampledPeak ?? 0);
+  if (job.peakBytes !== null && held <= job.peakBytes) return Math.max(0, job.peakBytes - charge);
+  return Math.max(held - charge, Math.ceil(UNMEASURED_GROWTH * charge));
 }
 
 /** Every live started job's growth still to come in `dir`. A job whose charge cannot be read counts its whole peak. */
@@ -618,12 +647,24 @@ export function rankParentGroup(host: Pick<HostObservations, "ownCgroup">): stri
 /** The cgroup of a rank's slice. */
 export const rankGroup = (host: Pick<HostObservations, "ownCgroup">, rank: Priority) => `${rankParentGroup(host)}/${RANK_SLICES[rank]}`;
 
+/**
+ * The landing slice's kernel protection (memory.low) through `host`; zero
+ * while there is no landing slice. A fixture's own capability supplies it
+ * (host-observations.ts's `protection`), never the host's slice.
+ */
+export function landingKernelProtection(host: Pick<HostObservations, "ownCgroup" | "cgroupChildren" | "cgroupMemoryLow">): number {
+  const landing = rankGroup(host, "landing");
+  if (!host.cgroupChildren(rankParentGroup(host)).includes(landing)) return 0;
+  return host.cgroupMemoryLow(landing);
+}
+
 /** What a decision reads, through `host`; the landing peaks from `dir`'s log; the started jobs' growth from its register. */
 export function liveObservation(host: HostObservations, dir: string, growth: () => readonly AdmittedGrowth[] = () => startedGrowth(dir, host)): AdmissionObservation {
   const { availableBytes } = host.memory();
   const memoryFullAvg10 = host.machinePressure().resources.memory.full.avg10;
   const landing = rankGroup(host, "landing");
-  let landingChargeBytes: number | null = null, landingUnread: string | undefined;
+  let landingChargeBytes: number | null = null, landingProtectionBytes = 0;
+  const unread: string[] = [];
   // No `nts.slice` or landing slice yet is no landing. The machine's memory
   // and pressure above decide, and fail by name when they cannot be read.
   try {
@@ -633,9 +674,16 @@ export function liveObservation(host: HostObservations, dir: string, growth: () 
     }
   } catch (error) {
     if (!(error instanceof HostObservationError)) throw error;
-    landingUnread = error.message;
+    unread.push(error.message);
   }
-  return { availableBytes, memoryFullAvg10, landingChargeBytes, landingP90Bytes: landingProtection(dir), ...(landingUnread ? { landingUnread } : {}), growth: growth() };
+  // Read on its own: a protection that cannot be read is named, and the line's own p90 still stands.
+  try { landingProtectionBytes = landingKernelProtection(host); }
+  catch (error) {
+    if (!(error instanceof HostObservationError)) throw error;
+    unread.push(error.message);
+  }
+  return { availableBytes, memoryFullAvg10, landingChargeBytes, landingP90Bytes: landingProtection(dir), landingProtectionBytes,
+    ...(unread.length ? { landingUnread: unread.join("; ") } : {}), growth: growth() };
 }
 
 // ---------------------------------------------------------------------------
@@ -771,7 +819,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
         waited_s: waitedMs / 1000, room_bytes: decision.roomBytes, headroom_bytes: decision.headroomBytes,
         growth_bytes: decision.growthBytes, growth: countedGrowth(rank, observation.growth).map(job => ({ id: job.id, what: job.what, rank: job.rank, bytes: job.bytes })),
         available_bytes: observation.availableBytes, memory_full_avg10: observation.memoryFullAvg10, landing_charge_bytes: observation.landingChargeBytes,
-        landing_p90_bytes: observation.landingP90Bytes, ...(observation.landingUnread ? { landing_unread: observation.landingUnread } : {}) }, report);
+        landing_p90_bytes: observation.landingP90Bytes, landing_protection_bytes: observation.landingProtectionBytes, ...(observation.landingUnread ? { landing_unread: observation.landingUnread } : {}) }, report);
       return { id: waiter.id, arrived: waiter.arrived, waitedMs, decision, observation };
     }
   } catch (error) {

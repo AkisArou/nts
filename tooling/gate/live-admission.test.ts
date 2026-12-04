@@ -13,17 +13,17 @@ import { test, type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
 import {
   admitLive, alive, decideStart, enterLine, jobGrowth, landingHeadroom, landingP90, landingPeaks, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
-  readLine, readStarted, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, LOG_DIR, STARTED_VERSION, startedGrowth, rankGroup,
+  readLine, readStarted, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, LOG_DIR, STARTED_VERSION, startedGrowth, rankGroup, rankParentGroup,
   appendLog, countedGrowth, publishRunGrowth, recentRustTestForecastMisses, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type JointAdmission, type StartedJob, type Waiter,
 } from "./live-admission.ts";
 import { parseShown, rankSliceProperties, sliceChanges } from "./rank-slices.ts";
 import { mkdirSync } from "node:fs";
-import type { HostObservations } from "./host-observations.ts";
+import type { HostObservationFixture, HostObservations } from "./host-observations.ts";
 import { partsToCome } from "./step-scheduling.ts";
 import { observedRun } from "../landing/run-observations-fixture.ts";
 import { FAIL_FAST_STOP } from "./fail-fast.ts";
 import { killCause } from "./scopes/step-scope.ts";
-import { hostObservations, parseUnreclaimed } from "./host-observations.ts";
+import { hostObservations, parseMemoryProtection, parseUnreclaimed } from "./host-observations.ts";
 import { MeasurementBusy, measurementAdmission, measurementQueue } from "./measurement-admission.ts";
 import { assignTestValues } from "./test-environment.ts";
 import { ownMemory } from "./test-memory.ts";
@@ -35,7 +35,7 @@ const GiB = 2 ** 30;
 const me = processIdentity(process.pid)!;
 const waiter = (id: string, rank: Waiter["rank"], arrived: number, fields: Partial<Waiter> = {}): Waiter => ({ id, rank, arrived, ...me, what: id, ...fields });
 const machine = (fields: Partial<AdmissionObservation> = {}): AdmissionObservation =>
-  ({ availableBytes: 16 * GiB, memoryFullAvg10: 0, landingChargeBytes: null, landingP90Bytes: 10 * GiB, growth: [], ...fields });
+  ({ availableBytes: 16 * GiB, memoryFullAvg10: 0, landingChargeBytes: null, landingP90Bytes: 10 * GiB, landingProtectionBytes: 0, growth: [], ...fields });
 
 test("a job starts at the start floor and not below it; nothing knows its size", () => {
   const self = waiter("self", "agent", 1);
@@ -203,7 +203,7 @@ test("the p90's basis is memory.stat's anon, kernel and shmem: page cache is lef
 
 // A host whose landing slice holds a process and `stat`, whose cgroups' memory
 // pressure is `full`, and whose machine's is `machineFull`.
-function landingHost(state: { stat: string; full: number; machineFull: number; fail?: boolean }) {
+function landingHost(state: { stat: string; full: number; machineFull: number; fail?: boolean; low?: string; populated?: boolean }) {
   const own = "/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope";
   const reading = (full: number, total: number) => ({ identity: "x", resources: { memory: { some: { avg10: full * 2, totalUsec: total * 2 }, full: { avg10: full, totalUsec: total } } } });
   const host = {
@@ -212,8 +212,9 @@ function landingHost(state: { stat: string; full: number; machineFull: number; f
     machinePressure: () => reading(state.machineFull, 9),
     cgroupPressure: () => { if (state.fail) throw new Error("gone"); return reading(state.full, 1000 * state.full); },
     cgroupText: (_group: string, file: string) => { if (state.fail || file !== "memory.stat") throw new Error("gone"); return state.stat; },
+    cgroupMemoryLow: () => parseMemoryProtection(state.low ?? "0"),
     cgroupChildren: () => [rankGroup({ ownCgroup: () => own }, "landing")],
-    cgroupPopulation: () => ({ pids: [1], unnamed: 0 }),
+    cgroupPopulation: () => ({ pids: state.populated === false ? [] : [1], unnamed: 0 }),
     cgroupCharge: () => { throw new Error("the charge is not the p90's basis"); },
   } as unknown as HostObservations;
   return host;
@@ -468,13 +469,14 @@ test("everyone behind a head held by growth is held too: the head counts no more
 
 test("a started job's growth is its measured peak less its charge; never measured, a quarter of its charge; published, its holder's figure", () => {
   assert.equal(jobGrowth({ peakBytes: 10 * GiB, toCome: null }, 3 * GiB), 7 * GiB);
-  assert.equal(jobGrowth({ peakBytes: 10 * GiB, toCome: null }, 11 * GiB), 0, "past its peak, never less than nothing");
+  assert.equal(jobGrowth({ peakBytes: 10 * GiB, toCome: null }, 11 * GiB), 11 * GiB / 4, "past its peak, it has refuted it: never measured");
   assert.equal(jobGrowth({ peakBytes: null, toCome: null }, 4 * GiB), GiB, "no history: a quarter of what it holds");
   assert.equal(jobGrowth({ peakBytes: 10 * GiB, toCome: 2 * GiB }, 0), 2 * GiB, "a gate run's own figure stands");
   // A gate run's figure over its running steps (step-scheduling.ts's partsToCome).
   assert.equal(partsToCome([{ peak: undefined, charge: GiB }]), GiB / 4, "a step never measured: its live margin");
   assert.equal(partsToCome([{ peak: 8 * GiB, charge: 3 * GiB }]), 5 * GiB, "a measured step: its peak less its charge");
-  assert.equal(partsToCome([{ peak: 8 * GiB, charge: 9 * GiB }, { peak: undefined, charge: 2 * GiB }]), GiB / 2, "summed over the steps");
+  assert.equal(partsToCome([{ peak: 8 * GiB, charge: 9 * GiB }, { peak: undefined, charge: 2 * GiB }]), 9 * GiB / 4 + GiB / 2,
+    "summed over the steps; a step past its peak counts as never measured");
 });
 
 /** The machine's PSI as an owned capability reads it, at `full` avg10. */
@@ -602,8 +604,9 @@ test("a job that holds its measured peak stops counting, and one that ends count
   used.set(survey.what, survey.peak!);
   assert.equal(l.growth().find(job => job.what === survey.what)?.bytes, 0, "at its measured peak, nothing more to come");
   used.set(survey.what, survey.peak! + GiB);
-  assert.equal(l.growth().find(job => job.what === survey.what)?.bytes, 0, "past it, never less than nothing");
+  assert.equal(l.growth().find(job => job.what === survey.what)?.bytes, Math.ceil((survey.peak! + GiB) / 4), "past it, it has refuted its peak: a quarter of what it holds");
   assert.equal((await waitsOrStarts(l, whole)).seen, "waits", "the other heavy job still has 5.8 GiB to come");
+  used.set(survey.what, survey.peak!);
   nativeHeld!.release();
   assert.deepEqual(l.growth().map(job => job.what), [survey.what], "an ended job has gone from the line's count");
   const started = await l.start(whole);
@@ -851,4 +854,138 @@ test("a sampler's most-so-far beside a started entry is read with it, goes with 
   writeSampledPeak(dir, "job", 256 * 2 ** 20);
   assert.deepEqual(readStarted(dir), [], "a sampler's write after its job left names no job");
   assert.equal(existsSync(join(dir, STARTED_DIR, "job.peak")), false, "and is swept");
+});
+
+// ---------------------------------------------------------------------------
+// A nested line keeps the landing's protection, and a started job past its
+// forecast counts what it showed (the global OOMs of 21:19-21:23Z 12-03, #1357).
+// ---------------------------------------------------------------------------
+
+/** Five whole landings at `bytes` in `dir`'s log: its own p90. */
+const landingHistory = (dir: string, bytes: number) => { for (let i = 0; i < 5; i++) recordRunPeak(dir, "landing", "landing run", bytes, null, () => {}, true); };
+const tenth = (tenths: number) => Math.round(tenths * GiB / 10);
+
+test("a full-check run's own line keeps the checking landing's kernel protection: the core's steps beside #1351's landing wait", t => {
+  // As runs/core-731beeb08de0-20261203T210838Z/ledger logged it at 21:15:21Z:
+  // the run's own line holds no landing peak, its landing slice held 0.6 GiB,
+  // and its own gate run had 4.1 GiB still to come. The landing service had
+  // raised the slice's memory.low to the machine line's 16.3 GiB p90.
+  const ledger = testScratch(t, "live-admission-nested-landing");
+  const state = { stat: STAT(tenth(6), 0, 0), full: 0, machineFull: 0, low: String(tenth(163)) };
+  const host = { ...landingHost(state), memory: () => ({ availableBytes: tenth(216), totalBytes: 32 * GiB }) } as HostObservations;
+  const core = [growing("gate run core-731beeb08de0", "culprit-search", tenth(41))];
+  const step = waiter("gate-inputs", "culprit-search", 1);
+  const observation = liveObservation(host, ledger, () => core);
+  const held = decideStart(step, [], observation);
+  assert.equal(held.start, false, "17.5 GiB without the landing; 1.8 GiB with it, below the floor");
+  assert.equal(held.headroomBytes, tenth(163) - tenth(6), "the protection less what the landing's slice holds");
+  assert.deepEqual([observation.landingP90Bytes, observation.landingProtectionBytes], [0, tenth(163)], "the run's own log has no landing; the kernel names its protection");
+  // 21:18:51Z: the core's build started with 7.0 GiB available while the landing held 11.8 GiB.
+  state.stat = STAT(tenth(118), 0, 0);
+  const build = decideStart(waiter("build", "culprit-search", 2), [], liveObservation({ ...host, memory: () => ({ availableBytes: tenth(70), totalBytes: 32 * GiB }) },
+    ledger, () => [growing("gate run core-731beeb08de0", "culprit-search", tenth(27))]));
+  assert.equal(build.start, false);
+  assert.ok(build.roomBytes < 0, "the landing's remaining 4.5 GiB and the core's 2.7 GiB exceed what was available");
+  // Control: the same machine with no landing checking (memory.low released to zero) starts the step.
+  state.low = "0"; state.stat = STAT(tenth(6), 0, 0);
+  const control = decideStart(step, [], liveObservation(host, ledger, () => core));
+  assert.deepEqual([control.headroomBytes, control.start], [0, true]);
+  // The landing itself is never held by its own protection.
+  state.low = String(tenth(163));
+  assert.equal(decideStart(waiter("landing-step", "landing", 3), [], liveObservation(host, ledger, () => core)).start, true);
+});
+
+test("the kernel's and the line's readings of the landing's protection: the larger counts, never their sum", t => {
+  const dir = testScratch(t, "live-admission-protection-max");
+  landingHistory(dir, 16 * GiB);
+  const state: { stat: string; full: number; machineFull: number; low: string; populated?: boolean } = { stat: STAT(GiB, 0, 0), full: 0, machineFull: 0, low: String(16 * GiB) };
+  const host = landingHost(state);
+  const headroom = () => landingHeadroom(liveObservation(host, dir, () => []), []);
+  assert.equal(headroom(), 15 * GiB, "both present and equal: counted once");
+  state.low = String(12 * GiB);
+  assert.equal(headroom(), 15 * GiB, "the line's own p90 when larger");
+  state.low = String(20 * GiB);
+  assert.equal(headroom(), 19 * GiB, "the kernel's when larger");
+  state.low = "0";
+  assert.equal(headroom(), 15 * GiB, "a failed raise never takes the line's own headroom away");
+  state.populated = false;
+  assert.equal(headroom(), 0, "no landing seen and none protected: nothing kept");
+  assert.equal(landingHeadroom(liveObservation(host, dir, () => []), [waiter("l", "landing", 1)]), 16 * GiB, "a waiting landing keeps its whole p90");
+  state.low = "max";
+  assert.equal(liveObservation(host, dir, () => []).landingProtectionBytes, Number.MAX_SAFE_INTEGER, "the kernel's `max`");
+  state.low = "lots";
+  const unread = liveObservation(host, dir, () => []);
+  assert.deepEqual([unread.landingProtectionBytes, unread.landingP90Bytes], [0, 16 * GiB]);
+  assert.match(unread.landingUnread!, /memory protection is not a size: "lots"/, "an unreadable protection is named");
+});
+
+test("a started job past its key's peak counts what it has shown it holds, and the jobs beside it wait; a landing is not held", t => {
+  // admit-status.txt at 21:23:34Z: the core held 12.4 GiB after 17.4 GiB at
+  // most so far, against its key's single 13.5 GiB sample.
+  const dir = testScratch(t, "live-admission-refuted-peak");
+  const core: StartedJob = { version: STARTED_VERSION, id: "core-731beeb08de0", rank: "culprit-search", what: "full check run core-731beeb08de0", key: "full-check-core",
+    owner: me, measure: { cgroup: "/fixture/core" }, peakBytes: tenth(135), toCome: null, since: "2026-12-03T21:08:54Z" };
+  writeStarted(dir, core);
+  const charge = { cgroupCharge: () => tenth(124), processCharge: () => 0 };
+  const observe = () => machine({ availableBytes: tenth(85), growth: startedGrowth(dir, charge, () => true) });
+  // Control: within its peak, the key's peak less the charge.
+  writeSampledPeak(dir, core.id, tenth(130));
+  assert.equal(startedGrowth(dir, charge, () => true)[0]!.bytes, tenth(135) - tenth(124));
+  assert.equal(decideStart(waiter("agent", "agent", 1), [], observe()).start, true, "7.4 GiB of room");
+  writeSampledPeak(dir, core.id, tenth(174));
+  assert.equal(startedGrowth(dir, charge, () => true)[0]!.bytes, tenth(174) - tenth(124), "the most it held less its charge, not 1.1 GiB");
+  const agent = decideStart(waiter("agent", "agent", 1), [], observe());
+  assert.equal(agent.start, false);
+  assert.ok(agent.roomBytes < START_FLOOR_BYTES && observe().availableBytes - agent.growthBytes - agent.headroomBytes === agent.roomBytes);
+  assert.equal(decideStart(waiter("landing", "landing", 1), [], observe()).start, true, "a landing counts only landing growth");
+  // Holding past its peak now, it counts as never measured: a quarter of its charge.
+  assert.equal(jobGrowth({ ...core, sampledPeak: tenth(140) }, tenth(140)), Math.ceil(tenth(140) / 4));
+});
+
+test("a job started again under the same key never inherits its earlier run's most held", t => {
+  const dir = testScratch(t, "live-admission-sampled-restart");
+  const run = (id: string): StartedJob => ({ version: STARTED_VERSION, id, rank: "culprit-search", what: "full check run", key: "full-check-core",
+    owner: me, measure: { cgroup: "/fixture/core" }, peakBytes: 10 * GiB, toCome: null, since: new Date().toISOString() });
+  const charge = { cgroupCharge: () => 2 * GiB, processCharge: () => 0 };
+  writeStarted(dir, run("first"));
+  writeSampledPeak(dir, "first", 15 * GiB);
+  assert.equal(startedGrowth(dir, charge, () => true)[0]!.bytes, 13 * GiB);
+  leaveStarted(dir, "first");
+  writeSampledPeak(dir, "first", 16 * GiB);
+  writeStarted(dir, run("second"));
+  const [second] = readStarted(dir);
+  assert.deepEqual([second!.id, second!.sampledPeak], ["second", undefined], "its own start's id names its sampler's figure");
+  assert.equal(startedGrowth(dir, charge, () => true)[0]!.bytes, 8 * GiB, "its key's peak less its charge");
+});
+
+test("a fixture's line keeps its own landing protection, never the host's, whatever its resident kind", t => {
+  // A fixture with live resident sampling once read the host's landing slice
+  // memory.low: while a real landing ran, 16.4 GiB, above the fixture's whole
+  // 8 GiB, so selection-memory.test.ts's selection never started (#1357).
+  const root = testScratch(t, "live-admission-owned-protection");
+  const decide = (name: string, resident: HostObservationFixture["resident"], bytes: number) => {
+    const host = hostObservations(ownMemory(join(root, name), { availableKiB: 8 * 2 ** 20, resident, protection: { default: bytes } }));
+    const observation = liveObservation(host, join(root, name, "line"), () => []);
+    return { observation, decision: decideStart(waiter("agent", "agent", 1), [], observation) };
+  };
+  // Fixed resident: the fixture names the landing slice among its own cgroups.
+  const landing = rankGroup({ ownCgroup: () => "/fixture-runner" }, "landing");
+  const fixed = { kind: "fixed" as const, defaultBytes: 0, cgroups: { [landing]: 0 }, members: { [landing]: { pids: [], unnamed: 0 } } };
+  assert.equal(decide("fixed-protected", fixed, 16 * GiB).observation.landingProtectionBytes, 16 * GiB, "the fixture's own figure");
+  assert.equal(decide("fixed-protected", fixed, 16 * GiB).decision.start, false, "above its whole room, it waits");
+  assert.equal(decide("fixed-open", fixed, 0).decision.start, true);
+  // Live resident: the landing slice is the host's, its protection still the fixture's.
+  const live = { kind: "live" as const };
+  const probe = hostObservations(ownMemory(join(root, "probe"), { resident: live }));
+  const hostHasLanding = probe.cgroupChildren(rankParentGroup(probe)).includes(rankGroup(probe, "landing"));
+  const owned = decide("live-protected", live, 16 * GiB), open = decide("live-open", live, 0);
+  assert.equal(owned.observation.landingProtectionBytes, hostHasLanding ? 16 * GiB : 0, "the fixture's own figure on the host's slice");
+  assert.equal(open.observation.landingProtectionBytes, 0, "whatever the host's landing holds");
+  assert.equal(open.decision.start, true, "the host's landing protection never holds a fixture");
+  // A capability that names no protection fails by name; the line's own p90 still stands.
+  const capability = ownMemory(join(root, "bare"), { resident: fixed });
+  writeFileSync(capability.NTS_HOST_OBSERVATIONS!, JSON.stringify({ ...JSON.parse(readFileSync(capability.NTS_HOST_OBSERVATIONS!, "utf8")), protection: undefined }));
+  const bare = liveObservation(hostObservations(capability), join(root, "bare", "line"), () => []);
+  assert.equal(bare.landingProtectionBytes, 0);
+  assert.match(bare.landingUnread!, /host observation protection is missing/);
 });

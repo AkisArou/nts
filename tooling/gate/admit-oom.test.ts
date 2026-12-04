@@ -16,8 +16,9 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { generatedJavaScript } from "./generated-javascript.ts";
 import { killCause } from "./scopes/step-scope.ts";
-import { MACHINE_KILL_RUNS, parseLineStatus, retriesMachineKill, runKill } from "./admit.ts";
-import { LOG_DIR } from "./live-admission.ts";
+import { describeProtection, landingProtectionStatus, MACHINE_KILL_RUNS, parseLineStatus, retriesMachineKill, runKill } from "./admit.ts";
+import { LOG_DIR, rankGroup } from "./live-admission.ts";
+import { HostObservationError, type HostObservations } from "./host-observations.ts";
 import { fixtureEnvironment } from "./test-environment.ts";
 import { ownMemory, withoutHanded } from "./test-memory.ts";
 import { testScratch } from "./test-scratch.ts";
@@ -38,9 +39,34 @@ test("the admit status reader names unsupported versions before reading the payl
     holders: { unavailable: "memory holders: own cgroup / is under no user's systemd manager" },
   };
   assert.throws(() => parseLineStatus(JSON.stringify(ledger)),
-    { message: "admit status JSON version 1 is unsupported (expected 2)" });
-  assert.throws(() => parseLineStatus(JSON.stringify({ version: 3, kind: "memory" })),
-    { message: "admit status JSON version 3 is unsupported (expected 2)" });
+    { message: "admit status JSON version 1 is unsupported (expected 3)" });
+  assert.throws(() => parseLineStatus(JSON.stringify({ version: 2, kind: "memory" })),
+    { message: "admit status JSON version 2 is unsupported (expected 3)" });
+});
+
+test("--status names a landing protection raised while the landing service checks nothing", t => {
+  const home = testScratch(t, "admit-stale-protection"), own = "/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope";
+  const state: { low: string | null } = { low: String(16 * 2 ** 30) };
+  const host = { ownCgroup: () => own, cgroupChildren: () => [rankGroup({ ownCgroup: () => own }, "landing")],
+    cgroupMemoryLow: () => {
+      if (state.low === null) throw new HostObservationError("host observation protection is missing");
+      return Number(state.low);
+    } } as unknown as HostObservations;
+  const stale = landingProtectionStatus(host, home);
+  assert.deepEqual(stale, { bytes: 16 * 2 ** 30, checking: false, stale: true, unread: null });
+  assert.match(describeProtection(stale), /16\.0 GiB raised with no landing running/);
+  writeFileSync(join(home, "checking.json"), "{}");
+  const checking = landingProtectionStatus(host, home);
+  assert.deepEqual([checking.checking, checking.stale], [true, false], "a checking landing holds its protection");
+  assert.match(describeProtection(checking), /16\.0 GiB, a landing is checking/);
+  state.low = "0";
+  assert.match(describeProtection(landingProtectionStatus(host, home)), /none \(a landing is checking unprotected\)/);
+  const other = landingProtectionStatus(host, null);
+  assert.deepEqual([other.checking, other.stale], [null, false], "a line other than the machine's reads no landing service's state");
+  state.low = null;
+  const unread = landingProtectionStatus(host, home);
+  assert.deepEqual([unread.bytes, unread.stale], [null, false]);
+  assert.match(describeProtection(unread), /unread: host observation protection is missing/);
 });
 
 test("only a kill with no limit reached is the machine's, and it runs again once", () => {
@@ -108,10 +134,10 @@ test("an injected machine OOM kill of a job's scope runs it once more, recorded,
     process.execPath, ADMIT, "--status", "--json"], { env: ran.env });
   assert.equal(status.status, 0, status.stdout + status.stderr);
   const shown = parseLineStatus(status.stdout);
-  assert.equal(shown.version, 2, "admit status JSON version");
+  assert.equal(shown.version, 3, "admit status JSON version");
   assert.deepEqual(Object.keys(shown).sort(), [
-    "at", "holders", "kind", "line", "line_dir", "machine", "oom_retries", "rust_test_forecast_misses", "started", "version",
-  ], "admit status JSON version 2 fields");
+    "at", "holders", "kind", "landing_protection", "line", "line_dir", "machine", "oom_retries", "rust_test_forecast_misses", "started", "version",
+  ], "admit status JSON version 3 fields");
   assert.deepEqual(shown.oom_retries.map(row => [row.key, row.retried]), [["oom-probe", true]], "the retry is visible in --status");
   assert.deepEqual([shown.started, shown.line], [[], []], "nothing of the job is left in the line or the register");
 });

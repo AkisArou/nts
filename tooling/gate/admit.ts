@@ -47,18 +47,22 @@
 // `--status` prints the line in its order (what each waiter is, its rank,
 // how long it has waited), the started jobs (what each holds now, its
 // measured peak and the growth still to come the line counts for it), the
-// OOM retries of the last day, and who holds the machine's memory by cgroup
-// (memory-holders.ts). `--json` gives a versioned "memory" envelope with
-// an ISO timestamp and numeric measurements.
+// OOM retries of the last day, the landing's kernel protection, and who holds
+// the machine's memory by cgroup (memory-holders.ts). A protection raised
+// while the landing service checks nothing (no `checking.json` in its home) is
+// named: the line keeps that room for a landing that is not running, which
+// holds the lower ranks back until the service releases it. `--json` gives a
+// versioned "memory" envelope with an ISO timestamp and numeric measurements.
 import { spawn } from "node:child_process";
 import { accessSync, closeSync, constants, existsSync, openSync, readSync, statSync, writeSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { prepareCommandExec, registerCommandCloser, runAsCommand } from "../differential/command-entry/main.ts";
 import { hostObservations, type HostObservations } from "./host-observations.ts";
-import { admitLive, alive, appendLog, gib, JOB_ENV, jobCharge, jobGrowth, leaveStarted, lineDir, lockLine, parseBytes, readLine, readStarted, recentOomRetries, recentRustTestForecastMisses,
-  writeStarted, type JointAdmission, type StartedJob } from "./live-admission.ts";
+import { admitLive, alive, appendLog, gib, JOB_ENV, jobCharge, jobGrowth, landingKernelProtection, leaveStarted, lineDir, lockLine, parseBytes, readLine, readStarted, recentOomRetries,
+  recentRustTestForecastMisses, LINE_DIR, writeStarted, type JointAdmission, type StartedJob } from "./live-admission.ts";
+import { LANDING_HOME } from "../landing/layout.ts";
 import { keyPeak, recordJobPeak, samplePeak, startedEntry } from "./job-admission.ts";
 import { measurementAdmission, MeasurementBusy } from "./measurement-admission.ts";
 import { rankedScopeArgs, requireOwnUnit, startBoundSlice } from "./scopes/bound-slice.ts";
@@ -390,7 +394,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
 // ---------------------------------------------------------------------------
 
 // Bump this version whenever a serialized field is added, removed or retyped.
-const LINE_STATUS_VERSION = 2;
+const LINE_STATUS_VERSION = 3;
 
 export type LineStatus = {
   version: typeof LINE_STATUS_VERSION; kind: "memory"; at: string; line_dir: string;
@@ -400,6 +404,13 @@ export type LineStatus = {
     sampled_peak_bytes: number | null; to_come_bytes: number }[];
   oom_retries: Record<string, unknown>[];
   rust_test_forecast_misses: number;
+  /**
+   * The landing slice's memory.low (null when it cannot be read, with why),
+   * whether the landing service is checking a change (null for a line other
+   * than the machine's, whose landing it is not), and whether the protection
+   * is raised while it checks nothing.
+   */
+  landing_protection: { bytes: number | null; checking: boolean | null; stale: boolean; unread: string | null };
   holders: MemoryHolders | { unavailable: string };
 };
 
@@ -419,8 +430,25 @@ export function parseLineStatus(input: string): LineStatus {
   return value as LineStatus;
 }
 
-/** The line, its started jobs, the last day's OOM retries and who holds the machine's memory. */
-export function lineStatus(env: NodeJS.ProcessEnv = process.env): LineStatus {
+/**
+ * The landing's kernel protection beside what the landing service is doing:
+ * the service raises it while a change is checked (`checking.json` in its
+ * home) and releases it otherwise, so one raised with nothing checked is
+ * stale. `landingHome` is null for a line other than the machine's (a
+ * fixture's, a measured run's), which reads no landing service's state.
+ */
+export function landingProtectionStatus(host: Pick<HostObservations, "ownCgroup" | "cgroupChildren" | "cgroupMemoryLow">, landingHome: string | null): LineStatus["landing_protection"] {
+  const checking = landingHome === null ? null : existsSync(join(landingHome, "checking.json"));
+  try {
+    const bytes = landingKernelProtection(host);
+    return { bytes, checking, stale: checking === false && bytes > 0, unread: null };
+  } catch (error) {
+    return { bytes: null, checking, stale: false, unread: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** The line, its started jobs, the last day's OOM retries, the landing's protection and who holds the machine's memory. */
+export function lineStatus(env: NodeJS.ProcessEnv = process.env, landingHome: string | null = lineDir(env) === LINE_DIR ? LANDING_HOME : null): LineStatus {
   const host = hostObservations(env), dir = lineDir(env), now = host.wallNow();
   const lastDay = now - 24 * 3_600_000;
   const started = readStarted(dir).map(job => {
@@ -442,7 +470,15 @@ export function lineStatus(env: NodeJS.ProcessEnv = process.env): LineStatus {
       charge_bytes: charge, peak_bytes: job.peakBytes, sampled_peak_bytes: job.sampledPeak ?? null, to_come_bytes: jobGrowth(job, charge ?? 0) })),
     oom_retries: recentOomRetries(dir, lastDay),
     rust_test_forecast_misses: recentRustTestForecastMisses(dir, lastDay),
+    landing_protection: landingProtectionStatus(host, landingHome),
     holders };
+}
+
+export function describeProtection(protection: LineStatus["landing_protection"]): string {
+  if (protection.bytes === null) return `  landing protection: unread: ${protection.unread}`;
+  if (protection.stale) return `  landing protection: ${gib(protection.bytes)} raised with no landing running (the landing service checks nothing): the line keeps it from every lower rank`;
+  if (protection.bytes > 0) return `  landing protection: ${gib(protection.bytes)}${protection.checking ? ", a landing is checking" : ""}`;
+  return `  landing protection: none${protection.checking ? " (a landing is checking unprotected)" : ""}`;
 }
 
 /** The status as a person reads it. */
@@ -460,6 +496,7 @@ function describeStatus(status: LineStatus): string {
     `  OOM retries in the last day (${status.oom_retries.length})${status.oom_retries.length ? ":" : ": none"}`,
     ...status.oom_retries.map(row => `    ${String(row.at).slice(0, 19)}  run ${String(row.run)}  ${row.retried ? "ran again" : "not run again"}  status ${String(row.status)}  ${String(row.what)}`),
     `  Rust test forecast misses in the last day: ${status.rust_test_forecast_misses}`,
+    describeProtection(status.landing_protection),
     ...("unavailable" in status.holders ? [`  held now: unavailable: ${status.holders.unavailable}`] : describeHolderRows(status.holders)),
   ];
   return lines.join("\n") + "\n";

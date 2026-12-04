@@ -185,6 +185,11 @@ export type HostObservationFixture = {
   loopDelay:{kind:'live'}|{kind:'fixed';value:LoopDelay};
   processUsers:{kind:'proc';root:string}|{kind:'live';pids:number[]};
   unitUsers:UnitOwnershipObservation;
+  /** Each cgroup's memory.low, a machine fact the landing service writes on
+   * the rank slices: always the fixture's own, whatever its resident kind, so
+   * no fixture's line keeps the host's landing protection (#1357). Absent, the
+   * observation fails by name. */
+  protection?:{default:number;cgroups?:Record<string,number>};
 };
 
 export interface HostObservations {
@@ -206,6 +211,8 @@ export interface HostObservations {
   cgroupMembers(path:string,inode?:string):number[];
   cgroupText(path:string,file:string):string;
   cgroupMemoryPeak(path:string,inode?:string):number;
+  /** A cgroup's memory.low, in bytes (`max` as the largest safe integer). */
+  cgroupMemoryLow(path:string):number;
   /** The child cgroups directly beneath `path`, as absolute cgroup paths.
    * A fixture's cgroups are the keys of its fixed `resident.cgroups`. */
   cgroupChildren(path:string):string[];
@@ -294,6 +301,13 @@ export function parseUnreclaimed(stat:string):number {
     return Number(value);
   };
   return read('anon')+read('kernel')+read('shmem');
+}
+/** A cgroup's memory.low or memory.min as the kernel writes it: bytes, or `max`. */
+export function parseMemoryProtection(text:string):number {
+  const value=text.trim();
+  if(value==='max')return Number.MAX_SAFE_INTEGER;
+  if(!/^\d+$/.test(value)||!Number.isSafeInteger(Number(value)))throw new HostObservationError(`memory protection is not a size: ${JSON.stringify(value)}`);
+  return Number(value);
 }
 export function parseCgroupCharge(current:string,stat:string):number {
   const read=(name:string)=>{
@@ -631,6 +645,11 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(p
       cgroupPopulation:(path,inode)=>{const resident=read().resident;return resident.kind==='live'?cgroups.population(path,inode):fixturePopulation(path,resident.members,inode);},
       cgroupMembers:(path,inode)=>{const resident=read().resident;return resident.kind==='live'?cgroups.members(path,inode):namedMembers(path,fixturePopulation(path,resident.members,inode));},
       cgroupText:(path,file)=>{const resident=read().resident;if(resident.kind==='live'){cgroups.inode(path);return cgroups.text(path,file);}const value=resident.files?.[path]?.[file]??resident.defaultFiles?.[file];if(value===undefined)throw new HostObservationError(`host observation cgroup ${path} ${file} is missing`);return value;},
+      cgroupMemoryLow:path=>{
+        checkedGroup(path);const value=read().protection;
+        if(value===undefined)throw new HostObservationError('host observation protection is missing');
+        return number(value.cgroups?.[path]??value.default,'protection.cgroups.'+path);
+      },
       cgroupMemoryPeak:(path,inode)=>{const value=read().scopePeak;if(value.kind==='live')return cgroups.peak(path,inode);fixtureScope(path,inode);return number(value.bytes,'scopePeak.bytes');},
       cgroupChildren:path=>{
         checkedGroup(path);const resident=read().resident;
@@ -677,6 +696,7 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(p
     cgroupMembers:(path,inode)=>cgroups.members(path,inode),
     cgroupText:(path,file)=>{cgroups.inode(path);return cgroups.text(path,file);},
     cgroupMemoryPeak:(path,inode)=>cgroups.peak(path,inode),
+    cgroupMemoryLow:path=>{cgroups.inode(path);return parseMemoryProtection(cgroups.text(path,'memory.low'));},
     cgroupChildren:path=>cgroups.children(path),
     cgroupCpu:path=>liveCgroupCpu(path,cgroups),
     ownCpu:liveOwnCpu,

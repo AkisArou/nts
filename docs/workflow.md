@@ -2446,7 +2446,8 @@ the tooling strict checker owns the source's type checking.
   `tooling/gate/test-memory.ts`). Children and peak samplers retain the same
   capability. It supplies disk bytes and inodes, machine memory and paging,
   process and cgroup resident charge, cgroup CPU counters, per-descriptor scope
-  peak meters, machine width, load and a monotonic
+  peak meters, each cgroup's memory protection (always the fixture's own,
+  whatever its resident kind), machine width, load and a monotonic
   clock. A missing observation is a named failure; no field falls back to the
   host. Pure decisions use supplied observations. A kernel wiring control
   explicitly selects live sampling and waits for readiness in its own unit.
@@ -2632,7 +2633,10 @@ the tooling strict checker owns the source's type checking.
   order the processes inside one run. A weight shares contended time only: it never
   caps a run on an idle machine, and no gate's parallelism is capped.
 - **`admit.ts --status` names who holds the memory.** Beside the line and
-  the started jobs, it shows a census (`tooling/gate/memory-holders.ts`) of
+  the started jobs, it shows the landing slice's protection and whether the
+  landing service is checking a change; a protection raised while nothing is
+  checked is named as raised with no landing running, since the line keeps
+  it from every lower rank. It shows a census (`tooling/gate/memory-holders.ts`) of
   the user's cgroups to a bounded depth: the user manager's children, with
   each slice among them (`app.slice`, `nts.slice`) expanded one level, and
   the manager's siblings in its user slice. Each row gives its resident
@@ -2640,7 +2644,7 @@ the tooling strict checker owns the source's type checking.
   and what) and the unattributed rest. A last figure is what is not available
   outside every row. A job's measure arrives as parts, each in the cgroup
   that holds it, and each part counts once, in the deepest row that contains
-  it. `--json` prints the same in a `kind: "memory"` envelope at version 2.
+  it. `--json` prints the same in a `kind: "memory"` envelope at version 3.
   Readers check the version before reading the payload and name the received
   and expected versions when they differ. Adding, removing or retyping a
   serialized field requires a version bump. Charges and the one-level listing
@@ -2656,8 +2660,19 @@ the tooling strict checker owns the source's type checking.
     growth still to come from started jobs at its rank or higher meets the
     start floor, and memory PSI `full` avg10 is under its threshold. A landing
     start counts the forecast growth of started landing jobs. Other ranks
-    account for a running or waiting landing through its headroom, the
-    landing p90 less what the landing slice holds. The kernel reclaims from
+    account for a running or waiting landing through its headroom: the
+    landing's protection less what the landing slice holds. The protection
+    is one figure read in two places, and the larger counts, never their
+    sum: the landing slice's `memory.low`, which the landing service sets
+    explicitly to the landing p90 while a change is checked and to zero
+    otherwise, and the p90 in the line's own log while the line sees a
+    landing (its slice holds a process, or a landing waits). A line of its
+    own, such as a full-check candidate's run ledger, holds no landing peak
+    and no landing waiter, so it keeps the landing's room through the
+    kernel's figure. The reading does not rely on recursive memory
+    protection: `memory.low` is read where the landing service wrote it,
+    through `HostObservations`, whose fixture capability owns it, so the
+    host's landing never holds a fixture's line. The kernel reclaims from
     lower ranks first.
   - A started job is registered in the line's `started/` folder until it
     ends; a dead owner's entry is dropped. The start is decided again under
@@ -2669,10 +2684,13 @@ the tooling strict checker owns the source's type checking.
   - A started job's growth still to come is its key's measured peak (the
     largest of its last few, `jobPeak` in `step-scheduling.ts`) less what it
     holds now, and a quarter of what it holds when its key was never
-    measured. The start floor is the one margin. A gate run is one started
+    measured. A job whose most held so far (its own sampler's figure for this
+    start, or its charge now) has passed its key's peak has refuted that
+    peak: it counts as never measured, and never less than its most held
+    less its charge. The start floor is the one margin. A gate run is one started
     job, measured as its run slice, and publishes its own figure from its
     running steps (`partsToCome`): each step's measured peak less its charge,
-    or a quarter of its charge for a step never measured. The starting job's
+    or a quarter of its charge for a step never measured or past its peak. The starting job's
     own size is never charged. A job started inside another
     (`NTS_MACHINE_JOB`: a gate step's tools, an `admit.ts` command, what a
     landing's build starts) starts at once and registers nothing; the job it
@@ -2681,8 +2699,10 @@ the tooling strict checker owns the source's type checking.
     landing's gate run starts, and that run registers as a job of its own.
   - A job's peak is sampled on a thread of its own process every second
     (`memory-watch.ts`), on its cgroup or its owner's process tree, and is
-    added to its key's history when it ends. `admit.ts` publishes the most
-    its command has held so far in its entry, for `--status` only.
+    added to its key's history when it ends. The sampler publishes the most
+    the job has held so far beside its entry, under that start's id, so a
+    job started again never inherits an earlier run's figure; `--status`
+    shows it, and the growth above counts it.
   - The landing owner (`tooling/landing/run.ts`) records one peak across
     preparation, checks and retries. The landing p90 uses the latest 20
     whole-landing peaks. Every selected step must reach a completed verdict.
