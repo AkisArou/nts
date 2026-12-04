@@ -27,12 +27,25 @@ impl CallSite {
 
     pub(super) fn method_member(self, probe: &FuncBuilder) -> Option<MemberReference> {
         let member = self.member(probe)?;
+        if member.access == self.callee {
+            return Some(member);
+        }
         // A wrapper that ends an optional chain leaves its absent value for
         // the invocation to consume. A call inside the chain would skip it.
-        let chain_boundary = member.access != self.callee
-            && probe.ends_an_optional_chain(member.access)
+        let chain_boundary = probe.ends_an_optional_chain(member.access)
             && !probe.ends_an_optional_chain(self.callee);
-        (!chain_boundary).then_some(member)
+        // An assertion can promise that a callable is present. The source
+        // member still has to be read as a value when it can be absent, so a
+        // missing method throws at the call instead of taking a method slot.
+        let may_be_absent = probe
+            .snapshot
+            .node_types
+            .get(&member.access)
+            .copied()
+            .into_iter()
+            .chain(probe.read_type(member.access))
+            .any(|ty| probe.admits_absence(ty));
+        (!chain_boundary && !may_be_absent).then_some(member)
     }
 
     pub(super) fn arguments(self, probe: &FuncBuilder) -> Vec<NodeId> {
