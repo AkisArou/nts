@@ -1235,6 +1235,48 @@ mod member_contract_tests {
     }
 
     #[test]
+    fn a_host_receiver_can_resize_the_array_in_a_union_field() {
+        verify_array_host(
+            "jvm-host-union-array-field",
+            r"
+            class Other { value: number = 7; }
+            class Box {
+                items: number[] | Other;
+                constructor(items: number[] | Other) { this.items = items; }
+            }
+            export function make(array: boolean): Box {
+                return new Box(array ? [1] : new Other());
+            }
+            export function grow(box: Box): number {
+                const items = box.items;
+                return Array.isArray(items) ? items.push(2) : items.value;
+            }
+            export function read(box: Box): number {
+                const items = box.items;
+                return Array.isArray(items) ? items.length : items.value;
+            }
+            ",
+            r#"
+            package nts.gen;
+            public class Driver {
+                public static void main(String[] args) {
+                    Box array = Program.make(true);
+                    Box other = Program.make(false);
+                    double pushed = Program.grow(array);
+                    double length = Program.read(array);
+                    double untouched = Program.grow(other);
+                    double value = Program.read(other);
+                    if (pushed != 2 || length != 2 || untouched != 7 || value != 7) {
+                        throw new AssertionError();
+                    }
+                    System.out.printf("%.0f %.0f %.0f %.0f%n", pushed, length, untouched, value);
+                }
+            }
+            "#,
+        );
+    }
+
+    #[test]
     fn an_inbound_array_only_grows_publications_of_its_wrapper_family() {
         verify_array_host(
             "jvm-typed-array-publication",
