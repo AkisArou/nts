@@ -256,11 +256,10 @@ impl FuncBuilder<'_> {
         if !self.computed_namespace_callee(callee) {
             self.check_class_binding(callee)?;
         }
-        if let Some(member) = member
-            && self.ambient_in_member_key(member.access)
-            && self.builtin_global_reference(member.receiver).is_some()
+        if self.ambient_in_member_key(callee)
+            && member.is_some_and(|member| self.builtin_global_reference(member.receiver).is_some())
         {
-            self.evaluate_selected_member_key(member.access)?;
+            self.evaluate_selected_member_key(callee)?;
         }
         // `import(...)`: a call whose callee is the keyword, which nothing below
         // can name -- it read as "a computed callee", which is what 624 of the
