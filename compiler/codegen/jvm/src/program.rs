@@ -1465,7 +1465,7 @@ mod member_contract_tests {
                     return (NtsArrayD) payload;
                 }
                 public static void main(String[] args) throws Exception {
-                    Program.class.getMethod("\u00a2nts$moduleInit").invoke(null);
+                    Program.class.getMethod("@@MODULE_INIT@@").invoke(null);
                     NtsArrayD xs = original(Program.wrap());
                     CHECK_EXPORTED_ALIAS
                     String[] snapshot = Program.snapshot();
@@ -1475,7 +1475,8 @@ mod member_contract_tests {
                     }
                 }
             }
-            "#;
+            "#
+        .replace("@@MODULE_INIT@@", crate::generated_members::MODULE_INIT);
         for (name, exported, result, body) in [
             ("jvm-global-array-direct", "export ", "number[]", "live"),
             (
@@ -1523,12 +1524,12 @@ mod member_contract_tests {
                 ("numbers.ts", "export let live: number[] = [1];"),
                 ("words.ts", r#"export let live: string[] = ["kept"];"#),
             ],
-            r#"
+            &r#"
             package nts.gen;
             import nts.rt.NtsArrayD;
             public class Driver {
                 public static void main(String[] args) throws Exception {
-                    Program.class.getMethod("\u00a2nts$moduleInit").invoke(null);
+                    Program.class.getMethod("@@MODULE_INIT@@").invoke(null);
                     String[] words = Program.snapshot();
                     NtsArrayD numbers = Program.wrap();
                     if (!words[0].equals("kept") || Program.grow(numbers) != 2
@@ -1538,7 +1539,8 @@ mod member_contract_tests {
                     }
                 }
             }
-            "#,
+            "#
+            .replace("@@MODULE_INIT@@", crate::generated_members::MODULE_INIT),
         );
     }
 
