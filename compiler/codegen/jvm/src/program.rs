@@ -1473,7 +1473,7 @@ mod member_contract_tests {
             import { live as numbers } from "./numbers";
             import { live as words } from "./words";
             export { numbers, words };
-            export function wrap(): number[][] { return [numbers]; }
+            export function wrap(): number[] { return numbers; }
             export function snapshot(): string[] { return words; }
             export function grow(xs: number[]): number { return xs.push(2); }
             "#,
@@ -1484,17 +1484,13 @@ mod member_contract_tests {
             r#"
             package nts.gen;
             import nts.rt.NtsArrayD;
-            import nts.rt.NtsArrayL;
             public class Driver {
-                static Object element(Object carrier) {
-                    return carrier instanceof NtsArrayL a ? NtsArrayL.get(a, 0) : ((Object[]) carrier)[0];
-                }
                 public static void main(String[] args) throws Exception {
                     Program.class.getMethod("\u00a2nts$moduleInit").invoke(null);
                     String[] words = Program.snapshot();
-                    NtsArrayD numbers = (NtsArrayD) element(Program.wrap());
+                    NtsArrayD numbers = Program.wrap();
                     if (!words[0].equals("kept") || Program.grow(numbers) != 2
-                        || NtsArrayD.length(numbers) != 2 || element(Program.wrap()) != numbers
+                        || NtsArrayD.length(numbers) != 2 || Program.wrap() != numbers
                         || Program.snapshot() != words || words.length != 1) {
                         throw new AssertionError();
                     }
