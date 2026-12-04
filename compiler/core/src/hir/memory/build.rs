@@ -3760,7 +3760,8 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                     | ManagedType::Table(..)
                     | ManagedType::Set(_),
                 ) => OutsideObject::Unknown,
-                _ => continue,
+                ty if !Self::can_carry_arrays(ty) => continue,
+                _ => OutsideObject::Unknown,
             };
             self.insert(OutsidePlace::Value(into), alias)?;
         }
