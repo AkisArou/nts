@@ -6,12 +6,12 @@ use std::collections::{BTreeMap, VecDeque};
 
 use super::super::{Callee, EntryUnwind, HirType, Op, OpKind, Program, runtime};
 
-/// A direct-call view of the existing escaping-outcome column. An indirect
-/// producer is unsealed by `intrinsic`, so no dispatch precision is assumed.
-/// This exposes effects only; it computes no memory homes or value ownership.
+/// A direct-call view of the outcomes that can skip an ownership handoff.
+/// Indirect producers are unsealed, so no dispatch precision is assumed.
 pub(in crate::hir) struct DirectEffects<'p> {
     by_name: BTreeMap<&'p str, usize>,
-    raises: Vec<bool>,
+    skips_handoff: Vec<bool>,
+    exit: Exit,
 }
 
 impl<'p> DirectEffects<'p> {
@@ -43,21 +43,34 @@ impl<'p> DirectEffects<'p> {
                     .collect()
             })
             .collect::<Vec<_>>();
-        // Ownership's sealing keeps the contract it was built on: it does not
-        // read the product's uncaught exit. Only the memory report does.
-        let (raises, _, _) = escaping(program, &edges, &by_name, Exit::Unknown);
-        Self { by_name, raises }
+        let exit = Exit::of(program);
+        let (skips_handoff, _, _) = propagate(program, &edges, &by_name, exit, Query::Handoff);
+        Self {
+            by_name,
+            skips_handoff,
+            exit,
+        }
     }
 
-    pub(in crate::hir) fn unsealed(&self, op: &Op) -> bool {
-        unsealed(op, &self.by_name, &self.raises, Exit::Unknown).is_some()
+    pub(in crate::hir) fn may_skip_handoff(&self, op: &Op) -> bool {
+        if let OpKind::Call {
+            callee: Callee::Direct(name),
+            ..
+        } = &op.kind
+        {
+            return self
+                .by_name
+                .get(name.as_str())
+                .is_none_or(|at| self.skips_handoff[*at]);
+        }
+        Query::Handoff.includes(intrinsic(op, &self.by_name, self.exit))
     }
 }
 
 /// What an uncaught exception does to the program, by its product contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::hir) enum Exit {
-    /// No contract read: `nts_uncaught` transfers its payload, fail closed.
+    /// The host can resume or its contract is missing. Keep the transfer.
     Unknown,
     /// Every entry is terminal: `nts_uncaught` ends the process, so no
     /// surviving caller observes its payload or anything live at the call,
@@ -66,12 +79,12 @@ pub(in crate::hir) enum Exit {
     /// No program code runs after it: `nts_uncaught` (`runtime/c/nts_runtime.c`)
     /// jumps to a landing only where one is pushed, and only Node-API entries
     /// push one (a resuming product); otherwise it reads the payload's message,
-    /// prints and calls `exit(1)`. The C runtime registers no `atexit` hook,
-    /// compiled `process` `exit` and `uncaughtException` listeners are not
-    /// dispatched natively (`runtime/node/process/process.c`; `_fatalException`
-    /// runs only from an addon host's bindings), and there are no finalization
-    /// callbacks. A runtime that starts running any of these at an uncaught
-    /// exit makes this contract false for terminal products too.
+    /// prints and calls `exit(1)`. The opt-in census `atexit` hook writes
+    /// allocator counters without running program code. Native products dispatch
+    /// neither process exit listeners nor uncaught exception listeners
+    /// (`runtime/node/process/process.c` and `bindings.node.mjs`) and have no
+    /// finalization callbacks. If the runtime starts running compiled code
+    /// during uncaught exit, the product must keep the transfer.
     Terminates,
 }
 
@@ -85,15 +98,46 @@ impl Exit {
         }
     }
 
-    fn ends_the_process(self, helper: &str) -> bool {
-        self == Self::Terminates && helper == "nts_uncaught"
+    pub(in crate::hir) fn terminates(self, kind: &OpKind) -> bool {
+        self == Self::Terminates && is_uncaught(kind)
     }
 }
 
-/// Whether this operation itself has an outcome not represented by a complete
-/// exceptional successor. Direct body calls are propagated by the call index.
-fn intrinsic(op: &Op, by_name: &BTreeMap<&str, usize>, exit: Exit) -> bool {
-    match &op.kind {
+pub(in crate::hir) fn is_uncaught(kind: &OpKind) -> bool {
+    matches!(kind, OpKind::Call { callee: Callee::External(name), .. } if name == "nts_uncaught")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Continues,
+    Escapes,
+    Terminates,
+}
+
+#[derive(Clone, Copy)]
+enum Query {
+    Escape,
+    Handoff,
+}
+
+impl Query {
+    fn includes(self, outcome: Outcome) -> bool {
+        match outcome {
+            Outcome::Continues => false,
+            Outcome::Escapes => true,
+            // A terminal call skips the remaining work of the caller.
+            Outcome::Terminates => matches!(self, Self::Handoff),
+        }
+    }
+}
+
+/// This operation's own outcome, excluding complete exceptional successors.
+/// The call index propagates outcomes from direct body calls.
+fn intrinsic(op: &Op, by_name: &BTreeMap<&str, usize>, exit: Exit) -> Outcome {
+    if exit.terminates(&op.kind) {
+        return Outcome::Terminates;
+    }
+    let escapes = match &op.kind {
         OpKind::Call {
             callee: Callee::Direct(name),
             ..
@@ -101,7 +145,7 @@ fn intrinsic(op: &Op, by_name: &BTreeMap<&str, usize>, exit: Exit) -> bool {
         OpKind::Call {
             callee: Callee::External(name),
             ..
-        } => !exit.ends_the_process(name) && runtime::has_exceptional_outcome(name),
+        } => runtime::has_exceptional_outcome(name),
         OpKind::Binary { .. } | OpKind::Unary { .. } => op.ty == HirType::BigInt,
         OpKind::Param(_)
         | OpKind::BlockParam(_)
@@ -141,18 +185,31 @@ fn intrinsic(op: &Op, by_name: &BTreeMap<&str, usize>, exit: Exit) -> bool {
         // unrecognised producer never grants a proved-empty event set. A
         // dispatch slot alone does not seal incoming implementations.
         _ => true,
+    };
+    if escapes {
+        Outcome::Escapes
+    } else {
+        Outcome::Continues
     }
 }
 
-/// Share the function/dispatch SCC index's edges rather than build another
-/// call graph. Each boolean promotes at most once and visits each caller edge
-/// at most twice across the two columns; recursive bodies cannot refill a
-/// cleared state.
 pub(super) fn escaping(
     program: &Program,
     edges: &[Vec<usize>],
     by_name: &BTreeMap<&str, usize>,
     exit: Exit,
+) -> (Vec<bool>, Vec<bool>, usize) {
+    propagate(program, edges, by_name, exit, Query::Escape)
+}
+
+/// Each column promotes once and visits a caller edge at most twice across
+/// the two columns. The caller supplies the edges of its existing call index.
+fn propagate(
+    program: &Program,
+    edges: &[Vec<usize>],
+    by_name: &BTreeMap<&str, usize>,
+    exit: Exit,
+    query: Query,
 ) -> (Vec<bool>, Vec<bool>, usize) {
     let mut work = edges.len();
     let mut callers = vec![Vec::new(); edges.len()];
@@ -171,8 +228,14 @@ pub(super) fn escaping(
         for &id in function.blocks.iter().flat_map(|block| &block.ops) {
             work += 1;
             let op = function.values.get(id.0 as usize);
-            unknown |= op.is_none_or(|op| intrinsic(op, by_name, exit));
-            reentry |= op.is_none_or(|op| match &op.kind {
+            let Some(op) = op else {
+                unknown = true;
+                reentry = true;
+                continue;
+            };
+            let outcome = intrinsic(op, by_name, exit);
+            unknown |= query.includes(outcome);
+            reentry |= match &op.kind {
                 OpKind::Call {
                     callee: Callee::Direct(name),
                     ..
@@ -181,7 +244,7 @@ pub(super) fn escaping(
                     callee: Callee::External(name),
                     ..
                 } => {
-                    !exit.ends_the_process(name)
+                    outcome != Outcome::Terminates
                         && (super::super::regions::helper(name, program.entry_unwind).is_none()
                             || runtime::has_exceptional_outcome(name))
                 }
@@ -189,8 +252,8 @@ pub(super) fn escaping(
                 | OpKind::Await { .. }
                 | OpKind::Suspend { .. }
                 | OpKind::PromiseSubscribe { .. } => true,
-                _ => intrinsic(op, by_name, exit),
-            });
+                _ => Query::Escape.includes(outcome),
+            };
         }
         raises[at] = unknown;
         reenters[at] = reentry;
@@ -231,8 +294,10 @@ pub(super) fn unsealed(
             .is_none_or(|at| raises[*at])
             .then(|| format!("unsealed body outcome: {name}"));
     }
-    intrinsic(op, by_name, exit).then(|| match &op.kind {
-        OpKind::Call { callee, .. } => format!("unsealed call outcome: {callee:?}"),
-        _ => "unsealed producer outcome".to_owned(),
-    })
+    Query::Escape
+        .includes(intrinsic(op, by_name, exit))
+        .then(|| match &op.kind {
+            OpKind::Call { callee, .. } => format!("unsealed call outcome: {callee:?}"),
+            _ => "unsealed producer outcome".to_owned(),
+        })
 }

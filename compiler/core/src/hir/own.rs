@@ -50,6 +50,7 @@
 
 use super::contents::slots::{self, Fresh, freshness, slot_of};
 use super::liveness;
+use super::memory::outcomes::{self, DirectEffects, Exit};
 use super::{BlockId, Func, HirType, Layout, ManagedType, OpKind, Program, ValueId};
 
 pub(super) mod entries;
@@ -119,6 +120,8 @@ pub struct Summaries {
     /// release can run foreign code that reaches back into the program. See
     /// [`holds_foreign_counts`].
     foreign_counts: bool,
+    /// The product's contract at an uncaught throw.
+    pub(super) exit: Exit,
 }
 
 impl Summaries {
@@ -291,8 +294,9 @@ enum HelperEffect {
 }
 
 impl HelperEffect {
-    fn of(name: &str, foreign_counts: bool) -> Self {
-        if super::runtime::stores_nothing(name)
+    fn of(kind: &OpKind, name: &str, exit: Exit, foreign_counts: bool) -> Self {
+        if exit.terminates(kind)
+            || super::runtime::stores_nothing(name)
             || (!foreign_counts && super::runtime::writes_only_its_table(name))
         {
             Self::Nothing
@@ -307,6 +311,7 @@ impl HelperEffect {
 /// Read every function once, before any of them is counted.
 #[must_use]
 pub fn summarize(program: &Program, layouts: &[Layout]) -> Summaries {
+    let exit = Exit::of(program);
     let releases = program.foreign_releases();
     let inputs: rustc_hash::FxHashMap<_, _> = program
         .funcs
@@ -352,8 +357,9 @@ pub fn summarize(program: &Program, layouts: &[Layout]) -> Summaries {
     // One fixpoint for both: a slot reaches a store when an implementation in
     // it does, and a function reaches one when it calls such a slot. Computing
     // them in sequence would settle the first against a stale second.
-    let (mutates, mutating_slots) = mutating(program);
+    let (mutates, mutating_slots) = mutating(program, exit);
     Summaries {
+        exit,
         settled_globals: settled_globals(program),
         foreign_counts: holds_foreign_counts(program),
         starts_zero: program
@@ -435,12 +441,11 @@ pub fn summarize(program: &Program, layouts: &[Layout]) -> Summaries {
                 })
                 .collect();
             let mut consumes = appended_parameters(program, layouts, &lent, stored);
-            if super::reachable::host_may_reenter_after_uncaught(program) {
-                // A host landing can skip an intermediate compiled frame.
-                // Do not put an incoming owned reference in that frame unless
-                // every producer returns through it. Closed executables need
-                // no such guard: their uncaught throw ends the process.
-                let effects = super::memory::outcomes::DirectEffects::of(program);
+            if exit == Exit::Unknown || super::reachable::host_may_reenter_after_uncaught(program) {
+                // Open entries and unknown products can skip the frame
+                // before it stores an incoming reference. Keep the caller's
+                // reference borrowed when a call can skip that handoff.
+                let effects = DirectEffects::of(program);
                 for func in &program.funcs {
                     if consumes.contains_key(&func.name) && can_raise_past_frame(func, &effects) {
                         consumes.remove(&func.name);
@@ -452,19 +457,24 @@ pub fn summarize(program: &Program, layouts: &[Layout]) -> Summaries {
     }
 }
 
-fn can_raise_past_frame(func: &Func, effects: &super::memory::outcomes::DirectEffects<'_>) -> bool {
-    func.blocks.iter().any(|block| block.ops.iter().enumerate().any(|(at, id)| {
-        let op = func.value(*id);
-        // This throw leaves its own frame, whose incoming reference can be
-        // released before the terminal transfer. Count operations may already
-        // follow it when a diagnostic reader asks the summary after counting.
-        let local_throw = matches!(block.terminator, super::Terminator::Unreachable)
-            && matches!(&op.kind, OpKind::Call { callee: super::Callee::External(name), .. } if name == "nts_uncaught")
-            && block.ops[at + 1..].iter().all(|tail| {
-                matches!(func.value(*tail).kind, OpKind::Retain(_) | OpKind::Release(_))
-            });
-        !local_throw && effects.unsealed(op)
-    }))
+fn can_raise_past_frame(func: &Func, effects: &DirectEffects<'_>) -> bool {
+    func.blocks.iter().any(|block| {
+        block.ops.iter().enumerate().any(|(at, id)| {
+            let op = func.value(*id);
+            // This throw leaves its own frame, whose incoming reference can be
+            // released before the terminal transfer. Count operations may already
+            // follow it when a diagnostic reader asks the summary after counting.
+            let local_throw = matches!(block.terminator, super::Terminator::Unreachable)
+                && outcomes::is_uncaught(&op.kind)
+                && block.ops[at + 1..].iter().all(|tail| {
+                    matches!(
+                        func.value(*tail).kind,
+                        OpKind::Retain(_) | OpKind::Release(_)
+                    )
+                });
+            !local_throw && effects.may_skip_handoff(op)
+        })
+    })
 }
 
 /// One function's answer, for every value in it.
@@ -568,10 +578,12 @@ fn handing_over(
     let mut over: rustc_hash::FxHashMap<ValueId, Vec<ValueId>> = rustc_hash::FxHashMap::default();
     for block in &func.blocks {
         for value in &block.ops {
-            let OpKind::Call { callee, args, .. } = &func.values[value.0 as usize].kind else {
+            let kind = &func.value(*value).kind;
+            let OpKind::Call { callee, args, .. } = kind else {
                 continue;
             };
             let taken: Vec<ValueId> = match callee {
+                super::Callee::External(_) if summaries.exit.terminates(kind) => Vec::new(),
                 super::Callee::External(name) => consumes(name)
                     .and_then(|slot| args.get(slot).copied())
                     .into_iter()
@@ -663,6 +675,7 @@ fn classify(
             mutates: &summaries.mutates,
             mutating_slots: &summaries.mutating_slots,
             foreign_counts: summaries.foreign_counts,
+            exit: summaries.exit,
         };
         // Read once, by the first value in the block that asks.
         let windows = std::cell::OnceCell::new();
@@ -1444,7 +1457,8 @@ impl Effects<'_> {
                 callee: super::Callee::External(callee),
                 ..
             } => {
-                let effect = HelperEffect::of(callee, summaries.foreign_counts);
+                let effect =
+                    HelperEffect::of(kind, callee, summaries.exit, summaries.foreign_counts);
                 ends[Self::ELEMENT_HELPER] = effect != HelperEffect::Nothing;
                 ends[Self::FIELD_HELPER] = effect == HelperEffect::Every;
             }
@@ -2497,9 +2511,13 @@ struct Surroundings<'a> {
     mutating_slots: &'a rustc_hash::FxHashSet<u32>,
     /// Whether a release can run foreign code ([`Summaries::foreign_counts`]).
     foreign_counts: bool,
+    exit: Exit,
 }
 
-fn mutating(program: &Program) -> (rustc_hash::FxHashSet<String>, rustc_hash::FxHashSet<u32>) {
+fn mutating(
+    program: &Program,
+    exit: Exit,
+) -> (rustc_hash::FxHashSet<String>, rustc_hash::FxHashSet<u32>) {
     let mut slots: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
     let mut mutates: rustc_hash::FxHashSet<String> = program
         .funcs
@@ -2547,7 +2565,7 @@ fn mutating(program: &Program) -> (rustc_hash::FxHashSet<String>, rustc_hash::Fx
                 OpKind::Call {
                     callee: super::Callee::External(name),
                     ..
-                } => !super::runtime::stores_nothing(name),
+                } => !exit.terminates(&op.kind) && !super::runtime::stores_nothing(name),
                 OpKind::Call { .. } => true,
                 _ => false,
             });
@@ -2970,7 +2988,7 @@ fn initializing_only(
 /// are made before counting (`hir::destinations`), so the move is decided
 /// here, where `nts_str_append`'s is decided in `rc`'s concatenation arm.
 ///
-/// **`nts_raise` and `nts_uncaught` too**, their thrown argument. The runtime
+/// **`nts_raise` and a resuming `nts_uncaught` too**, their thrown argument. The runtime
 /// takes the caller's reference, uncounted: either `nts_raise_take` hands it to
 /// a handler or a landing hands it to the host wrapper. Missing from here,
 /// the raising copy of a method released
@@ -4181,7 +4199,7 @@ impl Ends {
             OpKind::Call {
                 callee: super::Callee::External(name),
                 ..
-            } => match HelperEffect::of(name, around.foreign_counts) {
+            } => match HelperEffect::of(kind, name, around.exit, around.foreign_counts) {
                 HelperEffect::Nothing => Self::Nothing,
                 HelperEffect::Elements => Self::UnlessAParameterField,
                 HelperEffect::Every => Self::Every,
@@ -4985,24 +5003,33 @@ mod tests {
     /// every borrow where one can: the one place the two borrow decisions ask.
     #[test]
     fn a_table_write_ends_no_borrow_unless_a_release_can_run_foreign_code() {
-        use super::HelperEffect;
+        use super::{Exit, HelperEffect};
+        use crate::hir::{Callee, OpKind};
+        let effect = |name: &str, foreign| {
+            let call = OpKind::Call {
+                callee: Callee::External(name.to_owned()),
+                args: Vec::new(),
+                frame: None,
+            };
+            HelperEffect::of(&call, name, Exit::Unknown, foreign)
+        };
         for name in crate::hir::runtime::WRITES_ONLY_ITS_TABLE {
             assert!(
-                HelperEffect::of(name, false) == HelperEffect::Nothing,
+                effect(name, false) == HelperEffect::Nothing,
                 "{name} writes only its table"
             );
             assert!(
-                HelperEffect::of(name, true) == HelperEffect::Every,
+                effect(name, true) == HelperEffect::Every,
                 "{name} may release a foreign handle, whose code can write any slot"
             );
         }
         // The controls: a helper that stores nothing ends nothing either way,
         // an array helper ends elements, and an unknown one ends everything.
         for foreign in [false, true] {
-            assert!(HelperEffect::of("nts_map_get", foreign) == HelperEffect::Nothing);
-            assert!(HelperEffect::of("nts_array_splice", foreign) == HelperEffect::Elements);
-            assert!(HelperEffect::of("nts_array_extend_foreign", foreign) == HelperEffect::Every);
-            assert!(HelperEffect::of("nts_map_extend", foreign) == HelperEffect::Every);
+            assert!(effect("nts_map_get", foreign) == HelperEffect::Nothing);
+            assert!(effect("nts_array_splice", foreign) == HelperEffect::Elements);
+            assert!(effect("nts_array_extend_foreign", foreign) == HelperEffect::Every);
+            assert!(effect("nts_map_extend", foreign) == HelperEffect::Every);
         }
     }
 

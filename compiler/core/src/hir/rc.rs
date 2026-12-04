@@ -267,6 +267,10 @@ fn insert_into(
 
     for (index, block) in blocks.into_iter().enumerate() {
         let at = BlockId(u32::try_from(index).unwrap_or(0));
+        let terminal_call = block.ops.last().copied().filter(|id| {
+            matches!(block.terminator, super::Terminator::Unreachable)
+                && summaries.exit.terminates(&func.value(*id).kind)
+        });
         let Counted {
             mut ops,
             moved,
@@ -295,6 +299,7 @@ fn insert_into(
             &Block {
                 at,
                 terminator: &block.terminator,
+                terminal_call,
                 moved: &moved,
                 repackaged: &repackaged,
                 arriving: &arriving,
@@ -308,7 +313,9 @@ fn insert_into(
         let edges = edges_of(&block.terminator);
         let mut terminator = block.terminator.clone();
 
-        if edges.is_empty() {
+        // A terminal reporter reads its arguments before ending the process.
+        // Counts still held there need no cleanup after that call.
+        if edges.is_empty() && terminal_call.is_none() {
             // Leaving the function. What is returned is handed to the caller and
             // everything else is dropped -- and a value that is both is moved.
             let mut dying = ordered(func, layouts, &map, live.available(at));
@@ -490,6 +497,7 @@ fn only_erased(func: &Func, value: ValueId) -> bool {
 struct Block<'a> {
     at: BlockId,
     terminator: &'a super::Terminator,
+    terminal_call: Option<ValueId>,
     /// Values a store or a consuming call claimed the death of.
     moved: &'a rustc_hash::FxHashSet<ValueId>,
     /// Values an erasure took the reference of, with the erased value now
@@ -576,7 +584,9 @@ fn release_at_last_use(
     }
     for (index, op) in std::mem::take(ops).into_iter().enumerate() {
         rebuilt.push(op);
-        if let Some(mut dying) = after.remove(&index) {
+        if Some(op) != block.terminal_call
+            && let Some(mut dying) = after.remove(&index)
+        {
             dying.sort_unstable();
             for value in dying {
                 released.insert(value);

@@ -50,3 +50,38 @@ export function work(n: number): number {
   const mode = n < 0 ? -1 : n > 0 ? 1 : 0;
   return keeper.keep([n], mode) + keeper.quiet([n], mode) + read();
 }
+
+export function readAcrossRelay(xs: number[][], shouldThrow: boolean): number {
+  const live = xs[0];
+  relayThrow(shouldThrow);
+  return live[0];
+}
+
+export function throwPayload(xs: number[], shouldThrow: boolean): void {
+  let total = 0;
+  for (let i = 0; i < xs.length; i++) total += xs[i];
+  if (shouldThrow && total !== 0) throw xs;
+}
+
+export function catchPayload(xs: number[], live: number[]): number {
+  try {
+    throwPayload(xs, true);
+    return 0;
+  } catch (error) {
+    return (error as number[])[0] + live[0];
+  }
+}
+
+export function finallyReadsLive(xs: number[], live: number[]): number {
+  let cleanup = 0;
+  try {
+    try {
+      throwPayload(xs, true);
+      return 0;
+    } finally {
+      cleanup = live[0];
+    }
+  } catch (error) {
+    return (error as number[])[0] + cleanup;
+  }
+}

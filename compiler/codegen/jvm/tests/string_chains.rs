@@ -121,6 +121,9 @@ fn a_declined_optional_carrier_stub_has_every_descriptor_local() {
     use nts_core::hir::{HirType, Op, OpKind, ValueId, native};
     let mut program = pairs::program();
     // This fixture exercises a closed private ABI, including its refusal stub.
+    // Standalone JVM emission takes its unwind contract from Shape::Executable
+    // in tooling/cli/src/emission.rs:118 and tooling/cli/src/main.rs:4274.
+    program.entry_unwind = Some(nts_core::hir::EntryUnwind::Terminal);
     program.roots = Some(nts_core::hir::reachable::OwnedRoots::Entry(vec![
         "pairCaller".into(),
     ]));

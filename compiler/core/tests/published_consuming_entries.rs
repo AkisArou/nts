@@ -216,10 +216,7 @@ fn the_body_is_moved_without_copying_or_changing_its_signature() {
     }
 }
 
-#[test]
-fn only_a_resumable_product_withholds_an_unsafe_consuming_answer() {
-    use hir::reachable::Roots;
-
+fn resumable_fixture() -> hir::Program {
     let config = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/programs/resumable-consuming/tsconfig.json")
         .canonicalize_utf8()
@@ -229,18 +226,11 @@ fn only_a_resumable_product_withholds_an_unsafe_consuming_answer() {
         .snapshot(&config)
         .unwrap();
     assert!(!snapshot.has_errors(), "{:?}", snapshot.diagnostics);
-    let entries = vec!["work".to_owned(), "module#init".to_owned()];
-    let declared = vec![
-        "published".to_owned(),
-        "work".to_owned(),
-        "read".to_owned(),
-        "module#init".to_owned(),
-    ];
     let prepared = hir::prepare_with(
         &snapshot,
         &hir::Options {
             provider: hir::Memory::NoGc,
-            roots: Roots::EntrySurface,
+            roots: hir::reachable::Roots::EntrySurface,
             ..hir::Options::new(
                 nts_core::hir::backend::Backend::C,
                 nts_core::hir::EntryUnwind::Terminal,
@@ -249,7 +239,27 @@ fn only_a_resumable_product_withholds_an_unsafe_consuming_answer() {
     )
     .unwrap();
     assert!(prepared.rejected.is_empty(), "{:?}", prepared.rejected);
-    let mut program = prepared.program;
+    prepared.program
+}
+
+const ENTRY_UNWINDS: [Option<hir::EntryUnwind>; 3] = [
+    Some(hir::EntryUnwind::Terminal),
+    Some(hir::EntryUnwind::Resuming),
+    None,
+];
+
+#[test]
+fn an_open_entry_borrows_across_a_relay_that_can_skip_the_store() {
+    use hir::reachable::Roots;
+
+    let entries = vec!["work".to_owned(), "module#init".to_owned()];
+    let declared = vec![
+        "published".to_owned(),
+        "work".to_owned(),
+        "read".to_owned(),
+        "module#init".to_owned(),
+    ];
+    let mut program = resumable_fixture();
     let relay = program
         .funcs
         .iter()
@@ -258,48 +268,129 @@ fn only_a_resumable_product_withholds_an_unsafe_consuming_answer() {
     assert!(operations(relay).any(|op| matches!(op,
         OpKind::Call { callee: Callee::Direct(target), .. }
             if target == "nestedThrow")));
-    // Ask the ownership owner about one unchanged open IR. Preparing each
-    // product separately can specialize away the very raising edge at issue.
-    for (roots, resumable) in [
-        (Roots::Entry(&entries), false),
-        (Roots::EveryExport, true),
-        (Roots::EntrySurface, true),
-        (Roots::Declared(&declared), true),
+    for (name, helper) in [
+        ("storeAfterRelay", "relayThrow"),
+        ("storeAfterQuietRead", "quietRead"),
     ] {
-        program.roots = Some(roots.to_owned());
-        assert_eq!(
-            hir::reachable::host_may_reenter_after_uncaught(&program),
-            resumable
-        );
-        let summaries = hir::own::summarize(&program, &program.layouts);
-        for (name, expected, helper) in [
-            ("storeAfterRelay", !resumable, "relayThrow"),
-            ("storeAfterQuietRead", true, "quietRead"),
+        let body = program.funcs.iter().find(|func| func.name == name).unwrap();
+        let placed = operations(body).collect::<Vec<_>>();
+        let call = placed
+            .iter()
+            .position(|op| {
+                matches!(op, OpKind::Call { callee: Callee::Direct(target), .. } if target == helper)
+            })
+            .expect("the helper call must survive preparation");
+        let store = placed
+            .iter()
+            .position(|op| matches!(op, OpKind::GlobalSet { .. }))
+            .expect("the consuming store must survive preparation");
+        assert!(call < store, "{name} must call before storing");
+    }
+    // Keep the placed calls fixed. Separate preparations can specialize away
+    // the raising edge before ownership sees it.
+    for unwind in ENTRY_UNWINDS {
+        program.entry_unwind = unwind;
+        let terminal = unwind == Some(hir::EntryUnwind::Terminal);
+        for roots in [
+            Roots::Entry(&entries),
+            Roots::EveryExport,
+            Roots::EntrySurface,
+            Roots::Declared(&declared),
         ] {
-            assert!(
-                program.funcs.iter().any(|func| func.name == name),
-                "{roots:?}: {name}"
-            );
-            let body = program.funcs.iter().find(|func| func.name == name).unwrap();
-            let placed = operations(body).collect::<Vec<_>>();
-            let call = placed
-                .iter()
-                .position(|op| {
-                    matches!(op,
-                    OpKind::Call { callee: Callee::Direct(target), .. }
-                        if target == helper)
-                })
-                .expect("the helper call must survive preparation");
-            let store = placed
-                .iter()
-                .position(|op| matches!(op, OpKind::GlobalSet { .. }))
-                .expect("the consuming store must survive preparation");
-            assert!(call < store, "{roots:?}: {name} must call before storing");
+            program.roots = Some(roots.to_owned());
+            let summaries = hir::own::summarize(&program, &program.layouts);
             assert_eq!(
-                summaries.consumes(name).is_some(),
-                expected,
-                "{roots:?}: {name}"
+                summaries.consumes("storeAfterRelay").is_some(),
+                terminal && matches!(roots, Roots::Entry(_)),
+                "{unwind:?}, {roots:?}: the relay can stop before the store"
+            );
+            assert!(
+                summaries.consumes("storeAfterQuietRead").is_some(),
+                "{unwind:?}, {roots:?}: the quiet read has no escaping outcome"
             );
         }
+    }
+}
+
+#[test]
+fn a_terminal_throw_needs_no_transfer_or_borrow_fence() {
+    let program = resumable_fixture();
+    let [terminal, resuming, unknown] = ENTRY_UNWINDS.map(|unwind| {
+        let mut program = program.clone();
+        program.entry_unwind = unwind;
+        hir::rc::insert(&mut program).unwrap();
+        program
+    });
+    let throw_counts = |program: &hir::Program| {
+        let function = program
+            .funcs
+            .iter()
+            .find(|func| func.name == "throwPayload")
+            .unwrap();
+        let block = function
+            .blocks
+            .iter()
+            .find(|block| {
+                block.ops.iter().any(|id| {
+                    matches!(&function.value(*id).kind,
+                OpKind::Call { callee: Callee::External(name), .. } if name == "nts_uncaught")
+                })
+            })
+            .expect("the ordinary throw must reach the reporter");
+        block
+            .ops
+            .iter()
+            .filter(|id| {
+                matches!(
+                    function.value(**id).kind,
+                    OpKind::Retain(_) | OpKind::Release(_)
+                )
+            })
+            .count()
+    };
+    assert_eq!(throw_counts(&terminal), 0);
+    assert!(throw_counts(&resuming) > 0);
+    assert_eq!(throw_counts(&resuming), throw_counts(&unknown));
+    let borrow_across_relay = |program: &hir::Program| {
+        let function = program
+            .funcs
+            .iter()
+            .find(|func| func.name == "readAcrossRelay")
+            .unwrap();
+        let element = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .find(|id| matches!(function.value(**id).kind, OpKind::ArrayGet { .. }))
+            .expect("an element must be loaded before the relay");
+        assert!(operations(function).any(|op| matches!(op, OpKind::Call {
+            callee: Callee::Direct(callee), ..
+        } if callee == "relayThrow")));
+        operations(function).all(|op| !matches!(op, OpKind::Retain(value) if value == element))
+    };
+    assert!(borrow_across_relay(&terminal));
+    assert!(!borrow_across_relay(&resuming));
+    assert!(!borrow_across_relay(&unknown));
+    for name in ["catchPayload", "finallyReadsLive"] {
+        let body = |program: &hir::Program| {
+            let function = program.funcs.iter().find(|func| func.name == name).unwrap();
+            function
+                .blocks
+                .iter()
+                .filter(|block| !matches!(block.terminator, hir::Terminator::Unreachable))
+                .flat_map(|block| &block.ops)
+                .map(|id| function.value(*id).kind.clone())
+                .collect::<Vec<_>>()
+        };
+        let operations = body(&resuming);
+        assert!(operations.iter().any(|op| matches!(op,
+            OpKind::Call { callee: Callee::External(callee), .. } if callee == "nts_raise_take")));
+        assert!(
+            operations
+                .iter()
+                .any(|op| matches!(op, OpKind::ArrayGet { .. }))
+        );
+        assert_eq!(body(&terminal), operations, "{name}");
+        assert_eq!(body(&unknown), operations, "{name}");
     }
 }
