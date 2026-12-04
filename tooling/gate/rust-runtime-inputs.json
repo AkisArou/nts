@@ -4978,6 +4978,13 @@
       }
     },
     {
+      "source": "compiler/codegen/llvm/src/frames.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/llvm/src/gobject.rs",
       "declarations": {
         "imports": [],
@@ -11671,6 +11678,19 @@
       }
     },
     {
+      "source": "compiler/core/tests/read_proven_slots.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-store-at-a-slot-a-read-proved/tsconfig.json"
+          }
+        ]
+      }
+    },
+    {
       "source": "compiler/core/tests/readonly.rs",
       "declarations": {
         "imports": [],
@@ -11911,6 +11931,126 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../tests/programs/a-specialized-function-carrying-a-throw/tsconfig.json"
+          }
+        ]
+      }
+    },
+    {
+      "source": "compiler/core/tests/stack_check_placement.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "file",
+            "path": "../../../tsconfig.fixtures.json"
+          },
+          {
+            "kind": "conservative",
+            "path": "../../../runtime/native/"
+          },
+          {
+            "kind": "conservative",
+            "path": "../../../runtime/native/node_modules/"
+          },
+          {
+            "kind": "conservative",
+            "path": "../../../runtime/objc/"
+          },
+          {
+            "kind": "conservative",
+            "path": "../../../runtime/objc/node_modules/"
+          },
+          {
+            "kind": "conservative",
+            "path": "../../../runtime/winrt/"
+          },
+          {
+            "kind": "conservative",
+            "path": "../../../runtime/winrt/node_modules/"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../package.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../runtime/package.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../runtime/native/package.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../runtime/objc/package.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../runtime/winrt/package.json"
+          },
+          {
+            "kind": "conservative",
+            "path": "../../../runtime/node_modules/"
+          }
+        ]
+      }
+    },
+    {
+      "source": "compiler/core/tests/stack_overflow_class.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "file",
+            "path": "../../../tsconfig.fixtures.json"
+          },
+          {
+            "kind": "conservative",
+            "path": "../../../runtime/native/"
+          },
+          {
+            "kind": "conservative",
+            "path": "../../../runtime/native/node_modules/"
+          },
+          {
+            "kind": "conservative",
+            "path": "../../../runtime/objc/"
+          },
+          {
+            "kind": "conservative",
+            "path": "../../../runtime/objc/node_modules/"
+          },
+          {
+            "kind": "conservative",
+            "path": "../../../runtime/winrt/"
+          },
+          {
+            "kind": "conservative",
+            "path": "../../../runtime/winrt/node_modules/"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../package.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../runtime/package.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../runtime/native/package.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../runtime/objc/package.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../runtime/winrt/package.json"
+          },
+          {
+            "kind": "conservative",
+            "path": "../../../runtime/node_modules/"
           }
         ]
       }
