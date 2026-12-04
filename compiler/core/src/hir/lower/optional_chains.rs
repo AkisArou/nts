@@ -139,6 +139,26 @@ impl FuncBuilder<'_> {
         !self.chain_links(id).is_empty()
     }
 
+    /// A written `?.` only produces absence if a link's receiver can be absent.
+    /// Check every pending link, since a plain access can end a chain.
+    pub(super) fn chain_may_short_circuit(&self, id: NodeId) -> bool {
+        self.chain_links(id).into_iter().any(|link| {
+            self.optional_chain_link(link)
+                .0
+                .and_then(|receiver| self.read_type(receiver))
+                .is_none_or(|ty| {
+                    self.admits_absence(ty)
+                        || self
+                            .snapshot
+                            .types
+                            .get(ty.0 as usize)
+                            .is_some_and(|record| {
+                                matches!(record.kind, TypeKind::Any | TypeKind::Unknown)
+                            })
+                })
+        })
+    }
+
     /// `a?.b.c`, `a?.b?.c()`: an optional chain with a link after a `?.`, as
     /// the one short-circuit the language makes of it. Each `?.` tests its
     /// receiver, innermost first, and an absence makes the whole chain

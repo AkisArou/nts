@@ -12,3 +12,9 @@ export function callControl(n: number): number {
 }
 export function direct(n: number): number { return find(n)?.method() ?? -1; }
 console.log(tagControl(0), tagControl(1), callControl(0), callControl(1), direct(0), direct(1));
+
+namespace N {
+  export function tag(_: TemplateStringsArray, value: number): number { return value + 7; }
+}
+export function subject(n: number): number { return (N?.tag)`x${n}`; }
+export function control(n: number): number { return N.tag`x${n}`; }

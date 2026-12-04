@@ -333,7 +333,7 @@ impl FuncBuilder<'_> {
             }
         }
 
-        if site.has_template_substitutions(self) {
+        if site.has_template_substitutions(self) && self.chain_may_short_circuit(member.access) {
             return Err(self.unsupported(
                 site.callee,
                 "a tagged template with substitutions whose tag is the result of a completed optional chain (see #1381)",
