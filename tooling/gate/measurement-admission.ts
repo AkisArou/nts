@@ -89,8 +89,6 @@ export function measurementAdmission(options: { lock: string; priority: Priority
     },
     acquire() {
       assertLineLocked(line);
-      // Held across an OOM retry (admit.ts): the measurement keeps its CPUs.
-      if (held) return true;
       mkdirSync(dirname(lock), { recursive: true });
       try { mkdirSync(lock); }
       catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") return false; throw error; }

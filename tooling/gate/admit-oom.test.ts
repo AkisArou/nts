@@ -10,20 +10,24 @@
 //   node --test tooling/gate/admit-oom.test.ts
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { generatedJavaScript } from "./generated-javascript.ts";
 import { killCause } from "./scopes/step-scope.ts";
 import { describeProtection, landingProtectionStatus, MACHINE_KILL_RUNS, parseLineStatus, retriesMachineKill, runKill } from "./admit.ts";
-import { LOG_DIR, rankGroup } from "./live-admission.ts";
+import { lineView, LOG_DIR, rankGroup, STARTED_DIR } from "./live-admission.ts";
+import { keyPeak } from "./job-admission.ts";
 import { HostObservationError, type HostObservations } from "./host-observations.ts";
 import { fixtureEnvironment } from "./test-environment.ts";
 import { ownMemory, withoutHanded } from "./test-memory.ts";
-import { testScratch } from "./test-scratch.ts";
-import { spawnTestUnit, testUserManager } from "./test-unit.ts";
+import { newTestScratch, testScratch } from "./test-scratch.ts";
+import { spawnTestUnit, startTestUnit, testUserManager } from "./test-unit.ts";
+import { waitFor } from "./test-wait.ts";
+import { measurementQueue } from "./measurement-admission.ts";
 import { toolingSliceArgs } from "./tooling-slice.ts";
+import { observeTreeProcesses } from "../landing/tree-users.ts";
 
 const ADMIT = fileURLToPath(new URL("./admit.ts", import.meta.url));
 const events = (oomKill: number, oom = 0) => `low 0\nhigh 0\nmax 0\noom ${oom}\noom_kill ${oomKill}\noom_group_kill 0\n`;
@@ -88,13 +92,15 @@ test("only a kill with no limit reached is the machine's, and it runs again once
  * listed in `kills` injects its kill -- the slice's memory events raised in
  * the owned observations, at its own limit when `own` -- and SIGKILLs itself.
  */
-function command(dir: string, kills: readonly number[], own = false) {
+function command(dir: string, kills: readonly number[], own = false, measured?: { lock: string; pause: boolean }) {
   const runs = join(dir, "runs"), script = join(dir, "command.mjs");
-  writeFileSync(script, generatedJavaScript(`import {appendFileSync,readFileSync} from 'node:fs';
+  writeFileSync(script, generatedJavaScript(`import {appendFileSync,readFileSync,readSync} from 'node:fs';
 import {durableRecord} from ${JSON.stringify(new URL("./durable-record.ts", import.meta.url).href)};
 const runs=${JSON.stringify(runs)},kills=${JSON.stringify(kills)},own=${own};
+${measured ? `process.stdout.write('lock owner '+readFileSync(${JSON.stringify(join(measured.lock, "pid"))},'utf8'));` : ""}
 appendFileSync(runs,'run\\n');
 const run=readFileSync(runs,'utf8').trim().split('\\n').length;
+${measured?.pause ? "if(run===1&&readSync(0,Buffer.alloc(1))!==1)throw Error('missing release for first run');" : ""}
 if(kills.includes(run)){
   const file=process.env.NTS_HOST_OBSERVATIONS,packet=JSON.parse(readFileSync(file,'utf8'));
   const files=packet.resident.defaultFiles,count=name=>Number(new RegExp('^'+name+' (\\\\d+)$','m').exec(files['memory.events'])[1]);
@@ -107,18 +113,27 @@ if(kills.includes(run)){
   return { script, runs: () => existsSync(runs) ? readFileSync(runs, "utf8").trim().split("\n").length : 0 };
 }
 
+function unitArgs(unit: string, env: NodeJS.ProcessEnv, command: readonly string[]) {
+  return [...toolingSliceArgs(env, "agent"), `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
+    "-p", "Nice=19", "-p", "LimitCORE=0", "-p", "CPUAffinity=0-3 6-31",
+    ...Object.entries(env).filter((row): row is [string, string] => row[1] !== undefined).map(([name, value]) => `--setenv=${name}=${value}`),
+    ...command];
+}
+
+function lineRecords(ledger: string) {
+  const log = join(ledger, LOG_DIR);
+  return existsSync(log) ? readdirSync(log).flatMap(day => readFileSync(join(log, day), "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line))) : [];
+}
+
 /** admit.ts in a private unit, with the test's own line and observations; its status, stdout and stderr. */
-function admitInUnit(t: TestContext, root: string, kills: readonly number[], own = false) {
+function admitInUnit(t: TestContext, root: string, kills: readonly number[], own = false, lock?: string) {
   const memory = ownMemory(join(root, "memory"), { resident: { kind: "fixed", defaultBytes: 0, defaultFiles: { ...quiet } } });
   const env = withoutHanded(fixtureEnvironment(t, memory));
-  const job = command(root, kills, own), unit = `nts-1147-admit-oom-${randomUUID().slice(0, 8)}`;
+  const job = command(root, kills, own, lock ? { lock, pause: false } : undefined), unit = `nts-1147-admit-oom-${randomUUID().slice(0, 8)}`;
   t.after(() => { testUserManager("systemctl", ["stop", `${unit}.service`], { env }); });
-  const result = spawnTestUnit([...toolingSliceArgs(env, "agent"), `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
-    "-p", "Nice=19", "-p", "LimitCORE=0", "-p", "CPUAffinity=0-3 6-31", 
-    ...Object.entries(env).filter((row): row is [string, string] => row[1] !== undefined).map(([name, value]) => `--setenv=${name}=${value}`),
-    process.execPath, ADMIT, "--key", "oom-probe", "--what", "an OOM probe", "--", process.execPath, job.script], { env });
-  const log = join(memory.NTS_MEMORY_LEDGER, LOG_DIR);
-  const records = existsSync(log) ? readdirSync(log).flatMap(day => readFileSync(join(log, day), "utf8").trim().split("\n").map(line => JSON.parse(line))) : [];
+  const result = spawnTestUnit(unitArgs(unit, env, [process.execPath, ADMIT, "--key", "oom-probe", "--what", "an OOM probe",
+    ...(lock ? ["--measurement-lock", lock, "--measurement-no-quiet"] : []), "--", process.execPath, job.script]), { env });
+  const records = lineRecords(memory.NTS_MEMORY_LEDGER);
   return { result, output: result.stdout + result.stderr, runs: job.runs(), retries: records.filter(row => row.kind === "oom-retry"), env };
 }
 
@@ -142,13 +157,212 @@ test("an injected machine OOM kill of a job's scope runs it once more, recorded,
   assert.deepEqual([shown.started, shown.line], [[], []], "nothing of the job is left in the line or the register");
 });
 
-test("a second machine kill ends with the command's status, named as infrastructure, and is never run again", t => {
+test("a second machine kill of a measurement keeps the command's status and releases its lock", t => {
   const root = testScratch(t, "admit-oom-twice");
-  const ran = admitInUnit(t, root, [1, 2]);
+  const lock = join(root, "lock.d"), ran = admitInUnit(t, root, [1, 2], false, lock);
   assert.equal(ran.result.status, 137, ran.output);
   assert.equal(ran.runs, 2, "one retry, no more");
+  assert.equal(existsSync(lock), false);
   assert.match(ran.output, /killed by the machine's OOM killer again with no memory limit reached \(infrastructure\); not retried again/);
   assert.deepEqual(ran.retries.map(row => [row.run, row.retried]), [[1, true], [2, false]]);
+});
+
+const LATE_PEAK = 128 * 2 ** 20;
+
+function measuredRetry(t: TestContext, holdSampler = false) {
+  const root = newTestScratch("measured-oom-retry"), lock = join(root, "lock.d");
+  const memoryDir = join(root, "memory"), stat = join(root, "cpu-stat"), sampled = join(root, "sampled");
+  const samplerStopping = join(root, "sampler-stopping"), samplerRelease = join(root, "sampler-release");
+  const samplerReceipt = join(root, "sampler-receipt");
+  const room = (available: boolean, now = 0) => ownMemory(memoryDir, {
+    availableKiB: available ? 20 * 2 ** 20 : 2 * 2 ** 20, wallClock: { kind: "fixed", now },
+  });
+  const memory = ownMemory(memoryDir, { availableKiB: 2 * 2 ** 20, resident: { kind: "fixed", defaultBytes: 0, defaultFiles: { ...quiet } } });
+  const env = withoutHanded(fixtureEnvironment(t, memory)), units = new Map<string, ReturnType<typeof startTestUnit>>();
+  writeFileSync(samplerRelease, "");
+  const finishSample = () => writeFileSync(samplerRelease, "publish");
+  t.after(async () => {
+    try {
+      finishSample();
+      for (const [unit, child] of units) {
+        testUserManager("systemctl", ["stop", `${unit}.service`], { env });
+        await child.ended;
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  const start = (key: string, flags: readonly string[], payload: readonly string[], node: readonly string[] = []) => {
+    const unit = `nts-1378-${key}-${randomUUID().slice(0, 8)}`;
+    const child = startTestUnit(unitArgs(unit, env, [process.execPath, ...node, ADMIT,
+      "--key", key, "--what", key, ...flags, "--", ...payload]), { env, stdin: "pipe" });
+    units.set(unit, child);
+    return child;
+  };
+  // Keep the quiet admission in the real measurement route. Its counters
+  // and readiness are fixture-owned, so the real reserved CPUs cannot decide it.
+  const cpu = (userTicks: number | null) => {
+    writeFileSync(`${stat}.next`, userTicks === null ? "" : `cpu4 ${userTicks} 0 0 100 0 0 0 0\ncpu5 0 0 0 100 0 0 0 0\n`);
+    renameSync(`${stat}.next`, stat);
+  };
+  const preload = join(root, "quiet.mjs");
+  writeFileSync(preload, generatedJavaScript(`import * as fs from 'node:fs';
+import {registerHooks} from 'node:module';
+import {mock} from 'node:test';
+import {durableRecord} from ${JSON.stringify(new URL("./durable-record.ts", import.meta.url).href)};
+import {QuietWindow} from ${JSON.stringify(new URL("./measurement.ts", import.meta.url).href)};
+import {samplePeak as realSamplePeak} from ${JSON.stringify(new URL("./job-admission.ts", import.meta.url).href)};
+import {readStarted,writeSampledPeak} from ${JSON.stringify(new URL("./live-admission.ts", import.meta.url).href)};
+export * from 'node:fs';
+export * from ${JSON.stringify(new URL("./job-admission.ts", import.meta.url).href)};
+const sampled=${JSON.stringify(sampled)};
+const observe=text=>{
+  fs.writeFileSync(sampled+'.next',text);
+  fs.renameSync(sampled+'.next',sampled);
+};
+export function readFileSync(file,...args){
+  if(file===${JSON.stringify(join(lock, "pid"))}){
+    const owner=fs.readFileSync(file,...args);
+    observe('mutex owned by '+owner);
+    return owner;
+  }
+  if(file.startsWith(${JSON.stringify(root + "/")}))return fs.readFileSync(file,...args);
+  // The quiet sampler is this owner's only read outside its fixture line and lock.
+  const counters=fs.readFileSync(${JSON.stringify(stat)},'utf8');
+  observe(counters);
+  return counters;
+}
+let first=${holdSampler};
+export function samplePeak(measure,key,env,report,publish){
+  const sampler=realSamplePeak(measure,key,env,report,publish);
+  if(!first)return sampler;
+  first=false;
+  // Schedule one last sample after the parent asks to stop, before the drain completes.
+  let peak=0,settle;
+  const publication=new Promise(done=>{settle=done;});
+  const release=${JSON.stringify(samplerRelease)};
+  const receipt=${JSON.stringify(samplerReceipt)};
+  return {
+    current:()=>Math.max(peak,sampler.current()),
+    closed:Promise.all([sampler.closed,publication]).then(()=>{}),
+    stop(){
+      const current=sampler.stop();
+      const publishPeak=()=>{
+        if(!fs.readFileSync(release,'utf8'))return;
+        watcher.close();
+        const registered=readStarted(publish.dir).some(row=>row.id===publish.id);
+        const locked=fs.existsSync(${JSON.stringify(join(lock, "pid"))});
+        peak=${LATE_PEAK};
+        writeSampledPeak(publish.dir,publish.id,peak);
+        durableRecord(receipt,{registered,locked});
+        settle();
+      };
+      const watcher=fs.watch(release,publishPeak);
+      publishPeak();
+      fs.writeFileSync(${JSON.stringify(samplerStopping)},'stop requested');
+      return current;
+    },
+  };
+}
+registerHooks({resolve(specifier,context,next){
+  if(specifier==='node:fs'&&context.parentURL===${JSON.stringify(new URL("./measurement-admission.ts", import.meta.url).href)})
+    return {url:import.meta.url,shortCircuit:true};
+  if(specifier==='./job-admission.ts'&&context.parentURL===${JSON.stringify(new URL("./admit.ts", import.meta.url).href)})
+    return {url:import.meta.url,shortCircuit:true};
+  return next(specifier,context);
+}});
+mock.method(QuietWindow.prototype,'sample',(_at,ticks)=>ticks.get(4).program===0);
+`));
+  cpu(0);
+  const job = command(root, [1], false, { lock, pause: true });
+  const session = start("oom-measurement", ["--measurement-lock", lock, "--measurement-wait"], [process.execPath, job.script],
+    ["--import", preload]);
+  const ledger = memory.NTS_MEMORY_LEDGER, tickets = measurementQueue(lock, ledger);
+  return { lock, sampled, room, cpu, job, session, start, ledger, tickets, env, samplerStopping, samplerReceipt, finishSample };
+}
+
+test("a measured OOM retry lets another measurement run and rejoins both queues", async t => {
+  const f = measuredRetry(t, true), line = () => lineView(f.ledger);
+  const { session, lock, tickets } = f;
+  await waitFor("the original memory waiter", () => line().waiting.length === 1, { stopped: session.stopped });
+  const [original] = line().waiting, [firstTicket] = readdirSync(tickets);
+  assert.ok(original && firstTicket);
+  f.room(true);
+  await waitFor("the first command under the lock", () => f.job.runs() === 1, { stopped: session.stopped });
+  assert.equal(readFileSync(join(lock, "pid"), "utf8").trim(), String(original.pid));
+  assert.deepEqual(readdirSync(tickets), []);
+
+  f.room(false, 1000);
+  const later = f.start("later-job", [], ["/usr/bin/true"]);
+  await waitFor("the later memory waiter", () => line().waiting.some(row => row.what === "later-job"), { stopped: later.stopped });
+  assert.equal(line().waiting[0]?.arrived, 1000);
+  // admitLive timestamps a retry before it checks the quiet gate.
+  f.room(false, 2000);
+  f.cpu(1);
+  session.child.stdin!.end("kill");
+  await waitFor("the first sampler's stop request", () => existsSync(f.samplerStopping), { stopped: session.stopped });
+  f.finishSample();
+  await waitFor("the killed command to leave the register", () => line().started.length === 0, { stopped: session.stopped });
+  const observation = () => readFileSync(f.sampled, "utf8").trim();
+  await waitFor("the retry's CPU admission observation", () => /^(cpu4 1 |mutex owned by )/.test(observation()), { stopped: session.stopped });
+  const [retry] = lineRecords(f.ledger).filter(row => row.kind === "oom-retry");
+  assert.deepEqual([retry?.retried, retry?.status], [true, 137]);
+  assert.equal(f.job.runs(), 1);
+  assert.equal(existsSync(lock), false, `the mutex must be free between commands (retry observed ${observation()})`);
+  await waitFor("publication of the first sampler's final peak", () => existsSync(f.samplerReceipt), { stopped: session.stopped });
+  assert.deepEqual(JSON.parse(readFileSync(f.samplerReceipt, "utf8")), { registered: true, locked: true },
+    "the first sampler publishes its final peak before the started entry and mutex are released");
+  assert.deepEqual(readdirSync(join(f.ledger, STARTED_DIR)), [], "retirement removes the final sample with the started entry");
+  const { users, unreadable } = observeTreeProcesses([lock], { pids: [original.pid] });
+  assert.deepEqual(unreadable, []);
+  assert.deepEqual(users, [], "no lock fd remains open");
+  assert.match(observation(), /^cpu4 1 /, "the retry has sampled the busy CPUs before running again");
+  const [retryTicket] = readdirSync(tickets);
+  assert.ok(retryTicket && retryTicket !== firstTicket, "the retry has a fresh CPU ticket");
+  assert.deepEqual(line().waiting.map(row => row.what), ["later-job"], "the retry stays outside the memory line while the CPUs are busy");
+
+  f.cpu(0);
+  await waitFor("the retry to rejoin the memory line", () => line().waiting.length === 2, { stopped: session.stopped });
+  assert.deepEqual(line().waiting.map(row => row.what), ["oom-measurement", "later-job"]);
+  assert.equal(line().waiting[0]?.arrived, original.arrived, "the retry retains its first memory arrival");
+  assert.equal(existsSync(lock), false, "the retry still waits for memory without the mutex");
+
+  f.cpu(1);
+  await waitFor("the retry to leave the memory line while CPUs are busy again", () => line().waiting.length === 1, { stopped: session.stopped });
+  const next = f.start("other-measurement", ["--priority", "culprit-search", "--measurement-lock", lock, "--measurement-wait", "--measurement-no-quiet"],
+    ["/usr/bin/test", "-f", join(lock, "pid")]);
+  await waitFor("the other measurement's memory waiter", () => line().waiting.some(row => row.what === "other-measurement"), { stopped: next.stopped });
+  f.room(true, 2000);
+  const other = await next.ended;
+  assert.equal(other.status, 0, other.stderr);
+  assert.equal(f.job.runs(), 1, "the other command acquired the lock while the retry still awaited quiet");
+  assert.equal(existsSync(lock), false);
+
+  f.cpu(0);
+  const done = await session.ended;
+  assert.equal(done.status, 0, done.stderr);
+  assert.equal((await later.ended).status, 0);
+  assert.equal(f.job.runs(), 2);
+  assert.deepEqual(done.stdout.trim().split("\n"), [`lock owner ${original.pid}`, `lock owner ${original.pid}`]);
+  assert.equal(existsSync(lock), false);
+  assert.deepEqual(readdirSync(tickets), []);
+  assert.deepEqual(line(), { waiting: [], started: [] });
+  assert.equal(keyPeak("oom-measurement", f.env), LATE_PEAK, "the first sampler's final peak reaches history");
+  assert.deepEqual(lineRecords(f.ledger).filter(row => row.kind === "start").map(row => row.key).sort(),
+    ["later-job", "oom-measurement", "oom-measurement", "other-measurement"]);
+});
+
+test("a failed measurement re-admission names its failure and keeps the killed command's status", async t => {
+  const f = measuredRetry(t);
+  f.room(true);
+  await waitFor("the first command", () => f.job.runs() === 1, { stopped: f.session.stopped });
+  f.cpu(null);
+  f.session.child.stdin!.end("kill");
+  const done = await f.session.ended;
+  assert.equal(done.status, 137, done.stderr);
+  assert.match(done.stderr, /cannot re-admit after a machine OOM kill: Error: \/proc\/stat does not name reserved CPUs 4-5/);
+  assert.equal(f.job.runs(), 1);
+  assert.equal(existsSync(f.lock), false);
+  assert.deepEqual(readdirSync(f.tickets), []);
+  assert.deepEqual(lineView(f.ledger), { waiting: [], started: [] });
 });
 
 test("a kill at the job's own memory limit is its own failure: never run again, and no retry recorded", t => {

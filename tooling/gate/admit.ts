@@ -37,22 +37,15 @@
 //
 // With `--measurement-lock` (with-lock.sh), it also takes the measurement
 // CPUs: their queue is waited in outside the line, so a CPU wait holds nobody
-// behind it, and the CPUs are taken with the start under the line's lock.
+// behind it, and each attempt takes the CPUs with its start under the line's lock.
 //
 // Exit status: the command's; 125 when admit itself fails (usage, a slice
 // that cannot start), 126 when the command cannot be run, 127 when it is not
 // found. A SIGINT, SIGTERM or SIGHUP while it waits withdraws it, and admit
 // then ends by that signal.
 //
-// `--status` prints the line in its order (what each waiter is, its rank,
-// how long it has waited), the started jobs (what each holds now, its
-// measured peak and the growth still to come the line counts for it), the
-// OOM retries of the last day, the landing's kernel protection, and who holds
-// the machine's memory by cgroup (memory-holders.ts). A protection raised
-// while the landing service checks nothing (no `checking.json` in its home) is
-// named: the line keeps that room for a landing that is not running, which
-// holds the lower ranks back until the service releases it. `--json` gives a
-// versioned "memory" envelope with an ISO timestamp and numeric measurements.
+// `--status` shows waiters, started jobs, recent OOM retries, landing kernel
+// protection and memory holders. `--json` gives the versioned memory envelope.
 import { spawn } from "node:child_process";
 import { accessSync, closeSync, constants, existsSync, openSync, readSync, statSync, writeSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -61,7 +54,7 @@ import { fileURLToPath } from "node:url";
 import { prepareCommandExec, registerCommandCloser, runAsCommand } from "../differential/command-entry/main.ts";
 import { hostObservations, type HostObservations } from "./host-observations.ts";
 import { admitLive, alive, appendLog, gib, JOB_ENV, jobCharge, jobGrowth, landingKernelProtection, leaveStarted, lineDir, lockLine, parseBytes, readLine, readStarted, recentOomRetries,
-  recentRustTestForecastMisses, LINE_DIR, writeStarted, type JointAdmission, type StartedJob } from "./live-admission.ts";
+  recentRustTestForecastMisses, LINE_DIR, writeStarted, type JointAdmission } from "./live-admission.ts";
 import { LANDING_HOME } from "../landing/layout.ts";
 import { keyPeak, recordJobPeak, samplePeak, startedEntry } from "./job-admission.ts";
 import { measurementAdmission, MeasurementBusy } from "./measurement-admission.ts";
@@ -282,8 +275,8 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
   if (argv[0] === ENTER_RANK) return execInRank(argv.slice(1));
   const options = parse(argv);
   const file = locate(options.command);
-  const joint = options.measurement && measurementAdmission({ ...options.measurement, priority: options.priority, report: say });
-  if (process.env[JOB_ENV]) { await insideJob(options, file, joint); return undefined; }
+  const measurement = () => options.measurement && measurementAdmission({ ...options.measurement, priority: options.priority, report: say });
+  if (process.env[JOB_ENV]) { await insideJob(options, file, measurement()); return undefined; }
   const launcher = locate("systemd-run");
   const env = process.env, host = hostObservations(env), dir = lineDir(env);
   let owner: string;
@@ -293,21 +286,25 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
   const waiting = new AbortController();
   let child: OwnedGroup | undefined, signalled = false, slice: string | undefined, sampler: ReturnType<typeof samplePeak> | undefined;
   const id = randomUUID();
-  let entry: StartedJob | undefined;
+  let joint: ReturnType<typeof measurement>;
   // The most any run of the command held: each run's sampler ends with it.
   let peak = 0;
-  const stopSampler = () => {
-    try { peak = Math.max(peak, sampler?.stop() ?? 0); } catch (error) { say(`admit: ${options.key}'s peak was not sampled: ${String(error)}`); }
-    sampler = undefined;
-  };
-  // Both the closer (on a signal) and the run's own end call it: the job leaves once, and its peak is recorded once.
-  let cleaned = false;
-  const cleanup = () => {
-    if (cleaned) return;
-    cleaned = true;
-    stopSampler();
+  let retired: Promise<void> | undefined, cleaned = false;
+  const retire = () => retired ??= (async () => {
+    if (sampler) {
+      try { peak = Math.max(peak, sampler.stop()); } catch (error) { say(`admit: ${options.key}'s peak was not sampled: ${String(error)}`); }
+      await sampler.closed.catch(() => {}); // The sampler reports drain failures at exit.
+      peak = Math.max(peak, sampler.current());
+      sampler = undefined;
+    }
     leaveStarted(dir, id);
     joint?.close();
+    joint = undefined;
+  })();
+  const cleanup = async () => {
+    await retire();
+    if (cleaned) return;
+    cleaned = true;
     if (peak > 0) { const warning = recordJobPeak(options.key, peak, env); if (warning) say(`memory: ${options.key}'s peak is not in its history: ${warning}`); }
     if (slice !== undefined) { const ending = slice; slice = undefined; try { stopToolingSlice(ending); } catch (error) { say(`admit: ${String(error)}`); } }
   };
@@ -321,7 +318,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
       try { child.signal(reason.signal); } catch (error) { say(`admit: ${options.what}: the signal did not reach its command: ${String(error)}`); }
     },
     close: () => { waiting.abort(); },
-    closed: async () => { await ended; cleanup(); },
+    closed: async () => { await ended; await cleanup(); },
   });
   try {
     const name = newToolingSlice(false, env, options.priority);
@@ -329,22 +326,25 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
     try { group = startBoundSlice(name, owner, { rank: options.priority, ...(options.memoryMax === undefined ? {} : { max: options.memoryMax }) }); }
     catch (error) { throw new Refusal(`cannot start the command's slice ${name}: ${(error as Error).message}`, 125); }
     slice = name;
-    entry = startedEntry(id, { key: options.key, what: options.what }, options.priority, { cgroup: group }, peakBytes);
+    const entry = startedEntry(id, { key: options.key, what: options.what }, options.priority, { cgroup: group }, peakBytes);
     const childEnv = { ...env, [JOB_ENV]: id, NTS_TOOLING_SLICE: name };
-    let arrived: number | undefined;
+    let arrived: number | undefined, retryStatus: number | undefined;
     for (let run = 1; ; run++) {
+      if (waiting.signal.aborted) return undefined;
+      retired = undefined;
       let start;
       try {
+        joint = measurement();
         start = await admitLive({ rank: options.priority, what: options.what, dir, host, key: options.key, id, report: say, signal: waiting.signal,
-          commit: () => writeStarted(dir, entry!), ...(joint ? { joint } : {}), ...(arrived === undefined ? {} : { arrived }) });
+          commit: () => writeStarted(dir, entry), ...(joint ? { joint } : {}), ...(arrived === undefined ? {} : { arrived }) });
       } catch (error) {
         if (waiting.signal.aborted) return undefined;
-        throw error;
+        if (retryStatus === undefined) throw error;
+        say(`admit: ${options.what}: cannot re-admit after a machine OOM kill: ${String(error)}`);
+        return retryStatus;
       }
       arrived = start.arrived;
-      // Sampled while it runs, the most it has held so far published in its entry for --status.
       sampler = samplePeak({ cgroup: group }, options.key, env, say, { dir, id });
-      // Events that cannot be read name no kill: the command still runs, and is not run again.
       let before: MemoryEvents | null = null;
       try { before = cgroupEvents(host, group); }
       catch (error) { say(`admit: ${options.what}: its memory events could not be read, so no kill will be named: ${String(error)}`); }
@@ -368,24 +368,21 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
             + (signalled ? "it was being stopped, so it is not run again" : "not retried again"));
           return statusOf(result);
         }
-        // What the first run left in its slice would run beside the second: the retry waits for it to empty.
         try { await waitForEmptyCgroup(() => populated(group)); }
         catch (error) {
           say(`admit: ${options.what} was killed by the machine's OOM killer with no memory limit reached (infrastructure), but its slice did not empty (${String(error)}); not run again`);
           return statusOf(result);
         }
         say(`admit: ${options.what} was killed by the machine's OOM killer with no memory limit reached (infrastructure); it waits its turn and runs once more`);
-        stopSampler();
-        leaveStarted(dir, id);
+        await retire();
+        retryStatus = statusOf(result);
         continue;
       }
       if (cause !== null) say(`admit: ${options.what} was killed by the OOM killer at a memory limit (${cause}); a limit's kill is the command's own, so it is not run again`);
       return statusOf(result);
     }
   } finally {
-    // The closer drains on the owner's own exit; a direct return drains here.
-    unregister();
-    cleanup();
+    try { await cleanup(); } finally { unregister(); }
   }
 }
 
