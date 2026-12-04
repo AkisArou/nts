@@ -3195,6 +3195,7 @@ enum OutsideObject {
 enum OutsidePlace {
     Value(Node),
     Slot(usize),
+    Publication(Option<usize>),
     ArrayPublication(Option<&'static str>),
 }
 
@@ -3233,6 +3234,10 @@ struct OutsideAliases<'a, 'p> {
     published_layouts: Vec<BTreeSet<Object>>,
     receivers: Vec<Vec<usize>>,
     slots: BTreeMap<(OutsideObject, Slot), usize>,
+    publication_types: Vec<&'p HirType>,
+    type_ids: rustc_hash::FxHashMap<&'p HirType, usize>,
+    carriers: BTreeMap<OutsideObject, BTreeSet<Option<usize>>>,
+    array_objects: BTreeSet<Object>,
     edges: BTreeMap<OutsidePlace, BTreeSet<OutsidePlace>>,
     facts: BTreeMap<OutsidePlace, BTreeSet<OutsideObject>>,
     forwarded: BTreeMap<OutsidePlace, BTreeSet<OutsideObject>>,
@@ -3258,12 +3263,15 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             published_layouts: vec![BTreeSet::new(); build.program.layouts.len()],
             receivers: vec![Vec::new(); build.program.layouts.len()],
             slots: BTreeMap::new(),
+            publication_types: Vec::new(),
+            type_ids: rustc_hash::FxHashMap::default(),
+            carriers: BTreeMap::new(),
+            array_objects: BTreeSet::new(),
             edges: BTreeMap::new(),
             facts: BTreeMap::new(),
             forwarded: BTreeMap::new(),
             pending: VecDeque::new(),
         };
-        walk.demand(subjects)?;
         walk.charge(graph.objects.len())?;
         walk.publications.extend(
             graph
@@ -3280,6 +3288,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                 .map(|(object, _)| graph.representative(object)),
         );
         include_contained(graph, contained, &mut walk.publications);
+        walk.demand(subjects)?;
         walk.index_layouts()?;
 
         for (&node, &(_, ty)) in &build.outside_inputs {
@@ -3294,6 +3303,10 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             }
         }
         walk.seed_loads()?;
+        for (&node, &ty) in &build.outside_results {
+            let publication = walk.publication(Some(ty));
+            walk.connect(OutsidePlace::Value(node), publication)?;
+        }
         let mut resized_objects = BTreeSet::new();
         let mut resized_arrays = BTreeSet::new();
         while let Some((place, object)) = next(&mut walk.pending) {
@@ -3315,8 +3328,10 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                         OutsideObject::Receiver(_) => {}
                     }
                 }
-                walk.publish_result(node, object)?;
                 walk.replay(node, object)?;
+            }
+            if let OutsidePlace::Publication(ty) = place {
+                walk.publish(ty, object)?;
             }
         }
         Ok(OutsideAnswer {
@@ -3345,6 +3360,8 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         let mut copies = vec![Vec::new(); graph.values.len()];
         let mut loads = BTreeMap::<Node, Vec<(Node, &Slot)>>::new();
         let mut stores = BTreeMap::<&Slot, Vec<(Node, Node)>>::new();
+        let escaping: BTreeSet<_> = graph.escapes.iter().copied().collect();
+        let mut pending: Vec<_> = subjects.iter().copied().collect();
         for node in 0..graph.values.len() {
             let (out, watches) = graph.flow_from(node);
             self.charge(out.len() + watches.len())?;
@@ -3358,11 +3375,14 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                     }
                     Watch::Store { slot, from } => {
                         stores.entry(slot).or_default().push((node, *from));
+                        if escaping.contains(from) && graph.values[*from].objects.contains(&OUTSIDE)
+                        {
+                            pending.extend([node, *from]);
+                        }
                     }
                 }
             }
         }
-        let mut pending: Vec<_> = subjects.iter().copied().collect();
         // The same closure also owns the layout of observable array values.
         // A getter on an outside receiver must agree with the code that
         // stores the array, even if the getter never changes its length.
@@ -3380,9 +3400,10 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                 || graph.values[node].objects.contains(&OUTSIDE))
             .then_some(node)
         }));
-        pending.extend(graph.slots.iter().filter_map(|((_, slot), &node)| {
-            (matches!(slot, Slot::Field(_)) && graph.values[node].objects.contains(&OUTSIDE))
-                .then_some(node)
+        pending.extend(graph.slots.iter().filter_map(|((object, slot), &node)| {
+            ((matches!(slot, Slot::Field(_)) || self.publications.contains(object))
+                && graph.values[node].objects.contains(&OUTSIDE))
+            .then_some(node)
         }));
         while let Some(node) = pending.pop() {
             self.charge(1)?;
@@ -3468,6 +3489,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                 }
             }
             HirType::Managed(ManagedType::Array(element)) if published => {
+                self.array_objects.insert(object);
                 let family = self
                     .build
                     .array_element_family
@@ -3530,31 +3552,103 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         Ok(())
     }
 
-    /// Host calls can feed a re-published input or field origin back into
-    /// another entry. Keep the token itself so its ABI follows the resize.
-    fn publish_result(&mut self, node: Node, object: OutsideObject) -> Result<(), OutsideFallback> {
-        if !matches!(object, OutsideObject::Array(_) | OutsideObject::Unknown) {
-            return Ok(());
-        }
-        let Some(ty) = self.build.outside_results.get(&node) else {
-            return Ok(());
-        };
-        let classifier = self.build.array_element_family;
-        let (family, object) = match Self::payload_type(ty) {
-            HirType::Managed(ManagedType::Array(element)) => {
-                let family = classifier.and_then(|classify| classify(element));
-                let object = if classifier.is_some() && family.is_none() {
-                    OutsideObject::Unknown
-                } else {
-                    object
+    fn publication(&mut self, ty: Option<&'p HirType>) -> OutsidePlace {
+        let ty = ty
+            .map(Self::payload_type)
+            .filter(|ty| **ty != HirType::Erased);
+        OutsidePlace::Publication(ty.map(|ty| {
+            *self.type_ids.entry(ty).or_insert_with(|| {
+                let id = self.publication_types.len();
+                self.publication_types.push(ty);
+                id
+            })
+        }))
+    }
+
+    /// An outside result exposes its payload and the cells of any carrier it
+    /// holds. A carrier/type pair is visited once, even through a cycle.
+    fn publish(&mut self, ty: Option<usize>, object: OutsideObject) -> Result<(), OutsideFallback> {
+        let shape = ty.map(|id| self.publication_types[id]);
+        match object {
+            OutsideObject::Array(_) => {
+                let Some(HirType::Managed(ManagedType::Array(element))) = shape else {
+                    return Err(OutsideFallback::UnresolvedRoute);
                 };
-                (family, object)
+                let classify = self.build.array_element_family;
+                let family = classify.and_then(|classify| classify(element));
+                if classify.is_some() && family.is_none() {
+                    return Err(OutsideFallback::UnresolvedRoute);
+                }
+                self.insert(OutsidePlace::ArrayPublication(family), object)?;
             }
-            HirType::Erased => (None, OutsideObject::Unknown),
-            _ if matches!(object, OutsideObject::Array(_)) => (None, OutsideObject::Unknown),
-            _ => return Ok(()),
+            OutsideObject::Unknown if shape.is_none_or(HirType::may_hold_a_reference) => {
+                return Err(OutsideFallback::UnresolvedRoute);
+            }
+            OutsideObject::Published(object) => {
+                if shape.is_none() && self.array_objects.contains(&object) {
+                    return Err(OutsideFallback::UnresolvedRoute);
+                }
+                let graph = &self.build.graph;
+                for ((_, slot), &node) in graph.slots.range(
+                    (object, Slot::Field(String::new()))..(object + 1, Slot::Field(String::new())),
+                ) {
+                    self.publish_cell(OutsidePlace::Value(node), shape, slot)?;
+                }
+            }
+            OutsideObject::Receiver(_) | OutsideObject::Unknown => {}
+        }
+        self.carriers.entry(object).or_default().insert(ty);
+        let cells = self
+            .slots
+            .range((object, Slot::Field(String::new()))..)
+            .take_while(|((owner, _), _)| *owner == object)
+            .map(|((_, slot), &cell)| (slot.clone(), cell))
+            .collect::<Vec<_>>();
+        for (slot, cell) in cells {
+            self.publish_cell(OutsidePlace::Slot(cell), shape, &slot)?;
+        }
+        Ok(())
+    }
+
+    fn publish_cell(
+        &mut self,
+        cell: OutsidePlace,
+        carrier: Option<&'p HirType>,
+        slot: &Slot,
+    ) -> Result<(), OutsideFallback> {
+        // Precision is opt-in. An unresolved carrier cell has an opaque
+        // publication, so an array found there takes the whole fallback.
+        let payload = match slot {
+            Slot::Elements => match carrier {
+                Some(HirType::Managed(ManagedType::Array(element))) => Some(element.as_ref()),
+                _ => None,
+            },
+            Slot::Field(_) => match carrier {
+                Some(HirType::Managed(ManagedType::Object(ty))) => {
+                    self.publication_field(*ty, slot)?
+                }
+                _ => None,
+            },
+            Slot::Keys | Slot::Values | Slot::Backing | Slot::Raised => None,
         };
-        self.insert(OutsidePlace::ArrayPublication(family), object)
+        let publication = self.publication(payload);
+        self.connect(cell, publication)
+    }
+
+    fn publication_field(
+        &mut self,
+        ty: super::super::TypeId,
+        slot: &Slot,
+    ) -> Result<Option<&'p HirType>, OutsideFallback> {
+        let Some(&layout) = self.build.layouts.get(&ty) else {
+            return Ok(None);
+        };
+        let slots = &self.build.field_slots[layout];
+        self.charge(slots.len())?;
+        Ok(slots
+            .iter()
+            .position(|name| name == slot)
+            .map(|field| &self.build.program.layouts[layout].fields[field].ty))
     }
 
     fn seed_loads(&mut self) -> Result<(), OutsideFallback> {
@@ -3660,11 +3754,14 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         let place = OutsidePlace::Slot(index);
         let graph = &self.build.graph;
         if let OutsideObject::Published(object) = receiver
-            && let Some(&node) = graph.slots.get(&(object, key.1))
+            && let Some(&node) = graph.slots.get(&(object, key.1.clone()))
         {
             let value = OutsidePlace::Value(node);
             self.connect(value, place)?;
             self.connect(place, value)?;
+        }
+        for ty in self.carriers.get(&receiver).cloned().unwrap_or_default() {
+            self.publish_cell(place, ty.map(|id| self.publication_types[id]), &key.1)?;
         }
         Ok(place)
     }
