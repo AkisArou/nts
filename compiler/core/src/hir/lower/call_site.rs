@@ -25,19 +25,27 @@ impl CallSite {
         probe.member_reference(probe.through_assertions(self.callee))
     }
 
+    /// An invocation outside a member's optional chain consumes the value
+    /// produced by that chain, including its absent result.
+    pub(super) fn crosses_optional_chain_boundary(
+        self,
+        probe: &FuncBuilder,
+        member: MemberReference,
+    ) -> bool {
+        probe.ends_an_optional_chain(member.access) && !probe.ends_an_optional_chain(self.callee)
+    }
+
     pub(super) fn method_member(self, probe: &FuncBuilder) -> Option<MemberReference> {
         let member = self.member(probe)?;
         if member.access == self.callee {
             return Some(member);
         }
-        // A wrapper that ends an optional chain leaves its absent value for
-        // the invocation to consume. A call inside the chain would skip it.
-        let chain_boundary = probe.ends_an_optional_chain(member.access)
-            && !probe.ends_an_optional_chain(self.callee);
         // The member itself needs a callable type for method dispatch. A cast
         // can supply that type for an unknown field, and a non-null assertion
         // can narrow a possibly missing method. Both invoke the source value.
-        if chain_boundary || !probe.is_function_typed(member.access) {
+        if self.crosses_optional_chain_boundary(probe, member)
+            || !probe.is_function_typed(member.access)
+        {
             return None;
         }
         let may_be_absent = probe

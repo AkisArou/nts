@@ -1475,7 +1475,7 @@ pub(super) fn a_value_held_call(
     let Some(site) = probe.call_site(call) else {
         return false;
     };
-    if probe.invokes_indexed_value(site) {
+    if probe.invokes_member_value(site) {
         return true;
     }
     let callee = probe.through_assertions(site.callee);

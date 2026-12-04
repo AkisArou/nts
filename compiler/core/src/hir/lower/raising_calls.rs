@@ -1346,7 +1346,7 @@ impl FuncBuilder<'_> {
             return false;
         };
         if a_value_held_callee(self.snapshot, self, CalleeOrigin::GetterResultOf(call))
-            || (!site.construct && self.invokes_indexed_value(site))
+            || (!site.construct && self.invokes_member_value(site))
         {
             return true;
         }

@@ -319,13 +319,17 @@ impl FuncBuilder<'_> {
             }
     }
 
-    /// The indexed invocation reads a function from storage. Tuple positions
-    /// can carry checker symbols even though their values are loaded from storage.
-    pub(super) fn invokes_indexed_value(&self, site: CallSite) -> bool {
-        let Some(member) = site.member(self).filter(|member| member.indexed) else {
+    /// The member expression supplies the callable value. A completed optional
+    /// chain can supply absence even when the member names a declared method.
+    /// Indexed storage can also supply a value despite carrying a checker symbol.
+    pub(super) fn invokes_member_value(&self, site: CallSite) -> bool {
+        let Some(member) = site.member(self) else {
             return false;
         };
-        if self.namespace_invocation(site) {
+        if site.crosses_optional_chain_boundary(self, member) {
+            return true;
+        }
+        if !member.indexed || self.namespace_invocation(site) {
             return false;
         }
         let callee = self.through_assertions(site.callee);

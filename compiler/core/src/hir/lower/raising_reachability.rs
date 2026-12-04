@@ -1170,7 +1170,7 @@ pub(super) fn a_call_that_can_raise(
         return false;
     };
     if a_value_held_callee(snapshot, probe, CalleeOrigin::GetterResultOf(call))
-        || (!site.construct && probe.invokes_indexed_value(site))
+        || (!site.construct && probe.invokes_member_value(site))
     {
         return true;
     }
