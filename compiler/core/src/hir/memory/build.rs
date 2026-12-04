@@ -3230,6 +3230,7 @@ struct OutsideAliases<'a, 'p> {
     demanded: BTreeSet<Node>,
     publications: BTreeSet<Object>,
     arrays: BTreeMap<Option<&'static str>, BTreeSet<Object>>,
+    inbound_array_families: rustc_hash::FxHashMap<Node, &'static str>,
     layouts_by_type: BTreeMap<super::super::TypeId, Vec<usize>>,
     published_layouts: Vec<BTreeSet<Object>>,
     receivers: Vec<Vec<usize>>,
@@ -3259,6 +3260,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             demanded: BTreeSet::new(),
             publications: result_publications(build),
             arrays: BTreeMap::new(),
+            inbound_array_families: rustc_hash::FxHashMap::default(),
             layouts_by_type: BTreeMap::new(),
             published_layouts: vec![BTreeSet::new(); build.program.layouts.len()],
             receivers: vec![Vec::new(); build.program.layouts.len()],
@@ -3510,6 +3512,14 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         ty
     }
 
+    // Parameters and exported globals seed their declared families here. The
+    // global origin is the same through a direct return or a nested carrier.
+    // Imports read their declaration's global node, so spellings shared across
+    // modules do not share an origin. Private globals and static class fields
+    // use the ordinary graph. An untyped outside value in either seeds Unknown.
+    // Instance fields and declared closure capture slots use the owner's field
+    // type. An unresolved capture seeds Unknown. Host results expose existing
+    // origins and check their family against the result or carrier cell type.
     fn seed(&mut self, node: Node, ty: Option<&HirType>) -> Result<(), OutsideFallback> {
         let place = OutsidePlace::Value(node);
         match ty.map(Self::payload_type) {
@@ -3535,7 +3545,8 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                 let classifier = self.build.array_element_family;
                 let family = classifier.and_then(|classify| classify(element));
                 self.connect(OutsidePlace::ArrayPublication(family), place)?;
-                if family.is_some() {
+                if let Some(family) = family {
+                    self.inbound_array_families.insert(node, family);
                     self.connect(OutsidePlace::ArrayPublication(None), place)?;
                 }
                 if classifier.is_some() && (family.is_none() || self.arrays.contains_key(&None)) {
@@ -3547,6 +3558,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                     self.insert(place, OutsideObject::Published(object))?;
                 }
             }
+            // Every other outside route is unresolved until it has a model.
             _ => self.insert(place, OutsideObject::Unknown)?,
         }
         Ok(())
@@ -3577,8 +3589,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                 let classify = self.build.array_element_family;
                 let family = classify.and_then(|classify| classify(element));
                 if let Some(classify) = classify
-                    && (family.is_none()
-                        || family != self.origin_element(origin).and_then(classify))
+                    && (family.is_none() || family != self.origin_family(origin, classify))
                 {
                     return self.publish_unknown();
                 }
@@ -3619,16 +3630,20 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         self.insert(OutsidePlace::ArrayPublication(None), OutsideObject::Unknown)
     }
 
-    fn origin_element(&self, origin: OutsideArray) -> Option<&'p HirType> {
-        let ty = match origin {
-            OutsideArray::Input(node) => self.build.outside_inputs.get(&node)?.1?,
+    fn origin_family(
+        &self,
+        origin: OutsideArray,
+        classify: fn(&HirType) -> Option<&'static str>,
+    ) -> Option<&'static str> {
+        match origin {
+            OutsideArray::Input(node) => self.inbound_array_families.get(&node).copied(),
             OutsideArray::Field(layout, field) => {
-                &self.build.program.layouts[layout].fields[field].ty
+                let ty = &self.build.program.layouts[layout].fields[field].ty;
+                match Self::payload_type(ty) {
+                    HirType::Managed(ManagedType::Array(element)) => classify(element),
+                    _ => None,
+                }
             }
-        };
-        match Self::payload_type(ty) {
-            HirType::Managed(ManagedType::Array(element)) => Some(element),
-            _ => None,
         }
     }
 
