@@ -15,7 +15,7 @@ import {testEnvironment} from './test-environment.ts';
 import {oomRank,oomScoreProperty,priorityOf,rankOfSlice} from './ranks.ts';
 import {commandAfterPrefixes} from './shell-commands.ts';
 import {fixtureLauncherCpu,fixtureUnitNow,fixtureUnitObservation,TestUnitBudget,TEST_UNIT_CPU_SECONDS,type UnitState} from './test-unit-guard.ts';
-import {requireOwnUnit} from './scopes/bound-slice.ts';
+import {requireOwnUnit,requirePlacement} from './scopes/bound-slice.ts';
 
 function unitOptions(args:readonly string[]):readonly string[]{
   const {at}=commandAfterPrefixes(['systemd-run',...args]);
@@ -23,13 +23,19 @@ function unitOptions(args:readonly string[]):readonly string[]{
   return args.slice(0,separator<0?at-1:Math.min(separator,at-1));
 }
 
+/** The slice a unit's `--slice` names, as a unit name. */
+function unitSlice(options:readonly string[]):string|undefined{
+  const atSlice=options.findLastIndex(arg=>arg==='--slice'||arg.startsWith('--slice='));
+  const slice=atSlice<0?undefined:options[atSlice]==='--slice'?options[atSlice+1]:options[atSlice]!.slice('--slice='.length);
+  return slice===undefined||slice.endsWith('.slice')?slice:slice+'.slice';
+}
+
 function rankedTestUnit(args:readonly string[],options:readonly string[]):readonly string[]{
   // A scope keeps the client's process. The manager forks a service and
   // needs the destination rank, or the launcher's rank when none was named.
   if(options.includes('--scope'))return args;
-  const atSlice=options.findLastIndex(arg=>arg==='--slice'||arg.startsWith('--slice='));
-  const slice=atSlice<0?undefined:options[atSlice]==='--slice'?options[atSlice+1]:options[atSlice]!.slice('--slice='.length);
-  const rank=slice===undefined?undefined:rankOfSlice(slice.endsWith('.slice')?slice:slice+'.slice');
+  const slice=unitSlice(options);
+  const rank=slice===undefined?undefined:rankOfSlice(slice);
   return [`--property=${oomScoreProperty(rank??oomRank(priorityOf()))}`,...args];
 }
 
@@ -57,7 +63,9 @@ function unitLaunch(args:readonly string[],allowance:UnitAllowance|undefined):Un
   const suffix=scope?'.scope':'.service';
   const unit=name.endsWith(suffix)?name:name+suffix;
   const owner='nts test fixture '+randomUUID();
-  const callingUnit=requireOwnUnit();
+  const callingUnit=requireOwnUnit(),slice=unitSlice(options);
+  // A missing slice the unit names would be created implicitly and outlive the test.
+  if(slice!==undefined)requirePlacement(slice,'join');
   const holder='ntsfixturecpu'+owner.slice(-36).replaceAll('-','')+'.slice';
   const waits=scope||options.includes('--wait')||options.includes('--pipe');
   // Waiting for the launch client is separate from the unit's lifetime.

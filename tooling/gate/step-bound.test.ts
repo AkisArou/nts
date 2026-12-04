@@ -30,7 +30,8 @@ import { hostObservations } from "./host-observations.ts";
 import { ownMemory } from "./test-memory.ts";
 import { readProcessStat } from "../differential/process-stat/main.ts";
 import { cpuList, effectiveCeiling, gateCpus, inheritedCpus } from "./affinity.ts";
-import { newToolingSlice, stopToolingSlice, toolingSlice, toolingSliceArgs } from "./tooling-slice.ts";
+import { toolingSliceArgs } from "./tooling-slice.ts";
+import { fixtureToolingSlice } from "./tooling-slice-fixture.ts";
 import { startPsiSpinner } from "./psi-spinner-fixture.ts";
 import { fixtureEnvironment } from "./test-environment.ts";
 import { testScratch } from "./test-scratch.ts";
@@ -391,8 +392,7 @@ else
 fi
 `);
   // Ranked, the run's root is a sibling of every rank's work, not nested in the test's.
-  const inherited = rank ? undefined : toolingSlice(), slice = rank ? undefined : inherited ?? newToolingSlice(true);
-  if (slice && !inherited) t.after(() => stopToolingSlice(slice));
+  const slice = rank ? undefined : fixtureToolingSlice(t).slice;
   const launcher: NodeJS.ProcessEnv = { ...hostEnvironment(process.env), HOME: join(own, "home") };
   if (rank) delete launcher.NTS_TOOLING_SLICE;
   const planned = gateEnvironment(launcher, { run, owned: {

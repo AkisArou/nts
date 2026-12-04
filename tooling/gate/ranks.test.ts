@@ -332,8 +332,10 @@ for (const rank of PRIORITIES) test(`a ${rank} parent passes its OOM score to a 
     finally { removable(root); rmSync(root, { recursive: true, force: true }); }
   });
   // The incident's service was seven slices below its rank slice.
+  // Each started from the top, bound to the one above it, as the gate starts them.
   const components = [unitComponent("r"), unitComponent("r"), "w", unitComponent("c"), "w5", unitComponent("r"), unitComponent("t")];
-  const slice = components.reduce(childSlice, RANK_SLICES[rank]);
+  const chain = components.reduce<string[]>((slices, component) => [...slices, childSlice(slices.at(-1) ?? RANK_SLICES[rank], component)], []);
+  const slice = chain.at(-1)!;
   const parent = `nts-test-ranks-parent-${randomUUID()}`, service = `nts-test-bench-session-${randomUUID()}`;
   const memory = ownMemory(join(root, "memory"), {
     availableKiB: 8 * 2 ** 20, totalKiB: 32 * 2 ** 20, resident: { kind: "live" },
@@ -341,12 +343,12 @@ for (const rank of PRIORITIES) test(`a ${rank} parent passes its OOM score to a 
   const plan = gateEnvironment(fixtureEnvironment(t), { run: join(root, "canonical"), standalone: true, owned: {
     ...memory, NTS_TOOLING_SLICE: slice, [PRIORITY_ENV]: rank,
   } });
-  startBoundSlice(slice, requireOwnUnit());
   const env = plan.env;
   stop = () => {
     for (const unit of [service, parent]) testUserManager("systemctl", ["stop", unit], { env });
-    stopToolingSlice(slice);
+    stopToolingSlice(chain[0]!);
   };
+  chain.forEach((at, index) => startBoundSlice(at, index ? chain[index - 1]! : requireOwnUnit(), { rank }));
   const privateEnv = { ...env };
   assignTestValues(privateEnv, { [PRIORITY_ENV]: "full-check" });
   const setenv = (values: NodeJS.ProcessEnv) => Object.entries(values).flatMap(([key, value]) => value === undefined ? [] : [`--setenv=${key}=${value}`]);

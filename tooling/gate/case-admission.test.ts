@@ -9,7 +9,7 @@ import {fixture} from '../landing/run-fixture.ts';
 import {copyModuleClosure} from './module-closure-fixture.ts';
 import {gateEnvironment} from './canonical-environment.ts';
 import {ownMemory} from './test-memory.ts';
-import {newToolingSlice,stopToolingSlice,toolingSlice} from './tooling-slice.ts';
+import {fixtureToolingSlice} from './tooling-slice-fixture.ts';
 import {writeCostHistory} from './step-scheduling.ts';
 import {tokenCommand} from './token-command.ts';
 import {fixedMembersUnitCommand} from './test-cgroup-members.ts';
@@ -54,8 +54,7 @@ ${payload}
 `);
   mkdirSync(memory.NTS_GATE_COSTS_DIR,{recursive:true});
   assert.equal(writeCostHistory(join(memory.NTS_GATE_COSTS_DIR,'steps.json'),{steps:[{name:'integrity',memory:{unit:'token',peak:MiB}}]}),undefined);
-  const inherited=toolingSlice(),slice=inherited??newToolingSlice(true),unit='nts-test-case-admission-'+randomUUID();
-  if(!inherited)t.after(()=>stopToolingSlice(slice));
+  const {slice}=fixtureToolingSlice(t),unit='nts-test-case-admission-'+randomUUID();
   const launcher=f.options(['integrity']).env;assert.ok(launcher);
   const env=gateEnvironment(launcher,{run:f.run,owned:{...memory,...f.cache.owned,
     NTS_GATE_TARGET:f.target,NTS_GATE_STEPS:'integrity',NTS_GATE_SLOTS:'2',NTS_TOOLING_SLICE:slice,NTS_CENSUS_MEMORY_CAP_KB:String(2*GiB/1024)},oracleRoot:f.tree}).env;

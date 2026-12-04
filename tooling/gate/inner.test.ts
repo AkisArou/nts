@@ -32,7 +32,8 @@ import { hangDeadline, waitFor, type HangDeadline } from "./test-wait.ts";
 import { newTestScratch } from "./test-scratch.ts";
 import { removable } from "./run-temporary.ts";
 import {fixtureCargoEvidence} from './cargo-artifact-fixture.ts';
-import { newToolingSlice, stopToolingSlice, toolingSliceArgs } from "./tooling-slice.ts";
+import { stopToolingSlice, toolingSliceArgs } from "./tooling-slice.ts";
+import { startFixtureSlice } from "./tooling-slice-fixture.ts";
 import { UserBusUnreachableError } from "./user-manager.ts";
 import { generatedJavaScript } from "./generated-javascript.ts";
 
@@ -142,7 +143,7 @@ type InnerFixtureOptions = {
 function innerTree(t: TestContext, { initial = "stale", fails = false, build, admit = "stand-in", holdFmt = false, holdInnerSignal = false,
   killSignal, pin }: InnerFixtureOptions = {}): InnerTree {
   const root = newTestScratch("inner-compiler"), tree = join(root, "tree"), bin = join(root, "bin");
-  const unit = `nts-test-inner-compiler-${randomUUID()}`, slice = newToolingSlice(true);
+  const unit = `nts-test-inner-compiler-${randomUUID()}`, { slice } = startFixtureSlice();
   t.after(() => {
     testUserManager("systemctl", ["stop", unit], {env:fixtureEnvironment(t)});
     stopToolingSlice(slice);

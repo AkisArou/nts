@@ -11,6 +11,7 @@ import {ntsCacheName,readDiskCensus,type DiskCensus} from './disk-census.ts';
 import {buildGeneration} from '../gate/build-completion.ts';
 import {binaryPinDiagnostics,type PinOwnerObservation} from '../gate/binary-pins.ts';
 import {listedCgroupPopulated} from '../gate/host-observations.ts';
+import {rankHierarchySlice} from '../gate/scopes/bound-slice.ts';
 import {gitArguments} from "../gate/git-arguments/main.ts";
 // The count step (docs/workflow.md, The machine: "the full check counts
 // them"). Red when a branch is named by no open issue nor docs/plan.md, a worktree is
@@ -69,8 +70,6 @@ export type Worktree = { path: string; head?: string; branch?: string; prunable?
 /** One loaded slice of the user manager, as the count judges it. */
 export type Slice = {
   unit: string;
-  /** Started transiently by a tool, not a structural parent slice systemd holds of its own. */
-  transient: boolean;
   /** ActiveState is active. */
   active: boolean;
   /** Its cgroup holds a process (its own or a descendant's), the kernel's `populated`. */
@@ -628,11 +627,12 @@ const HOUR_MS = 3_600_000;
 
 /**
  * An empty nts slice bound to no active unit is a run's leftover (#633): a
- * slice a tool started transiently (a gate step's, a census's), holding no
- * process, whose binding -- the unit it stops with -- is gone or never
- * existed. A populated slice is a run's, a slice bound to an active unit
- * stops with it, and a structural parent (`nts.slice`, not transient) is
- * systemd's hierarchy, not a run's. Each leftover is named, and the sweep
+ * slice a tool started (a gate step's, a census's), or one systemd created
+ * implicitly as a missing ancestor of a unit started below it (#1369),
+ * holding no process, whose binding -- the unit it stops with -- is gone or
+ * never existed. A populated slice is a run's, a slice bound to an active
+ * unit stops with it, and a lasting slice (`nts.slice`, a rank's) is the
+ * machine's hierarchy, not a run's. Each leftover is named, and the sweep
  * stops it by name.
  *
  * Only a slice active longer than the count's own interval (one hour) is
@@ -647,7 +647,7 @@ function sliceLines(input: CountInput, red: string[], notes: string[], stoppable
   if (unavailable(input.slices)) { notes.push(`not counted: the user manager's slices (${input.slices.error})`); return; }
   const active = new Set(input.activeUnits);
   for (const slice of [...input.slices].sort((a, b) => a.unit.localeCompare(b.unit))) {
-    if (!slice.unit.startsWith("nts") || !slice.unit.endsWith(".slice") || !slice.transient || !slice.active || slice.populated) continue;
+    if (!slice.unit.startsWith("nts") || !slice.unit.endsWith(".slice") || rankHierarchySlice(slice.unit) || !slice.active || slice.populated) continue;
     if (slice.bindsTo.some(unit => active.has(unit))) continue;
     if (slice.ageMs === null || slice.ageMs <= HOUR_MS) {
       notes.push(slice.ageMs === null
@@ -757,12 +757,12 @@ export function sweep(removable: readonly Removable[], cache: string, publishRec
  * owner interprets its departure before this safety read as not populated. */
 export const populated=listedCgroupPopulated;
 
-type Shown = { loaded: boolean; transient: boolean; active: boolean; bindsTo: string[]; group: string; enteredMonotonicUs: number | null };
+type Shown = { loaded: boolean; active: boolean; bindsTo: string[]; group: string; enteredMonotonicUs: number | null };
 /** `systemctl show` for slices, by unit: one call, its blocks parsed. A unit the manager does not hold reads LoadState other than loaded. */
 function showSlices(units: string[]): Map<string, Shown> {
   const shown = new Map<string, Shown>();
   if (!units.length) return shown;
-  const result = spawnSync("systemctl", ["--user", "show", ...units, "--property=Id,LoadState,ActiveState,Transient,BindsTo,ControlGroup,ActiveEnterTimestampMonotonic"], { encoding: "utf8", maxBuffer: 1 << 26 });
+  const result = spawnSync("systemctl", ["--user", "show", ...units, "--property=Id,LoadState,ActiveState,BindsTo,ControlGroup,ActiveEnterTimestampMonotonic"], { encoding: "utf8", maxBuffer: 1 << 26 });
   if (result.error || result.status !== 0) throw new Error(`systemctl show: ${result.error?.message ?? result.stderr.trim() ?? `exit ${result.status}`}`);
   for (const block of result.stdout.split("\n\n")) {
     const fields = new Map(block.split("\n").filter(Boolean).map(line => { const at = line.indexOf("="); return [line.slice(0, at), line.slice(at + 1)] as const; }));
@@ -771,7 +771,6 @@ function showSlices(units: string[]): Map<string, Shown> {
     const entered = Number(fields.get("ActiveEnterTimestampMonotonic"));
     shown.set(id, {
       loaded: fields.get("LoadState") === "loaded",
-      transient: fields.get("Transient") === "yes",
       active: fields.get("ActiveState") === "active",
       bindsTo: (fields.get("BindsTo") ?? "").split(" ").filter(Boolean),
       group: fields.get("ControlGroup") ?? "",
@@ -795,10 +794,10 @@ export function stopSlices(stoppable: readonly Stoppable[]): string[] {
       if (!/^nts[a-zA-Z0-9_.:@-]*\.slice$/.test(unit)) throw new Error("not an nts slice the count names");
       const shown = showSlices([unit]).get(unit);
       if (!shown?.loaded) return `stopped ${unit}: ${why}; already gone`;
-      // Inactive first: a slice collected since the count reads loaded and
-      // not transient under `show`, which loads it by name to answer.
+      // A slice collected since the count reads loaded and inactive under
+      // `show`, which loads it by name to answer.
       if (!shown.active) return `stopped ${unit}: ${why}; already inactive`;
-      if (!shown.transient) return `kept ${unit}: not a transient slice a tool started`;
+      if (rankHierarchySlice(unit)) return `kept ${unit}: a lasting slice, not a run's`;
       if (populated(shown.group)) return `kept ${unit}: holds a process again`;
       const bound = shown.bindsTo.find(target => isActive(target));
       if (bound) return `kept ${unit}: bound to ${bound}, which is active`;
@@ -851,7 +850,7 @@ function readSlices(repo: string): { slices: Slice[]; activeUnits: string[]; mea
     const slices: Slice[] = candidates.flatMap(unit => {
       const slice = shown.get(unit);
       const ageMs = slice?.enteredMonotonicUs ? uptimeMs - slice.enteredMonotonicUs / 1000 : null;
-      return slice?.loaded ? [{ unit, transient: slice.transient, active: slice.active, populated: slice.group ? populated(slice.group) : false, bindsTo: slice.bindsTo, ageMs: ageMs !== null && Number.isFinite(ageMs) && ageMs >= 0 ? ageMs : null }] : [];
+      return slice?.loaded ? [{ unit, active: slice.active, populated: slice.group ? populated(slice.group) : false, bindsTo: slice.bindsTo, ageMs: ageMs !== null && Number.isFinite(ageMs) && ageMs >= 0 ? ageMs : null }] : [];
     });
     return { slices, activeUnits, measurementUnit };
   } catch (error) {

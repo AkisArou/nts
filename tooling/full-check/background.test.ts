@@ -96,9 +96,11 @@ function ownedUnit(t: TestContext, what: string): string {
 
 test("a background service takes its requested OOM rank at the root and inherits the landing rank when nested", async t => {
   const dir = scratch(t);
-  const landing = childSlice(childSlice(RANK_SLICES.landing, unitComponent("r")), unitComponent("t"));
-  startBoundSlice(landing, requireOwnUnit());
-  t.after(() => stopToolingSlice(landing));
+  // Started from the top, each bound to the one above it, as the gate starts them.
+  const root = childSlice(RANK_SLICES.landing, unitComponent("r")), landing = childSlice(root, unitComponent("t"));
+  t.after(() => stopToolingSlice(root));
+  startBoundSlice(root, requireOwnUnit(), { rank: "landing" });
+  startBoundSlice(landing, root);
   const work = generatedJavaScript(`import {readOomScore} from ${JSON.stringify(new URL("../gate/ranks.ts", import.meta.url).href)};
 import {fixtureCgroup} from ${JSON.stringify(new URL("../gate/test-cgroup-members.ts", import.meta.url).href)};
 process.stdout.write(JSON.stringify({score:readOomScore(),cgroup:fixtureCgroup()}));`);

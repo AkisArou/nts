@@ -24,7 +24,8 @@ import {ProgressBound,type BoundWait} from "./step-bound.ts";
 import {historyFile,writeCostHistory} from './step-scheduling.ts';
 import {newTestScratch} from "./test-scratch.ts";
 import {spawnTest,waitFor} from "./test-wait.ts";
-import {newToolingSlice,stopToolingSlice,toolingSlice} from "./tooling-slice.ts";
+import {stopToolingSlice} from "./tooling-slice.ts";
+import {startFixtureSlice} from "./tooling-slice-fixture.ts";
 
 const ALL_SH=fileInput(new URL("./all.sh",import.meta.url));
 const CENSUS="test262-census-c", GiB=2**30;
@@ -35,7 +36,7 @@ type EntryMode="release-entry"|"wedge-entry"|"mixed-entry"|"interrupt-entry"|"in
 function fixture(t:TestContext,mode:"active"|EntryMode) {
   const owner=requireOwnUnit();
   const own=newTestScratch("bound-admission"),root=join(own,"repo"),gate=join(root,"tooling/gate");
-  const inherited=toolingSlice(),slice=inherited??newToolingSlice(true),unit=`nts-test-bound-admission-${randomUUID()}.service`;
+  const {slice}=startFixtureSlice(),unit=`nts-test-bound-admission-${randomUUID()}.service`;
   let stopRunner:(()=>Promise<void>)|undefined;
   t.after(async()=>{
     try {
@@ -45,7 +46,7 @@ function fixture(t:TestContext,mode:"active"|EntryMode) {
         await stopRunner?.();
       } finally {
         try {
-          if(!inherited)stopToolingSlice(slice);
+          stopToolingSlice(slice);
         } finally {
           removable(own);rmSync(own,{recursive:true,force:true});
         }

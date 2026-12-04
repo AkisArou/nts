@@ -13,7 +13,7 @@ import {hostObservations,isCgroupDeparture,type HostObservations,type RetainedCg
 import {cgroupIdentity} from '../gate/scopes/step-scope.ts';
 import { recordAggregatePeak } from "../gate/case-costs.ts";
 import { checkedUnitName, childSlice, toolingSlice, unitComponent } from "../gate/tooling-slice.ts";
-import { bindsToProperties, ownUnit, rankProperties, stepWorkersSlice } from "../gate/scopes/bound-slice.ts";
+import { bindsToProperties, ownUnit, rankProperties, requirePlacement, stepWorkersSlice } from "../gate/scopes/bound-slice.ts";
 import { priorityOf } from "../gate/ranks.ts";
 import { activeCommand, CommandNotMeasuredError, COMMAND_STARTUP_BOUND_MS } from "../gate/active-process.ts";
 import {caseEnvironment,caseReceipt,ownCaseWorker,retireCaseScope,type CaseReceipt} from '../gate/case-context.ts';
@@ -383,6 +383,9 @@ export class MemoryRun {
       // SIGKILLed -- takes its slices with that unit instead of leaving
       // them loaded for ever (#633). No named unit, no binding: the count
       // finds what such a run leaves.
+      // Its parent is a lasting slice or one an owner holds; its workers'
+      // parent is this aggregate.
+      requirePlacement(this.slice, "start");
       this.group = this.#slice(this.slice, this.#outer ? null : this.budgetBytes, ownUnit());
       if(this.#recordPeak)this.#scope=this.#host.acquireCgroup(this.group);
       ownRun(this);

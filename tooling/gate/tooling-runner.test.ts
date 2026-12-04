@@ -15,6 +15,7 @@ import {waitFor,spawnTest} from "./test-wait.ts";
 import {completedTestFailure,readToolingCompletion,readToolingRequest,ToolingTestOwners,runTooling,runScopedTooling,toolingTimesReport} from "./tooling-runner.ts";
 import {readStepInstrument,ToolingInstrumentError} from "./step-result.ts";
 import {checkedUnitName,childSlice,newToolingSlice,stopToolingSlice,toolingSlice,toolingSliceArgs,toolingSlicePrefix,unitComponent} from "./tooling-slice.ts";
+import {startFixtureSlice} from "./tooling-slice-fixture.ts";
 
 test('incomplete timing and activity capabilities fail before starting a worker',async()=>{
   const timing={now:()=>0,scheduleIdle:()=>()=>{}};
@@ -123,7 +124,7 @@ test("unit-name budget exhaustion is a named setup instrument before manager ent
 
 test("a hung fixture's service and census scopes leave with its slice while a sibling stays active",async t=>{
   const directory=mkdtempSync(join(tmpdir(),"tooling-slice-control-"));
-  const sibling=newToolingSlice(true),siblingUnit=`nts-test-tooling-sibling-${randomUUID().slice(0,8)}`;
+  const {slice:sibling}=startFixtureSlice(),siblingUnit=`nts-test-tooling-sibling-${randomUUID().slice(0,8)}`;
   let ownedSlice:string|undefined;
   t.after(()=>{if(ownedSlice)stopToolingSlice(ownedSlice);stopToolingSlice(sibling);rmSync(directory,{recursive:true,force:true});});
   const systemctl=(...args:string[])=>testUserManager("systemctl", [...args], { env:fixtureEnvironment(t) });

@@ -971,7 +971,8 @@ async function fakeManager(mode, module) {
         return response();
       }
       if (operation === "show") {
-        if (!args.includes("--property=ControlGroup")) return response("LoadState=loaded\nActiveState=active\nSubState=active\nJob=0\n");
+        // Every slice the fake holds is held by an owner, as the run's enclosing slice is (#1369's placement rule).
+        if (!args.includes("--property=ControlGroup")) return response("LoadState=loaded\nActiveState=active\nSubState=active\nJob=0\nBindsTo=fake-owner.scope\nInvocationID=fake\n");
         if (!row.ready) throw new Error("ControlGroup read before joining start job");
         calls.push(`group-read:${unit}`);
         row.reads++;

@@ -17,9 +17,17 @@ import {requireOwnUnit,startBoundSlice} from './scopes/bound-slice.ts';
  * Stopped, with everything in it, when the test ends.
  */
 export function fixtureToolingSlice(t:{after(fn:()=>void):void}):{slice:string;group:string}{
-  const slice=newToolingSlice(true,process.env),group=startBoundSlice(slice,requireOwnUnit(),{rank:'agent'});
-  t.after(()=>{stopToolingSlice(slice);});
-  return {slice,group};
+  const started=startFixtureSlice();
+  t.after(()=>{stopToolingSlice(started.slice);});
+  return started;
+}
+
+/** fixtureToolingSlice's slice, for a fixture that orders its own stop of it
+ * after its units'. Started, never implicit: a slice systemd created for a
+ * `--slice` would be bound to nothing and outlive a killed test (#1369). */
+export function startFixtureSlice():{slice:string;group:string}{
+  const slice=newToolingSlice(true,process.env);
+  return {slice,group:startBoundSlice(slice,requireOwnUnit(),{rank:'agent'})};
 }
 
 const ENTRY=new URL('../differential/command-entry/main.ts',import.meta.url),PUBLISH=new URL('./durable-record.ts',import.meta.url);

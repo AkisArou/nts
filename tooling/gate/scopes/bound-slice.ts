@@ -98,6 +98,60 @@ export function rankProperties(slice:string,rank:Priority):string[]{
   return rankRoot(slice)?['CPUWeight','t',String(CPU_WEIGHT[rank])]:[];
 }
 
+/** What the manager says of a slice: whether it runs, whether an owner
+ * holds it (a `BindsTo`, which startBoundSlice gives every slice it starts,
+ * so systemd stops it with its owner), and which start of it this is. */
+export type SliceHold={active:boolean;bound:boolean;invocation:string};
+
+/** `nts.slice` and the rank slices (ranks.ts): no run's, they last as long
+ * as the user manager. */
+export function rankHierarchySlice(slice:string):boolean{
+  return slice==='nts.slice'||Object.values(RANK_SLICES).includes(slice);
+}
+/** A slice whose parent needs no owner: the rank hierarchy, or a top-level slice. */
+const lastingSlice=(slice:string)=>rankHierarchySlice(slice)||!slice.slice(0,-6).includes('-');
+
+/**
+ * Why work placed at `slice` would leave a slice behind that nothing stops,
+ * or undefined. systemd creates each missing ancestor of a unit it starts
+ * implicitly: bound to nothing, never collected, an empty memory cgroup
+ * until the manager restarts, and thousands of them starved the kernel's
+ * reclaim into global OOM kills (#1369). `start`: a slice startBoundSlice
+ * starts, whose parent must be a lasting slice or one an owner holds.
+ * `join`: a unit placed in `slice` by `--slice`, which must be held itself,
+ * or an implicit leaf in a held slice, which stops with it. Running alone
+ * is never enough: an active, empty slice bound to nothing is a leftover.
+ */
+export function placementRefusal(slice:string,how:'start'|'join',hold:(slice:string)=>SliceHold|undefined):string|undefined{
+  if(lastingSlice(slice)||!slice.startsWith('nts-'))return;
+  if(how==='join'){const own=hold(slice);if(own?.active&&own.bound)return;}
+  const parent=slice.slice(0,slice.lastIndexOf('-'))+'.slice';
+  if(lastingSlice(parent)){
+    if(how==='start')return;
+    return `${slice} would be created implicitly in ${parent}, bound to nothing, and stay loaded after its unit (#1369): start it with startBoundSlice first`;
+  }
+  const held=hold(parent);
+  if(held?.active&&held.bound)return;
+  const state=!held?'not loaded':!held.active?'not active':'active but bound to no owner';
+  return `${slice}: its parent ${parent} is ${state}; starting ${how==='start'?'it':'a unit in it'} would leave ${parent} created implicitly, bound to nothing, loaded after the run (#1369): start the chain from its top, each slice bound to its parent`;
+}
+
+/** The manager's answer for placementRefusal; undefined when no such unit is loaded. */
+export function sliceHold(slice:string,spawn?:UserManagerSpawn):SliceHold|undefined{
+  const shown=checked('systemctl',['show',slice,'--property=LoadState','--property=ActiveState','--property=BindsTo','--property=InvocationID'],{phase:'tooling-setup'},spawn);
+  const field=(name:string)=>shown.split('\n').find(row=>row.startsWith(name+'='))?.slice(name.length+1)??'';
+  if(field('LoadState')!=='loaded')return;
+  return {active:field('ActiveState')==='active',bound:field('BindsTo').trim()!=='',invocation:field('InvocationID')};
+}
+
+/** Refuse a placement that would leave an implicit slice behind (placementRefusal). */
+export function requirePlacement(slice:string,how:'start'|'join',spawn?:UserManagerSpawn):Map<string,SliceHold|undefined>{
+  const seen=new Map<string,SliceHold|undefined>();
+  const refusal=placementRefusal(slice,how,at=>{const hold=sliceHold(at,spawn);seen.set(at,hold);return hold;});
+  if(refusal)throw new ToolingInstrumentError('tooling-setup',refusal);
+  return seen;
+}
+
 /** Create the policy before any member starts. The owner keeps an empty
  * start alive; systemd stops the whole hierarchy when that owner unit ends.
  * A root, under `nts.slice` beside every rank's runs, takes the CPU weight of
@@ -115,6 +169,7 @@ export function startBoundSlice(slice:string,boundTo:string,policy:{max?:number;
   const cpu=policy.rank===undefined?[]:rankProperties(slice,policy.rank);
   const binds=bindsToProperties(boundTo);
   const control=(phase:UserManagerPhase,...args:string[])=>checked('systemctl',args,{phase},spawn);
+  const [anchor]=[...requirePlacement(slice,'start',spawn)];
   try{
     // A fixed name: a retry after a lost reply would read its own unit as
     // "already exists", so the start is asked once.
@@ -125,6 +180,16 @@ export function startBoundSlice(slice:string,boundTo:string,policy:{max?:number;
     control('tooling-setup','start',slice);
     const group=control('tooling-setup','show',slice,'--property=ControlGroup','--value');
     if(!group.startsWith('/')||!group.endsWith('/'+slice)||group.split('/').includes('..'))throw Error('step slice has no exact cgroup identity');
+    if(anchor){
+      // The parent held when asked may have stopped before this start, which
+      // then created it again, implicitly and bound to nothing: that start
+      // is stopped with this one.
+      const [parent,before]=anchor,now=sliceHold(parent,spawn);
+      if(now?.invocation!==before?.invocation||!now?.bound){
+        if(now&&!now.bound)control('tooling-cleanup','stop',parent);
+        throw new ToolingInstrumentError('tooling-setup',`${slice}: its parent ${parent} stopped while it started (#1369)`);
+      }
+    }
     return group;
   }catch(error){
     if(created)try{control('tooling-cleanup','stop',slice);}catch(cleanup){

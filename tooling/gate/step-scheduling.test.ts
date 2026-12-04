@@ -16,7 +16,8 @@ import {removable} from "./run-temporary.ts";
 import {spawnTest} from "./test-wait.ts";
 import {spawnTestUnit, testUserManager } from "./test-unit.ts";
 import {randomUUID} from "node:crypto";
-import {newToolingSlice, stopToolingSlice} from "./tooling-slice.ts";
+import {stopToolingSlice} from "./tooling-slice.ts";
+import {startFixtureSlice} from "./tooling-slice-fixture.ts";
 import {COST_HISTORY_NAME,COST_HISTORY_VERSION,historyFile as schedulingHistoryFile, inheritedStepWork, jobPeak, KEPT_PEAKS, measuredPeak, orderStepStarts, readCostHistory, readPreviousStepCpu, stepCpu,
   snapshotCostHistory, stepPeak, rustTestAdmissionPeak, rustTestChargePad, rustTestForecast, unmeasuredLimit, usableWidth, writeCostHistory, type RustTestCharge} from "./step-scheduling.ts";
 import {testScratch, newTestScratch} from "./test-scratch.ts";
@@ -375,7 +376,7 @@ function memoryRun(t: { after: (fn: () => void) => void }, { steps, rows, times,
   const own = newTestScratch("step-scheduling-memory");
   const env = fixtureEnvironment(t, { NTS_MACHINE_JOB: undefined, NTS_TOOLING_SLICE: undefined, NTS_MEMORY_PRIORITY: undefined });
   // Give the fixture its own slice inside any enclosing kernel limits.
-  const unit = `nts-test-step-memory-${randomUUID()}`, slice = newToolingSlice(true);
+  const unit = `nts-test-step-memory-${randomUUID()}`, { slice } = startFixtureSlice();
   t.after(() => {
     testUserManager("systemctl", ["stop", unit], { env });
     stopToolingSlice(slice);

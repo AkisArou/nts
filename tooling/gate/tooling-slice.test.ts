@@ -189,3 +189,48 @@ runAsCommand(import.meta.url,async()=>{
     }
   });
 }
+
+// #1369: a slice started deep below a rank slice once created each missing
+// ancestor implicitly, bound to nothing, and left it loaded for ever.
+for(const end of ['stop','kill'] as const)test(`a slice chain started from its top leaves nothing in its own subtree when its owner ${end==='stop'?'stops it':'is killed'}, and a deep start is refused before it creates anything`,async t=>{
+  const root=testScratch(t,'slice-chain'),helper=join(root,'chain.mjs'),created=join(root,'created.json');
+  const unit='nts-test-slice-chain-'+unitComponent('t')+'.service',env=fixtureEnvironment(t);
+  writeFileSync(helper,generatedJavaScript(`import {existsSync,watch,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {requireOwnUnit,startBoundSlice} from ${JSON.stringify(BOUND.href)};
+import {childSlice,newToolingSlice,stopToolingSlice,unitComponent} from ${JSON.stringify(NAMING.href)};
+import {runAsCommand} from ${JSON.stringify(ENTRY.href)};
+import {durableRecord} from ${JSON.stringify(PUBLISH.href)};
+const root=${JSON.stringify(root)},owner=requireOwnUnit(),top=newToolingSlice(true);
+const chain=[unitComponent('r'),'w',unitComponent('c'),'w5',unitComponent('t')].reduce((slices,component)=>[...slices,childSlice(slices.at(-1),component)],[top]);
+const wait=name=>new Promise(resolve=>{const file=join(root,name),watcher=watch(root,()=>{if(existsSync(file)){watcher.close();resolve();}});if(existsSync(file)){watcher.close();resolve();}});
+runAsCommand(import.meta.url,async()=>{
+ let refusal='';
+ try{startBoundSlice(chain.at(-1),owner);}catch(error){refusal=String(error);}
+ chain.forEach((slice,at)=>startBoundSlice(slice,at?chain[at-1]:owner,{rank:'agent'}));
+ durableRecord(join(root,'created.json'),{chain,refusal});await wait('finish');
+ stopToolingSlice(top);
+});`));
+  const args=['--collect','--quiet','--unit='+unit,...toolingSliceArgs(env,'agent'),'--wait','--pipe','--service-type=exec','--property=LimitCORE=0','--',process.execPath,helper];
+  const {ended,stopped}=startTestUnit(args,{env});
+  // Every slice in this test's own subtree: their names carry its top's.
+  const subtree=(top:string)=>testUserManager('systemctl',['list-units','--all','--plain','--no-legend','--type=slice',top.slice(0,-6)+'*']).stdout
+    .split('\n').map(line=>line.trim().split(/\s+/)[0]!).filter(name=>name===top||name.startsWith(top.slice(0,-6)+'-'));
+  let receipt:{chain:string[];refusal:string}|undefined;
+  try{
+    await waitFor('the chain started from its top',()=>existsSync(created),{stopped});
+    receipt=JSON.parse(readFileSync(created,'utf8')) as NonNullable<typeof receipt>;
+    assert.match(receipt.refusal,/would leave .* created implicitly, bound to nothing/);
+    assert.deepEqual(subtree(receipt.chain[0]!).sort(),[...receipt.chain].sort(),'the refused start created nothing');
+    if(end==='stop')writeFileSync(join(root,'finish'),'finish');
+    else{const killed=testUserManager('systemctl',['kill','--kill-whom=all','--signal=SIGKILL',unit]);assert.equal(killed.status,0,killed.stderr);}
+    const {status,stdout,stderr}=await ended;
+    if(end==='stop')assert.equal(status,0,stdout+stderr);else assert.notEqual(status,0,stdout+stderr);
+    const top=receipt.chain[0]!;
+    await waitFor('no slice left in the subtree',()=>subtree(top).length===0);
+  }finally{
+    testUserManager('systemctl',['stop',unit]);
+    if(receipt)stopToolingSlice(receipt.chain[0]!);
+    await ended;
+  }
+});

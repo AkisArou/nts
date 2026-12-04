@@ -21,6 +21,7 @@ import {inspectCgroupReads,cgroupReadProblems,type CgroupRead,type CgroupReadAll
 import {inspectProcessStatPaths,processStatPathProblems,type ProcessStatPath} from './process-stat-audit.ts';
 import {acceptedRevision,acceptedRevisionData} from './accepted-revision-data.ts';
 import {rankSliceWriterProblems} from './rank-slice-writers.ts';
+import {slicePlacementProblems} from './slice-placers.ts';
 const CGROUP_ALLOWANCES=new URL('./cgroup-read-allowlist.json',import.meta.url);
 const ACCEPTED_CGROUP_ALLOWANCES=acceptedRevisionData(new URL('./cgroup-read-allowlist.json',import.meta.url));
 const MANAGER_DEBT=new URL('./user-manager-spawn-debt.json',import.meta.url);
@@ -304,7 +305,10 @@ export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
     }
   };visit('tooling');visit('compiler',true);visit('runtime',true);
   function *sourceInputs():Iterable<SourceInput>{for(const file of inputs)yield {file,source:readFileSync(join(root,file),'utf8'),...(file.endsWith('.sh')?{parseFile:file+'.generated.ts'}:{})};}
-  for(const file of inputs)if(file.startsWith('tooling/'))signals.push(...rankSliceWriterProblems(file,readFileSync(join(root,file),'utf8')));
+  for(const file of inputs)if(file.startsWith('tooling/')){
+    const source=readFileSync(join(root,file),'utf8');
+    signals.push(...rankSliceWriterProblems(file,source),...slicePlacementProblems(file,source));
+  }
   inspectSourceBatches(api,sourceInputs(),facts=>{if(facts.file.endsWith('.sh')){oracleShells.push({file:facts.file,source:facts.source,shell:facts.shell});testProfiles.push(...inspectShellCargoTests(facts.file,facts.source,facts.shell),...inspectShellCargoCalls(facts.file,facts.source,facts.shell));gitInvocations.push(...inspectShellGit(facts.file,facts.source,facts.shell));signals.push(...inspectShellSignalSends(facts.file,facts.source,facts.shell));}sources.set(facts.file,inspectHostSource(facts.file,facts.source,api,inspect,facts,(generated,offset,argv)=>{
     signals.push(...movedEnvironmentImportProblems(generated,argv,offset));
     signals.push(...inspectSignalSends(generated,offset));

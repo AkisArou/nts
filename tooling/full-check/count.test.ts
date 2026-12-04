@@ -168,12 +168,12 @@ function input(t: TestContext, overrides: Partial<CountInput> = {}): CountInput 
     verified: VERIFIED,
     // Slices within the rules: a run's populated aggregate, its empty
     // worker bound to it, the hierarchy's structural parents, and another
-    // tool's transient slice.
+    // tool's slice.
     slices: [
-      { unit: "ntscensusrunp1xaaaa.slice", transient: true, active: true, populated: true, bindsTo: ["run-step.scope"], ageMs: 7_200_000 },
-      { unit: "ntscensusrunp1xaaaa-w0.slice", transient: true, active: true, populated: false, bindsTo: ["ntscensusrunp1xaaaa.slice"], ageMs: 7_200_000 },
-      { unit: "nts.slice", transient: false, active: true, populated: false, bindsTo: [], ageMs: 7_200_000 },
-      { unit: "app-example.slice", transient: true, active: true, populated: false, bindsTo: [], ageMs: 7_200_000 },
+      { unit: "ntscensusrunp1xaaaa.slice", active: true, populated: true, bindsTo: ["run-step.scope"], ageMs: 7_200_000 },
+      { unit: "ntscensusrunp1xaaaa-w0.slice", active: true, populated: false, bindsTo: ["ntscensusrunp1xaaaa.slice"], ageMs: 7_200_000 },
+      { unit: "nts.slice", active: true, populated: false, bindsTo: [], ageMs: 7_200_000 },
+      { unit: "app-example.slice", active: true, populated: false, bindsTo: [], ageMs: 7_200_000 },
     ],
     activeUnits: ["run-step.scope", "ntscensusrunp1xaaaa.slice", "ntscensusrunp1xaaaa-w0.slice", "nts.slice", "app-example.slice"],
     now: NOW,
@@ -393,7 +393,7 @@ test("the count names an empty nts slice bound to no active unit, and only that"
     cache, local: ["main", "coordinator/pending-records"], remote: ["main", "verified"], pulls: [],
     worktrees: [{ path: "/home/u/Projects/nts", branch: "refs/heads/main" }],
   };
-  const left: Slice = { unit: "ntscensusleftp2xbbbb.slice", transient: true, active: true, populated: false, bindsTo: [], ageMs: 7_200_000 };
+  const left: Slice = { unit: "ntscensusleftp2xbbbb.slice", active: true, populated: false, bindsTo: [], ageMs: 7_200_000 };
   const judged = (slices: Slice[], activeUnits: string[] = []) => count(input(t, { ...clean, slices, activeUnits }), KEEP);
   const lines = (result: ReturnType<typeof count>) => result.red.filter(line => line.startsWith("slice "));
 
@@ -414,10 +414,14 @@ test("the count names an empty nts slice bound to no active unit, and only that"
   assert.deepEqual(unreadAge.notes, [`slice ${left.unit}: empty and bound to no active unit, its age unread; kept until a count can prove it old`]);
   // Bound to a live unit: it stops with that unit, not the sweep's.
   assert.deepEqual(lines(judged([{ ...left, bindsTo: ["live.scope"] }], ["live.scope"])), []);
-  // Populated, inactive, structural (not transient) and another tool's: not a leftover.
+  // Populated, inactive, lasting (nts.slice, a rank's) and another tool's: not a leftover.
   assert.deepEqual(lines(judged([{ ...left, populated: true }])), []);
   assert.deepEqual(lines(judged([{ ...left, active: false }])), []);
-  assert.deepEqual(lines(judged([{ ...left, unit: "nts.slice", transient: false }])), []);
+  assert.deepEqual(lines(judged([{ ...left, unit: "nts.slice" }])), []);
+  assert.deepEqual(lines(judged([{ ...left, unit: "nts-ragentjob.slice" }])), []);
+  // An ancestor systemd created implicitly, bound to nothing (#1369): a leftover like any other.
+  assert.deepEqual(lines(judged([{ ...left, unit: "nts-ragentjob-r0123abcd.slice" }])),
+    ["slice nts-ragentjob-r0123abcd.slice: empty and bound to no active unit; the run that started it is gone"]);
   assert.deepEqual(lines(judged([{ ...left, unit: "app-example.slice" }])), []);
 
   const blind = judged([], []);
@@ -631,7 +635,7 @@ test(`the count observes a listed foreign slice retiring at ${operation}: ${code
     assert.throws(()=>populated(group,observation),error=>error instanceof HostObservationError&&!(error instanceof CgroupDeparted)&&error.message.includes(group)&&error.message.includes(operation)&&error.message.includes(code));
   }else{
     const stillPopulated=populated(group,observation);assert.equal(stillPopulated,false);
-    const slice:Slice={unit:'ntsforeign847.slice',transient:true,active:true,populated:stillPopulated,bindsTo:['foreign-active.service'],ageMs:7_200_000};
+    const slice:Slice={unit:'ntsforeign847.slice',active:true,populated:stillPopulated,bindsTo:['foreign-active.service'],ageMs:7_200_000};
     const result=count(input(t,{slices:[slice],activeUnits:['foreign-active.service']}),KEEP);
     assert.deepEqual(result.red.filter(line=>line.startsWith('slice ')),[],'a disappearing foreign child does not interrupt the count or invent a leftover');
     assert.equal(result.notes.some(line=>line.includes('user manager')),false);

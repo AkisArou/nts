@@ -12,7 +12,8 @@ import { copyFixtureProject } from "../gate/module-closure-fixture.ts";
 import {fixtureInput} from '../gate/reader-inputs/main.ts';
 import { oracleWorkspaceFixture } from "../differential/oracle-workspace-fixture.ts";
 import {hostEnvironment} from '../gate/host-environment.ts';
-import { newToolingSlice, stopToolingSlice, toolingSlice } from "../gate/tooling-slice.ts";
+import { stopToolingSlice } from "../gate/tooling-slice.ts";
+import { startFixtureSlice } from "../gate/tooling-slice-fixture.ts";
 import { newTestScratch } from "../gate/test-scratch.ts";
 import { ownMemory } from "../gate/test-memory.ts";
 import { removable } from "../gate/run-temporary.ts";
@@ -22,14 +23,14 @@ const SOURCE = fileURLToPath(new URL("../..", import.meta.url));
 const shell = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
 function fixture(t: TestContext) {
-  const root = newTestScratch("compiled-axis-context"), units: string[] = [], inherited = toolingSlice(), slice = inherited ?? newToolingSlice(true);
+  const root = newTestScratch("compiled-axis-context"), units: string[] = [], { slice } = startFixtureSlice();
   // The module is a declared runtime root, so its addon directory carries
   // the complete native-module resolution context into preparation too.
   const out = join(root, "runtime/node/subject/addons");
   const write = (name: string, text: string) => { const path = join(root, name); mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, text); };
   t.after(() => {
     for (const unit of units) testUserManager("systemctl", ["stop", unit], { env:fixtureEnvironment(t) });
-    if (!inherited) stopToolingSlice(slice);
+    stopToolingSlice(slice);
     removable(root); rmSync(root, { recursive: true, force: true });
   });
   const preloadProject=fixtureInput(new URL('./tsconfig.json',import.meta.url),{dataNamespaces:{}});
