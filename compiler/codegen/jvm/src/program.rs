@@ -1096,6 +1096,10 @@ mod member_contract_tests {
     }
 
     fn verify_array_host(name: &str, source: &str, driver: &str) {
+        verify_array_host_modules(name, source, &[], driver);
+    }
+
+    fn verify_array_host_modules(name: &str, source: &str, modules: &[(&str, &str)], driver: &str) {
         let Some(javac) = crate::test_common::tool("javac") else {
             eprintln!("SKIP {name}: javac unavailable");
             return;
@@ -1109,6 +1113,9 @@ mod member_contract_tests {
         )
         .expect("write project configuration");
         std::fs::write(project.join("case.ts"), source).expect("write array layout control");
+        for &(name, source) in modules {
+            std::fs::write(project.join(name), source).expect("write imported array module");
+        }
         let snapshot = nts_frontend_ts::Frontend::new(env!("CARGO_MANIFEST_DIR"))
             .with_checkers(std::num::NonZeroU16::MIN)
             .snapshot(&config)
@@ -1395,6 +1402,95 @@ mod member_contract_tests {
                     NtsArrayD original = NtsArrayD.of(1);
                     if (!Program.snapshot()[0].equals("kept")
                         || Program.read(new double[] {1}) != 1 || Program.grow(original) != 2) {
+                        throw new AssertionError();
+                    }
+                }
+            }
+            "#,
+        );
+    }
+
+    #[test]
+    fn a_global_array_relay_preserves_its_element_family() {
+        let driver = r#"
+            package nts.gen;
+            import nts.rt.NtsArrayD;
+            import nts.rt.NtsArrayL;
+            public class Driver {
+                static NtsArrayD original(Object result) {
+                    Object payload = result instanceof NtsArrayL a ? NtsArrayL.get(a, 0)
+                        : result instanceof Object[] a ? a[0] : result;
+                    return (NtsArrayD) payload;
+                }
+                public static void main(String[] args) throws Exception {
+                    Program.class.getMethod("\u00a2nts$moduleInit").invoke(null);
+                    NtsArrayD xs = original(Program.wrap());
+                    CHECK_EXPORTED_ALIAS
+                    String[] snapshot = Program.snapshot();
+                    if (!snapshot[0].equals("kept") || Program.grow(xs) != 2
+                        || NtsArrayD.length(xs) != 2 || original(Program.wrap()) != xs) {
+                        throw new AssertionError();
+                    }
+                }
+            }
+            "#;
+        for (name, exported, result, body) in [
+            ("jvm-global-array-direct", "export ", "number[]", "live"),
+            (
+                "jvm-global-array-carrier",
+                "export ",
+                "number[][]",
+                "[live]",
+            ),
+            ("jvm-private-global-array", "", "number[][]", "[live]"),
+        ] {
+            let source = format!(
+                r#"
+                {exported}let live: number[] = [1];
+                export function wrap(): {result} {{ return {body}; }}
+                export function snapshot(): string[] {{ return ["kept"]; }}
+                export function grow(xs: number[]): number {{ return xs.push(2); }}
+                "#,
+            );
+            let alias = if exported.is_empty() {
+                ""
+            } else {
+                r#"if (Program.class.getField("live").get(null) != xs) throw new AssertionError();"#
+            };
+            verify_array_host(
+                name,
+                &source,
+                &driver.replace("CHECK_EXPORTED_ALIAS", alias),
+            );
+        }
+    }
+
+    #[test]
+    fn same_named_array_bindings_keep_their_own_element_families() {
+        verify_array_host_modules(
+            "jvm-imported-array-families",
+            r#"
+            import { live as numbers } from "./numbers";
+            import { live as words } from "./words";
+            export function wrap(): number[][] { return [numbers]; }
+            export function snapshot(): string[] { return words; }
+            export function grow(xs: number[]): number { return xs.push(2); }
+            "#,
+            &[
+                ("numbers.ts", "export let live: number[] = [1];"),
+                ("words.ts", r#"export let live: string[] = ["kept"];"#),
+            ],
+            r#"
+            package nts.gen;
+            import nts.rt.NtsArrayD;
+            public class Driver {
+                public static void main(String[] args) throws Exception {
+                    Program.class.getMethod("\u00a2nts$moduleInit").invoke(null);
+                    String[] words = Program.snapshot();
+                    NtsArrayD numbers = (NtsArrayD) Program.wrap()[0];
+                    if (!words[0].equals("kept") || Program.grow(numbers) != 2
+                        || NtsArrayD.length(numbers) != 2 || Program.wrap()[0] != numbers
+                        || Program.snapshot() != words || words.length != 1) {
                         throw new AssertionError();
                     }
                 }
