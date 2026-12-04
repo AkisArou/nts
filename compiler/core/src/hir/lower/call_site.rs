@@ -35,6 +35,11 @@ impl CallSite {
         probe.ends_an_optional_chain(member.access) && !probe.ends_an_optional_chain(self.callee)
     }
 
+    pub(super) fn has_template_substitutions(self, probe: &FuncBuilder) -> bool {
+        self.template
+            .is_some_and(|template| probe.kind_of(template) == Some(syntax::TEMPLATE_EXPRESSION))
+    }
+
     pub(super) fn method_member(self, probe: &FuncBuilder) -> Option<MemberReference> {
         let member = self.member(probe)?;
         if member.access == self.callee {

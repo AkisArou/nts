@@ -253,7 +253,7 @@ impl FuncBuilder<'_> {
         let member = site.member(self);
         self.check_value_identity(member.map_or(callee, |member| member.access))?;
         if let Some(member) = member {
-            self.check_ambient_chain_callee(site, member)?;
+            self.check_completed_chain_callee(site, member)?;
         }
         // A namespace export may hold a closure. Its value read already
         // evaluates the qualification, so only a direct call does it here.
@@ -300,38 +300,58 @@ impl FuncBuilder<'_> {
         }
     }
 
-    fn check_ambient_chain_callee(
+    fn check_completed_chain_callee(
         &self,
         site: CallSite,
         member: MemberReference,
     ) -> Result<(), Diagnostic> {
-        if self.snapshot.ambient_values.is_empty()
-            || !site.crosses_optional_chain_boundary(self, member)
-        {
+        if !site.crosses_optional_chain_boundary(self, member) {
             return Ok(());
         }
 
-        // Follow the receiver and any invocation that supplies it. Reads in
-        // the member key or arguments have their own value lowering.
-        let mut receiver = member.receiver;
-        loop {
-            let root = self
-                .value_receiver_chain(receiver)
-                .last()
-                .unwrap_or(receiver);
-            if let Some(value) = self.snapshot.ambient_values.get(&root) {
-                self.check_ambient_value(root)?;
-                let name = &self.snapshot.symbols[value.declaration.0 as usize].name;
-                return Err(self.unsupported(
-                    site.callee,
-                    &format!("a call to a member from a completed optional chain supplied by erased ambient `{name}` (see #1381)"),
-                ));
+        if !self.snapshot.ambient_values.is_empty() {
+            // Follow the receiver and any invocation that supplies it. Reads
+            // in the member key or arguments have their own value lowering.
+            let mut receiver = member.receiver;
+            loop {
+                let root = self
+                    .value_receiver_chain(receiver)
+                    .last()
+                    .unwrap_or(receiver);
+                if let Some(value) = self.snapshot.ambient_values.get(&root) {
+                    self.check_ambient_value(root)?;
+                    let name = &self.snapshot.symbols[value.declaration.0 as usize].name;
+                    return Err(self.unsupported(
+                        site.callee,
+                        &format!("a call to a member from a completed optional chain supplied by erased ambient `{name}` (see #1381)"),
+                    ));
+                }
+                let Some(invocation) = self.invocation(root) else {
+                    break;
+                };
+                receiver = invocation.callee;
             }
-            let Some(invocation) = self.invocation(root) else {
-                return Ok(());
-            };
-            receiver = invocation.callee;
         }
+
+        if site.has_template_substitutions(self) {
+            return Err(self.unsupported(
+                site.callee,
+                "a tagged template with substitutions whose tag is the result of a completed optional chain (see #1381)",
+            ));
+        }
+        // The member came from unwrapping this callee. An assertion along
+        // those wrappers can throw before the optional call tests absence.
+        if site.optional
+            && std::iter::successors(Some(member.access), |&at| self.node(at).parent)
+                .take_while(|&at| at != site.id)
+                .any(|at| self.kind_of(at) == Some(syntax::NON_NULL_EXPRESSION))
+        {
+            return Err(self.unsupported(
+                site.callee,
+                "an optional call of a non-null asserted value from a completed optional chain (see #1381)",
+            ));
+        }
+        Ok(())
     }
 
     fn namespace_invocation(&self, site: CallSite) -> bool {
