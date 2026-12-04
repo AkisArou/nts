@@ -5,8 +5,8 @@ use super::{
     Branch, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, MemberKey, MethodAccessor,
     MethodsOf, NodeId, NumericBuiltin, OpKind, Place, RAISING_SUFFIX, Terminator, TypeId, TypeKind,
     ValueId, a_declaration_that_can_raise, a_method_with_its_own_instances, access,
-    callable_fields, interface_family_can_raise, is_static_member, member_dispatch_key,
-    named_representation, syntax,
+    call_site::MemberReference, callable_fields, interface_family_can_raise, is_static_member,
+    member_dispatch_key, named_representation, syntax,
 };
 
 /// The raising route of the member on the receiver this copy actually uses.
@@ -35,26 +35,19 @@ impl FuncBuilder<'_> {
     pub(super) fn lower_method_call(
         &mut self,
         id: NodeId,
-        callee_node: NodeId,
+        reference: MemberReference,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
-        let member = self.member_reference(callee_node).ok_or_else(|| {
-            self.unsupported(
-                callee_node,
-                "a method callee that is not a receiver and a member",
-            )
-        })?;
-        let (receiver_node, key) = (member.receiver, member.key);
-        if member.optional {
-            if let Some(&receiver) = self.chain_present.get(&callee_node) {
-                return self.lower_method_on(id, receiver, receiver_node, key, arguments, None);
+        let (receiver_node, member) = (reference.receiver, reference.key);
+        if reference.optional {
+            if let Some(&receiver) = self.chain_present.get(&reference.access) {
+                return self.lower_method_on(id, receiver, receiver_node, member, arguments, None);
             }
             if self.pending_chain(receiver_node) {
                 return self.lower_chain(id);
             }
-            return self.lower_optional_method_call(id, receiver_node, key, arguments);
+            return self.lower_optional_method_call(id, receiver_node, member, arguments);
         }
-        let member = key;
         // A **call** is a link too, and it short-circuits with the rest of the
         // chain. Without this, `a?.p.m()` and `a?.m().m2()` lowered as a call
         // on the absent value and aborted the compiled program.
@@ -64,7 +57,7 @@ impl FuncBuilder<'_> {
         // A static operation of a class a binding implements, before the class
         // is read as a value: lib.dom's `URL` has no value here to read.
         if let Some(function) = self.delegated_static(receiver_node, member) {
-            self.evaluate_selected_member_key(callee_node)?;
+            self.evaluate_selected_member_key(reference.access)?;
             return self.lower_delegated_call(id, function, arguments);
         }
         let (receiver, guard) = access::receiver(self, receiver_node)?;

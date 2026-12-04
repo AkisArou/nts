@@ -800,7 +800,7 @@ impl FuncBuilder<'_> {
     /// The receiver emission will use, including a structural copy's aliases.
     /// Slot seeding reads this same adapter before numbering dispatch families.
     pub(super) fn method_receiver_at(&self, call: NodeId) -> Option<(TypeId, MemberKey)> {
-        let member = self.call_site(call)?.member(self)?;
+        let member = self.call_site(call)?.method_member(self)?;
         let receiver = member.receiver;
         let key = self.access_key(member.access, "")?;
         let effective = self
@@ -1113,7 +1113,10 @@ impl FuncBuilder<'_> {
         {
             return None;
         }
-        let access = site.map_or(node, |site| site.callee);
+        let access = match site {
+            Some(site) => site.method_member(self)?.access,
+            None => node,
+        };
         let (receiver, key) = self.member_access_key(access)?;
         let ty = *self.snapshot.node_types.get(&receiver)?;
         if !self.a_type_parameter_a_copy_binds(ty) {

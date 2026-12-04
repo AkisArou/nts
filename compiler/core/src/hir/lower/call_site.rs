@@ -25,6 +25,16 @@ impl CallSite {
         probe.member_reference(probe.through_assertions(self.callee))
     }
 
+    pub(super) fn method_member(self, probe: &FuncBuilder) -> Option<MemberReference> {
+        let member = self.member(probe)?;
+        // A wrapper that ends an optional chain leaves its absent value for
+        // the invocation to consume. A call inside the chain would skip it.
+        let chain_boundary = member.access != self.callee
+            && probe.ends_an_optional_chain(member.access)
+            && !probe.ends_an_optional_chain(self.callee);
+        (!chain_boundary).then_some(member)
+    }
+
     pub(super) fn arguments(self, probe: &FuncBuilder) -> Vec<NodeId> {
         if let Some(template) = self.template {
             // The template object is the first argument. Each substitution is

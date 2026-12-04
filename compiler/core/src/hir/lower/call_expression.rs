@@ -249,18 +249,18 @@ impl FuncBuilder<'_> {
             .call_site(id)
             .ok_or_else(|| self.unsupported(id, "a call with no callee"))?;
         let callee = site.callee;
-        self.check_value_identity(callee)?;
+        let member = site.member(self);
+        self.check_value_identity(member.map_or(callee, |member| member.access))?;
         // A namespace export may hold a closure. Its value read already
         // evaluates the qualification, so only a direct call does it here.
         if !self.computed_namespace_callee(callee) {
             self.check_class_binding(callee)?;
         }
-        if self.ambient_in_member_key(callee)
-            && site
-                .member(self)
-                .is_some_and(|member| self.builtin_global_reference(member.receiver).is_some())
+        if let Some(member) = member
+            && self.ambient_in_member_key(member.access)
+            && self.builtin_global_reference(member.receiver).is_some()
         {
-            self.evaluate_selected_member_key(callee)?;
+            self.evaluate_selected_member_key(member.access)?;
         }
         // `import(...)`: a call whose callee is the keyword, which nothing below
         // can name -- it read as "a computed callee", which is what 624 of the
@@ -441,11 +441,15 @@ impl FuncBuilder<'_> {
         // before the dot is a namespace, which has no value to be a receiver,
         // so this is a call to the function, as `Parse(x)` would be.
         let in_namespace = self.namespace_invocation(site);
-        if !in_namespace && self.names_a_property(callee_node) {
-            return self.lower_method_call(id, callee_node, &arguments);
-        }
-        if !in_namespace && site.member(self).is_some_and(|member| member.indexed) {
-            return self.lower_closure_call(id, callee_node, &arguments);
+        if !in_namespace {
+            if let Some(member) = site.method_member(self)
+                && self.names_a_property(member.access)
+            {
+                return self.lower_method_call(id, member, &arguments);
+            }
+            if site.member(self).is_some_and(|member| member.indexed) {
+                return self.lower_closure_call(id, callee_node, &arguments);
+            }
         }
 
         // `f(x)` where `f` is a parameter, a local, or `pick(1)(x)` where it is
