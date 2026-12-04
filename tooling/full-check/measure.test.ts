@@ -87,6 +87,11 @@ test("measurement adoption requires the exact request and a complete matching ve
   assert.equal(measurementResult(active, units, now)?.verdict, "held");
   writeOutcome(job.outcome, { status: 0, request, measurement: interrupted });
   assert.deepEqual(measurementResult(active, units, now), interrupted);
+  const reportFailure = { ...measurement, verdict: "held", reason: "the run was interrupted: gate report: could not write summary.tsv: ENOSPC" } as const;
+  writeOutcome(job.outcome, { status: 0, request, measurement: { ...reportFailure, verdict: "green" } });
+  assert.deepEqual(measurementResult(active, units, now)?.steps, { tests: "HELD" });
+  writeOutcome(job.outcome, { status: 0, request, measurement: reportFailure });
+  assert.deepEqual(measurementResult(active, units, now), reportFailure);
   runMeasurementJob(active, request.controller, gate);
   assert.deepEqual(measurementResult(active, units, now), measurement);
 });
@@ -425,9 +430,10 @@ function observedGate(t:TestContext,parentSlice?:string, configuration:{bench?:b
     assert.equal(request.command.at(-1),at);
     const outcome=variants.get(at)?.run?.(request,options.env!,args)??0;
     const completed=typeof outcome==="number"?spawnResult(outcome):outcome;
-    if(completed.status!==null&&completed.status!==124&&completed.signal===null){
+    const report=join(request.run,"summary.json");
+    if(completed.status!==null&&completed.status!==124&&completed.signal===null&&!existsSync(report)){
       const selected=request.owned.NTS_GATE_STEPS?.split(" ")??[];
-      writeFileSync(join(request.run,"summary.json"),JSON.stringify({
+      writeFileSync(report,JSON.stringify({
         identities:{commit:at},environment:{canonical:true},executed:selected,
         steps:selected.map(name=>({name,verdict:completed.status===0?"PASS":"FAIL"})),
       }));
@@ -717,6 +723,23 @@ test("a mixed probe uses the controller gate for counts and the candidate gate f
   for (const call of launches) assert.ok(existsSync(join(call.request!.run, "summary.json")));
 });
 
+test("a mixed probe retains the candidate report hold beside its count rows", t => {
+  const f = observedGate(t);
+  const interrupted = "gate report: could not write summary.tsv: ENOSPC: no space left on device";
+  const { commit } = f.add("99.1.0", { run: request => {
+    if (request.owned.NTS_GATE_STEPS !== "tooling") return 0;
+    writeFileSync(join(request.run, "summary.json"), JSON.stringify({ verdict: "red", interrupted,
+      identities: { commit }, environment: { canonical: true }, steps: [{ name: "tooling", verdict: "PASS" }] }));
+    return 1;
+  } });
+  const controller = f.add("99.1.0").commit;
+  const result = f.gate.run(commit, ["tooling", "native-counts"], "core-probe", undefined,
+    { countController: controller, countBase: "/store/base", countSnapshot: "b".repeat(64) });
+  const candidate = f.launches.find(call => call.kind === "run" && call.request?.owned.NTS_GATE_STEPS === "tooling")!.request!;
+  assert.deepEqual(result, { commit, run: candidate.run, verdict: "held", reason: `the run was interrupted: ${interrupted}`,
+    steps: { tooling: "PASS", "native-counts": "PASS" }, reasons: {} });
+});
+
 test('the real pinned wrapper preserves the tree lock across candidate environment creation and consumes its handoff',t=>{
   const repo=scratchRepo(t,"full-check-pinned-handoff"),run=join(repo.env.HOME!,".cache/run");
   const tree=join(repo.dir,"gate-tree"),target=join(repo.dir,"target"),lockFile=tree+".lock";
@@ -864,6 +887,16 @@ test('ordinary numeric 130 and 143 exits leave step adjudication to the summary'
   const {root}=observeFilesystem(t);
   const run=summary(root,{identities:{commit:COMMIT},environment:{canonical:true},steps:[{name:"tests",verdict:"FAIL"}]});
   for(const status of [130,143])assert.equal(readMeasuredRun(run,COMMIT,["tests"],{status,signal:null}).verdict,"red");
+});
+
+test("a required gate report write holds the full check with its measured passing row", t => {
+  const { root } = observeFilesystem(t);
+  const interrupted = "gate report: could not write summary.tsv: ENOSPC: no space left on device";
+  const run = summary(root, { verdict: "red", interrupted, identities: { commit: COMMIT }, environment: { canonical: true },
+    steps: [{ name: "rustfmt", verdict: "PASS" }] });
+  assert.deepEqual(readMeasuredRun(run, COMMIT, ["rustfmt"], { status: 1, signal: null }), {
+    commit: COMMIT, run, verdict: "held", reason: `the run was interrupted: ${interrupted}`, steps: { rustfmt: "PASS" }, reasons: {},
+  });
 });
 
 test('a pinned measurement that reaches its run bound without a hold receipt is held',t=>{

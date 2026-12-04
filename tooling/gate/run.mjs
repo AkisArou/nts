@@ -115,7 +115,7 @@ import {spawn, spawnSync} from "node:child_process";
 import {createHash, randomUUID} from "node:crypto";
 import {
   appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync,
-  readFileSync, rmSync, symlinkSync, writeFileSync,
+  readFileSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import {homedir} from "node:os";
 import {dirname, join, resolve, relative, isAbsolute, sep} from "node:path";
@@ -418,6 +418,8 @@ const results = new Map(); // name -> { verdict, reason, ... }
 const running = new Map(); // name -> { child, slots, started, rider, elastic }
 /** @type {string|null} */
 let interrupted = null;
+/** @type {string|undefined} */
+let failFastStep;
 let stopping = false;
 const startupAbort = new AbortController();
 let preparing = true; // the run's scopes, its memory and its capture, before any step
@@ -1540,6 +1542,7 @@ function start(step, slots, rider = false) {
     report(step.name);
     if (step.name === "build" && results.get("build").verdict === "PASS") identify();
     if (results.get(step.name).verdict === "FAIL" && FAIL_FAST && !stopping) {
+      failFastStep = step.name;
       stop(FAIL_FAST_STOP);
     }
     if (!stopping) schedule();
@@ -1689,7 +1692,6 @@ async function writeSummary() {
     if (r.verdict === "SKIPPED" && skipPolicy(name, r.reason)) { r.accepted = true; continue; }
     red.push(name);
   }
-  const green = runIsGreen();
   const oracleSetup=terminalOracleSetup??null;
   const temporary = temporaryDisposition ?? {path:env.TMPDIR,state:"kept: temporary lifetime did not close"};
   process.stderr.write(`gate tmp: ${temporary.state}: ${temporary.path}\n`);
@@ -1700,6 +1702,85 @@ async function writeSummary() {
     if(phases)results.get(name).phases=phases;
   }
 
+  /** @type {string|null} */
+  let reportFailure = null;
+  /**
+   * Report a required write as a run failure. Keep the step verdicts they
+   * earned, and write whatever evidence is still possible.
+   * @param {string} operation
+   * @param {()=>void} write
+   */
+  const writeReport = (operation, write) => {
+    try { write(); return true; }
+    catch (error) {
+      if (isCommandExit(error)) throw error;
+      const reason = `gate report: could not ${operation}: ${errorText(error)}`;
+      reportFailure ??= reason;
+      // Older summary readers use interrupted when there is no other stop.
+      interrupted ??= reason;
+      process.stderr.write(reason + "\n");
+      return false;
+    }
+  };
+  if (RECORD_TIMES) writeReport(`record times in ${TIMES_FILE}`, recordTimes);
+  try { recordRunHistory(); }
+  catch (error) {
+    if (isCommandExit(error)) throw error;
+    process.stderr.write(`scheduling history unavailable: ${errorText(error)}\n`);
+  }
+  writeReport("write summary.tsv", () => writeFileSync(
+    join(RUN_DIR, "summary.tsv"),
+    ["step\tverdict\twall_s\tcpu_s\tslots\treason"]
+      .concat(plan.map((n) => { const r = results.get(n); return [n, r.verdict, r.wall?.toFixed(1) ?? "", r.cpu?.toFixed(1) ?? "", r.slots ?? "", r.reason ?? ""].join("\t"); }))
+      .join("\n") + "\n",
+  ));
+  const summary = {
+    schema: 1,
+    diagnostics:diagnostics?.report()??{version:1,state:"incomplete",error:diagnosticsFailure??"host observations did not start"},
+    cpu_measure:STEP_CPU_MEASURE,
+    environment: normalized.report,
+    temporary,
+    oracle_setup: oracleSetup,
+    fail_fast: FAIL_FAST,
+    ...(failFastStep === undefined ? {} : { fail_fast_step: failFastStep }),
+    scope_execution: true,
+    scope_cleanup: scopeCleanup,
+    scope_root: scopes ? { slice: scopes.slice, group: scopes.group } : null,
+    started: new Date(startedAt).toISOString(),
+    wall_s: wall,
+    root: ROOT,
+    // What the steps wrote inside the tree that no single step is proved to
+    // have written, and how long each listing took (tree-writes.ts).
+    tree_writes: treeAudit ? { excluded: treeAudit.excluded, shared: treeAudit.shared, known: treeAudit.known, failure: treeAudit.failure ?? null, walks_ms: treeAudit.walksMs, walks: treeAudit.walks } : null,
+    identities,
+    budget: { slots: SLOTS, frontends: FRONTENDS },
+    // The run's memory: its rank, its registration in the machine's line,
+    // the most it held, how long its step starts waited in the line, and the
+    // steps with no measured peak in this target's history.
+    memory: { priority: PRIORITY, job: runJob?.id ?? LAUNCHER_JOB ?? null, capacity_bytes: capacity, ...memoryRecord,
+      history: HISTORY_FILE, unmeasured: unmeasured() },
+    requested: plan,
+    accept_skip: [...ACCEPT_SKIP],
+    steps: plan.map((name) => ({ name, ...results.get(name) })),
+    slower: slow,
+    case_costs: costsSummary,
+    oracle_calls: dependencyCalls(null, running.size === 0 && results.size === plan.length),
+    oracle_owners: terminalOwnerCalls ?? ownerCalls(undefined, running.size === 0 && results.size === plan.length),
+  };
+  const publishSummary = () => writeReport("write summary.json", () => writeFileSync(
+    join(RUN_DIR, "summary.json"), JSON.stringify({ ...summary, verdict: runIsGreen() ? "green" : "red", interrupted,
+      ...(reportFailure === null ? {} : { report_failure: reportFailure }) }, null, 2) + "\n",
+  ));
+  if (publishSummary() && !writeReport("update the latest run link", () => {
+    const latest = join(dirname(RUN_DIR), "latest");
+    // Runs can share this parent. Replacing the link in one rename keeps
+    // another publisher from turning a successful report into EEXIST.
+    const pending = latest + "." + randomUUID();
+    symlinkSync(RUN_DIR, pending);
+    try { renameSync(pending, latest); }
+    finally { rmSync(pending, { force: true }); }
+  })) publishSummary();
+  const green = runIsGreen();
   const lines = [];
   lines.push("");
   lines.push(color(1, "gate summary") + `  ${identities.commit ?? "?"}${identities.dirty ? ` +${identities.dirty} uncommitted` : ""}  nts ${identities.nts?.sha256?.slice(0, 12) ?? "missing"}`);
@@ -1727,58 +1808,14 @@ async function writeSummary() {
   }
   for (const line of treeAudit ? knownWriteLines(treeAudit) : []) lines.push(color(33, line));
   for (const line of treeAudit ? sharedWriteLines(treeAudit) : []) lines.push(color(31, line));
+  if (interrupted) lines.push(`  gate interrupted: ${interrupted}`);
   lines.push(green ? `\n${color(32, "green")}` : `\n${color(31, "red")}`);
-  process.stdout.write(lines.join("\n") + "\n");
 
-  const summary = {
-    schema: 1,
-    diagnostics:diagnostics?.report()??{version:1,state:"incomplete",error:diagnosticsFailure??"host observations did not start"},
-    cpu_measure:STEP_CPU_MEASURE,
-    environment: normalized.report,
-    temporary,
-    oracle_setup: oracleSetup,
-    verdict: green ? "green" : "red",
-    fail_fast: FAIL_FAST,
-    interrupted,
-    scope_execution: true,
-    scope_cleanup: scopeCleanup,
-    scope_root: scopes ? { slice: scopes.slice, group: scopes.group } : null,
-    started: new Date(startedAt).toISOString(),
-    wall_s: wall,
-    root: ROOT,
-    // What the steps wrote inside the tree that no single step is proved to
-    // have written, and how long each listing took (tree-writes.ts).
-    tree_writes: treeAudit ? { excluded: treeAudit.excluded, shared: treeAudit.shared, known: treeAudit.known, failure: treeAudit.failure ?? null, walks_ms: treeAudit.walksMs, walks: treeAudit.walks } : null,
-    identities,
-    budget: { slots: SLOTS, frontends: FRONTENDS },
-    // The run's memory: its rank, its registration in the machine's line,
-    // the most it held, how long its step starts waited in the line, and the
-    // steps with no measured peak in this target's history.
-    memory: { priority: PRIORITY, job: runJob?.id ?? LAUNCHER_JOB ?? null, capacity_bytes: capacity, ...memoryRecord,
-      history: HISTORY_FILE, unmeasured: unmeasured() },
-    requested: plan,
-    accept_skip: [...ACCEPT_SKIP],
-    steps: plan.map((name) => ({ name, ...results.get(name) })),
-    slower: slow,
-    case_costs: costsSummary,
-    oracle_calls: dependencyCalls(null, running.size === 0 && results.size === plan.length),
-    oracle_owners: terminalOwnerCalls ?? ownerCalls(undefined, running.size === 0 && results.size === plan.length),
-  };
-  try {
-    writeFileSync(join(RUN_DIR, "summary.json"), JSON.stringify(summary, null, 2) + "\n");
-    writeFileSync(
-      join(RUN_DIR, "summary.tsv"),
-      ["step\tverdict\twall_s\tcpu_s\tslots\treason"]
-        .concat(plan.map((n) => { const r = results.get(n); return [n, r.verdict, r.wall?.toFixed(1) ?? "", r.cpu?.toFixed(1) ?? "", r.slots ?? "", r.reason ?? ""].join("\t"); }))
-        .join("\n") + "\n",
-    );
-    const latest = join(dirname(RUN_DIR), "latest");
-    rmSync(latest, { force: true });
-    symlinkSync(RUN_DIR, latest);
-  } catch (e) {if(isCommandExit(e))throw e;
-    process.stderr.write(`could not write the summary files: ${e.message}\n`);
-  }
-  if (RECORD_TIMES) recordTimes();
+  process.exitCode = interrupted && interrupted.startsWith("signal") ? 130 : green ? 0 : 1;
+  return lines.join("\n") + "\n";
+}
+
+function recordRunHistory() {
   const rust = results.get("tests");
   // A tests step whose slice departed with the run was not measured to its end.
   const rustMeasured = !rust?.scope?.departed;
@@ -1804,7 +1841,6 @@ async function writeSummary() {
     }),rustTests:rustMeasured&&(rust?.verdict==='PASS'||rust?.verdict==='FAIL')?rust.test_units?.observed:undefined, rustTestCharge }, CPU_HISTORY);
     if (warning) process.stderr.write(`scheduling history unavailable: ${warning}\n`);
   }
-  process.exitCode = interrupted && interrupted.startsWith("signal") ? 130 : green ? 0 : 1;
 }
 
 function recordTimes() {
@@ -1897,7 +1933,9 @@ takeTreeLock();
 registerCommandCloser('gate run report '+RUN_DIR,{
   close:async({failures})=>{
     if(failures.length)scopeCleanup={state:'error',reason:failures.join('; ')};
-    try{await writeSummary();}finally{releaseTreeLock();}
+    let report;
+    try{report=await writeSummary();}finally{releaseTreeLock();}
+    process.stdout.write(report);
   },
 });
 registerCommandCloser('gate run resources '+RUN_DIR,{

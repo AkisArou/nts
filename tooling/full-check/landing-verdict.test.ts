@@ -1,6 +1,6 @@
 import {GNU_CPU_MEASURE,STEP_CPU_MEASURE} from '../gate/step-time.ts';
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { testScratch } from "../gate/test-scratch.ts";
@@ -9,7 +9,7 @@ import { recordLandingFixture } from "../landing/verdict-fixture.ts";
 import { verdictPath } from "../landing/verdict.ts";
 import { listedIn } from "../records/pending.ts";
 import { measureWithLanding } from "./landing-verdict.ts";
-import { fullCheckBound, readSummary, verdictOf, type Measurement } from "./measure.ts";
+import { fullCheckBound, readMeasuredRun, readSummary, verdictOf, type Measurement } from "./measure.ts";
 
 const commit = "a".repeat(40), tree = "b".repeat(40);
 
@@ -80,6 +80,24 @@ test("a fresh deferred failure remains the commit's failure beside reused passes
   assert.equal(result.steps.tests, "PASS");
   assert.equal(result.steps.examples, "FAIL");
   assert.equal(result.reasons.examples, "fixture failure");
+});
+
+test("a fresh gate report failure holds the core beside reused passes", t => {
+  const f = fixture(t);
+  recordLandingFixture(f.home, commit, tree, ["rustfmt"]);
+  const interrupted = "gate report: could not write summary.tsv: ENOSPC: no space left on device";
+  const result = measureWithLanding({ ...f.options, requested: ["rustfmt", "examples"], measure(steps) {
+    const { run } = f.options.measure(steps);
+    const file = join(run, "summary.json");
+    const summary = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...summary, verdict: "red", interrupted }));
+    return readMeasuredRun(run, commit, steps, { status: 1, signal: null });
+  } });
+  const reason = `the run was interrupted: ${interrupted}`;
+  assert.deepEqual(result, { commit, run: result.run, verdict: "held", reason,
+    steps: { examples: "PASS", rustfmt: "PASS" }, reasons: {}, reused: ["rustfmt"] });
+  assert.deepEqual(readSummary(result.run, commit, ["examples"]), { reason, steps: { examples: "PASS" }, reasons: {} });
+  assert.equal(existsSync(join(result.run, "landing-verdict.json")), false);
 });
 
 test("an entirely covered probe produces its own complete summary without invoking an empty runner", t => {

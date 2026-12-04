@@ -19,7 +19,7 @@ import { historyFile } from "../gate/step-scheduling.ts";
 import {nodePin} from "../bootstrap/node.ts";
 import {hostTool, nodeToolchain} from "../gate/toolchain.ts";
 import {candidateCommand} from '../landing/candidate-environment.ts';
-import {launcherEnvironment} from '../landing/run.ts';
+import {gateInterruption, launcherEnvironment} from '../landing/run.ts';
 import {GateResource} from '../gate/gate-resource.ts';
 import {retainTarget} from '../gate/incremental-retention.ts';
 import {fullOwned} from '../census/full-plan.ts';
@@ -84,6 +84,7 @@ export function candidateDiskCapacity(owned: Readonly<Record<string, string>> | 
 export type StepResult = "PASS" | "FAIL" | "HELD";
 
 type StepVerdict = "green" | "red" | "held";
+type MeasuredVerdict = { verdict: StepVerdict; reason?: string };
 
 export type Measurement = {
   commit: string;
@@ -93,15 +94,24 @@ export type Measurement = {
   reused?: string[];
   /** Complete canonical failure details, absent when unavailable. */
   failures?: Record<string, string[]>;
-} & ({ verdict: StepVerdict; reason?: never } | { verdict: "interrupted"; reason: string });
+} & (MeasuredVerdict | { verdict: "interrupted"; reason: string });
 
 export function verdictOf(steps: Record<string, StepResult>): StepVerdict {
   const values = Object.values(steps);
   return values.includes("FAIL") ? "red" : values.every(v => v === "PASS") ? "green" : "held";
 }
 
+/** A run-level hold leaves each measured step's verdict intact. */
+function measuredVerdict(steps: Record<string, StepResult>, reason?: string): MeasuredVerdict {
+  return reason ? { verdict: "held", reason } : { verdict: verdictOf(steps) };
+}
+
 type Summary = {
   verdict?: string;
+  interrupted?: unknown;
+  fail_fast?: boolean;
+  fail_fast_step?: unknown;
+  report_failure?: unknown;
   wall_s?: number;
   identities?: { commit?: string };
   environment?: { canonical?: boolean };
@@ -241,7 +251,7 @@ function readMeasurementHold(run: string, read: RunText): string | null {
 }
 
 /** What a run's summary says of each requested step; anything it cannot vouch for is held. */
-export function readSummary(run: string, commit: string, requested: readonly string[], unrun: UnrunPolicy = PLATFORMS_UNRUN_OK, read: RunText = runText): Pick<Measurement, "steps" | "reasons" | "failures"> {
+export function readSummary(run: string, commit: string, requested: readonly string[], unrun: UnrunPolicy = PLATFORMS_UNRUN_OK, read: RunText = runText): Pick<Measurement, "steps" | "reasons" | "failures"> & { reason?: string } {
   const steps: Record<string, StepResult> = {}, reasons: Record<string, string> = {};
   const hold = (why: string) => { for (const name of requested) { steps[name] = "HELD"; reasons[name] = why; } return { steps, reasons }; };
   const held = readMeasurementHold(run, read);
@@ -275,7 +285,9 @@ export function readSummary(run: string, commit: string, requested: readonly str
     }
   }
   const failures = readFailureIdentities(run, requested.filter(name => steps[name] === "FAIL"), read);
-  return { steps, reasons, ...(Object.keys(failures).length ? { failures } : {}) };
+  const interruption = gateInterruption(summary);
+  return { steps, reasons, ...(Object.keys(failures).length ? { failures } : {}),
+    ...(interruption.state === "held" || interruption.state === "report-failure" ? { reason: interruption.reason } : {}) };
 }
 
 /** The supervisor's terminal result takes precedence over any partial gate summary. */
@@ -291,8 +303,8 @@ export function readMeasuredRun(run: string, commit: string, steps: readonly str
   if (interruption !== null || result.status === MEASUREMENT_INTERRUPTED_STATUS)
     return interruptedMeasurement(commit, run, interruption || "the measurement ended before its interruption cause could be recorded");
   if (result.signal) return interruptedMeasurement(commit, run, `measurement command ended by signal ${result.signal}`);
-  const read = readSummary(run, commit, steps);
-  return { commit, run, ...read, verdict: verdictOf(read.steps) };
+  const { reason, ...read } = readSummary(run, commit, steps);
+  return { commit, run, ...read, ...measuredVerdict(read.steps, reason) };
 }
 
 /** A mixed probe keeps the candidate's step receipts beside the count
@@ -302,7 +314,12 @@ function combineProbe(candidate: Measurement, counts: Measurement, requested: re
   if (counts.verdict === "interrupted") return counts;
   const steps = { ...candidate.steps, ...counts.steps };
   const reasons = { ...candidate.reasons, ...counts.reasons };
-  const verdict = verdictOf(steps);
+  const outcome = measuredVerdict(steps, candidate.reason ?? counts.reason);
+  const failures = { ...readFailureIdentities(candidate.run, Object.keys(candidate.steps).filter(step => steps[step] === "FAIL")),
+    ...candidate.failures, ...counts.failures };
+  const result = { commit: counts.commit, ...outcome, steps, reasons, ...(candidate.reused ? { reused: candidate.reused } : {}),
+    ...(Object.keys(failures).length ? { failures } : {}) };
+  if (outcome.reason) return { ...result, run: candidate.reason ? candidate.run : counts.run };
   const summaryOf = (run: string): Summary => {
     try { return JSON.parse(readFileSync(join(run, "summary.json"), "utf8")) as Summary; }
     catch { return {}; }
@@ -310,8 +327,6 @@ function combineProbe(candidate: Measurement, counts: Measurement, requested: re
   const sources = [candidate, counts].map(measurement => ({ measurement, summary: summaryOf(measurement.run) }));
   const rows = new Map(sources.flatMap(({ measurement, summary }) =>
     (summary.steps ?? []).map(row => [row.name, { ...row, origin: row.origin ?? { run: measurement.run } }] as const)));
-  const failures = { ...readFailureIdentities(candidate.run, Object.keys(candidate.steps).filter(step => steps[step] === "FAIL")),
-    ...candidate.failures, ...counts.failures };
   const run = join(counts.run, "combined");
   mkdirSync(run, { recursive: true });
   for (const { measurement } of sources) {
@@ -324,13 +339,12 @@ function combineProbe(candidate: Measurement, counts: Measurement, requested: re
   writeFileSync(join(run, "summary.json"), JSON.stringify({
     identities: sources[1]!.summary.identities ?? { commit: counts.commit },
     environment: { canonical: sources.every(({ summary }) => summary.environment?.canonical === true) },
-    verdict, requested, executed: sources.flatMap(({ summary }) => summary.executed ?? []),
+    verdict: outcome.verdict, requested, executed: sources.flatMap(({ summary }) => summary.executed ?? []),
     wall_s: sources.reduce((sum, { summary }) => sum + (summary.wall_s ?? 0), 0),
     steps: requested.map(name => steps[name] === "HELD" || !rows.has(name)
       ? { name, verdict: steps[name] === "HELD" ? "NOT RUN" : steps[name], reason: reasons[name] } : rows.get(name)),
   }, null, 2) + "\n");
-  return { commit: counts.commit, run, verdict, steps, reasons, ...(candidate.reused ? { reused: candidate.reused } : {}),
-    ...(Object.keys(failures).length ? { failures } : {}) };
+  return { ...result, run };
 }
 
 export type Gate = {
@@ -472,8 +486,9 @@ export function measurementResult(active: MeasurementJob, units: Units, now: Dat
   }
   const matches = m.verdict === "interrupted" ? typeof m.reason === "string" && !!m.reason.trim()
       && !Object.keys(m.steps).length && !Object.keys(m.reasons).length && m.reused === undefined && m.failures === undefined
-      : m.reason === undefined && Object.keys(m.steps).length === request.steps.length
-        && request.steps.every(step => ["PASS", "FAIL", "HELD"].includes(m.steps[step]!)) && m.verdict === verdictOf(m.steps);
+      : (m.reason === undefined || typeof m.reason === "string" && !!m.reason.trim())
+        && Object.keys(m.steps).length === request.steps.length
+        && request.steps.every(step => ["PASS", "FAIL", "HELD"].includes(m.steps[step]!)) && m.verdict === measuredVerdict(m.steps, m.reason).verdict;
   if (!matches) return incomplete();
   if (Object.values(m.reasons).some(reason => typeof reason !== "string")) return malformed("measurement.reasons must contain string reasons");
   if (m.reused !== undefined && (!strings(m.reused) || m.reused.some(step => m.steps[step] !== "PASS"))) {
@@ -821,7 +836,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
         if (ran.verdict !== "interrupted" && inventory?.unavailableRevert && ran.steps["gate-inputs"] === "FAIL") {
           ran.steps["gate-inputs"] = "HELD";
           ran.reasons["gate-inputs"] = inventory.unavailableRevert;
-          ran.verdict = verdictOf(ran.steps);
+          if (!ran.reason) ran.verdict = verdictOf(ran.steps);
         }
         return ran;
       };

@@ -141,7 +141,9 @@ throw Error('fixture exited before its caller was killed: '+ran.status+' '+ran.s
     assert.ok(active.split('\n').includes(ranked?'Slice=nts-ragentjob.slice':'Slice=app.slice'),active);
     const killed=ctl('kill','--kill-whom=main','--signal=SIGKILL',owner);
     assert.equal(killed.status,0,killed.stderr);
-    assert.notEqual((await run.ended).status,0);
+    const ended=await run.ended;
+    assert.notEqual(ended.status,0);
+    assert.deepEqual(ended.terminal?.service,{result:'signal',code:2,status:9});
     assert.ok(active.split('\n').includes('BindsTo='+owner),active);
     assert.ok(active.split('\n').find(line=>line.startsWith('After='))?.slice(6).split(' ').includes(owner),active);
     await waitFor(member+' to unload with its caller',()=>{

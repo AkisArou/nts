@@ -596,8 +596,12 @@ async function finishSteps(options: RunOptions, effects: LandingRunEffects, node
     options.signal?.throwIfAborted();
     const dir = attempt === 1 ? options.run : join(options.run, `attempt-${attempt}`);
     const measured = await runSteps(options, effects, node, launcher, { ...owned, NTS_GATE_RUN_DIR: dir, NTS_GATE_STEPS: pending.join(" ") }, dir, pending);
-    if ("held" in measured) { for (const step of pending) rows.set(step, { name: step, verdict: "NOT RUN", reason: measured.held }); results.push(...rest.map(step => rows.get(step)!)); return finish("held", measured.held); }
-    for (const row of measured.rows) rows.set(row.name, { ...row, ...(attempt > 1 ? { attempt } : {}) });
+    for (const row of measured.rows ?? []) rows.set(row.name, { ...row, ...(attempt > 1 ? { attempt } : {}) });
+    if ("held" in measured) {
+      if (!measured.rows) for (const step of pending) rows.set(step, { name: step, verdict: "NOT RUN", reason: measured.held });
+      results.push(...rest.map(step => rows.get(step)!));
+      return finish("held", measured.held);
+    }
     // The first disk-full runs again once; a second is held by name, or takes its real verdict.
     for (const row of measured.rows) if (row.instrument?.kind === "disk-full" && diskFull.has(row.name)) rows.set(row.name, { ...rows.get(row.name)!, ...secondDiskFull(row) });
     // The second user-manager result: held by name, never retried again.
@@ -734,19 +738,25 @@ async function buildCompilerAdmitted(options: RunOptions, effects: LandingRunEff
  * verdict: a step ran to its end and FAILed (a step the stop killed is NOT
  * RUN, never FAIL). Any other interruption -- a signal, which a withdrawal
  * delivers, or a later signal during fail-fast's drain, which replaces its
- * reason -- holds the run, whatever FAILed before it.
+ * reason -- holds the run, whatever FAILed before it. A required report
+ * failure holds independently of the stop and keeps its cancellation evidence.
  */
-export function gateInterruption(summary: Pick<Summary, "interrupted" | "fail_fast" | "steps">): { state: "none" } | { state: "fail-fast"; first: string } | { state: "held"; reason: string } {
+export function gateInterruption(summary: Pick<Summary, "interrupted" | "fail_fast" | "fail_fast_step" | "report_failure"> & { steps?: readonly { name: string; verdict: string }[] }):
+  { state: "none" } | { state: "fail-fast"; first?: string } | { state: "held"; reason: string } | { state: "report-failure"; reason: string; first?: string } {
+  const failFast = summary.fail_fast === true && summary.interrupted === FAIL_FAST_STOP;
+  const failed = failFast ? summary.steps?.filter(row => row.verdict === "FAIL") ?? [] : [];
+  // Older summaries prove the trigger only if a single step failed.
+  const first = summary.fail_fast_step === undefined && failed.length === 1 ? failed[0]!.name
+    : failed.find(row => row.name === summary.fail_fast_step)?.name;
+  const attribution = first ? { first } : {};
+  if (summary.report_failure != null) return { state: "report-failure", reason: cancelReason(summary.report_failure), ...attribution };
   if (summary.interrupted == null) return { state: "none" };
-  if (summary.fail_fast === true && summary.interrupted === FAIL_FAST_STOP) {
-    const first = summary.steps?.find(row => row.verdict === "FAIL");
-    return first ? { state: "fail-fast", first: first.name } : { state: "held", reason: "the run was stopped by fail-fast with no step FAIL" };
-  }
+  if (failFast) return failed.length ? { state: "fail-fast", ...attribution } : { state: "held", reason: "the run was stopped by fail-fast with no step FAIL" };
   return { state: "held", reason: `the run was interrupted: ${cancelReason(summary.interrupted)}` };
 }
 
 type Summary = { identities?: { commit?: string | null; nts?: { sha256?: string | null }; nts_suite?: { sha256?: string | null } };
-  interrupted?: unknown; fail_fast?: boolean; environment?: { canonical?: boolean }; steps?: StepResult[];scope_cleanup?:{state:string};diagnostics?:{state:string} };
+  interrupted?: unknown; fail_fast?: boolean; fail_fast_step?: unknown; report_failure?: unknown; environment?: { canonical?: boolean }; steps?: StepResult[];scope_cleanup?:{state:string};diagnostics?:{state:string} };
 
 type ArchivedTests = StepResult & {
   exit?: unknown; signal?: unknown; slots?: number;
@@ -817,7 +827,7 @@ export function rustTestChargeReceipts(runs: string, answers: readonly Result[],
   return charges;
 }
 
-async function runSteps(options: RunOptions, effects: LandingRunEffects, node: string, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, dir: string, steps: readonly string[]): Promise<{ rows: StepResult[] } | { held: string }> {
+async function runSteps(options: RunOptions, effects: LandingRunEffects, node: string, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, dir: string, steps: readonly string[]): Promise<{ rows: StepResult[] } | { held: string; rows?: StepResult[] }> {
   const {mkdirSync,writeFileSync,readFileSync}=effects.files;
   mkdirSync(dir, { recursive: true });
   const launch = effects.command("sh", [join(options.tree, "tooling/gate/all.sh")], { rank: runRank(options), env: launcher });
@@ -832,16 +842,17 @@ async function runSteps(options: RunOptions, effects: LandingRunEffects, node: s
   if (interruption.state === "held") return { held: interruption.reason };
   if (summary.environment?.canonical !== true) return { held: "the run's environment was not canonical" };
   const rows = summary.steps.filter(row => steps.includes(row.name));
-  if (interruption.state === "fail-fast") {
+  if (interruption.state === "fail-fast" || interruption.state === "report-failure") {
     const first = interruption.first;
     // Only the rows the stop ended: a row NOT RUN for its own cause before it (`needs <d>, which is ...`) keeps that cause.
-    for (const row of rows) if (row.verdict === "NOT RUN" && row.stopped === true) Object.assign(row, { cancelledBy: first, reason: `cancelled: ${first} FAIL` });
+    if (first) for (const row of rows) if (row.verdict === "NOT RUN" && row.stopped === true) Object.assign(row, { cancelledBy: first, reason: `cancelled: ${first} FAIL` });
   }
   for (const step of steps) if (!rows.some(row => row.name === step)) rows.push({ name: step, verdict: "NOT RUN", reason: "the runner did not report it" });
   const binaries = options.steps.includes('build')&&summary.identities?.nts ? {
     nts: summary.identities.nts.sha256 ?? null, "nts-suite": summary.identities.nts_suite?.sha256 ?? null,
   } : undefined;
-  return { rows: rows.map(row => ({ ...row, ...(row.log ? {} : { log: join(dir, `${row.name}.log`) }), ...(binaries ? { binaries } : {}) })) };
+  return { rows: rows.map(row => ({ ...row, ...(row.log ? {} : { log: join(dir, `${row.name}.log`) }), ...(binaries ? { binaries } : {}) })),
+    ...(interruption.state === "report-failure" ? { held: interruption.reason } : {}) };
 }
 
 /**

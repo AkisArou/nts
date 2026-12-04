@@ -149,6 +149,9 @@ test("only a runner stopped by its own fail-fast is a verdict; any other interru
   assert.deepEqual(gateInterruption({ fail_fast: true, interrupted: "signal SIGTERM", steps: failed }), { state: "held", reason: "the run was interrupted: signal SIGTERM" });
   assert.equal(gateInterruption({ fail_fast: false, interrupted: FAIL_FAST_STOP, steps: failed }).state, "held");
   assert.equal(gateInterruption({ fail_fast: true, interrupted: FAIL_FAST_STOP, steps: [{ name: "examples", verdict: "INSTRUMENT" }] }).state, "held");
+  const twoFailures = [...failed, { name: "build", verdict: "FAIL" }];
+  assert.deepEqual(gateInterruption({ fail_fast: true, interrupted: FAIL_FAST_STOP, steps: twoFailures }), { state: "fail-fast" });
+  assert.deepEqual(gateInterruption({ fail_fast: true, interrupted: FAIL_FAST_STOP, fail_fast_step: "build", steps: twoFailures }), { state: "fail-fast", first: "build" });
 });
 
 test("a cancel reason reads as words, never [object Object]", () => {
@@ -390,6 +393,26 @@ test("a fail-fast landing attributes stopped steps to the first failure and reta
   assert.equal(recorded.message, ran.message);
   assert.equal(recorded.steps.find((s: StepResult) => s.name === "examples").reason, "cancelled: outcomes FAIL");
   assert.doesNotMatch(saved, /\[object Object\]/);
+});
+
+test("a failed gate report holds a fail-fast landing and retains its step rows", async () => {
+  const f = observedRun(), runner = f.candidate.runner;
+  const reportFailure = "gate report: could not write summary.tsv: ENOSPC: no space left on device";
+  f.candidate.runner = request => runner(request, [
+    { name: "format", verdict: "FAIL", reason: "exit 1" },
+    { name: "rustfmt", verdict: "FAIL", reason: "exit 1" },
+    { name: "records", verdict: "NOT RUN", stopped: true },
+  ], { interrupted: FAIL_FAST_STOP, fail_fast: true, fail_fast_step: "rustfmt", report_failure: reportFailure });
+  const ran = await f.execute(["format", "rustfmt", "records"]);
+  assert.equal(ran.state, "held");
+  assert.equal(ran.message, reportFailure);
+  assert.deepEqual(ran.steps.map(({ name, verdict, reason, cancelledBy }) => [name, verdict, reason, cancelledBy]), [
+    ["format", "FAIL", "exit 1", undefined], ["rustfmt", "FAIL", "exit 1", undefined],
+    ["records", "NOT RUN", "cancelled: rustfmt FAIL", "rustfmt"],
+  ]);
+  const saved = JSON.parse(f.files.readFileSync(join(f.run, "landing.json"), "utf8"));
+  assert.deepEqual(saved.steps, ran.steps);
+  assert.equal(saved.message, reportFailure);
 });
 
 test("fail-fast relabels only the steps it stopped: a step NOT RUN for its own cause keeps that cause", async () => {

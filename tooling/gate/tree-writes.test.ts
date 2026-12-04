@@ -6,20 +6,28 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {lstatSync,mkdirSync,readFileSync,readdirSync,readlinkSync,rmSync,symlinkSync,utimesSync,writeFileSync,chmodSync} from 'node:fs';
 import {startTreeWalker} from './tree-walker.ts';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {KNOWN_WRITERS,TreeAuditError,TreeWriteAudit,coveredWrites,diffListings,knownPathPattern,knownWriteLines,listTree,sanctionedOutputs,sharedWriteLines,stepWriteReason,type KnownWriter,type TreeEntry,type TreeListing,type TreeWalkIo} from './tree-writes.ts';
-import {verdictOf} from '../full-check/measure.ts';
+import {readMeasuredRun,verdictOf} from '../full-check/measure.ts';
 import {gateInterruption} from '../landing/run.ts';
+import {FAIL_FAST_STOP} from './fail-fast.ts';
 import {instrumentPolicy} from './step-result.ts';
 import {gateEnvironment} from './canonical-environment.ts';
 import {gateFixtureMemory,writeGateFixtureScript} from './fixed-members-fixture.ts';
 import {copyModuleClosure,overrideStagedModule} from './module-closure-fixture.ts';
 import {scratchRepo} from '../landing/scratch-repo.ts';
 import {spawnTest} from './test-wait.ts';
-import {spawnTestUnit,testUserManager} from './test-unit.ts';
+import {spawnTestUnit} from './test-unit.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {testScratch} from './test-scratch.ts';
 import {generatedJavaScript} from './generated-javascript.ts';
+import {HostStateError} from './host-state.ts';
+import {hostObservations} from './host-observations.ts';
+import {OOM_SCORE,oomRank,RANK_SLICES} from './ranks.ts';
+import {requireOwnUnit,startBoundSlice} from './scopes/bound-slice.ts';
+import {ancestorOoms,killCause,memoryEvents,type KillCause} from './scopes/step-scope.ts';
+import {newToolingSlice,stopToolingSlice,toolingSlice,toolingSliceArgs} from './tooling-slice.ts';
+import {userManagerExit} from './user-manager.ts';
 
 const entry=(mtimeMs:number,kind:'file'|'directory'='file')=>({kind,size:1,mtimeNs:BigInt(mtimeMs)*1_000_000n,ctimeNs:BigInt(mtimeMs)*1_000_000n,ino:1n,birthNs:1n});
 
@@ -460,11 +468,43 @@ export class TreeWriteAudit extends Audit {
 }`));
 }
 
+function fixtureUnitOutput(unit:string,actual:ReturnType<typeof spawnTestUnit>,oom:()=>KillCause|null){
+  const output=actual.stdout+actual.stderr;
+  const service=actual.terminal?.service;
+  if(actual.status===0&&!service)return output;
+  const reason=service
+    ? `${service.result} (ExecMainCode=${service.code}, ExecMainStatus=${service.status})`
+    : userManagerExit(actual);
+  const evidence=`${output}\nfixture unit ${unit}: ${reason}\n`;
+  if(!service||(service.result==='exit-code'&&service.code===1))return evidence;
+  if(service.result!=='oom-kill')throw Error(evidence);
+  let cause:KillCause|null;
+  try{cause=oom();}
+  catch(error){throw Error(evidence+`fixture OOM evidence could not be read: ${String(error)}\n`,{cause:error});}
+  if(cause==='machine')throw new HostStateError('tooling-setup',evidence+'the machine OOM killer ended the fixture without a cgroup memory limit hit');
+  throw Error(evidence+(cause?`fixture killed at a cgroup memory limit (${cause})\n`:'fixture OOM kill has no matching cgroup event evidence\n'));
+}
+
+/** Give the runner the enclosing rank and retain its memory events after exit. */
+function runGateFixtureUnit(unit:string,args:string[],env:NodeJS.ProcessEnv){
+  const rank=oomRank('agent'),slice=newToolingSlice(true,env,rank);
+  const group=startBoundSlice(slice,requireOwnUnit(),{rank});
+  try{
+    const host=hostObservations({});
+    const before=ancestorOoms(host,group);
+    const actual=spawnTestUnit(['--quiet','--pipe','--wait','--collect','--unit='+unit,
+      ...toolingSliceArgs({...env,NTS_TOOLING_SLICE:slice},rank),
+      '-p','LimitCORE=0','-p','Nice=19','-p','CPUWeight=20',...args],{env});
+    const output=fixtureUnitOutput(unit,actual,()=>killCause(memoryEvents(group),before,ancestorOoms(host,group)));
+    return {status:actual.status,output,rank,slice};
+  }finally{stopToolingSlice(slice);}
+}
+
 /**
  * One gate run in its own unit, over a fixture all.sh whose steps all run
  * `body` (`step` is the step's name, `run` the run directory they share).
  */
-function gateRun(t:import('node:test').TestContext,name:string,body:string,{known=[],steps='rustfmt',before,slotHandoff}:{known?:readonly KnownWriter[];steps?:string;before?:(root:string)=>void;slotHandoff?:FirstDrain}={}){
+function gateRun(t:import('node:test').TestContext,name:string,body:string,{known=[],steps='rustfmt',before,slotHandoff,recordTimes=false,killAfterSummary=false,failFastReport=false}:{known?:readonly KnownWriter[];steps?:string;before?:(root:string)=>void;slotHandoff?:FirstDrain;recordTimes?:boolean;killAfterSummary?:boolean;failFastReport?:boolean}={}){
   const {dir:run,root}=scratchRepo(t,name),gate=join(root,'tooling/gate');
   const memory=gateFixtureMemory(join(run,'memory'),root);
   mkdirSync(gate,{recursive:true});
@@ -495,26 +535,114 @@ else
   exec ${quote(process.execPath)} ${quote(script)}
 fi
 `);
-  const base={...fixtureEnvironment(t),HOME:join(run,'home')};
+  const env=fixtureEnvironment(t),base={...env,HOME:join(run,'home')};
   const directory=join(base.HOME,'.cache/tree-writes');
+  if(failFastReport) stageRacingFailures(root,directory);
   if(slotHandoff) stageSlotHandoff(gate,directory,slotHandoff);
+  else if(recordTimes){
+    const baseline=join(run,'times.tsv');
+    writeFileSync(baseline,readFileSync(new URL('./times.tsv',import.meta.url)));
+    symlinkSync(baseline,join(gate,'times.tsv'));
+  }
   else symlinkSync(new URL('./times.tsv',import.meta.url).pathname,join(gate,'times.tsv'));
   const owned=slotHandoff?{NTS_GATE_SLOTS:'1'}:{};
-  const planned=gateEnvironment(base,{run:directory,oracleRoot:root,owned:{...owned,NTS_GATE_STEPS:steps,CARGO_TARGET_DIR:join(root,'target'),...memory}});
+  const parent=toolingSlice(env);
+  const planned=gateEnvironment(base,{run:directory,oracleRoot:root,owned:{...owned,
+    ...(recordTimes?{NTS_GATE_RECORD_TIMES:'1'}:{}),NTS_TOOLING_SLICE:parent,
+    ...(failFastReport?{NTS_GATE_FAIL_FAST:'1'}:{}),
+    NTS_GATE_STEPS:steps,CARGO_TARGET_DIR:join(root,'target'),...memory}});
+  const preload=join(gate,'fixture-placement.mjs'),placement=join(run,'placement.json'),runner=join(gate,'run.mjs');
+  const unit='nts-1359-tree-writes-'+run.split('/').pop()!+'.service';
+  const summaryFile=join(directory,'summary.json');
+  writeFileSync(preload,generatedJavaScript(`import {isMainThread} from 'node:worker_threads';
+import {durableRecord} from './durable-record.ts';
+import {hostObservations} from './host-observations.ts';
+import {readOomScore} from './ranks.ts';
+${killAfterSummary?killOnRedSummary(summaryFile,unit,runner):''}
+${failFastReport?failSummaryTsv(join(directory,'summary.tsv'),runner):''}
+if(isMainThread && process.argv[1]===${JSON.stringify(runner)}){
+  durableRecord(${JSON.stringify(placement)},{
+    group:hostObservations({}).ownCgroup(),
+    score:readOomScore()
+  });
+}`));
   before?.(root);
-  const unit='nts-1108-tree-writes-'+run.split('/').pop()!+'.service';
-  t.after(()=>{testUserManager('systemctl',['stop',unit]);});
-  const actual=spawnTestUnit(['--quiet','--pipe','--wait','--collect','--unit='+unit,
-    '-p','LimitCORE=0','-p','Nice=19','-p','CPUWeight=20','--working-directory='+root,
+  let clientEnv=env;
+  if(killAfterSummary){
+    // Reproduce a waiting client that reports both a payload failure and a
+    // signal as exit 1. The real manager still owns the service result.
+    const bin=join(run,'client-bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin,'systemd-run'),'#!/bin/sh\n/usr/bin/systemd-run "$@" || exit 1\n',{mode:0o755});
+    clientEnv={...env,PATH:`${bin}:${env.PATH}`};
+  }
+  const {status,output,rank,slice}=runGateFixtureUnit(unit,['--working-directory='+root,
     ...Object.entries(planned.env).flatMap(([key,value])=>value===undefined?[]:['--setenv='+key+'='+value]),
-    'taskset','-c','0-3,6-31',process.execPath,join(gate,'run.mjs')],{env:fixtureEnvironment(t)});
-  const output=actual.stdout+actual.stderr,summaryFile=join(directory,'summary.json');
+    'taskset','-c','0-3,6-31',process.execPath,'--import',preload,runner],clientEnv);
   assert.ok(lstatSync(summaryFile,{throwIfNoEntry:false}),output);
+  const entered=JSON.parse(readFileSync(placement,'utf8')) as {group:string;score:number};
+  assert.ok(entered.group.includes('/'+RANK_SLICES[rank]+'/'),entered.group);
+  assert.ok(entered.group.endsWith('/'+slice+'/'+unit),entered.group);
+  if(parent)assert.ok(entered.group.includes('/'+parent+'/'),entered.group);
+  assert.equal(entered.score,OOM_SCORE[rank],entered.group);
   const summary=JSON.parse(readFileSync(summaryFile,'utf8'));
   const rows=new Map<string,StepRow>(summary.steps.map((row:StepRow)=>[row.name,row]));
-  return {status:actual.status,output,summary,step:summary.steps[0] as StepRow,rows};
+  return {status,output,summary,step:summary.steps[0] as StepRow,rows};
 }
-type StepRow={name:string;verdict:string;reason:string;log:string;tree_writes?:{path:string;change:string;candidates?:string[]}[];instrument?:{kind:string}};
+
+/** The exit event gives the control a complete report and a live main process. */
+function killOnRedSummary(summaryFile:string,unit:string,runner:string){
+  return generatedJavaScript(`import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {testUserManager} from ${JSON.stringify(new URL('./test-unit.ts',import.meta.url).href)};
+if(isMainThread && process.argv[1]===${JSON.stringify(runner)})process.once('exit',status=>{
+  const summary=JSON.parse(readFileSync(${JSON.stringify(summaryFile)},'utf8'));
+  assert.equal(status,1);
+  assert.equal(summary.verdict,'red');
+  assert.equal(summary.steps[0].verdict,'FAIL');
+  assert.match(summary.steps[0].reason,/changed the membership of tooling\\//);
+  const {PATH,DBUS_SESSION_BUS_ADDRESS,XDG_RUNTIME_DIR}=process.env;
+  const killed=testUserManager('systemctl',['kill','--kill-whom=main','--signal=SIGKILL',${JSON.stringify(unit)}],{
+    env:{PATH,DBUS_SESSION_BUS_ADDRESS,XDG_RUNTIME_DIR},
+  });
+  assert.equal(killed.status,0,killed.stderr);
+});`);
+}
+/** Fail just the real writer's TSV call. The JSON report can still be written. */
+function failSummaryTsv(path:string,runner:string){
+  return generatedJavaScript(`import fs from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
+if(isMainThread && process.argv[1]===${JSON.stringify(runner)}){
+  const write=fs.writeFileSync;
+  fs.writeFileSync=(path,...args)=>{
+    if(path===${JSON.stringify(path)})throw Object.assign(Error('ENOSPC: no space left on device'),{code:'ENOSPC'});
+    return write(path,...args);
+  };
+  syncBuiltinESMExports();
+}`);
+}
+/** Hold rustfmt's listing until format has drained and entered the next scan. */
+function stageRacingFailures(root:string,run:string){
+  overrideStagedModule(root,'tooling/gate/tree-writes.ts',staged=>generatedJavaScript(`import fs from 'node:fs';
+import {TreeWriteAudit as Audit} from ${JSON.stringify(staged)};
+export * from ${JSON.stringify(staged)};
+${waitForFileSource}
+const run=${JSON.stringify(run)};
+export class TreeWriteAudit extends Audit {
+  constructor(root,options){
+    let scans=0;
+    super(root,{...options,lister:async (...args)=>{
+      if(++scans===2)await until(run+'/format-drained');
+      return options.lister(...args);
+    }});
+  }
+  ended(step){
+    super.ended(step);
+    if(step==='rustfmt'||step==='format')fs.writeFileSync(run+'/'+step+'-drained','');
+  }
+}`));
+}
+type StepRow={name:string;verdict:string;reason:string;log:string;stopped?:boolean;tree_writes?:{path:string;change:string;candidates?:string[]}[];instrument?:{kind:string}};
 /** What the full check and the landing read: the step rows, never the run's own verdict. */
 function consumers(summary:{steps:StepRow[];interrupted?:unknown;fail_fast?:boolean}){
   const full=verdictOf(Object.fromEntries(summary.steps.map(row=>[row.name,row.verdict==='PASS'?'PASS':row.verdict==='FAIL'?'FAIL':'HELD'])));
@@ -524,6 +652,7 @@ function consumers(summary:{steps:StepRow[];interrupted?:unknown;fail_fast?:bool
 test('a step that writes <root>/.nts/x fails, by name',t=>{
   const {status,output,step,summary}=gateRun(t,'tree-writer',`fs.mkdirSync(root+'/.nts');fs.writeFileSync(root+'/.nts/x','lock');`);
   assert.equal(status,1,output);
+  assert.match(output,/fixture unit .*: exit-code \(ExecMainCode=1, ExecMainStatus=1\)/);
   assert.equal(step.verdict,'FAIL',output);
   assert.match(step.reason,/wrote inside the checked tree: created \.nts/);
   assert.deepEqual(step.tree_writes!.map(w=>w.path).sort(),['.','.nts','.nts/x']);
@@ -538,13 +667,81 @@ test('a step that writes only its own target and temporary passes',t=>{
   assert.equal(step.verdict,'PASS',output);
   assert.deepEqual(summary.tree_writes.shared,[]);
   assert.equal(summary.verdict,'green');
+  assert.match(output,/^(?:\x1b\[32m)?green(?:\x1b\[0m)?$/m);
 });
 
+test('a failed required times write makes a passing run red before it exits',t=>{
+  const {status,output,step,summary}=gateRun(t,'tree-times-write',`
+    const baseline=fs.realpathSync(root+'/tooling/gate/times.tsv');
+    fs.unlinkSync(baseline);
+    fs.mkdirSync(baseline);
+  `,{recordTimes:true});
+  assert.equal(step.verdict,'PASS',output);
+  assert.equal(summary.verdict,'red',output);
+  assert.equal(status,1,output);
+  assert.match(summary.report_failure,/gate report: could not record times in .*times\.tsv: .*EISDIR/);
+  assert.match(output,/gate report: could not record times in .*times\.tsv: .*EISDIR/);
+  assert.match(output,/^(?:\x1b\[31m)?red(?:\x1b\[0m)?$/m);
+  assert.doesNotMatch(output,/^(?:\x1b\[32m)?green(?:\x1b\[0m)?$/m);
+});
+
+test('a report write failure survives fail-fast in the gate summary',t=>{
+  const {status,output,rows,summary}=gateRun(t,'tree-fail-fast-report',`
+    if(step==='rustfmt'){
+      await until(run+'/format-ready');
+      process.exitCode=1;
+    }else if(step==='format'){
+      fs.writeFileSync(run+'/format-ready','');
+      await until(run+'/rustfmt-drained');
+      process.exitCode=1;
+    }else await until(run+'/never-released');
+  `,{steps:'format rustfmt records',failFastReport:true});
+  const reason='gate report: could not write summary.tsv: ENOSPC: no space left on device';
+  assert.equal(status,1,output);
+  assert.equal(summary.verdict,'red',output);
+  assert.equal(summary.interrupted,FAIL_FAST_STOP,output);
+  assert.deepEqual([...rows.keys()],['format','rustfmt','records'],output);
+  assert.equal(rows.get('rustfmt')?.verdict,'FAIL',output);
+  assert.equal(rows.get('format')?.verdict,'FAIL',output);
+  assert.equal(rows.get('records')?.verdict,'NOT RUN',output);
+  assert.equal(rows.get('records')?.stopped,true,output);
+  assert.equal(summary.report_failure,reason,output);
+  assert.equal(summary.fail_fast_step,'rustfmt',output);
+  assert.deepEqual(gateInterruption(summary),{state:'report-failure',reason,first:'rustfmt'});
+  const run=dirname(rows.get('rustfmt')!.log);
+  const measured=readMeasuredRun(run,summary.identities.commit,['format','rustfmt','records'],{status,signal:null});
+  assert.equal(measured.verdict,'held',output);
+  assert.equal(measured.reason,reason,output);
+  assert.deepEqual(measured.steps,{format:'FAIL',rustfmt:'FAIL',records:'HELD'});
+});
+
+test('only an OOM kill without a cgroup limit is a host-state hold',()=>{
+  const service={result:'oom-kill',code:2,status:9};
+  const actual={status:1,signal:null,stdout:'green\n',stderr:'',terminal:{
+    activeState:'failed',subState:'failed',invocation:'owned',cpu:{kind:'accounted' as const,cpuUsec:1},service,
+  }};
+  const machine={oom:0,own_oom:0,oom_kill:1};
+  assert.throws(()=>fixtureUnitOutput('fixture.service',actual,()=>killCause(machine,[0],[0])),
+    (error:unknown)=>error instanceof HostStateError&&
+      /fixture unit fixture.service: oom-kill \(ExecMainCode=2, ExecMainStatus=9\)\nthe machine OOM killer/.test(error.message));
+  assert.throws(()=>fixtureUnitOutput('fixture.service',actual,()=>killCause(machine,[0],[1])),
+    {name:'Error',message:/memory limit \(ancestor\)/});
+  const own={...machine,oom:1,own_oom:1};
+  assert.throws(()=>fixtureUnitOutput('fixture.service',actual,()=>killCause(own,[0],[0])),
+    {name:'Error',message:/fixture unit .*: oom-kill \(ExecMainCode=2, ExecMainStatus=9\)\nfixture killed at a cgroup memory limit \(own\)/});
+});
+
+const transientWrite=`fs.writeFileSync(root+'/tooling/transient','');fs.rmSync(root+'/tooling/transient');`;
 test('a file made and removed again still fails the step, through its directory',t=>{
-  const {status,output,step}=gateRun(t,'tree-transient',`fs.writeFileSync(root+'/tooling/transient','');fs.rmSync(root+'/tooling/transient');`);
+  const {status,output,step}=gateRun(t,'tree-transient',transientWrite);
   assert.equal(status,1,output);
   assert.equal(step.verdict,'FAIL',output);
   assert.match(step.reason,/changed the membership of tooling\//);
+});
+
+test('a runner killed after a red summary fails by the service result',t=>{
+  assert.throws(()=>gateRun(t,'tree-killed-after-red',transientWrite,{killAfterSummary:true}),
+    {name:'Error',message:/fixture unit nts-1359-tree-writes-tree-killed-after-red-.*\.service: signal \(ExecMainCode=2, ExecMainStatus=9\)/});
 });
 
 test('a write with a preserved old mtime is held against every step that ran, never pinned on one',t=>{

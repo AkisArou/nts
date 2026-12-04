@@ -42,7 +42,7 @@ import {CENSUS_RETIREMENTS_TRAILER} from "../landing/git.ts";
 import {Git} from "./git.ts";
 import {ToolingInstrumentError,DiskFullError,publishToolingFailure,readStepInstrument} from '../gate/step-result.ts';
 import {DISK_CAPACITY,DiskCapacity} from '../gate/disk-capacity.ts';
-import {censusFailureIdentity,measurementResult,newMeasurement,readFailureIdentities,readSummary,runMeasurementJob,TOOLING_RAW_LOG,verdictOf} from './measure.ts';
+import {censusFailureIdentity,measurementResult,newMeasurement,readFailureIdentities,readMeasuredRun,runMeasurementJob,TOOLING_RAW_LOG,verdictOf} from './measure.ts';
 import type {StepResult} from './measure.ts';
 import {durableRecord} from '../gate/durable-record.ts';
 import { versionedRecord } from "../gate/state-file.ts";
@@ -1202,7 +1202,7 @@ test('disk-full core results hold without a culprit and retry normally after own
         return {name,verdict:'INSTRUMENT',reason:error.message,instrument:readStepInstrument(file,name,'core')};
       });
       durableRecord(join(measurement.run,'summary.json'),{identities:{commit:args[0]},environment:{canonical:true},steps});
-      const read=readSummary(measurement.run,args[0],args[1]);return {...measurement,...read,verdict:verdictOf(read.steps)};
+      return readMeasuredRun(measurement.run,args[0],args[1],{status:1,signal:null});
     }
   };
   const fx=harness(repo,gate,{now});await cycle(fx);
@@ -1213,6 +1213,33 @@ test('disk-full core results hold without a culprit and retry normally after own
   await cycle(fx);
   assert.equal(readState(repo.layout.state).core.last_run?.verdict,'green');assert.equal(repo.git.commit('refs/heads/verified'),commit);
   assert.deepEqual(gate.measured.map(row=>row.label),['core','core']);assert.deepEqual(fx.submitted,[]);
+});
+
+test("a gate report failure holds the core and supplies no cached probe verdict", async t => {
+  const repo = repository(t), gate = fakeGate(repo, { all: ["rustfmt"], wide: [] });
+  const verified = repo.commit({ "a.txt": "verified" }, "verified");
+  repo.git.run(["update-ref", "refs/heads/verified", verified]);
+  const commit = repo.commit({ "a.txt": "candidate" }, "candidate");
+  const interrupted = "gate report: could not write summary.tsv: ENOSPC: no space left on device";
+  const reason = `the run was interrupted: ${interrupted}`;
+  const ordinary = gate.run.bind(gate);
+  gate.run = (...args) => {
+    const { run } = ordinary(...args);
+    durableRecord(join(run, "summary.json"), { verdict: "red", interrupted,
+      identities: { commit: args[0] }, environment: { canonical: true }, steps: args[1].map(name => ({ name, verdict: "PASS" })) });
+    return readMeasuredRun(run, args[0], args[1], { status: 1, signal: null });
+  };
+  const fx = measuredInline(harness(repo, gate), commit);
+  assert.equal(await cycle(fx), "core");
+  const state = readState(repo.layout.state);
+  assert.equal(state.core.last_run?.verdict, "held");
+  assert.equal(state.core.last_run?.reason, reason);
+  assert.equal(repo.git.commit("refs/heads/verified"), verified);
+  assert.equal(state.searching, undefined);
+  const result = await probe(fx, state, "core").measure(commit, [], ["rustfmt"], false);
+  assert.equal(result.verdict, "held");
+  assert.equal(result.reason, reason);
+  assert.deepEqual(state.probes, []);
 });
 
 /**

@@ -76,11 +76,12 @@ function unitLaunch(args:readonly string[],allowance:UnitAllowance|undefined):Un
 }
 
 type TerminalCpu={kind:'accounted';cpuUsec:number}|{kind:'CPUUsageNSec-unavailable'};
-type TerminalUnit={activeState:string;subState:string;invocation:string;cpu:TerminalCpu};
-type ManagerState=UnitState&{owner:string;subState:string;jobPending:boolean;invocation?:string;cpu?:TerminalCpu};
+type ServiceExit={result:string;code:number;status:number};
+type TerminalUnit={activeState:string;subState:string;invocation:string;cpu:TerminalCpu;service?:ServiceExit};
+type ManagerState=UnitState&{owner:string;subState:string;jobPending:boolean;invocation?:string;cpu?:TerminalCpu;service?:ServiceExit};
 function managerState(unit:string,env:NodeJS.ProcessEnv):ManagerState{
   const shown=testUserManager('systemctl',['show',unit,'--all','-p','LoadState','-p','ActiveState','-p','SubState','-p','Job','-p','ControlGroup',
-    '-p','Description','-p','InvocationID','-p','CPUUsageNSec'],{env});
+    '-p','Description','-p','InvocationID','-p','CPUUsageNSec','-p','Result','-p','ExecMainCode','-p','ExecMainStatus'],{env});
   if(shown.status!==0)throw Error(shown.stderr.trim()||userManagerExit(shown));
   const field=(name:string)=>{
     const value=shown.stdout.split('\n').find(row=>row.startsWith(name+'='));
@@ -93,9 +94,13 @@ function managerState(unit:string,env:NodeJS.ProcessEnv):ManagerState{
   const cpuNs=cpuText&&/^\d+$/.test(cpuText)?Number(cpuText):NaN;
   const cpu:TerminalCpu|undefined=cpuText==='[not set]'?{kind:'CPUUsageNSec-unavailable'}:
     Number.isSafeInteger(cpuNs)?{kind:'accounted',cpuUsec:cpuNs/1000}:undefined;
+  const result=/^Result=(.+)$/m.exec(shown.stdout)?.[1];
+  const code=/^ExecMainCode=(\d+)$/m.exec(shown.stdout)?.[1];
+  const status=/^ExecMainStatus=(\d+)$/m.exec(shown.stdout)?.[1];
   return {loadState:field('LoadState'),activeState:field('ActiveState'),group:field('ControlGroup'),
     owner:field('Description'),subState:field('SubState'),jobPending:field('Job')!=='',
     ...(invocation&&!/^0+$/.test(invocation)?{invocation}:{}),
+    ...(result&&code&&status?{service:{result,code:Number(code),status:Number(status)}}:{}),
     ...(cpu?{cpu}:{})};
 }
 
@@ -164,7 +169,10 @@ async function monitorUnit(launch:UnitLaunch,env:NodeJS.ProcessEnv,activity:()=>
                 break;
               default: status.cpu satisfies never;
             }
-            return {activeState:status.activeState,subState:status.subState,invocation,cpu:status.cpu};
+            // Waiting callers judge the service exit. A start-only caller
+            // joins the accounting observation through its completion promise.
+            const service=launch.waits?status.service:undefined;
+            return {activeState:status.activeState,subState:status.subState,invocation,cpu:status.cpu,...(service?{service}:{})};
           }
         }else if(invocation||(!state.pending&&launch.waits&&state.answer?.status===0)){
           throw Error('terminal CPUUsageNSec lacks the owned invocation');
@@ -208,8 +216,9 @@ function cleanupError(primary:unknown,what:string,cleanup:()=>void):unknown{
 }
 
 type SyncOptions=UnitOptions&{env?:NodeJS.ProcessEnv;cwd?:string|URL;now?:()=>number};
-type SpawnedUnit=TransientUnitResult&{completion?:Promise<TerminalUnit>};
-type UnitReply={result:Omit<TransientUnitResult,'error'>&{error?:string}}|{failure:string;phase?:UserManagerPhase;managerSignal?:boolean};
+type ObservedUnit=TransientUnitResult&{terminal?:TerminalUnit};
+type SpawnedUnit=ObservedUnit&{completion?:Promise<TerminalUnit>};
+type UnitReply={result:Omit<ObservedUnit,'error'>&{error?:string}}|{failure:string;phase?:UserManagerPhase;managerSignal?:boolean};
 const COMMAND=fileURLToPath(import.meta.url);
 
 /** Synchronous fixtures use a private supervisor. A successful --no-block
@@ -260,7 +269,7 @@ export function spawnTestUnit(args:readonly string[],options:SyncOptions={},what
 }
 
 type StartOptions=Omit<SpawnOptions,'stdio'>&UnitOptions&{stdin?:'pipe'};
-type StartedUnit=ReturnType<typeof startTransientUnit>&{holder:string;stopped():string|undefined};
+type StartedUnit=Omit<ReturnType<typeof startTransientUnit>,'ended'>&{ended:Promise<ObservedUnit>;holder:string;stopped():string|undefined};
 /** `systemd-run --user args` as a child whose output the test reads as it
  * comes; `ended` rejects with the manager's fault, or settles with the result. */
 export function startTestUnit(args:readonly string[],options:StartOptions={},now=fixtureUnitNow):StartedUnit{
@@ -286,8 +295,9 @@ function startGuardedUnit(launch:UnitLaunch,options:Omit<StartOptions,'cpuAllowa
   const guard=(async()=>{
     let primary:unknown,entered=false;
     try{
-      await monitorUnit(launch,env,activity,closed,now,{handOff:outerAccounting&&!launch.waits,entered:()=>{entered=true;}});
-      return await result;
+      const observed=await monitorUnit(launch,env,activity,closed,now,{handOff:outerAccounting&&!launch.waits,entered:()=>{entered=true;}});
+      const ended=await result;
+      return ended.status!==0&&observed?.service?{...ended,terminal:observed}:ended;
     }catch(error){
       primary=error;
       if(entered)primary=cleanupError(primary,`stopping ${launch.unit}`,()=>stopOwnedUnit(launch,env));

@@ -518,7 +518,7 @@ async function finishPart(fx: Effects, state: State, part: Part, steps: readonly
   const failed = steps.filter(step => m.steps[step] === "FAIL");
   const record: RunRecord = { commit, run: m.run, verdict: m.verdict, at, failed, ...(end?{ended_at:end}:{}) };
   if (m.verdict === "held") {
-    record.reason = steps.filter(step => m.steps[step] === "HELD").map(step => `${step}: ${m.reasons[step]}`).join("; ");
+    record.reason = m.reason ?? steps.filter(step => m.steps[step] === "HELD").map(step => `${step}: ${m.reasons[step]}`).join("; ");
     consumeMeasurement(state);
     held(fx, state, part, record);
     return;
@@ -1335,9 +1335,10 @@ function probeFailures(owner: ProbeMeasurement, failures: Probe["failures"]): Pr
 function finishProbe(fx: Effects, state: State, owner: ProbeOwner, present: readonly string[], options: MeasurementRequest["options"], m: Measurement, adopted = false): Probe {
   const { base, reverts, steps, slot, count } = owner;
   const at = fx.now().toISOString();
-  const approvalFault = options.countApprovals && m.steps[NATIVE_COUNTS] === "FAIL"
+  const runHold = m.verdict === "held" ? m.reason : undefined;
+  const approvalFault = !runHold && options.countApprovals && m.steps[NATIVE_COUNTS] === "FAIL"
     ? countApprovalFault(m.run, m.commit, options.countBase) : undefined;
-  for (const step of present) {
+  for (const step of runHold ? [] : present) {
     if (step === NATIVE_COUNTS && (approvalFault || !count)) continue;
     const key = probeCacheKey(base, reverts, step, options.tooling, count?.key);
     // Imported observations are revalidated against the candidate's contract
@@ -1354,7 +1355,8 @@ function finishProbe(fx: Effects, state: State, owner: ProbeOwner, present: read
   const failed = present.filter(step => m.steps[step] === "FAIL");
   const unmeasured = present.filter(step => m.steps[step] === "HELD");
   const probe = { base, reverts, steps, failed, run: m.run, ...(failed.length && unmeasured.length ? { unmeasured } : {}) };
-  const result: Probe = approvalFault ? { ...probe, failed: [], verdict: "held", reason: approvalFault.kind === "evidence"
+  const result: Probe = runHold ? { ...probe, failed: [], verdict: "held", reason: runHold }
+    : approvalFault ? { ...probe, failed: [], verdict: "held", reason: approvalFault.kind === "evidence"
     ? approvalHoldReason(m.commit, approvalFault.reason) : `native-counts probe at ${short(base)}: ${approvalFault.reason}` }
     : failed.length ? { ...probe, verdict: "red", failures: probeFailures(owner, m.failures) }
     : m.verdict === "green" ? { ...probe, verdict: "green", greenCoverage: {
@@ -1942,7 +1944,7 @@ function startBenchmarks(fx: Effects, state: State, verified: string): "waiting"
   const due = state.benchmarks_due!, at = fx.now().toISOString();
   const built = doing(fx, state, "benchmarks", verified, () => fx.buildBench(verified), at);
   if (built.verdict === "interrupted") return askLater(fx, state, verified, `build at verified interrupted: ${built.reason}; see ${built.run}`);
-  if (built.verdict === "held") return askLater(fx, state, verified, `the build at verified was held (${built.reasons.build ?? "no reason given"}); see ${built.run}`);
+  if (built.verdict === "held") return askLater(fx, state, verified, `the build at verified was held (${built.reason ?? built.reasons.build ?? "no reason given"}); see ${built.run}`);
   if (built.verdict !== "green") return endNight(fx, state, { commit: verified, at, run: built.run, result: `not run: the build at verified is ${built.verdict}`, outcome: "not-run" });
   const run = join(fx.layout.runs, `bench-${short(verified)}-${Date.parse(at)}`);
   const release = join(fx.layout.benchTarget, "release");

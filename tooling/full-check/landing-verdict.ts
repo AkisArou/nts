@@ -57,10 +57,17 @@ export function measureWithLanding(options: {
   if (!plan.reused.length) return options.measure(options.requested, options.lastGreen);
   const fresh = plan.execute.length ? options.measure(plan.execute, options.lastGreen) : undefined;
   if (fresh?.verdict === "interrupted") return fresh;
+  const reusedNames = plan.reused.map(step => step.outcome.name);
+  const steps: Measurement["steps"] = { ...fresh?.steps };
+  // Keep the failed gate's report intact. A report failure can leave too
+  // little disk space to write a combined summary and the reused logs.
+  if (fresh?.reason) {
+    for (const name of reusedNames) steps[name] = "PASS";
+    return { ...fresh, steps, reused: reusedNames };
+  }
   const run = fresh?.run ?? options.evidenceRun;
   mkdirSync(run, { recursive: true });
   const summary: Summary = fresh ? summaryOf(run) : { wall_s: 0 };
-  const steps: Measurement["steps"] = { ...fresh?.steps };
   const reasons: Measurement["reasons"] = { ...fresh?.reasons };
   const rows = new Map((summary.steps ?? []).map(step => [step.name, step]));
   for (const reused of plan.reused) {
@@ -107,5 +114,5 @@ export function measureWithLanding(options: {
   };
   writeFileSync(join(run, "summary.json"), JSON.stringify(combined, null, 2) + "\n");
   writeFileSync(join(run, "landing-verdict.json"), JSON.stringify(plan.receipt, null, 2) + "\n");
-  return { commit: options.commit, run, steps, reasons, verdict, reused: plan.reused.map(step => step.outcome.name) };
+  return { commit: options.commit, run, steps, reasons, verdict, reused: reusedNames };
 }
