@@ -323,20 +323,33 @@ impl FuncBuilder<'_> {
     /// The indexed invocation reads a function from storage. Tuple positions
     /// can carry checker symbols even though their values are loaded from storage.
     pub(super) fn invokes_indexed_value(&self, site: CallSite) -> bool {
-        site.member(self).is_some_and(|member| member.indexed)
-            && !self.namespace_invocation(site)
-            && (!self.names_a_property(site.callee)
-                || !self
-                    .snapshot
-                    .call_targets
-                    .get(&site.id)
-                    .and_then(|target| target.callee)
-                    .is_some_and(|decl| {
-                        matches!(
-                            self.kind_of(decl),
-                            Some(syntax::METHOD_DECLARATION | syntax::METHOD_SIGNATURE)
-                        )
-                    }))
+        let Some(member) = site.member(self).filter(|member| member.indexed) else {
+            return false;
+        };
+        if self.namespace_invocation(site) {
+            return false;
+        }
+        let callee = self.through_assertions(site.callee);
+        if self.node(callee).symbol.is_some() {
+            return matches!(
+                self.type_of(member.receiver),
+                Some(HirType::Managed(ManagedType::Array(_)))
+            ) && matches!(
+                self.type_of(member.key),
+                Some(HirType::Int { .. } | HirType::Float { .. })
+            );
+        }
+        !self
+            .snapshot
+            .call_targets
+            .get(&site.id)
+            .and_then(|target| target.callee)
+            .is_some_and(|decl| {
+                matches!(
+                    self.kind_of(decl),
+                    Some(syntax::METHOD_DECLARATION | syntax::METHOD_SIGNATURE)
+                )
+            })
     }
 
     #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
