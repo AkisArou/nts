@@ -47,30 +47,30 @@ namespace Ambient {
   }
 }
 
-export function dot(value: number): number {
+export function dotArm(value: number): number {
   try { return Ambient.dot(value); } catch { return -1; }
 }
 
-export function parentheses(value: number): number {
+export function parenthesesArm(value: number): number {
   try { return Ambient.parentheses(value); } catch { return -1; }
 }
 
-export function asAssertion(value: number): number {
+export function asAssertionArm(value: number): number {
   try { return Ambient.asAssertion(value); } catch { return -1; }
 }
 
-export function angleAssertion(value: number): number {
+export function angleAssertionArm(value: number): number {
   try { return Ambient.angleAssertion(value); } catch { return -1; }
 }
 
-export function nonNull(value: number): number {
+export function nonNullArm(value: number): number {
   try { return Ambient.nonNull(value); } catch { return -1; }
 }
 
-export function satisfies(value: number): number {
+export function satisfiesArm(value: number): number {
   try { return Ambient.satisfies(value); } catch { return -1; }
 }
 
-export function call(value: number): number {
+export function callArm(value: number): number {
   try { return Ambient.call(value); } catch { return -1; }
 }
