@@ -1292,6 +1292,7 @@
         "tooling/records/pending.ts",
         "tooling/records/record-composition.test.ts",
         "tooling/records/record-paths.ts",
+        "tooling/records/record-pending-admission.test.ts",
         "tooling/records/record-pending-outcomes.test.ts",
         "tooling/records/record-pending-selector.test.ts",
         "tooling/records/record-pending-types.test.ts",
@@ -1519,7 +1520,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:e386d9972ed138cc0f6eeb875e0b3adfcca17eda33a0d86d88078d9a204e3839"
+      "source": "sha256:9e3b60af6a7284699e29dec6f488a20d0d4808fcbfc0fba1de4f80b2066f45cb"
     }
   }
 }
