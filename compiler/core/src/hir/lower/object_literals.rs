@@ -38,7 +38,7 @@ impl FuncBuilder<'_> {
         let parent = self.operand_parent(id)?;
         let target = match self.kind_of(parent) {
             _ if self.invocation(parent).is_some() => {
-                let argument = self.arguments_of(parent).iter().position(|c| *c == id)?;
+                let argument = self.invocation(parent)?.contextual_argument(self, id)?;
                 let signature = self.snapshot.call_targets.get(&parent)?.signature;
                 let signature = self.snapshot.signatures.get(signature.0 as usize)?;
                 signature.parameters.get(argument)?.ty

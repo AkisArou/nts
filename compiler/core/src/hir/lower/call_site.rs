@@ -49,6 +49,23 @@ impl CallSite {
             })
             .collect()
     }
+
+    /// Position for a fallback representation hint. An explicitly instantiated
+    /// constructor supplies argument layouts during construction lowering.
+    /// Its checker signature alone does not establish those storage layouts.
+    pub(super) fn contextual_argument(self, probe: &FuncBuilder, operand: NodeId) -> Option<usize> {
+        if self.construct
+            && probe
+                .children(self.id)
+                .into_iter()
+                .any(|child| probe.kind_of(child).is_some_and(syntax::is_type_node))
+        {
+            return None;
+        }
+        self.arguments(probe)
+            .iter()
+            .position(|&argument| argument == operand)
+    }
 }
 
 impl FuncBuilder<'_> {
