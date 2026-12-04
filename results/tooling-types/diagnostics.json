@@ -1081,6 +1081,8 @@
         "tooling/gate/selector-repository-fixture.ts",
         "tooling/gate/shell-commands.test.ts",
         "tooling/gate/shell-commands.ts",
+        "tooling/gate/slice-placers.test.ts",
+        "tooling/gate/slice-placers.ts",
         "tooling/gate/source-containment.ts",
         "tooling/gate/source-facts.test.ts",
         "tooling/gate/source-facts.ts",
@@ -1517,7 +1519,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:9d7ef579e01e43f5b3f39769ddf670c12456925be3f98aa9a03c83ed733dbefc"
+      "source": "sha256:5357ae5bf888d651c137c55f768bbe712cfacba4c2ff73faab6314f8ec723fb6"
     }
   }
 }
