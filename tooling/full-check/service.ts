@@ -741,7 +741,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   }
   fixedForward(fx, state, red.commit);
   const failures = readFailureIdentities(red.run, red.failed);
-  rejudgeStanding(fx, state, part);
+  await rejudgeStanding(fx, state, part, red.commit);
   // A culprit whose revert could not be made stands until it is fixed
   // forward: the steps it broke are awaited, not searched around it.
   const standing = state.culprits.filter(c => c.part === part && c.revert === null && !c.reservation && fx.git.isAncestor(c.commit, red.commit));
@@ -1262,7 +1262,7 @@ async function settleCulpritAction(fx: Effects, state: State): Promise<void> {
  * red probe, read with today's identity readers (culprit.ts `rejudge`). It
  * only completes or clears the record: no revert is queued, withdrawn or made.
  */
-function rejudgeStanding(fx: Effects, state: State, part: Part): void {
+async function rejudgeStanding(fx: Effects, state: State, part: Part, red: string): Promise<void> {
   for (const culprit of [...state.culprits]) {
     if (culprit.part !== part || culprit.revert !== null || culprit.reservation || culprit.cleared) continue;
     const open = culprit.steps.filter(step => SUBJECT_IDENTITY_STEPS.has(step) && !culprit.failures?.[step]?.length);
@@ -1279,12 +1279,12 @@ function rejudgeStanding(fx: Effects, state: State, part: Part): void {
     if (!judged) continue;
     const why = judged.dropped.map(step => `its ${step} failures ${(proof[step] ?? []).join(" ")} are not the red run's`).join("; ");
     if (!judged.steps.length) {
-      state.culprits = state.culprits.filter(c => c !== culprit);
-      writeState(fx.layout.state, state);
+      // The task line joins the clearance's own state write: a controller
+      // stopped after it keeps both, or neither.
       const issues = issuesNamed(fx.git.run(["log", "-1", "--format=%B", culprit.commit]));
       const reason = `${short(culprit.commit)} is no culprit of the ${part} red it was named for (${culprit.run}): ${why}`;
-      fx.log(reason);
       task(fx, state, `- ${reason}. Its standing record is withdrawn${issues.length ? `; #${issues.join(", #")} was reopened when it was found: close it again if its work is done` : ""}.`);
+      await clearCulprit(fx, state, culprit, red, reason);
       continue;
     }
     Object.assign(culprit, { steps: judged.steps, failures: judged.failures });
@@ -1503,7 +1503,14 @@ export function probe(fx: Effects, state: State, part: Part) {
     JSON.stringify([base, reverts, steps, fresh, count?.key ?? null]);
   function savedProbe(slot: string): Probe | undefined {
     const saved = state.searching?.probes[slot];
-    return saved?.verdict === "red" || saved?.verdict === "green" ? saved : undefined;
+    if (saved?.verdict !== "red" && saved?.verdict !== "green") return undefined;
+    // A receipt saved before its step's identity reader existed names none:
+    // read it from the saved run now, as a fresh measurement of that run
+    // would. Tooling's names are mapped by the probe that ran it.
+    const unread = saved.failed.filter(step => step !== "tooling" && !saved.failures?.[step]?.length);
+    if (!saved.run || !unread.length) return saved;
+    const read = readFailureIdentities(saved.run, unread);
+    return Object.keys(read).length ? { ...saved, failures: { ...saved.failures, ...read } } : saved;
   }
   function initialReceipt(base: string, steps: string[]) {
     if (!state.searching || !Object.keys(state.searching.probes).length) return undefined;

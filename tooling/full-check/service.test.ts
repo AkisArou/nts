@@ -7662,17 +7662,23 @@ test("a failed wide probe turn leaves the next stale core free to run", async t 
   }
 });
 
-test("a standing interop culprit recorded without its identity is judged again on its own red probe, through the controller (#1413)", async t => {
-  for (const proofProject of ["ts-from-java", "java-from-ts"]) {
-    const repo = repository(t);
-    const gate = fakeGate(repo, { all: ["build", "tests", "interop"] });
-    const fx = harness(repo, gate, { now: new Date(2026, 11, 5, 2, 0) });
-    repo.commit({ "src.txt": "base\n" }, "good");
-    await cycle(fx);
-    const p = repo.commit({ "RED/interop": "", "LOG/interop": interopLog({ "ts-from-java": "failed" }), "p.txt": "p\n" }, "P: breaks ts-from-java\n\nPart of #885");
-    repo.commit({ "RED/interop": null, "LOG/interop": null }, "Q: fixes it forward");
-    const tCommit = repo.commit({ "RED/interop": "", "LOG/interop": interopLog({ "java-from-ts": "failed" }), "t.txt": "t\n" }, "T: breaks java-from-ts\n\nPart of #1389");
-    const tip = repo.commit({ "c.txt": "c\n" }, "c: harmless");
+/** The 12-05 shape: P breaks ts-from-java, Q fixes it, T breaks java-from-ts, then a harmless tip. */
+async function twoInteropFailures(t: TestContext) {
+  const repo = repository(t);
+  const gate = fakeGate(repo, { all: ["build", "tests", "interop"] });
+  const fx = harness(repo, gate, { now: new Date(2026, 11, 5, 2, 0) });
+  repo.commit({ "src.txt": "base\n" }, "good");
+  await cycle(fx);
+  const p = repo.commit({ "RED/interop": "", "LOG/interop": interopLog({ "ts-from-java": "failed" }), "p.txt": "p\n" }, "P: breaks ts-from-java\n\nPart of #885");
+  repo.commit({ "RED/interop": null, "LOG/interop": null }, "Q: fixes it forward");
+  const tCommit = repo.commit({ "RED/interop": "", "LOG/interop": interopLog({ "java-from-ts": "failed" }), "t.txt": "t\n" }, "T: breaks java-from-ts\n\nPart of #1389");
+  const tip = repo.commit({ "c.txt": "c\n" }, "c: harmless");
+  return { repo, gate, fx, p, tCommit, tip };
+}
+
+for (const proofMode of ["disjoint", "shared", "no cached probe", "swept log"] as const) {
+  test(`a standing interop culprit recorded without its identity is judged again on its own red probe, through the controller (#1413, ${proofMode})`, async t => {
+    const { repo, fx, p, tCommit, tip } = await twoInteropFailures(t);
     // The record main's reader left: P named for the red at the tip, with no identity.
     const runAt = (name: string, project: string) => {
       const run = join(repo.layout.runs, name);
@@ -7681,28 +7687,82 @@ test("a standing interop culprit recorded without its identity is judged again o
       return run;
     };
     const seeded = readState(repo.layout.state);
-    seeded.culprits.push({ commit: p, part: "core", steps: ["interop"], run: runAt("seed-red", "java-from-ts"),
-      found_at: new Date(2026, 11, 5).toISOString(), revert: null, reason: `the revert of ${p.slice(0, 12)} does not apply`, found_on: tip });
-    seeded.probes.push({ key: probeKey(p, []), step: "interop", verdict: "red", run: runAt("seed-proof", proofProject), at: new Date(2026, 11, 5).toISOString() });
+    const standing = { commit: p, part: "core" as const, steps: ["interop"], run: runAt("seed-red", "java-from-ts"),
+      found_at: new Date(2026, 11, 5).toISOString(), revert: null, reason: `the revert of ${p.slice(0, 12)} does not apply`, found_on: tip };
+    seeded.culprits.push(standing);
+    const proof = runAt("seed-proof", proofMode === "shared" ? "java-from-ts" : "ts-from-java");
+    if (proofMode === "swept log") rmSync(join(proof, "interop.log"));
+    if (proofMode !== "no cached probe") seeded.probes.push({ key: probeKey(p, []), step: "interop", verdict: "red", run: proof, at: new Date(2026, 11, 5).toISOString() });
     writeState(repo.layout.state, seeded);
-    const queued = fx.submitted.length;
+    const queued = fx.submitted.length, tasks = seeded.tasks.length;
     await cycle(fx);
     const state = readState(repo.layout.state);
     const told = fx.lines.filter(line => line.startsWith("TASK for an issue:") && line.includes(`${p.slice(0, 12)} is no culprit`));
     assert.deepEqual(fx.withdrawn, [], "a re-judge withdraws nothing");
     assert.ok(!fx.told.some(issue => issue.n === 885), "nor tells the culprit's issue anything");
-    if (proofProject === "ts-from-java") {
+    if (proofMode === "disjoint") {
       assert.equal(told.length, 1, fx.lines.join("\n"));
       assert.match(told[0]!, /#885 was reopened when it was found/);
+      assert.ok(state.tasks.some(task => task.line === told[0]!.slice("TASK for an issue: ".length)), "the task line is in state");
       assert.deepEqual(state.culprits.map(c => c.commit), [tCommit], "the aimed search then names the commit that broke the tip's project");
       assert.deepEqual(fx.submitted.slice(queued).map(entry => repo.git.subject(entry.commit)), [`Revert "T: breaks java-from-ts"`],
         "the only queued revert is the search's own, of T");
-    } else {
-      assert.deepEqual(told, []);
-      assert.deepEqual(state.culprits.map(c => [c.commit, c.revert, c.failures]), [[p, null, { interop: [JSON.stringify(["failed", "java-from-ts"])] }]],
-        "a shared project completes the record");
-      assert.equal(fx.submitted.length, queued, "and nothing is queued: the step is awaited");
-      assert.ok(fx.lines.some(line => line.includes(`awaiting the fix forward of ${p.slice(0, 12)} on interop`)), fx.lines.join("\n"));
+      return;
     }
-  }
+    assert.deepEqual(told, []);
+    assert.equal(fx.submitted.length, queued, "nothing is queued: the step is awaited");
+    assert.equal(state.tasks.length, tasks, "and no task line is written");
+    assert.ok(fx.lines.some(line => line.includes(`awaiting the fix forward of ${p.slice(0, 12)} on interop`)), fx.lines.join("\n"));
+    assert.deepEqual(state.culprits, [proofMode === "shared" ? { ...standing, failures: { interop: [JSON.stringify(["failed", "java-from-ts"])] } } : standing],
+      proofMode === "shared" ? "a shared project completes the record" : "unavailable proof leaves the record as it was");
+  });
+}
+
+test("a controller stopped as it withdraws a standing culprit keeps the clearance and its task line together", async t => {
+  const { repo, fx, p, tip } = await twoInteropFailures(t);
+  const runAt = (name: string, project: string) => {
+    const run = join(repo.layout.runs, name);
+    mkdirSync(run, { recursive: true });
+    writeFileSync(join(run, "interop.log"), interopLog({ [project]: "failed" }));
+    return run;
+  };
+  const seeded = readState(repo.layout.state);
+  seeded.culprits.push({ commit: p, part: "core", steps: ["interop"], run: runAt("seed-red", "java-from-ts"),
+    found_at: new Date(2026, 11, 5).toISOString(), revert: null, found_on: tip });
+  seeded.probes.push({ key: probeKey(p, []), step: "interop", verdict: "red", run: runAt("seed-proof", "ts-from-java"), at: new Date(2026, 11, 5).toISOString() });
+  writeState(repo.layout.state, seeded);
+  // The state on disk at every step the controller logs: the first that drops the culprit must carry its task.
+  const writes: State[] = [];
+  const log = fx.log;
+  fx.log = line => { log(line); writes.push(readState(repo.layout.state)); };
+  await cycle(fx);
+  const cleared = writes.find(state => !state.culprits.some(c => c.commit === p));
+  assert.ok(cleared, `${writes.length} state snapshot(s) observed`);
+  assert.ok(cleared.tasks.some(task => task.line.includes(`${p.slice(0, 12)} is no culprit`) && task.line.includes("#885")),
+    "the write that clears the culprit also holds the task line naming its reopened issue");
+});
+
+test("a search interrupted before #1413 replays its saved interop receipt with the identity its run holds", async t => {
+  const { repo, gate, tCommit, tip } = await twoInteropFailures(t);
+  const measured = gate.run(tip, ["build", "tests", "interop"], "core");
+  const state = readState(repo.layout.state), at = new Date(2026, 11, 5, 3).toISOString();
+  state.core.last_run = { commit: tip, run: measured.run, at, verdict: "red", failed: ["interop"] };
+  // A legacy receipt: the first probe at the pin, saved with no failure identity.
+  const slot = `${JSON.stringify([tip, [], ["interop"], true, null])}:1`;
+  state.searching = { part: "core", commit: tip, run: measured.run, start: tip,
+    probes: { [slot]: { base: tip, reverts: [], steps: ["interop"], verdict: "red", failed: ["interop"], run: measured.run } } };
+  writeState(repo.layout.state, state);
+  const main = repo.commit({ "landing.txt": "unrelated\n" }, "new main");
+  gate.measured.length = 0;
+  const fx = measuredInline(harness(repo, gate, { now: new Date(2026, 11, 5, 4) }), main);
+  assert.equal(await cycle(fx), "core");
+  const finished = readState(repo.layout.state);
+  assert.ok(!fx.lines.some(line => line.includes("no failure identity for interop")), fx.lines.join("\n"));
+  assert.deepEqual(gate.measured.filter(m => m.label === "core-probe" && (m.commit === main || m.commit === tip)), [],
+    "the receipt answers the pin's first probe; nothing measures main or the tip again");
+  // The search proves T at its pin, and defers the revert to the next core on the newer main.
+  const probed = gate.measured.filter(m => m.label === "core-probe").map(m => m.commit);
+  assert.ok(probed.includes(tCommit) && probed.includes(repo.git.run(["rev-parse", `${tCommit}^`])), fx.lines.join("\n"));
+  assert.ok(fx.lines.includes(`culprit search deferred: main advanced from pinned ${tip.slice(0, 12)} to ${main.slice(0, 12)}. The next core checks main`), fx.lines.join("\n"));
+  assert.deepEqual(finished.culprits, []);
 });

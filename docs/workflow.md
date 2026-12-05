@@ -1033,12 +1033,16 @@ What follows from a run:
   is skipped with its reason, never green. Census and framed rows carry
   detail that a later commit can change, so those steps bisect on the
   step's verdict. A step with no readable identity at the red tip does the
-  same. A standing culprit recorded without the identity of such a step is
-  judged again once its red run and its own red probe have one. If they
-  share no subject, the culprit is withdrawn from the state, with a task
-  line naming the issue its finding reopened. If they share some, the
-  shared rows become its recorded failures. A re-judge queues, withdraws
-  or makes no revert.
+  same. A saved probe receipt with no identity for a failed step has it read
+  from its run when a search replays it. A standing culprit recorded
+  without the identity of an interop or gate-inputs step is judged again
+  once its red run and its own red probe have one. If they share no
+  subject, the culprit's record is cleared in the same state write as a
+  task line naming the issue its finding reopened. If they share some, the
+  shared rows become its recorded failures. Tooling is not judged again:
+  a range may rename its files, and only a search follows the renames. A
+  re-judge only completes or clears the record; it queues, withdraws and
+  makes no revert.
 
   The selected range, its revert composition and the starting tip's
   failure evidence stay pinned through reach filtering, bisection and proof.
