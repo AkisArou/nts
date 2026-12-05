@@ -223,22 +223,20 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn computed_member_key(&self, access: NodeId) -> Option<NodeId> {
-        if self.kind_of(access) != Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
+        let member = self.member_reference(access)?;
+        if !member.indexed {
             return None;
         }
-        let children = self.children(access);
-        let [_, key] = children.as_slice() else {
-            return None;
-        };
+        let key = member.key;
         (!matches!(
-            self.kind_of(*key),
+            self.kind_of(key),
             Some(
                 syntax::STRING_LITERAL
                     | syntax::NUMERIC_LITERAL
                     | syntax::NO_SUBSTITUTION_TEMPLATE_LITERAL
             )
         ))
-        .then_some(*key)
+        .then_some(key)
     }
 
     pub(super) fn ambient_in_member_key(&self, access: NodeId) -> bool {
