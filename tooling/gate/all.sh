@@ -2030,6 +2030,12 @@ interop() {
   wait
   # What each project took, for the next run's order. Order only.
   node --input-type=module -e 'import { recordCosts } from "./tooling/gate/costs.mjs"; import { readFileSync } from "node:fs"; const [dir, ...ps] = process.argv.slice(1); const t = {}; for (const p of ps) { try { t[p] = Number(readFileSync(`${dir}/${p}.secs`, "utf8")); } catch {} } recordCosts("interop", t);' "$lanes" $locals 2>/dev/null || true
+  # **The FAILED rows and their count are the step's failure identity.**
+  # tooling/full-check/measure.ts `interopFailureIdentity` reads the
+  # `  <project>  FAILED` rows, the no-verdict row and the
+  # `  N interop project(s) FAILED` count, so a culprit search bisects on the
+  # projects that fail at the red tip; measure.test.ts holds these formats
+  # to that reader.
   failed=0
   for script in tests/interop/*/build.sh; do
     project=$(basename "$(dirname "$script")")

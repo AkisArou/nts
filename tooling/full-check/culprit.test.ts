@@ -4,7 +4,7 @@
 // commit wherever it is, a known culprit is taken out of the commits before
 // its revert, and a red that does not repeat reverts nothing.
 import {censusReport, recordedCensus} from "./census-log-fixture.ts";
-import {censusFailureIdentity, readFailureIdentities} from "./measure.ts";
+import {censusFailureIdentity, interopFailureIdentity, readFailureIdentities, SUBJECT_IDENTITY_STEPS} from "./measure.ts";
 import {readProfileBaseline} from "../census/profile-refusal-pairs.ts";
 import assert from "node:assert/strict";
 import {mkdirSync, readFileSync, writeFileSync} from "node:fs";
@@ -21,8 +21,8 @@ import {fileInput, fixtureInput} from "../gate/reader-inputs/main.ts";
 import {fixtureEnvironment} from "../gate/test-environment.ts";
 import {testScratch} from "../gate/test-scratch.ts";
 import {spawnTest} from "../gate/test-wait.ts";
-import { aim, aimedAt, bisect, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, probeInstruments, reachesAny, search as searchAtMain, takenOut, type CountProbeIdentity, type Main, type Measure, type Probe, type SearchInput } from "./culprit.ts";
-import { assertFramedSearch, elevenTwentySix, GOOD, STEPS, undeclaredReader, type History } from "./culprit-history-fixture.ts";
+import { aim, aimedAt, rejudge, bisect, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, probeInstruments, reachesAny, search as searchAtMain, takenOut, type CountProbeIdentity, type Main, type Measure, type Probe, type SearchInput } from "./culprit.ts";
+import { assertFramedSearch, elevenTwentySix, twoInteropFailures, GOOD, STEPS, undeclaredReader, type History } from "./culprit-history-fixture.ts";
 import {Git} from "./git.ts";
 
 test("a culprit's native counts use the controller instrument while tooling tests the candidate", () => {
@@ -245,7 +245,7 @@ for (const repeats of [true, false]) test(`a changed identity outranks missing a
   const steps = ["tests", "gate-inputs"];
   const m = model(8, repeats ? { 2: steps } : {}), red = m.candidates.at(-1)!, latest = "f".repeat(40);
   const failures = { tests: ["tests: standing", "tests: aimed"], "gate-inputs": ["old/path.ts"] };
-  const aimed = aim(steps, failures, [{ commit: "standing", steps: ["tests"], failures: { tests: ["tests: standing"] } }]);
+  const aimed = aim(steps, failures, [{ commit: "standing", steps: ["tests"], failures: { tests: ["tests: standing"] } }], SUBJECT_IDENTITY_STEPS);
   const result = search({ ...m.input(aimed.steps), failures, targets: aimed.targets }, (base, reverts, requested, fresh) => {
     assert.equal(fresh, true);
     if (base === latest) return { base, reverts, steps: requested, verdict: "red", failed: requested,
@@ -536,7 +536,7 @@ test("a new floor breach holds the search even when the earlier wrong answer per
   for (const base of [breach, pendingAdded]) {
     const probe = measure(base, [], [step], true);
     assert.equal(probe.verdict, "red");
-    assert.deepEqual(aim(probe.failed, probe.failures, [{commit: first, steps: [step], failures: original.failures}]),
+    assert.deepEqual(aim(probe.failed, probe.failures, [{commit: first, steps: [step], failures: original.failures}], SUBJECT_IDENTITY_STEPS),
       {steps: [], targets: {}, awaiting: [{step, culprit: first}]});
     const aimed = aimedAt(probe, original.failures);
     assert.equal(aimed.verdict, "skip");
@@ -709,7 +709,7 @@ test("a profile red keeps its introduced pairs as accepted pairs churn before th
     const m = model(10, {2: steps}), input = m.input(steps);
     input.candidates = m.candidates.slice(0, 8);
     input.failures = identity(mode === "missing" ? withoutDetail(initial) : initial);
-    if (mode === "complete") input.targets = aim(steps, input.failures, [{commit: "standing", steps, failures: {profile: [standing]}}]).targets;
+    if (mode === "complete") input.targets = aim(steps, input.failures, [{commit: "standing", steps, failures: {profile: [standing]}}], SUBJECT_IDENTITY_STEPS).targets;
     const result = search(input, (...args) => {
       const p = m.measure(...args);
       const index = m.candidates.indexOf(p.base);
@@ -775,7 +775,7 @@ function replay({ history, runs }: { history: History; runs: string[] }) {
     culprits = culprits.filter(c => c.revert !== null || !history.firstParents(c.foundOn, tip).some(x => issues(x).some(n => issues(c.commit).includes(n))));
     const failures = history.failures(tip, [], STEPS), failed = STEPS.filter(step => failures[step]);
     if (!failed.length) { culprits = []; good = tip; log.push(`${tip}: green`); continue; }
-    const aimed = aim(failed, failures, culprits.filter(c => c.revert === null));
+    const aimed = aim(failed, failures, culprits.filter(c => c.revert === null), SUBJECT_IDENTITY_STEPS);
     if (!aimed.steps.length) { log.push(`${tip}: awaiting ${aimed.awaiting.map(a => `${a.culprit} on ${a.step}`).join(", ")}`); continue; }
     const candidates = history.firstParents(good, tip);
     const reverted = history.revertsIn(candidates);
@@ -906,11 +906,11 @@ test("a parent that cannot be measured holds the proof", () => {
 
 test("a step a standing fix-forward culprit broke is awaited, unless its failures go beyond that culprit's", () => {
   const standing = [{ commit: "A", steps: ["ts"], failures: { ts: ["ts: a"] } }];
-  assert.deepEqual(aim(["ts", "ir"], { ts: ["ts: a"], ir: ["ir: e"] }, standing),
+  assert.deepEqual(aim(["ts", "ir"], { ts: ["ts: a"], ir: ["ir: e"] }, standing, SUBJECT_IDENTITY_STEPS),
     { steps: ["ir"], targets: {}, awaiting: [{ step: "ts", culprit: "A" }] });
-  assert.deepEqual(aim(["ts"], { ts: ["ts: a", "ts: f"] }, standing), { steps: ["ts"], targets: { ts: ["ts: f"] }, awaiting: [] });
-  assert.deepEqual(aim(["ts"], {}, standing).awaiting, [{ step: "ts", culprit: "A" }], "an unknown identity waits");
-  assert.deepEqual(aim(["ts"], { ts: ["ts: f"] }, [{ commit: "A", steps: ["ts"] }]).awaiting, [{ step: "ts", culprit: "A" }],
+  assert.deepEqual(aim(["ts"], { ts: ["ts: a", "ts: f"] }, standing, SUBJECT_IDENTITY_STEPS), { steps: ["ts"], targets: { ts: ["ts: f"] }, awaiting: [] });
+  assert.deepEqual(aim(["ts"], {}, standing, SUBJECT_IDENTITY_STEPS).awaiting, [{ step: "ts", culprit: "A" }], "an unknown identity waits");
+  assert.deepEqual(aim(["ts"], { ts: ["ts: f"] }, [{ commit: "A", steps: ["ts"] }], SUBJECT_IDENTITY_STEPS).awaiting, [{ step: "ts", culprit: "A" }],
     "a culprit with no recorded identity owns its whole step");
 });
 
@@ -962,4 +962,60 @@ test("a reach touches a step it reaches, a step its rules do not know, and every
   assert.equal(reachesAny(reach, ["tooling"]), false);
   assert.equal(reachesAny(reach, ["new-step"]), true, "a step the commit's rules do not know");
   assert.equal(reachesAny(null, ["tooling"]), true, "unknown reach keeps the commit");
+});
+
+test("an interop search bisects on the projects that fail at the red tip, not on any red in the step (#1413)", () => {
+  const result = twoInteropFailures(interopFailureIdentity, SUBJECT_IDENTITY_STEPS);
+  assert.equal(result.kind, "culprit");
+  assert.equal(result.kind === "culprit" && result.commit, "T", "T introduced the tip's java-from-ts");
+  assert.deepEqual(result.kind === "culprit" && result.failures, { interop: [JSON.stringify(["failed", "java-from-ts"])] });
+  assert.deepEqual(result.range, { tip: "c11", candidates: 12 }, "the same identity at newest main extends the range");
+  const p = result.probes.find(probe => probe.base === "c5");
+  assert.ok(p, "the search measured c5, where only P's ts-from-java fails");
+  assert.equal(p.verdict, "green", "a failure of another project is not the tip's red");
+});
+
+test("counterfactual: main's interop reader, or an identity the search is not aimed at, names P, whose failure the tip does not have", () => {
+  // Before #1413 interop fell through to the census reader, which finds no identity in its log.
+  const before = twoInteropFailures(censusFailureIdentity, SUBJECT_IDENTITY_STEPS);
+  assert.equal(before.kind === "culprit" && before.commit, "P");
+  assert.match(before.kind === "culprit" ? before.note ?? "" : "", /no failure identity for interop: range not extended/);
+  const unaimed = twoInteropFailures(interopFailureIdentity, new Set());
+  assert.equal(unaimed.kind === "culprit" && unaimed.commit, "P", "an identity alone extends the range but still bisects on the verdict");
+  assert.deepEqual(aim(["interop"], {}, [], SUBJECT_IDENTITY_STEPS), { steps: ["interop"], targets: {}, awaiting: [] },
+    "a tip red with no readable identity keeps the verdict bisection");
+});
+
+test("an aimed interop probe whose identity cannot be read is never green: it is skipped with its reason", () => {
+  const unreadable: Record<string, (log: string) => string> = {
+    "truncated": log => log.slice(0, log.indexOf("interop project(s) FAILED") - 4),
+    "a no-verdict row": log => log.replace(/^  (\S+) +FAILED$/m, "  $1 FAILED: its lane ended without a verdict for it"),
+    "a crash before the summary": () => "thread 'main' panicked\n",
+  };
+  for (const [what, breakLog] of Object.entries(unreadable)) {
+    const result = twoInteropFailures(interopFailureIdentity, SUBJECT_IDENTITY_STEPS, (base, log) => base === "c8" ? breakLog(log) : log);
+    const p = result.probes.find(probe => probe.base === "c8");
+    assert.ok(p, what);
+    assert.equal(p.verdict, "skip", what);
+    assert.match(p.reason ?? "", /no failure identity for interop/, what);
+    assert.notEqual(result.kind === "culprit" && result.commit, "Q", `${what}: an unknown never makes its neighbour a culprit`);
+    assert.ok(result.kind === "culprit" ? result.commit === "T" : result.kind === "ambiguous", what);
+  }
+});
+
+test("a standing culprit is judged again on the subjects of its own red probe", () => {
+  const row = (project: string) => JSON.stringify(["failed", project]);
+  const standing = { commit: "6e80", steps: ["interop"] };
+  assert.deepEqual(rejudge(standing, { interop: [row("java-from-ts")] }, { interop: [row("ts-from-java")] }, SUBJECT_IDENTITY_STEPS),
+    { steps: [], failures: {}, dropped: ["interop"] }, "disjoint subjects: no culprit of that red");
+  assert.deepEqual(rejudge(standing, { interop: [row("a"), row("b")] }, { interop: [row("b"), row("c")] }, SUBJECT_IDENTITY_STEPS),
+    { steps: ["interop"], failures: { interop: [row("b")] }, dropped: [] }, "shared subjects complete the record");
+  assert.equal(rejudge(standing, {}, { interop: [row("b")] }, SUBJECT_IDENTITY_STEPS), undefined, "an unknown red identity changes nothing");
+  assert.equal(rejudge(standing, { interop: [row("b")] }, {}, SUBJECT_IDENTITY_STEPS), undefined, "an unknown proof changes nothing");
+  assert.equal(rejudge({ ...standing, failures: { interop: [row("x")] } }, { interop: [row("b")] }, { interop: [row("c")] }, SUBJECT_IDENTITY_STEPS),
+    undefined, "a recorded identity is never judged again");
+  assert.equal(rejudge({ commit: "c", steps: ["ts"] }, { ts: ["a"] }, { ts: ["b"] }, SUBJECT_IDENTITY_STEPS), undefined,
+    "a step with detailed rows was proved by its verdict");
+  assert.equal(rejudge({ commit: "c", steps: ["tooling"] }, { tooling: ["a"] }, { tooling: ["b"] }, SUBJECT_IDENTITY_STEPS), undefined,
+    "tooling files may be renamed across the range");
 });

@@ -226,6 +226,40 @@ function profileFailureIdentity(text: string): string[] | undefined {
   return rows.length ? rows.sort() : undefined;
 }
 
+/**
+ * The interop step's failed projects (all.sh `interop`): one `  <project>  FAILED`
+ * row each, which the `  N interop project(s) FAILED` line must count exactly.
+ * A project whose lane ended without a verdict, a missing or repeated count, or a
+ * repeated row proves no identity; never a partial one.
+ */
+export function interopFailureIdentity(text: string): string[] | undefined {
+  const projects = new Set<string>();
+  let counts = 0, expected = -1;
+  for (const line of stripVTControlCharacters(text).split(/\r?\n/)) {
+    if (/^  \S+ +FAILED: its lane ended without a verdict for it$/.test(line)) return;
+    const row = /^  (\S+) +FAILED$/.exec(line);
+    if (row) {
+      if (projects.has(row[1]!)) return;
+      projects.add(row[1]!);
+      continue;
+    }
+    const count = /^  ([0-9]+) interop project\(s\) FAILED$/.exec(line);
+    if (count) { counts++; expected = Number(count[1]); }
+  }
+  if (counts !== 1 || !projects.size || projects.size !== expected) return;
+  return [...projects].sort().map(project => JSON.stringify(["failed", project]));
+}
+
+/**
+ * The steps whose identity rows are stable subjects with no verdict or output
+ * detail: a project, a test file, a path. A culprit search is aimed at the red
+ * run's rows of these steps, so a probe red on other subjects is not red for
+ * it (culprit.ts `aim`). Census and framed rows carry detail that a commit
+ * between the culprit and the tip may change; those steps bisect on the
+ * step's verdict.
+ */
+export const SUBJECT_IDENTITY_STEPS: ReadonlySet<string> = new Set(["interop", "tooling", "gate-inputs"]);
+
 const FRAMED_FAILURE_STEPS = new Set(["format", "rustfmt", "reformat", "example-refusals", "benches",
   "rc", "llvm-rc", "examples", "llvm", "jvm"]);
 
@@ -234,6 +268,7 @@ export function readFailureIdentities(run: string, steps: readonly string[], rea
   for (const step of steps) {
     const identity = FRAMED_FAILURE_STEPS.has(step) ? framedFailureIdentity(step, logOf(run, step, read))
       : step === "tooling" ? readToolingIdentity(run, read)
+      : step === "interop" ? interopFailureIdentity(logOf(run, step, read))
       : step === "gate-inputs" ? [...new Set([...logOf(run, step, read).matchAll(/^(.+) newly owes the full gate: /gm)].map(row => row[1]!))].sort()
       : (step === "profile" ? profileFailureIdentity : censusFailureIdentity)(logOf(run, step, read));
     if (identity?.length) failures[step] = identity;

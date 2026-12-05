@@ -13,7 +13,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { test,type TestContext } from "node:test";
 import { toolingTimesReport } from "../gate/tooling-test-runner.ts";
 import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effects.ts";
-import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, type Gate, type MeasurementRequest } from "./measure.ts";
+import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, interopFailureIdentity, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, type Gate, type MeasurementRequest } from "./measure.ts";
 import { MeasurementBound,measurementFailure,measuring,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runKey, runLedger, type MeasurementProgress } from "./measure-command.ts";
 import { admitLive,enterLine, readLine } from "../gate/live-admission.ts";
 import { keyPeak, recordJobPeak } from "../gate/job-admission.ts";
@@ -36,6 +36,7 @@ import {observeFilesystem} from "./filesystem-observations-fixture.ts";
 import {candidateCommand,type CandidateCommand} from '../landing/candidate-environment.ts';
 import { writeOutcome } from "./background.ts";
 import { stubUnits } from "./repository-fixture.ts";
+import { interopFormats, interopLog } from "./culprit-history-fixture.ts";
 
 const COMMIT = "1234567890ab".padEnd(40, "c");
 
@@ -1049,4 +1050,34 @@ test("a run's tooling failure identity is read from its runner's raw log", t => 
   writeFileSync(join(run, TOOLING_RAW_LOG), "tooling files: 1 in 1.0 s; their walls sum to 1.0 s, 1.0 running at once on average, of 1 at most\ntooling file     1.0 s from      0.0 s  tooling/x.test.ts (failed)\n");
   writeFileSync(join(run, "tooling.log"), "  ✖ x\n");
   assert.deepEqual(readFailureIdentities(run, ["tooling"]), { tooling: ["tooling/x.test.ts"] });
+});
+
+test("the interop step's failure identity is its FAILED projects, counted by the step's own total", t => {
+  const row = (project: string) => JSON.stringify(["failed", project]);
+  const complete = interopLog({ "adw-hello": "ok", "java-from-ts": "failed", "native-pointer-constants": "failed", "ts-from-java": "ok" });
+  assert.deepEqual(interopFailureIdentity(complete), [row("java-from-ts"), row("native-pointer-constants")],
+    "a name wider than its column is still a row; detail lines are not");
+  assert.equal(interopFailureIdentity(complete.replace(/^  2 interop project\(s\) FAILED\n/m, "")), undefined, "truncated before the count");
+  assert.equal(interopFailureIdentity(complete.replace("  2 interop", "  3 interop")), undefined, "a count that does not match its rows");
+  assert.equal(interopFailureIdentity(complete + "  2 interop project(s) FAILED\n"), undefined, "a repeated count");
+  assert.equal(interopFailureIdentity(interopLog({ "java-from-ts": "failed", "ts-from-java": "no-verdict" })), undefined,
+    "a lane that ended without a verdict proves no project's failure");
+  const doubled = complete.replace(/^(  java-from-ts +FAILED)$/m, "$1\n$1").replace("  2 interop", "  3 interop");
+  assert.equal(interopFailureIdentity(doubled), undefined, "a repeated row");
+  assert.equal(interopFailureIdentity(interopLog({ "adw-hello": "ok" })), undefined, "a green log has no identity");
+  const {root:run}=observeFilesystem(t);
+  writeFileSync(join(run, "interop.log"), complete);
+  assert.deepEqual(readFailureIdentities(run, ["interop"]), { interop: [row("java-from-ts"), row("native-pointer-constants")] },
+    "the run's interop log is read by the interop reader, not the census reader");
+  assert.equal(censusFailureIdentity(complete), undefined, "the census reader, which interop reached before, finds nothing");
+});
+
+test("the interop identity reader follows all.sh's own report formats", () => {
+  const formats = interopFormats();
+  assert.deepEqual(formats, {
+    failed: "  %-16s FAILED",
+    noVerdict: "  %-16s FAILED: its lane ended without a verdict for it",
+    count: "  %s interop project(s) FAILED",
+  }, "all.sh changed a format interopFailureIdentity reads: change the reader with it");
+  assert.deepEqual(interopFailureIdentity(interopLog({ "java-from-ts": "failed" })), [JSON.stringify(["failed", "java-from-ts"])]);
 });

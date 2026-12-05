@@ -23,6 +23,7 @@ import {test, type TestContext} from "node:test";
 import { gunzipSync } from "node:zlib";
 import { fileInput } from "../gate/reader-inputs/main.ts";
 import {applyEveryRow, assertMessage, checkoutIn, fakeGate, publishEveryRun as publishFixtureRun, recording, repository as diskRepository, stubBench as fixtureBench, stubQueue, stubUnits, type FakeGate, type Repository, type StubQueue, type StubUnits} from "./repository-fixture.ts";
+import {interopLog} from "./culprit-history-fixture.ts";
 import {repository} from "./repository-observations-fixture.ts";
 import type { ObservedCommand } from "./filesystem-observations-fixture.ts";
 const observedGit=(tree:string)=>new Git(tree,{});
@@ -1468,7 +1469,9 @@ for (const raced of [true, false]) test(raced
     const problems = fullGateProblems(baseline, census);
     if (!problems.length) return ran;
     writeFileSync(join(ran.run, "gate-inputs.log"), problems.join("\n") + "\n");
-    return { ...ran, steps: { "gate-inputs": "FAIL" }, reasons: { "gate-inputs": problems[0]! }, verdict: "red" };
+    // The real summary reader reads the identity from the log the step wrote.
+    return { ...ran, steps: { "gate-inputs": "FAIL" }, reasons: { "gate-inputs": problems[0]! }, verdict: "red",
+      failures: readFailureIdentities(ran.run, ["gate-inputs"]) };
   };
   repo.commit({ [FULL_GATE_RECORD]: record([path]), [path]: "before\n" }, "accepted fallback");
   const measured = repo.commit({ [path]: null }, "retire fallback");
@@ -7656,5 +7659,50 @@ test("a failed wide probe turn leaves the next stale core free to run", async t 
     assert.equal(probesOf(f.rows()).length, 1);
     assert.equal(await cycle(f.fx), "core");
     assert.equal(probesOf(f.rows()).length, 1, verdict);
+  }
+});
+
+test("a standing interop culprit recorded without its identity is judged again on its own red probe, through the controller (#1413)", async t => {
+  for (const proofProject of ["ts-from-java", "java-from-ts"]) {
+    const repo = repository(t);
+    const gate = fakeGate(repo, { all: ["build", "tests", "interop"] });
+    const fx = harness(repo, gate, { now: new Date(2026, 11, 5, 2, 0) });
+    repo.commit({ "src.txt": "base\n" }, "good");
+    await cycle(fx);
+    const p = repo.commit({ "RED/interop": "", "LOG/interop": interopLog({ "ts-from-java": "failed" }), "p.txt": "p\n" }, "P: breaks ts-from-java\n\nPart of #885");
+    repo.commit({ "RED/interop": null, "LOG/interop": null }, "Q: fixes it forward");
+    const tCommit = repo.commit({ "RED/interop": "", "LOG/interop": interopLog({ "java-from-ts": "failed" }), "t.txt": "t\n" }, "T: breaks java-from-ts\n\nPart of #1389");
+    const tip = repo.commit({ "c.txt": "c\n" }, "c: harmless");
+    // The record main's reader left: P named for the red at the tip, with no identity.
+    const runAt = (name: string, project: string) => {
+      const run = join(repo.layout.runs, name);
+      mkdirSync(run, { recursive: true });
+      writeFileSync(join(run, "interop.log"), interopLog({ [project]: "failed" }));
+      return run;
+    };
+    const seeded = readState(repo.layout.state);
+    seeded.culprits.push({ commit: p, part: "core", steps: ["interop"], run: runAt("seed-red", "java-from-ts"),
+      found_at: new Date(2026, 11, 5).toISOString(), revert: null, reason: `the revert of ${p.slice(0, 12)} does not apply`, found_on: tip });
+    seeded.probes.push({ key: probeKey(p, []), step: "interop", verdict: "red", run: runAt("seed-proof", proofProject), at: new Date(2026, 11, 5).toISOString() });
+    writeState(repo.layout.state, seeded);
+    const queued = fx.submitted.length;
+    await cycle(fx);
+    const state = readState(repo.layout.state);
+    const told = fx.lines.filter(line => line.startsWith("TASK for an issue:") && line.includes(`${p.slice(0, 12)} is no culprit`));
+    assert.deepEqual(fx.withdrawn, [], "a re-judge withdraws nothing");
+    assert.ok(!fx.told.some(issue => issue.n === 885), "nor tells the culprit's issue anything");
+    if (proofProject === "ts-from-java") {
+      assert.equal(told.length, 1, fx.lines.join("\n"));
+      assert.match(told[0]!, /#885 was reopened when it was found/);
+      assert.deepEqual(state.culprits.map(c => c.commit), [tCommit], "the aimed search then names the commit that broke the tip's project");
+      assert.deepEqual(fx.submitted.slice(queued).map(entry => repo.git.subject(entry.commit)), [`Revert "T: breaks java-from-ts"`],
+        "the only queued revert is the search's own, of T");
+    } else {
+      assert.deepEqual(told, []);
+      assert.deepEqual(state.culprits.map(c => [c.commit, c.revert, c.failures]), [[p, null, { interop: [JSON.stringify(["failed", "java-from-ts"])] }]],
+        "a shared project completes the record");
+      assert.equal(fx.submitted.length, queued, "and nothing is queued: the step is awaited");
+      assert.ok(fx.lines.some(line => line.includes(`awaiting the fix forward of ${p.slice(0, 12)} on interop`)), fx.lines.join("\n"));
+    }
   }
 });

@@ -6,9 +6,51 @@
 // the history after the tip it was made on. Every verdict is computed from
 // the history itself, never from the machine.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { search, type Probe } from "./culprit.ts";
+import { aim, search, type Probe, type SearchResult } from "./culprit.ts";
 import { readFailureIdentities } from "./measure.ts";
+
+/** Read once at load: tests that observe the filesystem refuse live source reads later. */
+const ALL_SH = readFileSync(new URL("../gate/all.sh", import.meta.url), "utf8");
+
+/** The interop step's report lines as all.sh's own `printf` formats write them. */
+export function interopFormats(): { failed: string; noVerdict: string; count: string } {
+  const script = ALL_SH;
+  const format = (pattern: RegExp) => {
+    const found = [...script.matchAll(pattern)].map(match => match[1]!);
+    assert.equal(found.length, 1, `all.sh has exactly one ${pattern}`);
+    return found[0]!;
+  };
+  return {
+    failed: format(/printf '(  %-16s FAILED)\\n' "\$project"/g),
+    noVerdict: format(/printf '(  %-16s FAILED: [^'\\]*)\\n' "\$project"/g),
+    count: format(/printf '(  %s interop project\(s\) FAILED)\\n' "\$failed"/g),
+  };
+}
+
+/** printf's `%s` and `%-Ns`, for one argument. */
+function printf(format: string, value: string | number): string {
+  return format.replace(/%(-?)(\d*)s/, (_, left: string, width: string) => {
+    const text = String(value);
+    return left && width ? text.padEnd(Number(width)) : text;
+  });
+}
+
+/** An interop step log: each project's row as all.sh prints it, then the failed count. */
+export function interopLog(projects: Record<string, "ok" | "failed" | "no-verdict">, detail = "      at Driver.main FAILED"): string {
+  const formats = interopFormats();
+  const lines: string[] = [];
+  let failed = 0;
+  for (const [project, outcome] of Object.entries(projects).sort(([a], [b]) => a.localeCompare(b))) {
+    if (outcome === "ok") { lines.push(`  ${project.padEnd(16)} ok`); continue; }
+    failed++;
+    lines.push(printf(outcome === "failed" ? formats.failed : formats.noVerdict, project));
+    if (outcome === "failed") lines.push(detail);
+  }
+  if (failed) lines.push(printf(formats.count, failed));
+  return lines.join("\n") + "\n";
+}
 
 export type FixtureCommit = {
   name: string;
@@ -218,3 +260,42 @@ export function undeclaredReader(): { history: History; runs: string[] } {
 
 /** Every step a core run in these histories has. */
 export const STEPS = ["ts", "ir"];
+
+/**
+ * The shape of 12-05 (#1413): two different interop failures in one range. P
+ * breaks ts-from-java and Q fixes it forward; T then breaks java-from-ts,
+ * the only failure at the red tip c9. Main has moved on to c11 when the
+ * search starts. Each probe's interop log is written as all.sh writes it and
+ * read back with `read`; `subjects` are the steps a search is aimed on.
+ */
+export function twoInteropFailures(read: (log: string) => string[] | undefined, subjects: ReadonlySet<string>,
+  logAt: (base: string, log: string) => string = (_base, log) => log): SearchResult {
+  const names = ["c0", "P", "c2", "c3", "c4", "c5", "Q", "T", "c8", "c9", "c10", "c11"];
+  const history = new History(names.map(name => ({
+    name, touches: [`${name}.rs`], reaches: ["interop"],
+    ...(name === "P" ? { breaks: { interop: ["ts-from-java"] } } : name === "T" ? { breaks: { interop: ["java-from-ts"] } } : {}),
+    ...(name === "Q" ? { fixes: ["P"] } : {}),
+  })));
+  const observed = (base: string, out: readonly string[], steps: readonly string[]): Probe => {
+    const p = history.measure(base, out, steps);
+    if (!p.failed.length) return p;
+    const log = logAt(base, interopLog(Object.fromEntries((p.failures!.interop ?? []).map(project => [project, "failed" as const]))));
+    const identity = read(log);
+    return { ...p, failures: identity?.length ? { interop: identity } : {} };
+  };
+  history.advanceTo("c9");
+  const candidates = history.firstParents(GOOD, "c9");
+  const red = observed("c9", [], ["interop"]);
+  assert.equal(red.verdict, "red");
+  history.advanceTo("c11");
+  const aimed = aim(red.failed, red.failures, [], subjects);
+  return search({
+    good: GOOD, candidates, steps: aimed.steps, failures: red.failures ?? {}, pending: [], reverted: new Map(),
+    ...(Object.keys(aimed.targets).length ? { targets: aimed.targets } : {}),
+  }, (base, out, steps) => observed(base, out, steps), {
+    commit: () => history.tip(),
+    reaches: () => true,
+    reach: (_good, commits) => commits.map(() => null),
+    range: (good, tip) => ({ candidates: history.firstParents(good, tip), reverted: new Map() }),
+  });
+}

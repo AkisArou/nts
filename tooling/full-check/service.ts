@@ -30,11 +30,11 @@ import { look, newJob, readOutcome, start, startAgain, systemdUnits, writeOutcom
 import { admitController, CONTROLLER_FAILURES, countWithController, prepareMeasurementCode, readControllerSelection, runSupervisor, type ControllerSelection } from "./controller.ts";
 import { pruneNodeCompileCache, type NodeCacheRetention } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountResult, type Removable, type Stoppable } from "./count.ts";
-import { aim, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, judgeInitialProbe, reachesAny, searchAsync, type CountInstrument, type CountProbeIdentity, type Probe, type Reach } from "./culprit.ts";
+import { aim, rejudge, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, judgeInitialProbe, reachesAny, searchAsync, type CountInstrument, type CountProbeIdentity, type Probe, type Reach } from "./culprit.ts";
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {owedReach} from '../landing/selection.ts';
 import { composeReverts, firstParents, Git, revertedBy, revertsIn } from "./git.ts";
-import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, measurementResult, measurementUnit, newMeasurement, pinnedGate, readFailureIdentities, RUN_LIFECYCLE_FLOOR_S,
+import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, measurementResult, measurementUnit, newMeasurement, pinnedGate, readFailureIdentities, RUN_LIFECYCLE_FLOOR_S, SUBJECT_IDENTITY_STEPS,
   TOOLING_RAW_LOG, type Gate, type Measurement, type MeasurementRequest } from "./measure.ts";
 import { measuring, readMeasurementProgress, type MeasurementProgress } from "./measure-command.ts";
 import { describeDiskWait } from "../gate/disk-capacity.ts";
@@ -741,10 +741,11 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   }
   fixedForward(fx, state, red.commit);
   const failures = readFailureIdentities(red.run, red.failed);
+  rejudgeStanding(fx, state, part);
   // A culprit whose revert could not be made stands until it is fixed
   // forward: the steps it broke are awaited, not searched around it.
   const standing = state.culprits.filter(c => c.part === part && c.revert === null && !c.reservation && fx.git.isAncestor(c.commit, red.commit));
-  const aimed = aim(red.failed, failures, standing.map(c => ({ commit: c.commit, steps: c.steps, ...(c.failures ? { failures: c.failures } : {}) })));
+  const aimed = aim(red.failed, failures, standing.map(c => ({ commit: c.commit, steps: c.steps, ...(c.failures ? { failures: c.failures } : {}) })), SUBJECT_IDENTITY_STEPS);
   if (aimed.awaiting.length) fx.log(`awaiting the fix forward of ${aimed.awaiting.map(a => `${short(a.culprit)} on ${a.step}`).join(", ")}: not searched`);
   if (!aimed.steps.length) return { result: `awaiting the fix forward of ${[...new Set(aimed.awaiting.map(a => short(a.culprit)))].join(" ")}` };
   const probes = probe(fx, state, part);
@@ -766,7 +767,10 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
     delete search.decision;
     writeState(fx.layout.state, state);
   }
-  for (const [step, rows] of Object.entries(aimed.targets)) fx.log(`${step}: searching only the ${rows.length} failure(s) beyond the standing culprits' own`);
+  for (const [step, rows] of Object.entries(aimed.targets)) {
+    fx.log(standing.some(c => c.steps.includes(step)) ? `${step}: searching only the ${rows.length} failure(s) beyond the standing culprits' own`
+      : `${step}: searching only the ${rows.length} failure(s) the red run names: ${rows.join(" ")}`);
+  }
   const candidates = firstParents(fx.git, good, red.commit);
   const reverted = revertsIn(fx.git, candidates);
   const pending = state.culprits.filter(c => foreignRevert(fx, c) ||
@@ -1250,6 +1254,44 @@ async function settleCulpritAction(fx: Effects, state: State): Promise<void> {
   if (culprit.cleared) state.culprits = state.culprits.filter(c => c !== culprit);
   delete state.culpritAction;
   writeState(fx.layout.state, state);
+}
+
+/**
+ * A standing culprit (its revert could not be made) recorded without the
+ * failure identity of a step is judged again against its red run and its own
+ * red probe, read with today's identity readers (culprit.ts `rejudge`). It
+ * only completes or clears the record: no revert is queued, withdrawn or made.
+ */
+function rejudgeStanding(fx: Effects, state: State, part: Part): void {
+  for (const culprit of [...state.culprits]) {
+    if (culprit.part !== part || culprit.revert !== null || culprit.reservation || culprit.cleared) continue;
+    const open = culprit.steps.filter(step => SUBJECT_IDENTITY_STEPS.has(step) && !culprit.failures?.[step]?.length);
+    if (!open.length) continue;
+    const key = probeKey(culprit.commit, []);
+    const proof: Record<string, string[]> = {};
+    for (const step of open) {
+      const cached = state.probes.findLast(p => p.key === key && p.step === step && p.verdict === "red" && p.run);
+      if (cached) Object.assign(proof, readFailureIdentities(cached.run, [step]));
+    }
+    if (!Object.keys(proof).length) continue;
+    const judged = rejudge({ commit: culprit.commit, steps: culprit.steps, ...(culprit.failures ? { failures: culprit.failures } : {}) },
+      readFailureIdentities(culprit.run, open), proof, SUBJECT_IDENTITY_STEPS);
+    if (!judged) continue;
+    const why = judged.dropped.map(step => `its ${step} failures ${(proof[step] ?? []).join(" ")} are not the red run's`).join("; ");
+    if (!judged.steps.length) {
+      state.culprits = state.culprits.filter(c => c !== culprit);
+      writeState(fx.layout.state, state);
+      const issues = issuesNamed(fx.git.run(["log", "-1", "--format=%B", culprit.commit]));
+      const reason = `${short(culprit.commit)} is no culprit of the ${part} red it was named for (${culprit.run}): ${why}`;
+      fx.log(reason);
+      task(fx, state, `- ${reason}. Its standing record is withdrawn${issues.length ? `; #${issues.join(", #")} was reopened when it was found: close it again if its work is done` : ""}.`);
+      continue;
+    }
+    Object.assign(culprit, { steps: judged.steps, failures: judged.failures });
+    writeState(fx.layout.state, state);
+    fx.log(`${short(culprit.commit)} judged again on its own red probe: it stands on ${judged.steps.join(", ")}` +
+      (judged.dropped.length ? `; ${why}` : ""));
+  }
 }
 
 /** A task line, unless the same line is already open. */

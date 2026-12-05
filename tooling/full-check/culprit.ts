@@ -321,26 +321,60 @@ function compareFailures(before: readonly string[], failures: Probe["failures"],
 export type Standing = { commit: string; steps: string[]; failures?: Record<string, string[]> };
 
 /**
- * Which red steps a search takes up while culprits stand awaiting their fix
- * forward. A red step none of them broke is searched as usual. A step one of
- * them broke is awaited, with no probe: its culprit cannot be taken out of
- * any line, and measuring around it named one innocent commit after another
- * on 2026-11-26/27. Unless the red run's failures of that step go beyond the
- * standing culprits' own: then the search is aimed at the new failures only.
+ * Which red steps a search takes up, and what it is aimed at. A red step none
+ * of the standing culprits broke is searched; where its identity rows are
+ * stable subjects (`subjects`: measure.ts SUBJECT_IDENTITY_STEPS), the search
+ * is aimed at the red run's own rows, so a probe red only on other subjects --
+ * a failure since fixed, say -- is green for it. Without a known identity it
+ * bisects on the step's verdict. A step a standing culprit broke is awaited,
+ * with no probe: its culprit cannot be taken out of any line, and measuring
+ * around it named one innocent commit after another on 2026-11-26/27. Unless
+ * the red run's failures of that step go beyond the standing culprits' own:
+ * then the search is aimed at the new failures only.
  */
-export function aim(failed: readonly string[], failures: Record<string, string[]> | undefined, standing: readonly Standing[]):
+export function aim(failed: readonly string[], failures: Record<string, string[]> | undefined, standing: readonly Standing[], subjects: ReadonlySet<string>):
   { steps: string[]; targets: Record<string, string[]>; awaiting: { step: string; culprit: string }[] } {
   const steps: string[] = [], targets: Record<string, string[]> = {}, awaiting: { step: string; culprit: string }[] = [];
   for (const step of failed) {
     const owners = standing.filter(culprit => culprit.steps.includes(step));
-    if (!owners.length) { steps.push(step); continue; }
-    const identity = failures?.[step], theirs = owners.map(culprit => culprit.failures?.[step]);
+    const identity = failures?.[step];
+    if (!owners.length) {
+      steps.push(step);
+      if (subjects.has(step) && identity?.length) targets[step] = [...new Set(identity)].sort();
+      continue;
+    }
+    const theirs = owners.map(culprit => culprit.failures?.[step]);
     const known = theirs.every(rows => rows?.length) ? new Set(theirs.flat() as string[]) : undefined;
     const beyond = identity?.length && known ? [...new Set(identity)].filter(row => !known.has(row)).sort() : [];
     if (beyond.length) { steps.push(step); targets[step] = beyond; }
     else awaiting.push({ step, culprit: owners[0]!.commit });
   }
   return { steps, targets, awaiting };
+}
+
+/**
+ * A standing culprit recorded without the failure identity of a subject step
+ * is judged again once its evidence has one: `red`, the red run it was named
+ * for, and `proof`, its own red probe at its commit. A step whose proof
+ * shares no subject with the red was never proved for that red, and is
+ * dropped; otherwise its failures become the shared rows. Anything unknown
+ * stays as it was. Tooling is not judged here: a range may rename its files,
+ * and only a search follows the renames. The result is undefined when nothing
+ * changes; `steps` empty means the culprit is no culprit of that red.
+ */
+export function rejudge(culprit: Standing, red: Record<string, string[]>, proof: Record<string, string[]>, subjects: ReadonlySet<string>):
+  { steps: string[]; failures: Record<string, string[]>; dropped: string[] } | undefined {
+  const steps: string[] = [], failures: Record<string, string[]> = { ...culprit.failures }, dropped: string[] = [];
+  let changed = false;
+  for (const step of culprit.steps) {
+    const recorded = culprit.failures?.[step], theirs = red[step], own = proof[step];
+    if (recorded?.length || step === "tooling" || !subjects.has(step) || !theirs?.length || !own?.length) { steps.push(step); continue; }
+    changed = true;
+    const shared = [...new Set(own)].filter(row => theirs.includes(row)).sort();
+    if (shared.length) { steps.push(step); failures[step] = shared; }
+    else dropped.push(step);
+  }
+  return changed ? { steps, failures, dropped } : undefined;
 }
 
 export function search(input: SearchInput, measured: Measure, main: Main): SearchResult {

@@ -1022,6 +1022,23 @@ What follows from a run:
   on another. Census identity includes the sorted complete REGRESSED,
   CHANGED and MISSING verdict-detail rows with their case names and verdict
   changes. Progress, timing and run paths are outside that identity.
+  Interop identity is the set of `<project>  FAILED` rows, which the step's
+  `N interop project(s) FAILED` line must count exactly. A no-verdict row
+  or a count that does not match gives no identity.
+
+  Where a step's identity rows are stable subjects with no verdict or
+  output detail (interop projects, tooling files, gate-inputs paths), the
+  search aims at the red run's own rows. A probe that is red only on other
+  subjects is green for it, and a red probe whose identity cannot be read
+  is skipped with its reason, never green. Census and framed rows carry
+  detail that a later commit can change, so those steps bisect on the
+  step's verdict. A step with no readable identity at the red tip does the
+  same. A standing culprit recorded without the identity of such a step is
+  judged again once its red run and its own red probe have one. If they
+  share no subject, the culprit is withdrawn from the state, with a task
+  line naming the issue its finding reopened. If they share some, the
+  shared rows become its recorded failures. A re-judge queues, withdraws
+  or makes no revert.
 
   The selected range, its revert composition and the starting tip's
   failure evidence stay pinned through reach filtering, bisection and proof.
@@ -3317,6 +3334,13 @@ death; an absent timestamp remains explicit after forced termination.
   advances. A green probe records the fix at the measured pin and ends
   the search. The deciding commit and run stay with the result
   ([log](records/notebooks/decisions-log.md#green-culprit-probes-end-the-search-at-the-pin-12-03)).
+
+- **A search aims at the red tip's subjects** (12-05). On a step whose
+  identity rows are stable subjects, a probe counts as red only when it
+  fails one of the red run's own subjects. A probe whose identity cannot be
+  read is skipped, never green. A standing culprit without that identity
+  is judged again on its own red probe
+  ([log](records/notebooks/decisions-log.md#a-search-aims-at-the-red-tips-subjects-12-05)).
 
 - **Count bands are empirical per column:** the calibration owner writes the
   samples, observed ranges and cohort provenance into results. Native
