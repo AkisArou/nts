@@ -39,6 +39,7 @@
 //! bounded by the program's text, not by its input; the headroom is sized for
 //! them, and a stack that still runs out stops at the guard page as before.
 
+use nts_semantic_schema::{GeneratedReason, Origin};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
@@ -558,6 +559,8 @@ fn split(func: &mut Func, site: &Site, error: Option<&ErrorLayout>) {
         call(STACK_EXHAUSTED, vec![]),
         HirType::Bool,
     );
+    func.values[check.0 as usize].origin =
+        Origin::generated(func.origin.location, GeneratedReason::StackGuard);
     func.blocks[block.0 as usize].ops = head;
     func.blocks[block.0 as usize].terminator = Terminator::Branch {
         cond: check,
@@ -573,6 +576,47 @@ fn split(func: &mut Func, site: &Site, error: Option<&ErrorLayout>) {
     });
     let failure = overflow(func, error, site.route);
     func.blocks.push(failure);
+}
+
+/// A stack guard splits a block without suspending its native storage. Its
+/// success block is the remainder of the original block, provided it still
+/// has only this entering edge and the guard ends the predecessor directly.
+/// Read the generated fact on the operation so copies and renumbering carry
+/// it with the check. A later CFG rewrite can invalidate the shape.
+pub(super) fn continuations(func: &Func) -> Vec<Option<usize>> {
+    let mut incoming = vec![0_usize; func.blocks.len()];
+    for block in &func.blocks {
+        for successor in block.terminator.successors() {
+            incoming[successor.0 as usize] += 1;
+        }
+    }
+    func.blocks
+        .iter()
+        .map(|block| {
+            let Terminator::Branch {
+                cond,
+                then_args,
+                else_target,
+                else_args,
+                ..
+            } = &block.terminator
+            else {
+                return None;
+            };
+            let next = else_target.0 as usize;
+            let guard = func.value(*cond);
+            (next != 0
+                && incoming[next] == 1
+                && then_args.is_empty()
+                && else_args.is_empty()
+                && block.ops.last() == Some(cond)
+                && guard.origin.generated == Some(GeneratedReason::StackGuard)
+                && matches!(&guard.kind, OpKind::Call {
+                    callee: Callee::External(name), args, frame: None,
+                } if name == STACK_EXHAUSTED && args.is_empty()))
+            .then_some(next)
+        })
+        .collect()
 }
 
 /// Where a raise from the call at the head of `tail` goes, when lowering

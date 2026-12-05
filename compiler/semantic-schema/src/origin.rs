@@ -89,6 +89,7 @@ pub enum GeneratedReason {
     Safepoint,
     ExceptionCleanup,
     AbiProjection,
+    StackGuard,
 }
 
 #[cfg(test)]

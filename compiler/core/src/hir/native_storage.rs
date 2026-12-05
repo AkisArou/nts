@@ -22,6 +22,7 @@ pub(super) fn check(program: &Program) -> Vec<(usize, ValueId, &'static str)> {
     let mut problems = Vec::new();
     for (at, func) in program.funcs.iter().enumerate() {
         let mut bytes = 0_u32;
+        let mut continuations = None;
         for (block, body) in func.blocks.iter().enumerate() {
             for &value in &body.ops {
                 let OpKind::NativeLocal { count } = func.value(value).kind else {
@@ -41,7 +42,15 @@ pub(super) fn check(program: &Program) -> Vec<(usize, ValueId, &'static str)> {
                         .is_none_or(|total| total > STACK_LIMIT)
                 {
                     Some("native local storage exceeds the 65536-byte function budget")
-                } else if suspends(func) && !confined(func, block, value) {
+                } else if suspends(func)
+                    && !confined(
+                        func,
+                        block,
+                        value,
+                        continuations
+                            .get_or_insert_with(|| super::stack_checks::continuations(func)),
+                    )
+                {
                     Some("native local storage in a suspending function")
                 } else if in_cycle(func, BlockId(u32::try_from(block).unwrap_or(u32::MAX)))
                     && carried(func, value)
@@ -64,8 +73,9 @@ pub(super) fn check(program: &Program) -> Vec<(usize, ValueId, &'static str)> {
     problems
 }
 
-/// Whether a local's every use is in the block that made it, before anything
-/// in that block can suspend, and none is on the block's way out.
+/// Whether a local's every use is in the block that made it or a continuation
+/// split from it by a stack check, before anything can suspend, and no use is
+/// on a block's way out.
 ///
 /// Its storage is one slot per site in both backends, zeroed where the op
 /// runs, so what the suspension refusal guards against is an *address*
@@ -82,38 +92,34 @@ pub(super) fn check(program: &Program) -> Vec<(usize, ValueId, &'static str)> {
 /// own, for the slot an `@ntsThrows` call is given -- and nothing here
 /// establishes it. A new use of `confined` for another kind of native call
 /// relies on that convention too, and should say which.
-fn confined(func: &Func, block: usize, value: ValueId) -> bool {
-    let body = &func.blocks[block];
-    if super::operands_of_terminator(&body.terminator).contains(&value) {
-        return false;
-    }
-    let Some(at) = body.ops.iter().position(|op| *op == value) else {
+fn confined(func: &Func, block: usize, value: ValueId, continuations: &[Option<usize>]) -> bool {
+    let uses = |op| super::verify::operands(&func.value(op).kind).contains(&value);
+    let mut permitted = vec![None; func.blocks.len()];
+    let mut block = block;
+    let Some(mut start) = func.blocks[block].ops.iter().position(|op| *op == value) else {
         return false;
     };
-    let uses_here: Vec<usize> = body
-        .ops
-        .iter()
-        .enumerate()
-        .filter(|(_, op)| super::verify::operands(&func.value(**op).kind).contains(&value))
-        .map(|(index, _)| index)
-        .collect();
-    let used_elsewhere = func.blocks.iter().enumerate().any(|(other, b)| {
-        other != block
-            && (b
-                .ops
-                .iter()
-                .any(|op| super::verify::operands(&func.value(*op).kind).contains(&value))
-                || super::operands_of_terminator(&b.terminator).contains(&value))
-    });
-    if used_elsewhere {
-        return false;
+    loop {
+        let ops = &func.blocks[block].ops;
+        let end = ops[start..]
+            .iter()
+            .position(|op| suspends_at(func, *op))
+            .map_or(ops.len(), |offset| start + offset);
+        permitted[block] = Some(start..end);
+        let Some(next) = continuations[block] else {
+            break;
+        };
+        if end != ops.len() || permitted[next].is_some() {
+            break;
+        }
+        block = next;
+        start = 0;
     }
-    let last = uses_here.last().copied().unwrap_or(at);
-    !body.ops[at..=last].iter().any(|op| {
-        matches!(
-            func.value(*op).kind,
-            OpKind::Await { .. } | OpKind::Yield { .. } | OpKind::Suspend { .. }
-        )
+    func.blocks.iter().zip(permitted).all(|(block, extent)| {
+        let extent = extent.unwrap_or(0..0);
+        !block.ops[..extent.start].iter().copied().any(uses)
+            && !block.ops[extent.end..].iter().copied().any(uses)
+            && !super::operands_of_terminator(&block.terminator).contains(&value)
     })
 }
 
@@ -150,12 +156,14 @@ fn live(func: &Func) -> impl Iterator<Item = ValueId> + '_ {
 pub(super) fn suspends(func: &Func) -> bool {
     func.async_result.is_some()
         || func.frame.is_some()
-        || live(func).any(|v| {
-            matches!(
-                func.value(v).kind,
-                OpKind::Await { .. } | OpKind::Yield { .. } | OpKind::Suspend { .. }
-            )
-        })
+        || live(func).any(|value| suspends_at(func, value))
+}
+
+fn suspends_at(func: &Func, value: ValueId) -> bool {
+    matches!(
+        func.value(value).kind,
+        OpKind::Await { .. } | OpKind::Yield { .. } | OpKind::Suspend { .. }
+    )
 }
 
 // Start at unknown, not at "nothing escapes". A recursive cycle with no

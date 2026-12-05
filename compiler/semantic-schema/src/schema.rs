@@ -75,7 +75,8 @@ use crate::origin::Origin;
 /// overloads' first differs.
 /// 57: checked value declaration provenance and compatible ambient-global links.
 /// 58: checked Node timer provider type and entry points.
-pub const SCHEMA_VERSION: u32 = 58;
+/// 59: `GeneratedReason::StackGuard`, the generated origin of a stack check.
+pub const SCHEMA_VERSION: u32 = 59;
 
 /// A TypeScript symbol, as the checker resolved it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

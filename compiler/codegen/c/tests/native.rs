@@ -186,6 +186,177 @@ fn prepare_with_binding(name: &str, binding: &str, source: &str) -> (ScratchDir,
     )
 }
 
+const STACK_GUARD_BINDING: &str = r#"
+        declare module "c:stack-guard-fixture" {
+            import type { Ptr } from "c:types";
+            import type { c_int } from "@nts/scalars";
+            /** @ntsNoEscape out */
+            export function fill(out: Ptr<c_int>, callback: (n: c_int) => void, n: c_int): void;
+            /** @ntsNoEscape out second */
+            export function fill_pair(out: Ptr<c_int>, second: Ptr<c_int>, callback: (n: c_int) => void, n: c_int): void;
+        }
+    "#;
+
+const STACK_GUARD_SOURCE: &str = r#"
+        import { fill, fill_pair } from "c:stack-guard-fixture";
+        import { local } from "c:memory";
+        import type { c_int } from "@nts/scalars";
+
+        class Base { value(): number { return 1; } }
+        class Derived extends Base { override value(): number { return 2; } }
+        function pick(derived: boolean): Base { return derived ? new Derived() : new Base(); }
+
+        let observed = 0;
+        function observe(value: number): void { observed = value + 1; }
+        export function observation(): number { return observed; }
+        function reenter(n: c_int): void { browse(n); }
+
+        export async function browse(n: c_int): Promise<number> {
+            const out = local<c_int>();
+            PREFIX
+            FILL
+            const answer = ANSWER;
+            await Promise.resolve();
+            return answer + pick(n !== 0).value();
+        }
+    "#;
+
+const STACK_GUARD_NATIVE: &str = r#"
+        #include "program.h"
+        void fill(int *out, void (*callback)(int), int n) {
+            *out = 4 + (int)observation();
+            if (n > 0) callback(n - 1);
+        }
+        void fill_pair(int *out, int *second, void (*callback)(int), int n) {
+            fill(out, callback, n);
+            *second = 8;
+        }
+    "#;
+
+/// A foreign call can re-enter an async body through a callback, so it gets
+/// a stack guard. The guard keeps the out slots on the same invocation's
+/// stack. The caller observes both an earlier slot read and an effect before
+/// the guarded call. An actual await between allocation and use still fails.
+#[test]
+fn a_stack_guard_preserves_async_native_out_slots() {
+    for (name, prefix, fill, answer, reenters, expected) in [
+        ("out", "", "fill(out, reenter, n);", "out[0]", true, Some(6)),
+        (
+            "no-return-edge",
+            "",
+            "fill(out, reenter, n);",
+            "out[0]",
+            false,
+            Some(6),
+        ),
+        (
+            "read",
+            "const before = out[0];",
+            "fill(out, reenter, n);",
+            "before + out[0]",
+            true,
+            Some(6),
+        ),
+        (
+            "effect",
+            "observe(7);",
+            "fill(out, reenter, n);",
+            "out[0]",
+            true,
+            Some(14),
+        ),
+        (
+            "pair",
+            "const second = local<c_int>();",
+            "fill_pair(out, second, reenter, n);",
+            "out[0] + second[0]",
+            true,
+            Some(14),
+        ),
+        (
+            "read-and-effect",
+            "observe(out[0]);",
+            "fill(out, reenter, n);",
+            "out[0]",
+            true,
+            Some(7),
+        ),
+        (
+            "suspends",
+            "await Promise.resolve();",
+            "fill(out, reenter, n);",
+            "out[0]",
+            true,
+            None,
+        ),
+    ] {
+        let source = STACK_GUARD_SOURCE
+            .replace("PREFIX", prefix)
+            .replace("FILL", fill)
+            .replace("ANSWER", answer);
+        let source = if reenters {
+            source
+        } else {
+            source.replace("browse(n);", "")
+        };
+        let (dir, prepared) =
+            prepare_with_binding(&format!("stack-guard-{name}"), STACK_GUARD_BINDING, &source);
+        let Some(expected) = expected else {
+            assert!(
+                prepared
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message == "native local storage in a suspending function"),
+                "{name}: {:?}",
+                prepared.diagnostics
+            );
+            continue;
+        };
+        assert!(
+            prepared.diagnostics.is_empty(),
+            "{name}: {:?}",
+            prepared.diagnostics
+        );
+        let refused = prepared.program.refused_bodies().collect::<Vec<_>>();
+        assert!(refused.is_empty(), "{name}: {refused:?}");
+        std::fs::write(dir.join("native.c"), STACK_GUARD_NATIVE).unwrap();
+        run_stack_guard_fixture(&dir, &prepared.program, name, reenters, expected);
+    }
+}
+
+fn run_stack_guard_fixture(
+    dir: &Utf8Path,
+    program: &hir::Program,
+    name: &str,
+    reenters: bool,
+    expected: i32,
+) {
+    let emitted = nts_codegen_c::emit(program, hir::native::NativeAbi::LP64);
+    assert!(emitted.is_complete(), "{name}: {:?}", emitted.diagnostics);
+    let text = emitted.writer.text();
+    assert_eq!(text.contains("nts_stack_exhausted()"), reenters, "{name}");
+    std::fs::write(dir.join("program.c"), text).unwrap();
+    for file in emitted.support_files() {
+        file.write(dir.as_std_path()).unwrap();
+    }
+    std::fs::write(dir.join("caller.c"), format!(r#"
+            #include "program.h"
+            int main(void) {{
+                NtsPromise *p = browse(1);
+                nts_checkpoint();
+                return nts_promise_state(p) != 1 || nts_value_number(nts_promise_value(p)) != {expected};
+            }}
+        "#)).unwrap();
+    build_caller(dir, hir::Memory::NoGc);
+    let output = Command::new(dir.join("caller")).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{name}: {:?}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn prepare_with_types(
     name: &str,
     source: &str,
