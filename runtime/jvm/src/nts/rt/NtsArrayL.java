@@ -20,6 +20,10 @@ public final class NtsArrayL {
     int length;
     // An adopted foreign backing is shared until the wrapper's first shape
     // change, which copies it; after that the wrapper owns its storage.
+    // While shared, the length equals the backing's size (adopt takes the
+    // whole array, and every shrink detaches first), so growth always
+    // reallocates, and reallocation is a detach. Element writes and in-place
+    // reorders stay on the shared backing.
     private boolean shared;
     /**
      * Whether the elements are erased values: an {@code unknown[]}, where every

@@ -989,7 +989,11 @@ fn foreign_array_results_preserve_fixed_input_writes() {
             Probe.writeStrings(strings);
             return `${booleans[0]!}:${strings[0]!}`;
         }
-        // The Java writes are visible even when the result reaches the input.
+        // A TypeScript array passed to Java shares its elements, so Java's
+        // writes are visible even when the result can reach the input: the
+        // runtime detaches an adopted result at its first shape change, so no
+        // compile-time proof that the result is disjoint is needed. Before
+        // that rule the input was copied here and this read false:false.
         export function reachableResults(): string {
             const direct = [false];
             const nested = [false];
@@ -1102,13 +1106,16 @@ fn foreign_string_array_writes_are_visible_for_covariant_results() {
     ) else {
         return;
     };
-    // The covariant result can share the input, so it also exposes Java's write.
+    // The covariant result can share the input. The input shares its elements
+    // with Java, so it also shows Java's write; it read `original:1` while a
+    // compile-time disjointness proof copied any input a result could reach.
     assert_eq!(out, "written:1\nwritten:1\nwritten:1\n");
 }
 
-#[test]
-fn foreign_array_results_share_elements_until_a_shape_change() {
-    let project = crate::scratch::StdScratchDir::in_std_target("foreign-array-shape-change");
+/// The Java side of the adopted-array probes: an alias that can return the
+/// input, and arrays Java keeps a reference to after handing them over.
+fn adopted_array_probe(name: &str, case: &str, entry: &str) -> Option<String> {
+    let project = crate::scratch::StdScratchDir::in_std_target(name);
     std::fs::write(
         project.join("tsconfig.json"),
         r#"{"compilerOptions":{"strict":true,"target":"ES2024"},"files":["arrays.d.ts","case.ts"]}"#,
@@ -1123,6 +1130,10 @@ fn foreign_array_results_share_elements_until_a_shape_change() {
                 static alias(xs: string[], clone: boolean): Probe.Result[] | null;
                 /** @ntsJvm static probe/Probe.open:()[Ljava/lang/String; */
                 static open(): string[] | null;
+                /** @ntsJvm static probe/Probe.numbers:()[D */
+                static numbers(): number[] | null;
+                /** @ntsJvm static probe/Probe.numbersText:()Ljava/lang/String; */
+                static numbersText(): string;
                 /** @ntsJvm static probe/Probe.write:()V */
                 static write(): void;
                 /** @ntsJvm static probe/Probe.read:()Ljava/lang/String; */
@@ -1155,14 +1166,27 @@ fn foreign_array_results_share_elements_until_a_shape_change() {
             }
             private static String[] held;
             public static String[] open() { return held = new String[]{"before", "tail"}; }
+            private static double[] numbers;
+            public static double[] numbers() { return numbers = new double[]{1, 2, 3, 4}; }
+            public static String numbersText() {
+                StringBuilder out = new StringBuilder();
+                for (double n : numbers) out.append(out.length() == 0 ? "" : ",").append((int) n);
+                return out.toString();
+            }
             public static void write() { held[0] = "java"; }
             public static String read() { return held[0] + ":" + held.length; }
         }
         "#,
     )
     .unwrap();
-    std::fs::write(
-        project.join("case.ts"),
+    std::fs::write(project.join("case.ts"), case).unwrap();
+    run_project_with_entry(&project, name, entry, None, &[&probe]).map(|(out, _)| out)
+}
+
+#[test]
+fn foreign_array_results_share_elements_until_a_shape_change() {
+    let Some(out) = adopted_array_probe(
+        "foreign-array-shape-change",
         r#"
         import { Probe } from "java:probe";
         // Both arms read 7: Java writes "written" and pop detaches before clearing.
@@ -1186,21 +1210,59 @@ fn foreign_array_results_share_elements_until_a_shape_change() {
             return `${xs[0]!}:${xs.length}:${Probe.read()}`;
         }
         "#,
-    )
-    .unwrap();
-    let Some((out, _)) = run_project_with_entry(
-        &project,
-        "foreign-array-shape-change",
         r"
         System.out.println(nts.gen.Program.throughResult(false));
         System.out.println(nts.gen.Program.throughResult(true));
         System.out.println(nts.gen.Program.javaWritesAfterPop());
         System.out.println(nts.gen.Program.typeScriptWritesAfterTruncation());
         ",
-        None,
-        &[&probe],
     ) else {
         return;
     };
     assert_eq!(out, "7.0\n7.0\nbefore:1:java:2\nlocal:1:before:2\n");
+}
+
+/// A shape change on a shared backing replaces `items`, which only growth
+/// did before: element reads and writes later in the same loop must reach
+/// the wrapper's new storage.
+#[test]
+fn adopted_array_loops_see_their_writes_across_a_detaching_shape_change() {
+    let Some(out) = adopted_array_probe(
+        "foreign-array-shape-change-loop",
+        r#"
+        import { Probe } from "java:probe";
+        // 80:1:5:10,2,3,4: the first write is shared, the shift detaches, and
+        // every later read in the loop sees TypeScript's own later writes.
+        export function loopAcrossShift(): string {
+            const xs = Probe.numbers()!;
+            let seen = 0;
+            for (let i = 0; i < 3; i++) {
+                xs[0] = xs[0]! * 10;
+                seen += xs[0]!;
+                xs.shift();
+                xs[0] = xs[0]! + 1;
+            }
+            return `${seen}:${xs.length}:${xs[0]!}:${Probe.numbersText()}`;
+        }
+        // tailw+:before+:2: as above with pop, on a reference array.
+        export function loopAcrossPop(): string {
+            const xs = Probe.open()!;
+            let seen = "";
+            while (xs.length > 0) {
+                xs[0] = xs[0]! + "+";
+                seen += xs[xs.length - 1]!;
+                xs.pop();
+                if (xs.length > 0) xs[xs.length - 1] = "w";
+            }
+            return `${seen}:${Probe.read()}`;
+        }
+        "#,
+        r"
+        System.out.println(nts.gen.Program.loopAcrossShift());
+        System.out.println(nts.gen.Program.loopAcrossPop());
+        ",
+    ) else {
+        return;
+    };
+    assert_eq!(out, "80:1:5:10,2,3,4\ntailw+:before+:2\n");
 }

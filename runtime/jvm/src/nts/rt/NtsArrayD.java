@@ -18,6 +18,12 @@ public final class NtsArrayD {
      */
     public double[] items;
     int length;
+    // An adopted foreign backing is shared until the wrapper's first shape
+    // change, which copies it; after that the wrapper owns its storage.
+    // While shared, the length equals the backing's size (adopt takes the
+    // whole array, and every shrink detaches first), so growth always
+    // reallocates, and reallocation is a detach. Element writes and in-place
+    // reorders stay on the shared backing.
     private boolean shared;
 
     private NtsArrayD(double[] items, int length) { this.items = items; this.length = length; }
@@ -379,6 +385,11 @@ public final class NtsArrayD {
     public static NtsValue atValue(NtsArrayD a, double index) {
         int i = NtsArrays.offset(index, a.length);
         return i < 0 ? NtsValue.ABSENT_NUMBER : NtsValue.ofNumber(a.items[i]);
+    }
+
+    /** Storage only this runtime holds, which the wrapper owns from the start. */
+    static NtsArrayD owning(double[] items) {
+        return new NtsArrayD(items, items.length);
     }
 
     /** A Java {@code double[]}, used directly; see {@link NtsArrayL#adopt}. */

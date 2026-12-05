@@ -1535,6 +1535,36 @@ public final class RuntimeRegression {
         check(!NtsArrayZ.get(grown, 0) && flags[0] && flags.length == 3, "growth detaches before reorder");
     }
 
+    /** An element whose text resizes, then writes, the array being joined. */
+    private static final class Resizer implements NtsPrintable {
+        NtsArrayL target;
+        final boolean grow;
+        Resizer(boolean grow) { this.grow = grow; }
+        @Override public String @@PRINT@@() {
+            if (grow) NtsArrayL.push(target, "e"); else NtsArrayL.pop(target);
+            NtsArrayL.set(target, 2, "C");
+            return "p";
+        }
+    }
+
+    /**
+     * `join` reads each element through the wrapper as it reaches it: a
+     * shape change during an element's text replaces an adopted backing.
+     * Expectations from node: `xs.pop(); xs[2] = "C"` gives "a,p,C," and
+     * `xs.push("e"); xs[2] = "C"` gives "a,p,C,d".
+     */
+    private static void testJoinReadsAcrossShapeChanges() {
+        for (boolean grow : new boolean[]{false, true}) {
+            Resizer resizer = new Resizer(grow);
+            Object[] foreign = {"a", resizer, "c", "d"};
+            NtsArrayL adopted = NtsArrayL.adopt(foreign);
+            resizer.target = adopted;
+            equal(NtsValue.valueToString(NtsValue.ofObject(adopted)), grow ? "a,p,C,d" : "a,p,C,",
+                grow ? "join after growth" : "join after a detaching pop");
+            equal(foreign[3], "d", "the Java array keeps its elements");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testStandardStreams(); System.out.println("shared standard streams passed");
         testBigInt();
@@ -1549,6 +1579,7 @@ public final class RuntimeRegression {
         testForeignCallbacks(); System.out.println("foreign-thread callbacks passed");
         testSetLength(); System.out.println("array setLength passed");
         testAdoptedArrayShapeChanges(); System.out.println("adopted array shape changes passed");
+        testJoinReadsAcrossShapeChanges(); System.out.println("join across shape changes passed");
         testCheckedSet(); System.out.println("checked growable store passed");
         testNumbersAndIndices(); System.out.println("numeric and index tests passed");
         testRadixTruncates(); System.out.println("a fractional radix truncates passed");

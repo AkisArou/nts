@@ -396,9 +396,9 @@ public final class NtsJson {
         return out;
     }
 
-    /** {@link #tape} in a program whose arrays can grow: the same doubles, adopted. */
+    /** {@link #tape} in a program whose arrays can grow: the same doubles, owned. */
     public static NtsArrayD tapeArray(String text) {
-        return NtsArrayD.adopt(tape(text));
+        return NtsArrayD.owning(tape(text));
     }
 
     // # Messages

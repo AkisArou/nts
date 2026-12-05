@@ -500,20 +500,16 @@ public final class NtsValue {
             }
             return text.toString();
         }
-        Object items = ref;
-        int count = -1;
+        // `join` reads the length once and each element as it reaches it.
+        int count;
         if (ref instanceof NtsArrayD) {
-            items = ((NtsArrayD) ref).items;
             count = NtsArrayD.count((NtsArrayD) ref);
         } else if (ref instanceof NtsArrayL) {
-            items = ((NtsArrayL) ref).items;
             count = NtsArrayL.count((NtsArrayL) ref);
         } else if (ref instanceof NtsArrayZ) {
-            items = ((NtsArrayZ) ref).items;
             count = NtsArrayZ.count((NtsArrayZ) ref);
-        }
-        if (count < 0) {
-            count = java.lang.reflect.Array.getLength(items);
+        } else {
+            count = java.lang.reflect.Array.getLength(ref);
         }
         // An array being joined, met again inside itself, prints as empty --
         // node's join keeps the same stack -- rather than recursing until the
@@ -527,7 +523,7 @@ public final class NtsValue {
         try {
             StringBuilder text = new StringBuilder();
             for (int at = 0; at < count; at++) {
-                String piece = elementText(java.lang.reflect.Array.get(items, at));
+                String piece = elementText(joinedElement(ref, at));
                 if (NtsRuntime.raising() != 0) {
                     return null;
                 }
@@ -542,6 +538,28 @@ public final class NtsValue {
             // their own frame without taking or replacing a pending payload.
             JOINING.remove(JOINING.size() - 1);
         }
+    }
+
+    /**
+     * One element read for `join`, through the wrapper each time: an
+     * element's text can run program code that resizes the array, and a
+     * wrapper's first shape change can replace its storage. An index past
+     * the current length reads as absent, which `join` prints as empty.
+     */
+    private static Object joinedElement(Object ref, int at) {
+        if (ref instanceof NtsArrayD) {
+            NtsArrayD xs = (NtsArrayD) ref;
+            return at < NtsArrayD.count(xs) ? (Object) xs.items[at] : null;
+        }
+        if (ref instanceof NtsArrayL) {
+            NtsArrayL xs = (NtsArrayL) ref;
+            return at < NtsArrayL.count(xs) ? xs.items[at] : null;
+        }
+        if (ref instanceof NtsArrayZ) {
+            NtsArrayZ xs = (NtsArrayZ) ref;
+            return at < NtsArrayZ.count(xs) ? (Object) xs.items[at] : null;
+        }
+        return java.lang.reflect.Array.get(ref, at);
     }
 
     /** The arrays `arrayText` is inside of; one thread, as the event loop is. */
