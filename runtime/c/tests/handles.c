@@ -216,6 +216,49 @@ int main(void) {
   expect("a dying map and erased arrays give back each handle they hold",
          released - before == 4 && released == retained);
 
+  retained = 0;
+  released = 0;
+  NtsMap *tagged = nts_map_new(NTS_KEY_NUMBER);
+  NtsValue k1 = nts_value_of_number(1);
+  NtsValue k2 = nts_value_of_number(2);
+  nts_map_set(tagged, k1, held, NTS_KEY_NUMBER);
+  uint64_t entry = nts_map_entry(tagged, k1, NTS_KEY_NUMBER);
+  NtsValue old = nts_map_entry_get(tagged, entry, k1, NTS_KEY_NUMBER);
+  nts_map_entry_set(tagged, entry, k1, nts_value_of_number(4), NTS_KEY_NUMBER);
+  expect("overwrite releases only the table's foreign value",
+         retained == 2 && released == 1 && old.as.native == &object_a);
+  nts_value_release(old);
+  nts_map_set(tagged, k2, held, NTS_KEY_NUMBER);
+  int32_t cursor = nts_map_next(tagged, 1);
+  NtsValue iterated = nts_map_value_at(tagged, cursor);
+  nts_map_delete(tagged, k2, NTS_KEY_NUMBER);
+  expect("an iteration result owns its foreign value after deletion",
+         retained == 4 && released == 3 && iterated.as.native == &object_a);
+  nts_value_release(iterated);
+  NtsValue wide_key = nts_value_of_boolean(true);
+  nts_map_set(tagged, wide_key, held, NTS_KEY_ERASED);
+  nts_map_clear(tagged);
+  nts_release(&tagged->header);
+  nts_collect_cycles();
+  expect("widening and clearing balance tagged foreign values",
+         retained == 5 && released == 5);
+
+  retained = 0;
+  released = 0;
+  NtsMap *raw = nts_map_new_f64(NTS_KEY_NUMBER);
+  NtsValue disguise = {0};
+  disguise.tag = NTS_TAG_HANDLE_GOBJECT;
+  disguise.as.native = &object_a;
+  double numbers[2];
+  memcpy(numbers, &disguise, sizeof numbers);
+  nts_map_set_f64(raw, k1, numbers[0], NTS_KEY_NUMBER);
+  nts_map_set_f64(raw, k2, numbers[1], NTS_KEY_NUMBER);
+  nts_collect_cycles();
+  nts_release(&raw->header);
+  nts_collect_cycles();
+  expect("raw numeric bits cannot acquire or release a foreign reference",
+         retained == 0 && released == 0);
+
   /* A promise settled with a handle, on both ways a promise is freed. Its
    * descriptor names no erased table: its value slot is its own
    * (`nts_promise_release_foreign`), so each check fails if that edge is not

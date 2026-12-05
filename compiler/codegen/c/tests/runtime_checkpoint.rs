@@ -302,7 +302,7 @@ fn a_handle_value_counts_through_its_family() {
         ],
     );
     assert!(report.contains("all handle checks passed"), "{report}");
-    assert_eq!(checks(&report), 22, "every handle check ran: {report}");
+    assert_eq!(checks(&report), 26, "every handle check ran: {report}");
 }
 
 #[test]
@@ -674,7 +674,15 @@ fn the_map_table_agrees_with_node() {
     // this implementation, which earned its keep immediately: `set` stored the
     // key it was given, and the spec normalizes `-0` to `+0` at insertion. Every
     // lookup still found it, so only the oracle could have said so.
-    let report = run_suite("hashmap", &["-DNTS_PROVIDER_RC"]);
+    let report = run_suite(
+        "hashmap",
+        &[
+            "-DNTS_PROVIDER_RC",
+            "-DNTS_POISON=1",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+        ],
+    );
     assert!(
         checks(&report) >= 30,
         "expected at least 30 map checks, saw {}:\n{report}",

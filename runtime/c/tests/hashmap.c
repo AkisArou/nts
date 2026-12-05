@@ -12,8 +12,12 @@
  * gives back. Under NoGC nothing is released and those checks measure nothing.
  */
 #include <math.h>
+#include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "nts_test_host.h"
 
@@ -103,7 +107,195 @@ static void order_of(const NtsMap *map, char *out, size_t cap) {
   }
 }
 
+static void raw_numbers(void) {
+  size_t before = nts_live_bytes();
+  uint64_t live = nts_live_count();
+  NtsMap *map = nts_map_new_f64(NTS_KEY_STRING);
+  NtsValue first = str("first");
+  NtsValue second = str("second");
+  NtsValue last = str("last");
+  uint64_t entry = nts_map_entry(map, first, NTS_KEY_STRING);
+  check("empty raw entry is undefined",
+        !nts_map_entry_get_f64(map, entry, first, NTS_KEY_STRING).defined);
+  nts_map_entry_set_f64(map, entry, first, NAN, NTS_KEY_STRING);
+  NtsOptionalF64 nan = nts_map_get_f64(map, first, NTS_KEY_STRING);
+  check("the number column distinguishes stored NaN from absence",
+        nan.defined && isnan(nan.payload) &&
+            !nts_map_get_f64(map, last, NTS_KEY_STRING).defined);
+  entry = nts_map_entry(map, first, NTS_KEY_STRING);
+  nts_map_entry_set_f64(map, entry, first, -0.0, NTS_KEY_STRING);
+  NtsOptionalF64 zero =
+      nts_map_entry_get_f64(map, entry, first, NTS_KEY_STRING);
+  check("overwriting a number preserves negative zero",
+        zero.defined && zero.payload == 0 && signbit(zero.payload));
+
+  nts_map_set_f64(map, second, 17.0, NTS_KEY_STRING);
+  int32_t cursor = nts_map_next(map, 1);
+  nts_map_delete(map, first, NTS_KEY_STRING);
+  uint32_t capacity = map->capacity;
+  for (unsigned i = 0; i < 34; i++) {
+    char key[24];
+    snprintf(key, sizeof key, "key%u", i);
+    nts_map_set_f64(map, str(key), i, NTS_KEY_STRING);
+  }
+  check("growth preserves a live cursor past a hole and its raw value",
+        map->capacity > capacity && cursor == 1 &&
+            nts_map_next(map, cursor + 1) == 2 &&
+            nts_map_value_at_f64(map, cursor) == 17.0);
+  check("only key storage and a raw double lie before the index",
+        (const char *)map->index - (const char *)map->values ==
+            (ptrdiff_t)(map->capacity * sizeof(double)));
+  check("raw values never enter the erased ownership walk",
+        (map->holds & NTS_MAP_HOLDS_VALUES) == 0);
+  nts_map_delete(map, str("key0"), NTS_KEY_STRING);
+  check("deleting the next entry leaves its cursor position unused",
+        nts_map_next(map, cursor + 1) == 3);
+  nts_map_clear(map);
+  nts_map_set_f64(map, last, 19, NTS_KEY_STRING);
+  int32_t rest = nts_map_next(map, cursor + 1);
+  check("a live cursor reaches new entries after clear",
+        rest >= 0 && nts_map_value_at_f64(map, rest) == 19.0 &&
+            nts_map_next(map, rest + 1) < 0);
+  nts_release(&map->header);
+  drop_temporaries();
+  check("raw map and keys leave no live allocations",
+        nts_live_count() == live && nts_live_bytes() == before);
+}
+
+/* One value column per map, its layout fixed at allocation: tagged
+ * `NtsValue`s for a Map, raw doubles for a proved number Map
+ * (`nts_map_number_values`), none for a Set. Clear and growth keep it. */
+static bool keeps_layout(const NtsMap *map, uint8_t layout) {
+  return map->value_layout == layout &&
+         (map->values != NULL) == (layout != NTS_MAP_NO_VALUES);
+}
+
+#if NTS_POISON
+/* A tagged helper handed a raw map stops by name rather than reading its
+ * doubles as `NtsValue`s. In a child, because stopping is the answer. */
+static bool tagged_read_of_raw_map_stops(void) {
+  int err[2];
+  if (pipe(err) != 0) {
+    return false;
+  }
+  fflush(NULL);
+  pid_t child = fork();
+  if (child == 0) {
+    dup2(err[1], 2);
+    NtsMap *raw = nts_map_new_f64(NTS_KEY_STRING);
+    nts_map_set_f64(raw, str("present"), 0.1, NTS_KEY_STRING);
+    nts_map_get(raw, str("present"), NTS_KEY_STRING);
+    _exit(0);
+  }
+  close(err[1]);
+  char said[256] = {0};
+  size_t length = 0;
+  ssize_t got;
+  while (length + 1 < sizeof said &&
+         (got = read(err[0], said + length, sizeof said - 1 - length)) > 0) {
+    length += (size_t)got;
+  }
+  close(err[0]);
+  int status = 0;
+  return waitpid(child, &status, 0) == child && WIFSIGNALED(status) &&
+         WTERMSIG(status) == SIGABRT &&
+         strstr(said, "nts_map_get reached a raw number map") != NULL;
+}
+#endif
+
+static void value_columns(void) {
+  size_t before = nts_live_bytes();
+  uint64_t live = nts_live_count();
+  NtsMap *raw = nts_map_new_f64(NTS_KEY_STRING);
+  NtsMap *tagged = nts_map_new(NTS_KEY_STRING);
+  NtsMap *set = nts_set_new(NTS_KEY_STRING);
+  check("a fresh map allocates no column",
+        raw->values == NULL && tagged->values == NULL && set->values == NULL);
+  for (unsigned i = 0; i < 40; i++) {
+    char key[24];
+    snprintf(key, sizeof key, "column%u", i);
+    nts_map_set_f64(raw, str(key), i + 0.1, NTS_KEY_STRING);
+    put(tagged, str(key), num(i));
+    add(set, str(key));
+  }
+  check("growth keeps the raw layout and its doubles",
+        keeps_layout(raw, NTS_MAP_F64_VALUES) &&
+            nts_map_get_f64(raw, str("column39"), NTS_KEY_STRING).payload ==
+                39.1);
+  check("growth keeps the tagged layout",
+        keeps_layout(tagged, NTS_MAP_TAGGED_VALUES));
+  check("a set grows no value column", keeps_layout(set, NTS_MAP_NO_VALUES));
+  nts_map_clear(raw);
+  nts_map_clear(tagged);
+  nts_map_clear(set);
+  nts_map_set_f64(raw, str("again"), 2.5, NTS_KEY_STRING);
+  check("clear keeps the raw layout, and it takes doubles again",
+        keeps_layout(raw, NTS_MAP_F64_VALUES) &&
+            nts_map_get_f64(raw, str("again"), NTS_KEY_STRING).payload == 2.5);
+  check("clear keeps the tagged layout",
+        keeps_layout(tagged, NTS_MAP_TAGGED_VALUES));
+  check("clear keeps a set without a value column",
+        keeps_layout(set, NTS_MAP_NO_VALUES));
+#if NTS_POISON
+  check("a tagged read of a raw map stops by name",
+        tagged_read_of_raw_map_stops());
+#endif
+  nts_release(&raw->header);
+  nts_release(&tagged->header);
+  nts_release(&set->header);
+  drop_temporaries();
+  check("column maps leave no live allocations",
+        nts_live_count() == live && nts_live_bytes() == before);
+}
+
+static void raw_number_copies(void) {
+  size_t before = nts_live_bytes();
+  uint64_t live = nts_live_count();
+  NtsValue fraction = str("fraction");
+  NtsValue zero = str("zero");
+  NtsValue nan = str("nan");
+  NtsMap *raw = nts_map_new_f64(NTS_KEY_STRING);
+  nts_map_set_f64(raw, fraction, 1.5, NTS_KEY_STRING);
+  nts_map_set_f64(raw, zero, -0.0, NTS_KEY_STRING);
+  nts_map_set_f64(raw, nan, NAN, NTS_KEY_STRING);
+
+  NtsMap *extended = nts_map_new(NTS_KEY_STRING);
+  put(extended, fraction, str("old value"));
+  NtsMap *copy = nts_map_copy(raw);
+  check("extending returns the target",
+        nts_map_extend(extended, raw) == extended);
+  NtsMap *outputs[] = {copy, extended};
+  for (size_t i = 0; i < sizeof outputs / sizeof outputs[0]; i++) {
+    NtsMap *output = outputs[i];
+    check("copy and extend use a tagged column",
+          output->value_layout == NTS_MAP_TAGGED_VALUES);
+    NtsValue a = nts_map_get(output, fraction, NTS_KEY_STRING);
+    NtsValue b = nts_map_get(output, zero, NTS_KEY_STRING);
+    NtsValue c = nts_map_get(output, nan, NTS_KEY_STRING);
+    check("copy and extend preserve the fraction, signed zero and NaN",
+          nts_value_tag(a) == NTS_TAG_NUMBER && nts_value_number(a) == 1.5 &&
+              nts_value_tag(b) == NTS_TAG_NUMBER && nts_value_number(b) == 0 &&
+              signbit(nts_value_number(b)) &&
+              nts_value_tag(c) == NTS_TAG_NUMBER && isnan(nts_value_number(c)));
+    nts_value_release(a);
+    nts_value_release(b);
+    nts_value_release(c);
+    char order[32];
+    order_of(output, order, sizeof order);
+    check("copy and extend preserve insertion order",
+          strcmp(order, "fraction,zero,nan") == 0);
+    nts_release(&output->header);
+  }
+  nts_release(&raw->header);
+  drop_temporaries();
+  check("raw copy and extend leave no live allocations",
+        nts_live_count() == live && nts_live_bytes() == before);
+}
+
 int main(void) {
+  raw_numbers();
+  value_columns();
+  raw_number_copies();
   size_t base = nts_live_bytes();
 
   /* --- order survives deletion and reinsertion -------------------------

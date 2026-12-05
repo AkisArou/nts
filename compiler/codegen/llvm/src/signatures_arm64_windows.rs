@@ -1694,9 +1694,21 @@ pub const SIGNATURES_ARM64_WINDOWS: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_map_entry_get_f64",
+        returns: "[2 x i64]",
+        params: &["ptr", "i64", "[2 x i64]", "i32"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_map_entry_set",
         returns: "ptr",
         params: &["ptr", "i64", "[2 x i64]", "[2 x i64]", "i32"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_map_entry_set_f64",
+        returns: "ptr",
+        params: &["ptr", "i64", "[2 x i64]", "double", "i32"],
         attributes: &[],
     },
     Signature {
@@ -1707,6 +1719,12 @@ pub const SIGNATURES_ARM64_WINDOWS: &[Signature] = &[
     },
     Signature {
         name: "nts_map_get",
+        returns: "[2 x i64]",
+        params: &["ptr", "[2 x i64]", "i32"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_map_get_f64",
         returns: "[2 x i64]",
         params: &["ptr", "[2 x i64]", "i32"],
         attributes: &[],
@@ -1742,6 +1760,12 @@ pub const SIGNATURES_ARM64_WINDOWS: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_map_new_f64",
+        returns: "noalias nonnull ptr",
+        params: &["double"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_map_next",
         returns: "i32",
         params: &["ptr", "i32"],
@@ -1754,10 +1778,22 @@ pub const SIGNATURES_ARM64_WINDOWS: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_map_set_f64",
+        returns: "ptr",
+        params: &["ptr", "[2 x i64]", "double", "i32"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_map_value_at",
         returns: "[2 x i64]",
         params: &["ptr", "i32"],
         attributes: &[],
+    },
+    Signature {
+        name: "nts_map_value_at_f64",
+        returns: "double",
+        params: &["ptr", "i32"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {
         name: "nts_map_values_into",
