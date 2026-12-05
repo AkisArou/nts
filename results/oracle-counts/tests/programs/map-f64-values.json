@@ -1,0 +1,118 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/map-f64-values",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/map-f64-values/src/main.ts",
+      "signature": "7b3f70bf076bee0eb22f4ef2cac904c084ab82bb8c380a340879c09efa69037d",
+      "keys": {
+        "c": "e4608fe8d47249982f50ced7eba2d71c",
+        "jvm": "febb6e021ae9b69a66abd517edc65ac3",
+        "llvm": "ead04d5e5c8cc5070fc6d59491639a30"
+      },
+      "cases_sha256": "48e7e854bd983bf72d6b9c286bae7fa2f92cbf969daccc0d8cbf1826af88cf7d",
+      "driver_sha256": "c3d675b70206720589e71ba56c71b3068c9ecf2805a6cecce1a34dc27604ad83",
+      "populations": {
+        "asyncWriter": {
+          "count": 29,
+          "cases_sha256": "fc7fc3e54aa8716d4b8981ae99d3515f0bdbba90b64f09ad8ca9af55f81242b7"
+        },
+        "capturedWriter": {
+          "count": 29,
+          "cases_sha256": "c6a0df09d323d9bdf5c39b67e352a761ad0cb25da0a0287219b70f3e3298fed9"
+        },
+        "cursorWhileMutating": {
+          "count": 29,
+          "cases_sha256": "b3f379d19db9b169fbb7af2983fbe86aab8a4ed0f9ad363ae7c28d7d32ccbcc8"
+        },
+        "forEachMutating": {
+          "count": 29,
+          "cases_sha256": "10c1ebaf8311570be1660d56d2abba72984052a3a5b316e0315c286787dc0159"
+        },
+        "forEachNumeric": {
+          "count": 29,
+          "cases_sha256": "480e190dd1d6f4d5ef100724f90688416cbd097bbc1f2d708680bced2057323f"
+        },
+        "fromEntries": {
+          "count": 29,
+          "cases_sha256": "248264ba049c8d49b1968028ce9725a83547d3f7f6dcebdfe82338da8e3c9584"
+        },
+        "fromWideEntries": {
+          "count": 29,
+          "cases_sha256": "9b4342158df06a2e7efb129edcde35e8199427c0795cf5122f8306d238281640"
+        },
+        "generatorWriter": {
+          "count": 29,
+          "cases_sha256": "1bd11dea129bb8142eb5bc4cf46e96ccbec7a82263df295d0890b6de60dbb209"
+        },
+        "inArray": {
+          "count": 29,
+          "cases_sha256": "21dbd395fd28fac53f623121029d026a2ab5b74d81733cbd0fbf79fe591a9f7a"
+        },
+        "inlineClosureWriter": {
+          "count": 29,
+          "cases_sha256": "f33f9ea757d25fd46dca9fc7cc15a4073b7709475bcc11f69a9857dfabdbd1fe"
+        },
+        "inMapValue": {
+          "count": 29,
+          "cases_sha256": "75d83aa7203ad9f0f4c64b5b456dd89ae2be19354c11d72ec6c151864295551e"
+        },
+        "managedWriter": {
+          "count": 29,
+          "cases_sha256": "abaf5c3ecbc597813a3793e2a5bb6b79452dcc8c4e55f093ed47b6aa79c0e92c"
+        },
+        "numberKeys": {
+          "count": 29,
+          "cases_sha256": "65f83692aa42a5245e390e4501eba53590b6c3705ca00d2e486754cefb8427d5"
+        },
+        "numericAbsence": {
+          "count": 29,
+          "cases_sha256": "b2c9c0aaab806aea8c964d02a7cb0a89858f628a76b6f726de547a4a3dc9d81b"
+        },
+        "numericThroughUnknown": {
+          "count": 29,
+          "cases_sha256": "1aa50e94942277d0467b965b1c3d6f0b1a365ec133d9883d49f84ed413ffd83d"
+        },
+        "numericUpdate": {
+          "count": 29,
+          "cases_sha256": "000538ab85b89aa5d11bbbc97c0a5df3db5a730b14720d560c7be1c2271025ef"
+        },
+        "returnedMap": {
+          "count": 29,
+          "cases_sha256": "4f949e9b1a9723e516faebc70872a1ce3680d3179105f7e193a5b4771c15d4a8"
+        },
+        "spreadIntoErased": {
+          "count": 29,
+          "cases_sha256": "8924a102401c70ecab27548145d70a3681caf374455aa45aedcc268562d35e1c"
+        },
+        "spreadValues": {
+          "count": 29,
+          "cases_sha256": "9725a7031d86cb8cc88628985db2c5d2ac47a962378942bf693316c37308beab"
+        },
+        "undefinedWriter": {
+          "count": 29,
+          "cases_sha256": "bf620e2f513fa9cf5c6c154a3fb684b64b8f95dd1d008d01e76441d04d8a55f8"
+        },
+        "wideAliasWriter": {
+          "count": 29,
+          "cases_sha256": "a4b68b0bc1357e807758abba031c937ac2a750ca791dd522e6e03f184c8700b4"
+        },
+        "widenedCall": {
+          "count": 29,
+          "cases_sha256": "c3143eff5f4632a00bd816128164fd6cdfd2a48853f5436dc95614b7315a6072"
+        },
+        "widenedField": {
+          "count": 29,
+          "cases_sha256": "634888f254bb88f1dbb3bea45f5fa2f67e7b7cd4581fc1880bcbb89e9132b934"
+        },
+        "widenedNumericAlias": {
+          "count": 29,
+          "cases_sha256": "ae3d2587db1251ff37c2ca7e8b3c4daa6632f0512092804b0fc62cf7ba322276"
+        }
+      },
+      "complete": true,
+      "count": 696
+    }
+  ]
+}
