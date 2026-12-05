@@ -2,9 +2,10 @@
 //! A return type or entry name never proves `NoRaise`. Only accepted placed
 //! producers, their actual bodies and the helper contract can close an edge.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::super::{Callee, EntryUnwind, HirType, Op, OpKind, Program, runtime};
+use super::super::{Callee, EntryUnwind, HirType, Op, OpKind, Program, ValueId, runtime};
+use super::graph::{Graph, Node};
 
 /// A direct-call view of the outcomes that can skip an ownership handoff.
 /// Indirect producers are unsealed, so no dispatch precision is assumed.
@@ -278,26 +279,209 @@ fn propagate(
     (raises, reenters, work)
 }
 
-pub(super) fn unsealed(
-    op: &Op,
-    by_name: &BTreeMap<&str, usize>,
-    raises: &[bool],
-    exit: Exit,
-) -> Option<String> {
-    if let OpKind::Call {
-        callee: Callee::Direct(name),
-        ..
-    } = &op.kind
-    {
-        return by_name
-            .get(name.as_str())
-            .is_none_or(|at| raises[*at])
-            .then(|| format!("unsealed body outcome: {name}"));
+pub(super) struct Index {
+    pub edges: Vec<Vec<usize>>,
+    pub slots: BTreeMap<u32, usize>,
+    pub erased_summary_seeds: BTreeSet<Node>,
+}
+
+/// Both liveness fences and the event graph read this table of witnesses.
+pub(super) type Fences = Vec<BTreeMap<ValueId, String>>;
+
+/// Use the report's solved aliases for the receiver's outside provenance.
+/// Erasure is tracked on the existing copy edges, including instantiated
+/// summaries and heap slots. Tainting object identities would also open
+/// independent typed aliases, including every static closure's shared object.
+fn closed_receivers<'a>(
+    program: &Program,
+    graph: &mut Graph,
+    contexts: impl Iterator<Item = (usize, &'a BTreeMap<ValueId, Node>)>,
+    mut erased: BTreeSet<Node>,
+) -> Option<BTreeSet<(usize, ValueId)>> {
+    let mut dispatches = Vec::new();
+    for (function, values) in contexts {
+        if !graph.charge_many(values.len()) {
+            return None;
+        }
+        let body = &program.funcs[function];
+        for (&id, &node) in values {
+            let op = body.value(id);
+            if op.ty == HirType::Erased {
+                erased.insert(node);
+            }
+            if let OpKind::Call {
+                callee: Callee::Closure { .. } | Callee::Virtual { .. },
+                args,
+                ..
+            } = &op.kind
+            {
+                dispatches.push((function, id, args.first().and_then(|arg| values.get(arg))));
+            }
+        }
     }
-    Query::Escape
-        .includes(intrinsic(op, by_name, exit))
-        .then(|| match &op.kind {
-            OpKind::Call { callee, .. } => format!("unsealed call outcome: {callee:?}"),
-            _ => "unsealed producer outcome".to_owned(),
-        })
+    let mut pending: Vec<_> = erased.iter().copied().collect();
+    while let Some(node) = pending.pop() {
+        if !graph.charge_many(graph.flow_from(node).0.len()) {
+            return None;
+        }
+        for &into in graph.flow_from(node).0 {
+            if erased.insert(into) {
+                pending.push(into);
+            }
+        }
+    }
+    let mut closed = BTreeSet::new();
+    let mut open = BTreeSet::new();
+    for (function, id, receiver) in dispatches {
+        let objects = receiver.map_or(0, |node| graph.values[*node].objects.len());
+        if !graph.charge_many(objects + 1) {
+            return None;
+        }
+        let confined = receiver.is_some_and(|node| {
+            objects != 0
+                && !erased.contains(node)
+                && graph.values[*node].objects.iter().all(|&object| {
+                    !graph.is_widened(object) && !graph.objects[graph.representative(object)].open
+                })
+        });
+        if confined {
+            closed.insert((function, id));
+        } else {
+            open.insert((function, id));
+        }
+    }
+    closed.retain(|call| !open.contains(call));
+    Some(closed)
+}
+
+/// Native field chains load or store at verified offsets. A failed open
+/// chain traps. View tagging writes a descriptor, and a slot is a constant.
+/// These have no escaping continuation on either native backend.
+fn report_intrinsic(op: &Op, by_name: &BTreeMap<&str, usize>, exit: Exit) -> Outcome {
+    match op.kind {
+        OpKind::SharedFieldGet { .. }
+        | OpKind::OpenFieldGet { .. }
+        | OpKind::OpenFieldSet { .. }
+        | OpKind::ViewOfClass { .. }
+        | OpKind::DispatchSlot(_) => Outcome::Continues,
+        _ => intrinsic(op, by_name, exit),
+    }
+}
+
+fn dispatch_slot(kind: &OpKind) -> Option<u32> {
+    match kind {
+        OpKind::Call {
+            callee: Callee::Virtual { slot, .. } | Callee::Closure { slot },
+            ..
+        } => Some(*slot),
+        _ => None,
+    }
+}
+
+impl Index {
+    pub(super) fn fences<'a>(
+        self,
+        program: &Program,
+        by_name: &BTreeMap<&str, usize>,
+        incomplete: &BTreeSet<u32>,
+        graph: &mut Graph,
+        contexts: impl Iterator<Item = (usize, &'a BTreeMap<ValueId, Node>)>,
+    ) -> Option<Fences> {
+        let closed = if self.slots.is_empty() {
+            BTreeSet::new()
+        } else {
+            closed_receivers(program, graph, contexts, self.erased_summary_seeds)?
+        };
+        let exit = Exit::of(program);
+        let mut pending = VecDeque::new();
+        let mut raises = vec![false; self.edges.len()];
+        let mut fences = vec![BTreeMap::new(); program.funcs.len()];
+        let mut calls = Vec::new();
+        for (at, body) in program.funcs.iter().enumerate() {
+            let mut escapes = body.abstract_declaration || body.blocks.is_empty();
+            for &id in body.blocks.iter().flat_map(|block| &block.ops) {
+                if !graph.charge() {
+                    return None;
+                }
+                let op = body.value(id);
+                if let Some(slot) = dispatch_slot(&op.kind) {
+                    if let Some(&target) = self.slots.get(&slot)
+                        && !incomplete.contains(&slot)
+                        && closed.contains(&(at, id))
+                    {
+                        calls.push((at, id, target));
+                        continue;
+                    }
+                } else if let OpKind::Call {
+                    callee: Callee::Direct(name),
+                    ..
+                } = &op.kind
+                {
+                    if let Some(&target) = by_name.get(name.as_str()) {
+                        calls.push((at, id, target));
+                        continue;
+                    }
+                } else if !Query::Escape.includes(report_intrinsic(op, by_name, exit)) {
+                    continue;
+                }
+                escapes = true;
+                fences[at].insert(id, witness(op, false));
+            }
+            if escapes {
+                raises[at] = true;
+                pending.push_back(at);
+            }
+        }
+        if !graph.charge_many(self.edges.len()) {
+            return None;
+        }
+        let mut callers = vec![Vec::new(); self.edges.len()];
+        for (from, targets) in self.edges.into_iter().enumerate() {
+            if !graph.charge_many(targets.len()) {
+                return None;
+            }
+            for to in targets {
+                callers[to].push(from);
+            }
+        }
+        // A body or slot changes from sealed to escaping at most once, even
+        // when they form a recursive component.
+        while let Some(child) = pending.pop_front() {
+            if !graph.charge_many(callers[child].len()) {
+                return None;
+            }
+            for &parent in &callers[child] {
+                if !raises[parent] {
+                    raises[parent] = true;
+                    pending.push_back(parent);
+                }
+            }
+        }
+        for (at, id, target) in calls {
+            if raises[target] {
+                fences[at].insert(id, witness(program.funcs[at].value(id), true));
+            }
+        }
+        Some(fences)
+    }
+}
+
+fn witness(op: &Op, closed_dispatch: bool) -> String {
+    match &op.kind {
+        OpKind::Call {
+            callee: Callee::Direct(name),
+            ..
+        } => format!("unsealed body outcome: {name}"),
+        OpKind::Call {
+            callee: Callee::External(name),
+            ..
+        } if runtime::raising(name).is_some() => {
+            format!("escaping call outcome: {name}")
+        }
+        OpKind::Call { callee, .. } if closed_dispatch => {
+            format!("unsealed dispatch body outcome: {callee:?}")
+        }
+        OpKind::Call { callee, .. } => format!("unsealed call outcome: {callee:?}"),
+        _ => "unsealed producer outcome".to_owned(),
+    }
 }

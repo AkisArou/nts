@@ -2766,7 +2766,7 @@ struct Builder<'p> {
     field_loads: BTreeMap<Node, Vec<(usize, usize)>>,
     components: Vec<usize>,
     recursive: BTreeSet<usize>,
-    raises: Vec<bool>,
+    outcome_index: Option<outcomes::Index>,
     reenters: Vec<bool>,
     globals: Vec<Node>,
     globals_opened: bool,
@@ -2816,6 +2816,7 @@ fn solve(mut build: Builder<'_>, purpose: Purpose) -> Builder<'_> {
     let program = build.program;
     build.purpose = purpose;
     if purpose == Purpose::ArrayLayout {
+        build.outcome_index = None;
         // A summary gives callers the relevant heap effects, but emission
         // also names the representation of the values inside its body.
         build.summaries.fill(None);
@@ -3980,7 +3981,7 @@ struct CallGraph<'p> {
     unsealed_targets: BTreeSet<u32>,
     components: Vec<usize>,
     recursive: BTreeSet<usize>,
-    raises: Vec<bool>,
+    outcome_index: outcomes::Index,
     reenters: Vec<bool>,
     work: usize,
     #[cfg(test)]
@@ -4005,12 +4006,15 @@ impl DispatchTargets {
             .sum();
         for (slot, name) in program.dispatch_entries() {
             work += 1;
-            let targets = sets.entry(slot).or_default();
-            if let Some(&target) = by_name.get(name) {
-                targets.insert(target);
-            } else {
+            let Some(&target) = by_name.get(name) else {
                 // A known subset is not a complete producer authority.
                 unsealed.insert(slot);
+                continue;
+            };
+            // Typed dispatch rows can name a signature. Only concrete
+            // rows and defaults provide executable bodies for this slot.
+            if !program.funcs[target].abstract_declaration {
+                sets.entry(slot).or_default().insert(target);
             }
         }
         Self {
@@ -4076,7 +4080,7 @@ impl<'p> CallGraph<'p> {
                 .sum::<usize>()
             + edges.len()
             + index_edges;
-        let (raises, reenters, outcome_work) =
+        let (_, reenters, outcome_work) =
             outcomes::escaping(program, &edges, &by_name, outcomes::Exit::of(program));
         let work = work.saturating_add(outcome_work);
         let components = super::super::strongly_connected(&edges);
@@ -4097,7 +4101,11 @@ impl<'p> CallGraph<'p> {
             unsealed_targets: dispatch.unsealed,
             components,
             recursive,
-            raises,
+            outcome_index: outcomes::Index {
+                edges,
+                slots,
+                erased_summary_seeds: BTreeSet::new(),
+            },
             reenters,
             work,
             #[cfg(test)]
@@ -4404,7 +4412,7 @@ impl<'p> Builder<'p> {
             field_loads: BTreeMap::new(),
             components: calls.components,
             recursive: calls.recursive,
-            raises: calls.raises,
+            outcome_index: Some(calls.outcome_index),
             reenters: calls.reenters,
             globals,
             globals_opened: false,
@@ -5302,17 +5310,9 @@ impl<'p> Builder<'p> {
             }
         }
         for target in targets {
-            if self.purpose == Purpose::ArrayLayout
-                && self.program.funcs[target].abstract_declaration
-                && matches!(callee, Callee::Virtual { .. } | Callee::Closure { .. })
-            {
-                // A declaration is a signature in the slot table. Concrete
-                // rows own the effects of the call; unresolved slots were
-                // already opened above.
-                continue;
-            }
-            if self.program.funcs[target].abstract_declaration
-                || self.program.funcs[target].blocks.is_empty()
+            let body = &self.program.funcs[target];
+            if body.blocks.is_empty()
+                || (matches!(callee, Callee::Direct(_)) && body.abstract_declaration)
             {
                 self.opaque(context, id, args, "call body unavailable");
                 continue;
@@ -5362,7 +5362,11 @@ impl<'p> Builder<'p> {
     fn apply_summary(&mut self, context: usize, id: ValueId, args: &[ValueId], summary: &Summary) {
         let args: Vec<_> = args.iter().map(|arg| self.value(context, *arg)).collect();
         let into = self.value(context, id);
-        summary.instantiate(&mut self.graph, &args, into);
+        let erased_seeds = self
+            .outcome_index
+            .as_mut()
+            .map(|index| &mut index.erased_summary_seeds);
+        summary.instantiate(&mut self.graph, &args, into, erased_seeds);
         for field in &summary.writes {
             self.contexts[context].effects.writes.insert(field.clone());
         }
@@ -5856,41 +5860,16 @@ impl<'p> Builder<'p> {
     /// The shared liveness authority runs once per affected function, not
     /// once per call/context. Walk backward so operands whose final read is
     /// the failing operation are included; an output does not yet exist.
-    fn outcome_fences(&mut self) -> Vec<Outcome> {
-        let program = self.program;
+    fn outcome_fences(&mut self, fences: &outcomes::Fences) -> Vec<Outcome> {
         let mut reports = Vec::new();
-        for (function_index, function) in program.funcs.iter().enumerate() {
+        for (function_index, unsealed) in fences.iter().enumerate() {
             if self.graph.failure.is_some() {
                 break;
             }
-            if self.cycles[function_index].is_err() {
+            if unsealed.is_empty() || self.cycles[function_index].is_err() {
                 continue;
             }
-            let scan = function
-                .blocks
-                .iter()
-                .map(|block| block.ops.len().saturating_add(1))
-                .sum();
-            if !self.graph.charge_many(scan) {
-                break;
-            }
-            let unsealed: BTreeMap<_, _> = function
-                .blocks
-                .iter()
-                .flat_map(|block| &block.ops)
-                .filter_map(|id| {
-                    outcomes::unsealed(
-                        function.value(*id),
-                        &self.by_name,
-                        &self.raises,
-                        outcomes::Exit::of(program),
-                    )
-                    .map(|reason| (*id, reason))
-                })
-                .collect();
-            if unsealed.is_empty() {
-                continue;
-            }
+            let function = &self.program.funcs[function_index];
             let live = match super::super::liveness::analyze_limited(function, &mut |units| {
                 self.graph.charge_many(units)
             }) {
@@ -5908,7 +5887,7 @@ impl<'p> Builder<'p> {
             for position in 0..count {
                 let context = self.contexts_of[function_index][position];
                 self.context_membership_visits += 1;
-                if !self.outcome_context(context, &live, &unsealed, &mut reports) {
+                if !self.outcome_context(context, &live, unsealed, &mut reports) {
                     return reports;
                 }
             }
@@ -6008,6 +5987,7 @@ impl<'p> Builder<'p> {
     fn store_order(
         &mut self,
         lifetimes: &lifetime::Result,
+        fences: &outcomes::Fences,
     ) -> (Vec<CaptureWrite>, Vec<usize>, usize) {
         use super::events::{Events, LaterWrite, Origin};
         let program = self.program;
@@ -6079,14 +6059,12 @@ impl<'p> Builder<'p> {
                 for &id in &block.ops {
                     let op = function.value(id);
                     let origin = Origin { context, value: id };
-                    let unsealed = outcomes::unsealed(
-                        op,
-                        &self.by_name,
-                        &self.raises,
-                        outcomes::Exit::of(self.program),
-                    )
-                    .map(Reason::MissingOutcome)
-                    .or_else(|| self.graph.unknown_events.get(&origin).cloned());
+                    let unsealed = fences
+                        .get(info.function)
+                        .and_then(|fences| fences.get(&id))
+                        .cloned()
+                        .map(Reason::MissingOutcome)
+                        .or_else(|| self.graph.unknown_events.get(&origin).cloned());
                     if let Some(reason) = &unsealed {
                         context_unknown
                             .entry(context)
@@ -6756,7 +6734,20 @@ impl<'p> Builder<'p> {
     )]
     fn finish(mut self, provider: Memory) -> Report {
         let outcome_start = self.graph.work;
-        let outcomes = self.outcome_fences();
+        let fences = self
+            .outcome_index
+            .take()
+            .and_then(|index| {
+                index.fences(
+                    self.program,
+                    &self.by_name,
+                    &self.unsealed_targets,
+                    &mut self.graph,
+                    self.contexts.iter().map(|c| (c.function, &c.values)),
+                )
+            })
+            .unwrap_or_default();
+        let outcomes = self.outcome_fences(&fences);
         self.stages
             .push(("outcome-fences".to_owned(), self.graph.work - outcome_start));
         // The intervals a returned result can be held for are a lattice
@@ -6818,7 +6809,7 @@ impl<'p> Builder<'p> {
             .push(("exposure".to_owned(), self.graph.work - exposure_start));
         let mut frontiers = self.held_past_their_interval(frontiers, &lifetimes, &chains);
         let start = self.graph.work;
-        let (mut captures, event_changes, memory_events) = self.store_order(&lifetimes);
+        let (mut captures, event_changes, memory_events) = self.store_order(&lifetimes, &fences);
         self.stages
             .push(("store-order".to_owned(), self.graph.work - start));
         // Charge optional detachment before cloning aliases and symbolic

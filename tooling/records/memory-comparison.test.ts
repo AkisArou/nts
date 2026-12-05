@@ -74,8 +74,15 @@ test('obligations are counted once per context by kind and detail class',()=>{
  assert.equal(detailClass('work:entry/render:%3:%9'),'');
  assert.equal(detailClass(null),'');
  const observation=validateComparison(contract(),RC);
+ const first=observation.comparison.differences[0]!;
+ for(const slot of [1,3]){
+  first.witness.obligations.push({kind:'missing_outcome',detail:`root:%3: unsealed dispatch body outcome: Closure { slot: ${slot} }`});
+ }
+ assert.equal(detailClass('root:%3: unsealed dispatch body outcome: Virtual { slot: 9, declared: "Box#read" }'),'unsealed dispatch body outcome: Virtual');
  const table=obligationsTable(locate('memory','a',RC,observation).rows).trimEnd().split('\n');
  assert.equal(table[0],'today\tobligation\tdetail\tcontexts\tprimary\tsites');
  assert.ok(table.includes('frame\trepeated_instances\t\t1\t1\t1'),table.join('\n'));
  assert.ok(table.includes('frame\tstorage_bound_unproved\t\t1\t0\t1'),table.join('\n'));
+ assert.deepEqual(table.filter(line=>line.includes('unsealed dispatch body outcome: Closure')),
+  ['frame\tmissing_outcome\tunsealed dispatch body outcome: Closure\t1\t0\t1']);
 });

@@ -2,7 +2,7 @@
 //! In particular a constructor's receiver and stored arguments are substituted
 //! together; merging each formal independently invents a Cartesian product.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::contents::{Tags, Unknown, ValueFact};
 use super::super::{Func, HirType, OpKind, Terminator, ValueId};
@@ -26,7 +26,7 @@ pub(super) enum Step {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct Summary {
-    pub steps: Vec<(ValueId, Step)>,
+    steps: Vec<(ValueId, Step, bool)>,
     pub returned: Option<ValueId>,
     pub stores: Vec<String>,
     pub result: Vec<String>,
@@ -129,7 +129,7 @@ impl Summary {
                 _ => return None,
             };
             names.entry(id).or_insert_with(|| format!("%{}", id.0));
-            summary.steps.push((id, step));
+            summary.steps.push((id, step, op.ty == HirType::Erased));
         }
         if let Some(value) = returned {
             summary.result.push(names.get(&value)?.clone());
@@ -139,11 +139,17 @@ impl Summary {
         Some(summary)
     }
 
-    pub(super) fn instantiate(&self, graph: &mut Graph, args: &[Node], into: Node) {
+    pub(super) fn instantiate(
+        &self,
+        graph: &mut Graph,
+        args: &[Node],
+        into: Node,
+        mut erased_seeds: Option<&mut BTreeSet<Node>>,
+    ) {
         let mut values = BTreeMap::new();
-        for (value, step) in &self.steps {
+        for (value, step, erased) in &self.steps {
             graph.charge();
-            let node = match step {
+            let mut node = match step {
                 Step::Parameter(slot) => args[*slot as usize],
                 Step::Copy(value) => values[value],
                 Step::Payload(payload) => {
@@ -161,6 +167,17 @@ impl Summary {
                     graph.node()
                 }
             };
+            if *erased && let Some(seeds) = erased_seeds.as_deref_mut() {
+                // A substituted actual or copy shares its source node. The
+                // erased result must carry the mark without marking the
+                // source's independent typed uses.
+                if matches!(step, Step::Parameter(_) | Step::Copy(_)) {
+                    let result = graph.node();
+                    graph.copy(node, result);
+                    node = result;
+                }
+                seeds.insert(node);
+            }
             values.insert(*value, node);
         }
         if let Some(value) = self.returned {
@@ -173,6 +190,29 @@ impl Summary {
 mod tests {
     use super::*;
     use crate::hir::memory::graph::{Instance, ObjectInfo};
+
+    #[test]
+    fn erased_copy_keeps_the_typed_actual_unmarked() {
+        let mut graph = Graph::new(1_000, 1_000);
+        let actual = graph.node();
+        let answer = graph.node();
+        let summary = Summary {
+            steps: vec![
+                (ValueId(0), Step::Parameter(0), false),
+                (ValueId(1), Step::Copy(ValueId(0)), true),
+            ],
+            returned: Some(ValueId(1)),
+            ..Summary::default()
+        };
+        let mut erased = BTreeSet::new();
+        summary.instantiate(&mut graph, &[actual], answer, Some(&mut erased));
+        assert_eq!(erased.len(), 1);
+        let copied = erased.pop_first().expect("the erased result is seeded");
+        assert_ne!(copied, actual);
+        assert!(graph.flow_from(actual).0.contains(&copied));
+        assert!(graph.flow_from(copied).0.contains(&answer));
+        assert!(!graph.flow_from(copied).0.contains(&actual));
+    }
 
     #[test]
     fn store_summary_substitutes_correlated_actuals_together() {
@@ -195,8 +235,8 @@ mod tests {
         let slot = Slot::Elements;
         let summary = Summary {
             steps: vec![
-                (ValueId(0), Step::Parameter(0)),
-                (ValueId(1), Step::Parameter(1)),
+                (ValueId(0), Step::Parameter(0), false),
+                (ValueId(1), Step::Parameter(1), false),
                 (
                     ValueId(2),
                     Step::Store {
@@ -204,6 +244,7 @@ mod tests {
                         slot: slot.clone(),
                         value: ValueId(1),
                     },
+                    false,
                 ),
             ],
             returned: Some(ValueId(0)),
@@ -214,7 +255,7 @@ mod tests {
         };
         for pair in values.as_chunks::<2>().0 {
             let into = graph.node();
-            summary.instantiate(&mut graph, &[pair[0].0, pair[1].0], into);
+            summary.instantiate(&mut graph, &[pair[0].0, pair[1].0], into, None);
         }
         let first = graph.node();
         let second = graph.node();

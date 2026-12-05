@@ -221,7 +221,7 @@ export function detailClass(detail:string|null):string{
  const text=detail.replace(/^.*?:%\d+: /,'');
  let match:RegExpMatchArray|null;
  if(text.startsWith('no activation holds both '))return 'no activation holds both';
- if((match=text.match(/^unsealed call outcome: (\w+)/)))return `unsealed call outcome: ${match[1]}`;
+ if((match=text.match(/^(unsealed (?:call|dispatch body) outcome): (\w+)/)))return `${match[1]}: ${match[2]}`;
  if((match=text.match(/^unsealed body outcome: .*?(@raises)?$/)))return `unsealed body outcome${match[1]?' (raises)':''}`;
  if((match=text.match(/^(.*?) at \S+$/)))return match[1]!;
  // A context key alone (an outliving or returned bound) is its frame's name.

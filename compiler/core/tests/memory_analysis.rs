@@ -1195,6 +1195,19 @@ fn inline(name: &str, source: &str) -> Report {
 
 /// `inline` in one build mode: the report a placement in that mode reads.
 fn inline_for(name: &str, source: &str, provider: Memory) -> Report {
+    let report = inline_prepared(name, source, provider, hir::backend::Backend::C)
+        .memory
+        .expect("requested report");
+    assert!(report.failure.is_none(), "{name}: {:?}", report.failure);
+    report
+}
+
+fn inline_prepared(
+    name: &str,
+    source: &str,
+    provider: Memory,
+    backend: hir::backend::Backend,
+) -> hir::Prepared {
     let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize_utf8()
@@ -1213,24 +1226,14 @@ fn inline_for(name: &str, source: &str, provider: Memory) -> Report {
         .snapshot(&tsconfig)
         .expect("the source captures");
     assert!(!snapshot.has_errors(), "{:?}", snapshot.diagnostics);
-    let observed = if provider == Memory::ReferenceCounting {
-        prepare_for_bench(&snapshot).1
-    } else {
-        let roots = ["work".to_owned(), hir::lower::MODULE_INIT.to_owned()];
-        let options = hir::Options {
-            provider,
-            roots: hir::reachable::Roots::Entry(&roots),
-            ..hir::Options::new(
-                nts_core::hir::backend::Backend::C,
-                nts_core::hir::EntryUnwind::Terminal,
-            )
-        };
-        hir::RawProgram::lower(&snapshot, options.entry_files, options.foreign)
-            .into_unverified_with_memory(&hir::PreparationOptions::from(&options))
+    let roots = ["work".to_owned(), hir::lower::MODULE_INIT.to_owned()];
+    let options = hir::Options {
+        provider,
+        roots: hir::reachable::Roots::Entry(&roots),
+        ..hir::Options::new(backend, hir::EntryUnwind::Terminal)
     };
-    let report = observed.memory.expect("requested report");
-    assert!(report.failure.is_none(), "{name}: {:?}", report.failure);
-    report
+    hir::RawProgram::lower(&snapshot, options.entry_files, options.foreign)
+        .into_unverified_with_memory(&hir::PreparationOptions::from(&options))
 }
 
 const TREE: &str = "class Tree {
@@ -1468,6 +1471,561 @@ fn a_recursive_builders_tree_is_held_for_its_own_raise() {
             )) && frontier.ends_with(": unsealed body outcome: build@raises\")"),
             "{site:?}"
         );
+    }
+}
+
+mod sealed_outcomes {
+    use super::*;
+    use hir::{
+        Absent, Block, Callee, Func, HirType, Layout, ManagedType, Op, OpKind, Param, ParamShape,
+        Program, Terminator, ValueId, facts,
+    };
+    use nts_diagnostics::{Location, SourceId, Span};
+    use nts_semantic_schema::{Origin, TypeId};
+
+    const CALL: ValueId = ValueId(4);
+    const RECEIVER: TypeId = TypeId(hir::SYNTHETIC_CLOSURES);
+    const CELL: TypeId = TypeId(hir::SYNTHETIC_CELLS);
+
+    fn origin() -> Origin {
+        Origin::source(Location {
+            file: SourceId(0),
+            span: Span::new(0, 1),
+        })
+    }
+
+    fn object(ty: TypeId) -> HirType {
+        HirType::Managed(ManagedType::Object(ty))
+    }
+
+    fn body(name: &str, parameter: Option<HirType>, values: Vec<(HirType, OpKind)>) -> Func {
+        Func {
+            name: name.into(),
+            params: parameter
+                .into_iter()
+                .map(|ty| Param {
+                    name: "receiver".into(),
+                    ty,
+                    origin: origin(),
+                    shape: ParamShape::Ordinary,
+                    written: None,
+                    known: facts::Facts::TOP,
+                })
+                .collect(),
+            return_type: HirType::Void,
+            written_return: None,
+            written_return_elements: Vec::new(),
+            validation: None,
+            result_absent: Absent::Impossible,
+            blocks: vec![Block {
+                params: Vec::new(),
+                ops: (0..u32::try_from(values.len()).unwrap())
+                    .map(ValueId)
+                    .collect(),
+                terminator: Terminator::Return(None),
+            }],
+            values: values
+                .into_iter()
+                .map(|(ty, kind)| Op {
+                    kind,
+                    ty,
+                    origin: origin(),
+                })
+                .collect(),
+            origin: origin(),
+            exported: false,
+            raises: false,
+            initializes_receiver: false,
+            abstract_declaration: false,
+            async_result: None,
+            frame: None,
+            obligations: Vec::new(),
+            exact: hir::ExactArithmetic::default(),
+        }
+    }
+
+    fn layout(ty: TypeId, methods: Vec<Option<String>>, field: Option<(&str, HirType)>) -> Layout {
+        Layout {
+            types: vec![ty],
+            name: format!("fixture{}", ty.0),
+            fields: field
+                .into_iter()
+                .map(|(name, ty)| hir::Field {
+                    name: name.into(),
+                    ty,
+                    readonly: false,
+                    written: None,
+                    declared_by: None,
+                })
+                .collect(),
+            methods,
+            interfaces: Vec::new(),
+            base: None,
+        }
+    }
+
+    fn call(callee: Callee, arg: u32) -> OpKind {
+        OpKind::Call {
+            callee,
+            args: vec![ValueId(arg)],
+            frame: None,
+        }
+    }
+
+    fn virtual_call(slot: u32, declared: &str) -> Callee {
+        Callee::Virtual {
+            slot,
+            declared: declared.into(),
+        }
+    }
+
+    #[test]
+    fn leaf_summary_fences_the_summarized_receiver_erasure() {
+        check_leaf_summary_receiver("summarized", "unknown", "read(box)()", true);
+    }
+
+    #[test]
+    fn leaf_summary_fences_the_inline_receiver_erasure() {
+        check_leaf_summary_receiver("inline", "unknown", "(box.value as Fn)()", true);
+    }
+
+    #[test]
+    fn leaf_summary_keeps_the_typed_receiver_sealed() {
+        check_leaf_summary_receiver("typed", "Fn", "read(box)()", false);
+    }
+
+    fn check_leaf_summary_receiver(case: &str, field: &str, expression: &str, expects_fence: bool) {
+        use hir::backend::Backend;
+        let source = format!(
+            "type Fn = () => number;
+class Box {{ value!: {field}; }}
+function put(b: Box, f: Fn) {{ b.value = f; }}
+function read(b: Box): Fn {{ return b.value as Fn; }}
+export function work(n: number) {{
+  const box = new Box();
+  const fn: Fn = () => n;
+  put(box, fn);
+  return {expression};
+}}"
+        );
+        for backend in [Backend::C, Backend::Llvm] {
+            for provider in [Memory::NoGc, Memory::ReferenceCounting] {
+                let name = format!("leaf-erasure-{case}-{backend:?}-{provider:?}");
+                let prepared = inline_prepared(&name, &source, provider, backend);
+                prepared.check().expect("the control verifies");
+                let body = prepared
+                    .program
+                    .funcs
+                    .iter()
+                    .find(|f| f.name == "work")
+                    .unwrap();
+                let calls: Vec<_> = body
+                    .blocks
+                    .iter()
+                    .flat_map(|block| &block.ops)
+                    .filter_map(|&id| match &body.value(id).kind {
+                        OpKind::Call { callee, .. } => Some(callee),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|callee| matches!(callee, Callee::Closure { .. }))
+                        .count(),
+                    1,
+                    "{name}"
+                );
+                assert!(
+                    calls
+                        .iter()
+                        .any(|callee| matches!(callee, Callee::Direct(target) if target == "put")),
+                    "{name}"
+                );
+                assert_eq!(
+                    calls
+                        .iter()
+                        .any(|callee| matches!(callee, Callee::Direct(target) if target == "read")),
+                    case != "inline",
+                    "{name}"
+                );
+
+                let report = prepared.memory.unwrap();
+                assert!(report.failure.is_none(), "{name}: {:?}", report.failure);
+                assert!(
+                    report
+                        .context_views()
+                        .all(|c| c.function != "put" && c.function != "read"),
+                    "{name}: leaf calls should use summaries"
+                );
+                let fences: Vec<_> = report
+                    .outcomes
+                    .iter()
+                    .filter(|outcome| {
+                        outcome.function == "work"
+                            && outcome.reason.starts_with("unsealed call outcome: Closure")
+                    })
+                    .collect();
+                assert_eq!(
+                    fences.len(),
+                    usize::from(expects_fence),
+                    "{name}: {fences:?}"
+                );
+            }
+        }
+    }
+
+    fn fixture(callee: Callee) -> Program {
+        let external = matches!(callee, Callee::External(_));
+        let root = body(
+            "root#init",
+            None,
+            vec![
+                (object(CELL), OpKind::ObjectNew { frame: false }),
+                (object(RECEIVER), OpKind::ObjectNew { frame: false }),
+                (
+                    HirType::Void,
+                    OpKind::FieldSet {
+                        object: ValueId(1),
+                        field: 0,
+                        value: ValueId(0),
+                    },
+                ),
+                (HirType::NUMBER, OpKind::ConstInt(1)),
+                (
+                    if external {
+                        HirType::Bool
+                    } else {
+                        HirType::Void
+                    },
+                    call(callee, if external { 3 } else { 1 }),
+                ),
+                (
+                    HirType::NUMBER,
+                    OpKind::FieldGet {
+                        object: ValueId(0),
+                        field: 0,
+                    },
+                ),
+            ],
+        );
+        Program {
+            funcs: vec![
+                root,
+                body(
+                    "first",
+                    Some(object(RECEIVER)),
+                    vec![(object(RECEIVER), OpKind::Param(0))],
+                ),
+            ],
+            layouts: vec![
+                layout(
+                    RECEIVER,
+                    vec![Some("first".into())],
+                    Some(("captured", object(CELL))),
+                ),
+                layout(CELL, Vec::new(), Some(("value", HirType::NUMBER))),
+            ],
+            ..Program::default()
+        }
+    }
+
+    fn check(program: &Program, fence_prefix: Option<&str>) {
+        let report = Analysis::of(program, Memory::ReferenceCounting).into_report();
+        assert!(report.failure.is_none(), "{:?}", report.failure);
+        let root = &program.funcs[0].name;
+        let outcome = report
+            .outcomes
+            .iter()
+            .find(|row| row.function == *root && row.value == CALL.0);
+        let site = report
+            .sites
+            .iter()
+            .find(|row| row.id.function == *root && row.id.value == 0)
+            .unwrap();
+        let capture = report
+            .captures
+            .iter()
+            .find(|row| row.function == *root && row.capture == 2)
+            .unwrap();
+        let census = serde_json::to_value(report.census()).unwrap();
+        let census_site = census["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"]["function"] == *root && row["id"]["value"] == 0)
+            .unwrap();
+        let has_census_fence = census_site["contexts"][0]["obligations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason["kind"] == "missing_outcome");
+        assert_eq!(has_census_fence, fence_prefix.is_some(), "{census_site}");
+        if let Some(prefix) = fence_prefix {
+            let outcome = outcome.expect("the open call fences the caller's live binding");
+            assert!(outcome.reason.starts_with(prefix), "{outcome:?}");
+            assert!(outcome.live.contains(&0), "{outcome:?}");
+            assert!(
+                site.obligations
+                    .iter()
+                    .any(|reason| matches!(reason, Reason::MissingOutcome(_))),
+                "{site:?}"
+            );
+            assert!(
+                matches!(
+                    capture.later_write,
+                    hir::memory::LaterWrite::Unknown(Reason::MissingOutcome(_))
+                ),
+                "{capture:?}"
+            );
+        } else {
+            assert!(outcome.is_none(), "{outcome:?}");
+            assert!(
+                site.obligations
+                    .iter()
+                    .all(|reason| !matches!(reason, Reason::MissingOutcome(_))),
+                "{site:?}"
+            );
+            assert!(
+                matches!(
+                    capture.later_write,
+                    hir::memory::LaterWrite::ProvedNone { .. }
+                ),
+                "{capture:?}"
+            );
+        }
+    }
+
+    fn erase_receiver(root: &mut Func) {
+        root.values.extend([
+            Op {
+                ty: HirType::Erased,
+                kind: OpKind::Erase {
+                    value: ValueId(1),
+                    absent: Absent::Impossible,
+                    slots: Absent::Impossible,
+                },
+                origin: origin(),
+            },
+            Op {
+                ty: object(RECEIVER),
+                kind: OpKind::Unerase {
+                    value: ValueId(6),
+                    failure: None,
+                },
+                origin: origin(),
+            },
+        ]);
+        root.blocks[0].ops.splice(4..4, [ValueId(6), ValueId(7)]);
+        root.values[CALL.0 as usize].kind = call(Callee::Closure { slot: 0 }, 7);
+    }
+
+    #[test]
+    fn closure_outcome_requires_a_closed_receiver_and_body_set() {
+        let mut program = fixture(Callee::Closure { slot: 0 });
+        check(&program, None);
+
+        let mut missing = program.clone();
+        missing
+            .layouts
+            .push(layout(TypeId(8), vec![Some("unavailable".into())], None));
+        check(&missing, Some("unsealed call outcome: Closure"));
+
+        erase_receiver(&mut program.funcs[0]);
+        check(&program, Some("unsealed call outcome: Closure"));
+    }
+
+    #[test]
+    fn a_closure_signature_is_not_an_executable_dispatch_row() {
+        let mut program = fixture(Callee::Closure { slot: 0 });
+        let face = TypeId(8);
+        let mut signature = body("signature", Some(object(face)), vec![]);
+        signature.abstract_declaration = true;
+        signature.blocks.clear();
+        program.funcs.push(signature);
+        program
+            .layouts
+            .push(layout(face, vec![Some("signature".into())], None));
+        check(&program, None);
+
+        let mut erased = program.clone();
+        erase_receiver(&mut erased.funcs[0]);
+        check(&erased, Some("unsealed call outcome: Closure"));
+
+        let mut signature_only = program.clone();
+        signature_only.layouts[0].methods.clear();
+        check(&signature_only, Some("unsealed call outcome: Closure"));
+
+        program.funcs[1].blocks.clear();
+        check(&program, Some("unsealed call outcome: Closure"));
+    }
+
+    #[test]
+    fn virtual_outcome_joins_every_override() {
+        let mut program = fixture(virtual_call(0, "first"));
+        let derived = TypeId(8);
+        let mut override_layout = layout(derived, vec![Some("override".into())], None);
+        override_layout.base = Some(RECEIVER);
+        program.layouts.push(override_layout);
+        program.funcs.push(body(
+            "override",
+            Some(object(derived)),
+            vec![(object(derived), OpKind::Param(0))],
+        ));
+        check(&program, None);
+
+        let mut missing = program.clone();
+        missing.funcs.pop();
+        check(&missing, Some("unsealed call outcome: Virtual"));
+
+        let mut outside = program.clone();
+        let root = &mut outside.funcs[0];
+        root.name = "host_entry".into();
+        root.exported = true;
+        root.params = program.funcs[1].params.clone();
+        root.values.push(Op {
+            ty: object(RECEIVER),
+            kind: OpKind::Param(0),
+            origin: origin(),
+        });
+        root.blocks[0].ops.insert(0, ValueId(6));
+        root.values[CALL.0 as usize].kind = call(virtual_call(0, "first"), 6);
+        check(&outside, Some("unsealed call outcome: Virtual"));
+
+        let target = &mut program.funcs[2];
+        target.values.push(Op {
+            ty: HirType::Void,
+            kind: call(Callee::External("nts_raise".into()), 0),
+            origin: origin(),
+        });
+        target.blocks[0].ops.push(ValueId(1));
+        check(&program, Some("unsealed dispatch body outcome: Virtual"));
+    }
+
+    #[test]
+    fn external_outcome_requires_the_declared_runtime_contract() {
+        let mut program = fixture(Callee::External("nts_is_finite".into()));
+        check(&program, None);
+        program.funcs[0].values[CALL.0 as usize].kind =
+            call(Callee::External("unknown_is_finite".into()), 3);
+        check(&program, Some("unsealed call outcome: External"));
+
+        // A declared raise still fences the value. The helper is known
+        // and its language-level outcome can reach a surviving caller.
+        let root = &mut program.funcs[0];
+        root.values[3] = Op {
+            kind: OpKind::Erase {
+                value: ValueId(1),
+                absent: Absent::Impossible,
+                slots: Absent::Impossible,
+            },
+            ty: HirType::Erased,
+            origin: origin(),
+        };
+        root.values[CALL.0 as usize].kind = call(Callee::External("nts_raise".into()), 3);
+        root.values[CALL.0 as usize].ty = HirType::Void;
+        check(&program, Some("escaping call outcome: nts_raise"));
+    }
+
+    #[test]
+    fn a_dispatch_selector_constant_has_no_outcome_of_its_own() {
+        let mut program = fixture(Callee::External("nts_is_finite".into()));
+        program.funcs[0].values[3].kind = OpKind::DispatchSlot(0);
+        check(&program, None);
+    }
+
+    #[test]
+    fn a_body_with_a_closed_dispatch_returns_its_value_for_the_call_interval() {
+        let mut program = fixture(Callee::Closure { slot: 0 });
+        let producer = &mut program.funcs[0];
+        producer.name = "producer".into();
+        producer.return_type = object(CELL);
+        producer.blocks[0].terminator = Terminator::Return(Some(ValueId(0)));
+        program.funcs.push(body(
+            "caller#init",
+            None,
+            vec![
+                (
+                    object(CELL),
+                    OpKind::Call {
+                        callee: Callee::Direct("producer".into()),
+                        args: vec![],
+                        frame: None,
+                    },
+                ),
+                (
+                    HirType::NUMBER,
+                    OpKind::FieldGet {
+                        object: ValueId(0),
+                        field: 0,
+                    },
+                ),
+            ],
+        ));
+        for open in [false, true] {
+            if open {
+                erase_receiver(&mut program.funcs[0]);
+            }
+            let report = Analysis::of(&program, Memory::ReferenceCounting).into_report();
+            assert!(report.failure.is_none(), "{:?}", report.failure);
+            let site = report
+                .sites
+                .iter()
+                .find(|row| row.id.function == "producer" && row.id.value == 0)
+                .unwrap();
+            if open {
+                assert!(
+                    site.retention_frontier
+                        .starts_with("unknown frontier: MissingOutcome"),
+                    "{site:?}"
+                );
+            } else {
+                assert_eq!(
+                    site.retention_frontier, "interval caller#init:entry:%0",
+                    "{site:?}"
+                );
+            }
+            assert_eq!(
+                report
+                    .outcomes
+                    .iter()
+                    .any(|row| row.function == "caller#init"
+                        && row.value == 0
+                        && row.reason == "unsealed body outcome: producer"),
+                open
+            );
+        }
+    }
+
+    #[test]
+    fn mutually_recursive_dispatches_propagate_an_escaping_body() {
+        let mut program = fixture(Callee::Closure { slot: 0 });
+        let receiver = object(RECEIVER);
+        program.layouts[0].methods.push(Some("second".into()));
+        program.funcs[1] = body(
+            "first",
+            Some(receiver.clone()),
+            vec![
+                (receiver.clone(), OpKind::Param(0)),
+                (HirType::Void, call(virtual_call(1, "second"), 0)),
+            ],
+        );
+        program.funcs.push(body(
+            "second",
+            Some(receiver.clone()),
+            vec![
+                (receiver, OpKind::Param(0)),
+                (HirType::Void, call(Callee::Closure { slot: 0 }, 0)),
+            ],
+        ));
+        check(&program, None);
+        program.funcs[2].values.push(Op {
+            ty: HirType::Void,
+            kind: call(Callee::External("nts_raise".into()), 0),
+            origin: origin(),
+        });
+        program.funcs[2].blocks[0].ops.push(ValueId(2));
+        check(&program, Some("unsealed dispatch body outcome: Closure"));
     }
 }
 
