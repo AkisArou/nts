@@ -390,12 +390,26 @@ impl FuncBuilder<'_> {
             // is `never`, and inside a function the declaration supplies the
             // real one while a module-scope initializer had nothing to ask.
             let want = self.module.types[global as usize].clone();
-            let value = self.lower_expecting(initializer, &want)?;
+            let value = self.lower_module_binding_initializer(initializer, global)?;
             let value = self.coerce(value, &want, declaration)?;
             self.write_place(declaration, &Place::Global(global), value)?;
             self.mark_initialized(declaration, symbol.0);
         }
         Ok(())
+    }
+
+    pub(super) fn lower_module_binding_initializer(
+        &mut self,
+        initializer: NodeId,
+        global: u32,
+    ) -> Result<ValueId, Diagnostic> {
+        let want = self.module.types[global as usize].clone();
+        if self.module.null_globals.contains_key(&global) {
+            // Collection proved this is a null literal. Its slot supplies
+            // the representation even if an unreachable read inferred `never`.
+            return self.absent_at(OpKind::ConstNull, Some(want), initializer);
+        }
+        self.lower_expecting(initializer, &want)
     }
 
     /// The static member of `class` named `prototype`, where it has one.

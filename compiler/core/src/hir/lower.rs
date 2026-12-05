@@ -471,6 +471,9 @@ pub struct Lowered {
     /// 0` reassigned by a cut `try { actual = early(3) } catch { actual = 7 }`
     /// answered 0 where node answers 3.
     pub stale_globals: rustc_hash::FxHashSet<u32>,
+    /// Literal-null slots and whether an export needs their storage. A raw
+    /// read of one may have the representation of the null at its use.
+    pub(super) null_globals: rustc_hash::FxHashMap<u32, bool>,
 }
 
 impl Lowered {
@@ -1106,6 +1109,7 @@ pub fn lower_with(
     let module = &shared.module;
     lowered.diagnostics.extend(module.refusals.iter().cloned());
     lowered.program.globals.clone_from(&module.globals);
+    lowered.null_globals.clone_from(&module.null_globals);
     shared.hierarchy.publish_uniform_slots(&mut lowered.program);
     layout_collector.collect(&mut lowered.program, module.layouts.clone());
     let mut wanted: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();

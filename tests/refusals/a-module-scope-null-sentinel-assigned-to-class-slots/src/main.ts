@@ -1,4 +1,4 @@
-// expect: an erased value where a concrete representation is wanted
+// expect: nothing refused
 //
 // Reduced from AWFY Richards (2026-10-27): module-scope null sentinels
 // (`const NO_WORK = null`) assigned into class-typed slots, compared,

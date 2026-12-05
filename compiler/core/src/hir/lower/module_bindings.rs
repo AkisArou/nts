@@ -2,7 +2,7 @@
 
 use super::{
     ClosureInfo, Diagnostic, FuncBuilder, Hierarchy, HirType, Layout, LazyModule, LoweringSnapshot,
-    ModuleRoles, Naming, NodeId, NodeKind, SemanticSnapshot, SymbolId, add_lazy_modules,
+    ModuleRoles, Naming, NodeId, NodeKind, SemanticSnapshot, SymbolId, TypeKind, add_lazy_modules,
     ambient_handle, closure_typed_global, declaration_initializer, declaration_is_exported,
     declared_literal, declared_string_literal, global_object, instance_type_of,
     no_initializer_for_an_erased_slot, nominal_or_stand_in, settle_by_binding, settled_global_type,
@@ -49,6 +49,9 @@ pub(super) struct ModuleScope {
     /// A binding's exact integers and native pointers. Kept out of
     /// `constant_value`, which computes JavaScript number arithmetic.
     pub(super) binding_constants: rustc_hash::FxHashMap<u32, BindingConstant>,
+    /// Globals initialized to a null literal, and whether their exports need
+    /// backing storage. Reads keep the slot until preparation settles cuts.
+    pub(super) null_globals: rustc_hash::FxHashMap<u32, bool>,
     /// Symbol to the foreign function a read of it calls, for a global the
     /// program does not own and a binding implements: lib.dom.d.ts's `declare
     /// var document`, `@ntsBoundBy "nts:dom" document`, is a call of
@@ -288,6 +291,7 @@ pub(super) fn collect_module_scope(
     // nothing about it.*
 
     scope.global_object = global_object(&probe);
+    let mut exported_symbols = None;
     for (index, node) in snapshot.nodes.iter().enumerate() {
         if node.kind != NodeKind::Syntax(syntax::VARIABLE_DECLARATION) {
             continue;
@@ -362,6 +366,11 @@ pub(super) fn collect_module_scope(
         // made `let x = y` a declaration with no initializer at all, because
         // `y` is an identifier too.
         let initializer = declaration_initializer(&children, *name_node, |c| probe.kind_of(c));
+        let kind = probe
+            .ancestor(id, syntax::VARIABLE_DECLARATION_LIST)
+            .map_or(nts_semantic_schema::VariableKind::Var, |list| {
+                nts_semantic_schema::VariableKind::from_flags(probe.node(list).flags)
+            });
 
         // **A second declaration of one symbol is a store, not an initial
         // value.** `var` may be declared more than once at module scope, and
@@ -423,6 +432,20 @@ pub(super) fn collect_module_scope(
         // right for every pass and every backend at once.
         let declared = declared_literal(&probe, *name_node);
         let value = constant.or(declared).unwrap_or(0.0);
+        // A null-only literal const is settled by its declaration. Inferring
+        // storage from its uses can pick a `never` from an unreachable read.
+        let literal_null = kind == nts_semantic_schema::VariableKind::Const
+            && initializer.is_some_and(|initializer| {
+                probe.kind_of(probe.through_parentheses(initializer)) == Some(syntax::NULL_KEYWORD)
+            })
+            && snapshot
+                .node_types
+                .get(name_node)
+                .and_then(|declared| snapshot.types.get(declared.0 as usize))
+                .is_some_and(|ty| matches!(ty.kind, TypeKind::Null))
+            && !redeclared
+            && declared_once(&probe, *name_node)
+            && !reassigned_anywhere(&probe, *name_node);
         // **`or_else(evolved_type)`, the way a local has always done it.**
         // `var x;` with no annotation has no type *at the declaration* -- the
         // checker fills it in from the assignments that follow, and every later
@@ -441,7 +464,10 @@ pub(super) fn collect_module_scope(
         // population -- and they rank under *two* headings, because the read
         // that follows the missing global refuses again as `reading a name
         // before it is bound`, which is the cascade rather than the cause.
-        let Some(ty) = settled_global_type(&probe, *name_node, initializer.is_some()) else {
+        let Some(ty) = literal_null
+            .then_some(HirType::Erased)
+            .or_else(|| settled_global_type(&probe, *name_node, initializer.is_some()))
+        else {
             // **Named, because a refusal that does not name its type cannot be
             // counted by kind.** That is `describe_node`'s whole reason for
             // existing, and this message predated it: 29 files of the slice-1
@@ -459,15 +485,6 @@ pub(super) fn collect_module_scope(
             );
             continue;
         };
-        // `const` is a value, not storage. The kind lives on the enclosing
-        // `VariableDeclarationList`, which is the declaration's parent -- except
-        // when the encoder wraps the list in a `VariableStatement`, so the flags
-        // are taken from whichever ancestor is the list.
-        let kind = probe
-            .ancestor(id, syntax::VARIABLE_DECLARATION_LIST)
-            .map_or(nts_semantic_schema::VariableKind::Var, |list| {
-                nts_semantic_schema::VariableKind::from_flags(probe.node(list).flags)
-            });
         // A declared string constant is its literal type's text, folded at
         // each read, and needs no global: nothing could give one a value to
         // start from. Only a declaration -- an initializer, even of the same
@@ -577,10 +594,27 @@ pub(super) fn collect_module_scope(
         // because the number is in `initial`. A *re*declaration always does,
         // since `initial` is written before any statement runs and cannot
         // express a value that arrives partway through the module.
-        let needs_code = initializer.is_some() && (constant.is_none() || redeclared);
+        let needs_code =
+            initializer.is_some() && (literal_null || constant.is_none() || redeclared);
         declare_a_module_global(
             &mut scope, &probe, *name_node, symbol, &ty, value, needs_code,
         );
+        if literal_null && let Some(&global) = scope.variables.get(&symbol.0) {
+            // Export lists name a binding even when its declaration carries no
+            // `export` modifier. A published module object may need its slot.
+            let exported = exported_symbols.get_or_insert_with(|| {
+                snapshot
+                    .modules
+                    .iter()
+                    .flat_map(|module| &module.exports)
+                    .map(|(_, symbol)| probe.denoted_symbol(*symbol))
+                    .collect::<rustc_hash::FxHashSet<_>>()
+            });
+            scope.null_globals.insert(
+                global,
+                declaration_is_exported(&probe, id) || exported.contains(&symbol),
+            );
+        }
         if let Some(initializer) = initializer
             && needs_code
         {

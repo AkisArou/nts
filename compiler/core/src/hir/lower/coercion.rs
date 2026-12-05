@@ -204,6 +204,15 @@ impl FuncBuilder<'_> {
         if have == *want {
             return Ok(value);
         }
+        // A literal-null binding can answer at the use's representation.
+        // Keep the GlobalGet until preparation can prove module evaluation
+        // still assigns it. A ConstNull here would survive a cut initializer.
+        if let OpKind::GlobalGet(global) = self.values[value.0 as usize].kind
+            && self.module.null_globals.contains_key(&global)
+            && (want.is_managed() || matches!(want, HirType::Erased | HirType::NativePointer(_)))
+        {
+            return Ok(self.push(OpKind::GlobalGet(global), want.clone(), self.origin(id)));
+        }
         if let (
             HirType::Managed(ManagedType::Object(owner)),
             HirType::Managed(ManagedType::Object(face)),

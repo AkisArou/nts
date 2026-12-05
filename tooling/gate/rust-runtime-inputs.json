@@ -10999,6 +10999,11 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "programs/an-unlowerable-initializer-is-cut-from-module-evaluation/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/refusals/a-null-constant-with-a-skipped-initializer/tsconfig.json"
           }
         ]
       }

@@ -6562,6 +6562,45 @@ fn drop_classes_without_layouts(program: &mut Program) {
     }
 }
 
+/// Turn the precisely typed reads of literal-null globals into constants
+/// once module evaluation has survived preparation. Host refusal checks and
+/// the cascades from unwritten globals can themselves cut an initializer.
+fn materialize_null_globals(lowered: &mut lower::Lowered) {
+    if lowered.null_globals.is_empty() {
+        return;
+    }
+    loop {
+        let unwritten = unwritten_globals(lowered);
+        let has_unwritten_read = lowered.program.funcs.iter().any(|func| {
+            func.blocks
+                .iter()
+                .flat_map(|block| &block.ops)
+                .any(|&value| {
+                    matches!(func.value(value).kind, OpKind::GlobalGet(global)
+                    if lowered.null_globals.contains_key(&global) && unwritten.contains(&global))
+                })
+        });
+        if !has_unwritten_read {
+            break;
+        }
+        drop_readers_of_unwritten_globals(lowered);
+    }
+    for func in &mut lowered.program.funcs {
+        for op in &mut func.values {
+            if matches!(op.kind, OpKind::GlobalGet(global) if lowered.null_globals.contains_key(&global))
+            {
+                op.kind = OpKind::ConstNull;
+            }
+        }
+        for block in &mut func.blocks {
+            block.ops.retain(|value| {
+                !matches!(func.values[value.0 as usize].kind, OpKind::GlobalSet { global, .. }
+                    if lowered.null_globals.get(&global) == Some(&false))
+            });
+        }
+    }
+}
+
 /// A module initializer that was refused leaves every deferred global unwritten,
 /// and every function that reads one is reading something no code assigned.
 ///
@@ -8680,6 +8719,7 @@ fn prepare_lowered(
     stack_checks::prepare(&mut lowered.program, options.backend);
     settle(&mut lowered);
     settle_host_handles(&mut lowered, options.provider);
+    materialize_null_globals(&mut lowered);
     let mut program = lowered.program;
 
     // Before prune clears absent method names: a refused override is not an

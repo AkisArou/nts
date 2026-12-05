@@ -24,6 +24,7 @@
 
 use camino::Utf8Path;
 use nts_core::hir;
+use nts_core::hir::backend::Backend;
 use nts_frontend_ts::Frontend;
 
 fn prepared() -> hir::Prepared {
@@ -44,21 +45,106 @@ fn prepared_at(relative: &str) -> hir::Prepared {
 }
 
 fn prepare_config(tsconfig: &Utf8Path) -> hir::Prepared {
+    prepare_config_for(tsconfig, Backend::C)
+}
+
+fn prepare_config_for(tsconfig: &Utf8Path, backend: Backend) -> hir::Prepared {
     let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
         .with_checkers(std::num::NonZeroU16::MIN)
         .snapshot(tsconfig)
         .expect("snapshot should succeed");
-    assert!(!snapshot.has_errors(), "the fixture typechecks");
-    hir::prepare(
-        &snapshot,
-        nts_core::hir::backend::Backend::C,
-        nts_core::hir::EntryUnwind::Terminal,
-    )
-    .expect("prepared HIR should verify")
+    assert!(!snapshot.has_errors(), "{:?}", snapshot.diagnostics);
+    hir::prepare(&snapshot, backend, hir::EntryUnwind::Terminal)
+        .expect("prepared HIR should verify")
 }
 
 fn has(prepared: &hir::Prepared, name: &str) -> bool {
     prepared.program.funcs.iter().any(|func| func.name == name)
+}
+
+#[test]
+fn a_null_constant_read_depends_on_its_initializer_statement() {
+    let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize_utf8()
+        .unwrap();
+    let fixture = root.join("tests/refusals/a-null-constant-with-a-skipped-initializer");
+    let subject = fixture.join("tsconfig.json");
+    let control = crate::scratch::ScratchDir::in_target("null-initializer-delimiter");
+    std::fs::create_dir(control.join("src")).unwrap();
+    let source = std::fs::read_to_string(fixture.join("src/main.ts")).unwrap();
+    let split = source.replacen(", published = null;", "; const published = null;", 1);
+    assert_ne!(split, source, "the delimiter is the only control edit");
+    std::fs::write(control.join("src/main.ts"), split).unwrap();
+    std::fs::copy(fixture.join("src/reader.ts"), control.join("src/reader.ts")).unwrap();
+    let control_config = control.join("tsconfig.json");
+    std::fs::write(
+        &control_config,
+        format!(r#"{{"extends":"{root}/tsconfig.fixtures.json","include":["src"]}}"#),
+    )
+    .unwrap();
+
+    for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+        let joined = prepare_config_for(&subject, backend);
+        let separate = prepare_config_for(&control_config, backend);
+        for (prepared, unwritten) in [(&joined, "`d`, `e`, `published`"), (&separate, "`d`, `e`")] {
+            let cut = format!("leaving {unwritten} unwritten");
+            assert!(
+                prepared.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.code == "NTS1005" && diagnostic.message.contains(&cut)
+                }),
+                "{backend:?}: {cut}: {:?}",
+                prepared.diagnostics
+            );
+            assert!(
+                has(prepared, "control"),
+                "{backend:?}: control must survive"
+            );
+        }
+        for (name, binding) in [
+            ("sentinelRead", "X"),
+            ("publishedRead", "published"),
+            ("aliasedRead", "published"),
+            ("dependentRead", "dependent"),
+        ] {
+            let read = format!("`{name}` cannot be compiled because it reads `{binding}`");
+            assert!(!has(&joined, name), "{backend:?}: {name} survived the cut");
+            assert!(
+                joined.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.code == "NTS1003" && diagnostic.message.contains(&read)
+                }),
+                "{backend:?}: {read}: {:?}",
+                joined.diagnostics
+            );
+        }
+
+        assert!(
+            has(&separate, "publishedRead"),
+            "{backend:?}: the separate declaration survives"
+        );
+        let reader = separate
+            .program
+            .funcs
+            .iter()
+            .find(|func| func.name == "aliasedRead")
+            .unwrap_or_else(|| panic!("{backend:?}: the aliased reader must compile"));
+        let ops: Vec<_> = reader
+            .blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .map(|&value| reader.value(value))
+            .collect();
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op.kind, hir::OpKind::ConstNull) && op.ty.is_managed()),
+            "{backend:?}: the alias must lower to a managed null"
+        );
+        assert!(
+            ops.iter()
+                .all(|op| !matches!(op.kind, hir::OpKind::GlobalGet(_))),
+            "{backend:?}: the alias must not load a global"
+        );
+    }
 }
 
 #[test]

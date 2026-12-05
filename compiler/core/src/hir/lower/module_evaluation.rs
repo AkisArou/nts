@@ -633,16 +633,8 @@ fn refused_initializers(
         // lowering, which would have known, never ran. 26 files of the slice-1
         // `test/language` population sat behind that one missing expectation.
         //
-        // The global's type is the same `module.types` entry `lower_module_binding`
-        // reads, so the two cannot drift again without drifting together.
-        let want = shared
-            .module
-            .variables
-            .get(symbol)
-            .and_then(|global| shared.module.types.get(*global as usize))
-            .cloned();
-        let result = match &want {
-            Some(want) => probe.lower_expecting(*initializer, want),
+        let result = match shared.module.variables.get(symbol) {
+            Some(&global) => probe.lower_module_binding_initializer(*initializer, global),
             None => probe.lower_expression(*initializer),
         };
         // A refused initializer is one evaluation skips: its binding keeps
