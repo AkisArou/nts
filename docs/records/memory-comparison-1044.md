@@ -32,7 +32,9 @@ that file stays as the earlier evidence.
   | `causes.tsv` (differences grouped by mechanism) | `25de4f0fd55881c52cac225ae6ca6f305458282e74171ffe964a3d876835b508` |
   | `obligations.tsv` (every obligation, by today's home and detail) | `f2a1f8d8225c456c67f13ea37e55d0a9fd691a4b42bcc9e29efc09c2a457a292` |
 
-  Two whole runs gave byte-identical differences, configurations and causes.
+  Three whole runs gave these bytes: an earlier tool's run, this one, and a
+  third with the final tool at 5995c565be under the same compiler
+  (`~/.cache/nts-scratch/1044/corpus-confirm/`, all four files identical).
 
 ## Result
 
