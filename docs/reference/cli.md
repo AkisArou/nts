@@ -415,19 +415,25 @@ that accounting.
 
 `nts regions <project> --compare [--rc] --backend c|llvm` projects the same
 report's comparison with today's placement, under the same envelope
-(`preparation`, `sources`, `uncompiled_functions`) and its own `schema`. A
-calling context agrees when its stage-2 home is the kind of home today's
-placement gives every emitted variant the context reaches. `contexts` and
+(`preparation`, `sources`, `uncompiled_functions`) and its own `schema`. Each
+calling context is judged by its site's placement, the one home emission
+applies to every context of the site: frame only if every context proves
+frame, otherwise the heap reason of the context that decided it. A context
+agrees when that placement is the kind of home today's placement gives every
+emitted variant the context reaches. `contexts` and
 `agreeing` count them; every other context is one row of `differences`,
 keyed by its site (`id`, `origin`) and `context_id`:
 
-- `agreement`: `conservative` (a heap home where today uses a frame or call
-  region), `proved` (a frame, region or immortal home where today uses the
-  heap or another kind), or `unmapped` (a variant the context reaches could
-  not be observed, named by `today_unknown`; such a context is never compared
-  on the variants that were);
-- `home`, `owner` and `reason`, spelled as in the census, and `today`, each
-  reached variant with its home: `frame`, `call-region`, `heap` or `host`;
+- `agreement`: `conservative` (a heap placement where today uses a frame or
+  call region), `proved` (a frame, region or immortal placement where today
+  uses the heap or another kind), or `unmapped` (a variant the context reaches
+  could not be observed, named by `today_unknown`; such a context is never
+  compared on the variants that were);
+- `home`, `owner` and `reason`, the context's own home, spelled as in the
+  census; `placement`, the site's joined `home`, `owner` and `reason`, with
+  its number of `contexts` and the `deciding` context when they disagree; and
+  `today`, each reached variant with its home: `frame`, `call-region`, `heap`
+  or `host`;
 - `witness`: every obligation, the multiplicity and its witness, the retention
   frontier, the last `edge` that raised the bound (with its hold for a store),
   the proof chain's `root`, every holder, and the lifetime `proofs` behind the

@@ -725,8 +725,10 @@ fn compare(project: &str, flags: &[&str]) -> Output {
 
 /// `abstract-dispatch` allocates in a loop, where today's frame placement
 /// reuses one slot and the stage-2 analysis proves no bound on live
-/// instances; its control agrees in every context. The projection lists only
-/// the difference, with the witness that decided it, the same way each run.
+/// instances. The control, `tuple-cycle`, agrees in every context: its
+/// cyclic tuples are collector roots, on the heap in both placements. The
+/// projection lists only the difference, with the witness that decided it,
+/// the same way each run.
 #[test]
 fn the_placement_comparison_lists_each_difference_with_its_witness() {
     for flags in [
@@ -738,7 +740,7 @@ fn the_placement_comparison_lists_each_difference_with_its_witness() {
         let output = succeeded(compare("abstract-dispatch", flags));
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         let comparison = &json["comparison"];
-        assert_eq!(comparison["schema"], 1);
+        assert_eq!(comparison["schema"], 2);
         let differences = comparison["differences"].as_array().unwrap();
         assert_eq!(
             differences.len() as u64,
@@ -749,6 +751,10 @@ fn the_placement_comparison_lists_each_difference_with_its_witness() {
             .find(|row| row["reason"]["kind"] == "repeated_instances")
             .unwrap_or_else(|| panic!("{flags:?}: {comparison}"));
         assert_eq!(repeated["agreement"], "conservative");
+        assert_eq!(
+            repeated["placement"]["home"], "heap",
+            "{flags:?}: {repeated}"
+        );
         assert_eq!(repeated["today"][0]["home"], "frame");
         assert_eq!(repeated["witness"]["multiplicity"]["kind"], "unbounded");
         for _ in 0..2 {
@@ -759,7 +765,7 @@ fn the_placement_comparison_lists_each_difference_with_its_witness() {
             );
         }
 
-        let control = succeeded(compare("a-borrow-ends-at-its-last-read", flags));
+        let control = succeeded(compare("tuple-cycle", flags));
         let control: serde_json::Value = serde_json::from_slice(&control.stdout).unwrap();
         let control = &control["comparison"];
         assert_ne!(control["contexts"], 0, "{flags:?}");
