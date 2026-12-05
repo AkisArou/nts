@@ -2542,6 +2542,16 @@ test("a stop after a reserved submit replays the same landing entry", async t =>
   assert.deepEqual(submitted, [revert.sha, accepted.sha]);
 });
 
+function finishGreenCore(repo: Repository, fx: Effects & { units: StubUnits }, green: string): void {
+  const active = newMeasurement(TEST_MEASUREMENT, repo.layout.runs, fx.now(), {
+    commit: green, controller: fx.measurement!.code(), label: "core", steps: ["tests"], options: { rank: "full-check" },
+  });
+  const state = readState(repo.layout.state);
+  state.measurement = { ...active, owner: "core" };
+  writeState(repo.layout.state, state);
+  assert.equal(fx.units.start({ name: TEST_MEASUREMENT, cwd: repo.root, command: ["green core"], log: join(repo.root, "green.log") }), null);
+}
+
 for (const place of ["queued", "held"] as const) test(`green clearance withdraws the accepted ${place} ID even if submit replay was interrupted`, async t => {
   const stopped = Error("controller stopped after the initial revert was accepted");
   const { repo, fx, queue, culprit, revert, submitted, hold } = await culpritLandingFixture(t, {}, stopped);
@@ -2551,13 +2561,7 @@ for (const place of ["queued", "held"] as const) test(`green clearance withdraws
   assert.equal(pending.reservation?.id, revert.id);
   const green = repo.commit({ "RED/tests": null }, "fixed forward with the culprit still present");
   assert.ok(repo.git.isAncestor(culprit, green));
-  const active = newMeasurement(TEST_MEASUREMENT, repo.layout.runs, fx.now(), {
-    commit: green, controller: fx.measurement!.code(), label: "core", steps: ["tests"], options: { rank: "full-check" },
-  });
-  const state = readState(repo.layout.state);
-  state.measurement = { ...active, owner: "core" };
-  writeState(repo.layout.state, state);
-  assert.equal(fx.units.start({ name: TEST_MEASUREMENT, cwd: repo.root, command: ["green core"], log: join(repo.root, "green.log") }), null);
+  finishGreenCore(repo, fx, green);
   await cycle(fx);
   assert.equal(queue.result(revert.id)?.state, "withdrawn");
   assert.deepEqual(readState(repo.layout.state).culprits, []);
@@ -2582,27 +2586,19 @@ for (const clearance of ["adopted green core", "queue reconciliation"] as const)
   for (const evidence of ["landing receipt", "main ancestry"] as const) {
     test(`${clearance} clears a landed revert from ${evidence}`, async t => {
       const { repo, fx, queue, culprit, revert, submitted } = await culpritLandingFixture(t);
-      let landed: string;
-      if (evidence === "landing receipt") {
-        landed = repo.commit({ "RED/tests": null, "x.txt": "original\n" }, "the applied revert");
-        queue.answer(queue.take()!, { state: "landed", message: "landed", tip: landed });
-      } else {
-        repo.commit({ "tick": "advanced main" }, "main advances before landing");
-        repo.git.run(["cherry-pick", revert.sha]);
-        landed = repo.git.commit("HEAD")!;
-      }
+      repo.commit({ "tick": "advanced main" }, "main advances before landing");
+      repo.git.run(["cherry-pick", revert.sha]);
+      const landed = repo.git.commit("HEAD")!;
       assert.notEqual(landed, revert.sha, "the landed SHA differs from the submitted SHA");
       const green = repo.commit({ "later.txt": "later" }, "a later green tip");
       assert.ok(repo.git.isAncestor(landed, green));
-      const state = readState(repo.layout.state);
-      if (clearance === "adopted green core") {
-        const active = newMeasurement(TEST_MEASUREMENT, repo.layout.runs, fx.now(), {
-          commit: green, controller: fx.measurement!.code(), label: "core", steps: ["tests"], options: { rank: "full-check" },
-        });
-        state.measurement = { ...active, owner: "core" };
-        writeState(repo.layout.state, state);
-        assert.equal(fx.units.start({ name: TEST_MEASUREMENT, cwd: repo.root, command: ["green core"], log: join(repo.root, "green.log") }), null);
+      if (evidence === "landing receipt") {
+        queue.answer(queue.take()!, { state: "landed", message: "landed", tip: green, commits: [landed, green] });
+        const run = repo.git.try.bind(repo.git);
+        repo.git.try = (args, input) => args[0] === "log" && args.includes("--grep") && args.includes(`This reverts commit ${culprit}.`)
+          ? { status: 0, stdout: "", stderr: "" } : run(args, input);
       }
+      if (clearance === "adopted green core") finishGreenCore(repo, fx, green);
       const withdrawn: string[] = [], withdraw = fx.queue.withdraw;
       fx.queue.withdraw = (id, options) => { withdrawn.push(id); return withdraw(id, options); };
 
@@ -2623,6 +2619,95 @@ for (const clearance of ["adopted green core", "queue reconciliation"] as const)
     });
   }
 }
+
+for (const timing of ["before clearance", "during withdrawal"] as const) {
+  test(`an adopted green pin preserves a revert published ${timing} with a delayed receipt`, async t => {
+    const { repo, fx, queue, culprit, revert, submitted } = await culpritLandingFixture(t);
+    const green = repo.commit({ "RED/tests": null }, "fixed forward, but the revert still applies");
+    finishGreenCore(repo, fx, green);
+    const checking = queue.take()!;
+    let landed: string | undefined;
+    const publish = () => {
+      assert.deepEqual(queue.publish(checking.id, () => {
+        repo.git.run(["cherry-pick", revert.sha]);
+        landed = repo.git.commit("HEAD")!;
+        return { ok: true };
+      }), { withdrawn: false, result: { ok: true } });
+      assert.equal(queue.answerFor(revert.id), "waiting", "push and cleanup have delayed the landing receipt");
+    };
+    if (timing === "before clearance") publish();
+    const withdraw = fx.queue.withdraw, withdrawals: string[] = [];
+    fx.queue.withdraw = (entry, options) => {
+      if (timing === "during withdrawal") publish();
+      const result = withdraw(entry, options);
+      withdrawals.push(result);
+      return result;
+    };
+    assert.equal(await cycle(fx), "core");
+    assert.ok(landed && !repo.git.isAncestor(landed, green), "the finished green pin predates the landing");
+    const saved = readState(repo.layout.state);
+    if (timing === "before clearance") {
+      assert.deepEqual(withdrawals, [], fx.lines.join("\n"));
+      assert.deepEqual(saved.core.last_reverted, { culprit, revert: landed });
+    } else {
+      assert.deepEqual(withdrawals, ["too-late"]);
+      assert.equal(saved.culprits[0]?.revert, revert.id, "the exact entry remains owned until reconciliation");
+      assert.equal(saved.culpritAction, undefined);
+      assert.equal(saved.core.last_reverted, undefined);
+    }
+    queue.answer(checking, { state: "landed", message: "landed", tip: landed, commits: [landed] });
+    await cycle(fx);
+    const final = readState(repo.layout.state);
+    assert.deepEqual(final.core.last_reverted, { culprit, revert: landed });
+    assert.deepEqual(final.culprits, []);
+    assert.deepEqual(submitted, [revert.sha]);
+    assert.ok(!fx.lines.some(line => line.includes(`${culprit.slice(0, 12)} is no culprit`)), fx.lines.join("\n"));
+  });
+}
+
+test("an equivalent fix forward yields an already landed receipt with no revert commit", async t => {
+  const { repo, fx, queue, culprit, revert, submitted } = await culpritLandingFixture(t, {}, undefined, diskRepository(t));
+  repo.commit({ "RED/tests": null, "x.txt": "original\n" }, "fix forward with the equivalent patch");
+  const tip = repo.commit({ "later.txt": "later\n" }, "unrelated commit");
+  assert.equal(repo.git.run(["cherry", tip, revert.sha]), `- ${revert.sha}`);
+  queue.answer(queue.take()!, { state: "landed", message: "already on main", base: tip, tip, commits: [] });
+  const withdraw = fx.queue.withdraw, withdrawals: string[] = [];
+  fx.queue.withdraw = (entry, options) => { withdrawals.push(entry); return withdraw(entry, options); };
+
+  await cycle(fx);
+  const saved = readState(repo.layout.state);
+  assert.equal(saved.core.last_reverted, undefined, "the unrelated tip cannot be reported as a revert");
+  assert.deepEqual(saved.culprits, []);
+  assert.deepEqual(withdrawals, []);
+  assert.deepEqual(submitted, [revert.sha]);
+  assert.ok(fx.lines.includes(`${culprit.slice(0, 12)} already fixed on main, no revert commit`), fx.lines.join("\n"));
+});
+
+test("handoff replays the verified controller's saved v3 submit journal once with its notice", async t => {
+  const repo = repository(t), gate = fakeGate(repo);
+  const good = repo.commit({ "x.txt": "original\n" }, "good");
+  const fx = measuredInline(harness(repo, gate), good);
+  await cycle(fx);
+  const culprit = repo.commit({ "RED/tests": "", "x.txt": "changed\n" }, "culprit\n\nFixes #42");
+  await controllerSaves(t, fx, saved => saved.core.last_run?.search?.result === `culprit ${culprit.slice(0, 12)}`);
+  const saved = readState(repo.layout.state), row = saved.culprits[0]!;
+  const { commit: revert, notice } = row.reservation!;
+  // The verified writer saves this v3 shape at recordCulpritSearch, before enqueue.
+  delete row.reservation;
+  row.revert = revert;
+  saved.culpritAction = { culprit, queue: { kind: "submit", revert }, notice };
+  writeState(repo.layout.state, saved);
+  assert.deepEqual(fx.submitted, []);
+
+  await cycle(fx);
+  await cycle(fx);
+  const final = readState(repo.layout.state);
+  assert.deepEqual(fx.submitted, [{ commit: revert, first: true }]);
+  assert.ok(final.culprits[0]?.revert?.startsWith(`${revert.slice(0, 12)}-`));
+  assert.equal(final.culprits[0]?.revertCommit, revert);
+  assert.equal(final.culpritAction, undefined);
+  assert.deepEqual(fx.told, [{ n: 42, comment: notice.comment }]);
+});
 
 for (const withdrawal of ["owned", "external"] as const) test(`recovery after ${withdrawal} withdrawal of a held culprit revert uses the receipt`, async t => {
   const { repo, fx, queue, revert, submitted, hold } = await culpritLandingFixture(t);

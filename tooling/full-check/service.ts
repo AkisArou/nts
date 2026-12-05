@@ -921,16 +921,15 @@ function culpritOnMain(git: Git, commit: string, main: string): "absent" | "reve
   return revertedBy(messages).includes(commit) ? "reverted" : "present";
 }
 
-function landedCulpritRevert(git: Git, culprit: Culprit, at: string, answer: ReturnType<LandingQueue["answer"]>,
-  onLine = culpritOnMain(git, culprit.commit, at)): string | undefined {
-  const submitted = culprit.revertCommit ?? (culprit.revert && !isLandingEntryId(culprit.revert) ? culprit.revert : undefined);
+function landedCulpritRevert(git: Git, culprit: string, at: string, submitted: string | undefined,
+  onLine: ReturnType<typeof culpritOnMain>, landed: readonly string[]): string | undefined {
   if (submitted && git.isAncestor(submitted, at)) return submitted;
   if (onLine === "reverted") {
     const commits = git.run(["rev-list", "--first-parent", "--reverse", "--fixed-strings",
-      "--grep", `This reverts commit ${culprit.commit}.`, `${culprit.commit}..${at}`]).split("\n").filter(Boolean);
-    return revertsIn(git, [culprit.commit, ...commits]).get(culprit.commit);
+      "--grep", `This reverts commit ${culprit}.`, `${culprit}..${at}`]).split("\n").filter(Boolean);
+    return revertsIn(git, [culprit, ...commits]).get(culprit);
   }
-  return answer && answer !== "waiting" && answer.state === "landed" ? answer.tip ?? submitted : undefined;
+  return landed.find(sha => sha === submitted || revertedBy(git.try(["log", "-1", "--format=%B", sha]).stdout).includes(culprit));
 }
 
 function foreignRevert(fx: Effects, culprit: Culprit): boolean {
@@ -958,15 +957,14 @@ async function reconcileCulpritReverts(fx: Effects, state: State): Promise<void>
     if (!main) return;
     const { commit, revert, revertCommit } = culprit;
     if (culprit.reservation) continue;
-    if (culprit.cleared) {
-      await clearCulprit(fx, state, culprit, main, culprit.reason!);
-      continue;
-    }
     const answer = revert ? fx.queue.answer(revert, { wake: !!revertCommit }) : null;
     const onMain = culpritOnMain(fx.git, commit, main);
-    const landed = landedCulpritRevert(fx.git, culprit, main, answer, onMain);
-    if (landed) {
-      clearRevertedCulprit(fx, state, culprit, landed);
+    if (clearLandedCulprit(fx, state, culprit, main, answer, onMain)) continue;
+    if (culprit.cleared) {
+      // A too-late withdrawal keeps its exact entry until the landing answers.
+      if (!revert || (answer && answer !== "waiting")) {
+        await clearCulprit(fx, state, culprit, main, culprit.reason ?? `${short(commit)} was cleared by a green ${culprit.part} run`);
+      }
       continue;
     }
     if (onMain === "absent") {
@@ -1072,9 +1070,8 @@ async function followCulpritAction(fx: Effects, state: State): Promise<void> {
       if (!main) throw Error("cannot submit a culprit revert without current main");
       const onMain = culpritOnMain(fx.git, reserved.commit, main);
       if (onMain !== "present") {
-        const landed = landedCulpritRevert(fx.git, reserved, main, null, onMain);
-        if (landed) clearRevertedCulprit(fx, state, reserved, landed);
-        else await clearCulprit(fx, state, reserved, main, `${short(reserved.commit)} is no longer on main`);
+        if (!clearLandedCulprit(fx, state, reserved, main, null, onMain))
+          await clearCulprit(fx, state, reserved, main, `${short(reserved.commit)} is no longer on main`);
         continue;
       }
       if (foreignRevert(fx, reserved)) continue;
@@ -1112,16 +1109,34 @@ async function settleCulpritAction(fx: Effects, state: State): Promise<void> {
   if (!culprit) throw Error(`pending action has no culprit ${action.culprit}`);
   if (action.queue) {
     const { kind, revert: entry, commit } = action.queue;
-    // Legacy journals have no entry to mutate.
-    if (kind !== "withdraw" || !isLandingEntryId(entry)) {
+    // Remove this reader once verified contains the exact-ID controller.
+    if (kind === "submit") {
+      reserveCulpritRevert(culprit, entry, action.notice);
       delete state.culpritAction;
       writeState(fx.layout.state, state);
       return;
     }
+    // A legacy SHA-only withdrawal has no owned entry to mutate.
+    if (!isLandingEntryId(entry)) {
+      delete state.culpritAction;
+      writeState(fx.layout.state, state);
+      return;
+    }
+    const answer = fx.queue.answer(entry, { wake: false });
+    const main = fx.git.commit("refs/heads/main");
+    if (main && clearLandedCulprit(fx, state, culprit, main, answer)) return;
     const withdrawn = fx.queue.withdraw(entry, { once: true });
+    if (withdrawn === "too-late") {
+      culprit.revert = entry;
+      if (commit) culprit.revertCommit = commit;
+      delete culprit.reason;
+      delete state.culpritAction;
+      writeState(fx.layout.state, state);
+      return;
+    }
     dropCulpritRef(fx.git, action.culprit, commit);
     fx.log(culprit.cleared
-      ? `${action.notice.comment}${withdrawn === "unknown" || withdrawn === "too-late" ? "" :
+      ? `${action.notice.comment}${withdrawn === "unknown" ? "" :
         `; its revert ${short(entry)} is ${withdrawn === "withdrawn" ? "withdrawn" : "withdrawn when its check ends"}`}`
       : `the revert ${short(entry)} of ${short(culprit.commit)} no longer applies on main ${short(culprit.found_on!)}: ${culprit.reason}; withdrawal ${withdrawn}, and ${short(culprit.commit)} awaits a fix forward`);
     delete action.queue;
@@ -2425,13 +2440,23 @@ function dropCulpritRef(git: Git, culprit: string, commit?: string): void {
   if (commit && git.commit(ref) === commit) git.run(["update-ref", "-d", ref, commit]);
 }
 
-function clearRevertedCulprit(fx: Effects, state: State, culprit: Culprit, revert: string): void {
-  const decision = { culprit: culprit.commit, revert };
-  state[culprit.part].last_reverted = decision;
+function clearLandedCulprit(fx: Effects, state: State, culprit: Culprit, main: string, answer: ReturnType<LandingQueue["answer"]>,
+  onLine = culpritOnMain(fx.git, culprit.commit, main)): boolean {
+  const receipt = answer && answer !== "waiting" && answer.state === "landed" ? answer : null;
+  const journal = state.culpritAction?.culprit === culprit.commit ? state.culpritAction : undefined;
+  const submitted = culprit.revertCommit ?? journal?.queue?.commit ??
+    (culprit.revert && !isLandingEntryId(culprit.revert) ? culprit.revert : undefined);
+  const already = receipt?.commits?.length === 0;
+  const revert = already ? undefined : landedCulpritRevert(fx.git, culprit.commit, main, submitted, onLine, receipt?.commits ?? []);
+  if (!revert && !receipt) return false;
+  const decision = revert ? { culprit: culprit.commit, revert } : undefined;
+  if (decision) state[culprit.part].last_reverted = decision;
   state.culprits = state.culprits.filter(c => c !== culprit);
+  if (journal) delete state.culpritAction;
   writeState(fx.layout.state, state);
-  dropCulpritRef(fx.git, culprit.commit, culprit.revertCommit);
-  fx.log(revertedCulpritLine(decision));
+  dropCulpritRef(fx.git, culprit.commit, submitted);
+  fx.log(decision ? revertedCulpritLine(decision) : `${short(culprit.commit)} ${already ? "already fixed on main, no revert commit" : "landed without an identified revert commit"}`);
+  return true;
 }
 
 /** Keep a non-pending culprit until a v3-compatible withdrawal finishes. */
@@ -2455,9 +2480,9 @@ async function clearCulprits(fx: Effects, state: State, part: Part, green: strin
   for (const culprit of state.culprits) {
     if (culprit.part !== part || !fx.git.isAncestor(culprit.commit, green)) continue;
     const answer = culprit.revert ? fx.queue.answer(culprit.revert, { wake: false }) : null;
-    const landed = landedCulpritRevert(fx.git, culprit, green, answer);
-    if (landed) clearRevertedCulprit(fx, state, culprit, landed);
-    else await clearCulprit(fx, state, culprit, green, `${short(culprit.commit)} is no culprit: ${part} was green after it at ${short(green)}`);
+    const main = fx.git.commit("refs/heads/main");
+    if (!main || clearLandedCulprit(fx, state, culprit, main, answer) || (culprit.cleared && culprit.revert)) continue;
+    await clearCulprit(fx, state, culprit, green, `${short(culprit.commit)} is no culprit: ${part} was green after it at ${short(green)}`);
   }
 }
 

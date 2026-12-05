@@ -15,7 +15,7 @@ type Observation = AnswerOptions & { wake?: boolean };
 /** The landing owner's result, including publication already past withdrawal. */
 export type Withdrawal = ReturnType<Queue['withdraw']>;
 /** The landing check's answer to a commit: what came of it, when, its message, and main's tip once it landed. */
-export type LandingAnswer = { state: State; at: string; message: string; tip?: string; hold?: HoldExpectation; withdrawnHold?: string };
+export type LandingAnswer = { state: State; at: string; message: string; tip?: string; commits?: string[]; hold?: HoldExpectation; withdrawnHold?: string };
 type Submitted = Submission | null | void;
 export type LandingQueue = {
   submit(commit: string, options: SubmitOptions): Submitted | Promise<Submitted>;
@@ -80,6 +80,7 @@ export function answerOf(queue: Queue, commit: string, options?: AnswerOptions):
   const result = queue.answerFor(commit, options);
   if (result === null || result === "waiting") return result;
   return { state: result.state, at: result.at, message: result.message, ...(result.tip ? { tip: result.tip } : {}),
+    ...(result.commits && { commits: result.commits }),
     ...(result.state === "held" && result.answerNonce && !result.diskHold ? { hold: { id: result.id, answerNonce: result.answerNonce } } : {}),
     ...(result.withdrawnHold ? { withdrawnHold: result.withdrawnHold } : {}) };
 }
