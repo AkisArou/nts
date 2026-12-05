@@ -370,6 +370,21 @@ pub fn json_external(name: &str, grows: bool) -> Option<(&'static str, &'static 
     Some((types::JSON, member, signature))
 }
 
+/// `split` where its result's layout can grow. The parts are a fresh array
+/// nothing else holds, so the runtime answers a wrapper that owns them: a
+/// wrapper adopting them as a foreign array would copy them at the first
+/// `pop` (`clbg-k-nucleotide` splits its whole input and pops once).
+#[must_use]
+pub fn split_external(name: &str, grows: bool) -> Option<(&'static str, &'static str, String)> {
+    (name == "nts_str_split" && grows).then(|| {
+        (
+            RUNTIME,
+            "strSplitArray",
+            "(Ljava/lang/String;Ljava/lang/String;)Lnts/rt/NtsArrayL;".to_owned(),
+        )
+    })
+}
+
 /// The array helpers, which need one entry point per element width.
 ///
 /// `element` is `"D"`, `"Z"` or `"L"` -- the two primitive widths that appear
@@ -4196,7 +4211,9 @@ impl Emitter<'_> {
                 ));
             }
         }
-        let found = if let Some(found) = json_external(name, grows) {
+        let found = if let Some(found) =
+            json_external(name, grows).or_else(|| split_external(name, grows))
+        {
             Some(found)
         } else if name == "nts_promise_all" {
             let holds = if erased {
@@ -8187,13 +8204,15 @@ impl Emitter<'_> {
     /// [Ljava/lang/String; cannot be cast to class nts.rt.NtsArrayL` — at run
     /// time, on a program C and LLVM both agree with node about.
     ///
-    /// `nts_str_split` is the only helper this reaches, measured one at a time
-    /// rather than reasoned about: `slice`, `concat`, `splice`, `reverse`,
-    /// `map`, `filter`, `Array.from`, `Object.keys`, `Object.values`,
-    /// `toReversed` and `toSorted` all already answer a wrapper under `grows`.
+    /// A helper whose result is a fresh array answers a wrapper that owns it
+    /// under `grows` (`slice`, `concat`, `splice`, `reverse`, `map`, `filter`,
+    /// `Array.from`, `Object.keys`, `Object.values`, `toReversed`, `toSorted`
+    /// and `split`), so its first shape change pays no copy.
     ///
-    /// The wrap is the one the **bound member** path already makes, with the
-    /// same overload rule: method resolution is by exact descriptor, so a
+    /// What reaches this is not known to be fresh -- a fill answers the array
+    /// it was given -- so it is adopted as shared, the **bound member** path's
+    /// wrap, which copies before any shape change. The same overload rule
+    /// holds: method resolution is by exact descriptor, so a
     /// `[Ljava/lang/String;` calls `adopt([Ljava/lang/Object;)` and array
     /// covariance is what makes the argument legal. A primitive array names its
     /// own width, because those are different methods that copy differently.

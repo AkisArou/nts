@@ -1222,6 +1222,51 @@ fn foreign_array_results_share_elements_until_a_shape_change() {
     assert_eq!(out, "7.0\n7.0\nbefore:1:java:2\nlocal:1:before:2\n");
 }
 
+/// A `split` whose result can shrink answers a wrapper that owns its fresh
+/// parts (`strSplitArray`), not one adopting them as a foreign array, which
+/// would copy every line at the first `pop`. The runtime's own tests check
+/// that the storage is kept across the pop; a fixed split stays bare.
+#[test]
+fn a_shrinking_split_owns_its_parts() {
+    let project = crate::scratch::StdScratchDir::in_std_target("split-owns-its-parts");
+    std::fs::write(
+        project.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true,"target":"ES2024"},"files":["case.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("case.ts"),
+        r#"
+        export function lines(text: string): string {
+            const parts = text.split("\n");
+            parts.pop();
+            parts[0] = parts[0]! + "!";
+            return `${parts.length}:${parts.join(",")}`;
+        }
+        export function fields(text: string): string {
+            const parts = text.split(",");
+            return `${parts.length}:${parts[1]!}`;
+        }
+        "#,
+    )
+    .unwrap();
+    let Some((out, classes)) = run_project(
+        &project,
+        "split-owns-its-parts",
+        r#"
+        System.out.println(nts.gen.Program.lines("a\nb\nc\n"));
+        System.out.println(nts.gen.Program.fields("x,y"));
+        "#,
+    ) else {
+        return;
+    };
+    assert_eq!(out, "3:a!,b,c\n2:y\n");
+    assert!(
+        names(&classes, "strSplitArray"),
+        "the shrinking split answers an owned wrapper"
+    );
+}
+
 /// A shape change on a shared backing replaces `items`, which only growth
 /// did before: element reads and writes later in the same loop must reach
 /// the wrapper's new storage.

@@ -455,6 +455,11 @@ public final class NtsArrayL {
         return needle.tag == NtsValue.STRING && includesStr(a, needle.ref);
     }
 
+    /** Storage only this runtime holds, which the wrapper owns from the start. */
+    static NtsArrayL owning(Object[] items) {
+        return new NtsArrayL(items, items.length);
+    }
+
     /**
      * A Java array, used directly as this array's storage.
      *

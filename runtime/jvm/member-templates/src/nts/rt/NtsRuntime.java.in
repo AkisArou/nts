@@ -1002,6 +1002,15 @@ public final class NtsRuntime {
         while (end > 0 && isJsWhitespace(s.charAt(end - 1))) { --end; }
         return s.substring(0, end);
     }
+    /**
+     * {@link #strSplit} where the result's layout can grow: the parts are a
+     * fresh array nothing else holds, so the wrapper owns them, and its first
+     * shape change pays no copy, as an adopted foreign array's does.
+     */
+    public static NtsArrayL strSplitArray(String s, String separator) {
+        return NtsArrayL.owning(strSplit(s, separator));
+    }
+
     /** Two scans exchange extra searching for an exact-sized result and no list backing array. */
     public static String[] strSplit(String s, String separator) {
         if (separator.isEmpty()) {

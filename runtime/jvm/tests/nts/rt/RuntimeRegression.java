@@ -1525,6 +1525,15 @@ public final class RuntimeRegression {
         NtsArrayD.set(shortened, 0, 9);
         number(numbers[0], 3, "shrinking detaches even when it clears no primitive slot");
 
+        NtsArrayL split = NtsRuntime.strSplitArray("a,b,c", ",");
+        Object[] parts = split.items;
+        equal(NtsArrayL.pop(split), "c", "a split result pops its last part");
+        check(split.items == parts, "a split result owns its parts: pop keeps the storage");
+        NtsArrayL bound = NtsArrayL.adopt(new String[]{"x", "y"});
+        Object[] backing = bound.items;
+        NtsArrayL.pop(bound);
+        check(bound.items != backing && backing[1] == "y", "an adopted Java array still detaches");
+
         boolean[] flags = {true, false, true};
         NtsArrayZ spliced = NtsArrayZ.adopt(flags);
         check(NtsArrayZ.get(NtsArrayZ.splice(spliced, 0, 1), 0), "splice returns the shared flag");
