@@ -250,6 +250,18 @@ export type HeldCulpritAction = {
 
 const STATE_VERSION = 3;
 
+type SearchProgress = { commit: string; run: string; probes: Record<string, Probe>;
+  start?: string; decision?: string; reach?: Record<string, Reach[]> };
+
+/** A wide search gets one measurement before it may yield again. */
+type WideSearch = SearchProgress & { part: "wide"; probeNext?: true; displaced?: never };
+
+/**
+ * A core search can suspend a wide search and restore it with its receipts on completion.
+ * Older controllers ignore displaced state. Their next red wide run starts a new search.
+ */
+export type Searching = WideSearch | (SearchProgress & { part: "core"; displaced?: WideSearch });
+
 export type State = {
   version: typeof STATE_VERSION;
   core: PartState & {
@@ -267,8 +279,7 @@ export type State = {
   probes: ProbeRecord[];
   measurement?: ActiveMeasurement;
   /** An interrupted search can replay its exact probes, including fresh proof runs. */
-  searching?: { part: Part; commit: string; run: string; probes: Record<string, Probe>;
-    start?: string; decision?: string; reach?: Record<string, Reach[]> };
+  searching?: Searching;
   culpritAction?: CulpritAction;
   /** A verified fallback can preserve this intent without interpreting it. */
   heldCulpritAction?: HeldCulpritAction;

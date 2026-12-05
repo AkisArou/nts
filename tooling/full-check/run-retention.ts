@@ -41,9 +41,9 @@ export function controllerRunReferences(state: State, runs: string): Map<string,
   }
   for(const culprit of state.culprits)keep(culprit.run,'controller\'s standing culprit');
   for(const probe of state.probes)keep(probe.run,'controller\'s cached culprit probe');
-  if(state.searching){
-    keep(state.searching.run,'controller\'s active culprit search');
-    for(const probe of Object.values(state.searching.probes))keep(probe.run,'controller\'s active culprit probe');
+  for(let search=state.searching;search;search=search.displaced){
+    keep(search.run,'controller\'s active culprit search');
+    for(const probe of Object.values(search.probes))keep(probe.run,'controller\'s active culprit probe');
   }
   keep(state.measurement?.job.outcome,'controller\'s active measurement');
   keep(state.measurement?.request.lastGreen?.run,'controller\'s measurement baseline');

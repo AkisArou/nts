@@ -7279,3 +7279,382 @@ for (const mixed of ["step", "rise"] as const) {
     assert.deepEqual(f.measured.map(m => m.label), ["core"], "the search preflight holds before any probe");
   });
 }
+
+// #1395: a wide culprit search yields, at its probe boundaries, to work that
+// restores a stale verified, and resumes from its kept probes afterwards.
+type YieldFixture = { repo: Repository; gate: FakeGate; fx: Harness; red: string; next: string;
+  clock: { now: Date }; landed: Map<string, string>; rows: () => { commit: string; label: string; rank: string }[] };
+
+/**
+ * Verified and the core at `red`; the wide run red there (RED/integrity added
+ * at its second commit) with its search opened and not yet probed; `next`
+ * landed on main `age` ms ago (undefined: no landing record).
+ */
+async function yieldFixture(t: TestContext, age: number | undefined): Promise<YieldFixture> {
+  const repo = repository(t), gate = fakeGate(repo);
+  const clock = { now: new Date("2026-11-06T12:00:00Z") };
+  const landed = new Map<string, string>();
+  const first = repo.commit({ "a.txt": "first" }, "first");
+  const fx = measuredInline(harness(repo, gate, { landedTimes: () => landed }), first);
+  fx.now = () => clock.now;
+  assert.equal(await cycle(fx), "core");
+  repo.commit({ "a.txt": "one" }, "one");
+  repo.commit({ "RED/integrity": "" }, "breaks integrity");
+  repo.commit({ "a.txt": "three" }, "three");
+  const red = repo.commit({ "a.txt": "four" }, "four");
+  assert.equal(await cycle(fx), "core");
+  assert.equal(verified(repo), red);
+  const state = readState(repo.layout.state), redRun = join(repo.root, "red wide run");
+  state.nightly = clock.now.toISOString(); // No benchmark night is due in these controls.
+  state.wide.last_green = { commit: first, at: clock.now.toISOString(), verdict: "green", failed: [], run: join(repo.root, "green wide run") };
+  state.wide.last_run = { commit: red, at: clock.now.toISOString(), verdict: "red", failed: ["integrity"], run: redRun };
+  state.searching = { part: "wide", commit: red, run: redRun, start: red, probes: {} };
+  writeState(repo.layout.state, state);
+  const next = repo.commit({ "b.txt": "next" }, "next main");
+  if (age !== undefined) landed.set(next, new Date(clock.now.getTime() - age).toISOString());
+  const before = gate.measured.length;
+  return { repo, gate, fx, red, next, clock, landed,
+    rows: () => gate.measured.slice(before).map(({ commit, label, rank }) => ({ commit, label, rank })) };
+}
+
+/** Call `then` once, right after the `n`th measurement of `label` started (and, inline, finished). */
+function afterMeasured(f: Pick<YieldFixture, "fx" | "gate">, label: string, n: number, then: () => void): void {
+  const start = f.fx.units.start.bind(f.fx.units);
+  let done = false;
+  f.fx.units.start = spec => {
+    const error = start(spec);
+    if (!done && f.gate.measured.filter(row => row.label === label).length === n) { done = true; then(); }
+    return error;
+  };
+}
+
+/** Cycles until the wide search has ended, at most `limit`. */
+async function untilSearchEnds(f: YieldFixture, limit = 8): Promise<string[]> {
+  const did: string[] = [];
+  for (let i = 0; i < limit && readState(f.repo.layout.state).searching; i++) did.push(await cycle(f.fx));
+  assert.equal(readState(f.repo.layout.state).searching, undefined, `the search ends within ${limit} cycles: ${did.join(" ")}`);
+  return did;
+}
+
+const HOUR_MS = 3_600_000, STALE_MS = 2 * HOUR_MS;
+const probesOf = (rows: ReturnType<YieldFixture["rows"]>) => rows.filter(row => row.label === "wide-probe").map(row => row.commit);
+
+test("a wide search yields at its next probe boundary to a stale core, then resumes at the same candidate", async t => {
+  // Control: the landing stays an hour old, so the search runs through.
+  const control = await yieldFixture(t, HOUR_MS);
+  await untilSearchEnds(control);
+  const expected = probesOf(control.rows());
+  assert.ok(expected.length >= 2, `the control search takes several probes: ${expected.join(" ")}`);
+  const rows = control.rows();
+  assert.ok(rows.slice(0, rows.findLastIndex(row => row.label === "wide-probe")).every(row => row.label === "wide-probe"), "a fresh landing never interrupts the search");
+
+  // The same search, but the landing passes two hours during its first probe.
+  const f = await yieldFixture(t, HOUR_MS);
+  afterMeasured(f, "wide-probe", 1, () => { f.clock.now = new Date(f.clock.now.getTime() + HOUR_MS + 1); });
+  assert.equal(await cycle(f.fx), "wide");
+  assert.deepEqual(probesOf(f.rows()), expected.slice(0, 1), "the probe that ran is not stopped, and the next one does not start");
+  const kept = readState(f.repo.layout.state).searching!;
+  assert.equal(Object.keys(kept.probes).length, 1, "the yielded search keeps its probe");
+  assert.ok(f.fx.lines.some(line => line.startsWith(`wide culprit search at ${f.red.slice(0, 12)} yields at its probe boundary: core at ${f.next.slice(0, 12)} takes culprit-search rank: verified ${f.red.slice(0, 12)} leaves ${f.next.slice(0, 12)} unverified on main for 7200 s`)),
+    f.fx.lines.join("\n"));
+
+  assert.equal(await cycle(f.fx), "core");
+  assert.deepEqual(f.rows().at(-1), { commit: f.next, label: "core", rank: "culprit-search" });
+  assert.equal(verified(f.repo), f.next);
+  assert.deepEqual(readState(f.repo.layout.state).searching?.probes, kept.probes);
+
+  await untilSearchEnds(f);
+  assert.deepEqual(probesOf(f.rows()), expected, "it resumes at the same candidate, measuring no probe twice");
+  assert.deepEqual(f.rows().filter(row => row.label === "core").map(row => row.commit), [f.next]);
+});
+
+test("a wide search that yielded does not yield again while main advances fresh, and yields once more when stale again", async t => {
+  const control = await yieldFixture(t, HOUR_MS);
+  await untilSearchEnds(control);
+  const expected = probesOf(control.rows());
+  assert.ok(expected.length >= 3, `the control search takes at least three probes: ${expected.join(" ")}`);
+
+  const f = await yieldFixture(t, STALE_MS + 1);
+  let newer = "";
+  // During the yielded core, another change lands on main.
+  afterMeasured(f, "core", 3, () => {
+    newer = f.repo.commit({ "c.txt": "newer" }, "newer main");
+    f.landed.set(newer, f.clock.now.toISOString());
+  });
+  assert.equal(await cycle(f.fx), "core", "a yield already due at the search's entry runs the core before any probe");
+  assert.deepEqual(f.rows(), [{ commit: f.next, label: "core", rank: "culprit-search" }]);
+  assert.equal(verified(f.repo), f.next);
+  assert.ok(newer);
+
+  // The green core reset the staleness: the newer landing is fresh, so the search goes on.
+  assert.equal(await cycle(f.fx), "wide");
+  // The resumed search pins its first probe at the current main, then takes the control's path.
+  assert.deepEqual(probesOf(f.rows()), [newer, ...expected.slice(1)], "the search ran through to its end without yielding again");
+  assert.deepEqual(f.rows().filter(row => row.label === "core").map(row => row.commit), [f.next]);
+  assert.equal(await cycle(f.fx), "core");
+  assert.deepEqual(f.rows().at(-1), { commit: newer, label: "core", rank: "full-check" });
+
+  // Again, with the newer landing passing two hours during the search's second probe.
+  const g = await yieldFixture(t, STALE_MS + 1);
+  let later = "";
+  afterMeasured(g, "core", 3, () => {
+    later = g.repo.commit({ "c.txt": "later" }, "later main");
+    g.landed.set(later, g.clock.now.toISOString());
+  });
+  afterMeasured(g, "wide-probe", 2, () => { g.clock.now = new Date(g.clock.now.getTime() + STALE_MS + 1); });
+  assert.equal(await cycle(g.fx), "core");
+  assert.equal(await cycle(g.fx), "wide");
+  assert.deepEqual(probesOf(g.rows()), [later, ...expected.slice(1, 2)]);
+  assert.equal(await cycle(g.fx), "core");
+  assert.deepEqual(g.rows().at(-1), { commit: later, label: "core", rank: "culprit-search" });
+  await untilSearchEnds(g);
+  assert.deepEqual(probesOf(g.rows()), [later, ...expected.slice(1)], "after each yield it resumes where it stopped");
+  assert.deepEqual(g.rows().filter(row => row.label === "core").map(row => row.commit), [g.next, later], "one core per stale spell");
+});
+
+test("a wide search yields exactly when the owed core takes the stale-verified rank", async t => {
+  for (const [name, age] of [["no landing record", undefined], ["one hour", HOUR_MS], ["exactly two hours", STALE_MS], ["two hours and a millisecond", STALE_MS + 1], ["three hours", 3 * HOUR_MS]] as const) {
+    // The rank the same core gets with no search open.
+    const alone = await yieldFixture(t, age);
+    const state = readState(alone.repo.layout.state);
+    delete state.searching;
+    state.wide.last_run = state.wide.last_green;
+    writeState(alone.repo.layout.state, state);
+    const f = await yieldFixture(t, age);
+    for (const arm of [alone, f]) {
+      const tip = arm.repo.commit({ "c.txt": "more work" }, "fresh tip");
+      arm.landed.set(tip, arm.clock.now.toISOString());
+    }
+    assert.equal(await cycle(alone.fx), "core");
+    const rank = alone.rows()[0]?.rank;
+    assert.ok(rank);
+
+    const did = await cycle(f.fx);
+    const yielded = f.rows()[0]?.label === "core";
+    assert.equal(yielded, rank === "culprit-search", `${name}, ${did}: ${JSON.stringify(f.rows())}`);
+    assert.equal(yielded, age !== undefined && age > STALE_MS);
+    if (yielded) assert.equal(f.rows()[0]!.rank, "culprit-search");
+    else assert.equal(f.rows()[0]?.label, "wide-probe");
+  }
+});
+
+function holdCoreSearch(f: YieldFixture, age: number): void {
+  const state = readState(f.repo.layout.state);
+  state.core.last_run = { commit: f.next, at: f.clock.now.toISOString(), verdict: "red", failed: ["tests"], run: join(f.repo.root, "red core run"),
+    search: { result: "held control", at: new Date(f.clock.now.getTime() - age).toISOString() } };
+  writeState(f.repo.layout.state, state);
+}
+
+test("a held core culprit search due for retry displaces a wide search, which resumes with its probes", async t => {
+  const control = await yieldFixture(t, undefined);
+  await untilSearchEnds(control);
+  const expected = probesOf(control.rows());
+
+  const f = await yieldFixture(t, undefined);
+  holdCoreSearch(f, 20 * 60_000);
+  afterMeasured(f, "wide-probe", 1, () => { f.clock.now = new Date(f.clock.now.getTime() + 15 * 60_000); });
+  assert.equal(await cycle(f.fx), "wide");
+  assert.deepEqual(probesOf(f.rows()), expected.slice(0, 1));
+  assert.ok(f.fx.lines.some(line => line.includes(`yields at its probe boundary: the held core culprit search at ${f.next.slice(0, 12)} is due for its retry (held control)`)), f.fx.lines.join("\n"));
+  const kept = readState(f.repo.layout.state).searching!;
+  const keptRun = Object.values(kept.probes)[0]!.run;
+  let retained: string | undefined;
+  afterMeasured(f, "core-probe", 1, () => {
+    const during = readState(f.repo.layout.state);
+    assert.equal(during.searching?.displaced?.commit, f.red);
+    retained = controllerRunReferences(during, f.repo.layout.runs).get(basename(keptRun));
+  });
+
+  // The core search runs; it finds no culprit (its tests pass at main) and ends.
+  assert.equal(await cycle(f.fx), "core");
+  assert.equal(retained, "controller's active culprit probe", "the displaced search's probe runs are retained");
+  const coreProbes = f.rows().filter(row => row.label === "core-probe");
+  assert.ok(coreProbes.length >= 1, JSON.stringify(f.rows()));
+  assert.ok(f.fx.lines.some(line => line.startsWith(`core culprit search at ${f.next.slice(0, 12)} displaces the wide culprit search at ${f.red.slice(0, 12)}`)));
+  assert.ok(f.fx.lines.some(line => line === `the wide culprit search at ${f.red.slice(0, 12)} resumes with its 1 kept probe(s)`));
+  const restored = readState(f.repo.layout.state);
+  assert.equal(restored.searching?.part, "wide");
+  assert.equal(restored.searching?.displaced, undefined);
+  assert.deepEqual(restored.searching?.probes, kept.probes);
+  assert.ok(restored.core.last_run?.search && !restored.core.last_run.search.result.startsWith("held"));
+
+  await untilSearchEnds(f);
+  assert.deepEqual(probesOf(f.rows()), expected, "the wide search resumes where it stopped");
+});
+
+test("a wide search yields to stale main before retrying an older held core search", async t => {
+  const f = await yieldFixture(t, HOUR_MS);
+  holdCoreSearch(f, 20 * 60_000);
+  const main = f.repo.commit({ "c.txt": "newer" }, "main advances beyond the held core");
+  f.landed.set(main, f.clock.now.toISOString());
+  afterMeasured(f, "wide-probe", 1, () => { f.clock.now = new Date(f.clock.now.getTime() + HOUR_MS + 1); });
+
+  assert.equal(await cycle(f.fx), "wide");
+  assert.equal(probesOf(f.rows()).length, 1, "both core choices become due during the probe");
+  assert.equal(await cycle(f.fx), "core");
+  assert.deepEqual(f.rows().slice(1), [{ commit: main, label: "core", rank: "culprit-search" }]);
+  assert.equal(verified(f.repo), main);
+});
+
+test("a core probe hold settles the core search once and preserves the restored wide search", async t => {
+  const f = await yieldFixture(t, undefined);
+  holdCoreSearch(f, 20 * 60_000);
+  afterMeasured(f, "wide-probe", 1, () => { f.clock.now = new Date(f.clock.now.getTime() + 15 * 60_000); });
+  assert.equal(await cycle(f.fx), "wide");
+  const wide = readState(f.repo.layout.state).searching;
+  assert.ok(wide?.part === "wide", "the wide search pauses for the due core retry");
+  const kept = wide.probes;
+  assert.equal(Object.keys(kept).length, 1);
+  const run = f.fx.gate.run;
+  let heldRun: string | undefined;
+  f.fx.gate.run = (...args) => {
+    const result = run(...args);
+    if (args[2] !== "core-probe") return result;
+    heldRun = result.run;
+    return { ...result, verdict: "held", reason: "fixture core probe hold" };
+  };
+  assert.equal(await cycle(f.fx), "core");
+  assert.ok(heldRun);
+  const saved = readState(f.repo.layout.state);
+  assert.equal(saved.core.last_run?.search?.result, "held: fixture core probe hold");
+  assert.equal(saved.searching?.part, "wide", "settling the core again must leave the restored search open");
+  assert.deepEqual(saved.core.last_run?.search?.probe_runs, [heldRun]);
+  assert.deepEqual(saved.searching?.probes, kept);
+  await untilSearchEnds(f);
+});
+
+test("a stale core confirmation at the last measured main takes its turn before wide", async t => {
+  const f = await yieldFixture(t, STALE_MS + 1);
+  const state = readState(f.repo.layout.state);
+  state.core.last_run = { commit: f.next, at: f.clock.now.toISOString(), verdict: "red", failed: ["tests"],
+    run: join(f.repo.root, "red core run"), search: { result: "flaky", at: f.clock.now.toISOString() } };
+  state.core.confirmation = { commit: f.next, reason: "flaky" };
+  writeState(f.repo.layout.state, state);
+
+  assert.equal(await cycle(f.fx), "core");
+  assert.deepEqual(f.rows(), [{ commit: f.next, label: "core", rank: "culprit-search" }]);
+  assert.equal(verified(f.repo), f.next);
+  assert.equal(readState(f.repo.layout.state).core.confirmation, undefined);
+  await untilSearchEnds(f);
+});
+
+test("a core culprit search displaces wide and never yields to a stale core", async t => {
+  for (const old of [false, true]) {
+    const f = await yieldFixture(t, STALE_MS + 1);
+    const broken = f.repo.commit({ "RED/tests": "" }, "breaks tests");
+    afterMeasured(f, "core", 3, () => { f.repo.commit({ "c.txt": "newer" }, "newer main"); });
+    assert.equal(await cycle(f.fx), "core");
+    const after = readState(f.repo.layout.state);
+    assert.equal(after.core.last_run?.verdict, "red");
+    assert.deepEqual(f.rows()[0], { commit: broken, label: "core", rank: "culprit-search" });
+    const probes = f.rows().slice(1);
+    assert.ok(probes.length > 0 && probes.every(row => row.label === "core-probe"), JSON.stringify(f.rows()));
+    assert.equal(after.searching?.part, "wide", "the displaced wide search is restored when the core search ends");
+    assert.equal(after.searching?.commit, f.red);
+    if (!old) continue;
+    // An older controller ignores `displaced`: its core search ends with no search open, and the wide red unsearched.
+    delete after.searching;
+    writeState(f.repo.layout.state, after);
+    assert.equal(after.wide.last_run?.search, undefined);
+    // Main is fixed forward; the core goes green, verified advances, and the wide run comes due again.
+    f.repo.commit({ "RED/tests": null }, "fix tests");
+    f.fx.memoryWaiter = () => null;
+    f.fx.queue.busy = () => null;
+    f.clock.now = new Date(f.clock.now.getTime() + 5 * HOUR_MS); // past the minimum gap since the last wide run
+    for (let i = 0; i < 6 && !f.rows().some(row => row.label === "wide"); i++) await cycle(f.fx);
+    assert.ok(f.rows().some(row => row.label === "wide"), JSON.stringify(f.rows()));
+    const state = readState(f.repo.layout.state);
+    assert.equal(state.wide.last_run?.verdict, "red");
+    assert.notEqual(state.wide.last_run?.commit, f.red);
+    assert.ok(state.searching?.part === "wide" || state.wide.last_run?.search, "the next wide red starts a new search");
+  }
+});
+
+test("a restarted wide search gets one probe per turn even when each core leaves stale main", async t => {
+  const f = await yieldFixture(t, STALE_MS + 1);
+  const landDuringCore = () => {
+    const next = f.repo.commit({ "c.txt": f.clock.now.toISOString() }, "main advances during core");
+    f.landed.set(next, f.clock.now.toISOString());
+    f.clock.now = new Date(f.clock.now.getTime() + STALE_MS + 1);
+  };
+  afterMeasured(f, "core", 3, landDuringCore);
+  await controllerSaves(t, f.fx, (saved, previous) => !!previous?.measurement && !saved.measurement);
+  const pending = readState(f.repo.layout.state).searching;
+  assert.equal(pending?.part === "wide" && pending.probeNext, true);
+  assert.equal(verified(f.repo), f.next);
+  const firstAdvanced = f.repo.git.commit("refs/heads/main")!;
+  f.fx = measuredInline(harness(f.repo, f.gate, { landedTimes: () => f.landed }), firstAdvanced);
+  f.fx.now = () => f.clock.now;
+  afterMeasured(f, "core", 4, landDuringCore);
+
+  assert.equal(await cycle(f.fx), "wide");
+  assert.deepEqual(probesOf(f.rows()), [firstAdvanced], "the restarted controller allows exactly one probe");
+  let saved = readState(f.repo.layout.state).searching!;
+  assert.equal(Object.keys(saved.probes).length, 1);
+  assert.equal(saved.part === "wide" && saved.probeNext, undefined);
+  assert.equal(await cycle(f.fx), "core");
+  assert.deepEqual(f.rows().at(-1), { commit: firstAdvanced, label: "core", rank: "culprit-search" });
+  assert.equal(await cycle(f.fx), "wide");
+  assert.equal(probesOf(f.rows()).length, 2, "another stale core still leaves time for the next probe");
+  saved = readState(f.repo.layout.state).searching!;
+  assert.equal(Object.keys(saved.probes).length, 2, "replay retained the probe taken before main advanced");
+});
+
+test("a stale core runs beside the deadline benchmark that blocks a reserved wide probe", async t => {
+  const f = await yieldFixture(t, STALE_MS + 1);
+  const red = f.repo.commit({ "RED/tests": "" }, "red core");
+  const state = readState(f.repo.layout.state);
+  state.benchmarks_due = { since: f.clock.now.toISOString(), until: new Date(f.clock.now.getTime() + HOUR_MS).toISOString() };
+  writeState(f.repo.layout.state, state);
+
+  const fx = detached(harness(f.repo, f.gate, { landedTimes: () => f.landed }), f.red);
+  fx.now = () => f.clock.now;
+  const build = fx.buildBench;
+  fx.buildBench = commit => {
+    assert.equal(readState(f.repo.layout.state).measurement?.request.label, "core-probe");
+    assert.ok(fx.units.running(TEST_MEASUREMENT), "the deadline build starts beside a core probe");
+    return build(commit);
+  };
+  let main = "";
+  fx.measurement!.wait = async () => {
+    const active = readState(f.repo.layout.state).measurement!;
+    fx.units.finish(TEST_MEASUREMENT, () => runMeasurementJob(active, f.red, fx.gate));
+    if (active.request.label === "core" && active.request.commit === red) {
+      main = f.repo.commit({ "RED/tests": null }, "main fixes the core forward");
+      f.landed.set(main, f.clock.now.toISOString());
+    }
+  };
+
+  assert.equal(await cycle(fx), "core");
+  assert.ok(main);
+  assert.ok(fx.units.running(BENCH_UNIT));
+  const reserved = readState(f.repo.layout.state).searching;
+  assert.ok(reserved?.part === "wide" && reserved.probeNext, "the red core has returned the wide search's turn");
+  assert.equal(await cycle(fx), "core", "the reserved probe waits while core runs beside the benchmark");
+  assert.deepEqual(f.rows().at(-1), { commit: main, label: "core", rank: "culprit-search" });
+  assert.equal(verified(f.repo), main);
+  assert.ok(fx.units.running(BENCH_UNIT));
+  assert.deepEqual(readState(f.repo.layout.state).searching, reserved);
+  assert.deepEqual(probesOf(f.rows()), []);
+});
+
+test("a failed wide probe turn leaves the next stale core free to run", async t => {
+  for (const verdict of ["held", "interrupted"] as const) {
+    const f = await yieldFixture(t, STALE_MS + 1);
+    afterMeasured(f, "core", 3, () => {
+      const tip = f.repo.commit({ "c.txt": "more work" }, "main advances during core");
+      f.landed.set(tip, f.clock.now.toISOString());
+      f.clock.now = new Date(f.clock.now.getTime() + STALE_MS + 1);
+    });
+    assert.equal(await cycle(f.fx), "core");
+    const run = f.fx.gate.run;
+    f.fx.gate.run = (...args) => {
+      const result = run(...args);
+      return args[2] === "wide-probe" ? { ...result, verdict, reason: `fixture ${verdict}` } : result;
+    };
+    assert.equal(await cycle(f.fx), "wide");
+    assert.equal(probesOf(f.rows()).length, 1);
+    assert.equal(await cycle(f.fx), "core");
+    assert.equal(probesOf(f.rows()).length, 1, verdict);
+  }
+});
