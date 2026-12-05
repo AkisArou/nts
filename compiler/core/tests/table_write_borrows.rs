@@ -11,8 +11,8 @@ use nts_frontend_ts::Frontend;
 /// The position of the key among a table write's arguments.
 fn key_position(name: &str) -> Option<usize> {
     match name {
-        "nts_map_set" | "nts_map_set_f64" | "nts_set_add" | "nts_map_delete" => Some(1),
-        "nts_map_entry_set" | "nts_map_entry_set_f64" => Some(2),
+        "nts_map_set" | "nts_set_add" | "nts_map_delete" => Some(1),
+        "nts_map_entry_set" => Some(2),
         _ => None,
     }
 }
@@ -51,7 +51,7 @@ fn calls(func: &Func, helper: &str) -> usize {
         .flat_map(|block| &block.ops)
         .filter(|id| {
             matches!(&func.value(**id).kind,
-                OpKind::Call { callee: Callee::External(name), .. } if name == helper || name.strip_suffix("_f64") == Some(helper))
+                OpKind::Call { callee: Callee::External(name), .. } if name == helper)
         })
         .count()
 }

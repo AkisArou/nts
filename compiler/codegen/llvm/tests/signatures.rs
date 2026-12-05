@@ -199,9 +199,9 @@ fn attributes_in(text: &str) -> Vec<String> {
 }
 
 fn tidy(text: &str) -> String {
-    // Spell Win64 return slots without clang's module-local type names.
+    // The one named type a Win64 declaration mentions, spelled as the literal
+    // type of the same size and alignment so a module need not define it.
     text.replace("sret(%struct.NtsValue)", "sret({ i32, i64 })")
-        .replace("sret(%struct.NtsOptionalF64)", "sret([16 x i8])")
         // A linkage hint clang writes on Windows, not part of the type: call
         // sites splice `returns` in as the type they call at.
         .replace("dso_local", "")

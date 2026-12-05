@@ -5,10 +5,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{CollectionSlot, Facts, Tags, Unknown, ValueFact};
-use crate::hir::{
-    self, Callee, Func, HirType, OpKind, Origin, Terminator, ValueId,
-    tables::{self, ColumnAccess, ColumnUse},
-};
+use crate::hir::{self, Callee, Func, HirType, OpKind, Origin, Terminator, ValueId};
 
 mod refine;
 
@@ -53,7 +50,6 @@ pub struct FunctionFacts {
     values: Vec<ValueFact>,
     contents: FxHashMap<ValueId, Option<ValueFact>>,
     identities: FxHashMap<ValueId, Identity>,
-    widened: FxHashSet<ValueId>,
     pub containers: Vec<Container>,
     pub visits: usize,
     pub budget_exhaustions: usize,
@@ -129,28 +125,6 @@ impl FunctionFacts {
             .unwrap_or(ValueFact::Unknown(Unknown::RecursiveValue))
     }
 
-    /// Whether `column` of the table `receiver` views can be raw doubles:
-    /// it has one fresh root, every writer of that column stores a number,
-    /// and no alias views the root at another type or copies the column into
-    /// an array that cannot take it.
-    pub(in crate::hir) fn raw_number_column(
-        &self,
-        receiver: ValueId,
-        column: CollectionSlot,
-    ) -> bool {
-        let root = if self.contents.contains_key(&receiver) {
-            Some(receiver)
-        } else {
-            self.identities
-                .get(&receiver)
-                .filter(|identity| !identity.unknown && identity.roots.len() == 1)
-                .and_then(|identity| identity.roots.iter().next().copied())
-        };
-        root.is_some_and(|root| {
-            !self.widened.contains(&root) && self.contents(root, column).numeric().is_some()
-        })
-    }
-
     #[must_use]
     pub fn value(&self, id: ValueId) -> ValueFact {
         self.values
@@ -208,7 +182,7 @@ impl FunctionFacts {
                 for &id in &block.ops {
                     if matches!(&func.value(id).kind,
                         OpKind::Call { callee: Callee::External(name), .. }
-                            if name == "nts_table_new" || tables::column_access(name) == Some(ColumnAccess::Allocation))
+                            if matches!(name.as_str(), "nts_map_new" | "nts_table_new"))
                     {
                         roots.push(id);
                     }
@@ -366,62 +340,15 @@ struct Effects {
     problems: FxHashMap<ValueId, Unknown>,
     writes: FxHashMap<ValueId, Vec<ValueId>>,
     reads: FxHashMap<ValueId, ValueId>,
-    widened: FxHashSet<ValueId>,
 }
 
-impl Effects {
-    fn observe_call(
-        &mut self,
-        identities: &mut Identities<'_, '_>,
-        id: ValueId,
-        receiver: ValueId,
-        name: &str,
-        args: &[ValueId],
-        observe: &mut impl FnMut(Observation),
-    ) -> Result<(), ()> {
-        let of = identities.of(receiver)?;
-        if of.roots.len() != 1 || of.unknown {
-            for root in of.roots {
-                observe(Observation::Rejected(RejectedUse {
-                    root,
-                    operation: Some(id),
-                    operand: receiver,
-                    argument: Some(0),
-                    reason: Unknown::AmbiguousIdentity,
-                }));
-                self.problems.insert(root, Unknown::AmbiguousIdentity);
-            }
-            return Ok(());
-        }
-        let root = *of.roots.iter().next().ok_or(())?;
-        let func = identities.func;
-        if func.value(receiver).ty != func.value(root).ty
-            || (tables::bulk_copy(name).is_some() && !tables::accepts_raw_column(func, args))
-        {
-            self.widened.insert(root);
-        }
-        // The proof covers the value column; a key column's uses are
-        // receivers here and its contents stay unanalysed.
-        match tables::column_use(name) {
-            Some(
-                use_ @ ColumnUse {
-                    column: CollectionSlot::Value,
-                    access: ColumnAccess::Write { .. },
-                },
-            ) if let Some(&value) = use_.stored_at().and_then(|at| args.get(at)) => {
-                self.writes.entry(root).or_default().push(value);
-                observe(Observation::Write(RecognizedWrite { root, value }));
-            }
-            Some(ColumnUse {
-                column: CollectionSlot::Value,
-                access: ColumnAccess::Read { .. },
-            }) => {
-                self.reads.insert(id, root);
-            }
-            _ => {}
-        }
-        Ok(())
+fn stored_value(name: &str, args: &[ValueId]) -> Option<ValueId> {
+    match name {
+        "nts_map_set" => args.get(2),
+        hir::entries::ENTRY_SET => args.get(3),
+        _ => None,
     }
+    .copied()
 }
 
 fn effects(
@@ -430,12 +357,10 @@ fn effects(
     observe: &mut impl FnMut(Observation),
 ) -> Result<Effects, ()> {
     let func = identities.func;
-    let mut effects = Effects {
-        problems: FxHashMap::default(),
-        writes: roots.iter().map(|r| (*r, Vec::new())).collect(),
-        reads: FxHashMap::default(),
-        widened: FxHashSet::default(),
-    };
+    let mut problems = FxHashMap::default();
+    let mut writes: FxHashMap<ValueId, Vec<ValueId>> =
+        roots.iter().map(|r| (*r, Vec::new())).collect();
+    let mut reads = FxHashMap::default();
     for block in &func.blocks {
         for &id in &block.ops {
             identities.spend()?;
@@ -443,21 +368,12 @@ fn effects(
             // Length is an intrinsic header/size read. It neither publishes
             // the receiver nor calls user code; a property getter is a Call,
             // not this operation. Reading size cannot open the writer set.
-            if let Some(source) = hir::carried_source(&op.kind) {
-                let source_type = &func.value(source).ty;
-                if matches!(
-                    source_type,
-                    HirType::Managed(hir::ManagedType::Map(..) | hir::ManagedType::Set(..))
-                ) && &op.ty != source_type
-                {
-                    effects.widened.extend(identities.of(source)?.roots);
-                }
-                continue;
-            }
-            if matches!(
-                op.kind,
-                OpKind::Retain(_) | OpKind::Release(_) | OpKind::Length(_)
-            ) {
+            if hir::carried_source(&op.kind).is_some()
+                || matches!(
+                    op.kind,
+                    OpKind::Retain(_) | OpKind::Release(_) | OpKind::Length(_)
+                )
+            {
                 continue;
             }
             let call = match &op.kind {
@@ -491,14 +407,38 @@ fn effects(
                             argument: Some(index),
                             reason: Unknown::OpenWriterSet,
                         }));
-                        effects.problems.insert(root, Unknown::OpenWriterSet);
+                        problems.insert(root, Unknown::OpenWriterSet);
                     }
                 }
             }
             if let Some((name, args)) = call
                 && let Some(&receiver) = args.first()
             {
-                effects.observe_call(identities, id, receiver, name, args, observe)?;
+                let of = identities.of(receiver)?;
+                if of.roots.len() != 1 || of.unknown {
+                    for root in of.roots {
+                        observe(Observation::Rejected(RejectedUse {
+                            root,
+                            operation: Some(id),
+                            operand: receiver,
+                            argument: Some(0),
+                            reason: Unknown::AmbiguousIdentity,
+                        }));
+                        problems.insert(root, Unknown::AmbiguousIdentity);
+                    }
+                    continue;
+                }
+                let root = *of.roots.iter().next().ok_or(())?;
+                if let Some(value) = stored_value(name, args) {
+                    writes.entry(root).or_default().push(value);
+                    observe(Observation::Write(RecognizedWrite { root, value }));
+                }
+                if matches!(
+                    name,
+                    "nts_map_get" | "nts_map_value_at" | hir::entries::ENTRY_GET
+                ) {
+                    reads.insert(id, root);
+                }
             }
         }
         // Edge arguments are identity views already followed above. A return
@@ -512,11 +452,15 @@ fn effects(
                     argument: None,
                     reason: Unknown::EscapingIdentity,
                 }));
-                effects.problems.insert(root, Unknown::EscapingIdentity);
+                problems.insert(root, Unknown::EscapingIdentity);
             }
         }
     }
-    Ok(effects)
+    Ok(Effects {
+        problems,
+        writes,
+        reads,
+    })
 }
 
 fn propagated(
@@ -592,7 +536,6 @@ fn analyze(
         problems,
         writes,
         reads,
-        widened,
     } = effects(&mut identities, roots, observe)?;
     identities.budget.charge(func.values.len())?;
     let mut values: Vec<_> = func.values.iter().map(|op| scalar(func, op)).collect();
@@ -679,7 +622,6 @@ fn analyze(
             .collect(),
         contents,
         identities: identities.cache,
-        widened,
         visits: identities.budget.used(),
         budget_exhaustions: 0,
         fallback: None,
@@ -690,20 +632,20 @@ fn is_receiver(call: Option<(&str, &[ValueId])>, index: usize) -> bool {
     index == 0
         && call.is_some_and(|(name, _)| {
             matches!(
-                tables::column_access(name),
-                Some(ColumnAccess::Read { .. } | ColumnAccess::Write { .. })
-            ) || tables::bulk_copy(name).is_some()
-                || matches!(
-                    name,
-                    "nts_map_has"
-                        | "nts_map_delete"
-                        | "nts_map_clear"
-                        | "nts_map_size"
-                        | "nts_map_next"
-                        | "nts_map_key_at"
-                        | "nts_map_keys_into"
-                        | hir::entries::ENTRY
-                )
+                name,
+                "nts_map_get"
+                    | "nts_map_has"
+                    | "nts_map_set"
+                    | "nts_map_delete"
+                    | "nts_map_clear"
+                    | "nts_map_size"
+                    | "nts_map_next"
+                    | "nts_map_key_at"
+                    | "nts_map_value_at"
+                    | hir::entries::ENTRY
+                    | hir::entries::ENTRY_GET
+                    | hir::entries::ENTRY_SET
+            )
         })
 }
 
@@ -752,14 +694,6 @@ fn scalar(func: &Func, op: &hir::Op) -> Option<ValueFact> {
         _ => {}
     }
     match op.ty {
-        HirType::PossiblyUndefined(_)
-            if matches!(&op.kind,
-                OpKind::Call { callee: Callee::External(name), .. }
-                    if tables::column_access(name) == Some(ColumnAccess::Read { optional: true })
-            ) =>
-        {
-            None
-        }
         HirType::Float { bits: 64 } => Some(ValueFact::number(match op.kind {
             OpKind::ConstFloat(value) => Facts::constant(value),
             _ => Facts::TOP,

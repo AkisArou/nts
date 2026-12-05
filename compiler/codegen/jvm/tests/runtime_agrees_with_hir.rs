@@ -237,7 +237,6 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
     let mut refused = 0usize;
     let mut typos: Vec<String> = Vec::new();
     let mut reached: BTreeSet<String> = BTreeSet::new();
-    let mut refused_names: BTreeSet<&str> = BTreeSet::new();
     let mut inline = 0usize;
     for name in nts_core::hir::runtime::declared_names() {
         // Rendered with no runtime method at all, so there is no jar member
@@ -249,7 +248,6 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
         let found = resolve(name);
         if found.is_empty() {
             refused += 1;
-            refused_names.insert(name);
             eprintln!("runtime_agrees_with_hir: refused {name}");
             continue;
         }
@@ -312,15 +310,6 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
         rendered >= 1,
         "this lane rendered no runtime names at all, which means `resolve` is broken rather \
          than the lane being empty"
-    );
-    let unrendered: Vec<&&str> = NATIVE_COLUMN_HELPERS
-        .iter()
-        .filter(|name| !refused_names.contains(**name))
-        .collect();
-    assert!(
-        unrendered.is_empty(),
-        "the native-only raw column helpers are counted in the floor as refused here, and \
-         these are not: {unrendered:?}"
     );
     assert!(
         refused <= REFUSED_FLOOR,
@@ -500,17 +489,4 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
 // This population is runtime::declared_names(): scalar-normalization records.
 // nts_str_resize_owned and nts_view_lend_bytes have no such parameter record;
 // their shared helper-catalog enrollment does not add to this measured count.
-// 152 for NATIVE_COLUMN_HELPERS, below: only native preparation produces them.
-const REFUSED_FLOOR: usize = 152;
-
-/// The raw f64 column forms of a `Map`'s helpers (`hir::tables::layout`). Only
-/// the C and LLVM preparation selects them; this lane keeps its own tables and
-/// never receives one, so each is refused by name and counted in the floor.
-const NATIVE_COLUMN_HELPERS: [&str; 6] = [
-    "nts_map_new_f64",
-    "nts_map_get_f64",
-    "nts_map_set_f64",
-    "nts_map_entry_get_f64",
-    "nts_map_entry_set_f64",
-    "nts_map_value_at_f64",
-];
+const REFUSED_FLOOR: usize = 146;

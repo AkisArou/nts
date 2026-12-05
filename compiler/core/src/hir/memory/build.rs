@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::super::contents::{CollectionSlot, Tags, Unknown, ValueFact};
+use super::super::contents::{Tags, Unknown, ValueFact};
 use super::super::{
     BinOp, BlockId, Callee, HirType, ManagedType, OpKind, Program, Terminator, ValueId, cfg, facts,
-    own, reachable, regions, runtime, tables, verify,
+    own, reachable, regions, runtime, verify,
 };
 use super::graph::{Graph, Instance, Node, OUTSIDE, Object, ObjectInfo, Slot, Watch};
 use super::lifetime::{self, Bound, Exposure};
@@ -5297,45 +5297,25 @@ impl<'p> Builder<'p> {
         {
             return;
         }
-        let table_use = tables::column_use(name);
-        let table_access = table_use.map(|use_| use_.access);
-        let projection = if let Some(tables::ColumnUse {
-            column,
-            access: tables::ColumnAccess::Read { .. },
-        }) = table_use
-        {
-            Some(match column {
-                CollectionSlot::Key => Slot::Keys,
-                CollectionSlot::Value => Slot::Values,
-            })
-        } else {
-            match name {
-                "nts_map_key_at" => Some(Slot::Keys),
-                "nts_array_at"
-                | "nts_array_at_ref"
-                | "nts_array_at_value"
-                | "nts_array_at_element"
-                | "nts_array_element"
-                | "nts_array_pop"
-                | "nts_array_pop_ref"
-                | "nts_array_pop_value"
-                | "nts_array_shift"
-                | "nts_array_shift_ref"
-                | "nts_array_shift_value" => Some(Slot::Elements),
-                _ => None,
-            }
+        let projection = match name {
+            "nts_map_get" | "nts_map_value_at" => Some(Slot::Values),
+            "nts_map_key_at" => Some(Slot::Keys),
+            "nts_array_at"
+            | "nts_array_at_ref"
+            | "nts_array_at_value"
+            | "nts_array_at_element"
+            | "nts_array_element"
+            | "nts_array_pop"
+            | "nts_array_pop_ref"
+            | "nts_array_pop_value"
+            | "nts_array_shift"
+            | "nts_array_shift_ref"
+            | "nts_array_shift_value" => Some(Slot::Elements),
+            _ => None,
         };
         if let (Some(slot), Some(base)) = (projection, argument(0)) {
             self.graph.load(self.value(context, base), slot, into);
-            // The raw cursor only reads live f64 slots. Keep the tagged
-            // accessor's conservative absence fact, as well as get's miss.
-            if !matches!(
-                table_access,
-                Some(tables::ColumnAccess::Read { optional: false })
-            ) || op.ty == HirType::Erased
-            {
-                self.graph.payload(into, ValueFact::undefined());
-            }
+            self.graph.payload(into, ValueFact::undefined());
             if name.contains("pop") || name.contains("shift") {
                 self.contexts[context].effects.length = true;
             }
@@ -5375,22 +5355,17 @@ impl<'p> Builder<'p> {
                     self.opaque(context, id, args, "helper arity");
                     return;
                 };
-                if let Some(tables::ColumnAccess::Write { key_at, value_at }) = table_access
-                    && let Some(key) = argument(key_at)
-                    && value_at.is_none_or(|at| argument(at).is_some())
-                {
+                if name == "nts_map_set" && args.len() >= 3 {
                     self.graph.store(
                         self.value(context, base),
                         Slot::Keys,
-                        self.value(context, key),
+                        self.value(context, args[1]),
                     );
-                    if let Some(value) = value_at.and_then(argument) {
-                        self.graph.store(
-                            self.value(context, base),
-                            Slot::Values,
-                            self.value(context, value),
-                        );
-                    }
+                    self.graph.store(
+                        self.value(context, base),
+                        Slot::Values,
+                        self.value(context, args[2]),
+                    );
                 } else {
                     let contents = if name == "nts_set_add" {
                         Slot::Keys

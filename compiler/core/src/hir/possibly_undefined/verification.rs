@@ -139,18 +139,6 @@ fn boundary_error(func: &Func, op: &Op) -> Option<&'static str> {
             Some("a closure slot has no declared coupled optional ABI")
         }
         OpKind::Call {
-            callee: Callee::External(name),
-            args,
-            ..
-        } if matches!(
-            name.as_str(),
-            crate::hir::tables::GET_F64 | crate::hir::tables::ENTRY_GET_F64
-        ) && op.ty == HirType::PossiblyUndefined(Box::new(HirType::NUMBER))
-            && !args.iter().any(|value| optional(*value)) =>
-        {
-            None
-        }
-        OpKind::Call {
             callee: Callee::External(_) | Callee::Native(_),
             args,
             ..
@@ -163,7 +151,7 @@ fn boundary_error(func: &Func, op: &Op) -> Option<&'static str> {
     }
 }
 
-pub(in crate::hir) struct DefinedPaths {
+struct DefinedPaths {
     idom: Vec<Option<BlockId>>,
     guarded: FxHashMap<BlockId, ValueId>,
     memo: FxHashMap<(BlockId, ValueId), bool>,
@@ -172,7 +160,7 @@ pub(in crate::hir) struct DefinedPaths {
 }
 
 impl DefinedPaths {
-    pub(in crate::hir) fn new(func: &Func, reachable: &FxHashSet<BlockId>) -> Self {
+    fn new(func: &Func, reachable: &FxHashSet<BlockId>) -> Self {
         let mut incoming = vec![0_usize; func.blocks.len()];
         for block in &func.blocks {
             for target in block.terminator.successors() {
@@ -221,7 +209,7 @@ impl DefinedPaths {
         }
     }
 
-    pub(in crate::hir) fn defined(&mut self, func: &Func, value: ValueId, at: BlockId) -> bool {
+    fn defined(&mut self, func: &Func, value: ValueId, at: BlockId) -> bool {
         if let OpKind::Optional { defined, .. } = func.value(value).kind
             && matches!(func.value(defined).kind, OpKind::ConstBool(true))
         {

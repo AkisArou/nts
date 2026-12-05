@@ -63,10 +63,6 @@ fn calls(program: &hir::Program, name: &str, helper: &str) -> usize {
         .count()
 }
 
-fn value_calls(program: &hir::Program, name: &str, helper: &str) -> usize {
-    calls(program, name, helper) + calls(program, name, &format!("{helper}_f64"))
-}
-
 #[test]
 fn a_read_then_a_write_of_one_key_shares_the_lookup() {
     let program = prepared(Memory::NoGc);
@@ -87,12 +83,12 @@ fn a_read_then_a_write_of_one_key_shares_the_lookup() {
             "entries in `{name}`"
         );
         assert_eq!(
-            value_calls(&program, name, hir::entries::ENTRY_GET),
+            calls(&program, name, hir::entries::ENTRY_GET),
             entries,
             "reads through an entry in `{name}`"
         );
         assert_eq!(
-            value_calls(&program, name, hir::entries::ENTRY_SET),
+            calls(&program, name, hir::entries::ENTRY_SET),
             sets,
             "writes through an entry in `{name}`"
         );
@@ -109,7 +105,7 @@ fn a_write_that_might_not_be_the_read_keeps_its_own_lookup() {
             "`{name}` paired a read with a write it cannot prove is the same table and key"
         );
         assert!(
-            value_calls(&program, name, "nts_map_set") > 0,
+            calls(&program, name, "nts_map_set") > 0,
             "`{name}` still writes"
         );
     }
@@ -141,7 +137,7 @@ fn a_host_heap_shares_only_where_its_backend_says_so() {
         ] {
             assert_eq!(
                 calls(&shared, name, helper),
-                value_calls(&native, name, helper),
+                calls(&native, name, helper),
                 "`{helper}` in `{name}`"
             );
         }

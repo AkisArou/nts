@@ -31,12 +31,6 @@
 
 use super::{HirType, ManagedType, ValueId};
 
-mod layout;
-pub(super) use layout::{
-    ColumnAccess, ColumnUse, ENTRY_GET_F64, ENTRY_SET_F64, GET_F64, SET_F64, accepts_raw_column,
-    bulk_copy, column_access, column_use, select_native_layouts,
-};
-
 /// A key that may be anything: each one's tag is read.
 pub const ERASED: u32 = 0;
 /// A string, hashed and compared by its contents.
@@ -61,14 +55,10 @@ pub const KEYED: &[(&str, usize)] = &[
     ("nts_map_delete", 2),
     ("nts_map_entry", 2),
     ("nts_map_entry_get", 3),
-    (ENTRY_GET_F64, 3),
     ("nts_map_entry_set", 4),
-    (ENTRY_SET_F64, 4),
     ("nts_map_get", 2),
-    (GET_F64, 2),
     ("nts_map_has", 2),
     ("nts_map_set", 3),
-    (SET_F64, 3),
     ("nts_set_add", 2),
 ];
 

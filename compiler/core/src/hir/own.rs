@@ -282,8 +282,9 @@ enum HelperEffect {
     /// Nothing: it overwrites no storage a borrow depends on and runs no
     /// program code (`runtime::stores_nothing`, including leaf-string cleanup),
     /// or it writes only the table it is handed in a program whose releases
-    /// run no foreign code (`runtime::writes_only_its_table`). Table reads
-    /// never lend their storage, so a table write overwrites no borrowed slot.
+    /// run no foreign code (`runtime::writes_only_its_table`). No borrow
+    /// rests on a table's storage -- every read out of one retains -- so
+    /// writing it can overwrite no slot a borrow was read from.
     Nothing,
     /// An element borrow: it writes element storage and releases elements,
     /// but no field, and runs no program code (`keeps_field_borrows`).
@@ -3870,10 +3871,8 @@ const RUNTIME_HANDS_BACK: &[&str] = &[
     // now reads the runtime for any helper like it.
     "nts_map_extend",
     "nts_map_set",
-    super::tables::SET_F64,
     // `set` through an entry (`hir::entries`), which answers what `set` does.
     "nts_map_entry_set",
-    super::tables::ENTRY_SET_F64,
     "nts_set_add",
 ];
 
@@ -5027,16 +5026,7 @@ mod tests {
         // The controls: a helper that stores nothing ends nothing either way,
         // an array helper ends elements, and an unknown one ends everything.
         for foreign in [false, true] {
-            for name in [
-                "nts_map_get",
-                crate::hir::tables::GET_F64,
-                crate::hir::tables::ENTRY_GET_F64,
-            ] {
-                assert!(
-                    effect(name, foreign) == HelperEffect::Nothing,
-                    "{name} preserves borrows"
-                );
-            }
+            assert!(effect("nts_map_get", foreign) == HelperEffect::Nothing);
             assert!(effect("nts_array_splice", foreign) == HelperEffect::Elements);
             assert!(effect("nts_array_extend_foreign", foreign) == HelperEffect::Every);
             assert!(effect("nts_map_extend", foreign) == HelperEffect::Every);

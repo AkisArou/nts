@@ -115,16 +115,6 @@ pub(super) enum Helper {
     Detaches { from: usize },
 }
 
-/// A table column helper, in its tagged or raw form: the same effect on the
-/// region either way.
-fn column_helper(access: super::tables::ColumnAccess) -> Helper {
-    match access {
-        super::tables::ColumnAccess::Allocation => Helper::Makes,
-        super::tables::ColumnAccess::Write { .. } => Helper::Fills { into: 0 },
-        super::tables::ColumnAccess::Read { .. } => Helper::Reads,
-    }
-}
-
 pub(super) fn helper(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Option<Helper> {
     use super::runtime::MemoryEffect;
     match super::runtime::memory_effect(name) {
@@ -134,9 +124,6 @@ pub(super) fn helper(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Op
     }
     if super::runtime::reads_only(name) {
         return Some(Helper::Reads);
-    }
-    if let Some(access) = super::tables::column_access(name) {
-        return Some(column_helper(access));
     }
     Some(match name {
         "nts_string_eq"
@@ -166,8 +153,9 @@ pub(super) fn helper(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Op
         | "nts_array_at_ref"
         | "nts_array_at_value"
         | "nts_map_has"
-        | super::entries::ENTRY
+        | "nts_map_get"
         | "nts_map_key_at"
+        | "nts_map_value_at"
         | "nts_value_of_number"
         | "nts_value_of_boolean"
         | "nts_raising"
@@ -196,6 +184,7 @@ pub(super) fn helper(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Op
         | "nts_number_to_string"
         | "nts_number_to_string_radix"
         | "nts_number_to_fixed"
+        | "nts_map_new"
         | "nts_set_new"
         | "nts_array_new"
         | "nts_array_new_uninitialized"
@@ -204,9 +193,11 @@ pub(super) fn helper(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Op
         // The reference slice allocates even for an empty or full range.
         // It retains the selected elements in the new array.
         "nts_array_slice" | "nts_array_slice_ref" => Helper::Copies { from: 0 },
-        "nts_array_push_ref" | "nts_array_push_value" | "nts_array_unshift_ref" | "nts_set_add" => {
-            Helper::Fills { into: 0 }
-        }
+        "nts_array_push_ref"
+        | "nts_array_push_value"
+        | "nts_array_unshift_ref"
+        | "nts_map_set"
+        | "nts_set_add" => Helper::Fills { into: 0 },
         "nts_array_push"
         | "nts_array_unshift"
         | "nts_array_set_length"

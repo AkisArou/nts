@@ -1106,18 +1106,13 @@ NtsString *nts_tag_name(uint32_t tag);
  * pointing into it. Iteration walks the entries and skips holes; lookup hashes
  * into the index and follows a linear probe.
  *
- * Keys are tagged. A Map has either a tagged value column or a raw double
- * column chosen for its whole lifetime. A Set has no value column. What a
- * uniform key table would otherwise cost is a tag test on every probe, and
- * `kind` is what removes it: the static key type picks the hash and the
- * comparison once, at construction, so a `Map<string, V>` compares strings and
- * never looks at a tag. */
-typedef enum {
-  NTS_MAP_NO_VALUES,
-  NTS_MAP_TAGGED_VALUES,
-  NTS_MAP_F64_VALUES,
-} NtsMapValueLayout;
-
+ * Keys and values are `NtsValue`s -- the same sixteen bytes an erased value
+ * already is -- so `map.get(k)`, whose type is `V | undefined`, hands back the
+ * slot with no conversion and an absent key reads as `undefined`. What a
+ * uniform table would otherwise cost is a tag test on every probe, and `kind`
+ * is what removes it: the static key type picks the hash and the comparison
+ * once, at construction, so a `Map<string, V>` compares strings and never
+ * looks at a tag. */
 typedef struct NtsMap {
   /* `length` is the live entry count, which is `map.size` -- the same field
    * an array's `length` uses, so `size` lowers to the same operation. */
@@ -1130,28 +1125,27 @@ typedef struct NtsMap {
   uint32_t slots;
   /* Which hash and comparison: one of `NTS_KEY_*`. */
   uint32_t kind;
-  /* One of NtsMapValueLayout. */
-  uint8_t value_layout;
+  /* A Map does; a Set does not, and pays nothing for the values it has. */
+  bool holds_values;
   /* Whether any key, and any value, this table was ever given is a pointer
    * -- a managed reference, a handle, a bigint's box: `NTS_MAP_HOLDS_KEYS`
    * and `NTS_MAP_HOLDS_VALUES`, set as entries are stored and never cleared.
    * A table of numbers has neither, and its death walks no column: the walk
    * for references and the walk for handles each skip a column that held
-   * none. A raw value column never sets NTS_MAP_HOLDS_VALUES. */
+   * none. In the padding after `holds_values`, beside it. */
   uint8_t holds;
   /* Moved by every structural write -- a key inserted, a delete, a clear,
    * growth -- and by nothing else: what an entry (`nts_map_entry`) is checked
-   * against before the slot it names is trusted. */
+   * against before the slot it names is trusted. It sits in what was padding
+   * after `holds_values`, so no field after it moved; a field added here
+   * changes the layout now, and `index` with it. */
   uint32_t generation;
   /* `slots` 64-bit slots: an entry's hash in the high half beside its
    * position plus one in the low half, so a probe turns away another key
    * without loading it. 0 is empty and all ones a deleted slot. */
   uint64_t *index;
   NtsValue *keys;
-  union {
-    NtsValue *values;
-    double *number_values;
-  };
+  NtsValue *values;
   /* Each entry's hash, never 0 for a live one: growth rebuilds the index from
    * these without hashing a key again, and a hole is a 0 here as well as a
    * hole tag in `keys`. */
@@ -2104,10 +2098,6 @@ int nts_string_cmp(const NtsString *a, const NtsString *b);
 /* `new Map()` and `new Set()`. `kind` is one of `NTS_KEY_*`, a double because
  * that is how this ABI passes a number the compiler knew all along. */
 NTS_ALLOCATES NtsMap *nts_map_new(double kind);
-/* The f64 constructor and value accessors share a physical column. The
- * ordinary value accessors and record-copy writers use tagged columns.
- * Membership, cursor stepping and key reads work with either layout. */
-NTS_ALLOCATES NtsMap *nts_map_new_f64(double kind);
 NTS_ALLOCATES NtsMap *nts_set_new(double kind);
 /* A table, which is a map's storage under a type of its own: see
  * `nts_desc_table`. */
@@ -2142,11 +2132,9 @@ NTS_READS_ONLY int32_t nts_table_membership(NtsValue receiver, NtsValue key);
  *
  * `has` and `next` stay read-only, because they genuinely are. */
 NtsValue nts_map_get(const NtsMap *map, NtsValue key, uint32_t kind);
-NtsOptionalF64 nts_map_get_f64(const NtsMap *map, NtsValue key, uint32_t kind);
 NTS_READS_ONLY bool nts_map_has(const NtsMap *map, NtsValue key, uint32_t kind);
 /* Returns the collection, which is what `set` and `add` evaluate to. */
 NtsMap *nts_map_set(NtsMap *map, NtsValue key, NtsValue value, uint32_t kind);
-NtsMap *nts_map_set_f64(NtsMap *map, NtsValue key, double value, uint32_t kind);
 NtsMap *nts_set_add(NtsMap *map, NtsValue key, uint32_t kind);
 /* A key read and then written, looked up once (`hir::entries`).
  *
@@ -2167,10 +2155,6 @@ NtsValue nts_map_entry_get(const NtsMap *map, uint64_t entry, NtsValue key,
                            uint32_t kind);
 NtsMap *nts_map_entry_set(NtsMap *map, uint64_t entry, NtsValue key,
                           NtsValue value, uint32_t kind);
-NtsOptionalF64 nts_map_entry_get_f64(const NtsMap *map, uint64_t entry,
-                                     NtsValue key, uint32_t kind);
-NtsMap *nts_map_entry_set_f64(NtsMap *map, uint64_t entry, NtsValue key,
-                              double value, uint32_t kind);
 bool nts_map_delete(NtsMap *map, NtsValue key, uint32_t kind);
 void nts_map_clear(NtsMap *map);
 
@@ -2194,7 +2178,6 @@ void nts_map_clear(NtsMap *map);
 NTS_READS_ONLY int32_t nts_map_next(const NtsMap *map, int32_t from);
 NtsValue nts_map_key_at(const NtsMap *map, int32_t at);
 NtsValue nts_map_value_at(const NtsMap *map, int32_t at);
-NTS_READS_ONLY double nts_map_value_at_f64(const NtsMap *map, int32_t at);
 /* A copy of a string-keyed table, in insertion order and with the source's
  * hash. `{ ...table }` and the object-literal spread. */
 NTS_ALLOCATES NtsMap *nts_map_copy(const NtsMap *map);
