@@ -19,8 +19,8 @@ mod printers;
 mod publication;
 pub(super) use callbacks::append_row as append_callback_row;
 pub(super) use nts_codegen_common::callback_abi::slot_argument;
+pub(super) use publication::{DispatchUses, Published, ValueReader};
 pub use publication::{PhysicalEntry, PhysicalValue, PublishedEntries};
-pub(super) use publication::{Published, ValueReader};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Receiver {
@@ -30,6 +30,7 @@ enum Receiver {
 
 #[derive(Debug)]
 struct Entry {
+    ordinal: usize,
     receiver: Receiver,
     adapter: Option<String>,
 }
@@ -133,6 +134,7 @@ impl<'a> Plan<'a> {
             entries.insert(
                 name,
                 Entry {
+                    ordinal,
                     receiver,
                     adapter: changes_channel.then(|| format!("__nts_dispatch_{ordinal}")),
                 },
@@ -221,11 +223,25 @@ impl<'a> Plan<'a> {
         }
     }
 
-    pub(super) fn symbol(&self, program: &Emission<'_>, name: &str) -> String {
+    fn symbol(&self, program: &Emission<'_>, name: &str) -> String {
         self.entries
             .get(name)
             .and_then(|entry| entry.adapter.clone())
             .unwrap_or_else(|| program.function(name))
+    }
+
+    /// Spell a reference from a native table or an interface fallback call.
+    /// The caller retains the recording only if it keeps that output.
+    pub(super) fn reference(
+        &self,
+        program: &Emission<'_>,
+        name: &str,
+        entries: &mut FxHashSet<usize>,
+    ) -> String {
+        if let Some(entry) = self.entries.get(name) {
+            entries.insert(entry.ordinal);
+        }
+        self.symbol(program, name)
     }
 
     pub(super) fn printer_symbol(&self, program: &Emission<'_>, name: &str) -> String {
@@ -241,37 +257,32 @@ impl<'a> Plan<'a> {
         writer: &mut CodeWriter,
         program: &Emission<'_>,
         defined: &FxHashSet<String>,
+        dispatch: &DispatchUses,
     ) -> Result<(), Diagnostic> {
-        for function in &program.funcs {
-            let Some(entry) = self.entries.get(function.name.as_str()) else {
-                continue;
-            };
-            let Some(name) = &entry.adapter else {
-                continue;
-            };
-            if !defined.contains(&program.function(&function.name)) {
-                continue;
-            }
-            emit_reference_adapter(writer, program, function, name)?;
-        }
         printers::emit(self, writer, program, defined)?;
-        for function in &program.funcs {
+        for (ordinal, function) in program.funcs.iter().enumerate() {
             if !defined.contains(&program.function(&function.name)) {
                 continue;
             }
-            if !self.entries.contains_key(function.name.as_str()) {
-                continue;
+            if dispatch.entries.contains(&ordinal) {
+                if let Some(name) = self
+                    .entries
+                    .get(function.name.as_str())
+                    .and_then(|entry| entry.adapter.as_deref())
+                {
+                    emit_reference_adapter(writer, program, function, name)?;
+                }
+                let pointer = pointer_type(
+                    program,
+                    &function.return_type,
+                    self.parameter_types(function),
+                    self.dispatch_receiver(function),
+                    &function.origin,
+                )?;
+                let symbol = self.symbol(program, &function.name);
+                writer.line(&function.origin, format!(
+                    "_Static_assert(_Generic(&{symbol}, {pointer}: 1, default: 0), \"dispatch entry ABI\");"));
             }
-            let pointer = pointer_type(
-                program,
-                &function.return_type,
-                self.parameter_types(function),
-                self.dispatch_receiver(function),
-                &function.origin,
-            )?;
-            let symbol = self.symbol(program, &function.name);
-            writer.line(&function.origin, format!(
-                "_Static_assert(_Generic(&{symbol}, {pointer}: 1, default: 0), \"dispatch entry ABI\");"));
             if self.printers.contains(function.name.as_str()) {
                 let symbol = self.printer_symbol(program, &function.name);
                 writer.line(&function.origin, format!(

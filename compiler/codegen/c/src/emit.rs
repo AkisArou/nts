@@ -29,6 +29,8 @@ use nts_core::hir::{
 };
 use nts_diagnostics::Diagnostic;
 use nts_semantic_schema::{JsText, Origin};
+use rustc_hash::FxHashSet;
+use std::cell::RefCell;
 
 mod dispatch_abi;
 /// The C ABI of program-owned entry points, also read by native consumers.
@@ -692,22 +694,14 @@ struct Context<'a> {
     /// generated file is compiled with. `c.advance();` as a statement is
     /// exactly that.
     read: rustc_hash::FxHashSet<ValueId>,
-    /// Case-conversion directions the calls this body has actually written
-    /// name, recorded in `call_text` as each call is spelled. Carried out
-    /// per body and unioned over surviving bodies only, so a dropped
-    /// function's calls select nothing -- and recorded at the writing, so
-    /// a string literal that happens to contain a helper's name is data,
-    /// not a call, and selects nothing either.
-    unicode_needs: std::cell::Cell<UnicodeNeeds>,
+    uses: RefCell<BodyUses>,
 }
 
 impl Context<'_> {
     /// Record only an external helper after its call is known writable.
     fn record_unicode_call(&self, callee: &Callee) {
         if let Callee::External(name) = callee {
-            let mut needs = self.unicode_needs.get();
-            needs.record(name);
-            self.unicode_needs.set(needs);
+            self.uses.borrow_mut().unicode.record(name);
         }
     }
 
@@ -717,6 +711,13 @@ impl Context<'_> {
             .of(left)
             .is_some_and(|layout| self.layouts.of(right) == Some(layout))
     }
+}
+
+/// References recorded as each body is written, discarded with refused bodies.
+#[derive(Default)]
+struct BodyUses {
+    unicode: UnicodeNeeds,
+    dispatch: FxHashSet<usize>,
 }
 
 /// Which directions of case conversion a program reaches, recorded as
@@ -981,7 +982,7 @@ impl Emitted {
 /// that found it -- from their end it is a module that fails every test.
 fn drop_orphaned_bodies(
     program: &Emission<'_>,
-    bodies: &mut Vec<(String, CodeWriter, &Func, UnicodeNeeds)>,
+    bodies: &mut Vec<(String, CodeWriter, &Func, BodyUses)>,
     diagnostics: &mut Vec<Diagnostic>,
     refused: &mut Vec<String>,
 ) {
@@ -1382,23 +1383,13 @@ pub fn emit_planned_for_census<'p>(
     }
     writer.blank(&origin);
 
-    let entries_available = match program
-        .dispatch_abi
-        .emit_adapters(&mut writer, program, &defined)
-    {
-        Ok(()) => true,
-        Err(diagnostic) => {
-            diagnostics.push(diagnostic);
-            false
-        }
-    };
     let kept = bodies
         .iter()
         .map(|(_, _, func, _)| func.name.as_str())
         .collect();
     let mut data = CodeWriter::new();
     let typed_arrays = typed_array_elements(&bodies, &typed, &cycles);
-    let published_layouts = emit_object_descriptors(
+    let mut dispatch = emit_object_descriptors(
         &mut data,
         &origin,
         program,
@@ -1407,6 +1398,23 @@ pub fn emit_planned_for_census<'p>(
         &literals,
         &mut diagnostics,
     );
+    dispatch.entries.extend(
+        bodies
+            .iter()
+            .flat_map(|(_, _, _, uses)| uses.dispatch.iter().copied())
+            .filter(|&at| defined.contains(&program.function(&program.funcs[at].name))),
+    );
+    let entries_available =
+        match program
+            .dispatch_abi
+            .emit_adapters(&mut writer, program, &defined, &dispatch)
+        {
+            Ok(()) => true,
+            Err(diagnostic) => {
+                diagnostics.push(diagnostic);
+                false
+            }
+        };
     emit_descriptors(&mut data, &origin, &descriptors);
     emit_templates(&mut data, program, &literals, &literals.templates(&kept));
     emit_literals(&mut writer, &origin, &literals.definitions(&kept));
@@ -1431,7 +1439,7 @@ pub fn emit_planned_for_census<'p>(
     let publication = dispatch_abi::Published::new(
         plan,
         &defined,
-        published_layouts,
+        dispatch,
         published_values,
         entries_available,
         &diagnostics,
@@ -1872,11 +1880,11 @@ fn external_prototypes(program: &Emission<'_>, abi: NativeAbi) -> Prototypes {
 /// were written. Bodies emission dropped -- refused, and callers dropped
 /// with them -- are gone before this runs, so their recorded needs go with
 /// them.
-fn recorded_unicode_needs(bodies: &[(String, CodeWriter, &Func, UnicodeNeeds)]) -> UnicodeNeeds {
+fn recorded_unicode_needs(bodies: &[(String, CodeWriter, &Func, BodyUses)]) -> UnicodeNeeds {
     bodies
         .iter()
-        .fold(UnicodeNeeds::NONE, |needs, (_, _, _, body_needs)| {
-            needs.union(*body_needs)
+        .fold(UnicodeNeeds::NONE, |needs, (_, _, _, uses)| {
+            needs.union(uses.unicode)
         })
 }
 
@@ -1973,7 +1981,7 @@ fn emit_bodies<'a>(
     literals: &Literals,
     diagnostics: &mut Vec<Diagnostic>,
     refused: &mut Vec<String>,
-) -> Vec<(String, CodeWriter, &'a Func, UnicodeNeeds)> {
+) -> Vec<(String, CodeWriter, &'a Func, BodyUses)> {
     let mut bodies = Vec::new();
     let templates = nts_core::hir::templates::present(program);
     let layouts = nts_core::hir::fields::LayoutIndex::build(program);
@@ -1999,10 +2007,10 @@ fn emit_bodies<'a>(
             literals: &body_literals,
             templates,
             read: values_read(func),
-            unicode_needs: std::cell::Cell::new(UnicodeNeeds::NONE),
+            uses: RefCell::default(),
         };
         match emit_func(&mut body, func, &context) {
-            Ok(signature) => bodies.push((signature, body, func, context.unicode_needs.get())),
+            Ok(signature) => bodies.push((signature, body, func, context.uses.into_inner())),
             Err(diagnostic) => {
                 diagnostics.push(diagnostic);
                 refused.push(func.name.clone());
@@ -2118,11 +2126,12 @@ fn callee_name(callee: &Callee) -> &str {
 /// An interface field's selector falls back to its family's default where the
 /// receiver's class has no row: see `nts_family_row`.
 fn dispatched_entry(
-    program: &Emission<'_>,
+    context: &Context<'_>,
     slot: u32,
     receiver: &str,
     origin: &Origin,
 ) -> Result<String, Diagnostic> {
+    let program = context.program;
     let default = program.interface_access.default_for(slot);
     let column = native_column(program, slot, origin)?;
     Ok(default.map_or_else(
@@ -2130,7 +2139,11 @@ fn dispatched_entry(
         |default| {
             format!(
                 "nts_family_row({receiver}->header.descriptor, {column}u, (void *){})",
-                program.dispatch_abi.symbol(program, default)
+                program.dispatch_abi.reference(
+                    program,
+                    default,
+                    &mut context.uses.borrow_mut().dispatch,
+                )
             )
         },
     ))
@@ -2192,7 +2205,7 @@ fn call_text(
         let receiver = args
             .first()
             .map_or_else(|| "0".to_owned(), |value| value_name(*value));
-        let entry = dispatched_entry(context.program, *slot, &receiver, origin)?;
+        let entry = dispatched_entry(context, *slot, &receiver, origin)?;
         format!("(({signature}){entry})({})", arguments.join(", "))
     } else if let Callee::Native(native) = callee {
         native_call_expression(
@@ -3920,8 +3933,8 @@ fn emit_object_descriptors(
     defined: &rustc_hash::FxHashSet<String>,
     literals: &Literals,
     diagnostics: &mut Vec<Diagnostic>,
-) -> rustc_hash::FxHashSet<usize> {
-    let mut published_layouts = rustc_hash::FxHashSet::default();
+) -> dispatch_abi::DispatchUses {
+    let mut uses = dispatch_abi::DispatchUses::default();
     let cyclic_layouts = &cycles.cyclic;
     emit_typed_release_prototypes(writer, origin, program, typed);
     let needed = layouts_needing_descriptors(program);
@@ -3975,12 +3988,16 @@ fn emit_object_descriptors(
                 continue;
             }
         };
+        let mut row_uses = FxHashSet::default();
         let entry = |method: Option<&str>| {
             method
                 .filter(|name| defined.contains(&program.function(name)))
                 .map_or_else(
                     || "0".to_owned(),
-                    |name| format!("(void *){}", program.dispatch_abi.symbol(program, name)),
+                    |name| {
+                        let symbol = program.dispatch_abi.reference(program, name, &mut row_uses);
+                        format!("(void *){symbol}")
+                    },
                 )
         };
         let mut entries: Vec<String> = projected.iter().copied().map(entry).collect();
@@ -4012,6 +4029,7 @@ fn emit_object_descriptors(
                 }
             };
             if emitted_rows.insert(table.clone()) {
+                uses.entries.extend(row_uses);
                 writer.line(
                     origin,
                     format!(
@@ -4159,7 +4177,7 @@ fn emit_object_descriptors(
             )
         };
         emit_layout_descriptors(writer, origin, program, layout, &name, (&shared, &tail));
-        published_layouts.insert(index);
+        uses.layouts.insert(index);
         if published.contains(&index) {
             // One hole per semantic class, even when their storage is shared.
             // The constructor receiver chooses an instantiated layout; the
@@ -4190,7 +4208,7 @@ fn emit_object_descriptors(
     emit_view_class_descriptors(writer, origin, program);
     emit_typed_releases(writer, origin, program, typed);
     emit_typed_array_descriptors(writer, origin, program, typed_arrays);
-    published_layouts
+    uses
 }
 
 /// One descriptor per class extending a typed array that the program makes or
@@ -4438,7 +4456,7 @@ fn emit_typed_releases(
 /// array descriptor, from the bodies that survived: `element_descriptor`'s
 /// answer for each `ArrayNew` they run.
 fn typed_array_elements(
-    bodies: &[(String, CodeWriter, &Func, UnicodeNeeds)],
+    bodies: &[(String, CodeWriter, &Func, BodyUses)],
     typed: &TypedReleases,
     cycles: &nts_core::hir::Cycles,
 ) -> Vec<usize> {
@@ -4612,7 +4630,7 @@ fn emit_descriptors(writer: &mut CodeWriter, origin: &Origin, descriptors: &[&'s
 ///
 /// One descriptor per element type rather than per array: a descriptor is
 /// immutable and describes the shape, not any particular array's contents.
-fn descriptors_reached(bodies: &[(String, CodeWriter, &Func, UnicodeNeeds)]) -> Vec<&'static str> {
+fn descriptors_reached(bodies: &[(String, CodeWriter, &Func, BodyUses)]) -> Vec<&'static str> {
     let mut found: Vec<&'static str> = Vec::new();
     for func in bodies.iter().map(|(_, _, func, _)| *func) {
         for op in &func.values {

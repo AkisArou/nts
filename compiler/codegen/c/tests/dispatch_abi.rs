@@ -52,17 +52,6 @@ fn execute(name: &str, source: &str, caller: &str, reference_result: bool, table
         !table_call || text.contains("->header.descriptor->methods["),
         "must exercise an indirect table call: {text}"
     );
-    if reference_result {
-        assert!(
-            text.contains("__nts_dispatch_") || text.contains("__nts_timer_"),
-            "reference/ignored-result channel needs a compatible entry: {text}"
-        );
-    } else {
-        assert!(
-            !text.contains("__nts_dispatch_") && !text.contains("__nts_timer_"),
-            "receiver-only entries need no adapter: {text}"
-        );
-    }
     std::fs::write(dir.join("program.c"), text).unwrap();
     std::fs::write(dir.join("program.h"), &emitted.header).unwrap();
     for file in emitted.support_files() {
@@ -98,6 +87,16 @@ fn execute(name: &str, source: &str, caller: &str, reference_result: bool, table
         "{}",
         String::from_utf8_lossy(&compile.stderr)
     );
+    assert_eq!(
+        text.contains("__nts_dispatch_"),
+        reference_result && table_call,
+        "only a live table call needs a dispatch adapter in these fixtures"
+    );
+    assert_eq!(
+        text.contains("__nts_timer_"),
+        reference_result && !table_call,
+        "the ignored-result timer retains its callback adapter outside ordinary dispatch"
+    );
     let output = Command::new(dir.join("caller")).output().unwrap();
     assert!(
         output.status.success(),
@@ -109,6 +108,24 @@ fn execute(name: &str, source: &str, caller: &str, reference_result: bool, table
         output.stderr.is_empty(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn an_object_result_needs_an_adapter_only_while_the_table_uses_it() {
+    let caller = "#include \"program.h\"\nint main(void) { return run(7.0) == 8.0 ? 0 : 1; }\n";
+    execute(
+        "devirtualized-object-result",
+        include_str!("../../../../tests/programs/a-devirtualized-object-result/src/main.ts"),
+        caller,
+        false,
+        false,
+    );
+    run(
+        "virtual-object-result",
+        include_str!("../../../../tests/programs/a-virtual-object-result/src/main.ts"),
+        9,
+        true,
     );
 }
 

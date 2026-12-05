@@ -53,6 +53,13 @@ pub(in crate::emit) struct ValueReader {
     pub result: String,
 }
 
+/// Physical dispatch references retained in the C translation unit.
+#[derive(Debug, Default)]
+pub(in crate::emit) struct DispatchUses {
+    pub layouts: FxHashSet<usize>,
+    pub entries: FxHashSet<usize>,
+}
+
 impl<'p> Plan<'p> {
     #[must_use]
     pub fn program(&self) -> &'p Program {
@@ -116,13 +123,17 @@ impl<'p> Plan<'p> {
         &self,
         layout: &Layout,
         slot: u32,
+        dispatch: &DispatchUses,
     ) -> Result<Option<PhysicalEntry<'p>>, Diagnostic> {
         let Some(column) = self.program.native_column(slot) else {
             return Ok(None);
         };
-        let Some((_, Ok(row))) = self.rows.get(&std::ptr::from_ref(layout)) else {
+        let Some((at, Ok(row))) = self.rows.get(&std::ptr::from_ref(layout)) else {
             return Ok(None);
         };
+        if !dispatch.layouts.contains(at) {
+            return Ok(None);
+        }
         let Some(name) = row.get(column as usize).and_then(|name| *name) else {
             return Ok(None);
         };
@@ -134,6 +145,9 @@ impl<'p> Plan<'p> {
         let Some(entry) = self.entries.get(name) else {
             return Ok(None);
         };
+        if !dispatch.entries.contains(&entry.ordinal) {
+            return Ok(None);
+        }
         let emission = Emission::planned(self);
         let parameters = self
             .parameter_types(function)
@@ -164,7 +178,7 @@ impl<'p> Plan<'p> {
 pub(in crate::emit) struct Published {
     seal: Rc<()>,
     defined: FxHashSet<String>,
-    layouts: FxHashSet<usize>,
+    dispatch: DispatchUses,
     values: FxHashMap<usize, ValueReader>,
     available: bool,
 }
@@ -174,7 +188,7 @@ impl Published {
         Self::new(
             plan,
             &FxHashSet::default(),
-            FxHashSet::default(),
+            DispatchUses::default(),
             FxHashMap::default(),
             true,
             diagnostics,
@@ -183,7 +197,7 @@ impl Published {
     pub(in crate::emit) fn new(
         plan: &Plan<'_>,
         defined: &FxHashSet<String>,
-        layouts: FxHashSet<usize>,
+        dispatch: DispatchUses,
         values: FxHashMap<usize, ValueReader>,
         available: bool,
         diagnostics: &[Diagnostic],
@@ -191,7 +205,7 @@ impl Published {
         Self {
             seal: Rc::clone(&plan.seal),
             defined: defined.clone(),
-            layouts,
+            dispatch,
             values,
             available: available
                 && !diagnostics
@@ -258,16 +272,6 @@ impl<'e, 'p> PublishedEntries<'e, 'p> {
         layout: &Layout,
         slot: u32,
     ) -> Result<Option<PhysicalEntry<'p>>, Diagnostic> {
-        let Some((at, _)) = self.plan.rows.get(&std::ptr::from_ref(layout)) else {
-            return Ok(None);
-        };
-        if !self.published.layouts.contains(at) {
-            return Ok(None);
-        }
-        Ok(self.plan.dispatch(layout, slot)?.filter(|entry| {
-            self.published
-                .defined
-                .contains(&self.plan.source_symbols.function(&entry.function.name))
-        }))
+        self.plan.dispatch(layout, slot, &self.published.dispatch)
     }
 }
