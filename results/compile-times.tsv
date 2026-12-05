@@ -8,7 +8,7 @@
 # module	G user instructions (all threads/descendants from exec)	CPU s
 runtime/node/async_hooks	3.289	0.560
 runtime/node/buffer	6.282	1.085
-runtime/node/diagnostics_channel	2.628	0.215
+runtime/node/diagnostics_channel	3.058	0.417
 runtime/node/os	6.546	1.148
 runtime/node/path	7.484	0.617
 runtime/node/punycode	0.773	0.078
