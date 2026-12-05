@@ -27,7 +27,6 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {existsSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
-import {cpus} from 'node:os';
 import {join,relative as relativePath,resolve} from 'node:path';
 import {gzipSync} from 'node:zlib';
 import {fileURLToPath} from 'node:url';
@@ -259,7 +258,7 @@ function unavailable(job:Job,status:number|null,signal:string|null,stderr:string
   note:`${signal?`signal ${signal}`:`exit ${status}`}: ${lines.slice(-3).join(' | ')||'no diagnostic'}`};
 }
 
-export async function compareCorpus(options:{root:string;binary:string;out:string;jobs:number;corpora:readonly CorpusName[];only:readonly string[];say:(line:string)=>void}):Promise<{configurations:Configuration[];rows:Located[]}>{
+export async function compareCorpus(options:{root:string;binary:string;environment:NodeJS.ProcessEnv;out:string;jobs:number;corpora:readonly CorpusName[];only:readonly string[];say:(line:string)=>void}):Promise<{configurations:Configuration[];rows:Located[]}>{
  const {root,binary,out,say}=options;
  const scratch=mkdtempSync(join(out,'configs-'));
  const jobs:Job[]=[];
@@ -288,7 +287,7 @@ export async function compareCorpus(options:{root:string;binary:string;out:strin
    const job=jobs[at]!,path=`${job.corpus.directory}/${job.project}`;
    const config=configFor(job,path);
    const args=['regions',config,'--compare','--backend',job.preparation.backend,...(job.preparation.provider==='rc'?['--rc']:[]),...job.corpus.flags,'--no-acquire','--checkers','1'];
-   const result=await activeCommand(binary,args,{cwd:root,env:{...process.env,NTS_CHECKERS:'1'}});
+   const result=await activeCommand(binary,args,{cwd:root,env:options.environment});
    if(result.status===0){
     let observation:Observation;
     try{observation=validateComparison(JSON.parse(result.stdout),job.preparation);}
@@ -330,7 +329,7 @@ export function writeReport(out:string,binary:string,configurations:readonly Con
 
 const USAGE='usage: memory-comparison.ts --out <dir> [--jobs <n>] [--corpus memory,programs,benchmarks] [<project> ...]';
 export function parseArguments(args:readonly string[]):{out:string;jobs:number;corpora:CorpusName[];only:string[]}{
- let out:string|undefined,jobs=Math.max(1,Math.min(8,cpus().length-2)),corpora:CorpusName[]=CORPORA.map(corpus=>corpus.name);const only:string[]=[];
+ let out:string|undefined,jobs=8,corpora:CorpusName[]=CORPORA.map(corpus=>corpus.name);const only:string[]=[];
  for(let at=0;at<args.length;at++){
   const arg=args[at]!,value=()=>{const next=args[++at];assert.ok(next!==undefined,USAGE);return next;};
   if(arg==='--out')out=value();
@@ -346,7 +345,7 @@ runAsCommand(import.meta.url,async()=>{
  const root=resolve(ROOT),options=parseArguments(process.argv.slice(2)),binary=resolve(process.env.NTS_BIN??join(root,'target/release/nts'));
  assert.ok(existsSync(binary),`no compiler at ${binary}; set NTS_BIN`);
  mkdirSync(options.out,{recursive:true});
- const {configurations,rows}=await compareCorpus({root,binary,...options,say:console.log});
+ const {configurations,rows}=await compareCorpus({root,binary,environment:process.env,...options,say:console.log});
  const summary=writeReport(options.out,binary,configurations,rows);
  console.log(JSON.stringify(summary,null,1));
 });
