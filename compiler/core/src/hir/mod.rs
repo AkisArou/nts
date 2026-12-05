@@ -5115,8 +5115,8 @@ impl Cycles {
     /// string, a template, a boxed bigint and a date hold no reference. Any
     /// other type keeps the conservative answer: buffered.
     ///
-    /// The memory analysis's collector roots (`memory::roots`) and the escape
-    /// analysis's buffered containers ask exactly this.
+    /// The memory analysis's collector roots (`memory::roots`) ask exactly
+    /// this; the escape analysis's `buffers` asks its array half.
     #[must_use]
     pub fn buffers(&self, ty: &HirType) -> bool {
         match ty {
