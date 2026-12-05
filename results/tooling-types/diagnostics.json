@@ -1286,6 +1286,8 @@
         "tooling/records/memory-census-record-family.ts",
         "tooling/records/memory-census.test.ts",
         "tooling/records/memory-census.ts",
+        "tooling/records/memory-comparison.test.ts",
+        "tooling/records/memory-comparison.ts",
         "tooling/records/native-counts.test.ts",
         "tooling/records/native-counts.ts",
         "tooling/records/pending.test.ts",
@@ -1520,7 +1522,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:89efec845b66a605c63e274642599aa50ff6c7973cc28e6853dc89f7831dee47"
+      "source": "sha256:c1dba82c48e708042bd2ff68e0f1229c5c415a5882bacf9473810d48a1582947"
     }
   }
 }
