@@ -18,6 +18,7 @@ public final class NtsArrayD {
      */
     public double[] items;
     int length;
+    private boolean shared;
 
     private NtsArrayD(double[] items, int length) { this.items = items; this.length = length; }
 
@@ -108,6 +109,13 @@ public final class NtsArrayD {
     private static void reserve(NtsArrayD a, int wanted) {
         if (wanted > a.items.length) {
             a.items = Arrays.copyOf(a.items, NtsArrays.growCapacity(a.items.length, wanted));
+            a.shared = false;
+        }
+    }
+    private void detach() {
+        if (shared) {
+            items = items.clone();
+            shared = false;
         }
     }
     public static double push(NtsArrayD a, double value) {
@@ -138,6 +146,7 @@ public final class NtsArrayD {
             }
             items = Arrays.copyOf(items, NtsArrays.growCapacity(items.length, length + 1));
             a.items = items;
+            a.shared = false;
         }
         items[length] = value;
         a.length = length + 1;
@@ -196,12 +205,14 @@ public final class NtsArrayD {
         if (want == a.length) {
             return;
         }
+        a.detach();
         a.length = want;
     }
 
     public static double pop(NtsArrayD a) {
         int n = a.length - 1;
         double last = a.items[n];
+        a.detach();
         a.items[n] = 0.0;
         a.length = n;
         return last;
@@ -209,6 +220,7 @@ public final class NtsArrayD {
     public static double shift(NtsArrayD a) {
         double first = a.items[0];
         int n = a.length - 1;
+        a.detach();
         System.arraycopy(a.items, 1, a.items, 0, n);
         a.items[n] = 0.0;
         a.length = n;
@@ -329,6 +341,8 @@ public final class NtsArrayD {
      */
     public static void keepFirst(NtsArrayD a, double count) {
         int keep = Math.max(0, Math.min((int) count, a.length));
+        if (keep == a.length) return;
+        a.detach();
         Arrays.fill(a.items, keep, a.length, 0.0);
         a.length = keep;
     }
@@ -339,6 +353,7 @@ public final class NtsArrayD {
             Arrays.copyOfRange(a.items, start, start + removed), removed);
         if (removed != 0) {
             int old = a.length;
+            a.detach();
             System.arraycopy(a.items, start + removed, a.items, start, old - start - removed);
             a.length = old - removed;
             Arrays.fill(a.items, a.length, old, 0.0);
@@ -368,7 +383,9 @@ public final class NtsArrayD {
 
     /** A Java {@code double[]}, used directly; see {@link NtsArrayL#adopt}. */
     public static NtsArrayD adopt(double[] items) {
-        return new NtsArrayD(items == null ? EMPTY : items, items == null ? 0 : items.length);
+        NtsArrayD adopted = new NtsArrayD(items == null ? EMPTY : items, items == null ? 0 : items.length);
+        adopted.shared = items != null;
+        return adopted;
     }
 
     /**

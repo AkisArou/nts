@@ -18,6 +18,9 @@ public final class NtsArrayL {
      */
     public Object[] items;
     int length;
+    // An adopted foreign backing is shared until the wrapper's first shape
+    // change, which copies it; after that the wrapper owns its storage.
+    private boolean shared;
     /**
      * Whether the elements are erased values: an {@code unknown[]}, where every
      * other reference array -- a {@code string[]}, a {@code Box[]} -- is this
@@ -145,6 +148,13 @@ public final class NtsArrayL {
     private static void reserve(NtsArrayL a, int wanted) {
         if (wanted > a.items.length) {
             a.items = Arrays.copyOf(a.items, NtsArrays.growCapacity(a.items.length, wanted));
+            a.shared = false;
+        }
+    }
+    private void detach() {
+        if (shared) {
+            items = items.clone();
+            shared = false;
         }
     }
     public static double push(NtsArrayL a, Object value) {
@@ -162,6 +172,7 @@ public final class NtsArrayL {
             }
             items = Arrays.copyOf(items, NtsArrays.growCapacity(items.length, length + 1));
             a.items = items;
+            a.shared = false;
         }
         items[length] = value;
         a.length = length + 1;
@@ -220,6 +231,7 @@ public final class NtsArrayL {
         if (want == a.length) {
             return;
         }
+        a.detach();
         // Null the dropped slots. Under `NoGc` the platform collector owns
         // these objects, so a stale reference in the backing array keeps one
         // alive for as long as the array does -- which is the JVM's form of
@@ -232,6 +244,7 @@ public final class NtsArrayL {
     public static Object pop(NtsArrayL a) {
         int n = a.length - 1;
         Object last = a.items[n];
+        a.detach();
         a.items[n] = null;
         a.length = n;
         return last;
@@ -239,6 +252,7 @@ public final class NtsArrayL {
     public static Object shift(NtsArrayL a) {
         Object first = a.items[0];
         int n = a.length - 1;
+        a.detach();
         System.arraycopy(a.items, 1, a.items, 0, n);
         a.items[n] = null;
         a.length = n;
@@ -355,6 +369,8 @@ public final class NtsArrayL {
     }
     public static void keepFirst(NtsArrayL a, double count) {
         int keep = Math.max(0, Math.min((int) count, a.length));
+        if (keep == a.length) return;
+        a.detach();
         Arrays.fill(a.items, keep, a.length, null);
         a.length = keep;
     }
@@ -365,6 +381,7 @@ public final class NtsArrayL {
             Arrays.copyOfRange(a.items, start, start + removed), removed));
         if (removed != 0) {
             int old = a.length;
+            a.detach();
             System.arraycopy(a.items, start + removed, a.items, start, old - start - removed);
             a.length = old - removed;
             Arrays.fill(a.items, a.length, old, null);
@@ -451,11 +468,8 @@ public final class NtsArrayL {
      * said wrapper over a value that was a bare array, which the verifier
      * caught at class load and nothing caught before.
      *
-     * <p><strong>The store stays Java's until it grows.</strong> Writes are
-     * visible on both sides, which is what a reference to an array means in
-     * either language. A {@code push} past the end reallocates -- the same
-     * detachment a JS engine's backing store undergoes -- and after that the
-     * two are separate. And a store of the wrong element type throws {@code
+     * <p>Element writes are visible on both sides until a length change
+     * detaches the wrapper. A store of the wrong element type throws {@code
      * ArrayStoreException} at the store rather than corrupting the array,
      * which is the covariance hole doing the right thing.
      *
@@ -467,6 +481,7 @@ public final class NtsArrayL {
      */
     public static NtsArrayL adopt(Object[] items) {
         NtsArrayL adopted = new NtsArrayL(items == null ? EMPTY : items, items == null ? 0 : items.length);
+        adopted.shared = items != null;
         adopted.values = items instanceof NtsValue[];
         return adopted;
     }

@@ -911,7 +911,7 @@ fn foreign_reference_arrays_check_covariant_storage_and_keep_unrelated_results_o
 }
 
 #[test]
-fn foreign_array_results_only_expose_reachable_inputs() {
+fn foreign_array_results_preserve_fixed_input_writes() {
     let project = crate::scratch::StdScratchDir::in_std_target("foreign-array-result-reach");
     std::fs::write(
         project.join("tsconfig.json"),
@@ -989,8 +989,7 @@ fn foreign_array_results_only_expose_reachable_inputs() {
             Probe.writeStrings(strings);
             return `${booleans[0]!}:${strings[0]!}`;
         }
-        // A result that can expose the input keeps the outer array opaque.
-        // Java writes to its copy, leaving the TypeScript element unchanged.
+        // The Java writes are visible even when the result reaches the input.
         export function reachableResults(): string {
             const direct = [false];
             const nested = [false];
@@ -1015,11 +1014,11 @@ fn foreign_array_results_only_expose_reachable_inputs() {
     ) else {
         return;
     };
-    assert_eq!(out, "true\nwritten\ntrue:written\nfalse:false\n");
+    assert_eq!(out, "true\nwritten\ntrue:written\ntrue:true\n");
 }
 
 #[test]
-fn foreign_string_array_results_prove_disjoint_components() {
+fn foreign_string_array_writes_are_visible_for_covariant_results() {
     let project = crate::scratch::StdScratchDir::in_std_target("foreign-array-result-components");
     std::fs::write(
         project.join("tsconfig.json"),
@@ -1103,6 +1102,105 @@ fn foreign_string_array_results_prove_disjoint_components() {
     ) else {
         return;
     };
-    // The covariant result can expose Java's copy of the input.
-    assert_eq!(out, "written:1\nwritten:1\noriginal:1\n");
+    // The covariant result can share the input, so it also exposes Java's write.
+    assert_eq!(out, "written:1\nwritten:1\nwritten:1\n");
+}
+
+#[test]
+fn foreign_array_results_share_elements_until_a_shape_change() {
+    let project = crate::scratch::StdScratchDir::in_std_target("foreign-array-shape-change");
+    std::fs::write(
+        project.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true,"target":"ES2024"},"files":["arrays.d.ts","case.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("arrays.d.ts"),
+        r#"
+        declare module "java:probe" {
+            export class Probe {
+                /** @ntsJvm static probe/Probe.alias:([Ljava/lang/String;Z)[Lprobe/Probe$Result; */
+                static alias(xs: string[], clone: boolean): Probe.Result[] | null;
+                /** @ntsJvm static probe/Probe.open:()[Ljava/lang/String; */
+                static open(): string[] | null;
+                /** @ntsJvm static probe/Probe.write:()V */
+                static write(): void;
+                /** @ntsJvm static probe/Probe.read:()Ljava/lang/String; */
+                static read(): string;
+            }
+            export namespace Probe {
+                export class Result {
+                    /** @ntsJvm virtual probe/Probe$Result.get:()[Ljava/lang/String; */
+                    get(): string[] | null;
+                }
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let probe = project.join("Probe.java");
+    std::fs::write(
+        &probe,
+        r#"
+        package probe;
+        public class Probe {
+            public static final class Result {
+                private final String[] xs;
+                Result(String[] xs) { this.xs = xs; }
+                public String[] get() { return xs; }
+            }
+            public static Result[] alias(String[] xs, boolean clone) {
+                xs[0] = "written";
+                return new Result[]{new Result(clone ? xs.clone() : xs)};
+            }
+            private static String[] held;
+            public static String[] open() { return held = new String[]{"before", "tail"}; }
+            public static void write() { held[0] = "java"; }
+            public static String read() { return held[0] + ":" + held.length; }
+        }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("case.ts"),
+        r#"
+        import { Probe } from "java:probe";
+        // Both arms read 7: Java writes "written" and pop detaches before clearing.
+        export function throughResult(clone: boolean): number {
+            const xs = ["original"];
+            Probe.alias(xs, clone)![0]!.get()!.pop();
+            return xs[0]!.length;
+        }
+        // before:1:java:2: the old backing keeps its length and Java writes there only.
+        export function javaWritesAfterPop(): string {
+            const xs = Probe.open()!;
+            xs.pop();
+            Probe.write();
+            return `${xs[0]!}:${xs.length}:${Probe.read()}`;
+        }
+        // local:1:before:2: Java still sees its original element after TypeScript shrinks.
+        export function typeScriptWritesAfterTruncation(): string {
+            const xs = Probe.open()!;
+            xs.length = 1;
+            xs[0] = "local";
+            return `${xs[0]!}:${xs.length}:${Probe.read()}`;
+        }
+        "#,
+    )
+    .unwrap();
+    let Some((out, _)) = run_project_with_entry(
+        &project,
+        "foreign-array-shape-change",
+        r"
+        System.out.println(nts.gen.Program.throughResult(false));
+        System.out.println(nts.gen.Program.throughResult(true));
+        System.out.println(nts.gen.Program.javaWritesAfterPop());
+        System.out.println(nts.gen.Program.typeScriptWritesAfterTruncation());
+        ",
+        None,
+        &[&probe],
+    ) else {
+        return;
+    };
+    assert_eq!(out, "7.0\n7.0\nbefore:1:java:2\nlocal:1:before:2\n");
 }

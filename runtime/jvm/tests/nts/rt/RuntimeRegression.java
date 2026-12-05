@@ -1500,6 +1500,42 @@ public final class RuntimeRegression {
         }
     }
 
+    private static void testAdoptedArrayShapeChanges() {
+        String[] foreign = {"first", "last"};
+        NtsArrayL adopted = NtsArrayL.adopt(foreign);
+        NtsArrayL.setLength(adopted, 2);
+        NtsArrayL.keepFirst(adopted, 2);
+        NtsArrayL.set(adopted, 0, "changed");
+        NtsArrayL.reverse(adopted);
+        equal(foreign[0], "last", "in-place reorder reaches the foreign backing");
+        equal(NtsArrayL.pop(adopted), "changed", "pop returns the shared element");
+        equal(foreign[1], "changed", "pop keeps the original Java slot live");
+        foreign[0] = "foreign";
+        equal(NtsArrayL.get(adopted, 0), "last", "foreign write after pop leaves the wrapper alone");
+        NtsArrayL.set(adopted, 0, "local");
+        equal(foreign[0], "foreign", "wrapper write after pop leaves the foreign backing alone");
+
+        double[] numbers = {3, 5, 7};
+        NtsArrayD shifted = NtsArrayD.adopt(numbers);
+        number(NtsArrayD.shift(shifted), 3, "shift returns the shared element");
+        number(NtsArrayD.get(shifted, 0), 5, "shift moves the wrapper's elements");
+        check(Arrays.equals(numbers, new double[]{3, 5, 7}), "shift leaves Java numbers intact");
+        NtsArrayD shortened = NtsArrayD.adopt(numbers);
+        NtsArrayD.setLength(shortened, 1);
+        NtsArrayD.set(shortened, 0, 9);
+        number(numbers[0], 3, "shrinking detaches even when it clears no primitive slot");
+
+        boolean[] flags = {true, false, true};
+        NtsArrayZ spliced = NtsArrayZ.adopt(flags);
+        check(NtsArrayZ.get(NtsArrayZ.splice(spliced, 0, 1), 0), "splice returns the shared flag");
+        check(!NtsArrayZ.get(spliced, 0), "splice moves the wrapper's flags");
+        check(Arrays.equals(flags, new boolean[]{true, false, true}), "splice leaves Java flags intact");
+        NtsArrayZ grown = NtsArrayZ.adopt(flags);
+        NtsArrayZ.push(grown, false);
+        NtsArrayZ.reverse(grown);
+        check(!NtsArrayZ.get(grown, 0) && flags[0] && flags.length == 3, "growth detaches before reorder");
+    }
+
     public static void main(String[] args) throws Exception {
         testStandardStreams(); System.out.println("shared standard streams passed");
         testBigInt();
@@ -1513,6 +1549,7 @@ public final class RuntimeRegression {
         testMapAsJavaMap(); System.out.println("NtsMap as java.util.Map passed");
         testForeignCallbacks(); System.out.println("foreign-thread callbacks passed");
         testSetLength(); System.out.println("array setLength passed");
+        testAdoptedArrayShapeChanges(); System.out.println("adopted array shape changes passed");
         testCheckedSet(); System.out.println("checked growable store passed");
         testNumbersAndIndices(); System.out.println("numeric and index tests passed");
         testRadixTruncates(); System.out.println("a fractional radix truncates passed");

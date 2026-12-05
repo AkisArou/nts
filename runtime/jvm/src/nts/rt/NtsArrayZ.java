@@ -18,6 +18,7 @@ public final class NtsArrayZ {
      */
     public boolean[] items;
     int length;
+    private boolean shared;
 
     private NtsArrayZ(boolean[] items, int length) { this.items = items; this.length = length; }
 
@@ -116,6 +117,13 @@ public final class NtsArrayZ {
     private static void reserve(NtsArrayZ a, int wanted) {
         if (wanted > a.items.length) {
             a.items = Arrays.copyOf(a.items, NtsArrays.growCapacity(a.items.length, wanted));
+            a.shared = false;
+        }
+    }
+    private void detach() {
+        if (shared) {
+            items = items.clone();
+            shared = false;
         }
     }
     public static double push(NtsArrayZ a, boolean value) {
@@ -133,6 +141,7 @@ public final class NtsArrayZ {
             }
             items = Arrays.copyOf(items, NtsArrays.growCapacity(items.length, length + 1));
             a.items = items;
+            a.shared = false;
         }
         items[length] = value;
         a.length = length + 1;
@@ -191,12 +200,14 @@ public final class NtsArrayZ {
         if (want == a.length) {
             return;
         }
+        a.detach();
         a.length = want;
     }
 
     public static boolean pop(NtsArrayZ a) {
         int n = a.length - 1;
         boolean last = a.items[n];
+        a.detach();
         a.items[n] = false;
         a.length = n;
         return last;
@@ -204,6 +215,7 @@ public final class NtsArrayZ {
     public static boolean shift(NtsArrayZ a) {
         boolean first = a.items[0];
         int n = a.length - 1;
+        a.detach();
         System.arraycopy(a.items, 1, a.items, 0, n);
         a.items[n] = false;
         a.length = n;
@@ -280,6 +292,8 @@ public final class NtsArrayZ {
     }
     public static void keepFirst(NtsArrayZ a, double count) {
         int keep = Math.max(0, Math.min((int) count, a.length));
+        if (keep == a.length) return;
+        a.detach();
         Arrays.fill(a.items, keep, a.length, false);
         a.length = keep;
     }
@@ -290,6 +304,7 @@ public final class NtsArrayZ {
             Arrays.copyOfRange(a.items, start, start + removed), removed);
         if (removed != 0) {
             int old = a.length;
+            a.detach();
             System.arraycopy(a.items, start + removed, a.items, start, old - start - removed);
             a.length = old - removed;
             Arrays.fill(a.items, a.length, old, false);
@@ -319,6 +334,8 @@ public final class NtsArrayZ {
 
     /** A Java {@code boolean[]}, used directly; see {@link NtsArrayL#adopt}. */
     public static NtsArrayZ adopt(boolean[] items) {
-        return new NtsArrayZ(items == null ? EMPTY : items, items == null ? 0 : items.length);
+        NtsArrayZ adopted = new NtsArrayZ(items == null ? EMPTY : items, items == null ? 0 : items.length);
+        adopted.shared = items != null;
+        return adopted;
     }
 }
