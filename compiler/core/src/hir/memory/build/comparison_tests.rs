@@ -2,7 +2,7 @@
 //! placement of the checked-in retaining/region caller pair.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use super::tests::function;
+use super::tests::{analyze, function};
 use super::*;
 use crate::hir::Memory;
 

@@ -336,6 +336,7 @@ mod tests {
                 }),
             },
             holders: Vec::new(),
+            collector_root: None,
         }
     }
 

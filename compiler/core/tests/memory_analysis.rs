@@ -260,7 +260,7 @@ fn three_preparations_have_byte_identical_reports_and_hir() {
             );
         }
         let before = format!("{:?}", baseline.program);
-        let observed = Analysis::of(&baseline.program);
+        let observed = Analysis::of(&baseline.program, Memory::ReferenceCounting);
         assert!(std::ptr::eq(
             observed.program(),
             &raw const baseline.program
@@ -288,6 +288,7 @@ fn exhausted_budget_has_no_partial_alias_payload_effect_or_home_permission() {
     );
     let report = Analysis::with_limits(
         &prepared.program,
+        Memory::NoGc,
         Limits {
             work_per_operation: 0,
             ..Limits::default()
@@ -388,7 +389,7 @@ fn census_is_the_requested_graphs_sites_and_does_not_change_prepared_hir() {
     assert_eq!(before, format!("{:?}", normal.program));
     assert_eq!(before, format!("{:?}", observed.program));
     assert!(
-        Analysis::of(&hir::Program::default())
+        Analysis::of(&hir::Program::default(), Memory::ReferenceCounting)
             .report()
             .census()
             .sites
@@ -1189,6 +1190,11 @@ fn a_tree_builder_site_is_proved_and_a_kept_tree_is_not() {
 
 /// A workload written beside the test's output, prepared as `nts-bench` does.
 fn inline(name: &str, source: &str) -> Report {
+    inline_for(name, source, Memory::ReferenceCounting)
+}
+
+/// `inline` in one build mode: the report a placement in that mode reads.
+fn inline_for(name: &str, source: &str, provider: Memory) -> Report {
     let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize_utf8()
@@ -1207,7 +1213,21 @@ fn inline(name: &str, source: &str) -> Report {
         .snapshot(&tsconfig)
         .expect("the source captures");
     assert!(!snapshot.has_errors(), "{:?}", snapshot.diagnostics);
-    let (_, observed) = prepare_for_bench(&snapshot);
+    let observed = if provider == Memory::ReferenceCounting {
+        prepare_for_bench(&snapshot).1
+    } else {
+        let roots = ["work".to_owned(), hir::lower::MODULE_INIT.to_owned()];
+        let options = hir::Options {
+            provider,
+            roots: hir::reachable::Roots::Entry(&roots),
+            ..hir::Options::new(
+                nts_core::hir::backend::Backend::C,
+                nts_core::hir::EntryUnwind::Terminal,
+            )
+        };
+        hir::RawProgram::lower(&snapshot, options.entry_files, options.foreign)
+            .into_unverified_with_memory(&hir::PreparationOptions::from(&options))
+    };
     let report = observed.memory.expect("requested report");
     assert!(report.failure.is_none(), "{name}: {:?}", report.failure);
     report
@@ -1691,4 +1711,354 @@ export function work(n: number): number {{
             }
         }
     }
+}
+
+/// Every context of the object site made at `marker`'s `new` in the source.
+fn made_at<'r>(report: &'r Report, source: &str, marker: &str) -> Vec<&'r hir::memory::Site> {
+    let at = source.find(marker).expect("the marker") + marker.find("new").expect("a new");
+    let sites: Vec<_> = report
+        .sites
+        .iter()
+        .filter(|site| site.origin.location.span.start as usize == at)
+        .collect();
+    assert!(
+        !sites.is_empty(),
+        "no site at {marker} ({at}): {:?}",
+        report
+            .sites
+            .iter()
+            .map(|site| (&site.id, site.origin.location.span))
+            .collect::<Vec<_>>()
+    );
+    sites
+}
+
+fn held(site: &hir::memory::Site) -> bool {
+    let obligated = site.obligations.contains(&Reason::RuntimeRootContract);
+    assert_eq!(obligated, site.collector_root.is_some(), "{site:?}");
+    obligated
+}
+
+/// A Map key and a Set member are held by the runtime's own container, which
+/// the collector buffers (#1393): both stay on the heap. An array literal
+/// differs in its descriptor: an array of an acyclic class is never buffered
+/// on its own and keeps its element in the frame, while an array of a cyclic
+/// class is buffered and holds it. (An `unknown[]` literal is narrowed to its
+/// element's class before the backends emit it, so it is the acyclic case.)
+/// The cyclic array is its own program: `Cycles` answers per program, and a
+/// cyclic class beside `Box` makes every reference array's descriptor cyclic.
+#[test]
+fn a_map_key_and_a_set_member_are_held_by_their_buffered_container() {
+    const SOURCE: &str = "class Box {
+  n: number;
+  constructor(n: number) {
+    this.n = n;
+  }
+}
+
+export function work(seed: number): number {
+  const key = /*key*/new Box(seed);
+  const map = new Map<Box, number>();
+  map.set(key, 1);
+  const member = /*member*/new Box(seed + 1);
+  const set = new Set<Box>();
+  set.add(member);
+  const listed = /*listed*/new Box(seed + 2);
+  const boxes: Box[] = [listed];
+  return map.size + set.size + boxes.length + key.n + member.n + listed.n;
+}
+";
+    const LINKED: &str = "class Link {
+  n: number;
+  next: Link | null = null;
+  constructor(n: number) {
+    this.n = n;
+  }
+}
+
+export function work(seed: number): number {
+  const linked = /*linked*/new Link(seed);
+  const links: Link[] = [linked];
+  return links.length + linked.n;
+}
+";
+    let report = inline("map-and-set-keys", SOURCE);
+    for marker in ["/*key*/new", "/*member*/new"] {
+        for site in made_at(&report, SOURCE, marker) {
+            assert!(held(site), "{marker}: {site:?}");
+            assert_ne!(site.home, Home::Frame, "{marker}: {site:?}");
+        }
+    }
+    for site in made_at(&report, SOURCE, "/*listed*/new") {
+        assert!(!held(site), "{site:?}");
+        assert_eq!(site.home, Home::Frame, "{site:?}");
+    }
+    let linked = inline("cyclic-array-element", LINKED);
+    for site in made_at(&linked, LINKED, "/*linked*/new") {
+        assert!(held(site), "{site:?}");
+        assert_ne!(site.home, Home::Frame, "{site:?}");
+    }
+    // No collector under NoGC: the same objects are proved frame there.
+    let report = inline_for("map-and-set-keys-nogc", SOURCE, Memory::NoGc);
+    for marker in ["/*key*/new", "/*member*/new", "/*listed*/new"] {
+        for site in made_at(&report, SOURCE, marker) {
+            assert!(!held(site), "{marker}: {site:?}");
+            assert_eq!(site.home, Home::Frame, "{marker}: {site:?}");
+        }
+    }
+    let linked = inline_for("cyclic-array-element-nogc", LINKED, Memory::NoGc);
+    for site in made_at(&linked, LINKED, "/*linked*/new") {
+        assert!(!held(site), "{site:?}");
+        assert_eq!(site.home, Home::Frame, "{site:?}");
+    }
+}
+
+const BUFFERED_HOLDER: &str = "class Row {
+  n: number;
+  constructor(n: number) {
+    this.n = n;
+  }
+}
+
+class Node {
+  rows: Row[] = [];
+  next: Node | null = null;
+}
+
+export function work(seed: number): number {
+  const row = /*row*/new Row(seed);
+  let total = 0;
+  for (let i = 0; i < 3; i++) {
+    const node = /*node*/new Node();
+    node.rows = [row];
+    node.next = node;
+    total = total + node.rows[0].n;
+  }
+  return total + row.n;
+}
+";
+
+/// The wrong accept the collector walk exists for: a frame candidate stored
+/// in an acyclic array, which a buffered heap object holds. The array is
+/// never buffered on its own, but trial deletion walks through it from the
+/// node, so the row is held through the node. The control differs only in
+/// the node's descriptor: without its `next` field it is acyclic, never a
+/// candidate, and the row stays in the frame. Under NoGC neither is held.
+#[test]
+fn a_buffered_root_holds_what_it_reaches_through_an_acyclic_array() {
+    let report = inline("buffered-holder", BUFFERED_HOLDER);
+    let node = made_at(&report, BUFFERED_HOLDER, "/*node*/new");
+    assert!(node.iter().all(|site| site.home != Home::Frame), "{node:?}");
+    for site in made_at(&report, BUFFERED_HOLDER, "/*row*/new") {
+        assert!(held(site), "{site:?}");
+        assert_ne!(site.home, Home::Frame, "{site:?}");
+        let root = site.collector_root.as_deref().unwrap_or_default();
+        assert!(
+            node.iter().any(|node| root.starts_with(&format!(
+                "reached from {}:%{}:",
+                node.id.function, node.id.value
+            ))),
+            "the node is the root: {root}"
+        );
+    }
+    let acyclic = BUFFERED_HOLDER
+        .replace("  next: Node | null = null;\n", "")
+        .replace("    node.next = node;\n", "");
+    let report = inline("buffered-holder-control", &acyclic);
+    for site in made_at(&report, &acyclic, "/*row*/new") {
+        assert!(!held(site), "{site:?}");
+        assert_eq!(site.home, Home::Frame, "{site:?}");
+    }
+    let report = inline_for("buffered-holder-nogc", BUFFERED_HOLDER, Memory::NoGc);
+    for site in made_at(&report, BUFFERED_HOLDER, "/*row*/new") {
+        assert!(!held(site), "{site:?}");
+        assert_eq!(site.home, Home::Frame, "{site:?}");
+    }
+}
+
+const FRAME_HOLDER: &str = "class Row {
+  n: number;
+  constructor(n: number) {
+    this.n = n;
+  }
+}
+
+class Node {
+  next: Node | null = null;
+  back: Holder | null = null;
+}
+
+class Holder {
+  row: Row;
+  node: Node | null = null;
+  constructor(row: Row) {
+    this.row = row;
+  }
+}
+
+export function work(seed: number): number {
+  const row = /*row*/new Row(seed);
+  const holder = /*holder*/new Holder(row);
+  let total = 0;
+  for (let i = 0; i < 3; i++) {
+    const node = /*node*/new Node();
+    node.next = node;
+    holder.node = node;
+    total = total + holder.row.n;
+  }
+  return total + row.n;
+}
+";
+
+/// A frame container's elements depend on what reaches the container, not on
+/// what it reaches: a frame holder of the row that also holds a buffered node
+/// leaves the row in the frame, since the node's walk never comes back to the
+/// holder. Once the node points back at the holder, its walk reaches the row.
+#[test]
+fn a_frame_container_is_held_only_when_a_buffered_root_reaches_it() {
+    let report = inline("frame-holder", FRAME_HOLDER);
+    for site in made_at(&report, FRAME_HOLDER, "/*row*/new") {
+        assert!(!held(site), "{site:?}");
+    }
+    for site in made_at(&report, FRAME_HOLDER, "/*holder*/new") {
+        assert!(!held(site), "{site:?}");
+        assert_eq!(site.home, Home::Frame, "{site:?}");
+    }
+    let back = FRAME_HOLDER.replace(
+        "    holder.node = node;\n",
+        "    holder.node = node;\n    node.back = holder;\n",
+    );
+    let report = inline("frame-holder-back", &back);
+    for site in made_at(&report, &back, "/*row*/new") {
+        assert!(held(site), "{site:?}");
+        assert_ne!(site.home, Home::Frame, "{site:?}");
+    }
+    for marker in ["/*holder*/new", "/*row*/new"] {
+        for site in made_at(&report, &back, marker) {
+            assert!(held(site), "{marker}: {site:?}");
+        }
+    }
+}
+
+/// One root predicate: the analysis's collector roots are exactly the heap
+/// sites the emitted descriptors make the collector buffer. For every
+/// `tests/memory` case, on C and LLVM, under each provider, a site is its own
+/// root exactly when its placement is the heap, it is an object header (not
+/// growth storage) and [`hir::Cycles::buffers`] over the program the backend
+/// emits answers yes for its type. Under NoGC there is no root at all.
+#[test]
+fn collector_roots_agree_with_the_emitted_descriptors() {
+    let cases = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/memory");
+    let mut names: Vec<String> = std::fs::read_dir(&cases)
+        .expect("the corpus")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .into_string()
+                .expect("utf-8")
+        })
+        .filter(|name| cases.join(name).join("tsconfig.json").exists())
+        .collect();
+    names.sort();
+    assert!(names.len() > 50, "{names:?}");
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    let checked = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for chunk in names.chunks(names.len().div_ceil(workers)) {
+            let checked = &checked;
+            scope.spawn(move || {
+                for name in chunk {
+                    let snapshot = snapshot(name);
+                    for backend in [hir::backend::Backend::C, hir::backend::Backend::Llvm] {
+                        for provider in [Memory::ReferenceCounting, Memory::NoGc] {
+                            let count = roots_agree(name, &snapshot, backend, provider);
+                            checked.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    assert!(
+        checked.into_inner() > 1_000,
+        "the agreement read the corpus's sites"
+    );
+}
+
+/// The sites checked for one case, backend and provider.
+fn roots_agree(
+    name: &str,
+    snapshot: &nts_semantic_schema::SemanticSnapshot,
+    backend: hir::backend::Backend,
+    provider: Memory,
+) -> usize {
+    let options = hir::Options {
+        provider,
+        ..hir::Options::new(backend, hir::EntryUnwind::Terminal)
+    };
+    let prepared = hir::RawProgram::lower(snapshot, options.entry_files, options.foreign)
+        .into_unverified_with_memory(&hir::PreparationOptions::from(&options));
+    let report = prepared.memory.expect("requested report");
+    let at = format!("{name} {backend:?} {provider:?}");
+    assert_eq!(report.mode, provider, "{at}");
+    if provider != Memory::ReferenceCounting {
+        assert_eq!(report.root_work.roots, 0, "{at}");
+        assert!(
+            report
+                .sites
+                .iter()
+                .all(|site| site.collector_root.is_none()),
+            "{at}: a root without a collector"
+        );
+        return report.sites.len();
+    }
+    if report.failure.is_some() {
+        assert!(
+            report
+                .sites
+                .iter()
+                .all(|site| site.collector_root.is_some()),
+            "{at}"
+        );
+        return 0;
+    }
+    let cycles = prepared.program.cycles();
+    let heap: std::collections::BTreeMap<_, _> = report
+        .placement()
+        .into_iter()
+        .map(|decision| (decision.id, matches!(decision.home, Home::Heap(_))))
+        .collect();
+    let mut checked = 0;
+    for site in &report.sites {
+        let Some(function) = prepared
+            .program
+            .funcs
+            .iter()
+            .find(|function| function.name == site.id.function)
+        else {
+            continue;
+        };
+        let Some(op) = function.values.get(site.id.value as usize) else {
+            continue;
+        };
+        let own = format!(
+            "{}:%{}:{:?} in {}",
+            site.id.function, site.id.value, site.id.storage, site.context
+        );
+        let root = site
+            .collector_root
+            .as_deref()
+            .is_some_and(|held| held.starts_with("root"));
+        let expected = heap[&site.id]
+            && site.id.storage != hir::memory::Storage::CallStorage
+            && cycles.buffers(&op.ty);
+        assert_eq!(
+            root, expected,
+            "{at}: {own} ({:?}) root {:?}, home {:?}",
+            op.ty, site.collector_root, site.home
+        );
+        checked += 1;
+    }
+    checked
 }

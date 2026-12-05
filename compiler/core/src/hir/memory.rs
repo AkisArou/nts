@@ -34,8 +34,10 @@ mod events;
 mod graph;
 mod lifetime;
 pub(super) mod outcomes;
+mod placement;
 mod report;
 mod retention;
+mod roots;
 mod summary;
 
 pub use super::regions::placement::Storage;
@@ -44,10 +46,12 @@ pub use comparison::{
     Comparison, ContextArrival, ContextId, ContextView, Variant as LegacyVariant,
 };
 pub use events::LaterWrite;
+pub use placement::Decision;
 pub use report::{
     CaptureWrite, Edge, Frontier, FunctionSummary, Hold, Holder, LegacyAgreement, Outcome, Proof,
     Reached, Report, RetainedBytes, Retention, Root, Site, SlotFact, StoreVersion, Value,
 };
+pub use roots::RootWork;
 
 /// The layouts of the arrays a storage position can hold. Joining both
 /// alternatives says nothing about whether either allocation can change size.
@@ -237,13 +241,15 @@ pub struct Analysis<'p> {
 }
 
 impl<'p> Analysis<'p> {
+    /// The analysis for one build mode: `provider` decides whether the
+    /// cycle collector exists, and so which collector roots there are.
     #[must_use]
-    pub fn of(program: &'p Program) -> Self {
-        Self::with_limits(program, Limits::default())
+    pub fn of(program: &'p Program, provider: Memory) -> Self {
+        Self::with_limits(program, provider, Limits::default())
     }
 
     #[must_use]
-    pub fn with_limits(program: &'p Program, limits: Limits) -> Self {
+    pub fn with_limits(program: &'p Program, provider: Memory, limits: Limits) -> Self {
         #[cfg(test)]
         ANALYSIS_RUNS.with(|runs| runs.set(runs.get() + 1));
         // The observable count for a whole process: ordinary builds must
@@ -253,7 +259,7 @@ impl<'p> Analysis<'p> {
         }
         Self {
             program,
-            report: build::analyze(program, limits),
+            report: build::analyze(program, provider, limits),
         }
     }
 

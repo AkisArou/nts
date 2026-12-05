@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::super::contents::{CollectionSlot, Tags, Unknown, ValueFact};
 use super::super::{
-    BinOp, BlockId, Callee, HirType, ManagedType, OpKind, Program, Terminator, ValueId, cfg, facts,
-    own, reachable, regions, runtime, tables, verify,
+    BinOp, BlockId, Callee, HirType, ManagedType, Memory, OpKind, Program, Terminator, ValueId,
+    cfg, facts, own, reachable, regions, runtime, tables, verify,
 };
 use super::graph::{Graph, Instance, Node, OUTSIDE, Object, ObjectInfo, Slot, Watch};
 use super::lifetime::{self, Bound, Exposure};
@@ -13,6 +13,7 @@ use super::report::{
     Root, Site, SlotFact, StoreVersion, Value,
 };
 use super::retention;
+use super::roots;
 use super::summary::Summary;
 use super::{ArrayGrowth, ArrayGrowthFacts, Home, Limits, Multiplicity, Reason, SiteId, Storage};
 
@@ -46,6 +47,11 @@ mod tests {
     use super::*;
     use crate::hir::{Absent, Block, Func, Layout, Op};
     use nts_diagnostics::{Location, SourceId, Span};
+
+    /// The analysis under reference counting, the mode with a collector.
+    pub(super) fn analyze(program: &Program, limits: Limits) -> Report {
+        super::analyze(program, Memory::ReferenceCounting, limits)
+    }
 
     pub(super) fn origin() -> nts_semantic_schema::Origin {
         nts_semantic_schema::Origin::source(Location {
@@ -1423,7 +1429,9 @@ mod tests {
 
     fn review_await_inventory(ordinary_handler_edge: bool) {
         let program = review_await_program(ordinary_handler_edge);
-        let report = crate::hir::memory::Analysis::of(&program).into_report();
+        let report =
+            crate::hir::memory::Analysis::of(&program, crate::hir::Memory::ReferenceCounting)
+                .into_report();
         println!(
             "review-await\tordinary={ordinary_handler_edge}\tsites={:?}\tstores={:?}\tfailure={:?}",
             report
@@ -1495,7 +1503,9 @@ mod tests {
             funcs: vec![body],
             ..Program::default()
         };
-        let report = crate::hir::memory::Analysis::of(&program).into_report();
+        let report =
+            crate::hir::memory::Analysis::of(&program, crate::hir::Memory::ReferenceCounting)
+                .into_report();
         println!("review-invalid-placed\tfailure={:?}", report.failure);
         assert!(matches!(
             report.failure,
@@ -1588,7 +1598,8 @@ mod tests {
 
     fn review_operand(kind: &str, invalid: bool) {
         let program = review_operand_program(kind, invalid);
-        let report = super::super::Analysis::of(&program).into_report();
+        let report = super::super::Analysis::of(&program, crate::hir::Memory::ReferenceCounting)
+            .into_report();
         println!(
             "review-operand\tkind={kind}\tinvalid={invalid}\tfailure={:?}\tsites={}",
             report.failure,
@@ -1741,7 +1752,8 @@ mod tests {
 
     fn review_global(write: bool, invalid: bool) {
         let program = review_global_program(write, invalid);
-        let report = super::super::Analysis::of(&program).into_report();
+        let report = super::super::Analysis::of(&program, crate::hir::Memory::ReferenceCounting)
+            .into_report();
         println!(
             "review-global\twrite={write}\tinvalid={invalid}\tfailure={:?}\tsites={}\tvalues={}",
             report.failure,
@@ -1855,7 +1867,8 @@ mod tests {
             ty: HirType::Erased,
             origin: origin(),
         });
-        let report = super::super::Analysis::of(&program).into_report();
+        let report = super::super::Analysis::of(&program, crate::hir::Memory::ReferenceCounting)
+            .into_report();
         assert!(report.failure.is_none(), "{:?}", report.failure);
         assert_eq!(report.sites.len(), 2);
         assert_eq!(
@@ -1934,7 +1947,8 @@ mod tests {
             verify::verify(&program).is_err(),
             "the verifier refuses the same invalid edge"
         );
-        let report = super::super::Analysis::of(&program).into_report();
+        let report = super::super::Analysis::of(&program, crate::hir::Memory::ReferenceCounting)
+            .into_report();
         println!(
             "review-edge\tfailure={:?}\thomes={:?}\tproofs={:?}",
             report.failure,
@@ -1992,7 +2006,8 @@ mod tests {
     fn review_edge_matching_argument_control_keeps_the_returned_alias() {
         let program = review_edge_program(vec![ValueId(0)]);
         verify::verify(&program).expect("the canonical matching edge verifies");
-        let report = super::super::Analysis::of(&program).into_report();
+        let report = super::super::Analysis::of(&program, crate::hir::Memory::ReferenceCounting)
+            .into_report();
         assert!(report.failure.is_none());
         let value = |id| {
             report
@@ -2202,7 +2217,8 @@ mod tests {
     fn review_dispatch_facts(explicit_row: bool, other_row: bool) {
         for raises in [false, true] {
             let program = review_dispatch_program(explicit_row, other_row, raises);
-            let analysis = super::super::Analysis::of(&program);
+            let analysis =
+                super::super::Analysis::of(&program, crate::hir::Memory::ReferenceCounting);
             let report = analysis.report();
             assert!(report.failure.is_none(), "{:?}", report.failure);
             let value = |id| {
@@ -2280,7 +2296,9 @@ mod tests {
                 };
                 *callee = Callee::Closure { slot: 0 };
             }
-            let report = super::super::Analysis::of(&program).into_report();
+            let report =
+                super::super::Analysis::of(&program, crate::hir::Memory::ReferenceCounting)
+                    .into_report();
             assert!(report.failure.is_none());
             assert!(
                 report
@@ -2346,7 +2364,9 @@ mod tests {
     #[test]
     fn review_valid_abi_parameter_control_is_published_without_placed_op() {
         let program = review_abi_program(false);
-        let report = crate::hir::memory::Analysis::of(&program).into_report();
+        let report =
+            crate::hir::memory::Analysis::of(&program, crate::hir::Memory::ReferenceCounting)
+                .into_report();
         assert!(report.failure.is_none());
         assert!(
             report
@@ -2359,7 +2379,9 @@ mod tests {
     #[test]
     fn review_invalid_neighbor_preserves_valid_abi_inventory_without_panicking() {
         let program = review_abi_program(true);
-        let report = crate::hir::memory::Analysis::of(&program).into_report();
+        let report =
+            crate::hir::memory::Analysis::of(&program, crate::hir::Memory::ReferenceCounting)
+                .into_report();
         assert!(matches!(
             report.failure,
             Some(Reason::InvalidControlFlow(_))
@@ -2397,7 +2419,9 @@ mod tests {
                     declared_by: None,
                 });
             }
-            let report = super::super::Analysis::of(&program).into_report();
+            let report =
+                super::super::Analysis::of(&program, crate::hir::Memory::ReferenceCounting)
+                    .into_report();
             if n == 256 {
                 assert_eq!(report.failure, Some(Reason::WorkBudget));
             } else {
@@ -2442,7 +2466,9 @@ mod tests {
                     .collect(),
                 ..Program::default()
             };
-            let report = crate::hir::memory::Analysis::of(&program).into_report();
+            let report =
+                crate::hir::memory::Analysis::of(&program, crate::hir::Memory::ReferenceCounting)
+                    .into_report();
             assert!(report.failure.is_none(), "n={n}: {:?}", report.failure);
             assert_eq!(report.contexts, n);
             println!(
@@ -2475,7 +2501,7 @@ mod tests {
         // Enough to finish the merged chains, the frontiers and lifetime
         // propagation, not the later event index.
         build.graph.work_limit = build.graph.work + 6;
-        let report = build.finish();
+        let report = build.finish(Memory::ReferenceCounting);
         println!(
             "review-late-budget\tfailure={:?}\tstages={:?}\tproofs={:?}",
             report.failure, report.stages, report.proofs
@@ -2670,7 +2696,6 @@ struct Builder<'p> {
     array_field_owners: Option<Vec<Vec<usize>>>,
     array_element_family: Option<fn(&HirType) -> Option<&'static str>>,
     field_loads: BTreeMap<Node, Vec<(usize, usize)>>,
-    reference_layouts: Vec<bool>,
     components: Vec<usize>,
     recursive: BTreeSet<usize>,
     raises: Vec<bool>,
@@ -2705,14 +2730,14 @@ struct Builder<'p> {
     purpose: Purpose,
 }
 
-pub(super) fn analyze(program: &Program, limits: Limits) -> Report {
+pub(super) fn analyze(program: &Program, provider: Memory, limits: Limits) -> Report {
     let mut build = solved(program, limits, Purpose::MemoryReport);
     let start = build.graph.work;
     build.effects();
     build
         .stages
         .push(("effects".to_owned(), build.graph.work - start));
-    build.finish()
+    build.finish(provider)
 }
 
 fn solved(program: &Program, limits: Limits, purpose: Purpose) -> Builder<'_> {
@@ -4263,11 +4288,6 @@ impl<'p> Builder<'p> {
             .flat_map(|(at, layout)| layout.types.iter().map(move |ty| (*ty, at)))
             .collect();
         let field_slots = slot_names(program);
-        let reference_layouts = program
-            .layouts
-            .iter()
-            .map(|layout| !layout.reference_fields().is_empty())
-            .collect();
         let expansion = limits.contexts_per_function.saturating_add(1);
         let input = operations.max(1).saturating_mul(expansion);
         let mut graph = Graph::new(
@@ -4298,7 +4318,6 @@ impl<'p> Builder<'p> {
             array_field_owners: None,
             array_element_family: None,
             field_loads: BTreeMap::new(),
-            reference_layouts,
             components: calls.components,
             recursive: calls.recursive,
             raises: calls.raises,
@@ -4833,17 +4852,9 @@ impl<'p> Builder<'p> {
                 let tags = super::super::tags::of_prepared(self.program, &op.ty)
                     .and_then(Tags::from_runtime)
                     .unwrap_or(Tags::REFERENCE);
+                // Whether the collector may walk it is `roots`', once homes
+                // are known: only a heap object with a cyclic descriptor.
                 self.graph.payload(into, known(tags));
-                // Until the reset/runtime contract can discharge a buffered
-                // array's walk, source-level last use alone proves too little.
-                if matches!(&op.ty, HirType::Managed(ManagedType::Array(element))
-                    if element.may_hold_a_reference())
-                    || (repeated
-                        && matches!(&op.ty, HirType::Managed(ManagedType::Object(id))
-                        if self.layouts.get(id).is_none_or(|layout| self.reference_layouts[*layout])))
-                {
-                    self.roots.push((into, Exposure::Collector));
-                }
             }
             OpKind::NativeMalloc { .. } => {
                 self.allocation(context, id, Storage::Native, repeated);
@@ -6591,7 +6602,41 @@ impl<'p> Builder<'p> {
         clippy::too_many_lines,
         reason = "one detachment of the solved graph into canonical diagnostic tables"
     )]
-    fn finish(mut self) -> Report {
+    /// The collector's roots over each context's own reasons (`roots`).
+    fn collector_roots(
+        &mut self,
+        provider: Memory,
+        reasons: &[BTreeSet<Reason>],
+        objects: &[Vec<Object>],
+    ) -> (Vec<Option<roots::Held>>, roots::RootWork) {
+        let cycles = (provider == Memory::ReferenceCounting)
+            .then(|| roots::descriptors(self.program))
+            .flatten();
+        let mut site_of: BTreeMap<&SiteId, usize> = BTreeMap::new();
+        let mut candidates = Vec::with_capacity(self.allocations.len());
+        for (index, allocation) in self.allocations.iter().enumerate() {
+            let next = site_of.len();
+            let site = *site_of.entry(&allocation.id).or_insert(next);
+            let function = &self.program.funcs[self.contexts[allocation.context].function];
+            // Growth storage is its owner's backing, never a header the
+            // collector buffers on its own.
+            let buffered = allocation.id.storage != Storage::CallStorage
+                && roots::buffered(
+                    provider,
+                    cycles.as_ref(),
+                    &function.value(ValueId(allocation.id.value)).ty,
+                );
+            candidates.push(roots::Candidate {
+                objects: &objects[index],
+                site,
+                buffered,
+                heap: self.graph.failure.is_some() || !reasons[index].is_empty(),
+            });
+        }
+        roots::obligate(&mut self.graph, provider, &candidates)
+    }
+
+    fn finish(mut self, provider: Memory) -> Report {
         let outcome_start = self.graph.work;
         let outcomes = self.outcome_fences();
         self.stages
@@ -6704,9 +6749,6 @@ impl<'p> Builder<'p> {
         for (object, info) in self.graph.objects.iter().enumerate() {
             if let Some(site) = info.site {
                 site_objects[site].push(object);
-                if lifetimes.runtime_held[object] {
-                    site_reasons[site].insert(Reason::RuntimeRootContract);
-                }
                 // A widened member keeps its class's lifetime, not its
                 // singleton permissions.
                 if self.graph.is_widened(object) {
@@ -6724,6 +6766,41 @@ impl<'p> Builder<'p> {
                 };
                 site_reasons[site].extend(reason);
                 site_proofs[site].push(lifetimes.witnesses[object]);
+            }
+        }
+        // Each context's own reasons, then the collector's roots over the
+        // homes they give (`roots`). S2-S4 discharge beside this hook:
+        // instance overlap (`repetition`, #1410), activation-local
+        // recursion (`repetition`'s own-repeat arm, #1411) and the string
+        // storage bound (`StorageBoundUnproved`, #1412).
+        let repetitions: Vec<_> = self
+            .allocations
+            .iter()
+            .map(|allocation| self.repetition(allocation, &lifetimes.bounds[allocation.object]))
+            .collect();
+        for ((allocation, reasons), repetition) in self
+            .allocations
+            .iter()
+            .zip(&mut site_reasons)
+            .zip(&repetitions)
+        {
+            if allocation.fallback {
+                reasons.insert(Reason::ContextBudget);
+            }
+            if repetition.is_some() {
+                reasons.insert(Reason::RepeatedInstances);
+            }
+            if allocation.id.storage != Storage::Object {
+                reasons.insert(Reason::StorageBoundUnproved);
+            }
+            if allocation.id.storage == Storage::Native {
+                reasons.insert(Reason::ManualStorage);
+            }
+        }
+        let (held, root_work) = self.collector_roots(provider, &site_reasons, &site_objects);
+        for (reasons, held) in site_reasons.iter_mut().zip(&held) {
+            if held.is_some() {
+                reasons.insert(Reason::RuntimeRootContract);
             }
         }
         let unknown = ValueFact::Unknown(Unknown::NotAnalysed);
@@ -6770,22 +6847,10 @@ impl<'p> Builder<'p> {
         let mut retention_sites: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (index, allocation) in self.allocations.iter().enumerate() {
             let context = &self.contexts[allocation.context];
-            let mut reasons = site_reasons[index].clone();
+            let reasons = site_reasons[index].clone();
             let proofs = site_proofs[index].clone();
             debug_assert_eq!(self.graph.objects[allocation.object].site, Some(index));
-            if allocation.fallback {
-                reasons.insert(Reason::ContextBudget);
-            }
-            let repetition = self.repetition(allocation, &lifetimes.bounds[allocation.object]);
-            if repetition.is_some() {
-                reasons.insert(Reason::RepeatedInstances);
-            }
-            if allocation.id.storage != Storage::Object {
-                reasons.insert(Reason::StorageBoundUnproved);
-            }
-            if allocation.id.storage == Storage::Native {
-                reasons.insert(Reason::ManualStorage);
-            }
+            let repetition = &repetitions[index];
             let home = if let Some(failure) = &self.graph.failure {
                 Home::Heap(failure.clone())
             } else {
@@ -6828,7 +6893,7 @@ impl<'p> Builder<'p> {
                 context_id: super::ContextId(allocation.context),
                 multiplicity: if let Some(failure) = &self.graph.failure {
                     Multiplicity::Unbounded { witness: format!("no finite-instance proof: {failure:?}") }
-                } else if let Some(why) = &repetition {
+                } else if let Some(why) = repetition {
                     Multiplicity::Unbounded { witness: format!(
                         "{}:%{}: {why}; older instance retained",
                         context.key, allocation.id.value) }
@@ -6859,6 +6924,26 @@ impl<'p> Builder<'p> {
                 } else {
                     retention.holders(&self.graph, &site_objects[index])
                 },
+                collector_root: held[index].as_ref().map(|held| {
+                    let name = |root: usize| {
+                        let root = &self.allocations[root];
+                        format!(
+                            "{}:%{}:{:?} in {}",
+                            root.id.function,
+                            root.id.value,
+                            root.id.storage,
+                            self.contexts[root.context].key
+                        )
+                    };
+                    match held {
+                        roots::Held::Root { reached: None } => "root".to_owned(),
+                        roots::Held::Root {
+                            reached: Some(root),
+                        } => format!("root, reached from {}", name(*root)),
+                        roots::Held::By(root) => format!("reached from {}", name(*root)),
+                        roots::Held::Unproved => "unproved: the graph failed".to_owned(),
+                    }
+                }),
             });
         }
         sites.sort_by(|a, b| (&a.id, &a.context).cmp(&(&b.id, &b.context)));
@@ -6982,6 +7067,8 @@ impl<'p> Builder<'p> {
             complete: self.graph.failure.is_none(),
         };
         Report {
+            mode: provider,
+            root_work,
             comparison_inputs,
             comparison_work: 0,
             comparison_failure: None,

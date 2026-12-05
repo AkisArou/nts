@@ -30,6 +30,11 @@ pub struct Site {
     /// class member names its class in the `member` slot; the class's own
     /// holders are in `Report::class_holders`.
     pub holders: Vec<Hold>,
+    /// Why the collector can walk this context's objects (`roots`), the
+    /// witness behind its `RuntimeRootContract`: `root` when it is itself a
+    /// buffered heap object (with the root that reached it first, when one
+    /// did), `reached from` the root that walks to it otherwise.
+    pub collector_root: Option<String>,
 }
 
 /// The owner of a slot that holds a site's objects.
@@ -247,6 +252,11 @@ pub struct Proof {
 
 #[derive(Debug, Default)]
 pub struct Report {
+    /// The build mode this report answers for: a collector exists only under
+    /// reference counting, so roots and homes differ between modes.
+    pub mode: super::super::Memory,
+    /// The collector-root worklist's own account (`roots`).
+    pub root_work: super::RootWork,
     pub(super) comparison_inputs: super::comparison::Inputs,
     pub comparison_work: usize,
     pub comparison_failure: Option<String>,
@@ -391,6 +401,23 @@ impl Report {
         let _ = writeln!(out, "work-stages\t{:?}", self.stages);
         let _ = writeln!(
             out,
+            "collector-roots\tmode={:?}\troots={}\tvisited={}\tturned={}",
+            self.mode, self.root_work.roots, self.root_work.visited, self.root_work.turned
+        );
+        for decision in self.placement() {
+            let _ = writeln!(
+                out,
+                "placement\t{:?}\t%{}\t{:?}\t{:?}\tcontexts={}\tdecided-by={:?}",
+                decision.id.function,
+                decision.id.value,
+                decision.id.storage,
+                decision.home,
+                decision.contexts,
+                decision.deciding
+            );
+        }
+        let _ = writeln!(
+            out,
             "points-to-changes\tmax={}\tlimit={}",
             self.state_changes.iter().max().unwrap_or(&0),
             self.state_change_limit
@@ -469,7 +496,7 @@ impl Report {
         Self::render_legacy_site(out, site);
         let _ = writeln!(
             out,
-            "site\t{:?}\t%{}\t{:?}\t{:?}\t{:?}\t{:?}\tlegacy={:?}\towner={:?}\tobligations={:?}\tproofs={:?}\torigin={:?}\tretention={:?}\theld-bytes={:?}\treached={:?}\tholders={:?}\tagreement={:?}",
+            "site\t{:?}\t%{}\t{:?}\t{:?}\t{:?}\t{:?}\tlegacy={:?}\towner={:?}\tobligations={:?}\tproofs={:?}\torigin={:?}\tretention={:?}\theld-bytes={:?}\treached={:?}\tholders={:?}\tcollector-root={:?}\tagreement={:?}",
             site.id.function,
             site.id.value,
             site.id.storage,
@@ -485,6 +512,7 @@ impl Report {
             site.bytes_held_to_frontier,
             site.reached,
             site.holders,
+            site.collector_root,
             site.legacy_agreement()
         );
     }

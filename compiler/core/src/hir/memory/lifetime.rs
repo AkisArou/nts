@@ -7,10 +7,8 @@
 //! representative, and each member publishes the representative's bound.
 //! Widening costs precision, never the lifetime proof.
 //!
-//! The runtime's own roots (`Exposure::Collector`) are a separate column: an
-//! object the cycle collector may hold, and everything it reaches, carries an
-//! unsealed runtime-root obligation, while its bound stays what the program's
-//! own edges prove. The obligation alone keeps such a site on the heap.
+//! The runtime's own roots are not a bound: what the cycle collector may walk
+//! is decided once homes are known (`roots`), and only obligates.
 
 use std::collections::VecDeque;
 
@@ -32,7 +30,6 @@ pub(super) struct Context<'a> {
 pub(super) enum Exposure {
     Returned(usize),
     Outside(String),
-    Collector,
     Unknown(Reason),
 }
 
@@ -88,8 +85,6 @@ pub(super) struct Result {
     pub witnesses: Vec<usize>,
     pub proofs: Vec<Proof>,
     pub steps: Vec<Step>,
-    /// Reached from a runtime root: the collector may hold it.
-    pub runtime_held: Vec<bool>,
 }
 
 fn joined(old: &Bound, incoming: &Bound, contexts: &[Context<'_>]) -> Option<Bound> {
@@ -200,7 +195,6 @@ pub(super) fn failed(graph: &Graph, reason: &Reason) -> Result {
         witnesses: (0..graph.objects.len()).collect(),
         proofs,
         steps: (0..graph.objects.len()).map(Step::Scope).collect(),
-        runtime_held: vec![true; graph.objects.len()],
     }
 }
 
@@ -237,7 +231,6 @@ impl<'a> State<'a> {
                 witnesses: (0..graph.objects.len()).collect(),
                 proofs,
                 steps: (0..graph.objects.len()).map(Step::Scope).collect(),
-                runtime_held: vec![false; graph.objects.len()],
             },
             pending: (0..graph.objects.len())
                 .filter(|object| graph.representative(*object) == *object)
@@ -288,7 +281,6 @@ impl<'a> State<'a> {
             if class != object {
                 self.result.bounds[object] = self.result.bounds[class].clone();
                 self.result.witnesses[object] = self.result.witnesses[class];
-                self.result.runtime_held[object] = self.result.runtime_held[class];
             }
         }
         self.result
@@ -309,17 +301,11 @@ pub(super) fn analyze(
             witnesses: Vec::new(),
             proofs: Vec::new(),
             steps: Vec::new(),
-            runtime_held: Vec::new(),
         };
     }
     let mut state = State::of(graph, contexts);
-    if !runtime_held(graph, roots, &mut state.result.runtime_held) {
-        let reason = graph.failure.clone().unwrap_or(Reason::WorkBudget);
-        return failed(graph, &reason);
-    }
     'roots: for (root, (node, exposure)) in roots.iter().enumerate() {
         let bound = match exposure {
-            Exposure::Collector => continue,
             Exposure::Outside(why) => Bound::Outside(Reason::Outside(why.clone())),
             Exposure::Unknown(why) => Bound::Outside(why.clone()),
             Exposure::Returned(at) if contexts[*at].fallback => {
@@ -394,43 +380,6 @@ pub(super) fn analyze(
     } else {
         state.publish_members(graph)
     }
-}
-
-/// Everything reachable through slots from the runtime's roots, by class.
-fn runtime_held(graph: &mut Graph, roots: &[(usize, Exposure)], held: &mut [bool]) -> bool {
-    let mut pending = VecDeque::new();
-    for (node, exposure) in roots {
-        if matches!(exposure, Exposure::Collector) {
-            for object in graph.values[*node].objects.clone() {
-                let object = graph.representative(object);
-                if !held[object] {
-                    held[object] = true;
-                    pending.push_back(object);
-                }
-            }
-        }
-    }
-    while let Some(object) = pending.pop_front() {
-        if !graph.charge() {
-            return false;
-        }
-        let children: Vec<_> = graph
-            .slots
-            .range((object, Slot::Field(String::new()))..(object + 1, Slot::Field(String::new())))
-            .flat_map(|(_, node)| graph.values[*node].objects.iter().copied())
-            .collect();
-        for child in children {
-            let child = graph.representative(child);
-            if !graph.charge() {
-                return false;
-            }
-            if !held[child] {
-                held[child] = true;
-                pending.push_back(child);
-            }
-        }
-    }
-    true
 }
 
 #[cfg(test)]
@@ -543,41 +492,6 @@ mod tests {
             assert_eq!(result.bounds[escaping], expected, "{escape:?}");
             assert_eq!(result.witnesses[kept], result.witnesses[escaping]);
         }
-    }
-
-    /// A runtime root reaches through elements and fields, and through a
-    /// weak class to every member; the bound stays the program's own, and an
-    /// object nothing reaches stays free of the obligation.
-    #[test]
-    fn a_runtime_root_holds_what_it_reaches_and_nothing_else() {
-        let contexts = [Context {
-            parent: None,
-            ancestors: &[],
-            key: "entry",
-            fallback: false,
-            interval: Err("test"),
-        }];
-        let mut graph = Graph::new(10_000, 1_000);
-        graph.alias_limit = 1;
-        let (array_value, array) = object(&mut graph, 0, 0);
-        let (element_value, element) = object(&mut graph, 0, 1);
-        let (child_value, child) = object(&mut graph, 0, 2);
-        let (member_value, member) = object(&mut graph, 0, 3);
-        let (_, free) = object(&mut graph, 0, 4);
-        graph.store(array_value, Slot::Elements, element_value);
-        graph.store(element_value, Slot::Field("child".to_owned()), child_value);
-        let either = graph.node();
-        graph.copy(child_value, either);
-        graph.copy(member_value, either);
-        graph.solve();
-        assert!(graph.is_widened(member) && graph.is_widened(child));
-        let result = analyze(&mut graph, &contexts, &[(array_value, Exposure::Collector)]);
-        assert!(graph.failure.is_none());
-        for held in [array, element, child, member] {
-            assert!(result.runtime_held[held], "object {held}");
-            assert_eq!(result.bounds[held], Bound::Frame(0), "object {held}");
-        }
-        assert!(!result.runtime_held[free]);
     }
 
     #[test]

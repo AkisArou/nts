@@ -47,8 +47,6 @@ pub(super) fn of(
                     context: context(*from),
                 },
                 Exposure::Outside(label) => Root::Outside(label.clone()),
-                // Runtime roots raise no bound (`lifetime::runtime_held`).
-                Exposure::Collector => Root::Unknown(Reason::RuntimeRootContract),
                 Exposure::Unknown(reason) => Root::Unknown(reason.clone()),
             },
             Step::Stored { .. } => lifetimes.proofs[id]

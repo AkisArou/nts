@@ -5104,6 +5104,39 @@ impl Cycles {
             _ => true,
         }
     }
+
+    /// Whether a heap object of this type carries a cyclic descriptor, so the
+    /// collector may buffer it as a candidate and walk what it holds.
+    ///
+    /// The answer is the descriptor's: an object's is its layout's
+    /// [`Self::cyclic`] entry and an array's is [`Self::array`], which are the
+    /// two the backends read when they emit a descriptor. The runtime's own
+    /// containers (`Map`, `Set`, a table, a promise) are always cyclic. A
+    /// string, a template, a boxed bigint and a date hold no reference. Any
+    /// other type keeps the conservative answer: buffered.
+    ///
+    /// The memory analysis's collector roots (`memory::roots`) and the escape
+    /// analysis's buffered containers ask exactly this.
+    #[must_use]
+    pub fn buffers(&self, ty: &HirType) -> bool {
+        match ty {
+            HirType::PossiblyUndefined(payload) => self.buffers(payload),
+            HirType::Managed(ManagedType::Object(id)) => self
+                .layout_of
+                .get(id)
+                .is_none_or(|&at| self.cyclic.get(at).copied().unwrap_or(true)),
+            HirType::Managed(ManagedType::Array(element)) => {
+                element.may_hold_a_reference() && self.array(element)
+            }
+            HirType::Managed(
+                ManagedType::String
+                | ManagedType::Template
+                | ManagedType::BoxedBigInt
+                | ManagedType::Date,
+            ) => false,
+            _ => ty.may_hold_a_reference(),
+        }
+    }
 }
 
 const KEEPS_FIELD_BORROWS: &[&str] = &[
@@ -8878,7 +8911,7 @@ fn prepare_lowered(
     // Stage 2 has diagnostic readers only. Pay for it on explicit demand,
     // detaching the report before legacy placement mutates this revision.
     let mut memory = (observation != MemoryObservation::Off && options.provider != Memory::HostGc)
-        .then(|| memory::Analysis::of(&program).into_report());
+        .then(|| memory::Analysis::of(&program, options.provider).into_report());
 
     // Escape analysis before reference counting, because an object that stays
     // in the frame should not be counted at all -- and after dead-code

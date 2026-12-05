@@ -421,6 +421,7 @@ mod tests {
                 root: super::super::Root::Unknown(Reason::WorkBudget),
             },
             holders: Vec::new(),
+            collector_root: None,
         }
     }
 

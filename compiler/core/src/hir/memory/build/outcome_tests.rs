@@ -115,7 +115,7 @@ fn transfer_program_for(transfers: bool, unwind: crate::hir::EntryUnwind) -> Pro
 
 fn check_transfer(transfers: bool) {
     let program = transfer_program(transfers);
-    let analysis = memory::Analysis::of(&program);
+    let analysis = memory::Analysis::of(&program, crate::hir::Memory::ReferenceCounting);
     let report = analysis.report();
     assert!(report.failure.is_none(), "{:?}", report.failure);
     for value in [0, 1, 5] {
@@ -191,7 +191,8 @@ fn a_terminal_uncaught_throw_fences_nothing() {
     use crate::hir::EntryUnwind;
     for unwind in [EntryUnwind::Terminal, EntryUnwind::Resuming] {
         let program = transfer_program_for(true, unwind);
-        let report = memory::Analysis::of(&program).into_report();
+        let report =
+            memory::Analysis::of(&program, crate::hir::Memory::ReferenceCounting).into_report();
         assert!(report.failure.is_none(), "{:?}", report.failure);
         let fenced = report
             .sites
@@ -321,7 +322,8 @@ fn a_verified_string_loan_carrier_and_held_payload_survive_an_outcome() {
             let program = raw_loan_program(transfers, through_block_loop);
             verify::verify(&program)
                 .expect("the positive and control use verifier-licensed producers");
-            let report = memory::Analysis::of(&program).into_report();
+            let report =
+                memory::Analysis::of(&program, crate::hir::Memory::ReferenceCounting).into_report();
             assert!(report.failure.is_none(), "{:?}", report.failure);
             for value in [0, 1, 11] {
                 let site = report
@@ -387,7 +389,8 @@ fn unused_invalid_view_operands_do_not_enter_the_memory_input_domain() {
                     origin: origin(),
                 });
                 let measured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    memory::Analysis::of(&program).into_report()
+                    memory::Analysis::of(&program, crate::hir::Memory::ReferenceCounting)
+                        .into_report()
                 }));
                 let Ok(report) = measured else {
                     panics.push((entry_unwind, bad, field_view));
