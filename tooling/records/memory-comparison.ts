@@ -143,10 +143,21 @@ export function validateComparison(value:unknown,preparation:Preparation):Observ
  return value as Observation;
 }
 
-/** Variable identities (blocks, values, numbers) taken out of a witness, so
- * that one mechanism reads as one cause wherever it happens. */
-export function mechanism(witness:string):string{
- return witness.replace(/^.*?:%\d+: /,'').replace(/\bbb\d+\b/g,'bbN').replace(/%\d+/g,'%N').replace(/\b\d+\b/g,'N').replace(/; older instance retained$/,'');
+/** The kind of repetition a multiplicity witness names, part by part, with
+ * blocks and contexts taken out: whether the allocation's own context or a
+ * caller between it and its frontier repeats is kept, since a proof that
+ * instances never overlap answers the first and not the second. */
+export function mechanism(witness:string,context:string):string{
+ const whose=(key:string)=>key===context?'its context':'a caller';
+ const parts=witness.replace(/^.*?:%\d+: /,'').replace(/; older instance retained$/,'').split('; ').map(part=>{
+  let match:RegExpMatchArray|null;
+  if((match=part.match(/^producing block bb\d+ is cyclic \(or its CFG is unknown\) in (.*)$/)))return 'its producing block is cyclic';
+  if((match=part.match(/^(.*) is a recursive, reentrant or merged activation$/)))return `${whose(match[1]!)} is a recursive, reentrant or merged activation`;
+  if((match=part.match(/^(.*) is reached more than once in one activation of its caller$/)))return `${whose(match[1]!)} is reached more than once in one activation of its caller`;
+  if(/^frontier .* is not an ancestor of .*$/.test(part))return 'its frontier is not an ancestor';
+  return part.replace(/\bbb\d+\b/g,'bbN').replace(/%\d+/g,'%N');
+ });
+ return [...new Set(parts)].join('; ');
 }
 
 /** One cause: the agreement, both homes, the reason, and for repetition the
@@ -155,7 +166,7 @@ export function causeOf(row:Difference):string{
  const today=[...new Set(row.today.map(variant=>variant.home))].sort().join('+')||'none';
  const home=row.home+(row.reason?`(${row.reason.kind})`:'');
  const parts=[row.agreement,`today=${today}`,`home=${home}`];
- if(row.reason?.kind==='repeated_instances')parts.push(`repeats=${mechanism(row.witness.multiplicity.witness)}`);
+ if(row.reason?.kind==='repeated_instances')parts.push(`repeats=${mechanism(row.witness.multiplicity.witness,row.context)}`);
  if(row.today_unknown!==null)parts.push(`unobserved=${row.today_unknown.replace(/ (?:at|for|from) .*$/,'').replace(/: .*$/,'')}`);
  return parts.join(' ');
 }

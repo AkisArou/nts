@@ -37,7 +37,10 @@ test('a projection that contradicts itself or the wire is an instrument failure'
 });
 
 test('one mechanism is one cause wherever it repeats',()=>{
- assert.equal(mechanism('work:entry/work#whole:%251:%50: producing block bb12 is cyclic; older instance retained'),'producing block bbN is cyclic');
+ assert.equal(mechanism('work:entry/work#whole:%251:%50: producing block bb12 is cyclic (or its CFG is unknown) in work:entry/work#whole:%251; older instance retained','work:entry/work#whole:%251'),'its producing block is cyclic');
+ assert.equal(mechanism('root:%3: root/a:%2 is a recursive, reentrant or merged activation; root is reached more than once in one activation of its caller; older instance retained','root/a:%2'),
+  'its context is a recursive, reentrant or merged activation; a caller is reached more than once in one activation of its caller');
+ assert.equal(mechanism('growth storage, reallocated as its owner grows','root'),'growth storage, reallocated as its owner grows');
  const [conservative,,unmapped]=validateComparison(contract(),RC).comparison.differences;
  assert.equal(causeOf(conservative!),'conservative today=frame home=heap(repeated_instances) repeats=producing block bbN is cyclic');
  assert.equal(causeOf(unmapped!),'unmapped today=call-region home=heap(context_budget) unobserved=no actual compiled call');
