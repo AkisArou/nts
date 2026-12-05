@@ -86,6 +86,73 @@ test("a held change waits aside until it is retried, at the front", t => {
   assert.throws(() => q.retry(a.id), /no held change/);
 });
 
+test("a reserved ID submits once independently of another entry for the same SHA", t => {
+  const queue = new Queue(home(t)), commit = sha("a"), foreign = queue.submit(commit);
+  const id = `${commit.slice(0, 12)}-abacabad`;
+  assert.equal(queue.answerFor(id), null);
+  const owned = queue.submitOnce(commit, { id, first: true })!;
+  assert.equal(owned.id, id);
+  assert.equal(queue.submitOnce(commit, { id, first: true }), null);
+  assert.deepEqual(queue.waiting().map(entry => entry.id), [id, foreign.id]);
+  const held = queue.answer(queue.take()!, { state: "held", message: "ordinary hold" });
+  assert.deepEqual(queue.answerFor(id), held);
+  assert.equal(queue.answerFor(foreign.id), "waiting");
+  assert.equal(queue.submitOnce(commit, { id }), null);
+});
+
+test("the before-enqueue write cannot reenter the queue and a failure leaves nothing published", t => {
+  const queue = new Queue(home(t)), commit = sha("a"), id = `${commit.slice(0, 12)}-abacabad`;
+  for (const access of [() => queue.waiting(), () => new Queue(queue.home).submit(sha("b"))]) {
+    assert.throws(() => queue.submitOnce(commit, { id, beforeEnqueue: () => { access(); } }),
+      /before-enqueue callback cannot access/);
+    assert.deepEqual(queue.waiting(), []);
+  }
+  const fault = Error("controller state write failed");
+  assert.throws(() => queue.submitOnce(commit, { id, beforeEnqueue: () => { throw fault; } }), error => error === fault);
+  assert.equal(queue.answerFor(id), null);
+  assert.deepEqual(queue.waiting(), []);
+  assert.equal(new Queue(queue.home).submitOnce(commit, { id })?.id, id);
+});
+
+test("SHA observation prefers live waits and holds over terminal results from duplicates", t => {
+  const queue = new Queue(home(t)), commit = sha("a");
+  const first = queue.submit(commit);
+  const ordinary = queue.answer(queue.take()!, { state: "held", message: "ordinary hold" });
+  const second = queue.submit(commit);
+  assert.equal(queue.answerFor(commit), "waiting");
+  queue.answer(queue.take()!, { state: "held", message: "disk hold",
+    diskHold: { target: queue.home, mount: queue.home, freeBytes: 1, floorBytes: 2 } });
+  assert.equal(queue.answerFor(commit), "waiting");
+  assert.deepEqual(queue.answerFor(first.id), ordinary);
+  assert.equal(queue.withdraw(second.id), "withdrawn");
+  assert.deepEqual(queue.answerFor(commit), ordinary);
+  assert.equal(queue.answerFor(commit, { liveOnly: true, excluding: first.id }), null);
+});
+
+test("a held withdrawal requires the exact receipt and records its ownership once", t => {
+  const queue = new Queue(home(t)), entry = queue.submit(sha("a"));
+  const hold = () => queue.answer(queue.take()!, { state: "held", message: "ordinary hold" });
+  const first = hold(), stale = { id: first.id, answerNonce: first.answerNonce! };
+  queue.retry(entry.id);
+  assert.equal(queue.withdraw(entry.sha, { held: stale }), "unknown");
+  queue.take();
+  assert.equal(queue.withdraw(entry.sha, { held: stale }), "unknown");
+  assert.equal(queue.withdrawRequested(entry.id), false);
+  const current = queue.answer(queue.checking()!, { state: "held", message: "different hold" });
+  assert.equal(queue.withdraw(entry.sha, { held: stale }), "unknown");
+  const options = { held: { id: current.id, answerNonce: current.answerNonce! } };
+  assert.equal(queue.withdraw(entry.sha, options), "withdrawn");
+  const receipt = queue.result(entry.id);
+  assert.equal(receipt?.withdrawnHold, current.answerNonce);
+  assert.equal(queue.withdraw(entry.sha, options), "withdrawn");
+  assert.deepEqual(queue.result(entry.id), receipt);
+  const other = queue.submit(sha("b"));
+  const external = hold();
+  assert.equal(queue.withdraw(other.id), "withdrawn");
+  assert.equal(queue.withdraw(other.id, { held: { id: other.id, answerNonce: external.answerNonce! } }), "unknown");
+  assert.equal(queue.result(other.id)?.withdrawnHold, undefined);
+});
+
 test("queue timing survives restart and retry under the same id", t => {
   const clock = t.mock.timers;
   const time = (seconds: number) => new Date(Date.UTC(2026, 10, 27, 12, 0, seconds)).toISOString();

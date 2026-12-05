@@ -15,6 +15,7 @@ import type { Job } from "./background.ts";
 import type { Probe, ProbeVerdict, Reach } from "./culprit.ts";
 import type { MeasurementJob } from "./measure.ts";
 import type { LandingAnswer } from "./queue.ts";
+import type { HoldExpectation } from "../landing/queue.ts";
 
 export {layout,type Layout} from './layout.ts';
 
@@ -57,10 +58,14 @@ export type Culprit = {
   run: string;
   found_at: string;
   /**
-   * The revert commit submitted to the landing queue, or null when none could
-   * be made: then its fix forward is awaited on its steps (culprit.ts `aim`).
+   * The landing entry ID, or null while awaiting a fix forward. Older records
+   * carried only the revert SHA, without an entry to own.
    */
   revert: string | null;
+  revertCommit?: string;
+  reservation?: { id: string; commit: string; notice: CulpritAction["notice"] };
+  /** Green or redundant. Kept until a compatible withdrawal action drains. */
+  cleared?: true;
   reason?: string;
   /** The failures the proof found red, per step (cases, or tooling test files). */
   failures?: Record<string, string[]>;
@@ -217,7 +222,7 @@ export type ProbeMeasurement = {
 /** Published with the corresponding culprit disposition, before external effects. */
 export type CulpritAction = {
   culprit: string;
-  queue?: { kind: "submit" | "withdraw"; revert: string };
+  queue?: { kind: "submit" | "withdraw"; revert: string; commit?: string };
   notice: {
     issues: number[];
     comment: string;
@@ -225,6 +230,14 @@ export type CulpritAction = {
     inFlight?: number;
     needsTask: boolean;
   };
+};
+
+export type HeldCulpritAction = {
+  culprit: string;
+  main: string;
+  hold: HoldExpectation;
+  receipt: string;
+  next: { commit: string } | { conflict: string };
 };
 
 const STATE_VERSION = 3;
@@ -249,6 +262,8 @@ export type State = {
   searching?: { part: Part; commit: string; run: string; probes: Record<string, Probe>;
     start?: string; decision?: string; reach?: Record<string, Reach[]> };
   culpritAction?: CulpritAction;
+  /** A verified fallback can preserve this intent without interpreting it. */
+  heldCulpritAction?: HeldCulpritAction;
   /**
    * The last nightly benchmark attempt that ran, or the night that ended
    * without one, and what came of it: `measured` only when nts-bench kept a

@@ -62,6 +62,8 @@ export type Result = {
   submitted_at?: string; first_checking_at?: string | null; selected_at?: string | null;
   /** Source-owned answer identity; wall time is display data only. */
   answerNonce?:string;
+  /** The exact ordinary hold withdrawn by a controller decision. */
+  withdrawnHold?: string;
   /** The task's branch the change came from (Entry.branch); absent in answers from before it was kept. */
   task?: string | null;
   /** main before and after; `commits` are base..tip, the change as it landed. */
@@ -119,6 +121,11 @@ export type QueueEffects = {
   uuid(): string;
 };
 type Placement = { branch?: string | null; tree?: string | null; first?: boolean; by?: string; note?: string };
+export type HoldExpectation = { id: string; answerNonce: string };
+export type WithdrawOptions = { once?: boolean; held?: HoldExpectation; mayWithdraw?: () => boolean };
+export type AnswerOptions = { liveOnly?: boolean; excluding?: string };
+export const isLandingEntryId = (id: string): boolean => /^[0-9a-f]{12}-[0-9a-f]{8,32}$/.test(id);
+let publishingBeforeEnqueue = false;
 
 export const liveQueueEffects: Readonly<QueueEffects> = {
   mkdir: path => mkdirSync(path, { recursive: true }),
@@ -136,10 +143,15 @@ export class Queue {
   constructor(home: string, effects = liveQueueEffects) {
     this.effects = effects;
     this.home = home;
-    for (const dir of ["queue", "held", "results", "withdraw"]) effects.mkdir(join(home, dir));
+    for (const dir of ["queue", "held", "results", "withdraw"]) effects.mkdir(this.path(dir));
   }
-  private path(...parts: string[]) { return join(this.home, ...parts); }
+  private path(...parts: string[]) {
+    if (publishingBeforeEnqueue) throw Error("the before-enqueue callback cannot access the landing queue");
+    return join(this.home, ...parts);
+  }
   private mutate<T>(write:()=>T):T {return this.effects.mutate(this.path("queue-state"),write);}
+  /** Publish a caller's pinned decision without racing landing's main update. */
+  withPublicationLock(write: () => boolean): boolean { return this.mutate(write); }
   private record(path:string,value:unknown):void {this.effects.record(path,value,this.path("queue-state"));}
   private remove(path:string):void {this.effects.remove(path,this.path("queue-state"));}
 
@@ -148,10 +160,28 @@ export class Queue {
     return this.mutate(() => this.enqueue(sha, options));
   }
 
-  /** A caller replaying a durable decision asks for this exact commit once. */
-  submitOnce(sha: string, options: Placement): Entry | null {
+  /** A reserved entry can publish its owner's state just before it becomes runnable. */
+  submitOnce(sha: string, options: Placement & { id?: string; unlessLive?: string; beforeEnqueue?: () => undefined }): Entry | null {
     return this.mutate(() => {
       this.checkCommit(sha);
+      if (options.id !== undefined) {
+        const { id } = options;
+        if (!isLandingEntryId(id) || !id.startsWith(`${sha.slice(0, 12)}-`)) throw Error(`invalid entry ID ${id} for ${sha}`);
+        const existing = this.find(id)?.entry ?? this.result(id);
+        if (existing && existing.sha !== sha) throw Error(`entry ${id} already belongs to ${existing.sha}`);
+        if (existing) return null;
+        if (options.unlessLive && (this.liveAnswer(sha) || (options.unlessLive !== sha && this.liveAnswer(options.unlessLive))))
+          throw Error(`an attempt for ${sha} or ${options.unlessLive} is still live`);
+        if (options.beforeEnqueue) {
+          publishingBeforeEnqueue = true;
+          try {
+            if (options.beforeEnqueue() !== undefined) throw Error("the before-enqueue callback must be synchronous");
+          } finally {
+            publishingBeforeEnqueue = false;
+          }
+        }
+        return this.enqueue(sha, options, id);
+      }
       if (this.checking()?.sha === sha || this.waiting().some(entry => entry.sha === sha) ||
         this.held().some(entry => entry.sha === sha) || this.results().some(result => result.sha === sha)) return null;
       return this.enqueue(sha, options);
@@ -161,10 +191,10 @@ export class Queue {
   private checkCommit(sha: string): void {
     if (!/^[0-9a-f]{40,64}$/.test(sha)) throw new Error(`submit wants a full commit id, not ${sha}`);
   }
-  private enqueue(sha: string, options: Placement): Entry {
+  private enqueue(sha: string, options: Placement, id = `${sha.slice(0, 12)}-${this.effects.uuid().slice(0, 8)}`): Entry {
     this.checkCommit(sha);
     const first = options.first === true;
-    const entry: Entry = { version: 1, id: `${sha.slice(0, 12)}-${this.effects.uuid().slice(0, 8)}`, sha, branch: options.branch ?? null,
+    const entry: Entry = { version: 1, id, sha, branch: options.branch ?? null,
       tree: options.tree ?? null, first, submitted_at: this.effects.now(), by: options.by ?? "agent", ...(options.note ? { note: options.note } : {}) };
     this.record(this.waitingPath(entry), entry);
     return entry;
@@ -311,6 +341,7 @@ export class Queue {
     return this.mutate(()=>{
       const entry = this.effects.readJson<Entry>(this.path("held", `${id}.json`));
       if (!entry) throw new Error(`no held change ${id}`);
+      if (this.result(id)?.state === "withdrawn") throw Error(`withdrawal of ${id} is already recorded`);
       if(this.withdrawRequested(id))throw Error(`withdrawal of ${id} has not drained; its check cannot be retried`);
       if (this.checking()?.id === id) throw Error(`still checking under ${id}; its check cannot be retried`);
       const again: Entry = { ...entryOf(entry), first: true, queued_at: this.effects.now() };
@@ -343,12 +374,27 @@ export class Queue {
 
   /** Observe ownership and the answer together, including while a disk-held
    * ID returns to waiting with its old result still on disk. */
-  answerFor(sha: string): Result | "waiting" | null {
+  answerFor(asked: string, options: AnswerOptions = {}): Result | "waiting" | null {
     return this.mutate(() => {
-      const found = this.find(sha);
-      if (found && (found.where !== "held" || this.result(found.entry.id)?.diskHold)) return "waiting";
-      return this.results().filter(result => result.sha === sha).at(-1) ?? null;
+      const live = this.liveAnswer(asked, options.excluding);
+      if (live || options.liveOnly) return live;
+      if (isLandingEntryId(asked)) return this.result(asked);
+      return this.results().filter(result => result.sha === asked && result.id !== options.excluding).at(-1) ?? null;
     });
+  }
+
+  private liveAnswer(asked: string, excluding?: string): Result | "waiting" | null {
+    const matches = (entry: Entry) => entry.id !== excluding && (entry.id === asked || entry.sha === asked);
+    const checking = this.checking();
+    if ((checking && matches(checking)) || this.waiting().some(matches)) return "waiting";
+    let ordinary: Result | null = null;
+    for (const entry of this.held().filter(matches)) {
+      const result = this.result(entry.id);
+      if (result?.state !== "held") continue;
+      if (result.diskHold) return "waiting";
+      if (!ordinary || result.at >= ordinary.at) ordinary = result;
+    }
+    return ordinary;
   }
 
   /**
@@ -356,9 +402,26 @@ export class Queue {
    * checked is cancelled and answered only after its owned work drains.
    * Publication and this request share the same lock: after main advances,
    * a withdrawal is too late rather than a promise that it cannot land.
+   * A held expectation permits only that ordinary hold or replay of its receipt.
    */
-  withdraw(asked: string, options: { once?: boolean } = {}): "withdrawn" | "requested" | "too-late" | "unknown" {
+  withdraw(asked: string, options: WithdrawOptions = {}): "withdrawn" | "requested" | "too-late" | "unknown" {
     return this.mutate(()=>{
+      if (options.held) {
+        const { id, answerNonce } = options.held;
+        if (!isLandingEntryId(id)) return "unknown";
+        const prior = this.result(id);
+        if (!prior || (prior.sha !== asked && id !== asked)) return "unknown";
+        if (prior.state === "withdrawn" && prior.withdrawnHold === answerNonce) {
+          this.remove(this.path("held", `${id}.json`));
+          return "withdrawn";
+        }
+        const found = this.find(id);
+        if (found?.where !== "held" || found.entry.sha !== prior.sha || prior.state !== "held" ||
+            prior.answerNonce !== answerNonce || prior.diskHold || this.withdrawRequested(id)) return "unknown";
+        if (this.liveAnswer(prior.sha, id) || options.mayWithdraw?.() === false) return "unknown";
+        this.answer(found.entry, { state: "withdrawn", withdrawnHold: answerNonce, message: "withdrawn by the full check after a hold" });
+        return "withdrawn";
+      }
       const found = this.find(asked);
       if (!found) {
         const results = this.results().filter(e => e.id === asked || (asked.length >= 7 && e.sha.startsWith(asked)));
@@ -367,6 +430,10 @@ export class Queue {
         return "unknown";
       }
       if(found.where==='checking'&&this.checking()?.phase==='landing')return 'too-late';
+      if (found.where === "held" && this.result(found.entry.id)?.state === "withdrawn") {
+        this.remove(this.path("held", `${found.entry.id}.json`));
+        return options.once ? "withdrawn" : "unknown";
+      }
       if(found.where==='held'&&this.result(found.entry.id)?.diskHold){
         this.answer(found.entry,{state:'withdrawn',message:'withdrawn while waiting for disk: its run already drained'});return 'withdrawn';
       }
@@ -433,12 +500,12 @@ export class Queue {
    * serializes launchers without holding the queue's mutation lock across a
    * user-manager call. A contending poll leaves the attempt to its owner. */
   reconcileService(root?: string): ServiceWake | null {
+    const receiptPath = this.path("service-start.json"), lockPath = this.path("service-launch.lock");
     const running: ServiceWake = { state: "ready", message: "running" };
     try {
       if (serviceRunning(this.home)) {
         if (!this.startReceipt()?.failure) return running;
       } else if (!this.needsService()) return null;
-      const receiptPath = this.path("service-start.json"), lockPath = this.path("service-launch.lock");
       const lock = lockFileSync(lockPath, receiptPath, fileLockDeadline());
       if (!lock) return null;
       try {

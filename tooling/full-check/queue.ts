@@ -4,19 +4,21 @@
 // Submitting starts the landing service when none is draining the queue. A
 // revert the full check no longer stands behind is withdrawn. The queue's
 // answers are read back, so a records commit it refused is seen and retried.
-import { LANDING_HOME, Queue, submit, type State, type Submission } from "../landing/queue.ts";
+import { LANDING_HOME, Queue, submit, type AnswerOptions, type HoldExpectation, type State, type Submission, type WithdrawOptions } from "../landing/queue.ts";
 
-export type SubmitOptions = { first?: boolean; once?: boolean };
+export type SubmitOptions = { first?: boolean; once?: boolean; id?: string; unlessLive?: string; beforeEnqueue?: () => undefined };
+type Observation = AnswerOptions & { wake?: boolean };
 /** The landing owner's result, including publication already past withdrawal. */
 export type Withdrawal = ReturnType<Queue['withdraw']>;
 /** The landing check's answer to a commit: what came of it, when, its message, and main's tip once it landed. */
-export type LandingAnswer = { state: State; at: string; message: string; tip?: string };
+export type LandingAnswer = { state: State; at: string; message: string; tip?: string; hold?: HoldExpectation; withdrawnHold?: string };
 type Submitted = Submission | null | void;
 export type LandingQueue = {
   submit(commit: string, options: SubmitOptions): Submitted | Promise<Submitted>;
-  withdraw(commit: string, options?: { once?: boolean }): Withdrawal;
-  /** "waiting" while the commit is queued, checked or awaiting an automatic disk retry. Otherwise the latest answer, or null when unknown. */
-  answer(commit: string): LandingAnswer | "waiting" | null;
+  withdraw(commit: string, options?: WithdrawOptions): Withdrawal;
+  /** Observe an entry by ID, or use a SHA for records and legacy culprits. */
+  answer(entry: string, options?: Observation): LandingAnswer | "waiting" | null;
+  withPublicationLock?(write: () => boolean): boolean;
   /** A queued or running landing prevents new wide work, while held answers do not. */
   busy(): string | null;
   censusReverts?(): { tip: string; culprit: string }[];
@@ -32,13 +34,14 @@ export function landingQueue(where: { root?: string; home?: string } = {}): Land
     submit: (commit, options) => {
       const placement = { first: options.first === true, by: "full-check" };
       if (!options.once) return submit(commit, { ...placement, ...where });
-      const queue = new Queue(where.home ?? LANDING_HOME), entry = queue.submitOnce(commit, placement);
+      const queue = new Queue(where.home ?? LANDING_HOME), entry = queue.submitOnce(commit, { ...options, ...placement });
       return { entry, service: queue.reconcileService(where.root) };
     },
     withdraw: (commit, options) => new Queue(where.home ?? LANDING_HOME).withdraw(commit, options),
-    answer: commit => {
-      const queue = new Queue(where.home ?? LANDING_HOME), answer = answerOf(queue, commit);
-      if (answer === "waiting") queue.reconcileService(where.root);
+    withPublicationLock: write => new Queue(where.home ?? LANDING_HOME).withPublicationLock(write),
+    answer: (commit, options) => {
+      const queue = new Queue(where.home ?? LANDING_HOME), answer = answerOf(queue, commit, options);
+      if (options?.wake !== false && answer === "waiting") queue.reconcileService(where.root);
       return answer;
     },
     censusReverts: () => {
@@ -67,10 +70,12 @@ export function landingQueue(where: { root?: string; home?: string } = {}): Land
  * awaiting an automatic disk retry, its latest answer once it has one, and
  * null when it has no record of it.
  */
-export function answerOf(queue: Queue, commit: string): LandingAnswer | "waiting" | null {
-  const result = queue.answerFor(commit);
+export function answerOf(queue: Queue, commit: string, options?: AnswerOptions): LandingAnswer | "waiting" | null {
+  const result = queue.answerFor(commit, options);
   if (result === null || result === "waiting") return result;
-  return { state: result.state, at: result.at, message: result.message, ...(result.tip ? { tip: result.tip } : {}) };
+  return { state: result.state, at: result.at, message: result.message, ...(result.tip ? { tip: result.tip } : {}),
+    ...(result.state === "held" && result.answerNonce && !result.diskHold ? { hold: { id: result.id, answerNonce: result.answerNonce } } : {}),
+    ...(result.withdrawnHold ? { withdrawnHold: result.withdrawnHold } : {}) };
 }
 
 /** When the landing check landed each commit it landed: its answer's time, for every commit of the change. */

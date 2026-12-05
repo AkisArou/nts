@@ -1,77 +1,13 @@
 import { coverageText, readCoverage, type OwnBestCoverage } from "../bench/own-best-coverage.ts";
 import {pruneRawCosts,type CostRetention} from './cost-retention.ts';
 import {declaredRunRoots,readKeep} from './keep.ts';
-// The full check after landing (docs/workflow.md, "After landing: the full
-// check"): one service, run by the systemd user unit nts-full-check (unit.ts),
-// at low priority in its own trees and target under ~/.cache/nts-full-check.
-// What takes hours beside it runs in units of its own (background.ts): each
-// part's records run and the nightly benchmarks, which the controller starts
-// and adopts by name, and the hourly count, which its own timer starts.
-//
-//   node tooling/full-check/service.ts                     the loop the unit runs
-//   node tooling/full-check/service.ts --once              one cycle, then exit
-//   node tooling/full-check/service.ts --status [--json]   what it is doing, what it last did, and the task lines
-//   node tooling/full-check/service.ts --answer <id> (--issue <N> | --reason <text>)
-//                                                          acknowledge one task without waiting for a core run
-//   node tooling/full-check/service.ts --count             the hourly count once, written to its own file (the timer's command)
-//   node tooling/full-check/service.ts --record=<part> --commit=<sha> --run=<dir> --pin=<nts> --outcome=<file>
-//                                                          a records unit's work, in the records tree it runs from (recordsUnit)
-//   node tooling/full-check/service.ts --benchmarks --commit=<sha> --run=<dir> --bench=<nts-bench> --history=<dir> --outcome=<file>
-//                                                          the benchmarks unit's work, in the bench tree it runs from (benchmarksUnit)
-//   options: --nightly-at=03:00   (local time; schedule.ts)
-//
-// Each cycle does the first of these that is due:
-//   0. a part's records unit that ended, what it recorded applied on the
-//      newest main and submitted; or a records commit the landing check
-//      refused or held, its delta applied again on the newest main and
-//      submitted (seconds; followRecords); then the same for the benchmarks
-//      unit and the run record it kept (followBenchmarks). A unit still
-//      running benchmarks hold wide; core and records continue;
-//   1. benchmarks near their deadline, or after a night without a record,
-//      before another core or wide start. A submitted core probe can run
-//      beside the benchmark; a wide search finishes first. The benchmark
-//      unit queues for measurement at full-check rank.
-//   2. a due core advancing stale `verified`, before an owed wide run, once
-//      per verified until that wide starts; otherwise the wide steps on changed
-//      `verified`, after their minimum gap, when no
-//      landing is queued/running and no higher-priority memory request waits;
-//      the nightly run crosses the gap, before new benchmarks start;
-//   3. the core (every other step of all.sh) on the newest `main`, if main
-//      moved since the core's last run;
-//   4. due benchmarks on the newest `verified`: nts-bench built there, then
-//      measured in the benchmarks unit, beside core but excluding wide, once the measurement
-//      lock admits it with CPU 4 and its sibling 5 quiet. The attempt queues
-//      with --wait within the session budget. Other admission
-//      refusals retain their logs and keep them due, asked again later, until
-//      they run or the next nightly slot replaces them. One night's run is in
-//      flight at a time: a night measures once the last run landed or was
-//      given up.
-//
-// What follows a run:
-//   - green core: refs/heads/verified moves to that commit and is pushed;
-//   - red: culprit.ts finds the first red commit since that part's last green
-//     run, and the service submits `git revert` of it to the landing queue,
-//     first, and reopens the culprit's issue with a comment (revert.ts); a
-//     culprit that names no issue gets a task line for an issue instead;
-//   - green, with pending, accepted or refresh requests listed: the part's records
-//     unit records them at that commit with its pin, the part's own kinds
-//     only, in the part's records tree, while the core goes on; once it ends,
-//     their delta is applied case by case on the newest main and that records
-//     commit submitted; each cycle then follows it until the landing check
-//     lands it, applying the delta again on the newest main after a refusal,
-//     a few times at most;
-//   - a benchmark run that kept a record: main's own run-record.ts publishes
-//     it on the newest main, its results-only commit is submitted and
-//     followed as records are, and the rows full.md marks slower than their
-//     own best are a task;
-//   - held (a step that could not finish): nothing moves; it runs again when
-//     main moves, or after half an hour.
-//
-// A unit's command line (--record, --benchmarks and their values) and its
-// outcome (RecordsOutcome, MeasureOutcome) are a cross-version contract: the
-// unit runs its tree's code. The controller on main or its verified fallback
-// may start it once more or read what an earlier controller left.
+// The full-check controller owns scheduling and state. Its independent units
+// can outlive it, so their command lines and outcomes are cross-version contracts.
+// See docs/workflow.md, "After landing: the full check", for the schedule.
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { isLandingEntryId } from "../landing/queue.ts";
+import { withStateLock } from "../gate/state-file.ts";
 import {ToolingInstrumentError} from '../gate/step-result.ts';
 import {registerCommandCloser,runAsCommand} from '../differential/command-entry/main.ts';
 import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
@@ -113,7 +49,7 @@ import { ghIn, issueComment, makeRevert, reopenIssue, standDownComment, standDow
 import { issuesNamed } from "../tasks/links.ts";
 import { benchWithLock, FULL_MD, measureJob, publishAt, publishRecord, slowerRows, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
 import { DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, type Schedule } from "./schedule.ts";
-import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type State } from "./state.ts";
+import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type State } from "./state.ts";
 import { BENCH_UNIT, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
 import { acceptCounts, countApprovalFault, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
 import { COUNT_BACKENDS, absorbedCountApprovals, checkCountAcceptances, countApprovalKey, readCountAcceptancesAt, readSnapshots } from "../records/native-counts.ts";
@@ -170,6 +106,7 @@ export type Effects = {
 };
 
 const short = (sha: string) => sha.slice(0, 12);
+const culpritRef = (sha: string) => `refs/full-check/reverts/${short(sha)}`;
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 function measurementDoing(active: ActiveMeasurement): Doing {
@@ -187,6 +124,8 @@ export async function cycle(fx: Effects): Promise<Part | "records" | "benchmarks
   if (state.measurement) state.now = measurementDoing(state.measurement);
   writeState(fx.layout.state,state);
   try {
+    await followCulpritAction(fx, state);
+    await followHeldCulpritAction(fx, state);
     if (state.measurement) {
       const active = state.measurement;
       const m = measurementResult(active, fx.units, fx.now());
@@ -206,8 +145,8 @@ export async function cycle(fx: Effects): Promise<Part | "records" | "benchmarks
       const observed = finishProbe(fx, state, active.owner, active.request.steps, active.request.options, m, true);
       if (observed.verdict === "held" && searchPart && !state.searching) return searchPart;
     }
-    await followCulpritAction(fx, state);
     beforeRun(fx);
+    await reconcileCulpritReverts(fx, state);
     return await scheduleCycle(fx, state);
   } catch (error) {
     if(error instanceof WideBenchmarkWait){
@@ -530,7 +469,7 @@ async function finishPart(fx: Effects, state: State, part: Part, steps: readonly
     record.listed = { pending: listed.pending.length, accepted: listed.accepted.length,...(listed.refresh.length?{refresh:listed.refresh.length}:{}) };
     state[part].last_green = record;
     fx.log(`${part} green at ${short(commit)}; logs ${m.run}`);
-    clearCulprits(fx, state, part, commit);
+    await clearCulprits(fx, state, part, commit);
     if (part === "core") {
       const previous = fx.git.commit("refs/heads/verified");
       moveVerified(fx, state, commit);
@@ -663,6 +602,7 @@ function task(fx: Effects, state: State, line: string): void {
 
 /** The red's culprit, its revert submitted first, and the task line. */
 async function findCulprit(fx: Effects, state: State, part: Part, red: RunRecord): Promise<void> {
+  await reconcileCulpritReverts(fx, state);
   const main = fx.git.commit("refs/heads/main") ?? red.commit;
   const search = fx.measurement ? state.searching ??= { part, commit: red.commit, run: red.run, probes: {} } : undefined;
   const outcome = await searchAndRevert(fx, state, part, red, main, search ? search.reach ??= {} : {});
@@ -716,7 +656,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   const failures = readFailureIdentities(red.run, red.failed);
   // A culprit whose revert could not be made stands until it is fixed
   // forward: the steps it broke are awaited, not searched around it.
-  const standing = state.culprits.filter(c => c.part === part && c.revert === null && fx.git.isAncestor(c.commit, red.commit));
+  const standing = state.culprits.filter(c => c.part === part && c.revert === null && !c.reservation && fx.git.isAncestor(c.commit, red.commit));
   const aimed = aim(red.failed, failures, standing.map(c => ({ commit: c.commit, steps: c.steps, ...(c.failures ? { failures: c.failures } : {}) })));
   if (aimed.awaiting.length) fx.log(`awaiting the fix forward of ${aimed.awaiting.map(a => `${short(a.culprit)} on ${a.step}`).join(", ")}: not searched`);
   if (!aimed.steps.length) return { result: `awaiting the fix forward of ${[...new Set(aimed.awaiting.map(a => short(a.culprit)))].join(" ")}` };
@@ -742,10 +682,8 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   for (const [step, rows] of Object.entries(aimed.targets)) fx.log(`${step}: searching only the ${rows.length} failure(s) beyond the standing culprits' own`);
   const candidates = firstParents(fx.git, good, red.commit);
   const reverted = revertsIn(fx.git, candidates);
-  const landed = landedReverts(fx.git, red.commit, state);
-  // Every culprit found whose revert is on its way: taken out of every line
-  // it reaches, so it hides no other.
-  const pending = state.culprits.filter(c => c.revert !== null && !landed.has(c.commit)).map(c => c.commit);
+  const pending = state.culprits.filter(c => foreignRevert(fx, c) ||
+    (c.revertCommit && c.revert && fx.queue.answer(c.revert) === "waiting")).map(c => c.commit);
   fx.log(`culprit search over ${candidates.length} commit(s) since ${short(good)} for ${aimed.steps.join(", ")}${pending.length ? `, taking out the pending reverts of ${pending.map(short).join(", ")}` : ""}`);
   const toolingFiles = aimed.steps.includes("tooling") ? aimed.targets.tooling ?? failures.tooling : undefined;
   if (aimed.steps.includes("tooling")) {
@@ -849,7 +787,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       // culprit is fixed forward instead, and the search runs again with it
       // standing, so the steps it broke are awaited and the rest searched.
       const main = fx.git.commit("refs/heads/main");
-      const blocker = state.culprits.find(c => c.commit === result.culprit && c.revert !== null && !landed.has(c.commit));
+      const blocker = state.culprits.find(c => c.commit === result.culprit && c.revertCommit && c.revert && !foreignRevert(fx, c) && fx.queue.answer(c.revert) === "waiting");
       if (blocker && main) {
         const onMain = composeReverts(fx.git, main, [blocker.commit], culprit => `full check: does the revert of ${short(culprit)} apply on main\n`);
         if ("conflict" in onMain) {
@@ -925,7 +863,7 @@ function reportSelectionMiss(fx: Effects, state: State, { culprit, part, steps }
 /** Save the finding and exact revert while the proof's pin is still main. */
 function prepareRevert(fx: Effects, state: State, finding: Finding): { kind: "deferred" | "held"; reason: string } | undefined {
   if (state.culprits.some(c => c.commit === finding.culprit)) {
-    fx.log(`${short(finding.culprit)} was already found; its revert is on the way`);
+    fx.log(`${short(finding.culprit)} was already found`);
     return undefined;
   }
   const base = finding.main.through;
@@ -940,11 +878,13 @@ function prepareRevert(fx: Effects, state: State, finding: Finding): { kind: "de
     if (!main) return { kind: "held", reason: `conflict at pinned ${short(base)} (${why}). Current main is unavailable` };
     if (main !== base) return { kind: "deferred", reason: `conflict at pinned ${short(base)} (${why}). The next core checks ${short(main)}` };
   }
-  state.culprits.push({ commit: finding.culprit, part: finding.part, steps: finding.steps, run: finding.run,
-    found_at: fx.now().toISOString(), revert, ...(why === undefined ? {} : { reason: why, found_on: base }),
-    ...(finding.failures ? { failures: finding.failures } : {}) });
-  state.culpritAction = { culprit: finding.culprit, ...(revert ? { queue: { kind: "submit", revert } } : {}),
-    notice: culpritNotice(fx, finding.culprit, issueComment(finding, revert, why), taskLine(finding, revert, why)) };
+  const culprit: Culprit = { commit: finding.culprit, part: finding.part, steps: finding.steps, run: finding.run,
+    found_at: fx.now().toISOString(), revert: null, ...(why === undefined ? {} : { reason: why, found_on: base }),
+    ...(finding.failures ? { failures: finding.failures } : {}) };
+  state.culprits.push(culprit);
+  const notice = culpritNotice(fx, finding.culprit, issueComment(finding, revert, why), taskLine(finding, revert, why));
+  if (revert) reserveCulpritRevert(culprit, revert, notice);
+  else state.culpritAction = { culprit: finding.culprit, notice };
   return undefined;
 }
 
@@ -953,39 +893,212 @@ function culpritNotice(fx: Effects, culprit: string, comment: string, task: stri
   return { issues, comment, task, needsTask: issues.length === 0 };
 }
 
-/**
- * A culprit whose queued revert stopped applying on main: the revert is
- * withdrawn and the culprit stands, awaiting its fix forward (rule of
- * prepareRevert's conflict), and its issue is told once.
- */
-async function standDown(fx: Effects, state: State, culprit: Culprit, main: string, why: string): Promise<void> {
-  const revert = culprit.revert!;
-  const told: StandDown = { part: culprit.part, culprit: culprit.commit, subject: fx.git.subject(culprit.commit), steps: culprit.steps, revert, main, why };
-  state.culpritAction = { culprit: culprit.commit, queue: { kind: "withdraw", revert },
-    notice: culpritNotice(fx, culprit.commit, standDownComment(told), standDownLine(told)) };
-  culprit.revert = null; culprit.reason = why; culprit.found_on = main;
+function reserveCulpritRevert(culprit: Culprit, commit: string, notice: CulpritAction["notice"]): void {
+  culprit.revert = null;
+  culprit.reservation = { id: `${short(commit)}-${randomUUID().replaceAll("-", "")}`, commit, notice };
+  delete culprit.reason;
+}
+
+function previousRevertMessage(fx: Effects, culprit: Culprit, revert: string): string {
+  const prior = fx.git.try(["log", "-1", "--format=%B", revert]);
+  return prior.status === 0 ? prior.stdout.trim() : [
+    `Revert "${fx.git.subject(culprit.commit)}"`, "", `This reverts commit ${culprit.commit}.`, "",
+    `Full-check-step: ${culprit.steps.join(" ")}`, `Full-check-run: ${culprit.run}`,
+  ].join("\n");
+}
+
+function composeReplacement(fx: Effects, main: string, culprit: Culprit, revert: string, prior: string) {
+  return composeReverts(fx.git, main, [culprit.commit],
+    () => `${prior.replace(REPLACES_REVERT, "").trimEnd()}\nFull-check-replaces-revert: ${revert}\n`);
+}
+
+const REPLACES_REVERT = /^Full-check-replaces-revert: [0-9a-f]{40,64}$/m;
+
+function culpritOnMain(git: Git, commit: string, main: string): "absent" | "reverted" | "present" {
+  if (!git.isAncestor(commit, main)) return "absent";
+  const messages = git.run(["log", "--first-parent", "--format=%B", "--fixed-strings",
+    "--grep", `This reverts commit ${commit}.`, `${commit}..${main}`]);
+  return revertedBy(messages).includes(commit) ? "reverted" : "present";
+}
+
+function foreignRevert(fx: Effects, culprit: Culprit): boolean {
+  const original = culprit.revertCommit ?? (culprit.reservation ? undefined : culprit.revert);
+  const replacement = culprit.reservation?.commit;
+  const excluding = culprit.reservation?.id ?? (culprit.revertCommit ? culprit.revert : undefined);
+  const live = (sha?: string | null) => !!sha &&
+    fx.queue.answer(sha, { liveOnly: true, wake: false, ...(excluding ? { excluding } : {}) }) !== null;
+  return live(original) || (replacement !== original && live(replacement));
+}
+
+function publishCulpritDecision(fx: Effects, culprit: Culprit, main: string, write: () => void): boolean {
+  const settle = () => {
+    if (foreignRevert(fx, culprit) || fx.git.commit("refs/heads/main") !== main) return false;
+    write();
+    return true;
+  };
+  return fx.queue.withPublicationLock ? fx.queue.withPublicationLock(settle) : settle();
+}
+
+async function reconcileCulpritReverts(fx: Effects, state: State): Promise<void> {
+  if (state.heldCulpritAction) return;
+  for (const culprit of state.culprits) {
+    const main = fx.git.commit("refs/heads/main");
+    if (!main) return;
+    const { commit, revert, revertCommit } = culprit;
+    if (culprit.reservation) continue;
+    if (culprit.cleared) {
+      await clearCulprit(fx, state, culprit, main, culprit.reason!);
+      continue;
+    }
+    const answer = revert ? fx.queue.answer(revert, { wake: !!revertCommit }) : null;
+    const onMain = culpritOnMain(fx.git, commit, main);
+    if (onMain !== "present" || (answer && answer !== "waiting" && answer.state === "landed")) {
+      await clearCulprit(fx, state, culprit, main, `${short(commit)} ${onMain === "absent" ? "is no longer on main" : "was reverted on main"}`);
+      continue;
+    }
+    if (!revert || foreignRevert(fx, culprit)) continue;
+    const label = `revert ${revertCommit ?? revert}`;
+    const receipt = answer === "waiting" ? `${label} is waiting` : answer
+      ? `${label} was ${answer.state} at ${answer.at} (${answer.message})` : `${label} is absent from the landing queue`;
+    if (!revertCommit) {
+      await standDown(fx, state, culprit, main, `${receipt}. The legacy record has no owned landing entry`, "terminal");
+      continue;
+    }
+    if (answer === "waiting") continue;
+    if (answer?.state !== "held") {
+      await standDown(fx, state, culprit, main, receipt, "terminal");
+      continue;
+    }
+    const prior = previousRevertMessage(fx, culprit, revertCommit);
+    if (!answer.hold || (REPLACES_REVERT.test(prior) && fx.git.commit(`${revertCommit}^1`) === main &&
+        fx.now().getTime() - Date.parse(answer.at) < HELD_RETRY_MS)) {
+      if (culprit.reason !== receipt) {
+        culprit.reason = receipt;
+        writeState(fx.layout.state, state);
+      }
+      continue;
+    }
+    const next = composeReplacement(fx, main, culprit, revertCommit, prior);
+    if (fx.git.commit("refs/heads/main") !== main) return;
+    state.heldCulpritAction = { culprit: commit, main, hold: answer.hold, receipt, next };
+    writeState(fx.layout.state, state);
+    await followHeldCulpritAction(fx, state);
+    if (state.heldCulpritAction) return;
+  }
+}
+
+/** Only this entry's owned withdrawal receipt authorizes a replacement. */
+async function followHeldCulpritAction(fx: Effects, state: State): Promise<void> {
+  const action = state.heldCulpritAction;
+  if (!action) return;
+  const { main, hold } = action;
+  const culprit = state.culprits.find(c => c.commit === action.culprit && c.revert === hold.id);
+  const tip = fx.git.commit("refs/heads/main");
+  if (!tip) return;
+  const current = culprit && culpritOnMain(fx.git, culprit.commit, tip) === "present";
+  const owned = (answer: ReturnType<LandingQueue["answer"]>) =>
+    answer && answer !== "waiting" && answer.state === "withdrawn" && answer.withdrawnHold === hold.answerNonce;
+  if (owned(fx.queue.answer(hold.id)) || (current && tip === main))
+    fx.queue.withdraw(hold.id, { held: hold, mayWithdraw: () => fx.git.commit("refs/heads/main") === main });
+  if (culprit?.revertCommit && current && owned(fx.queue.answer(hold.id))) {
+    if (foreignRevert(fx, culprit)) return;
+    const revert = culprit.revertCommit;
+    const next = tip === main ? action.next : composeReplacement(fx, tip, culprit, revert, previousRevertMessage(fx, culprit, revert));
+    if (fx.git.commit("refs/heads/main") !== tip) return;
+    if ("conflict" in next) {
+      await standDown(fx, state, culprit, tip, next.conflict, "withdrawn");
+      return;
+    }
+    const retry = `The full check queued revert ${next.commit} of ${culprit.commit} on main ${short(tip)} after ${action.receipt}.`;
+    const notice = culpritNotice(fx, culprit.commit, retry, `- ${retry}`);
+    if (publishCulpritDecision(fx, culprit, tip, () => {
+      reserveCulpritRevert(culprit, next.commit, notice);
+      delete state.heldCulpritAction;
+      writeState(fx.layout.state, state);
+    })) await followCulpritAction(fx, state);
+    return;
+  }
+  delete state.heldCulpritAction;
   writeState(fx.layout.state, state);
+}
+
+/** Await a fix forward after a conflict or a terminal queue answer. */
+async function standDown(fx: Effects, state: State, culprit: Culprit, main: string, why: string, disposition: "withdraw" | "withdrawn" | "terminal" = "withdraw"): Promise<void> {
+  const entry = culprit.revert!, revert = culprit.revertCommit ?? entry;
+  const told: StandDown = { part: culprit.part, culprit: culprit.commit, subject: fx.git.subject(culprit.commit), steps: culprit.steps, revert, main, why };
+  const forward = `Fix ${culprit.commit} forward because its ${why}. The full check awaits a fix for ${culprit.steps.join(", ")}.`;
+  const notice = culpritNotice(fx, culprit.commit, disposition === "terminal" ? forward : standDownComment(told),
+    disposition === "terminal" ? `- ${forward}` : standDownLine(told));
+  const publish = () => {
+    if (disposition === "withdrawn") delete state.heldCulpritAction;
+    state.culpritAction = { culprit: culprit.commit, notice,
+      ...(disposition === "withdraw" ? { queue: { kind: "withdraw", revert: entry, commit: revert } } : {}) };
+    culprit.revert = null;
+    delete culprit.revertCommit;
+    culprit.reason = why;
+    culprit.found_on = main;
+    writeState(fx.layout.state, state);
+  };
+  if (!publishCulpritDecision(fx, culprit, main, publish)) return;
   await followCulpritAction(fx, state);
 }
 
-/** Replay the exact landing action. Claim each public notification before sending it. */
+/** Replay a submission by its reserved ID, then claim the notice. */
 async function followCulpritAction(fx: Effects, state: State): Promise<void> {
+  const reserved = state.culpritAction ? undefined : state.culprits.find(c => c.reservation);
+  if (reserved?.reservation) {
+    const { id, commit: sha, notice } = reserved.reservation;
+    if (!fx.queue.answer(id)) {
+      const main = fx.git.commit("refs/heads/main");
+      if (!main) throw Error("cannot submit a culprit revert without current main");
+      const onMain = culpritOnMain(fx.git, reserved.commit, main);
+      if (onMain !== "present") {
+        await clearCulprit(fx, state, reserved, main, `${short(reserved.commit)} ${onMain === "absent" ? "is no longer on main" : "was reverted on main"}`);
+        return;
+      }
+      if (foreignRevert(fx, reserved)) return;
+      const ref = culpritRef(reserved.commit);
+      if (fx.git.commit(ref) !== sha) fx.git.run(["update-ref", ref, sha]);
+      // Take the controller-state lock before synchronous enqueue. The callback
+      // reuses it and performs only the durable write under the queue lock.
+      const submitted = await withStateLock(fx.layout.state, () => submitTo(fx.queue, sha, {
+        first: true, once: true, id, unlessLive: reserved.revertCommit ?? sha,
+        beforeEnqueue: () => {
+          reserved.revert = id;
+          writeState(fx.layout.state, state);
+        },
+      }));
+      if (!submitted.submitted) {
+        if (foreignRevert(fx, reserved)) return;
+        throw Error(submitted.line);
+      }
+      fx.log(`revert ${short(sha)} of ${short(reserved.commit)}: ${submitted.line}`);
+    }
+    reserved.revert = id;
+    reserved.revertCommit = sha;
+    delete reserved.reservation;
+    state.culpritAction = { culprit: reserved.commit, notice };
+    writeState(fx.layout.state, state);
+  }
   const action = state.culpritAction;
   if (!action) return;
   const culprit = state.culprits.find(c => c.commit === action.culprit);
   if (!culprit) throw Error(`pending action has no culprit ${action.culprit}`);
   if (action.queue) {
-    const { kind, revert } = action.queue, ref = `refs/full-check/reverts/${short(culprit.commit)}`;
-    if (kind === "submit") {
-      if (fx.git.commit(ref) !== revert) fx.git.run(["update-ref", ref, revert]);
-      const submitted = await submitTo(fx.queue, revert, { first: true, once: true });
-      if (!submitted.submitted) culprit.reason = submitted.line;
-      fx.log(`revert ${short(revert)} of ${short(culprit.commit)}: ${submitted.line}`);
-    } else {
-      const withdrawn = fx.queue.withdraw(revert, { once: true });
-      if (fx.git.commit(ref) === revert) fx.git.run(["update-ref", "-d", ref, revert]);
-      fx.log(`the revert ${short(revert)} of ${short(culprit.commit)} no longer applies on main ${short(culprit.found_on!)}: ${culprit.reason}; withdrawal ${withdrawn}, and ${short(culprit.commit)} awaits a fix forward`);
+    const { kind, revert: entry, commit } = action.queue;
+    // Legacy journals have no entry to mutate.
+    if (kind !== "withdraw" || !isLandingEntryId(entry)) {
+      delete state.culpritAction;
+      writeState(fx.layout.state, state);
+      return;
     }
+    const withdrawn = fx.queue.withdraw(entry, { once: true });
+    const ref = culpritRef(action.culprit);
+    if (commit && fx.git.commit(ref) === commit) fx.git.run(["update-ref", "-d", ref, commit]);
+    fx.log(culprit.cleared
+      ? `${action.notice.comment}${withdrawn === "unknown" || withdrawn === "too-late" ? "" :
+        `; its revert ${short(entry)} is ${withdrawn === "withdrawn" ? "withdrawn" : "withdrawn when its check ends"}`}`
+      : `the revert ${short(entry)} of ${short(culprit.commit)} no longer applies on main ${short(culprit.found_on!)}: ${culprit.reason}; withdrawal ${withdrawn}, and ${short(culprit.commit)} awaits a fix forward`);
     delete action.queue;
     writeState(fx.layout.state, state);
   }
@@ -1007,6 +1120,7 @@ async function followCulpritAction(fx: Effects, state: State): Promise<void> {
     fx.log(outcome.line);
   }
   if (notice.needsTask) task(fx, state, notice.task);
+  if (culprit.cleared) state.culprits = state.culprits.filter(c => c !== culprit);
   delete state.culpritAction;
   writeState(fx.layout.state, state);
 }
@@ -1388,17 +1502,6 @@ function finishProbe(fx: Effects, state: State, owner: ProbeOwner, present: read
     writeState(fx.layout.state, state);
   }
   return result;
-}
-
-/** Culprits whose revert is on `tip`'s first-parent history since the culprit. */
-function landedReverts(git: Git, tip: string, state: State): Set<string> {
-  const landed = new Set<string>();
-  for (const culprit of new Set(state.culprits.map(c => c.commit))) {
-    if (!git.isAncestor(culprit, tip)) continue;
-    const messages = git.run(["log", "--first-parent", "--format=%B", `${culprit}..${tip}`]);
-    if (revertedBy(messages).includes(culprit)) landed.add(culprit);
-  }
-  return landed;
 }
 
 /** How many times one run's delta is applied on main and submitted: the first time, and again after refusals. */
@@ -2273,11 +2376,11 @@ export function recordingPins(state: State): string[] {
  * main holds it -- the landing check rebases a commit, so it is found by its
  * subject after its parent -- or after a week, when the queue let it go.
  */
-function dropLandedRefs(fx: Effects, main: string, now: number, retained?: string): void {
+function dropLandedRefs(fx: Effects, main: string, now: number, retained: ReadonlySet<string>): void {
   const refs = fx.git.run(["for-each-ref", "--format=%(refname) %(objectname) %(committerdate:unix)", "refs/full-check/"]).split("\n").filter(Boolean);
   for (const line of refs) {
     const [ref, sha, when] = line.split(" ") as [string, string, string];
-    if (ref === retained) continue;
+    if (retained.has(ref)) continue;
     const parent = fx.git.commit(`${sha}^`);
     const landed = !!parent && fx.git.isAncestor(parent, main)
       && fx.git.run(["log", "--first-parent", "--format=%s", `${parent}..${main}`]).split("\n").includes(fx.git.subject(sha));
@@ -2288,23 +2391,28 @@ function dropLandedRefs(fx: Effects, main: string, now: number, retained?: strin
   }
 }
 
-/**
- * A culprit its own part is green after is no culprit: the steps it broke
- * pass with it in. It is in no later search, and its revert, if it still
- * waits to land, is withdrawn at once, since landing it would take out a
- * commit this run just showed is good. The other part's runs do not keep it:
- * a part that never goes green (the wide steps had no green run on
- * 2026-11-08) held a false culprit, and its revert in the queue, overnight. If
- * the commit breaks the other part's steps too, that part's own search finds it.
- */
-function clearCulprits(fx: Effects, state: State, part: Part, green: string): void {
-  state.culprits = state.culprits.filter(culprit => {
-    if (culprit.part !== part || !fx.git.isAncestor(culprit.commit, green)) return true;
-    const withdrawn = culprit.revert ? fx.queue.withdraw(culprit.revert) : "unknown";
-    fx.log(`${short(culprit.commit)} is no culprit: ${culprit.part} was green after it at ${short(green)}${
-      withdrawn === "unknown" ? "" : `; its revert ${short(culprit.revert!)} is ${withdrawn === "withdrawn" ? "withdrawn" : "withdrawn when its check ends"}`}`);
-    return false;
-  });
+/** Keep a non-pending culprit until a v3-compatible withdrawal finishes. */
+async function clearCulprit(fx: Effects, state: State, culprit: Culprit, at: string, reason: string): Promise<void> {
+  const { revert, revertCommit } = culprit;
+  if (!revert || !revertCommit) {
+    state.culprits = state.culprits.filter(c => c !== culprit);
+    writeState(fx.layout.state, state);
+    fx.log(reason);
+    return;
+  }
+  Object.assign(culprit, { cleared: true, steps: [], revert: null, found_on: at, reason });
+  delete culprit.reservation;
+  state.culpritAction = { culprit: culprit.commit, queue: { kind: "withdraw", revert, commit: revertCommit },
+    notice: { issues: [], comment: reason, task: "", needsTask: false } };
+  writeState(fx.layout.state, state);
+  await followCulpritAction(fx, state);
+}
+
+async function clearCulprits(fx: Effects, state: State, part: Part, green: string): Promise<void> {
+  for (const culprit of state.culprits) {
+    if (culprit.part === part && fx.git.isAncestor(culprit.commit, green))
+      await clearCulprit(fx, state, culprit, green, `${short(culprit.commit)} is no culprit: ${part} was green after it at ${short(green)}`);
+  }
 }
 
 /** Retain the probe cache, drop landed refs and push verified. The hourly sweep owns the run folders. */
@@ -2317,7 +2425,9 @@ function housekeeping(fx: Effects, state: State): void {
   const bench = state.bench_publication;
   if (bench?.settled) releaseBenchmarkRef(fx, bench);
   if (main) {
-    dropLandedRefs(fx, main, now, bench && !bench.settled ? benchmarkRef(bench) : undefined);
+    const retained = new Set(state.culprits.filter(c => c.revert).map(c => culpritRef(c.commit)));
+    if (bench && !bench.settled) retained.add(benchmarkRef(bench));
+    dropLandedRefs(fx, main, now, retained);
   }
   pushVerified(fx, state);
   writeState(fx.layout.state, state);
@@ -2682,7 +2792,7 @@ export function statusText(s: FullCheckStatus): string {
       ? `verified ${short(s.verified.commit)}: ${s.behind.commits} commit(s) behind main${s.behind.delay_s === null ? "" : `, the oldest landed ${minutes(s.behind.delay_s)} ago`}`
       : "verified: none yet",
     `verified pushed: ${s.verified.pushed ? short(s.verified.pushed) : "never"}`,
-    `culprits: ${s.culprits.map(c => `${short(c.commit)} (${c.steps.join(", ")}) revert ${c.revert ? short(c.revert) : "none"}${c.reason ? ` -- ${c.reason}` : ""}`).join("; ") || "none"}`,
+    `culprits: ${s.culprits.map(c => `${short(c.commit)} (${c.steps.join(", ")}) revert ${c.revertCommit || c.revert ? short(c.revertCommit ?? c.revert!) : "none"}${c.reason ? ` -- ${c.reason}` : ""}`).join("; ") || "none"}`,
     `records: core ${records(s.core.records)}`,
     `         wide ${records(s.wide.records)}`,
     `benchmarks: ${s.benchmarks.last ? `${short(s.benchmarks.last.commit)} at ${s.benchmarks.last.at}: ${s.benchmarks.last.outcome ? `${s.benchmarks.last.outcome}: ` : ""}${s.benchmarks.last.result}${budgetText(s.benchmarks.last.budget)}; ${s.benchmarks.last.run}` : "none"}`

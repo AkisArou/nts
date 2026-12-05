@@ -18,7 +18,7 @@ import { FULL_MD, RUNS, type Bench, type BenchAttempt, type Publisher } from "./
 import { Git } from "./git.ts";
 import { FULL_CHECK_RANK, readFailureIdentities, TOOLING_RAW_LOG, verdictOf, type Gate, type Measurement, type StepResult } from "./measure.ts";
 import type { Priority } from "../gate/ranks.ts";
-import type { LandingAnswer } from "./queue.ts";
+import type { LandingAnswer, LandingQueue, SubmitOptions } from "./queue.ts";
 import type { Applier, Recorder } from "./records.ts";
 import { layout, type Layout } from "./state.ts";
 import { COUNT_BACKENDS, writeSnapshots } from "../records/native-counts.ts";
@@ -187,29 +187,37 @@ export type StubQueue = {
   submitted: { commit: string; first: boolean }[]; withdrawn: string[];
   /** The landing check's answers, by commit, as a test gives them; a submitted commit with none waits. */
   answers: Map<string, LandingAnswer>;
-  submit(commit: string, options?: { first?: boolean; once?: boolean }): void | null;
+  submit(commit: string, options?: SubmitOptions): void | null;
   withdraw(commit: string): "withdrawn" | "unknown";
-  answer(commit: string): LandingAnswer | "waiting" | null;
+  answer(commit: string, options?: Parameters<LandingQueue["answer"]>[1]): LandingAnswer | "waiting" | null;
   busy(): string | null;
 };
 
 /** A landing queue that records what it was given and what was withdrawn from it, and answers as a test says. */
 export function stubQueue(): StubQueue {
   const submitted: { commit: string; first: boolean }[] = [], withdrawn: string[] = [], answers = new Map<string, LandingAnswer>();
+  const entries = new Map<string, string>();
   return {
     submitted, withdrawn, answers,
     busy: () => submitted.some(entry => !withdrawn.includes(entry.commit) && !answers.has(entry.commit)) ? "a fixture landing is queued" : null,
     submit(commit, options) {
-      if (options?.once && submitted.some(entry => entry.commit === commit)) return null;
+      if (options?.id ? entries.has(options.id) : options?.once && submitted.some(entry => entry.commit === commit)) return null;
+      options?.beforeEnqueue?.();
+      if (options?.id) entries.set(options.id, commit);
       submitted.push({ commit, first: options?.first === true });
       return undefined;
     },
-    withdraw(commit) {
+    withdraw(asked) {
+      const commit = entries.get(asked) ?? asked;
       if (!submitted.some(entry => entry.commit === commit) || withdrawn.includes(commit)) return "unknown";
       withdrawn.push(commit); return "withdrawn";
     },
-    answer(commit) {
-      if (answers.has(commit)) return answers.get(commit)!;
+    answer(asked, options) {
+      const commit = entries.get(asked) ?? asked;
+      if (options?.excluding && entries.get(options.excluding) === commit &&
+          ![...entries].some(([id, sha]) => id !== options.excluding && sha === commit)) return null;
+      const answer = answers.get(commit);
+      if (answer) return options?.liveOnly && answer.state !== "held" ? null : answer;
       return submitted.some(entry => entry.commit === commit) && !withdrawn.includes(commit) ? "waiting" : null;
     },
   };
