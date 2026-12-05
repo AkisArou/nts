@@ -225,9 +225,10 @@ impl FuncBuilder<'_> {
     /// the class binding. Its readiness check cannot vanish with that object.
     pub(super) fn check_class_binding(&mut self, at: NodeId) -> Result<(), Diagnostic> {
         let at = self.through_assertions(at);
+        let bracket_class = self.bracket_class_reference(at);
         if self.ambient_member_kind(at).is_some()
             || self.computed_namespace_callee(at)
-            || self.bracket_class_receiver(at).is_some()
+            || bracket_class.is_some()
         {
             let chain: Vec<_> = self.value_receiver_chain(at).collect();
             let receiver = chain.last().copied().unwrap_or(at);
@@ -239,6 +240,11 @@ impl FuncBuilder<'_> {
                     self.unsupported(at, super::construction::UNSUPPORTED_AMBIENT_STATIC)
                 })?;
                 self.read_constructor_binding(receiver, &reference)?;
+            } else if let Some((_, reference)) = bracket_class {
+                let object = self
+                    .member_reference(at)
+                    .map_or(receiver, |member| member.receiver);
+                self.read_constructor_binding(object, &reference)?;
             } else if let Some(reference) = self.referenced_value(receiver) {
                 self.read_constructor_binding(receiver, &reference)?;
             }

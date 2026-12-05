@@ -468,7 +468,7 @@ impl FuncBuilder<'_> {
             let access = self.through_assertions(callee_node);
             if self.computed_member_key(access).is_some()
                 && self.ambient_member_kind(access).is_none()
-                && self.bracket_class_receiver(access).is_none()
+                && self.bracket_class_reference(access).is_none()
             {
                 return Err(self.unsupported(
                     access,

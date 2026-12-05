@@ -169,17 +169,15 @@ impl FuncBuilder<'_> {
         if !self.ambient_in_member_key(access) {
             return None;
         }
-        self.bracket_class_receiver(access)
+        self.bracket_class_reference(access).map(|(class, _)| class)
     }
 
-    pub(super) fn bracket_class_receiver(&self, access: NodeId) -> Option<NodeId> {
+    pub(super) fn bracket_class_reference(
+        &self,
+        access: NodeId,
+    ) -> Option<(NodeId, ReferencedValue)> {
         self.computed_member_key(access)?;
-        let receiver = *self.children(access).first()?;
-        let reference = self.referenced_value(receiver)?;
-        let declaration = self.referenced_declaration(reference.symbol)?;
-        self.kind_of(declaration)
-            .is_some_and(declares_a_class)
-            .then_some(declaration)
+        self.static_class_reference(self.member_reference(access)?.receiver)
     }
 
     fn checked_member_symbol(&self, access: NodeId) -> Option<SymbolId> {
@@ -341,7 +339,23 @@ impl FuncBuilder<'_> {
         access: NodeId,
         target: SymbolId,
     ) -> Option<ReferencedValue> {
-        let receiver = self.through_assertions(*self.children(access).first()?);
+        let receiver = self.member_reference(access)?.receiver;
+        let (class, reference) = self.static_class_reference(receiver)?;
+        if self.kind_of(class) == Some(syntax::CLASS_DECLARATION)
+            && self
+                .name_node(class)
+                .is_some_and(|name| super::reassigned_anywhere(self, name))
+        {
+            return None;
+        }
+        self.class_supplies_static_member(class, access, target)?;
+        Some(reference)
+    }
+
+    /// Find a class through a binding or namespace export, preserving the
+    /// alias bindings that the static access must check for initialization.
+    fn static_class_reference(&self, receiver: NodeId) -> Option<(NodeId, ReferencedValue)> {
+        let receiver = self.through_assertions(receiver);
         let start = self
             .reference_start(receiver)
             .or_else(|| self.namespace_export_symbol(receiver))?;
@@ -350,15 +364,7 @@ impl FuncBuilder<'_> {
             if let Some(class) = self.referenced_declaration(reference.symbol)
                 && self.kind_of(class).is_some_and(declares_a_class)
             {
-                if self.kind_of(class) == Some(syntax::CLASS_DECLARATION)
-                    && self
-                        .name_node(class)
-                        .is_some_and(|name| super::reassigned_anywhere(self, name))
-                {
-                    return None;
-                }
-                self.class_supplies_static_member(class, access, target)?;
-                return Some(reference);
+                return Some((class, reference));
             }
             let [declaration] = self.snapshot.symbols[reference.symbol.0 as usize]
                 .declarations
