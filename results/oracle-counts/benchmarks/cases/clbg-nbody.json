@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "fixture": "benchmarks/cases/clbg-nbody",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "benchmarks/cases/clbg-nbody/case.ts",
+      "signature": "61f4d06377d1bc66685d5bd458a263653b14ff968dbe7823a9f75b9c838e150c",
+      "keys": {
+        "c": "9c7464ebff55e6488e0704478eea4f88",
+        "jvm": "ebb7353b09d48ce96062428e535b4f88",
+        "llvm": "877ed050bc8de4bf6ea155361d5cb148"
+      },
+      "cases_sha256": "9fea6373c1732efdc936bb39ef4a86e567340d135790c3239b013ccf9042981b",
+      "driver_sha256": "c21feed9bdc99fea8503c9b8b795d702cf0bc465fffef35f0d2ee4674ef0ac36",
+      "input_domain": {
+        "identity": "08eefa0e87f6a492063b105f89f58152",
+        "declaration": {
+          "version": 1,
+          "functions": {
+            "render": {
+              "n": {
+                "reason": "Bound the number of integration steps and include the published output at 1000 steps.",
+                "min": 0,
+                "max": 4096,
+                "integer": true,
+                "allowNaN": false
+              }
+            },
+            "work": {
+              "n": {
+                "reason": "Use the same integration step range as render.",
+                "min": 0,
+                "max": 4096,
+                "integer": true,
+                "allowNaN": false
+              }
+            }
+          }
+        }
+      },
+      "populations": {
+        "render": {
+          "count": 12,
+          "cases_sha256": "708f025043d1f5f8fe6163b4b89f9dc3d624e9322e79725233618271afe9b07a"
+        },
+        "work": {
+          "count": 12,
+          "cases_sha256": "bfa59d4e44d35b7f85b2810558174f133070deaaa06a552d61cdb93005247b1c"
+        }
+      },
+      "complete": true,
+      "count": 24
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-literal-member-calling-a-reading-recursive-pair",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-literal-member-calling-a-reading-recursive-pair/src/main.ts",
+      "signature": "db20eeb088d8dbe5159c04aec584c9d8ec112f576d45f59905274e6406a240d2",
+      "keys": {
+        "c": "f2e530805918800037b1631281704875",
+        "jvm": "9453f87685813ae2805d7a952e5f62f4",
+        "llvm": "72c7dd15e7fc34434c628d3791d99a14"
+      },
+      "cases_sha256": "d410419c84bebde44a85085cc04d5f56cec911c618cf1651438a18f67260fd8a",
+      "driver_sha256": "676b83c631b26d646fdb9f902922e7d55586bb5420f86663f228443efaafd9c1",
+      "populations": {
+        "readAfterMateRead": {
+          "count": 29,
+          "cases_sha256": "d410419c84bebde44a85085cc04d5f56cec911c618cf1651438a18f67260fd8a"
+        }
+      },
+      "complete": true,
+      "count": 29
+    }
+  ]
+}

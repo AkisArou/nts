@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-class-keeps-two-interface-next-descriptors",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-class-keeps-two-interface-next-descriptors/src/main.ts",
+      "signature": "45adec680abec18cdd8ad7802768261cb3532350bd4c6090fda2e9b82f991e87",
+      "keys": {
+        "c": "2c4e1dc3833280646e7ae76512308317",
+        "jvm": "904f48a6be667a8d46d767579d0d3b76",
+        "llvm": "46741be404e6db5a57170fb598378253"
+      },
+      "cases_sha256": "34c6761a2832f01757c608b0254c167287dcce2019303926769ffe5fc5801db3",
+      "driver_sha256": "bfebe151f79cd0628aeda20944d05886965dde0712dc6b943bfd9baa848173b2",
+      "populations": {
+        "throughBoth": {
+          "count": 29,
+          "cases_sha256": "34c6761a2832f01757c608b0254c167287dcce2019303926769ffe5fc5801db3"
+        }
+      },
+      "complete": true,
+      "count": 29
+    }
+  ]
+}

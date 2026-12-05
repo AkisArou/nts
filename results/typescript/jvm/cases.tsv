@@ -556,7 +556,7 @@ tests/typescript/async-iteration-routes-controls/generators-generic-number-strin
 tests/typescript/async-iteration-routes-controls/generators-independent-function-tuple-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4009","where":"none"}]}
 tests/typescript/async-iteration-routes-controls/generators-independent-instance-methods-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4009","where":"none"}]}
 tests/typescript/async-iteration-routes-controls/generators-instance-this-private-live-control.ts	{"kind":"pass"}
-tests/typescript/async-iteration-routes-controls/generators-interface-two-implementations-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4009","where":"none"}]}
+tests/typescript/async-iteration-routes-controls/generators-interface-two-implementations-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS4009","where":"none"}]}
 tests/typescript/async-iteration-routes-controls/generators-lazy-function-variable-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4009","where":"none"}]}
 tests/typescript/async-iteration-routes-controls/generators-lazy-private-field-read-control.ts	{"kind":"pass"}
 tests/typescript/async-iteration-routes-controls/generators-loop-await-backpressure-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS4009","where":"none"}]}
@@ -1583,6 +1583,8 @@ tests/typescript/call-routes/shape-optional-field.ts	{"kind":"pass"}
 tests/typescript/call-routes/shape-optional-map.ts	{"kind":"pass"}
 tests/typescript/call-routes/shape-optional-omitted-variable.ts	{"kind":"invalid-hir","validator":"CallArgumentCount { func: \"module#init\", callee: \"target@raises\", expected: 2, found: 1 }"}
 tests/typescript/call-routes/shape-optional-variable.ts	{"kind":"pass"}
+tests/typescript/call-routes/shape-rest-array.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.NullPointerException: Cannot read the array length because \"<parameter1>\" is null"}}
+tests/typescript/call-routes/shape-rest-field.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.NullPointerException: Cannot read the array length because \"<parameter1>\" is null"}}
 tests/typescript/call-routes/shape-rest-map.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null"}}
 tests/typescript/call-routes/shape-rest-variable.ts	{"kind":"invalid-hir","validator":"CallArgumentCount { func: \"module#init\", callee: \"target@raises\", expected: 2, found: 3 }"}
 tests/typescript/call-routes/shape-this-array.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -1717,7 +1719,7 @@ tests/typescript/class-value-routes-controls/expose-name-mixin-control.ts	{"kind
 tests/typescript/class-value-routes-controls/expose-new-target-base-control.ts	{"kind":"pass"}
 tests/typescript/class-value-routes-controls/expose-prototype-call-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/class-value-routes-controls/factory-fresh-class-static-isolation-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/class-value-routes-controls/factory-mixin-composition-order-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/class-value-routes-controls/factory-mixin-composition-order-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4001","where":"none"}]}
 tests/typescript/class-value-routes-controls/factory-mixin-generic-argument-tuple-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/class-value-routes-controls/factory-mixin-inherited-statics-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/class-value-routes-controls/factory-returned-generic-capture-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -2117,12 +2119,12 @@ tests/typescript/dataview-routes/buffers-slice-empty-interface.ts	{"kind":"pass"
 tests/typescript/dataview-routes/buffers-slice-generic-resizable-copy.ts	{"kind":"pass"}
 tests/typescript/dataview-routes/buffers-slice-private-independent.ts	{"kind":"pass"}
 tests/typescript/dataview-routes/buffers-slice-readonly-boundaries.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/dataview-routes/buffers-transfer-captured-let-generations.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: a TypeError: the ArrayBuffer is detached"}}
+tests/typescript/dataview-routes/buffers-transfer-captured-let-generations.ts	{"kind":"pass"}
 tests/typescript/dataview-routes/buffers-transfer-detached-static-errors.ts	{"kind":"pass"}
 tests/typescript/dataview-routes/buffers-transfer-fixed-interface.ts	{"kind":"pass"}
 tests/typescript/dataview-routes/buffers-transfer-grow-readonly-rows.ts	{"kind":"pass"}
 tests/typescript/dataview-routes/buffers-transfer-mode-discriminant.ts	{"kind":"pass"}
-tests/typescript/dataview-routes/buffers-transfer-private-detachment.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: a TypeError: the ArrayBuffer is detached"}}
+tests/typescript/dataview-routes/buffers-transfer-private-detachment.ts	{"kind":"pass"}
 tests/typescript/dataview-routes/buffers-transfer-resizable-max-map.ts	{"kind":"pass"}
 tests/typescript/dataview-routes/buffers-transfer-resizable-public-metadata.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/dataview-routes/buffers-transfer-shrink-generic-prefix.ts	{"kind":"pass"}
@@ -2552,7 +2554,7 @@ tests/typescript/disposal-routes-controls/context-generator-consumer-throw-contr
 tests/typescript/disposal-routes-controls/context-generator-return-tuple-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/disposal-routes-controls/context-loop-body-break-field-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/disposal-routes-controls/context-loop-body-continue-union-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/disposal-routes-controls/error-acquisition-throw-return-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/disposal-routes-controls/error-acquisition-throw-return-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/disposal-routes-controls/error-caught-body-union-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/disposal-routes-controls/error-disposer-callee-interface-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/disposal-routes-controls/error-many-tuple-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -2599,7 +2601,7 @@ tests/typescript/disposal-routes/context-generator-consumer-throw.ts	{"kind":"re
 tests/typescript/disposal-routes/context-generator-return-tuple.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/disposal-routes/context-loop-body-break-field.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/disposal-routes/context-loop-body-continue-union.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/disposal-routes/error-acquisition-throw-return.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/disposal-routes/error-acquisition-throw-return.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/disposal-routes/error-caught-body-union.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/disposal-routes/error-disposer-callee-interface.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/disposal-routes/error-many-tuple.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -2912,7 +2914,7 @@ tests/typescript/enum-routes-controls/string-heterogeneous-typeof-branches-contr
 tests/typescript/enum-routes-controls/string-live-field-comparisons-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/enum-routes-controls/string-map-alias-reinsert-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/enum-routes-controls/string-record-alias-order-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"},{"code":"NTS1100","where":"body"}]}
-tests/typescript/enum-routes/flags-closure-state-population.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/enum-routes/flags-closure-state-population.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/enum-routes/flags-generic-field-requests.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/enum-routes/flags-high-bit-return-map.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/enum-routes/flags-merged-alias-history.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -3701,7 +3703,7 @@ tests/typescript/function-object-routes/parameters-defaults-narrowed-union.ts	{"
 tests/typescript/function-object-routes/parameters-defaults-order-field.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/function-object-routes/parameters-defaults-throwing-parameter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/function-object-routes/parameters-rest-method-field.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/function-object-routes/parameters-rest-narrower-return.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null"}}
+tests/typescript/function-object-routes/parameters-rest-narrower-return.ts	{"kind":"refused","diagnostics":[{"code":"NTS4001","where":"none"}]}
 tests/typescript/function-object-routes/parameters-rest-wider-array-element.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/function-object-routes/parameters-spread-fixed-generic-parameter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/function-object-routes/parameters-spread-sparse-rest-field.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -3731,15 +3733,15 @@ tests/typescript/functions/rest-parameters.ts	{"kind":"refused","diagnostics":[{
 tests/typescript/functions/this-parameter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/functions/void-return-value.ts	{"kind":"pass"}
 tests/typescript/generator-routes-controls/abrupt-completed-controls-method-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/generator-routes-controls/abrupt-escape-helper-array-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4001","where":"none"}]}
-tests/typescript/generator-routes-controls/abrupt-return-finally-resume-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4001","where":"none"}]}
-tests/typescript/generator-routes-controls/abrupt-return-nested-finally-tuple-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4001","where":"none"}]}
-tests/typescript/generator-routes-controls/abrupt-return-replace-pending-field-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4001","where":"none"}]}
-tests/typescript/generator-routes-controls/abrupt-throw-catch-position-parameter-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4001","where":"none"}]}
-tests/typescript/generator-routes-controls/abrupt-throw-finally-resume-return-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4001","where":"none"}]}
-tests/typescript/generator-routes-controls/abrupt-throw-replace-pending-union-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4001","where":"none"}]}
+tests/typescript/generator-routes-controls/abrupt-escape-helper-array-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/generator-routes-controls/abrupt-return-finally-resume-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/generator-routes-controls/abrupt-return-nested-finally-tuple-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/generator-routes-controls/abrupt-return-replace-pending-field-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/generator-routes-controls/abrupt-throw-catch-position-parameter-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/generator-routes-controls/abrupt-throw-finally-resume-return-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/generator-routes-controls/abrupt-throw-replace-pending-union-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/generator-routes-controls/abrupt-unstarted-return-field-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4001","where":"none"}]}
-tests/typescript/generator-routes-controls/abrupt-unstarted-throw-parameter-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4001","where":"none"}]}
+tests/typescript/generator-routes-controls/abrupt-unstarted-throw-parameter-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/generator-routes-controls/consume-array-from-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/generator-routes-controls/consume-break-nested-finally-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/generator-routes-controls/consume-destructure-tuple-close-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -3770,7 +3772,7 @@ tests/typescript/generator-routes-controls/value-generic-retained-alias-control.
 tests/typescript/generator-routes-controls/value-method-interface-live-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/generator-routes-controls/value-narrowed-union-advance-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/generator-routes-controls/value-reentrant-next-caught-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/generator-routes-controls/value-reentrant-next-escapes-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/generator-routes-controls/value-reentrant-next-escapes-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/generator-routes-controls/value-replaced-class-field-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/generator-routes-controls/value-static-interface-lazy-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"},{"code":"NTS4001","where":"none"}]}
 tests/typescript/generator-routes/abrupt-completed-controls-method.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -4372,9 +4374,9 @@ tests/typescript/implicit-calls-controls/iteration-set-union-control.ts	{"kind":
 tests/typescript/implicit-calls-controls/iteration-spread-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/implicit-calls-controls/iteration-spread-interface-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/implicit-calls-controls/iteration-spread-union-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/implicit-calls-controls/iteration-yield-star-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/implicit-calls-controls/iteration-yield-star-interface-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/implicit-calls-controls/iteration-yield-star-union-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/implicit-calls-controls/iteration-yield-star-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/implicit-calls-controls/iteration-yield-star-interface-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/implicit-calls-controls/iteration-yield-star-union-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/implicit-calls-controls/json-array-index-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/implicit-calls-controls/json-array-index-interface-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/implicit-calls-controls/json-array-index-union-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
@@ -4495,8 +4497,8 @@ tests/typescript/implicit-calls/conversion-to-primitive-default-union.ts	{"kind"
 tests/typescript/implicit-calls/conversion-to-primitive-number-generic.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/implicit-calls/conversion-to-primitive-number-interface.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/implicit-calls/conversion-to-primitive-number-union.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/implicit-calls/conversion-to-primitive-string-generic.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
-tests/typescript/implicit-calls/conversion-to-primitive-string-interface.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
+tests/typescript/implicit-calls/conversion-to-primitive-string-generic.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/implicit-calls/conversion-to-primitive-string-interface.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/implicit-calls/conversion-to-primitive-string-union.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
 tests/typescript/implicit-calls/conversion-to-string-from-entries-key-generic.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/implicit-calls/conversion-to-string-from-entries-key-interface.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
@@ -4555,9 +4557,9 @@ tests/typescript/implicit-calls/iteration-set-union.ts	{"kind":"refused","diagno
 tests/typescript/implicit-calls/iteration-spread-generic.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/implicit-calls/iteration-spread-interface.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/implicit-calls/iteration-spread-union.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/implicit-calls/iteration-yield-star-generic.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/implicit-calls/iteration-yield-star-interface.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/implicit-calls/iteration-yield-star-union.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/implicit-calls/iteration-yield-star-generic.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/implicit-calls/iteration-yield-star-interface.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/implicit-calls/iteration-yield-star-union.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/implicit-calls/json-array-index-generic.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/implicit-calls/json-array-index-interface.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/implicit-calls/json-array-index-union.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
@@ -4767,7 +4769,7 @@ tests/typescript/interfaces/readonly-member.ts	{"kind":"refused","diagnostics":[
 tests/typescript/interfaces/string-index-signature.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"nts: refused: an erased value read as a number, which it is not"}}
 tests/typescript/interfaces/union-typed-member.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/iteration/array-entries-keys-values.ts	{"kind":"pass"}
-tests/typescript/iteration/break-calls-return.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/iteration/break-calls-return.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"}]}
 tests/typescript/iteration/class-symbol-iterator.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/iteration/combination-generic-lazy-pipeline.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/iteration/destructuring-from-iterator.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -4775,7 +4777,7 @@ tests/typescript/iteration/for-in-over-typed-object.ts	{"kind":"refused","diagno
 tests/typescript/iteration/generator-method.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/iteration/generator-next-arguments.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/iteration/generator-return-and-throw.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/iteration/hand-written-iterator.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/iteration/hand-written-iterator.ts	{"kind":"pass"}
 tests/typescript/iteration/infinite-generator.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/iteration/iterator-helpers.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/iteration/labelled-loops.ts	{"kind":"pass"}
@@ -4789,7 +4791,7 @@ tests/typescript/iterator-helper-routes-controls/every-parameter-callback-throw-
 tests/typescript/iterator-helper-routes-controls/filter-interface-field-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/iterator-helper-routes-controls/find-field-short-circuit-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/iterator-helper-routes-controls/find-parameter-callback-throw-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/iterator-helper-routes-controls/flatmap-return-tuple-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/iterator-helper-routes-controls/flatmap-return-tuple-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/iterator-helper-routes-controls/flatmap-string-return-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/iterator-helper-routes-controls/foreach-interface-field-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/iterator-helper-routes-controls/foreach-parameter-callback-throw-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
@@ -5282,7 +5284,7 @@ tests/typescript/library-addition-routes-controls/arrays-with-tuple-control.ts	{
 tests/typescript/library-addition-routes-controls/arrays-with-uint8-interface-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/library-addition-routes-controls/arrays-with-union-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/library-addition-routes-controls/collections-difference-sizes-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/library-addition-routes-controls/collections-difference-snapshot-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/library-addition-routes-controls/collections-difference-snapshot-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/library-addition-routes-controls/collections-difference-validation-bivariance-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/library-addition-routes-controls/collections-intersection-duplicate-keys-return-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/library-addition-routes-controls/collections-intersection-sizes-tuple-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -5429,7 +5431,7 @@ tests/typescript/library-addition-routes/arrays-with-tuple.ts	{"kind":"refused",
 tests/typescript/library-addition-routes/arrays-with-uint8-interface.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/library-addition-routes/arrays-with-union.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/library-addition-routes/collections-difference-sizes-generic.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/library-addition-routes/collections-difference-snapshot-generic.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/library-addition-routes/collections-difference-snapshot-generic.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/library-addition-routes/collections-difference-validation-bivariance.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/library-addition-routes/collections-intersection-duplicate-keys-return.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/library-addition-routes/collections-intersection-sizes-tuple.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -5548,7 +5550,7 @@ tests/typescript/lifetimes/acyclic-container-structural-array.ts	{"kind":"refuse
 tests/typescript/lifetimes/acyclic-global-erased-self-edge.ts	{"kind":"pass"}
 tests/typescript/lifetimes/acyclic-global-static-structural-edge.ts	{"kind":"refused","diagnostics":[{"code":"NTS4001","where":"none"}]}
 tests/typescript/lifetimes/acyclic-hook-conversion-backedge.ts	{"kind":"pass"}
-tests/typescript/lifetimes/acyclic-hook-getter-structural-cycle.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/lifetimes/acyclic-hook-getter-structural-cycle.ts	{"kind":"refused","diagnostics":[{"code":"NTS4001","where":"none"}]}
 tests/typescript/lifetimes/acyclic-iterator-result-backedge.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/lifetimes/acyclic-iterator-spread-structural-cycle.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/lifetimes/acyclic-re-entry-erased-two-node-cycle.ts	{"kind":"pass"}
@@ -5571,7 +5573,7 @@ tests/typescript/lifetimes/borrow-container-array-push.ts	{"kind":"pass"}
 tests/typescript/lifetimes/borrow-container-map-values.ts	{"kind":"pass"}
 tests/typescript/lifetimes/borrow-global-module-slots.ts	{"kind":"pass"}
 tests/typescript/lifetimes/borrow-global-static-string.ts	{"kind":"pass"}
-tests/typescript/lifetimes/borrow-hook-getter-publishes-field.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/lifetimes/borrow-hook-getter-publishes-field.ts	{"kind":"pass"}
 tests/typescript/lifetimes/borrow-hook-sort-keeps-element.ts	{"kind":"pass"}
 tests/typescript/lifetimes/borrow-iterator-next-result.ts	{"kind":"pass"}
 tests/typescript/lifetimes/borrow-iterator-spread-values.ts	{"kind":"pass"}
@@ -5597,7 +5599,7 @@ tests/typescript/lifetimes/frame-container-outer-fields.ts	{"kind":"pass"}
 tests/typescript/lifetimes/frame-container-set-members.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/lifetimes/frame-global-module-object.ts	{"kind":"pass"}
 tests/typescript/lifetimes/frame-global-static-bounded-string.ts	{"kind":"pass"}
-tests/typescript/lifetimes/frame-hook-getter-retains.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/lifetimes/frame-hook-getter-retains.ts	{"kind":"pass"}
 tests/typescript/lifetimes/frame-hook-setter-retains.ts	{"kind":"pass"}
 tests/typescript/lifetimes/frame-hook-sort-comparator-retains.ts	{"kind":"pass"}
 tests/typescript/lifetimes/frame-hook-to-string-retains.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
@@ -5623,7 +5625,7 @@ tests/typescript/lifetimes/in-place-container-array-field.ts	{"kind":"pass"}
 tests/typescript/lifetimes/in-place-container-map-string.ts	{"kind":"pass"}
 tests/typescript/lifetimes/in-place-global-static-object.ts	{"kind":"pass"}
 tests/typescript/lifetimes/in-place-global-string-slot.ts	{"kind":"pass"}
-tests/typescript/lifetimes/in-place-hook-spread-getter-capture.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/lifetimes/in-place-hook-spread-getter-capture.ts	{"kind":"pass"}
 tests/typescript/lifetimes/in-place-hook-to-string-capture.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/lifetimes/in-place-iterator-object-successive-results.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/lifetimes/in-place-iterator-string-next-result.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
@@ -5647,7 +5649,7 @@ tests/typescript/lifetimes/move-container-array-before-consume.ts	{"kind":"pass"
 tests/typescript/lifetimes/move-container-map-before-consume.ts	{"kind":"pass"}
 tests/typescript/lifetimes/move-global-published-before-consume.ts	{"kind":"pass"}
 tests/typescript/lifetimes/move-global-static-string-before-consume.ts	{"kind":"pass"}
-tests/typescript/lifetimes/move-hook-getter-during-handoff.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/lifetimes/move-hook-getter-during-handoff.ts	{"kind":"pass"}
 tests/typescript/lifetimes/move-hook-to-string-during-handoff.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
 tests/typescript/lifetimes/move-iterator-next-owns-pair.ts	{"kind":"pass"}
 tests/typescript/lifetimes/move-iterator-yield-and-return.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -5672,7 +5674,7 @@ tests/typescript/lifetimes/region-container-caller-string-truncation.ts	{"kind":
 tests/typescript/lifetimes/region-container-map-child.ts	{"kind":"pass"}
 tests/typescript/lifetimes/region-global-module-string.ts	{"kind":"pass"}
 tests/typescript/lifetimes/region-global-static-child.ts	{"kind":"pass"}
-tests/typescript/lifetimes/region-hook-getter-child.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/lifetimes/region-hook-getter-child.ts	{"kind":"pass"}
 tests/typescript/lifetimes/region-hook-to-string-capture.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
 tests/typescript/lifetimes/region-iterator-next-child.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/lifetimes/region-iterator-spread-strings.ts	{"kind":"pass"}
@@ -5695,7 +5697,7 @@ tests/typescript/lifetimes/scalar-container-map-aliases.ts	{"kind":"pass"}
 tests/typescript/lifetimes/scalar-global-module-aliases.ts	{"kind":"pass"}
 tests/typescript/lifetimes/scalar-global-static-aliases.ts	{"kind":"pass"}
 tests/typescript/lifetimes/scalar-hook-sort-comparator.ts	{"kind":"pass"}
-tests/typescript/lifetimes/scalar-hook-spread-getters.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/lifetimes/scalar-hook-spread-getters.ts	{"kind":"pass"}
 tests/typescript/lifetimes/scalar-iterator-next-pair.ts	{"kind":"pass"}
 tests/typescript/lifetimes/scalar-iterator-spread-repeated-yield.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/lifetimes/scalar-re-entry-callback-returns-alias.ts	{"kind":"pass"}
@@ -5714,7 +5716,7 @@ tests/typescript/lifetimes/slot-container-map-overlapping-entries.ts	{"kind":"pa
 tests/typescript/lifetimes/slot-container-nested-loop-arrays.ts	{"kind":"pass"}
 tests/typescript/lifetimes/slot-global-selected-module-strings.ts	{"kind":"pass"}
 tests/typescript/lifetimes/slot-global-selected-static-child.ts	{"kind":"pass"}
-tests/typescript/lifetimes/slot-hook-getter-retained-iterations.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/lifetimes/slot-hook-getter-retained-iterations.ts	{"kind":"pass"}
 tests/typescript/lifetimes/slot-hook-value-of-bounded-strings.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/lifetimes/slot-iterator-spread-bounded-strings.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/lifetimes/slot-iterator-successive-next-results.ts	{"kind":"pass"}
@@ -5973,7 +5975,7 @@ tests/typescript/math-routes-controls/rounding-trunc-return-input-control.ts	{"k
 tests/typescript/math-routes-controls/trig-acos-class-domain-control.ts	{"kind":"pass"}
 tests/typescript/math-routes-controls/trig-acosh-generic-field-control.ts	{"kind":"pass"}
 tests/typescript/math-routes-controls/trig-asin-generic-domain-control.ts	{"kind":"pass"}
-tests/typescript/math-routes-controls/trig-asinh-interface-method-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS4001","where":"none"}]}
+tests/typescript/math-routes-controls/trig-asinh-interface-method-control.ts	{"kind":"pass"}
 tests/typescript/math-routes-controls/trig-atan-number-return-control.ts	{"kind":"pass"}
 tests/typescript/math-routes-controls/trig-atan2-interface-exact-branches-control.ts	{"kind":"pass"}
 tests/typescript/math-routes-controls/trig-atanh-record-domain-control.ts	{"kind":"pass"}
@@ -6022,7 +6024,7 @@ tests/typescript/math-routes/rounding-trunc-return-input.ts	{"kind":"pass"}
 tests/typescript/math-routes/trig-acos-class-domain.ts	{"kind":"pass"}
 tests/typescript/math-routes/trig-acosh-generic-field.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/math-routes/trig-asin-generic-domain.ts	{"kind":"pass"}
-tests/typescript/math-routes/trig-asinh-interface-method.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
+tests/typescript/math-routes/trig-asinh-interface-method.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/math-routes/trig-atan-number-return.ts	{"kind":"pass"}
 tests/typescript/math-routes/trig-atan2-interface-exact-branches.ts	{"kind":"pass"}
 tests/typescript/math-routes/trig-atanh-record-domain.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
@@ -7127,15 +7129,15 @@ tests/typescript/proofs/bounds-accessor-destructure-default-class-getter.ts	{"ki
 tests/typescript/proofs/bounds-accessor-getter-fixed-view-resize.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/bounds-accessor-getter-index-change.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/bounds-accessor-getter-pop.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/bounds-accessor-setter-dataview-transfer.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/bounds-accessor-setter-shrink-before-write.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/bounds-accessor-setter-string-index.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/bounds-accessor-spread-literal-getter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/bounds-accessor-view-fixed-float64-surviving-subview.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/proofs/bounds-accessor-setter-dataview-transfer.ts	{"kind":"pass"}
+tests/typescript/proofs/bounds-accessor-setter-shrink-before-write.ts	{"kind":"pass"}
+tests/typescript/proofs/bounds-accessor-setter-string-index.ts	{"kind":"pass"}
+tests/typescript/proofs/bounds-accessor-spread-literal-getter.ts	{"kind":"pass"}
+tests/typescript/proofs/bounds-accessor-view-fixed-float64-surviving-subview.ts	{"kind":"pass"}
 tests/typescript/proofs/bounds-accessor-view-fixed-int32-tail-shrink.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/bounds-accessor-view-tracking-uint16-regrow-zero.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/bounds-accessor-view-tracking-uint8-offset-shrink.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/bounds-accessor-view-transfer-float64-rebound-destination.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/proofs/bounds-accessor-view-transfer-float64-rebound-destination.ts	{"kind":"pass"}
 tests/typescript/proofs/bounds-accessor-view-transfer-int32-detached-source.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/bounds-alias-closure-capture-length.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 3 is outside [0, 3)"}}
 tests/typescript/proofs/bounds-alias-field-shift.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 3 is outside [0, 3)"}}
@@ -7281,9 +7283,9 @@ tests/typescript/proofs/bounds-suspension-yield-caller-pop.ts	{"kind":"refused",
 tests/typescript/proofs/bounds-suspension-yield-star-caller-resize.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/proofs/call-target-accessor-compound-class-setter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/call-target-accessor-destructure-default-class-getter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/call-target-accessor-destructure-literal-setter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/call-target-accessor-getter-replaces-receiver.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/call-target-accessor-spread-literal-getter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/proofs/call-target-accessor-destructure-literal-setter.ts	{"kind":"pass"}
+tests/typescript/proofs/call-target-accessor-getter-replaces-receiver.ts	{"kind":"pass"}
+tests/typescript/proofs/call-target-accessor-spread-literal-getter.ts	{"kind":"pass"}
 tests/typescript/proofs/call-target-alias-apply-structural-this.ts	{"kind":"pass"}
 tests/typescript/proofs/call-target-alias-array-element-receiver.ts	{"kind":"pass"}
 tests/typescript/proofs/call-target-alias-bind-ignored-protocol-arguments.ts	{"kind":"pass"}
@@ -7364,9 +7366,9 @@ tests/typescript/proofs/call-target-merge-try-catch-receiver.ts	{"kind":"pass"}
 tests/typescript/proofs/call-target-suspension-await-replaces-receiver.ts	{"kind":"pass"}
 tests/typescript/proofs/capture-accessor-compound-class-setter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/capture-accessor-destructure-default-class-getter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/capture-accessor-destructure-literal-setter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/capture-accessor-setter-writes-binding.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/capture-accessor-spread-literal-getter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/proofs/capture-accessor-destructure-literal-setter.ts	{"kind":"pass"}
+tests/typescript/proofs/capture-accessor-setter-writes-binding.ts	{"kind":"pass"}
+tests/typescript/proofs/capture-accessor-spread-literal-getter.ts	{"kind":"pass"}
 tests/typescript/proofs/capture-alias-holder-writer.ts	{"kind":"pass"}
 tests/typescript/proofs/capture-alias-per-iteration-holder-writer.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/capture-call-bound-writer.ts	{"kind":"pass"}
@@ -7426,18 +7428,18 @@ tests/typescript/proofs/capture-suspension-yield-caller-writer.ts	{"kind":"refus
 tests/typescript/proofs/capture-suspension-yield-star-caller-writer.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/proofs/element-kind-accessor-compound-class-setter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/element-kind-accessor-destructure-default-class-getter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/element-kind-accessor-destructure-literal-setter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/element-kind-accessor-fill-negative-zero.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/proofs/element-kind-accessor-destructure-literal-setter.ts	{"kind":"pass"}
+tests/typescript/proofs/element-kind-accessor-fill-negative-zero.ts	{"kind":"pass"}
 tests/typescript/proofs/element-kind-accessor-index-store-negative-zero.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/element-kind-accessor-map-compound-setter-undefined.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/element-kind-accessor-map-destructure-getter-mixed-kind.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/element-kind-accessor-map-getter-fraction.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/proofs/element-kind-accessor-map-getter-fraction.ts	{"kind":"pass"}
 tests/typescript/proofs/element-kind-accessor-map-setter-wide-integer.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/element-kind-accessor-set-fraction-literal-getter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/element-kind-accessor-set-mixed-kind-compound-setter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/proofs/element-kind-accessor-set-fraction-literal-getter.ts	{"kind":"pass"}
+tests/typescript/proofs/element-kind-accessor-set-mixed-kind-compound-setter.ts	{"kind":"pass"}
 tests/typescript/proofs/element-kind-accessor-set-undefined-default-getter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/element-kind-accessor-set-wide-integer-class-setter.ts	{"kind":"pass"}
-tests/typescript/proofs/element-kind-accessor-spread-literal-getter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/proofs/element-kind-accessor-spread-literal-getter.ts	{"kind":"pass"}
 tests/typescript/proofs/element-kind-alias-fill-nan.ts	{"kind":"pass"}
 tests/typescript/proofs/element-kind-alias-index-store-fraction.ts	{"kind":"pass"}
 tests/typescript/proofs/element-kind-alias-map-entry-held-alias-undefined.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
@@ -7569,11 +7571,11 @@ tests/typescript/proofs/element-kind-suspension-yield-index-negative-zero.ts	{"k
 tests/typescript/proofs/length-accessor-compound-class-setter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/length-accessor-destructure-default-class-getter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/length-accessor-destructure-literal-setter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/length-accessor-getter-fixed-view-resize.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/length-accessor-getter-unshift.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/length-accessor-setter-index-grow.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/length-accessor-setter-length.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/length-accessor-spread-literal-getter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/proofs/length-accessor-getter-fixed-view-resize.ts	{"kind":"pass"}
+tests/typescript/proofs/length-accessor-getter-unshift.ts	{"kind":"pass"}
+tests/typescript/proofs/length-accessor-setter-index-grow.ts	{"kind":"pass"}
+tests/typescript/proofs/length-accessor-setter-length.ts	{"kind":"pass"}
+tests/typescript/proofs/length-accessor-spread-literal-getter.ts	{"kind":"pass"}
 tests/typescript/proofs/length-alias-closure-capture-push.ts	{"kind":"pass"}
 tests/typescript/proofs/length-alias-field-length.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: growing an array by assigning `length` would create holes, which this compiler has no representation for -- length 4 to 7"}}
 tests/typescript/proofs/length-alias-map-value-unshift.ts	{"kind":"pass"}
@@ -7649,9 +7651,9 @@ tests/typescript/proofs/length-suspension-yield-buffer-transfer.ts	{"kind":"refu
 tests/typescript/proofs/length-suspension-yield-caller-unshift.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/proofs/negative-zero-accessor-compound-class-setter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/negative-zero-accessor-destructure-default-class-getter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/negative-zero-accessor-destructure-literal-setter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/negative-zero-accessor-getter-sign.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/negative-zero-accessor-spread-literal-getter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/proofs/negative-zero-accessor-destructure-literal-setter.ts	{"kind":"pass"}
+tests/typescript/proofs/negative-zero-accessor-getter-sign.ts	{"kind":"pass"}
+tests/typescript/proofs/negative-zero-accessor-spread-literal-getter.ts	{"kind":"pass"}
 tests/typescript/proofs/negative-zero-alias-field-sign.ts	{"kind":"pass"}
 tests/typescript/proofs/negative-zero-call-callee-return-observed-sign.ts	{"kind":"pass"}
 tests/typescript/proofs/negative-zero-call-closure-writes-sign.ts	{"kind":"pass"}
@@ -7710,9 +7712,9 @@ tests/typescript/proofs/negative-zero-merge-try-catch-sign.ts	{"kind":"pass"}
 tests/typescript/proofs/negative-zero-suspension-await-microtask-sign.ts	{"kind":"pass"}
 tests/typescript/proofs/whole-number-accessor-compound-class-setter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/whole-number-accessor-destructure-default-class-getter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/whole-number-accessor-destructure-literal-setter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/whole-number-accessor-getter-writes-nan.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/proofs/whole-number-accessor-spread-literal-getter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/proofs/whole-number-accessor-destructure-literal-setter.ts	{"kind":"pass"}
+tests/typescript/proofs/whole-number-accessor-getter-writes-nan.ts	{"kind":"pass"}
+tests/typescript/proofs/whole-number-accessor-spread-literal-getter.ts	{"kind":"pass"}
 tests/typescript/proofs/whole-number-alias-field-fraction.ts	{"kind":"pass"}
 tests/typescript/proofs/whole-number-call-closure-writes-fraction.ts	{"kind":"pass"}
 tests/typescript/proofs/whole-number-call-for-of-iterator-acquisition.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
@@ -8453,12 +8455,14 @@ tests/typescript/soundness-controls/object-layout-assertion-finding.ts	{"kind":"
 tests/typescript/soundness/arity-parameter-call.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/soundness/arity-parameter-direct.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/soundness/arity-parameter-return.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/soundness/assertion-array-element-array-from-map.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class [Lnts.rt.NtsValue; cannot be cast to class [D ([Lnts.rt.NtsValue; is in unnamed module of loader 'app'; [D is in module java.base of loader 'bootstrap')"}}
 tests/typescript/soundness/assertion-array-element-array-from.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class [Lnts.rt.NtsValue; cannot be cast to class [D ([Lnts.rt.NtsValue; is in unnamed module of loader 'app'; [D is in module java.base of loader 'bootstrap')"}}
 tests/typescript/soundness/assertion-array-element-call.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class [Lnts.rt.NtsValue; cannot be cast to class [D ([Lnts.rt.NtsValue; is in unnamed module of loader 'app'; [D is in module java.base of loader 'bootstrap')"}}
 tests/typescript/soundness/assertion-array-element-concat.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class [Lnts.rt.NtsValue; cannot be cast to class [D ([Lnts.rt.NtsValue; is in unnamed module of loader 'app'; [D is in module java.base of loader 'bootstrap')"}}
 tests/typescript/soundness/assertion-array-element-destructuring.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class [Lnts.rt.NtsValue; cannot be cast to class [D ([Lnts.rt.NtsValue; is in unnamed module of loader 'app'; [D is in module java.base of loader 'bootstrap')"}}
 tests/typescript/soundness/assertion-array-element-direct.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class [Lnts.rt.NtsValue; cannot be cast to class [D ([Lnts.rt.NtsValue; is in unnamed module of loader 'app'; [D is in module java.base of loader 'bootstrap')"}}
 tests/typescript/soundness/assertion-array-element-entries.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/soundness/assertion-array-element-filter.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class [Lnts.rt.NtsValue; cannot be cast to class [D ([Lnts.rt.NtsValue; is in unnamed module of loader 'app'; [D is in module java.base of loader 'bootstrap')"}}
 tests/typescript/soundness/assertion-array-element-for-each.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class nts.rt.NtsArrayL cannot be cast to class nts.rt.NtsArrayD (nts.rt.NtsArrayL and nts.rt.NtsArrayD are in unnamed module of loader 'app')"}}
 tests/typescript/soundness/assertion-array-element-for-of.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class nts.rt.NtsArrayL cannot be cast to class nts.rt.NtsArrayD (nts.rt.NtsArrayL and nts.rt.NtsArrayD are in unnamed module of loader 'app')"}}
 tests/typescript/soundness/assertion-array-element-map.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class [Lnts.rt.NtsValue; cannot be cast to class [D ([Lnts.rt.NtsValue; is in unnamed module of loader 'app'; [D is in module java.base of loader 'bootstrap')"}}
@@ -8787,12 +8791,14 @@ tests/typescript/soundness/override-parameter-typeof-base-reference.ts	{"kind":"
 tests/typescript/soundness/override-parameter-typeof-callback.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/soundness/override-parameter-typeof-generic.ts	{"kind":"refused","diagnostics":[{"code":"NTS4001","where":"none"}]}
 tests/typescript/soundness/override-parameter-typeof-interface.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"}]}
+tests/typescript/soundness/predicate-array-element-array-from-map.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class [Lnts.rt.NtsValue; cannot be cast to class [D ([Lnts.rt.NtsValue; is in unnamed module of loader 'app'; [D is in module java.base of loader 'bootstrap')"}}
 tests/typescript/soundness/predicate-array-element-array-from.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class [Lnts.rt.NtsValue; cannot be cast to class [D ([Lnts.rt.NtsValue; is in unnamed module of loader 'app'; [D is in module java.base of loader 'bootstrap')"}}
 tests/typescript/soundness/predicate-array-element-call.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class [Lnts.rt.NtsValue; cannot be cast to class [D ([Lnts.rt.NtsValue; is in unnamed module of loader 'app'; [D is in module java.base of loader 'bootstrap')"}}
 tests/typescript/soundness/predicate-array-element-concat.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class [Lnts.rt.NtsValue; cannot be cast to class [D ([Lnts.rt.NtsValue; is in unnamed module of loader 'app'; [D is in module java.base of loader 'bootstrap')"}}
 tests/typescript/soundness/predicate-array-element-destructuring.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class [Lnts.rt.NtsValue; cannot be cast to class [D ([Lnts.rt.NtsValue; is in unnamed module of loader 'app'; [D is in module java.base of loader 'bootstrap')"}}
 tests/typescript/soundness/predicate-array-element-direct.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class [Lnts.rt.NtsValue; cannot be cast to class [D ([Lnts.rt.NtsValue; is in unnamed module of loader 'app'; [D is in module java.base of loader 'bootstrap')"}}
 tests/typescript/soundness/predicate-array-element-entries.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/soundness/predicate-array-element-filter.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class [Lnts.rt.NtsValue; cannot be cast to class [D ([Lnts.rt.NtsValue; is in unnamed module of loader 'app'; [D is in module java.base of loader 'bootstrap')"}}
 tests/typescript/soundness/predicate-array-element-for-each.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class nts.rt.NtsArrayL cannot be cast to class nts.rt.NtsArrayD (nts.rt.NtsArrayL and nts.rt.NtsArrayD are in unnamed module of loader 'app')"}}
 tests/typescript/soundness/predicate-array-element-for-of.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class nts.rt.NtsArrayL cannot be cast to class nts.rt.NtsArrayD (nts.rt.NtsArrayL and nts.rt.NtsArrayD are in unnamed module of loader 'app')"}}
 tests/typescript/soundness/predicate-array-element-map.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class [Lnts.rt.NtsValue; cannot be cast to class [D ([Lnts.rt.NtsValue; is in unnamed module of loader 'app'; [D is in module java.base of loader 'bootstrap')"}}
@@ -9661,7 +9667,7 @@ tests/typescript/template-routes-controls/identity-loop-site-reentry-control.ts	
 tests/typescript/template-routes-controls/identity-map-site-cache-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/template-routes-controls/identity-retained-frozen-arrays-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/template-routes-controls/identity-weakmap-shared-tag-site-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"},{"code":"NTS1100","where":"body"}]}
-tests/typescript/template-routes-controls/nested-coercion-generic-order-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"}]}
+tests/typescript/template-routes-controls/nested-coercion-generic-order-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/template-routes-controls/nested-function-tag-captured-call-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/template-routes-controls/nested-generic-inner-outer-tags-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/template-routes-controls/nested-inner-throw-stops-outer-tag-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
@@ -9669,7 +9675,7 @@ tests/typescript/template-routes-controls/nested-number-tag-numeric-context-cont
 tests/typescript/template-routes-controls/nested-object-tag-outer-conversion-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/template-routes-controls/nested-primitive-return-order-control.ts	{"kind":"pass"}
 tests/typescript/template-routes-controls/nested-tag-returning-tag-chain-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
-tests/typescript/template-routes-controls/substitution-abrupt-hook-skips-tail-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"}]}
+tests/typescript/template-routes-controls/substitution-abrupt-hook-skips-tail-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/template-routes-controls/substitution-adjacent-tuple-returns-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/template-routes-controls/substitution-bigint-method-sequence-control.ts	{"kind":"pass"}
 tests/typescript/template-routes-controls/substitution-fallback-typed-return-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"}]}
@@ -9704,7 +9710,7 @@ tests/typescript/template-routes/identity-loop-site-reentry.ts	{"kind":"refused"
 tests/typescript/template-routes/identity-map-site-cache.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/template-routes/identity-retained-frozen-arrays.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/template-routes/identity-weakmap-shared-tag-site.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/template-routes/nested-coercion-generic-order.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"}]}
+tests/typescript/template-routes/nested-coercion-generic-order.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/template-routes/nested-function-tag-captured-call.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/template-routes/nested-generic-inner-outer-tags.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/template-routes/nested-inner-throw-stops-outer-tag.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
@@ -9712,7 +9718,7 @@ tests/typescript/template-routes/nested-number-tag-numeric-context.ts	{"kind":"r
 tests/typescript/template-routes/nested-object-tag-outer-conversion.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/template-routes/nested-primitive-return-order.ts	{"kind":"pass"}
 tests/typescript/template-routes/nested-tag-returning-tag-chain.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/template-routes/substitution-abrupt-hook-skips-tail.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"}]}
+tests/typescript/template-routes/substitution-abrupt-hook-skips-tail.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/template-routes/substitution-adjacent-tuple-returns.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/template-routes/substitution-bigint-method-sequence.ts	{"kind":"pass"}
 tests/typescript/template-routes/substitution-fallback-typed-return.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"}]}
@@ -9840,7 +9846,7 @@ tests/typescript/throw-routes/implicit-getter.ts	{"kind":"refused","diagnostics"
 tests/typescript/throw-routes/implicit-map-for-each.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/throw-routes/implicit-primitive-default.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/throw-routes/implicit-primitive-number.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/throw-routes/implicit-primitive-string.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"}]}
+tests/typescript/throw-routes/implicit-primitive-string.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/throw-routes/implicit-set-for-each.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/throw-routes/implicit-setter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/throw-routes/implicit-to-json.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -9976,7 +9982,7 @@ tests/typescript/timer-routes-controls/promises-any-skips-rejection-tuple-contro
 tests/typescript/timer-routes-controls/promises-any-ties-narrowed-union-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4009","where":"none"}]}
 tests/typescript/timer-routes-controls/promises-race-rejection-narrowed-union-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4009","where":"none"}]}
 tests/typescript/timer-routes-controls/promises-race-shorter-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4009","where":"none"}]}
-tests/typescript/timer-routes-controls/promises-race-ties-class-field-control.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.VerifyError: Bad type on operand stack"}}
+tests/typescript/timer-routes-controls/promises-race-ties-class-field-control.ts	{"kind":"pass"}
 tests/typescript/timer-routes-controls/promises-reaction-microtask-chain-private-field-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"},{"code":"NTS4009","where":"none"}]}
 tests/typescript/timer-routes-controls/promises-reaction-schedules-class-field-control.ts	{"kind":"pass"}
 tests/typescript/timer-routes-controls/promises-reaction-schedules-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4009","where":"none"}]}
@@ -10096,7 +10102,7 @@ tests/typescript/timer-routes/promises-any-skips-rejection-tuple.ts	{"kind":"ref
 tests/typescript/timer-routes/promises-any-ties-narrowed-union.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4009","where":"none"}]}
 tests/typescript/timer-routes/promises-race-rejection-narrowed-union.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4009","where":"none"}]}
 tests/typescript/timer-routes/promises-race-shorter-generic.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4009","where":"none"}]}
-tests/typescript/timer-routes/promises-race-ties-class-field.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.VerifyError: Bad type on operand stack"}}
+tests/typescript/timer-routes/promises-race-ties-class-field.ts	{"kind":"pass"}
 tests/typescript/timer-routes/promises-reaction-microtask-chain-private-field.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"},{"code":"NTS4009","where":"none"}]}
 tests/typescript/timer-routes/promises-reaction-schedules-class-field.ts	{"kind":"pass"}
 tests/typescript/timer-routes/promises-reaction-schedules-generic.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4009","where":"none"}]}
@@ -10371,6 +10377,8 @@ tests/typescript/type-operators/typeof-function-and-class.ts	{"kind":"pass"}
 tests/typescript/type-operators/typeof-type-query.ts	{"kind":"pass"}
 tests/typescript/typed-array-contents-controls/buffers-empty-class-offset-recovery-control.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 0 is outside [0, 0)"}}
 tests/typescript/typed-array-contents-controls/buffers-fixed-interface-resize-history-control.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/typed-array-contents-controls/buffers-float64-generic-tracking-zeroes-control.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 2 is outside [0, 2)"}}
+tests/typescript/typed-array-contents-controls/buffers-tracking-interface-partial-elements-control.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 4 is outside [0, 4)"}}
 tests/typescript/typed-array-contents-controls/buffers-transfer-generic-fixed-view-control.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: a TypeError: the ArrayBuffer is detached"}}
 tests/typescript/typed-array-contents-controls/buffers-transfer-interface-tracking-view-control.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: a TypeError: the ArrayBuffer is detached"}}
 tests/typescript/typed-array-contents-controls/conversion-bigint64-union-writer-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -10470,6 +10478,8 @@ tests/typescript/typed-array-contents-controls/views-slice-generic-copy-control.
 tests/typescript/typed-array-contents-controls/views-subarray-interface-alias-control.ts	{"kind":"pass"}
 tests/typescript/typed-array-contents/buffers-empty-class-offset-recovery.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 0 is outside [0, 0)"}}
 tests/typescript/typed-array-contents/buffers-fixed-interface-resize-history.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/typed-array-contents/buffers-float64-generic-tracking-zeroes.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 2 is outside [0, 2)"}}
+tests/typescript/typed-array-contents/buffers-tracking-interface-partial-elements.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 4 is outside [0, 4)"}}
 tests/typescript/typed-array-contents/buffers-transfer-generic-fixed-view.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: a TypeError: the ArrayBuffer is detached"}}
 tests/typescript/typed-array-contents/buffers-transfer-interface-tracking-view.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: a TypeError: the ArrayBuffer is detached"}}
 tests/typescript/typed-array-contents/conversion-bigint64-union-writer.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}

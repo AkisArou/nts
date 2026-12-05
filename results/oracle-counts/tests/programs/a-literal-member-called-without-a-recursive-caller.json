@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-literal-member-called-without-a-recursive-caller",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-literal-member-called-without-a-recursive-caller/src/main.ts",
+      "signature": "0c688493fb0583e762c96130ca53bb321a327690c8ee6297df512b5ff4540afb",
+      "keys": {
+        "c": "b8ab38220cc34c4853feb455bcb3a6f8",
+        "jvm": "688b25a17272bca25dbcff3dad9a7756",
+        "llvm": "8454ea81c3747b7db425b65b25f0594d"
+      },
+      "cases_sha256": "fc10a59312f4790d4694f5d2213584ca4d7fa07b74cffabd1f043b8dc0450844",
+      "driver_sha256": "15260d5b63cd8e9bb3b498dfb6631e130111cd2970b170af89dbb09e89398a2f",
+      "populations": {
+        "updateTheId": {
+          "count": 29,
+          "cases_sha256": "fc10a59312f4790d4694f5d2213584ca4d7fa07b74cffabd1f043b8dc0450844"
+        }
+      },
+      "complete": true,
+      "count": 29
+    }
+  ]
+}

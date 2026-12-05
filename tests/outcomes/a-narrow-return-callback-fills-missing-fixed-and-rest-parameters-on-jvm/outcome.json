@@ -2,62 +2,33 @@
   "version": 1,
   "check": {
     "version": 1,
-    "status": "aborted",
-    "counts": {
-      "functions": 1,
-      "expected": 29,
-      "compared": 0,
-      "unavailable": 0,
-      "runtime_declined": 29,
-      "timeouts": 0,
-      "approximated": 0,
-      "disagreements": 0,
-      "aborts": 29
-    },
-    "oracle": {
-      "expected": 29,
-      "received": 29,
-      "complete": true
-    },
-    "refusals": [],
-    "disagreements": [],
-    "aborts": [
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
-      "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null"
+    "status": "error",
+    "counts": null,
+    "oracle": null,
+    "refusals": [
+      {
+        "stage": "backend",
+        "code": "NTS4001",
+        "message": "a call to `nts_array_push_value`, which this backend has no name for -- the helper may exist in `runtime/jvm` already and be missing from the tables `external` consults, which is how the coercions were refused and how the networking intrinsics were (in `through`)"
+      },
+      {
+        "stage": "backend",
+        "code": "NTS4001",
+        "message": "a call to `nts_array_push_value`, which this backend has no name for -- the helper may exist in `runtime/jvm` already and be missing from the tables `external` consults, which is how the coercions were refused and how the networking intrinsics were (in `through#whole`)"
+      }
     ],
-    "error": null
+    "disagreements": [],
+    "aborts": [],
+    "error": {
+      "kind": "backend_declined",
+      "source": null,
+      "message": "the backend declined 2 function(s), listed above; nothing can be checked until they are removed or supported"
+    }
   },
   "run": "check",
-  "category": "aborted",
-  "nts": "the program threw rather than refusing: java.lang.NullPointerException: Cannot read field \"length\" because \"<parameter1>\" is null",
+  "category": "refused",
+  "nts": "the backend declined 2 function(s), listed above; nothing can be checked until they are removed or supported",
   "node": null,
-  "measured_with": "c8b424f379662011",
+  "measured_with": "0b565357a5250c12",
   "source": "measured"
 }

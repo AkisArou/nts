@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "fixture": "benchmarks/cases/awfy-richards",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "benchmarks/cases/awfy-richards/case.ts",
+      "signature": "c4f6c68fc8bfe7f6692639af79589b4ea7ccb5b0c1613630eaf9dc53ff547e74",
+      "keys": {
+        "c": "e47dbda226e72d49059255bfedb14f27",
+        "jvm": "d816c0b01cae1c84d59a829faae99fc9",
+        "llvm": "4c5b6b4deb80cb22368eb969e8bf798f"
+      },
+      "cases_sha256": "c5969d1af18743154235af358b92193f37e262cb7b19dcdab504826a9ad8fe06",
+      "driver_sha256": "1a6c359ef2a39b4e746a017105409bfb2dcbfc5fc7e2482b84ca28a41a7b74e9",
+      "input_domain": {
+        "identity": "59a3602d07942eca9ebe963e7e169018",
+        "declaration": {
+          "version": 1,
+          "functions": {
+            "work": {
+              "iterations": {
+                "reason": "Bound the number of complete scheduler runs per generated Node oracle call while retaining the timed seed of one run.",
+                "max": 100,
+                "integer": false,
+                "allowNaN": true
+              }
+            }
+          }
+        }
+      },
+      "populations": {
+        "work": {
+          "count": 19,
+          "cases_sha256": "c5969d1af18743154235af358b92193f37e262cb7b19dcdab504826a9ad8fe06"
+        }
+      },
+      "complete": true,
+      "count": 19
+    }
+  ]
+}

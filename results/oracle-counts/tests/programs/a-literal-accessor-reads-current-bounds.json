@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-literal-accessor-reads-current-bounds",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-literal-accessor-reads-current-bounds/src/main.ts",
+      "signature": "c3fb062a14de9501ba5ac7e1db89676ac8a92f5a9e02e586c8879fb460150ec3",
+      "keys": {
+        "c": "4f76d6f5ed8bee1870b1d6cefaa1ff18",
+        "jvm": "cac035db22fc4931e43b63c81d68a6c1",
+        "llvm": "293383cae25d84d88a4c02e220d3ed85"
+      },
+      "cases_sha256": "c9c6c7d0fadb6c49afadd0311daf07b17ea7bc6fd92957c6457a1e9b81f180dd",
+      "driver_sha256": "4fc872edb1122687851377b8ac3f8216cdfd7d25c4e9b108c18cbeabcefd14c6",
+      "populations": {
+        "assertedPresent": {
+          "count": 29,
+          "cases_sha256": "9455c2f25d1c9648e1422b1e32b89c34a01d63a5986a014b1ad6f2b153ceb547"
+        },
+        "dataViewAfterSetter": {
+          "count": 29,
+          "cases_sha256": "045c6c563472af77a3b6cf25647b37f5207c2eb788c5b263afea6a253a17b40e"
+        },
+        "dataViewExtentAfterSetter": {
+          "count": 29,
+          "cases_sha256": "ba99a8cb7d0ed12387df36df3db29fc0018ebdabe06d4390e7f6d7ef07d28a4a"
+        },
+        "distinctField": {
+          "count": 29,
+          "cases_sha256": "0f96608a293da1336830315b86d8d4c7a593d6a4863297af90fb56f484cb9381"
+        },
+        "fieldReadBeforeMutation": {
+          "count": 29,
+          "cases_sha256": "600660ebae597aa845799b47bfaa41e4294dcbe0574c403cbdf98630e89e3532"
+        },
+        "unrelatedHelperArgument": {
+          "count": 29,
+          "cases_sha256": "39597646f86e5b0d2426a064e215f9340190ae5e4f01befd0f8ab6eb8ae50b89"
+        }
+      },
+      "complete": true,
+      "count": 174
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-literal-method-raises-through-an-ignored-interface-argument",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-literal-method-raises-through-an-ignored-interface-argument/src/main.ts",
+      "signature": "873ba151da3b9c4f9cf5a9eccb53d135c7d94878348edfef4f027ef9751ebb97",
+      "keys": {
+        "c": "6aea55fedab9df6b6958f7d8e1e0c902",
+        "jvm": "1b415831835462098179e62387e655ee",
+        "llvm": "9026751bea17ada333bb61135ddcf676"
+      },
+      "cases_sha256": "f3c472f2fd162b0e22277fe6d1cfe7bb3821c25f00ff9cff69376fc3186c6977",
+      "driver_sha256": "02ce0c6873828eb6c1db5abdfe7e99bf97bd327879025a76bf222f0263f2d790",
+      "populations": {
+        "consumed": {
+          "count": 29,
+          "cases_sha256": "b858e69650ba421b4daeb46ecfc32171c0fb1851960bbaead6533c92276cd0ab"
+        },
+        "ignored": {
+          "count": 29,
+          "cases_sha256": "aee259732c8d1b02fc5bb3a12e08e796731525264376ce7770cb131ab162aeb7"
+        }
+      },
+      "complete": true,
+      "count": 58
+    }
+  ]
+}

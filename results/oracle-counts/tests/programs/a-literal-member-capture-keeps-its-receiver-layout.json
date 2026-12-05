@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-literal-member-capture-keeps-its-receiver-layout",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-literal-member-capture-keeps-its-receiver-layout/src/main.ts",
+      "signature": "f75675e9cff790830da35143032d0d25b3cc591fb39755978b49d5e9396a258b",
+      "keys": {
+        "c": "a8e74305c5907ca6097bea6350eb1fe0",
+        "jvm": "84f97e35a6af995c2df9c8619f7eb22e",
+        "llvm": "90201f383d0ab02d79786fa8c942d67a"
+      },
+      "cases_sha256": "0408a41981fa6fb9d0d7ffce7d20f7ab844386241d2f27c8ed9be4cf10f897a0",
+      "driver_sha256": "14d3e5ff55b39ffdb3571a3d9d257fe87e7aade29ec50acce855413adc03d121",
+      "populations": {
+        "concreteSupply": {
+          "count": 29,
+          "cases_sha256": "282e7139a06c8d5843891272907aa9797933a859cfb5beea7e49c7327baa486d"
+        },
+        "conditionalData": {
+          "count": 29,
+          "cases_sha256": "f9bf5f81e545b3d9815efe178592e7e0d8f18e4dfe6140f80170db947c11c563"
+        },
+        "defaultCell": {
+          "count": 29,
+          "cases_sha256": "d72411c174c2f373dff8e547225358c2ad74a339e89388a189331dfac853e7fe"
+        },
+        "defaultControl": {
+          "count": 29,
+          "cases_sha256": "15a926b98c818d115f23ef26e6567fea413301f69365d80913f10cd54c307263"
+        },
+        "genericSupply": {
+          "count": 29,
+          "cases_sha256": "9a81ca80214c9950f2db8eef747d4e82f0f9d4030684042e92f584ae80691330"
+        },
+        "loopData": {
+          "count": 29,
+          "cases_sha256": "dadc0650d8335b5bf84da1d0e3b3474d7c52776114d218f50b5f7a3cc4e60862"
+        },
+        "sharedDefaultData": {
+          "count": 29,
+          "cases_sha256": "8bfd409caef4d345e004741f10789ccedadfd134227d2e4a78b59fd702c753ff"
+        },
+        "suppliedDefaultData": {
+          "count": 1,
+          "cases_sha256": "a20c2f3323166f742b7d3e58e7da8ea9ad0bbbe668da843945ac0d1d5b740b65"
+        }
+      },
+      "complete": true,
+      "count": 204
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-literal-setter-writing-an-enclosing-local",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-literal-setter-writing-an-enclosing-local/src/main.ts",
+      "signature": "1ab3c50e4674249dc5f59a3888d948a128160871bc2dbe5682d205f5e59272e3",
+      "keys": {
+        "c": "94c9c84d725424b057450a1423399aa3",
+        "jvm": "d956f1f755fd07574fdf4a6a75e1b8c9",
+        "llvm": "ef9aeb49a1d16907628559ef559a246d"
+      },
+      "cases_sha256": "4cdb34929b19e65a57734fc896fad495a1d57de72a8f3a5e8ac64d6a605b30f7",
+      "driver_sha256": "de3fd51b4ec24178de69e078f1dba2c3f0f26c23ad6480e78c306c381d3937fc",
+      "populations": {
+        "afterReturning": {
+          "count": 29,
+          "cases_sha256": "d911a6122a33732df3f322e86aec7d84923abc038e92e427904b15c33b12d866"
+        },
+        "afterSetter": {
+          "count": 29,
+          "cases_sha256": "48460af449b580f32283cd18e86b9b5fae23b9b5d57325093660d934d397d621"
+        },
+        "forwardRead": {
+          "count": 29,
+          "cases_sha256": "55755554d632645829abfd53c62af02db61826dc9c77dfcc1e04dd3b73275cd7"
+        },
+        "sharedWithReader": {
+          "count": 29,
+          "cases_sha256": "191b7f88ed7b87a11d998d154d1696b9a3593fa860e20e89d3fe25ee1c8e18bb"
+        },
+        "writeBeforeThrow": {
+          "count": 29,
+          "cases_sha256": "b0cf877e7a63965771e9620b45c52316552a02318d7c399b2c1baf73c5ef8027"
+        }
+      },
+      "complete": true,
+      "count": 145
+    }
+  ]
+}

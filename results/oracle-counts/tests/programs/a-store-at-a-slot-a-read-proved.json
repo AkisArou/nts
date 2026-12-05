@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-store-at-a-slot-a-read-proved",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-store-at-a-slot-a-read-proved/src/main.ts",
+      "signature": "c162285c81eb464a593de82e3c1d01f2eafc76342e59a47bc8f1adaae69b36a3",
+      "keys": {
+        "c": "19e4dfa7b3bc5f1da90fbc52db874d10",
+        "jvm": "910adcff113eeae9416460601ecbf163",
+        "llvm": "3b139d870198ef256676fcab21d2bbc2"
+      },
+      "cases_sha256": "3d74f8b0364cb025b25c50a9ae99142cc1051713addfabc32e7656395b5406e8",
+      "driver_sha256": "fbdcfec3e3c5016ac0310b89e8da79b9c11206de36cab0eef3abb1e29927265e",
+      "populations": {
+        "joinBothArmsStore": {
+          "count": 29,
+          "cases_sha256": "e049fe492c2b6150c1f4845916f309fa0e90c5ad53dff86bf8db365a860f4801"
+        },
+        "joinOneArmStore": {
+          "count": 29,
+          "cases_sha256": "1814fa81a6a38b1a4571a0c6bba3bc88026e8cbe4eddd4fc49c95d0b2dac3a93"
+        },
+        "loopReadNextStore": {
+          "count": 29,
+          "cases_sha256": "654937077bb02f7646acc1ab5c0d83162c3fc125281c96c0e7ee3589cb288692"
+        },
+        "loopReadStore": {
+          "count": 29,
+          "cases_sha256": "836aefe7148a0717c5eb5b791ebb3e2da05ddc17f8056f9c0f273652be2bb507"
+        },
+        "readAliasShortenedStore": {
+          "count": 29,
+          "cases_sha256": "641fa81fc0025dfe9e9f7375aba4366b2cabd4224f04a12c68a3eb1276d7bc95"
+        },
+        "readAnOptionalSlotThenStore": {
+          "count": 29,
+          "cases_sha256": "3e2ea36afe00c71a8639314a93fca9ffd5214f652e44d7b957d9c9588f87f9cb"
+        },
+        "readAnotherFieldWriteStore": {
+          "count": 29,
+          "cases_sha256": "1ed52de4ec6feb318c1156091f6017598a29e3da00d8ee68683a6a92deef5d63"
+        },
+        "readAwaitStore": {
+          "count": 29,
+          "cases_sha256": "18f96133e36eaa890059681977fd10a2f12dbd0fc9fdfa657e346690bd81ada7"
+        },
+        "readCallStore": {
+          "count": 29,
+          "cases_sha256": "375af71c1b2b1548bed3ea6fc3396765e145d6a9ee65120f338283b67ab5396e"
+        },
+        "readInATryStoreInTheCatch": {
+          "count": 29,
+          "cases_sha256": "c829311da6c1dbbf838eaad296f187996a5f02b959de98796d220f4dbd5c79d5"
+        },
+        "readLengthSetStore": {
+          "count": 29,
+          "cases_sha256": "cf29e967a0d2b2d512d70ce6a67a37f5d0016076fc6cac9b2b073292f4d2fc26"
+        },
+        "readPopStore": {
+          "count": 29,
+          "cases_sha256": "0b8b1a8a6e7a5566501153529d6e71f0fcb1a6ebb2df51c679dd5fe755f39808"
+        },
+        "readStoreTheNextSlot": {
+          "count": 29,
+          "cases_sha256": "e119b66d87f67553d6ebd245c57e189005fb3c6a7bb1cb0474443d3e4b94ddef"
+        },
+        "readSubclassWriteStore": {
+          "count": 29,
+          "cases_sha256": "8a521c8a3b8b76974819b0612ea4a8fc7911db26fb2f724ecfe13df4fab6d805"
+        },
+        "readThenStore": {
+          "count": 29,
+          "cases_sha256": "f6ec1ae49764f0208556a08e61b0d76bcb1867a2a51fcc4628d4a36aee4b85cc"
+        },
+        "readThroughAFieldStore": {
+          "count": 29,
+          "cases_sha256": "28ec01b657100faf65eb4533ab75721af994019f57b5e97e0061fa6dfb07b190"
+        },
+        "readYieldStore": {
+          "count": 29,
+          "cases_sha256": "01d4c4f97c07aa8ffe5950ca34a88d25a2550efdc9df14ea31f607194aafd0b4"
+        },
+        "towers": {
+          "count": 29,
+          "cases_sha256": "9d32382a596086ce80bf82d5f9e864b1a23ef7e09835f2d55a9e67cb37753e1c"
+        }
+      },
+      "complete": true,
+      "count": 522
+    }
+  ]
+}

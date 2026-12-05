@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "fixture": "benchmarks/cases/awfy-deltablue",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "benchmarks/cases/awfy-deltablue/case.ts",
+      "signature": "67d96a437fbc92d79120a3cbde1a3e91b4f3ad478d1557d57211ad19a6ee1873",
+      "keys": {
+        "c": "8d954de9b50f1099fc6754b1ea287913",
+        "jvm": "d6fd974f7b989bc154d3c33df837dc42",
+        "llvm": "b90cd0759dba71def8fa2f1465886fc7"
+      },
+      "cases_sha256": "a17d27710cd2bc439cce3971b398a953b6b1b2b4527d63b95dae9fc497645d6c",
+      "driver_sha256": "8776de580857daa32dd9b5aa5907158c1a62aa3af2621e29f1362e3acde1e75f",
+      "input_domain": {
+        "identity": "9e7581f7572ed0b594baea38b5f1c2bb",
+        "declaration": {
+          "version": 1,
+          "functions": {
+            "work": {
+              "iterations": {
+                "reason": "Cap generated chain and projection sizes at the upstream seed of 1200 so the Node oracle can allocate and verify the full population within its budget.",
+                "max": 1200,
+                "integer": false,
+                "allowNaN": true
+              }
+            }
+          }
+        }
+      },
+      "populations": {
+        "work": {
+          "count": 23,
+          "cases_sha256": "a17d27710cd2bc439cce3971b398a953b6b1b2b4527d63b95dae9fc497645d6c"
+        }
+      },
+      "complete": true,
+      "count": 23
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-shared-literal-member-without-an-outer-environment",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-shared-literal-member-without-an-outer-environment/src/main.ts",
+      "signature": "af7af0190ab631ebac898a7df12051e0cca0f3294ea974d903c450966b96a45b",
+      "keys": {
+        "c": "9e31e2c0f9c58778990056c7cf8af95d",
+        "jvm": "c9171efa578e652d4a50e5008d17f939",
+        "llvm": "b257ac44bae68e58831323567673b7fe"
+      },
+      "cases_sha256": "a3cb9ae7158482c7c0f1405aba2ca9afc4e02428f0378076230410425d6e414b",
+      "driver_sha256": "78a02da38d561052bef2e8215a3a9550d141dcb2e7ba141448e91ada59a6666c",
+      "populations": {
+        "control": {
+          "count": 1,
+          "cases_sha256": "e3bd7f5165ae9468f69165ac3fc561d12b77264691163baba3c2f31f2a32ec0d"
+        },
+        "run": {
+          "count": 29,
+          "cases_sha256": "c5043ed2986f82e6e3b54ce0216959a98055947da782840575c00a86447a7492"
+        }
+      },
+      "complete": true,
+      "count": 30
+    }
+  ]
+}

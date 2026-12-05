@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "fixture": "benchmarks/cases/octane-richards",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "benchmarks/cases/octane-richards/case.ts",
+      "signature": "b42c9789c119dac0bab2f8a6c20b4a9adfb74701104e31f4d532a31effaafb21",
+      "keys": {
+        "c": "2a42ddc66ee1626b15c8a492064764e2",
+        "jvm": "5b1e200bf0b82cd9fe724ddb4a2efc3b",
+        "llvm": "dbaf9923d92cf17edca18d98875e7a78"
+      },
+      "cases_sha256": "6673574c9478d1f6d88e42f158135ecc50912109832973b89bdb5018f5f9d0d9",
+      "driver_sha256": "6f47f2b3f2f03cf6835bc17833ab4d6308ba91fb9cb4f8a8567239aeed3a7fb4",
+      "input_domain": {
+        "identity": "3454dbbc3b8e4a1e4a0ea40a1ba94f6f",
+        "declaration": {
+          "version": 1,
+          "functions": {
+            "work": {
+              "n": {
+                "reason": "Each repetition is a complete upstream dispatch run with 1000 idle ticks.",
+                "min": 0,
+                "max": 8,
+                "integer": true,
+                "allowNaN": false
+              }
+            }
+          }
+        }
+      },
+      "populations": {
+        "work": {
+          "count": 7,
+          "cases_sha256": "6673574c9478d1f6d88e42f158135ecc50912109832973b89bdb5018f5f9d0d9"
+        }
+      },
+      "complete": true,
+      "count": 7
+    }
+  ]
+}

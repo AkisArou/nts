@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-dead-literal-member-capture-in-a-default",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-dead-literal-member-capture-in-a-default/src/main.ts",
+      "signature": "47c23d52bd09c9d49a1e560df3a150509b29134a3a442a5587dec55e8e025a9c",
+      "keys": {
+        "c": "c0aef21a131b002b9becb54674949802",
+        "jvm": "448cc4a21eb1dc6396bfde16b3f4767b",
+        "llvm": "5b6f279ab865c35ec466141cb0ba88f8"
+      },
+      "cases_sha256": "95ad074190ef8f829536bb02a22eec144cf61d0821fde96681a584c7b7094562",
+      "driver_sha256": "e600d4018f9bf30a256391131e8a264ad98364e4ac6ffe5805d90f165554137d",
+      "populations": {
+        "conditionThrows": {
+          "count": 29,
+          "cases_sha256": "90bd30faa9a3c90cd0bde8b8134ff6386b3a57ba021b8019c6f7a7903888dd70"
+        },
+        "constantDead": {
+          "count": 29,
+          "cases_sha256": "7e982ca5af03354011c2a2a5a21c314254c0cc0e87cd9714a6743d4f82aed325"
+        },
+        "control": {
+          "count": 29,
+          "cases_sha256": "6393f453fde83f0eb54ff20426d78ecf53819ace3a51bd2c8dc3dc79297a7dfb"
+        },
+        "dead": {
+          "count": 29,
+          "cases_sha256": "be69ff331ee33a5ed63bfb0e9b53cc918e9eaef926f182f0d112ce52a64374bc"
+        },
+        "live": {
+          "count": 29,
+          "cases_sha256": "a7f15d74dcba9fc9411286cd99588ec22c5e6a0360d4bf84db3dba1ad1b1fac1"
+        },
+        "nestedArrow": {
+          "count": 29,
+          "cases_sha256": "a5176933629daf7af7a4c563a97597d9ce78de380e495f49459db916494ee48e"
+        }
+      },
+      "complete": true,
+      "count": 174
+    }
+  ]
+}
