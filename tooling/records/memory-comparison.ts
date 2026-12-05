@@ -273,11 +273,20 @@ export async function compareCorpus(options:{root:string;binary:string;out:strin
  }
  assert.ok(jobs.length>0,'placement comparison selected no project');
  const configurations:Configuration[]=new Array(jobs.length),located:Located[][]=new Array(jobs.length);
+ // One project file per benchmark, written once: rewriting it while another
+ // preparation of the same project reads it fails that preparation.
+ const projects=new Map<string,string>();
+ const configFor=(job:Job,path:string)=>{
+  if(job.corpus.name!=='benchmarks')return join(root,path,'tsconfig.json');
+  let config=projects.get(path);
+  if(config===undefined){config=projectFor(root,path,scratch);projects.set(path,config);}
+  return config;
+ };
  let next=0,done=0;
  const worker=async()=>{
   for(let at=next++;at<jobs.length;at=next++){
    const job=jobs[at]!,path=`${job.corpus.directory}/${job.project}`;
-   const config=job.corpus.name==='benchmarks'?projectFor(root,path,scratch):join(root,path,'tsconfig.json');
+   const config=configFor(job,path);
    const args=['regions',config,'--compare','--backend',job.preparation.backend,...(job.preparation.provider==='rc'?['--rc']:[]),...job.corpus.flags,'--no-acquire','--checkers','1'];
    const result=await activeCommand(binary,args,{cwd:root,env:{...process.env,NTS_CHECKERS:'1'}});
    if(result.status===0){
