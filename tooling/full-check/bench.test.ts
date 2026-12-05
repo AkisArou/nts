@@ -17,22 +17,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { look, newJob, readOutcome } from "./background.ts";
-import { admission, FULL_MD, measureJob, publishAt, publishRecord, resultsCommit, RUNS, slowerRows, type MeasureJob, type MeasureOutcome } from "./bench.ts";
+import { admission, benchWithLock, FULL_MD, measureJob, publishAt, publishRecord, recoverLostBenchmark, resultsCommit, RUNS, slowerRows, type MeasureJob, type MeasureOutcome } from "./bench.ts";
 import { Git } from "./git.ts";
 import { checkoutIn, fakeGate, publishEveryRun, repository, stubBench } from "./repository-fixture.ts";
 import { candidateEnvironmentFixture } from "./run-environment-fixture.ts";
 import {hostEnvironment} from '../gate/host-environment.ts';
-import { lineView } from "../gate/live-admission.ts";
+import { LOG_DIR, lineView } from "../gate/live-admission.ts";
 import { gateEnvironment } from "../gate/canonical-environment.ts";
 import { hostObservations } from "../gate/host-observations.ts";
 import { ownMemory } from "../gate/test-memory.ts";
 import { closeRunTemporary } from "../gate/run-temporary-lifetime.ts";
 import { fixtureToolingSlice } from "../gate/tooling-slice-fixture.ts";
 import { treeProcessFixture } from "../landing/tree-users-fixture.ts";
-import { COLUMNS, COMPARATORS, POLICY, renderFull, sealRun, type Cell } from "../bench/run-record.ts";
+import { COLUMNS, COMPARATORS, POLICY, renderFull, results, sealRun, type Cell } from "../bench/run-record.ts";
 import { OWN_BEST_REGRESSION } from '../bench/own-best-marker.ts';
 import { removable } from "../gate/run-temporary.ts";
-import {runSession,type SessionBudgetObservation} from './bench-session.ts';
+import {runSession, SESSION_JOURNAL, type SessionBudgetObservation} from './bench-session.ts';
 import { digestOf, requireCoveredDepInfo, sourceDigest } from "../bench/source-identity.ts";
 
 test('a partial session budget observation fails before accessing a live unit',async()=>{
@@ -97,14 +97,16 @@ function inUnit(t: TestContext, root: string, body: (unit: string) => string) {
   const unit = `nts-test-bench-session-${randomUUID()}`, script = join(root, "unit.ts");
   writeFileSync(script, body(unit));
   const memory = ownMemory(join(root, "own-memory")), { slice } = fixtureToolingSlice(t);
-  const env = gateEnvironment(hostEnvironment(process.env), { run: join(root, "canonical"), standalone: true, owned: { ...memory, NTS_TOOLING_SLICE: slice } }).env;
+  const NTS_MEASUREMENT_LOCK = join(root, "measurement.lock");
+  const env = gateEnvironment(hostEnvironment(process.env), { run: join(root, "canonical"), standalone: true,
+    owned: { ...memory, NTS_TOOLING_SLICE: slice, NTS_MEASUREMENT_LOCK } }).env;
   const setenv = Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined).map(([key, value]) => `--setenv=${key}=${value}`);
   t.after(() => { testUserManager("systemctl", ["stop", unit], { env:fixtureEnvironment(t) }); });
   const ran = spawnTestUnit([`--slice=${slice}`, `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
     "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31",
     ...setenv, ...fixedMembersUnitCommand([process.execPath, script])], { env:fixtureEnvironment(t) });
   assert.equal(ran.status, 0, ran.stdout + ran.stderr);
-  return memory;
+  return { ...memory, NTS_MEASUREMENT_LOCK };
 }
 
 test("the results-only commit on its base is the run's; anything else is named", t => {
@@ -145,76 +147,109 @@ test('the nightly reader consumes the real ratio model without absolute-time loa
   const outlier=renderFull([old,sealRun(nodeOnly)]);assert.ok(outlier.includes('**RATIO LOSS**'));
   assert.deepEqual(slowerRows(outlier),[],'a per-comparator detail marker cannot create a nightly row alarm');
   const page=renderFull([old,changed]);assert.deepEqual(slowerRows(page),['ratio-case']);assert.match(page,/node: .*\*\*SLOWER THAN BEST\*\*/);
+  const partial = sealRun({
+    ...make(2, 3, 0.9), complete: false, inventory: ["ratio-case", "unreached"],
+    provenance: { session: { kind: "recovered", status: 143, end: "SIGTERM (exit 143)", unreached: ["unreached"] } },
+  });
+  const completePage = renderFull([old]);
+  const partialPage = renderFull([old, partial]);
+  assert.ok(partialPage.startsWith(completePage), "the newest complete table is byte-identical");
+  assert.match(partialPage.slice(completePage.length), /Latest partial run[\s\S]*SIGTERM \(exit 143\)[\s\S]*1 of 2 workloads[\s\S]*Unreached workloads: unreached/);
+  assert.match(renderFull([partial]), /No complete run has been retained[\s\S]*Latest partial run/);
+
+  const next = make(3, 3, 1.5);
+  const later = sealRun({ ...next, inventory: ["ratio-case", "unreached"], rows: [
+    next.rows[0], { ...next.rows[0], name: "unreached" },
+  ] });
+  const prior = sealRun({ ...old, inventory: later.inventory, rows: [
+    old.rows[0], { ...old.rows[0], name: "unreached" },
+  ] });
+  const withoutPartial = results([prior, later])!, withPartial = results([prior, partial, later])!;
+  assert.equal(withPartial.rows[0]!.backends["nts C"].ownBest.node?.best.run, partial.id,
+    "a recovered measurement can establish the ordinary own-best ratio");
+  assert.deepEqual(withPartial.rows[1], withoutPartial.rows[1], "the unreached case keeps its complete history");
+  assert.equal(renderFull([prior, partial, later]).includes("Latest partial run"), false, "the newer complete run supersedes the notice");
 });
 
-test("the session delegates joint admission to the tree's with-lock.sh with --wait, its key and history; a refused attempt keeps its log and reason", t => {
+test("the session takes joint admission with its key and history; a refused payload keeps its log and reason", t => {
   const root = scratch(t, "full-check-lock-");
-  const gate = join(root, "tree/tooling/gate"), tree = join(root, "tree"), run = join(root, "run"), history = join(root, "target/gate-costs");
-  for (const dir of [gate, run]) mkdirSync(dir, { recursive: true });
-  // The session waits in a line of the test's own, against a reading of its own.
-  // A stand-in with-lock.sh in the measured tree: it says what it was asked to
-  // run, inside which reservation and by which history, and admits it or
-  // refuses it as the test says.
-  writeFileSync(join(gate, "with-lock.sh"), [
-    'printf "%s\\n" "$@" > "$(dirname "$0")/argv"',
-    'printf "%s\\n" "$NTS_MEMORY_PRIORITY" "${NTS_MACHINE_JOB:+inside a job}" "$NTS_GATE_COSTS_DIR" > "$(dirname "$0")/memory"',
-    'printf "%s\\n" "${SYSTEMD_EXEC_PID-}" "${INVOCATION_ID-}" "${MANAGERPID-}" "$TMPDIR" > "$(dirname "$0")/identity"',
-    'if [ -e "$(dirname "$0")/refuse" ]; then echo "with-lock: pid 4242 is measuring; not starting another" >&2; exit 75; fi',
+  const tree = join(root, "tree"), run = join(root, "run"), history = join(root, "target/gate-costs");
+  for (const dir of [tree, run]) mkdirSync(dir);
+  const binary = join(run, "nts-bench");
+  writeFileSync(binary, [
+    "#!/bin/sh",
+    'test -f "$NTS_MEASUREMENT_LOCK/pid" || exit 2',
+    'printf "%s\\n" "$@" > argv',
+    'printf "%s\\n" "$NTS_MEMORY_PRIORITY" "${NTS_MACHINE_JOB:+inside a job}" "$NTS_GATE_COSTS_DIR" "$NTS_BENCH_CPUS" > memory',
+    'printf "%s\\n" "${SYSTEMD_EXEC_PID-}" "${INVOCATION_ID-}" "${MANAGERPID-}" "$TMPDIR" > identity',
+    'if [ -e refuse ]; then echo "not admitted: another program ran on CPU 5" >&2; exit 75; fi',
     'echo "nts-bench measured"',
     "",
-  ].join("\n"));
+  ].join("\n"), { mode: 0o755 });
   const memory = inUnit(t, root, unit => `import {benchWithLock} from ${JSON.stringify(import.meta.url.replace(/bench.test.ts$/, "bench.ts"))};
 import {writeFileSync} from 'node:fs';
 process.env.SYSTEMD_EXEC_PID = process.env.INVOCATION_ID = process.env.MANAGERPID = 'parent-unit-marker';
-const bench = benchWithLock(${JSON.stringify(join(run, "nts-bench"))}, ${JSON.stringify(history)}, ${JSON.stringify(unit)});
+const bench = benchWithLock(${JSON.stringify(binary)}, ${JSON.stringify(history)}, ${JSON.stringify(unit)});
 writeFileSync(${JSON.stringify(join(run, "first.json"))}, JSON.stringify(bench(${JSON.stringify(tree)}, ${JSON.stringify(run)})));
-writeFileSync(${JSON.stringify(join(gate, "refuse"))}, '');
+writeFileSync(${JSON.stringify(join(tree, "refuse"))}, '');
 writeFileSync(${JSON.stringify(join(run, "second.json"))}, JSON.stringify(bench(${JSON.stringify(tree)}, ${JSON.stringify(run)})));
 `);
-  assert.deepEqual(JSON.parse(readFileSync(join(run, "first.json"), "utf8")), { admitted: true, status: 0 });
-  const argv = readFileSync(join(gate, "argv"), "utf8").split("\n").filter(Boolean);
-  assert.deepEqual(argv.slice(0, 7), ["--wait", "--key", "bench-session", join(run, "nts-bench"), "--root", tree, "--journal"]);
-  assert.ok(argv[7]!.startsWith(run + "/bench-"));
-  assert.deepEqual(readFileSync(join(gate, "memory"), "utf8").split("\n").filter(Boolean), ["full-check", history],
-    "the caller carries priority and history, and starts as a job of its own in joint admission");
+  assert.deepEqual(JSON.parse(readFileSync(join(run, "first.json"), "utf8")), { admitted: true, status: 0, wrapperStatus: 0 });
+  const argv = readFileSync(join(tree, "argv"), "utf8").split("\n").filter(Boolean);
+  assert.deepEqual(argv, ["--root", tree, "--journal", join(run, SESSION_JOURNAL)]);
+  assert.deepEqual(readFileSync(join(tree, "memory"), "utf8").split("\n").filter(Boolean), ["full-check", "inside a job", history, "4"]);
   assert.equal(lineView(memory.NTS_MEMORY_LEDGER).started.length, 0, "the session's start ends with it");
-  const identity = readFileSync(join(gate, "identity"), "utf8").split("\n");
+  assert.equal(existsSync(memory.NTS_MEASUREMENT_LOCK), false, "the mutex was released");
+  const identity = readFileSync(join(tree, "identity"), "utf8").split("\n");
   assert.deepEqual(identity.slice(0, 3), ["", "", ""], "a canonical command never receives another unit's systemd metadata");
   assert.ok(identity[3]!.startsWith(root), "the command owns temporary storage under the run");
-  assert.deepEqual(JSON.parse(readFileSync(join(run, "second.json"), "utf8")), { admitted: false, reason: "with-lock: pid 4242 is measuring; not starting another" });
-  assert.match(readFileSync(join(run, "bench.log"), "utf8"), /nts-bench measured[\s\S]*with-lock: pid 4242 is measuring/);
+  assert.deepEqual(JSON.parse(readFileSync(join(run, "second.json"), "utf8")), { admitted: false, reason: "not admitted: another program ran on CPU 5" });
+  assert.match(readFileSync(join(run, "bench.log"), "utf8"), /nts-bench measured[\s\S]*not admitted: another program ran on CPU 5/);
 });
 
-for (const expireWhileWaiting of [false, true]) test(`a held measurement waits within the session budget and retains its outcome: expiry ${expireWhileWaiting}`, t => {
+for (const ending of ["released", "expired", "lost supervisor"] as const) test(`a held measurement waits within the session budget (${ending})`, t => {
   const root = scratch(t, "full-check-held-lock-"), tree = join(root, "tree"), run = join(root, "run");
-  const gate = join(tree, "tooling/gate"), ready = join(run, "waiting"), release = join(run, "release"), result = join(run, "outcome.json");
-  for (const dir of [gate, run]) mkdirSync(dir, { recursive: true });
-  assert.equal(spawnSync("mkfifo", [release], { env: fixtureEnvironment(t) }).status, 0);
-  // Supplied mutex: only --wait retains the request, and the sitting releases
-  // it through the FIFO. Production joint admission's priority is tested by
-  // with-lock.test.ts; this tests the session's command and budget wiring.
-  writeFileSync(join(gate, "with-lock.sh"), `if [ "$1" != --wait ]; then echo 'with-lock: held' >&2; exit 75; fi
-: > "${ready}"
-read token < "${release}"
-echo measured
-`);
+  const expireWhileWaiting = ending !== "released";
+  const result = join(run, "outcome.json"), ran = join(run, "ran"), binary = join(run, "measure");
+  for (const dir of [tree, run]) mkdirSync(dir);
+  writeFileSync(binary, `#!${process.execPath}
+import {writeFileSync} from "node:fs";
+writeFileSync(${JSON.stringify(ran)}, "measured");
+`, { mode: 0o755 });
   inUnit(t, root, unit => `import assert from 'node:assert/strict';
-import {existsSync,readFileSync,writeFileSync} from 'node:fs';
-import {runSession} from ${JSON.stringify(new URL("./bench-session.ts", import.meta.url).href)};
+import {existsSync,mkdirSync,readdirSync,rmSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {assertMeasurementDrained,runSession} from ${JSON.stringify(new URL("./bench-session.ts", import.meta.url).href)};
 import {waitFor} from ${JSON.stringify(new URL("../gate/test-wait.ts", import.meta.url).href)};
+import {measurementQueue} from ${JSON.stringify(new URL("../gate/measurement-admission.ts", import.meta.url).href)};
+const lock=process.env.NTS_MEASUREMENT_LOCK;
+const tickets=measurementQueue(lock);
+mkdirSync(lock);writeFileSync(join(lock,'pid'),String(process.pid));
 let expire,cancelled=false,ended=false;
-const running=runSession(${JSON.stringify(tree)},${JSON.stringify(run)},'/unused',${JSON.stringify(join(root, "history"))},${JSON.stringify(unit)},500,${JSON.stringify(join(run, "journal.jsonl"))},
+const running=runSession(${JSON.stringify(tree)},${JSON.stringify(run)},${JSON.stringify(binary)},${JSON.stringify(join(root, "history"))},${JSON.stringify(unit)},500,${JSON.stringify(join(run, SESSION_JOURNAL))},
  {schedule(callback){expire=callback;return()=>{cancelled=true;};}}).then(result=>{ended=true;return result;});
-await waitFor('the nightly session to queue behind the sitting',()=>existsSync(${JSON.stringify(ready)}));
+await waitFor('the nightly session to queue behind the sitting',()=>existsSync(tickets)&&readdirSync(tickets).some(name=>name.endsWith('.json')));
 assert.equal(ended,false);
-${expireWhileWaiting ? "expire();" : `writeFileSync(${JSON.stringify(release)},${JSON.stringify("released\n")});`}
+${expireWhileWaiting ? "expire();" : "rmSync(lock,{recursive:true});"}
+${ending === "lost supervisor" ? `assertMeasurementDrained(${JSON.stringify(run)}); process.exit(0);` : ""}
 const outcome=await running;assert.equal(cancelled,true);
+assert.deepEqual(readdirSync(tickets),[]);
 writeFileSync(${JSON.stringify(result)},JSON.stringify(outcome));
 `);
+  if (ending === "lost supervisor") {
+    assert.equal(existsSync(result), false);
+    assert.equal(existsSync(ran), false);
+    assert.deepEqual(recoverLostBenchmark(tree, run), {
+      admitted: false, status: null, reason: "session time budget exhausted while waiting for measurement admission",
+      budget: { milliseconds: 500, unreached: [] },
+    });
+    return;
+  }
   const outcome = JSON.parse(readFileSync(result, "utf8"));
   assert.deepEqual(outcome, expireWhileWaiting
     ? { admitted: false, reason: "session time budget exhausted while waiting for measurement admission", budget: { milliseconds: 500, unreached: [] } }
-    : { admitted: true, status: 0 });
+    : { admitted: true, status: 0, wrapperStatus: 0 });
+  assert.equal(existsSync(ran), !expireWhileWaiting);
 });
 
 test("why a run was not admitted is the last refusal its log gives, the lock's or nts-bench's", () => {
@@ -226,14 +261,8 @@ test("why a run was not admitted is the last refusal its log gives, the lock's o
   assert.equal(admission(""), "exit 75, and the log says no more");
 });
 
-for (const stopFails of [false, true]) test(`a session past its budget retains its prefix and never restarts, including stop failure: ${stopFails}`, t => {
-  const repo = repository(t), run = scratch(t, "full-check-budget-");
-  repo.git.run(["config", "user.name", "benchmark-test"]);
-  repo.git.run(["config", "user.email", "benchmark@example.invalid"]);
-  const commit = repo.commit({ "a.txt": "measured source\n" }, "verified");
+function measuredFrames(commit: string): string {
   const cases = ["control", "not-reached"];
-  for (const name of cases) mkdirSync(join(repo.dir, "benchmarks/cases", name), { recursive: true });
-  const journal = join(run, "prepared.jsonl"), outcome = join(run, "outcome.json"), history = join(run, "history");
   const metadata = { schemaVersion: 1, id: "2026-11-10-" + commit.slice(0, 12) + "-budget", startedAt: null, finishedAt: null,
     complete: false, inventory: cases, columns: [...COLUMNS], sourceCommit: commit, compiler: { commit, sha256: "b".repeat(64) },
     harness: { identity: "b".repeat(64), contract: null, files: [] }, machine: { identity: null, conditions: {} },
@@ -244,12 +273,21 @@ for (const stopFails of [false, true]) test(`a session past its budget retains i
     absences: { outcomes: {}, jvm: null, cpp: null }, node: measurement, bun: measurement };
   // A durable row already belongs to this run. The active case never returns;
   // the supplied budget event must stop its unit before publishing this prefix.
-  writeFileSync(journal, JSON.stringify({ version: 1, metadata, cases, requested: [], lanes: null }) + "\n" +
-    JSON.stringify({ name: "control", measured: observed, failure: null, conditions: {}, spoiled: false, failed: [] }) + "\n" + '{"name":"not-reached"');
-  const gate = join(repo.dir, "tooling/gate"); mkdirSync(gate, { recursive: true });
-  writeFileSync(join(gate, "with-lock.sh"), 'shift 3\nexec "$@"\n');
+  return JSON.stringify({ version: 1, metadata, cases, requested: [], lanes: null }) + "\n" +
+    JSON.stringify({ name: "control", measured: observed, failure: null, conditions: {}, spoiled: false, failed: [] }) + "\n" + '{"name":"not-reached"';
+}
+
+for (const end of ["budget", "budget with stop failure", "budget before wrapper outcomes", "signal", "OOM kill", "OOM followed by SIGTERM"] as const) test(`a session ended by ${end} publishes its durable prefix`, t => {
+  const stopFails = end === "budget with stop failure", budget = end.startsWith("budget");
+  const oom = end.startsWith("OOM"), stopBySignal = end === "signal" || end === "OOM followed by SIGTERM";
+  const repo = repository(t), run = scratch(t, "full-check-budget-");
+  repo.git.run(["config", "user.name", "benchmark-test"]);
+  repo.git.run(["config", "user.email", "benchmark@example.invalid"]);
+  const commit = repo.commit({ "a.txt": "measured source\n" }, "verified");
+  const journal = join(run, SESSION_JOURNAL), frames = join(run, "frames.jsonl"), outcome = join(run, "outcome.json"), history = join(run, "history");
+  writeFileSync(frames, measuredFrames(commit));
   const binary = join(run, "blocked-bench"), ready=join(run,"ready");
-  const marker = join(run, "stop-refused"), bin = join(run, "bin");
+  const marker = join(run, "stop-refused"), bin = join(run, "bin"), kill = join(run, "oom-ready");
   if (stopFails) {
     mkdirSync(bin);
     writeFileSync(join(bin, "systemctl"), `#!${process.execPath}
@@ -260,52 +298,142 @@ if (args[0] === '--user' && args[1] === 'stop' && args[2].startsWith('nts-bench-
 }
 process.exit(spawnSync('/usr/bin/systemctl', args, {stdio:'inherit'}).status ?? 1);
 `, { mode: 0o755 });
+  }
+  const journalWriter = `import {copyFileSync, writeFileSync} from 'node:fs';
+copyFileSync(${JSON.stringify(frames)}, process.argv[5], 1);
+writeFileSync(${JSON.stringify(ready)},'ready');
+`;
+  if (stopFails || end === "OOM kill") {
+    const wake = JSON.stringify(stopFails ? marker : kill);
     writeFileSync(binary, `#!${process.execPath}
-import {watch, existsSync, writeFileSync} from 'node:fs';
+${journalWriter}
+import {watch, existsSync} from 'node:fs';
 await new Promise(resolve => {
-  const observer = watch(${JSON.stringify(run)}, () => { if (existsSync(${JSON.stringify(marker)})) { observer.close(); resolve(); } });
-  if (existsSync(${JSON.stringify(marker)})) { observer.close(); resolve(); }
-  writeFileSync(${JSON.stringify(ready)},'ready');
+  const observer = watch(${JSON.stringify(run)}, () => { if (existsSync(${wake})) { observer.close(); resolve(); } });
+  if (existsSync(${wake})) { observer.close(); resolve(); }
 });
+${end === "OOM kill" ? "process.kill(process.pid, 'SIGKILL');" : ""}
 `, { mode: 0o755 });
   } else {
     writeFileSync(binary, `#!${process.execPath}
-import {writeFileSync} from 'node:fs';
-writeFileSync(${JSON.stringify(ready)},'ready');
+${journalWriter}
 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0);
 `, { mode: 0o755 });
   }
   const sessionModule = new URL("./bench-session.ts", import.meta.url).href;
-  const memory = inUnit(t, run, unit => `import {runSession} from ${JSON.stringify(sessionModule)};
+  const memory = inUnit(t, run, unit => `import {assertMeasurementDrained,runSession} from ${JSON.stringify(sessionModule)};
 import {measureJob} from ${JSON.stringify(new URL("./bench.ts", import.meta.url).href)};
+import {testUserManager} from ${JSON.stringify(new URL("../gate/test-unit.ts", import.meta.url).href)};
 import assert from 'node:assert/strict';
-import {watch,existsSync} from 'node:fs';
+import {readFileSync,renameSync,readdirSync,watch,existsSync,writeFileSync} from 'node:fs';
 let expire,cancelled=false;
 const ready=new Promise(resolve=>{const observer=watch(${JSON.stringify(run)},()=>{if(existsSync(${JSON.stringify(ready)})){observer.close();resolve();}});if(existsSync(${JSON.stringify(ready)})){observer.close();resolve();}});
 ${stopFails ? `process.env.PATH = ${JSON.stringify(bin)} + ':' + process.env.PATH;` : ""}
 const running = runSession(${JSON.stringify(repo.dir)}, ${JSON.stringify(run)}, ${JSON.stringify(binary)}, ${JSON.stringify(history)}, ${JSON.stringify(unit)}, 500, ${JSON.stringify(journal)},
   {schedule(callback,milliseconds){assert.equal(milliseconds,500);expire=callback;return()=>{cancelled=true;};}});
-await ready;assert.equal(typeof expire,'function');expire();
+await Promise.race([ready,running]);
+assert.ok(existsSync(${JSON.stringify(ready)}),'the payload must write its row before the session ends');
+assert.equal(typeof expire,'function');
+${oom ? `
+const path=process.env.NTS_HOST_OBSERVATIONS, packet=JSON.parse(readFileSync(path,'utf8'));
+packet.resident.defaultFiles['memory.events']=packet.resident.defaultFiles['memory.events'].replace('oom_kill 0','oom_kill 1');
+writeFileSync(path+'.next',JSON.stringify(packet));renameSync(path+'.next',path);
+` : ""}
+${budget ? "expire();" : stopBySignal ? `
+const unit = readdirSync(${JSON.stringify(run)}).find(name=>name.endsWith('.command.json')).replace('.command.json','');
+const stopped = testUserManager('systemctl', ['stop', unit]);
+assert.equal(stopped.status,0,stopped.stderr);
+` : `writeFileSync(${JSON.stringify(kill)},'kill');`}
+${end === "budget before wrapper outcomes" ? `assertMeasurementDrained(${JSON.stringify(run)}); process.exit(0);` : ""}
 const attempt=await running;assert.equal(cancelled,true);
 measureJob(${JSON.stringify(repo.dir)}, ${JSON.stringify({ commit, run, bench: binary, history, outcome })}, () => attempt);
 `);
+  if (end === "budget before wrapper outcomes") {
+    assert.equal(existsSync(outcome), false);
+    const recovered = recoverLostBenchmark(repo.dir, run);
+    assert.ok(recovered?.record);
+    assert.equal(recovered.status, 143);
+    assert.deepEqual(recovered.budget, { milliseconds: 500, unreached: ["not-reached"] });
+    const record = JSON.parse(readFileSync(recovered.record, "utf8"));
+    assert.equal(record.rows[0].cells.node.nanoseconds, 100);
+    assert.equal(record.rows[1].cells.node.status, "NOT_RUN");
+    assert.match(record.provenance.session.end, /time budget exhausted .*SIGTERM/);
+    return;
+  }
   const saved = readOutcome<MeasureOutcome>(outcome)!;
-  assert.deepEqual(saved.budget, { milliseconds: 500, unreached: ["not-reached"] });
-  assert.equal(saved.status, 124);
+  assert.deepEqual(saved.budget, budget ? { milliseconds: 500, unreached: ["not-reached"] } : undefined);
+  const status = stopFails ? 0 : budget || stopBySignal ? 143 : 137;
+  assert.equal(saved.status, budget ? 124 : status);
+  assert.equal(saved.payloadStatus, status);
+  assert.equal(saved.oom, oom ? true : undefined);
+  assert.deepEqual(JSON.parse(readFileSync(journal + ".exit.json", "utf8")), { status, oom });
   assert.equal(existsSync(marker), stopFails, "the control actually refused its stop before the child completed");
   assert.ok(saved.record, JSON.stringify(saved));
   const record = JSON.parse(readFileSync(saved.record!, "utf8"));
   assert.equal(record.complete, false);
   assert.equal(record.rows[0].cells.node.nanoseconds, 100);
-  assert.equal(record.rows[1].cells.node.status, "NOT_RUN");
-  assert.match(record.rows[1].cells.node.reason, /time budget/);
+  if (budget) {
+    assert.equal(record.rows[1].cells.node.status, "NOT_RUN");
+    assert.match(record.rows[1].cells.node.reason, /time budget/);
+  } else assert.deepEqual(record.rows.map((row: { name: string }) => row.name), ["control"]);
   assert.deepEqual(record.provenance.session.unreached, ["not-reached"]);
+  assert.equal(record.provenance.session.status, status);
+  assert.match(record.provenance.session.end, budget ? /time budget/ : stopBySignal ? /SIGTERM/ : /SIGKILL/);
+  if (oom) {
+    assert.equal(record.provenance.session.oom, true);
+    assert.match(record.provenance.session.end, /OOM kill/);
+  }
+  assert.equal(existsSync(memory.NTS_MEASUREMENT_LOCK), false, "the admitted session released its mutex");
   assert.equal(lineView(memory.NTS_MEMORY_LEDGER).started.length, 0);
+  const ledger = join(memory.NTS_MEMORY_LEDGER, LOG_DIR);
+  const starts = readdirSync(ledger).flatMap(name => readFileSync(join(ledger, name), "utf8").trim().split("\n"))
+    .map(line => JSON.parse(line)).filter(row => row.kind === "start" && row.key === "bench-session");
+  assert.equal(starts.length, 1, "the session never sought another admission");
   const job = newJob("owned-benchmark-test", outcome, new Date("2026-11-10T00:00:00Z"));
   const units = { running: () => false, start: () => { throw new Error("a completed budget must never restart"); } };
   assert.equal(look(job, units, new Date("2026-11-10T00:00:01Z")).state, "ended");
   assert.equal(look(job, units, new Date("2026-11-10T00:00:02Z")).state, "ended");
   assert.equal(job.starts, 1);
+});
+
+for (const layer of ["measurement driver", "session supervisor"] as const) test(`a ${layer} exit without a payload receipt keeps the prefix with unknown status`, t => {
+  const repo = repository(t), run = scratch(t, "full-check-missing-payload-exit-");
+  const commit = repo.commit({ "test.txt": "verified\n" }, "verified");
+  const journal = join(run, SESSION_JOURNAL), history = join(run, "history");
+  const job = { commit, run, bench: "/unused", history, outcome: join(run, "bench.outcome.json") };
+  const frames = measuredFrames(commit);
+  if (layer === "session supervisor") {
+    measureJob(repo.dir, job, benchWithLock(job.bench, history, "test-unit", () => {
+      writeFileSync(journal, frames);
+      return 1;
+    }));
+  } else {
+    const bin = join(run, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "systemd-run"), `#!${process.execPath}
+import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+assert.ok(args.includes("--measure"), "expected the benchmark measurement launch");
+writeFileSync(${JSON.stringify(journal)}, ${JSON.stringify(frames)});
+process.exitCode = 1;
+`, { mode: 0o755 });
+    inUnit(t, run, unit => `import { runSession } from ${JSON.stringify(new URL("./bench-session.ts", import.meta.url).href)};
+import { measureJob } from ${JSON.stringify(new URL("./bench.ts", import.meta.url).href)};
+process.env.PATH = ${JSON.stringify(bin)} + ":" + process.env.PATH;
+const attempt = await runSession(${[repo.dir, run, job.bench, history, unit].map(value => JSON.stringify(value)).join(", ")});
+measureJob(${JSON.stringify(repo.dir)}, ${JSON.stringify(job)}, () => attempt);
+`);
+  }
+  const saved = readOutcome<MeasureOutcome>(job.outcome)!;
+  assert.equal(saved.status, 1, "the only known exit is the wrapper's");
+  assert.equal(saved.payloadStatus, null);
+  assert.equal(existsSync(journal + ".exit.json"), false);
+  assert.ok(saved.record);
+  const record = JSON.parse(readFileSync(saved.record, "utf8"));
+  assert.equal(record.rows[0].cells.node.nanoseconds, 100);
+  assert.equal(record.provenance.session.status, null);
+  assert.equal(record.provenance.session.end, "unknown exit status");
 });
 
 test("the unit's work keeps the run's record, as nts-bench committed it, in its run's folder, and writes its outcome last; or says why there is none", t => {
@@ -316,14 +444,14 @@ test("the unit's work keeps the run's record, as nts-bench committed it, in its 
   measureJob(repo.dir, job("refused.json"), () => ({ admitted: false, reason: "with-lock: pid 4242 is measuring; not starting another" }));
   assert.deepEqual(outcome("refused.json"), { version: 1, status: 75, admitted: false, reason: "with-lock: pid 4242 is measuring; not starting another" });
   measureJob(repo.dir, job("none.json"), () => ({ admitted: true, status: 1 }));
-  assert.deepEqual(outcome("none.json"), { version: 1, status: 1, admitted: true, none: "nts-bench committed no run record" });
+  assert.deepEqual(outcome("none.json"), { version: 1, status: 1, payloadStatus: 1, admitted: true, none: "nts-bench committed no run record" });
   const bench = stubBench();
   measureJob(repo.dir, job("kept.json"), (tree, at) => {
     assert.equal(existsSync(join(run, "kept.json")), false, "the outcome is the work's last act");
     return bench(tree, at);
   });
   const kept = outcome("kept.json"), committed = repo.git.run(["diff", "--name-only", verified, "HEAD", "--", RUNS]);
-  assert.deepEqual(kept, { version: 1, status: 0, admitted: true, record: join(run, committed.slice(RUNS.length + 1)) });
+  assert.deepEqual(kept, { version: 1, status: 0, payloadStatus: 0, admitted: true, record: join(run, committed.slice(RUNS.length + 1)) });
   assert.equal(readFileSync(kept.record!, "utf8"), repo.git.output(["show", `HEAD:${committed}`]));
 });
 

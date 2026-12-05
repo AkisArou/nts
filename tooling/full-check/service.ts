@@ -1,4 +1,4 @@
-import { coverageText, readCoverage, type OwnBestCoverage } from "../bench/own-best-coverage.ts";
+import { coverageText, type OwnBestCoverage } from "../bench/own-best-coverage.ts";
 import {pruneRawCosts,type CostRetention} from './cost-retention.ts';
 import {declaredRunRoots,readKeep} from './keep.ts';
 // The full-check controller owns scheduling and state. Its independent units
@@ -47,7 +47,8 @@ import { listedIn, type Listed } from "../records/pending.ts";
 import { newTest262Fails, newTest262FailsTask, writeNewFails } from "../records/test262-fails.ts";
 import { ghIn, issueComment, makeRevert, reopenIssue, standDownComment, standDownLine, taskLine, type Finding, type StandDown } from "./revert.ts";
 import { issuesNamed } from "../tasks/links.ts";
-import { benchWithLock, FULL_MD, measureJob, publishAt, publishRecord, slowerRows, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
+import { benchmarkVerdict, benchWithLock, measureJob, publishAt, publishRecord, recoverLostBenchmark, type BenchmarkResult, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
+import { BENCH_SESSION_STOP_MS, expireMeasurementBudget, legacyMeasurementUnits, readMeasurementUnit, stopBenchmarkMeasurement } from "./bench-session.ts";
 import { DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, type Schedule } from "./schedule.ts";
 import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type State } from "./state.ts";
 import { BENCH_UNIT, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
@@ -80,6 +81,8 @@ export type Effects = {
   reachEach: (base: string, tip: string, commits: string[]) => Reach[];
   /** The units the full check's independent work runs in. */
   units: Units;
+  /** Request a stop by name for an owned benchmark measurement past its budget. */
+  stopBenchmarkUnit?: (unit: string) => void;
   /** The production gate's independent worker. In-process gates supply their own results. */
   measurement?: { unit: string; code: () => string; source: (commit: string) => string; wait: () => Promise<void> };
   /** Approval evidence bytes, read from issue scratch by the record owner in production. */
@@ -176,6 +179,7 @@ function benchmarkBusy(fx:Pick<Effects,'units'>,state:State):string|null{
   };
   const block = (unit: string) => `benchmark measurement: ${unit} blocks wide work`;
   if (running(BENCH_UNIT)) return block(BENCH_UNIT);
+  if (state.benchmarks_due?.nestedDrain) return block(state.benchmarks_due.nestedDrain.unit);
   const retained = state.benchmarks_due?.measuring;
   if (!retained) return null;
   const unit = retained.job?.unit ?? BENCH_UNIT;
@@ -2050,6 +2054,11 @@ function holds(state: State, what: string): void {
 
 /** The night has its answer: the benchmarks are no longer due, and the status says how they ended. */
 const budgetText = (budget: MeasureOutcome["budget"]) => budget ? `; session time budget exhausted; unreached: ${budget.unreached.join(", ") || "(none)"}` : "";
+const benchmarkExitText = (status: number | null, oom?: boolean) =>
+  `${oom ? "OOM kill, " : ""}${status === null ? "unknown nts-bench exit status" : `nts-bench exited ${status}`}`;
+const benchmarkEndStatus = (bench: Partial<Pick<BenchRun, "exitStatus" | "oom" | "measured">>) =>
+  bench.measured && bench.exitStatus !== undefined && (bench.exitStatus !== 0 || bench.oom)
+    ? `; ${benchmarkExitText(bench.exitStatus, bench.oom)}` : "";
 
 type NightResult = Pick<BenchRun, "commit" | "at" | "run" | "result" | "outcome"> & Partial<BenchRun>;
 
@@ -2058,7 +2067,7 @@ function setNightResult(fx: Effects, state: State, bench: NightResult): void {
   state.bench = { submitted: null, measured: false, ...bench };
   delete state.benchmarks_due;
   if (bench.measured) delete state.benchmarks_overdue;
-  fx.log(`benchmarks at ${bench.commit ? short(bench.commit) : "nothing verified"}: ${bench.result}${budgetText(bench.budget)}`);
+  fx.log(`benchmarks at ${bench.commit ? short(bench.commit) : "nothing verified"}: ${bench.result}${benchmarkEndStatus(bench)}${budgetText(bench.budget)}`);
 }
 
 function endNight(fx: Effects, state: State, bench: NightResult): "done" {
@@ -2110,7 +2119,7 @@ function startBenchmarks(fx: Effects, state: State, verified: string): "waiting"
 
 /**
  * The benchmarks unit starts in the tree the build prepared. A retry clears
- * the earlier attempt's changes at the same commit before starting. The
+ * the earlier attempt's changes after followBenchmarks checks for its journal. The
  * job is in the state before the unit exists (background.ts's start). A start
  * that fails is a start all the same: the next cycle finds the unit gone with
  * no outcome, and starts it once more or gives the night up (followBenchmarks).
@@ -2130,6 +2139,69 @@ function startMeasuring(fx: Effects, state: State, measuring: Measuring, again =
   fx.log(`benchmarks at ${short(measuring.commit)}: ${error ? `${measuring.job.unit} did not start: ${error}`
     : `nts-bench measures in ${measuring.job.unit}${again ? ", started again" : ""}, once the measurement lock admits it`}; logs ${measuring.run}`);
   save();
+}
+
+/** A containing unit's departure only requests the dependent's stop. The
+ * benchmark checkout remains owned until the manager also reports the
+ * measurement service gone. */
+function benchmarkDrainPending(fx: Effects, state: State, measuring: Measuring, containingGone: boolean): boolean {
+  const due = state.benchmarks_due!, now = fx.now();
+  function defer(unit: string, reason: string, expired = false, measurement?: ReturnType<typeof readMeasurementUnit>): true {
+    const previous = due.nestedDrain?.unit === unit ? due.nestedDrain : undefined;
+    const drain = due.nestedDrain = { ...(previous ?? { unit, since: now.toISOString() }) };
+    const overdue = expired || +now - Date.parse(drain.since) >= BENCH_SESSION_STOP_MS;
+    if (overdue && !drain.reported) {
+      task(fx, state, `- Nightly benchmark measurement ${unit} exceeded its drain or session bound. ${reason}. Logs in ${measuring.run}.`);
+      drain.reported = true;
+    }
+    let waiting = reason;
+    if (measurement && !drain.stopRequested) {
+      try {
+        if (!fx.stopBenchmarkUnit) throw new Error("no benchmark measurement stop capability");
+        expireMeasurementBudget(measuring.run, measurement);
+        fx.stopBenchmarkUnit(unit);
+        drain.stopRequested = true;
+      } catch (error) { waiting += `; stop request failed (${message(error)})`; }
+    }
+    if (drain.stopRequested) waiting += "; stop requested after the session budget";
+    if (due.waiting !== waiting) fx.log(`benchmarks at ${short(measuring.commit)}: ${waiting}`);
+    if (!previous || due.waiting !== waiting || drain.reported !== previous.reported || drain.stopRequested !== previous.stopRequested) {
+      due.waiting = waiting;
+      writeState(fx.layout.state, state);
+    }
+    return true;
+  }
+  let measurement: ReturnType<typeof readMeasurementUnit>;
+  let units: string[];
+  try {
+    measurement = readMeasurementUnit(measuring.run);
+    units = measurement ? [measurement.unit] : legacyMeasurementUnits(measuring.run);
+  }
+  catch (error) { return defer(due.nestedDrain?.unit ?? "nested measurement", `cannot read the nested benchmark measurement identity (${message(error)})`); }
+  for (const unit of units) {
+    // Let the session supervisor's ordinary budget stop use its stop grace.
+    const expired = measurement !== undefined && +now >= measurement.budgetUntil + BENCH_SESSION_STOP_MS;
+    if (containingGone || expired) {
+      let active: boolean;
+      try { active = fx.units.running(unit); }
+      catch (error) { return defer(unit, `cannot observe benchmark measurement ${unit} (${message(error)})`, expired); }
+      if (active) return defer(unit, `waiting for benchmark measurement ${unit} to drain`, expired, expired ? measurement : undefined);
+    }
+  }
+  if (due.nestedDrain) {
+    if (!measurement?.budgetExpired) {
+      delete due.nestedDrain;
+      delete due.waiting;
+      writeState(fx.layout.state, state);
+    } else if (!containingGone) {
+      const waiting = `benchmark measurement ${measurement.unit} drained after its budget expired; waiting for ${measuring.job!.unit} to finish`;
+      if (due.waiting !== waiting) {
+        due.waiting = waiting;
+        writeState(fx.layout.state, state);
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -2158,8 +2230,15 @@ async function followBenchmarks(fx: Effects, state: State, publication: "all" | 
       fx.log(`benchmarks: whether ${measuring.job.unit} runs cannot be told (${message(error)}); asked again next cycle`);
       return false;
     }
-    if (seen.state === "running") return false;
-    if (seen.state === "lost" && seen.again) {
+    if (benchmarkDrainPending(fx, state, measuring, seen.state !== "running") || seen.state === "running") return false;
+    const ended = seen.state === "ended"
+      ? { ...seen.outcome, status: seen.outcome.payloadStatus ?? null }
+      : undefined;
+    const recordlessAdmission = ended?.admitted && !ended.record;
+    const outcome = ended && !recordlessAdmission && (ended.budget || !readMeasurementUnit(measuring.run)?.budgetExpired)
+      ? ended
+      : recoverLostBenchmark(fx.layout.bench, measuring.run, ended) ?? ended;
+    if (!outcome && seen.state === "lost" && seen.again) {
       if (state.searching?.part === "wide") {
         const waiting = `${seen.why}. Retry waits for the wide culprit search at ${short(state.searching.commit)}`;
         if (due.waiting !== waiting) {
@@ -2177,14 +2256,14 @@ async function followBenchmarks(fx: Effects, state: State, publication: "all" | 
     rmSync(join(measuring.run, "nts-bench"), { force: true });
     rmSync(join(measuring.run, "nts"), { force: true });
     for (const binary of ["nts-bench", "nts"]) rmSync(join(measuring.run, `${binary}.d`), { force: true });
-    if (seen.state === "lost") {
+    if (!outcome && seen.state === "lost") {
       setNightResult(fx, state, { commit: measuring.commit, at: measuring.at, run: measuring.run, outcome: "interrupted",
         result: `${seen.why}, started ${measuring.job.starts} time(s); see ${join(measuring.run, BENCH_UNIT_LOG)}` });
       task(fx, state, `- The nightly benchmarks at ${short(measuring.commit)} did not finish: ${state.bench!.result}. The next nightly slot measures again.`);
       writeState(fx.layout.state, state);
       return true;
     }
-    return measured(fx, state, measuring, seen.outcome);
+    return measured(fx, state, measuring, outcome!);
   }
   const bench = state.bench_publication;
   if (!bench || bench.settled) return false;
@@ -2217,13 +2296,15 @@ async function resumeBenchmarkReplacement(fx: Effects, state: State, bench: Benc
  * A run that kept no record ends the night as a task. One that kept a record
  * is measured, and its record is published on the newest main and submitted.
  */
-async function measured(fx: Effects, state: State, measuring: Measuring, outcome: Outcome & MeasureOutcome): Promise<boolean> {
+async function measured(fx: Effects, state: State, measuring: Measuring, outcome: BenchmarkResult): Promise<boolean> {
   const { commit, at, run } = measuring;
   const budget = budgetText(outcome.budget);
+  const end = benchmarkExitText(outcome.status, outcome.oom);
+  const observation = { exitStatus: outcome.status, ...(outcome.oom ? { oom: true } : {}) };
   if (!outcome.admitted) {
     const why = `not admitted: ${outcome.reason ?? "no reason given"}; see ${run}`;
     if (outcome.budget) {
-      endNight(fx, state, { commit, at, run, result: why, outcome: "not-run", budget: outcome.budget });
+      endNight(fx, state, { commit, at, run, ...observation, result: why, outcome: "not-run", budget: outcome.budget });
       return true;
     }
     delete state.benchmarks_due!.measuring;
@@ -2231,13 +2312,13 @@ async function measured(fx: Effects, state: State, measuring: Measuring, outcome
     return false;
   }
   if (!outcome.record) {
-    setNightResult(fx, state, { commit, at, run, result: `nts-bench exited ${outcome.status}: ${outcome.none}`, outcome: "no-record", budget: outcome.budget });
-    task(fx, state, `- The nightly benchmark run at ${short(commit)} kept no run record (nts-bench exited ${outcome.status}: ${outcome.none}${budget}); see ${run}.`);
+    setNightResult(fx, state, { commit, at, run, ...observation, result: `${end}: ${outcome.none}`, outcome: "no-record", budget: outcome.budget });
+    task(fx, state, `- The nightly benchmark run at ${short(commit)} kept no run record (${end}: ${outcome.none}${budget}); see ${run}.`);
     writeState(fx.layout.state, state);
     return true;
   }
-  const night: BenchRun = { commit, at, run, outcome: "record", measured: true, submitted: null, budget: outcome.budget,
-    result: `run record ${basename(outcome.record, ".json")}${outcome.status ? ` (nts-bench exited ${outcome.status})` : ""}, to publish on the newest main` };
+  const night: BenchRun = { commit, at, run, ...observation, outcome: "record", measured: true, submitted: null, budget: outcome.budget,
+    result: `run record ${basename(outcome.record, ".json")}, to publish on the newest main` };
   const publication = state.bench_publication = { ...night, record: outcome.record };
   endNight(fx, state, night);
   await publishBenchmark(fx, state, publication);
@@ -2291,17 +2372,17 @@ async function publishBenchmark(fx: Effects, state: State, bench: BenchPublicati
   if (!submission.submitted) submission = await submitTo(fx.queue, commit, options);
 
   if (bench.coverage === undefined || !bench.slower) {
-    const page = fx.git.try(["show", `${commit}:${FULL_MD}`]);
+    let verdict: ReturnType<typeof benchmarkVerdict> | undefined, unreadable: string | undefined;
+    try { verdict = benchmarkVerdict(fx.git, commit, bench.record); }
+    catch (error) { unreadable = message(error); }
     if (bench.coverage === undefined) {
-      let unreadable = page.status === 0 ? null : page.stderr.trim() || `git show exited ${page.status}`;
-      try { bench.coverage = unreadable ? null : readCoverage(page.stdout); }
-      catch (error) { bench.coverage = null; unreadable = message(error); }
+      bench.coverage = verdict?.coverage ?? null;
       if (!bench.coverage || Object.values(bench.coverage).some(c => c.verdict !== "green"))
-        task(fx, state, `- RED benchmark own-best coverage at ${short(bench.commit)}: ${bench.coverage ? coverageText(bench.coverage) : unreadable ? `unavailable (unreadable coverage marker: ${unreadable})` : "unavailable (renderer supplied no coverage)"}; minimum 80%; regression checks lack history (${FULL_MD}).`);
+        task(fx, state, `- RED benchmark own-best coverage at ${short(bench.commit)}: ${bench.coverage ? coverageText(bench.coverage) : `unavailable (unreadable run record: ${unreadable})`}; minimum 80%; regression checks lack history (${bench.record}).`);
     }
-    if (!bench.slower && page.status === 0) {
-      bench.slower = slowerRows(page.stdout);
-      if (bench.slower.length) task(fx, state, `- ${bench.slower.length} benchmark row(s) slower than their own best in the nightly run at ${short(bench.commit)}: ${bench.slower.join(", ")} (${FULL_MD}); measure each before calling it a regression.`);
+    if (!bench.slower && verdict) {
+      bench.slower = verdict.slower;
+      if (bench.slower.length) task(fx, state, `- ${bench.slower.length} benchmark row(s) slower than their own best in the nightly run at ${short(bench.commit)}: ${bench.slower.join(", ")} (${bench.record}); measure each before calling it a regression.`);
     }
   }
   finishBenchmarkAttempt(fx, state, bench, base, attempt, submission.submitted ? "submitted" : "failed",
@@ -2620,6 +2701,7 @@ function production(options: { schedule: Schedule }, selection: ControllerSelect
     reachEach: (base, tip, commits) => rangeReachEach(git, base, tip, commits),
     // The measurement worker gets its own rank. All units exclude the measurement pair.
     units: systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank)),
+    stopBenchmarkUnit: stopBenchmarkMeasurement,
     measurement: {
       unit: MEASUREMENT_UNIT,
       code: () => selection.commit,
@@ -2870,10 +2952,11 @@ export function statusText(s: FullCheckStatus): string {
     `culprits: ${s.culprits.map(c => `${short(c.commit)} (${c.steps.join(", ")}) revert ${c.revertCommit || c.revert ? short(c.revertCommit ?? c.revert!) : "none"}${c.reason ? ` -- ${c.reason}` : ""}`).join("; ") || "none"}`,
     `records: core ${records(s.core.records)}`,
     `         wide ${records(s.wide.records)}`,
-    `benchmarks: ${s.benchmarks.last ? `${short(s.benchmarks.last.commit)} at ${s.benchmarks.last.at}: ${s.benchmarks.last.outcome ? `${s.benchmarks.last.outcome}: ` : ""}${s.benchmarks.last.result}${budgetText(s.benchmarks.last.budget)}; ${s.benchmarks.last.run}` : "none"}`
+    `benchmarks: ${s.benchmarks.last ? `${short(s.benchmarks.last.commit)} at ${s.benchmarks.last.at}: ${s.benchmarks.last.outcome ? `${s.benchmarks.last.outcome}: ` : ""}${s.benchmarks.last.result}${benchmarkEndStatus(s.benchmarks.last)}${budgetText(s.benchmarks.last.budget)}; ${s.benchmarks.last.run}` : "none"}`
       + `${s.benchmarks.slower.length ? `; ${s.benchmarks.slower.length} row(s) slower than their own best` : ""}${s.benchmarks.due ? `; due until ${s.benchmarks.due.until}${
-        s.benchmarks.due.measuring ? `, measuring from ${s.benchmarks.due.measuring.at}${s.benchmarks.due.measuring.job ? ` in ${s.benchmarks.due.measuring.job.unit}` : ""}`
-          : s.benchmarks.due.waiting ? `, waiting: ${s.benchmarks.due.waiting}` : ""}` : ""}`,
+        s.benchmarks.due.measuring ? `, measuring from ${s.benchmarks.due.measuring.at}${s.benchmarks.due.measuring.job ? ` in ${s.benchmarks.due.measuring.job.unit}` : ""}` : ""}${
+        s.benchmarks.due.waiting && (!s.benchmarks.due.measuring || s.benchmarks.due.nestedDrain) ? `, waiting: ${s.benchmarks.due.waiting}` : ""}${
+        s.benchmarks.due.nestedDrain ? ` (for ${Math.max(0, Math.floor((Date.parse(s.at) - Date.parse(s.benchmarks.due.nestedDrain.since)) / 1000))} s)` : ""}` : ""}`,
     ...(s.benchmarks.publication && s.benchmarks.publication.run !== s.benchmarks.last?.run
       ? [`benchmark publication: ${short(s.benchmarks.publication.commit)} (${s.benchmarks.publication.result})`] : []),
     `own-best coverage (minimum 80%): ${s.benchmarks.coverage ? coverageText(s.benchmarks.coverage)

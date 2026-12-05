@@ -833,13 +833,30 @@ function globalCounts(model: Results): string[] {
     return "- **" + backend + "**: " + columns.join("; ") + ".";
   });
 }
-export function renderFull(runs: RunRecord[], groups: readonly BenchmarkGroup[] = [], current?: RunRecord): string {
-  const model = results(runs, current);
-  if (!model) return "# Benchmark results\n\nNo complete run has been retained.\n";
-  const { run } = model;
+function partialSession(runs: RunRecord[], complete?: RunRecord): string {
+  for (const run of runs.filter(run => !run.complete).sort(newestFirst)) {
+    if (complete && newestFirst(run, complete) >= 0) break;
+    const session = field(run.provenance, "session");
+    const end = field(session, "end"), unreached = field(session, "unreached");
+    if (field(session, "kind") !== "recovered" || typeof end !== "string" ||
+        !Array.isArray(unreached) || !unreached.every(name => typeof name === "string")) continue;
+    return `\n## Latest partial run\n\n[${run.id}](runs/${run.id}.json) measured commit ${run.sourceCommit}.\n\n` +
+      `Ended with ${escape(end)} after measuring ${run.inventory.length - unreached.length} of ${run.inventory.length} workloads.\n\n` +
+      `Unreached workloads: ${unreached.map(escape).join(", ") || "(none)"}.\n`;
+  }
+  return "";
+}
+export function strippedResults(runs: RunRecord[], current?: RunRecord): Results | null {
   const stripped = (run: RunRecord): RunRecord => ({ ...run, rows: run.rows.filter(row => row.kind === EXECUTABLE_SIZE_KIND)
     .map(row => ({ ...row, sizeView: "stripped" as const })) });
-  const strippedModel = results(runs.map(stripped), current ? stripped(current) : undefined);
+  return results(runs.map(stripped), current ? stripped(current) : undefined);
+}
+export function renderFull(runs: RunRecord[], groups: readonly BenchmarkGroup[] = [], current?: RunRecord): string {
+  const model = results(runs, current);
+  const partial = current ? "" : partialSession(runs, model?.run);
+  if (!model) return "# Benchmark results\n\nNo complete run has been retained.\n" + partial;
+  const { run } = model;
+  const strippedModel = strippedResults(runs, current);
   const counts = globalCounts(model);
   const heading = run.purpose === "sitting"
     ? `# Benchmark sitting\n\nScratch evidence; cannot be published. Sitting: [${run.id}](${run.id}.json)`
@@ -936,7 +953,7 @@ export function renderFull(runs: RunRecord[], groups: readonly BenchmarkGroup[] 
   })));
   const sizePreamble = "Executable size: headline as-shipped whole-file bytes from the timed build, including its embedded/linked runtime. Shared-library closure (including libc) is listed separately, never added to one column. The stripped view measures a private copy made with the build clang installation's llvm-strip, verified by executing it against the same output oracle. Both views face the bar independently; byte measurements have spread 1, and stripped own-best requires identical strip version and SHA256. Node/Bun JIT produce no standalone product and remain absent with reasons.\n\n";
   if (!groups.length) return header + "\n" + (run.rows.some(row => row.kind === EXECUTABLE_SIZE_KIND) ? sizePreamble : "") + tableFor(model.rows) +
-    (strippedModel?.rows.length ? "\n\n## Executable size — stripped\n\n" + verdictCounts(strippedModel.rows).join("\n") + "\n\n" + tableFor(strippedModel.rows) : "") + "\n\n" + notes.join("\n") + "\n";
+    (strippedModel?.rows.length ? "\n\n## Executable size — stripped\n\n" + verdictCounts(strippedModel.rows).join("\n") + "\n\n" + tableFor(strippedModel.rows) : "") + "\n\n" + notes.join("\n") + "\n" + partial;
   const grouped = new Set<string>(), sections: string[] = [];
   const section = (title: string, declaredBy: string | null, rows: RowResult[]) => {
     const source = declaredBy ? `Declared by ${declaredBy}.\n\n` : "No foundation page names these rows.\n\n";
@@ -956,7 +973,7 @@ export function renderFull(runs: RunRecord[], groups: readonly BenchmarkGroup[] 
   }
   const ungrouped = model.rows.filter((row) => !grouped.has(row.row.name));
   if (ungrouped.length) section("Ungrouped", null, ungrouped);
-  return header + "\n" + sections.join("\n\n") + "\n\n" + notes.join("\n") + "\n";
+  return header + "\n" + sections.join("\n\n") + "\n\n" + notes.join("\n") + "\n" + partial;
 }
 /**
  * What a peak-RSS group says before its table: how a cell is measured and

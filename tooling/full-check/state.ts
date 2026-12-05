@@ -160,6 +160,10 @@ export type BenchOutcome = "record" | "no-record" | "interrupted" | "not-run" | 
 export type BenchRun = {
   commit: string; at: string; run: string; result: string; submitted: string | null; measured: boolean; slower?: string[]; coverage?: OwnBestCoverage | null;
   outcome?: BenchOutcome;
+  /** Observed measurement exit, null if the containing unit left no receipt. */
+  exitStatus?: number | null;
+  /** The measurement cgroup observed an OOM kill. */
+  oom?: boolean;
   /** The run's record, kept in its run's folder. */
   record?: string;
   /** A terminal observation budget, retained while its partial record lands. */
@@ -196,6 +200,7 @@ export type Measuring = { commit: string; at: string; run: string; job?: Job };
 export type BenchmarksDue = {
   since: string; until: string; waiting?: string; asked?: string;
   measuring?: Measuring;
+  nestedDrain?: { unit: string; since: string; reported?: boolean; stopRequested?: boolean };
 };
 
 /**

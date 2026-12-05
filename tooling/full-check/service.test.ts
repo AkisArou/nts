@@ -1,5 +1,6 @@
 import { testUserManager } from "../gate/test-unit.ts";
 import { coverage, type OwnBestCoverage } from "../bench/own-best-coverage.ts";
+import { COLUMNS, COMPARATORS, POLICY, parseRun, readRuns, renderFull, sealRun, type Cell } from "../bench/run-record.ts";
 import {pruneRawCosts} from './cost-retention.ts';
 import {suppliedHost} from '../gate/reject-live-test-effects.ts';
 import {censusReport} from "./census-log-fixture.ts";
@@ -31,6 +32,7 @@ import type { Applier, Recorder } from "./records.ts";
 import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
 import {countInstrumentAt,countInstrumentKey,countProbeKey,reachesAny,searchAsync} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
+import { expireMeasurementBudget, readMeasurementUnit, recoverSession, SESSION_JOURNAL, SESSION_UNIT } from "./bench-session.ts";
 import {CommandLifetime} from "../differential/command-entry/main.ts";
 import { fileLockDeadline, lockFileSync } from "../differential/file-lock.ts";
 import type {CandidateCommand} from "../landing/candidate-environment.ts";
@@ -4364,7 +4366,7 @@ test("a benchmark session's budget answers the night once, with or without a ret
 });
 
 test("the nightly slot makes the benchmarks due; nts-bench measures verified in a unit and a tree of its own, and its record is published on the newest main", async t => {
-  const repo = repository(t), gate = fakeGate(repo), bench = stubBench({ slower: ["awfy-list", "richards"] }), at = machine(repo, gate, { bench });
+  const repo = repository(t), gate = fakeGate(repo), bench = stubBench(), at = machine(repo, gate, { bench });
   const first = repo.commit({ "a.txt": "1\n" }, "verified one");
   await cycle(at(BEFORE)); // the 22:00 slot finds nothing verified; the core verifies main
   assert.equal(verified(repo), first);
@@ -4406,8 +4408,7 @@ test("the nightly slot makes the benchmarks due; nts-bench measures verified in 
   assert.equal(readFileSync(state.bench_publication!.record!, "utf8"), repo.git.output(["show", `${results}:${RUNS}/${basename(state.bench_publication!.record!)}`]), "the record as nts-bench kept it");
   assertMessage(repo.git, results, /^results: retain benchmark run /);
   assert.equal(repo.git.commit(`refs/full-check/benchmarks/${first.slice(0, 12)}`), results, "kept reachable until it lands");
-  assert.ok(night.lines.some(line => line.includes("TASK") && line.includes("2 benchmark row(s) slower than their own best") && line.includes("awfy-list, richards")), night.lines.join("\n"));
-  assert.deepEqual(state.bench_publication?.slower, ["awfy-list", "richards"], "as main's page marks them");
+  assert.equal(state.bench_publication?.coverage, null, "the stand-in publication does not contain a typed benchmark record");
   // It lands; the next night, verified unchanged, measures nothing again.
   night.queue.answers.set(results, answer("landed", "LANDED", "f".repeat(40)));
   const next = at(NEXT_NIGHT);
@@ -4415,6 +4416,341 @@ test("the nightly slot makes the benchmarks due; nts-bench measures verified in 
   assert.deepEqual([readState(repo.layout.state).bench_publication?.result, readState(repo.layout.state).bench_publication?.outcome, readState(repo.layout.state).bench_publication?.measured], ["landed as ffffffffffff", "landed", true]);
   assert.equal(bench.calls.length, 1);
   assert.ok(next.lines.some(line => line.includes("already measured")), next.lines.join("\n"));
+});
+
+function timedBenchmark(commit: string, day: string, timings: Record<string, number | Partial<Record<string, number>>>,
+  inventory = Object.keys(timings), end?: { status: number | null; end: string; unreached: string[] }) {
+  const digest = "b".repeat(64), date = `2026-11-${day}`;
+  return sealRun({
+    schemaVersion: 1, id: `${date}-${commit.slice(0, 12)}-test`, startedAt: `${date}T01:00:00Z`, finishedAt: `${date}T02:00:00Z`,
+    complete: !end, inventory, columns: [...COLUMNS], sourceCommit: commit, compiler: { commit, sha256: digest },
+    harness: { identity: digest, contract: "coverage-control", files: [] }, machine: { identity: "fixture", conditions: {} },
+    comparators: Object.fromEntries(COMPARATORS.map(column => [column, { version: "1", commit, sha256: digest, command: [column] }])),
+    verdictPolicy: POLICY, provenance: end ? { session: { kind: "recovered", ...end } } : {},
+    rows: Object.entries(timings).map(([name, timing]) => ({
+      name, workloadIdentity: createHash("sha256").update(name).digest("hex"), eligibleForBest: true, conditions: null, verdicts: {},
+      cells: Object.fromEntries(COLUMNS.map(column => {
+        const nanoseconds = typeof timing === "number" ? (column === "nts C" ? timing : 100) : timing[column];
+        const cell: Cell = nanoseconds === undefined
+          ? { status: "NOT_RUN", nanoseconds: null, spread: null, checksum: null, verified: false, reason: "fixture", details: null }
+          : { status: "OK", nanoseconds, spread: 1, checksum: "4000000000000000", verified: true, reason: null, details: null };
+        return [column, cell];
+      })),
+    })),
+  });
+}
+
+const publishTimedBenchmark: Publisher = (tree, record, log) => {
+  const git = observedGit(tree), path = `${RUNS}/${basename(record)}`;
+  mkdirSync(join(tree, RUNS), { recursive: true });
+  writeFileSync(join(tree, path), readFileSync(record));
+  writeFileSync(join(tree, FULL_MD), renderFull(readRuns(tree)));
+  git.run(["add", "--", path, FULL_MD]);
+  git.run(["commit", "-q", "-m", `results: retain benchmark run ${basename(record, ".json")}`, "--", path, FULL_MD]);
+  writeFileSync(log, `${join(tree, path)}\n`);
+  return { status: 0, output: `${join(tree, path)}\n` };
+};
+
+test("publishing a partial night uses its named record and keeps the complete table", async t => {
+  const repo = repository(t), gate = fakeGate(repo), source = "a".repeat(40);
+  const baseline = timedBenchmark(source, "05", { measured: 100, unreached: 100 });
+  const complete = timedBenchmark(source, "06", { measured: 100, unreached: 200 });
+  const partial = timedBenchmark(source, "07", { measured: 200 }, complete.inventory,
+    { status: 143, end: "SIGTERM (exit 143)", unreached: ["unreached"] });
+  const oldPage = renderFull([baseline, complete]);
+  repo.commit({
+    [`${RUNS}/${baseline.id}.json`]: JSON.stringify(baseline),
+    [`${RUNS}/${complete.id}.json`]: JSON.stringify(complete),
+    [FULL_MD]: oldPage,
+  }, "complete benchmark history");
+  const at = machine(repo, gate, { publisher: publishTimedBenchmark, bench: (_tree, run) => {
+    const record = join(run, partial.id + ".json");
+    writeFileSync(record, JSON.stringify(partial));
+    return { admitted: true, status: 143, record };
+  } });
+  await cycle(at(BEFORE));
+  const night = at(NIGHT);
+  await cycle(night); await cycle(night); measureIn(night);
+  assert.equal(await cycle(night), "benchmarks");
+  const state = readState(repo.layout.state), publication = state.bench_publication!;
+  assert.deepEqual(publication.slower, ["measured"]);
+  assert.deepEqual(Object.values(publication.coverage!), Array.from({ length: 3 }, () => coverage(1, 1)));
+  const page = repo.git.output(["show", `${publication.submitted}:${FULL_MD}`]);
+  assert.ok(page.startsWith(oldPage));
+  assert.match(page.slice(oldPage.length), /Latest partial run[\s\S]*Unreached workloads: unreached/);
+  assert.ok(night.lines.some(line => line.includes("slower than their own best") && line.includes(": measured (")));
+  assert.ok(!night.lines.some(line => line.includes("slower than their own best") && line.includes(": unreached (")));
+});
+
+test("the December 4 recordless admitted outcome publishes its 81 committed rows and 106 NOT_RUN workloads", async t => {
+  const repo = repository(t), gate = fakeGate(repo), at = machine(repo, gate, { publisher: publishTimedBenchmark });
+  const commit = repo.commit({ "a.txt": "verified\n" }, "verified");
+  await cycle(at(BEFORE));
+  const night = at(NIGHT);
+  await cycle(night); await cycle(night);
+  const { run, job } = readState(repo.layout.state).benchmarks_due!.measuring!;
+  const cases = Array.from({ length: 187 }, (_, index) => `workload-${index + 1}`), unreached = cases.slice(81);
+  const { rows: _rows, ...metadata } = timedBenchmark(commit, "07", Object.fromEntries(cases.map(name => [name, 100])));
+  const timing = { ns_per_op: 100, checksum: "4000000000000000", spread: 1 };
+  const frames = cases.slice(0, 81).map(name => JSON.stringify({
+    name, measured: { shown: name, results: [timing, timing, null, timing, timing, null], absences: { outcomes: {} }, node: timing },
+    failure: null, conditions: {}, spoiled: false, failed: [],
+  }));
+  writeFileSync(join(run, "bench-d3c82b44-a4a1-43b0-a30e-8e1d5659e6ea.jsonl"), [
+    JSON.stringify({ version: 1, metadata, cases, requested: [], lanes: null }), ...frames, "",
+  ].join("\n"));
+  writeOutcome(job!.outcome, { status: 143, admitted: true, none: "nts-bench committed no run record" }, new Date("2026-12-04T07:59:25.329Z"));
+  const originalOutcome = readFileSync(job!.outcome, "utf8");
+  night.units.stop(BENCH_UNIT);
+
+  assert.equal(await cycle(at(NIGHT)), "benchmarks");
+  const publication = readState(repo.layout.state).bench_publication;
+  assert.ok(publication?.submitted);
+  assert.equal(publication.exitStatus, null, "the legacy wrapper's exit is not the payload's");
+  assert.equal(readFileSync(job!.outcome, "utf8"), originalOutcome);
+  const record = parseRun(JSON.parse(repo.git.output(["show", `${publication.submitted}:${RUNS}/${basename(publication.record)}`])));
+  assert.equal(record.complete, false);
+  assert.deepEqual(record.inventory, cases);
+  assert.deepEqual(record.rows.filter(row => row.cells.node?.status === "OK").map(row => row.name), cases.slice(0, 81));
+  assert.deepEqual(record.rows.filter(row => Object.values(row.cells).every(cell => cell.status === "NOT_RUN")).map(row => row.name), unreached);
+  assert.match(repo.git.output(["show", `${publication.submitted}:${FULL_MD}`]), /measuring 81 of 187 workloads/);
+});
+
+for (const { sealed, exitStatus, tornCopy, legacy } of [
+  { sealed: true, exitStatus: null },
+  { sealed: true, exitStatus: null, tornCopy: true },
+  { sealed: false, exitStatus: null },
+  { sealed: false, exitStatus: 143 },
+  { sealed: true, exitStatus: null, legacy: "handoff" },
+  { sealed: false, exitStatus: null, legacy: "removed" },
+  { sealed: false, exitStatus: null, legacy: "ambiguous" },
+  { sealed: false, exitStatus: null, legacy: "outside" },
+  { sealed: false, exitStatus: null, legacy: "stale" },
+]) test(legacy === "stale" ? "a stale first benchmark handoff recovers the retry's sole UUID journal before checkout"
+  : `a lost benchmark unit recovers before checkout (sealed: ${sealed}, exit: ${exitStatus}, torn copy: ${Boolean(tornCopy)}, legacy: ${legacy ?? "no"})`, async t => {
+  const repo = repository(t), gate = fakeGate(repo), at = machine(repo, gate, { publisher: publishTimedBenchmark });
+  const commit = repo.commit({ "a.txt": "verified\n" }, "verified");
+  await cycle(at(BEFORE));
+  const night = at(NIGHT);
+  await cycle(night); await cycle(night);
+  const { run } = readState(repo.layout.state).benchmarks_due!.measuring!;
+  const complete = timedBenchmark(commit, "07", { first: 100, second: 100 });
+  const { rows: _rows, ...metadata } = complete;
+  const legacyName = "bench-377f4e2a-dc76-4387-90eb-42994e6266cc.jsonl";
+  const otherName = "bench-1cb23b74-0a6d-41ff-856b-75fc11f65d06.jsonl";
+  const journal = join(run, legacy ? legacyName : SESSION_JOURNAL), local = join(repo.layout.bench, RUNS, complete.id + ".json");
+  const legacyUnit = "nts-bench-session-b708c367-cedc-4681-a9aa-a3dba348fbae";
+  const handoff = (path: string) => writeFileSync(join(run, `${legacyUnit}.command.json`), JSON.stringify({
+    cwd: repo.layout.bench, env: {}, command: ["sh", join(repo.layout.bench, "tooling/gate/with-lock.sh"), "--wait", "--key", "bench-session",
+      join(run, "nts-bench"), "--root", repo.layout.bench, "--journal", path],
+  }));
+  if (legacy === "stale") {
+    handoff(join(run, otherName));
+    night.units.stop(BENCH_UNIT);
+    await cycle(at(NIGHT));
+    const retry = readState(repo.layout.state).benchmarks_due!.measuring!;
+    assert.equal(retry.run, run);
+    assert.equal(retry.job?.starts, 2, "the first attempt left neither an outcome nor a journal");
+  }
+  const observation = { ns_per_op: 100, checksum: "4000000000000000", spread: 1 };
+  const frame = (name: string) => JSON.stringify({
+    name, measured: { shown: name, workload: null, source_capture: null, results: [observation, observation, null, observation, observation, null],
+      absences: { outcomes: {}, jvm: null, cpp: null }, node: observation, bun: observation },
+    failure: null, conditions: {}, spoiled: false, failed: [],
+  });
+  writeFileSync(journal, [
+    JSON.stringify({ version: 1, metadata, cases: complete.inventory, requested: [], lanes: null }),
+    ...(sealed ? complete.inventory : ["first"]).map(frame), "",
+  ].join("\n"));
+  if (legacy === "ambiguous") writeFileSync(join(run, otherName), readFileSync(journal));
+  if (legacy === "handoff") {
+    writeFileSync(join(run, otherName), "obsolete journal\n");
+    handoff(journal);
+  }
+  if (legacy === "outside") handoff(join(dirname(run), legacyName));
+  if (exitStatus !== null) writeFileSync(journal + ".exit.json", JSON.stringify({ status: exitStatus, oom: true }));
+  const bytes = JSON.stringify(complete, null, 2) + "\n";
+  if (sealed) {
+    mkdirSync(dirname(local), { recursive: true });
+    writeFileSync(local, bytes);
+  }
+  if (tornCopy) writeFileSync(join(run, complete.id + ".json"), bytes.slice(0, 128));
+  night.units.stop(BENCH_UNIT);
+  const restarted = at(legacy === "handoff" ? new Date(+NIGHT + 8 * 60 * 60_000) : NIGHT), checkout = restarted.checkout;
+  let cleaned = false;
+  restarted.checkout = (tree, revision) => {
+    if (tree === repo.layout.bench && sealed) {
+      assert.equal(readFileSync(join(run, complete.id + ".json"), "utf8"), bytes, "bytes survive before any checkout can discard the source");
+      assert.ok(existsSync(local));
+      checkout(tree, revision);
+      assert.equal(existsSync(local), false, "the controller's normal clean removes the untracked ordinary JSON");
+      cleaned = true;
+    } else checkout(tree, revision);
+  };
+  if (legacy === "handoff") {
+    const running = restarted.units.running;
+    let active = true, stops = 0;
+    restarted.units.running = name => name === legacyUnit ? active : running(name);
+    restarted.stopBenchmarkUnit = () => { stops++; };
+    assert.notEqual(await cycle(restarted), "benchmarks");
+    assert.match(readState(repo.layout.state).benchmarks_due?.waiting ?? "", new RegExp(legacyUnit));
+    assert.equal(cleaned, false);
+    assert.equal(existsSync(join(run, complete.id + ".json")), false);
+    assert.equal(existsSync(join(run, "nts-bench")), true);
+    assert.equal(stops, 0, "even an old unit past the modern budget is only observed");
+    active = false;
+  }
+  assert.equal(await cycle(restarted), "benchmarks");
+  const state = readState(repo.layout.state), publication = state.bench_publication;
+  assert.equal(restarted.units.specs.filter(spec => spec.name === BENCH_UNIT).length, legacy === "stale" ? 2 : 1,
+    "the attempt with a journal is never started again");
+  assert.equal(cleaned, sealed);
+  if (legacy === "ambiguous" || legacy === "outside") {
+    assert.equal(publication, undefined);
+    assert.equal(state.bench?.outcome, "no-record");
+    const result = state.bench?.result ?? "";
+    for (const name of [legacyName, legacy === "outside" ? `${legacyUnit}.command.json` : otherName]) assert.ok(result.includes(name));
+    return;
+  }
+  assert.ok(publication, JSON.stringify(state.bench));
+  assert.equal(publication.exitStatus, exitStatus);
+  assert.equal(publication.oom, exitStatus === null ? undefined : true);
+  const kept = readFileSync(publication.record, "utf8"), record = parseRun(JSON.parse(kept));
+  assert.equal(record.complete, sealed);
+  if (sealed) assert.equal(kept, bytes);
+  else {
+    assert.deepEqual(record.rows.map(row => row.name), ["first"]);
+    assert.match(renderFull([record]), exitStatus === null ? /unknown exit status/ : /OOM kill, SIGTERM \(exit 143\)/);
+    assert.equal(JSON.parse(kept).provenance.session.status, exitStatus);
+  }
+  const status = fullCheckStatus(state, { main: null, verified: null, unverified: null, landedAt: () => "", controller: null, count: null, now: NIGHT });
+  assert.match(statusText(status), exitStatus === null ? /unknown nts-bench exit status/ : /OOM kill, nts-bench exited 143/);
+});
+
+for (const ending of ["sealed", "prefix", "no journal", "wrapper prefix", "supervisor prefix", "supervisor no journal"] as const)
+test(`a named benchmark stop after budget survives controller restart (${ending})`, async t => {
+  const supervisorExpired = ending.startsWith("supervisor");
+  const noJournal = ending.endsWith("no journal"), lostReply = ending === "prefix" || ending === "no journal";
+  const repo = repository(t), gate = fakeGate(repo), at = machine(repo, gate, { publisher: publishTimedBenchmark });
+  const commit = repo.commit({ "a.txt": "verified\n" }, "verified");
+  await cycle(at(BEFORE));
+  const night = at(NIGHT);
+  await cycle(night); await cycle(night);
+  const { run, job } = readState(repo.layout.state).benchmarks_due!.measuring!;
+  const unit = "nts-bench-session-11111111-2222-4333-8444-555555555555", stops: string[] = [];
+  const budgetMs = 60_000;
+  writeFileSync(join(run, SESSION_UNIT), JSON.stringify({ unit, budgetMs, budgetUntil: +NIGHT + budgetMs }));
+  const realRunning = night.units.running;
+  let phase: "deactivating" | "unobservable" | "gone" = "deactivating";
+  night.units.running = name => {
+    if (name !== unit) return realRunning(name);
+    if (phase === "unobservable") throw Error("fixture manager unavailable");
+    return phase === "deactivating";
+  };
+  if (ending !== "wrapper prefix") night.units.stop(BENCH_UNIT);
+
+  const complete = timedBenchmark(commit, "07", { first: 100, second: 100 });
+  const { rows: _rows, ...metadata } = complete;
+  const journal = join(run, SESSION_JOURNAL), sealed = join(repo.layout.bench, RUNS, complete.id + ".json");
+  const payload = (name: string) => JSON.stringify({ name, measured: null, failure: null, conditions: {}, spoiled: false, failed: [] }) + "\n";
+  const prefix = JSON.stringify({ version: 1, metadata, cases: complete.inventory, requested: [], lanes: null }) + "\n" + payload("first");
+  if (!noJournal) writeFileSync(journal, prefix);
+  const recovered = join(run, complete.id + ".json");
+  const bytes = JSON.stringify(complete, null, 2) + "\n";
+  const detect = (milliseconds: number) => {
+    const fx = at(new Date(+NIGHT + milliseconds));
+    fx.stopBenchmarkUnit = name => {
+      assert.equal(readMeasurementUnit(run)?.budgetExpired, true, "the budget decision is durable before stop");
+      assert.equal(readState(repo.layout.state).benchmarks_due?.nestedDrain?.stopRequested, undefined);
+      stops.push(name);
+      if (lostReply) {
+        phase = "gone";
+        throw new Error("the unit drained before the stop reply");
+      }
+    };
+    const checkout = fx.checkout;
+    fx.checkout = (tree, revision) => {
+      if (tree === repo.layout.bench) {
+        assert.equal(phase, "gone", "the bench tree belongs to the deactivating measurement");
+        if (ending === "sealed") assert.equal(readFileSync(recovered, "utf8"), readFileSync(sealed, "utf8"));
+      }
+      checkout(tree, revision);
+    };
+    return fx;
+  };
+  const statusAt = (ms: number) => statusText(fullCheckStatus(readState(repo.layout.state), {
+    main: null, verified: null, unverified: null, landedAt: () => "", controller: null, count: null, now: new Date(+NIGHT + ms),
+  }));
+  if (ending !== "wrapper prefix" && !supervisorExpired) {
+    await cycle(detect(0));
+    assert.match(statusAt(0), new RegExp(`waiting for benchmark measurement ${unit} to drain \\(for 0 s\\)`));
+    assert.equal(existsSync(recovered), false);
+    assert.equal(existsSync(join(run, "nts-bench")), true);
+    assert.equal(readState(repo.layout.state).bench_publication, undefined);
+    phase = "unobservable";
+    await cycle(detect(2_000));
+    assert.match(statusAt(2_000), new RegExp(`cannot observe benchmark measurement ${unit}.*for 2 s`));
+    assert.deepEqual(stops, []);
+  }
+
+  if (supervisorExpired) {
+    expireMeasurementBudget(run, readMeasurementUnit(run)!);
+    assert.equal(readState(repo.layout.state).benchmarks_due?.nestedDrain, undefined);
+  } else {
+    phase = "deactivating";
+    await cycle(detect(66_000));
+    if (!lostReply) await cycle(detect(67_000));
+    assert.deepEqual(stops, [unit], "only the overdue nested unit is stopped");
+    assert.match(statusAt(67_000), lostReply ? /drained before the stop reply/ : /stop requested after the session budget/);
+    assert.equal(readState(repo.layout.state).tasks.filter(entry => entry.line.includes(unit) && entry.line.includes("exceeded")).length, 1);
+    assert.equal(readState(repo.layout.state).benchmarks_due?.nestedDrain?.stopRequested, lostReply ? undefined : true);
+  }
+  assert.equal(readMeasurementUnit(run)?.budgetExpired, true);
+  assert.equal(existsSync(recovered), false);
+
+  phase = "gone";
+  if (ending === "sealed") {
+    writeFileSync(journal, prefix + payload("second"));
+    writeFileSync(journal + ".exit.json", JSON.stringify({ status: 0, oom: false }));
+    mkdirSync(dirname(sealed), { recursive: true });
+    writeFileSync(sealed, bytes);
+  } else if (ending === "wrapper prefix") {
+    await cycle(detect(68_000));
+    assert.match(statusAt(68_000), /drained after its budget expired; waiting for nts-full-check-bench/);
+    assert.equal(readMeasurementUnit(run)?.budgetExpired, true);
+    assert.equal(recoverSession(repo.layout.bench, journal, { status: 143 }).record, recovered);
+    writeOutcome(job!.outcome, { status: 1, payloadStatus: 143, admitted: true, record: recovered });
+    night.units.stop(BENCH_UNIT);
+  }
+  const restarted = detect(69_000);
+  assert.equal(await cycle(restarted), "benchmarks");
+  assert.deepEqual(stops, supervisorExpired ? [] : [unit]);
+  assert.equal(restarted.units.specs.filter(spec => spec.name === BENCH_UNIT).length, 1, "a budget stop never starts the session again");
+  const state = readState(repo.layout.state);
+  assert.equal(state.benchmarks_due, undefined);
+  const unreached = ending.endsWith("prefix") ? ["second"] : [];
+  const exitStatus = ending === "sealed" ? 0 : ending === "wrapper prefix" ? 143 : null;
+  assert.deepEqual(state.bench?.budget, { milliseconds: budgetMs, unreached });
+  assert.equal(state.bench?.exitStatus, exitStatus);
+  if (noJournal) {
+    assert.equal(state.bench?.outcome, "not-run");
+    assert.match(state.bench!.result, /session time budget exhausted while waiting for measurement admission/);
+    assert.equal(state.bench_publication, undefined);
+  } else {
+    assert.equal(state.bench?.outcome, "record");
+    const saved = readFileSync(state.bench_publication!.record, "utf8");
+    if (ending === "sealed") assert.equal(saved, bytes);
+    else {
+      const record = parseRun(JSON.parse(saved));
+      assert.equal(record.complete, false);
+      assert.deepEqual(record.rows.map(row => row.name), ["first", "second"]);
+      assert.equal(record.rows[1]!.cells.node?.status, "NOT_RUN");
+      assert.deepEqual(JSON.parse(saved).provenance.session, {
+        kind: "recovered", status: exitStatus, budgetMs,
+        end: `session time budget exhausted (${exitStatus === null ? "unknown exit status" : "SIGTERM (exit 143)"})`, unreached,
+      });
+    }
+  }
 });
 
 test("a controller that restarts while nts-bench measures adopts its unit by name, and the core runs beside it; a unit gone without an outcome is started once more, then the night is given up", async t => {
@@ -6145,25 +6481,37 @@ test('the hourly raw-cost log keeps a stopped red run quiet and names incomplete
 
 
 test("nightly own-best coverage collapse is red even with no slower rows and survives controller restart", async t => {
-  // The last case's marker is malformed: it is reported as unreadable, never thrown out of the night or status.
-  const malformed = { "nts C": { established: 5, total: 1, verdict: "green" }, "nts LLVM": coverage(1, 1), "nts JVM": coverage(1, 1) } as OwnBestCoverage;
-  for (const [marker, counts] of [
-    [undefined, { "nts C": coverage(0, 100), "nts LLVM": coverage(79, 100), "nts JVM": coverage(0, 0) }],
-    [undefined, { "nts C": coverage(80, 100), "nts LLVM": coverage(100, 100), "nts JVM": coverage(4, 5) }],
-    [undefined, null],
-    [malformed, null],
-  ] satisfies [OwnBestCoverage | undefined, OwnBestCoverage | null][]) {
-    const repo = repository(t), gate = fakeGate(repo), at = machine(repo, gate, { bench: stubBench({ coverage: marker ?? counts }) });
-    repo.commit({ "a.txt": "coverage control\n" }, "coverage control");
+  for (const counts of [
+    { "nts C": coverage(0, 100), "nts LLVM": coverage(79, 100), "nts JVM": coverage(0, 0) },
+    { "nts C": coverage(80, 100), "nts LLVM": coverage(100, 100), "nts JVM": coverage(4, 5) },
+    null,
+  ] satisfies (OwnBestCoverage | null)[]) {
+    const repo = repository(t), gate = fakeGate(repo), source = "a".repeat(40);
+    const current: Record<string, Partial<Record<string, number>>> = {}, history: typeof current = { unused: {} };
+    for (const [backend, row] of Object.entries(counts ?? {})) {
+      for (let index = 0; index < row.total; index++) {
+        const name = `${backend}-${index}`, cells = { [backend]: 100, node: 100 };
+        current[name] = cells;
+        if (index < row.established) history[name] = cells;
+      }
+    }
+    const prior = timedBenchmark(source, "06", history);
+    repo.commit({ [`${RUNS}/${prior.id}.json`]: JSON.stringify(prior) }, "coverage history");
+    const at = machine(repo, gate, { bench: counts ? (_tree, run) => {
+      const currentRun = timedBenchmark(source, "07", current);
+      const record = join(run, currentRun.id + ".json");
+      writeFileSync(record, JSON.stringify(currentRun));
+      return { admitted: true, status: 0, record };
+    } : stubBench() });
     await cycle(at(BEFORE));
     const night = at(NIGHT);
     await cycle(night); await cycle(night); measureIn(night); await cycle(night);
     const state = readState(repo.layout.state);
-    assert.deepEqual(state.bench_publication?.slower, []);
+    assert.deepEqual(state.bench_publication?.slower, counts ? [] : undefined);
     assert.deepEqual(state.bench_publication?.coverage ?? null, counts);
     const shouldAlarm = counts === null || Object.values(counts).some(c => c.verdict !== "green");
     assert.equal(night.lines.some(line => line.includes("RED benchmark own-best coverage")), shouldAlarm);
-    assert.equal(night.lines.some(line => line.includes("unreadable coverage marker")), marker !== undefined);
+    assert.equal(night.lines.some(line => line.includes("unreadable run record")), counts === null);
     // The route machineStatus takes: the night's recorded coverage, from state alone.
     const status = fullCheckStatus(state, { main: null, verified: null, unverified: null, landedAt: () => "", controller: null, count: null, now: NIGHT });
     assert.deepEqual(status.benchmarks.coverage, counts);
@@ -6171,6 +6519,20 @@ test("nightly own-best coverage collapse is red even with no slower rows and sur
     await cycle(night);
     assert.equal(readState(repo.layout.state).tasks.filter(task => task.line.includes("RED benchmark own-best coverage")).length, shouldAlarm ? 1 : 0);
   }
+});
+
+test("a saved benchmark status from before exit receipts reads unchanged", t => {
+  const repo = repository(t), saved = emptyState();
+  saved.bench = { commit: "a".repeat(40), at: NIGHT.toISOString(), run: "/run", result: "old night", measured: true, submitted: null };
+  saved.benchmarks_due = { since: NIGHT.toISOString(), until: NEXT_NIGHT.toISOString(), waiting: "old wait" };
+  mkdirSync(dirname(repo.layout.state), { recursive: true });
+  writeFileSync(repo.layout.state, JSON.stringify(saved));
+  const restored = readState(repo.layout.state);
+  assert.deepEqual(restored.bench, saved.bench);
+  assert.deepEqual(restored.benchmarks_due, saved.benchmarks_due);
+  const status = fullCheckStatus(restored, { main: null, verified: null, unverified: null, landedAt: () => "", controller: null, count: null, now: NIGHT });
+  assert.ok(!Object.hasOwn(status.benchmarks.last!, "exitStatus"));
+  assert.doesNotMatch(statusText(status), /nts-bench exit status|OOM kill/);
 });
 
 test("status says when the last night predates its coverage reading", () => {

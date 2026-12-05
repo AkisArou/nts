@@ -1,18 +1,13 @@
 // The nightly benchmarks (docs/workflow.md, Benchmarks): after the nightly
 // wide steps, nts-bench measures `verified`, on CPU 4 with its sibling idle,
-// through the measurement lock -- the entry point a person runs:
-//
-//   tooling/gate/with-lock.sh --key bench-session target/release/nts-bench --root <tree>
-//
-// with --wait. The wrapper queues at full-check priority and takes memory
-// and the CPU mutex together; waiting holds neither resource. The session's
+// through the shared measurement lock. The session queues at full-check
+// priority and takes memory and the CPU mutex together. The session's
 // observation budget bounds that wait. Other EX_TEMPFAIL refusals leave the
 // benchmarks due and retain their log and reason.
 //
 // The run is background work (background.ts): the benchmarks unit measures in
 // the bench tree, a tree of its own at verified, on that tree's own code --
-// admit.ts, and with-lock.sh, a shell script read as it runs -- which nothing
-// changes while it measures. The controller builds nts-bench and nts in
+// which nothing changes while it measures. The controller builds nts-bench and nts in
 // that tree's exclusive release target at verified and copies both binaries
 // and their Cargo dep-info into the run's folder. nts-bench keeps every run
 // itself: it writes one immutable record under results/benchmarks/runs/,
@@ -24,7 +19,7 @@
 // (run-record.ts publish, publishAt), submits that results-only commit, and
 // follows it as it follows records.
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { nodePin } from "../bootstrap/node.ts";
@@ -32,12 +27,14 @@ import type { HOST_OBSERVATION_ENVIRONMENT } from "../gate/host-observations.ts"
 import { nodeToolchain } from "../gate/toolchain.ts";
 import { candidateCommand } from "../landing/candidate-environment.ts";
 import { launcherEnvironment } from "../landing/run.ts";
+import { parseRun, results, strippedResults } from "../bench/run-record.ts";
+import { durableBytes } from "../gate/durable-record.ts";
 import { writeOutcome } from "./background.ts";
+import { assertMeasurementDrained, BENCH_BUDGET_WAITING, observedStatus, readMeasurementExit, readMeasurementUnit, recoverSession, recoveryJournal, SESSION_JOURNAL, SESSION_OUTCOME } from "./bench-session.ts";
 import { Git } from "./git.ts";
 import { OWN_BEST_REGRESSION } from '../bench/own-best-marker.ts';
 
 const SESSION = fileURLToPath(new URL("./bench-session.ts", import.meta.url));
-const SESSION_OUTCOME = "session.outcome.json";
 
 /**
  * with-lock.sh's exit for a run it does not start (EX_TEMPFAIL), and
@@ -47,7 +44,8 @@ export const NOT_ADMITTED_EXIT = 75;
 
 /** One attempt at the benchmarks: not admitted, and why; or admitted, with the run's exit status. */
 export type SessionBudget = { milliseconds: number; unreached: string[] };
-export type BenchAttempt = { admitted: false; reason: string; budget?: SessionBudget } | { admitted: true; status: number; budget?: SessionBudget; record?: string };
+export type BenchAttempt = { admitted: false; reason: string; budget?: SessionBudget }
+  | { admitted: true; status: number | null; wrapperStatus?: number; oom?: boolean; budget?: SessionBudget; record?: string };
 /** Measure in `tree`, keeping the output in `run`. */
 export type Bench = (tree: string, run: string) => BenchAttempt;
 
@@ -61,29 +59,77 @@ export const RUNS = "results/benchmarks/runs";
  * The production benchmark, in a tree with that tree's own tools: the
  * session's memory, reserved in the ledger at the full check's priority by
  * what earlier sessions held, in the scheduling history `history`, together
- * with with-lock.sh's reserved core; then `binary`
- * (nts-bench) --root <tree>. admit.ts becomes with-lock.sh, so the exit is
- * the lock's or nts-bench's. The session supervisor owns the measurement unit
- * and its observation budget; it keeps a durable partial record at the budget.
+ * with the reserved core. The session supervisor owns the measurement unit,
+ * the observation budget and recovery of a durable partial record.
  */
-export function benchWithLock(binary: string, history: string, ownerUnit: string): Bench {
+type LaunchBenchmark = (args: string[], cwd: string, output: number) => number;
+const launchBenchmark: LaunchBenchmark = (args, cwd, out) => {
+  const stopped = spawnSync(process.execPath, args, { cwd, stdio: ["ignore", out, out] });
+  if (stopped.error) throw stopped.error;
+  return observedStatus(stopped.status, stopped.signal);
+};
+export function benchWithLock(binary: string, history: string, ownerUnit: string, launch = launchBenchmark): Bench {
   return (tree, run) => {
     const log = join(run, "bench.log");
-    rmSync(join(run, SESSION_OUTCOME), { force: true });
+    const outcome = join(run, SESSION_OUTCOME), journal = join(run, SESSION_JOURNAL);
+    if (existsSync(journal)) throw new Error("recover the previous benchmark journal before starting another attempt");
+    rmSync(outcome, { force: true });
     const out = openSync(log, "a");
-    let status: number;
+    let wrapperStatus: number;
     try {
-      status = spawnSync(process.execPath, [SESSION, tree, run, binary, history, ownerUnit],
-        { cwd: tree, stdio: ["ignore", out, out] }).status ?? 1;
+      wrapperStatus = launch([SESSION, tree, run, binary, history, ownerUnit], tree, out);
     } finally { closeSync(out); }
-    if (status === NOT_ADMITTED_EXIT) {
-      const outcome = join(run, SESSION_OUTCOME);
-      const kept = existsSync(outcome) ? JSON.parse(readFileSync(outcome, "utf8")) as BenchAttempt : undefined;
-      return { admitted: false, reason: admission(readFileSync(log, "utf8")), ...(!kept?.admitted && kept?.budget ? { budget: kept.budget } : {}) };
+    const attempt = readSessionOutcome(run);
+    if (attempt?.admitted && attempt.wrapperStatus !== undefined) return { ...attempt, wrapperStatus };
+    assertMeasurementDrained(run);
+    const recovered = recoverLostBenchmark(tree, run);
+    const budget = recovered?.budget ?? attempt?.budget;
+    if (!recovered?.admitted && (wrapperStatus === NOT_ADMITTED_EXIT || budget)) {
+      const reason = recovered?.reason ?? admission(readFileSync(log, "utf8"));
+      return { admitted: false, reason, ...(budget ? { budget } : {}) };
     }
-    const outcome = join(run, SESSION_OUTCOME);
-    return existsSync(outcome) ? JSON.parse(readFileSync(outcome, "utf8")) as BenchAttempt : { admitted: true, status };
+    const exit = recovered ? undefined : readMeasurementExit(journal);
+    return { admitted: true, status: recovered?.status ?? exit?.status ?? null, wrapperStatus,
+      ...(recovered?.oom || exit?.oom ? { oom: true } : {}), ...(budget ? { budget } : {}),
+      ...(recovered?.record ? { record: recovered.record } : {}) };
   };
+}
+
+function readSessionOutcome(run: string): BenchAttempt | undefined {
+  const outcome = join(run, SESSION_OUTCOME);
+  if (!existsSync(outcome)) return;
+  try { return JSON.parse(readFileSync(outcome, "utf8")) as BenchAttempt; }
+  catch (error) {
+    console.error(`benchmark session outcome ${outcome} could not be read:`, error);
+    return undefined;
+  }
+}
+
+/** Called after both units have drained, while the measurement checkout
+ * still contains any ordinary JSON the producer sealed before it stopped. */
+export function recoverLostBenchmark(tree: string, run: string, observed?: BenchmarkResult): BenchmarkResult | null {
+  let journal: string;
+  try { journal = recoveryJournal(run); }
+  catch (error) { return { admitted: true, status: observed?.status ?? null, none: `benchmark journal could not be identified: ${error}` }; }
+  const previous = readSessionOutcome(run);
+  const measurement = readMeasurementUnit(run);
+  const priorBudget = observed?.budget ?? previous?.budget;
+  const budgetMs = priorBudget?.milliseconds ?? (measurement?.budgetExpired ? measurement.budgetMs : undefined);
+  const budget = budgetMs === undefined ? undefined : { milliseconds: budgetMs, unreached: priorBudget?.unreached ?? [] };
+  const exit = readMeasurementExit(journal);
+  const status = exit?.status ?? observed?.status ?? (previous?.admitted && previous.wrapperStatus !== undefined ? previous.status : null);
+  const oom = observed?.oom || (previous?.admitted && previous.oom) || exit?.oom ? { oom: true } : {};
+  if (!existsSync(journal)) return budget
+    ? { admitted: false, status, ...oom, reason: BENCH_BUDGET_WAITING, budget }
+    : null;
+  try {
+    const retainUnreached = observed?.admitted === true && !observed.record && journal !== join(run, SESSION_JOURNAL);
+    const { record, unreached } = recoverSession(tree, journal, { status, ...oom, ...(budgetMs === undefined ? {} : { budgetMs }) }, retainUnreached);
+    return { admitted: true, status, ...oom, budget: budget && { ...budget, unreached },
+      ...(record ? { record } : { none: observed?.none ?? "the journal has no completed rows" }) };
+  } catch (error) {
+    return { admitted: true, status, ...oom, budget, none: `benchmark prefix could not be retained: ${error}` };
+  }
 }
 
 /** Why a run was not admitted, from its log: the last line with-lock.sh or nts-bench gave for it. */
@@ -113,6 +159,25 @@ export function slowerRows(fullMd: string): string[] {
     .map(line => line.split("|")[1]!.trim()).filter(Boolean);
 }
 
+/** Assess the named nightly record using the exact history its publisher used. */
+export function benchmarkVerdict(tree: Git, commit: string, record: string) {
+  const named = `${RUNS}/${basename(record)}`;
+  const read = (path: string) => {
+    const run = parseRun(JSON.parse(tree.output(["show", `${commit}:${path}`])));
+    if (run.purpose || basename(path) !== run.id + ".json") throw new Error(`benchmark record identity disagrees with ${path}`);
+    return run;
+  };
+  const current = read(named);
+  const history = tree.output(["ls-tree", "-r", "--name-only", "-z", commit, "--", RUNS]).split("\0")
+    .filter(path => path.endsWith(".json") && path !== named).map(read);
+  const model = results(history, current)!;
+  const stripped = strippedResults(history, current);
+  const slower = [...new Set([...model.rows, ...(stripped?.rows ?? [])]
+    .filter(row => Object.values(row.backends).some(backend => backend.slowerThanBest))
+    .map(row => row.row.name))];
+  return { coverage: model.coverage, slower };
+}
+
 /** The benchmarks unit's work, as its command line gives it (service.ts's parseOptions, --benchmarks). */
 export type MeasureJob = {
   /** The commit it measures: verified, where its tree is. */
@@ -126,13 +191,16 @@ export type MeasureJob = {
   outcome: string;
 };
 
-/** What the benchmarks unit's outcome says beside nts-bench's exit status: whether the lock admitted the run, and the record it kept, or why none. */
-export type MeasureOutcome = { admitted: boolean; reason?: string; record?: string; none?: string; budget?: SessionBudget };
+/** The measurement outcome alongside the containing wrapper's status. */
+export type MeasureOutcome = { admitted: boolean; reason?: string; record?: string; none?: string; oom?: boolean; budget?: SessionBudget;
+  /** The observed payload exit, null if unavailable and absent on older job outcomes. */
+  payloadStatus?: number | null };
+export type BenchmarkResult = MeasureOutcome & { status: number | null };
 
 /**
  * The benchmarks unit's work, in its own tree at the commit it measures: the
- * attempt (`bench`), and then, as its last act, its outcome. A budget keeps its
- * sealed prefix directly in the run's folder. An ordinary run that kept
+ * attempt (`bench`), and then, as its last act, its outcome. An interrupted
+ * session keeps its sealed prefix directly in the run's folder. An ordinary run that kept
  * a record leaves a copy of it, the bytes nts-bench committed, in the run's
  * folder, which the controller publishes from once the tree is at main.
  */
@@ -140,23 +208,25 @@ export function measureJob(tree: string, job: MeasureJob, bench: Bench): void {
   const attempt = bench(tree, job.run);
   if (!attempt.admitted) { writeOutcome<MeasureOutcome>(job.outcome, { status: NOT_ADMITTED_EXIT, admitted: false, reason: attempt.reason, ...(attempt.budget ? { budget: attempt.budget } : {}) }); return; }
   const budget = attempt.budget ? { budget: attempt.budget } : {};
-  if (attempt.budget && attempt.record) {
+  const status = attempt.wrapperStatus ?? attempt.status;
+  if (status === null) throw new Error("benchmark unit has no supervisor exit to record");
+  const end = { status, payloadStatus: attempt.status, admitted: true, ...budget, ...(attempt.oom ? { oom: true } : {}) };
+  if (attempt.record) {
     const record = join(job.run, basename(attempt.record));
-    const bytes = readFileSync(attempt.record);
-    if (record !== attempt.record) writeFileSync(record, bytes);
-    writeOutcome<MeasureOutcome>(job.outcome, { status: attempt.status, admitted: true, ...budget, record });
+    if (record !== attempt.record) durableBytes(record, readFileSync(attempt.record));
+    writeOutcome<MeasureOutcome>(job.outcome, { ...end, record });
     return;
   }
   const git = new Git(tree), found = resultsCommit(git, job.commit);
-  if ("none" in found) { writeOutcome<MeasureOutcome>(job.outcome, { status: attempt.status, admitted: true, ...budget, none: found.none }); return; }
+  if ("none" in found) { writeOutcome<MeasureOutcome>(job.outcome, { ...end, none: found.none }); return; }
   const records = git.run(["diff", "--name-only", job.commit, found.commit, "--", RUNS]).split("\n").filter(Boolean);
   if (records.length !== 1) {
-    writeOutcome<MeasureOutcome>(job.outcome, { status: attempt.status, admitted: true, ...budget, none: `the results commit ${found.commit.slice(0, 12)} holds ${records.length} run records, not one` });
+    writeOutcome<MeasureOutcome>(job.outcome, { ...end, none: `the results commit ${found.commit.slice(0, 12)} holds ${records.length} run records, not one` });
     return;
   }
   const record = join(job.run, basename(records[0]!));
-  writeFileSync(record, git.output(["show", `${found.commit}:${records[0]}`]));
-  writeOutcome<MeasureOutcome>(job.outcome, { status: attempt.status, admitted: true, ...budget, record });
+  durableBytes(record, git.output(["show", `${found.commit}:${records[0]}`]));
+  writeOutcome<MeasureOutcome>(job.outcome, { ...end, record });
 }
 
 /** main's own run-record.ts publish of `record` in `tree`, which is at main; its output goes to `log`. */
