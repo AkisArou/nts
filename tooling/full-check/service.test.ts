@@ -7766,3 +7766,20 @@ test("a search interrupted before #1413 replays its saved interop receipt with t
   assert.ok(fx.lines.includes(`culprit search deferred: main advanced from pinned ${tip.slice(0, 12)} to ${main.slice(0, 12)}. The next core checks main`), fx.lines.join("\n"));
   assert.deepEqual(finished.culprits, []);
 });
+
+test("a probe whose interop run skipped the target project proves nothing about it, through the controller", async t => {
+  const repo = repository(t);
+  const gate = fakeGate(repo, { all: ["build", "tests", "interop"] });
+  const fx = harness(repo, gate, { now: new Date(2026, 11, 5, 2, 0) });
+  repo.commit({ "src.txt": "base\n" }, "good");
+  await cycle(fx);
+  // As wide-probe-6e80ebef5c63-20261205T155918Z: red on ts-from-java, winui-hello skipped.
+  const a = repo.commit({ "RED/interop": "", "LOG/interop": interopLog({ "ts-from-java": "failed", "winui-hello": "skipped" }) }, "A");
+  // As wide-fd85afd3229b-20261203T200715Z: winui-hello FAILED.
+  const b = repo.commit({ "LOG/interop": interopLog({ "ts-from-java": "ok", "winui-hello": "failed" }) }, "B");
+  await cycle(fx);
+  const state = readState(repo.layout.state);
+  assert.deepEqual(state.culprits, [], "the child is not proved by a parent that never ran winui-hello");
+  assert.deepEqual(fx.submitted, []);
+  assert.ok(fx.lines.some(line => line.startsWith("TASK for an issue:") && line.includes(`One of ${a.slice(0, 12)}, ${b.slice(0, 12)} turned interop red`)), fx.lines.join("\n"));
+});

@@ -4,7 +4,7 @@
 // commit wherever it is, a known culprit is taken out of the commits before
 // its revert, and a red that does not repeat reverts nothing.
 import {censusReport, recordedCensus} from "./census-log-fixture.ts";
-import {censusFailureIdentity, interopFailureIdentity, readFailureIdentities, SUBJECT_IDENTITY_STEPS} from "./measure.ts";
+import {censusFailureIdentity, interopFailureIdentity, readFailureIdentities, readUnmeasuredSubjects, SUBJECT_IDENTITY_STEPS} from "./measure.ts";
 import {readProfileBaseline} from "../census/profile-refusal-pairs.ts";
 import assert from "node:assert/strict";
 import {mkdirSync, readFileSync, writeFileSync} from "node:fs";
@@ -22,7 +22,7 @@ import {fixtureEnvironment} from "../gate/test-environment.ts";
 import {testScratch} from "../gate/test-scratch.ts";
 import {spawnTest} from "../gate/test-wait.ts";
 import { aim, aimedAt, rejudge, bisect, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, probeInstruments, reachesAny, search as searchAtMain, takenOut, type CountProbeIdentity, type Main, type Measure, type Probe, type SearchInput } from "./culprit.ts";
-import { assertFramedSearch, elevenTwentySix, twoInteropFailures, GOOD, STEPS, undeclaredReader, type History } from "./culprit-history-fixture.ts";
+import { assertFramedSearch, elevenTwentySix, interopLog, twoInteropFailures, GOOD, STEPS, undeclaredReader, type History } from "./culprit-history-fixture.ts";
 import {Git} from "./git.ts";
 
 test("a culprit's native counts use the controller instrument while tooling tests the candidate", () => {
@@ -1018,4 +1018,40 @@ test("a standing culprit is judged again on the subjects of its own red probe", 
     "a step with detailed rows was proved by its verdict");
   assert.equal(rejudge({ commit: "c", steps: ["tooling"] }, { tooling: ["a"] }, { tooling: ["b"] }, SUBJECT_IDENTITY_STEPS), undefined,
     "tooling files may be renamed across the range");
+});
+
+test("a skipped target project never proves a probe green, red elsewhere or passing (the retained fd85/6e80 shape)", () => {
+  // The tip as wide-fd85afd3229b-20261203T200715Z: winui-hello FAILED. Its parent
+  // as wide-probe-6e80ebef5c63-20261205T155918Z: ts-from-java FAILED, winui-hello
+  // skipped for an unreachable Windows. A passing parent that skipped it is the same.
+  const tip = interopLog({ "winui-hello": "failed", "ts-from-java": "ok", "macos-hello": "skipped" });
+  const parents = {
+    "red elsewhere": interopLog({ "winui-hello": "skipped", "ts-from-java": "failed", "macos-hello": "skipped" }),
+    "passing": interopLog({ "winui-hello": "skipped", "ts-from-java": "ok", "macos-hello": "skipped" }),
+    "measured (control)": interopLog({ "winui-hello": "ok", "ts-from-java": "failed", "macos-hello": "skipped" }),
+  };
+  const probeOf = (base: string, log: string): Probe => {
+    const read = (file: string) => file === join("run", "interop.log") ? log : null;
+    const failures = readFailureIdentities("run", ["interop"], read), unrun = readUnmeasuredSubjects("run", ["interop"], read);
+    const failed = failures.interop || /interop project\(s\) FAILED/.test(log) ? ["interop"] : [];
+    return { base, reverts: [], steps: ["interop"], verdict: failed.length ? "red" : "green", failed, run: `run-${base}`,
+      ...(failures.interop ? { failures } : {}), ...(unrun.interop ? { unmeasuredSubjects: unrun } : {}) };
+  };
+  const red = probeOf("child", tip);
+  const aimed = aim(red.failed, red.failures, [], SUBJECT_IDENTITY_STEPS);
+  assert.deepEqual(aimed.targets, { interop: [JSON.stringify(["failed", "winui-hello"])] });
+  for (const [mode, parent] of Object.entries(parents)) {
+    const result = searchAtMain({ good: GOOD, candidates: ["parent", "child"], steps: aimed.steps, failures: red.failures!, pending: [], reverted: new Map(), targets: aimed.targets },
+      base => probeOf(base, base === "parent" ? parent : tip),
+      { commit: () => "child", reaches: () => true, reach: (_good, commits) => commits.map(() => null), range: () => { throw Error("no newer main"); } });
+    const judged = result.probes.find(p => p.base === "parent");
+    if (mode === "measured (control)") {
+      assert.equal(judged?.verdict, "green", mode);
+      assert.equal(result.kind === "culprit" && result.commit, "child", "a parent that ran the target and passed it proves the child");
+      continue;
+    }
+    assert.equal(judged?.verdict, "skip", mode);
+    assert.match(judged?.reason ?? "", /interop did not measure \["failed","winui-hello"\], which the search is aimed at/, mode);
+    assert.notEqual(result.kind, "culprit", `${mode}: a parent that never ran the target proves nothing`);
+  }
 });

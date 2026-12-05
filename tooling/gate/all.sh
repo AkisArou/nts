@@ -2034,8 +2034,9 @@ interop() {
   # tooling/full-check/measure.ts `interopFailureIdentity` reads the
   # `  <project>  FAILED` rows, the no-verdict row and the
   # `  N interop project(s) FAILED` count, so a culprit search bisects on the
-  # projects that fail at the red tip; measure.test.ts holds these formats
-  # to that reader.
+  # projects that fail at the red tip; `interopUnmeasuredSubjects` reads the
+  # `skipped:` rows, so a skipped project never proves a probe green.
+  # measure.test.ts holds these formats to those readers.
   failed=0
   for script in tests/interop/*/build.sh; do
     project=$(basename "$(dirname "$script")")

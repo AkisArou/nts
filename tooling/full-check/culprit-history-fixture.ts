@@ -15,7 +15,7 @@ import { readFailureIdentities } from "./measure.ts";
 const ALL_SH = readFileSync(new URL("../gate/all.sh", import.meta.url), "utf8");
 
 /** The interop step's report lines as all.sh's own `printf` formats write them. */
-export function interopFormats(): { failed: string; noVerdict: string; count: string } {
+export function interopFormats(): { failed: string; noVerdict: string; count: string; skipped: string } {
   const script = ALL_SH;
   const format = (pattern: RegExp) => {
     const found = [...script.matchAll(pattern)].map(match => match[1]!);
@@ -26,24 +26,29 @@ export function interopFormats(): { failed: string; noVerdict: string; count: st
     failed: format(/printf '(  %-16s FAILED)\\n' "\$project"/g),
     noVerdict: format(/printf '(  %-16s FAILED: [^'\\]*)\\n' "\$project"/g),
     count: format(/printf '(  %s interop project\(s\) FAILED)\\n' "\$failed"/g),
+    skipped: format(/printf '(  %-16s skipped: %s)\\n' "\$project" "\$why"/g),
   };
 }
 
-/** printf's `%s` and `%-Ns`, for one argument. */
-function printf(format: string, value: string | number): string {
-  return format.replace(/%(-?)(\d*)s/, (_, left: string, width: string) => {
-    const text = String(value);
+/** printf's `%s` and `%-Ns`, one argument per conversion. */
+function printf(format: string, ...values: (string | number)[]): string {
+  return format.replace(/%(-?)(\d*)s/g, (_, left: string, width: string) => {
+    const text = String(values.shift());
     return left && width ? text.padEnd(Number(width)) : text;
   });
 }
 
 /** An interop step log: each project's row as all.sh prints it, then the failed count. */
-export function interopLog(projects: Record<string, "ok" | "failed" | "no-verdict">, detail = "      at Driver.main FAILED"): string {
+export function interopLog(projects: Record<string, "ok" | "failed" | "no-verdict" | "skipped">, detail = "      at Driver.main FAILED"): string {
   const formats = interopFormats();
   const lines: string[] = [];
   let failed = 0;
   for (const [project, outcome] of Object.entries(projects).sort(([a], [b]) => a.localeCompare(b))) {
     if (outcome === "ok") { lines.push(`  ${project.padEnd(16)} ok`); continue; }
+    if (outcome === "skipped") {
+      lines.push(printf(formats.skipped, project, `SKIP ${project}: not run -- no Windows reachable (tooling/windows/vm.md)`));
+      continue;
+    }
     failed++;
     lines.push(printf(outcome === "failed" ? formats.failed : formats.noVerdict, project));
     if (outcome === "failed") lines.push(detail);

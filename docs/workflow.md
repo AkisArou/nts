@@ -1029,8 +1029,10 @@ What follows from a run:
   Where a step's identity rows are stable subjects with no verdict or
   output detail (interop projects, tooling files, gate-inputs paths), the
   search aims at the red run's own rows. A probe that is red only on other
-  subjects is green for it, and a red probe whose identity cannot be read
-  is skipped with its reason, never green. Census and framed rows carry
+  subjects is green for it. A red probe whose identity cannot be read is
+  skipped with its reason, never green. So is a probe, red elsewhere or
+  passing, whose run skipped a target subject, such as an interop project
+  on an unreachable machine. Census and framed rows carry
   detail that a later commit can change, so those steps bisect on the
   step's verdict. A step with no readable identity at the red tip does the
   same. A saved probe receipt with no identity for a failed step has it read

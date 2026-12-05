@@ -13,7 +13,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { test,type TestContext } from "node:test";
 import { toolingTimesReport } from "../gate/tooling-test-runner.ts";
 import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effects.ts";
-import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, interopFailureIdentity, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, type Gate, type MeasurementRequest } from "./measure.ts";
+import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, interopFailureIdentity, interopUnmeasuredSubjects, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, type Gate, type MeasurementRequest } from "./measure.ts";
 import { MeasurementBound,measurementFailure,measuring,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runKey, runLedger, type MeasurementProgress } from "./measure-command.ts";
 import { admitLive,enterLine, readLine } from "../gate/live-admission.ts";
 import { keyPeak, recordJobPeak } from "../gate/job-admission.ts";
@@ -1078,6 +1078,10 @@ test("the interop identity reader follows all.sh's own report formats", () => {
     failed: "  %-16s FAILED",
     noVerdict: "  %-16s FAILED: its lane ended without a verdict for it",
     count: "  %s interop project(s) FAILED",
-  }, "all.sh changed a format interopFailureIdentity reads: change the reader with it");
-  assert.deepEqual(interopFailureIdentity(interopLog({ "java-from-ts": "failed" })), [JSON.stringify(["failed", "java-from-ts"])]);
+    skipped: "  %-16s skipped: %s",
+  }, "all.sh changed a format the interop readers read: change the readers with it");
+  const log = interopLog({ "java-from-ts": "failed", "winui-hello": "skipped", "ts-from-java": "ok" });
+  assert.deepEqual(interopFailureIdentity(log), [JSON.stringify(["failed", "java-from-ts"])], "a skipped project is not a failure");
+  assert.deepEqual(interopUnmeasuredSubjects(log), [JSON.stringify(["failed", "winui-hello"])], "it is a subject the run did not measure");
+  assert.deepEqual(interopUnmeasuredSubjects(interopLog({ "winui-hello": "ok" })), []);
 });

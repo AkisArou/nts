@@ -34,7 +34,7 @@ import { aim, rejudge, changedCountInputs, countInstrumentAt, countInstrumentKey
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {owedReach} from '../landing/selection.ts';
 import { composeReverts, firstParents, Git, revertedBy, revertsIn } from "./git.ts";
-import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, measurementResult, measurementUnit, newMeasurement, pinnedGate, readFailureIdentities, RUN_LIFECYCLE_FLOOR_S, SUBJECT_IDENTITY_STEPS,
+import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, measurementResult, measurementUnit, newMeasurement, pinnedGate, readFailureIdentities, readUnmeasuredSubjects, RUN_LIFECYCLE_FLOOR_S, SUBJECT_IDENTITY_STEPS,
   TOOLING_RAW_LOG, type Gate, type Measurement, type MeasurementRequest } from "./measure.ts";
 import { measuring, readMeasurementProgress, type MeasurementProgress } from "./measure-command.ts";
 import { describeDiskWait } from "../gate/disk-capacity.ts";
@@ -1507,10 +1507,15 @@ export function probe(fx: Effects, state: State, part: Part) {
     // A receipt saved before its step's identity reader existed names none:
     // read it from the saved run now, as a fresh measurement of that run
     // would. Tooling's names are mapped by the probe that ran it.
+    // Likewise the subjects it did not measure, which receipts saved before that reader lack.
+    if (!saved.run) return saved;
     const unread = saved.failed.filter(step => step !== "tooling" && !saved.failures?.[step]?.length);
-    if (!saved.run || !unread.length) return saved;
-    const read = readFailureIdentities(saved.run, unread);
-    return Object.keys(read).length ? { ...saved, failures: { ...saved.failures, ...read } } : saved;
+    const read = unread.length ? readFailureIdentities(saved.run, unread) : {};
+    const unrun = saved.unmeasuredSubjects ? {} : readUnmeasuredSubjects(saved.run, saved.steps.filter(step =>
+      SUBJECT_IDENTITY_STEPS.has(step) && !saved.unmeasured?.includes(step)));
+    if (!Object.keys(read).length && !Object.keys(unrun).length) return saved;
+    return { ...saved, ...(Object.keys(read).length ? { failures: { ...saved.failures, ...read } } : {}),
+      ...(Object.keys(unrun).length ? { unmeasuredSubjects: unrun } : {}) };
   }
   function initialReceipt(base: string, steps: string[]) {
     if (!state.searching || !Object.keys(state.searching.probes).length) return undefined;
@@ -1566,8 +1571,11 @@ export function probe(fx: Effects, state: State, part: Part) {
         : state.probes.find(p => p.key === probeCacheKey(base, reverts, step, files, count?.key) && p.step === step));
       if (cached.every(Boolean)) {
         const failed = steps.filter((_, k) => cached[k]!.verdict === "red");
+        const unrun: Record<string, string[]> = Object.assign({}, ...cached.filter(p => p!.run && SUBJECT_IDENTITY_STEPS.has(p!.step))
+          .map(p => readUnmeasuredSubjects(p!.run, [p!.step])));
         return { base, reverts, steps, verdict: failed.length ? "red" : "green", failed, run: cached.find(p => p!.run)?.run ?? "",
-          failures: probeFailures(owner, Object.assign({}, ...cached.filter(p => p!.run).map(p => readFailureIdentities(p!.run, [p!.step])))) };
+          failures: probeFailures(owner, Object.assign({}, ...cached.filter(p => p!.run).map(p => readFailureIdentities(p!.run, [p!.step])))),
+          ...(Object.keys(unrun).length ? { unmeasuredSubjects: unrun } : {}) };
       }
     }
     let all: string[];
@@ -1647,7 +1655,9 @@ function finishProbe(fx: Effects, state: State, owner: ProbeOwner, present: read
   }
   const failed = present.filter(step => m.steps[step] === "FAIL");
   const unmeasured = present.filter(step => m.steps[step] === "HELD");
-  const probe = { base, reverts, steps, failed, run: m.run, ...(failed.length && unmeasured.length ? { unmeasured } : {}) };
+  const unrun = runHold ? {} : readUnmeasuredSubjects(m.run, present.filter(step => SUBJECT_IDENTITY_STEPS.has(step) && (m.steps[step] === "PASS" || m.steps[step] === "FAIL")));
+  const probe = { base, reverts, steps, failed, run: m.run, ...(failed.length && unmeasured.length ? { unmeasured } : {}),
+    ...(Object.keys(unrun).length ? { unmeasuredSubjects: unrun } : {}) };
   const result: Probe = runHold ? { ...probe, failed: [], verdict: "held", reason: runHold }
     : approvalFault ? { ...probe, failed: [], verdict: "held", reason: approvalFault.kind === "evidence"
     ? approvalHoldReason(m.commit, approvalFault.reason) : `native-counts probe at ${short(base)}: ${approvalFault.reason}` }

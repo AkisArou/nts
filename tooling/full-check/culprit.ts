@@ -118,6 +118,12 @@ export type Probe = {
   blockedBy?: string;
   /** The step-owned canonical regression detail; absence is unknown. */
   failures?: Record<string, string[]>;
+  /**
+   * Per step, the identity rows of subjects the run named and did not
+   * measure (an interop project skipped for an unreachable machine). A
+   * search aimed at one of them learns nothing of it from this probe.
+   */
+  unmeasuredSubjects?: Record<string, string[]>;
   /** Steps with no verdict in a probe that also failed another step. */
   unmeasured?: string[];
   /** Passing steps in a completed green measurement, before judging search targets.
@@ -263,22 +269,33 @@ export function takenOut(input: SearchInput, index: number, reaching?: (culprit:
 /**
  * A probe judged on the search's targets: a failed step whose failures all
  * lie outside its targets is green here; one with no failure identity cannot
- * be judged and is unmeasured.
+ * be judged and is unmeasured. So is a targeted step, red elsewhere or
+ * green, whose run did not measure a target subject (`unmeasuredSubjects`):
+ * a skipped project is no proof that it passes.
  */
 export function aimedAt(p: Probe, targets: Record<string, string[]> | undefined): Probe {
   if (!targets || (p.verdict !== "red" && p.verdict !== "green")) return p;
-  const failed: string[] = [], unknown: string[] = [];
+  const failed: string[] = [], unknown: string[] = [], unrun: string[] = [];
+  const skipsTarget = (step: string) => targets[step]!.some(row => p.unmeasuredSubjects?.[step]?.includes(row));
   for (const step of p.failed) {
     const target = targets[step];
     if (!target) { failed.push(step); continue; }
     const identity = p.failures?.[step];
     if (!identity?.length) unknown.push(step);
     else if (identity.some(row => target.includes(row))) failed.push(step);
+    else if (skipsTarget(step)) unrun.push(step);
   }
-  if (unknown.length) {
-    const reason = `no failure identity for ${unknown.join(", ")}, which the search is aimed at`;
+  for (const step of p.steps) {
+    if (targets[step] && !p.failed.includes(step) && !p.unmeasured?.includes(step) && skipsTarget(step)) unrun.push(step);
+  }
+  if (unknown.length || unrun.length) {
+    const reason = [
+      ...(unknown.length ? [`no failure identity for ${unknown.join(", ")}, which the search is aimed at`] : []),
+      ...unrun.map(step => `${step} did not measure ${targets[step]!.filter(row => p.unmeasuredSubjects?.[step]?.includes(row)).join(" ")}, which the search is aimed at`),
+    ].join("; ");
+    const unmeasured = [...p.unmeasured ?? [], ...unknown, ...unrun];
     if (!failed.length) return { ...p, verdict: "skip", failed, reason };
-    return { ...p, verdict: "red", failed, reason, unmeasured: [...p.unmeasured ?? [], ...unknown] };
+    return { ...p, verdict: "red", failed, reason, unmeasured };
   }
   if (failed.length) return { ...p, verdict: "red", failed };
   if (p.unmeasured?.length) return { ...p, verdict: "skip", failed: [], reason: `no verdict for ${p.unmeasured.join(", ")}` };

@@ -250,6 +250,31 @@ export function interopFailureIdentity(text: string): string[] | undefined {
   return [...projects].sort().map(project => JSON.stringify(["failed", project]));
 }
 
+/** Interop projects the run skipped (an unreachable Mac or Windows), as the identity rows their failures would have. */
+export function interopUnmeasuredSubjects(text: string): string[] {
+  const rows = new Set<string>();
+  for (const line of stripVTControlCharacters(text).split(/\r?\n/)) {
+    const skipped = /^  (\S+) +skipped: /.exec(line);
+    if (skipped) rows.add(JSON.stringify(["failed", skipped[1]!]));
+  }
+  return [...rows].sort();
+}
+
+/**
+ * Per subject step, the identity rows of the subjects a run named and did not
+ * measure. A search aimed at such a subject cannot take the run's verdict of
+ * the step as proof of it (culprit.ts `aimedAt`).
+ */
+export function readUnmeasuredSubjects(run: string, steps: readonly string[], read: RunText = runText): Record<string, string[]> {
+  const unmeasured: Record<string, string[]> = {};
+  if (!run) return unmeasured;
+  for (const step of steps) {
+    const rows = step === "interop" ? interopUnmeasuredSubjects(logOf(run, step, read)) : [];
+    if (rows.length) unmeasured[step] = rows;
+  }
+  return unmeasured;
+}
+
 /**
  * The steps whose identity rows are stable subjects with no verdict or output
  * detail: a project, a test file, a path. A culprit search is aimed at the red
