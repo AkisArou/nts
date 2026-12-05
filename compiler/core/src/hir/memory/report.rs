@@ -379,6 +379,27 @@ impl Report {
         }
     }
 
+    /// The build mode's collector roots and each site's one home.
+    fn render_placement(&self, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "collector-roots\tmode={:?}\troots={}\tvisited={}\tturned={}",
+            self.mode, self.root_work.roots, self.root_work.visited, self.root_work.turned
+        );
+        for decision in self.placement() {
+            let _ = writeln!(
+                out,
+                "placement\t{:?}\t%{}\t{:?}\t{:?}\tcontexts={}\tdecided-by={:?}",
+                decision.id.function,
+                decision.id.value,
+                decision.id.storage,
+                decision.home,
+                decision.contexts,
+                decision.deciding
+            );
+        }
+    }
+
     /// Stable, escaped TSV; never includes wall time, addresses or hash order.
     /// BTree-backed graph construction and canonical row sorts make this useful
     /// for byte-for-byte three-run comparisons, not just normalized totals.
@@ -399,23 +420,7 @@ impl Report {
         );
         self.render_legacy_contexts(&mut out);
         let _ = writeln!(out, "work-stages\t{:?}", self.stages);
-        let _ = writeln!(
-            out,
-            "collector-roots\tmode={:?}\troots={}\tvisited={}\tturned={}",
-            self.mode, self.root_work.roots, self.root_work.visited, self.root_work.turned
-        );
-        for decision in self.placement() {
-            let _ = writeln!(
-                out,
-                "placement\t{:?}\t%{}\t{:?}\t{:?}\tcontexts={}\tdecided-by={:?}",
-                decision.id.function,
-                decision.id.value,
-                decision.id.storage,
-                decision.home,
-                decision.contexts,
-                decision.deciding
-            );
-        }
+        self.render_placement(&mut out);
         let _ = writeln!(
             out,
             "points-to-changes\tmax={}\tlimit={}",

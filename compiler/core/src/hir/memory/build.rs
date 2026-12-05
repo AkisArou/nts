@@ -6598,10 +6598,6 @@ impl<'p> Builder<'p> {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one detachment of the solved graph into canonical diagnostic tables"
-    )]
     /// The collector's roots over each context's own reasons (`roots`).
     fn collector_roots(
         &mut self,
@@ -6636,6 +6632,10 @@ impl<'p> Builder<'p> {
         roots::obligate(&mut self.graph, provider, &candidates)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one detachment of the solved graph into canonical diagnostic tables"
+    )]
     fn finish(mut self, provider: Memory) -> Report {
         let outcome_start = self.graph.work;
         let outcomes = self.outcome_fences();

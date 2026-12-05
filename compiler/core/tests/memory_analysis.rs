@@ -1745,8 +1745,9 @@ fn held(site: &hir::memory::Site) -> bool {
 /// on its own and keeps its element in the frame, while an array of a cyclic
 /// class is buffered and holds it. (An `unknown[]` literal is narrowed to its
 /// element's class before the backends emit it, so it is the acyclic case.)
-/// The cyclic array is its own program: `Cycles` answers per program, and a
-/// cyclic class beside `Box` makes every reference array's descriptor cyclic.
+/// The cyclic array is its own program: `Cycles` answers per program, and
+/// `Link` extends `Box`'s structural prefix, so beside it a `Box` slot can
+/// hold a `Link` and `Box[]` is cyclic too.
 #[test]
 fn a_map_key_and_a_set_member_are_held_by_their_buffered_container() {
     const SOURCE: &str = "class Box {
@@ -1843,7 +1844,7 @@ export function work(seed: number): number {
 /// never buffered on its own, but trial deletion walks through it from the
 /// node, so the row is held through the node. The control differs only in
 /// the node's descriptor: without its `next` field it is acyclic, never a
-/// candidate, and the row stays in the frame. Under NoGC neither is held.
+/// candidate, and the row stays in the frame. Under `NoGc` neither is held.
 #[test]
 fn a_buffered_root_holds_what_it_reaches_through_an_acyclic_array() {
     let report = inline("buffered-holder", BUFFERED_HOLDER);
@@ -1945,7 +1946,7 @@ fn a_frame_container_is_held_only_when_a_buffered_root_reaches_it() {
 /// `tests/memory` case, on C and LLVM, under each provider, a site is its own
 /// root exactly when its placement is the heap, it is an object header (not
 /// growth storage) and [`hir::Cycles::buffers`] over the program the backend
-/// emits answers yes for its type. Under NoGC there is no root at all.
+/// emits answers yes for its type. Under `NoGc` there is no root at all.
 #[test]
 fn collector_roots_agree_with_the_emitted_descriptors() {
     let cases = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/memory");

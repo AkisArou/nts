@@ -44,10 +44,9 @@ pub(super) fn join<'h>(
         }
     }
     match (first, agree, heap) {
-        (None, _, _) => (Home::Heap(Reason::ProducerUnproved), None),
         (Some(home), true, _) => (home.clone(), None),
         (Some(_), false, Some((home, context))) => (home.clone(), Some(context.to_owned())),
-        (Some(_), false, None) => (Home::Heap(Reason::ProducerUnproved), None),
+        (None, _, _) | (Some(_), false, None) => (Home::Heap(Reason::ProducerUnproved), None),
     }
 }
 
