@@ -3396,12 +3396,13 @@ fn emit_literals(writer: &mut CodeWriter, origin: &Origin, literals: &[(usize, J
         // program text is always. The trailing zero is what makes a one-byte
         // string usable as a C string without copying.
         let wide = units.iter().any(|unit| *unit > 0xFF);
-        let (element, descriptor, flags) = if wide {
-            ("uint16_t", "nts_desc_string2", "NTS_TWO_BYTE | NTS_HASHED")
+        let (element, descriptor, width_flag) = if wide {
+            ("uint16_t", "nts_desc_string2", "NTS_TWO_BYTE | ")
         } else {
-            ("unsigned char", "nts_desc_string1", "NTS_HASHED")
+            ("unsigned char", "nts_desc_string1", "")
         };
         let hash = nts_codegen_common::string_hash::hash_units(&units);
+        let facts = nts_core::hir::layout::string_literal_flags(&units);
         let data: Vec<String> = units
             .iter()
             .map(std::string::ToString::to_string)
@@ -3410,11 +3411,17 @@ fn emit_literals(writer: &mut CodeWriter, origin: &Origin, literals: &[(usize, J
         writer.line(
             origin,
             format!(
-                "static const struct {{ NtsHeader __nts_header; uint32_t __nts_hash; {element} __nts_data[{}]; }} \
-                 {name} = {{ {{ &{descriptor}, NTS_IMMORTAL, {flags}, {} }}, {hash}u, {{ {} }} }};",
+                "static const struct {{ NtsHeader __nts_header; const void *__nts_units; uint32_t __nts_hash; {element} __nts_data[{}]; }} \
+                 {name} = {{ {{ &{descriptor}, NTS_IMMORTAL, {width_flag}NTS_HASHED | {facts}u, {} }}, {name}.__nts_data, {hash}u, {{ {} }} }};",
                 data.len(),
                 units.len(),
                 data.join(", ")
+            ),
+        );
+        writer.line(
+            origin,
+            format!(
+                "_Static_assert(offsetof(__typeof__({name}), __nts_data) == NTS_STRING_UNITS && NTS_STRING_UNITS % _Alignof({element}) == 0, \"literal unit layout differs\");"
             ),
         );
     }
@@ -3547,15 +3554,40 @@ fn emit_header_constants(writer: &mut CodeWriter, origin: &Origin) {
             nts_core::hir::layout::TEMPLATE_IMMUTABLE
         ),
     );
-    // Where a string's units start, which the literals below lay out by hand:
-    // a header, the hash the runtime keeps, then the units.
+    // The string prefix and inline tail are shared with LLVM and frame sizing.
     writer.line(
         origin,
         format!(
-            "_Static_assert(NTS_STRING_UNITS == {}u, \"a string's units are not where nts puts them\");",
+            "_Static_assert(offsetof(NtsInlineString, data) == {}u && NTS_STRING_UNITS == {}u, \"native string layout differs\");",
+            nts_core::hir::layout::STRING_DATA,
             nts_core::hir::layout::STRING_UNITS
         ),
     );
+    for (flag, value) in [
+        ("NTS_STRING_ASCII", nts_core::hir::layout::STRING_ASCII),
+        (
+            "NTS_STRING_JSON_CLEAN",
+            nts_core::hir::layout::STRING_JSON_CLEAN,
+        ),
+        (
+            "NTS_STRING_WELL_FORMED",
+            nts_core::hir::layout::STRING_WELL_FORMED,
+        ),
+        (
+            "NTS_STRING_TERMINATED",
+            nts_core::hir::layout::STRING_TERMINATED,
+        ),
+        ("NTS_STRING_STATIC", nts_core::hir::layout::STRING_STATIC),
+        (
+            "NTS_STRING_NUL_FREE",
+            nts_core::hir::layout::STRING_NUL_FREE,
+        ),
+    ] {
+        writer.line(
+            origin,
+            format!("_Static_assert({flag} == {value}u, \"literal string flag differs\");"),
+        );
+    }
 }
 
 /// A C struct per object type, and its descriptor.
@@ -7477,20 +7509,30 @@ mod tests {
             } else {
                 "NTS_HASHED"
             };
+            let facts = nts_core::hir::layout::string_literal_flags(&units);
             let line = writer
                 .text()
                 .lines()
                 .find(|line| line.contains(&format!("__nts_str_{index} =")))
                 .expect("literal emitted");
             assert!(
-                line.contains(&format!("NTS_IMMORTAL, {flags}, {}", units.len())),
+                line.contains(&format!(
+                    "NTS_IMMORTAL, {flags} | {facts}u, {}",
+                    units.len()
+                )),
                 "{line}"
             );
             assert!(
                 line.contains(&format!(
-                    "}}, {}u, {{",
+                    "}}, __nts_str_{index}.__nts_data, {}u, {{",
                     nts_codegen_common::string_hash::hash_units(&units)
                 )),
+                "{line}"
+            );
+            // The unit after the text, which C borrows read as a terminator.
+            assert!(
+                line.contains(&format!("__nts_data[{}];", units.len() + 1))
+                    && line.ends_with(" 0 } };"),
                 "{line}"
             );
         }

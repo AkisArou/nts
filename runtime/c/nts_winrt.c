@@ -59,7 +59,7 @@ void *nts_string_to_hstring(const NtsString *s) {
   }
   frame->heap = 0;
   const uint16_t *units = 0;
-  if ((s->flags & NTS_TWO_BYTE) && NTS_ELEMENTS(s, uint16_t)[s->length] == 0) {
+  if ((s->flags & NTS_TWO_BYTE) != 0 && nts_str_terminate(s)) {
     units = NTS_ELEMENTS(s, uint16_t);
   } else {
     uint16_t *into = frame->units;

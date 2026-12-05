@@ -2196,6 +2196,7 @@ static SIGNATURES: &[Declared] = &[
         Some(HirType::Bool),
         Raising::NoRaise,
     ),
+    ("nts_str_facts", None, None, Raising::NoRaise),
     (
         "nts_str_includes",
         Some(&[None, None]),
@@ -2220,6 +2221,8 @@ static SIGNATURES: &[Declared] = &[
         Some(HirType::Float { bits: 64 }),
         Raising::NoRaise,
     ),
+    ("nts_str_inline_flags", None, None, Raising::NoRaise),
+    ("nts_str_is_inline", None, None, Raising::NoRaise),
     (
         "nts_str_is_well_formed",
         Some(&[None]),
@@ -2256,6 +2259,7 @@ static SIGNATURES: &[Declared] = &[
         Some(HirType::Float { bits: 64 }),
         Raising::NoRaise,
     ),
+    ("nts_str_proved", None, None, Raising::NoRaise),
     ("nts_str_raw", None, None, Raising::NoRaise),
     ("nts_str_relative_at", None, None, Raising::NoRaise),
     (
@@ -2267,6 +2271,7 @@ static SIGNATURES: &[Declared] = &[
     ("nts_str_replace", None, None, Raising::NoRaise),
     ("nts_str_replace_all", None, None, Raising::NoRaise),
     ("nts_str_resize_owned", None, None, Raising::NoRaise),
+    ("nts_str_scan_facts", None, None, Raising::NoRaise),
     (
         "nts_str_slice",
         Some(&[
@@ -2344,6 +2349,7 @@ static SIGNATURES: &[Declared] = &[
         None,
         Raising::NoRaise,
     ),
+    ("nts_str_terminate", None, None, Raising::NoRaise),
     (
         "nts_str_to_lower_case",
         Some(&[None]),
