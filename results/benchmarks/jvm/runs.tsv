@@ -85,7 +85,6 @@ benchmarks/cases/jetstream-lazy-collections	{"kind":"agrees"}
 benchmarks/cases/jetstream-lebab-wtb	{"kind":"timeout","stage":"compile"}
 benchmarks/cases/jetstream-listformat-intl	{"kind":"refused","diagnostic":"NTS1001 a number where a string is wanted is not supported by this lowering yet"}
 benchmarks/cases/jetstream-numberformat-intl	{"kind":"refused","diagnostic":"NTS1001 a base `NumberFormatOptions` of unrepresentable type (`NumberFormatOptions`) is not supported by this lowering yet"}
-benchmarks/cases/jetstream-offline-assembler	{"kind":"invalid-hir","validator":"invalid HIR: BrokenBase { layout: \"TypeError\", base: \"Error\" }\ninvalid HIR: BrokenBase { layout: \"ReferenceError\", base: \"Error\" }\ninvalid HIR: BrokenBase { layout: \"Ctor_True\", base: \"Type666\" }\ninvalid HIR: BrokenBase { layout: \"Ctor_False\", base: \"Type666\" }"}
 benchmarks/cases/jetstream-pluralrules-intl	{"kind":"refused","diagnostic":"NTS1001 a base `PluralRulesOptions` of unrepresentable type (`PluralRulesOptions`) is not supported by this lowering yet"}
 benchmarks/cases/jetstream-raytrace-private-class-fields	{"kind":"refused","diagnostic":"NTS1001 an erased value where a concrete representation is wanted is not supported by this lowering yet"}
 benchmarks/cases/jetstream-raytrace-public-class-fields	{"kind":"refused","diagnostic":"NTS1001 an erased value where a concrete representation is wanted is not supported by this lowering yet"}
