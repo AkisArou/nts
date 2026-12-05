@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::super::contents::{CollectionSlot, Tags, Unknown, ValueFact};
 use super::super::{
-    BinOp, BlockId, Callee, HirType, ManagedType, Memory, OpKind, Program, Terminator, ValueId,
-    cfg, facts, own, reachable, regions, runtime, tables, verify,
+    BinOp, BlockId, Callee, Func, HirType, ManagedType, Memory, OpKind, Program, Terminator,
+    ValueId, cfg, facts, own, reachable, regions, runtime, tables, verify,
 };
 use super::graph::{Graph, Instance, Node, OUTSIDE, Object, ObjectInfo, Slot, Watch};
 use super::lifetime::{self, Bound, Exposure};
@@ -2744,6 +2744,8 @@ enum Purpose {
     ArrayLayout,
 }
 
+type FixedArrayArguments<'a> = dyn Fn(&Func, &Callee, &[ValueId]) -> Vec<usize> + 'a;
+
 struct Builder<'p> {
     program: &'p Program,
     limits: Limits,
@@ -2759,6 +2761,8 @@ struct Builder<'p> {
     field_slots: Vec<Vec<Slot>>,
     array_field_owners: Option<Vec<Vec<usize>>>,
     array_element_family: Option<fn(&HirType) -> Option<&'static str>>,
+    fixed_array_arguments: Option<&'p FixedArrayArguments<'p>>,
+    fixed_array_call_exposures: BTreeMap<super::events::Origin, Vec<Node>>,
     field_loads: BTreeMap<Node, Vec<(usize, usize)>>,
     components: Vec<usize>,
     recursive: BTreeSet<usize>,
@@ -2805,7 +2809,11 @@ pub(super) fn analyze(program: &Program, provider: Memory, limits: Limits) -> Re
 }
 
 fn solved(program: &Program, limits: Limits, purpose: Purpose) -> Builder<'_> {
-    let mut build = Builder::new(program, limits);
+    solve(Builder::new(program, limits), purpose)
+}
+
+fn solve(mut build: Builder<'_>, purpose: Purpose) -> Builder<'_> {
+    let program = build.program;
     build.purpose = purpose;
     if purpose == Purpose::ArrayLayout {
         // A summary gives callers the relevant heap effects, but emission
@@ -2883,11 +2891,14 @@ pub(super) fn array_growth(program: &Program, limits: Limits) -> ArrayGrowthFact
 impl ArrayGrowthFacts {
     /// Analyse arrays with the backend's physical field ownership and element
     /// representation families. A missing family gives no compatibility proof.
+    /// `fixed_array_arguments` identifies outer arrays passed through a native
+    /// ABI that cannot resize them. Other arguments and the result stay opaque.
     #[must_use]
     pub fn with_storage(
         program: &Program,
         owner: impl Fn(usize, usize) -> usize,
         element_family: fn(&HirType) -> Option<&'static str>,
+        fixed_array_arguments: &FixedArrayArguments<'_>,
     ) -> Self {
         if !program
             .funcs
@@ -2897,7 +2908,9 @@ impl ArrayGrowthFacts {
         {
             return Self::default();
         }
-        let mut build = solved(program, Limits::default(), Purpose::ArrayLayout);
+        let mut build = Builder::new(program, Limits::default());
+        build.fixed_array_arguments = Some(fixed_array_arguments);
+        let mut build = solve(build, Purpose::ArrayLayout);
         build.array_element_family = Some(element_family);
         build.array_field_owners = Some(
             program
@@ -3186,19 +3199,24 @@ fn resized_objects(
                 subjects.insert(subject);
                 resized.extend(graph.values[subject].objects.iter().copied());
             }
+            let origin = super::events::Origin { context, value: id };
             if let OpKind::Call { callee, args, .. } = op
-                && graph
-                    .unknown_events
-                    .contains_key(&super::events::Origin { context, value: id })
+                && graph.unknown_events.contains_key(&origin)
                 && !matches!(callee, Callee::External(name) if super::super::runtime::raising(name).is_some())
             {
-                for arg in args {
-                    opaque.extend(
-                        graph.values[build.value(context, *arg)]
-                            .objects
-                            .iter()
-                            .copied(),
-                    );
+                if let Some(exposures) = build.fixed_array_call_exposures.get(&origin) {
+                    for &exposed in exposures {
+                        opaque.extend(graph.values[exposed].objects.iter().copied());
+                    }
+                } else {
+                    for &arg in args {
+                        opaque.extend(
+                            graph.values[build.value(context, arg)]
+                                .objects
+                                .iter()
+                                .copied(),
+                        );
+                    }
                 }
                 opaque.extend(graph.values[node].objects.iter().copied());
             }
@@ -4381,6 +4399,8 @@ impl<'p> Builder<'p> {
             field_slots,
             array_field_owners: None,
             array_element_family: None,
+            fixed_array_arguments: None,
+            fixed_array_call_exposures: BTreeMap::new(),
             field_loads: BTreeMap::new(),
             components: calls.components,
             recursive: calls.recursive,
@@ -4714,13 +4734,24 @@ impl<'p> Builder<'p> {
     }
 
     fn opaque(&mut self, context: usize, id: ValueId, args: &[ValueId], label: &str) {
-        self.graph
-            .unknown_events
-            .entry(super::events::Origin { context, value: id })
-            .or_insert_with(|| {
-                Reason::UnsealedWriter(format!("{}:%{}: {label}", self.contexts[context].key, id.0))
-            });
-        let op = self.program.funcs[self.contexts[context].function].value(id);
+        let origin = super::events::Origin { context, value: id };
+        self.graph.unknown_events.entry(origin).or_insert_with(|| {
+            Reason::UnsealedWriter(format!("{}:%{}: {label}", self.contexts[context].key, id.0))
+        });
+        let func = &self.program.funcs[self.contexts[context].function];
+        let op = func.value(id);
+        let fixed = match (self.fixed_array_arguments, &op.kind) {
+            (
+                Some(classify),
+                OpKind::Call {
+                    callee,
+                    args: operands,
+                    ..
+                },
+            ) if operands == args => classify(func, callee, args),
+            _ => Vec::new(),
+        };
+        let mut exposures = (!fixed.is_empty()).then(Vec::new);
         if matches!(op.kind, OpKind::Call { .. }) {
             if op.ty.is_counted() {
                 self.allocation(context, id, Storage::CallResult, true);
@@ -4730,8 +4761,28 @@ impl<'p> Builder<'p> {
         self.contexts[context].effects.unknown = true;
         self.contexts[context].effects.length = true;
         self.contexts[context].effects.reentrant = true;
-        for arg in args {
-            let value = self.value(context, *arg);
+        for (index, &arg) in args.iter().enumerate() {
+            let outer = self.value(context, arg);
+            let value = if fixed.contains(&index)
+                && let HirType::Managed(ManagedType::Array(element)) = &func.value(arg).ty
+            {
+                if !element.may_hold_a_reference() {
+                    continue;
+                }
+                // Java can retain and replace these references. Track both
+                // effects on the slots while the outer length stays fixed.
+                let contents = self.graph.node();
+                let writer = self.graph.node();
+                self.graph.replaceable(writer);
+                self.graph.store(outer, Slot::Elements, writer);
+                self.graph.load(outer, Slot::Elements, contents);
+                contents
+            } else {
+                outer
+            };
+            if let Some(exposures) = &mut exposures {
+                exposures.push(value);
+            }
             self.graph.open(value);
             self.roots.push((
                 value,
@@ -4740,6 +4791,9 @@ impl<'p> Builder<'p> {
                     self.contexts[context].key, id.0
                 )),
             ));
+        }
+        if let Some(exposures) = exposures {
+            self.fixed_array_call_exposures.insert(origin, exposures);
         }
         if !self.globals_opened {
             self.globals_opened = true;

@@ -1616,33 +1616,21 @@ fn boxed_primitive(want: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
-/// The `NtsForeign` conversion from a growable array to the Java array a bound
-/// parameter declared.
-///
-/// Two, and each is here because a program reaches it. `[Z` is the one
-/// primitive a *declared* parameter binds as a plain `T[]`, since `boolean` has
-/// no typed array and every other primitive array binds to a fixed-extent
-/// view. `[I` arrives the other way: a **varargs
-/// pack**, which the compiler builds itself out of plain numbers, so the
-/// binder's mapping says nothing about it.
-///
-/// The rest -- `grownJ`, `grownB` and the siblings this obviously wants -- were
-/// written once and deleted for compiling, linking and being unreachable. They
-/// stay absent until a program asks: the refusal below names the descriptor it
-/// wanted, which is how `[I` was found.
-///
-/// Returns `(member, the wrapper it takes)`. The wrapper is part of the answer
-/// rather than a constant at the call sites: a growable `boolean[]` is an
-/// `NtsArrayZ` and a growable `number[]` is an `NtsArrayD`, and the descriptor
-/// was written `(Lnts/rt/NtsArrayZ;)` in both of the places that build it --
-/// true while `[Z` was the only entry and a `NoSuchMethodError` the moment it
-/// was not.
-fn grown_array(want: &str) -> Option<(&'static str, &'static str)> {
-    match want {
-        "[Z" => Some(("grownZ", "Lnts/rt/NtsArrayZ;")),
-        "[I" => Some(("grownI", "Lnts/rt/NtsArrayD;")),
-        _ => None,
-    }
+fn reference_array(descriptor: &str) -> bool {
+    descriptor.starts_with("[L") || descriptor.starts_with("[[")
+}
+
+pub(crate) fn number_array_conversion(want: &str) -> Option<&'static str> {
+    Some(match want {
+        "[I" => "toI",
+        "[J" => "toJ",
+        "[S" => "toS",
+        "[B" => "toB",
+        "[C" => "toC",
+        "[F" => "toF",
+        "[D" => "toD",
+        _ => return None,
+    })
 }
 
 fn wrapped_array(descriptor: &str) -> Option<(&'static str, &'static str)> {
@@ -2636,79 +2624,7 @@ impl Emitter<'_> {
             ("J", _) if matches!(self.ty(arg), HirType::BigInt) => {
                 code.get_field(origin, pool, types::BIGINT, "lo", "J");
             }
-            // A reference parameter: the callback coercion already owns
-            // this question and answers it for interfaces as well.
-            // **A `number[]` meeting a Java primitive array.** Ours is a
-            // `[D`; `sum(int...)` wants `[I`, and the two are unrelated
-            // types to the verifier however alike the values look. The
-            // elements move and each takes the narrowing a scalar would
-            // take here -- the same `ToInt32` rule, not `d2i`.
-            (other, _)
-                if matches!(other, "[I" | "[J" | "[S" | "[B" | "[C" | "[F")
-                    && matches!(
-                        types::descriptor(self.shape, self.ty(arg)).as_deref(),
-                        Some("[D")
-                    ) =>
-            {
-                let to = match other {
-                    "[I" => "toI",
-                    "[J" => "toJ",
-                    "[S" => "toS",
-                    "[B" => "toB",
-                    "[C" => "toC",
-                    _ => "toF",
-                };
-                code.invoke_static(origin, pool, types::ARRAYS, to, &format!("([D){other}"));
-            }
-            // The wrapper's `items` can be longer than its `length`, so even
-            // the same-element case cannot be
-            // handed over: the callee would see trailing slots the program
-            // does not consider part of the array. A copy, which is what
-            // the cost table has always said this costs and what this
-            // refused to do until now.
-            //
-            // The reference case passes an **empty array of the wanted
-            // type** and lets `Arrays.copyOf` preserve it -- no class
-            // constant and no reflection, and the verifier checks the
-            // result really is a `String[]`.
-            (other, _)
-                if other.starts_with('[') && self.array_growth(arg) == ArrayGrowth::Growable =>
-            {
-                if let Some(element) = other.strip_prefix('[').filter(|it| it.starts_with('L')) {
-                    code.const_int(origin, pool, 0);
-                    // The *element descriptor*, `Ljava/lang/String;` --
-                    // `new_array` spells a reference element the way the
-                    // descriptor does, not the way `checkcast` spells a
-                    // class.
-                    code.new_array(origin, pool, element);
-                    code.invoke_static(
-                        origin,
-                        pool,
-                        types::ARRAYS,
-                        "objects",
-                        "(Lnts/rt/NtsArrayL;[Ljava/lang/Object;)[Ljava/lang/Object;",
-                    );
-                    code.check_cast(origin, pool, other);
-                } else if let Some((member, from)) = grown_array(other) {
-                    code.invoke_static(
-                        origin,
-                        pool,
-                        types::ARRAYS,
-                        member,
-                        &format!("({from}){other}"),
-                    );
-                } else {
-                    return Err(refuse(
-                        self.func,
-                        &format!(
-                            "a bound member wanting `{other}` from a growable array, whose \
-                         element this lane has no conversion for"
-                        ),
-                    ));
-                }
-            }
-            // Any array crossing to Java; see `push_foreign_array`.
-            (other, _) if other.starts_with('[') && self.crosses_as_array(other, arg) => {
+            (other, _) if other.starts_with('[') => {
                 self.push_foreign_array(code, pool, arg, other, origin)?;
             }
             // **A number meeting a boxed primitive.** `nts bind` renders
@@ -2742,7 +2658,7 @@ impl Emitter<'_> {
                 code.get_field(origin, pool, types::VALUE, "ref", "Ljava/lang/Object;");
                 code.check_cast(origin, pool, &other[1..other.len() - 1]);
             }
-            (other, _) if other.starts_with('L') || other.starts_with('[') => {
+            (other, _) if other.starts_with('L') => {
                 self.coerce_callback(code, pool, arg, other, origin)?;
             }
             // **`J` lands here deliberately.** A `bigint` is an
@@ -2763,22 +2679,9 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    /// Whether this argument is an array shape [`Self::push_foreign_array`]
-    /// knows how to hand over.
-    fn crosses_as_array(&self, want: &str, arg: ValueId) -> bool {
-        let held = types::descriptor(self.shape.value(self.func, arg), self.ty(arg));
-        view_to_array(want, held.as_deref()).is_some()
-            || (self.array_growth(arg) == ArrayGrowth::Growable
-                && (want.starts_with("[L") || grown_array(want).is_some()))
-    }
-
-    /// An array of ours, as the Java array a bound parameter declared.
-    ///
-    /// Three shapes and each costs something different, which is why they are
-    /// together: a whole-buffer view hands over the buffer's own storage, a
-    /// `subarray` copies because an offset is something a Java array has
-    /// nowhere to put, and a growable array copies because its `items` is
-    /// longer than its `length`.
+    /// Use the argument's selected storage and the foreign parameter's ABI.
+    /// A fixed matching array already has Java's length and preserves aliasing.
+    /// Wrappers expose only their logical elements to Java.
     fn push_foreign_array(
         &mut self,
         code: &mut Code,
@@ -2787,39 +2690,92 @@ impl Emitter<'_> {
         want: &str,
         origin: &nts_semantic_schema::Origin,
     ) -> Result<(), Diagnostic> {
-        let held = types::descriptor(self.shape.value(self.func, arg), self.ty(arg));
+        let shape = self.shape.value(self.func, arg);
+        let ty = self.ty(arg);
+        let held = types::descriptor(shape, ty);
+        let bare = types::descriptor(shape.array(ArrayGrowth::Fixed), ty);
+        let matching = held.as_deref() == Some(want);
+        // ArrayNew allocates its descriptor's exact class. A reference array
+        // read through a parameter or a join could have a narrower store check.
+        if matching
+            && (!reference_array(want)
+                || matches!(self.func.value(arg).kind, OpKind::ArrayNew { .. }))
+        {
+            return Ok(());
+        }
         if let Some((member, signature)) = view_to_array(want, held.as_deref()) {
             code.invoke_static(origin, pool, types::ARRAYS, member, &signature);
             return Ok(());
         }
-        if let Some(element) = want.strip_prefix('[').filter(|it| it.starts_with('L')) {
-            code.const_int(origin, pool, 0);
-            // The *element descriptor*, `Ljava/lang/String;` -- `new_array`
-            // spells a reference element the way the descriptor does, not the
-            // way `checkcast` spells a class.
-            code.new_array(origin, pool, element);
+        let member = match (bare.as_deref(), want) {
+            (Some("[D"), _) => number_array_conversion(want),
+            (Some("[Z"), "[Z") => Some("toZ"),
+            // A shallow copy to a nested destination is valid only when
+            // the operand is already a JVM array of that shape.
+            (Some(source), target)
+                if reference_array(source) && (target.starts_with("[L") || matching) =>
+            {
+                code.const_int(origin, pool, 0);
+                code.new_array(origin, pool, &target[1..]);
+                let (member, from) = match held.as_deref() {
+                    Some(from @ "Lnts/rt/NtsArrayL;") => ("objects", from),
+                    _ => ("foreignObjects", "Ljava/lang/Object;"),
+                };
+                code.invoke_static(
+                    origin,
+                    pool,
+                    types::ARRAYS,
+                    member,
+                    &format!("({from}[Ljava/lang/Object;)[Ljava/lang/Object;"),
+                );
+                code.check_cast(origin, pool, target);
+                return Ok(());
+            }
+            _ => None,
+        };
+        let (Some(member), Some(held)) = (member, held.as_deref()) else {
+            let description = types::describe(ty);
+            let held = held.as_deref().unwrap_or("no JVM descriptor");
+            return Err(refuse(
+                self.func,
+                &format!(
+                    "a bound member wanting `{want}` from {description} in `{held}`, \
+                     which this lane cannot convert"
+                ),
+            ));
+        };
+        let parameters = if matches!(want, "[D" | "[Z") {
+            held
+        } else {
+            // Narrow directly from storage, copying only the logical elements.
+            // A mixed operand is the only one whose accessors inspect its class.
+            if held == "[D" {
+                code.dup(origin);
+            } else {
+                code.invoke_static(
+                    origin,
+                    pool,
+                    types::ARRAYS,
+                    "numberItems",
+                    &format!("({held})[D"),
+                );
+                self.load(code, pool, arg)?;
+            }
             code.invoke_static(
                 origin,
                 pool,
                 types::ARRAYS,
-                "objects",
-                "(Lnts/rt/NtsArrayL;[Ljava/lang/Object;)[Ljava/lang/Object;",
+                "numberCount",
+                &format!("({held})I"),
             );
-            code.check_cast(origin, pool, want);
-            return Ok(());
-        }
-        let Some((member, from)) = grown_array(want) else {
-            return Err(refuse(
-                self.func,
-                &format!("a bound member wanting `{want}`, which this lane cannot hand over"),
-            ));
+            "[DI"
         };
         code.invoke_static(
             origin,
             pool,
             types::ARRAYS,
             member,
-            &format!("({from}){want}"),
+            &format!("({parameters}){want}"),
         );
         Ok(())
     }

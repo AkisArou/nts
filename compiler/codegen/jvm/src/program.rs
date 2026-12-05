@@ -302,10 +302,62 @@ impl<'a> JvmProgram<'a> {
                 self.index(owner).unwrap_or(layout)
             },
             crate::types::wrapper,
+            &|func, callee, args| self.fixed_foreign_arrays(func, callee, args),
         );
         self.array_signatures = array_signatures(self.program, &self.arrays, &self.selectors);
         self.array_fields =
             self.array_field_storage(|layout, field| self.arrays.field(layout, field));
+    }
+
+    /// A Java array has immutable length. A matching reference array can
+    /// keep its outer storage while exposing the references in its slots.
+    fn fixed_foreign_arrays(&self, func: &Func, callee: &Callee, args: &[ValueId]) -> Vec<usize> {
+        use nts_core::hir::runtime::ForeignKind;
+        let (Callee::Direct(key) | Callee::External(key)) = callee else {
+            return Vec::new();
+        };
+        let Some(bound) = self.program.foreign.get(key) else {
+            return Vec::new();
+        };
+        let Some((_, member, descriptor)) = nts_jvm_emitter::bind::split_key(key) else {
+            return Vec::new();
+        };
+        let Some(parameters) = nts_jvm_emitter::descriptor::parameters(descriptor) else {
+            return Vec::new();
+        };
+        let returns = descriptor.rsplit(')').next().unwrap_or_default();
+        if matches!(bound.kind, ForeignKind::Field | ForeignKind::StaticField) {
+            return Vec::new();
+        }
+        let receiver = !matches!(bound.kind, ForeignKind::Static)
+            && (member != "<init>" || args.len() > parameters.len());
+        let offset = usize::from(receiver);
+        if args.len() != offset + parameters.len() {
+            return Vec::new();
+        }
+
+        let shape = crate::types::Shape::of(self);
+        args.iter()
+            .enumerate()
+            .skip(offset)
+            .zip(parameters)
+            .filter_map(|((index, &arg), want)| {
+                if want.starts_with('[') && return_may_reach_array(returns, want) {
+                    return None;
+                }
+                let ty = &func.value(arg).ty;
+                if !matches!(ty, HirType::Managed(ManagedType::Array(_))) {
+                    return None;
+                }
+                let bare = crate::types::descriptor(shape, ty)?;
+                match bare.as_str() {
+                    "[D" if crate::ops::number_array_conversion(want).is_some() => Some(index),
+                    "[Z" if want == "[Z" => Some(index),
+                    from if from == want && want.starts_with("[L") => Some(index),
+                    _ => None,
+                }
+            })
+            .collect()
     }
 
     /// The same first-layout rule as core's lookup, indexed once.
@@ -865,6 +917,53 @@ impl Deref for JvmProgram<'_> {
 
     fn deref(&self) -> &Program {
         self.program
+    }
+}
+
+/// The result can expose the argument itself or hold it in a nested slot.
+/// After following slots down to the argument's rank, primitive leaves must
+/// match, and reference leaves must allow assignment from the argument's
+/// exact JVM component class. A leaf of type Object, Cloneable or Serializable
+/// can hold an array of any rank.
+fn return_may_reach_array(result: &str, argument: &str) -> bool {
+    let result_leaf = result.trim_start_matches('[');
+    if matches!(
+        result_leaf,
+        "Ljava/lang/Object;" | "Ljava/lang/Cloneable;" | "Ljava/io/Serializable;"
+    ) {
+        return true;
+    }
+
+    let argument_leaf = argument.trim_start_matches('[');
+    let result_rank = result.len() - result_leaf.len();
+    let argument_rank = argument.len() - argument_leaf.len();
+    result_rank >= argument_rank && array_leaf_may_assign(argument_leaf, result_leaf)
+}
+
+fn array_leaf_may_assign(from: &str, to: &str) -> bool {
+    use crate::types::STRING_DESCRIPTOR;
+    if from == to {
+        return true;
+    }
+    if !from.starts_with('L') || !to.starts_with('L') {
+        return false;
+    }
+
+    // The boundary passes an array of the parameter's exact JVM class.
+    // String is final and its complete Java platform ancestry is known.
+    // Bound jar descriptors name other classes without supplying ancestry.
+    match (from, to) {
+        (STRING_DESCRIPTOR, _) => matches!(
+            to,
+            "Ljava/lang/Object;"
+                | "Ljava/io/Serializable;"
+                | "Ljava/lang/Comparable;"
+                | "Ljava/lang/CharSequence;"
+                | "Ljava/lang/constant/Constable;"
+                | "Ljava/lang/constant/ConstantDesc;"
+        ),
+        (_, STRING_DESCRIPTOR) => false,
+        _ => true,
     }
 }
 

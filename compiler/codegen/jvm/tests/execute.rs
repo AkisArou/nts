@@ -27,10 +27,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use camino::Utf8PathBuf;
+use nts_core::hir::{
+    EntryUnwind, Options, UncompiledKind,
+    backend::Backend,
+    reachable::Roots,
+    runtime::{ForeignCall, ForeignKind},
+};
 use nts_frontend_ts::Frontend;
 use std::path::{Path, PathBuf};
-
-use crate::common;
 
 fn repository() -> PathBuf {
     let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
@@ -72,7 +76,7 @@ fn run(example: &str, body: &str) -> Option<String> {
 /// [`run`] for the project at `project`, named `example` in messages and
 /// scratch, answering what it printed and the bytes of the classes it ran.
 fn run_project(project: &Path, example: &str, body: &str) -> Option<(String, Vec<Vec<u8>>)> {
-    run_project_with_entry(project, example, body, None)
+    run_project_with_entry(project, example, body, None, &[])
 }
 
 fn run_project_with_entry(
@@ -80,46 +84,14 @@ fn run_project_with_entry(
     example: &str,
     body: &str,
     entry: Option<&str>,
+    java_sources: &[&Path],
 ) -> Option<(String, Vec<Vec<u8>>)> {
     let (Some(javac), Some(java)) = (tool("javac"), tool("java")) else {
         eprintln!("SKIP execute/{example}: no JDK");
         return None;
     };
 
-    let tsconfig = Utf8PathBuf::from_path_buf(
-        project
-            .join("tsconfig.json")
-            .canonicalize()
-            .expect("the example is checked in"),
-    )
-    .expect("a UTF-8 path");
-
-    let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
-        .with_checkers(std::num::NonZeroU16::MIN)
-        .snapshot(&tsconfig)
-        .expect("snapshot");
-    assert!(!snapshot.has_errors(), "{example} should typecheck");
-
-    // Prepared as this lane ships (`common::prepare`): the host's collector
-    // owns these objects, so preparation counts nothing, and a `Retain` the
-    // middle end emits regardless -- `hir::suspend`'s -- is dropped with its
-    // `Release`.
-    let prepared = if let Some(entry) = entry {
-        use nts_core::hir::{EntryUnwind, Options, backend::Backend, reachable::Roots};
-        nts_core::hir::prepare_with(
-            &snapshot,
-            &Options {
-                provider: nts_codegen_common::provider::host_gc("jvm", false).unwrap(),
-                roots: Roots::Entry(&[entry.to_owned()]),
-                ..Options::new(Backend::Jvm, EntryUnwind::Terminal)
-            },
-        )
-    } else {
-        common::prepare(&snapshot)
-    }
-    .expect("prepared HIR should verify");
-
-    let emitted = nts_codegen_jvm::emit(&prepared.program);
+    let emitted = emit_project(project, example, entry);
     assert!(
         emitted.diagnostics.is_empty(),
         "the backend declined {} function(s) in {example}: {}",
@@ -155,6 +127,7 @@ fn run_project_with_entry(
         .arg("-d")
         .arg(&dir)
         .arg(&driver)
+        .args(java_sources)
         .output()
         .expect("javac runs");
     assert!(
@@ -186,6 +159,64 @@ fn run_project_with_entry(
             .map(|class| class.bytes.clone())
             .collect(),
     ))
+}
+
+fn emit_project(project: &Path, example: &str, entry: Option<&str>) -> nts_codegen_jvm::Emitted {
+    let tsconfig = Utf8PathBuf::from_path_buf(
+        project
+            .join("tsconfig.json")
+            .canonicalize()
+            .expect("the example is checked in"),
+    )
+    .expect("a UTF-8 path");
+
+    let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
+        .with_checkers(std::num::NonZeroU16::MIN)
+        .snapshot(&tsconfig)
+        .expect("snapshot");
+    assert!(!snapshot.has_errors(), "{example} should typecheck");
+
+    let foreign = snapshot
+        .nodes
+        .iter()
+        .filter_map(|node| {
+            let attributes = node.native.as_ref()?.jvm.as_ref()?;
+            let binding = nts_jvm_emitter::bind::read_binding(attributes).expect("Java binding");
+            let kind = ForeignKind::parse(binding.call.spelling()).expect("invocation kind");
+            let at = node.origin.location;
+            Some((
+                (at.file.0, at.span.end),
+                ForeignCall {
+                    key: binding.key,
+                    kind,
+                },
+            ))
+        })
+        .collect();
+    let entries = entry.map(|name| [name.to_owned()]);
+    let mut options = Options {
+        provider: nts_codegen_common::provider::host_gc("jvm", false).unwrap(),
+        foreign: &foreign,
+        ..Options::new(Backend::Jvm, EntryUnwind::Terminal)
+    };
+    if let Some(entries) = &entries {
+        options.roots = Roots::Entry(entries);
+    }
+    let prepared =
+        nts_core::hir::prepare_with(&snapshot, &options).expect("prepared HIR should verify");
+    if !foreign.is_empty() {
+        assert!(
+            prepared
+                .program
+                .uncompiled
+                .iter()
+                .all(|item| item.kind == UncompiledKind::ExplanationOnly),
+            "argument fixture should reach JVM emission: {:?}",
+            prepared.program.uncompiled
+        );
+    }
+
+    nts_codegen_jvm::emit(&prepared.program)
 }
 
 /// The five arithmetic operators, and the two that answer a boolean.
@@ -491,8 +522,587 @@ fn virtual_array_returns_use_the_layout_at_the_call_site() {
         System.out.println((int) nts.gen.Program.work(false));
         ",
         Some("work"),
+        &[],
     ) else {
         return;
     };
     assert_eq!(out, "21\n21\n");
+}
+
+fn write_foreign_array_probe(project: &Path) -> PathBuf {
+    std::fs::write(
+        project.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true,"target":"ES2024"},"files":["arrays.d.ts","case.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("arrays.d.ts"),
+        r#"
+        declare module "java:probe" {
+            export class ArrayProbe {
+                /** @ntsJvm static probe/ArrayProbe.ints:([I)I
+                 * @ntsJvmKeeps none */
+                static ints(values: number[]): number;
+                /** @ntsJvm static probe/ArrayProbe.longs:([J)I
+                 * @ntsJvmKeeps none */
+                static longs(values: number[]): number;
+                /** @ntsJvm static probe/ArrayProbe.doubles:([D)I
+                 * @ntsJvmKeeps none */
+                static doubles(values: number[]): number;
+                /** @ntsJvm static probe/ArrayProbe.objects:([Ljava/lang/Object;)I
+                 * @ntsJvmKeeps none */
+                static objects(values: string[]): number;
+                /** @ntsJvm static probe/ArrayProbe.strings:([Ljava/lang/String;)I
+                 * @ntsJvmKeeps none */
+                static strings(values: string[]): number;
+                /** @ntsJvm static probe/ArrayProbe.ints:([I)I
+                 * @ntsJvmKeeps none */
+                static intRest(...values: number[]): number;
+                /** @ntsJvm static probe/ArrayProbe.doubles:([D)I
+                 * @ntsJvmKeeps none */
+                static doubleRest(...values: number[]): number;
+                /** @ntsJvm static probe/ArrayProbe.objects:([Ljava/lang/Object;)I
+                 * @ntsJvmKeeps none */
+                static objectRest(...values: string[]): number;
+                /** @ntsJvm static probe/ArrayProbe.bigints:([J)I
+                 * @ntsJvmKeeps none */
+                static bigints(...values: bigint[]): number;
+                /** @ntsJvm static probe/ArrayProbe.ints:([I)I
+                 * @ntsJvmKeeps none */
+                static view(values: Int32Array): number;
+                /** @ntsJvm static probe/ArrayProbe.retain:([D)V */
+                static retain(values: number[]): void;
+                /** @ntsJvm static probe/ArrayProbe.later:()V */
+                static later(): void;
+                /** @ntsJvm static probe/ArrayProbe.opaque:(Ljava/lang/Object;)I */
+                static opaque(values: number[]): number;
+                /** @ntsJvm static probe/ArrayProbe.growElement:([Ljava/lang/Object;)I */
+                static growElement(values: number[][]): number;
+                /** @ntsJvm static probe/ArrayProbe.nestedStrings:([[Ljava/lang/String;)I */
+                static nestedStrings(values: string[][]): number;
+                /** @ntsJvm static probe/ArrayProbe.nestedInts:([[I)I */
+                static nestedInts(values: Int32Array[]): number;
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let java = project.join("ArrayProbe.java");
+    std::fs::write(
+        &java,
+        r#"
+        package probe;
+        public final class ArrayProbe {
+            public static int ints(int[] values) {
+                return values.length == 2 && values[0] == Integer.MIN_VALUE && values[1] == 3 ? 1 : 0;
+            }
+            public static int longs(long[] values) {
+                return values.length == 2 && values[0] == 4294967297L && values[1] == -3 ? 1 : 0;
+            }
+            public static int doubles(double[] values) {
+                if (values.length != 2 || values[0] != 3.5 || values[1] != 5) return 0;
+                values[0] = 17;
+                return 1;
+            }
+            public static int objects(Object[] values) {
+                if (values.length != 2 || !"a".equals(values[0]) || !"b".equals(values[1])) return 0;
+                values[0] = "written";
+                return 1;
+            }
+            public static int strings(String[] values) { return objects(values); }
+            private static double[] retained;
+            public static void retain(double[] values) { retained = values; }
+            public static void later() { retained[0] = 17; }
+            public static int opaque(Object values) {
+                return (int) nts.rt.NtsArrayD.push((nts.rt.NtsArrayD) values, 31);
+            }
+            public static int growElement(Object[] values) { return opaque(values[0]); }
+            public static int nestedStrings(String[][] values) { return values[0].length; }
+            public static int nestedInts(int[][] values) { return values[0][0]; }
+        }
+        "#,
+    )
+    .unwrap();
+    java
+}
+
+#[test]
+fn foreign_array_arguments_follow_their_selected_layout() {
+    let project = crate::scratch::StdScratchDir::in_std_target("foreign-array-arguments");
+    let java = write_foreign_array_probe(&project);
+    let source = project.join("case.ts");
+    std::fs::write(
+        &source,
+        r#"
+        import { ArrayProbe as J } from "java:probe";
+
+        export function fixed(): string {
+            const doubles = [3.5, 5], objects = ["a", "b"], strings = ["a", "b"];
+            return `${J.ints([2147483648, 3])},${J.longs([4294967297, -3])},`
+                + `${J.doubles(doubles)},${doubles[0]!},${J.objects(objects)},${objects[0]!},`
+                + `${J.strings(strings)},${strings[0]!}`;
+        }
+        export function growable(): string {
+            const ints = [2147483648, 3], longs = [4294967297, -3];
+            const doubles = [3.5, 5], objects = ["a", "b"];
+            ints.push(9); ints.pop();
+            longs.push(9); longs.pop();
+            doubles.push(9); doubles.pop();
+            objects.push("extra"); objects.pop();
+            return `${J.ints(ints)},${J.longs(longs)},${J.doubles(doubles)},${doubles[0]!},`
+                + `${J.objects(objects)},${objects[0]!},${J.strings(objects)}`;
+        }
+        export function mixed(useGrowable: boolean): string {
+            const growingInts = [2147483648, 3], growingLongs = [4294967297, -3];
+            const growingDoubles = [3.5, 5];
+            growingInts.push(9); growingInts.pop();
+            growingLongs.push(9); growingLongs.pop();
+            growingDoubles.push(9); growingDoubles.pop();
+            const ints = useGrowable ? growingInts : [2147483648, 3];
+            const longs = useGrowable ? growingLongs : [4294967297, -3];
+            const doubles = useGrowable ? growingDoubles : [3.5, 5];
+            return `${J.ints(ints)},${J.longs(longs)},${J.doubles(doubles)},${doubles[0]!}`;
+        }
+        export function retained(): number {
+            const values = [3.5, 5];
+            J.retain(values);
+            J.later();
+            return values.length * 100 + values[0]!;
+        }
+        export function opaque(): number {
+            const values = [3.5, 5];
+            const length = J.opaque(values);
+            return length * 100 + values[2]!;
+        }
+        export function opaqueElement(): number {
+            const values = [3.5, 5];
+            const length = J.growElement([values]);
+            return length * 100 + values[2]!;
+        }
+        export function variadic(): number {
+            const ints = [2147483648, 3], objects = ["a", "b"];
+            ints.push(9); ints.pop();
+            objects.push("extra"); objects.pop();
+            return J.intRest(2147483648, 3) + J.intRest(...ints)
+                + J.doubleRest(3.5, 5) + J.objectRest(...objects)
+                + J.view(new Int32Array([-2147483648, 3]));
+        }
+        "#,
+    )
+    .unwrap();
+    let Some((out, _)) = run_project_with_entry(
+        &project,
+        "foreign-array-arguments",
+        r"
+        System.out.println(nts.gen.Program.fixed());
+        System.out.println(nts.gen.Program.growable());
+        System.out.println(nts.gen.Program.mixed(false));
+        System.out.println(nts.gen.Program.mixed(true));
+        System.out.println((int) nts.gen.Program.variadic());
+        System.out.println((int) nts.gen.Program.retained());
+        System.out.println((int) nts.gen.Program.opaque());
+        System.out.println((int) nts.gen.Program.opaqueElement());
+        ",
+        None,
+        &[&java],
+    ) else {
+        return;
+    };
+    // Java writes reach fixed arrays with matching component types, including
+    // a write after the call returns. Growable arrays and a String[] crossing
+    // to Object[] pass copies. Java can resize the wrapper received as Object
+    // or read from the contents of an Object[] parameter.
+    assert_eq!(
+        out,
+        "1,1,1,17,1,a,1,written\n1,1,1,3.5,1,a,1\n1,1,1,17\n1,1,1,3.5\n5\n217\n331\n331\n"
+    );
+}
+
+#[test]
+fn foreign_array_arguments_refuse_unsupported_components() {
+    let project = crate::scratch::StdScratchDir::in_std_target("foreign-array-components");
+    write_foreign_array_probe(&project);
+    std::fs::write(
+        project.join("case.ts"),
+        r#"
+        import { ArrayProbe as J } from "java:probe";
+        export function bigints(): number { return J.bigints(9007199254740993n); }
+        export function strings(): number { return J.nestedStrings([["okay"]]); }
+        export function ints(): number { return J.nestedInts([new Int32Array([11])]); }
+        "#,
+    )
+    .unwrap();
+    let emitted = emit_project(&project, "unsupported-foreign-array-argument", None);
+    assert_eq!(emitted.diagnostics.len(), 3, "{:?}", emitted.diagnostics);
+    for (target, source) in [
+        ("[J", "an array of a bigint"),
+        ("[[Ljava/lang/String;", "an array"),
+        ("[[I", "an array"),
+    ] {
+        assert!(
+            emitted.diagnostics.iter().any(|diagnostic| {
+                diagnostic.message.contains(&format!("wanting `{target}`"))
+                    && diagnostic.message.contains(source)
+            }),
+            "{:?}",
+            emitted.diagnostics,
+        );
+    }
+}
+
+#[test]
+fn foreign_array_arguments_allow_writes_of_the_declared_java_component() {
+    let project = crate::scratch::StdScratchDir::in_std_target("foreign-array-component-write");
+    std::fs::write(
+        project.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true,"target":"ES2024"},"files":["arrays.d.ts","case.ts"]}"#,
+    )
+    .unwrap();
+    // Generated by `nts bind --members` for the JDK's Object[] overload.
+    std::fs::write(
+        project.join("arrays.d.ts"),
+        r#"
+        declare module "java:java.util" {
+            export class Arrays {
+                /** @ntsJvm static java/util/Arrays.fill:([Ljava/lang/Object;Ljava/lang/Object;)V
+                 * @ntsJvmKeeps 0 1
+                 */
+                static fill(a0: unknown[], a1: unknown): void;
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("case.ts"),
+        r#"
+        import { Arrays } from "java:java.util";
+        export function fill(): string {
+            const values: unknown[] = ["original"];
+            Arrays.fill(values, "written");
+            const result = values[0];
+            return typeof result === "string" ? result : "unexpected";
+        }
+        "#,
+    )
+    .unwrap();
+    let Some((out, _)) = run_project(
+        &project,
+        "foreign-array-component-write",
+        r#"
+        System.out.println(nts.gen.Program.fill());
+
+        // The mixed-layout entry can receive an already bare array.
+        Object[] template = new Object[0];
+        nts.rt.NtsValue[] narrow = {nts.rt.NtsValue.ofString("original")};
+        Object[] copy = nts.rt.NtsForeign.foreignObjects(narrow, template);
+        java.util.Arrays.fill(copy, "written");
+        System.out.println(copy[0] + ":" + narrow[0].ref);
+
+        Object[] exact = {"original"};
+        java.util.Arrays.fill(nts.rt.NtsForeign.foreignObjects(exact, template), "written");
+        System.out.println(exact[0]);
+        "#,
+    ) else {
+        return;
+    };
+    assert_eq!(out, "original\nwritten:original\nwritten\n");
+}
+
+#[test]
+fn foreign_reference_arrays_check_covariant_storage_and_keep_unrelated_results_opaque() {
+    let project = crate::scratch::StdScratchDir::in_std_target("foreign-array-reference-alias");
+    std::fs::write(
+        project.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true,"target":"ES2024"},"files":["arrays.d.ts","case.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("arrays.d.ts"),
+        r#"
+        declare module "java:probe" {
+            export class Base {
+                /** @ntsJvm special probe/Base.<init>:()V */
+                constructor();
+            }
+            export class Child extends Base {
+                /** @ntsJvm special probe/Child.<init>:()V */
+                constructor();
+            }
+            export class Probe {
+                /** @ntsJvm static probe/Probe.writeBase:([Lprobe/Base;)V */
+                static writeBase(values: Base[]): void;
+                /** @ntsJvm static probe/Probe.isChild:(Lprobe/Base;)Z */
+                static isChild(value: Base): boolean;
+                /** @ntsJvm static probe/Probe.writeReturn:([Ljava/lang/String;)[Z */
+                static writeReturn(values: string[]): boolean[] | null;
+                /** @ntsJvm static probe/Probe.writeVoid:([Ljava/lang/String;)V */
+                static writeVoid(values: string[]): void;
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let base = project.join("Base.java");
+    let child = project.join("Child.java");
+    let probe = project.join("Probe.java");
+    std::fs::write(&base, "package probe; public class Base {}").unwrap();
+    std::fs::write(&child, "package probe; public class Child extends Base {}").unwrap();
+    std::fs::write(
+        &probe,
+        r#"
+        package probe;
+        public final class Probe {
+            public static void writeBase(Base[] values) { values[0] = new Base(); }
+            public static boolean isChild(Base value) { return value instanceof Child; }
+            public static boolean[] writeReturn(String[] values) {
+                writeVoid(values);
+                return new boolean[]{true};
+            }
+            public static void writeVoid(String[] values) { values[0] = "written"; }
+        }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("case.ts"),
+        r#"
+        import { Probe, Base, Child } from "java:probe";
+        function writeThrough(values: Base[]): string {
+            Probe.writeBase(values);
+            return Probe.isChild(values[0]!) ? "child" : "base";
+        }
+        export function exact(): string {
+            const values: Base[] = [new Child()];
+            return writeThrough(values);
+        }
+        export function covariant(): string {
+            const values = [new Child()];
+            return writeThrough(values);
+        }
+        export function writeReturn(): string {
+            const values = ["original"];
+            Probe.writeReturn(values);
+            return values[0]!;
+        }
+        export function writeVoid(): string {
+            const values = ["original"];
+            Probe.writeVoid(values);
+            return values[0]!;
+        }
+        "#,
+    )
+    .unwrap();
+    let Some((out, _)) = run_project_with_entry(
+        &project,
+        "foreign-array-reference-alias",
+        r"
+        System.out.println(nts.gen.Program.exact());
+        System.out.println(nts.gen.Program.covariant());
+        System.out.println(nts.gen.Program.writeReturn());
+        System.out.println(nts.gen.Program.writeVoid());
+        ",
+        None,
+        &[&base, &child, &probe],
+    ) else {
+        return;
+    };
+    assert_eq!(out, "base\nchild\nwritten\nwritten\n");
+}
+
+#[test]
+fn foreign_array_results_only_expose_reachable_inputs() {
+    let project = crate::scratch::StdScratchDir::in_std_target("foreign-array-result-reach");
+    std::fs::write(
+        project.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true,"target":"ES2024"},"files":["arrays.d.ts","case.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("arrays.d.ts"),
+        r#"
+        declare module "java:probe" {
+            export class Probe {
+                /** @ntsJvm static probe/Probe.writeReturningStrings:([Z)[Ljava/lang/String; */
+                static writeReturningStrings(xs: boolean[]): string[] | null;
+                /** @ntsJvm static probe/Probe.writeBooleans:([Z)V */
+                static writeBooleans(xs: boolean[]): void;
+                /** @ntsJvm static probe/Probe.writeReturningInts:([Ljava/lang/String;)[[I */
+                static writeReturningInts(xs: string[]): Int32Array[] | null;
+                /** @ntsJvm static probe/Probe.writeStrings:([Ljava/lang/String;)V */
+                static writeStrings(xs: string[]): void;
+                /** @ntsJvm static probe/Probe.writeReturningInput:([Z)[Z */
+                static writeReturningInput(xs: boolean[]): boolean[] | null;
+                /** @ntsJvm static probe/Probe.writeReturningObjects:([Z)[[Ljava/lang/Object; */
+                static writeReturningObjects(xs: boolean[]): unknown[][] | null;
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let probe = project.join("Probe.java");
+    std::fs::write(
+        &probe,
+        r#"
+        package probe;
+        public class Probe {
+            public static String[] writeReturningStrings(boolean[] xs) {
+                writeBooleans(xs);
+                return new String[]{"result"};
+            }
+            public static int[][] writeReturningInts(String[] xs) {
+                writeStrings(xs);
+                return new int[][]{{7}};
+            }
+            public static boolean[] writeReturningInput(boolean[] xs) {
+                writeBooleans(xs);
+                return xs;
+            }
+            public static Object[][] writeReturningObjects(boolean[] xs) {
+                writeBooleans(xs);
+                return new Object[][]{{xs}};
+            }
+            public static void writeBooleans(boolean[] xs) { xs[0] = true; }
+            public static void writeStrings(String[] xs) { xs[0] = "written"; }
+        }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("case.ts"),
+        r#"
+        import { Probe } from "java:probe";
+        export function returnStrings(): boolean {
+            const xs = [false];
+            Probe.writeReturningStrings(xs);
+            return xs[0]!;
+        }
+        export function returnInts(): string {
+            const xs = ["original"];
+            Probe.writeReturningInts(xs);
+            return xs[0]!;
+        }
+        export function voidResults(): string {
+            const booleans = [false];
+            const strings = ["original"];
+            Probe.writeBooleans(booleans);
+            Probe.writeStrings(strings);
+            return `${booleans[0]!}:${strings[0]!}`;
+        }
+        // A result that can expose the input keeps the outer array opaque.
+        // Java writes to its copy, leaving the TypeScript element unchanged.
+        export function reachableResults(): string {
+            const direct = [false];
+            const nested = [false];
+            Probe.writeReturningInput(direct);
+            Probe.writeReturningObjects(nested);
+            return `${direct[0]!}:${nested[0]!}`;
+        }
+        "#,
+    )
+    .unwrap();
+    let Some((out, _)) = run_project_with_entry(
+        &project,
+        "foreign-array-result-reach",
+        r"
+        System.out.println(nts.gen.Program.returnStrings());
+        System.out.println(nts.gen.Program.returnInts());
+        System.out.println(nts.gen.Program.voidResults());
+        System.out.println(nts.gen.Program.reachableResults());
+        ",
+        None,
+        &[&probe],
+    ) else {
+        return;
+    };
+    assert_eq!(out, "true\nwritten\ntrue:written\nfalse:false\n");
+}
+
+#[test]
+fn foreign_string_array_results_prove_disjoint_components() {
+    let project = crate::scratch::StdScratchDir::in_std_target("foreign-array-result-components");
+    std::fs::write(
+        project.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true,"target":"ES2024"},"files":["arrays.d.ts","case.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("arrays.d.ts"),
+        r#"
+        declare module "java:probe" {
+            export class Probe {
+                /** @ntsJvm static probe/Probe.unrelated:([Ljava/lang/String;)[Lprobe/Probe$Result; */
+                static unrelated(xs: string[]): Probe.Result[] | null;
+                /** @ntsJvm static probe/Probe.write:([Ljava/lang/String;)V */
+                static write(xs: string[]): void;
+                /** @ntsJvm static probe/Probe.covariant:([Ljava/lang/String;)[Ljava/lang/CharSequence; */
+                static covariant(xs: string[]): string[] | null;
+            }
+            export namespace Probe {
+                export class Result {
+                    /** @ntsJvm special probe/Probe$Result.<init>:()V */
+                    constructor();
+                }
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let probe = project.join("Probe.java");
+    std::fs::write(
+        &probe,
+        r#"
+        package probe;
+        public class Probe {
+            public static final class Result {}
+            public static Result[] unrelated(String[] xs) {
+                write(xs);
+                return new Result[]{new Result()};
+            }
+            public static void write(String[] xs) { xs[0] = "written"; }
+            public static CharSequence[] covariant(String[] xs) {
+                write(xs);
+                return xs;
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("case.ts"),
+        r#"
+        import { Probe } from "java:probe";
+        export function unrelated(): string {
+            const xs = ["original"];
+            const result = Probe.unrelated(xs)!;
+            return xs[0]! + ":" + result.length;
+        }
+        export function control(): string {
+            const xs = ["original"];
+            Probe.write(xs);
+            return xs[0]! + ":1";
+        }
+        export function covariant(): string {
+            const xs = ["original"];
+            const result = Probe.covariant(xs)!;
+            return xs[0]! + ":" + result.length;
+        }
+        "#,
+    )
+    .unwrap();
+    let Some((out, _)) = run_project_with_entry(
+        &project,
+        "foreign-array-result-components",
+        r"
+        System.out.println(nts.gen.Program.unrelated());
+        System.out.println(nts.gen.Program.control());
+        System.out.println(nts.gen.Program.covariant());
+        ",
+        None,
+        &[&probe],
+    ) else {
+        return;
+    };
+    // The covariant result can expose Java's copy of the input.
+    assert_eq!(out, "written:1\nwritten:1\noriginal:1\n");
 }

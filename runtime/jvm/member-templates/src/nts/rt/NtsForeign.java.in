@@ -218,64 +218,68 @@ public final class NtsForeign {
         return true;
     }
 
-    // --- a JavaScript number[] meeting a Java primitive array ----------------
-    //
-    // **Copied, and narrowed the way JavaScript narrows.** Our `number[]` is a
-    // `double[]`; a Java method declaring `int...` wants `[I`, and the two are
-    // unrelated types to the verifier however similar the values look. So the
-    // elements move, and each one takes the same conversion a scalar would at
-    // the same boundary -- `ToInt32`, wrapping, not `d2i`'s saturation.
-    //
-    // `long` and `float` are plain casts because neither has a JavaScript
-    // narrowing to disagree with: a `number` that is not an integer is already
-    // outside what a `long` parameter means, and `float` is the one width
-    // where the JVM's own conversion is the specified one.
+    // A numeric TypeScript array has double elements in either layout.
+    // Read the wrapper's length before copying so spare capacity stays private.
 
-    /** A {@code double[]} as a Java {@code int[]}; see the note above. */
-    public static int[] toI(double[] xs) {
-        if (xs == null) { return new int[0]; }
-        int[] out = new int[xs.length];
-        for (int i = 0; i < xs.length; i++) { double x = xs[i]; out[i] = (int) NtsRuntime.toInt32(x); }
+    public static double[] numberItems(NtsArrayD from) {
+        return from == null ? null : from.items;
+    }
+
+    public static double[] numberItems(Object from) {
+        return from instanceof NtsArrayD ? numberItems((NtsArrayD) from) : (double[]) from;
+    }
+
+    public static int numberCount(double[] from) { return from == null ? 0 : from.length; }
+    public static int numberCount(NtsArrayD from) { return from == null ? 0 : from.length; }
+
+    public static int numberCount(Object from) {
+        return from instanceof NtsArrayD ? numberCount((NtsArrayD) from) : numberCount((double[]) from);
+    }
+
+    /** Copy the logical contents of a growable double array. */
+    public static double[] toD(NtsArrayD from) {
+        return from == null ? null : java.util.Arrays.copyOf(from.items, from.length);
+    }
+
+    /** A mixed operand can also hold a fixed double array, which retains its identity. */
+    public static double[] toD(Object from) {
+        return from instanceof NtsArrayD ? toD((NtsArrayD) from) : (double[]) from;
+    }
+
+    /** The Java int boundary applies ToInt32 to each element. */
+    public static int[] toI(double[] items, int length) {
+        int[] out = new int[length];
+        for (int i = 0; i < out.length; i++) { out[i] = NtsRuntime.toInt32(items[i]); }
         return out;
     }
 
-    /** A {@code double[]} as a Java {@code long[]}; see the note above. */
-    public static long[] toJ(double[] xs) {
-        if (xs == null) { return new long[0]; }
-        long[] out = new long[xs.length];
-        for (int i = 0; i < xs.length; i++) { double x = xs[i]; out[i] = (long) x; }
+    public static long[] toJ(double[] items, int length) {
+        long[] out = new long[length];
+        for (int i = 0; i < out.length; i++) { out[i] = (long) items[i]; }
         return out;
     }
 
-    /** A {@code double[]} as a Java {@code short[]}; see the note above. */
-    public static short[] toS(double[] xs) {
-        if (xs == null) { return new short[0]; }
-        short[] out = new short[xs.length];
-        for (int i = 0; i < xs.length; i++) { double x = xs[i]; out[i] = (short) NtsRuntime.toInt32(x); }
+    public static short[] toS(double[] items, int length) {
+        short[] out = new short[length];
+        for (int i = 0; i < out.length; i++) { out[i] = (short) NtsRuntime.toInt32(items[i]); }
         return out;
     }
 
-    /** A {@code double[]} as a Java {@code byte[]}; see the note above. */
-    public static byte[] toB(double[] xs) {
-        if (xs == null) { return new byte[0]; }
-        byte[] out = new byte[xs.length];
-        for (int i = 0; i < xs.length; i++) { double x = xs[i]; out[i] = (byte) NtsRuntime.toInt32(x); }
+    public static byte[] toB(double[] items, int length) {
+        byte[] out = new byte[length];
+        for (int i = 0; i < out.length; i++) { out[i] = (byte) NtsRuntime.toInt32(items[i]); }
         return out;
     }
 
-    /** A {@code double[]} as a Java {@code char[]}; see the note above. */
-    public static char[] toC(double[] xs) {
-        if (xs == null) { return new char[0]; }
-        char[] out = new char[xs.length];
-        for (int i = 0; i < xs.length; i++) { double x = xs[i]; out[i] = (char) NtsRuntime.toUint16(x); }
+    public static char[] toC(double[] items, int length) {
+        char[] out = new char[length];
+        for (int i = 0; i < out.length; i++) { out[i] = (char) NtsRuntime.toUint16(items[i]); }
         return out;
     }
 
-    /** A {@code double[]} as a Java {@code float[]}; see the note above. */
-    public static float[] toF(double[] xs) {
-        if (xs == null) { return new float[0]; }
-        float[] out = new float[xs.length];
-        for (int i = 0; i < xs.length; i++) { double x = xs[i]; out[i] = (float) x; }
+    public static float[] toF(double[] items, int length) {
+        float[] out = new float[length];
+        for (int i = 0; i < out.length; i++) { out[i] = (float) items[i]; }
         return out;
     }
 
@@ -349,16 +353,8 @@ public final class NtsForeign {
 
     // --- a growable array meeting a Java array -------------------------------
     //
-    // **The wrapper's `items` is longer than its `length`**, so even the
-    // same-element case cannot be handed over: the callee would see trailing
-    // slots the program does not consider part of the array. That is why
-    // `arrays_can_grow` makes every crossing a copy, and why the copy is here
-    // rather than at the call site.
-    //
-    // The reference case takes an **empty array of the wanted type** rather
-    // than a `Class`, because `Arrays.copyOf` preserves its argument's runtime
-    // type and the backend can build one with `anewarray` -- no class constant,
-    // no reflection, and the verifier checks the result is really a `String[]`.
+    // The destination template lets Arrays.copyOf preserve the Java component
+    // type when a wrapper's Object[] storage crosses the boundary.
 
     /** A growable reference array as a Java array of `template`'s own type. */
     public static Object[] objects(NtsArrayL from, Object[] template) {
@@ -368,54 +364,23 @@ public final class NtsForeign {
         return out;
     }
 
-    /**
-     * A growable int array as a Java {@code int[]}.
-     *
-     * **A varargs pack is the shape the reasoning below did not cover.**
-     * `catalog.sum(1, 2, 3)` against a Java `int...` builds its array *here*,
-     * in the compiler, from plain numbers -- the declared parameter is `int[]`
-     * but the argument never was an `Int32Array`, so `nts bind`'s mapping says
-     * nothing about it. Before growth existed the pack was a plain
-     * {@code double[]} and `ints` served it; once `arrays_can_grow` is true
-     * anywhere in the program it is an {@link NtsArrayD}, and this is the
-     * conversion that was missing. `examples/interop/java-from-ts` went red on
-     * exactly that line.
-     *
-     * <p>{@code toInt32} rather than a cast, which is the rule everywhere at
-     * this boundary: `nts bind` renders a Java `int` as `number`, so what
-     * arrives is a double and ECMAScript decides how it narrows.
-     */
-    public static int[] grownI(NtsArrayD from) {
-        int length = from == null ? 0 : (int) NtsArrayD.length(from);
-        int[] out = new int[length];
-        for (int at = 0; at < length; at++) {
-            out[at] = NtsRuntime.toInt32(from.items[at]);
-        }
+    /** Preserve a fixed array when Java can write its declared component type. */
+    public static Object[] foreignObjects(Object from, Object[] template) {
+        if (from instanceof NtsArrayL) { return objects((NtsArrayL) from, template); }
+        if (from == null || from.getClass() == template.getClass()) { return (Object[]) from; }
+        Object[] items = (Object[]) from;
+        Object[] out = java.util.Arrays.copyOf(template, items.length);
+        System.arraycopy(items, 0, out, 0, items.length);
         return out;
     }
 
-    /**
-     * A growable boolean array as a Java {@code boolean[]}.
-     *
-     * **One of two primitives that reach here.** `nts bind` maps `[I` to
-     * `Int32Array` and every other primitive array to a typed array, and a
-     * typed array is a *view* -- `arrays_can_grow` does not touch one.
-     * `boolean` has no typed array, so `[Z` is the one primitive that binds as
-     * a plain `T[]` for a *declared parameter*. The other way in is a varargs
-     * pack, which the compiler builds itself; see {@link #grownI}.
-     *
-     * <p>The remaining siblings -- {@code grownJ}, {@code grownB} and the rest
-     * -- are still absent on purpose. No program reaches them, and writing a
-     * conversion nothing calls is how this file came to carry a paragraph
-     * explaining that the obvious siblings could never run. The refusal in
-     * `ops.rs` names the descriptor it wanted, so the next one to arrive says
-     * so.
-     */
-    public static boolean[] grownZ(NtsArrayZ from) {
-        int length = from == null ? 0 : (int) NtsArrayZ.length(from);
-        boolean[] out = new boolean[length];
-        if (from != null) { System.arraycopy(from.items, 0, out, 0, length); }
-        return out;
+    /** Copy only the logical contents of a growable boolean array. */
+    public static boolean[] toZ(NtsArrayZ from) {
+        return from == null ? new boolean[0] : java.util.Arrays.copyOf(from.items, from.length);
+    }
+
+    public static boolean[] toZ(Object from) {
+        return from instanceof NtsArrayZ ? toZ((NtsArrayZ) from) : (boolean[]) from;
     }
 
     // --- a Java reference arriving where a JavaScript value is held ----------
