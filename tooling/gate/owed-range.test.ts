@@ -899,6 +899,88 @@ function policyRepository(t: import("node:test").TestContext, name: string) {
   git("init", "-qb", "main");
   return { repo, commit };
 }
+
+test("a long range bounds each serialized request and loads each endpoint once", t => {
+  const { repo, commit } = policyRepository(t, "owed-each-long-");
+  const loads = join(repo, "loads");
+  const source = "src/item.ts", docs = "docs/item.md";
+  const rules = `
+import {appendFileSync} from "node:fs";
+appendFileSync(${JSON.stringify(loads)}, "load\\n");
+export const selfTest = () => null;
+export const owed = changes => changes.filter(change => change.path === ${JSON.stringify(source)}
+  && change.before?.startsWith("body") && change.after?.startsWith("body"))
+  .map(change => ({name:"src",paths:[change.path],steps:["tests"],arms:[]}));
+export const gateSteps = rules => rules.flatMap(rule => rule.steps);
+export const allSteps = () => ["tests"];
+`;
+  const base = commit({ "tooling/gate/owed.mjs": rules, [source]: "body", [docs]: "body" });
+  const expected: string[][] = [];
+  const commits = Array.from({ length: 636 }, (_, index) => {
+    const isSource = index % 2 === 0;
+    expected.push(isSource ? ["tests"] : []);
+    return commit({ [isSource ? source : docs]: "body" + "x".repeat(1024) + index });
+  });
+  const limit = 16 * 1024;
+  const lengths: number[] = [];
+  const each = selectEach(repo, base, commits.at(-1)!, commits, undefined, request => {
+    const text = JSON.stringify(request);
+    if (text.length > limit) throw new RangeError(`selector request has ${text.length} code units, beyond the test limit of ${limit}`);
+    lengths.push(text.length);
+    return text;
+  });
+  assert.equal(lengths.length, commits.length + 3, "one request per commit, two endpoint envelopes and the fan-out envelope");
+  assert.ok(lengths.slice(0, commits.length).reduce((sum, length) => sum + length, 0) > limit);
+  assert.deepEqual([...each.keys()], commits);
+  assert.deepEqual([...each.values()].map(answer => {
+    assert.ok(!("unknown" in answer), JSON.stringify(answer));
+    return answer.checks.steps;
+  }), expected);
+  assert.equal(readFileSync(loads, "utf8"), "load\nload\n");
+});
+
+for (const fault of ["endpoint failure", "missing answer", "invalid answer"] as const) {
+  test(`a batch with ${fault} grants no reach and removes its staged files`, t => {
+    const { repo, commit } = policyRepository(t, "owed-each-incomplete-");
+    const receipt = join(repo, "source-directory");
+    const policy = `
+export const selfTest = () => null;
+export const allSteps = () => ["tests"];
+export const gateSteps = rules => rules.flatMap(rule => rule.steps);
+`;
+    const rule = `[{name:"control",paths:[],steps:["tests"],arms:[]}]`;
+    const base = commit({ "tooling/gate/owed.mjs": policy + `export const owed = () => ${rule};` });
+    const first = commit({ fine: "" });
+    const second = commit({ poison: "" });
+    const tip = commit({ "tooling/gate/owed.mjs": policy + `
+import {readFileSync,rmSync,writeFileSync} from "node:fs";
+import {dirname,join} from "node:path";
+export function owed(changes) {
+  if (changes.some(change => change.path === "poison")) {
+    const directory = dirname(process.cwd());
+    const previous = join(directory,"batch","answers-1","0.json");
+    if (!readFileSync(previous,"utf8")) throw new Error("first answer was not staged");
+    writeFileSync(${JSON.stringify(receipt)},directory);
+    ${fault === "endpoint failure"
+      ? `throw Object.assign(new Error("supplied endpoint failure"), {code:"NTS_SELECTION_INFRASTRUCTURE"});`
+      : fault === "missing answer" ? `rmSync(previous);` : `writeFileSync(previous,'{"unknown":17}');`}
+  }
+  return ${rule};
+}
+` });
+    assert.throws(() => selectEach(repo, base, tip, [first, second, tip]), error => {
+      assert.equal(selectionInfrastructure(error), true);
+      if (fault === "endpoint failure") assert.match(String(error), /supplied endpoint failure/);
+      else {
+        assert.ok(String(error).includes(`selector batch answer for ${first} at ${tip}`));
+        assert.match(String(error), fault === "missing answer" ? /ENOENT/ : /invalid unknown owed selection/);
+      }
+      return true;
+    });
+    assert.equal(existsSync(readFileSync(receipt, "utf8")), false);
+  });
+}
+
 const REGION = JSON.stringify(new URL("./corpus-region.ts", import.meta.url).href);
 /** Rules that know the corpus region: each rule names the mode its graph was asked to read. */
 const corpusRules = (owed = "[{name:'read '+(trust?.corpusProjects??'program'),paths:trust?.corpusChanges??[],steps:['tooling'],arms:[]}]") => `

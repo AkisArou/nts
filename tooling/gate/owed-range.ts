@@ -172,18 +172,12 @@ function endpoints(repo: string, range: string): [string, string] {
   return parts.map(ref => git(repo, "rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`)) as [string, string];
 }
 
-/** One endpoint's answers to a batch: one view per question, in order, or why it is unknown. */
-function readViews(text: string, revision: string, count: number): (RuleView | { unknown: string })[] {
-  const views: unknown = JSON.parse(text);
-  if (!Array.isArray(views) || views.length !== count) throw new Error(`invalid owed batch selection at ${revision}`);
-  return views.map(view => view && typeof view === "object" && "unknown" in view && typeof view.unknown === "string"
-    ? { unknown: view.unknown } : readView(JSON.stringify(view), revision));
-}
+type CommitView = RuleView | { unknown: string };
 
-function readView(text: string, revision: string): RuleView {
-  const view = JSON.parse(text) as RuleView;
+function readView(value: unknown, revision: string): RuleView {
+  const view = value as RuleView;
   const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every(s => typeof s === "string");
-  if (view.revision !== revision || !view.checks || !strings(view.catalogue)
+  if (!view || typeof view !== "object" || view.revision !== revision || !view.checks || !strings(view.catalogue)
       || (view.checks.steps !== "all" && !strings(view.checks.steps))
       || (view.checks.interop !== null && typeof view.checks.interop !== "string")
       || (view.checks.doctests != null && typeof view.checks.doctests !== "string")
@@ -200,7 +194,7 @@ function readView(text: string, revision: string): RuleView {
     if(view.selector.decision!==undefined)view.selector.decision=readRustRecordDecision(view.selector.decision);
     if(view.selector.identity!==null&&(typeof view.selector.identity!=="string"||!/^[a-f0-9]{64}$/.test(view.selector.identity)))throw new Error(`invalid selector identity at ${revision}`);
     if(view.selector.existing?.selector)throw new Error(`recursive selector view at ${revision}`);
-    view.selector.existing=readView(JSON.stringify(view.selector.existing),revision);
+    view.selector.existing=readView(view.selector.existing,revision);
   }
   return view;
 }
@@ -252,12 +246,14 @@ export function unionViews(views: RuleView[]): Checks {
   return joined;
 }
 
+type SelectorSources = { shared: string; directory: string; prepare: (index: number) => string };
+
 /** One synchronous lifetime for committed selector sources. Each endpoint is
  * prepared once by its own ordinary linker; no working-tree output is copied.
  * Callers receive the exact catalog from that preparation, never ambient trust.
  * `installation` is the environment that names the dependency cache: the
  * linker child receives it, and every in-process cache path reads it. */
-export function withSelectorSources<T>(repo:string,revisions:readonly string[],operation:(sources:{shared:string;prepare:(index:number)=>string})=>T,installation:NodeJS.ProcessEnv=process.env):T{
+export function withSelectorSources<T>(repo:string,revisions:readonly string[],operation:(sources:SelectorSources)=>T,installation:NodeJS.ProcessEnv=process.env):T{
   if(!revisions.length||revisions.length>2||revisions.some(revision=>!/^[a-f0-9]{40,64}$/.test(revision)))throw Error('selector sources need one or two resolved commits');
   const parent = join(homedir(), ".cache/nts-owed-range");
   const shared=dirname(git(repo,"rev-parse","--path-format=absolute","--git-common-dir"));
@@ -300,7 +296,7 @@ export function withSelectorSources<T>(repo:string,revisions:readonly string[],o
     const created=Date.now();
     const record=():SourceRecord=>({version:3,pid:owner.pid,start:owner.start,boot:owner.boot,created,repo:shared,registry,pins:[...pins],receipts:[...dependencyReceipts]});
     infrastructure("selector owner record",()=>writeSourceRecord(own,record()));
-    result=operation({shared,prepare(index){
+    result=operation({shared,directory:own,prepare(index){
       if(!Number.isInteger(index)||index<0||index>=revisions.length||prepared.has(index))throw Error('selector source preparation must name one unused endpoint');
       prepared.add(index);const revision=revisions[index]!;
       const tree=join(own,`${basename(own)}-${index}`);
@@ -348,7 +344,16 @@ export function withCommittedSelectorSource<T>(repo:string,operation:(source:Com
 type EndpointQuestion={tree:string;revision:string;input:string};
 /** What one endpoint process did: its exit or signal and its output, or why it could not run. */
 type EndpointAnswer={status:number|null;signal:string|null;stdout:string;stderr:string;error?:string};
+type RequestSerializer = (value: unknown) => string;
 const ENDPOINT_OUTPUT_LIMIT=64<<20;
+
+// Request and reply files live in the source owner's private directory. Only
+// the bounded terminal reply crosses the fan-out's stdout for a batch.
+type Batch = { directory: string; count: number };
+type EndpointBatch = Batch & { answers: string };
+type CommitSelection = Pick<RangeSelection, "checks" | "views"> | { unknown: string };
+const batchFile = (directory: string, index: number) => join(directory, `${index}.json`);
+const batchAnswers = (directory: string, endpoint: number) => join(directory, `answers-${endpoint}`);
 
 /**
  * Asks each endpoint's rules, in its own prepared tree, the question
@@ -357,7 +362,7 @@ const ENDPOINT_OUTPUT_LIMIT=64<<20;
  * first (the tip's trust names the base's catalog and tree); then one
  * fan-out process watches each endpoint's progress independently.
  */
-function askEndpoints(repo:string,revisions:readonly [string,string],sources:{shared:string;prepare:(index:number)=>string},request:Record<string,unknown>,paths:readonly string[],installation:NodeJS.ProcessEnv):string[]{
+function askEndpoints(repo:string,revisions:readonly [string,string],sources:SelectorSources,request:{ changes: PathChange[] } | { batch: Batch },paths:Iterable<string>,installation:NodeJS.ProcessEnv,serializeRequest:RequestSerializer=JSON.stringify):string[]{
   const acceptedRustRecord=infrastructure('selector accepted record identity',()=>acceptedRustSelectorIdentity(repo));
   const questions:EndpointQuestion[]=[];let dependencyCatalog:RustSelectorTrust['dependencyCatalog']=null,projectBase:EndpointTrust['projectBase'],corpusProjects:CorpusProjects='checked';
   for(const [index,revision]of revisions.entries()){
@@ -375,11 +380,12 @@ function askEndpoints(repo:string,revisions:readonly [string,string],sources:{sh
     // A declared graph still reads checked the corpus requests these paths declare.
     const trust:EndpointTrust={acceptedRustRecordBlob:acceptedRustRecord?.blob??null,dependencyCatalog,projectBase,corpusProjects,
       ...(corpusProjects==='declared'?{corpusChanges:[...new Set(paths)].sort()}:{})};
-    questions.push({tree,revision,input:JSON.stringify({version:1,...request,...trust})});
+    const body = "batch" in request ? { batch: { ...request.batch, answers: batchAnswers(request.batch.directory, index) } } : request;
+    questions.push({tree,revision,input:serializeRequest({version:1,...body,...trust})});
   }
   const env=process.env;
   const answers=withCargoConfigurationSync([...questions.map(question=>question.tree),...(env.NTS_TEST_SCRATCH_ROOT?[env.NTS_TEST_SCRATCH_ROOT]:[])],env,()=>
-    readEndpointAnswers(questions,env));
+    readEndpointAnswers(questions,env,serializeRequest));
   // In endpoint order: the base's failure is reported before the tip's.
   return answers.map((answer,index)=>{
     const revision=questions[index]!.revision;
@@ -391,13 +397,13 @@ function askEndpoints(repo:string,revisions:readonly [string,string],sources:{sh
   });
 }
 
-function readEndpointAnswers(questions:readonly EndpointQuestion[],env:NodeJS.ProcessEnv):EndpointAnswer[]{
+function readEndpointAnswers(questions:readonly EndpointQuestion[],env:NodeJS.ProcessEnv,serializeRequest:RequestSerializer):EndpointAnswer[]{
   // The trusted fan-out writes its terminal reply after both owned commands
   // close. Its endpoint supervisors decide when either command is wedged.
   const purpose="selector endpoints";
   const result=infrastructure(purpose,()=>{
     const result=spawnSync(process.execPath,[SELF,"--endpoints"],{
-      cwd:questions[0]!.tree,env,input:JSON.stringify(questions),encoding:"utf8",stdio:["pipe","pipe","pipe"],
+      cwd:questions[0]!.tree,env,input:serializeRequest(questions),encoding:"utf8",stdio:["pipe","pipe","pipe"],
       maxBuffer:questions.length*2*ENDPOINT_OUTPUT_LIMIT,
     });
     if(result.error)throw result.error;
@@ -447,17 +453,35 @@ async function fanOut(questions:readonly EndpointQuestion[],env:NodeJS.ProcessEn
  * range that neither end has is not seen; the search's proof catches what
  * that misses.
  */
-export function selectEach(repo:string,base:string,tip:string,commits:readonly string[],installation:NodeJS.ProcessEnv=process.env):Map<string,Pick<RangeSelection,"checks"|"views">|{unknown:string}>{
+export function selectEach(repo:string,base:string,tip:string,commits:readonly string[],installation:NodeJS.ProcessEnv=process.env,serializeRequest:RequestSerializer=JSON.stringify):Map<string,CommitSelection>{
   const [from,to]=endpoints(repo,`${base}..${tip}`);
-  const batches=commits.map(commit=>infrastructure('selector committed paths',()=>committedChanges(repo,`${commit}^`,commit)));
   return withSelectorSources(repo,[from,to],sources=>{
+    const directory = join(sources.directory, "batch");
+    infrastructure("selector batch directory", () => mkdirSync(directory));
+    const paths = new Set<string>();
+    for (const [index, commit] of commits.entries()) {
+      const changes = infrastructure("selector committed paths", () => committedChanges(repo, `${commit}^`, commit));
+      for (const change of changes) paths.add(change.path);
+      infrastructure(`selector batch request for ${commit}`, () => writeFileSync(batchFile(directory, index), serializeRequest(changes)));
+    }
+
     // One mode for the whole batch: 'checked' when any commit needs it.
-    const answers=askEndpoints(repo,[from,to],sources,{batches},batches.flat().map(change=>change.path),installation).map((text,index)=>readViews(text,index?to:from,commits.length));
-    return new Map(commits.map((commit,index)=>{
-      const views=answers.map(views=>views[index]!);
-      const unknown=views.find((view):view is {unknown:string}=>"unknown" in view);
-      return [commit,unknown?{unknown:unknown.unknown}:{checks:unionViews(views as RuleView[]),views:views as RuleView[]}];
-    }));
+    const revisions = [from, to] as const;
+    askEndpoints(repo,revisions,sources,{batch:{directory,count:commits.length}},paths,installation,serializeRequest);
+    const each = new Map<string, CommitSelection>();
+    for (const [index, commit] of commits.entries()) {
+      const views = revisions.map((revision, endpoint): CommitView => infrastructure(`selector batch answer for ${commit} at ${revision}`, () => {
+        const view: unknown = JSON.parse(readFileSync(batchFile(batchAnswers(directory, endpoint), index), "utf8"));
+        if (view && typeof view === "object" && "unknown" in view) {
+          if (typeof view.unknown !== "string") throw new Error("invalid unknown owed selection");
+          return { unknown: view.unknown };
+        }
+        return readView(view, revision);
+      }));
+      const unknown = views.find(view => "unknown" in view);
+      each.set(commit, unknown ?? { checks: unionViews(views as RuleView[]), views: views as RuleView[] });
+    }
+    return each;
   },installation);
 }
 
@@ -466,7 +490,7 @@ export function selectRange(repo:string,range:string,installation:NodeJS.Process
   const acceptedRustRecord=infrastructure('selector accepted record identity',()=>acceptedRustSelectorIdentity(repo));
   const changes=infrastructure('selector committed paths',()=>committedChanges(repo,base,tip));
   return withSelectorSources(repo,[base,tip],sources=>{
-    const views=askEndpoints(repo,[base,tip],sources,{changes},changes.map(change=>change.path),installation).map((text,index)=>readView(text,index?tip:base));
+    const views=askEndpoints(repo,[base,tip],sources,{changes},changes.map(change=>change.path),installation).map((text,index)=>readView(JSON.parse(text),index?tip:base));
     // Code and policy data are unchanged: candidate reach for an added path
     // is the same selector evaluated in the tree where that path exists.
     // Existing paths retain their independent base obligations.
@@ -531,12 +555,23 @@ async function rulesAt(tree: string, revision: string, trust: EndpointTrust) {
  * is unknown, never a failure of the others; an infrastructure failure is the
  * whole batch's.
  */
-async function endpointEach(tree: string, revision: string, batches: PathChange[][], trust: EndpointTrust): Promise<(RuleView | { unknown: string })[]> {
+async function endpointEach(tree: string, revision: string, batch: EndpointBatch, trust: EndpointTrust): Promise<void> {
   const { select } = await rulesAt(tree, revision, trust);
-  return batches.map(changes => {
-    try { return select(changes); }
-    catch (error) { if (selectionInfrastructure(error)) throw error; return { unknown: String(error).split("\n")[0]! }; }
-  });
+  infrastructure("selector batch answer directory", () => mkdirSync(batch.answers));
+  for (let index = 0; index < batch.count; index++) {
+    const changes = infrastructure(`selector batch request ${index + 1} at ${revision}`, () => {
+      const value: unknown = JSON.parse(readFileSync(batchFile(batch.directory, index), "utf8"));
+      if (!Array.isArray(value)) throw new Error("invalid owed batch request");
+      return value as PathChange[];
+    });
+    let view: CommitView;
+    try { view = select(changes); }
+    catch (error) {
+      if (selectionInfrastructure(error)) throw error;
+      view = { unknown: String(error).split("\n")[0]! };
+    }
+    infrastructure(`selector batch answer ${index + 1} at ${revision}`, () => writeFileSync(batchFile(batch.answers, index), JSON.stringify(view)));
+  }
 }
 
 async function endpoint(tree: string, revision: string, changes:PathChange[],trust:EndpointTrust): Promise<RuleView> {
@@ -583,15 +618,21 @@ runAsCommand(import.meta.url,async()=>{
     const input:unknown=JSON.parse(readFileSync(0,"utf8"));
     // A historical request has no accepted-record capability. Absence stays
     // explicit; the private endpoint never consults its own main or shell.
-    let changes:PathChange[]|undefined,batches:PathChange[][]|undefined,trust:EndpointTrust;
+    let changes:PathChange[]|undefined,batch:EndpointBatch|undefined,trust:EndpointTrust;
     if(Array.isArray(input)){changes=input;trust={acceptedRustRecordBlob:null,dependencyCatalog:null};}
     else{
-      const asked=input&&typeof input==='object'&&('changes'in input?Array.isArray(input.changes):'batches'in input&&Array.isArray(input.batches)&&input.batches.every(Array.isArray));
-      if(!input||typeof input!=='object'||!('version'in input)||input.version!==1||!asked
+      if(!input||typeof input!=='object'||!('version'in input)||input.version!==1
         ||!('acceptedRustRecordBlob'in input)||input.acceptedRustRecordBlob!==null&&(typeof input.acceptedRustRecordBlob!=='string'
         ||!/^([a-f0-9]{40}|[a-f0-9]{64})$/.test(input.acceptedRustRecordBlob)))throw Error('invalid owed endpoint trust input');
-      const asking:Record<string,unknown>=input;
-      if('changes'in asking)changes=asking.changes as PathChange[];else batches=asking.batches as PathChange[][];
+      if ('changes' in input && Array.isArray(input.changes)) changes = input.changes as PathChange[];
+      else if ('batch' in input && input.batch && typeof input.batch === 'object') {
+        const value = input.batch;
+        if (!('directory' in value) || typeof value.directory !== 'string' || !isAbsolute(value.directory)
+          || !('answers' in value) || typeof value.answers !== 'string' || !isAbsolute(value.answers)
+          || !('count' in value) || typeof value.count !== 'number' || !Number.isSafeInteger(value.count) || value.count < 0)
+          throw Error('invalid owed endpoint batch');
+        batch = { directory: value.directory, answers: value.answers, count: value.count };
+      } else throw Error('invalid owed endpoint question');
       const corpusProjects='corpusProjects'in input?input.corpusProjects:undefined;
       if(corpusProjects!==undefined&&corpusProjects!=='declared'&&corpusProjects!=='checked')throw Error('invalid owed endpoint corpus mode');
       const corpusChanges='corpusChanges'in input?input.corpusChanges:undefined;
@@ -601,6 +642,7 @@ runAsCommand(import.meta.url,async()=>{
         projectBase:projectBaseSource('projectBase'in input?input.projectBase:undefined),
         ...(corpusProjects===undefined?{}:{corpusProjects}),...(corpusChanges===undefined?{}:{corpusChanges:corpusChanges as string[]})};
     }
-    process.stdout.write(JSON.stringify(batches?await endpointEach(tree,revision,batches,trust):await endpoint(tree, revision,changes!,trust)));
+    if (batch) await endpointEach(tree, revision, batch, trust);
+    else process.stdout.write(JSON.stringify(await endpoint(tree, revision, changes!, trust)));
   } catch (error) { console.error(String(error)); process.exitCode = selectionInfrastructure(error) ? INFRASTRUCTURE_EXIT : 1; }
 });
