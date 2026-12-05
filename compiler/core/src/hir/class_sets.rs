@@ -418,23 +418,29 @@ impl<'p> Facts<'p> {
         else {
             return false;
         };
-        (Some(*slot) == self.program.erased_call_slot || Some(*slot) == self.program.raising_call_slot)
-            && args.first().is_some_and(|&closure| {
-                matches!(func.value(closure).kind, OpKind::ArrayGet { array: of, .. } if of == array)
-            })
+        args.first().is_some_and(|&closure| {
+            matches!(func.value(closure).kind, OpKind::ArrayGet { array: of, .. } if of == array)
+        })
             && args
                 .iter()
                 .enumerate()
                 .all(|(position, value)| !erased.contains(value) || position == super::UNIFORM_THIS)
+            && self.entries_ignore_this(*slot, classes)
+    }
+
+    fn entries_ignore_this(&self, slot: u32, classes: &[TypeId]) -> bool {
+        (Some(slot) == self.program.erased_call_slot
+            || Some(slot) == self.program.raising_call_slot)
             && classes.iter().all(|&class| {
-                self.row(class, *slot).is_some_and(|name| {
+                self.row(class, slot).is_some_and(|name| {
                     let entry = &self.program.funcs[self.by_name[name]];
                     !entry.blocks.is_empty()
                         && entry
                             .parameter_values()
                             .and_then(|params| params.get(super::UNIFORM_THIS).copied())
                             .is_some_and(|param| {
-                                param.is_none_or(|value| !super::read_elsewhere(entry, value, value))
+                                param
+                                    .is_none_or(|value| !super::read_elsewhere(entry, value, value))
                             })
                 })
             })
@@ -473,6 +479,8 @@ impl<'p> Facts<'p> {
 struct Site {
     func: usize,
     call: ValueId,
+    /// The observed call entries do not use an erased receiver argument.
+    ignores_this: bool,
     /// The class each arm tests for, and for a `Virtual` call the row it names
     /// directly. A closure call keeps its callee: its arm's receiver is read
     /// back at the class, and `fields::devirtualize` takes it from there.
@@ -516,6 +524,11 @@ pub(super) fn guard_calls(program: &mut Program, roots: super::reachable::Roots<
                 if classes.is_empty() || classes.len() > MAX_TESTED {
                     continue;
                 }
+                let ignores_this = !is_virtual
+                    && args.get(super::UNIFORM_THIS).is_some_and(|&arg| {
+                        matches!(program.funcs[at].value(arg).kind, OpKind::Erase { .. })
+                    })
+                    && facts.entries_ignore_this(slot, &classes);
                 // A subclass before its base. `InstanceOf` admits a class's
                 // descendants (its own doc), so a `Rect` tested as a `Square`
                 // first would take `Square`'s row.
@@ -548,6 +561,7 @@ pub(super) fn guard_calls(program: &mut Program, roots: super::reachable::Roots<
                 sites.push(Site {
                     func: at,
                     call,
+                    ignores_this,
                     arms,
                 });
             }
@@ -607,10 +621,10 @@ fn rewrite(func: &mut Func, site: &Site) {
     let call = func.values[site.call.0 as usize].clone();
     let OpKind::Call {
         callee,
-        args,
+        mut args,
         frame,
         ..
-    } = &call.kind
+    } = call.kind
     else {
         return;
     };
@@ -630,6 +644,22 @@ fn rewrite(func: &mut Func, site: &Site) {
     });
     if answers {
         func.values[site.call.0 as usize].kind = OpKind::BlockParam(0);
+    }
+    if site.ignores_this {
+        // The uniform ABI still needs the slot, but no arm can observe it.
+        // Dropping the erased value here also drops the ownership traffic
+        // for its payload. The original receiver and arguments have already
+        // been evaluated.
+        let absent = append(
+            func,
+            Op {
+                kind: OpKind::ConstUndefined,
+                ty: HirType::Erased,
+                origin: origin.clone(),
+            },
+        );
+        func.blocks[at].ops.push(absent);
+        args[super::UNIFORM_THIS] = absent;
     }
     // Erased once, as the lowering spells a class test and the narrowing it
     // licenses (`x instanceof C`): every backend reads that pair as one test
@@ -651,9 +681,9 @@ fn rewrite(func: &mut Func, site: &Site) {
 
     let guard = Guard {
         erased,
-        args,
-        callee,
-        frame: *frame,
+        args: &args,
+        callee: &callee,
+        frame,
         ty: &call.ty,
         origin: &origin,
         join,
