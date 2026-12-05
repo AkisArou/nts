@@ -5,8 +5,8 @@ import { defineConfig, app } from "@nts/config";
 
 export default defineConfig({
   products: {
-    open: app.linux({ entry: "./src/main.ts", backend: "c" }),
-    "open-llvm": app.linux({ entry: "./src/main.ts", backend: "llvm" }),
+    open: app.gtk({ entry: "./src/main.ts", backend: "c" }),
+    "open-llvm": app.gtk({ entry: "./src/main.ts", backend: "llvm" }),
   },
   dependencies: {
     "linux-gnu": { from: "pkg-config", packages: ["gio-2.0"] },

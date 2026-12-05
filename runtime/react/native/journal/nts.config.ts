@@ -7,10 +7,10 @@ import { defineConfig, app } from "../../../../tooling/config/src/index.ts";
 
 export default defineConfig({
   products: {
-    journal: app.linux({ entry: "./src/main.tsx", backend: "c" }),
-    "journal-llvm": app.linux({ entry: "./src/main.tsx", backend: "llvm" }),
+    journal: app.gtk({ entry: "./src/main.tsx", backend: "c" }),
+    "journal-llvm": app.gtk({ entry: "./src/main.tsx", backend: "llvm" }),
     // The same app on libadwaita (AdwJournal.tsx).
-    "journal-adw": app.linux({ entry: "./src/adw.tsx", backend: "c" }),
+    "journal-adw": app.gtk({ entry: "./src/adw.tsx", backend: "c" }),
   },
   react: {
     compiler: true,

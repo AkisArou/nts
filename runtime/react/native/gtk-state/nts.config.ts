@@ -3,8 +3,8 @@ import { defineConfig, app } from "../../../../tooling/config/src/index.ts";
 
 export default defineConfig({
   products: {
-    state: app.linux({ entry: "./src/main.tsx", backend: "c" }),
-    "state-llvm": app.linux({ entry: "./src/main.tsx", backend: "llvm" }),
+    state: app.gtk({ entry: "./src/main.tsx", backend: "c" }),
+    "state-llvm": app.gtk({ entry: "./src/main.tsx", backend: "llvm" }),
   },
   react: {
     compiler: true,

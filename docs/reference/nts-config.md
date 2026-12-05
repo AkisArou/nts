@@ -80,8 +80,9 @@ artifact unless the entry re-exports it.
 
 | constructor | kind | targets | artifact | state |
 |---|---|---|---|---|
-| `app.cli({ entry, backend?, cpu? })` | `executable` | `target.linux()` | `<name>`, driven by libuv's event loop, or GLib's where the program links GLib | built |
+| `app.cli({ entry, backend?, cpu? })` | `executable` | `target.linux()` | `<name>`, driven by libuv's event loop | built |
 | `app.linux({ entry, backend?, cpu? })` | `application` | `target.linux()` | the same | built |
+| `app.gtk({ entry, backend?, cpu? })` | `application` | `target.gtk()` | `<name>`, driven by GLib's main loop, which libuv attaches to. A program that links GLib must be built for this target (NTS1104) | built |
 | `app.windows({ entry })` | `application` | `target.windows()` | `<name>.exe`, driven by the Win32 message loop | built |
 | `app.macos({ entry, id, minimumVersion, sdk? })` | `application` | `target.macos()` | `<name>` and `<name>.app` with an `Info.plist` | built |
 | `app.ios({ entry, id, minimumVersion, sdk? })` | `application` | `target.ios()`, a device | `<name>.app` | a device build is refused, since it must be signed; the simulator builds through `app({ targets: [target.ios({ minimumVersion, arch: "x86_64" })] })` |
@@ -105,8 +106,8 @@ is refused before anything is written, naming the backend it belongs to.
 |---|---|---|---|---|
 | `entry` | every product | `string` | required | the module whose exports are the surface |
 | `id` | applications | `string` | none | the reverse-DNS identifier: `CFBundleIdentifier` on Apple, the package name in an APK's generated manifest. Required for macOS and iOS bundles and for an APK whose project supplies no manifest; never invented |
-| `backend` | `app.cli`, `app.linux` | `"c" \| "llvm"` | `"c"` | passed to the target |
-| `cpu` | `app.cli`, `app.linux` | `"baseline"` | x86-64-v3 | passed to the target |
+| `backend` | `app.cli`, `app.linux`, `app.gtk` | `"c" \| "llvm"` | `"c"` | passed to the target |
+| `cpu` | `app.cli`, `app.linux`, `app.gtk` | `"baseline"` | x86-64-v3 | passed to the target |
 | `soname` | native libraries | `string` | `lib<name>.so` etc. | the shared library's file name, its ELF `soname` and its Mach-O install name (`@rpath/<file>`) |
 | `header` | native libraries | `string` | product name | the installed header name. Typed, and not read by the build |
 | `prefix` | native libraries | `string` | product name, normalized as a C identifier fragment | static libraries name exported C symbols `<prefix>_<C name>`, including exported values and the module initializer; `program.h` declares those names. Explicit and default prefixes use `[A-Za-z_][A-Za-z0-9_]*` outside the runtime's `nts_` namespace and C's `__` or `_` followed by an uppercase letter. The separating `_` counts: `nts`, `nts_*`, `_` and `__*` are reserved fragments. A fragment is always followed by `_` and a name, so `main` and `int` are valid: a product named `int` gives `int_error`. The default replaces nonidentifier characters with `_` and escapes an empty/invalid initial or reserved namespace with `product_`. This mapping is not injective: `probe-llvm` and `probe_llvm` both give `probe_llvm`; choose explicit prefixes to distinguish them. Shared libraries do not read it yet (#1005) |
@@ -150,16 +151,23 @@ surface a program typechecks against and keys every cache; two targets with
 one id are one target. Its **`minimumVersion`** is the oldest OS it runs on,
 which is a different number from the SDK it compiles against.
 
-| constructor | id | os | arch (default) | backend (default) | options |
-|---|---|---|---|---|---|
-| `target.linux(o?)` | `linux-gnu` | `linux` | `x86_64` | `c` | `arch`, `backend: "c" \| "llvm"`, `cpu: "baseline"` |
-| `target.windows(o?)` | `windows` | `windows` | `x86_64` | `c` | `arch`, `backend` |
-| `target.macos(o)` | `macos-<sdk>` | `macos` | `aarch64` | `c` | `minimumVersion` (required), `sdk` (default: its major), `arch`, `backend` |
-| `target.ios(o)` | `ios-<sdk>` | `ios` | `aarch64` | `c` | as `macos` |
-| `target.android(o)` | `android-<compileSdk>` | `android` | `aarch64` | `jvm` | `minSdk` (required), `compileSdk` (default `minSdk`), `arch` |
-| `target.jvm(o?)` | `java-<release>` | `jvm` | none | `jvm` | `release` (default `8`) |
-| `target.node(o?)` | `node-api-<apiVersion>` | `linux` by default | `x86_64` | `c` | `apiVersion` (default `8`), `os`, `arch` |
-| `target.chromium(o?)` | `linux-gnu` | `linux` | `x86_64` | `c` | as `linux`; adds the DOM's declarations and its native half ([Chromium](../targets/chromium.md)) |
+| constructor | id | os | arch (default) | backend (default) | profile | options |
+|---|---|---|---|---|---|---|
+| `target.linux(o?)` | `linux-gnu` | `linux` | `x86_64` | `c` | `native` | `arch`, `backend: "c" \| "llvm"`, `cpu: "baseline"` |
+| `target.gtk(o?)` | `linux-gnu` | `linux` | `x86_64` | `c` | `gtk` | as `linux`; the program's loop is GLib's main loop |
+| `target.windows(o?)` | `windows` | `windows` | `x86_64` | `c` | `windows` | `arch`, `backend` |
+| `target.macos(o)` | `macos-<sdk>` | `macos` | `aarch64` | `c` | `macos` | `minimumVersion` (required), `sdk` (default: its major), `arch`, `backend` |
+| `target.ios(o)` | `ios-<sdk>` | `ios` | `aarch64` | `c` | `macos` | as `macos` |
+| `target.android(o)` | `android-<compileSdk>` | `android` | `aarch64` | `jvm` | `android` | `minSdk` (required), `compileSdk` (default `minSdk`), `arch` |
+| `target.jvm(o?)` | `java-<release>` | `jvm` | none | `jvm` | `jvm` | `release` (default `8`) |
+| `target.node(o?)` | `node-api-<apiVersion>` | `linux` by default | `x86_64` | `c` | `node-addon` | `apiVersion` (default `8`), `os`, `arch` |
+| `target.chromium(o?)` | `linux-gnu` | `linux` | `x86_64` | `c` | `chromium` | as `linux`; adds the DOM's declarations and its native half ([Chromium](../targets/chromium.md)) |
+
+- **Profile:** the provider profile the build resolves the target's builtins
+  and host capabilities under ([builtins](../foundations/builtins.md#profiles));
+  `nts providers` prints what each chooses. A program that links GLib is
+  built for `target.gtk()`: under any other profile the build refuses it
+  (NTS1104), since nothing would turn GLib's loop.
 
 - **Architectures** are `x86_64`, `aarch64` and `armv7`. There is no
   `wasm32` and no Wasm target constructor yet: both return with the Wasm

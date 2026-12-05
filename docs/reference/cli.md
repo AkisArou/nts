@@ -72,7 +72,7 @@ the build as partial and lists its refusals, and the summary line says
 | `--rc` | the same, and `check` | count references (C and LLVM). The JVM refuses it: `NTS2001`, memory belongs to the host's collector |
 | `--main` | `emit-*`, `hir`, `stats`, `regions`, `expect-ir` | the program is an executable: module evaluation is the root, and `emit-*` writes an entry point |
 | `--napi` | the same | the program is a Node addon: `emit-c` writes the Node-API wrapper |
-| `--glib` | the same | an executable driven by GLib's main loop instead of libuv's |
+| `--profile <id>` | the same | the provider profile a bare emission resolves under, default `native`: it decides the event loop (`gtk` runs GLib's main loop). A build takes each target's own |
 | `--backend c\|llvm\|jvm` | `hir`, `stats`, `regions` | whose preparation to show; default `c` |
 
 **Memory provider.** `nts build` counts references, because that is what
@@ -118,6 +118,12 @@ Builds every product `nts.config.ts` declares, for every target each names.
 - **Prints** ``building `<product>` for <target> into <dir>``, each artifact's
   path, notes from dependency claims, and finally `<n> artifact(s) under
   <root>`, with `missing <k> refused function(s)` when lowering refused any.
+- **The event loop** is `host:loop`, resolved under the target's profile
+  ([builtins](../foundations/builtins.md#resolution-at-build-time)): libuv's
+  for `target.linux()`, GLib's for `target.gtk()`, the Win32 message loop on
+  Windows, the main `CFRunLoop` on macOS and iOS. A product that links GLib
+  under a profile whose loop is not GLib's stops with NTS1104, naming the
+  packages that brought it and the gtk target.
 - **Writes the build-system hooks** `integrate` names, after the artifacts.
 - **Exit status:** 0 when every target built; 1 at the first that could not.
 - **Reproducible.** The same source, compiler and options give the same bytes
@@ -205,7 +211,8 @@ Renders the program as C.
   program needs (`nts_runtime.c`, the Unicode tables where it converts case,
   and so on), and `native_witness.c` where a native binding is reachable.
   - With `--main`, also `main.c` and the event-loop host (`nts_uv_host.c`, or
-    GLib's under `--glib`), and it prints the `cc` line that builds them.
+    GLib's under `--profile gtk`), and it prints the `cc` line that builds
+    them.
   - With `--napi`, also the Node-API wrapper `addon.c`, naming each export it
     cannot wrap.
   - Under `--rc` it prints `compile the runtime with -DNTS_PROVIDER_RC`, which
@@ -359,6 +366,7 @@ the others report what the frontend captured either way.
 
 | command | prints |
 |---|---|
+| `providers` | what provides each builtin. Without a project: each provider in the compiler's catalogue (feature, package, kind, what it admits, `experimental` or `recorded`), then, per profile and backend, the provider each feature resolves to and why (`pin`, `preference <rank>`), or why none applies. `--profile <id>` lists one profile; `--census` prints the resolution census as TSV (the `provider-resolution-census` gate step compares it with `tests/providers/resolution-census.tsv`). With a project: per product and target, its profile, its `host:loop` and each builtin the program reaches at run time, with its provider or why it has none. `--product <name>` takes one product |
 | `frontend` | the capture: files, nodes, types, symbols, modules, resolved calls, folded constants, time, the snapshot's digest, what is reachable, and every diagnostic. Exit 0 clean, 2 with type errors, 1 when the capture failed |
 | `types` | every type the frontend resolved, as the semantic schema records it, then base types, signatures and bound DOM types |
 | `hir` | the lowered program, function by function, with each refusal as `-- <location> <code> <message>` and a summary. Raw lowering by default; **`--prepared`** shows the program a backend receives, headed `preparation: backend=<b> provider=<p>`, for `--backend` (default `c`). `--rc` implies `--prepared` |

@@ -343,6 +343,7 @@ export const LANDING = {
   assembles: { form: "after" },
   "c-compiles": { form: "after" },
   types: { form: "after" },
+  "provider-resolution-census": { form: "as-is" },
   "jvm-verifies": { form: "after" },
   corpus: { form: "after" },
   "frontend-tsrs": { form: "after" },
@@ -417,6 +418,7 @@ export const ASKS = {
   assembles: ["valid", "is the runtime's LLVM valid IR"],
   "c-compiles": ["valid", "does every runtime project's emitted C compile, including web-platform"],
   types: ["valid", "is the snapshot's type table consistent"],
+  "provider-resolution-census": ["valid", "does every provider profile still choose what the resolution census records"],
   "bench-agree": ["answers", "does every backend build and agree on the benchmarks"],
   "native-counts": ["whether", "did any benchmark row's nts C or nts LLVM instruction count per op rise past its band of verified's"],
   "launch-agree": ["answers", "does each launch row's whole program print what node prints and end as node ends, on C, LLVM and the JVM"],
@@ -832,6 +834,19 @@ export const RULES = [
       { kind: "valid", asks: "the examples' type tables too, not only the runtime's", run: "NTS_BIN=<after> node tooling/conformance/types-check.mjs --examples" },
       { if: "a new TypeKind variant", kind: "valid", asks: "can types-check read it", run: "add it to types-check.mjs's KINDS, or every type of it reads as unread" },
     ],
+  },
+  {
+    // What each profile chooses: the catalogue's manifests, the shared profile
+    // data, the resolver, the census's printer and its record.
+    name: "provider manifests, profiles and resolution",
+    when: (/** @type {string} */ p) =>
+      /^build\/(src\/features\/|providers\/)/.test(p)
+      || p === "compiler/core/providers/manifest.json"
+      || p === "tooling/config/src/profiles/data.json"
+      || p === "tooling/cli/src/providers.rs"
+      || p === "tests/providers/resolution-census.tsv",
+    steps: ["provider-resolution-census"],
+    arms: [{ kind: "valid", asks: "does every profile still choose what the census records", run: "nts providers --census | diff tests/providers/resolution-census.tsv -" }],
   },
   {
     name: "a runtime helper",

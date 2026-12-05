@@ -48,7 +48,7 @@ const CHECKERS: &[Flag] = &[CHECKER_COUNT];
 const PROJECT: &[Flag] = &[switch("--no-acquire"), CHECKER_COUNT];
 const ROOTS: &[Flag] = &[value("--entry", "name[,name]"), value("--product", "name")];
 const PROVIDER: &[Flag] = &[switch("--rc")];
-const SHAPE: &[Flag] = &[switch("--main"), switch("--napi"), switch("--glib")];
+const SHAPE: &[Flag] = &[switch("--main"), switch("--napi"), value("--profile", "id")];
 const LISTING: &[Flag] = &[value("--backend", "c|llvm|jvm")];
 const OUT: &[Flag] = &[value("--out", "path")];
 
@@ -111,6 +111,18 @@ pub(crate) const COMMANDS: &[Command] = &[
             PROJECT,
             PROVIDER,
             &[switch("--json"), value("--oracle-prepared", "path")],
+        ],
+    ),
+    command(
+        "providers",
+        " [project]",
+        &[
+            PROJECT,
+            &[
+                value("--profile", "id"),
+                value("--product", "name"),
+                switch("--census"),
+            ],
         ],
     ),
     command("node-deps", " <request.json>", &[]),

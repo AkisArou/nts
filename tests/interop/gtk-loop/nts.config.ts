@@ -1,10 +1,10 @@
-// A GTK4 executable whose loop is GLib. `app.linux` is the GTK host by construction, per
-// tooling/config/src/product.ts; GTK itself arrives through pkg-config.
+// A GTK4 executable whose loop is GLib: `app.gtk` builds for `target.gtk()`,
+// whose profile pins `host:loop` to GLib's; GTK itself arrives through pkg-config.
 import { defineConfig, app, sources } from "@nts/config";
 
 export default defineConfig({
   products: {
-    loop: app.linux({ entry: "./src/main.ts", backend: "c" }),
+    loop: app.gtk({ entry: "./src/main.ts", backend: "c" }),
   },
   native: [sources({ dir: "native" })],
   dependencies: {

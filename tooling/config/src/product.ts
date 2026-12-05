@@ -257,6 +257,11 @@ export const app = Object.assign(appBase, {
     const { backend, cpu, ...rest } = o;
     return { kind: "application", targets: [t.linux({ backend, cpu })], ...rest };
   },
+  /** A GTK (or other GLib-loop) application: see `target.gtk`. */
+  gtk: (o: AppOpts & { readonly backend?: NativeBackend; readonly cpu?: "baseline" }): AppProduct => {
+    const { backend, cpu, ...rest } = o;
+    return { kind: "application", targets: [t.gtk({ backend, cpu })], ...rest };
+  },
   windows: (o: AppOpts): AppProduct => ({ kind: "application", targets: [t.windows()], ...o }),
   /** No UI host: a CLI. The narrowest artifact here. */
   cli: (o: AppOpts & { readonly backend?: NativeBackend; readonly cpu?: "baseline" }): AppProduct => {

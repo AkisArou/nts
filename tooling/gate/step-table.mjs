@@ -112,6 +112,7 @@ export const STEPS = [
   { name: "assembles", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "runtime LLVM IR assembles" },
   { name: "c-compiles", elastic: true, slots: 8, min: 2, nts: true, fe: true, after: ["profile"], doc: "every runtime program's emitted C compiles" },
   { name: "types", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "snapshot type tables consistent" },
+  { name: "provider-resolution-census", slots: 1, nts: true, bound: 120, doc: "every provider profile chooses what the resolution census records" },
   { name: "jvm-verifies", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "runtime and outcomes JVM output verifies",
     capabilities: ["jvm"],
   },

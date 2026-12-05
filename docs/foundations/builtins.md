@@ -1,6 +1,6 @@
 # Builtins
 
-**Status:** approved by the user; stages 1 and 2 are built.
+**Status:** approved by the user; stages 1 to 3 are built.
 It carries out the eleven decisions listed at the end. The study it comes from,
 with its 51 probes, is [in the records](../records/notebooks/studies/builtins.md),
 with [its prior art](../records/notebooks/studies/builtins-prior-art.md).
@@ -15,12 +15,12 @@ implementation of each builtin.
 
 | | today |
 |---|---|
-| **What exists** | One table in the compiler decides which globals and members exist, for every target at once: `ROOTS` in `compiler/core/src/hir/features/compiler.rs`, with the error and typed-array rows taken from `ERRORS` and `TYPED_ARRAYS` in `hir/builtin.rs`. It is published as the compiler's manifest, `compiler/core/providers/manifest.json`, which a test regenerates and compares byte for byte. No manifest or profile chooses between providers yet. |
+| **What exists** | One table in the compiler decides which globals and members exist, for every target at once: `ROOTS` in `compiler/core/src/hir/features/compiler.rs`, with the error and typed-array rows taken from `ERRORS` and `TYPED_ARRAYS` in `hir/builtin.rs`. It is published as the compiler's manifest, `compiler/core/providers/manifest.json`, which a test regenerates and compares byte for byte. Today's providers are that manifest (`@nts/compiler`) and `@nts/runtime`'s `host:loop` binding; each target names its profile, and the build resolves `host:loop` against them. Lowering still reads the compiler's table directly (stage 4). |
 | **A missing builtin** | NTS1100 names it and its feature: `` `Date.now` (es:Date) is not provided by this compiler ``. It stops `nts build` before anything is written. NTS1101 is a builtin no target will provide (`eval`). The inspection commands still compile what they can. |
 | **Feature identity** | Each symbol records its type/member library (`SymbolRecord::library`) and independent checked value provenance (`value_provenance`). `Library::of_path` classifies `es`, `dom`, `node`, or a package. `GLOBAL_VALUE` and `GLOBAL_TYPE` identify the checker's global meanings. Intrinsics require the resolved global value and its library declaration. Emitting source declarations shadow it; interface augmentations and merged ambient declarations do not. A separate source-file ambient binding reaches the global of the same name when their checked types are identical. A bare read of an erased namespace-local ambient resolves to the nearest checked binding that emits in its lexical environment, or to the checked global if there is none. A link to a library global requires an identical checked type, and an incompatible supplier type refuses by name. Direct member accesses through redirected class or namespace names use the supplier's members. A checked singleton key selects the member layout. Computed keys evaluate in source order unless the same literal value is proved from the expression or from initialized constant bindings. Erased ambient declarations cannot supply that proof. Static class identities follow immutable aliases and class expressions held by a constant binding. Class heritage evaluates its checked constructor operand before static elements run. An `instanceof` test evaluates its constructor operand after the left operand. Both preserve binding initialization checks and evaluate computed namespace keys in order. An operand containing an erased-ambient read requires a supported constructor reference, and other expression forms refuse by name. Exported namespace properties keep their own identity. Source-file ambient function declarations retain nts's external-function contract. A substituted const enum access uses the checked enum constant. Import aliases follow their checked supplier. |
 | **Per-backend helpers** | A source can test `typeof nts_helper === "function"` on an `@ntsAbi intrinsic` declaration. Each backend's preparation answers it from that backend's own helper table (`hir/features.rs`). So one TypeScript source calls a native helper where it exists and runs its own body elsewhere. |
 | **Chromium** | 374 `@ntsBoundBy` tags bind lib.dom's declarations to Blink through `nts:dom`. Whether a tag or the compiler's own intrinsic wins depends on whether the overlay file is in the program, and on code order in lowering. |
-| **The event loop** | The only per-target provider choice that is built (`LoopHost`). It is guessed from the link flags (`loop_host()` in `tooling/cli/src/main.rs`). |
+| **The event loop** | The only per-target provider choice that is built: `host:loop`, resolved under the target's profile (`Builtins::event_loop` in `build/src/features/builtins.rs`) to one of `@nts/runtime`'s loop adapters. |
 | **nts's own implementations** | `runtime/ecmascript` has Intl, Temporal, RegExp and a full Date; `runtime/web-platform` has JSON, TextEncoder, streams, fetch and WebSocket, and `runtime/node/url` has `URL`. No program can reach them as builtins. |
 | **`node:*`** | 28 modules are in `runtime/node`, but no resolver exists, so a native program cannot `import "node:fs"`. |
 
@@ -125,6 +125,33 @@ A profile is code in `@nts/config`, one per target:
 | `wasm-standalone` | the compiler, then nts's sources | Intl not provided (D6) |
 | `node-addon` | as `native` | `host:loop` is node's |
 
+**A profile is one per target,** named by its constructor in `@nts/config`
+(`Target.profile`): `target.linux()` is `native`, `target.gtk()` is `gtk`,
+`target.macos()` and `target.ios()` are `macos`, `target.windows()` is
+`windows`, `target.chromium()` is `chromium`, `target.node()` is `node-addon`,
+`target.jvm()` is `jvm` and `target.android()` is `android`. `target.gtk()`
+and `target.linux()` share an id, OS and type surface; they differ only in
+the profile. A bare emission names its profile with `--profile` (default
+`native`).
+
+**The loop is the profile's pin.** `native` runs libuv's loop; `gtk` attaches
+libuv to GLib's main loop and runs that; `windows` attaches it to the thread's
+Win32 message queue; `macos` attaches it to the main `CFRunLoop`. Under
+`macos` the loop `main` runs is libuv's either way, and the attachment is glue
+that lets libuv turn while a program's own `[NSApp run]` or `CFRunLoopRun`
+holds the thread. A program that reaches no Apple framework (it sends no
+message and calls no framework function) cannot start that run loop, so the
+glue is unreachable and is pruned: no `nts_cf_host` and no CoreFoundation in
+its link (`LoopHost::for_program`). Pruning drops unreached glue; it never
+changes the pinned choice. `chromium` and `node-addon` provide no loop of
+nts's: the renderer's or node's runs, so neither builds a standalone program.
+
+**A program that links GLib is built for `target.gtk()`.** GLib in a
+product's link (`-lglib-2.0`, from a pkg-config dependency or a binding's
+`@ntsPackage`) under a profile whose loop is not GLib's is refused (NTS1104),
+naming the packages that brought it: otherwise nothing turns libuv while
+`g_application_run` holds the thread.
+
 Where both the host and nts implement a feature, nts's own is the default, and
 the host's is taken only where a decision says so; each such choice is made
 by the feature's benchmark row and conformance record (decision 3, G2).
@@ -154,8 +181,23 @@ providers: { "es:Intl": { use: "@nts/ecmascript", options: { locales: ["en", "el
 7. **Provider modules join the program** through the frontend's hook for added
    files, and are checked once more. The hook gets a compile-time tripwire.
 
-`nts providers <project> [--sizes]` prints each feature the program reaches,
-the provider chosen and why, and its size.
+**A provider with no record is experimental.** Its manifest claim is the
+whole of its coverage and its `requires` the whole of its closure, and every
+listing says `experimental`. A provider that has records is held to them: a
+stale record rejects it, and it never falls back to experimental. An
+override (decision 6) selects only a recorded provider. No provider has a
+record yet.
+
+**What a build resolves today** is what it consumes: `host:loop`, for every
+native product. Lowering still answers each `es:*` and `web:*` builtin from
+the compiler's table (NTS1100), until stage 4 makes it read the plan; the
+build does not run the reach walk before something consumes it.
+
+`nts providers` prints each provider in the catalogue and what each profile
+chooses for every feature, and why. `nts providers <project>` prints, per
+product and target, its profile, its loop, and each feature the program
+reaches with the provider chosen. Sizes (`--sizes`) come with the first
+source providers.
 
 ### Diagnostics
 
@@ -165,6 +207,7 @@ the provider chosen and why, and its size.
 | NTS1101 | No target will provide the feature (`eval`). | Built. |
 | NTS1102 | An override names a provider that does not apply here, or has no record. | New. |
 | NTS1103 | A warning: a host provider's results follow the host, such as Intl's data on a JS host. | New. |
+| NTS1104 | The product links GLib, and its target's profile runs another loop. The message names the profile, the packages that brought GLib, and the fix: the gtk target. | Built; stops `nts build`. |
 
 NTS1001 stays for real lowering gaps.
 
@@ -192,7 +235,13 @@ per-target check (decision 11). Upstream declarations stay as written.
 - **A record per provider, backend and host,** in `tests/providers/`.
 - **A profile resolves only to a recorded provider.** Any other is
   `experimental`, and says so.
-- **A census step** runs one probe per feature and profile.
+- **A resolution census:** the `provider-resolution-census` gate step
+  compares `nts providers --census` (profile, backend and feature, the
+  provider chosen, why, and its standing, or why none applies) with
+  `tests/providers/resolution-census.tsv`. It catches any change to what a
+  profile chooses.
+- **A probe census** runs one compiled probe per feature and profile. Still
+  to come.
 - **A benchmark row** for each provider of a hot feature.
 
 ## The clock and randomness
@@ -233,7 +282,8 @@ its result are [in the records](../records/notebooks/studies/v8-math-random.md).
 
 ## Where each piece lives
 
-- **The resolver:** `build/src/features/`.
+- **The resolver:** `build/src/features/`; today's catalogue, the loop's
+  resolution and the resolution census in `builtins.rs` there.
 - **The compiler's provider table:** `compiler/core/src/hir/features/compiler.rs`.
   `cargo run -p nts-differential --bin compiler-providers -- --write` publishes
   it as `compiler/core/providers/manifest.json`.
@@ -242,12 +292,14 @@ its result are [in the records](../records/notebooks/studies/v8-math-random.md).
   (`primitive_builtin`, `intrinsic_of`, `console_method`, `math_member` and the
   rest).
 - **Profiles:** `tooling/config/src/profiles.ts`.
-- **Records:** `tests/providers/`.
+- **Records:** `tests/providers/`, beside the resolution census.
 
 ## What it replaces
 
 - the `@ntsBoundBy` overlay and its accidental precedence;
-- `loop_host()`, and the guesses from `--glib` and Objective-C use;
+- `loop_host()` and `--glib` (replaced in stage 3 by `host:loop` and the
+  gtk target); the Objective-C test remains only as pruning of the macOS
+  adapter's unreachable glue;
 - `Target.surface`, and the four ways declarations arrive today;
 - the global `nts_jvm_web_*` declarations;
 - `runtime/node`'s `build.sh` linking and its `@nts/runtime/*` alias;
@@ -260,7 +312,7 @@ its result are [in the records](../records/notebooks/studies/v8-math-random.md).
 |---|---|---|
 | 1 | One diagnostic: NTS1100, fatal on every backend. The study's 51 probes become refusal fixtures, each with a control. `hir::Provider` is renamed `hir::Memory`. | built: NTS1100 and NTS1101, fatal for `nts build`; the rename; all 51 probes under `tests/refusals/builtin-study-*`, each with a control program. A probe whose builtin also meets a lowering gap refuses with the gap's diagnostic until stage 3's classifier tells a missing provider from a lowering gap; a probe the compiler now lowers stays as a guard |
 | 2 | Feature identity, and the compiler's table | built: `SymbolRecord::library` and the global identity marks; the helper slice of `features.rs`; the compiler's provider table, with its members and limits |
-| 3 | Manifests, profiles and the resolver, encoding exactly what exists today. `host:loop` replaces `loop_host()`. `nts providers` and a census step. | open |
+| 3 | Manifests, profiles and the resolver, encoding exactly what exists today. `host:loop` replaces `loop_host()`. `nts providers` and a census step. | built: `@nts/compiler` and `@nts/runtime` as the catalogue, unrecorded providers experimental; a profile per target, with `target.gtk()`; `host:loop` resolved for every native product, NTS1104; `nts providers`; the resolution census step. The probe census is still to come |
 | 4 | One binding table in lowering. `nts:dom` binds by name, and the overlay goes. | open |
 | 5 | The first providers: `AbortController` and the event classes as source; `TextEncoder`, `TextDecoder`, `atob` and `btoa` over `runtime/c`'s SIMD conversions (`host:utf8`, `host:base64`); `JSON.stringify`, which the compiler already generates per type, through the provider table | open |
 | 6 | The clock and randomness (above) | designed |

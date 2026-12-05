@@ -21,8 +21,10 @@ export default defineConfig({
       // and should run wherever that application already does. Built for
       // x86-64-v3, the default, it would stop at load on an older CPU with a
       // sentence saying why -- and, loaded into a host, it would stop the
-      // host.
-      targets: [target.linux({ cpu: "baseline" })],
+      // host. The gtk target, because `@workspace/notifications` links
+      // libnotify and with it GLib: its callbacks return to GLib's loop, and
+      // under the native profile the build refuses the link (NTS1104).
+      targets: [target.gtk({ cpu: "baseline" })],
       entry: "./nts/sdk.ts",
       soname: "libacme.so.0",
       header: "acme.h",
@@ -43,7 +45,7 @@ export default defineConfig({
     // Publish the same source as an archive under the same intended C namespace.
     // The archive applies the prefix now; shared-library emission follows #1005.
     sdkStatic: library.staticNative({
-      targets: [target.linux()],
+      targets: [target.gtk()],
       entry: "./nts/sdk.ts",
       header: "acme.h",
       prefix: "acme",

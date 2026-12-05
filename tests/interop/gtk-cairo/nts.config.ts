@@ -5,8 +5,8 @@ import { defineConfig, app, sources } from "@nts/config";
 
 export default defineConfig({
   products: {
-    cairo: app.linux({ entry: "./src/main.ts", backend: "c" }),
-    "cairo-llvm": app.linux({ entry: "./src/main.ts", backend: "llvm" }),
+    cairo: app.gtk({ entry: "./src/main.ts", backend: "c" }),
+    "cairo-llvm": app.gtk({ entry: "./src/main.ts", backend: "llvm" }),
   },
   native: [sources({ dir: "native" })],
   dependencies: {

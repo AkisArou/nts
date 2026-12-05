@@ -1,10 +1,10 @@
-// A GTK4 executable. `app.linux` is the GTK host by construction, per
-// tooling/config/src/product.ts; GTK itself arrives through pkg-config.
+// A GTK4 executable. `app.gtk` builds for `target.gtk()`, whose profile runs
+// GLib's main loop; GTK itself arrives through pkg-config.
 import { defineConfig, app, sources } from "@nts/config";
 
 export default defineConfig({
   products: {
-    hello: app.linux({ entry: "./src/main.ts", backend: "c" }),
+    hello: app.gtk({ entry: "./src/main.ts", backend: "c" }),
   },
   native: [sources({ dir: "native" })],
   dependencies: {

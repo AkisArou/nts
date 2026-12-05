@@ -4,8 +4,8 @@ import { defineConfig, app } from "@nts/config";
 
 export default defineConfig({
   products: {
-    gettext: app.linux({ entry: "./src/main.ts", backend: "c" }),
-    "gettext-llvm": app.linux({ entry: "./src/main.ts", backend: "llvm" }),
+    gettext: app.gtk({ entry: "./src/main.ts", backend: "c" }),
+    "gettext-llvm": app.gtk({ entry: "./src/main.ts", backend: "llvm" }),
   },
   dependencies: {
     "linux-gnu": { from: "pkg-config", packages: ["glib-2.0"] },

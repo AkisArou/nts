@@ -27,6 +27,7 @@ mod native_paths;
 mod node_dependencies;
 mod objc_bindings;
 mod objc_imports;
+mod providers;
 mod swift;
 mod windows_surface;
 mod xcframework;
@@ -729,6 +730,8 @@ INSPECTING
   modules      the modules the program is made of
   erasure      what the program does with its `any` and `unknown` values
   receivers    every field access, by what its receiver is typed as
+  providers    the builtin providers and what each profile chooses; with a project, what each
+               product's target resolves (--profile <id>, --product <name>, --census)
 
   help         this
   version      version, snapshot schema, and the native frontend
@@ -870,6 +873,7 @@ fn run_command() -> Result<()> {
             frontend(&tsconfig)
         }
         Some("build") => build(&args.collect::<Vec<String>>()),
+        Some("providers") => providers::command(&args.collect::<Vec<String>>()),
         Some("node-deps") => node_dependencies::command(&args.collect::<Vec<String>>()),
         Some("check") => check(&args.collect::<Vec<String>>()),
         // `bind-c`, not `bind`: `bind` is the Java binding generator below, and
@@ -879,7 +883,7 @@ fn run_command() -> Result<()> {
         Some("bind-objc") => bind_objc(&args.collect::<Vec<String>>()),
         Some("bind-gir") => bind_gir(&args.collect::<Vec<String>>()),
         Some("bind-winmd") => bind_winmd(&args.collect::<Vec<String>>()),
-        Some("emit") => multi_emit::command(&args.collect::<Vec<_>>(), Emission::from_flags()),
+        Some("emit") => multi_emit::command(&args.collect::<Vec<_>>(), Emission::from_flags()?),
         Some("emit-c") => {
             let rest: Vec<String> = args.collect();
             // Through `project`, like every other command that builds a
@@ -900,7 +904,7 @@ fn run_command() -> Result<()> {
                 .map(Utf8PathBuf::from);
             let emission = Emission {
                 census: rest.iter().any(|arg| arg == "--memory-census"),
-                ..Emission::from_flags()
+                ..Emission::from_flags()?
             };
             emit_c(&tsconfig, out.as_deref(), emission).map(|_| ())
         }
@@ -935,7 +939,7 @@ fn run_command() -> Result<()> {
                 } else {
                     nts_codegen_common::release::Counting::Off
                 },
-                ..Emission::from_flags()
+                ..Emission::from_flags()?
             };
             if emission.census && out.is_none() {
                 bail!("--memory-census requires --out and --rc");
@@ -968,7 +972,7 @@ fn run_command() -> Result<()> {
                 &project(&rest)?,
                 out.as_deref(),
                 rest.iter().any(|arg| arg == "--text"),
-                Emission::from_flags(),
+                Emission::from_flags()?,
             )
             .map(drop)
         }
@@ -2866,7 +2870,7 @@ fn prepare_as(
         "preparation: backend={} provider={provider:?}",
         backend.name()
     );
-    let emission = Emission::from_flags();
+    let emission = Emission::from_flags()?;
     let entry = selected_roots(emission.shape);
     // **The foreign table, which this did not pass and every emitter does.**
     // `prepare_unverified` copies `options.foreign` into `program.foreign`,
@@ -4408,7 +4412,8 @@ fn build(rest: &[String]) -> Result<()> {
             product: Some((name, product)),
             linking: true,
             allow_partial,
-            host: nts_codegen_c::LoopHost::Libuv,
+            // Each native target resolves its own (`build_c`).
+            host: None,
             abi: native_abi(host_os(), host_arch()),
             llvm: None,
             counting: nts_codegen_common::release::Counting::Off,
@@ -5225,7 +5230,7 @@ fn build_c(
         input,
         Some(out),
         Emission {
-            host: loop_host(needs, target),
+            host: providers::event_loop(target, needs, emission.shape == Shape::Executable)?,
             abi: native_abi(&target.os, target.arch.as_deref().unwrap_or(host_arch())),
             ..emission
         },
@@ -9491,19 +9496,19 @@ struct Emission<'a> {
     linking: bool,
     /// Only a build may opt into shipping the program after diagnosed cuts.
     allow_partial: bool,
-    /// Whether an executable's loop is `GLib`'s rather than its own.
+    /// The event loop the program runs under: `host:loop`, resolved under the
+    /// target's provider profile (`providers::event_loop`). `None` where the
+    /// profile provides no loop of nts's -- Chromium's renderer and a Node
+    /// addon's host run their own -- so no callback is a checkpoint and no
+    /// standalone entry point can be written.
     ///
     /// A GTK program runs `g_application_run` from inside module evaluation,
-    /// and that loop -- not libuv's -- is what turns until it quits. Decided
-    /// from the link rather than declared: a program that links `glib-2.0`
-    /// has `GLib`'s loop available to it, and every GTK program does. Linking it
-    /// and never running it costs one idle `GSource`.
-    ///
-    /// On macOS it is the main `CFRunLoop`, and there the program decides:
-    /// only one that sends Objective-C messages is a Cocoa program that can
-    /// start that loop, so any other keeps libuv's own and links no
-    /// CoreFoundation. See `LoopHost::for_program`.
-    host: nts_codegen_c::LoopHost,
+    /// and that loop -- not libuv's -- is what turns until it quits: the gtk
+    /// target's profile pins `GLib`'s. On macOS the macos profile pins the
+    /// main `CFRunLoop`; a program that reaches no Apple framework cannot
+    /// start it, so its adapter glue is pruned and libuv's own loop runs
+    /// (`LoopHost::for_program`).
+    host: Option<nts_codegen_c::LoopHost>,
     /// The target's C ABI, which decides a `long`'s width and every native
     /// size and offset the backend emits. HIR does not know it.
     abi: nts_core::hir::native::NativeAbi,
@@ -9575,23 +9580,22 @@ impl Emission<'_> {
     }
 
     /// A bare `emit-*`: the flags are all it has to go on.
-    fn from_flags() -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// A `--profile` that names no profile, or one that cannot run here.
+    fn from_flags() -> Result<Self> {
+        Ok(Self {
             shape: Shape::from_flags(),
             product: None,
             linking: false,
             allow_partial: false,
-            host: if std::env::args().any(|arg| arg == "--glib") {
-                nts_codegen_c::LoopHost::Glib
-            } else {
-                nts_codegen_c::LoopHost::Libuv
-            },
+            host: providers::bare_loop()?,
             // No target was named, so the program is for this machine.
             abi: native_abi(host_os(), host_arch()),
             llvm: None,
             counting: nts_codegen_common::release::Counting::Off,
             census: false,
-        }
+        })
     }
 }
 
@@ -10143,24 +10147,6 @@ fn emit_c_opened(
     emit_c_prepared(prepared, &metadata.sources, out, emission, report)
 }
 
-/// The platform loop this target offers a program: `GLib`'s where the link
-/// has it, the main `CFRunLoop` on macOS. Whether the program uses it is the
-/// program's to say (see `Emission::host`).
-fn loop_host(
-    needs: &nts_build::dependencies::Resolution,
-    target: &nts_build::config::Target,
-) -> nts_codegen_c::LoopHost {
-    if needs.libs.iter().any(|flag| flag == "-lglib-2.0") {
-        nts_codegen_c::LoopHost::Glib
-    } else if matches!(target.os.as_str(), "macos" | "ios") {
-        nts_codegen_c::LoopHost::CoreFoundation
-    } else if target.os == "windows" {
-        nts_codegen_c::LoopHost::Win32
-    } else {
-        nts_codegen_c::LoopHost::Libuv
-    }
-}
-
 fn emit_c_prepared(
     prepared: hir::Prepared,
     sources: &[nts_diagnostics::SourceFile],
@@ -10466,7 +10452,13 @@ fn write_c_output(
                  build would evaluate none of it; the decline is reported above"
             );
         }
-        let host = emission.host.for_program(program);
+        let host = emission
+            .host
+            .context(
+                "a standalone program needs an event loop, and this build's profile provides \
+                 none of nts's: its host runs its own (`nts providers` says why)",
+            )?
+            .for_program(program);
         let program_unit = if emission.llvm.is_some() {
             PROGRAM_IR_NAME
         } else {
@@ -10685,7 +10677,7 @@ mod runtime_notice_tests {
         }))
         .unwrap();
         let target = serde_json::from_value(serde_json::json!({
-            "id": "macos", "os": "macos", "backend": "c"
+            "id": "macos", "os": "macos", "backend": "c", "profile": "macos"
         }))
         .unwrap();
         let bundle = package_macos_app("example", &product, &executable, &target, &[]).unwrap();

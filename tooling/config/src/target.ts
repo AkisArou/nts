@@ -32,6 +32,7 @@
 // tsconfig.json says why). So node's types are this module's to name.
 /// <reference types="node" />
 import { fileURLToPath } from "node:url";
+import type { ProfileId } from "./profiles.ts";
 
 /** Backends a target can name. */
 export type Backend = "c" | "llvm" | "jvm";
@@ -124,6 +125,14 @@ export interface Target {
    * Other architectures take their own baseline either way.
    */
   readonly cpu?: "baseline";
+  /**
+   * The provider profile a build for this target resolves its builtins and
+   * host capabilities under (`docs/foundations/builtins.md`, "Profiles"): one
+   * per target, set by its constructor. `target.linux()` and `target.gtk()`
+   * share an id, an OS and a type surface; they differ in the profile, which
+   * pins `host:loop` to libuv for one and to GLib's main loop for the other.
+   */
+  readonly profile: ProfileId;
 }
 
 /** `"17.0"` and `"17"` name one SDK. The id takes the major. */
@@ -180,6 +189,7 @@ export const target = {
     arch: o.arch ?? "aarch64",
     backend: "jvm",
     minimumVersion: String(o.minSdk),
+    profile: "android",
   }),
 
   /** Desktop JVM. `release` is the `javac --release` level, and the default is
@@ -189,6 +199,7 @@ export const target = {
     os: "jvm",
     backend: "jvm",
     minimumVersion: String(o.release ?? 8),
+    profile: "jvm",
   }),
 
   /** iOS. `sdk` is the SDK major; it defaults to the deployment target's. */
@@ -203,6 +214,7 @@ export const target = {
     arch: o.arch ?? "aarch64",
     backend: o.backend ?? NATIVE_DEFAULT,
     minimumVersion: o.minimumVersion,
+    profile: "macos",
   }),
 
   macos: (o: {
@@ -216,6 +228,7 @@ export const target = {
     arch: o.arch ?? "aarch64",
     backend: o.backend ?? NATIVE_DEFAULT,
     minimumVersion: o.minimumVersion,
+    profile: "macos",
   }),
 
   linux: (
@@ -226,7 +239,21 @@ export const target = {
     arch: o.arch ?? "x86_64",
     backend: o.backend ?? NATIVE_DEFAULT,
     ...(o.cpu === undefined ? {} : { cpu: o.cpu }),
+    profile: "native",
   }),
+
+  /**
+   * A Linux program whose loop is GLib's: a GTK or GIO application that runs
+   * `g_application_run` (or any GLib main loop) from module evaluation. The
+   * same machine, id and type surface as `target.linux()`; its profile pins
+   * `host:loop` to GLib, so libuv attaches to GLib's default main context and
+   * a callback returning to it is a checkpoint. A program that links GLib
+   * under any other profile is refused (NTS1104), since nothing would turn
+   * its loop.
+   */
+  gtk: (
+    o: { readonly arch?: Arch; readonly backend?: NativeBackend; readonly cpu?: "baseline" } = {},
+  ): Target => ({ ...target.linux(o), profile: "gtk" }),
 
   /**
    * A program run in Chromium's renderer by the app host
@@ -249,6 +276,7 @@ export const target = {
       runtimeFile("native/libc.d.ts"),
     ],
     native: [runtimeFile("chromium/dom/abi")],
+    profile: "chromium",
   }),
 
   windows: (
@@ -258,6 +286,7 @@ export const target = {
     os: "windows",
     arch: o.arch ?? "x86_64",
     backend: o.backend ?? NATIVE_DEFAULT,
+    profile: "windows",
   }),
 
   /**
@@ -279,5 +308,6 @@ export const target = {
     os: o.os ?? "linux",
     arch: o.arch ?? "x86_64",
     backend: "c",
+    profile: "node-addon",
   }),
 } as const;

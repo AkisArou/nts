@@ -13,7 +13,7 @@ import { defineConfig, app } from "@nts/config";
 
 export default defineConfig({
   products: {
-    gir: app.linux({ entry: "./src/main.ts", backend: "c" }),
+    gir: app.gtk({ entry: "./src/main.ts", backend: "c" }),
   },
   girExtras: {
     "Gio-2.0": { defines: ["G_SETTINGS_ENABLE_BACKEND"], headers: ["gio/gsettingsbackend.h"] },

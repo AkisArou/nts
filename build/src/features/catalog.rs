@@ -234,6 +234,24 @@ impl EligibilityCatalog {
         let mut graph = ProofGraph::default();
         for (candidate_id, candidate) in self.inputs.candidates.iter().enumerate() {
             graph.features.insert(candidate.key.feature.clone());
+            // An unrecorded (experimental) candidate observes no decisions, so
+            // its claim alone grounds it; its closure is its `requires`.
+            if let Some(identity) = self.index.unrecorded.get(&candidate_id) {
+                for dependency in &candidate.claim.requires {
+                    graph.features.insert(dependency.clone());
+                    graph
+                        .dependents
+                        .entry(dependency.clone())
+                        .or_default()
+                        .insert(candidate.key.feature.clone());
+                }
+                graph.proofs.push(Proof {
+                    identity: identity.clone(),
+                    feature: candidate.key.feature.clone(),
+                    unresolved: 0,
+                    mismatch: false,
+                });
+            }
             for (evidence_id, evidence) in candidate.records.iter().enumerate() {
                 let Ok(identity) = &self.index.records[&(candidate_id, evidence_id)] else {
                     continue;

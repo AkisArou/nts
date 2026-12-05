@@ -67,6 +67,10 @@ pub struct Target {
     /// than for x86-64-v3, the default (`compile_flags::X86_64_V3`).
     #[serde(default)]
     pub cpu: Option<String>,
+    /// The provider profile the build resolves this target's builtins and host
+    /// capabilities under (`features::builtin_profiles`), set by each target
+    /// constructor: `target.gtk()` is `target.linux()` with the `gtk` profile.
+    pub profile: String,
 }
 
 /// One artifact a build emits.

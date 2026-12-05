@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -5,8 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    Claim, DecisionObservation, Demand, Digest, FeatureId, ImplementationModule, ProviderKey,
-    ProviderKind, Record, RecordInputs, RecordRejection, Requirements, Selector, Target, Use,
+    Claim, Coverage, DecisionObservation, Demand, Digest, FeatureId, ImplementationModule,
+    ProviderKey, ProviderKind, Record, RecordInputs, RecordRejection, Requirements, Selector,
+    Target, Use,
 };
 
 #[cfg(test)]
@@ -92,6 +94,24 @@ pub enum ChoiceReason {
     Preference { rank: usize },
 }
 
+/// How far a selected provider is proven (`docs/foundations/builtins.md`,
+/// "Testing"): a profile resolves to a recorded provider, and any other is
+/// experimental and says so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum Standing {
+    /// A complete conformance record, revalidated against fresh inputs.
+    Recorded {
+        record: Digest,
+        compiler_inputs: Digest,
+        suite: Digest,
+    },
+    /// The candidate has no record at all. Its manifest claim is the whole of
+    /// its coverage and its `requires` the whole of its closure. A candidate
+    /// that has records is held to them and never falls back to this.
+    Experimental,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Selected {
     pub provider: ProviderKey,
@@ -99,9 +119,7 @@ pub struct Selected {
     pub implementation: ProviderKind,
     pub reason: ChoiceReason,
     pub options: BTreeMap<String, Value>,
-    pub record: Digest,
-    pub compiler_inputs: Digest,
-    pub suite: Digest,
+    pub standing: Standing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -167,10 +185,55 @@ pub enum ResolutionError {
 struct Choice<'a> {
     identity: Digest,
     candidate: &'a Candidate,
-    evidence: &'a Evidence,
+    /// The record that proves this choice; `None` for an unrecorded
+    /// candidate, which is experimental (`Standing::Experimental`).
+    evidence: Option<&'a Evidence>,
     reason: ChoiceReason,
     rank: usize,
     options: &'a BTreeMap<String, Value>,
+}
+
+impl<'a> Choice<'a> {
+    /// The recorded closure, or an unrecorded claim's declared `requires`.
+    fn requirements(&self) -> Cow<'a, Requirements> {
+        match self.evidence {
+            Some(evidence) => Cow::Borrowed(&evidence.record.requirements),
+            None => Cow::Owned(
+                self.candidate
+                    .claim
+                    .requires
+                    .iter()
+                    .map(|feature| (feature.clone(), Demand::default()))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// The recorded coverage. An unrecorded claim has none beyond its own
+    /// `members` and `uses` restrictions.
+    fn coverage(&self) -> Option<&'a Coverage> {
+        self.evidence.map(|evidence| &evidence.record.coverage)
+    }
+
+    fn modules(&self) -> impl Iterator<Item = &'a ImplementationModule> {
+        self.evidence
+            .into_iter()
+            .flat_map(|evidence| &evidence.record.modules)
+    }
+
+    fn decisions(&self) -> &'a [DecisionObservation] {
+        self.evidence
+            .map_or(&[], |evidence| &evidence.record.inputs.decisions)
+    }
+
+    /// The rejection for a demand this choice does not cover.
+    fn uncovered(&self, demand: &Demand) -> RejectionReason {
+        if self.coverage().is_none_or(|proof| proof.covers(demand)) {
+            RejectionReason::ManifestRestriction
+        } else {
+            RejectionReason::Coverage
+        }
+    }
 }
 
 type Choices<'a> = BTreeMap<FeatureId, Choice<'a>>;
@@ -204,7 +267,7 @@ fn package(key: &ProviderKey) -> PackageInstance {
 fn requirements(request: &Request<'_>, chosen: &Choices<'_>) -> Requirements {
     let mut needed = request.uses.clone();
     for choice in chosen.values() {
-        for (feature, demand) in &choice.evidence.record.requirements {
+        for (feature, demand) in choice.requirements().iter() {
             needed.entry(feature.clone()).or_default().join(demand);
         }
     }
@@ -213,15 +276,17 @@ fn requirements(request: &Request<'_>, chosen: &Choices<'_>) -> Requirements {
 
 fn covers(choice: &Choice<'_>, demand: &Demand) -> bool {
     let claim = &choice.candidate.claim;
-    let proof = &choice.evidence.record.coverage;
-    proof.covers(demand)
+    let proof = choice.coverage();
+    proof.is_none_or(|proof| proof.covers(demand))
         && claim.uses.as_ref().is_none_or(|uses| {
             demand.uses.is_subset(uses) && (!demand.open_surface || uses.contains(&Use::Value))
         })
         && claim.members.as_ref().is_none_or(|members| {
             demand.members.is_subset(members)
                 && demand.extracted_members.is_subset(members)
-                && (!demand.open_surface || members == &proof.members)
+                // An open surface needs a recorded complete surface; a claim's
+                // member list alone never proves nothing else is reached.
+                && (!demand.open_surface || proof.is_some_and(|proof| members == &proof.members))
         })
 }
 
@@ -244,7 +309,7 @@ fn same_choice(left: &Choice<'_>, right: &Choice<'_>) -> bool {
 fn same_parent(left: &Choice<'_>, right: &Choice<'_>) -> bool {
     left.candidate.key == right.candidate.key
         && left.options == right.options
-        && left.evidence.record.requirements == right.evidence.record.requirements
+        && left.requirements() == right.requirements()
 }
 
 /// Compare the reached feature choices first. Only identical choices introduce
@@ -277,9 +342,8 @@ fn dominates(left: &Choices<'_>, right: &Choices<'_>, roots: &Requirements) -> b
         frontier = frontier
             .iter()
             .filter_map(|feature| left.get(feature))
-            .flat_map(|choice| choice.evidence.record.requirements.keys())
-            .filter(|feature| !seen.contains(*feature))
-            .cloned()
+            .flat_map(|choice| choice.requirements().into_owned().into_keys())
+            .filter(|feature| !seen.contains(feature))
             .collect();
     }
     false
@@ -379,11 +443,18 @@ impl<'a> Search<'a, '_> {
                 continue;
             }
             for (selector, reason, rank) in selectors {
+                if candidate.records.is_empty() {
+                    match self.unrecorded(candidate_id, selector, &reason, rank) {
+                        Ok(choice) => match self.admissible(&choice, demand) {
+                            Ok(()) => choices.push(choice),
+                            Err(reason) => self.reject(feature, &candidate.key, reason),
+                        },
+                        Err(reason) => self.reject(feature, &candidate.key, reason),
+                    }
+                    continue;
+                }
                 let mut records: Vec<_> = candidate.records.iter().enumerate().collect();
                 records.sort_by(|left, right| left.1.origin.cmp(&right.1.origin));
-                if records.is_empty() {
-                    self.reject(feature, &candidate.key, RejectionReason::MissingRecord);
-                }
                 let mut fresh = vec![];
                 for (evidence_id, _) in records {
                     match self.verified(candidate_id, evidence_id, selector, &reason, rank) {
@@ -398,9 +469,12 @@ impl<'a> Search<'a, '_> {
                         choice.identity != other.identity
                             && choice
                                 .evidence
-                                .record
-                                .validate(&candidate.key, &other.evidence.record.inputs)
-                                .is_ok()
+                                .zip(other.evidence)
+                                .is_some_and(|(mine, other)| {
+                                    mine.record
+                                        .validate(&candidate.key, &other.record.inputs)
+                                        .is_ok()
+                                })
                     }) {
                         self.reject(feature, &candidate.key, RejectionReason::ConflictingRecords);
                         continue;
@@ -505,7 +579,37 @@ impl<'a> Search<'a, '_> {
         Ok(Choice {
             identity,
             candidate,
-            evidence,
+            evidence: Some(evidence),
+            reason: reason.clone(),
+            rank,
+            options: &selector.options,
+        })
+    }
+
+    /// A candidate with no record at all: experimental. Decision 6 admits a
+    /// product's override only with a conformance record, so an override
+    /// never selects one. The guard mask, when there is one, still applies.
+    fn unrecorded(
+        &self,
+        candidate_id: usize,
+        selector: &'a Selector,
+        reason: &ChoiceReason,
+        rank: usize,
+    ) -> Result<Choice<'a>, RejectionReason> {
+        if *reason == ChoiceReason::Override {
+            return Err(RejectionReason::MissingRecord);
+        }
+        let identity = self.index.unrecorded[&candidate_id].clone();
+        if self
+            .allowed
+            .is_some_and(|allowed| !allowed.contains(&identity))
+        {
+            return Err(RejectionReason::MissingCurrentInputs);
+        }
+        Ok(Choice {
+            identity,
+            candidate: &self.request.candidates[candidate_id],
+            evidence: None,
             reason: reason.clone(),
             rank,
             options: &selector.options,
@@ -514,30 +618,26 @@ impl<'a> Search<'a, '_> {
 
     fn admissible(&self, choice: &Choice<'_>, demand: &Demand) -> Result<(), RejectionReason> {
         let candidate = choice.candidate;
-        let record = &choice.evidence.record;
+        let requirements = choice.requirements();
         let missing: BTreeSet<_> = candidate
             .claim
             .requires
             .iter()
-            .filter(|feature| !record.requirements.contains_key(*feature))
+            .filter(|feature| !requirements.contains_key(*feature))
             .cloned()
             .collect();
         if !missing.is_empty() {
             return Err(RejectionReason::IncompleteClosure { missing });
         }
         if !covers(choice, demand) {
-            return Err(if record.coverage.covers(demand) {
-                RejectionReason::ManifestRestriction
-            } else {
-                RejectionReason::Coverage
-            });
+            return Err(choice.uncovered(demand));
         }
-        if let Some(module) = record.modules.iter().find(|module| !module.valid()) {
+        if let Some(module) = choice.modules().find(|module| !module.valid()) {
             return Err(RejectionReason::InvalidModule {
                 module: module.clone(),
             });
         }
-        if let Some(module) = record.modules.iter().find(|module| {
+        if let Some(module) = choice.modules().find(|module| {
             !self.request.packages.contains(&PackageInstance {
                 name: module.package.clone(),
                 instance: module.instance.clone(),
@@ -592,9 +692,8 @@ impl<'a> Search<'a, '_> {
                 frontier = frontier
                     .iter()
                     .filter_map(|feature| best.get(feature))
-                    .flat_map(|choice| choice.evidence.record.requirements.keys())
-                    .filter(|feature| !seen.contains(*feature))
-                    .cloned()
+                    .flat_map(|choice| choice.requirements().into_owned().into_keys())
+                    .filter(|feature| !seen.contains(feature))
                     .collect();
             }
             false
@@ -623,15 +722,7 @@ impl<'a> Search<'a, '_> {
                     })
                     .demand
                     .join(demand);
-                self.reject(
-                    feature,
-                    &choice.candidate.key,
-                    if choice.evidence.record.coverage.covers(demand) {
-                        RejectionReason::ManifestRestriction
-                    } else {
-                        RejectionReason::Coverage
-                    },
-                );
+                self.reject(feature, &choice.candidate.key, choice.uncovered(demand));
                 return;
             }
         }
@@ -692,7 +783,7 @@ impl<'a> Search<'a, '_> {
 
     fn decisions_hold(&mut self, chosen: &Choices<'_>) -> bool {
         for (feature, choice) in chosen {
-            for decision in &choice.evidence.record.inputs.decisions {
+            for decision in choice.decisions() {
                 if let DecisionObservation::Selection { provider, options } = decision
                     && !chosen.get(&provider.feature).is_some_and(|selected| {
                         &selected.candidate.key == provider && selected.options == options
@@ -730,7 +821,7 @@ fn cycle(chosen: &Choices<'_>) -> Option<Vec<FeatureId>> {
         }
         active.push(feature.clone());
         if let Some(choice) = chosen.get(feature) {
-            for dependency in choice.evidence.record.requirements.keys() {
+            for dependency in choice.requirements().keys() {
                 if let Some(path) = walk(dependency, chosen, active, done) {
                     return Some(path);
                 }
@@ -767,6 +858,8 @@ pub(super) struct ResolutionIndex {
     candidates: BTreeMap<FeatureId, Vec<usize>>,
     current: BTreeMap<(ProviderKey, Digest), Vec<usize>>,
     pub(super) records: BTreeMap<(usize, usize), Result<Digest, RecordRejection>>,
+    /// The identity of each candidate that has no record: its key and claim.
+    pub(super) unrecorded: BTreeMap<usize, Digest>,
     work: Cell<ResolutionWork>,
 }
 impl ResolutionIndex {
@@ -830,6 +923,7 @@ impl ResolutionIndex {
             candidates: BTreeMap::new(),
             current: BTreeMap::new(),
             records: BTreeMap::new(),
+            unrecorded: BTreeMap::new(),
             work: Cell::new(ResolutionWork::default()),
         };
         for (position, candidate) in request.candidates.iter().enumerate() {
@@ -839,6 +933,15 @@ impl ResolutionIndex {
                 .entry(candidate.key.feature.clone())
                 .or_default()
                 .push(position);
+            if candidate.records.is_empty() {
+                let identity =
+                    serde_json::to_vec(&("unrecorded-v1", &candidate.key, &candidate.claim))
+                        .map(|bytes| Digest::of_bytes(&bytes))
+                        .map_err(|error| ResolutionError::InvalidInput {
+                            detail: error.to_string(),
+                        })?;
+                index.unrecorded.insert(position, identity);
+            }
             for (evidence, record) in candidate.records.iter().enumerate() {
                 index.records.insert(
                     (position, evidence),
@@ -923,7 +1026,6 @@ fn make_plan(request: &Request<'_>, chosen: &Choices<'_>) -> Plan {
     };
     for (feature, choice) in chosen {
         let key = &choice.candidate.key;
-        let record = &choice.evidence.record;
         match &choice.candidate.claim.kind {
             ProviderKind::Source(path) => {
                 plan.modules.insert(ImplementationModule {
@@ -938,7 +1040,7 @@ fn make_plan(request: &Request<'_>, chosen: &Choices<'_>) -> Plan {
             }
             ProviderKind::Compiler => {}
         }
-        plan.modules.extend(record.modules.iter().cloned());
+        plan.modules.extend(choice.modules().cloned());
         plan.selected.insert(feature.clone(), selected(choice));
     }
     plan
@@ -950,8 +1052,12 @@ fn selected(choice: &Choice<'_>) -> Selected {
         implementation: choice.candidate.claim.kind.clone(),
         reason: choice.reason.clone(),
         options: choice.options.clone(),
-        record: choice.identity.clone(),
-        compiler_inputs: choice.evidence.record.inputs.compiler_inputs.clone(),
-        suite: choice.evidence.record.inputs.suite.clone(),
+        standing: choice
+            .evidence
+            .map_or(Standing::Experimental, |evidence| Standing::Recorded {
+                record: choice.identity.clone(),
+                compiler_inputs: evidence.record.inputs.compiler_inputs.clone(),
+                suite: evidence.record.inputs.suite.clone(),
+            }),
     }
 }

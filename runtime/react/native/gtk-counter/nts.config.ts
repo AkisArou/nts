@@ -3,8 +3,8 @@ import { defineConfig, app } from "../../../../tooling/config/src/index.ts";
 
 export default defineConfig({
   products: {
-    counter: app.linux({ entry: "./src/main.tsx", backend: "c" }),
-    "counter-llvm": app.linux({ entry: "./src/main.tsx", backend: "llvm" }),
+    counter: app.gtk({ entry: "./src/main.tsx", backend: "c" }),
+    "counter-llvm": app.gtk({ entry: "./src/main.tsx", backend: "llvm" }),
   },
   react: {
     compiler: true,

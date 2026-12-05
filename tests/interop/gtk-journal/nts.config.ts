@@ -5,8 +5,8 @@ import { defineConfig, app } from "@nts/config";
 
 export default defineConfig({
   products: {
-    journal: app.linux({ entry: "./src/main.ts", backend: "c" }),
-    "journal-llvm": app.linux({ entry: "./src/main.ts", backend: "llvm" }),
+    journal: app.gtk({ entry: "./src/main.ts", backend: "c" }),
+    "journal-llvm": app.gtk({ entry: "./src/main.ts", backend: "llvm" }),
   },
   dependencies: {
     "linux-gnu": { from: "pkg-config", packages: ["gtk4", "libadwaita-1"] },

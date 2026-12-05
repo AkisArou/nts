@@ -6839,13 +6839,15 @@ fn the_witness_sees_a_header_that_only_a_dependency_claim_names() {
     assert!(output.status.success(), "{stderr}");
 }
 
-/// A program that links `GLib` gets `GLib`'s loop turning libuv's, and one that
-/// does not is left exactly as it was.
+/// A program built for the gtk target gets `GLib`'s loop turning libuv's; the
+/// same program built for the native target is refused by name (NTS1104); and
+/// one that links no `GLib` is left exactly as it was.
 ///
-/// Decided from the link: a GTK program runs `g_application_run` from its own
-/// module code, and without the source libuv never gets a turn while it does.
-/// The arm that makes this a check is the second: the same program without
-/// the dependency claim must not attach anything, and must not turn on the
+/// The target's profile decides, and the link is checked against it: a GTK
+/// program runs `g_application_run` from its own module code, and without the
+/// adapter libuv never gets a turn while it does. The refused arm is what
+/// makes the profile the decision: the link alone no longer chooses the loop.
+/// The last arm must not attach anything, and must not turn on the
 /// checkpoint after callbacks, which would move when promise jobs run for a
 /// program that has no foreign loop at all.
 #[test]
@@ -6857,23 +6859,25 @@ fn a_program_that_links_glib_is_driven_by_glib() {
         skip("node, clang, nm and glib-2.0's pkg-config entry");
         return;
     }
-    let with = |name: &str, dependencies: &str| {
+    let linked =
+        "  dependencies: { \"linux-gnu\": { from: \"pkg-config\", packages: [\"glib-2.0\"] } },\n";
+    let with = |name: &str, constructor: &str, dependencies: &str| {
         let project = fixture(
             name,
             &format!(
-                "import {{ defineConfig, app }} from \"@nts/config\";\nexport default defineConfig({{\n  products: {{ tool: app.cli({{ entry: \"./src/main.ts\", backend: \"c\" }}) }},\n{dependencies}}});\n"
+                "import {{ defineConfig, app }} from \"@nts/config\";\nexport default defineConfig({{\n  products: {{ tool: app.{constructor}({{ entry: \"./src/main.ts\", backend: \"c\" }}) }},\n{dependencies}}});\n"
             ),
         );
-        let run = build(&project, &[]);
+        // The scratch project goes with the run: dropping it deletes the build.
+        (build(&project, &[]), project)
+    };
+    let built = |(run, project): (Run, scratch::StdScratchDir)| {
         assert!(run.ok, "{}{}", run.stdout, run.stderr);
         let out = project.join(".nts/build/tool/linux-gnu-x86_64");
         let main = std::fs::read_to_string(out.join("main.c")).expect("main.c");
         (main, out.join("nts_glib_host.c").exists())
     };
-    let (main, source) = with(
-        "build-glib-driven",
-        "  dependencies: { \"linux-gnu\": { from: \"pkg-config\", packages: [\"glib-2.0\"] } },\n",
-    );
+    let (main, source) = built(with("build-glib-driven", "gtk", linked));
     assert!(
         source,
         "the GLib adapter was not written beside the program"
@@ -6893,7 +6897,18 @@ fn a_program_that_links_glib_is_driven_by_glib() {
         "attached after module evaluation began:\n{main}"
     );
 
-    let (main, source) = with("build-glib-absent", "");
+    let (refused, _) = with("build-glib-native", "cli", linked);
+    assert!(!refused.ok, "GLib under the native profile built");
+    assert!(
+        refused.stderr.contains("NTS1104")
+            && refused.stderr.contains("profile `native`")
+            && refused.stderr.contains("glib-2.0")
+            && refused.stderr.contains("target.gtk()"),
+        "the refusal does not name the code, the profile, the binding and the fix:\n{}",
+        refused.stderr
+    );
+
+    let (main, source) = built(with("build-glib-absent", "cli", ""));
     assert!(!source, "a program that does not link GLib got its adapter");
     assert!(
         !main.contains("glib"),

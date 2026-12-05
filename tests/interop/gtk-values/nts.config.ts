@@ -4,8 +4,8 @@ import { defineConfig, app, sources } from "@nts/config";
 
 export default defineConfig({
   products: {
-    values: app.linux({ entry: "./src/main.ts", backend: "c" }),
-    "values-llvm": app.linux({ entry: "./src/main.ts", backend: "llvm" }),
+    values: app.gtk({ entry: "./src/main.ts", backend: "c" }),
+    "values-llvm": app.gtk({ entry: "./src/main.ts", backend: "llvm" }),
   },
   native: [sources({ dir: "native" })],
   dependencies: {

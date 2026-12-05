@@ -683,13 +683,17 @@ fn fresh_validation_is_scoped_to_each_records_supplier_closure() {
             .all(|evidence| evidence.record.complete())
     );
     let plan = f.resolve().unwrap();
-    assert_eq!(plan.selected[&feature("web:A")].record, source_id);
+    assert!(
+        matches!(&plan.selected[&feature("web:A")].standing, Standing::Recorded { record, .. } if *record == source_id)
+    );
     assert_eq!(plan.selected[&feature("web:B")].provider, source_key);
     // With only alpha reached, the identical A owner/requirements allow the
     // first eligible B preference to choose the other complete proof.
     f.uses.remove(&feature("web:B"));
     let plan = f.resolve().unwrap();
-    assert_eq!(plan.selected[&feature("web:A")].record, compiler_id);
+    assert!(
+        matches!(&plan.selected[&feature("web:A")].standing, Standing::Recorded { record, .. } if *record == compiler_id)
+    );
     assert_eq!(
         plan.selected[&feature("web:B")].provider.package,
         "@nts/compiler"
@@ -806,7 +810,7 @@ fn catalog_identity_binds_all_effective_inputs_and_not_discovery_order() {
 }
 
 #[test]
-fn catalog_does_not_convert_stale_ambiguous_or_unproved_inventory_into_false() {
+fn catalog_does_not_convert_stale_or_ambiguous_inventory_into_false() {
     let mut f = Fixture::new();
     let a = f.add("web:A", "@nts/compiler", &[]);
     assert_eq!(catalog(&f).available(&feature("web:Absent")), None);
@@ -817,7 +821,9 @@ fn catalog_does_not_convert_stale_ambiguous_or_unproved_inventory_into_false() {
     assert_eq!(catalog(&f).available(&feature("web:A")), None);
     f.current[a].inputs = f.record(a).inputs.clone();
     f.candidates[a].records.clear();
-    assert_eq!(catalog(&f).available(&feature("web:A")), None);
+    // A provider with no record is experimental on its claim: available,
+    // where a stale record above is not.
+    assert_eq!(catalog(&f).available(&feature("web:A")), Some(true));
     // Two equally preferred, freshly proved installed instances are ambiguous.
     f.add("web:A", "@nts/compiler", &[]);
     let other = f.add("web:A", "@nts/compiler", &[]);
@@ -1124,4 +1130,80 @@ fn catalog_one_wide_guard_proof_processes_each_observation_edge_once() {
         assert!(work.resolver.candidate_visits <= count * 4 + 6, "{work:?}");
         println!("catalog wide guards={count} actual={work:?}");
     }
+}
+
+#[test]
+fn a_candidate_with_no_record_is_selected_as_experimental_on_its_claim() {
+    let mut f = Fixture::new();
+    f.uses.insert(feature("web:A"), demand(&["alpha"]));
+    let a = f.add("web:A", "@nts/compiler", &[]);
+    f.candidates[a].records.clear();
+    f.candidates[a].claim.members = Some(BTreeSet::from(["alpha".into()]));
+    let plan = f.resolve().unwrap();
+    let selected = &plan.selected[&feature("web:A")];
+    assert_eq!(selected.standing, Standing::Experimental);
+    assert_eq!(selected.reason, ChoiceReason::Preference { rank: 0 });
+    // The claim is its whole coverage: a member it does not list is refused
+    // by the manifest's restriction, not by a record.
+    f.uses.insert(feature("web:A"), demand(&["beta"]));
+    assert_eq!(
+        f.rejected("web:A"),
+        vec![RejectionReason::ManifestRestriction]
+    );
+}
+
+#[test]
+fn an_unrecorded_claim_requires_its_declared_closure() {
+    let mut f = Fixture::new();
+    f.uses.insert(feature("web:A"), Demand::default());
+    let a = f.add("web:A", "@nts/compiler", &[]);
+    f.candidates[a].records.clear();
+    f.candidates[a].claim.requires = BTreeSet::from([feature("host:loop")]);
+    // Nothing provides the requirement, so nothing is selected.
+    let Err(ResolutionError::NoSolution { features, .. }) = f.resolve() else {
+        panic!("an unmet requirement must leave the feature unavailable")
+    };
+    assert!(features.contains_key(&feature("host:loop")));
+    let loop_provider = f.add("host:loop", "@nts/compiler", &[]);
+    f.candidates[loop_provider].records.clear();
+    let plan = f.resolve().unwrap();
+    assert!(plan.selected.contains_key(&feature("host:loop")));
+    assert_eq!(
+        plan.requirements.keys().collect::<Vec<_>>(),
+        [&feature("host:loop"), &feature("web:A")]
+    );
+}
+
+#[test]
+fn a_stale_record_rejects_and_never_falls_back_to_experimental() {
+    let mut f = Fixture::new();
+    f.uses.insert(feature("web:A"), Demand::default());
+    let a = f.add("web:A", "@nts/compiler", &[]);
+    f.record(a).done = false;
+    assert_eq!(
+        f.rejected("web:A"),
+        vec![RejectionReason::Record {
+            reason: RecordRejection::Incomplete
+        }]
+    );
+}
+
+#[test]
+fn an_override_selects_only_a_recorded_provider() {
+    let mut f = Fixture::new();
+    f.uses.insert(feature("web:A"), Demand::default());
+    let a = f.add("web:A", "@nts/source", &[]);
+    f.overrides
+        .insert(feature("web:A"), selector("@nts/source"));
+    let plan = f.resolve().unwrap();
+    assert_eq!(
+        plan.selected[&feature("web:A")].reason,
+        ChoiceReason::Override
+    );
+    assert!(matches!(
+        plan.selected[&feature("web:A")].standing,
+        Standing::Recorded { .. }
+    ));
+    f.candidates[a].records.clear();
+    assert_eq!(f.rejected("web:A"), vec![RejectionReason::MissingRecord]);
 }

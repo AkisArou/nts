@@ -4,8 +4,8 @@ import { defineConfig, app } from "@nts/config";
 
 export default defineConfig({
   products: {
-    gi: app.linux({ entry: "./src/main.ts", backend: "c" }),
-    "gi-llvm": app.linux({ entry: "./src/main.ts", backend: "llvm" }),
+    gi: app.gtk({ entry: "./src/main.ts", backend: "c" }),
+    "gi-llvm": app.gtk({ entry: "./src/main.ts", backend: "llvm" }),
   },
   dependencies: {
     "linux-gnu": { from: "pkg-config", packages: ["gtk4"] },

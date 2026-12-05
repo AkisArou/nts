@@ -60,4 +60,6 @@ function freeze(value: unknown): void {
   }
 }
 freeze(data);
-export const profiles: Readonly<Record<keyof typeof data, ProviderProfile>> = data;
+/** A profile's identity, as a target names it. */
+export type ProfileId = keyof typeof data;
+export const profiles: Readonly<Record<ProfileId, ProviderProfile>> = data;

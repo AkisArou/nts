@@ -112,7 +112,9 @@ impl Metadata {
             provider,
             roots: product_roots(emission.shape, self.entry.as_deref(), self.configured),
             callbacks_checkpoint: matches!(backend, Backend::C | Backend::Llvm)
-                && emission.host.checkpoints_after_callbacks(),
+                && emission
+                    .host
+                    .is_some_and(nts_codegen_c::LoopHost::checkpoints_after_callbacks),
             targets: emission.scalar_targets(),
             provided: provided(backend),
             ..hir::PreparationOptions::new(backend, emission.shape.entry_unwind())

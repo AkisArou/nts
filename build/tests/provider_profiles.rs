@@ -223,3 +223,140 @@ fn the_public_types_reject_conflicting_kinds_and_mutating_policy() {
     );
     let _: BTreeMap<String, Profile> = builtin_profiles().unwrap();
 }
+
+fn platform<'a>(os: &'a str, backend: &'a str) -> nts_build::features::Platform<'a> {
+    nts_build::features::Platform {
+        id: os,
+        backend,
+        os,
+        arch: Some("x86_64"),
+        minimum_version: None,
+    }
+}
+
+fn event_loop(
+    builtins: &nts_build::features::Builtins,
+    profile: &str,
+    os: &str,
+    glib: Option<&[String]>,
+) -> Result<nts_build::features::EventLoop, nts_build::features::LoopError> {
+    let profile = builtins.profile(profile).unwrap();
+    let target = builtins.target(&platform(os, "c"), profile).unwrap();
+    builtins.event_loop(&target, profile, glib)
+}
+
+fn adapter(loop_: &nts_build::features::EventLoop) -> Option<LoopAdapter> {
+    match loop_ {
+        nts_build::features::EventLoop::Runs { adapter, selected } => {
+            assert_eq!(selected.provider.package, "@nts/runtime");
+            assert_eq!(
+                selected.standing,
+                nts_build::features::Standing::Experimental
+            );
+            Some(*adapter)
+        }
+        nts_build::features::EventLoop::Host { .. } => None,
+    }
+}
+
+/// `loop_host()`'s table, which `host:loop` replaced: `GLib` where the link has
+/// it, the main `CFRunLoop` on Apple platforms, the Win32 message loop on
+/// Windows, libuv's own otherwise. Each target constructor's profile resolves
+/// to the same adapter it chose.
+#[test]
+fn each_profile_resolves_the_loop_the_link_guess_chose() {
+    let builtins = nts_build::features::Builtins::load().unwrap();
+    let glib = ["gtk4".to_owned()];
+    for (profile, os, glib, expected) in [
+        ("native", "linux", None, LoopAdapter::Libuv),
+        ("gtk", "linux", Some(&glib[..]), LoopAdapter::Glib),
+        ("gtk", "linux", None, LoopAdapter::Glib),
+        ("macos", "macos", None, LoopAdapter::CoreFoundation),
+        ("macos", "ios", None, LoopAdapter::CoreFoundation),
+        ("windows", "windows", None, LoopAdapter::Win32),
+    ] {
+        let resolved = event_loop(&builtins, profile, os, glib).unwrap();
+        assert_eq!(adapter(&resolved), Some(expected), "{profile} on {os}");
+    }
+    // Hosts that run their own loop provide none of nts's.
+    for profile in ["chromium", "node-addon"] {
+        let resolved = event_loop(&builtins, profile, "linux", None).unwrap();
+        assert_eq!(adapter(&resolved), None, "{profile}");
+    }
+}
+
+#[test]
+fn glib_under_another_loop_is_refused_by_name() {
+    let builtins = nts_build::features::Builtins::load().unwrap();
+    let glib = ["gtk4".to_owned(), "libadwaita-1".to_owned()];
+    for (profile, os) in [("native", "linux"), ("windows", "windows")] {
+        let error = event_loop(&builtins, profile, os, Some(&glib)).unwrap_err();
+        let message = error.to_string();
+        assert!(message.starts_with("NTS1104: "), "{message}");
+        assert!(message.contains("gtk4, libadwaita-1"), "{message}");
+        assert!(message.contains(&format!("`{profile}`")), "{message}");
+        assert!(message.contains("target.gtk()"), "{message}");
+    }
+}
+
+#[test]
+fn the_catalogue_is_todays_two_manifests_and_every_selection_is_experimental() {
+    let builtins = nts_build::features::Builtins::load().unwrap();
+    let packages: std::collections::BTreeSet<&str> = builtins
+        .packages
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect();
+    assert_eq!(
+        packages,
+        std::collections::BTreeSet::from(["@nts/compiler", "@nts/runtime"])
+    );
+    assert!(builtins.candidates.iter().all(|c| c.records.is_empty()));
+    let native = builtins.profile("native").unwrap();
+    let target = builtins.target(&platform("linux", "c"), native).unwrap();
+    // es:Intl has no provider anywhere today.
+    let intl = nts_build::features::FeatureId::parse("es:Intl").unwrap();
+    let uses = BTreeMap::from([(intl.clone(), nts_build::features::Demand::default())]);
+    assert!(builtins.resolve(&target, native, &uses).is_err());
+    // node:* is denied by name on Chromium and the JVM.
+    let fs = nts_build::features::FeatureId::parse("node:fs").unwrap();
+    let uses = BTreeMap::from([(fs.clone(), nts_build::features::Demand::default())]);
+    for (profile, backend) in [("chromium", "c"), ("jvm", "jvm")] {
+        let profile = builtins.profile(profile).unwrap();
+        let target = builtins
+            .target(&platform("linux", backend), profile)
+            .unwrap();
+        let Err(nts_build::features::ResolutionError::NoSolution { features, .. }) =
+            builtins.resolve(&target, profile, &uses)
+        else {
+            panic!("node:fs must be unavailable on {}", profile.id)
+        };
+        assert_eq!(features[&fs].denied.as_ref().unwrap().0, "node:*");
+    }
+}
+
+#[test]
+fn every_profile_has_a_census_platform_and_the_census_is_stable() {
+    let builtins = nts_build::features::Builtins::load().unwrap();
+    for id in builtins.profiles.keys() {
+        assert!(
+            nts_build::features::CENSUS_PLATFORMS
+                .iter()
+                .any(|(name, _, _)| name == id),
+            "{id}"
+        );
+    }
+    assert_eq!(
+        builtins.profiles.len(),
+        nts_build::features::CENSUS_PLATFORMS.len()
+    );
+    let census = builtins.resolution_census().unwrap();
+    assert_eq!(census, builtins.resolution_census().unwrap());
+    assert!(census.starts_with(nts_build::features::CENSUS_HEADER));
+    assert!(census.contains(
+        "native\tlinux\tc\thost:loop\t@nts/runtime\tbinding c:nts_loop\tpin\t{\"adapter\":\"libuv\"}\texperimental\n"
+    ));
+    assert!(census.contains(
+        "gtk\tlinux\tllvm\thost:loop\t@nts/runtime\tbinding c:nts_loop\tpin\t{\"adapter\":\"glib\"}\texperimental\n"
+    ));
+}

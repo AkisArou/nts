@@ -2241,6 +2241,20 @@ c_compiles() {
 }
 step "c-compiles" c_compiles
 step "types" types_check
+# Does every provider profile still choose what the resolution census records?
+# `nts providers --census` prints, per profile, backend and feature, the
+# provider chosen and why, or why none applies (docs/foundations/builtins.md,
+# "Testing"). A changed manifest, profile or resolver rule shows here as a
+# diff, regenerated with the command it prints. The probe census, one compiled
+# probe per feature and profile, is not this step.
+provider_resolution_census() {
+  out=$("${NTS_BIN:-$root/target/release/nts}" providers --census) || return 1
+  printf '%s\n' "$out" | diff -u tests/providers/resolution-census.tsv - || {
+    echo "  the census changed; if that is intended: nts providers --census > tests/providers/resolution-census.tsv"
+    return 1
+  }
+}
+step "provider-resolution-census" provider_resolution_census
 step "jvm-verifies" jvm_verifies
 # Cheap -- filesystem only -- and it answers a question nothing else asks: does
 # `docs/primitives.md` name ratchets that exist. The table is nine claims about

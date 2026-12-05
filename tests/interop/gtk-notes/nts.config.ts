@@ -4,7 +4,7 @@ import { defineConfig, app } from "@nts/config";
 
 export default defineConfig({
   products: {
-    notes: app.linux({ entry: "./src/main.ts", backend: "c" }),
+    notes: app.gtk({ entry: "./src/main.ts", backend: "c" }),
   },
   dependencies: {
     "linux-gnu": { from: "pkg-config", packages: ["gtk4"] },

@@ -368,6 +368,7 @@ mod tests {
             surface: Vec::new(),
             native: Vec::new(),
             cpu: None,
+            profile: "macos".to_owned(),
         };
         let platform = super::platforms(&[target]).remove(0);
         if !super::available(&platform) {

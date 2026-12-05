@@ -11,7 +11,11 @@ mod manifest;
 mod model;
 mod resolve;
 
-pub use builtins::{LoopAdapter, LoopOptions, builtin_profiles, runtime_manifest};
+pub use builtins::{
+    Builtins, CENSUS_HEADER, CENSUS_PLATFORMS, EventLoop, HOST_LOOP, LoopAdapter, LoopError,
+    LoopOptions, Platform, builtin_profiles, choice_reason, describe, kind, runtime_manifest,
+    standing,
+};
 pub use catalog::{CatalogInputs, CatalogWork, EligibilityCatalog};
 pub use manifest::{Claim, FeatureId, Manifest, ProviderKind, Use, parse_manifest};
 pub use model::{
@@ -21,6 +25,6 @@ pub use model::{
 };
 pub use resolve::{
     AmbientTypes, Candidate, ChoiceReason, CurrentInputs, Evidence, PackageInstance, Plan, Profile,
-    Rejection, RejectionReason, Request, ResolutionError, ResolutionWork, Selected, Unavailable,
-    resolve,
+    Rejection, RejectionReason, Request, ResolutionError, ResolutionWork, Selected, Standing,
+    Unavailable, resolve,
 };

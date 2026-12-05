@@ -4,7 +4,7 @@ import { defineConfig, app, sources } from "@nts/config";
 
 export default defineConfig({
   products: {
-    tasks: app.linux({ entry: "./src/main.ts", backend: "c" }),
+    tasks: app.gtk({ entry: "./src/main.ts", backend: "c" }),
   },
   native: [sources({ dir: "native" })],
   dependencies: {

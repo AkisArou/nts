@@ -386,6 +386,7 @@ fn reader_groups() -> BTreeMap<&'static str, BTreeSet<String>> {
     group("hir", &["dump_hir"]);
     group("receivers", &["dump_receivers"]);
     group("deps", &["deps"]);
+    group("product", &["requested_product"]);
     // Project capture and standalone acquisition share one count reader.
     let checkers = include_str!("../src/checkers.rs")
         .split("#[cfg(test)]")
@@ -408,6 +409,22 @@ fn reader_groups() -> BTreeMap<&'static str, BTreeSet<String>> {
     ] {
         consumed.insert(name, flags(arm(&main, name)));
     }
+    // A bare emission's `--profile` is read where it is resolved, and
+    // `nts providers` reads its own.
+    let providers = tokens(
+        include_str!("../src/providers.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap(),
+    );
+    let readers = functions(&providers);
+    let (start, end) = readers["requested_profile"][0];
+    consumed
+        .get_mut("shape")
+        .unwrap()
+        .extend(flags(&providers[start..end]));
+    let (start, end) = readers["command"][0];
+    consumed.insert("providers", flags(&providers[start..end]));
     let source = include_str!("../src/multi_emit.rs");
     let before_tests = source.split("#[cfg(test)]").next().unwrap();
     consumed.insert("emit", flags(&tokens(before_tests)));
@@ -428,6 +445,7 @@ fn declarations_match_the_options_the_legacy_command_readers_consume() {
             "frontend" => &["project", "frontend"],
             "build" => &["project", "build", "roots", "provider"],
             "check" => &["project", "counting", "check"],
+            "providers" => &["project", "product", "providers"],
             "types" | "refusals" | "layouts" | "modules" => &["project"],
             "bind-c" => &["bind-c"],
             "bind-objc" => &["bind-objc"],
