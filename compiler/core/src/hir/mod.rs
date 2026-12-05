@@ -8808,18 +8808,27 @@ fn prepare_lowered(
         .map(bounds::answer_erased_reads)
         .sum();
 
+    // A table key read and then written looks the key up once, where the
+    // backend's tables answer an entry (`entries::share`). After simplification,
+    // which leaves the reads and writes the program keeps; before escape and
+    // counting, which have to see the calls that replace them.
+    entries::share(&mut program, options.table_entries());
+
+    // Decide each native table's column layouts from its closed writer set.
+    // The raw producers have to be visible to optional erasure and ownership.
+    if matches!(
+        options.backend,
+        backend::Backend::C | backend::Backend::Llvm
+    ) {
+        tables::select_native_layouts(&mut program);
+    }
+
     // A scalar survives erasure only when optimization could not recover its
     // concrete representation. Materialize its owned payload now, as ordinary
     // calls visible to escape analysis and reference counting. Erase itself
     // remains a free repackaging operation.
     possibly_undefined::lower_erasures(&mut program);
     boxing::materialize(&mut program);
-
-    // A table key read and then written looks the key up once, where the
-    // backend's tables answer an entry (`entries::share`). After simplification,
-    // which leaves the reads and writes the program keeps; before escape and
-    // counting, which have to see the calls that replace them.
-    entries::share(&mut program, options.table_entries());
 
     // A string a call builds only for its caller to append is built in the
     // caller's string instead, under counting (`destinations`). Before escape

@@ -12,6 +12,7 @@
  * gives back. Under NoGC nothing is released and those checks measure nothing.
  */
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -103,7 +104,108 @@ static void order_of(const NtsMap *map, char *out, size_t cap) {
   }
 }
 
+static void raw_numbers(void) {
+  size_t before = nts_live_bytes();
+  uint64_t live = nts_live_count();
+  NtsMap *map = nts_map_new_f64(NTS_KEY_STRING);
+  NtsValue first = str("first");
+  NtsValue second = str("second");
+  NtsValue last = str("last");
+  uint64_t entry = nts_map_entry(map, first, NTS_KEY_STRING);
+  check("empty raw entry is undefined",
+        !nts_map_entry_get_f64(map, entry, first, NTS_KEY_STRING).defined);
+  nts_map_entry_set_f64(map, entry, first, NAN, NTS_KEY_STRING);
+  NtsOptionalF64 nan = nts_map_get_f64(map, first, NTS_KEY_STRING);
+  check("the number column distinguishes stored NaN from absence",
+        nan.defined && isnan(nan.payload) &&
+            !nts_map_get_f64(map, last, NTS_KEY_STRING).defined);
+  entry = nts_map_entry(map, first, NTS_KEY_STRING);
+  nts_map_entry_set_f64(map, entry, first, -0.0, NTS_KEY_STRING);
+  NtsOptionalF64 zero =
+      nts_map_entry_get_f64(map, entry, first, NTS_KEY_STRING);
+  check("overwriting a number preserves negative zero",
+        zero.defined && zero.payload == 0 && signbit(zero.payload));
+
+  nts_map_set_f64(map, second, 17.0, NTS_KEY_STRING);
+  int32_t cursor = nts_map_next(map, 1);
+  nts_map_delete(map, first, NTS_KEY_STRING);
+  uint32_t capacity = map->capacity;
+  for (unsigned i = 0; i < 34; i++) {
+    char key[24];
+    snprintf(key, sizeof key, "key%u", i);
+    nts_map_set_f64(map, str(key), i, NTS_KEY_STRING);
+  }
+  check("growth preserves a live cursor past a hole and its raw value",
+        map->capacity > capacity && cursor == 1 &&
+            nts_map_next(map, cursor + 1) == 2 &&
+            nts_map_value_at_f64(map, cursor) == 17.0);
+  check("only key storage and a raw double lie before the index",
+        (const char *)map->index - (const char *)map->number_values ==
+            (ptrdiff_t)(map->capacity * sizeof(double)));
+  check("raw values never enter the erased ownership walk",
+        (map->holds & NTS_MAP_HOLDS_VALUES) == 0);
+  nts_map_delete(map, str("key0"), NTS_KEY_STRING);
+  check("deleting the next entry leaves its cursor position unused",
+        nts_map_next(map, cursor + 1) == 3);
+  nts_map_clear(map);
+  nts_map_set_f64(map, last, 19, NTS_KEY_STRING);
+  int32_t rest = nts_map_next(map, cursor + 1);
+  check("a live cursor reaches new entries after clear",
+        rest >= 0 && nts_map_value_at_f64(map, rest) == 19.0 &&
+            nts_map_next(map, rest + 1) < 0);
+  nts_release(&map->header);
+  drop_temporaries();
+  check("raw map and keys leave no live allocations",
+        nts_live_count() == live && nts_live_bytes() == before);
+}
+
+static void raw_number_copies(void) {
+  size_t before = nts_live_bytes();
+  uint64_t live = nts_live_count();
+  NtsValue fraction = str("fraction");
+  NtsValue zero = str("zero");
+  NtsValue nan = str("nan");
+  NtsMap *raw = nts_map_new_f64(NTS_KEY_STRING);
+  nts_map_set_f64(raw, fraction, 1.5, NTS_KEY_STRING);
+  nts_map_set_f64(raw, zero, -0.0, NTS_KEY_STRING);
+  nts_map_set_f64(raw, nan, NAN, NTS_KEY_STRING);
+
+  NtsMap *extended = nts_map_new(NTS_KEY_STRING);
+  put(extended, fraction, str("old value"));
+  NtsMap *copy = nts_map_copy(raw);
+  check("extending returns the target",
+        nts_map_extend(extended, raw) == extended);
+  NtsMap *outputs[] = {copy, extended};
+  for (size_t i = 0; i < sizeof outputs / sizeof outputs[0]; i++) {
+    NtsMap *output = outputs[i];
+    check("copy and extend use a tagged column",
+          output->value_layout == NTS_MAP_TAGGED_VALUES);
+    NtsValue a = nts_map_get(output, fraction, NTS_KEY_STRING);
+    NtsValue b = nts_map_get(output, zero, NTS_KEY_STRING);
+    NtsValue c = nts_map_get(output, nan, NTS_KEY_STRING);
+    check("copy and extend preserve the fraction, signed zero and NaN",
+          nts_value_tag(a) == NTS_TAG_NUMBER && nts_value_number(a) == 1.5 &&
+              nts_value_tag(b) == NTS_TAG_NUMBER && nts_value_number(b) == 0 &&
+              signbit(nts_value_number(b)) &&
+              nts_value_tag(c) == NTS_TAG_NUMBER && isnan(nts_value_number(c)));
+    nts_value_release(a);
+    nts_value_release(b);
+    nts_value_release(c);
+    char order[32];
+    order_of(output, order, sizeof order);
+    check("copy and extend preserve insertion order",
+          strcmp(order, "fraction,zero,nan") == 0);
+    nts_release(&output->header);
+  }
+  nts_release(&raw->header);
+  drop_temporaries();
+  check("raw copy and extend leave no live allocations",
+        nts_live_count() == live && nts_live_bytes() == before);
+}
+
 int main(void) {
+  raw_numbers();
+  raw_number_copies();
   size_t base = nts_live_bytes();
 
   /* --- order survives deletion and reinsertion -------------------------

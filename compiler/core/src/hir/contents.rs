@@ -72,8 +72,11 @@ pub(super) fn elide(program: &mut Program, before_counting: &[usize]) -> Report 
         for block in &function.blocks {
             for &id in &block.ops {
                 if matches!(&function.value(id).kind,
-                    OpKind::Call { callee: Callee::External(name), .. }
-                        if matches!(name.as_str(), "nts_map_get" | "nts_map_value_at" | super::entries::ENTRY_GET))
+                OpKind::Call { callee: Callee::External(name), .. }
+                    if matches!(super::tables::column_use(name), Some(super::tables::ColumnUse {
+                        column: CollectionSlot::Value,
+                        access: super::tables::ColumnAccess::Read { .. },
+                    })))
                 {
                     report.reads.push(Read {
                         function: function.name.clone(),

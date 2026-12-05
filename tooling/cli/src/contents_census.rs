@@ -37,13 +37,15 @@ fn report(prepared: &hir::Prepared, preparation: &str) -> Value {
                 OpKind::Call {
                     callee: Callee::External(name),
                     ..
-                } if matches!(
-                    name.as_str(),
-                    "nts_map_new" | "nts_set_new" | "nts_table_new" | "nts_map_copy"
-                ) =>
-                {
-                    Some((id, name))
-                }
+                } => match name.as_str() {
+                    // The census reports the logical allocation and the
+                    // writer proof, independent of its selected value column.
+                    "nts_map_new_f64" => Some((id, "nts_map_new")),
+                    "nts_map_new" | "nts_set_new" | "nts_table_new" | "nts_map_copy" => {
+                        Some((id, name.as_str()))
+                    }
+                    _ => None,
+                },
                 _ => None,
             })
             .collect();

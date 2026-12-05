@@ -1317,6 +1317,20 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_map_entry_get_f64",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 64,
+                signed: false,
+            }),
+            None,
+            Some(super::tables::KIND_TYPE),
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_map_entry_set",
         Some(&[
             None,
@@ -1331,9 +1345,30 @@ static SIGNATURES: &[Declared] = &[
         None,
         Raising::NoRaise,
     ),
+    (
+        "nts_map_entry_set_f64",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 64,
+                signed: false,
+            }),
+            None,
+            Some(HirType::NUMBER),
+            Some(super::tables::KIND_TYPE),
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
     ("nts_map_extend", None, None, Raising::NoRaise),
     (
         "nts_map_get",
+        Some(&[None, None, Some(super::tables::KIND_TYPE)]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_map_get_f64",
         Some(&[None, None, Some(super::tables::KIND_TYPE)]),
         None,
         Raising::NoRaise,
@@ -1365,6 +1400,12 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_map_new_f64",
+        Some(&[Some(HirType::Float { bits: 64 })]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_map_next",
         Some(&[
             None,
@@ -1385,6 +1426,17 @@ static SIGNATURES: &[Declared] = &[
         None,
         Raising::NoRaise,
     ),
+    (
+        "nts_map_set_f64",
+        Some(&[
+            None,
+            None,
+            Some(HirType::NUMBER),
+            Some(super::tables::KIND_TYPE),
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
     ("nts_map_size", None, None, Raising::NoRaise),
     (
         "nts_map_value_at",
@@ -1396,6 +1448,18 @@ static SIGNATURES: &[Declared] = &[
             }),
         ]),
         None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_map_value_at_f64",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 32,
+                signed: true,
+            }),
+        ]),
+        Some(HirType::NUMBER),
         Raising::NoRaise,
     ),
     ("nts_map_values_into", None, None, Raising::NoRaise),
@@ -3365,6 +3429,7 @@ pub const READS_ONLY: &[&str] = &[
     "nts_view_length",
     "nts_map_has",
     "nts_map_next",
+    "nts_map_value_at_f64",
     "nts_str_char_code_at_fn",
     "nts_str_char_code_at_int_fn",
     "nts_str_code_point_at",
@@ -3478,6 +3543,8 @@ pub fn stores_nothing(name: &str) -> bool {
     matches!(memory_effect(name), Some(MemoryEffect::ScalarRead))
         || reads_only(name)
         || CONSUMES_STRING.contains(&name)
+        // Raw readers return an optional number without retaining a value.
+        || matches!(name, super::tables::GET_F64 | super::tables::ENTRY_GET_F64)
         || RETAINS_ONLY_ITS_RESULT.contains(&name)
         || READS_A_SHAPE.contains(&name)
         || READS_A_SETTLEMENT.contains(&name)
@@ -3557,7 +3624,9 @@ pub const WRITES_ONLY_ITS_TABLE: &[&str] = &[
     "nts_map_clear",
     "nts_map_delete",
     "nts_map_entry_set",
+    "nts_map_entry_set_f64",
     "nts_map_set",
+    "nts_map_set_f64",
     "nts_set_add",
 ];
 

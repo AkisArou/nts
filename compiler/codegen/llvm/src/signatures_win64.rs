@@ -1729,6 +1729,18 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_map_entry_get_f64",
+        returns: "void",
+        params: &[
+            "ptr dead_on_unwind writable sret([16 x i8]) align 8",
+            "ptr",
+            "i64",
+            "ptr align 8 dead_on_return",
+            "i32",
+        ],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_map_entry_set",
         returns: "ptr",
         params: &[
@@ -1738,6 +1750,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
             "ptr align 8 dead_on_return",
             "i32",
         ],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_map_entry_set_f64",
+        returns: "ptr",
+        params: &["ptr", "i64", "ptr align 8 dead_on_return", "double", "i32"],
         attributes: &[],
     },
     Signature {
@@ -1751,6 +1769,17 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         returns: "void",
         params: &[
             "ptr dead_on_unwind writable sret({ i32, i64 }) align 8",
+            "ptr",
+            "ptr align 8 dead_on_return",
+            "i32",
+        ],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_map_get_f64",
+        returns: "void",
+        params: &[
+            "ptr dead_on_unwind writable sret([16 x i8]) align 8",
             "ptr",
             "ptr align 8 dead_on_return",
             "i32",
@@ -1792,6 +1821,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_map_new_f64",
+        returns: "noalias nonnull ptr",
+        params: &["double"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_map_next",
         returns: "i32",
         params: &["ptr", "i32"],
@@ -1809,6 +1844,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_map_set_f64",
+        returns: "ptr",
+        params: &["ptr", "ptr align 8 dead_on_return", "double", "i32"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_map_value_at",
         returns: "void",
         params: &[
@@ -1817,6 +1858,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
             "i32",
         ],
         attributes: &[],
+    },
+    Signature {
+        name: "nts_map_value_at_f64",
+        returns: "double",
+        params: &["ptr", "i32"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {
         name: "nts_map_values_into",
