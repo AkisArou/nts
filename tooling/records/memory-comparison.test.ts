@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import {readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {fileInput} from '../gate/reader-inputs/main.ts';
-import {causeOf,causesTable,locate,mechanism,parseArguments,validateComparison,type Observation} from './memory-comparison.ts';
+import {causeOf,causesTable,detailClass,locate,mechanism,obligationsTable,parseArguments,validateComparison,type Observation} from './memory-comparison.ts';
 
 // The compiler's own wire fixture: one difference of each agreement kind and
 // every edge and root kind, checked by `comparison::wire`'s contract test.
@@ -56,4 +56,18 @@ test('arguments name the output and narrow corpora and projects',()=>{
  assert.deepEqual(parseArguments(['--out','x','--jobs','3','--corpus','memory,benchmarks','objects']),{out:'x',jobs:3,corpora:['memory','benchmarks'],only:['objects']});
  assert.throws(()=>parseArguments([]),/usage/);
  assert.throws(()=>parseArguments(['--out','x','--corpus','refusals']),/unknown corpus/);
+});
+
+test('obligations are counted once per context by kind and detail class',()=>{
+ assert.equal(detailClass('root:%3: unsealed call outcome: Closure { slot: 2 }'),'unsealed call outcome: Closure');
+ assert.equal(detailClass('root:%3: unsealed body outcome: Box#get v@raises'),'unsealed body outcome (raises)');
+ assert.equal(detailClass('nts_presence_set at aLiteralWith:entry:%7'),'nts_presence_set');
+ assert.equal(detailClass('no activation holds both a:entry and b:entry/c:%4'),'no activation holds both');
+ assert.equal(detailClass('work:entry/render:%3:%9'),'');
+ assert.equal(detailClass(null),'');
+ const observation=validateComparison(contract(),RC);
+ const table=obligationsTable(locate('memory','a',RC,observation).rows).trimEnd().split('\n');
+ assert.equal(table[0],'today\tobligation\tdetail\tcontexts\tprimary\tsites');
+ assert.ok(table.includes('frame\trepeated_instances\t\t1\t1\t1'),table.join('\n'));
+ assert.ok(table.includes('frame\tstorage_bound_unproved\t\t1\t0\t1'),table.join('\n'));
 });

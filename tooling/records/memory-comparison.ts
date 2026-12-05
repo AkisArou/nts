@@ -19,6 +19,9 @@
 //                          proofs it rests on
 //   causes.tsv             the differences grouped by cause, with counts by
 //                          corpus and preparation and an example site
+//   obligations.tsv        every obligation the differing contexts carry, by
+//                          today's homes, kind and detail class: the proofs
+//                          each stage-2 heap home still lacks
 //   summary.json           the compiler, its digest and the totals
 // A malformed projection is an instrument failure; it stops the run.
 import assert from 'node:assert/strict';
@@ -195,6 +198,41 @@ export function causesTable(rows:readonly Located[]):string{
  }));
 }
 
+/** What an obligation's detail says, with its sites, contexts and callees
+ * taken out: the opaque helper or operation, the unsealed outcome's kind. */
+export function detailClass(detail:string|null):string{
+ if(detail===null)return '';
+ const text=detail.replace(/^.*?:%\d+: /,'');
+ let match:RegExpMatchArray|null;
+ if(text.startsWith('no activation holds both '))return 'no activation holds both';
+ if((match=text.match(/^unsealed call outcome: (\w+)/)))return `unsealed call outcome: ${match[1]}`;
+ if((match=text.match(/^unsealed body outcome: .*?(@raises)?$/)))return `unsealed body outcome${match[1]?' (raises)':''}`;
+ if((match=text.match(/^(.*?) at \S+$/)))return match[1]!;
+ // A context key alone (an outliving or returned bound) is its frame's name.
+ if(/^[^ ]+:(?:entry|merged)\b/.test(text))return '';
+ return text.replace(/"[^"]*"/g,'"…"').replace(/%\d+/g,'%N');
+}
+
+/** Every obligation of every difference, by today's homes, kind and the
+ * class of its detail: each is a proof the stage-2 home still lacks. */
+export function obligationsTable(rows:readonly Located[]):string{
+ const groups=new Map<string,{contexts:number;primary:number;sites:Set<string>}>();
+ for(const row of rows){
+  const today=[...new Set(row.today.map(variant=>variant.home))].sort().join('+')||'none';
+  const kinds=new Set<string>();
+  for(const obligation of row.witness.obligations){
+   const key=[today,obligation.kind,detailClass(obligation.detail)].join('\t');
+   if(kinds.has(key))continue;kinds.add(key);
+   const group=groups.get(key)??{contexts:0,primary:0,sites:new Set()};
+   group.contexts++;group.sites.add(JSON.stringify([row.corpus,row.project,row.id]));
+   if(row.reason&&row.reason.kind===obligation.kind&&detailClass(row.reason.detail)===detailClass(obligation.detail))group.primary++;
+   groups.set(key,group);
+  }
+ }
+ const ordered=[...groups].sort(([a,x],[b,y])=>y.contexts-x.contexts||a.localeCompare(b,'en'));
+ return tsv(['today','obligation','detail','contexts','primary','sites'],ordered.map(([key,group])=>[...key.split('\t'),group.contexts,group.primary,group.sites.size]));
+}
+
 /** The proofs one difference rests on, from its own preparation's table. */
 function closure(proofs:readonly Proof[],named:readonly number[]):Proof[]{
  const byId=new Map(proofs.map(proof=>[proof.id,proof])),seen=new Set<number>(),pending=[...named];
@@ -264,6 +302,7 @@ export function writeReport(out:string,binary:string,configurations:readonly Con
   'configurations.tsv':tsv(header,configurations.map(row=>header.map(name=>row[name]))),
   'differences.jsonl.gz':gzipSync(rows.map(row=>JSON.stringify(row)).join('\n')+(rows.length?'\n':'')),
   'causes.tsv':causesTable(rows),
+  'obligations.tsv':obligationsTable(rows),
  };
  const pin=provenanceOf(binary);
  const summary={
