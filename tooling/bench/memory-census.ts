@@ -212,7 +212,7 @@ int main(int argc, char **argv) {
   return 0;
 }
 `);
-    const runtime = ["nts_runtime.c", "nts_unicode.c", "nts_json.c"]
+    const runtime = ["nts_runtime.c", "nts_unicode.c", "nts_normalize.c", "nts_json.c"]
       .map(file => join(directory, file)).filter(existsSync);
     const executable = join(directory, "census");
     const [cc, ...prefix] = (env.NTS_LLVM_CC ?? env.CC ?? "clang").trim().split(/\s+/);

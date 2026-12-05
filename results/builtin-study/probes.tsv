@@ -17,7 +17,7 @@ builtin-study-es-json-stringify	control	subject	lowers
 builtin-study-es-localecompare	control	subject	refuses	NTS1001
 builtin-study-es-math-misc	control	subject	refuses	NTS1100
 builtin-study-es-math-random	control	subject	refuses	NTS1100
-builtin-study-es-normalize	control	subject	refuses	NTS1001
+builtin-study-es-normalize	control	subject	lowers	
 builtin-study-es-object-keys	control	subject	refuses	NTS1001
 builtin-study-es-proxy	control	subject	refuses	NTS1001
 builtin-study-es-reflect	control	subject	refuses	NTS1001

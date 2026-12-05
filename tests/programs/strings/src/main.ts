@@ -286,9 +286,10 @@ export function surrogates(n: number): number {
 }
 
 // Case conversion, which is a table rather than an algorithm. The tables are
-// quickjs-ng's -- see `runtime/c/quickjs` -- and node is the oracle for all of
-// it, which matters more here than usual: case mapping is a specification with
-// thousands of entries and no amount of reading the code checks it.
+// generated from the pinned UCD -- see `compiler/unicode` -- and node is the
+// oracle for all of it, which matters more here than usual: case mapping is a
+// specification with thousands of entries and no amount of reading the code
+// checks it.
 //
 // The interesting cases are the ones where it is not a per-character mapping.
 export function caseAscii(n: number): string {

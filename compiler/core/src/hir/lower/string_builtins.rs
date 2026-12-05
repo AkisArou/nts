@@ -718,6 +718,10 @@ impl FuncBuilder<'_> {
             return self.lower_string_split(id, receiver, arguments);
         }
 
+        if name == "normalize" {
+            return self.lower_string_normalize(id, receiver, arguments);
+        }
+
         // `s.concat()` concatenates nothing: `s` itself, which is immutable.
         if name == "concat" && arguments.is_empty() {
             return Ok(receiver);
@@ -746,7 +750,7 @@ impl FuncBuilder<'_> {
             "toWellFormed" => ("nts_str_to_well_formed", 0, string.clone()),
 
             // Case conversion, which is a table rather than an algorithm -- see
-            // `runtime/c/quickjs`. The locale forms are deliberately *not*
+            // `compiler/unicode`. The locale forms are deliberately *not*
             // aliased onto these: `toLocaleUpperCase` of `i` in Turkish is
             // `\u0130` and not `I`, so answering it with the
             // locale-independent mapping would be wrong rather than

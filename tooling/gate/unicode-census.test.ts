@@ -94,7 +94,9 @@ function run(command: string, args: string[], cwd: string, what: string): string
   return `${ran.stdout}`.trim();
 }
 
-test("case conversion agrees with node over every code point", () => {
+/** The probe's printed digest, compiled by nts to C with every support file
+ * the emitter wrote, then run. */
+function compiledDigest(probe: string, what: string): string {
   assert.ok(existsSync(bin), `build nts or set NTS_BIN before running this test: ${bin}`);
   const dir = mkdtempSync(join(tmpdir(), "nts-unicode-census-"));
   try {
@@ -110,20 +112,75 @@ test("case conversion agrees with node over every code point", () => {
       },
       include: ["src"],
     }));
-    writeFileSync(join(dir, "src/main.ts"), PROBE);
+    writeFileSync(join(dir, "src/main.ts"), probe);
     const out = join(dir, "out");
-    run(bin, ["emit-c", join(dir, "tsconfig.json"), "--out", out, "--rc", "--main"], dir, "nts emit-c (census probe)");
+    run(bin, ["emit-c", join(dir, "tsconfig.json"), "--out", out, "--rc", "--main"], dir, `nts emit-c (${what})`);
     // Every .c the emitter wrote, not a fixed list (the same rule
     // tooling/memory/run.sh states), so a new support file cannot be
     // silently left off the link.
     const sources = readdirSync(out).filter((name) => name.endsWith(".c")).sort()
       .map((name) => join(out, name));
-    run("clang", ["-std=c11", "-O2", "-DNTS_PROVIDER_RC", `-I${out}`, ...sources, "-luv", "-lm", "-o", join(out, "run")], dir, "clang (census probe)");
-    const got = run(join(out, "run"), [], dir, "census probe");
-    assert.equal(got, nodeDigest(),
-      "compiled case conversion differs from node somewhere in 0..0x10FFFF; " +
-      "the model in compiler/unicode and node's tables have drifted (D2)");
+    run("clang", ["-std=c11", "-O2", "-DNTS_PROVIDER_RC", `-I${out}`, ...sources, "-luv", "-lm", "-o", join(out, "run")], dir, `clang (${what})`);
+    return run(join(out, "run"), [], dir, what);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+test("case conversion agrees with node over every code point", () => {
+  assert.equal(compiledDigest(PROBE, "census probe"), nodeDigest(),
+    "compiled case conversion differs from node somewhere in 0..0x10FFFF; " +
+    "the model in compiler/unicode and node's tables have drifted (D2)");
+});
+
+// Normalization's census, one text for both sides: node runs the same
+// TypeScript the compiler compiles. Each form is digested on its own, over
+// every code point in runs of 64 (a starter followed by the marks that
+// follow it in the code charts, so composition and reordering happen as
+// they do in text) and framed between a base letter and two marks of
+// different classes, which composes, reorders or blocks against each code
+// point in turn.
+const NORMALIZATION_PROBE = `
+function digest(s: string, h: number): number {
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return Math.imul(h ^ s.length, 0x01000193);
+}
+
+const forms = ["NFC", "NFD", "NFKC", "NFKD"];
+const out: string[] = [];
+for (let f = 0; f < 4; f++) {
+  const form = forms[f]!;
+  let h = 0x811c9dc5 | 0;
+  for (let start = 0; start < 0x110000; start += 64) {
+    let s = "";
+    for (let cp = start; cp < start + 64; cp++) s += String.fromCodePoint(cp);
+    h = digest(s.normalize(form), h);
+  }
+  for (let start = 0; start < 0x110000; start += 256) {
+    let s = "";
+    for (let cp = start; cp < start + 256; cp++) {
+      s += "a" + String.fromCodePoint(cp) + "\u0301\u0323 ";
+    }
+    h = digest(s.normalize(form), h);
+  }
+  out.push(form + " " + (h >>> 0).toString(16));
+}
+console.log(out.join(" "));
+`;
+
+test("normalization agrees with node over every code point in every form", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nts-normalization-census-"));
+  let expected: string;
+  try {
+    writeFileSync(join(dir, "probe.ts"), NORMALIZATION_PROBE);
+    expected = run(process.execPath, [join(dir, "probe.ts")], dir, "node (normalization census)");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  assert.equal(compiledDigest(NORMALIZATION_PROBE, "normalization census"), expected,
+    "compiled normalization differs from node somewhere in 0..0x10FFFF; " +
+    "the model in compiler/unicode and node's tables have drifted (D2)");
 });

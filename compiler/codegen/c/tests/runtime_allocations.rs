@@ -216,8 +216,6 @@ const FILES: &[(&str, usize, &str)] = &[
         25,
         "platform host accounting belongs to #1301",
     ),
-    ("quickjs/cutils.h", 5, "upstream code kept as written"),
-    ("quickjs/libunicode.c", 1, "upstream code kept as written"),
 ];
 
 #[derive(Clone, Copy)]

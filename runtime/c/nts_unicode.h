@@ -1,16 +1,25 @@
-/* Unicode case conversion, which is a table rather than an algorithm.
+/* Unicode case conversion and normalization, which are tables rather than
+ * algorithms.
  *
- * Declared apart from `nts_runtime.h` because the implementation is apart:
- * `nts_unicode.c` reads the generated `nts_unicode_tables.h` (the compiler's
- * UCD 17.0 model, printed at emission), and both are emitted only for a
- * program that calls one of these. Linking them unconditionally takes
+ * Declared apart from `nts_runtime.h` because the implementations are apart:
+ * `nts_unicode.c` reads the generated `nts_unicode_tables.h` and
+ * `nts_normalize.c` the generated `nts_normalize_tables.h` (the compiler's UCD
+ * 17.0 model, printed at emission), and each is emitted only for a program
+ * that calls one of its functions. Linking them unconditionally takes
  * `examples/hello` from 81 KB to 162 KB, which is a doubling to carry tables
  * the program never reads.
  *
- * `toLowerCase` and `toUpperCase` are the whole surface for now. The locale
- * forms are deliberately absent rather than aliased: `toLocaleLowerCase` in
- * Turkish is a different answer for `I`, and answering it with the
- * locale-independent mapping would be wrong rather than approximate. */
+ * Case conversion is `toLowerCase` and `toUpperCase`. The locale forms are
+ * deliberately absent rather than aliased: `toLocaleLowerCase` in Turkish is a
+ * different answer for `I`, and answering it with the locale-independent
+ * mapping would be wrong rather than approximate.
+ *
+ * Normalization is one entry per form, chosen by the compiler when the form is
+ * a constant (only NFKC and NFKD carry the compatibility tables), and
+ * `nts_str_normalize` with the form `nts_str_normalization_form` read from a
+ * name at run time: 0 to 3 for NFC, NFD, NFKC and NFKD, -1 for any other name,
+ * which the compiler turns into the RangeError before calling. Every result is
+ * owned and may be the argument itself, retained, when nothing changes. */
 #ifndef NTS_UNICODE_H
 #define NTS_UNICODE_H
 
@@ -20,6 +29,13 @@ NTS_RUNTIME_SYMBOLS_BEGIN
 
 NtsString *nts_str_to_lower_case(const NtsString *s);
 NtsString *nts_str_to_upper_case(const NtsString *s);
+
+NtsString *nts_str_normalize_nfc(const NtsString *s);
+NtsString *nts_str_normalize_nfd(const NtsString *s);
+NtsString *nts_str_normalize_nfkc(const NtsString *s);
+NtsString *nts_str_normalize_nfkd(const NtsString *s);
+NtsString *nts_str_normalize(const NtsString *s, double form);
+NTS_READS_ONLY double nts_str_normalization_form(const NtsString *name);
 
 NTS_RUNTIME_SYMBOLS_END
 

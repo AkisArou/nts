@@ -26,9 +26,10 @@ enum Needs {
 }
 
 /// Every runtime source that builds on Linux, by name.
-const LINUX: [(&str, Needs); 8] = [
+const LINUX: [(&str, Needs); 9] = [
     ("nts_runtime.c", Needs::Nothing),
     ("nts_unicode.c", Needs::Nothing),
+    ("nts_normalize.c", Needs::Nothing),
     ("nts_json.c", Needs::Nothing),
     ("nts_test_host.c", Needs::Nothing),
     ("nts_uv_host.c", Needs::Uv),
@@ -76,16 +77,17 @@ fn every_runtime_source_is_named_by_the_visibility_check() {
 #[test]
 fn no_runtime_source_exports_a_symbol() {
     let out = crate::scratch::StdScratchDir::in_std_target("runtime-visibility");
-    // `nts_unicode.c` includes the tables the compiler generates.
+    // `nts_unicode.c` and `nts_normalize.c` include the tables the compiler
+    // generates.
+    let generated = ["nts_unicode_tables.h", "nts_normalize_tables.h"];
     for file in nts_codegen_c::support_files(nts_codegen_c::UnicodeNeeds::ALL) {
-        if file.name == "nts_unicode_tables.h" {
+        if generated.contains(&file.name) {
             file.write(&out).unwrap();
         }
     }
-    assert!(
-        out.join("nts_unicode_tables.h").is_file(),
-        "no generated tables"
-    );
+    for name in generated {
+        assert!(out.join(name).is_file(), "no generated {name}");
+    }
 
     let mut objects = Vec::new();
     let mut exported = Vec::new();

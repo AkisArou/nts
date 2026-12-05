@@ -11,6 +11,12 @@
 //! `Case_Ignorable` membership `Final_Sigma` needs, and a reference
 //! whole-string conversion over UTF-16 units ([`convert_case`]) that the
 //! run-time algorithms mirror.
+//!
+//! Stage 3 adds normalization ([`normalization`]): the canonical and
+//! compatibility tries, their pools, and a reference `normalize` over the
+//! same tables that the run-time algorithm mirrors.
+
+pub mod normalization;
 
 /// The UCD release the tables were generated from. Must equal the version
 /// the pinned node reports; `tooling/gate/unicode-version.test.ts` fails

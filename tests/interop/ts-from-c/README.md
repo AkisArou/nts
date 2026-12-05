@@ -83,7 +83,7 @@ exposed by this header yet.
 
 A scalar-only library links without `nts_runtime.c`; managed exports require it.
 
-Do not compile `quickjs/*.c` separately: `nts_runtime.c` includes those sources.
+Do not compile `zmij/*.c` separately: `nts_runtime.c` includes those sources.
 The build script carries the working link command.
 
 TypeScript calling C is a separate capability. The `c-from-ts` example next

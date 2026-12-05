@@ -1023,13 +1023,17 @@ fn provider_for(_case: &Utf8Path) -> hir::Memory {
 
 /// The runtime translation units every variant of a case links.
 ///
-/// The Unicode tables join them only for a case that converts case: linking
-/// them always takes `tests/programs/hello` from 81 KB to 162 KB, and a benchmark
-/// binary has no more reason to carry them than any other program.
+/// The Unicode tables join them only for a case that converts case or
+/// normalizes: linking them always takes `tests/programs/hello` from 81 KB to
+/// 162 KB, and a benchmark binary has no more reason to carry them than any
+/// other program.
 fn runtime_sources(out: &Utf8Path, links: Links) -> Vec<Utf8PathBuf> {
     let mut sources = vec![out.join(nts_codegen_c::RUNTIME_SOURCE_NAME)];
-    if links.unicode {
+    if links.unicode.case() {
         sources.push(out.join(nts_codegen_c::UNICODE_SOURCE_NAME));
+    }
+    if links.unicode.normalization() {
+        sources.push(out.join(nts_codegen_c::NORMALIZE_SOURCE_NAME));
     }
     if links.json {
         sources.push(out.join(nts_codegen_c::JSON_SOURCE_NAME));
@@ -1041,8 +1045,8 @@ fn runtime_sources(out: &Utf8Path, links: Links) -> Vec<Utf8PathBuf> {
 /// asked of the emitted text once.
 #[derive(Clone, Copy, Default)]
 struct Links {
-    /// The Unicode tables: a program that converts case.
-    unicode: bool,
+    /// The Unicode tables a program's case conversion and normalization read.
+    unicode: nts_codegen_c::UnicodeNeeds,
     /// The typed `JSON.parse` scan (`nts_codegen_c::reaches_json`).
     json: bool,
 }
@@ -1050,19 +1054,10 @@ struct Links {
 impl Links {
     fn of(text: &str) -> Self {
         Self {
-            unicode: reaches_unicode(text),
+            unicode: nts_codegen_c::UnicodeNeeds::of_text(text),
             json: nts_codegen_c::reaches_json(text),
         }
     }
-}
-
-/// Whether a case's program reaches the Unicode tables.
-///
-/// Asked of the emitted text rather than of the HIR, because the text is what
-/// gets compiled; the compiler's own recordings live on `Emitted`, which a
-/// rendered case here does not carry.
-fn reaches_unicode(source: &str) -> bool {
-    source.contains("nts_str_to_lower_case") || source.contains("nts_str_to_upper_case")
 }
 
 /// One case's measurements: a launch row's, or a throughput row's.

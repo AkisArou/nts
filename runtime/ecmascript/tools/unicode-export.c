@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../../c/quickjs/libunicode.c"
+#include "../third_party/quickjs/libunicode.c"
 
 static void sequence(void *opaque, const uint32_t *points, int length) {
     printf("Q\t%s\t", (const char *)opaque);

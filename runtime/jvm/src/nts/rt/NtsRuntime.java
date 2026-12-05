@@ -1137,6 +1137,32 @@ public final class NtsRuntime {
     }
     public static String strToLowerCase(String s) { return s.toLowerCase(Locale.ROOT); }
     public static String strToUpperCase(String s) { return s.toUpperCase(Locale.ROOT); }
+    // `String.prototype.normalize` on `java.text.Normalizer`, which is the
+    // JDK's own copy of the Unicode tables and of the JDK's version, not the
+    // version `compiler/unicode` pins: a composite a later version added is
+    // left decomposed (tests/outcomes/a-unicode-16-composite-normalized-on-
+    // the-jvm). The C and LLVM programs carry the pinned tables.
+    private static final java.text.Normalizer.Form[] NORMALIZATION_FORMS = {
+        java.text.Normalizer.Form.NFC, java.text.Normalizer.Form.NFD,
+        java.text.Normalizer.Form.NFKC, java.text.Normalizer.Form.NFKD,
+    };
+    public static String strNormalizeNfc(String s) { return java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFC); }
+    public static String strNormalizeNfd(String s) { return java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD); }
+    public static String strNormalizeNfkc(String s) { return java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFKC); }
+    public static String strNormalizeNfkd(String s) { return java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFKD); }
+    public static String strNormalize(String s, double form) {
+        return java.text.Normalizer.normalize(s, NORMALIZATION_FORMS[(int) form]);
+    }
+    /** The form a name spells, 0 to 3 as NFC, NFD, NFKC, NFKD, or -1. */
+    public static double strNormalizationForm(String name) {
+        switch (name) {
+            case "NFC": return 0;
+            case "NFD": return 1;
+            case "NFKC": return 2;
+            case "NFKD": return 3;
+            default: return -1;
+        }
+    }
     public static boolean strIsWellFormed(String s) {
         for (int at = 0; at < s.length(); ++at) {
             char c = s.charAt(at);

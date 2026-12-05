@@ -156,8 +156,23 @@ fn column_helper(access: super::tables::ColumnAccess) -> Helper {
     }
 }
 
+/// The Unicode helpers, which answer a fresh string or, when nothing changes,
+/// their argument retained.
+const MAKES_OR_RETAINS_ITS_STRING: [&str; 7] = [
+    "nts_str_to_lower_case",
+    "nts_str_to_upper_case",
+    "nts_str_normalize",
+    "nts_str_normalize_nfc",
+    "nts_str_normalize_nfd",
+    "nts_str_normalize_nfkc",
+    "nts_str_normalize_nfkd",
+];
+
 pub(super) fn helper(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Option<Helper> {
     use super::runtime::MemoryEffect;
+    if MAKES_OR_RETAINS_ITS_STRING.contains(&name) {
+        return Some(Helper::MakesOrRetains { from: 0 });
+    }
     match super::runtime::memory_effect(name) {
         Some(MemoryEffect::ScalarRead) => return Some(Helper::Reads),
         Some(MemoryEffect::Raise) => return Some(Helper::Raises),
@@ -231,7 +246,6 @@ pub(super) fn helper(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Op
         | "nts_array_new"
         | "nts_array_new_uninitialized"
         | "nts_array_join_str" => Helper::Makes,
-        "nts_str_to_lower_case" | "nts_str_to_upper_case" => Helper::MakesOrRetains { from: 0 },
         // The reference slice allocates even for an empty or full range.
         // It retains the selected elements in the new array.
         "nts_array_slice" | "nts_array_slice_ref" => Helper::Copies { from: 0 },

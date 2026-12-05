@@ -5,11 +5,13 @@ The regexp parser and explicit-stack execution design were developed with
 as a reference. The TypeScript grammar tree and instruction layout are owned by
 NTS; they do not implement QuickJS's bytecode ABI or embed its JS interpreter.
 
-Unicode data is derived from the files already vendored at
-`runtime/c/quickjs`, revision
-`776150276b3657b90b0719755d5e111fa56a1a6d`. The generated file records the hashes
-of those inputs. Updating that revision requires reviewing and regenerating the
-regexp data together.
+Unicode data is derived from the files vendored at `quickjs/`, revision
+`776150276b3657b90b0719755d5e111fa56a1a6d`, which are read only at build time by
+`tools/generate-unicode.ts`; no QuickJS source is compiled into a program. The
+generated file records the hashes of those inputs. Updating that revision
+requires reviewing and regenerating the regexp data together, until the regexp
+data is generated from `compiler/unicode` (stage 2 of
+[unicode](../../../docs/foundations/unicode.md)).
 
 `QUICKJS-LICENSE` copies the vendored MIT notice. `UNICODE-LICENSE` copies the
 Unicode License V3 notice from `libunicode-table.h`.

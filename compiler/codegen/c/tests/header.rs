@@ -669,6 +669,7 @@ fn emitted_programs_ship_only_the_notices_for_their_linked_components() {
             nts_codegen_c::UnicodeNeeds {
                 lower: true,
                 upper: false,
+                ..nts_codegen_c::UnicodeNeeds::NONE
             },
         ),
         (
@@ -684,6 +685,7 @@ fn emitted_programs_ship_only_the_notices_for_their_linked_components() {
             nts_codegen_c::UnicodeNeeds {
                 lower: false,
                 upper: true,
+                ..nts_codegen_c::UnicodeNeeds::NONE
             },
         ),
     ] {
@@ -739,6 +741,69 @@ fn emitted_programs_ship_only_the_notices_for_their_linked_components() {
         } else {
             assert!(!dir.join("nts_unicode_tables.h").exists());
         }
+    }
+}
+
+/// A program carries the normalization data its forms read and no more, and
+/// builds under the warnings that reject an unused table: NFC and NFD (and
+/// the default) only the canonical tables, NFKC, NFKD and a form named at run
+/// time the compatibility tables too, and none of them case conversion's.
+#[test]
+fn normalization_programs_ship_and_build_only_their_tables() {
+    require_clang();
+    let canonical = nts_codegen_c::UnicodeNeeds {
+        normalization: nts_codegen_c::Normalization::Canonical,
+        ..nts_codegen_c::UnicodeNeeds::NONE
+    };
+    let both = nts_codegen_c::UnicodeNeeds {
+        normalization: nts_codegen_c::Normalization::Compatibility,
+        ..nts_codegen_c::UnicodeNeeds::NONE
+    };
+    for (name, call, needs) in [
+        ("normalize-nfc", "s.normalize(\"NFC\")", canonical),
+        ("normalize-nfd", "s.normalize(\"NFD\")", canonical),
+        ("normalize-default", "s.normalize()", canonical),
+        ("normalize-nfkc", "s.normalize(\"NFKC\")", both),
+        ("normalize-nfkd", "s.normalize(\"NFKD\")", both),
+        ("normalize-dynamic", "s.normalize(form)", both),
+    ] {
+        let source =
+            format!("export function value(s: string, form: string): string {{ return {call}; }}");
+        let (dir, emitted) = emit(name, &source);
+        assert_eq!(emitted.unicode_needs(), needs, "{name}");
+        assert!(!dir.join("nts_unicode_tables.h").exists(), "{name}");
+        assert!(!dir.join("nts_unicode.c").exists(), "{name}");
+        let tables = std::fs::read_to_string(dir.join("nts_normalize_tables.h")).unwrap();
+        assert!(tables.contains("__nts_norm_canonical_pool"), "{name}");
+        assert_eq!(
+            tables.contains("__nts_norm_compat_pool"),
+            needs.normalization == nts_codegen_c::Normalization::Compatibility,
+            "{name}"
+        );
+        let mut cc = Command::new("clang");
+        cc.current_dir(&dir).args([
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-O2",
+            "-fPIC",
+            "-shared",
+            "-Wl,--no-undefined",
+            "-I.",
+            "program.c",
+        ]);
+        for file in emitted.support_files() {
+            if file.compiled {
+                cc.arg(file.name);
+            }
+        }
+        let built = cc.args(["-lm", "-o", "program.so"]).output().unwrap();
+        assert!(
+            built.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
     }
 }
 

@@ -125,8 +125,8 @@ is unknown. Backtracking does not copy all capture registers at each choice.
 
 ## Unicode data
 
-`../c/quickjs/REVISION` and its vendored Unicode files are the canonical data
-source. `tools/generate-unicode.ts` derives the regexp subset through a small
+`third_party/quickjs/REVISION` and its vendored Unicode files are the canonical
+data source. `tools/generate-unicode.ts` derives the regexp subset through a small
 build-time C adapter. It normalizes ranges to `[0, 0x110000)`, deduplicates encoded
 payloads and represents composite emoji properties through their components.
 The checked-in generated module is 191,394 bytes with 378 shared payloads.

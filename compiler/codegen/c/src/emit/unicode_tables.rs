@@ -45,12 +45,14 @@ pub(super) fn header(needs: UnicodeNeeds) -> &'static str {
         generate(UnicodeNeeds {
             lower: true,
             upper: false,
+            ..UnicodeNeeds::NONE
         })
     });
     static UPPER: LazyLock<String> = LazyLock::new(|| {
         generate(UnicodeNeeds {
             lower: false,
             upper: true,
+            ..UnicodeNeeds::NONE
         })
     });
     static BOTH: LazyLock<String> = LazyLock::new(|| generate(UnicodeNeeds::ALL));
@@ -429,6 +431,7 @@ mod tests {
         let lower = super::header(UnicodeNeeds {
             lower: true,
             upper: false,
+            ..UnicodeNeeds::NONE
         });
         assert!(lower.contains("__nts_case_lower_tables"));
         assert!(!lower.contains("__nts_case_upper"));
@@ -436,6 +439,7 @@ mod tests {
         let upper = super::header(UnicodeNeeds {
             lower: false,
             upper: true,
+            ..UnicodeNeeds::NONE
         });
         assert!(upper.contains("__nts_case_upper_tables"));
         assert!(!upper.contains("__nts_case_lower"));

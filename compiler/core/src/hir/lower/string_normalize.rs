@@ -1,0 +1,212 @@
+//! `String.prototype.normalize`, on the tables `compiler/unicode` generates.
+//!
+//! A form written as a constant calls that form's helper, so a program that
+//! names only NFC or NFD carries only the canonical tables. Any other form is
+//! converted as `ToString` converts it, named at run time, and checked here:
+//! the runtime never raises, so the `RangeError` an unknown name owes is thrown
+//! by the lowering, around a call that only answers which form it was.
+
+use super::{
+    BinOp, Branch, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, MethodsOf, NodeId,
+    OpKind, Origin, Terminator, ValueId,
+};
+
+/// The four names `normalize` accepts, by the runtime's form number.
+const FORMS: [(&str, &str); 4] = [
+    ("NFC", "nts_str_normalize_nfc"),
+    ("NFD", "nts_str_normalize_nfd"),
+    ("NFKC", "nts_str_normalize_nfkc"),
+    ("NFKD", "nts_str_normalize_nfkd"),
+];
+
+/// V8's message, which test262 does not fix and node prints.
+const UNKNOWN_FORM: &str = "The normalization form should be one of NFC, NFD, NFKC, NFKD.";
+
+impl FuncBuilder<'_> {
+    /// `s.normalize(form)`.
+    ///
+    /// ECMA-262 `String.prototype.normalize`: an absent or `undefined` form is
+    /// `"NFC"`; any other is `ToString(form)`, which throws a `TypeError` for
+    /// a symbol, and a name other than the four is a `RangeError`.
+    pub(super) fn lower_string_normalize(
+        &mut self,
+        id: NodeId,
+        receiver: ValueId,
+        arguments: &[NodeId],
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(id);
+        let Some(&argument) = arguments.first() else {
+            return Ok(self.normalize_as(receiver, FORMS[0].1, &origin));
+        };
+        // Later arguments are evaluated and ignored, as a call's are.
+        let mut args = vec![receiver];
+        self.lower_method_arguments(id, (MethodsOf::String, "normalize"), arguments, &mut args)?;
+        let form = args[1];
+        let form = match &self.values[form.0 as usize].kind {
+            OpKind::ConstUndefined => return Ok(self.normalize_as(receiver, FORMS[0].1, &origin)),
+            // `ToString(null)`, which no form is named: the check below throws.
+            OpKind::ConstNull => {
+                let null = self.push(
+                    OpKind::ConstString("null".into()),
+                    HirType::Managed(ManagedType::String),
+                    origin,
+                );
+                return self.normalize_by_name(id, receiver, null);
+            }
+            OpKind::ConstString(text) => {
+                if let Some((_, helper)) =
+                    FORMS.iter().find(|(name, _)| text.as_utf8() == Some(*name))
+                {
+                    return Ok(self.normalize_as(receiver, helper, &origin));
+                }
+                form
+            }
+            _ => form,
+        };
+        let name = self.normalization_form_name(argument, form)?;
+        self.normalize_by_name(id, receiver, name)
+    }
+
+    fn normalize_as(&mut self, receiver: ValueId, helper: &str, origin: &Origin) -> ValueId {
+        self.push(
+            OpKind::Call {
+                callee: Callee::External(helper.to_owned()),
+                args: vec![receiver],
+                frame: None,
+            },
+            HirType::Managed(ManagedType::String),
+            origin.clone(),
+        )
+    }
+
+    /// The form's name as a string: `ToString(form)`, except that an
+    /// `undefined` one is `"NFC"`.
+    fn normalization_form_name(
+        &mut self,
+        node: NodeId,
+        form: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        let text = HirType::Managed(ManagedType::String);
+        let origin = self.origin(node);
+        let nfc = |this: &mut Self| {
+            this.push(
+                OpKind::ConstString(FORMS[0].0.into()),
+                text.clone(),
+                origin.clone(),
+            )
+        };
+        match self.values[form.0 as usize].ty.clone() {
+            HirType::Managed(ManagedType::Symbol) => {
+                // What follows the throw is unreachable; it names NFC only so
+                // the call has a form to be.
+                self.throw_provided_error(
+                    node,
+                    "TypeError",
+                    "Cannot convert a Symbol value to a string",
+                )?;
+                let unreachable = self.new_block();
+                if !self.is_terminated() {
+                    self.terminate(Terminator::Jump {
+                        target: unreachable,
+                        args: Vec::new(),
+                    });
+                }
+                self.switch_to(unreachable);
+                Ok(nfc(self))
+            }
+            // A string that may be `undefined` is NFC there; one that may be
+            // `null` is `"null"`, which `ToString` spells and the check refuses.
+            HirType::Managed(ManagedType::String)
+                if self
+                    .absences_of(node)
+                    .is_some_and(|absent| absent.contains(&crate::hir::tags::UNDEFINED)) =>
+            {
+                if self.only_absences(node) {
+                    return Ok(nfc(self));
+                }
+                let Some(present) = self.absences_of(node).filter(|absent| absent.len() == 1)
+                else {
+                    return Err(self.unsupported(
+                        node,
+                        "`normalize` with a form that may be `null` or `undefined`",
+                    ));
+                };
+                debug_assert_eq!(present, [crate::hir::tags::UNDEFINED]);
+                let Some(condition) = self.absence_of(node, form) else {
+                    return Ok(form);
+                };
+                let when_absent = nfc(self);
+                self.lower_branching_value(
+                    node,
+                    condition,
+                    Branch::Value(when_absent),
+                    Branch::Value(form),
+                )
+            }
+            // An erased form may be `undefined`, which is NFC, or a symbol,
+            // which throws; the conversion an erased value takes does
+            // neither, so it is refused by name rather than answered wrongly.
+            HirType::Erased => {
+                Err(self.unsupported(node, "`normalize` with a form whose type is not known here"))
+            }
+            _ => self.as_string(node, form),
+        }
+    }
+
+    /// `normalize` with a form named at run time: the runtime numbers the
+    /// name, an unknown one throws here, and the number picks the form.
+    fn normalize_by_name(
+        &mut self,
+        id: NodeId,
+        receiver: ValueId,
+        name: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(id);
+        let form = self.push(
+            OpKind::Call {
+                callee: Callee::External("nts_str_normalization_form".to_owned()),
+                args: vec![name],
+                frame: None,
+            },
+            HirType::NUMBER,
+            origin.clone(),
+        );
+        let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
+        let unknown = self.push(
+            OpKind::Binary {
+                op: BinOp::Lt,
+                lhs: form,
+                rhs: zero,
+            },
+            HirType::Bool,
+            origin.clone(),
+        );
+        let throwing = self.new_block();
+        let carry_on = self.new_block();
+        self.terminate(Terminator::Branch {
+            cond: unknown,
+            then_target: throwing,
+            then_args: Vec::new(),
+            else_target: carry_on,
+            else_args: Vec::new(),
+        });
+        self.switch_to(throwing);
+        self.throw_provided_error(id, "RangeError", UNKNOWN_FORM)?;
+        if !self.is_terminated() {
+            self.terminate(Terminator::Jump {
+                target: carry_on,
+                args: Vec::new(),
+            });
+        }
+        self.switch_to(carry_on);
+        Ok(self.push(
+            OpKind::Call {
+                callee: Callee::External("nts_str_normalize".to_owned()),
+                args: vec![receiver, form],
+                frame: None,
+            },
+            HirType::Managed(ManagedType::String),
+            origin,
+        ))
+    }
+}

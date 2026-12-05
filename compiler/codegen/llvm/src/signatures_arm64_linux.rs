@@ -2493,6 +2493,42 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {
+        name: "nts_str_normalization_form",
+        returns: "double",
+        params: &["ptr"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_str_normalize",
+        returns: "ptr",
+        params: &["ptr", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_str_normalize_nfc",
+        returns: "ptr",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_str_normalize_nfd",
+        returns: "ptr",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_str_normalize_nfkc",
+        returns: "ptr",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_str_normalize_nfkd",
+        returns: "ptr",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_str_pad_end",
         returns: "ptr",
         params: &["ptr", "double", "ptr"],

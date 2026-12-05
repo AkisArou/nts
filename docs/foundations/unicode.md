@@ -27,10 +27,11 @@ Terms used below:
 
 Unicode data reaches programs from four places, each with its own Unicode
 version: nts's own tables, generated from the UCD at node's version, for native
-case conversion; a 191 KB TypeScript file generated from QuickJS's `libunicode`
-for the RegExp engine; the JDK's tables on the JVM; and the checker's identifier
-tables in the frontend. Most other Unicode features are refused (`normalize`,
-`localeCompare`, the locale case forms, `Intl.Segmenter`).
+case conversion and normalization; a 191 KB TypeScript file generated from
+QuickJS's `libunicode` (vendored under `runtime/ecmascript/third_party`, read
+only at build time) for the RegExp engine; the JDK's tables on the JVM; and the
+checker's identifier tables in the frontend. Most other Unicode features are
+refused (`localeCompare`, the locale case forms, `Intl.Segmenter`).
 
 Answers that are wrong today:
 
@@ -38,6 +39,7 @@ Answers that are wrong today:
 |---|---|---|
 | JDK 21 carries Unicode 15.0, so a Unicode 16 letter such as `Ɤ` does not lowercase | JVM | probe on JDK 21.0.5 |
 | the JDK mishandles Final_Sigma after a supplementary combining mark | JVM | a recorded test262 failure |
+| JDK 21 normalizes by Unicode 15.1, so a composite Unicode 16 added (Kirat Rai's U+16D69) stays decomposed under NFC | JVM | `tests/outcomes/a-unicode-16-composite-normalized-on-the-jvm`, with its control |
 | the checker knows identifiers by Unicode 15.1, so a name starting with a Unicode 16 letter such as `Ɤ` is a syntax error (TS1127) that node accepts | every backend: it is the frontend's | a probe; upstream's tables, reported and not edited |
 
 `case-convert` is all ASCII and never reads a Unicode table, so it cannot
@@ -187,7 +189,7 @@ on four backends, its fixtures with controls, and its test262 records.
 | 0. Instruments | rows and fixtures only, plus the version pin check | `case-convert-latin1`, `-greek`, `-cjk`, `-unchanged`; Final_Sigma and new-letter fixtures |
 | 1. Case mapping (*built* on C and LLVM; the JVM's tables remain) | `compiler/unicode`; the C table emitter; rewritten case conversion with its exception records (expansions, context state, lone surrogates); the new "may return argument zero" contract in the memory passes; libunicode no longer emitted; JVM tables | `case-convert` stays ahead of node and Bun; the four new rows (`-unchanged` is ahead; `-latin1`, `-greek` and `-cjk` still lose) |
 | 2. RegExp data | character sets compiled for literal patterns; tables for dynamic ones; the 191 KB TypeScript data goes | `\p{L}` matching, case-insensitive Unicode matching, dynamic patterns |
-| 3. Normalization and URL hosts | `normalize`; URL hosts by the full UTS #46 processing the WHATWG URL standard specifies (nontransitional, with its bidi, joiner and hyphen settings, and Punycode validation), with the mapping data vendored; QuickJS leaves `runtime/c` | `normalize` on ASCII, Latin-1, Greek and mixed text; URL host conversion. Node rejects `a‍b.com` and `́a.com`, which today's approximation accepts |
+| 3. Normalization and URL hosts (`normalize` *built* on C and LLVM; the JVM's tables and URL hosts remain) | `normalize`; URL hosts by the full UTS #46 processing the WHATWG URL standard specifies (nontransitional, with its bidi, joiner and hyphen settings, and Punycode validation), with the mapping data vendored; QuickJS leaves `runtime/c` | `normalize` on ASCII, Latin-1, Greek and mixed text; URL host conversion. Node rejects `a‍b.com` and `́a.com`, which today's approximation accepts |
 | 4. Locale case, graphemes, widths | `toLocale*Case` for `az`/`tr`, `lt`, `el`; grapheme segmentation; terminal widths | locale case, grapheme segmentation |
 | 5. ICU for locale services | ICU4C 78.3 with per-program data; collator fast paths | sorting and comparing strings, number and date formatting, word segmentation |
 | 6. Unicode 18 | with the next node pin | every row above, against the previous run |
@@ -222,5 +224,9 @@ sources, is [in the records](../records/notebooks/studies/unicode.md).
 - `case-convert-latin1`
 - `case-convert-unchanged`
 - `case-convert-unchanged-greek`
+- `normalize-ascii`
+- `normalize-greek`
+- `normalize-latin1`
+- `normalize-mixed`
 - `node-utf8`
 - `utf8-encode`

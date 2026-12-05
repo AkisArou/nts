@@ -38,7 +38,7 @@ type VendoredData = { name: string; license: string; texts: Text[] };
 type Component = { directory: string; license: string; program_license: string; texts: Text[] };
 const declaredComponents = [
   { directory: "runtime/c/ffc", license: "Apache-2.0 OR MIT OR BSL-1.0", program_license: "BSL-1.0", licenses: ["LICENSE-APACHE", "LICENSE-MIT", "LICENSE-BOOST"] },
-  { directory: "runtime/c/quickjs", license: "MIT", program_license: "MIT", licenses: ["LICENSE"] },
+  { directory: "runtime/ecmascript/third_party/quickjs", license: "MIT", program_license: "MIT", licenses: ["LICENSE"] },
   { directory: "runtime/c/zmij", license: "MIT", program_license: "MIT", licenses: ["LICENSE"] },
 ];
 // Vendored data inputs are not crates, so Cargo.lock cannot see them; they

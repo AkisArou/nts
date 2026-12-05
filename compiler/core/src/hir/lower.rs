@@ -2605,6 +2605,7 @@ mod stack_checks;
 mod statement_branches;
 mod static_builtins;
 mod string_builtins;
+mod string_normalize;
 mod string_positions;
 mod string_split;
 mod structural_copies;

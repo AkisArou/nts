@@ -37,6 +37,7 @@ mod dispatch_abi;
 pub use dispatch_abi::{PhysicalEntry, PhysicalValue, Plan as EntryAbi, PublishedEntries};
 mod header;
 use nts_codegen_common::literals::Pool as Literals;
+mod normalize_tables;
 mod notices;
 mod unicode_tables;
 
@@ -261,6 +262,11 @@ pub const UNICODE_HEADER_NAME: &str = "nts_unicode.h";
 pub const UNICODE_HEADER: &str = include_str!("../../../../runtime/c/nts_unicode.h");
 pub const UNICODE_SOURCE_NAME: &str = "nts_unicode.c";
 pub const UNICODE_SOURCE: &str = include_str!("../../../../runtime/c/nts_unicode.c");
+/// Normalization (`String.prototype.normalize`), emitted beside the runtime
+/// only for a program that calls it, with its generated tables
+/// ([`normalize_tables::header`]).
+pub const NORMALIZE_SOURCE_NAME: &str = "nts_normalize.c";
+pub const NORMALIZE_SOURCE: &str = include_str!("../../../../runtime/c/nts_normalize.c");
 
 /// One file a program needs beside `program.c`.
 ///
@@ -278,7 +284,7 @@ pub struct Support<'a> {
 
 impl Support<'_> {
     /// Write this file under `out`, making its subdirectory (`zmij/`,
-    /// `quickjs/`) if the name asks for one.
+    /// `ffc/`) if the name asks for one.
     ///
     /// A shared helper because a name with a directory in it is easy to write
     /// with `fs::write` and have fail at run time, in each of the several
@@ -325,7 +331,8 @@ const WINRT_HELPERS: [&str; 18] = [
 ];
 
 /// Sources and full notices for exactly the runtime components this program links.
-/// Unicode sources and their notices are selected together when it converts case.
+/// Unicode sources and their notices are selected together when it converts
+/// case or normalizes.
 #[must_use]
 pub fn support_files(needs: UnicodeNeeds) -> Vec<Support<'static>> {
     notices::support_files(needs)
@@ -720,51 +727,118 @@ struct BodyUses {
     dispatch: FxHashSet<usize>,
 }
 
-/// Which directions of case conversion a program reaches, recorded as
-/// emission writes each call ([`call_text`]) and unioned over the bodies
-/// emission kept.
+/// Which Unicode tables a program reaches: the case-conversion directions and
+/// the normalization tables, recorded as emission writes each call
+/// ([`call_text`]) and unioned over the bodies emission kept.
 ///
-/// Typed rather than one boolean because the two directions are separate
-/// data: a program that only lowercases ships the lowercase tables, and the
+/// Typed rather than one boolean because each part is separate data: a
+/// program that only lowercases ships the lowercase tables, and the
 /// uppercase half -- the larger one, with the expansions -- is compiled out
-/// of the runtime with it. Carried on [`Emitted`] so every consumer (the C
-/// link, the LLVM link through the same support list, the bench) answers
-/// from the one recording.
+/// of the runtime with it. Normalization is a level ([`Normalization`]).
+/// Carried on [`Emitted`] so every consumer (the C link, the LLVM link
+/// through the same support list, the bench) answers from the one recording.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct UnicodeNeeds {
     pub lower: bool,
     pub upper: bool,
+    pub normalization: Normalization,
+}
+
+/// The normalization tables a program reads, each level including the one
+/// below it: the canonical tables (classes, decompositions, compositions)
+/// serve every form; the compatibility tables only NFKC, NFKD and a form
+/// chosen at run time.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Normalization {
+    #[default]
+    None,
+    Canonical,
+    Compatibility,
 }
 
 impl UnicodeNeeds {
     pub const NONE: Self = Self {
         lower: false,
         upper: false,
+        normalization: Normalization::None,
     };
     pub const ALL: Self = Self {
         lower: true,
         upper: true,
+        normalization: Normalization::Compatibility,
     };
 
     #[must_use]
     pub const fn any(self) -> bool {
+        self.case() || self.normalization()
+    }
+
+    /// Whether case conversion (`nts_unicode.c`) is linked.
+    #[must_use]
+    pub const fn case(self) -> bool {
         self.lower || self.upper
+    }
+
+    /// Whether normalization (`nts_normalize.c`) is linked.
+    #[must_use]
+    pub const fn normalization(self) -> bool {
+        !matches!(self.normalization, Normalization::None)
     }
 
     fn union(self, other: Self) -> Self {
         Self {
             lower: self.lower || other.lower,
             upper: self.upper || other.upper,
+            normalization: self.normalization.max(other.normalization),
         }
     }
 
+    /// Every helper that reaches the tables, with what it needs of them.
+    const HELPERS: [(&'static str, Self); 8] = {
+        let lower = Self {
+            lower: true,
+            ..Self::NONE
+        };
+        let upper = Self {
+            upper: true,
+            ..Self::NONE
+        };
+        let canonical = Self {
+            normalization: Normalization::Canonical,
+            ..Self::NONE
+        };
+        let both = Self {
+            normalization: Normalization::Compatibility,
+            ..Self::NONE
+        };
+        [
+            ("nts_str_to_lower_case", lower),
+            ("nts_str_to_upper_case", upper),
+            ("nts_str_normalize_nfc", canonical),
+            ("nts_str_normalize_nfd", canonical),
+            ("nts_str_normalization_form", canonical),
+            ("nts_str_normalize_nfkc", both),
+            ("nts_str_normalize_nfkd", both),
+            ("nts_str_normalize", both),
+        ]
+    };
+
     /// Note one helper name a written call names.
     fn record(&mut self, name: &str) {
-        match name {
-            "nts_str_to_lower_case" => self.lower = true,
-            "nts_str_to_upper_case" => self.upper = true,
-            _ => {}
+        if let Some((_, needs)) = Self::HELPERS.iter().find(|(helper, _)| *helper == name) {
+            *self = self.union(*needs);
         }
+    }
+
+    /// What a program's emitted text calls, for a builder that holds the text
+    /// rather than the [`Emitted`] that recorded it (the benchmark harness).
+    /// The same helper list as the recording, read as written calls.
+    #[must_use]
+    pub fn of_text(text: &str) -> Self {
+        Self::HELPERS
+            .iter()
+            .filter(|(helper, _)| text.contains(&format!("{helper}(")))
+            .fold(Self::NONE, |all, (_, needs)| all.union(*needs))
     }
 }
 
@@ -8004,7 +8078,8 @@ mod tests {
             emitted.unicode_needs(),
             UnicodeNeeds {
                 lower: true,
-                upper: false
+                upper: false,
+                ..UnicodeNeeds::NONE
             }
         );
     }

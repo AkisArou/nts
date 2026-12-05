@@ -402,13 +402,20 @@ fn read_only_declaration_wrapping_cannot_hide_a_helper() {
 ///
 /// The other direction is only a missed elision, which is why the message says
 /// which way it went.
+///
+/// Every header that declares helpers is read: `nts_unicode.h` marks
+/// `nts_str_normalization_form`.
 #[test]
 fn the_read_only_helpers_are_the_ones_the_header_marks() {
-    let header =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/c/nts_runtime.h");
-    let Ok(text) = std::fs::read_to_string(header) else {
-        return;
-    };
+    let runtime = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/c");
+    let mut text = String::new();
+    for header in ["nts_runtime.h", "nts_unicode.h"] {
+        let Ok(declared) = std::fs::read_to_string(runtime.join(header)) else {
+            return;
+        };
+        text.push_str(&declared);
+        text.push('\n');
+    }
     let marked = read_only_helpers(&text);
 
     let mut ours: Vec<&str> = runtime::READS_ONLY.to_vec();

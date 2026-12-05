@@ -13,6 +13,12 @@ carry it as a notice.
 | `UnicodeData.txt` | simple case mappings (fields 12–14) |
 | `SpecialCasing.txt` | unconditional full case mappings, and `Final_Sigma` |
 | `DerivedCoreProperties.txt` | `Cased` and `Case_Ignorable` (the `Final_Sigma` context) |
+| `UnicodeData.txt`, again | canonical combining classes and decomposition mappings (fields 3 and 5) |
+| `CompositionExclusions.txt` | the composites NFC must not recompose (with the singletons and non-starter decompositions it derives) |
+
+`NormalizationTest.txt` is read by no generator: the crate's tests run the
+normalization reference over every line of it, and the C runtime's probe
+compares the emitted tables against the reference over every code point.
 
 ## The version is node's (D2)
 
@@ -23,7 +29,7 @@ compiled program's answers stop matching that node, and
 
 ## Updating, in the same landing as the node pin
 
-1. Download the three files for the new release from
+1. Download the five files for the new release from
    `https://www.unicode.org/Public/<version>/ucd/` into a new directory
    `ucd-<version>/`.
 2. Refresh `../LICENSE` from unicode.org's `license.txt`, then
@@ -38,5 +44,6 @@ compiled program's answers stop matching that node, and
 5. Run the census against the new node. `build.rs` re-checks every
    invariant the fast paths rely on (only U+0130 lengthens a lowercase,
    Latin-1 widening, no plane-crossing single mappings, a free sentinel
-   value); a failure there is the upgrade telling you a fast path changed,
+   value, and normalization's quick-check floors, pool regions and
+   composition shapes); a failure there is the upgrade telling you a fast path changed,
    not a test to relax.

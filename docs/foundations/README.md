@@ -82,7 +82,7 @@ only where used. nts never depends on a system package.
 | simdjson (its scanner only) | JSON parsing | decided |
 | V8's fdlibm | `Math` matching node bit for bit | decided |
 | libuv, zlib, brotli, zstd, OpenSSL | I/O, compression, crypto | built, from node's own sources |
-| QuickJS `libunicode` | RegExp's Unicode data, through a generated TypeScript file | to be replaced by the compiler's own Unicode data in stage 2 ([design](unicode.md)); case conversion no longer uses it |
+| QuickJS `libunicode` | RegExp's Unicode data, through a generated TypeScript file, read at build time from `runtime/ecmascript/third_party/quickjs` | to be replaced by the compiler's own Unicode data in stage 2 ([design](unicode.md)); case conversion and normalization no longer use it, and no program links it |
 | ICU4C 78.3 (node's version) | locale services only: collation, word breaking, Intl formatting | proposed ([design](unicode.md), decision D3) |
 
 ## The JVM and Wasm

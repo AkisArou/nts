@@ -52,17 +52,43 @@ pub(super) fn support_files(needs: UnicodeNeeds) -> Vec<Support<'static>> {
             notices: Vec::new(),
         },
     ];
+    let mut unicode_sources = Vec::new();
     if needs.any() {
+        unicode_sources.push(file(
+            super::UNICODE_HEADER_NAME,
+            super::UNICODE_HEADER,
+            false,
+        ));
+    }
+    if needs.case() {
+        unicode_sources.push(file(
+            super::unicode_tables::HEADER_NAME,
+            super::unicode_tables::header(needs),
+            false,
+        ));
+        unicode_sources.push(file(
+            super::UNICODE_SOURCE_NAME,
+            super::UNICODE_SOURCE,
+            true,
+        ));
+    }
+    if needs.normalization() {
+        unicode_sources.push(file(
+            super::normalize_tables::HEADER_NAME,
+            super::normalize_tables::header(needs),
+            false,
+        ));
+        unicode_sources.push(file(
+            super::NORMALIZE_SOURCE_NAME,
+            super::NORMALIZE_SOURCE,
+            true,
+        ));
+    }
+    if needs.any() {
+        // One component: case conversion and normalization print tables
+        // from the same UCD model, under one notice.
         components.push(Component {
-            sources: vec![
-                file(super::UNICODE_HEADER_NAME, super::UNICODE_HEADER, false),
-                file(
-                    super::unicode_tables::HEADER_NAME,
-                    super::unicode_tables::header(needs),
-                    false,
-                ),
-                file(super::UNICODE_SOURCE_NAME, super::UNICODE_SOURCE, true),
-            ],
+            sources: unicode_sources,
             notices: vec![file(
                 "notices/unicode-data/LICENSE",
                 nts_unicode::LICENSE,

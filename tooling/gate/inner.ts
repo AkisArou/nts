@@ -109,7 +109,7 @@ export function readSelection(read: () => string): RustTests {
 /**
  * The runtime C a change edited that the gate's format step checks: the files
  * at `runtime/c`'s top level and in its `tests/`. A vendored tree below it
- * (`quickjs/`, `zmij/`) is upstream's and outside the check.
+ * (`ffc/`, `zmij/`) is upstream's and outside the check.
  */
 export function formattedRuntimeC(changed: readonly string[]): string[] {
   return changed.filter((path) => /^runtime\/c\/(tests\/)?[^/]+\.[ch]$/.test(path));

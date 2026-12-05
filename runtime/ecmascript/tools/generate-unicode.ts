@@ -11,7 +11,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const upstream = resolve(packageRoot, "../c/quickjs");
+const upstream = resolve(packageRoot, "third_party/quickjs");
 const pin = "776150276b3657b90b0719755d5e111fa56a1a6d";
 if (readFileSync(join(upstream, "REVISION"), "utf8").split(" ")[0] !== pin) {
   throw new Error("Unicode pin changed; review the regexp port before regenerating");
