@@ -59,6 +59,11 @@ async function gatePool(n: number,attach?:Parameters<typeof createTokenPool>[0][
     },
   });
   await pool.start();
+  const sockets = new Set<Socket>();
+  pool.server.on("connection", (socket: Socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
   const client = tokenClient(pool.addr, "typescript-c");
   return {
     seen,
@@ -68,6 +73,7 @@ async function gatePool(n: number,attach?:Parameters<typeof createTokenPool>[0][
     /** Every control ends here: no token held, no request waiting. */
     settled: () => waitFor("every token returned and no request waiting", () => pool.total === 0 && pool.waiting.length === 0),
     close: async () => {pool.close();await pool.closed;},
+    disconnect: () => { for (const socket of sockets) socket.destroy(); },
   };
 }
 
@@ -260,48 +266,120 @@ test("a live worker's missing counter and unrelated I/O errors remain failures",
   } finally { memory.close(); await memory.closed; }
 });
 
-test("owner cancellation after a pressure requeue starts no isolated work", async t => {
-  const directory = scratch(), gate = await gatePool(2);
-  t.after(gate.close);
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
+function heldCase(file: string): "hold-victim" | "hold-peer" | undefined {
+  try {
+    const identity: unknown = JSON.parse(readFileSync(file, "utf8"));
+    if (identity === "hold-victim" || identity === "hold-peer") return identity;
+  } catch (error) {
+    if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  return undefined;
+}
+
+async function joinCancellationFixture<T>(what: string, operation: Promise<T>, deadline: HangDeadline): Promise<T> {
+  let settled = false;
+  void operation.then(() => { settled = true; }, () => { settled = true; });
+  await waitFor(what, () => settled, { deadline });
+  return operation;
+}
+
+for (const failAfterReadiness of [false, true]) test(failAfterReadiness
+  ? "a failed readiness assertion drains the resident cancellation fixture before closing its broker"
+  : "owner cancellation after a pressure requeue starts no isolated work", async () => {
+  const directory = scratch();
   const workers = new Map<number, () => void>();
   let victim: number | undefined;
-  const memory = new class extends MemoryRun {
-    override aggregateOoms() { return super.aggregateOoms() + Number(victim !== undefined); }
-    override worker(index: string | number, bytes: number) {
-      const worker = super.worker(index, bytes);
-      const counters = worker.counters.bind(worker), scope = worker.scope.bind(worker);
-      worker.counters = () => { const live = counters(); return { ...live, kills: live.kills + Number(victim === index) }; };
-      worker.scope = (...args) => { const owned = scope(...args); workers.set(Number(index), () => worker.stop(owned)); return owned; };
-      return worker;
-    }
-  }({ budgetBytes: 192 * 2 ** 20 });
-  t.after(() => { memory.close(); return memory.closed; });
+  let gate: Awaited<ReturnType<typeof gatePool>> | undefined;
+  let memory: MemoryRun | undefined;
+  let run: ReturnType<typeof runMemoryWorkers> | undefined;
   const paths = ["delivered", "hold-victim", "hold-peer"], rows: string[] = [], requests: string[] = [], releases: string[] = [];
-  const run = runMemoryWorkers({ paths, jobs: 2, memory, workerBytes: 96 * 2 ** 20,
-    token: async (path, signal) => {
-      assert.ok(!requests.includes(path), `cancelled pool requested a replay token for ${path}`);
-      requests.push(path);
-      const release = await gate.token(path, signal);
-      return release && Object.assign(() => { releases.push(path); release(); }, release);
-    },
-    args: index => [fixture, directory, String(index)], onRow: row => rows.push(row.path),
-    report: line => { if (line.startsWith("resident pressure: requeued hold-victim")) memory.close(); },
-  });
-  const busy = [0, 1].map(index => join(directory, `busy-${index}`));
-  await waitFor("both hold cases in flight after a delivered row", () => busy.every(path => existsSync(path)));
-  assert.deepEqual(rows, ["delivered"]);
-  victim = busy.findIndex(path => readFileSync(path, "utf8") === "hold-victim");
-  assert.notEqual(victim, -1);
-  workers.get(victim)!();
-  const summary = await run;
-  assert.equal(summary.pressureRequeues, 1);
-  assert.equal(summary.isolatedReplays, 0);
+  const forced = new Error("forced readiness assertion after both hold cases entered");
+  let primary: { error: unknown } | undefined;
+  try {
+    const broker = gate = await gatePool(2);
+    const ownedMemory = memory = new class extends MemoryRun {
+      override aggregateOoms() { return super.aggregateOoms() + Number(victim !== undefined); }
+      override worker(index: string | number, bytes: number) {
+        const worker = super.worker(index, bytes);
+        const counters = worker.counters.bind(worker), scope = worker.scope.bind(worker);
+        worker.counters = () => { const live = counters(); return { ...live, kills: live.kills + Number(victim === index) }; };
+        worker.scope = (...args) => { const owned = scope(...args); workers.set(Number(index), () => worker.stop(owned)); return owned; };
+        return worker;
+      }
+    }({ budgetBytes: 192 * 2 ** 20 });
+    run = runMemoryWorkers({ paths, jobs: 2, memory: ownedMemory, workerBytes: 96 * 2 ** 20,
+      token: async (path, signal) => {
+        assert.ok(!requests.includes(path), `cancelled pool requested a replay token for ${path}`);
+        requests.push(path);
+        const release = await broker.token(path, signal);
+        return release && Object.assign(() => { releases.push(path); release(); }, release);
+      },
+      args: index => [fixture, directory, String(index)], onRow: row => rows.push(row.path),
+      report: line => { if (line.startsWith("resident pressure: requeued hold-victim")) ownedMemory.close(); },
+    });
+    const busy = [0, 1].map(index => join(directory, `busy-${index}`));
+    let stopped: "completed" | { error: unknown } | undefined, identities: ReturnType<typeof heldCase>[] = [];
+    void run.then(() => { stopped = "completed"; }, error => { stopped = { error }; });
+    const deadline = hangDeadline(TEST_HANG_MS);
+    await waitFor("both hold cases in flight after a delivered row", () => {
+      if (stopped) return false;
+      identities = busy.map(heldCase);
+      return identities.includes("hold-victim") && identities.includes("hold-peer");
+    }, { deadline, stopped: () => {
+      // The tooling runner classifies the original HostStateError.
+      if (stopped === "completed") return "the resident pool completed";
+      if (stopped) throw stopped.error;
+      return undefined;
+    } });
+    assert.deepEqual(rows, ["delivered"]);
+    if (failAfterReadiness) throw forced;
+    victim = identities.indexOf("hold-victim");
+    workers.get(victim)!();
+    const summary = await joinCancellationFixture("resident pool after pressure cancellation", run, deadline);
+    assert.equal(summary.pressureRequeues, 1);
+    assert.equal(summary.isolatedReplays, 0);
+  } catch (error) {
+    primary = { error };
+  }
+
+  // The token broker's close waits for its clients. Stop the workers and
+  // join the pool that returns their leases before joining the broker.
+  const deadline = hangDeadline(TEST_HANG_MS), failures: unknown[] = [];
+  const joinCleanup = async (what: string, operation: Promise<unknown>) => {
+    try { await joinCancellationFixture(what, operation, deadline); }
+    catch (error) { if ((!primary || error !== primary.error) && !failures.includes(error)) failures.push(error); }
+  };
+  if (memory) {
+    try { memory.close(); } catch (error) { if (!primary || error !== primary.error) failures.push(error); }
+    await joinCleanup("resident cancellation memory run to close", memory.closed);
+  }
+  if (run) await joinCleanup("resident cancellation pool to return its leases", run);
+  if (gate) await joinCleanup("resident cancellation token broker to close", gate.close());
+  if (failures.length) gate?.disconnect();
+  else {
+    try { rmSync(directory, { recursive: true, force: true }); }
+    catch (error) { failures.push(error); }
+  }
+  if (failures.length) {
+    const error = primary ? primary.error : failures.shift();
+    if (!failures.length) throw error;
+    const message = `resident cancellation cleanup failed: ${failures.join("; ")}`;
+    if (error instanceof Error) {
+      const causes = error.cause === undefined ? failures : [error.cause, ...failures];
+      error.cause = new AggregateError(causes, message);
+      error.message += `; ${message}`;
+      throw error;
+    }
+    throw new AggregateError([error, ...failures], message, { cause: error });
+  }
+  if (primary && (!failAfterReadiness || primary.error !== forced)) throw primary.error;
+  if (failAfterReadiness) assert.equal(primary?.error, forced, "cleanup retained the failed readiness assertion");
   assert.deepEqual(rows, ["delivered"]);
   assert.deepEqual(requests.sort(), paths.sort());
   assert.deepEqual(releases.sort(), paths);
-  await gate.settled();
+  assert.ok(gate && memory);
   assert.equal(gate.seen.release, 3);
+  assert.equal(cgroupIdentity(memory.group), undefined);
 });
 
 test('a bounded resident pool recycles only after completed cases and returns every token',async t=>{
@@ -600,7 +678,7 @@ async function idlePressureRun(directory: string, memory: MemoryRun, gate: Await
   let settled: { summary: Awaited<ReturnType<typeof runMemoryWorkers>> } | { error: unknown } | undefined;
   const run = runMemoryWorkers({
     paths: ["idle-holder", "idle-trigger", "after"], jobs: 2, memory, workerBytes: 768 * 2 ** 20,
-    args: index => [fixture, directory, String(index)],
+    args: index => [fixture, directory, String(index), ...(reportFailure ? ["interruptible-trigger"] : [])],
     token: async (path, signal) => { if (path === "after") await hold; return gate.token(path, signal); },
     onRow: row => {
       rows.push(row);
@@ -718,7 +796,7 @@ test("a worker lost while it waits for a token cancels the wait, and the failed 
     args: index => [fixture, directory, String(index)], onRow: row => {completed.push(row.path);} });
   await waitFor('first worker warm with its initial case',()=>existsSync(join(directory,'ready-gate-a')));
   writeFileSync(join(directory,'go-gate-a'),'go');
-  const busy = () => readdirSync(directory).filter(name => name.startsWith("busy-"));
+  const busy = () => readdirSync(directory).filter(name => /^busy-[01]$/.test(name));
   await waitFor("one worker holding the token and one waiting for it", () => busy().length === 1 && gate.waiting() === 1);
   const waiter = busy()[0] === "busy-0" ? 1 : 0;
   writeFileSync(join(directory, `exit-${waiter}`), "x");

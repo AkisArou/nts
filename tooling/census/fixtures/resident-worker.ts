@@ -4,6 +4,7 @@ import { createInterface } from "node:readline";
 import { closeSync, constants, existsSync, openSync, readdirSync, readFileSync, readSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { compileSync, inResidentWorker } from "../worker-memory.ts";
+import { durableRecord } from "../../gate/durable-record.ts";
 if (!inResidentWorker()) throw new Error("fixture outside resident scope");
 const directory = process.argv[2];
 const deadlineWait = (path: string) => waitFor(`resident fixture barrier ${path}`,()=>existsSync(path));
@@ -20,7 +21,7 @@ for await (const path of createInterface({ input: process.stdin })) {
   let held: Buffer | undefined;
   if (path.startsWith("hold")) {
     // Holds its case, and with it the case's token, until its scope is stopped.
-    writeFileSync(join(directory, `busy-${process.argv[3]}`), path);
+    durableRecord(join(directory, `busy-${process.argv[3]}`), path);
     await new Promise(() => {});
   }
   if (path === "idle-holder") {
@@ -43,7 +44,11 @@ for await (const path of createInterface({ input: process.stdin })) {
   }
   if (path === "idle-trigger") {
     const isolated = Number(process.argv[3]) >= 2;
-    const release = isolated ? undefined : openSync(join(directory, "release-trigger"), constants.O_RDWR);
+    // The callback-fault control stops this worker without first writing to
+    // the FIFO. Keep the event loop free to handle SIGTERM in that control.
+    const interruptible = process.argv[4] === "interruptible-trigger";
+    const release = isolated ? undefined : openSync(join(directory, "release-trigger"),
+      constants.O_RDWR | (interruptible ? constants.O_NONBLOCK : 0));
     const released = Buffer.alloc(1);
     if (!isolated) {
       writeFileSync(join(directory, "trigger-ready"), "ready");
@@ -54,8 +59,17 @@ for await (const path of createInterface({ input: process.stdin })) {
     // Released by the pool's idle-worker pressure report, or by the test's
     // handshake owner when that report never arrives.
     if (release !== undefined) {
-      readSync(release, released, 0, 1, null);
-      closeSync(release);
+      try {
+        if (interruptible) {
+          await waitFor("the idle trigger's release FIFO", () => {
+            try { return readSync(release, released, 0, 1, null) === 1; }
+            catch (error) {
+              if ((error as NodeJS.ErrnoException).code === "EAGAIN") return false;
+              throw error;
+            }
+          });
+        } else readSync(release, released, 0, 1, null);
+      } finally { closeSync(release); }
     }
   }
   if (path === "oom") {
