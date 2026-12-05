@@ -1,9 +1,12 @@
 //! Versioned projection of the placement comparison: every calling context
-//! whose stage-2 home differs from today's placement, with the facts that
-//! decided it. A pure reading of the report, like the census, whose wire
-//! kinds it shares; a change of field meaning bumps `VERSION`.
+//! whose site's stage-2 placement differs from today's, with the facts that
+//! decided it. A context is judged by its site's one placement (the join of
+//! every context, `memory::placement`), since that is what emission applies;
+//! its own home and witness stay beside it. A pure reading of the report,
+//! like the census, whose wire kinds it shares; a change of field meaning
+//! bumps `VERSION`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
@@ -11,8 +14,9 @@ use super::super::census::{
     CensusHomeKind, CensusId, CensusMultiplicity, CensusOrigin, CensusReason, home_wire, wire_kinds,
 };
 use super::super::report::{Edge, Hold, Holder, LegacyAgreement, Report, Root, Site};
+use super::super::{Decision, SiteId};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 wire_kinds! { AgreementKind {
     Conservative => "conservative",
@@ -56,15 +60,32 @@ pub struct Difference {
     pub origin: CensusOrigin,
     pub context_id: usize,
     pub context: String,
+    /// The site's placement against today's homes.
     pub agreement: AgreementKind,
+    /// This context's own home.
     pub home: CensusHomeKind,
     pub owner: Option<String>,
     pub reason: Option<CensusReason>,
+    /// The site's one home, joined over its contexts.
+    pub placement: WirePlacement,
     /// The emitted variants this context reaches, with today's home in each.
     pub today: Vec<TodayVariant>,
     /// Why a variant this context reaches could not be observed.
     pub today_unknown: Option<String>,
     pub witness: Witness,
+}
+
+/// A site's placement: frame only if every context proves frame, otherwise
+/// the deciding context's heap reason.
+#[derive(Debug, Serialize)]
+pub struct WirePlacement {
+    pub home: CensusHomeKind,
+    pub owner: Option<String>,
+    pub reason: Option<CensusReason>,
+    /// How many analysed contexts the site has.
+    pub contexts: usize,
+    /// The context whose home is the site's, when the contexts disagree.
+    pub deciding: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -116,15 +137,21 @@ pub struct WireProof {
 }
 
 impl Report {
-    /// Pure projection of the comparison `compare_legacy` published; it
-    /// reruns nothing and consults no placement.
+    /// Pure projection of the comparison `compare_legacy` published, each
+    /// context judged by its site's placement; it reruns nothing.
     #[must_use]
     pub fn comparison(&self) -> Comparison {
         let mut agreeing = 0;
         let mut named = BTreeSet::new();
         let mut differences = Vec::new();
+        let placement: BTreeMap<SiteId, Decision> = self
+            .placement()
+            .into_iter()
+            .map(|decision| (decision.id.clone(), decision))
+            .collect();
         for site in &self.sites {
-            let agreement = match site.legacy_agreement() {
+            let decision = &placement[&site.id];
+            let agreement = match site.legacy_agreement_at(&decision.home) {
                 LegacyAgreement::Agrees => {
                     agreeing += 1;
                     continue;
@@ -134,7 +161,7 @@ impl Report {
                 LegacyAgreement::Unmapped(_) => AgreementKind::Unmapped,
             };
             named.extend(site.proofs.iter().copied());
-            differences.push(self.difference(site, agreement));
+            differences.push(self.difference(site, agreement, decision));
         }
         differences.sort_by(|left, right| {
             (
@@ -162,8 +189,18 @@ impl Report {
         }
     }
 
-    fn difference(&self, site: &Site, agreement: AgreementKind) -> Difference {
+    fn difference(&self, site: &Site, agreement: AgreementKind, decision: &Decision) -> Difference {
         let (home, owner, reason) = home_wire(&site.home);
+        let placement = {
+            let (home, owner, reason) = home_wire(&decision.home);
+            WirePlacement {
+                home,
+                owner,
+                reason,
+                contexts: decision.contexts,
+                deciding: decision.deciding.clone(),
+            }
+        };
         let (edge, hold) = match &site.reached.edge {
             Edge::Scope => (EdgeKind::Scope, None),
             Edge::Exposure => (EdgeKind::Exposure, None),
@@ -208,6 +245,7 @@ impl Report {
             home,
             owner,
             reason,
+            placement,
             today: site
                 .legacy_variants
                 .iter()
@@ -391,8 +429,24 @@ mod tests {
         );
         region.context = "root/caller:%7".to_owned();
         region.context_id = ContextId(0);
+        // One site, two contexts: the frame context is emitted on the heap
+        // because the other is, so it is compared as heap; the heap context
+        // agrees and is not listed.
+        let joined = site(6, Home::Frame, &["frame"]);
+        let mut deciding = site(6, Home::Heap(Reason::RepeatedInstances), &["heap"]);
+        deciding.context = "root/caller:%8".to_owned();
+        deciding.context_id = ContextId(1);
         Report {
-            sites: vec![agrees, conservative, proved, unmapped, immortal, region],
+            sites: vec![
+                agrees,
+                conservative,
+                proved,
+                unmapped,
+                immortal,
+                region,
+                joined,
+                deciding,
+            ],
             proofs: vec![
                 proof(0, vec![]),
                 proof(1, vec![0]),
@@ -407,7 +461,7 @@ mod tests {
     #[test]
     fn every_difference_carries_its_witness_and_agreements_are_counted() {
         let comparison = report().comparison();
-        assert_eq!((comparison.contexts, comparison.agreeing), (6, 1));
+        assert_eq!((comparison.contexts, comparison.agreeing), (8, 2));
         let kinds: Vec<_> = comparison
             .differences
             .iter()
@@ -420,8 +474,19 @@ mod tests {
                 (2, "proved"),
                 (3, "unmapped"),
                 (4, "proved"),
-                (5, "proved")
+                (5, "proved"),
+                (6, "conservative")
             ]
+        );
+        let joined = &comparison.differences[5];
+        assert_eq!(joined.home, CensusHomeKind::Frame);
+        assert_eq!(joined.placement.home, CensusHomeKind::Heap);
+        assert_eq!(
+            (
+                joined.placement.contexts,
+                joined.placement.deciding.as_deref()
+            ),
+            (2, Some("root/caller:%8"))
         );
         // The proved row's proof and the premises it rests on, once each;
         // a proof no difference names is not published.

@@ -203,7 +203,10 @@ as Go's and HotSpot's escape analyses do. It produces, once:
   over every write through every alias, and become unknown at any writer the
   program cannot see. Releases, number specialization and bounds read this
   one summary, never a declared element or value type;
-- **the home of each site**, per calling context.
+- **the home of each site**, per calling context, and the site's one
+  placement: one emitted operation serves every context, so a site is frame
+  only if every context proves frame, and otherwise takes the heap reason of
+  the context that decided it.
 
 **How it is formulated** (the review of 2026-10-27 showed that naming the
 outputs is not enough):
@@ -217,7 +220,7 @@ outputs is not enough):
 | dynamic instances | a site's most recent instance tracked apart from its summary; repetition domains and multiplicity, so that "allocated in a loop" says how many instances can be live at once |
 | calls | parametric summaries: returned aliases, stores, captures, callbacks, exceptions, suspension, reentrancy |
 | context | bounded and selective; one shared summary per recursive component, solved bottom-up over the call graph's strongly connected components |
-| roots and continuations | closure environments, generator and async frames, promise reactions, module slots, erased payloads, raised values, and the runtime's own roots (cycle candidates, weak structures) are graph nodes with their real lifetimes |
+| roots and continuations | closure environments, generator and async frames, promise reactions, module slots, erased payloads, raised values, and the runtime's own roots (cycle candidates, weak structures) are graph nodes with their real lifetimes. A cycle candidate is exactly what the collector can buffer: under counting, a heap-placed allocation whose descriptor is cyclic, asked of the same `Cycles` the backends emit from. Everything it reaches, through acyclic containers too, stays on the heap, and a site it reaches becomes heap, which makes the site's other contexts candidates in turn |
 | placement | derived from reachability, lifetime, multiplicity and the runtime contracts together; **one site can have short-lived instances and one survivor** (a loop that keeps its last match), and such a site stays on the heap unless a proof splits its instances |
 | budgets | every budget fails closed to the heap, with the reason in the report |
 
@@ -230,7 +233,7 @@ regions, then the duplicated logic is deleted. **The comparison is a
 migration check, not the definition of right:** today's placement has the
 defects above, so each difference is explained, and the new answer must stand
 on its own proof. `tooling/records/memory-comparison.ts` is that check: it
-lists every calling context whose home differs from today's placement, over
+lists every calling context whose site's placement differs from today's, over
 the registered corpora on C and LLVM, with and without counting, each with its
 witness, and groups them by cause; every later migration step reruns it.
 The first slice is narrow: a parser-shaped workload and an ordinary tree or

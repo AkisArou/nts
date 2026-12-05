@@ -105,10 +105,12 @@ pub(super) fn descriptors(program: &crate::hir::Program) -> Option<Cycles> {
 }
 
 /// Which candidates a collector root reaches, by index. `None` without a
-/// collector. Charges the graph for every visit; an exhausted budget holds
-/// every allocation, as a failed graph does.
+/// collector; every allocation held when the graph failed. Each object class
+/// is visited at most once, so the walk's work is at most one unit per object:
+/// the caller charges that bound before its fail-closed point, and the walk
+/// itself charges nothing.
 pub(super) fn obligate(
-    graph: &mut Graph,
+    graph: &Graph,
     provider: Memory,
     candidates: &[Candidate<'_>],
 ) -> (Vec<Option<Held>>, RootWork) {
@@ -146,9 +148,6 @@ pub(super) fn obligate(
     }
     let mut held: Vec<Option<Held>> = vec![None; candidates.len()];
     while let Some(class) = walk.pending.pop_front() {
-        if !graph.charge() {
-            return (vec![Some(Held::Unproved); candidates.len()], work);
-        }
         work.visited += 1;
         let Some(root) = walk.reached[class] else {
             continue;
@@ -175,6 +174,7 @@ pub(super) fn obligate(
             walk.reach(graph, child, root);
         }
     }
+    debug_assert!(work.visited <= graph.objects.len(), "{work:?}");
     for (at, held) in held.iter_mut().enumerate() {
         if walk.rooted[at] {
             let reached = match held {
@@ -271,14 +271,14 @@ mod tests {
             candidate(&leaves, 2, true, false),
             candidate(&frees, 3, true, false),
         ];
-        let (held, work) = obligate(&mut graph, Memory::ReferenceCounting, &candidates);
+        let (held, work) = obligate(&graph, Memory::ReferenceCounting, &candidates);
         assert_eq!(held[0], Some(Held::Root { reached: None }));
         assert_eq!(held[1], Some(Held::By(0)));
         assert_eq!(held[2], Some(Held::Root { reached: Some(0) }));
         assert_eq!(held[3], None);
         assert_eq!(work.roots, 2, "the root and the leaf it turned: {work:?}");
         assert_eq!(work.turned, 1);
-        let (none, _) = obligate(&mut graph, Memory::NoGc, &candidates);
+        let (none, _) = obligate(&graph, Memory::NoGc, &candidates);
         assert!(none.iter().all(Option::is_none));
     }
 
@@ -315,7 +315,7 @@ mod tests {
                 heap: false,
             },
         ];
-        let (held, _) = obligate(&mut graph, Memory::ReferenceCounting, &candidates);
+        let (held, _) = obligate(&graph, Memory::ReferenceCounting, &candidates);
         assert_eq!(held[2], Some(Held::By(1)));
         // Neither context holds the other: both are roots, and neither was
         // reached.
@@ -347,7 +347,7 @@ mod tests {
                     heap: heap[site],
                 })
                 .collect();
-            let (held, _) = obligate(&mut graph, Memory::ReferenceCounting, &candidates);
+            let (held, _) = obligate(&graph, Memory::ReferenceCounting, &candidates);
             let next: Vec<_> = heap
                 .iter()
                 .zip(&held)

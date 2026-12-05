@@ -53,7 +53,7 @@ export const PREPARATIONS=[
  {backend:'c',provider:'nogc'},{backend:'c',provider:'rc'},{backend:'llvm',provider:'nogc'},{backend:'llvm',provider:'rc'},
 ] as const;
 export type Preparation=typeof PREPARATIONS[number];
-export const COMPARISON_VERSION=1;
+export const COMPARISON_VERSION=2;
 export const COMPARISON_WIRE_KINDS={
  agreement:['conservative','proved','unmapped'],
  edge:['scope','exposure','stored','joined'],
@@ -82,6 +82,8 @@ export type Difference={
  origin:ObjectValue;context_id:number;context:string;
  agreement:'conservative'|'proved'|'unmapped';
  home:string;owner:string|null;reason:{kind:string;detail:string|null}|null;
+ /** The site's one home, joined over its contexts: what the agreement judges. */
+ placement:{home:string;owner:string|null;reason:{kind:string;detail:string|null}|null;contexts:number;deciding:string|null};
  today:{function:string;home:string}[];today_unknown:string|null;
  witness:{obligations:{kind:string;detail:string|null}[];multiplicity:{kind:string;limit:number|null;witness:string};retention_frontier:string;
   edge:{kind:string;hold:{slot:string;holder:string}|null};root:{kind:string;holder:string|null;detail:string|null;reason:{kind:string;detail:string|null}|null};
@@ -113,7 +115,7 @@ export function validateComparison(value:unknown,preparation:Preparation):Observ
  assert.equal(differences.length,count(comparison.contexts)-count(comparison.agreeing),'every context that does not agree is listed');
  for(const value of differences){
   const row=object(value),id=object(row.id),origin=object(row.origin),witness=object(row.witness);
-  fields(row,'id origin context_id context agreement home owner reason today today_unknown witness');fields(id,'function value storage');
+  fields(row,'id origin context_id context agreement home owner reason placement today today_unknown witness');fields(id,'function value storage');
   fields(origin,'location scope inline_chain async_parent generated');fields(witness,'obligations multiplicity retention_frontier edge root holders proofs');
   text(id.function);count(id.value);kind(id.storage,CENSUS_WIRE_KINDS.storage,'storage');
   location(origin.location,sources);for(const at of list(origin.inline_chain))location(at,sources);if(origin.async_parent!==null)location(origin.async_parent,sources);
@@ -121,14 +123,26 @@ export function validateComparison(value:unknown,preparation:Preparation):Observ
   const agreement=kind(row.agreement,COMPARISON_WIRE_KINDS.agreement,'agreement'),home=kind(row.home,CENSUS_WIRE_KINDS.home,'home');
   assert.ok(home==='region'?typeof row.owner==='string':row.owner===null,'a region names its owner, nothing else does');
   if(home==='heap')reason(row.reason);else assert.equal(row.reason,null,'only a heap home has a reason');
+  // The site's placement is the join of its contexts' homes: frame only if
+  // every context is frame, heap whenever one is, and a context whose own home
+  // differs names the context that decided it, or has no single proof.
+  const placement=object(row.placement);fields(placement,'home owner reason contexts deciding');
+  const placed=kind(placement.home,CENSUS_WIRE_KINDS.home,'placement home');
+  assert.ok(placed==='region'?typeof placement.owner==='string':placement.owner===null,'a region placement names its owner, nothing else does');
+  const placedReason=placed==='heap'?reason(placement.reason):(assert.equal(placement.reason,null,'only a heap placement has a reason'),null);
+  assert.ok(count(placement.contexts)>=1,'a placement joins at least one context');
+  const deciding=optionalText(placement.deciding);
+  if(home==='heap')assert.equal(placed,'heap','a heap context makes its site heap');
+  if(placed==='frame')assert.equal(home,'frame','a frame placement has only frame contexts');
+  if(placed!==home)assert.ok(deciding!==null||placedReason==='producer_unproved','a context placed apart from its own home names the deciding context');
   const today=list(row.today).map(value=>{const variant=object(value);fields(variant,'function home');text(variant.function);return kind(variant.home,COMPARISON_WIRE_KINDS.today,'today home');});
   const unknown=optionalText(row.today_unknown);
   if(agreement==='unmapped')assert.ok(unknown!==null||today.length===0,'an unmapped context names why');
   else{
    assert.ok(unknown===null&&today.length>0,'a compared context was observed in every variant it reaches');
-   const agrees=home==='heap'?today.every(spelled=>spelled==='heap'||spelled==='host'):home==='frame'?today.every(spelled=>spelled==='frame'):home==='region'&&today.every(spelled=>spelled==='call-region');
+   const agrees=placed==='heap'?today.every(spelled=>spelled==='heap'||spelled==='host'):placed==='frame'?today.every(spelled=>spelled==='frame'):placed==='region'&&today.every(spelled=>spelled==='call-region');
    assert.ok(!agrees,'an agreeing context is listed as a difference');
-   assert.equal(agreement,home==='heap'?'conservative':'proved','agreement contradicts the homes it compares');
+   assert.equal(agreement,placed==='heap'?'conservative':'proved','agreement contradicts the homes it compares');
   }
   for(const obligation of list(witness.obligations))reason(obligation);
   const multiplicity=object(witness.multiplicity);fields(multiplicity,'kind limit witness');kind(multiplicity.kind,['one','bounded','unbounded'],'multiplicity');text(multiplicity.witness);
@@ -162,12 +176,15 @@ export function mechanism(witness:string,context:string):string{
  return [...new Set(parts)].join('; ');
 }
 
-/** One cause: the agreement, both homes, the reason, and for repetition the
- * mechanism that repeats; for an unmapped context, why it was not observed. */
+/** One cause: the agreement, today's homes and the site's placement with its
+ * reason; the context's own home when the join placed it elsewhere; for
+ * repetition the mechanism that repeats; for an unmapped context, why it was
+ * not observed. */
 export function causeOf(row:Difference):string{
  const today=[...new Set(row.today.map(variant=>variant.home))].sort().join('+')||'none';
- const home=row.home+(row.reason?`(${row.reason.kind})`:'');
- const parts=[row.agreement,`today=${today}`,`home=${home}`];
+ const spell=(home:string,reason:{kind:string}|null)=>home+(reason?`(${reason.kind})`:'');
+ const parts=[row.agreement,`today=${today}`,`home=${spell(row.placement.home,row.placement.reason)}`];
+ if(row.home!==row.placement.home)parts.push(`own=${spell(row.home,row.reason)}`);
  if(row.reason?.kind==='repeated_instances')parts.push(`repeats=${mechanism(row.witness.multiplicity.witness,row.context)}`);
  if(row.today_unknown!==null)parts.push(`unobserved=${row.today_unknown.replace(/ (?:at|for|from) .*$/,'').replace(/: .*$/,'')}`);
  return parts.join(' ');

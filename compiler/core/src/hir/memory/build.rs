@@ -1081,12 +1081,9 @@ mod tests {
         }
     }
 
-    /// The runtime's roots are an obligation column: an `unknown[]` the
-    /// collector may walk, the object in its elements and that object's
-    /// field child all carry `RuntimeRootContract` and stay off the frame; an
-    /// unrelated object in the same frame does not.
-    #[test]
-    fn everything_a_collector_root_reaches_carries_the_runtime_obligation() {
+    /// An `unknown[]` the collector may walk, holding an object whose field
+    /// holds a leaf, beside an unrelated leaf (value 7).
+    fn collector_root_program() -> Program {
         let leaf_id = super::super::super::TypeId(8);
         let holder_id = super::super::super::TypeId(9);
         let leaf = HirType::Managed(ManagedType::Object(leaf_id));
@@ -1137,17 +1134,23 @@ mod tests {
         root.values[3].ty = leaf.clone();
         root.values[5].ty = HirType::NUMBER;
         root.values[7].ty = leaf.clone();
-        let report = analyze(
-            &Program {
-                funcs: vec![root],
-                layouts: vec![
-                    layout(leaf_id, "Leaf", vec![field("n", HirType::NUMBER)]),
-                    layout(holder_id, "Holder", vec![field("child", leaf)]),
-                ],
-                ..Program::default()
-            },
-            Limits::default(),
-        );
+        Program {
+            funcs: vec![root],
+            layouts: vec![
+                layout(leaf_id, "Leaf", vec![field("n", HirType::NUMBER)]),
+                layout(holder_id, "Holder", vec![field("child", leaf)]),
+            ],
+            ..Program::default()
+        }
+    }
+
+    /// The runtime's roots are an obligation column: an `unknown[]` the
+    /// collector may walk, the object in its elements and that object's
+    /// field child all carry `RuntimeRootContract` and stay off the frame; an
+    /// unrelated object in the same frame does not.
+    #[test]
+    fn everything_a_collector_root_reaches_carries_the_runtime_obligation() {
+        let report = analyze(&collector_root_program(), Limits::default());
         assert!(report.failure.is_none(), "{:?}", report.failure);
         let site = |value: u32| {
             report
@@ -1171,6 +1174,67 @@ mod tests {
             "{free:?}"
         );
         assert_eq!(free.home, Home::Frame, "{free:?}");
+    }
+
+    /// The collector's roots are charged before the fail-closed point: a
+    /// budget that covers every stage but the walk fails the whole analysis,
+    /// so no completed frame proof, frontier or home is published beside the
+    /// failure. With exactly enough budget the same program completes.
+    #[test]
+    fn a_budget_spent_at_the_collector_roots_publishes_no_completed_proof() {
+        let program = collector_root_program();
+        let run = |budget: Option<usize>| {
+            let mut build = Builder::new(&program, Limits::default());
+            let context = build.context(0, None, None);
+            build.body(context);
+            build.graph.solve();
+            let before = build.graph.work;
+            if let Some(budget) = budget {
+                build.graph.work_limit = before + budget;
+            }
+            (before, build.finish(Memory::ReferenceCounting))
+        };
+        let stage = |report: &Report, name: &str| {
+            report
+                .stages
+                .iter()
+                .find(|(stage, _)| stage == name)
+                .map(|(_, work)| *work)
+        };
+        let (before, whole) = run(None);
+        assert!(whole.failure.is_none(), "{:?}", whole.failure);
+        let walk = stage(&whole, "collector-roots").expect("the roots stage");
+        assert!(walk > 0, "{:?}", whole.stages);
+        let needed = whole.work - before;
+        let (_, exact) = run(Some(needed));
+        assert!(exact.failure.is_none(), "{:?}", exact.stages);
+        assert!(exact.sites.iter().any(|site| site.home == Home::Frame));
+        let (_, late) = run(Some(needed - 1));
+        assert!(matches!(late.failure, Some(Reason::WorkBudget)));
+        // Every stage before the walk completed; the walk's charge failed.
+        assert_eq!(stage(&late, "report"), stage(&whole, "report"));
+        assert_eq!(
+            stage(&late, "collector-roots"),
+            Some(0),
+            "{:?}",
+            late.stages
+        );
+        assert!(
+            late.proofs
+                .iter()
+                .all(|proof| proof.bound.starts_with("outside ")),
+            "{:?}",
+            late.proofs
+        );
+        assert!(
+            late.frontiers
+                .iter()
+                .all(|frontier| frontier.ends.is_err() && frontier.interval.is_err())
+        );
+        for site in &late.sites {
+            assert_ne!(site.home, Home::Frame, "{site:?}");
+            assert!(site.collector_root.is_some(), "{site:?}");
+        }
     }
 
     #[test]
@@ -6600,7 +6664,7 @@ impl<'p> Builder<'p> {
 
     /// The collector's roots over each context's own reasons (`roots`).
     fn collector_roots(
-        &mut self,
+        &self,
         provider: Memory,
         reasons: &[BTreeSet<Reason>],
         objects: &[Vec<Object>],
@@ -6629,7 +6693,7 @@ impl<'p> Builder<'p> {
                 heap: self.graph.failure.is_some() || !reasons[index].is_empty(),
             });
         }
-        roots::obligate(&mut self.graph, provider, &candidates)
+        roots::obligate(&self.graph, provider, &candidates)
     }
 
     #[expect(
@@ -6733,6 +6797,15 @@ impl<'p> Builder<'p> {
         self.graph.charge_many(report_cost);
         self.stages
             .push(("report".to_owned(), self.graph.work - report_start));
+        // The collector's roots walk each object at most once (`roots`): its
+        // whole bound is charged here, before the fail-closed point below, so
+        // a budget that cannot cover it publishes no completed proof.
+        let roots_start = self.graph.work;
+        if provider == Memory::ReferenceCounting {
+            self.graph.charge_many(self.graph.objects.len());
+        }
+        self.stages
+            .push(("collector-roots".to_owned(), self.graph.work - roots_start));
         if let Some(reason) = &self.graph.failure {
             lifetimes = lifetime::failed(&self.graph, reason);
             for frontier in &mut frontiers {

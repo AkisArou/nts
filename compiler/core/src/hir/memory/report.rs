@@ -111,6 +111,13 @@ pub enum LegacyAgreement {
 impl Site {
     #[must_use]
     pub fn legacy_agreement(&self) -> LegacyAgreement {
+        self.legacy_agreement_at(&self.home)
+    }
+
+    /// How `home`, this context's site's one placement or its own home,
+    /// compares with today's homes in the variants this context reaches.
+    #[must_use]
+    pub fn legacy_agreement_at(&self, home: &Home) -> LegacyAgreement {
         // A context that reaches one variant nobody could observe is not
         // compared on the variants that were: the unseen one may differ.
         if let Some(reason) = &self.legacy_unknown {
@@ -124,7 +131,7 @@ impl Site {
                 .iter()
                 .all(|variant| variant.home == home)
         };
-        match &self.home {
+        match home {
             Home::Heap(reason) => {
                 if self
                     .legacy_variants

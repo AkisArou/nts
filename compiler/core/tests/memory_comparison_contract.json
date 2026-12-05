@@ -1,9 +1,9 @@
 {
   "comparison": {
-    "agreeing": 1,
+    "agreeing": 2,
     "comparison_failure": null,
     "complete_inputs": false,
-    "contexts": 6,
+    "contexts": 8,
     "differences": [
       {
         "agreement": "conservative",
@@ -27,6 +27,16 @@
           "scope": null
         },
         "owner": null,
+        "placement": {
+          "contexts": 1,
+          "deciding": null,
+          "home": "heap",
+          "owner": null,
+          "reason": {
+            "detail": null,
+            "kind": "repeated_instances"
+          }
+        },
         "reason": {
           "detail": null,
           "kind": "repeated_instances"
@@ -102,6 +112,13 @@
           "scope": null
         },
         "owner": null,
+        "placement": {
+          "contexts": 1,
+          "deciding": null,
+          "home": "frame",
+          "owner": null,
+          "reason": null
+        },
         "reason": null,
         "today": [
           {
@@ -156,6 +173,16 @@
           "scope": null
         },
         "owner": null,
+        "placement": {
+          "contexts": 1,
+          "deciding": null,
+          "home": "heap",
+          "owner": null,
+          "reason": {
+            "detail": null,
+            "kind": "context_budget"
+          }
+        },
         "reason": {
           "detail": null,
           "kind": "context_budget"
@@ -211,6 +238,13 @@
           "scope": null
         },
         "owner": null,
+        "placement": {
+          "contexts": 1,
+          "deciding": null,
+          "home": "immortal",
+          "owner": null,
+          "reason": null
+        },
         "reason": null,
         "today": [
           {
@@ -263,6 +297,13 @@
           "scope": null
         },
         "owner": "root:%7",
+        "placement": {
+          "contexts": 1,
+          "deciding": null,
+          "home": "region",
+          "owner": "root:%7",
+          "reason": null
+        },
         "reason": null,
         "today": [
           {
@@ -292,6 +333,68 @@
           "root": {
             "detail": null,
             "holder": "site fixture:%5:object in context 0",
+            "kind": "scope",
+            "reason": null
+          }
+        }
+      },
+      {
+        "agreement": "conservative",
+        "context": "root",
+        "context_id": 0,
+        "home": "frame",
+        "id": {
+          "function": "fixture",
+          "storage": "object",
+          "value": 6
+        },
+        "origin": {
+          "async_parent": null,
+          "generated": null,
+          "inline_chain": [],
+          "location": {
+            "end": 7,
+            "file": 0,
+            "start": 6
+          },
+          "scope": null
+        },
+        "owner": null,
+        "placement": {
+          "contexts": 2,
+          "deciding": "root/caller:%8",
+          "home": "heap",
+          "owner": null,
+          "reason": {
+            "detail": null,
+            "kind": "repeated_instances"
+          }
+        },
+        "reason": null,
+        "today": [
+          {
+            "function": "fixture",
+            "home": "frame"
+          }
+        ],
+        "today_unknown": null,
+        "witness": {
+          "edge": {
+            "hold": null,
+            "kind": "scope"
+          },
+          "holders": [],
+          "multiplicity": {
+            "kind": "one",
+            "limit": 1,
+            "witness": "single activation"
+          },
+          "obligations": [],
+          "proofs": [],
+          "retention_frontier": "frame root",
+          "root": {
+            "detail": null,
+            "holder": "site fixture:%6:object in context 0",
             "kind": "scope",
             "reason": null
           }
@@ -327,7 +430,7 @@
         "object": "object 2"
       }
     ],
-    "schema": 1
+    "schema": 2
   },
   "preparation": "preparation: backend=c provider=ReferenceCounting",
   "sources": [
