@@ -17,7 +17,9 @@ pub struct Site {
     pub obligations: Vec<Reason>,
     /// Caller interval awaiting independent retention/runtime reset proofs.
     pub candidate_owner: Option<String>,
-    pub witness: Vec<String>,
+    /// The lifetime proofs behind this context's bound: indices into
+    /// `Report::proofs`, one per object the site allocates here.
+    pub proofs: Vec<usize>,
     /// Homes of the actual variants reached by this context, not other callers.
     pub legacy: Vec<String>,
     pub legacy_variants: Vec<super::LegacyVariant>,
@@ -104,20 +106,25 @@ pub enum LegacyAgreement {
 impl Site {
     #[must_use]
     pub fn legacy_agreement(&self) -> LegacyAgreement {
-        if self.legacy.is_empty() {
-            return LegacyAgreement::Unmapped(
-                self.legacy_unknown
-                    .clone()
-                    .unwrap_or_else(|| "no emitted variant".to_owned()),
-            );
+        // A context that reaches one variant nobody could observe is not
+        // compared on the variants that were: the unseen one may differ.
+        if let Some(reason) = &self.legacy_unknown {
+            return LegacyAgreement::Unmapped(reason.clone());
         }
-        let all = |home: &str| self.legacy.iter().all(|legacy| legacy == home);
+        if self.legacy_variants.is_empty() {
+            return LegacyAgreement::Unmapped("no emitted variant".to_owned());
+        }
+        let all = |home: &str| {
+            self.legacy_variants
+                .iter()
+                .all(|variant| variant.home == home)
+        };
         match &self.home {
             Home::Heap(reason) => {
                 if self
-                    .legacy
+                    .legacy_variants
                     .iter()
-                    .all(|legacy| legacy == "heap" || legacy == "host")
+                    .all(|variant| variant.home == "heap" || variant.home == "host")
                 {
                     LegacyAgreement::Agrees
                 } else {
@@ -462,7 +469,7 @@ impl Report {
         Self::render_legacy_site(out, site);
         let _ = writeln!(
             out,
-            "site\t{:?}\t%{}\t{:?}\t{:?}\t{:?}\t{:?}\tlegacy={:?}\towner={:?}\tobligations={:?}\twitness={:?}\torigin={:?}\tretention={:?}\theld-bytes={:?}\treached={:?}\tholders={:?}\tagreement={:?}",
+            "site\t{:?}\t%{}\t{:?}\t{:?}\t{:?}\t{:?}\tlegacy={:?}\towner={:?}\tobligations={:?}\tproofs={:?}\torigin={:?}\tretention={:?}\theld-bytes={:?}\treached={:?}\tholders={:?}\tagreement={:?}",
             site.id.function,
             site.id.value,
             site.id.storage,
@@ -472,7 +479,7 @@ impl Report {
             site.legacy,
             site.candidate_owner,
             site.obligations,
-            site.witness,
+            site.proofs,
             site.origin,
             site.retention_frontier,
             site.bytes_held_to_frontier,

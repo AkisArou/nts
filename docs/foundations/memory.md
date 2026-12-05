@@ -229,8 +229,12 @@ today's placement on every program, then read by frame placement, then by
 regions, then the duplicated logic is deleted. **The comparison is a
 migration check, not the definition of right:** today's placement has the
 defects above, so each difference is explained, and the new answer must stand
-on its own proof. The first slice is narrow: a parser-shaped workload and an
-ordinary tree or list builder, end to end, before generalizing.
+on its own proof. `tooling/records/memory-comparison.ts` is that check: it
+lists every calling context whose home differs from today's placement, over
+the registered corpora on C and LLVM, with and without counting, each with its
+witness, and groups them by cause; every later migration step reruns it.
+The first slice is narrow: a parser-shaped workload and an ordinary tree or
+list builder, end to end, before generalizing.
 
 **R4(b) is redirected into it:** its result types, report, budgets, fixtures and
 reset audits are kept; its analysis of already-counted code is not.

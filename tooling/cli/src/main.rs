@@ -719,6 +719,8 @@ INSPECTING
                --entry-decisions lists the prepared --rc entry decisions
   stats        what preparation did to the program, as `key value` counts (takes hir --prepared's flags)
   regions      which calls a region could serve under --rc, and why each other one cannot
+               --census: the stage-2 memory census as JSON; --compare: every context whose
+               stage-2 home differs from today's placement, with its witness, as JSON
   contents-census  JSON census of bounded content proofs and failed writer contracts (requires --rc)
   expect-ir    check the sources' `// expect-ir:` facts against the program each named backend receives
   facts        the facts lowering derived; --prepared for the prepared program
@@ -1000,7 +1002,18 @@ fn run_command() -> Result<()> {
         // `--rc`, the one provider a region is for.
         Some("regions") => {
             let rest: Vec<String> = args.collect();
-            dump_regions(&project(&rest)?, rest.iter().any(|arg| arg == "--census"))
+            let census = rest.iter().any(|arg| arg == "--census");
+            if census && rest.iter().any(|arg| arg == "--compare") {
+                bail!("--census and --compare are two projections; ask for one");
+            }
+            let view = if census {
+                MemoryView::Census
+            } else if rest.iter().any(|arg| arg == "--compare") {
+                MemoryView::Comparison
+            } else {
+                MemoryView::Listing
+            };
+            dump_regions(&project(&rest)?, view)
         }
         // Read-only JSON census of the same bounded content provider used by
         // cleanup and arithmetic. No written generic argument selects a layout.
@@ -3136,24 +3149,50 @@ fn dump_stats(tsconfig: &Utf8Path) -> Result<()> {
 }
 
 /// `nts regions`: see the command's comment in `main`.
-fn dump_regions(tsconfig: &Utf8Path, census: bool) -> Result<()> {
+/// What `nts regions` prints: the listing, or one versioned JSON projection
+/// of the stage-2 memory report.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemoryView {
+    Listing,
+    Census,
+    Comparison,
+}
+
+fn dump_regions(tsconfig: &Utf8Path, view: MemoryView) -> Result<()> {
     let snapshot = typechecked_snapshot(tsconfig)?;
     let mut locations = SourceLocations::new(&snapshot.sources);
     let (header, prepared, invalid) = prepare_as(hir_preparation()?, tsconfig, &snapshot, true)?;
-    if census {
+    if view != MemoryView::Listing {
         if let Some(invalid) = invalid {
             bail!("the prepared program does not verify:\n{invalid}");
         }
-        let memory = prepared.memory.as_ref().context(
-            "memory census is unavailable for the host-GC provider; select --backend c or llvm",
-        )?;
+        let memory = prepared.memory.as_ref().with_context(|| {
+            format!(
+                "{} is unavailable for the host-GC provider; select --backend c or llvm",
+                if view == MemoryView::Census {
+                    "memory census"
+                } else {
+                    "placement comparison"
+                }
+            )
+        })?;
+        let projection = if view == MemoryView::Census {
+            serde_json::to_value(memory.census())?
+        } else {
+            serde_json::to_value(memory.comparison())?
+        };
         println!(
             "{}",
             serde_json::to_string(&memory_manifest(
                 &header,
                 &snapshot.sources,
                 &prepared.program,
-                &memory.census(),
+                if view == MemoryView::Census {
+                    "census"
+                } else {
+                    "comparison"
+                },
+                projection,
             ))?
         );
         return Ok(());
@@ -3220,7 +3259,8 @@ fn memory_manifest(
     header: &str,
     sources: &[nts_diagnostics::SourceFile],
     program: &hir::Program,
-    census: &hir::memory::Census,
+    key: &str,
+    projection: serde_json::Value,
 ) -> serde_json::Value {
     let sources: Vec<_> = sources
         .iter()
@@ -3229,12 +3269,13 @@ fn memory_manifest(
             serde_json::json!({"id": id, "uri": source.uri, "digest": source.digest.0})
         })
         .collect();
-    serde_json::json!({
+    let mut manifest = serde_json::json!({
         "preparation": header,
         "sources": sources,
         "uncompiled_functions": program.uncompiled.len(),
-        "census": census,
-    })
+    });
+    manifest[key] = projection;
+    manifest
 }
 
 fn dump_hir(tsconfig: &Utf8Path) -> Result<()> {
@@ -10285,7 +10326,8 @@ fn write_native_census(
         &format!("preparation: backend={backend} provider=ReferenceCounting"),
         sources,
         program,
-        &sites.census,
+        "census",
+        serde_json::to_value(&sites.census)?,
     );
     std::fs::write(
         out.join("memory-census.json"),

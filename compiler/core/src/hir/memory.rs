@@ -40,7 +40,9 @@ mod summary;
 
 pub use super::regions::placement::Storage;
 pub use census::{Census, EmissionSites, SiteSlots};
-pub use comparison::{ContextArrival, ContextId, ContextView, Variant as LegacyVariant};
+pub use comparison::{
+    Comparison, ContextArrival, ContextId, ContextView, Variant as LegacyVariant,
+};
 pub use events::LaterWrite;
 pub use report::{
     CaptureWrite, Edge, Frontier, FunctionSummary, Hold, Holder, LegacyAgreement, Outcome, Proof,
@@ -244,6 +246,11 @@ impl<'p> Analysis<'p> {
     pub fn with_limits(program: &'p Program, limits: Limits) -> Self {
         #[cfg(test)]
         ANALYSIS_RUNS.with(|runs| runs.set(runs.get() + 1));
+        // The observable count for a whole process: ordinary builds must
+        // never reach this, and a test of the CLI counts these lines.
+        if std::env::var_os("NTS_MEMORY_SOLVER_TRACE").is_some() {
+            eprintln!("memory-solver-run\tfunctions={}", program.funcs.len());
+        }
         Self {
             program,
             report: build::analyze(program, limits),
@@ -301,13 +308,18 @@ mod tests {
     #[allow(clippy::expect_used)]
     fn normal_preparation_does_not_run_the_memory_solver() {
         let snapshot = SemanticSnapshot::default();
-        for provider in [Memory::NoGc, Memory::ReferenceCounting, Memory::HostGc] {
+        for (backend, provider) in [
+            crate::hir::backend::Backend::C,
+            crate::hir::backend::Backend::Llvm,
+        ]
+        .into_iter()
+        .flat_map(|backend| {
+            [Memory::NoGc, Memory::ReferenceCounting, Memory::HostGc]
+                .map(|provider| (backend, provider))
+        }) {
             let options = Options {
                 provider,
-                ..Options::new(
-                    crate::hir::backend::Backend::C,
-                    crate::hir::EntryUnwind::Terminal,
-                )
+                ..Options::new(backend, crate::hir::EntryUnwind::Terminal)
             };
             let before = analysis_runs();
             let normal = hir::prepare_with(&snapshot, &options).expect("the control prepares");
@@ -328,7 +340,7 @@ mod tests {
                 format!("{:?}", observed.program)
             );
             println!(
-                "memory-demand-control\tprovider={provider:?}\tnormal=0\tdiagnostic={expected_runs}"
+                "memory-demand-control\tbackend={backend:?}\tprovider={provider:?}\tnormal=0\tdiagnostic={expected_runs}"
             );
         }
     }

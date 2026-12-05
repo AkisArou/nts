@@ -125,8 +125,8 @@ fn check_transfer(transfers: bool) {
             .find(|site| site.id.function == "root#init" && site.id.value == value)
             .expect("complete allocation inventory");
         println!(
-            "transfer-root\ttransfers={transfers}\tvalue={value}\thome={:?}\tfrontier={}\twitness={:?}",
-            site.home, site.retention_frontier, site.witness
+            "transfer-root\ttransfers={transfers}\tvalue={value}\thome={:?}\tfrontier={}\tproofs={:?}",
+            site.home, site.retention_frontier, site.proofs
         );
         if transfers {
             assert!(matches!(site.home, Home::Heap(_)), "{site:?}");
@@ -137,12 +137,7 @@ fn check_transfer(transfers: bool) {
                 "{site:?}"
             );
             assert!(site.retention_frontier.contains("MissingOutcome"));
-            for witness in &site.witness {
-                let id: usize = witness
-                    .strip_prefix("proof ")
-                    .expect("proof reference")
-                    .parse()
-                    .expect("proof ID");
+            for &id in &site.proofs {
                 assert!(report.proofs[id].bound.contains("MissingOutcome"));
             }
         } else {

@@ -10,6 +10,9 @@ use super::super::{Callee, Memory, OpKind, Program, ValueId};
 use super::census::{CensusStorageKind, EmissionSites};
 use super::{Report, Storage};
 
+mod wire;
+pub use wire::Comparison;
+
 /// Identity in one detached analysis inventory, unrelated to function indices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ContextId(pub usize);

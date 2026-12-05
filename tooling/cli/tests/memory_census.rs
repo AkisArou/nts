@@ -709,3 +709,159 @@ fn check_counters(sites: &[serde_json::Value], stats: &serde_json::Value, reused
         assert_eq!(row["live_bytes"], "0", "{site}");
     }
 }
+
+fn compare(project: &str, flags: &[&str]) -> Output {
+    let project = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/memory")
+        .join(project);
+    Command::new(env!("CARGO_BIN_EXE_nts"))
+        .args(["regions", "--compare", "--no-acquire", "--checkers", "1"])
+        .args(["--main", "--entry", "work"])
+        .args(flags)
+        .arg(&project)
+        .output()
+        .unwrap()
+}
+
+/// `abstract-dispatch` allocates in a loop, where today's frame placement
+/// reuses one slot and the stage-2 analysis proves no bound on live
+/// instances; its control agrees in every context. The projection lists only
+/// the difference, with the witness that decided it, the same way each run.
+#[test]
+fn the_placement_comparison_lists_each_difference_with_its_witness() {
+    for flags in [
+        &["--backend", "c"][..],
+        &["--backend", "c", "--rc"],
+        &["--backend", "llvm"],
+        &["--backend", "llvm", "--rc"],
+    ] {
+        let output = succeeded(compare("abstract-dispatch", flags));
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let comparison = &json["comparison"];
+        assert_eq!(comparison["schema"], 1);
+        let differences = comparison["differences"].as_array().unwrap();
+        assert_eq!(
+            differences.len() as u64,
+            comparison["contexts"].as_u64().unwrap() - comparison["agreeing"].as_u64().unwrap()
+        );
+        let repeated = differences
+            .iter()
+            .find(|row| row["reason"]["kind"] == "repeated_instances")
+            .unwrap_or_else(|| panic!("{flags:?}: {comparison}"));
+        assert_eq!(repeated["agreement"], "conservative");
+        assert_eq!(repeated["today"][0]["home"], "frame");
+        assert_eq!(repeated["witness"]["multiplicity"]["kind"], "unbounded");
+        for _ in 0..2 {
+            assert_eq!(
+                succeeded(compare("abstract-dispatch", flags)).stdout,
+                output.stdout,
+                "{flags:?}: the projection is not byte-stable"
+            );
+        }
+
+        let control = succeeded(compare("a-borrow-ends-at-its-last-read", flags));
+        let control: serde_json::Value = serde_json::from_slice(&control.stdout).unwrap();
+        let control = &control["comparison"];
+        assert_ne!(control["contexts"], 0, "{flags:?}");
+        assert_eq!(control["agreeing"], control["contexts"], "{flags:?}");
+        assert_eq!(control["differences"], serde_json::json!([]), "{flags:?}");
+    }
+    let host = compare("abstract-dispatch", &["--backend", "jvm"]);
+    assert!(!host.status.success());
+    assert_eq!(host.stdout, [] as [u8; 0]);
+    assert!(
+        String::from_utf8_lossy(&host.stderr)
+            .contains("placement comparison is unavailable for the host-GC provider")
+    );
+    let both = compare("abstract-dispatch", &["--census", "--rc"]);
+    assert!(!both.status.success());
+    assert!(String::from_utf8_lossy(&both.stderr).contains("two projections"));
+}
+
+/// Ordinary builds never run the stage-2 memory solver: the process-wide
+/// trace counts each run, and the comparison of the same project is the
+/// control that shows the trace fires.
+#[test]
+fn ordinary_builds_run_the_memory_solver_zero_times() {
+    for (tool, flag) in [("node", "--version"), ("clang", "--version")] {
+        if !Command::new(tool)
+            .arg(flag)
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            assert!(
+                std::env::var_os("NTS_TESTS_REQUIRE_TOOLING").is_none(),
+                "{tool} is required"
+            );
+            eprintln!("SKIP solver demand: {tool} is not available");
+            return;
+        }
+    }
+    let scratch = crate::scratch::StdScratchDir::in_std_target("memory-solver-demand");
+    let app = scratch.to_path_buf();
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::create_dir_all(app.join("node_modules/@nts")).unwrap();
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config");
+    let link = app.join("node_modules/@nts/config");
+    if !link.exists() {
+        std::os::unix::fs::symlink(package, link).unwrap();
+    }
+    std::fs::write(
+        app.join("src/main.ts"),
+        "class Cell { constructor(public value: number) {} }\n\
+         export function work(n: number): number { let sum = 0; for (let i = 0; i < n; i++) { const cell = new Cell(i); sum += cell.value; } return sum; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("tsconfig.json"),
+        r#"{"compilerOptions":{"target":"ESNext","module":"ESNext","moduleResolution":"bundler","strict":true,"types":[],"noEmit":true},"files":["src/main.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("nts.config.ts"),
+        "import { defineConfig, library, target } from '@nts/config';\n\
+         export default defineConfig({ build: { cache: { local: false } }, products: {\n\
+         c: library.native({ entry: './src/main.ts', targets: [target.linux({backend: 'c'})] }),\n\
+         llvm: library.native({ entry: './src/main.ts', targets: [target.linux({backend: 'llvm'})] }) } });\n",
+    )
+    .unwrap();
+    let runs = |output: &Output| {
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter(|line| line.starts_with("memory-solver-run\t"))
+            .count()
+    };
+    let nts = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nts"))
+            .arg(args[0])
+            .arg(app.join("tsconfig.json"))
+            .args(&args[1..])
+            .current_dir(&app)
+            .env("NTS_MEMORY_SOLVER_TRACE", "1")
+            .env("NTS_CHECKERS", "1")
+            .output()
+            .unwrap()
+    };
+    for backend in ["c", "llvm"] {
+        let built = succeeded(nts(&["build", "--product", backend]));
+        assert_eq!(
+            runs(&built),
+            0,
+            "{backend}: an ordinary build ran the solver"
+        );
+        let compared = succeeded(nts(&[
+            "regions",
+            "--compare",
+            "--rc",
+            "--backend",
+            backend,
+            "--product",
+            backend,
+        ]));
+        assert_eq!(
+            runs(&compared),
+            1,
+            "{backend}: the trace control did not fire"
+        );
+    }
+}

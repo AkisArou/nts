@@ -269,7 +269,7 @@ pub(crate) const COMMANDS: &[Command] = &[
             PROVIDER,
             SHAPE,
             LISTING,
-            &[switch("--census")],
+            &[switch("--census"), switch("--compare")],
         ],
     ),
     command(

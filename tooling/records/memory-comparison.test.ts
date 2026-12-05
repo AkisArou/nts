@@ -1,0 +1,56 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {readFileSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
+import {fileInput} from '../gate/reader-inputs/main.ts';
+import {causeOf,causesTable,locate,mechanism,parseArguments,validateComparison,type Observation} from './memory-comparison.ts';
+
+// The compiler's own wire fixture: one difference of each agreement kind and
+// every edge and root kind, checked by `comparison::wire`'s contract test.
+const CONTRACT=fileURLToPath(fileInput(new URL('../../compiler/core/tests/memory_comparison_contract.json',import.meta.url)));
+const contract=()=>JSON.parse(readFileSync(CONTRACT,'utf8')) as Observation;
+const RC={backend:'c',provider:'rc'} as const;
+
+test('the compiler contract validates, and every difference is located with its proofs',()=>{
+ const observation=validateComparison(contract(),RC);
+ const {configuration,rows}=locate('memory','fixture',RC,observation);
+ assert.equal(configuration.status,'compared');
+ assert.equal(configuration.differences,observation.comparison.contexts-observation.comparison.agreeing);
+ assert.deepEqual(rows.map(row=>row.agreement),['conservative','proved','unmapped','proved','proved']);
+ // The proved row's proof and its premises travel with it; the others name none.
+ assert.deepEqual(rows[1]!.proofs.map(proof=>proof.id),[0,1,2]);
+ assert.deepEqual(rows[0]!.proofs,[]);
+});
+
+test('a projection that contradicts itself or the wire is an instrument failure',()=>{
+ const broken=(edit:(value:any)=>void)=>{const value=contract();edit(value);return ()=>validateComparison(value,RC);};
+ assert.throws(broken(value=>{value.comparison.schema=2;}),/version/);
+ assert.throws(()=>validateComparison(contract(),{backend:'llvm',provider:'rc'}),/preparation/);
+ assert.throws(broken(value=>{value.comparison.agreeing=0;}),/every context that does not agree is listed/);
+ assert.throws(broken(value=>{value.comparison.differences[0].today[0].home='heap';}),/agreeing context is listed/);
+ assert.throws(broken(value=>{value.comparison.differences[1].agreement='conservative';}),/contradicts/);
+ assert.throws(broken(value=>{value.comparison.differences[2].today_unknown=null;}),/./);
+ assert.throws(broken(value=>{value.comparison.differences[0].witness.root.kind='weird';}),/unknown placement comparison root/);
+ assert.throws(broken(value=>{value.comparison.proofs.pop();}),/unpublished proof/);
+ assert.throws(broken(value=>{value.comparison.differences[0].extra=1;}),/foreign/);
+ assert.throws(broken(value=>{value.comparison.differences[0].home='region';}),/owner/);
+});
+
+test('one mechanism is one cause wherever it repeats',()=>{
+ assert.equal(mechanism('work:entry/work#whole:%251:%50: producing block bb12 is cyclic; older instance retained'),'producing block bbN is cyclic');
+ const [conservative,,unmapped]=validateComparison(contract(),RC).comparison.differences;
+ assert.equal(causeOf(conservative!),'conservative today=frame home=heap(repeated_instances) repeats=producing block bbN is cyclic');
+ assert.equal(causeOf(unmapped!),'unmapped today=call-region home=heap(context_budget) unobserved=no actual compiled call');
+ const observation=validateComparison(contract(),RC);
+ const rows=[...locate('memory','a',RC,observation).rows,...locate('programs','b',{backend:'llvm',provider:'nogc'},observation).rows];
+ const table=causesTable(rows).trimEnd().split('\n');
+ assert.equal(table[0],'cause\tcontexts\tsites\tprojects\tcorpora\tpreparations\texample');
+ const repeated=table.find(line=>line.startsWith('conservative '))!.split('\t');
+ assert.deepEqual(repeated.slice(1,6),['2','2','2','memory=1 programs=1','c/rc=1 llvm/nogc=1']);
+});
+
+test('arguments name the output and narrow corpora and projects',()=>{
+ assert.deepEqual(parseArguments(['--out','x','--jobs','3','--corpus','memory,benchmarks','objects']),{out:'x',jobs:3,corpora:['memory','benchmarks'],only:['objects']});
+ assert.throws(()=>parseArguments([]),/usage/);
+ assert.throws(()=>parseArguments(['--out','x','--corpus','refusals']),/unknown corpus/);
+});

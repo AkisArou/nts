@@ -19,7 +19,7 @@ macro_rules! wire_kinds {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum $name { $($variant,)* }
         impl $name {
-            const fn as_str(self) -> &'static str {
+            pub(crate) const fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $wire,)* }
             }
             #[cfg(test)]
@@ -32,6 +32,7 @@ macro_rules! wire_kinds {
         }
     };
 }
+pub(super) use wire_kinds;
 
 wire_kinds! { CensusReasonKind {
     WorkBudget => "work_budget",
@@ -285,6 +286,17 @@ pub struct Summary {
     pub contexts: usize,
 }
 
+/// A home's wire kind, its region owner and its heap reason. The census and
+/// the placement comparison spell homes only through this.
+pub(super) fn home_wire(home: &Home) -> (CensusHomeKind, Option<String>, Option<CensusReason>) {
+    match home {
+        Home::Immortal => (CensusHomeKind::Immortal, None, None),
+        Home::Frame => (CensusHomeKind::Frame, None, None),
+        Home::Cohort { owner } => (CensusHomeKind::Region, Some(owner.clone()), None),
+        Home::Heap(reason) => (CensusHomeKind::Heap, None, Some(CensusReason::from(reason))),
+    }
+}
+
 type Groups = BTreeMap<&'static str, (BTreeSet<usize>, usize)>;
 
 fn summaries(groups: Groups) -> Vec<Summary> {
@@ -320,16 +332,7 @@ impl Report {
                 let contexts = rows
                     .into_iter()
                     .map(|site| {
-                        let (home, owner, reason) = match &site.home {
-                            Home::Immortal => (CensusHomeKind::Immortal, None, None),
-                            Home::Frame => (CensusHomeKind::Frame, None, None),
-                            Home::Cohort { owner } => {
-                                (CensusHomeKind::Region, Some(owner.clone()), None)
-                            }
-                            Home::Heap(reason) => {
-                                (CensusHomeKind::Heap, None, Some(CensusReason::from(reason)))
-                            }
-                        };
+                        let (home, owner, reason) = home_wire(&site.home);
                         let group = homes.entry(home.as_str()).or_default();
                         group.0.insert(site_number);
                         group.1 += 1;
@@ -409,7 +412,7 @@ mod tests {
             home,
             obligations: Vec::new(),
             candidate_owner: None,
-            witness: Vec::new(),
+            proofs: Vec::new(),
             legacy: Vec::new(),
             legacy_variants: Vec::new(),
             legacy_unknown: None,

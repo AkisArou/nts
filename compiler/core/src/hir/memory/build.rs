@@ -1447,12 +1447,7 @@ mod tests {
             report.proofs
         );
         for site in &report.sites {
-            for witness in &site.witness {
-                let at: usize = witness
-                    .strip_prefix("proof ")
-                    .expect("site witness names a proof")
-                    .parse()
-                    .expect("proof ordinal is numeric");
+            for &at in &site.proofs {
                 assert!(report.proofs[at].bound.starts_with("outside "));
             }
         }
@@ -6704,7 +6699,7 @@ impl<'p> Builder<'p> {
             }
         }
         let mut site_reasons = vec![BTreeSet::new(); self.allocations.len()];
-        let mut site_witnesses = vec![Vec::new(); self.allocations.len()];
+        let mut site_proofs = vec![Vec::new(); self.allocations.len()];
         let mut site_objects = vec![Vec::new(); self.allocations.len()];
         for (object, info) in self.graph.objects.iter().enumerate() {
             if let Some(site) = info.site {
@@ -6728,7 +6723,7 @@ impl<'p> Builder<'p> {
                     Bound::Outside(reason) => Some(reason.clone()),
                 };
                 site_reasons[site].extend(reason);
-                site_witnesses[site].push(format!("proof {}", lifetimes.witnesses[object]));
+                site_proofs[site].push(lifetimes.witnesses[object]);
             }
         }
         let unknown = ValueFact::Unknown(Unknown::NotAnalysed);
@@ -6776,7 +6771,7 @@ impl<'p> Builder<'p> {
         for (index, allocation) in self.allocations.iter().enumerate() {
             let context = &self.contexts[allocation.context];
             let mut reasons = site_reasons[index].clone();
-            let witnesses = site_witnesses[index].clone();
+            let proofs = site_proofs[index].clone();
             debug_assert_eq!(self.graph.objects[allocation.object].site, Some(index));
             if allocation.fallback {
                 reasons.insert(Reason::ContextBudget);
@@ -6847,7 +6842,7 @@ impl<'p> Builder<'p> {
                 home,
                 obligations: reasons.into_iter().collect(),
                 candidate_owner,
-                witness: witnesses,
+                proofs,
                 legacy: Vec::new(),
                 legacy_variants: Vec::new(),
                 legacy_unknown: None,

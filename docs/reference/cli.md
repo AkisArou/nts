@@ -363,7 +363,7 @@ the others report what the frontend captured either way.
 | `types` | every type the frontend resolved, as the semantic schema records it, then base types, signatures and bound DOM types |
 | `hir` | the lowered program, function by function, with each refusal as `-- <location> <code> <message>` and a summary. Raw lowering by default; **`--prepared`** shows the program a backend receives, headed `preparation: backend=<b> provider=<p>`, for `--backend` (default `c`). `--rc` implies `--prepared` |
 | `stats` | what preparation did, as `key value` lines in a fixed order: functions, layouts, ops, refusals, specialized values, removed and kept checks, calls by kind, and the counting and region figures under `--rc` |
-| `regions` | under `--rc`, which calls a region could serve and the first reason each other candidate cannot, ranked, then every site and allocation placement. `--census` prints only the versioned JSON projection of the stage-2 pre-counting graph (C or LLVM); host-GC has no such graph and fails by name |
+| `regions` | under `--rc`, which calls a region could serve and the first reason each other candidate cannot, ranked, then every site and allocation placement. `--census` prints only the versioned JSON projection of the stage-2 pre-counting graph (C or LLVM); `--compare` prints only the comparison of that graph's homes with today's placement (below); host-GC has no such graph and fails by name |
 | `expect-ir` | checks the `// expect-ir:` facts in the project's own sources against the program each named backend receives: one `PASS` line per fact that holds, `FAIL` or `UNRESOLVED` per backend where it does not. Exit 1 if any fails, or if there are none |
 | `facts` | per function, each numeric value's representation (`i32`, `i64` or `f64`), its range and flags (`whole`, `nan?`, `-0?`). `--prepared` for the prepared program; `--obligations` for every store into a written scalar type and whether it is proved (`--tsv` for tools); `--strict` for the strict check's errors and their count |
 | `refusals` | one line per refused function of the prepared program, `name<TAB>reason` |
@@ -395,7 +395,31 @@ Reason groups overlap: one context contributes once to every reason kind it
 has, including its primary reason. A source site with different contextual
 homes contributes to each home's group. The report supplies no additive byte
 total: shared retained graphs make a sum of per-site bounds misleading.
-For runtime counts, use `nts emit-c <project> --out <dir> --rc --memory-census`
+`nts regions <project> --compare [--rc] --backend c|llvm` projects the same
+report's comparison with today's placement, under the same envelope
+(`preparation`, `sources`, `uncompiled_functions`) and its own `schema`. A
+calling context agrees when its stage-2 home is the kind of home today's
+placement gives every emitted variant the context reaches. `contexts` and
+`agreeing` count them; every other context is one row of `differences`,
+keyed by its site (`id`, `origin`) and `context_id`:
+
+- `agreement`: `conservative` (a heap home where today uses a frame or call
+  region), `proved` (a frame, region or immortal home where today uses the
+  heap or another kind), or `unmapped` (a variant the context reaches could
+  not be observed, named by `today_unknown`; such a context is never compared
+  on the variants that were);
+- `home`, `owner` and `reason`, spelled as in the census, and `today`, each
+  reached variant with its home: `frame`, `call-region`, `heap` or `host`;
+- `witness`: every obligation, the multiplicity and its witness, the retention
+  frontier, the last `edge` that raised the bound (with its hold for a store),
+  the proof chain's `root`, every holder, and the lifetime `proofs` behind the
+  bound, whose rows (and the proofs they rest on) are listed once in `proofs`.
+
+`node tooling/records/memory-comparison.ts` runs it over `tests/memory`,
+`tests/programs` and `benchmarks/cases` on C and LLVM, with and without
+counting, each project prepared as its own harness prepares it.
+
+
 or the equivalent `emit-llvm` command. The emitter writes `memory-census.json`
 alongside the program. Compile the runtime with `-DNTS_PROVIDER_RC
 -DNTS_MEMORY_CENSUS` and run the program with `NTS_MEMORY_CENSUS_OUTPUT`

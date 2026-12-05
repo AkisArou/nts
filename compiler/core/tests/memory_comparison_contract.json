@@ -1,0 +1,358 @@
+{
+  "comparison": {
+    "agreeing": 1,
+    "comparison_failure": null,
+    "complete_inputs": false,
+    "contexts": 6,
+    "differences": [
+      {
+        "agreement": "conservative",
+        "context": "root",
+        "context_id": 0,
+        "home": "heap",
+        "id": {
+          "function": "fixture",
+          "storage": "object",
+          "value": 1
+        },
+        "origin": {
+          "async_parent": null,
+          "generated": null,
+          "inline_chain": [],
+          "location": {
+            "end": 2,
+            "file": 0,
+            "start": 1
+          },
+          "scope": null
+        },
+        "owner": null,
+        "reason": {
+          "detail": null,
+          "kind": "repeated_instances"
+        },
+        "today": [
+          {
+            "function": "fixture",
+            "home": "frame"
+          }
+        ],
+        "today_unknown": null,
+        "witness": {
+          "edge": {
+            "hold": {
+              "holder": "class class 0",
+              "slot": "field next"
+            },
+            "kind": "stored"
+          },
+          "holders": [
+            {
+              "holder": "external module slot",
+              "slot": "element"
+            }
+          ],
+          "multiplicity": {
+            "kind": "unbounded",
+            "limit": null,
+            "witness": "root:%1: producing block bb1 is cyclic"
+          },
+          "obligations": [
+            {
+              "detail": null,
+              "kind": "repeated_instances"
+            },
+            {
+              "detail": null,
+              "kind": "storage_bound_unproved"
+            }
+          ],
+          "proofs": [],
+          "retention_frontier": "frame root",
+          "root": {
+            "detail": null,
+            "holder": null,
+            "kind": "unknown",
+            "reason": {
+              "detail": "detail",
+              "kind": "outside"
+            }
+          }
+        }
+      },
+      {
+        "agreement": "proved",
+        "context": "root",
+        "context_id": 0,
+        "home": "frame",
+        "id": {
+          "function": "fixture",
+          "storage": "object",
+          "value": 2
+        },
+        "origin": {
+          "async_parent": null,
+          "generated": null,
+          "inline_chain": [],
+          "location": {
+            "end": 3,
+            "file": 0,
+            "start": 2
+          },
+          "scope": null
+        },
+        "owner": null,
+        "reason": null,
+        "today": [
+          {
+            "function": "fixture",
+            "home": "heap"
+          }
+        ],
+        "today_unknown": null,
+        "witness": {
+          "edge": {
+            "hold": null,
+            "kind": "exposure"
+          },
+          "holders": [],
+          "multiplicity": {
+            "kind": "one",
+            "limit": 1,
+            "witness": "single activation"
+          },
+          "obligations": [],
+          "proofs": [
+            2
+          ],
+          "retention_frontier": "frame root",
+          "root": {
+            "detail": "root",
+            "holder": null,
+            "kind": "returned",
+            "reason": null
+          }
+        }
+      },
+      {
+        "agreement": "unmapped",
+        "context": "root",
+        "context_id": 0,
+        "home": "heap",
+        "id": {
+          "function": "fixture",
+          "storage": "object",
+          "value": 3
+        },
+        "origin": {
+          "async_parent": null,
+          "generated": null,
+          "inline_chain": [],
+          "location": {
+            "end": 4,
+            "file": 0,
+            "start": 3
+          },
+          "scope": null
+        },
+        "owner": null,
+        "reason": {
+          "detail": null,
+          "kind": "context_budget"
+        },
+        "today": [
+          {
+            "function": "fixture",
+            "home": "call-region"
+          }
+        ],
+        "today_unknown": "no actual compiled call at fixture:%9",
+        "witness": {
+          "edge": {
+            "hold": null,
+            "kind": "joined"
+          },
+          "holders": [],
+          "multiplicity": {
+            "kind": "one",
+            "limit": 1,
+            "witness": "single activation"
+          },
+          "obligations": [],
+          "proofs": [],
+          "retention_frontier": "frame root",
+          "root": {
+            "detail": "storage outside the program",
+            "holder": null,
+            "kind": "outside",
+            "reason": null
+          }
+        }
+      },
+      {
+        "agreement": "proved",
+        "context": "root",
+        "context_id": 0,
+        "home": "immortal",
+        "id": {
+          "function": "fixture",
+          "storage": "object",
+          "value": 4
+        },
+        "origin": {
+          "async_parent": null,
+          "generated": null,
+          "inline_chain": [],
+          "location": {
+            "end": 5,
+            "file": 0,
+            "start": 4
+          },
+          "scope": null
+        },
+        "owner": null,
+        "reason": null,
+        "today": [
+          {
+            "function": "fixture",
+            "home": "heap"
+          }
+        ],
+        "today_unknown": null,
+        "witness": {
+          "edge": {
+            "hold": null,
+            "kind": "scope"
+          },
+          "holders": [],
+          "multiplicity": {
+            "kind": "one",
+            "limit": 1,
+            "witness": "single activation"
+          },
+          "obligations": [],
+          "proofs": [],
+          "retention_frontier": "frame root",
+          "root": {
+            "detail": null,
+            "holder": "class class 1",
+            "kind": "joined",
+            "reason": null
+          }
+        }
+      },
+      {
+        "agreement": "proved",
+        "context": "root/caller:%7",
+        "context_id": 0,
+        "home": "region",
+        "id": {
+          "function": "fixture",
+          "storage": "object",
+          "value": 5
+        },
+        "origin": {
+          "async_parent": null,
+          "generated": null,
+          "inline_chain": [],
+          "location": {
+            "end": 6,
+            "file": 0,
+            "start": 5
+          },
+          "scope": null
+        },
+        "owner": "root:%7",
+        "reason": null,
+        "today": [
+          {
+            "function": "fixture",
+            "home": "heap"
+          },
+          {
+            "function": "fixture",
+            "home": "host"
+          }
+        ],
+        "today_unknown": null,
+        "witness": {
+          "edge": {
+            "hold": null,
+            "kind": "scope"
+          },
+          "holders": [],
+          "multiplicity": {
+            "kind": "one",
+            "limit": 1,
+            "witness": "single activation"
+          },
+          "obligations": [],
+          "proofs": [],
+          "retention_frontier": "frame root",
+          "root": {
+            "detail": null,
+            "holder": "site fixture:%5:object in context 0",
+            "kind": "scope",
+            "reason": null
+          }
+        }
+      }
+    ],
+    "failure": null,
+    "proofs": [
+      {
+        "bound": "frame root",
+        "causes": [],
+        "edge": "scope",
+        "id": 0,
+        "object": "object 0"
+      },
+      {
+        "bound": "frame root",
+        "causes": [
+          0
+        ],
+        "edge": "scope",
+        "id": 1,
+        "object": "object 1"
+      },
+      {
+        "bound": "frame root",
+        "causes": [
+          1,
+          0
+        ],
+        "edge": "scope",
+        "id": 2,
+        "object": "object 2"
+      }
+    ],
+    "schema": 1
+  },
+  "preparation": "preparation: backend=c provider=ReferenceCounting",
+  "sources": [
+    {
+      "digest": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 0,
+      "uri": "nts-workspace:///contract.ts"
+    }
+  ],
+  "uncompiled_functions": 0
+}
