@@ -2581,12 +2581,6 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
-        name: "nts_str_scan_facts",
-        returns: "i32",
-        params: &["ptr"],
-        attributes: &[],
-    },
-    Signature {
         name: "nts_str_slice",
         returns: "ptr",
         params: &["ptr", "double", "double"],

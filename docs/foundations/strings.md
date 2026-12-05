@@ -1,15 +1,15 @@
 # Strings
 
-**Status:** an approved design. Stages 0, A, B and D are built.
+**Status:** an approved design. Stages 0, A and B are built; the rest is
+designed.
 
 ## What a string is
 
-On native, a string is a 24-byte common header (descriptor, count, flags,
-length), then a data pointer and cached-hash word. Inline storage follows the
-hash. The pointer addresses the string's contiguous UTF-16 code units, either
-as Latin-1 bytes or as 16-bit units. A view keeps its backing storage's width.
-The JVM uses `java.lang.String`, which has the same one-or-two-byte shape.
-Wasm's representation is decided when Wasm resumes
+On native, a string is a 24-byte header (descriptor, count, flags, length),
+then a cached-hash word, then its code units inline: one byte each when every
+unit fits in Latin-1, two otherwise. JavaScript indexes UTF-16 code units, so
+storage is never UTF-8. The JVM uses `java.lang.String`, which has the same
+one-or-two-byte shape. Wasm's representation is decided when Wasm resumes
 ([wasm.md](../targets/wasm.md)).
 
 ## What is built
@@ -21,7 +21,6 @@ Wasm's representation is decided when Wasm resumes
 | B | a string only appended is built where it is appended (destination passing); helpers append numbers, units and slices without a temporary | yes |
 | — | in-place append when the string is uniquely owned; a cached hash; precomputed literal hashes; SIMD JSON quoting | yes |
 | C | allocation: now part of [memory](memory.md) | see there |
-| D | a data pointer, retained slices, and proved content and termination flags | yes |
 
 ## Stage D: the header carries what the hot operations ask
 
@@ -31,61 +30,27 @@ slice into its owner, and an adopted or external string into storage someone
 else manages. Every kind then shares one access path, and a slice no longer
 needs a copy.
 
-- **The cost:** an additional pointer. The inline payload starts at byte 36,
-  and every read uses the pointer. The benchmark rows track the resulting
-  instruction and allocation costs.
+- **The cost:** 8 more bytes. The payload moves from offset 28 to 36 with
+  careful field order (estimated), and every read gains a dependent load,
+  usually hoisted out of loops. Rows decide whether it pays.
 - **Slices own their owner:** a slice retains and releases the string it
   points into, never lets that owner be mutated in place, and collapses nested
-  owners. When a short range would pin a disproportionate backing allocation,
-  it owns a copy. A range also copies when the lifetime of its source cannot
-  cover the result, as with a slice of a frame string that can escape.
-- **Short ranges copy:** a range whose units and terminator fit the slice's
-  own allocation class (11 Latin-1 units or 5 two-byte units) is copied into
-  an ordinary string of that class. It costs no more memory than the slice,
-  and it neither retains an owner nor reads through one.
-- **Foreign code:** NUL-terminated UTF-8 and UTF-16 conversions lend the
-  existing storage only when its termination and encoding permit it. A slice
-  answers a terminated copy. Length-delimited views continue to read the
-  underlying units directly, including embedded NUL and lone surrogates.
+  owners. A tiny slice of a huge string keeps the huge one alive, which needs
+  its own rule and row.
+- **Foreign code:** today a string passed to C is borrowed because its units
+  are terminated at its length. A slice is not, so conversion at the C
+  boundary must know whether storage is terminated. The existing rules for
+  embedded NUL and lone surrogates stay.
 
-**Flags that record proved content facts,** each computed only where the
-data is already being read (no extra pass). Appends and concatenation never
-compute them: a concatenation's first consumer proves what it needs in one
-scan, which later consumers reuse.
+**Flags that record proved facts:** set means proved, clear means unknown,
+each computed only where the data is already being read (no extra pass).
 
 | flag | set when | kept through |
 |---|---|---|
-| ASCII | a literal, a decode, a copy that already scans, or a consumer's scan | slices |
-| JSON-clean (no control character, quote or backslash) | the copy or classification that already runs | slices; skipping escaping also needs well-formed |
-| NUL-free (no zero unit) | the same scans | slices; lending a C string in place needs it |
-| well-formed UTF-16 | every Latin-1 string; validated decodes; literals | a slice only after checking its two ends (`"𐀀".slice(0, 1)` is not well-formed) |
-
-A flag means one of two things:
-
-- **Without the prefix flag,** set means proved and clear means unknown. A
-  literal's flags are exact, since its text never changes.
-- **With the prefix flag (`NTS_STRING_PREFIX`),** the flags are exact, true
-  and false alike, over the first `L` units, and say nothing about the rest.
-  `L` is kept in the hash word, which a string under the prefix flag has not
-  used yet. A consumer that needs a fact (`nts_str_proved`) scans only from
-  `L` to the end, then moves `L` there, so a loop that appends and consumes
-  in turn does work in proportion to what was appended, not to the whole
-  string. A two-byte prefix never ends just after a high surrogate, whose
-  pair may still arrive. A grown copy starts with no prefix, so its first
-  consumer scans it whole, at most once per doubling. Hashing a string
-  settles it, turning the prefix into plain proofs.
-
-Every reader goes through `nts_str_facts` (what is proved without work) or
-`nts_str_proved` (which scans the unproved suffix), so an absent fact always
-reads as unknown.
-
-**Termination is established by the borrow.** Every allocator leaves room
-for one unit past the length. A C or UTF-16 borrow of an inline string stores
-the terminator there and lends the storage; it records `NTS_STRING_TERMINATED`
-only when the string can no longer grow, since an append would overwrite the
-terminator. Slices, adopted strings and literals' read-only data are never
-written: a literal is emitted terminated, and a slice answers a terminated
-copy.
+| ASCII | a literal, a decode, or a copy that already scans | slices; concatenation of ASCII strings |
+| JSON-clean (no control character, quote or backslash) | the copy or classification that already runs | slices and concatenation; skipping escaping also needs well-formed |
+| well-formed UTF-16 | every Latin-1 string; validated decodes; literals | concatenation of well-formed strings; a slice only after checking its two ends (`"𐀀".slice(0, 1)` is not well-formed) |
+| terminated | how the storage was made | never inherited by a slice |
 
 The flags stay apart from the collector's bits and from the hashed and grown
 settlement rule: hashing clears `NTS_GROWN`, so a hashed string is never
@@ -147,28 +112,6 @@ the code.
   the header, the escape primitive, Wasm strings, then parse regions. Strings
   are never stored as UTF-8, and there are no run-time ropes unless a row
   proves them ([log](../records/notebooks/decisions-log.md#strings-10-22)).
-- The large-owner rule compares the selected bytes with the ultimate
-  counted heap backing's byte charge after its inline header, including
-  unused capacity and allocator rounding. It copies when the backing crosses
-  `NTS_STRING_SLICE_MIN_BACKING` and the range needs less than the fraction
-  set by `NTS_STRING_SLICE_RETAIN_RATIO`. Owners reclaimed with their slice
-  at a region reset or with the bump provider share the backing when their
-  lifetimes permit it. The neighboring cases and the forced-sharing control
-  are in `~/.cache/nts-scratch/1129/after/retention.tsv` (SHA-256
-  `ec148c92d84fbb649e0d9389dc4ffce0bbb3f44f5333ea8ad7288060ca4b2cba`)
-  and `~/.cache/nts-scratch/1129/share-huge.tsv` (SHA-256
-  `9b38934f581da81832287712ede1b2b7588b1262411cc512def7c69d38a55827`).
-- Content facts are proved lazily, over a prefix: appends keep no fact,
-  and a consumer scans only the units past the proved prefix. Recording
-  facts by settling the string forced a copy on the next append, and
-  keeping them per append cost every append
-  ([log](../records/notebooks/decisions-log.md#string-facts-are-proved-over-a-prefix-12-05)).
-- The always-valid data pointer is the final native string layout. Its
-  residual cost on `str-concat-pair`, `str-slice-keep`,
-  `str-slice-keep-huge`, `str-template` and `clbg-k-nucleotide` is accepted
-  as the price of one read path for every string kind. No tagged layout is
-  measured, and the compiler gets no storage-kind fact to skip the pointer
-  ([log](../records/notebooks/decisions-log.md#the-string-data-pointer-is-the-final-layout-12-05)).
 
 ## Rows
 
@@ -185,7 +128,6 @@ the code.
 - `str-join`
 - `str-search-defaults`
 - `str-slice-keep`
-- `str-slice-keep-huge`
 - `str-split`
 - `str-template`
 - `strings`

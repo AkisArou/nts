@@ -89,40 +89,11 @@ pub const TEMPLATE_IMMUTABLE: u32 = 1 << 6;
 /// shape is wrong.
 pub const LENGTH_OFFSET: u32 = 2 * POINTER + 4;
 
-/// The data pointer follows the common header. Inline units follow the pointer
-/// and 32-bit hash. LLVM sizes its frame strings from this same layout.
-pub const STRING_DATA: u32 = HEADER.size;
-pub const STRING_UNITS: u32 = STRING_DATA + POINTER + 4;
-
-pub const STRING_ASCII: u32 = 1 << 8;
-pub const STRING_JSON_CLEAN: u32 = 1 << 9;
-pub const STRING_WELL_FORMED: u32 = 1 << 10;
-pub const STRING_TERMINATED: u32 = 1 << 11;
-pub const STRING_STATIC: u32 = 1 << 13;
-pub const STRING_NUL_FREE: u32 = 1 << 14;
-
-/// Facts known for native literal storage and its UTF-16 contents: exact, as
-/// the runtime trusts a static string's facts without scanning it.
-#[must_use]
-pub fn string_literal_flags(units: &[u16]) -> u32 {
-    let mut flags =
-        STRING_TERMINATED | STRING_STATIC | STRING_ASCII | STRING_JSON_CLEAN | STRING_NUL_FREE;
-    for &unit in units {
-        if unit == 0 {
-            flags &= !STRING_NUL_FREE;
-        }
-        if unit >= 0x80 {
-            flags &= !STRING_ASCII;
-        }
-        if unit < 0x20 || unit == u16::from(b'"') || unit == u16::from(b'\\') {
-            flags &= !STRING_JSON_CLEAN;
-        }
-    }
-    if char::decode_utf16(units.iter().copied()).all(|point| point.is_ok()) {
-        flags |= STRING_WELL_FORMED;
-    }
-    flags
-}
+/// Where a string's code units start: after the header and the 32-bit hash the
+/// runtime keeps there (`NTS_STRING_HASH`). `NTS_STRING_UNITS` in the runtime,
+/// asserted from the C backend against the macro; the LLVM backend sizes frame
+/// strings from it and lays its literals out to match.
+pub const STRING_UNITS: u32 = HEADER.size + 4;
 
 /// Where `NtsArray::elements` sits.
 ///
@@ -548,36 +519,6 @@ mod tests {
         assert_eq!(
             place(&[field("a", HirType::NUMBER)]).map(|p: Placement| p.size),
             Some(32)
-        );
-    }
-
-    /// A static string's facts are trusted without a scan, so each is exact:
-    /// set exactly when it holds of the literal's units.
-    #[test]
-    fn literal_facts_are_exact() {
-        use super::{
-            STRING_ASCII, STRING_JSON_CLEAN, STRING_NUL_FREE, STRING_STATIC, STRING_TERMINATED,
-            STRING_WELL_FORMED, string_literal_flags,
-        };
-        let storage = STRING_STATIC | STRING_TERMINATED;
-        let facts = |text: &[u16]| string_literal_flags(text) & !storage;
-        let utf16 = |text: &str| text.encode_utf16().collect::<Vec<_>>();
-        let all = STRING_ASCII | STRING_JSON_CLEAN | STRING_NUL_FREE | STRING_WELL_FORMED;
-        assert_eq!(string_literal_flags(&[]) & storage, storage);
-        assert_eq!(facts(&utf16("plain")), all);
-        assert_eq!(facts(&utf16("a\"b")), all & !STRING_JSON_CLEAN);
-        assert_eq!(facts(&utf16("a\\b")), all & !STRING_JSON_CLEAN);
-        assert_eq!(facts(&utf16("a\nb")), all & !STRING_JSON_CLEAN);
-        assert_eq!(
-            facts(&utf16("a\0b")),
-            all & !STRING_JSON_CLEAN & !STRING_NUL_FREE
-        );
-        assert_eq!(facts(&utf16("caf\u{e9}")), all & !STRING_ASCII);
-        assert_eq!(facts(&utf16("\u{1f600}")), all & !STRING_ASCII);
-        assert_eq!(facts(&[0xd800]), STRING_JSON_CLEAN | STRING_NUL_FREE);
-        assert_eq!(
-            facts(&[0xdc00, 0xd800]),
-            STRING_JSON_CLEAN | STRING_NUL_FREE
         );
     }
 }

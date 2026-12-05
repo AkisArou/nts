@@ -1505,25 +1505,13 @@ static void nts_free_block(void *object) {
 #endif
 }
 
-typedef struct {
-  NtsHeader header;
-  const void *data;
-  uint32_t hash;
-  NtsString *owner;
-} NtsStringSlice;
-
-_Static_assert(offsetof(NtsStringSlice, data) ==
-                       offsetof(NtsInlineString, data) &&
-                   offsetof(NtsStringSlice, hash) ==
-                       offsetof(NtsInlineString, hash),
-               "slices share the native string prefix");
-
-/* Strings cannot reach a cycle. The only possible edge is a slice's
- * reference to its ultimate backing string. */
+/* A string's death: its block, and the count that says it was reclaimed.
+ *
+ * A string holds nothing -- no references, no erased or foreign slots, its
+ * units in its own block -- so nothing else the general death path does
+ * applies to one, and the two places strings die both come here: a release
+ * that reaches zero, and an append that outgrew the block it was given. */
 static void nts_free_string(NtsHeader *string) {
-  if ((string->flags & NTS_STRING_SLICE) != 0) {
-    nts_release((NtsHeader *)((NtsStringSlice *)string)->owner);
-  }
   nts_env->reclaimed++;
   nts_free_block(string);
 }
@@ -2888,7 +2876,14 @@ static NTS_NOINLINE void nts_release_counted(NtsHeader *object) {
   }
 
   object->reserved = 0;
-  /* The string path handles its acyclic backing edge directly. */
+  /* A string holds nothing -- no references, no erased or foreign slots, its
+   * units in its own block -- so its death is the block and the count, and
+   * nothing else the general path does applies to it. It ran anyway: the
+   * dying list, a walk of no references, of no erased slots and of no foreign
+   * ones, for every temporary a serializer builds and appends: 9% of
+   * `json-stringify-typed`, 7% of `-inline`. It is never a candidate either (a
+   * string cannot lead back to itself), so the buffered case below is not one
+   * it can be in. */
   if (object->descriptor->kind == NTS_KIND_STRING) {
     nts_free_string(object);
     return;
@@ -4312,9 +4307,8 @@ static void nts_widen(uint16_t *into, const NtsString *from) {
 static NtsString *nts_str_place(NtsHeader *into, uint32_t length, int wide) {
   into->descriptor = wide ? &nts_desc_string2 : &nts_desc_string1;
   into->reserved = NTS_IMMORTAL;
-  into->flags = nts_str_inline_flags(wide);
+  into->flags = wide ? NTS_TWO_BYTE : 0u;
   into->length = length;
-  NTS_STRING_DATA(into) = (unsigned char *)into + NTS_STRING_UNITS;
   if (wide) {
     NTS_ELEMENTS(into, uint16_t)[length] = 0;
   } else {
@@ -4348,15 +4342,13 @@ NtsString *nts_concat_into(NtsHeader *into, const NtsString *a,
     uint16_t *into = NTS_ELEMENTS(out, uint16_t);
     nts_widen(into, a);
     nts_widen(into + a->length, b);
+    into[total] = 0;
   } else {
     unsigned char *bytes = NTS_ELEMENTS(out, unsigned char);
     memcpy(bytes, NTS_ELEMENTS(a, unsigned char), a->length);
     memcpy(bytes + a->length, NTS_ELEMENTS(b, unsigned char), b->length);
+    bytes[total] = 0;
   }
-  /* No content fact is carried: the result's first consumer proves what it
-   * needs in one scan, which every later consumer reuses. Carrying the sides'
-   * facts cost every concatenation more than that scan saves the few that
-   * are consumed. */
   return out;
 }
 
@@ -4416,14 +4408,24 @@ NtsString *nts_str_pad_end(const NtsString *s, double target,
 /* Whether every surrogate in the string is half of a pair.
  *
  * A one-byte string cannot hold one at all, which is most strings and is the
- * whole of the answer for them. A wide one answers from its facts, scanning
- * only what they do not yet cover. */
+ * whole of the answer for them. */
 bool nts_str_is_well_formed(const NtsString *s) {
   if ((s->flags & NTS_TWO_BYTE) == 0) {
     return true;
   }
-  return (nts_str_proved(s, NTS_STRING_WELL_FORMED) & NTS_STRING_WELL_FORMED) !=
-         0;
+  const uint16_t *units = NTS_ELEMENTS(s, uint16_t);
+  for (uint32_t i = 0; i < s->length; i++) {
+    if (units[i] >= 0xD800u && units[i] <= 0xDBFFu) {
+      if (i + 1u >= s->length || units[i + 1u] < 0xDC00u ||
+          units[i + 1u] > 0xDFFFu) {
+        return false;
+      }
+      i++;
+    } else if (units[i] >= 0xDC00u && units[i] <= 0xDFFFu) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /* The same string with every lone surrogate replaced by U+FFFD. */
@@ -4498,44 +4500,6 @@ static uint32_t nts_round_up_pow2(uint32_t n) {
   return 1u << (32 - (uint32_t)__builtin_clz(n - 1u));
 }
 
-/* An inline string of `length` units whose flag word is `flags`, terminated,
- * its units left for the caller to write. */
-__attribute__((always_inline)) static inline NtsString *
-nts_str_allocate(uint32_t length, int wide, uint32_t flags) {
-  /* The same 2^31 - 1 bound `nts_array_allocate` enforces, and for the same
-   * reason: `hir::flow` gives `OpKind::Length` an `int32` fact, and that
-   * operation covers a string's length as well as an array's. A string this
-   * runtime could build past the bound would make the fact false, and a false
-   * fact about a length is a loop counter that wraps.
-   *
-   * This is the bound on new inline allocations. 2^31 units is 2 GB one-byte
-   * or 4 GB wide; node's own maximum string is smaller than either. */
-  if (length > (uint32_t)NTS_MAX_LENGTH) {
-    fprintf(stderr, NTS_REFUSED "a string of %u code units is too long\n",
-            length);
-    abort();
-  }
-  size_t width = wide ? 2u : 1u;
-  NtsString *out =
-      (NtsString *)nts_alloc(NTS_STRING_UNITS + ((size_t)length + 1) * width);
-  out->descriptor = wide ? &nts_desc_string2 : &nts_desc_string1;
-  out->reserved = nts_fresh_count();
-  nts_note_allocation();
-  out->flags = flags;
-  out->length = length;
-  NTS_STRING_DATA(out) = (unsigned char *)out + NTS_STRING_UNITS;
-  if (wide) {
-    NTS_ELEMENTS(out, uint16_t)[length] = 0;
-  } else {
-    NTS_ELEMENTS(out, unsigned char)[length] = 0;
-  }
-  return out;
-}
-
-NtsString *nts_str_raw(uint32_t length, int wide) {
-  return nts_str_allocate(length, wide, nts_str_inline_flags(wide));
-}
-
 /* How many code units this string can hold without moving. See `NTS_GROWN`. */
 static uint32_t nts_str_capacity(const NtsString *s) {
   return (s->flags & NTS_GROWN) != 0 ? nts_round_up_pow2(s->length) : s->length;
@@ -4551,12 +4515,7 @@ static NTS_NOINLINE NtsString *nts_str_regrow(const NtsString *a,
    * go. That is what makes a loop of n appends cost log n allocations instead
    * of n, and it is why the capacity can be derived from the length rather
    * than stored beside it. */
-  /* The copy proves nothing yet, but that one-byte units are well-formed: its
-   * first consumer scans it whole, at most once per doubling, which costs
-   * less than carrying `a`'s proved prefix on every growth. */
-  NtsString *out = nts_str_allocate(
-      nts_round_up_pow2(total), wide,
-      NTS_GROWN | (wide ? NTS_TWO_BYTE : NTS_STRING_WELL_FORMED));
+  NtsString *out = nts_str_raw(nts_round_up_pow2(total), wide);
   if (wide) {
     nts_widen(NTS_ELEMENTS(out, uint16_t), a);
   } else {
@@ -4564,16 +4523,15 @@ static NTS_NOINLINE NtsString *nts_str_regrow(const NtsString *a,
            a->length);
   }
   out->length = a->length;
+  out->flags |= NTS_GROWN;
   return out;
 }
 
 /* `a`, which the caller hands over, with room for `extra` more code units, two
  * bytes wide if `wide` or if `a` already is: `a` itself where the append may
  * write into it, or a grown copy (`nts_str_regrow`). The caller writes the
- * units and the length, and then, if it was handed a copy, gives `a` back
- * (`nts_str_retire`). An append keeps no fact and writes no terminator: the
- * facts are proved for a prefix the appends leave alone, and a borrow
- * terminates.
+ * units, the terminator and the length, and then, if it was handed a copy,
+ * gives `a` back (`nts_str_retire`).
  *
  * One growth policy for every append -- `nts_str_append`, and the helpers that
  * append a number, a unit or a slice without making a string of it first.
@@ -4599,8 +4557,9 @@ static inline NtsString *nts_str_reserve(NtsString *a, uint32_t extra,
 /* Give back the string a grown copy replaced.
  *
  * Returned rather than released where the count says it is ours alone: no
- * other reference exists and a string is never a collection candidate, so
- * nothing is buffered that could be left pointing at it.
+ * other reference exists, a string has no fields to give back, and one with no
+ * reference fields is never a collection candidate, so nothing is buffered that
+ * could be left pointing at it.
  *
  * `nts_free_string` and not `nts_free_block`: the first does the reclaiming
  * bookkeeping, and `nts_live_count` is how reference counting is tested.
@@ -4721,8 +4680,7 @@ static void *nts_resize_private_string(void *buffer, size_t old_bytes,
 NtsString *nts_str_resize_owned(NtsString *buffer, uint32_t initialized,
                                 uint32_t length, int wide) {
   assert(initialized <= buffer->length && initialized <= length);
-  assert((buffer->flags & (NTS_GROWN | NTS_HASHED | NTS_STRING_SLICE)) == 0);
-  assert(nts_str_is_inline(buffer));
+  assert((buffer->flags & (NTS_GROWN | NTS_HASHED)) == 0);
 #ifdef NTS_PROVIDER_RC
   assert(nts_env->region ? buffer->reserved == NTS_IMMORTAL
                          : buffer->reserved == 1u);
@@ -4752,7 +4710,6 @@ NtsString *nts_str_resize_owned(NtsString *buffer, uint32_t initialized,
       (size_t)initialized * (width < old_width ? width : old_width);
   NtsString *out = (NtsString *)nts_resize_private_string(
       buffer, old_bytes, (size_t)required, preserved);
-  NTS_STRING_DATA(out) = (unsigned char *)out + NTS_STRING_UNITS;
   if (old_width == 1u && width == 2u) {
     for (uint32_t at = initialized; at > 0; at--) {
       NTS_ELEMENTS(out, uint16_t)
@@ -4760,7 +4717,7 @@ NtsString *nts_str_resize_owned(NtsString *buffer, uint32_t initialized,
     }
   }
   out->descriptor = wide ? &nts_desc_string2 : &nts_desc_string1;
-  out->flags = nts_str_inline_flags(wide);
+  out->flags = wide ? NTS_TWO_BYTE : 0u;
   out->length = length;
   if (wide) {
     NTS_ELEMENTS(out, uint16_t)[length] = 0;
@@ -4770,45 +4727,60 @@ NtsString *nts_str_resize_owned(NtsString *buffer, uint32_t initialized,
   return out;
 }
 
-#define NTS_JSON_CLEAN_UNIT(unit)                                              \
-  ((unit) >= 0x20u && (unit) != '"' && (unit) != '\\')
-
-#define NTS_UNIT_FACTS(unit)                                                   \
-  (((unit) < 0x80u ? NTS_STRING_ASCII : 0u) |                                  \
-   (NTS_JSON_CLEAN_UNIT(unit) ? NTS_STRING_JSON_CLEAN : 0u) |                  \
-   ((unit) != 0u ? NTS_STRING_NUL_FREE : 0u) |                                 \
-   (((unit) & 0xF800u) != 0xD800u ? NTS_STRING_WELL_FORMED : 0u))
-
-static NtsString *nts_str_build_utf16(NtsHeader *into, const uint16_t *units,
-                                      uint32_t length) {
-  uint32_t at = 0;
-  uint32_t facts = NTS_STRING_CONTENT_FACTS;
-  for (; at < length && units[at] <= 0xFFu; at++) {
-    facts &= NTS_UNIT_FACTS(units[at]);
+NtsString *nts_str_raw(uint32_t length, int wide) {
+  /* The same 2^31 - 1 bound `nts_array_allocate` enforces, and for the same
+   * reason: `hir::flow` gives `OpKind::Length` an `int32` fact, and that
+   * operation covers a string's length as well as an array's. A string this
+   * runtime could build past the bound would make the fact false, and a false
+   * fact about a length is a loop counter that wraps.
+   *
+   * Every string is made here or by a caller that goes through here, so this is
+   * the one place it has to hold. 2^31 units is 2 GB one-byte or 4 GB wide;
+   * node's own maximum string is smaller than either. */
+  if (length > (uint32_t)NTS_MAX_LENGTH) {
+    fprintf(stderr, NTS_REFUSED "a string of %u code units is too long\n",
+            length);
+    abort();
   }
-  int wide = at != length;
-  NtsString *out = nts_str_build(into, length, wide);
+  size_t width = wide ? 2u : 1u;
+  NtsString *out =
+      (NtsString *)nts_alloc(NTS_STRING_UNITS + ((size_t)length + 1) * width);
+  out->descriptor = wide ? &nts_desc_string2 : &nts_desc_string1;
+  out->reserved = nts_fresh_count();
+  nts_note_allocation();
+  out->flags = wide ? NTS_TWO_BYTE : 0u;
+  out->length = length;
   if (wide) {
-    uint16_t *into = NTS_ELEMENTS(out, uint16_t);
-    uint32_t facts = NTS_STRING_JSON_CLEAN | NTS_STRING_NUL_FREE;
-    for (uint32_t at = 0; at < length; at++) {
-      uint16_t unit = units[at];
-      into[at] = unit;
-      facts &= NTS_UNIT_FACTS(unit);
-    }
-    out->flags |= facts;
+    NTS_ELEMENTS(out, uint16_t)[length] = 0;
   } else {
-    unsigned char *into = NTS_ELEMENTS(out, unsigned char);
-    for (uint32_t at = 0; at < length; at++) {
-      into[at] = (unsigned char)units[at];
-    }
-    out->flags |= facts;
+    NTS_ELEMENTS(out, unsigned char)[length] = 0;
   }
   return out;
 }
 
 NtsString *nts_str_alloc(const uint16_t *units, uint32_t length) {
-  return nts_str_build_utf16(NULL, units, length);
+  int wide = 0;
+  for (uint32_t at = 0; at < length; at++) {
+    if (units[at] > 0xFFu) {
+      wide = 1;
+      break;
+    }
+  }
+  NtsString *out = nts_str_raw(length, wide);
+  if (wide) {
+    uint16_t *into = NTS_ELEMENTS(out, uint16_t);
+    for (uint32_t at = 0; at < length; at++) {
+      into[at] = units[at];
+    }
+    into[length] = 0;
+  } else {
+    unsigned char *into = NTS_ELEMENTS(out, unsigned char);
+    for (uint32_t at = 0; at < length; at++) {
+      into[at] = (unsigned char)units[at];
+    }
+    into[length] = 0;
+  }
+  return out;
 }
 
 /* The empty string and every string of one narrow code unit, made once.
@@ -4823,21 +4795,14 @@ NtsString *nts_str_alloc(const uint16_t *units, uint32_t length) {
  * row, its `"tags":["a","b"]`. */
 typedef struct {
   NtsHeader header;
-  const void *data;
   uint32_t hash;
   unsigned char units[2];
 } NtsUnitString;
-_Static_assert(offsetof(NtsUnitString, data) ==
-                       offsetof(NtsInlineString, data) &&
-                   offsetof(NtsUnitString, units) == NTS_STRING_UNITS,
+_Static_assert(offsetof(NtsUnitString, units) == NTS_STRING_UNITS,
                "a shared string's units are not where every string's are");
 
 #define NTS_UNIT_STRING(unit)                                                  \
-  {{&nts_desc_string1, NTS_IMMORTAL,                                           \
-    NTS_STRING_STATIC | NTS_STRING_TERMINATED | NTS_UNIT_FACTS(unit), 1u},     \
-   nts_unit_strings[unit].units,                                               \
-   0u,                                                                         \
-   {(unsigned char)(unit), 0u}}
+  {{&nts_desc_string1, NTS_IMMORTAL, 0u, 1u}, 0u, {(unsigned char)(unit), 0u}}
 #define NTS_UNIT_STRINGS_4(unit)                                               \
   NTS_UNIT_STRING(unit), NTS_UNIT_STRING((unit) + 1),                          \
       NTS_UNIT_STRING((unit) + 2), NTS_UNIT_STRING((unit) + 3)
@@ -4852,256 +4817,65 @@ static const NtsUnitString nts_unit_strings[256] = {
     NTS_UNIT_STRINGS_64(0), NTS_UNIT_STRINGS_64(64), NTS_UNIT_STRINGS_64(128),
     NTS_UNIT_STRINGS_64(192)};
 static const NtsUnitString nts_empty_string = {
-    {&nts_desc_string1, NTS_IMMORTAL,
-     NTS_STRING_STATIC | NTS_STRING_TERMINATED | NTS_STRING_CONTENT_FACTS, 0u},
-    nts_empty_string.units,
-    0u,
-    {0u, 0u}};
+    {&nts_desc_string1, NTS_IMMORTAL, 0u, 0u}, 0u, {0u, 0u}};
 
-/* A contiguous selection preserves the content facts of its source. For
- * UTF-16 the cut may split a pair at either end. */
-static uint32_t nts_str_range_facts(const NtsString *s, uint32_t from,
-                                    uint32_t to) {
-  /* A proved prefix proves every range inside it; past it, only a one-byte
-   * string's well-formedness is known (`nts_str_facts`). */
-  const uint32_t flags = s->flags;
-  uint32_t facts = flags & NTS_STRING_CONTENT_FACTS;
-  if ((flags & NTS_STRING_PREFIX) != 0 && to > NTS_STRING_PROVED(s)) {
-    facts = (flags & NTS_TWO_BYTE) != 0 ? 0u : NTS_STRING_WELL_FORMED;
-  }
-  if ((flags & NTS_TWO_BYTE) != 0 && (facts & NTS_STRING_WELL_FORMED) != 0) {
-    const uint16_t *units = NTS_ELEMENTS(s, const uint16_t);
-    if ((units[from] & 0xFC00u) == 0xDC00u ||
-        (units[to - 1u] & 0xFC00u) == 0xD800u) {
-      facts &= ~NTS_STRING_WELL_FORMED;
-    }
-  }
-  return facts;
-}
-
-/* The content facts of units `[from, to)` of a one-byte string. Branch-free
- * over the bytes, so the compiler vectorises it. A byte is always
- * well-formed. */
-static uint32_t nts_narrow_facts(const unsigned char *units, uint32_t from,
-                                 uint32_t to) {
-  unsigned char high = 0;
-  unsigned char escaped = 0;
-  unsigned char zero = 0;
-  for (uint32_t at = from; at < to; at++) {
-    const unsigned char unit = units[at];
-    high |= unit;
-    escaped |= (unsigned char)((unit < 0x20u) | (unit == '"') | (unit == '\\'));
-    zero |= (unsigned char)(unit == 0u);
-  }
-  return ((high & 0x80u) == 0 ? NTS_STRING_ASCII : 0u) |
-         (escaped == 0 ? NTS_STRING_JSON_CLEAN : 0u) |
-         (zero == 0 ? NTS_STRING_NUL_FREE : 0u) | NTS_STRING_WELL_FORMED;
-}
-
-/* The same for two-byte units, a pair checked whole: a trail at `from` has
- * no lead before it, since a proved prefix never ends after one. */
-static uint32_t nts_wide_facts(const uint16_t *units, uint32_t from,
-                               uint32_t to) {
-  uint32_t facts = NTS_STRING_CONTENT_FACTS;
-  for (uint32_t at = from; at < to; at++) {
-    const uint16_t unit = units[at];
-    facts &= NTS_UNIT_FACTS(unit) | NTS_STRING_WELL_FORMED;
-    if ((unit & 0xF800u) == 0xD800u) {
-      if (unit <= 0xDBFFu && at + 1u < to &&
-          (units[at + 1u] & 0xFC00u) == 0xDC00u) {
-        at++; /* A trail is not ASCII, is JSON-clean and is not zero. */
-      } else {
-        facts &= ~NTS_STRING_WELL_FORMED;
-      }
-    }
-  }
-  return facts;
-}
-
-/* `nts_str_proved`'s scan: the units past the proved prefix (all of them
- * where none is proved), the result kept as the new prefix where the string's
- * hash word is free. A fact already false of the prefix stays false, and the
- * scan is skipped where nothing is left to prove. A wide prefix stops before
- * a final lead surrogate, which an append may yet pair. */
-uint32_t nts_str_scan_facts(const NtsString *s) {
-  uint32_t flags = s->flags;
-  const bool wide = (flags & NTS_TWO_BYTE) != 0;
-  uint32_t from = 0;
-  uint32_t facts = NTS_STRING_CONTENT_FACTS;
-  if ((flags & NTS_STRING_PREFIX) != 0) {
-#if defined(NTS_POISON) && NTS_POISON
-    if ((flags & NTS_HASHED) != 0) {
-      fprintf(stderr, NTS_REFUSED "a hashed string claims a proved prefix\n");
-      abort();
-    }
-#endif
-    from = NTS_STRING_PROVED(s);
-    facts = flags & NTS_STRING_CONTENT_FACTS;
-  }
-  const uint32_t length = s->length;
-  uint32_t end = length;
-  if (wide && end > from &&
-      (NTS_ELEMENTS(s, const uint16_t)[end - 1u] & 0xFC00u) == 0xD800u) {
-    end--;
-  }
-  const uint32_t open = NTS_STRING_ASCII | NTS_STRING_JSON_CLEAN |
-                        NTS_STRING_NUL_FREE |
-                        (wide ? NTS_STRING_WELL_FORMED : 0u);
-  if (from < end && (facts & open) != 0) {
-    facts &= wide ? nts_wide_facts(NTS_ELEMENTS(s, const uint16_t), from, end)
-                  : nts_narrow_facts(NTS_ELEMENTS(s, const unsigned char), from,
-                                     end);
-  }
-  if ((flags & NTS_STRING_STATIC) == 0) {
-    NtsString *kept = (NtsString *)s;
-    if ((flags & NTS_HASHED) == 0) {
-      NTS_STRING_PROVED(kept) = end;
-      kept->flags =
-          (flags & ~NTS_STRING_CONTENT_FACTS) | facts | NTS_STRING_PREFIX;
-    } else if (end == length) {
-      kept->flags = flags | facts;
-    }
-  }
-  if (end != length) {
-    facts &= NTS_UNIT_FACTS(NTS_ELEMENTS(s, const uint16_t)[end]);
-  }
-  return facts;
-}
-
-/* The allocation class a slice object takes. A range whose inline copy
- * (header, units and terminator) fits the same class is copied instead: the
- * same bytes, no owner kept alive, and no pointer to follow. That is up to 11
- * bytes of a one-byte string and 5 units of a two-byte one. */
-#define NTS_STRING_SLICE_CLASS ((sizeof(NtsStringSlice) + 15u) & ~(size_t)15u)
-_Static_assert(NTS_STRING_SLICE_CLASS - NTS_STRING_UNITS - 1u == 11u &&
-                   (NTS_STRING_SLICE_CLASS - NTS_STRING_UNITS) / 2u - 1u == 5u,
-               "the slice copy break-even is 11 narrow bytes, 5 wide units");
-
-#define NTS_STRING_SLICE_MIN_BACKING (64u * 1024u)
-#define NTS_STRING_SLICE_RETAIN_RATIO 8u
-
-static bool nts_str_can_slice(const NtsString *owner, size_t range_bytes) {
-  if (owner->flags & NTS_STRING_STATIC) {
-    return true;
-  }
-#ifdef NTS_PROVIDER_RC
-  if (nts_env->region) {
-    /* A region reclaims the two allocations together, at reset. */
-    return nts_region_owns(nts_env->region, owner);
-  }
-#endif
-  if (owner->reserved == NTS_IMMORTAL) {
-    return false;
-  }
-#ifdef NTS_PROVIDER_RC
-  /* The heap charge still includes spare capacity after hashing clears
-   * NTS_GROWN. The allocator's own size word records that charge. */
-  const size_t *block = (const size_t *)((const unsigned char *)owner - 16u);
-  const size_t backing = *block - NTS_STRING_UNITS;
-  return backing < NTS_STRING_SLICE_MIN_BACKING ||
-         range_bytes >= (backing + NTS_STRING_SLICE_RETAIN_RATIO - 1u) /
-                            NTS_STRING_SLICE_RETAIN_RATIO;
-#else
-  /* The bump provider reclaims all its allocations together. */
-  (void)range_bytes;
-  return true;
-#endif
-}
-
-static NtsString *nts_str_copy_range(NtsHeader *into, const NtsString *s,
-                                     uint32_t from, uint32_t to,
-                                     uint32_t facts) {
-  const uint32_t length = to - from;
-  if ((s->flags & NTS_TWO_BYTE) == 0) {
-    NtsString *out = nts_str_build(into, length, 0);
-    memcpy(NTS_ELEMENTS(out, unsigned char),
-           NTS_ELEMENTS(s, const unsigned char) + from, length);
-    out->flags |= facts;
-    return out;
-  }
-
-  /* When copying wide storage anyway, keep a narrow result compact. */
-  const uint16_t *units = NTS_ELEMENTS(s, const uint16_t) + from;
-  NtsString *out = nts_str_build_utf16(into, units, length);
-  out->flags |= facts;
-  return out;
-}
-
-/* A range of 2 to 11 bytes of a one-byte string, copied into the slice's
- * allocation class: a fixed size, and two overlapping loads and stores in
- * place of a call to `memcpy`. Every load stays inside the range. */
-static NtsString *nts_str_copy_short(const NtsString *s, uint32_t from,
-                                     uint32_t length, uint32_t facts) {
-  NtsString *out = (NtsString *)nts_alloc(NTS_STRING_SLICE_CLASS);
-  out->descriptor = &nts_desc_string1;
-  out->reserved = nts_fresh_count();
-  nts_note_allocation();
-  out->flags = nts_str_inline_flags(0) | facts;
-  out->length = length;
-  unsigned char *into = (unsigned char *)out + NTS_STRING_UNITS;
-  NTS_STRING_DATA(out) = into;
-  const unsigned char *units = NTS_ELEMENTS(s, const unsigned char) + from;
-  if (length >= 8u) {
-    uint64_t head, tail;
-    memcpy(&head, units, 8u);
-    memcpy(&tail, units + length - 8u, 8u);
-    memcpy(into, &head, 8u);
-    memcpy(into + length - 8u, &tail, 8u);
-  } else if (length >= 4u) {
-    uint32_t head, tail;
-    memcpy(&head, units, 4u);
-    memcpy(&tail, units + length - 4u, 4u);
-    memcpy(into, &head, 4u);
-    memcpy(into + length - 4u, &tail, 4u);
-  } else {
-    uint16_t head, tail;
-    memcpy(&head, units, 2u);
-    memcpy(&tail, units + length - 2u, 2u);
-    memcpy(into, &head, 2u);
-    memcpy(into + length - 2u, &tail, 2u);
-  }
-  into[length] = 0;
-  return out;
-}
-
+/* Copy a range of code units out of a string, into the caller's storage where
+ * it supplied one, and as a shared string where it is one of those above. */
 static NtsString *nts_str_range(NtsHeader *into, const NtsString *s,
                                 uint32_t from, uint32_t to) {
-  if (to <= from) {
-    return into ? nts_str_place(into, 0, 0)
-                : (NtsString *)(void *)&nts_empty_string;
-  }
-  const uint32_t length = to - from;
-  if (into == NULL && length == 1u) {
-    const uint16_t unit = nts_unit(s, from);
+  uint32_t length = to > from ? to - from : 0u;
+  if (into == NULL && length <= 1u) {
+    if (length == 0u) {
+      return (NtsString *)(void *)&nts_empty_string;
+    }
+    uint16_t unit = nts_unit(s, from);
     if (unit <= 0xFFu) {
       return (NtsString *)(void *)&nts_unit_strings[unit];
     }
   }
-  const uint32_t facts = nts_str_range_facts(s, from, to);
-  if (into == NULL) {
-    const size_t width = (s->flags & NTS_TWO_BYTE) ? 2u : 1u;
-    const size_t bytes = (size_t)length * width;
-    if (NTS_STRING_UNITS + bytes + width <= NTS_STRING_SLICE_CLASS) {
-      /* A one-unit range of a one-byte string answered the cached unit
-       * string above, so a narrow copy here is at least 2 bytes. */
-      return width == 1u ? nts_str_copy_short(s, from, length, facts)
-                         : nts_str_copy_range(NULL, s, from, to, facts);
-    }
-    const NtsString *owner =
-        (s->flags & NTS_STRING_SLICE) ? ((const NtsStringSlice *)s)->owner : s;
-    if (nts_str_can_slice(owner, bytes)) {
-      NtsStringSlice *out = (NtsStringSlice *)nts_alloc(sizeof(NtsStringSlice));
-      out->header = (NtsHeader){
-          s->descriptor, nts_fresh_count(),
-          (s->flags & NTS_TWO_BYTE) | facts | NTS_STRING_SLICE, length};
-      out->data = NTS_ELEMENTS(s, const unsigned char) + (size_t)from * width;
-      out->owner = (NtsString *)owner;
-      nts_retain((NtsHeader *)owner);
-      nts_note_allocation();
-      return &out->header;
+  if (length == 0) {
+    return nts_str_build(into, 0, 0);
+  }
+
+  /* A slice of a narrow string is narrow, and every code unit is one byte in
+   * both. So there is nothing to inspect, nothing to stage, and nothing to
+   * convert: one allocation and one `memcpy`.
+   *
+   * This used to allocate a `uint16_t` staging buffer, fill it a unit at a time
+   * through `nts_unit` -- which branches on the width for every character --
+   * hand that to `nts_str_alloc`, which scanned it for wide units and then
+   * narrowed it back, and free the buffer. Two allocations and three passes to
+   * copy some bytes. Slicing is what a parser does, so it is worth the special
+   * case rather than the generality. */
+  if (!(s->flags & NTS_TWO_BYTE)) {
+    NtsString *out = nts_str_build(into, length, 0);
+    memcpy(NTS_ELEMENTS(out, unsigned char),
+           NTS_ELEMENTS(s, const unsigned char) + from, length);
+    return out;
+  }
+
+  /* A slice of a wide string may be entirely narrow, and keeping it wide would
+   * make every later read of it pay for a width it does not use. One pass to
+   * find out, then one to copy. */
+  const uint16_t *units = NTS_ELEMENTS(s, const uint16_t) + from;
+  int wide = 0;
+  for (uint32_t at = 0; at < length; at++) {
+    if (units[at] > 0xFFu) {
+      wide = 1;
+      break;
     }
   }
-  return nts_str_copy_range(into, s, from, to, facts);
+  NtsString *out = nts_str_build(into, length, wide);
+  if (wide) {
+    memcpy(NTS_ELEMENTS(out, uint16_t), units,
+           (size_t)length * sizeof(uint16_t));
+  } else {
+    unsigned char *into = NTS_ELEMENTS(out, unsigned char);
+    for (uint32_t at = 0; at < length; at++) {
+      into[at] = (unsigned char)units[at];
+    }
+  }
+  return out;
 }
 
 /* `ToIntegerOrInfinity` then a clamp into `[0, length]`, with a negative index
@@ -5487,6 +5261,7 @@ nts_str_add_string(NtsString *a, const NtsString *b, int consume) {
     } else {
       nts_widen(units + at, b);
     }
+    units[total] = 0;
   } else {
     unsigned char *bytes = NTS_ELEMENTS(out, unsigned char);
     if (b->length == 1u) {
@@ -5494,6 +5269,7 @@ nts_str_add_string(NtsString *a, const NtsString *b, int consume) {
     } else {
       memcpy(bytes + at, NTS_ELEMENTS(b, unsigned char), b->length);
     }
+    bytes[total] = 0;
   }
   out->length = total;
   return nts_str_written(out, a, consume);
@@ -5506,8 +5282,7 @@ __attribute__((always_inline)) NtsString *nts_str_append(NtsString *a,
 
 /* A fresh grown string, so the appends after it write in place: the first
  * link of a chain (`appended_results::consumed_left_sides`). */
-__attribute__((always_inline)) NtsString *
-nts_str_concat_grown(const NtsString *a, const NtsString *b) {
+NtsString *nts_str_concat_grown(const NtsString *a, const NtsString *b) {
   return nts_str_add_string((NtsString *)a, b, 0);
 }
 
@@ -5519,9 +5294,11 @@ nts_str_add_unit(NtsString *a, uint16_t unit, int consume) {
   if ((out->flags & NTS_TWO_BYTE) != 0) {
     uint16_t *units = NTS_ELEMENTS(out, uint16_t);
     units[at] = unit;
+    units[at + 1u] = 0;
   } else {
     unsigned char *bytes = NTS_ELEMENTS(out, unsigned char);
     bytes[at] = (unsigned char)unit;
+    bytes[at + 1u] = 0;
   }
   out->length = at + 1u;
   return nts_str_written(out, a, consume);
@@ -5559,6 +5336,7 @@ nts_str_add_number(NtsString *a, double n, int consume) {
     } else {
       memcpy(data, text, length);
     }
+    data[length] = 0;
   } else {
     if (integral) {
       if (sign != 0u) {
@@ -5570,6 +5348,7 @@ nts_str_add_number(NtsString *a, double n, int consume) {
     for (uint32_t i = 0; i < length; i++) {
       units[i] = (unsigned char)text[i];
     }
+    units[length] = 0;
   }
   out->length = at + length;
   return nts_str_written(out, a, consume);
@@ -5598,7 +5377,8 @@ nts_str_add_char_at(NtsString *a, const NtsString *s, double at, int consume) {
 
 /* `a + s.slice(from, to)`, with `slice`'s bounds: negative counts from the
  * end, and an empty range appends nothing. A slice of a wide string that
- * holds no wide unit keeps a narrow `a` narrow. */
+ * holds no wide unit keeps a narrow `a` narrow, as `nts_str_slice` would have
+ * made the slice itself narrow. */
 __attribute__((always_inline)) static inline NtsString *
 nts_str_add_slice(NtsString *a, const NtsString *s, double from, double to,
                   int consume) {
@@ -5629,6 +5409,7 @@ nts_str_add_slice(NtsString *a, const NtsString *s, double from, double to,
         into[i] = bytes[i];
       }
     }
+    into[length] = 0;
   } else {
     unsigned char *into = NTS_ELEMENTS(out, unsigned char) + at;
     if (from_wide) {
@@ -5639,6 +5420,7 @@ nts_str_add_slice(NtsString *a, const NtsString *s, double from, double to,
     } else {
       memcpy(into, NTS_ELEMENTS(s, const unsigned char) + start, length);
     }
+    into[length] = 0;
   }
   out->length = at + length;
   return nts_str_written(out, a, consume);
@@ -5914,23 +5696,6 @@ nts_json_scan(const NtsString *s, uint32_t at) {
                               s->length);
 }
 
-/* `nts_json_scan`, skipped where the facts prove there is nothing to find:
- * JSON-clean and well-formed, since a lone surrogate is escaped. */
-static inline uint32_t nts_json_first_escape_at(const NtsString *s,
-                                                uint32_t at) {
-  const uint32_t clean = NTS_STRING_JSON_CLEAN | NTS_STRING_WELL_FORMED;
-  if ((nts_str_proved(s, clean) & clean) != clean) {
-    return nts_json_scan(s, at);
-  }
-  /* Starting the scan inside a pair exposes its trail even when the whole
-   * string is well-formed. Every later pair in the suffix is complete. */
-  if (at != 0 && (s->flags & NTS_TWO_BYTE) != 0 &&
-      (NTS_ELEMENTS(s, const uint16_t)[at] & 0xFC00u) == 0xDC00u) {
-    return at;
-  }
-  return s->length;
-}
-
 /* The escape JSON text writes for `unit`, which it escapes, into `text`; how
  * many units it is. */
 static uint32_t nts_json_escape(char text[6], uint16_t unit) {
@@ -6035,9 +5800,8 @@ static inline uint32_t nts_json_put_units(NtsString *out, uint32_t into,
  * `out` may be `s` itself, appended to in place: everything written lands at
  * or past `into`, which is at or past `s`'s length, and everything read is
  * before it. */
-__attribute__((always_inline)) static inline uint32_t
-nts_json_write(NtsString *out, uint32_t into, const NtsString *s,
-               uint32_t first) {
+static uint32_t nts_json_write(NtsString *out, uint32_t into,
+                               const NtsString *s, uint32_t first) {
   const uint32_t length = s->length;
   char text[6];
   uint32_t plain = 0;
@@ -6086,7 +5850,7 @@ static uint32_t nts_json_room(uint32_t before, const NtsString *s,
  * reserved, since it may be `a` itself. */
 __attribute__((always_inline)) static inline NtsString *
 nts_str_add_json_quoted(NtsString *a, const NtsString *s, int consume) {
-  const uint32_t first = nts_json_first_escape_at(s, 0u);
+  const uint32_t first = nts_json_scan(s, 0u);
   const uint32_t at = a->length;
   const int wide = (s->flags & NTS_TWO_BYTE) != 0;
   uint32_t room = nts_json_room(at, s, first);
@@ -6104,12 +5868,10 @@ nts_str_add_json_quoted(NtsString *a, const NtsString *s, int consume) {
 }
 
 NtsString *nts_json_quote(const NtsString *s) {
-  const uint32_t first = nts_json_first_escape_at(s, 0u);
+  const uint32_t first = nts_json_scan(s, 0u);
   NtsString *out =
       nts_str_raw(nts_json_room(0u, s, first), (s->flags & NTS_TWO_BYTE) != 0);
   out->length = nts_json_write(out, 0u, s, first);
-  out->flags |= (nts_str_facts(s) & NTS_STRING_ASCII) | NTS_STRING_WELL_FORMED |
-                NTS_STRING_NUL_FREE;
   return out;
 }
 
@@ -6118,8 +5880,7 @@ double nts_json_first_escape(const NtsString *s, double from) {
   if (!(from < (double)s->length)) {
     return -1.0;
   }
-  const uint32_t at =
-      nts_json_first_escape_at(s, from > 0.0 ? (uint32_t)from : 0u);
+  const uint32_t at = nts_json_scan(s, from > 0.0 ? (uint32_t)from : 0u);
   return at == s->length ? -1.0 : (double)at;
 }
 
@@ -6422,7 +6183,6 @@ NtsString *nts_string_from_char_code_into(NtsHeader *into, double code) {
     NTS_ELEMENTS(out, unsigned char)[0] = (unsigned char)unit;
     NTS_ELEMENTS(out, unsigned char)[1] = 0;
   }
-  out->flags |= NTS_UNIT_FACTS(unit);
   return out;
 }
 
@@ -6462,8 +6222,6 @@ NtsString *nts_string_from_code_point_into(NtsHeader *into, double point) {
     return nts_string_from_char_code_into(into, (double)value);
   }
   NtsString *out = nts_str_build(into, 2, 1);
-  out->flags |=
-      NTS_STRING_WELL_FORMED | NTS_STRING_JSON_CLEAN | NTS_STRING_NUL_FREE;
   uint16_t *units = NTS_ELEMENTS(out, uint16_t);
   value -= 0x10000u;
   units[0] = (uint16_t)(0xD800u + (value >> 10));
@@ -7797,8 +7555,6 @@ nts_number_to_string_into(NtsHeader *into, double x) {
         whole < 0 ? (uint32_t)(-(int64_t)whole) : (uint32_t)whole;
     const uint32_t sign = whole < 0 ? 1u : 0u;
     NtsString *out = nts_str_build(into, nts_digits10(magnitude) + sign, 0);
-    out->flags |=
-        NTS_STRING_ASCII | NTS_STRING_JSON_CLEAN | NTS_STRING_NUL_FREE;
     char *data = (char *)NTS_ELEMENTS(out, unsigned char);
     if (sign != 0u) {
       data[0] = '-';
@@ -7813,7 +7569,6 @@ nts_number_to_string_into(NtsHeader *into, double x) {
   /* Always one byte: every character written in radix 10 is ASCII. */
   NtsString *out = nts_str_build(into, total, 0);
   memcpy(NTS_ELEMENTS(out, unsigned char), text, (size_t)total);
-  out->flags |= NTS_STRING_ASCII | NTS_STRING_JSON_CLEAN | NTS_STRING_NUL_FREE;
   return out;
 }
 
@@ -7936,15 +7691,12 @@ NtsString *nts_string_from_utf8(const char *bytes, size_t length) {
    * path, 5M decodes: 80 ns a call through the general path, 36 ns here. Text
    * with anything above `0x7F` in it pays nothing for the scan it failed. */
   size_t ascii = 0;
-  uint32_t facts = NTS_STRING_CONTENT_FACTS;
   while (ascii < length && (unsigned char)bytes[ascii] < 0x80u) {
-    facts &= NTS_UNIT_FACTS((unsigned char)bytes[ascii]);
     ascii++;
   }
   if (ascii == length) {
     NtsString *out = nts_str_raw((uint32_t)length, 0);
     memcpy(NTS_ELEMENTS(out, unsigned char), bytes, length);
-    out->flags |= facts;
     return out;
   }
   uint16_t *units =
@@ -8029,7 +7781,6 @@ NtsString *nts_string_from_utf8(const char *bytes, size_t length) {
     units[count++] = 0xFFFDu;
   }
   NtsString *out = nts_str_alloc(units, count);
-  out->flags |= NTS_STRING_WELL_FORMED;
   nts_heap_free(units);
   return out;
 }
@@ -8271,35 +8022,33 @@ bool nts_stdout_is_tty(void) { return nts_stdio_is_tty(1); }
 
 bool nts_stderr_is_tty(void) { return nts_stdio_is_tty(2); }
 
-/* Whether a one-byte string's storage is already its C string: ASCII with
- * no zero, which its facts answer, scanning only what they do not cover. */
-static bool nts_is_cstring_ascii(const NtsString *s) {
-  const uint32_t lendable = NTS_STRING_ASCII | NTS_STRING_NUL_FREE;
-  return (s->flags & NTS_TWO_BYTE) == 0 &&
-         (nts_str_proved(s, lendable) & lendable) == lendable;
+/* Whether a one-byte string's storage is already its C string: every byte
+ * ASCII, and none of them zero. Branch-free over the bytes, so the compiler
+ * vectorises it: `(b - 1) | b` has its top bit set exactly for 0 and for
+ * 0x80 and above. */
+static bool nts_lendable_ascii(const unsigned char *bytes, uint32_t length) {
+  unsigned char bad = 0;
+  for (uint32_t at = 0; at < length; at++) {
+    bad |= (unsigned char)((unsigned char)(bytes[at] - 1u) | bytes[at]);
+  }
+  return (bad & 0x80u) == 0;
 }
 
 /* `s` as a fresh `malloc`ed C string: the conversion both of the functions
  * below share. */
-static char *nts_cstring_copy(const NtsString *s, bool ascii) {
+static char *nts_cstring_copy(const NtsString *s) {
   /* Three bytes per unit is the most any unit needs: a BMP code point is at
    * most three, and a supplementary one is four bytes for two units. */
   if ((size_t)s->length > (SIZE_MAX - 1u) / 3u) {
     fprintf(stderr, "nts: out of memory\n");
     abort();
   }
-  char *out =
-      (char *)nts_side_heap_alloc((size_t)s->length * (ascii ? 1u : 3u) + 1u);
+  char *out = (char *)nts_side_heap_alloc((size_t)s->length * 3u + 1u);
   if (!out) {
     fprintf(stderr, "nts: out of memory\n");
     abort();
   }
-  if (ascii) {
-    memcpy(out, NTS_ELEMENTS(s, const unsigned char), s->length);
-    out[s->length] = 0;
-  } else {
-    nts_write_cstring(s, out);
-  }
+  nts_write_cstring(s, out);
   return out;
 }
 
@@ -8307,11 +8056,17 @@ const char *nts_string_to_cstring(const NtsString *s) {
   if (s == NULL) {
     return NULL;
   }
-  const bool ascii = nts_is_cstring_ascii(s);
-  if (ascii && nts_str_terminate(s)) {
-    return NTS_ELEMENTS(s, const char);
+  /* Lent in place: a one-byte string's storage ends in a zero -- every
+   * string is built through `nts_str_raw`, and both backends' literals carry
+   * one -- so ASCII with no U+0000 is already the C string, and the call
+   * costs a scan instead of an allocation. */
+  if ((s->flags & NTS_TWO_BYTE) == 0) {
+    const unsigned char *bytes = NTS_ELEMENTS(s, unsigned char);
+    if (nts_lendable_ascii(bytes, s->length)) {
+      return (const char *)bytes;
+    }
   }
-  return nts_cstring_copy(s, ascii);
+  return nts_cstring_copy(s);
 }
 
 static inline void nts_cstring_handoff(char *copy) {
@@ -8328,7 +8083,22 @@ char *nts_string_to_owned_cstring(const NtsString *s) {
   if (s == NULL) {
     return NULL;
   }
-  char *out = nts_cstring_copy(s, nts_is_cstring_ascii(s));
+  /* ASCII is copied as it is stored, terminator included; anything else is
+   * converted as a lent string that is not ASCII is. */
+  if ((s->flags & NTS_TWO_BYTE) == 0) {
+    const unsigned char *bytes = NTS_ELEMENTS(s, unsigned char);
+    if (nts_lendable_ascii(bytes, s->length)) {
+      char *out = (char *)nts_side_heap_alloc((size_t)s->length + 1u);
+      if (!out) {
+        fprintf(stderr, "nts: out of memory\n");
+        abort();
+      }
+      memcpy(out, bytes, (size_t)s->length + 1u);
+      nts_cstring_handoff(out);
+      return out;
+    }
+  }
+  char *out = nts_cstring_copy(s);
   nts_cstring_handoff(out);
   return out;
 }
@@ -8565,10 +8335,7 @@ const uint16_t *nts_string_to_utf16(const NtsString *s) {
   if (s == NULL) {
     return NULL;
   }
-  uint32_t zero =
-      (nts_str_proved(s, NTS_STRING_NUL_FREE) & NTS_STRING_NUL_FREE) != 0
-          ? s->length
-          : nts_first_zero_unit(s);
+  uint32_t zero = nts_first_zero_unit(s);
   if (zero != s->length) {
     fprintf(stderr,
             "nts: a string containing U+0000 at index %u cannot cross to C "
@@ -8576,7 +8343,7 @@ const uint16_t *nts_string_to_utf16(const NtsString *s) {
             (unsigned)zero);
     abort();
   }
-  if ((s->flags & NTS_TWO_BYTE) != 0 && nts_str_terminate(s)) {
+  if (s->flags & NTS_TWO_BYTE) {
     return NTS_ELEMENTS(s, uint16_t);
   }
   uint16_t *out =
@@ -8585,7 +8352,10 @@ const uint16_t *nts_string_to_utf16(const NtsString *s) {
     fprintf(stderr, "nts: out of memory\n");
     abort();
   }
-  nts_widen(out, s);
+  const unsigned char *bytes = NTS_ELEMENTS(s, unsigned char);
+  for (uint32_t at = 0; at < s->length; at++) {
+    out[at] = bytes[at];
+  }
   out[s->length] = 0;
   return out;
 }
@@ -8609,7 +8379,7 @@ NtsStringView nts_string_view(const NtsBorrowedString *string) {
   if (s->flags & NTS_TWO_BYTE) {
     flags |= NTS_STRING_VIEW_WIDE;
   }
-  if ((s->flags & NTS_STRING_STATIC) != 0) {
+  if (s->reserved == NTS_IMMORTAL) {
     flags |= NTS_STRING_VIEW_IMMORTAL;
   }
   return (NtsStringView){NTS_ELEMENTS(s, const unsigned char), s->length,
@@ -8636,32 +8406,13 @@ NtsString *nts_string_from_view(const NtsStringView *view) {
   if (view == NULL) {
     return NULL;
   }
-  if (view->length == 0u) {
-    return (NtsString *)(void *)&nts_empty_string;
-  }
-  if (view->length > (uint32_t)NTS_MAX_LENGTH) {
-    fprintf(stderr, NTS_REFUSED "a string of %u code units is too long\n",
-            view->length);
-    abort();
-  }
-  const bool wide = (view->flags & NTS_STRING_VIEW_WIDE) != 0;
-  if ((view->flags & NTS_STRING_VIEW_IMMORTAL) != 0) {
-    /* The foreign view guarantees process-lifetime storage. Its span has
-     * no termination guarantee, even when the data happens to be a literal. */
-    NtsInlineString *out =
-        (NtsInlineString *)nts_alloc(sizeof(NtsInlineString));
-    out->header = (NtsHeader){
-        wide ? &nts_desc_string2 : &nts_desc_string1, nts_fresh_count(),
-        wide ? NTS_TWO_BYTE : NTS_STRING_WELL_FORMED, view->length};
-    out->data = view->units;
-    nts_note_allocation();
-    return &out->header;
-  }
-  if (wide) {
+  if (view->flags & NTS_STRING_VIEW_WIDE) {
     return nts_str_alloc((const uint16_t *)view->units, view->length);
   }
   NtsString *out = nts_str_raw(view->length, 0);
-  memcpy(NTS_ELEMENTS(out, unsigned char), view->units, view->length);
+  if (view->length) {
+    memcpy(NTS_ELEMENTS(out, unsigned char), view->units, view->length);
+  }
   return out;
 }
 
@@ -9896,39 +9647,12 @@ int nts_string_cmp(const NtsString *a, const NtsString *b) {
   int b_wide = (b->flags & NTS_TWO_BYTE) != 0;
   /* Code unit by code unit, and never on the storage: the two sides may be
    * different widths, and a byte is not a `uint16_t`. Widening one side to
-   * compare would allocate, and a comparison must not. Each side's data
-   * pointer is read once, not once a unit. */
-  const void *a_units = NTS_STRING_DATA(a);
-  const void *b_units = NTS_STRING_DATA(b);
-  uint32_t i = 0;
-  if ((a_wide | b_wide) == 0) {
-    /* Both one-byte, the common case: a word of each at a time, then the
-     * first differing byte. Every load stays inside the shared units. */
-    const unsigned char *left = a_units;
-    const unsigned char *right = b_units;
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    for (; i + 8u <= shared; i += 8u) {
-      uint64_t x;
-      uint64_t y;
-      memcpy(&x, left + i, 8u);
-      memcpy(&y, right + i, 8u);
-      if (x != y) {
-        i += (uint32_t)__builtin_ctzll(x ^ y) / 8u;
-        return left[i] < right[i] ? -1 : 1;
-      }
-    }
-#endif
-    for (; i < shared; i++) {
-      if (left[i] != right[i]) {
-        return left[i] < right[i] ? -1 : 1;
-      }
-    }
-  }
-  for (; i < shared; i++) {
-    uint16_t left = a_wide ? ((const uint16_t *)a_units)[i]
-                           : (uint16_t)((const unsigned char *)a_units)[i];
-    uint16_t right = b_wide ? ((const uint16_t *)b_units)[i]
-                            : (uint16_t)((const unsigned char *)b_units)[i];
+   * compare would allocate, and a comparison must not. */
+  for (uint32_t i = 0; i < shared; i++) {
+    uint16_t left = a_wide ? NTS_ELEMENTS(a, uint16_t)[i]
+                           : (uint16_t)NTS_ELEMENTS(a, unsigned char)[i];
+    uint16_t right = b_wide ? NTS_ELEMENTS(b, uint16_t)[i]
+                            : (uint16_t)NTS_ELEMENTS(b, unsigned char)[i];
     if (left != right) {
       return left < right ? -1 : 1;
     }
@@ -10059,11 +9783,6 @@ static uint32_t nts_hash_units(const NtsString *s) {
 static uint32_t nts_hash_string(const NtsString *s) {
   if ((s->flags & NTS_HASHED) != 0) {
 #if defined(NTS_POISON) && NTS_POISON
-    if ((s->flags & (NTS_GROWN | NTS_STRING_PREFIX)) != 0) {
-      fprintf(stderr, NTS_REFUSED "a hashed string is still growing or holds "
-                                  "a proved prefix in its hash word\n");
-      abort();
-    }
     if (NTS_STRING_HASH(s) != nts_hash_units(s)) {
       fprintf(stderr, NTS_REFUSED "a string's kept hash is not its text's\n");
       abort();
@@ -10074,18 +9793,8 @@ static uint32_t nts_hash_string(const NtsString *s) {
   uint32_t hash = nts_hash_units(s);
   if (s->reserved != NTS_IMMORTAL) {
     NtsString *kept = (NtsString *)s;
-    /* The hash word held a proved prefix: its facts stay only where they
-     * covered the whole string, and then as plain proofs. */
-    uint32_t flags = kept->flags & ~NTS_GROWN;
-    if ((flags & NTS_STRING_PREFIX) != 0) {
-      if (NTS_STRING_PROVED(kept) != kept->length) {
-        flags &= ~NTS_STRING_CONTENT_FACTS |
-                 ((flags & NTS_TWO_BYTE) ? 0u : NTS_STRING_WELL_FORMED);
-      }
-      flags &= ~NTS_STRING_PREFIX;
-    }
     NTS_STRING_HASH(kept) = hash;
-    kept->flags = flags | NTS_HASHED;
+    kept->flags = (kept->flags & ~NTS_GROWN) | NTS_HASHED;
   }
   return hash;
 }

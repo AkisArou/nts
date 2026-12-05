@@ -383,24 +383,15 @@ int main(void) {
 "#,
             &answer,
         );
-        // The two results, `"ab".repeat(3)` and `"ab".repeat(0)`, are each a
-        // string header with its units inline and one terminator unit; the
-        // 12-byte scratch is not a string.
-        let string = |units: u32| nts_core::hir::layout::STRING_UNITS + units + 1;
-        let results = string(6) + string(0);
         assert_eq!(stats["total"]["allocations"], "3", "{backend}");
-        assert_eq!(
-            stats["total"]["allocated_bytes"],
-            (results + 12).to_string(),
-            "{backend}"
-        );
+        assert_eq!(stats["total"]["allocated_bytes"], "76", "{backend}");
         let manifest = read_json(&dir.join("memory-census.json"));
         let sites = manifest["census"]["sites"].as_array().unwrap();
         assert_eq!(sites.len(), 1, "{backend}");
         assert_eq!(sites[0]["id"]["storage"], "call_result", "{backend}");
         let result = &stats["sites"][0]["counts"];
         assert_eq!(result["allocations"], "2", "{backend}");
-        assert_eq!(result["allocated_bytes"], results.to_string(), "{backend}");
+        assert_eq!(result["allocated_bytes"], "64", "{backend}");
         let scratch = &stats["unattributed"];
         assert_eq!(scratch["allocations"], "1", "{backend}");
         assert_eq!(scratch["allocated_bytes"], "12", "{backend}");

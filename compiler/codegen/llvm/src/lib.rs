@@ -1011,8 +1011,6 @@ fn literals(
     pool: &LiteralPool,
     kept: &std::collections::BTreeSet<&str>,
 ) -> String {
-    // The %NtsHeader, pointer, and i32 hash precede the typed unit array.
-    const _: () = assert!(nts_core::hir::layout::STRING_UNITS.is_multiple_of(2));
     let mut out = String::new();
     let _ = writeln!(out, "{HEADER_TYPE}");
     // What to run, how to drop it unrun, and the frame both act on. Named
@@ -1030,14 +1028,19 @@ fn literals(
     for (index, text) in pool.definitions(kept) {
         let units: Vec<u16> = text.encode_utf16().collect();
         let wide = units.iter().any(|unit| *unit > 0xFF);
-        let (element, descriptor, width_flag) = if wide {
-            ("i16", "@nts_desc_string2", 1)
+        let (element, descriptor, flags) = if wide {
+            (
+                "i16",
+                "@nts_desc_string2",
+                1 | nts_codegen_common::string_hash::HASHED,
+            )
         } else {
-            ("i8", "@nts_desc_string1", 0)
+            (
+                "i8",
+                "@nts_desc_string1",
+                nts_codegen_common::string_hash::HASHED,
+            )
         };
-        let flags = width_flag
-            | nts_codegen_common::string_hash::HASHED
-            | nts_core::hir::layout::string_literal_flags(&units);
         let hash = nts_codegen_common::string_hash::hash_units(&units);
         // One more unit than the string holds, kept at zero, so a narrow one
         // can be handed to C directly.
@@ -1046,12 +1049,10 @@ fn literals(
             .map(|unit| format!("{element} {unit}"))
             .collect();
         data.push(format!("{element} 0"));
-        let shape = format!("{{ %NtsHeader, ptr, i32, [{} x {element}] }}", data.len());
         let _ = writeln!(
             out,
-            "@nts_str_{index} = internal constant {shape} \
+            "@nts_str_{index} = internal constant {{ %NtsHeader, i32, [{count} x {element}] }} \
              {{ %NtsHeader {{ ptr {descriptor}, i64 {immortal}, i32 {flags}, i32 {length} }}, \
-             ptr getelementptr inbounds ({shape}, ptr @nts_str_{index}, i32 0, i32 3, i32 0), \
              i32 {hash}, [{count} x {element}] [{}] }}",
             data.join(", "),
             count = data.len(),
@@ -4113,7 +4114,7 @@ fn frame_units(func: &Func, value: ValueId) -> Option<u32> {
 /// one slot per allocation *site* rather than one per execution of it, which is
 /// correct precisely because nothing outlives the iteration that made it.
 ///
-/// `NTS_FRAME_STRING(units)`: header, data pointer, hash and `units + 1` code units, a
+/// `NTS_FRAME_STRING(units)`: a header, the hash and `units + 1` code units, which is a
 /// *bound* rather than a length -- what the compiler knows is that a slice
 /// cannot exceed the string it came from, and how long it actually is only
 /// running finds out.

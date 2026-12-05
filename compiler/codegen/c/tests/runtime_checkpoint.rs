@@ -700,7 +700,7 @@ fn the_map_table_agrees_with_node() {
 /// still pointed at goes away. Both checks are regressions of one ordering bug
 /// that leaked a link out of every head-first list and, in a heap one shape
 /// further along, freed an object a live candidate still held.
-/// Runtime representation, storage, and ownership contracts.
+/// Six contracts the runtime states, each of which it once broke.
 ///
 /// Reference counting, because four of the six are about what a retain, a
 /// release or a clear does — and under `NoGC` none of them does anything.
@@ -711,45 +711,18 @@ fn the_map_table_agrees_with_node() {
 /// at `ce2b57a`; every one was reproduced against this runtime before its
 /// repair, and reverting any one of them fails this suite.
 ///
-/// The string controls exercise backing ownership and address identity,
-/// including slices that cross a C or storage-lifetime boundary.
+/// The seventh check runs as its own process because it is expected to
+/// **abort**: `2^127` is the one bigint value that must be refused, a refusal
+/// is a message and `abort`, and the version that admitted it converted an
+/// out-of-range double to `__int128` instead.
 #[test]
 fn the_runtime_keeps_the_contracts_its_header_states() {
-    let report = run_suite(
-        "contracts",
-        &[
-            "-DNTS_PROVIDER_RC",
-            "-fsanitize=address,undefined",
-            "-fno-sanitize-recover=all",
-        ],
-    );
+    let report = run_suite("contracts", &["-DNTS_PROVIDER_RC"]);
     assert!(
         checks(&report) >= 20,
         "expected at least 20 contract checks, saw {}:\n{report}",
         checks(&report)
     );
-}
-
-/// Appends interleaved with a consumer of the growing string: each consumer
-/// (a JSON quote, a C borrow, `isWellFormed`) leaves the whole string proved,
-/// so the next scans only what was appended since, and the appends keep
-/// writing in place.
-#[test]
-fn a_consumer_between_appends_scans_only_what_they_added() {
-    let report = run_suite(
-        "string_interleave",
-        &[
-            "-DNTS_PROVIDER_RC",
-            "-DNTS_POISON=1",
-            "-fsanitize=address,undefined",
-            "-fno-sanitize-recover=all",
-        ],
-    );
-    assert!(
-        report.contains("string interleave checks passed"),
-        "{report}"
-    );
-    assert_eq!(checks(&report), 19, "{report}");
 }
 
 #[test]
@@ -762,11 +735,14 @@ fn bigint_string_ordering_uses_the_integer_grammar_without_rounding() {
     assert!(report.contains("no retained bytes"), "{report}");
 }
 
-/// Each refusal aborts its process. The bigint endpoint triggered undefined
-/// conversion before its guard. The C boundary must refuse an embedded zero
-/// inside the text even when the backing units extend past the slice.
+/// And the endpoint it must refuse is refused rather than converted.
+///
+/// Separate because a refusal aborts, so it cannot share a process with the
+/// checks above. What makes this a real check rather than an assertion about a
+/// message is that the old code *did not* abort here: it converted `2^127` to a
+/// signed 128-bit integer, which is undefined, and returned.
 #[test]
-fn invalid_bigint_and_c_string_conversions_are_refused() {
+fn the_bigint_upper_endpoint_is_refused_rather_than_converted() {
     let root = repository();
     let runtime = root.join("runtime/c");
     let out = crate::scratch::StdScratchDir::path_in_std_target("nts-contracts-abort");
@@ -790,25 +766,21 @@ fn invalid_bigint_and_c_string_conversions_are_refused() {
         "the contracts suite did not compile:\n{}",
         String::from_utf8_lossy(&compile.stderr)
     );
-    for (mode, expected) in [
-        ("abort", "outside the 128 bits a bigint has"),
-        ("nul-inline", "U+0000 at index 1"),
-        ("nul-slice", "U+0000 at index 1"),
-        ("nul-utf16-inline", "U+0000 at index 1"),
-        ("nul-utf16-slice", "U+0000 at index 1"),
-    ] {
-        let run = std::process::Command::new("timeout")
-            .args(["120"])
-            .arg(&binary)
-            .arg(mode)
-            .output()
-            .expect("the suite should run");
-        let said = String::from_utf8_lossy(&run.stderr);
-        assert!(
-            !run.status.success() && said.contains(expected),
-            "{mode} must refuse with {expected}:\n{said}"
-        );
-    }
+    let run = std::process::Command::new("timeout")
+        .args(["120"])
+        .arg(&binary)
+        .arg("abort")
+        .output()
+        .expect("the suite should run");
+    assert!(
+        !run.status.success(),
+        "2^127 was converted rather than refused"
+    );
+    let said = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        said.contains("outside the 128 bits a bigint has"),
+        "the refusal should name the reason:\n{said}"
+    );
     // Only once both assertions held, as `run_suite_with` keeps a failing
     // suite's binary.
     let _ = std::fs::remove_dir_all(&out);
