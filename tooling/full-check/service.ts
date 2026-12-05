@@ -791,7 +791,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       if (blocker && main) {
         const onMain = composeReverts(fx.git, main, [blocker.commit], culprit => `full check: does the revert of ${short(culprit)} apply on main\n`);
         if ("conflict" in onMain) {
-          await standDown(fx, state, blocker, main, onMain.conflict);
+          if (!await standDown(fx, state, blocker, main, onMain.conflict)) return outcome(`blocked: ${result.reason}`);
           const next = await searchAndRevert(fx, state, part, red, start, asked);
           if (next.result.startsWith("held:")) return next;
           return { ...next, result: `${short(blocker.commit)} fixed forward: ${onMain.conflict}; then ${next.result}` };
@@ -921,6 +921,18 @@ function culpritOnMain(git: Git, commit: string, main: string): "absent" | "reve
   return revertedBy(messages).includes(commit) ? "reverted" : "present";
 }
 
+function landedCulpritRevert(git: Git, culprit: Culprit, at: string, answer: ReturnType<LandingQueue["answer"]>,
+  onLine = culpritOnMain(git, culprit.commit, at)): string | undefined {
+  const submitted = culprit.revertCommit ?? (culprit.revert && !isLandingEntryId(culprit.revert) ? culprit.revert : undefined);
+  if (submitted && git.isAncestor(submitted, at)) return submitted;
+  if (onLine === "reverted") {
+    const commits = git.run(["rev-list", "--first-parent", "--reverse", "--fixed-strings",
+      "--grep", `This reverts commit ${culprit.commit}.`, `${culprit.commit}..${at}`]).split("\n").filter(Boolean);
+    return revertsIn(git, [culprit.commit, ...commits]).get(culprit.commit);
+  }
+  return answer && answer !== "waiting" && answer.state === "landed" ? answer.tip ?? submitted : undefined;
+}
+
 function foreignRevert(fx: Effects, culprit: Culprit): boolean {
   const original = culprit.revertCommit ?? (culprit.reservation ? undefined : culprit.revert);
   const replacement = culprit.reservation?.commit;
@@ -952,8 +964,13 @@ async function reconcileCulpritReverts(fx: Effects, state: State): Promise<void>
     }
     const answer = revert ? fx.queue.answer(revert, { wake: !!revertCommit }) : null;
     const onMain = culpritOnMain(fx.git, commit, main);
-    if (onMain !== "present" || (answer && answer !== "waiting" && answer.state === "landed")) {
-      await clearCulprit(fx, state, culprit, main, `${short(commit)} ${onMain === "absent" ? "is no longer on main" : "was reverted on main"}`);
+    const landed = landedCulpritRevert(fx.git, culprit, main, answer, onMain);
+    if (landed) {
+      clearRevertedCulprit(fx, state, culprit, landed);
+      continue;
+    }
+    if (onMain === "absent") {
+      await clearCulprit(fx, state, culprit, main, `${short(commit)} is no longer on main`);
       continue;
     }
     if (!revert || foreignRevert(fx, culprit)) continue;
@@ -1023,7 +1040,7 @@ async function followHeldCulpritAction(fx: Effects, state: State): Promise<void>
 }
 
 /** Await a fix forward after a conflict or a terminal queue answer. */
-async function standDown(fx: Effects, state: State, culprit: Culprit, main: string, why: string, disposition: "withdraw" | "withdrawn" | "terminal" = "withdraw"): Promise<void> {
+async function standDown(fx: Effects, state: State, culprit: Culprit, main: string, why: string, disposition: "withdraw" | "withdrawn" | "terminal" = "withdraw"): Promise<boolean> {
   const entry = culprit.revert!, revert = culprit.revertCommit ?? entry;
   const told: StandDown = { part: culprit.part, culprit: culprit.commit, subject: fx.git.subject(culprit.commit), steps: culprit.steps, revert, main, why };
   const forward = `Fix ${culprit.commit} forward because its ${why}. The full check awaits a fix for ${culprit.steps.join(", ")}.`;
@@ -1039,37 +1056,42 @@ async function standDown(fx: Effects, state: State, culprit: Culprit, main: stri
     culprit.found_on = main;
     writeState(fx.layout.state, state);
   };
-  if (!publishCulpritDecision(fx, culprit, main, publish)) return;
-  await followCulpritAction(fx, state);
+  if (!publishCulpritDecision(fx, culprit, main, publish)) return false;
+  await settleCulpritAction(fx, state);
+  return true;
 }
 
 /** Replay a submission by its reserved ID, then claim the notice. */
 async function followCulpritAction(fx: Effects, state: State): Promise<void> {
-  const reserved = state.culpritAction ? undefined : state.culprits.find(c => c.reservation);
-  if (reserved?.reservation) {
+  await settleCulpritAction(fx, state);
+  for (const reserved of state.culprits) {
+    if (!reserved.reservation) continue;
     const { id, commit: sha, notice } = reserved.reservation;
     if (!fx.queue.answer(id)) {
       const main = fx.git.commit("refs/heads/main");
       if (!main) throw Error("cannot submit a culprit revert without current main");
       const onMain = culpritOnMain(fx.git, reserved.commit, main);
       if (onMain !== "present") {
-        await clearCulprit(fx, state, reserved, main, `${short(reserved.commit)} ${onMain === "absent" ? "is no longer on main" : "was reverted on main"}`);
-        return;
+        const landed = landedCulpritRevert(fx.git, reserved, main, null, onMain);
+        if (landed) clearRevertedCulprit(fx, state, reserved, landed);
+        else await clearCulprit(fx, state, reserved, main, `${short(reserved.commit)} is no longer on main`);
+        continue;
       }
-      if (foreignRevert(fx, reserved)) return;
+      if (foreignRevert(fx, reserved)) continue;
       const ref = culpritRef(reserved.commit);
       if (fx.git.commit(ref) !== sha) fx.git.run(["update-ref", ref, sha]);
       // Take the controller-state lock before synchronous enqueue. The callback
       // reuses it and performs only the durable write under the queue lock.
-      const submitted = await withStateLock(fx.layout.state, () => submitTo(fx.queue, sha, {
+      const submitted = await submitTo(fx.queue, sha, {
         first: true, once: true, id, unlessLive: reserved.revertCommit ?? sha,
+        withEnqueue: enqueue => withStateLock(fx.layout.state, enqueue),
         beforeEnqueue: () => {
           reserved.revert = id;
           writeState(fx.layout.state, state);
         },
-      }));
+      });
       if (!submitted.submitted) {
-        if (foreignRevert(fx, reserved)) return;
+        if (foreignRevert(fx, reserved)) continue;
         throw Error(submitted.line);
       }
       fx.log(`revert ${short(sha)} of ${short(reserved.commit)}: ${submitted.line}`);
@@ -1079,7 +1101,11 @@ async function followCulpritAction(fx: Effects, state: State): Promise<void> {
     delete reserved.reservation;
     state.culpritAction = { culprit: reserved.commit, notice };
     writeState(fx.layout.state, state);
+    await settleCulpritAction(fx, state);
   }
+}
+
+async function settleCulpritAction(fx: Effects, state: State): Promise<void> {
   const action = state.culpritAction;
   if (!action) return;
   const culprit = state.culprits.find(c => c.commit === action.culprit);
@@ -1093,8 +1119,7 @@ async function followCulpritAction(fx: Effects, state: State): Promise<void> {
       return;
     }
     const withdrawn = fx.queue.withdraw(entry, { once: true });
-    const ref = culpritRef(action.culprit);
-    if (commit && fx.git.commit(ref) === commit) fx.git.run(["update-ref", "-d", ref, commit]);
+    dropCulpritRef(fx.git, action.culprit, commit);
     fx.log(culprit.cleared
       ? `${action.notice.comment}${withdrawn === "unknown" || withdrawn === "too-late" ? "" :
         `; its revert ${short(entry)} is ${withdrawn === "withdrawn" ? "withdrawn" : "withdrawn when its check ends"}`}`
@@ -2391,6 +2416,24 @@ function dropLandedRefs(fx: Effects, main: string, now: number, retained: Readon
   }
 }
 
+function revertedCulpritLine({ culprit, revert }: NonNullable<PartState["last_reverted"]>): string {
+  return `${short(culprit)} reverted by ${short(revert)}`;
+}
+
+function dropCulpritRef(git: Git, culprit: string, commit?: string): void {
+  const ref = culpritRef(culprit);
+  if (commit && git.commit(ref) === commit) git.run(["update-ref", "-d", ref, commit]);
+}
+
+function clearRevertedCulprit(fx: Effects, state: State, culprit: Culprit, revert: string): void {
+  const decision = { culprit: culprit.commit, revert };
+  state[culprit.part].last_reverted = decision;
+  state.culprits = state.culprits.filter(c => c !== culprit);
+  writeState(fx.layout.state, state);
+  dropCulpritRef(fx.git, culprit.commit, culprit.revertCommit);
+  fx.log(revertedCulpritLine(decision));
+}
+
 /** Keep a non-pending culprit until a v3-compatible withdrawal finishes. */
 async function clearCulprit(fx: Effects, state: State, culprit: Culprit, at: string, reason: string): Promise<void> {
   const { revert, revertCommit } = culprit;
@@ -2405,13 +2448,16 @@ async function clearCulprit(fx: Effects, state: State, culprit: Culprit, at: str
   state.culpritAction = { culprit: culprit.commit, queue: { kind: "withdraw", revert, commit: revertCommit },
     notice: { issues: [], comment: reason, task: "", needsTask: false } };
   writeState(fx.layout.state, state);
-  await followCulpritAction(fx, state);
+  await settleCulpritAction(fx, state);
 }
 
 async function clearCulprits(fx: Effects, state: State, part: Part, green: string): Promise<void> {
   for (const culprit of state.culprits) {
-    if (culprit.part === part && fx.git.isAncestor(culprit.commit, green))
-      await clearCulprit(fx, state, culprit, green, `${short(culprit.commit)} is no culprit: ${part} was green after it at ${short(green)}`);
+    if (culprit.part !== part || !fx.git.isAncestor(culprit.commit, green)) continue;
+    const answer = culprit.revert ? fx.queue.answer(culprit.revert, { wake: false }) : null;
+    const landed = landedCulpritRevert(fx.git, culprit, green, answer);
+    if (landed) clearRevertedCulprit(fx, state, culprit, landed);
+    else await clearCulprit(fx, state, culprit, green, `${short(culprit.commit)} is no culprit: ${part} was green after it at ${short(green)}`);
   }
 }
 
@@ -2630,7 +2676,8 @@ function takeLock(lock: string): void {
 }
 
 /** A part's runs as the status gives them, and its records: what its last green run listed, and the last records commit. */
-type PartStatus = { last_run: RunRecord | null; last_green: RunRecord | null; records: { listed: RunRecord["listed"] | null; last: RecordsRun | null } };
+type PartStatus = { last_run: RunRecord | null; last_green: RunRecord | null; last_reverted?: PartState["last_reverted"];
+  records: { listed: RunRecord["listed"] | null; last: RecordsRun | null } };
 
 /**
  * The full check as `--status --json` prints it, version 2: whether its
@@ -2701,6 +2748,7 @@ export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckSt
   const lastBench = publication && state.bench?.run === publication.run ? publication : state.bench;
   const part = (p: PartState): PartStatus => ({
     last_run: p.last_run ?? null, last_green: p.last_green ?? null, records: { listed: p.last_green?.listed ?? null, last: p.records ?? null },
+    ...(p.last_reverted && { last_reverted: p.last_reverted }),
   });
   const oldest = inputs.unverified?.length ? inputs.unverified.map(inputs.landedAt).sort()[0]! : null;
   return {
@@ -2784,9 +2832,11 @@ export function statusText(s: FullCheckStatus): string {
     ...(s.measurement ? [`measuring: ${measurementText(s.measurement)}`] : []),
     `core: last ${run(s.core.last_run)}`, `      green ${run(s.core.last_green)}`,
     ...search(s.core.last_run),
+    ...(s.core.last_reverted ? [`      ${revertedCulpritLine(s.core.last_reverted)}`] : []),
     ...(s.core.confirmation ? [`      confirmation pending after ${s.core.confirmation.reason} search at ${s.core.confirmation.commit}`] : []),
     `wide: last ${run(s.wide.last_run)}`, `      green ${run(s.wide.last_green)}`,
     ...search(s.wide.last_run),
+    ...(s.wide.last_reverted ? [`      ${revertedCulpritLine(s.wide.last_reverted)}`] : []),
     ...(s.wide.waiting ? [`      waiting: ${s.wide.waiting}`] : []),
     s.verified.commit && s.behind
       ? `verified ${short(s.verified.commit)}: ${s.behind.commits} commit(s) behind main${s.behind.delay_s === null ? "" : `, the oldest landed ${minutes(s.behind.delay_s)} ago`}`

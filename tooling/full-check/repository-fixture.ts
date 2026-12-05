@@ -201,11 +201,14 @@ export function stubQueue(): StubQueue {
     submitted, withdrawn, answers,
     busy: () => submitted.some(entry => !withdrawn.includes(entry.commit) && !answers.has(entry.commit)) ? "a fixture landing is queued" : null,
     submit(commit, options) {
-      if (options?.id ? entries.has(options.id) : options?.once && submitted.some(entry => entry.commit === commit)) return null;
-      options?.beforeEnqueue?.();
-      if (options?.id) entries.set(options.id, commit);
-      submitted.push({ commit, first: options?.first === true });
-      return undefined;
+      const enqueue = () => {
+        if (options?.id ? entries.has(options.id) : options?.once && submitted.some(entry => entry.commit === commit)) return null;
+        options?.beforeEnqueue?.();
+        if (options?.id) entries.set(options.id, commit);
+        submitted.push({ commit, first: options?.first === true });
+        return undefined;
+      };
+      return options?.withEnqueue ? options.withEnqueue(enqueue) : enqueue();
     },
     withdraw(asked) {
       const commit = entries.get(asked) ?? asked;

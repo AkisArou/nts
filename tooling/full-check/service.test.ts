@@ -13,6 +13,7 @@ import {censusReport} from "./census-log-fixture.ts";
 // is once the unit ends, and a refused records commit is applied again on the
 // newest main until it lands or its attempts run out.
 import assert from "node:assert/strict";
+import childProcess, { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs, {existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync} from "node:fs";
 import {syncBuiltinESMExports} from "node:module";
@@ -60,6 +61,7 @@ import { gateCpus, inheritedCpus } from "../gate/affinity.ts";
 import { generatedJavaScript } from "../gate/generated-javascript.ts";
 import { fixtureToolingSlice } from "../gate/tooling-slice-fixture.ts";
 import { ownMemory } from "../gate/test-memory.ts";
+import { fixtureEnvironment } from "../gate/test-environment.ts";
 import { scratchRepo } from "../landing/scratch-repo.ts";
 import { readOutcome, systemdUnits, writeOutcome } from "./background.ts";
 import { layout as fullCheckLayout } from "./layout.ts";
@@ -2044,8 +2046,8 @@ test("a controller interrupted after withdrawing a culprit's revert finishes sta
   assert.equal(final.culpritAction, undefined);
 });
 
-async function culpritLandingFixture(t: TestContext, effects: Partial<Pick<QueueEffects, "remove" | "record">> = {}, stopAfterSubmit?: Error) {
-  const repo = repository(t), gate = fakeGate(repo);
+async function culpritLandingFixture(t: TestContext, effects: Partial<Pick<QueueEffects, "remove" | "record">> = {}, stopAfterSubmit?: Error, repo: Repository = repository(t)) {
+  const gate = fakeGate(repo);
   let now = new Date("2026-11-06T12:00:00Z");
   let sequence = 0;
   const queue = new Queue(join(repo.root, "culprit-landings"), {
@@ -2055,7 +2057,8 @@ async function culpritLandingFixture(t: TestContext, effects: Partial<Pick<Queue
   const submitted: string[] = [];
   const landing: LandingQueue = {
     submit(commit, options) {
-      if (queue.submitOnce(commit, options)) submitted.push(commit);
+      const enqueue = () => queue.submitOnce(commit, options);
+      if (options.withEnqueue ? options.withEnqueue(enqueue) : enqueue()) submitted.push(commit);
     },
     withdraw: (commit, options) => queue.withdraw(commit, options),
     answer: (commit, options) => answerOf(queue, commit, options),
@@ -2082,6 +2085,29 @@ async function culpritLandingFixture(t: TestContext, effects: Partial<Pick<Queue
     now = new Date(now.getTime() + minutes * 60_000);
   } };
 }
+
+test("a declined queued-conflict stand-down leaves the search blocked", async t => {
+  const { repo, fx, queue, culprit, revert, submitted } = await culpritLandingFixture(t);
+  repo.commit({ "x.txt": "changed again\n", "RED/typescript-c": "" }, "conflict and another red step");
+  const run = repo.git.try.bind(repo.git);
+  let foreign: string | undefined;
+  repo.git.try = (args, input) => {
+    if (!foreign && fx.lines.at(-1)?.startsWith("culprit search stopped:") &&
+        args[0] === "log" && args.includes("--format=%B") && args.at(-1) === culprit)
+      foreign = queue.submit(revert.sha).id;
+    return run(args, input);
+  };
+  const before = fx.lines.length;
+  await cycle(fx);
+  assert.ok(foreign, "a duplicate arrived while preparing the stand-down notice");
+  const saved = readState(repo.layout.state);
+  assert.match(saved.core.last_run?.search?.result ?? "", /^blocked:/);
+  assert.equal(fx.lines.slice(before).filter(line => line.startsWith("culprit search over ")).length, 1);
+  assert.deepEqual(saved.culprits.map(row => row.revert), [revert.id]);
+  assert.deepEqual(queue.waiting().map(entry => entry.id), [revert.id, foreign]);
+  assert.deepEqual(submitted, [revert.sha]);
+  assert.equal(fx.told.length, 1);
+});
 
 test("a held then externally withdrawn culprit revert stands down and tells its issue once", async t => {
   const { repo, fx, queue, culprit, revert, submitted, hold, advance } = await culpritLandingFixture(t);
@@ -2247,7 +2273,7 @@ test("a recorded held withdrawal finishes unlinking its entry after main advance
   assert.deepEqual(submitted, [revert.sha, replacement.sha]);
 });
 
-test("a second held culprit leaves the unresolved first journal intact", async t => {
+test("a second held culprit leaves the first journal intact and submits past a blocked reservation", async t => {
   const { repo, fx, queue, revert, hold } = await culpritLandingFixture(t);
   const second = repo.commit({ "RED/typescript-c": "" }, "a second culprit");
   await cycle(fx);
@@ -2265,9 +2291,29 @@ test("a second held culprit leaves the unresolved first journal intact", async t
   assert.equal(queue.result(revert.id)?.state, "withdrawn");
   assert.deepEqual(queue.result(other.id), other);
   fx.queue.withdraw = withdraw;
+  const submit = fx.queue.submit;
+  let blocked: { id: string; foreign: string } | undefined;
+  fx.queue.submit = (sha, options) => {
+    if (!blocked) {
+      const attempt = queue.submit(sha);
+      blocked = { id: options.id!, foreign: attempt.id };
+      assert.equal(hold().id, attempt.id);
+    }
+    return submit(sha, options);
+  };
   await cycle(fx);
-  assert.equal(readState(repo.layout.state).heldCulpritAction, undefined);
+  const saved = readState(repo.layout.state);
+  assert.equal(saved.heldCulpritAction, undefined);
   assert.equal(queue.result(other.id)?.state, "withdrawn");
+  assert.ok(blocked);
+  assert.equal(saved.culprits[0]?.reservation?.id, blocked.id);
+  assert.equal(queue.answerFor(blocked.id), null);
+  assert.equal(queue.result(blocked.foreign)?.state, "held");
+  assert.equal(queue.waiting().length, 1, "the second reservation reached the queue");
+  assert.equal(queue.waiting()[0]?.id, saved.culprits[1]?.revert);
+  assert.equal(queue.withdraw(blocked.foreign), "withdrawn");
+  await cycle(fx);
+  assert.equal(queue.waiting()[0]?.id, blocked.id);
   assert.equal(queue.waiting().length, 2);
 });
 
@@ -2378,6 +2424,74 @@ test("a stop after making the reserved ID visible but before enqueue recovers on
   assert.deepEqual(submitted, [revert.sha, reservation.commit]);
 });
 
+for (const stateWriteFails of [false, true]) test(
+  stateWriteFails ? "a failed enqueue state write publishes nothing and releases both locks" :
+    "task acknowledgement completes while the landing startup probe waits",
+  async t => {
+    const { repo, fx, queue, hold } = await culpritLandingFixture(t, {}, undefined, diskRepository(t));
+    const home = join(repo.root, "answer-home");
+    const stateFile = fullCheckLayout(join(home, ".cache")).state;
+    const state = readState(repo.layout.state);
+    const task = newTask(state, fx.now().toISOString(), "- a task to answer during enqueue");
+    state.tasks.push(task);
+    writeState(stateFile, state);
+    fx.layout = { ...fx.layout, state: stateFile };
+    const env = fixtureEnvironment(t, { HOME: home });
+    const acknowledge = () => spawnSync(process.execPath, [new URL("./service.ts", import.meta.url).pathname,
+      "--answer", task.id, "--reason", "answered independently"], {
+      env, encoding: "utf8",
+    });
+
+    hold();
+    let response: ReturnType<typeof acknowledge> | undefined;
+    const spawn = childProcess.spawnSync;
+    const manager = t.mock.method(childProcess, "spawnSync", (command: string, args: string[], options: object) => {
+      if (command === "systemd-run") {
+        assert.deepEqual(args, ["--version"]);
+        return { status: 0, stdout: "", stderr: "", signal: null };
+      }
+      if (command !== "systemctl") return spawn(command, args, options);
+      assert.equal(queue.waiting().length, 1, "the entry is runnable before the startup probe");
+      response = acknowledge();
+      return { status: 0, stdout: "active", stderr: "", signal: null };
+    });
+    syncBuiltinESMExports();
+    t.after(() => { manager.mock.restore(); syncBuiltinESMExports(); });
+
+    const submit = landingQueue({ home: queue.home, root: repo.dir }).submit;
+    fx.queue.submit = submit;
+    if (stateWriteFails) {
+      // Interrupt the durable owner write, after the reservation and the hold
+      // withdrawal are already recorded.
+      const rename = fs.renameSync;
+      fx.queue.submit = (sha, options) => {
+        fs.renameSync = (from, to) => {
+          if (to === stateFile) throw Error("cannot publish enqueue state");
+          rename(from, to);
+        };
+        syncBuiltinESMExports();
+        try { return submit(sha, options); }
+        finally { fs.renameSync = rename; syncBuiltinESMExports(); }
+      };
+      await assert.rejects(cycle(fx), /cannot publish enqueue state/);
+      assert.equal(response, undefined, "startup was never reached");
+      const reservation = readState(stateFile).culprits[0]?.reservation;
+      assert.ok(reservation);
+      assert.equal(queue.answerFor(reservation.id), null);
+      const answered = acknowledge();
+      assert.equal(answered.status, 0, answered.stderr);
+      fx.queue.submit = submit;
+    }
+
+    await cycle(fx);
+    assert.ok(response);
+    assert.equal(response.status, 0, response.stderr || response.stdout || "task acknowledgement failed during the startup probe");
+    assert.match(response.stdout, new RegExp(`^answered ${task.id}:`));
+    assert.equal(readState(stateFile).tasks.find(row => row.id === task.id)?.answer?.reason, "answered independently");
+    assert.deepEqual(queue.waiting().map(entry => entry.id), [readState(stateFile).culprits[0]?.revert]);
+  },
+);
+
 for (const timing of ["before", "during"] as const) test(`a foreign replacement SHA arriving ${timing} replay postpones enqueue`, async t => {
   const { repo, fx, queue, revert, submitted, hold } = await culpritLandingFixture(t);
   hold();
@@ -2463,6 +2577,52 @@ test("a reserved revert that lands before replay still tells its issue", async t
   assert.deepEqual(readState(repo.layout.state).culprits, []);
   assert.deepEqual(submitted, [revert.sha]);
 });
+
+for (const clearance of ["adopted green core", "queue reconciliation"] as const) {
+  for (const evidence of ["landing receipt", "main ancestry"] as const) {
+    test(`${clearance} clears a landed revert from ${evidence}`, async t => {
+      const { repo, fx, queue, culprit, revert, submitted } = await culpritLandingFixture(t);
+      let landed: string;
+      if (evidence === "landing receipt") {
+        landed = repo.commit({ "RED/tests": null, "x.txt": "original\n" }, "the applied revert");
+        queue.answer(queue.take()!, { state: "landed", message: "landed", tip: landed });
+      } else {
+        repo.commit({ "tick": "advanced main" }, "main advances before landing");
+        repo.git.run(["cherry-pick", revert.sha]);
+        landed = repo.git.commit("HEAD")!;
+      }
+      assert.notEqual(landed, revert.sha, "the landed SHA differs from the submitted SHA");
+      const green = repo.commit({ "later.txt": "later" }, "a later green tip");
+      assert.ok(repo.git.isAncestor(landed, green));
+      const state = readState(repo.layout.state);
+      if (clearance === "adopted green core") {
+        const active = newMeasurement(TEST_MEASUREMENT, repo.layout.runs, fx.now(), {
+          commit: green, controller: fx.measurement!.code(), label: "core", steps: ["tests"], options: { rank: "full-check" },
+        });
+        state.measurement = { ...active, owner: "core" };
+        writeState(repo.layout.state, state);
+        assert.equal(fx.units.start({ name: TEST_MEASUREMENT, cwd: repo.root, command: ["green core"], log: join(repo.root, "green.log") }), null);
+      }
+      const withdrawn: string[] = [], withdraw = fx.queue.withdraw;
+      fx.queue.withdraw = (id, options) => { withdrawn.push(id); return withdraw(id, options); };
+
+      await cycle(fx);
+      const saved = readState(repo.layout.state);
+      const line = `${culprit.slice(0, 12)} reverted by ${landed.slice(0, 12)}`;
+      assert.deepEqual(withdrawn, [], fx.lines.join("\n"));
+      assert.ok(fx.lines.includes(line), fx.lines.join("\n"));
+      assert.ok(!fx.lines.some(row => row.includes(`${culprit.slice(0, 12)} is no culprit`)));
+      assert.deepEqual(saved.culprits, []);
+      assert.equal(repo.git.commit(`refs/full-check/reverts/${culprit.slice(0, 12)}`), null);
+      assert.equal(saved.core.last_green?.commit, green);
+      assert.deepEqual(submitted, [revert.sha]);
+      const status = fullCheckStatus(saved, { main: green, verified: verified(repo), unverified: [], landedAt: () => "",
+        controller: null, count: null, now: fx.now() });
+      assert.deepEqual(status.core.last_reverted, { culprit, revert: landed });
+      assert.ok(statusText(status).includes(line));
+    });
+  }
+}
 
 for (const withdrawal of ["owned", "external"] as const) test(`recovery after ${withdrawal} withdrawal of a held culprit revert uses the receipt`, async t => {
   const { repo, fx, queue, revert, submitted, hold } = await culpritLandingFixture(t);

@@ -6,7 +6,11 @@
 // answers are read back, so a records commit it refused is seen and retried.
 import { LANDING_HOME, Queue, submit, type AnswerOptions, type HoldExpectation, type State, type Submission, type WithdrawOptions } from "../landing/queue.ts";
 
-export type SubmitOptions = { first?: boolean; once?: boolean; id?: string; unlessLive?: string; beforeEnqueue?: () => undefined };
+export type SubmitOptions = {
+  first?: boolean; once?: boolean; id?: string; unlessLive?: string; beforeEnqueue?: () => undefined;
+  /** Scope a caller's lock to durable enqueue, before waking the landing service. */
+  withEnqueue?: <T>(enqueue: () => T) => T;
+};
 type Observation = AnswerOptions & { wake?: boolean };
 /** The landing owner's result, including publication already past withdrawal. */
 export type Withdrawal = ReturnType<Queue['withdraw']>;
@@ -34,7 +38,9 @@ export function landingQueue(where: { root?: string; home?: string } = {}): Land
     submit: (commit, options) => {
       const placement = { first: options.first === true, by: "full-check" };
       if (!options.once) return submit(commit, { ...placement, ...where });
-      const queue = new Queue(where.home ?? LANDING_HOME), entry = queue.submitOnce(commit, { ...options, ...placement });
+      const queue = new Queue(where.home ?? LANDING_HOME);
+      const enqueue = () => queue.submitOnce(commit, { ...options, ...placement });
+      const entry = options.withEnqueue ? options.withEnqueue(enqueue) : enqueue();
       return { entry, service: queue.reconcileService(where.root) };
     },
     withdraw: (commit, options) => new Queue(where.home ?? LANDING_HOME).withdraw(commit, options),

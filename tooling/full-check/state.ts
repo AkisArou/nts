@@ -202,7 +202,10 @@ export type BenchmarksDue = {
  * A part's runs, and its records: each part records the kinds its own checks
  * hold, after its own green run. `waiting` names what holds a wide start.
  */
-export type PartState = { last_run?: RunRecord; last_green?: RunRecord; records?: RecordsRun; waiting?: string; since?: string };
+export type PartState = {
+  last_run?: RunRecord; last_green?: RunRecord; records?: RecordsRun; waiting?: string; since?: string;
+  last_reverted?: { culprit: string; revert: string };
+};
 
 /** A core search's green probe on main calls for one complete core verdict. */
 export type CoreConfirmation = { commit: string; reason: "flaky" | "fixed-forward" };
