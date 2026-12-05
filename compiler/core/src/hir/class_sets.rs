@@ -322,15 +322,15 @@ impl<'p> Facts<'p> {
     /// allocated and nothing but its own reads and writes ever touch.
     ///
     /// A local literal is the shape: `const listeners = [a, b]`, read in a
-    /// loop. Any other use -- an argument, a store, an edge, a return, an
-    /// erasure -- is somewhere a write could come from, and the answer is
-    /// `Any`.
+    /// loop. An erasure used only as an unobserved receiver is harmless.
+    /// Any other use that could bring in a write makes the answer `Any`.
     fn elements(&mut self, at: usize, array: ValueId) -> Classes {
         let func = &self.program.funcs[at];
         if !matches!(func.value(array).kind, OpKind::ArrayNew { .. }) {
             return Classes::Any;
         }
         let mut stored = Vec::new();
+        let mut erased = FxHashSet::default();
         for &id in &self.shapes[at].placed {
             let op = func.value(id);
             let reads = super::verify::operands(&op.kind);
@@ -346,6 +346,9 @@ impl<'p> Facts<'p> {
                     ..
                 } if *of == array && *value != array && *index != array => stored.push(*value),
                 OpKind::Retain(_) | OpKind::Release(_) => {}
+                OpKind::Erase { value, .. } if *value == array => {
+                    erased.insert(id);
+                }
                 _ => return Classes::Any,
             }
         }
@@ -354,6 +357,7 @@ impl<'p> Facts<'p> {
                 return Classes::Any;
             }
         }
+        let cycles = self.cycles;
         let mut joined = Classes::Exactly(Vec::new());
         for value in stored {
             joined = joined.join(self.classes(at, value));
@@ -361,7 +365,79 @@ impl<'p> Facts<'p> {
                 break;
             }
         }
+        if !erased.is_empty()
+            && let Classes::Exactly(classes) = &joined
+            // A partial class set from a cycle cannot prove absence of a read.
+            && (self.cycles != cycles || !self.only_ignored_receivers(at, array, &erased, classes))
+        {
+            return Classes::Any;
+        }
         joined
+    }
+
+    /// In `xs[i](x)`, the uniform entry takes `xs` as `this`. The array's
+    /// stores still describe its contents if every possible entry ignores
+    /// that parameter and no other use can expose an alias. Check the entry
+    /// of the actual slot, including the raising entry.
+    fn only_ignored_receivers(
+        &self,
+        at: usize,
+        array: ValueId,
+        erased: &FxHashSet<ValueId>,
+        classes: &[TypeId],
+    ) -> bool {
+        let func = &self.program.funcs[at];
+        let used = |operands: Vec<ValueId>| operands.iter().any(|value| erased.contains(value));
+        if func
+            .blocks
+            .iter()
+            .any(|block| used(super::verify::terminator_operands(&block.terminator)))
+        {
+            return false;
+        }
+        self.shapes[at].placed.iter().all(|&id| {
+            let op = &func.value(id).kind;
+            !used(super::verify::operands(op))
+                || self.is_ignored_receiver_call(func, op, array, erased, classes)
+        })
+    }
+
+    fn is_ignored_receiver_call(
+        &self,
+        func: &Func,
+        op: &OpKind,
+        array: ValueId,
+        erased: &FxHashSet<ValueId>,
+        classes: &[TypeId],
+    ) -> bool {
+        let OpKind::Call {
+            callee: Callee::Closure { slot },
+            args,
+            ..
+        } = op
+        else {
+            return false;
+        };
+        (Some(*slot) == self.program.erased_call_slot || Some(*slot) == self.program.raising_call_slot)
+            && args.first().is_some_and(|&closure| {
+                matches!(func.value(closure).kind, OpKind::ArrayGet { array: of, .. } if of == array)
+            })
+            && args
+                .iter()
+                .enumerate()
+                .all(|(position, value)| !erased.contains(value) || position == super::UNIFORM_THIS)
+            && classes.iter().all(|&class| {
+                self.row(class, *slot).is_some_and(|name| {
+                    let entry = &self.program.funcs[self.by_name[name]];
+                    !entry.blocks.is_empty()
+                        && entry
+                            .parameter_values()
+                            .and_then(|params| params.get(super::UNIFORM_THIS).copied())
+                            .is_some_and(|param| {
+                                param.is_none_or(|value| !super::read_elsewhere(entry, value, value))
+                            })
+                })
+            })
     }
 
     /// How many bases stand above a class: a subclass is deeper than its base.
