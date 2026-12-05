@@ -63,7 +63,7 @@ Windows UI, which share one C runtime; *JVM* covers desktop and Android.
 | | Native | Node addon | Chromium | JVM | Wasm, JS host (Binaryen design) | Wasm standalone |
 |---|---|---|---|---|---|---|
 | Object, Function, Array, Symbol, Map, Set | C | = | = | J | W | ◐ |
-| String | C · `normalize`, `localeCompare`, locale case R | = | = | J | H and W | ◐ |
+| String | C · `localeCompare`, locale case R | = | = | J | H and W | ◐ |
 | Number, BigInt | C (zmij, ffc; BigInt to 128 bits) | = | = | J | H and W | ◐ |
 | Math | C · `random` R · ◐ V8-identical | = | = | J (`StrictMath`) | H and W | ◐ |
 | Date | C: `new Date(ms)` and `getTime` only · TS for the rest | = | = | J, same | W, same | ◐ |

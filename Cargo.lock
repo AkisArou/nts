@@ -459,6 +459,7 @@ dependencies = [
  "nts-frontend-ts",
  "nts-jvm-emitter",
  "nts-semantic-schema",
+ "nts-unicode",
  "rustc-hash",
  "serde_json",
 ]

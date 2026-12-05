@@ -29,6 +29,9 @@ nts-frontend-ts.workspace = true
 # verifies the Android pins with must be one function, because the interesting
 # failure is exactly when two copies disagree.
 nts-build.workspace = true
+# The Unicode model the runtime's normalization tables are printed from and
+# its normalizer is held to (`tests/normalize.rs`).
+nts-unicode.workspace = true
 
 [lints]
 workspace = true

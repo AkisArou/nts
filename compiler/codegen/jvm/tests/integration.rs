@@ -115,6 +115,9 @@ mod mixed_equality;
 #[path = "module_namespace_identity.rs"]
 mod module_namespace_identity;
 
+#[path = "normalize.rs"]
+mod normalize;
+
 #[path = "number_to_string.rs"]
 mod number_to_string;
 

@@ -129,7 +129,8 @@ static void generated(void) {
   }
 }
 
-/* cases.bin: records of u32 count, units, then per form u32 count, units. */
+/* cases.bin: records of u32 count, units, then per form u32 count, units,
+ * little-endian (`agreement::cases`), which is every host this probe runs on. */
 static uint32_t read32(FILE *in) {
   uint32_t v;
   if (fread(&v, sizeof v, 1, in) != 1) {

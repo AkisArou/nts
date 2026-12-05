@@ -15,6 +15,8 @@ pub mod tables {
     include!(concat!(env!("OUT_DIR"), "/normalization_tables.rs"));
 }
 
+pub mod agreement;
+
 use tables::{
     BLOCK_SHIFT, CANONICAL_DATA, CANONICAL_MID, CANONICAL_POOL, CANONICAL_TOP, COMPATIBILITY_DATA,
     COMPATIBILITY_MID, COMPATIBILITY_POOL, COMPATIBILITY_TOP, HAS_COMPOSITIONS, LENGTH_MASK, MARK,
