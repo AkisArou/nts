@@ -3,9 +3,10 @@
  * The data is `nts_normalize_tables.h`, generated at emission from the
  * compiler's Unicode model (UCD 17.0, the version the pinned node reports);
  * `compiler/unicode/build/normalization.rs` documents its encoding. This file
- * is the algorithm over it, and mirrors the compiler's reference
- * (`nts_unicode::normalization::normalize`) step for step, which a runtime
- * probe holds it to over every code point.
+ * is the algorithm over it; `runtime/jvm`'s `NtsNormalize` is the same
+ * algorithm, and both are held to the compiler's reference
+ * (`nts_unicode::normalization::normalize`) by a probe over every code point
+ * in every form and NormalizationTest.txt.
  *
  * # The shapes, fastest first
  *
@@ -22,11 +23,13 @@
  *
  * Back up to the last segment boundary before that code point (a starter
  * nothing before it can compose with or reorder across), copy the prefix, and
- * normalize the rest one segment at a time: decompose each code point (Hangul
- * by arithmetic, the compatibility pool for NFKC and NFKD, the canonical pool
- * otherwise), cut the segment before each boundary, put each segment's marks
- * in canonical order, compose it for NFC and NFKC, and write it as UTF-16. The
- * result is built in scratch and stored at the width its units need.
+ * write the rest straight into the output, as ICU's normalizer does: each
+ * code point decomposed (Hangul by arithmetic, the compatibility pool for
+ * NFKC and NFKD, the canonical pool otherwise), each run of marks put in
+ * canonical order when it ends, and for NFC and NFKC each segment composed
+ * in place when the next boundary arrives. A starter that cannot change is
+ * copied without a lookup below the floor, and with one above it. The result
+ * is built in scratch and stored at the width its units need.
  *
  * The result is owned (+1) either way. The compiler models it as
  * `MakesOrRetains`, exactly as case conversion's.
@@ -238,57 +241,146 @@ static _Noreturn void nts_norm_out_of_memory(void) {
   abort();
 }
 
-/* A scratch array starting in the caller's stack buffer. */
-typedef struct NtsNormScratch {
-  void *items;
-  void *stack;
+/* The combining class of `c`. */
+static inline uint32_t nts_norm_class(uint32_t c) {
+  const uint16_t v = nts_norm_canonical(c);
+  return v >= __nts_NORM_MARK ? (v & 0xFFu) : 0u;
+}
+
+/* The output: UTF-16 in scratch that starts in the caller's stack buffer,
+ * and the state of its tail.
+ *
+ * `run` is where the run of non-starters that ends the output begins (just
+ * past the last starter) and `last_class` the highest class in it; a mark
+ * that arrives below that sets `unsorted`, and the run is put in canonical
+ * order -- a stable sort by class -- once, before anything follows it.
+ * Sorting at the run's end rather than inserting each mark keeps a long run
+ * in reverse order linear: JavaScript applies no stream-safe limit.
+ *
+ * `segment` (NFC and NFKC) is where the segment being built begins: its
+ * starter, or where normalization started. A segment is composed in place
+ * when the next boundary arrives, and at the end. */
+typedef struct NtsNormOut {
+  uint16_t *units;
+  uint16_t *stack;
   size_t length;
   size_t capacity;
-  size_t size;
-} NtsNormScratch;
+  size_t run;
+  size_t segment;
+  uint32_t last_class;
+  int unsorted;
+} NtsNormOut;
 
-static void nts_norm_reserve(NtsNormScratch *scratch, size_t more) {
-  const size_t wanted = scratch->length + more;
-  if (wanted <= scratch->capacity) {
-    return;
-  }
-  size_t next = scratch->capacity * 2u;
+static void nts_norm_grow(NtsNormOut *out, size_t more) {
+  const size_t wanted = out->length + more;
+  size_t next = out->capacity * 2u;
   if (next < wanted) {
     next = wanted;
   }
   if (next > (size_t)NTS_MAX_LENGTH * 2u) {
     nts_norm_out_of_memory();
   }
-  void *grown;
-  if (scratch->items == scratch->stack) {
-    grown = nts_storage_alloc(next * scratch->size);
+  uint16_t *grown;
+  if (out->units == out->stack) {
+    grown = nts_storage_alloc(next * sizeof(uint16_t));
     if (grown) {
-      memcpy(grown, scratch->items, scratch->length * scratch->size);
+      memcpy(grown, out->units, out->length * sizeof(uint16_t));
     }
   } else {
-    grown = nts_storage_resize(scratch->items, next * scratch->size);
+    grown = nts_storage_resize(out->units, next * sizeof(uint16_t));
   }
   if (!grown) {
     nts_norm_out_of_memory();
   }
-  scratch->items = grown;
-  scratch->capacity = next;
+  out->units = grown;
+  out->capacity = next;
 }
 
-static void nts_norm_release(NtsNormScratch *scratch) {
-  if (scratch->items != scratch->stack) {
-    nts_storage_free(scratch->items);
+static inline void nts_norm_write(NtsNormOut *out, uint32_t c) {
+  if (out->length + 2u > out->capacity) {
+    nts_norm_grow(out, 2u);
+  }
+  if (c >= 0x10000u) {
+    out->units[out->length++] = (uint16_t)(0xD800u + ((c - 0x10000u) >> 10));
+    out->units[out->length++] = (uint16_t)(0xDC00u + ((c - 0x10000u) & 0x3FFu));
+  } else {
+    out->units[out->length++] = (uint16_t)c;
   }
 }
 
-static void nts_norm_put(NtsNormScratch *out, uint32_t c) {
-  nts_norm_reserve(out, 2u);
-  uint16_t *units = (uint16_t *)out->items;
-  if (c >= 0x10000u) {
-    units[out->length++] = (uint16_t)(0xD800u + ((c - 0x10000u) >> 10));
-    units[out->length++] = (uint16_t)(0xDC00u + ((c - 0x10000u) & 0x3FFu));
+/* A sort entry: the code point above its combining class. */
+#define NTS_NORM_ENTRY_CLASS(entry) ((entry) & 0xFFu)
+#define NTS_NORM_ENTRY_CODE(entry) ((entry) >> 8)
+
+/* Put the run [run, length) in canonical order: stably by class, insertion
+ * for a short run and counting for a long one, so the sort is linear in the
+ * run's length. */
+__attribute__((noinline)) static void nts_norm_sort_run(NtsNormOut *out) {
+  out->unsorted = 0;
+  const size_t start = out->run;
+  const size_t end = out->length;
+  /* Room for the entries and, for a long run, a second copy. */
+  uint32_t stack[128];
+  uint32_t *entries = stack;
+  if (end - start > 64u) {
+    entries = nts_storage_alloc((end - start) * 2u * sizeof(uint32_t));
+    if (!entries) {
+      nts_norm_out_of_memory();
+    }
+  }
+  size_t count = 0;
+  for (size_t at = start; at < end;) {
+    uint32_t c = out->units[at++];
+    if (c - 0xD800u < 0x400u && at < end && out->units[at] - 0xDC00u < 0x400u) {
+      c = 0x10000u + ((c - 0xD800u) << 10) + (out->units[at++] - 0xDC00u);
+    }
+    entries[count++] = (c << 8) | nts_norm_class(c);
+  }
+  const uint32_t *sorted = entries;
+  if (count <= 32u) {
+    for (size_t i = 1; i < count; i++) {
+      const uint32_t entry = entries[i];
+      size_t j = i;
+      while (j > 0 && NTS_NORM_ENTRY_CLASS(entries[j - 1u]) >
+                          NTS_NORM_ENTRY_CLASS(entry)) {
+        entries[j] = entries[j - 1u];
+        j--;
+      }
+      entries[j] = entry;
+    }
   } else {
-    units[out->length++] = (uint16_t)c;
+    /* `entries` holds room for a second copy past its first `count`. */
+    uint32_t *into = entries + (end - start);
+    size_t first[257] = {0};
+    for (size_t i = 0; i < count; i++) {
+      first[NTS_NORM_ENTRY_CLASS(entries[i]) + 1u]++;
+    }
+    for (size_t k = 1; k < 257u; k++) {
+      first[k] += first[k - 1u];
+    }
+    for (size_t i = 0; i < count; i++) {
+      into[first[NTS_NORM_ENTRY_CLASS(entries[i])]++] = entries[i];
+    }
+    sorted = into;
+  }
+  size_t at = start;
+  for (size_t i = 0; i < count; i++) {
+    const uint32_t c = NTS_NORM_ENTRY_CODE(sorted[i]);
+    if (c >= 0x10000u) {
+      out->units[at++] = (uint16_t)(0xD800u + ((c - 0x10000u) >> 10));
+      out->units[at++] = (uint16_t)(0xDC00u + ((c - 0x10000u) & 0x3FFu));
+    } else {
+      out->units[at++] = (uint16_t)c;
+    }
+  }
+  if (entries != stack) {
+    nts_storage_free(entries);
+  }
+}
+
+static inline void nts_norm_close_run(NtsNormOut *out) {
+  if (out->unsorted) {
+    nts_norm_sort_run(out);
   }
 }
 
@@ -329,122 +421,147 @@ static uint32_t nts_norm_compose_pair(uint32_t first, uint32_t second) {
   return 0;
 }
 
-/* A segment entry: the code point above its combining class. */
-#define NTS_NORM_CLASS(entry) ((entry) & 0xFFu)
-#define NTS_NORM_CODE(entry) ((entry) >> 8)
-
-/* Order, compose if the form does, and write one segment. */
-static void nts_norm_flush(NtsNormScratch *segment, NtsNormScratch *out,
-                           int form) {
-  uint32_t *items = (uint32_t *)segment->items;
-  const size_t length = segment->length;
-  for (size_t i = 1; i < length; i++) {
-    const uint32_t entry = items[i];
-    const uint32_t class = NTS_NORM_CLASS(entry);
-    if (class == 0) {
-      continue;
+/* Compose the segment [segment, length) in place, in canonical order
+ * already: each code point combines with the last starter unless a code
+ * point between them blocks it. The write position never passes the read
+ * position, so the segment is rewritten where it stands. */
+__attribute__((noinline)) static void nts_norm_compose(NtsNormOut *out) {
+  uint16_t *units = out->units;
+  const size_t end = out->length;
+  size_t read = out->segment;
+  size_t write = out->segment;
+  /* `starter` is a unit index, or `end` for none; 256 marks a segment that
+   * opens with a non-starter as blocked. */
+  size_t starter = end;
+  uint32_t starter_code = 0;
+  uint32_t last = 256u;
+  while (read < end) {
+    uint32_t c = units[read++];
+    if (c - 0xD800u < 0x400u && read < end && units[read] - 0xDC00u < 0x400u) {
+      c = 0x10000u + ((c - 0xD800u) << 10) + (units[read++] - 0xDC00u);
     }
-    size_t j = i;
-    while (j > 0 && NTS_NORM_CLASS(items[j - 1u]) > class) {
-      items[j] = items[j - 1u];
-      j--;
-    }
-    items[j] = entry;
-  }
-  size_t kept = length;
-  if (nts_norm_composes(form) && length > 1u) {
-    /* `starter` is an index, or `length` for none; 256 marks a segment that
-     * opens with a non-starter as blocked. */
-    size_t starter = NTS_NORM_CLASS(items[0]) == 0 ? 0 : length;
-    uint32_t last = starter == 0 ? 0u : 256u;
-    kept = 1;
-    for (size_t i = 1; i < length; i++) {
-      const uint32_t entry = items[i];
-      const uint32_t class = NTS_NORM_CLASS(entry);
-      if (starter != length && (last < class || last == 0)) {
-        const uint32_t composite = nts_norm_compose_pair(
-            NTS_NORM_CODE(items[starter]), NTS_NORM_CODE(entry));
-        if (composite != 0) {
-          items[starter] = composite << 8;
-          continue;
+    const uint32_t class = nts_norm_class(c);
+    if (starter != end && (last < class || last == 0)) {
+      const uint32_t composite = nts_norm_compose_pair(starter_code, c);
+      if (composite != 0) {
+        const size_t was = starter_code >= 0x10000u ? 2u : 1u;
+        const size_t now = composite >= 0x10000u ? 2u : 1u;
+        if (now != was) {
+          memmove(&units[starter + now], &units[starter + was],
+                  (write - starter - was) * sizeof(uint16_t));
+          write = write + now - was;
         }
+        if (now == 2u) {
+          units[starter] = (uint16_t)(0xD800u + ((composite - 0x10000u) >> 10));
+          units[starter + 1u] =
+              (uint16_t)(0xDC00u + ((composite - 0x10000u) & 0x3FFu));
+        } else {
+          units[starter] = (uint16_t)composite;
+        }
+        starter_code = composite;
+        continue;
       }
-      if (class == 0) {
-        starter = kept;
-      }
-      last = class;
-      items[kept++] = entry;
+    }
+    if (class == 0) {
+      starter = write;
+      starter_code = c;
+    }
+    last = class;
+    if (c >= 0x10000u) {
+      units[write++] = (uint16_t)(0xD800u + ((c - 0x10000u) >> 10));
+      units[write++] = (uint16_t)(0xDC00u + ((c - 0x10000u) & 0x3FFu));
+    } else {
+      units[write++] = (uint16_t)c;
     }
   }
-  for (size_t i = 0; i < kept; i++) {
-    nts_norm_put(out, NTS_NORM_CODE(items[i]));
-  }
-  segment->length = 0;
+  out->length = write;
 }
 
-/* Append one decomposed code point, cutting the segment before a boundary. */
-static void nts_norm_push(NtsNormScratch *segment, NtsNormScratch *out,
-                          uint32_t c, int form) {
-  const uint16_t v = nts_norm_canonical(c);
-  if (segment->length != 0 && nts_norm_boundary(v)) {
-    nts_norm_flush(segment, out, form);
+/* A starter is about to begin a new segment: finish the one before it. */
+static inline void nts_norm_open_segment(NtsNormOut *out) {
+  nts_norm_close_run(out);
+  if (out->length - out->segment > 1u) {
+    nts_norm_compose(out);
   }
-  nts_norm_reserve(segment, 1u);
-  const uint32_t class = v >= __nts_NORM_MARK ? (v & 0xFFu) : 0u;
-  ((uint32_t *)segment->items)[segment->length++] = (c << 8) | class;
+  out->segment = out->length;
 }
 
-/* Push a pool entry's UTF-16 units as code points. */
-static void nts_norm_push_units(NtsNormScratch *segment, NtsNormScratch *out,
-                                const uint16_t *units, uint32_t count,
-                                int form) {
+/* Write a starter (class 0) and start a new run after it. */
+static inline void nts_norm_starter(NtsNormOut *out, uint32_t c) {
+  nts_norm_close_run(out);
+  nts_norm_write(out, c);
+  out->run = out->length;
+  out->last_class = 0;
+}
+
+/* Write one fully decomposed code point whose canonical value is `v`. */
+static inline void nts_norm_emit(NtsNormOut *out, uint32_t c, uint16_t v,
+                                 int form) {
+  if (v >= __nts_NORM_MARK && (v & 0xFFu) != 0) {
+    const uint32_t class = v & 0xFFu;
+    if (class < out->last_class) {
+      out->unsorted = 1;
+    } else {
+      out->last_class = class;
+    }
+    nts_norm_write(out, c);
+    return;
+  }
+  if (nts_norm_composes(form) && nts_norm_boundary(v)) {
+    nts_norm_open_segment(out);
+  }
+  nts_norm_starter(out, c);
+}
+
+/* Write a pool entry's UTF-16 units, each code point by its value. */
+static void nts_norm_emit_units(NtsNormOut *out, const uint16_t *units,
+                                uint32_t count, int form) {
   for (uint32_t i = 0; i < count; i++) {
     uint32_t c = units[i];
     if (c - 0xD800u < 0x400u && i + 1u < count) {
       c = 0x10000u + ((c - 0xD800u) << 10) + (units[i + 1u] - 0xDC00u);
       i++;
     }
-    nts_norm_push(segment, out, c, form);
+    nts_norm_emit(out, c, nts_norm_canonical(c), form);
   }
 }
 
-static void nts_norm_decompose(NtsNormScratch *segment, NtsNormScratch *out,
-                               uint32_t c, int form) {
-  if (nts_norm_hangul(c)) {
-    const uint32_t index = c - NTS_HANGUL_S;
-    nts_norm_push(segment, out, NTS_HANGUL_L + index / NTS_HANGUL_N_COUNT,
-                  form);
-    nts_norm_push(
-        segment, out,
-        NTS_HANGUL_V + (index % NTS_HANGUL_N_COUNT) / NTS_HANGUL_T_COUNT, form);
-    if (index % NTS_HANGUL_T_COUNT != 0) {
-      nts_norm_push(segment, out, NTS_HANGUL_T + index % NTS_HANGUL_T_COUNT,
-                    form);
-    }
-    return;
+/* Whether the code point at `at` is a starter nothing before it composes
+ * with or reorders across, under any form: then a primary composite before
+ * it is already composed and needs no decomposing. The end of the string
+ * is one. */
+static int nts_norm_closes(const NtsString *s, uint32_t at, int form) {
+  if (at >= s->length) {
+    return 1;
   }
+  uint32_t width;
+  const uint32_t c = nts_norm_at(s, at, &width);
 #ifdef __nts_NORMALIZE_COMPAT
-  if (form >= NTS_NFKC) {
-    const uint16_t k = nts_norm_compat(c);
-    if (k != 0) {
-      nts_norm_push_units(segment, out, &__nts_norm_compat_pool[k + 1u],
-                          __nts_norm_compat_pool[k], form);
-      return;
-    }
+  if (form >= NTS_NFKC && c >= __nts_NORM_MIN_NFKC && !nts_norm_hangul(c) &&
+      nts_norm_compat(c) != 0) {
+    return 0;
   }
+#else
+  (void)form;
 #endif
-  const uint16_t v = nts_norm_canonical(c);
-  if (v >= __nts_NORM_MIN_DECOMPOSITION && v < __nts_NORM_MARK) {
-    nts_norm_push_units(segment, out, &__nts_norm_canonical_pool[v + 1u],
-                        __nts_norm_canonical_pool[v] & __nts_NORM_LENGTH_MASK,
-                        form);
-    return;
+  if (c < __nts_NORM_MIN_NFD || nts_norm_hangul(c)) {
+    return 1;
   }
-  nts_norm_push(segment, out, c, form);
+  const uint16_t v = nts_norm_canonical(c);
+  return v < __nts_NORM_MIN_MAYBE ||
+         (v >= __nts_NORM_MIN_NFC_YES && v < __nts_NORM_MIN_NFC_NO);
 }
 
 /* Normalize from the first unit that may change (`span`). Out of line: the
- * quick check is what most calls run, and it is inlined per form. */
+ * quick check is what most calls run, and it is inlined per form.
+ *
+ * Each code point is decomposed straight into the output (Hangul by
+ * arithmetic, the compatibility pool for NFKC and NFKD, the canonical pool
+ * otherwise), marks are put in canonical order at the end of their run, and
+ * NFC and NFKC compose each segment in place when the next boundary arrives.
+ * A starter below `copy` (no decomposition, combines with nothing before it)
+ * is copied as it is, and so, for the composing forms, is a primary
+ * composite NFC keeps when what follows it closes its segment. */
 __attribute__((noinline)) static NtsString *
 nts_normalize_from(const NtsString *s, uint32_t span, int form) {
   const uint32_t length = s->length;
@@ -458,37 +575,89 @@ nts_normalize_from(const NtsString *s, uint32_t span, int form) {
     }
   }
 
-  uint16_t out_stack[256];
-  uint32_t segment_stack[64];
-  NtsNormScratch out = {out_stack, out_stack, 0, 256, sizeof(uint16_t)};
-  NtsNormScratch segment = {segment_stack, segment_stack, 0, 64,
-                            sizeof(uint32_t)};
-  nts_norm_reserve(&out, (size_t)length + 16u);
-  uint16_t *units = (uint16_t *)out.items;
+  uint16_t stack[256];
+  NtsNormOut out = {stack, stack, 0, 256, start, start, 0, 0};
+  if ((size_t)length + 16u > out.capacity) {
+    nts_norm_grow(&out, (size_t)length + 16u);
+  }
   if ((s->flags & NTS_TWO_BYTE) == 0) {
     const unsigned char *bytes = NTS_ELEMENTS(s, unsigned char);
     for (uint32_t at = 0; at < start; at++) {
-      units[at] = bytes[at];
+      out.units[at] = bytes[at];
     }
   } else if (start > 0) {
-    memcpy(units, NTS_ELEMENTS(s, uint16_t), (size_t)start * 2u);
+    memcpy(out.units, NTS_ELEMENTS(s, uint16_t), (size_t)start * 2u);
   }
   out.length = start;
 
+  const int composes = nts_norm_composes(form);
+  const uint32_t floor = nts_norm_floor(form);
+  /* Below both the form's floor and the first decomposable code point. */
+  const uint32_t copy = floor < __nts_NORM_MIN_NFD ? floor : __nts_NORM_MIN_NFD;
   uint32_t at = start;
   while (at < length) {
     uint32_t width;
     const uint32_t c = nts_norm_at(s, at, &width);
     at += width;
-    nts_norm_decompose(&segment, &out, c, form);
+    if (c < copy) {
+      if (composes) {
+        nts_norm_open_segment(&out);
+      }
+      nts_norm_starter(&out, c);
+      continue;
+    }
+    if (nts_norm_hangul(c)) {
+      if (composes && nts_norm_closes(s, at, form)) {
+        nts_norm_open_segment(&out);
+        nts_norm_starter(&out, c);
+        continue;
+      }
+      const uint32_t index = c - NTS_HANGUL_S;
+      const uint32_t l = NTS_HANGUL_L + index / NTS_HANGUL_N_COUNT;
+      const uint32_t v =
+          NTS_HANGUL_V + (index % NTS_HANGUL_N_COUNT) / NTS_HANGUL_T_COUNT;
+      nts_norm_emit(&out, l, nts_norm_canonical(l), form);
+      nts_norm_emit(&out, v, nts_norm_canonical(v), form);
+      if (index % NTS_HANGUL_T_COUNT != 0) {
+        const uint32_t t = NTS_HANGUL_T + index % NTS_HANGUL_T_COUNT;
+        nts_norm_emit(&out, t, nts_norm_canonical(t), form);
+      }
+      continue;
+    }
+#ifdef __nts_NORMALIZE_COMPAT
+    if (form >= NTS_NFKC) {
+      const uint16_t k = nts_norm_compat(c);
+      if (k != 0) {
+        nts_norm_emit_units(&out, &__nts_norm_compat_pool[k + 1u],
+                            __nts_norm_compat_pool[k], form);
+        continue;
+      }
+    }
+#endif
+    const uint16_t v = nts_norm_canonical(c);
+    if (v >= __nts_NORM_MIN_DECOMPOSITION && v < __nts_NORM_MARK) {
+      if (composes && v >= __nts_NORM_MIN_NFC_YES &&
+          v < __nts_NORM_MIN_NFC_NO && nts_norm_closes(s, at, form)) {
+        nts_norm_open_segment(&out);
+        nts_norm_starter(&out, c);
+        continue;
+      }
+      nts_norm_emit_units(&out, &__nts_norm_canonical_pool[v + 1u],
+                          __nts_norm_canonical_pool[v] & __nts_NORM_LENGTH_MASK,
+                          form);
+      continue;
+    }
+    nts_norm_emit(&out, c, v, form);
   }
-  if (segment.length != 0) {
-    nts_norm_flush(&segment, &out, form);
+  if (composes) {
+    nts_norm_open_segment(&out);
+  } else {
+    nts_norm_close_run(&out);
   }
-  NtsString *result =
-      nts_str_alloc((const uint16_t *)out.items, (uint32_t)out.length);
-  nts_norm_release(&segment);
-  nts_norm_release(&out);
+  NtsString *result = nts_str_alloc(out.units, (uint32_t)out.length);
+  if (out.units != out.stack) {
+    nts_storage_free(out.units);
+  }
   return result;
 }
 

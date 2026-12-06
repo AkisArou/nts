@@ -1,13 +1,11 @@
 // `String.prototype.normalize` in its four forms, on the tables
-// `compiler/unicode` generates (the JVM's are `java.text.Normalizer`'s).
-// Each answer is printed as code points so a difference names the unit.
+// `compiler/unicode` generates, on every backend. Each answer is printed as
+// code points so a difference names the unit.
 //
 // The forms are named as constants (one helper per form), chosen at run time
 // (one helper that numbers the name), defaulted, and wrong: an unknown name is
 // a RangeError, `null` is its `ToString` "null" and so the same, `undefined`
-// is NFC, and a symbol cannot be converted. No text here uses a composite
-// Unicode 16 or later added: the JVM's tables are older
-// (tests/outcomes/a-unicode-16-composite-normalized-on-the-jvm).
+// is NFC, and a symbol cannot be converted.
 
 const code = (s: string) =>
   Array.from(s)

@@ -8,9 +8,9 @@ package nts.rt;
  * node reports) and checked against it by
  * {@code compiler/codegen/jvm/tests/normalize.rs}; the encoding is documented in
  * {@code compiler/unicode/build/normalization.rs}. This class is the algorithm
- * over it, and mirrors {@code runtime/c/nts_normalize.c} (and so the compiler's
- * reference, {@code nts_unicode::normalization::normalize}) step for step; the
- * same probe over every code point and NormalizationTest.txt holds both. The
+ * over it, the same algorithm as {@code runtime/c/nts_normalize.c}, and both are
+ * held to the compiler's reference ({@code nts_unicode::normalization::normalize})
+ * by a probe over every code point in every form and NormalizationTest.txt. The
  * JDK's {@code java.text.Normalizer} is not used: it carries the JDK's own
  * Unicode version (and ART's, ICU's), not the one the compiler pins.
  *
@@ -18,11 +18,13 @@ package nts.rt;
  * Below the form's floor a unit is a starter the form keeps, decided by one
  * comparison that reads no table, so text that stays below it (ASCII, Latin-1
  * for NFC) never loads the tables. A string the check passes comes back as it
- * is. Otherwise the rest, from the last segment boundary before that code
- * point, is normalized one segment at a time: decompose each code point (Hangul
- * by arithmetic, the compatibility pool for NFKC and NFKD, the canonical pool
- * otherwise), cut the segment before each boundary, put each segment's marks in
- * canonical order, and compose it for NFC and NFKC.
+ * is. Otherwise, from the last segment boundary before that code point, the
+ * rest is written straight into the output, as ICU's normalizer does: each code
+ * point decomposed (Hangul by arithmetic, the compatibility pool for NFKC and
+ * NFKD, the canonical pool otherwise), each run of marks put in canonical order
+ * when it ends, and for NFC and NFKC each segment composed in place when the
+ * next boundary arrives. A starter that cannot change is copied without a
+ * lookup below the floor, and with one above it.
  *
  * <p>Lone surrogates are inert starters: kept where they are, composing with
  * nothing, as in node.
@@ -45,22 +47,33 @@ final class NtsNormalize {
     private static final int HANGUL_N_COUNT = HANGUL_V_COUNT * HANGUL_T_COUNT;
     private static final int HANGUL_COUNT = HANGUL_L_COUNT * HANGUL_N_COUNT;
 
+    /*
+     * The output and the state of its tail. `run` is where the run of
+     * non-starters that ends the output begins (just past the last starter)
+     * and `lastClass` the highest class in it; a mark that arrives below that
+     * sets `unsorted`, and the run is put in canonical order -- a stable sort
+     * by class -- once, before anything follows it, which keeps a long run in
+     * reverse order linear. `segment` (NFC and NFKC) is where the segment being
+     * built begins; it is composed in place when the next boundary arrives,
+     * and at the end.
+     */
     private final int form;
-    private char[] out;
-    private int outLength;
-    private int[] segment = new int[64];
-    private int segmentLength;
+    private char[] units;
+    private int length;
+    private int run;
+    private int segment;
+    private int lastClass;
+    private boolean unsorted;
 
     private NtsNormalize(int form, int capacity) {
         this.form = form;
-        this.out = new char[capacity];
+        this.units = new char[capacity];
     }
 
     /** {@code s} in {@code form}; {@code s} itself when it already is. */
     static String normalize(String s, int form) {
-        int length = s.length();
         int span = span(s, form);
-        if (span == length) {
+        if (span == s.length()) {
             return s;
         }
         return from(s, span, form);
@@ -111,6 +124,12 @@ final class NtsNormalize {
     private static int compat(int c) {
         return lookup(NtsNormalizeCompatTables.COMPATIBILITY_TOP, NtsNormalizeCompatTables.COMPATIBILITY_MID,
             NtsNormalizeCompatTables.COMPATIBILITY_DATA, c);
+    }
+
+    /** The combining class of {@code c}. */
+    private static int classOf(int c) {
+        int v = canonical(c);
+        return v >= NtsNormalizeTables.MARK ? (v & 0xFF) : 0;
     }
 
     private static boolean hangul(int c) {
@@ -199,41 +218,75 @@ final class NtsNormalize {
         return at - 1;
     }
 
-    /** Normalize from the first unit that may change ({@code span}). */
-    private static String from(String s, int span, int form) {
-        int length = s.length();
-        int start = span;
-        while (start > 0) {
-            start = back(s, start);
-            int c = s.codePointAt(start);
-            if (hangul(c) || boundary(canonical(c))) {
-                break;
-            }
-        }
-        NtsNormalize run = new NtsNormalize(form, length + 16);
-        s.getChars(0, start, run.out, 0);
-        run.outLength = start;
-        int at = start;
-        while (at < length) {
-            int c = s.codePointAt(at);
-            at += Character.charCount(c);
-            run.decompose(c);
-        }
-        if (run.segmentLength != 0) {
-            run.flush();
-        }
-        return new String(run.out, 0, run.outLength);
-    }
-
-    private void put(int c) {
-        if (outLength + 2 > out.length) {
-            out = java.util.Arrays.copyOf(out, Math.max(out.length * 2, outLength + 2));
+    private void write(int c) {
+        if (length + 2 > units.length) {
+            units = java.util.Arrays.copyOf(units, Math.max(units.length * 2, length + 2));
         }
         if (c >= 0x10000) {
-            out[outLength++] = (char) (0xD800 + ((c - 0x10000) >>> 10));
-            out[outLength++] = (char) (0xDC00 + ((c - 0x10000) & 0x3FF));
+            units[length++] = (char) (0xD800 + ((c - 0x10000) >>> 10));
+            units[length++] = (char) (0xDC00 + ((c - 0x10000) & 0x3FF));
         } else {
-            out[outLength++] = (char) c;
+            units[length++] = (char) c;
+        }
+    }
+
+    /**
+     * Put the run [run, length) in canonical order: stably by class, insertion
+     * for a short run and counting for a long one, so the sort is linear in
+     * the run's length.
+     */
+    private void sortRun() {
+        unsorted = false;
+        int start = run;
+        int end = length;
+        int[] entries = new int[end - start];
+        int count = 0;
+        for (int at = start; at < end;) {
+            int c = units[at++];
+            if (c >= 0xD800 && c < 0xDC00 && at < end && units[at] >= 0xDC00 && units[at] < 0xE000) {
+                c = 0x10000 + ((c - 0xD800) << 10) + (units[at++] - 0xDC00);
+            }
+            entries[count++] = (c << 8) | classOf(c);
+        }
+        int[] sorted = entries;
+        if (count <= 32) {
+            for (int i = 1; i < count; i++) {
+                int entry = entries[i];
+                int j = i;
+                while (j > 0 && (entries[j - 1] & 0xFF) > (entry & 0xFF)) {
+                    entries[j] = entries[j - 1];
+                    j--;
+                }
+                entries[j] = entry;
+            }
+        } else {
+            int[] first = new int[257];
+            for (int i = 0; i < count; i++) {
+                first[(entries[i] & 0xFF) + 1]++;
+            }
+            for (int k = 1; k < 257; k++) {
+                first[k] += first[k - 1];
+            }
+            sorted = new int[count];
+            for (int i = 0; i < count; i++) {
+                sorted[first[entries[i] & 0xFF]++] = entries[i];
+            }
+        }
+        int at = start;
+        for (int i = 0; i < count; i++) {
+            int c = sorted[i] >>> 8;
+            if (c >= 0x10000) {
+                units[at++] = (char) (0xD800 + ((c - 0x10000) >>> 10));
+                units[at++] = (char) (0xDC00 + ((c - 0x10000) & 0x3FF));
+            } else {
+                units[at++] = (char) c;
+            }
+        }
+    }
+
+    private void closeRun() {
+        if (unsorted) {
+            sortRun();
         }
     }
 
@@ -272,111 +325,207 @@ final class NtsNormalize {
         return 0;
     }
 
-    /* A segment entry: the code point above its combining class. */
-    private static int classOf(int entry) {
-        return entry & 0xFF;
-    }
-
-    private static int codeOf(int entry) {
-        return entry >>> 8;
-    }
-
-    /** Order, compose if the form does, and write one segment. */
-    private void flush() {
-        int[] items = segment;
-        int length = segmentLength;
-        for (int i = 1; i < length; i++) {
-            int entry = items[i];
-            int cls = classOf(entry);
-            if (cls == 0) {
-                continue;
+    /**
+     * Compose the segment [segment, length) in place, in canonical order
+     * already: each code point combines with the last starter unless a code
+     * point between them blocks it. The write position never passes the read
+     * position, so the segment is rewritten where it stands.
+     */
+    private void compose() {
+        char[] u = units;
+        int end = length;
+        int read = segment;
+        int write = segment;
+        // `starter` is a unit index, or `end` for none; 256 marks a segment
+        // that opens with a non-starter as blocked.
+        int starter = end;
+        int starterCode = 0;
+        int last = 256;
+        while (read < end) {
+            int c = u[read++];
+            if (c >= 0xD800 && c < 0xDC00 && read < end && u[read] >= 0xDC00 && u[read] < 0xE000) {
+                c = 0x10000 + ((c - 0xD800) << 10) + (u[read++] - 0xDC00);
             }
-            int j = i;
-            while (j > 0 && classOf(items[j - 1]) > cls) {
-                items[j] = items[j - 1];
-                j--;
-            }
-            items[j] = entry;
-        }
-        int kept = length;
-        if (composes(form) && length > 1) {
-            // `starter` is an index, or `length` for none; 256 marks a
-            // segment that opens with a non-starter as blocked.
-            int starter = classOf(items[0]) == 0 ? 0 : length;
-            int last = starter == 0 ? 0 : 256;
-            kept = 1;
-            for (int i = 1; i < length; i++) {
-                int entry = items[i];
-                int cls = classOf(entry);
-                if (starter != length && (last < cls || last == 0)) {
-                    int composite = composePair(codeOf(items[starter]), codeOf(entry));
-                    if (composite != 0) {
-                        items[starter] = composite << 8;
-                        continue;
+            int cls = classOf(c);
+            if (starter != end && (last < cls || last == 0)) {
+                int composite = composePair(starterCode, c);
+                if (composite != 0) {
+                    int was = starterCode >= 0x10000 ? 2 : 1;
+                    int now = composite >= 0x10000 ? 2 : 1;
+                    if (now != was) {
+                        System.arraycopy(u, starter + was, u, starter + now, write - starter - was);
+                        write = write + now - was;
                     }
+                    if (now == 2) {
+                        u[starter] = (char) (0xD800 + ((composite - 0x10000) >>> 10));
+                        u[starter + 1] = (char) (0xDC00 + ((composite - 0x10000) & 0x3FF));
+                    } else {
+                        u[starter] = (char) composite;
+                    }
+                    starterCode = composite;
+                    continue;
                 }
-                if (cls == 0) {
-                    starter = kept;
-                }
-                last = cls;
-                items[kept++] = entry;
+            }
+            if (cls == 0) {
+                starter = write;
+                starterCode = c;
+            }
+            last = cls;
+            if (c >= 0x10000) {
+                u[write++] = (char) (0xD800 + ((c - 0x10000) >>> 10));
+                u[write++] = (char) (0xDC00 + ((c - 0x10000) & 0x3FF));
+            } else {
+                u[write++] = (char) c;
             }
         }
-        for (int i = 0; i < kept; i++) {
-            put(codeOf(items[i]));
-        }
-        segmentLength = 0;
+        length = write;
     }
 
-    /** Append one decomposed code point, cutting the segment before a boundary. */
-    private void push(int c) {
-        int v = canonical(c);
-        if (segmentLength != 0 && boundary(v)) {
-            flush();
+    /** A starter is about to begin a new segment: finish the one before it. */
+    private void openSegment() {
+        closeRun();
+        if (length - segment > 1) {
+            compose();
         }
-        if (segmentLength == segment.length) {
-            segment = java.util.Arrays.copyOf(segment, segment.length * 2);
-        }
-        int cls = v >= NtsNormalizeTables.MARK ? (v & 0xFF) : 0;
-        segment[segmentLength++] = (c << 8) | cls;
+        segment = length;
     }
 
-    /** Push a pool entry's UTF-16 units as code points. */
-    private void pushUnits(char[] pool, int start, int count) {
+    /** Write a starter (class 0) and start a new run after it. */
+    private void starter(int c) {
+        closeRun();
+        write(c);
+        run = length;
+        lastClass = 0;
+    }
+
+    /** Write one fully decomposed code point whose canonical value is {@code v}. */
+    private void emit(int c, int v) {
+        if (v >= NtsNormalizeTables.MARK && (v & 0xFF) != 0) {
+            int cls = v & 0xFF;
+            if (cls < lastClass) {
+                unsorted = true;
+            } else {
+                lastClass = cls;
+            }
+            write(c);
+            return;
+        }
+        if (composes(form) && boundary(v)) {
+            openSegment();
+        }
+        starter(c);
+    }
+
+    /** Write a pool entry's UTF-16 units, each code point by its value. */
+    private void emitUnits(char[] pool, int start, int count) {
         for (int i = 0; i < count; i++) {
             int c = pool[start + i];
             if (c >= 0xD800 && c < 0xDC00 && i + 1 < count) {
                 c = 0x10000 + ((c - 0xD800) << 10) + (pool[start + i + 1] - 0xDC00);
                 i++;
             }
-            push(c);
+            emit(c, canonical(c));
         }
     }
 
-    private void decompose(int c) {
-        if (hangul(c)) {
-            int index = c - HANGUL_S;
-            push(HANGUL_L + index / HANGUL_N_COUNT);
-            push(HANGUL_V + (index % HANGUL_N_COUNT) / HANGUL_T_COUNT);
-            if (index % HANGUL_T_COUNT != 0) {
-                push(HANGUL_T + index % HANGUL_T_COUNT);
-            }
-            return;
+    /**
+     * Whether the code point at {@code at} is a starter nothing before it
+     * composes with or reorders across, under any form: then a primary
+     * composite before it is already composed and needs no decomposing. The
+     * end of the string is one.
+     */
+    private static boolean closes(String s, int at, int form) {
+        if (at >= s.length()) {
+            return true;
         }
-        if (form >= NFKC) {
-            int k = compat(c);
-            if (k != 0) {
-                char[] pool = NtsNormalizeCompatTables.COMPATIBILITY_POOL;
-                pushUnits(pool, k + 1, pool[k]);
-                return;
-            }
+        int c = s.codePointAt(at);
+        if (form >= NFKC && c >= NtsNormalizeTables.MIN_NFKC && !hangul(c) && compat(c) != 0) {
+            return false;
+        }
+        if (c < NtsNormalizeTables.MIN_NFD || hangul(c)) {
+            return true;
         }
         int v = canonical(c);
-        if (v >= NtsNormalizeTables.MIN_DECOMPOSITION && v < NtsNormalizeTables.MARK) {
-            char[] pool = NtsNormalizeTables.CANONICAL_POOL;
-            pushUnits(pool, v + 1, pool[v] & NtsNormalizeTables.LENGTH_MASK);
-            return;
+        return v < NtsNormalizeTables.MIN_MAYBE
+            || (v >= NtsNormalizeTables.MIN_NFC_YES && v < NtsNormalizeTables.MIN_NFC_NO);
+    }
+
+    /** Normalize from the first unit that may change ({@code span}). */
+    private static String from(String s, int span, int form) {
+        int length = s.length();
+        int start = span;
+        while (start > 0) {
+            start = back(s, start);
+            int c = s.codePointAt(start);
+            if (hangul(c) || boundary(canonical(c))) {
+                break;
+            }
         }
-        push(c);
+        NtsNormalize out = new NtsNormalize(form, length + 16);
+        s.getChars(0, start, out.units, 0);
+        out.length = start;
+        out.run = start;
+        out.segment = start;
+
+        boolean composes = composes(form);
+        int floor = floor(form);
+        // Below both the form's floor and the first decomposable code point.
+        int copy = Math.min(floor, NtsNormalizeTables.MIN_NFD);
+        int at = start;
+        while (at < length) {
+            int c = s.codePointAt(at);
+            at += Character.charCount(c);
+            if (c < copy) {
+                if (composes) {
+                    out.openSegment();
+                }
+                out.starter(c);
+                continue;
+            }
+            if (hangul(c)) {
+                if (composes && closes(s, at, form)) {
+                    out.openSegment();
+                    out.starter(c);
+                    continue;
+                }
+                int index = c - HANGUL_S;
+                int l = HANGUL_L + index / HANGUL_N_COUNT;
+                int v = HANGUL_V + (index % HANGUL_N_COUNT) / HANGUL_T_COUNT;
+                out.emit(l, canonical(l));
+                out.emit(v, canonical(v));
+                if (index % HANGUL_T_COUNT != 0) {
+                    int t = HANGUL_T + index % HANGUL_T_COUNT;
+                    out.emit(t, canonical(t));
+                }
+                continue;
+            }
+            if (form >= NFKC) {
+                int k = compat(c);
+                if (k != 0) {
+                    char[] pool = NtsNormalizeCompatTables.COMPATIBILITY_POOL;
+                    out.emitUnits(pool, k + 1, pool[k]);
+                    continue;
+                }
+            }
+            int v = canonical(c);
+            if (v >= NtsNormalizeTables.MIN_DECOMPOSITION && v < NtsNormalizeTables.MARK) {
+                if (composes && v >= NtsNormalizeTables.MIN_NFC_YES && v < NtsNormalizeTables.MIN_NFC_NO
+                        && closes(s, at, form)) {
+                    out.openSegment();
+                    out.starter(c);
+                    continue;
+                }
+                char[] pool = NtsNormalizeTables.CANONICAL_POOL;
+                out.emitUnits(pool, v + 1, pool[v] & NtsNormalizeTables.LENGTH_MASK);
+                continue;
+            }
+            out.emit(c, v);
+        }
+        if (composes) {
+            out.openSegment();
+        } else {
+            out.closeRun();
+        }
+        return new String(out.units, 0, out.length);
     }
 }
