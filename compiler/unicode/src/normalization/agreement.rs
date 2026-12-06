@@ -118,9 +118,57 @@ pub fn expected(forms: usize, cases: usize) -> String {
     format!("cases {cases}\n{}", digests.lines)
 }
 
+/// Single segments longer than a runtime's 256-unit stack buffer: a letter
+/// under hundreds of marks, kept (marks nothing composes with, already in
+/// canonical order, after a starter that decomposes and recomposes) and
+/// changed (a composition first or last, marks out of order), alone and
+/// between other segments.
+fn long_segments() -> Vec<Vec<u16>> {
+    let mut strings = Vec::new();
+    for count in [200usize, 254, 255, 256, 300, 600] {
+        let mark = |unit: u16| std::iter::repeat_n(unit, count);
+        // Kept: `q` composes with no mark.
+        strings.push(std::iter::once(0x71).chain(mark(0x0301)).collect());
+        // Kept: two classes in order, read in two passes.
+        strings.push(
+            std::iter::once(0x71)
+                .chain(std::iter::repeat_n(0x0323, count / 2))
+                .chain(std::iter::repeat_n(0x0301, count / 2))
+                .collect(),
+        );
+        // Kept: é decomposes, its acute recomposes, the rest are blocked.
+        strings.push(std::iter::once(0xE9).chain(mark(0x0301)).collect());
+        // Changed: the first acute composes.
+        strings.push(std::iter::once(0x65).chain(mark(0x0301)).collect());
+        // Changed: the last mark composes past the dots below.
+        strings.push(
+            std::iter::once(0x65)
+                .chain(mark(0x0323))
+                .chain(std::iter::once(0x0302))
+                .collect(),
+        );
+        // Changed: marks out of canonical order.
+        strings.push(
+            std::iter::once(0x71)
+                .chain((0..count).map(|i| if i % 2 == 0 { 0x0301 } else { 0x0323 }))
+                .collect(),
+        );
+        // Kept and changed segments between others, astral marks included.
+        let mut between = vec![0x03B1, 0x71];
+        for _ in 0..count / 4 {
+            encode(&mut between, 0x1D167);
+        }
+        between.extend([0x03B1, 0xFB01]);
+        between.extend(mark(0x0301));
+        between.push(0x78);
+        strings.push(between);
+    }
+    strings
+}
+
 /// NormalizationTest.txt's strings (every one of each line's five fields)
-/// with the reference's four answers, as the cases file's bytes, and how
-/// many strings it holds.
+/// and [`long_segments`], with the reference's four answers, as the cases
+/// file's bytes, and how many strings it holds.
 #[must_use]
 pub fn cases() -> (Vec<u8>, usize) {
     let text = include_str!("../../data/ucd-17.0.0/NormalizationTest.txt");
@@ -155,6 +203,13 @@ pub fn cases() -> (Vec<u8>, usize) {
             }
             count += 1;
         }
+    }
+    for units in long_segments() {
+        put(&mut bytes, &units);
+        for form in Form::ALL {
+            put(&mut bytes, &normalize(form, &units));
+        }
+        count += 1;
     }
     (bytes, count)
 }

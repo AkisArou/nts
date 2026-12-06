@@ -298,7 +298,8 @@ static inline uint32_t nts_norm_class(uint32_t c) {
  * it, and each segment, once composed, is compared with the input it came
  * from and dropped when equal. The first that differs makes the output real
  * (`nts_norm_materialize`), so an input the form keeps is answered without
- * touching the heap unless one segment outgrows the stack buffer. `here` is
+ * touching the heap: a segment that would outgrow the stack buffer is
+ * decided against the input instead (`nts_norm_kept`). `here` is
  * where the code point being decomposed starts in the input, and `mark` the
  * output's length then. */
 typedef struct NtsNormOut {
@@ -676,6 +677,248 @@ static int nts_norm_closes(const NtsString *s, uint32_t at, int form) {
          (v >= __nts_NORM_MIN_NFC_YES && v < __nts_NORM_MIN_NFC_NO);
 }
 
+/* Past this many units, a pending segment is decided against the input
+ * rather than built further (`nts_norm_kept`). One code point adds at most
+ * its decomposition: under 64 units in every form (the canonical bound is
+ * asserted here; the longest compatibility one, U+FDFA's, is 18), so the
+ * stack buffer never grows while nothing has differed, and the probe's
+ * allocation count would say so if it did. */
+#define NTS_NORM_STACK 256u
+#define NTS_NORM_PENDING_LIMIT (NTS_NORM_STACK - 64u)
+_Static_assert(__nts_NORM_LENGTH_MASK < 64u,
+               "a canonical decomposition past the pending headroom");
+
+/* No code point: what a walk answers at its end. */
+#define NTS_NORM_DONE 0x110000u
+
+/* A walk over the decomposition of the input [at, end) under `form`, in
+ * input order and before canonical ordering: each code point as
+ * `nts_normalize_from` writes it (Hangul by arithmetic, the compatibility
+ * pool for NFKC, the canonical pool otherwise). A copy of a walk is a
+ * position in it. */
+typedef struct NtsNormWalk {
+  const NtsString *s;
+  uint32_t at;
+  uint32_t end;
+  int form;
+  const uint16_t *units;
+  uint32_t count;
+  uint16_t jamo[3];
+} NtsNormWalk;
+
+static uint32_t nts_norm_walk(NtsNormWalk *walk) {
+  if (walk->count == 0) {
+    if (walk->at >= walk->end) {
+      return NTS_NORM_DONE;
+    }
+    uint32_t width;
+    const uint32_t c = nts_norm_at(walk->s, walk->at, &width);
+    walk->at += width;
+    if (nts_norm_hangul(c)) {
+      const uint32_t index = c - NTS_HANGUL_S;
+      walk->jamo[0] = (uint16_t)(NTS_HANGUL_L + index / NTS_HANGUL_N_COUNT);
+      walk->jamo[1] = (uint16_t)(NTS_HANGUL_V + (index % NTS_HANGUL_N_COUNT) /
+                                                    NTS_HANGUL_T_COUNT);
+      walk->jamo[2] = (uint16_t)(NTS_HANGUL_T + index % NTS_HANGUL_T_COUNT);
+      walk->units = walk->jamo;
+      walk->count = index % NTS_HANGUL_T_COUNT != 0 ? 3u : 2u;
+    } else {
+#ifdef __nts_NORMALIZE_COMPAT
+      const uint16_t k = walk->form >= NTS_NFKC ? nts_norm_compat(c) : 0;
+      if (k != 0) {
+        walk->units = &__nts_norm_compat_pool[k + 1u];
+        walk->count = __nts_norm_compat_pool[k];
+      } else
+#endif
+      {
+        const uint16_t v = nts_norm_canonical(c);
+        if (v < __nts_NORM_MIN_DECOMPOSITION || v >= __nts_NORM_MARK) {
+          return c;
+        }
+        walk->units = &__nts_norm_canonical_pool[v + 1u];
+        walk->count = __nts_norm_canonical_pool[v] & __nts_NORM_LENGTH_MASK;
+      }
+    }
+  }
+  uint32_t c = *walk->units++;
+  walk->count--;
+  if (c - 0xD800u < 0x400u && walk->count > 0) {
+    c = 0x10000u + ((c - 0xD800u) << 10) + (*walk->units++ - 0xDC00u);
+    walk->count--;
+  }
+  return c;
+}
+
+/* The same decomposition in canonical order, without a buffer: a run of
+ * marks is read again once for each combining class in it, lowest first,
+ * giving out that class's marks in the order they came. */
+typedef struct NtsNormSorted {
+  NtsNormWalk walk;
+  NtsNormWalk run;
+  NtsNormWalk pass;
+  uint32_t run_length;
+  uint32_t pass_left;
+  uint32_t run_left;
+  uint32_t class;
+  uint32_t next_class;
+  /* What ended the last run, a starter or the end, given out after it. */
+  uint32_t after;
+  int has_after;
+} NtsNormSorted;
+
+static uint32_t nts_norm_sorted(NtsNormSorted *sorted) {
+  for (;;) {
+    if (sorted->run_left > 0) {
+      while (sorted->pass_left > 0) {
+        const uint32_t c = nts_norm_walk(&sorted->pass);
+        sorted->pass_left--;
+        const uint32_t class = nts_norm_class(c);
+        if (class == sorted->class) {
+          sorted->run_left--;
+          return c;
+        }
+        if (class > sorted->class && class < sorted->next_class) {
+          sorted->next_class = class;
+        }
+      }
+      sorted->class = sorted->next_class;
+      sorted->next_class = 256u;
+      sorted->pass = sorted->run;
+      sorted->pass_left = sorted->run_length;
+      continue;
+    }
+    if (sorted->has_after) {
+      sorted->has_after = 0;
+      return sorted->after;
+    }
+    const NtsNormWalk start = sorted->walk;
+    const uint32_t c = nts_norm_walk(&sorted->walk);
+    if (c == NTS_NORM_DONE || nts_norm_class(c) == 0) {
+      return c;
+    }
+    /* A run begins: measure it and its lowest class, and keep what ended it
+     * (a starter, or the end) for after it. */
+    uint32_t length = 1;
+    uint32_t lowest = nts_norm_class(c);
+    for (;;) {
+      const uint32_t next = nts_norm_walk(&sorted->walk);
+      const uint32_t class = next == NTS_NORM_DONE ? 0u : nts_norm_class(next);
+      if (class == 0) {
+        sorted->after = next;
+        sorted->has_after = 1;
+        break;
+      }
+      length++;
+      if (class < lowest) {
+        lowest = class;
+      }
+    }
+    sorted->run = start;
+    sorted->pass = start;
+    sorted->run_length = length;
+    sorted->pass_left = length;
+    sorted->run_left = length;
+    sorted->class = lowest;
+    sorted->next_class = 256u;
+  }
+}
+
+/* Whether the code point at `at` is `c`. */
+static int nts_norm_input_is(const NtsString *s, uint32_t at, uint32_t c) {
+  uint32_t width;
+  return nts_norm_at(s, at, &width) == c;
+}
+
+/* Whether `form` (NFC or NFKC) keeps the input [from, end), which is whole
+ * segments: its decomposition in canonical order, composed as
+ * `nts_norm_compose` composes, compared with the input code point by code
+ * point as the composition gives each out. A starter is compared once
+ * nothing later can compose with it; what follows it is compared as it
+ * comes. Nothing is buffered, so a segment of any length -- a letter under
+ * hundreds of marks -- is decided without allocating. */
+__attribute__((noinline)) static int
+nts_norm_kept(const NtsString *s, uint32_t from, uint32_t end, int form) {
+  NtsNormSorted sorted = {0};
+  sorted.walk = (NtsNormWalk){s, from, end, form, NULL, 0, {0, 0, 0}};
+  uint32_t in = from;
+  int has_starter = 0;
+  uint32_t starter = 0;
+  uint32_t starter_at = 0;
+  uint32_t last = 256u;
+  for (;;) {
+    const uint32_t c = nts_norm_sorted(&sorted);
+    if (c == NTS_NORM_DONE) {
+      break;
+    }
+    const uint32_t class = nts_norm_class(c);
+    if (has_starter && (last < class || last == 0)) {
+      const uint32_t composite = nts_norm_compose_pair(starter, c);
+      if (composite != 0) {
+        starter = composite;
+        continue;
+      }
+    }
+    if (in >= end) {
+      return 0;
+    }
+    uint32_t width;
+    const uint32_t there = nts_norm_at(s, in, &width);
+    if (class == 0) {
+      if (has_starter && !nts_norm_input_is(s, starter_at, starter)) {
+        return 0;
+      }
+      has_starter = 1;
+      starter = c;
+      starter_at = in;
+    } else if (there != c) {
+      return 0;
+    }
+    in += width;
+    last = class;
+  }
+  return in == end &&
+         (!has_starter || nts_norm_input_is(s, starter_at, starter));
+}
+
+/* Where the segment holding `at` ends: the next code point at or past `at`
+ * that `nts_normalize_from` would open a segment for, or the end. */
+static uint32_t nts_norm_segment_end(const NtsString *s, uint32_t at, int form,
+                                     uint32_t copy) {
+  while (at < s->length) {
+    uint32_t width;
+    const uint32_t c = nts_norm_at(s, at, &width);
+    if (c < copy || nts_norm_hangul(c)) {
+      return at;
+    }
+    const uint16_t *first = NULL;
+#ifdef __nts_NORMALIZE_COMPAT
+    const uint16_t k = form >= NTS_NFKC ? nts_norm_compat(c) : 0;
+    if (k != 0) {
+      first = &__nts_norm_compat_pool[k + 1u];
+    }
+#else
+    (void)form;
+#endif
+    const uint16_t v = nts_norm_canonical(c);
+    if (first == NULL && v >= __nts_NORM_MIN_DECOMPOSITION &&
+        v < __nts_NORM_MARK) {
+      first = &__nts_norm_canonical_pool[v + 1u];
+    }
+    uint32_t lead = c;
+    if (first != NULL) {
+      lead = first[0];
+      if (lead - 0xD800u < 0x400u) {
+        lead = 0x10000u + ((lead - 0xD800u) << 10) + (first[1] - 0xDC00u);
+      }
+    }
+    if (nts_norm_boundary(nts_norm_canonical(lead))) {
+      return at;
+    }
+    at += width;
+  }
+  return at;
+}
+
 /* The answer when nothing would change: the input, retained. Owned (+1)
  * exactly as a fresh answer is. */
 static NtsString *nts_norm_unchanged(const NtsString *s) {
@@ -712,8 +955,9 @@ nts_normalize_from(const NtsString *s, uint32_t span, int form) {
   }
 
   const int composes = nts_norm_composes(form);
-  uint16_t stack[256];
-  NtsNormOut out = {stack, stack, 0, 256, 0, 0, 0, 0, 1, s, start, start, 0};
+  uint16_t stack[NTS_NORM_STACK];
+  NtsNormOut out = {stack, stack, 0, NTS_NORM_STACK, 0,     0, 0,
+                    0,     1,     s, start,          start, 0};
   if (!composes) {
     nts_norm_materialize(&out);
   }
@@ -722,6 +966,23 @@ nts_normalize_from(const NtsString *s, uint32_t span, int form) {
   const uint32_t copy = floor < __nts_NORM_MIN_NFD ? floor : __nts_NORM_MIN_NFD;
   uint32_t at = start;
   while (at < length) {
+    /* A segment outgrowing the stack buffer before anything differed is
+     * decided where it stands: kept, it is skipped whole; otherwise the
+     * output is made real and the segment built on the heap. */
+    if (out.pending && out.length > NTS_NORM_PENDING_LIMIT) {
+      const uint32_t end = nts_norm_segment_end(s, at, form, copy);
+      if (nts_norm_kept(s, out.base, end, form)) {
+        out.base = end;
+        out.length = 0;
+        out.run = 0;
+        out.segment = 0;
+        out.last_class = 0;
+        out.unsorted = 0;
+        at = end;
+        continue;
+      }
+      nts_norm_materialize(&out);
+    }
     out.here = at;
     out.mark = out.length;
     uint32_t width;

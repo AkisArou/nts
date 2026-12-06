@@ -1,7 +1,7 @@
 # Unicode and text data
 
-**Status:** decided (D1–D6 below). Stage 1, case mapping on C and LLVM, is
-built; the later stages are not.
+**Status:** decided (D1–D6 below). Stage 1, case mapping on C and LLVM, and
+stage 3, `normalize` on C, LLVM and the JVM, are built; the others are not.
 
 JavaScript needs Unicode knowledge in more places than it looks:
 `toLowerCase`/`toUpperCase`, `normalize`, RegExp's `i`, `u` and `v` flags and
@@ -115,8 +115,11 @@ checker's lag recorded as known gaps.
      string even then; JSC and Firefox don't. Past the quick check, NFC and
      NFKC compare each segment they compose with the input and start an
      output only at the first that differs, so **a string the form keeps is
-     returned as is, with no allocation**, unless one segment (a letter and
-     its marks) outgrows the output's 256-unit stack buffer.
+     returned as is, with no allocation** (on C and LLVM). A segment (a letter
+     and its marks) that would outgrow the output's 256-unit stack buffer
+     first is decided against the input in place: its decomposition, read
+     again once per combining class in it, is composed and compared as it
+     is produced.
    - The generator checks the facts these paths rely on (for example: only
      U+0130 changes length when lowercased; in Latin-1 only µ, ß and ÿ leave
      one byte when uppercased), so a Unicode upgrade that breaks one fails the
