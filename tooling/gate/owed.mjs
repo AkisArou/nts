@@ -191,6 +191,7 @@ export const SELECTOR_POLICY_DATA = [...FULL_SELECTOR_POLICY_DATA,
   "tooling/gate/rust-runtime-inputs.json", "results/gate-inputs/rust-runtime.json"];
 
 export const TREE_CHECKS = ["rustfmt", "format", "reformat", "records", "old-paths", "primitives", "config", "licenses", "audit", "test-host", "tooling-types", "benchmark-identities"];
+const LANDING_TREE_CHECKS = [...TREE_CHECKS, "rust-runtime-structure"];
 const benchmarkRecord = path => /^results\/benchmarks\/(?:runs\/[^/]+\.json|full\.md)$/.test(path);
 
 /**
@@ -332,6 +333,7 @@ export const LANDING = {
   "test262-census-c": { form: "after" },
   "test262-census-llvm": { form: "after" },
   "test262-census-jvm": { form: "after" },
+  "rust-runtime-structure": { form: "tree" },
   "rust-inputs": { form: "after" },
   integrity: { form: "after" },
   "integrity-runtime": { form: "after" },
@@ -377,7 +379,7 @@ export function landingTableProblem(table, catalogue) {
     } else if (keys !== "form") return `LANDING's "${step}" has fields its form does not read`;
   }
   const tree = Object.keys(table).filter((step) => table[step].form === "tree").sort().join(" ");
-  if (tree !== [...TREE_CHECKS].sort().join(" ")) return `LANDING's tree checks (${tree}) are not TREE_CHECKS`;
+  if (tree !== [...LANDING_TREE_CHECKS].sort().join(" ")) return `LANDING's tree checks (${tree}) are not LANDING_TREE_CHECKS`;
   return null;
 }
 
@@ -392,6 +394,7 @@ export const ASKS = {
   build: ["hygiene", "does it build"],
   clippy: ["hygiene", "does it lint clean"],
   tests: ["answers", "do the unit tests pass, including the runtime tables"],
+  "rust-runtime-structure": ["valid", "does every structurally reached Rust source have a runtime reader declaration"],
   "rust-inputs": ["valid", "does a change to every tracked file a Rust test opens owe the tests"],
   "cargo-watch-parity": ["valid", "do the selector's Rust compile readers match Cargo watches and dep-info"],
   doctests: ["answers", "do the doc examples of the touched Rust crates pass"],
@@ -2584,6 +2587,8 @@ export function owed(changes,options,observations=selectorObservations(options))
   let ordinary = false;
   for (const change of changes) {
     const { path, added = false } = change;
+    if (path.endsWith('.rs') || /(?:^|\/)Cargo\.(?:toml|lock)$/.test(path) || path === RUST_RUNTIME_DECLARATIONS)
+      add("a Rust runtime structure input",path,["rust-runtime-structure"],{precise:true});
     if (/(?:^|\/)Cargo\.toml$/.test(path)||coversCompileInput(observations.cargoWatchProducers(),path))
       add("a Cargo watch producer",path,["cargo-watch-parity"],{precise:true,wide:true});
     const ownCrate = observations.rustSourceCrate(path);
@@ -2885,7 +2890,7 @@ export function selfTest(options) {
   const graph=stepInputGraph(trust),forced=new Set();
   for(const row of graph.unavailableInputs.values())for(const step of row.steps)forced.add(step);
   const ordinaryOrder=order.filter(step=>!forced.has(step)||ALWAYS.steps.includes(step)||RUST_STEPS.includes(step));
-  const expectedOrdinaryPrefix="build clippy tests rustfmt old-paths test-host tooling-types program-oracles llvm llvm-rc assembles";
+  const expectedOrdinaryPrefix="build clippy tests rustfmt old-paths test-host tooling-types rust-runtime-structure program-oracles llvm llvm-rc assembles";
   const ordinaryPrefixLength=expectedOrdinaryPrefix.split(" ").length;
   if (ordinaryOrder.slice(0, ordinaryPrefixLength).join(" ") !== expectedOrdinaryPrefix || !order.includes("corpus") || order.includes("bench-agree")) return `the LLVM backend's steps: ${order.join(" ")}`;
   if(readDependencyCatalog(trust.dependencyCatalog??null,trust.committedSource?.tree??selectorTree()).state==='current'&&ordinaryOrder[ordinaryPrefixLength]!=='benches')

@@ -130,6 +130,7 @@ export const STEPS = [
   { name: "tests", slots: 8, min: 4, lock: "cargo", after: ["build"], doc: "cargo test --workspace",
     capabilities: ["jvm"],
   },
+  { name: "rust-runtime-structure", slots: 1, treeOnly: true, doc: "every structurally reached Rust source has a runtime reader declaration" },
   // The same tests under the file observer: wide, so its bound is its own.
   // Its capture's first claim, before any run of it is measured: it held
   // 4.8 GiB at 1e421fac88 with its validation reports beside it (#761 record).

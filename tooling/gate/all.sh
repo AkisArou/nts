@@ -2249,6 +2249,7 @@ step "jvm-verifies" jvm_verifies
 # `tooling/primitives/check.py <log>`.
 step "primitives" tooling/primitives/check.py
 step "tests"   tests
+step "rust-runtime-structure" node tooling/gate/rust-runtime-structure.ts
 # The same tests under the file observer: a change to every tracked file one
 # opens must owe the tests (tooling/gate/rust-input-coverage.ts), since the
 # landing check owes the tests only for what selection reaches.

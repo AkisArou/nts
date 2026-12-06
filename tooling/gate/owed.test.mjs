@@ -101,6 +101,21 @@ test('Rust selector data retains fingerprint safety and owes its actual records 
   }
 });
 
+test('Rust sources, Cargo manifests and lockfiles, and runtime declarations owe the structure tree check',()=>{
+  const step='rust-runtime-structure';
+  assert.equal(policy.LANDING[step].form,'tree');
+  assert.equal(STEPS.find(row=>row.name===step)?.treeOnly,true);
+  const observations=selectorFixture();
+  for(const path of ['compiler/codegen/llvm/src/frames.rs','compiler/core/tests/read_proven_slots.rs',
+    'Cargo.toml','compiler/core/Cargo.toml','Cargo.lock','tooling/example/Cargo.lock',RUST_RUNTIME_DECLARATIONS]){
+    const rules=owed([{path,added:path.endsWith('.rs')}],undefined,observations);
+    const rule=rules.find(row=>row.name==='a Rust runtime structure input');
+    assert.deepEqual(rule?.paths,[path],path);
+    assert.deepEqual(rule?.steps,[step],path);
+    assert.ok(gateSteps(rules).includes(step),path);
+  }
+});
+
 test('unknown or incomplete CLI requests fail before the first Git call',t=>{
   const root=mkdtempSync(join(tmpdir(),'owed-arguments-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
   const bin=join(root,'bin'),marker=join(root,'git-called');mkdirSync(bin);
@@ -2002,7 +2017,7 @@ test("every step has one landing form, and the tree checks are the ten", () => {
   assert.match(landingTableProblem({ ...LANDING, outcomes: { form: "fixtures" } }, allSteps()), /names no corpora/);
   assert.match(landingTableProblem({ ...LANDING, "typescript-c": { form: "sample" } }, allSteps()), /names no sample step/);
   assert.match(landingTableProblem({ ...LANDING, "typescript-c": { form: "sample", sample: "typescript-llvm" } }, allSteps()), /itself sampled/);
-  assert.match(landingTableProblem({ ...LANDING, rustfmt: { form: "as-is" } }, allSteps()), /are not TREE_CHECKS/);
+  assert.match(landingTableProblem({ ...LANDING, rustfmt: { form: "as-is" } }, allSteps()), /are not LANDING_TREE_CHECKS/);
   assert.match(landingTableProblem({ ...LANDING, build: { form: "bogus" } }, allSteps()), /no landing form/);
   assert.match(landingTableProblem({ ...LANDING, build: { form: "as-is", corpora: [] } }, allSteps()), /fields its form does not read/);
 });
