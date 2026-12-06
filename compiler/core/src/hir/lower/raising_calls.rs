@@ -3,14 +3,88 @@
 use super::method_calls::MethodRaisingDispatch;
 use super::raising_reachability::CalleeOrigin;
 use super::{
-    A_FUNCTION_WRITTEN_AS_A_VALUE, BinOp, Diagnostic, Edge, Exit, FuncBuilder, HirType, MemberKey,
-    NodeId, OpKind, Origin, RAISING_SUFFIX, THROUGH_A_FUNCTION_VALUE, Terminator, TypeId, TypeKind,
-    ValueId, a_callee_with_a_body, a_copy_can_be_made_of, a_method_under_a_computed_key,
-    a_value_held_call, a_value_held_callee, access_families, an_inlined_construction,
-    calls_in_the_body_of, children_in_the_body_of, children_that_run, erased_calls,
-    interface_family_can_raise, interface_member_of, is_generic_function, planned_callee,
-    raising_callees_of, syntax,
+    A_FUNCTION_WRITTEN_AS_A_VALUE, BinOp, BlockId, Callee, Diagnostic, Edge, Exit, Func,
+    FuncBuilder, HirType, MemberKey, NodeId, OpKind, Origin, RAISING_SUFFIX,
+    THROUGH_A_FUNCTION_VALUE, Terminator, TypeId, TypeKind, ValueId, a_callee_with_a_body,
+    a_copy_can_be_made_of, a_method_under_a_computed_key, a_value_held_call, a_value_held_callee,
+    access_families, an_inlined_construction, calls_in_the_body_of, children_in_the_body_of,
+    children_that_run, erased_calls, interface_family_can_raise, interface_member_of,
+    is_generic_function, planned_callee, raising_callees_of, syntax,
 };
+
+/// Read the raised successor of the placed test emitted by
+/// [`FuncBuilder::emit_the_raise_test`]. The poll must immediately follow
+/// this call, and only the zero comparison may intervene before the branch.
+pub(in crate::hir) fn raise_test<'a>(
+    func: &Func,
+    tail: &[ValueId],
+    terminator: &'a Terminator,
+) -> Option<(BlockId, &'a [ValueId])> {
+    let [call, flag, rest @ ..] = tail else {
+        return None;
+    };
+    let Terminator::Branch {
+        cond,
+        then_target,
+        then_args,
+        ..
+    } = terminator
+    else {
+        return None;
+    };
+    let OpKind::Binary {
+        op: BinOp::Ne,
+        lhs,
+        rhs,
+    } = func.value(*cond).kind
+    else {
+        return None;
+    };
+    (matches!(func.value(*call).kind, OpKind::Call { .. })
+        && matches!(&func.value(*flag).kind,
+            OpKind::Call { callee: Callee::External(name), args, frame: None }
+                if name == "nts_raising" && args.is_empty())
+        && lhs == *flag
+        && matches!(func.value(rhs).kind, OpKind::ConstInt(0))
+        && (rest == [rhs, *cond] || rest == [*cond]))
+    .then_some((*then_target, then_args.as_slice()))
+}
+
+#[cfg(test)]
+#[test]
+fn raising_test_recognizes_the_emitted_successor() {
+    use super::LoweringSnapshot;
+    use nts_diagnostics::{Location, SourceId, Span};
+    use nts_semantic_schema::SemanticSnapshot;
+
+    let snapshot = SemanticSnapshot::default();
+    let lowering = LoweringSnapshot::new(&snapshot);
+    let mut builder = FuncBuilder::probe(&lowering);
+    let origin = Origin::source(Location {
+        file: SourceId(0),
+        span: Span::new(0, 1),
+    });
+    builder.runtime_call("example", Vec::new(), HirType::Void, origin.clone());
+    builder.emit_the_raise_test(&origin);
+    let normal = builder.current;
+    builder.terminate(Terminator::Unreachable);
+    let function = builder.finish(
+        "example".to_owned(),
+        Vec::new(),
+        HirType::Void,
+        origin,
+        false,
+    );
+    let entry = &function.blocks[0];
+    let Some((raised, [])) = raise_test(&function, &entry.ops, &entry.terminator) else {
+        panic!("lowering's test must identify the raised successor");
+    };
+    assert_ne!(raised, normal);
+    assert_eq!(
+        function.blocks[raised.0 as usize].terminator,
+        Terminator::Return(None)
+    );
+}
 
 /// How one instantiated receiver supplies the member a generic body invokes.
 /// A stored callable uses the closure entry, rather than a named method copy.

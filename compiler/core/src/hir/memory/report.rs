@@ -234,14 +234,16 @@ pub struct Retention {
     pub bytes: RetainedBytes,
 }
 
-/// An operation whose escaping outcome has no complete HIR successor.
-/// Its unknown payload and every live-before reference reach the same root.
+/// An operation with an unsealed outcome. Its unknown payload and the
+/// references live on that outcome reach the same root.
 #[derive(Debug, Clone)]
 pub struct Outcome {
     pub function: String,
     pub context: String,
     pub value: u32,
     pub reason: String,
+    /// The recognized raise successor. Otherwise the fence uses live-before.
+    pub raised_target: Option<u32>,
     pub live: Vec<u32>,
     pub payload: String,
 }
@@ -563,9 +565,13 @@ impl Report {
             );
         }
         for outcome in &self.outcomes {
+            let liveness = outcome.raised_target.map_or_else(
+                || "live-before (no recognized raise edge)".to_owned(),
+                |target| format!("raise edge bb{target}"),
+            );
             let _ = writeln!(
                 out,
-                "outcome\t{:?}\t{:?}\t%{}\tunknown={:?}\tlive={:?}\tpayload={:?}",
+                "outcome\t{:?}\t{:?}\t%{}\tunknown={:?}\tliveness={liveness:?}\tlive={:?}\tpayload={:?}",
                 outcome.function,
                 outcome.context,
                 outcome.value,

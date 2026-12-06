@@ -43,9 +43,10 @@ use nts_semantic_schema::{GeneratedReason, Origin};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    Absent, BinOp, Block, BlockId, Callee, Func, HirType, ManagedType, Op, OpKind, Printed,
-    Program, Terminator, TypeId, ValueId, backend::Backend, builtin, provided_error_symbol,
-    runtime::REGION_DETACH, runtime::STACK_CHECK_OR_EXIT, runtime::STACK_EXHAUSTED, zero_of,
+    Absent, Block, BlockId, Callee, Func, HirType, ManagedType, Op, OpKind, Printed, Program,
+    Terminator, TypeId, ValueId, backend::Backend, builtin, lower::raise_test,
+    provided_error_symbol, runtime::REGION_DETACH, runtime::STACK_CHECK_OR_EXIT,
+    runtime::STACK_EXHAUSTED, zero_of,
 };
 
 const ERROR: &str = builtin::STACK_OVERFLOW_ERROR;
@@ -471,17 +472,18 @@ fn sites(func: &Func, at: usize, cycles: &Cycles, terminal: bool) -> Vec<Site> {
         .into_iter()
         .map(|(block, position)| {
             let at = &func.blocks[block as usize];
-            let route = if let Some(took) = raise_test(func, &at.ops[position..], &at.terminator) {
-                Route::Took(took)
-            } else if let Some(promise) = func.async_result {
-                Route::Rejects(promise)
-            } else if func.raises {
-                Route::Returns
-            } else if terminal {
-                Route::Exit
-            } else {
-                Route::Uncaught
-            };
+            let route =
+                if let Some((took, [])) = raise_test(func, &at.ops[position..], &at.terminator) {
+                    Route::Took(took)
+                } else if let Some(promise) = func.async_result {
+                    Route::Rejects(promise)
+                } else if func.raises {
+                    Route::Returns
+                } else if terminal {
+                    Route::Exit
+                } else {
+                    Route::Uncaught
+                };
             Site {
                 block: BlockId(block),
                 position,
@@ -617,32 +619,6 @@ pub(super) fn continuations(func: &Func) -> Vec<Option<usize>> {
             .then_some(next)
         })
         .collect()
-}
-
-/// Where a raise from the call at the head of `tail` goes, when lowering
-/// tested it: the `took` block of its `nts_raising` test, which takes the
-/// raise to this body's handler or returns it to the caller. See
-/// `lower::raising_calls::test_for_a_raise` for the shape.
-fn raise_test(func: &Func, tail: &[ValueId], terminator: &Terminator) -> Option<BlockId> {
-    let flag = *tail.get(1)?;
-    let is_test = matches!(
-        &func.values[flag.0 as usize].kind,
-        OpKind::Call { callee: Callee::External(name), .. } if name == "nts_raising"
-    );
-    let Terminator::Branch {
-        cond,
-        then_target,
-        then_args,
-        ..
-    } = terminator
-    else {
-        return None;
-    };
-    let tests_the_flag = matches!(
-        &func.values[cond.0 as usize].kind,
-        OpKind::Binary { op: BinOp::Ne, lhs, .. } if *lhs == flag
-    );
-    (is_test && tests_the_flag && then_args.is_empty()).then_some(*then_target)
 }
 
 fn overflow(func: &mut Func, error: &ErrorLayout, route: Route) -> Block {

@@ -354,34 +354,70 @@ mod tests {
         }
     }
 
+    fn caller_with_nonadjacent_raise_test(object: &HirType) -> Func {
+        let mut caller = function(
+            "caller#init".to_owned(),
+            vec![
+                OpKind::ObjectNew { frame: false },
+                OpKind::ObjectNew { frame: false },
+                OpKind::FieldSet {
+                    object: ValueId(0),
+                    field: 0,
+                    value: ValueId(1),
+                },
+                OpKind::Call {
+                    callee: Callee::Direct("ordinary".to_owned()),
+                    args: Vec::new(),
+                    frame: None,
+                },
+                OpKind::FieldGet {
+                    object: ValueId(0),
+                    field: 0,
+                },
+                OpKind::Call {
+                    callee: Callee::External("nts_raising".to_owned()),
+                    args: Vec::new(),
+                    frame: None,
+                },
+                OpKind::ConstInt(0),
+                OpKind::Binary {
+                    op: BinOp::Ne,
+                    lhs: ValueId(5),
+                    rhs: ValueId(6),
+                },
+            ],
+        );
+        for at in [0, 1, 4] {
+            caller.values[at].ty = object.clone();
+        }
+        caller.values[5].ty = HirType::Int {
+            bits: 32,
+            signed: true,
+        };
+        caller.values[6].ty = caller.values[5].ty.clone();
+        caller.values[7].ty = HirType::Bool;
+        // The read between the call and the poll makes this unsuitable as
+        // a raise edge for the call. It must still be fenced by live-before.
+        caller.blocks[0].terminator = Terminator::Branch {
+            cond: ValueId(7),
+            then_target: BlockId(1),
+            then_args: Vec::new(),
+            else_target: BlockId(2),
+            else_args: Vec::new(),
+        };
+        caller.blocks.extend((0..2).map(|_| Block {
+            params: Vec::new(),
+            ops: Vec::new(),
+            terminator: Terminator::Return(None),
+        }));
+        caller
+    }
+
     #[test]
     fn missing_outcomes_root_live_before_references_and_their_held_graph() {
         for may_raise in [false, true] {
             let object = HirType::Managed(ManagedType::Object(super::super::super::TypeId(7)));
-            let mut caller = function(
-                "caller#init".to_owned(),
-                vec![
-                    OpKind::ObjectNew { frame: false },
-                    OpKind::ObjectNew { frame: false },
-                    OpKind::FieldSet {
-                        object: ValueId(0),
-                        field: 0,
-                        value: ValueId(1),
-                    },
-                    OpKind::Call {
-                        callee: Callee::Direct("ordinary".to_owned()),
-                        args: Vec::new(),
-                        frame: None,
-                    },
-                    OpKind::FieldGet {
-                        object: ValueId(0),
-                        field: 0,
-                    },
-                ],
-            );
-            for at in [0, 1, 4] {
-                caller.values[at].ty = object.clone();
-            }
+            let caller = caller_with_nonadjacent_raise_test(&object);
             let kinds = if may_raise {
                 vec![OpKind::Call {
                     callee: Callee::External("nts_raise".to_owned()),
@@ -430,7 +466,8 @@ mod tests {
                     .outcomes
                     .iter()
                     .find(|outcome| outcome.function == "caller#init" && outcome.value == 3)
-                    .expect("the missing-edge call has an outcome fence");
+                    .expect("the call without a recognized raise edge has an outcome fence");
+                assert_eq!(fence.raised_target, None);
                 assert!(fence.live.contains(&0));
                 assert!(
                     !fence.live.contains(&1),
@@ -5972,13 +6009,13 @@ impl<'p> Builder<'p> {
                         .is_empty()
                 })
                 .collect();
-            for &id in block.ops.iter().rev() {
+            for (position, &id) in block.ops.iter().enumerate().rev() {
                 let operands = verify::operands(&function.value(id).kind);
                 if !self.graph.charge_many(operands.len().saturating_add(1)) {
                     return false;
                 }
                 before.remove(&id);
-                for operand in operands {
+                for &operand in &operands {
                     if !self.graph.values[self.value(context, operand)]
                         .objects
                         .is_empty()
@@ -5989,11 +6026,27 @@ impl<'p> Builder<'p> {
                 let Some(reason) = unsealed.get(&id) else {
                     continue;
                 };
-                if !self.graph.charge_many(before.len().saturating_add(1)) {
+                let raised = super::super::lower::raise_test(
+                    function,
+                    &block.ops[position..],
+                    &block.terminator,
+                );
+                let raised_live = if let Some((target, args)) = raised {
+                    let Some(retained) =
+                        self.live_on_raise(live.live_in(target), args, &operands, &before)
+                    else {
+                        return false;
+                    };
+                    Some(retained)
+                } else {
+                    None
+                };
+                let retained = raised_live.as_ref().unwrap_or(&before);
+                if !self.graph.charge_many(retained.len().saturating_add(1)) {
                     return false;
                 }
                 let root = self.graph.node();
-                for &value in &before {
+                for &value in retained {
                     self.graph.copy(self.value(context, value), root);
                 }
                 let payload = self.graph.node();
@@ -6011,12 +6064,43 @@ impl<'p> Builder<'p> {
                     context: self.contexts[context].key.clone(),
                     value: id.0,
                     reason: reason.clone(),
-                    live: before.iter().map(|value| value.0).collect(),
+                    raised_target: raised.map(|(target, _)| target.0),
+                    live: retained.iter().map(|value| value.0).collect(),
                     payload: payload_label,
                 });
             }
         }
         true
+    }
+
+    fn live_on_raise(
+        &mut self,
+        entering: &rustc_hash::FxHashSet<ValueId>,
+        args: &[ValueId],
+        operands: &[ValueId],
+        before: &BTreeSet<ValueId>,
+    ) -> Option<BTreeSet<ValueId>> {
+        if !self.graph.charge_many(
+            entering
+                .len()
+                .saturating_add(args.len())
+                .saturating_add(operands.len()),
+        ) {
+            return None;
+        }
+        // The invoked code may hold its operands even at their last use.
+        // Other existing values must be needed on the raised continuation,
+        // including values supplied to its block parameters. Intersect with
+        // live-before references so the call's result cannot enter the fence.
+        Some(
+            entering
+                .iter()
+                .chain(args)
+                .chain(operands)
+                .copied()
+                .filter(|value| before.contains(value))
+                .collect(),
+        )
     }
 
     /// Order the same writes recorded by `Graph::store`, including summary and

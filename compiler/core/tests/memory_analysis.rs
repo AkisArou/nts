@@ -1339,8 +1339,9 @@ function build(depth: number): Tree {
   if (depth === 0) return new Tree(1, null, null);
   return new Tree(depth, build(depth - 1), build(depth - 1));
 }
+";
 
-function sum(tree: Tree): number {
+const RECURSIVE_TREE_SUM: &str = "function sum(tree: Tree): number {
   let total = tree.value;
   if (tree.left !== null) total = total + sum(tree.left);
   if (tree.right !== null) total = total + sum(tree.right);
@@ -1356,7 +1357,7 @@ fn a_suspending_caller_proves_no_interval() {
     let report = inline(
         "suspending-builder",
         &format!(
-            "{TREE}
+            "{TREE}{RECURSIVE_TREE_SUM}
 export async function work(n: number): Promise<number> {{
   let total = 0;
   for (let round = 0; round < 4; round++) {{
@@ -1401,8 +1402,8 @@ export async function work(n: number): Promise<number> {{
     );
 }
 
-/// A tree a builder makes without recursing, and walks without recursing:
-/// nothing in it can exhaust the stack, so no call of it raises.
+/// A tree a builder makes without recursing, so its calls cannot overflow
+/// the stack.
 const SPINE: &str = "class Tree {
   value: number;
   left: Tree | null;
@@ -1419,23 +1420,35 @@ function build(depth: number): Tree {
   for (let at = 1; at <= depth; at++) tree = new Tree(at, tree, null);
   return tree;
 }
+";
 
-function sum(tree: Tree): number {
+// The path holds only directions. Rewalking it from the root keeps tree
+// references in locals.
+const ITERATIVE_TREE_SUM: &str = "function sum(tree: Tree): number {
   let total = 0;
-  let at: Tree | null = tree;
-  while (at !== null) {
-    total = total + at.value;
-    at = at.left;
+  let path = \"\";
+  while (true) {
+    let node: Tree | null = tree;
+    for (let i = 0; i < path.length && node !== null; i++) {
+      node = path[i] === \"L\" ? node.left : node.right;
+    }
+    if (node !== null) {
+      total = total + node.value;
+      path = path + \"L\";
+    } else {
+      while (path.endsWith(\"R\")) path = path.slice(0, -1);
+      if (path.length === 0) return total;
+      path = path.slice(0, -1) + \"R\";
+    }
   }
-  return total;
 }
 ";
 
 /// `risky`, which builds a tree and throws once it is deep, and the loop
 /// that catches it: the handler is `handler`, the thrown value `thrown`.
-fn thrown_builder(tree: &str, thrown: &str, handler: &str) -> String {
+fn thrown_builder(tree: &str, reader: &str, thrown: &str, handler: &str) -> String {
     format!(
-        "{tree}
+        "{tree}{reader}
 class Thrown {{
   tree: Tree;
   constructor(tree: Tree) {{
@@ -1485,7 +1498,10 @@ fn a_tree_thrown_into_the_callers_handler_is_not_held_for_the_call() {
             "if (e instanceof Thrown) total = total + sum(e.tree);",
         ),
     ] {
-        let report = inline(name, &thrown_builder(SPINE, thrown, handler));
+        let report = inline(
+            name,
+            &thrown_builder(SPINE, ITERATIVE_TREE_SUM, thrown, handler),
+        );
         let sites: Vec<_> = report
             .sites
             .iter()
@@ -1493,11 +1509,6 @@ fn a_tree_thrown_into_the_callers_handler_is_not_held_for_the_call() {
             .collect();
         assert!(!sites.is_empty(), "{name}");
         for site in sites {
-            let caller = site
-                .context
-                .rsplit_once("/risky@raises:")
-                .expect("risky's arrival")
-                .0;
             if name.ends_with("carried") {
                 // The raise is an unsealed outcome that carries the tree: no
                 // scope is proved at all.
@@ -1509,32 +1520,66 @@ fn a_tree_thrown_into_the_callers_handler_is_not_held_for_the_call() {
             } else {
                 // The tree is dead on the throw path, so `risky`'s returning
                 // path alone keeps it, for one arrival of its call.
-                let call = site
-                    .context
-                    .rsplit_once("/risky@raises:%")
-                    .and_then(|(_, rest)| rest.split('/').next())
-                    .expect("risky's call");
-                assert_eq!(
-                    site.retention_frontier,
-                    format!("interval {caller}:%{call}"),
-                    "{name}: {site:?}"
-                );
+                assert_risky_call_interval(site);
             }
         }
     }
 }
 
-/// The same dropped tree from a builder that recurses, which can raise a
-/// stack overflow: its recursive call is a raising call. The tree is dead on
-/// that call's raise edge as it is on `risky`'s throw, but the report does
-/// not read liveness on a raise edge, so each node is held for the builder's
-/// own unsealed outcome rather than for one arrival of `risky`'s call. A
-/// precision gap, #1173: when the report reads it, this frontier is the
-/// interval the test above proves.
+fn assert_risky_call_interval(site: &hir::memory::Site) {
+    let (caller, arrival) = site
+        .context
+        .rsplit_once("/risky@raises:%")
+        .expect("risky's arrival");
+    let call = arrival.split('/').next().expect("risky's call");
+    assert_eq!(
+        site.retention_frontier,
+        format!("interval {caller}:%{call}"),
+        "{site:?}"
+    );
+}
+
+/// The first subtree dies if the second recursive call overflows. As on
+/// `risky`'s own throw path, only a normal completion keeps the tree, for
+/// one arrival of `risky`'s call.
 #[test]
 fn a_recursive_builders_tree_is_held_for_its_own_raise() {
-    let source = thrown_builder(TREE, "new Error(\"deep\")", "total = total + 1;");
+    let source = thrown_builder(
+        TREE,
+        ITERATIVE_TREE_SUM,
+        "new Error(\"deep\")",
+        "total = total + 1;",
+    );
     let report = inline("thrown-recursive-builder-dropped", &source);
+    for site in recursive_builder_nodes(&report, &source) {
+        assert_risky_call_interval(site);
+    }
+}
+
+/// A recursive reader passes the tree's nodes as arguments to its own
+/// raising calls. Those arguments still fence the tree at the reader's
+/// unsealed outcome (#1439).
+#[test]
+fn a_recursive_reader_keeps_the_builders_tree_on_its_unsealed_outcome() {
+    let source = thrown_builder(
+        TREE,
+        RECURSIVE_TREE_SUM,
+        "new Error(\"deep\")",
+        "total = total + 1;",
+    );
+    let report = inline("thrown-recursive-builder-and-reader", &source);
+    for site in recursive_builder_nodes(&report, &source) {
+        let frontier = &site.retention_frontier;
+        assert!(
+            frontier.starts_with("unknown frontier: MissingOutcome(")
+                && frontier.contains("/sum@raises:%")
+                && frontier.ends_with(": unsealed body outcome: sum@raises\")"),
+            "{site:?}"
+        );
+    }
+}
+
+fn recursive_builder_nodes<'a>(report: &'a Report, source: &str) -> Vec<&'a hir::memory::Site> {
     // The nodes, not the overflow's own error, which is a site of the builder
     // too.
     let trees: Vec<_> = report
@@ -1549,17 +1594,46 @@ fn a_recursive_builders_tree_is_held_for_its_own_raise() {
         })
         .collect();
     assert!(!trees.is_empty(), "{:?}", report.sites);
-    for site in trees {
-        assert!(site.context.contains("/risky@raises:"), "{site:?}");
-        let frontier = &site.retention_frontier;
-        assert!(
-            frontier.starts_with(&format!(
-                "unknown frontier: MissingOutcome(\"{}:%",
-                site.context
-            )) && frontier.ends_with(": unsealed body outcome: build@raises\")"),
-            "{site:?}"
-        );
-    }
+    trees
+}
+
+#[test]
+fn a_tree_read_by_a_raising_calls_handler_is_live_on_the_raise_edge() {
+    let report = inline(
+        "recursive-builder-handler-read",
+        &format!(
+            "{TREE}{RECURSIVE_TREE_SUM}
+export function work(n: number): number {{
+  const tree = new Tree(n, null, null);
+  try {{
+    return sum(build(n & 3));
+  }} catch (e) {{
+    return sum(tree);
+  }}
+}}
+"
+        ),
+    );
+    let site = report
+        .sites
+        .iter()
+        .find(|site| site.id.function == "work")
+        .expect("the tree allocated by work");
+    let outcome = report
+        .outcomes
+        .iter()
+        .find(|outcome| {
+            outcome.context == site.context
+                && outcome.reason == "unsealed body outcome: build@raises"
+        })
+        .expect("the recursive builder's outcome");
+    assert!(outcome.raised_target.is_some(), "{outcome:?}");
+    assert!(outcome.live.contains(&site.id.value), "{outcome:?}");
+    assert!(
+        site.retention_frontier
+            .starts_with("unknown frontier: MissingOutcome("),
+        "{site:?}"
+    );
 }
 
 mod sealed_outcomes {
@@ -1665,6 +1739,144 @@ mod sealed_outcomes {
             slot,
             declared: declared.into(),
         }
+    }
+
+    fn raise_test_with_tree() -> Program {
+        let tree = object(RECEIVER);
+        let bits = HirType::Int {
+            bits: 32,
+            signed: true,
+        };
+        let invoke = |callee| OpKind::Call {
+            callee,
+            args: Vec::new(),
+            frame: None,
+        };
+        let mut caller = body(
+            "caller#init",
+            None,
+            vec![
+                (tree.clone(), OpKind::ObjectNew { frame: false }),
+                (tree.clone(), OpKind::ObjectNew { frame: false }),
+                (
+                    HirType::Void,
+                    OpKind::FieldSet {
+                        object: ValueId(0),
+                        field: 0,
+                        value: ValueId(1),
+                    },
+                ),
+                (HirType::Void, invoke(Callee::Direct("raiser".into()))),
+                (bits.clone(), OpKind::ConstInt(0)),
+                (bits, invoke(Callee::External("nts_raising".into()))),
+                (
+                    HirType::Bool,
+                    OpKind::Binary {
+                        op: hir::BinOp::Ne,
+                        lhs: ValueId(5),
+                        rhs: ValueId(4),
+                    },
+                ),
+                (
+                    tree.clone(),
+                    OpKind::FieldGet {
+                        object: ValueId(0),
+                        field: 0,
+                    },
+                ),
+            ],
+        );
+        let read = caller.blocks[0].ops.pop().unwrap();
+        caller.blocks[0].terminator = Terminator::Branch {
+            cond: ValueId(6),
+            then_target: hir::BlockId(1),
+            then_args: Vec::new(),
+            else_target: hir::BlockId(2),
+            else_args: Vec::new(),
+        };
+        caller
+            .blocks
+            .extend([Vec::new(), vec![read]].map(|ops| Block {
+                params: Vec::new(),
+                ops,
+                terminator: Terminator::Return(None),
+            }));
+        let raiser = body(
+            "raiser",
+            None,
+            vec![
+                (HirType::NUMBER, OpKind::ConstFloat(0.0)),
+                (
+                    HirType::Erased,
+                    OpKind::Erase {
+                        value: ValueId(0),
+                        absent: Absent::Impossible,
+                        slots: Absent::Impossible,
+                    },
+                ),
+                (HirType::Void, call(Callee::External("nts_raise".into()), 1)),
+            ],
+        );
+        Program {
+            funcs: vec![caller, raiser],
+            layouts: vec![layout(RECEIVER, Vec::new(), Some(("child", tree)))],
+            ..Program::default()
+        }
+    }
+
+    #[test]
+    fn an_unrecognized_raise_test_keeps_the_live_before_tree() {
+        let mut program = raise_test_with_tree();
+        let report = Analysis::of(&program, Memory::ReferenceCounting).into_report();
+        let caller_fence = |outcome: &&hir::memory::Outcome| outcome.function == "caller#init";
+        assert!(report.failure.is_none(), "{:?}", report.failure);
+        let outcome = report
+            .outcomes
+            .iter()
+            .find(caller_fence)
+            .expect("the raising call");
+        assert_eq!(outcome.raised_target, None);
+        assert_eq!(outcome.live, [0]);
+        let trees: Vec<_> = report
+            .sites
+            .iter()
+            .filter(|site| site.id.function == "caller#init")
+            .collect();
+        let [root, child] = trees.as_slice() else {
+            panic!("expected the two tree nodes: {trees:?}");
+        };
+        for site in [root, child] {
+            assert!(
+                site.retention_frontier
+                    .starts_with("unknown frontier: MissingOutcome("),
+                "{site:?}"
+            );
+            assert!(
+                site.retention_frontier
+                    .ends_with(": unsealed body outcome: raiser\")"),
+                "{site:?}"
+            );
+        }
+        assert!(
+            report.render().lines().any(|line| {
+                line.starts_with("outcome\t\"caller#init\"")
+                    && line.contains("liveness=\"live-before (no recognized raise edge)\"")
+            }),
+            "{outcome:?}"
+        );
+
+        // Moving the zero after the poll gives the recognized sequence. The
+        // tree is read on the normal edge and contributes no raised roots.
+        program.funcs[0].blocks[0].ops.swap(4, 5);
+        let control = Analysis::of(&program, Memory::ReferenceCounting).into_report();
+        assert!(control.failure.is_none(), "{:?}", control.failure);
+        let outcome = control
+            .outcomes
+            .iter()
+            .find(caller_fence)
+            .expect("the raising call");
+        assert_eq!(outcome.raised_target, Some(1));
+        assert!(outcome.live.is_empty(), "{outcome:?}");
     }
 
     #[test]

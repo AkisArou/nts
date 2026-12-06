@@ -224,6 +224,7 @@ pub(in crate::hir) use implementations::implementation_in;
 use layout_collection::{BuilderLayouts, LayoutCollector};
 use made_instance::{CollectedConstructor, MadeBy, ThisPaths};
 use numeric_arguments::Builtin as NumericBuiltin;
+pub(in crate::hir) use raising_calls::raise_test;
 pub(in crate::hir) use raising_copies::RAISING_SUFFIX;
 
 /// Closures crossing the type they were written at, recorded where that is known.
