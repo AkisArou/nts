@@ -1285,6 +1285,309 @@ fn inline_for(name: &str, source: &str, provider: Memory) -> Report {
     report
 }
 
+const ACTIVATION_WALK: &str = r"
+class Item {
+    next: Item | null = null;
+    value: number;
+    constructor(value: number) { this.value = value; }
+}
+function walk(depth: number, incoming: Item | null): number {
+    if (depth <= 0) return incoming === null ? 0 : incoming.value;
+    const node = new Item(depth);
+    // store
+    return walk(depth - 1, node) + (incoming === null ? 0 : incoming.value);
+}
+export function work(depth: number): number { return walk(depth, null); }
+";
+
+fn activation_sites<'a>(report: &'a Report, source: &str) -> Vec<&'a hir::memory::Site> {
+    let sites: Vec<_> = report
+        .sites
+        .iter()
+        .filter(|site| {
+            let span = site.origin.location.span;
+            site.id.storage == hir::memory::Storage::Object
+                && source
+                    .get(span.start as usize..span.end as usize)
+                    .is_some_and(|text| text.starts_with("new Item("))
+        })
+        .collect();
+    assert!(!sites.is_empty(), "{:?}", report.sites);
+    sites
+}
+
+#[test]
+fn recursive_activations_can_lend_a_node_but_cannot_store_it_in_their_incoming_node() {
+    let retained =
+        ACTIVATION_WALK.replace("// store", "if (incoming !== null) incoming.next = node;");
+    for (name, source, local) in [
+        ("down-only-recursion", ACTIVATION_WALK, true),
+        ("recursion-stores-in-parameter", &retained, false),
+    ] {
+        let report = inline_for(name, source, Memory::NoGc);
+        for site in activation_sites(&report, source) {
+            // Both arms have the same frame bound. With the store, a caller
+            // in that context can keep the next activation's node.
+            assert_eq!(
+                site.retention_frontier,
+                format!("frame {}", site.context),
+                "{site:?}"
+            );
+            if local {
+                assert_eq!(site.home, Home::Frame, "{site:?}");
+                let hir::memory::Multiplicity::One { witness } = &site.multiplicity else {
+                    panic!("{site:?}");
+                };
+                assert!(
+                    witness
+                        .contains("no incoming object reaches an instance through a holding slot"),
+                    "{witness}"
+                );
+            } else {
+                assert_eq!(site.home, Home::Heap(Reason::RepeatedInstances), "{site:?}");
+                assert!(matches!(
+                    site.multiplicity,
+                    hir::memory::Multiplicity::Unbounded { .. }
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_recursive_caller_can_retain_a_node_through_a_captured_object() {
+    let source = r"
+class Item {
+    next: Item | null = null;
+    value: number;
+    constructor(value: number) { this.value = value; }
+}
+function forNode(node: Item | null): () => Item | null { return () => node; }
+function walk(depth: number, incoming: () => Item | null): number {
+    if (depth <= 0) return 0;
+    const node = new Item(depth);
+    const parent = incoming();
+    if (parent !== null) parent.next = node;
+    return walk(depth - 1, forNode(node)) + node.value;
+}
+export function work(depth: number): number { return walk(depth, forNode(null)); }
+";
+    let report = inline_for("recursion-stores-through-capture", source, Memory::NoGc);
+    for site in activation_sites(&report, source) {
+        assert_eq!(
+            site.retention_frontier,
+            format!("frame {}", site.context),
+            "{site:?}"
+        );
+        assert_eq!(site.home, Home::Heap(Reason::RepeatedInstances), "{site:?}");
+        assert!(matches!(
+            site.multiplicity,
+            hir::memory::Multiplicity::Unbounded { .. }
+        ));
+    }
+}
+
+#[test]
+fn a_closure_reentering_a_caller_can_keep_the_new_node_in_its_incoming_object() {
+    let source = r"
+class Item {
+    next: Item | null = null;
+    value: number;
+    constructor(value: number) { this.value = value; }
+}
+type Again = (n: number, item: Item, route: Route) => number;
+class Route { callback!: Again; }
+function put(route: Route, callback: Again): void { route.callback = callback; }
+function read(route: Route): Again { return route.callback; }
+function walk(depth: number, incoming: Item | null, route: Route): number {
+    if (depth <= 0) return incoming === null ? 0 : incoming.value;
+    const node = new Item(depth);
+    if (incoming !== null) incoming.next = node;
+    return read(route)(depth - 1, node, route);
+}
+export function work(depth: number): number {
+    const route = new Route();
+    put(route, (n, item, same) => walk(n, item, same));
+    return walk(depth, null, route);
+}
+";
+    for backend in [hir::backend::Backend::C, hir::backend::Backend::Llvm] {
+        let prepared = inline_prepared("reentry-through-closure", source, Memory::NoGc, backend);
+        prepared.check().expect("the recursive closure verifies");
+        let walk = prepared
+            .program
+            .funcs
+            .iter()
+            .find(|f| f.name == "walk")
+            .unwrap();
+        let dispatch = walk
+            .blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .copied()
+            .find(|&id| {
+                matches!(
+                    walk.value(id).kind,
+                    hir::OpKind::Call {
+                        callee: hir::Callee::Closure { .. },
+                        ..
+                    }
+                )
+            })
+            .expect("walk still dispatches through the stored closure");
+        let report = prepared.memory.unwrap();
+        assert!(
+            report.failure.is_none(),
+            "{backend:?}: {:?}",
+            report.failure
+        );
+        for site in activation_sites(&report, source) {
+            let callback = report
+                .context_arrivals()
+                .find(|arrival| arrival.parent == site.context_id && arrival.operation == dispatch)
+                .expect("the analysis followed the closure dispatch");
+            assert!(
+                report
+                    .context_arrivals()
+                    .any(|arrival| arrival.parent == callback.child
+                        && arrival.child == site.context_id),
+                "{site:?}"
+            );
+            assert_eq!(
+                site.retention_frontier,
+                format!("frame {}", site.context),
+                "{site:?}"
+            );
+            assert_eq!(site.home, Home::Heap(Reason::RepeatedInstances), "{site:?}");
+            assert!(matches!(
+                site.multiplicity,
+                hir::memory::Multiplicity::Unbounded { .. }
+            ));
+        }
+    }
+}
+
+#[test]
+fn a_recursive_cyclic_site_still_has_repeated_instances_under_counting() {
+    let source = r"
+class Item {
+    next: Item | null = null;
+    value: number;
+    constructor(value: number) { this.value = value; }
+}
+function walk(depth: number): number {
+    const node = new Item(depth);
+    node.next = node;
+    const below = depth > 0 ? walk(depth - 1) : 0;
+    return below + (node.next === null ? 0 : node.next.value);
+}
+export function work(depth: number): number { return walk(depth); }
+";
+    for backend in [hir::backend::Backend::C, hir::backend::Backend::Llvm] {
+        let prepared = inline_prepared(
+            "recursive-buffered-cycle",
+            source,
+            Memory::ReferenceCounting,
+            backend,
+        );
+        prepared.check().expect("the recursive cycle verifies");
+        let report = prepared.memory.unwrap();
+        assert!(
+            report.failure.is_none(),
+            "{backend:?}: {:?}",
+            report.failure
+        );
+        let census = serde_json::to_value(report.census()).unwrap();
+        for site in activation_sites(&report, source) {
+            let row = census["sites"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| {
+                    row["id"]["function"] == site.id.function
+                        && row["id"]["value"] == site.id.value
+                        && row["id"]["storage"] == "object"
+                })
+                .expect("the census includes the recursive producer");
+            let context = row["contexts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|context| context["context"] == site.context)
+                .expect("the census includes the allocation context");
+            assert_eq!(context["home"], "heap", "{backend:?}: {context}");
+            assert_eq!(
+                context["multiplicity"]["kind"], "unbounded",
+                "{backend:?}: {context}"
+            );
+            assert!(
+                context["multiplicity"]["limit"].is_null(),
+                "{backend:?}: {context}"
+            );
+            for kind in ["repeated_instances", "runtime_root_contract"] {
+                assert!(
+                    context["obligations"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|reason| reason["kind"] == kind),
+                    "{backend:?}: {context}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_node_thrown_out_of_a_recursive_activation_is_held_by_the_pending_exception() {
+    let source = r"
+class Item {
+    value: number;
+    constructor(value: number) { this.value = value; }
+}
+function walk(depth: number): number {
+    if (depth > 0) return 1 + walk(depth - 1);
+    throw new Item(depth);
+}
+export function work(depth: number): number {
+    try { return walk(depth); } catch (error) { return (error as Item).value; }
+}
+";
+    let report = inline_for("recursive-activation-throws-node", source, Memory::NoGc);
+    for site in activation_sites(&report, source) {
+        assert_ne!(
+            site.retention_frontier,
+            format!("frame {}", site.context),
+            "{site:?}"
+        );
+        assert!(matches!(site.home, Home::Heap(_)), "{site:?}");
+    }
+}
+
+#[test]
+fn a_recursive_async_activation_does_not_get_an_activation_local_proof() {
+    let source = r"
+class Item {
+    value: number;
+    constructor(value: number) { this.value = value; }
+}
+async function walk(depth: number): Promise<number> {
+    const node = new Item(depth);
+    if (depth > 0) await walk(depth - 1);
+    return node.value;
+}
+export function work(depth: number): Promise<number> { return walk(depth); }
+";
+    let report = inline_for("recursive-activation-suspends", source, Memory::NoGc);
+    for site in activation_sites(&report, source) {
+        assert!(matches!(site.home, Home::Heap(_)), "{site:?}");
+        assert!(
+            !matches!(&site.multiplicity, hir::memory::Multiplicity::One { witness } if witness.contains("no incoming object reaches")),
+            "{site:?}"
+        );
+    }
+}
+
 fn inline_prepared(
     name: &str,
     source: &str,
@@ -2818,7 +3121,7 @@ fn check_loop_instances(name: &str, body: &str, overlaps: bool) -> Report {
 
 #[test]
 fn loop_instances_die_before_the_next_allocation() {
-    check_loop_instances(
+    let report = check_loop_instances(
         "loop-local-instances",
         "
 function read(box: Box, n: number): number {
@@ -2838,6 +3141,8 @@ export function work(n: number): number {
 ",
         false,
     );
+    let charged: usize = report.stages.iter().map(|(_, work)| *work).sum();
+    assert_eq!(charged, report.work, "{:?}", report.stages);
 }
 
 #[test]

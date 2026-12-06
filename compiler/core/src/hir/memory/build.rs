@@ -2778,6 +2778,12 @@ struct Allocation {
     fallback: bool,
 }
 
+impl Allocation {
+    fn activation_key(&self) -> (usize, ValueId, Storage) {
+        (self.context, ValueId(self.id.value), self.id.storage)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
     MemoryReport,
@@ -2789,6 +2795,7 @@ type FixedArrayArguments<'a> = dyn Fn(&Func, &Callee, &[ValueId]) -> Vec<usize> 
 // Successful construction enumerates the same contexts from the call index
 // on each solve. Use their identities, not their printed names.
 type LoopProofs = BTreeMap<usize, BTreeSet<(ValueId, Storage)>>;
+type ActivationProofs = BTreeSet<(usize, ValueId, Storage)>;
 
 struct LifetimeInputs {
     fences: outcomes::Fences,
@@ -4427,7 +4434,7 @@ impl<'p> FunctionIndex<'p> {
 
 impl<'p> Builder<'p> {
     fn new(program: &'p Program, limits: Limits, purpose: Purpose) -> Self {
-        Self::with_loop_proofs(program, limits, purpose, LoopProofs::new(), 0)
+        Self::with_loop_proofs(program, limits, purpose, LoopProofs::new(), Vec::new())
     }
 
     fn with_loop_proofs(
@@ -4435,7 +4442,7 @@ impl<'p> Builder<'p> {
         limits: Limits,
         purpose: Purpose,
         loop_proofs: LoopProofs,
-        prior_work: usize,
+        mut stages: Vec<(String, usize)>,
     ) -> Self {
         let index = FunctionIndex::of(program);
         let calls = CallGraph::of(program, purpose);
@@ -4459,6 +4466,7 @@ impl<'p> Builder<'p> {
             input.saturating_mul(limits.edges_per_operation),
         );
         let index_work = calls.work.saturating_add(index.work);
+        let prior_work = stages.iter().map(|(_, work)| *work).sum::<usize>();
         graph.work = prior_work.saturating_add(index_work);
         graph.failure = index.failure;
         if graph.work > graph.work_limit {
@@ -4467,10 +4475,6 @@ impl<'p> Builder<'p> {
         graph.alias_limit = limits.aliases_per_value;
         let globals = program.globals.iter().map(|_| graph.node()).collect();
         let parameters = parameters(program, &mut graph, &index.cycles);
-        let mut stages = Vec::new();
-        if prior_work != 0 {
-            stages.push(("loop-instance-proof".to_owned(), prior_work));
-        }
         stages.push(("call-and-cfg-index".to_owned(), index_work));
         let mut build = Self {
             program,
@@ -5485,6 +5489,8 @@ impl<'p> Builder<'p> {
                 let raised = self.raised();
                 let payload = self.value(context, *payload);
                 self.graph.store(raised, Slot::Raised, payload);
+                // An ancestor may take the payload after this activation
+                // unwinds. The pending slot can carry it beyond any one caller.
                 self.roots
                     .push((payload, Exposure::Outside("pending exception".to_owned())));
                 self.contexts[context]
@@ -6713,7 +6719,12 @@ impl<'p> Builder<'p> {
     /// one arrival of its call, so the arrival's own repetition is not
     /// counted. A frontier outside the program counts every activation from
     /// the entry. Every repetition found is named, innermost first.
-    fn repetition(&self, allocation: &Allocation, bound: &Bound) -> Option<String> {
+    fn repetition(
+        &self,
+        allocation: &Allocation,
+        bound: &Bound,
+        activation_local: bool,
+    ) -> Option<String> {
         if allocation.backing {
             return Some("growth storage, reallocated as its owner grows".to_owned());
         }
@@ -6736,7 +6747,8 @@ impl<'p> Builder<'p> {
         let mut at = allocation.context;
         loop {
             let context = &self.contexts[at];
-            if context.repeats.own {
+            let local = activation_local && at == allocation.context && *bound == Bound::Frame(at);
+            if context.repeats.own && !local {
                 why.push(format!(
                     "{} is a recursive, reentrant or merged activation",
                     context.key
@@ -6975,18 +6987,23 @@ impl<'p> Builder<'p> {
     }
 
     fn finish(self, provider: Memory) -> Report {
-        let (build, inputs) = self.refine_loop_instances(provider);
-        build.report(provider, inputs)
+        let (build, inputs, activation) = self.refine_instances(provider);
+        build.report(provider, inputs, &activation)
     }
 
     /// Certify on the conservative graph. A narrower solve cannot justify
     /// removing an instance it never included in the first place.
-    fn refine_loop_instances(mut self, provider: Memory) -> (Self, LifetimeInputs) {
+    fn refine_instances(mut self, provider: Memory) -> (Self, LifetimeInputs, ActivationProofs) {
         let inputs = self.analyze_lifetimes();
+        let activation_start = self.graph.work;
+        let mut activation = self.prove_activation_instances(&inputs.lifetimes.bounds);
+        let activation_work = self.graph.work - activation_start;
+        self.stages
+            .push(("activation-instance-proof".to_owned(), activation_work));
         let start = self.graph.work;
         let mut proofs = self.prove_loop_instances(&inputs.lifetimes.bounds);
         if provider == Memory::ReferenceCounting
-            && !proofs.is_empty()
+            && (!proofs.is_empty() || !activation.is_empty())
             && self.graph.charge_many(
                 self.graph
                     .objects
@@ -6995,15 +7012,20 @@ impl<'p> Builder<'p> {
             )
         {
             // Buffered cycles can survive the last program read. Seal the
-            // proof with the collector's reach on the graph that still has
+            // proofs with the collector's reach on the graph that still has
             // both instances and all the original placement obligations.
-            let sites = self.site_obligations(&inputs.lifetimes.bounds, &inputs.intervals);
+            let sites = self.site_obligations(
+                &inputs.lifetimes.bounds,
+                &inputs.intervals,
+                &ActivationProofs::new(),
+            );
             let (held, _) = self.collector_roots(provider, &sites.reasons, &sites.objects);
             for (allocation, held) in self.allocations.iter().zip(held) {
-                if held.is_some()
-                    && let Some(sites) = proofs.get_mut(&allocation.context)
-                {
-                    sites.remove(&(ValueId(allocation.id.value), allocation.id.storage));
+                if held.is_some() {
+                    if let Some(sites) = proofs.get_mut(&allocation.context) {
+                        sites.remove(&(ValueId(allocation.id.value), allocation.id.storage));
+                    }
+                    activation.remove(&allocation.activation_key());
                 }
             }
             proofs.retain(|_, sites| !sites.is_empty());
@@ -7011,18 +7033,88 @@ impl<'p> Builder<'p> {
         if proofs.is_empty() || self.graph.failure.is_some() {
             self.stages
                 .push(("loop-instance-proof".to_owned(), self.graph.work - start));
-            return (self, inputs);
+            return (self, inputs, activation);
         }
 
         let (program, limits, purpose, prior_work) =
             (self.program, self.limits, self.purpose, self.graph.work);
         drop(inputs);
         drop(self);
+        // The entire conservative solve paid for refinement. Keep its
+        // activation walk visible without charging it again.
+        let prior_stages = vec![
+            ("activation-instance-proof".to_owned(), activation_work),
+            (
+                "loop-instance-proof".to_owned(),
+                prior_work - activation_work,
+            ),
+        ];
         let mut refined = solve(Self::with_loop_proofs(
-            program, limits, purpose, proofs, prior_work,
+            program,
+            limits,
+            purpose,
+            proofs,
+            prior_stages,
         ));
         let inputs = refined.analyze_lifetimes();
-        (refined, inputs)
+        (refined, inputs, activation)
+    }
+
+    fn prove_activation_instances(&mut self, bounds: &[Bound]) -> ActivationProofs {
+        let mut proofs = ActivationProofs::new();
+        if !self.graph.charge_many(self.allocations.len()) {
+            return proofs;
+        }
+        let mut candidates = BTreeMap::<_, Vec<_>>::new();
+        for (site, allocation) in self.allocations.iter().enumerate() {
+            let context = allocation.context;
+            let Some(older) = allocation.older else {
+                continue;
+            };
+            if self.contexts[context].repeats.own
+                && bounds[allocation.object] == Bound::Frame(context)
+                && bounds[older] == Bound::Frame(context)
+                && !self.graph.is_widened(allocation.object)
+                && !self.graph.is_widened(older)
+            {
+                candidates.entry(context).or_default().push(site);
+            }
+        }
+        for (at, sites) in candidates {
+            let context = &self.contexts[at];
+            let function = &self.program.funcs[context.function];
+            if !self.graph.charge_many(function.params.len()) {
+                break;
+            }
+            // A suspension can transfer ownership to a continuation. A
+            // generator step can suspend by returning to its walker.
+            if context.effects.suspension
+                || function.async_result.is_some()
+                || function.frame.is_some()
+                || function.params.iter().any(|param| {
+                    matches!(&param.ty, HirType::Managed(ManagedType::Object(ty))
+                        if (super::super::SYNTHETIC_FRAMES..super::super::SYNTHETIC_CLOSURES)
+                            .contains(&ty.0))
+                })
+            {
+                continue;
+            }
+            // Closures and methods take their environment and receiver in
+            // ABI slots alongside their ordinary parameters.
+            let incoming = self.parameters[context.function]
+                .iter()
+                .map(|(value, _)| context.values[value]);
+            let Some(held) = lifetime::sites_held_by_incoming(&mut self.graph, incoming, at) else {
+                break;
+            };
+            proofs.extend(
+                sites
+                    .into_iter()
+                    .filter(|site| !held.contains(site))
+                    .map(|site| self.allocations[site].activation_key()),
+            );
+        }
+        proofs
     }
 
     fn prove_loop_instances(&mut self, bounds: &[Bound]) -> LoopProofs {
@@ -7138,8 +7230,9 @@ impl<'p> Builder<'p> {
         allocation: &Allocation,
         frontier: &str,
         provider: Memory,
+        activation_local: bool,
     ) -> Multiplicity {
-        let cause = allocation.loop_nonoverlap.map_or_else(
+        let mut cause = allocation.loop_nonoverlap.map_or_else(
             || "acyclic placed producer".to_owned(),
             |block| {
                 let collector = if provider == Memory::ReferenceCounting {
@@ -7153,6 +7246,12 @@ impl<'p> Builder<'p> {
                 )
             },
         );
+        if activation_local {
+            cause.push_str(", no incoming object reaches an instance through a holding slot");
+            if provider == Memory::ReferenceCounting {
+                cause.push_str(" and no buffered collector root reaches the site");
+            }
+        }
         Multiplicity::One {
             witness: format!(
                 "{}:%{}: {cause}, one instance per activation of its frontier {frontier}",
@@ -7163,7 +7262,12 @@ impl<'p> Builder<'p> {
 
     /// The placement obligations that seed the collector's walk, shared by
     /// the conservative loop proof and the graph published in the report.
-    fn site_obligations(&self, bounds: &[Bound], intervals: &Intervals) -> SiteObligations {
+    fn site_obligations(
+        &self,
+        bounds: &[Bound],
+        intervals: &Intervals,
+        activation: &ActivationProofs,
+    ) -> SiteObligations {
         let mut reasons = vec![BTreeSet::new(); self.allocations.len()];
         let mut objects = vec![Vec::new(); self.allocations.len()];
         for (object, info) in self.graph.objects.iter().enumerate() {
@@ -7189,7 +7293,13 @@ impl<'p> Builder<'p> {
         let repetitions: Vec<_> = self
             .allocations
             .iter()
-            .map(|allocation| self.repetition(allocation, &bounds[allocation.object]))
+            .map(|allocation| {
+                self.repetition(
+                    allocation,
+                    &bounds[allocation.object],
+                    activation.contains(&allocation.activation_key()),
+                )
+            })
             .collect();
         for ((allocation, reasons), repetition) in
             self.allocations.iter().zip(&mut reasons).zip(&repetitions)
@@ -7218,7 +7328,12 @@ impl<'p> Builder<'p> {
         clippy::too_many_lines,
         reason = "one detachment of the solved graph into canonical diagnostic tables"
     )]
-    fn report(mut self, provider: Memory, inputs: LifetimeInputs) -> Report {
+    fn report(
+        mut self,
+        provider: Memory,
+        inputs: LifetimeInputs,
+        activation: &ActivationProofs,
+    ) -> Report {
         let LifetimeInputs {
             fences,
             outcomes,
@@ -7284,7 +7399,7 @@ impl<'p> Builder<'p> {
             reasons: mut site_reasons,
             repetitions,
             objects: site_objects,
-        } = self.site_obligations(&lifetimes.bounds, &intervals);
+        } = self.site_obligations(&lifetimes.bounds, &intervals, activation);
         let (held, root_work) = self.collector_roots(provider, &site_reasons, &site_objects);
         for (reasons, held) in site_reasons.iter_mut().zip(&held) {
             if held.is_some() {
@@ -7394,7 +7509,12 @@ impl<'p> Builder<'p> {
                         ),
                     }
                 } else {
-                    self.one_instance(allocation, &retention_frontier, provider)
+                    self.one_instance(
+                        allocation,
+                        &retention_frontier,
+                        provider,
+                        activation.contains(&allocation.activation_key()),
+                    )
                 },
                 retention_frontier,
                 bytes_held_to_frontier,

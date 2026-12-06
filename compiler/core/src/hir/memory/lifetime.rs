@@ -13,7 +13,7 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use super::Reason;
-use super::graph::{Graph, Node, Object, Slot};
+use super::graph::{Graph, Node, Object, ObjectInfo, Slot};
 use super::report::Proof;
 
 pub(super) struct Context<'a> {
@@ -95,43 +95,99 @@ pub(super) fn reaches_site(
     live: impl IntoIterator<Item = Node>,
     site: usize,
 ) -> Option<bool> {
-    let mut pending = Vec::new();
-    for node in live {
-        if !graph.charge_many(graph.values[node].objects.len().saturating_add(1)) {
-            return None;
+    walk_slots(graph, live, Seeds::Included, |info| info.site == Some(site))
+}
+
+/// Sites of this context held through at least one slot of an incoming
+/// object. A borrowed argument itself is harmless. It still counts if the
+/// walk encounters it again through a slot, including on a cycle.
+/// Candidates are singleton classes and graph slot owners are representatives.
+pub(super) fn sites_held_by_incoming(
+    graph: &mut Graph,
+    incoming: impl IntoIterator<Item = Node>,
+    context: usize,
+) -> Option<BTreeSet<usize>> {
+    let mut held = BTreeSet::new();
+    walk_slots(graph, incoming, Seeds::ThroughSlots, |info| {
+        if info.context == context
+            && let Some(site) = info.site
+        {
+            held.insert(site);
         }
-        pending.extend(graph.values[node].objects.iter().copied());
-    }
-    let mut visited = BTreeSet::new();
+        false
+    })?;
+    Some(held)
+}
+
+#[derive(Clone, Copy)]
+enum Seeds {
+    Included,
+    ThroughSlots,
+}
+
+/// Visit holding edges in the solved graph. The visitor can stop the walk
+/// early. Expansion is deduplicated separately from visiting, so a seed
+/// skipped at depth zero can still be visited through a slot.
+fn walk_slots(
+    graph: &mut Graph,
+    roots: impl IntoIterator<Item = Node>,
+    seeds: Seeds,
+    mut found: impl FnMut(&ObjectInfo) -> bool,
+) -> Option<bool> {
+    let mut expanded = BTreeSet::new();
+    let roots = objects_at(graph, roots)?;
+    let mut pending = match seeds {
+        Seeds::Included => roots,
+        Seeds::ThroughSlots => {
+            let mut children = Vec::new();
+            for object in roots {
+                if expanded.insert(object) {
+                    push_slots(graph, object, &mut children)?;
+                }
+            }
+            children
+        }
+    };
     while let Some(object) = pending.pop() {
         if !graph.charge() {
             return None;
         }
-        if graph.objects[object].site == Some(site) {
+        if found(&graph.objects[object]) {
             return Some(true);
         }
-        if !visited.insert(object) {
-            continue;
-        }
-        let start = graph.work;
-        let mut work = start;
-        for (_, node) in graph
-            .slots
-            .range((object, Slot::Field(String::new()))..(object + 1, Slot::Field(String::new())))
-        {
-            let aliases = &graph.values[*node].objects;
-            work = work.saturating_add(aliases.len().saturating_add(1));
-            if work > graph.work_limit {
-                graph.failure.get_or_insert(Reason::WorkBudget);
-                return None;
-            }
-            pending.extend(aliases.iter().copied());
-        }
-        if !graph.charge_many(work - start) {
-            return None;
+        if expanded.insert(object) {
+            push_slots(graph, object, &mut pending)?;
         }
     }
     Some(false)
+}
+
+fn objects_at(graph: &mut Graph, nodes: impl IntoIterator<Item = Node>) -> Option<Vec<Object>> {
+    let mut objects = Vec::new();
+    for node in nodes {
+        if !graph.charge_many(graph.values[node].objects.len().saturating_add(1)) {
+            return None;
+        }
+        objects.extend(graph.values[node].objects.iter().copied());
+    }
+    Some(objects)
+}
+
+fn push_slots(graph: &mut Graph, object: Object, pending: &mut Vec<Object>) -> Option<()> {
+    let mut work = 0usize;
+    for (_, node) in graph
+        .slots
+        .range((object, Slot::Field(String::new()))..(object + 1, Slot::Field(String::new())))
+    {
+        let aliases = &graph.values[*node].objects;
+        work = work.saturating_add(aliases.len().saturating_add(1));
+        if work > graph.work_limit.saturating_sub(graph.work) {
+            graph.failure.get_or_insert(Reason::WorkBudget);
+            return None;
+        }
+        pending.extend(aliases.iter().copied());
+    }
+    graph.charge_many(work).then_some(())
 }
 
 fn joined(old: &Bound, incoming: &Bound, contexts: &[Context<'_>]) -> Option<Bound> {
