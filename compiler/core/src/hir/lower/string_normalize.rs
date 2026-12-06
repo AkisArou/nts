@@ -7,8 +7,8 @@
 //! by the lowering, around a call that only answers which form it was.
 
 use super::{
-    BinOp, Branch, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, MethodsOf, NodeId,
-    OpKind, Origin, Terminator, ValueId,
+    BinOp, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, MethodsOf, NodeId, OpKind,
+    Origin, Terminator, ValueId,
 };
 
 /// The four names `normalize` accepts, by the runtime's form number.
@@ -84,21 +84,84 @@ impl FuncBuilder<'_> {
 
     /// The form's name as a string: `ToString(form)`, except that an
     /// `undefined` one is `"NFC"`.
+    ///
+    /// The absence is resolved first, by the form's type, whatever carries
+    /// it: a `symbol | undefined` throws only when it is a symbol, and a
+    /// `Form | undefined` calls `Form`'s `toString` only on a `Form`. An
+    /// erased form carries its absence in its tag and is decided there.
     fn normalization_form_name(
         &mut self,
         node: NodeId,
         form: ValueId,
     ) -> Result<ValueId, Diagnostic> {
+        if self.values[form.0 as usize].ty == HirType::Erased {
+            return self.erased_form_name(node, form);
+        }
         let text = HirType::Managed(ManagedType::String);
         let origin = self.origin(node);
-        let nfc = |this: &mut Self| {
+        let absent = self.absences_of(node).unwrap_or_default();
+        // `ToString` of the one absence a typed form can carry: `undefined`
+        // is NFC, and `null` is "null", which the check below refuses.
+        let spelling = match absent.as_slice() {
+            [] => return self.present_form_name(node, form),
+            [crate::hir::tags::UNDEFINED] => FORMS[0].0,
+            [crate::hir::tags::NULL] => "null",
+            _ => {
+                return Err(self.unsupported(
+                    node,
+                    "`normalize` with a form that may be `null` or `undefined`",
+                ));
+            }
+        };
+        let spelled = |this: &mut Self| {
             this.push(
-                OpKind::ConstString(FORMS[0].0.into()),
+                OpKind::ConstString(spelling.into()),
                 text.clone(),
                 origin.clone(),
             )
         };
+        // The type is that absence and nothing else, as a call to a function
+        // that returns `undefined` is: the value was evaluated, and is it.
+        if self.only_absences(node) {
+            return Ok(spelled(self));
+        }
+        let Some(condition) = self.absence_of(node, form) else {
+            return self.present_form_name(node, form);
+        };
+        let merge = self.new_block();
+        let name = self.push_block_param(merge, text.clone(), origin.clone());
+        let when_absent = self.new_block();
+        let when_present = self.new_block();
+        self.terminate(Terminator::Branch {
+            cond: condition,
+            then_target: when_absent,
+            then_args: Vec::new(),
+            else_target: when_present,
+            else_args: Vec::new(),
+        });
+        self.switch_to(when_absent);
+        let absent_name = spelled(self);
+        self.terminate(Terminator::Jump {
+            target: merge,
+            args: vec![absent_name],
+        });
+        self.switch_to(when_present);
+        let present_name = self.present_form_name(node, form)?;
+        if !self.is_terminated() {
+            self.terminate(Terminator::Jump {
+                target: merge,
+                args: vec![present_name],
+            });
+        }
+        self.switch_to(merge);
+        Ok(name)
+    }
+
+    /// `ToString` of a form known to be present: a string is its name, a
+    /// symbol throws, and anything else converts as `String(value)` does.
+    fn present_form_name(&mut self, node: NodeId, form: ValueId) -> Result<ValueId, Diagnostic> {
         match self.values[form.0 as usize].ty.clone() {
+            HirType::Managed(ManagedType::String) => Ok(form),
             HirType::Managed(ManagedType::Symbol) => {
                 // What follows the throw is unreachable; it names NFC only so
                 // the call has a form to be.
@@ -111,38 +174,12 @@ impl FuncBuilder<'_> {
                     });
                 }
                 self.switch_to(unreachable);
-                Ok(nfc(self))
+                Ok(self.push(
+                    OpKind::ConstString(FORMS[0].0.into()),
+                    HirType::Managed(ManagedType::String),
+                    self.origin(node),
+                ))
             }
-            // A string that may be `undefined` is NFC there; one that may be
-            // `null` is `"null"`, which `ToString` spells and the check refuses.
-            HirType::Managed(ManagedType::String)
-                if self
-                    .absences_of(node)
-                    .is_some_and(|absent| absent.contains(&crate::hir::tags::UNDEFINED)) =>
-            {
-                if self.only_absences(node) {
-                    return Ok(nfc(self));
-                }
-                let Some(present) = self.absences_of(node).filter(|absent| absent.len() == 1)
-                else {
-                    return Err(self.unsupported(
-                        node,
-                        "`normalize` with a form that may be `null` or `undefined`",
-                    ));
-                };
-                debug_assert_eq!(present, [crate::hir::tags::UNDEFINED]);
-                let Some(condition) = self.absence_of(node, form) else {
-                    return Ok(form);
-                };
-                let when_absent = nfc(self);
-                self.lower_branching_value(
-                    node,
-                    condition,
-                    Branch::Value(when_absent),
-                    Branch::Value(form),
-                )
-            }
-            HirType::Erased => self.erased_form_name(node, form),
             _ => self.as_string(node, form),
         }
     }
