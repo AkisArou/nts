@@ -429,7 +429,7 @@ impl FuncBuilder<'_> {
         }
         // A later assignment can materialize a field erased at class
         // definition. Without a presence proof the inherited slot is unsafe.
-        (!super::reassigned_anywhere(self, self.name_node(member)?)).then_some(false)
+        (!super::module_bindings::may_install_static_field(self, member)).then_some(false)
     }
 
     fn compatible_static_member(

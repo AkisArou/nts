@@ -18,11 +18,8 @@ pub(super) struct LoweringSnapshot<'a> {
     /// Every node carrying a symbol, in snapshot order. Shared by probes and
     /// body builders so evolving declarations read only their own mentions.
     mentions: OnceLock<FxHashMap<SymbolId, Vec<NodeId>>>,
-    /// Per symbol, its references that stand where a write lands. Built on
-    /// the first question, in one pass over the nodes, by the classifier the
-    /// asker supplies (`reassigned_anywhere`); every later question is a
-    /// lookup rather than another pass.
-    written: OnceLock<FxHashMap<SymbolId, Vec<NodeId>>>,
+    /// Binding writes and possible static field installations, indexed once.
+    written: OnceLock<super::module_bindings::WriteIndex>,
     /// Per symbol, the member names of the object types carrying it: what a
     /// generic dictionary's opaque nominal answers for its members
     /// (`dictionary_member_names`). Built in one pass over the types on the
@@ -67,11 +64,11 @@ impl<'a> LoweringSnapshot<'a> {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// The written references of every symbol, built once by `index`.
+    /// The program's write sites, built once by `index`.
     pub(super) fn written_references(
         &self,
-        index: impl FnOnce() -> FxHashMap<SymbolId, Vec<NodeId>>,
-    ) -> &FxHashMap<SymbolId, Vec<NodeId>> {
+        index: impl FnOnce() -> super::module_bindings::WriteIndex,
+    ) -> &super::module_bindings::WriteIndex {
         self.written.get_or_init(index)
     }
 

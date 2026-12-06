@@ -582,7 +582,7 @@ impl FuncBuilder<'_> {
     /// An emitted literal, possibly reached through immutable bindings. The
     /// checked singleton used for layout selection says nothing about whether
     /// evaluating its expression can run code or read an erased declaration.
-    fn proven_member_name(&self, mut at: NodeId) -> Option<String> {
+    pub(super) fn proven_member_name(&self, mut at: NodeId) -> Option<String> {
         let mut visited = rustc_hash::FxHashSet::default();
         loop {
             at = self.through_assertions(at);

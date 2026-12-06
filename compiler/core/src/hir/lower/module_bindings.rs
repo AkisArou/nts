@@ -1,5 +1,8 @@
 //! Collect module globals, lexical bindings, destructuring declarations, and static fields before bodies borrow the scope.
 
+use nts_semantic_schema::{DeclarationModifiers, PropertyKey};
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use super::{
     ClosureInfo, Diagnostic, FuncBuilder, Hierarchy, HirType, Layout, LazyModule, LoweringSnapshot,
     ModuleRoles, Naming, NodeId, NodeKind, SemanticSnapshot, SymbolId, TypeKind, add_lazy_modules,
@@ -183,30 +186,96 @@ pub(super) fn reassigned_anywhere(probe: &FuncBuilder, name_node: NodeId) -> boo
     let Some(symbol) = probe.node(name_node).symbol else {
         return true;
     };
-    let written = probe.snapshot.written_references(|| {
-        let mut written: rustc_hash::FxHashMap<SymbolId, Vec<NodeId>> =
-            rustc_hash::FxHashMap::default();
-        for id in
-            (0..probe.snapshot.nodes.len()).filter_map(|at| u32::try_from(at).ok().map(NodeId))
+    write_index(probe).reassigns(symbol, name_node)
+}
+
+#[derive(Default)]
+pub(super) struct WriteIndex {
+    bindings: FxHashMap<SymbolId, Vec<NodeId>>,
+    // Unknown receivers can include any class. Constructor types are
+    // structural, so neither their named class nor a checked member symbol
+    // bounds the set of constructors a write can actually reach.
+    installations: FxHashMap<Option<NodeId>, FxHashSet<Option<PropertyKey>>>,
+}
+
+impl WriteIndex {
+    fn reassigns(&self, symbol: SymbolId, declaration_name: NodeId) -> bool {
+        self.bindings
+            .get(&symbol)
+            .is_some_and(|references| references.iter().any(|id| *id != declaration_name))
+    }
+
+    fn exact_write_class(&self, probe: &FuncBuilder, receiver: NodeId) -> Option<NodeId> {
+        let receiver = probe.through_assertions(receiver);
+        if probe.kind_of(receiver) != Some(syntax::IDENTIFIER)
+            || probe.snapshot.ambient_values.contains_key(&receiver)
         {
-            let symbol = probe.node(id).symbol.or_else(|| {
-                let member = probe.member_reference(id)?;
-                probe
-                    .node(member.key)
-                    .symbol
-                    .filter(|&symbol| super::is_static_member_symbol(probe.snapshot, symbol))
-            });
-            if let Some(symbol) = symbol
-                && probe.writes_value_at(id)
-            {
-                written.entry(symbol).or_default().push(id);
+            return None;
+        }
+        let symbol = probe.node(receiver).symbol?;
+        let [class] = probe.snapshot.symbols[symbol.0 as usize]
+            .declarations
+            .as_slice()
+        else {
+            return None;
+        };
+        if probe.kind_of(*class) != Some(syntax::CLASS_DECLARATION)
+            || probe.node(*class).flags & syntax::NODE_FLAGS_AMBIENT != 0
+            || probe
+                .node(*class)
+                .modifiers
+                .contains(DeclarationModifiers::DECLARE)
+        {
+            return None;
+        }
+        (!self.reassigns(symbol, probe.name_node(*class)?)).then_some(*class)
+    }
+}
+
+fn write_index<'a>(probe: &'a FuncBuilder<'_>) -> &'a WriteIndex {
+    probe.snapshot.written_references(|| {
+        let mut index = WriteIndex::default();
+        let mut member_writes = Vec::new();
+        let has_erased_fields = probe.snapshot.nodes.iter().any(|node| {
+            node.modifiers
+                .contains(DeclarationModifiers::ERASED_STATIC_FIELD)
+        });
+        for (at, node) in (0..=u32::MAX).zip(&probe.snapshot.nodes) {
+            let id = NodeId(at);
+            let member = has_erased_fields
+                .then(|| probe.member_reference(id))
+                .flatten();
+            if (node.symbol.is_some() || member.is_some()) && probe.writes_value_at(id) {
+                if let Some(symbol) = node.symbol {
+                    index.bindings.entry(symbol).or_default().push(id);
+                }
+                member_writes.extend(member);
             }
         }
-        written
-    });
-    written
-        .get(&symbol)
-        .is_some_and(|references| references.iter().any(|id| *id != name_node))
+        for member in member_writes {
+            let class = index.exact_write_class(probe, member.receiver);
+            let key = if member.indexed {
+                probe.proven_member_name(member.key).map(PropertyKey::Name)
+            } else {
+                probe.property_key(member.key)
+            };
+            index.installations.entry(class).or_default().insert(key);
+        }
+        index
+    })
+}
+
+pub(super) fn may_install_static_field(probe: &FuncBuilder, member: NodeId) -> bool {
+    let (Some(class), Some(key)) = (probe.enclosing_class(member), probe.member_key(member)) else {
+        return true;
+    };
+    let installations = &write_index(probe).installations;
+    let key = Some(key);
+    [Some(class), None].into_iter().any(|receiver| {
+        installations
+            .get(&receiver)
+            .is_some_and(|keys| keys.contains(&key) || keys.contains(&None))
+    })
 }
 
 /// Declare a global holding a closure, with the initializer deferred to
