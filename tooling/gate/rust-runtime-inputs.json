@@ -14451,6 +14451,13 @@
       }
     },
     {
+      "source": "tooling/cli/src/providers.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "tooling/cli/src/swift.rs",
       "declarations": {
         "imports": [],

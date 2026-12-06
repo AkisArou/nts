@@ -144,3 +144,23 @@ fn unrelated_package_metadata_is_left_to_its_reader() {
         .is_err()
     );
 }
+
+/// A claim names the members it supplies as values apart from its members:
+/// taking a method is a separate promise from calling it.
+#[test]
+fn an_extracted_member_is_one_the_claim_lists() {
+    let manifest = parse_manifest(
+        "@nts/compiler",
+        r#"{"nts":{"provides":{"es:X":{"compiler":true,"members":["floor","round"],"extracted":["floor"]}}}}"#,
+    )
+    .unwrap();
+    let claim = &manifest.provides[&FeatureId::parse("es:X").unwrap()];
+    assert_eq!(claim.extracted.iter().collect::<Vec<_>>(), ["floor"]);
+    for entry in [
+        r#"{"compiler":true,"members":["floor"],"extracted":["round"]}"#,
+        r#"{"compiler":true,"extracted":["floor"]}"#,
+    ] {
+        let text = format!(r#"{{"nts":{{"provides":{{"es:X":{entry}}}}}}}"#);
+        assert!(parse_manifest("@nts/compiler", &text).is_err(), "{entry}");
+    }
+}

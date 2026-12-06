@@ -297,8 +297,10 @@ fn covers(choice: &Choice<'_>, demand: &Demand) -> bool {
             demand.uses.is_subset(uses) && (!demand.open_surface || uses.contains(&Use::Value))
         })
         && claim.members.as_ref().is_none_or(|members| {
+            // A claimed member covers its calls and reads; a method taken as
+            // a value only where the claim says so.
             demand.members.is_subset(members)
-                && demand.extracted_members.is_subset(members)
+                && demand.extracted_members.is_subset(&claim.extracted)
                 // An open surface needs a recorded complete surface; a claim's
                 // member list alone never proves nothing else is reached.
                 && (!demand.open_surface || proof.is_some_and(|proof| members == &proof.members))
@@ -316,7 +318,7 @@ fn outside_claim(claim: &Claim, proof: Option<&Coverage>, demand: &Demand) -> De
         outside.members = demand.members.difference(members).cloned().collect();
         outside.extracted_members = demand
             .extracted_members
-            .difference(members)
+            .difference(&claim.extracted)
             .cloned()
             .collect();
         outside.open_surface |=

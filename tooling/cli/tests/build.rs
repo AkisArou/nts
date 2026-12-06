@@ -6999,43 +6999,46 @@ fn a_bare_emission_resolves_its_loop_for_the_backend_and_os_it_emits_for() {
     }
 }
 
-/// `nts providers <project>` reports a failed reach walk on that target's
-/// row and exits non-zero, after listing everything else; the control, one
-/// call fewer, lists the DOM features it reaches and exits zero.
+/// `nts providers <project>` reports an unknown reach on that target's row
+/// and exits non-zero, after listing everything else. The trigger is a
+/// library whose entry the program does not include; the control, the same
+/// export at an included entry, lists what it reaches and exits zero.
 ///
-/// The trigger is #1431's: under `target.chromium()`, a library whose export
-/// calls `document.createElement` fails the reach pass's owner check. When
-/// #1431 is fixed this test's first arm lists `web:Document` instead, and
-/// changes with it.
+/// The guard is #1431's case: under `target.chromium()`, a library export
+/// calling `document.createElement` reaches `web:Document` through the DOM
+/// declared by the target, where the reach pass used to fail.
 #[test]
-fn a_failed_reach_walk_is_named_on_its_row_and_fails_the_listing() {
+fn an_unknown_reach_is_named_on_its_row_and_fails_the_listing() {
     if !available() {
         skip("node, clang and nm");
         return;
     }
-    let listing = |name: &str, body: &str| {
+    let listing = |name: &str, entry: &str, target: &str, body: &str| {
         let project = fixture(
             name,
-            "import { defineConfig, library, target } from \"@nts/config\";\nexport default defineConfig({\n  products: { app: library.staticNative({ entry: \"./src/main.ts\", targets: [target.chromium()] }) },\n});\n",
+            &format!(
+                "import {{ defineConfig, library, target }} from \"@nts/config\";\nexport default defineConfig({{\n  products: {{ app: library.staticNative({{ entry: \"{entry}\", targets: [target.{target}()] }}) }},\n}});\n"
+            ),
         );
-        std::fs::write(
-            project.join("src/main.ts"),
-            format!("export function main(): number {{ {body} }}\n"),
-        )
-        .expect("entry");
+        let source = format!("export function main(): number {{ {body} }}\n");
+        std::fs::write(project.join("src/main.ts"), &source).expect("entry");
+        std::fs::create_dir_all(project.join("lib")).expect("lib");
+        std::fs::write(project.join("lib/main.ts"), &source).expect("excluded entry");
         providers(&project, &[])
     };
     let (ok, stdout, stderr) = listing(
-        "providers-reach-fails",
-        "return document.createElement(\"button\").childElementCount;",
+        "providers-reach-unknown",
+        "./lib/main.ts",
+        "linux",
+        "return Math.floor(1.5);",
     );
-    assert!(!ok, "a failed reach walk exited zero:\n{stdout}{stderr}");
+    assert!(!ok, "an unknown reach exited zero:\n{stdout}{stderr}");
     assert!(
-        stdout.contains("profile chromium") && stdout.contains("host:loop"),
+        stdout.contains("profile native") && stdout.contains("host:loop"),
         "the target's other rows were not listed:\n{stdout}"
     );
     assert!(
-        stdout.contains("(reach)") && stdout.contains("the reach walk failed"),
+        stdout.contains("(reach)") && stdout.contains("is no source in this program"),
         "the failure is not on the target's row:\n{stdout}"
     );
     assert!(
@@ -7045,11 +7048,25 @@ fn a_failed_reach_walk_is_named_on_its_row_and_fails_the_listing() {
 
     let (ok, stdout, stderr) = listing(
         "providers-reach-control",
-        "return document.childElementCount;",
+        "./src/main.ts",
+        "linux",
+        "return Math.floor(1.5);",
     );
     assert!(ok, "{stdout}{stderr}");
     assert!(
-        stdout.contains("web:document") && !stdout.contains("(reach)"),
+        stdout.contains("es:Math") && !stdout.contains("(reach)"),
+        "{stdout}"
+    );
+
+    let (ok, stdout, stderr) = listing(
+        "providers-reach-dom",
+        "./src/main.ts",
+        "chromium",
+        "return document.createElement(\"button\").childElementCount;",
+    );
+    assert!(ok, "{stdout}{stderr}");
+    assert!(
+        stdout.contains("web:Document") && !stdout.contains("(reach)"),
         "{stdout}"
     );
 }
@@ -7341,6 +7358,40 @@ fn a_module_only_an_uncalled_import_reaches_is_not_listed() {
     );
 }
 
+/// A native static library publishing `src/main.ts`, for the listings of
+/// [`a_builtin_is_listed_for_the_members_the_program_takes`] and its kin.
+fn demand_fixture(name: &str) -> scratch::StdScratchDir {
+    fixture(
+        name,
+        "import { defineConfig, library, target } from \"@nts/config\";\n\
+         export default defineConfig({ products: {\n\
+           lib: library.staticNative({ entry: \"./src/main.ts\", targets: [target.linux()] }),\n\
+         } });\n",
+    )
+}
+
+/// The project's listing with `source` as its entry.
+fn listing_of(project: &Path, source: &str) -> String {
+    std::fs::write(project.join("src/main.ts"), source).expect("a builtin read");
+    let (ok, stdout, stderr) = providers(project, &[]);
+    assert!(ok, "{stdout}{stderr}");
+    stdout
+}
+
+/// A listing's row for `feature`, or nothing.
+fn row_of(listing: &str, feature: &str) -> String {
+    listing
+        .lines()
+        .find(|line| line.trim_start().starts_with(&format!("{feature} ")))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// An exported function with `body`, taking a number `n`.
+fn subject_returning(body: &str) -> String {
+    format!("export function subject(n: number): number {{\n  {body}\n}}\n")
+}
+
 /// A listed builtin is resolved for what the program takes of it: `Date.now`
 /// is a member the compiler's claim for `es:Date` leaves out, so no provider
 /// covers it; the control, a constructed date's `getTime`, is covered.
@@ -7350,36 +7401,24 @@ fn a_builtin_is_listed_for_the_members_the_program_takes() {
         skip("node, clang and nm");
         return;
     }
-    let project = fixture(
-        "providers-demand",
-        "import { defineConfig, library, target } from \"@nts/config\";\n\
-         export default defineConfig({ products: {\n\
-           lib: library.staticNative({ entry: \"./src/main.ts\", targets: [target.linux()] }),\n\
-         } });\n",
-    );
+    let project = demand_fixture("providers-demand");
     let listed = |feature: &str, read: &str| {
-        std::fs::write(
-            project.join("src/main.ts"),
-            format!("export function subject(): boolean {{\n  return {read} > 0;\n}}\n"),
+        row_of(
+            &listing_of(
+                &project,
+                &subject_returning(&format!("return {read} ? 1 : 0;")),
+            ),
+            feature,
         )
-        .expect("a builtin read");
-        let (ok, stdout, stderr) = providers(&project, &[]);
-        assert!(ok, "{stdout}{stderr}");
-        stdout
-            .lines()
-            .find(|line| line.trim_start().starts_with(&format!("{feature} ")))
-            .unwrap_or_default()
-            .to_owned()
     };
-    let date = |read: &str| listed("es:Date", read);
-    let now = date("Date.now()");
+    let now = listed("es:Date", "Date.now()");
     assert!(
         now.contains("unavailable")
             && now.contains("@nts/compiler")
             && now.contains("does not cover `now`"),
         "`Date.now` was listed as provided, or without the member: {now}"
     );
-    let constructed = date("new Date(1).getTime()");
+    let constructed = listed("es:Date", "new Date(1).getTime()");
     assert!(
         constructed.contains("@nts/compiler by"),
         "a constructed date's `getTime` was not provided: {constructed}"
@@ -7390,8 +7429,8 @@ fn a_builtin_is_listed_for_the_members_the_program_takes() {
         infinity.contains("@nts/compiler by"),
         "`Infinity` read as a value was not provided: {infinity}"
     );
-    // A well-known symbol naming a member is the compiler's key; read as a
-    // value, it is a member of `Symbol` the compiler does not supply.
+    // A well-known symbol naming a member is the compiler's key; read
+    // anywhere else, it is a member of `Symbol` the claim does not list.
     let keyed = listed(
         "es:Symbol",
         "[...new (class { *[Symbol.iterator](): Generator<number> { yield 1; } })()].length",
@@ -7402,9 +7441,65 @@ fn a_builtin_is_listed_for_the_members_the_program_takes() {
     );
     let read = listed("es:Symbol", "String(Symbol.iterator).length");
     assert!(
-        read.contains("does not cover `iterator` read as a value"),
+        read.contains("does not cover `iterator`"),
         "`Symbol.iterator` read as a value was listed as provided: {read}"
     );
+}
+
+/// A claimed method covers its calls, not the method taken as a value, and a
+/// data member's read is its ordinary use. The value wrappers lowering sees
+/// through change nothing.
+#[test]
+fn a_claimed_method_covers_its_calls_through_the_wrappers_lowering_sees_through() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = demand_fixture("providers-method-takes");
+    let math = |body: &str| row_of(&listing_of(&project, &subject_returning(body)), "es:Math");
+    let called = math("return Math.floor(n);");
+    assert!(
+        called.contains("@nts/compiler by"),
+        "`Math.floor(n)` was not provided: {called}"
+    );
+    let taken = math("const f = Math.floor;\n  return f(n);");
+    assert!(
+        taken.contains("unavailable") && taken.contains("does not cover `floor` read as a value"),
+        "`Math.floor` taken as a value was listed as provided: {taken}"
+    );
+    let constant = math("return Math.PI * n;");
+    assert!(
+        constant.contains("@nts/compiler by"),
+        "`Math.PI` was not provided: {constant}"
+    );
+    // The checked-in reduction whose prepared HIR refuses both namespaces'
+    // methods taken as values (lines 44 and 53).
+    let patched = listing_of(
+        &project,
+        include_str!("../../../tests/refusals/a-patched-builtin-namespace-member/src/main.ts"),
+    );
+    for (feature, member) in [("es:Math", "floor"), ("es:JSON", "stringify")] {
+        let line = row_of(&patched, feature);
+        assert!(
+            line.contains("unavailable")
+                && line.contains(&format!("does not cover `{member}` read as a value")),
+            "{feature}'s `{member}` taken as a value was listed as provided: {line}"
+        );
+    }
+    let plain = listing_of(&project, &subject_returning("return Math.floor(n);"));
+    for wrapped in [
+        "return (Math as Math).floor(n);",
+        "return (Math satisfies Math).floor(n);",
+        "return Math!.floor(n);",
+        "return (<Math>Math).floor(n);",
+        "return (Math.floor as (x: number) => number)(n);",
+    ] {
+        assert_eq!(
+            listing_of(&project, &subject_returning(wrapped)),
+            plain,
+            "{wrapped}"
+        );
+    }
 }
 
 /// The Demo library's header, for [`gir_library`].

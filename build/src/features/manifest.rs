@@ -85,6 +85,11 @@ pub struct Claim {
     pub kind: ProviderKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub members: Option<BTreeSet<String>>,
+    /// The claimed members the provider also supplies as values, taken
+    /// without a call (`const f = Math.floor`). A member list alone claims
+    /// its members' calls and reads, never a method taken as a value.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub extracted: BTreeSet<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uses: Option<BTreeSet<Use>>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
@@ -110,6 +115,8 @@ struct RawClaim {
     binding: Option<String>,
     #[serde(default, deserialize_with = "present")]
     members: Option<BTreeSet<String>>,
+    #[serde(default)]
+    extracted: BTreeSet<String>,
     #[serde(default, deserialize_with = "present")]
     uses: Option<BTreeSet<Use>>,
     #[serde(default)]
@@ -164,9 +171,18 @@ impl TryFrom<RawClaim> for Claim {
         }) {
             return Err("a claimed member must be nonempty and contain no whitespace".into());
         }
+        if !raw.extracted.is_empty()
+            && !raw
+                .members
+                .as_ref()
+                .is_some_and(|members| raw.extracted.is_subset(members))
+        {
+            return Err("an extracted member must be one of the claim's members".into());
+        }
         Ok(Self {
             kind,
             members: raw.members,
+            extracted: raw.extracted,
             uses: raw.uses,
             requires: raw.requires,
             backends: raw.backends,

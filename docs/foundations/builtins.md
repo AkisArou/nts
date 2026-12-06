@@ -101,7 +101,9 @@ A package that provides features declares them in one manifest:
 
 - **A source provider exports each name the lib declares,** and the export is
   checked against that declaration.
-- **`members` narrows a claim** to part of a global.
+- **`members` narrows a claim** to part of a global: their calls and reads.
+  A method taken as a value, `const f = Math.floor`, is claimed apart, by
+  listing it in `extracted` too.
 - **A feature has one identity:** a re-export names where the canonical copy
   lives. Decision 10 makes web-platform's `URLSearchParams`, `Blob` and `File`
   canonical; `runtime/node` re-exports them.
@@ -207,11 +209,14 @@ chooses for every feature, and why. `nts providers <project>` prints, per
 product and target (by OS, the architecture the target declares, if any,
 and backend), its profile, its loop, and each feature the product reaches
 from the roots `nts build` gives it, with the provider chosen for what the
-product takes of it: the uses (call, construct, value) and members it reaches.
-A provider whose manifest claim does not cover them does not provide the
-feature to that product, and the row names what the claim leaves out. A
-well-known symbol naming a member, `[Symbol.iterator]() {}`, is a key the
-compiler resolves, not a member taken from `Symbol`. Every product is rooted at the module evaluation
+product takes of it: the uses (call, construct, value) and members it
+reaches, and the methods among them it takes as values. A provider whose
+manifest claim does not cover them does not provide the feature to that
+product, and the row names what the claim leaves out. The value wrappers
+lowering sees through (parentheses, `as`, `!`, `satisfies`) change nothing:
+`(Math as Math).floor(n)` takes what `Math.floor(n)` does. A well-known
+symbol naming a member, `[Symbol.iterator]() {}`, is a key the compiler
+resolves, not a member taken from `Symbol`. Every product is rooted at the module evaluation
 that runs at startup, and a library or addon also at its entry's exports. A
 module only an `import()` reaches counts where a reached `import()` evaluates
 it; an `import()` whose options are rejected before the lookup evaluates

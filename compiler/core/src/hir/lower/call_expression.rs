@@ -10,11 +10,7 @@ use super::{
 impl FuncBuilder<'_> {
     /// Whether an expression's type is a signature -- so its value is a closure.
     pub(super) fn is_function_typed(&self, id: NodeId) -> bool {
-        self.snapshot
-            .node_types
-            .get(&id)
-            .and_then(|ty| self.snapshot.types.get(ty.0 as usize))
-            .is_some_and(|record| matches!(record.kind, TypeKind::Function(_)))
+        function_typed(self.snapshot, id)
     }
 
     /// What `typeof` answers for a value, where its representation fixes it.
@@ -1099,4 +1095,14 @@ impl FuncBuilder<'_> {
             suffix,
         )
     }
+}
+
+/// Whether the checker types `id` as a function: [`FuncBuilder::is_function_typed`]
+/// over the snapshot alone, for the questions asked before there is a builder.
+pub(crate) fn function_typed(snapshot: &nts_semantic_schema::SemanticSnapshot, id: NodeId) -> bool {
+    snapshot
+        .node_types
+        .get(&id)
+        .and_then(|ty| snapshot.types.get(ty.0 as usize))
+        .is_some_and(|record| matches!(record.kind, TypeKind::Function(_)))
 }

@@ -16,6 +16,7 @@ use self::assignments::{compound_operator, logical_assignment};
 use self::body_entries::lower_object_literal_members;
 use self::bound_functions::bound_functions;
 use self::branch_values::Connective;
+pub(crate) use self::call_expression::function_typed;
 use self::call_site::CallSite;
 pub(crate) use self::call_site::imports_dynamically;
 use self::capture_discovery::{

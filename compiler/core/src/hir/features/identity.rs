@@ -334,13 +334,26 @@ impl<'a> FeatureBindings<'a> {
             Check::Owner(library),
         ))
     }
+    /// A resolved global's library as [`global_binding`] reads it for that
+    /// meaning: a value's from its value declarations, a type's from its
+    /// symbol. A target's surface may declare a lib's interface in the
+    /// program's files (`target.chromium()`'s `HTMLButtonElement`) while its
+    /// value stays the library's; the value binding is still the library's.
+    fn library_of(&self, (symbol, meaning): (SymbolId, GlobalMeaning)) -> Option<&'a Library> {
+        let record = self.symbols.get(symbol.0 as usize)?;
+        match meaning {
+            GlobalMeaning::Value => record.value_library(),
+            GlobalMeaning::Type => record.library.as_ref(),
+        }
+    }
+
     fn check(&self, answer: Answer, check: Check<'a>) -> Answer {
         let answer = answer?;
         match (answer, check) {
             (answer, Check::Alias) => Ok(answer),
             (None, Check::Owner(_)) => Ok(None),
             (Some(identity), Check::Owner(library) | Check::Constructor(library))
-                if self.symbols[identity.0.0 as usize].library.as_ref() == Some(library) =>
+                if self.library_of(identity) == Some(library) =>
             {
                 Ok(Some(identity))
             }

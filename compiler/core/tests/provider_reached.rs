@@ -703,6 +703,38 @@ fn primitive_members_keep_their_checked_owner_and_source_decoys_do_not() {
     assert!(cyclic.validate().is_err());
 }
 
+/// A target's surface may declare a library interface in the program's files
+/// while the global value stays the library's (`target.chromium()` binds
+/// lib.dom's `HTMLButtonElement` to `nts:dom` so): the owner's symbol then has
+/// no library of its own, and its member still belongs to the library's
+/// global value, as `global_binding` reads it, rather than failing the walk.
+#[test]
+fn a_member_whose_owner_value_is_the_librarys_keeps_its_global() {
+    use nts_core::hir::features::{GlobalMeaning, feature_binding};
+    use nts_semantic_schema::PropertyKey;
+    let mut snapshot = owner_snapshot("owner-value-library");
+    let (at, record) = snapshot
+        .symbols
+        .iter()
+        .enumerate()
+        .find(|(_, symbol)| {
+            symbol.name == PropertyKey::Name("localeCompare".into())
+                && symbol.library == Some(Library::Es)
+        })
+        .unwrap();
+    let member = SymbolId(u32::try_from(at).unwrap());
+    let owner = record.owner.expect("actual member declaring owner").0 as usize;
+    snapshot.symbols[owner].library = None;
+    assert_eq!(snapshot.symbols[owner].value_library(), Some(&Library::Es));
+    let feature = feature_binding(&snapshot.symbols, member, GlobalMeaning::Value)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (feature.name(), feature.library()),
+        ("String", &Library::Es)
+    );
+}
+
 fn owner_snapshot(name: &str) -> SemanticSnapshot {
     Project::new(
         name,

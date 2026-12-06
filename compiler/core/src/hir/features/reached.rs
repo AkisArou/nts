@@ -63,8 +63,13 @@ impl ReachedFeature {
     ///   `new Date()`, [`Use::Construct`];
     /// - a member read off the global, `Date.now` or `Date["now"]`, is a
     ///   static member; one reached on a value the feature types,
-    ///   `d.getTime`, an instance member. Either read but not called is also
-    ///   an extracted member: a named method is not an extractable value;
+    ///   `d.getTime`, an instance member. A method read but not called,
+    ///   `const f = Math.floor`, is also an extracted member: a named method
+    ///   is not an extractable value. A data member's read, `Math.PI`, is its
+    ///   ordinary use;
+    /// - the value wrappers lowering sees through -- parentheses, `as`, `!`,
+    ///   `satisfies`, `<T>` ([`walk::through_value_wrappers`]) -- change none
+    ///   of these: `(Math as Math).floor(n)` is `Math.floor(n)`;
     /// - the global as a value of its own -- passed, stored, or read with a
     ///   key computed at run time -- is [`Use::Value`], and an open surface
     ///   when it is an object, since anything on it may then be reached
@@ -94,12 +99,12 @@ impl ReachedFeature {
         for &node in &runtime {
             if let Some((access, receiver, name)) = member_named_by(snapshot, node) {
                 // On the global itself, the global's own reference names it.
-                if !runtime.contains(&within_parentheses(snapshot, receiver)) {
-                    demand.member(format!("prototype.{name}"), called(snapshot, access));
+                if !runtime.contains(&within_value_wrappers(snapshot, receiver)) {
+                    demand.member(format!("prototype.{name}"), taken(snapshot, access));
                 }
                 continue;
             }
-            let (site, parent) = outside_parentheses(snapshot, node);
+            let (site, parent) = outside_value_wrappers(snapshot, node);
             let kind = walk::kind_of(snapshot, parent);
             let first = walk::children(snapshot, parent).first() == Some(&site);
             match kind {
@@ -116,7 +121,7 @@ impl ReachedFeature {
                         // `[Symbol.iterator]() {}`: a well-known symbol naming
                         // a member is a key the compiler resolves itself.
                         Some(_) if names_a_member_by_a_well_known_symbol(snapshot, parent) => {}
-                        Some(name) => demand.member(name.to_owned(), called(snapshot, parent)),
+                        Some(name) => demand.member(name.to_owned(), taken(snapshot, parent)),
                         None => demand.open_surface = true,
                     }
                 }
@@ -152,8 +157,8 @@ pub struct FeatureDemand {
 }
 
 impl FeatureDemand {
-    fn member(&mut self, name: String, called: bool) {
-        if !called {
+    fn member(&mut self, name: String, taken: bool) {
+        if taken {
             self.extracted_members.insert(name.clone());
         }
         self.members.insert(name);
@@ -204,7 +209,7 @@ fn key_of(snapshot: &SemanticSnapshot, access: NodeId) -> Option<&str> {
 /// Whether `access` is a computed member name, `[Symbol.iterator]`, that the
 /// checker types as one of the well-known symbols.
 fn names_a_member_by_a_well_known_symbol(snapshot: &SemanticSnapshot, access: NodeId) -> bool {
-    let (site, parent) = outside_parentheses(snapshot, access);
+    let (site, parent) = outside_value_wrappers(snapshot, access);
     walk::kind_of(snapshot, parent) == Some(syntax::COMPUTED_PROPERTY_NAME)
         && snapshot.node_types.get(&site).is_some_and(|ty| {
             snapshot
@@ -244,38 +249,42 @@ fn holds_a_primitive(snapshot: &SemanticSnapshot, node: NodeId) -> bool {
         })
 }
 
+/// Whether the member read at `access` is a method taken as a value: typed as
+/// a function, as lowering asks, and neither called nor constructed.
+fn taken(snapshot: &SemanticSnapshot, access: NodeId) -> bool {
+    crate::hir::lower::function_typed(snapshot, access) && !called(snapshot, access)
+}
+
 /// Whether `node` is called or constructed, rather than read as a value.
 fn called(snapshot: &SemanticSnapshot, node: NodeId) -> bool {
-    let (site, parent) = outside_parentheses(snapshot, node);
+    let (site, parent) = outside_value_wrappers(snapshot, node);
     matches!(
         walk::kind_of(snapshot, parent),
         Some(syntax::CALL_EXPRESSION | syntax::NEW_EXPRESSION)
     ) && walk::children(snapshot, parent).first() == Some(&site)
 }
 
-/// `node` and its nearest enclosing expression, through any parentheses
-/// around it.
-fn outside_parentheses(snapshot: &SemanticSnapshot, mut node: NodeId) -> (NodeId, NodeId) {
-    loop {
-        let Some(parent) = walk::parent(snapshot, node) else {
-            return (node, node);
-        };
-        if walk::kind_of(snapshot, parent) != Some(syntax::PARENTHESIZED_EXPRESSION) {
-            return (node, parent);
-        }
-        node = parent;
-    }
+/// The value inside `node`'s wrappers ([`walk::through_value_wrappers`]).
+fn within_value_wrappers(snapshot: &SemanticSnapshot, node: NodeId) -> NodeId {
+    walk::through_value_wrappers(snapshot, node).unwrap_or(node)
 }
 
-/// The expression inside any parentheses around `node`.
-fn within_parentheses(snapshot: &SemanticSnapshot, mut node: NodeId) -> NodeId {
-    while walk::kind_of(snapshot, node) == Some(syntax::PARENTHESIZED_EXPRESSION) {
-        match walk::children(snapshot, node).first() {
-            Some(inner) => node = *inner,
-            None => break,
+/// `node`'s outermost value wrapper and the expression that uses it: the
+/// parents that [`walk::through_value_wrappers`] sees through to `node`'s own
+/// value, then the first that it does not.
+fn outside_value_wrappers(snapshot: &SemanticSnapshot, node: NodeId) -> (NodeId, NodeId) {
+    let value = within_value_wrappers(snapshot, node);
+    let mut site = node;
+    for _ in 0..snapshot.nodes.len() {
+        let Some(parent) = walk::parent(snapshot, site) else {
+            break;
+        };
+        if within_value_wrappers(snapshot, parent) != value {
+            return (site, parent);
         }
+        site = parent;
     }
-    node
+    (site, site)
 }
 
 /// A supported availability expression and the target/profile's answer. An

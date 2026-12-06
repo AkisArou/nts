@@ -351,12 +351,31 @@ fn extraction_and_unproved_escape_require_their_own_coverage() {
     let proof = &mut f.record(a).coverage;
     proof.extracted_members.insert("alpha".into());
     proof.complete_surface = true;
+    // A claim listing `alpha` claims its calls, not `alpha` taken as a value;
+    // a claim with no member list claims the whole surface, takes included.
     assert!(f.resolve().is_ok());
-    f.candidates[a].claim.members = Some(BTreeSet::from(["beta".into()]));
-    assert!(
-        f.rejected("web:A")
-            .iter()
-            .any(|reason| matches!(reason, RejectionReason::ManifestRestriction { .. }))
+    f.candidates[a].claim.members = Some(BTreeSet::from(["alpha".into()]));
+    assert_eq!(
+        f.rejected("web:A"),
+        vec![RejectionReason::ManifestRestriction {
+            outside: Demand {
+                extracted_members: BTreeSet::from(["alpha".into()]),
+                ..Demand::default()
+            }
+        }]
+    );
+    f.candidates[a].claim.extracted = BTreeSet::from(["alpha".into()]);
+    assert!(f.resolve().is_ok());
+    // An open surface needs the claim's members to be the recorded surface.
+    f.candidates[a].claim.members = Some(BTreeSet::from(["alpha".into(), "beta".into()]));
+    assert_eq!(
+        f.rejected("web:A"),
+        vec![RejectionReason::ManifestRestriction {
+            outside: Demand {
+                open_surface: true,
+                ..Demand::default()
+            }
+        }]
     );
 }
 
