@@ -6983,18 +6983,7 @@ fn a_failed_reach_walk_is_named_on_its_row_and_fails_the_listing() {
             format!("export function main(): number {{ {body} }}\n"),
         )
         .expect("entry");
-        let output = output_of(
-            Command::new(env!("CARGO_BIN_EXE_nts"))
-                .arg("providers")
-                .arg(project.join("tsconfig.json"))
-                .arg("--no-acquire"),
-        )
-        .expect("running nts providers");
-        (
-            output.status.success(),
-            String::from_utf8_lossy(&output.stdout).into_owned(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        )
+        providers(&project, &[])
     };
     let (ok, stdout, stderr) = listing(
         "providers-reach-fails",
@@ -7010,7 +6999,7 @@ fn a_failed_reach_walk_is_named_on_its_row_and_fails_the_listing() {
         "the failure is not on the target's row:\n{stdout}"
     );
     assert!(
-        stderr.contains("the reach walk failed for `app`"),
+        stderr.contains("what these reach is unknown: `app` on chromium"),
         "the exit does not name the product:\n{stderr}"
     );
 
@@ -7023,6 +7012,129 @@ fn a_failed_reach_walk_is_named_on_its_row_and_fails_the_listing() {
         stdout.contains("web:document") && !stdout.contains("(reach)"),
         "{stdout}"
     );
+}
+
+/// `nts providers <project> [args]`: whether it succeeded, stdout, stderr.
+fn providers(project: &Path, args: &[&str]) -> (bool, String, String) {
+    let output = output_of(
+        Command::new(env!("CARGO_BIN_EXE_nts"))
+            .arg("providers")
+            .arg(project.join("tsconfig.json"))
+            .arg("--no-acquire")
+            .args(args),
+    )
+    .expect("running nts providers");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// A listing generates the bindings a build would, and says so on stderr:
+/// its stdout is the listing, and `--json`'s must parse.
+#[test]
+fn a_listing_that_generates_a_binding_keeps_its_json_clean() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = native_fixture("providers-binding");
+    assert!(
+        !project.join("types/c-digest.d.ts").exists(),
+        "a stale binding"
+    );
+    let (ok, stdout, stderr) = providers(&project, &["--json"]);
+    assert!(ok, "{stdout}{stderr}");
+    assert!(
+        stderr.contains("bound c:digest"),
+        "the listing did not say it generated a binding:\n{stderr}"
+    );
+    let listing: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("stdout is not the listing's JSON ({error}):\n{stdout}"));
+    assert_eq!(listing["project"][0]["product"], "probe", "{stdout}");
+}
+
+/// A product's roots are what `nts build` gives it: an executable is the
+/// program its tsconfig names, whatever its config entry; a library whose
+/// entry the program does not contain fails on its own rows, and the other
+/// products still list. The profile filter applies before any product is
+/// read, and targets that differ only in architecture say which they are.
+#[test]
+fn each_product_lists_from_its_own_roots_and_fails_alone() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = fixture(
+        "providers-own-roots",
+        "import { defineConfig, app, library, target } from \"@nts/config\";\n\
+         export default defineConfig({ products: {\n\
+           outside: app.linux({ entry: \"./private/main.ts\", backend: \"c\" }),\n\
+           unread: library.staticNative({ entry: \"./private/main.ts\", targets: [target.linux()] }),\n\
+           windows: app({ kind: \"executable\", entry: \"./src/main.ts\", targets: [\n\
+             target.windows({ arch: \"x86_64\", backend: \"c\" }),\n\
+             target.windows({ arch: \"aarch64\", backend: \"c\" }),\n\
+           ] }),\n\
+         } });\n",
+    );
+    std::fs::write(
+        project.join("src/main.ts"),
+        format!("{ENTRY}console.log(label);\n"),
+    )
+    .expect("a program that logs at module evaluation");
+    std::fs::create_dir_all(project.join("private")).expect("private");
+    std::fs::write(
+        project.join("private/main.ts"),
+        "export function hidden(): string { return \"x\".repeat(2); }\n",
+    )
+    .expect("an entry outside the program");
+
+    let (ok, stdout, stderr) = providers(&project, &[]);
+    assert!(!ok, "an unreadable entry exited zero:\n{stdout}{stderr}");
+    assert!(
+        stdout.contains("product `outside`") && stdout.contains("product `windows`"),
+        "the other products were not listed:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("its entry `./private/main.ts` is no source in this program"),
+        "the library's failure is not on its row:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("`unread` on linux") && !stderr.contains("`outside`"),
+        "the exit does not name the one failed product:\n{stderr}"
+    );
+
+    let (ok, stdout, stderr) = providers(&project, &["--product", "outside", "--json"]);
+    assert!(ok, "{stdout}{stderr}");
+    let listing: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    let features = listing["project"][0]["features"].to_string();
+    assert!(
+        features.contains("web:console")
+            && !features.contains("repeat")
+            && !features.contains("(reach)"),
+        "an executable is not rooted at its program:\n{stdout}"
+    );
+
+    let (ok, stdout, stderr) = providers(&project, &["--profile", "gtk"]);
+    assert!(
+        ok && stdout.is_empty(),
+        "the filter read products outside it:\n{stdout}{stderr}"
+    );
+
+    let (ok, stdout, stderr) = providers(
+        &project,
+        &["--product", "windows", "--profile", "windows", "--json"],
+    );
+    assert!(ok, "{stdout}{stderr}");
+    let listing: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    let arches: Vec<&str> = listing["project"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| row["arch"].as_str().expect("an arch"))
+        .collect();
+    assert_eq!(arches, ["x86_64", "aarch64"], "{stdout}");
 }
 
 /// The Demo library's header, for [`gir_library`].

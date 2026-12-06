@@ -203,11 +203,15 @@ build does not run the reach walk before something consumes it.
 
 `nts providers` prints each provider in the catalogue and what each profile
 chooses for every feature, and why. `nts providers <project>` prints, per
-product and target, its profile, its loop, and each feature the product
-reaches from the roots it publishes (module evaluation of its entry, and a
-library's or addon's exports) with the provider chosen. A target whose
-reach walk fails says why on its row, the rest still lists, and the command
-exits non-zero. `--json` prints either as JSON. Sizes (`--sizes`) come with the first source providers.
+product and target (by OS, architecture and backend), its profile, its loop,
+and each feature the product reaches from the roots `nts build` gives it,
+with the provider chosen. An executable is the program its tsconfig names,
+rooted at module evaluation; a library or addon is its entry, rooted at the
+entry's evaluation and exports. A product whose entry the program does not
+contain, or whose reach walk fails, says why on its rows, the rest still
+lists, and the command exits non-zero. `--profile <id>` filters the products
+before any is read. `--json` prints either as JSON, and the notices of
+bindings generated on the way go to stderr. Sizes (`--sizes`) come with the first source providers.
 
 ### Diagnostics
 

@@ -158,8 +158,7 @@ pub(crate) fn command(rest: &[String]) -> Result<()> {
             .collect();
         if !failed.is_empty() {
             bail!(
-                "the reach walk failed for {}: what those products reach is unknown (their \
-                 `{REACH_ROW}` rows say why)",
+                "what these reach is unknown: {} (their `{REACH_ROW}` rows say why)",
                 failed.join(", ")
             );
         }
@@ -251,8 +250,13 @@ impl Listing {
                 for target in targets {
                     writeln!(
                         out,
-                        "product `{}`, target {} ({}, {}): profile {}",
-                        target.product, target.target, target.os, target.backend, target.profile
+                        "product `{}`, target {} ({}, {}, {}): profile {}",
+                        target.product,
+                        target.target,
+                        target.os,
+                        target.arch,
+                        target.backend,
+                        target.profile
                     )?;
                     for feature in &target.features {
                         writeln!(out, "  {:<24} {}", feature.feature, feature.answer)?;
@@ -350,11 +354,14 @@ struct ProductTarget {
     product: String,
     target: String,
     os: String,
+    /// What tells a config's targets of one OS apart.
+    arch: String,
     backend: String,
     profile: String,
     features: Vec<FeatureAnswer>,
-    /// Why the reach walk failed, when it did: the features above are then
-    /// only the loop's.
+    /// Why what the product reaches is unknown, when it is: its entry could
+    /// not be inspected, or the reach walk failed. The features above are
+    /// then only the loop's.
     reach_error: Option<String>,
 }
 
@@ -368,7 +375,8 @@ struct FeatureAnswer {
 
 /// For each product and target (under `only`'s profile, when given): its
 /// profile, its loop, and what the program reaches from the roots the
-/// product publishes.
+/// product publishes. A product whose roots cannot be read is said on its own
+/// rows; the others still list.
 fn project(
     builtins: &Builtins,
     tsconfig: &Utf8Path,
@@ -382,15 +390,19 @@ fn project(
         )
     })?;
     let resolved = nts_build::config::resolve(&config)?;
-    let products = crate::chosen_products(&resolved)?;
+    let products = Selected::under(&resolved, only)?;
+    if products.is_empty() {
+        return Ok(Vec::new());
+    }
     let ids: Vec<String> = products
         .iter()
-        .flat_map(|(_, product)| product.targets.iter().map(|target| target.id.clone()))
+        .flat_map(|selected| selected.targets.iter().map(|target| target.id.clone()))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    // As `nts build` does: generated bindings before the program is checked.
-    let config_roots = crate::generate_bindings(tsconfig, &ids)?;
+    // As `nts build` does: generated bindings before the program is checked,
+    // announced on stderr, since stdout is the listing.
+    let config_roots = crate::generate_bindings(tsconfig, &ids, &mut std::io::stderr())?;
     let mut source = crate::frontend_for(tsconfig)?;
     let snapshot = crate::capture_project(&mut source, tsconfig)?;
     drop(source);
@@ -409,40 +421,34 @@ fn project(
     );
     let directory = tsconfig.parent().unwrap_or_else(|| Utf8Path::new("."));
     let mut listed = Vec::new();
-    for (name, product) in products {
-        let (symbols, nodes) = published_roots(&snapshot, &directory.join(&product.entry), product)
-            .with_context(|| format!("product `{name}`"))?;
-        for target in &product.targets {
-            if only.is_some_and(|id| id != target.profile) {
-                continue;
-            }
+    for selected in products {
+        let roots = published_roots(&snapshot, &entry_files, directory, selected.product);
+        for target in selected.targets {
             let profile = builtins
                 .profile(&target.profile)
                 .map_err(|error| anyhow!("target {}: {error}", target.id))?;
             let resolved_target = builtins
                 .target(&Platform::from(target), profile)
                 .map_err(|error| anyhow!("target {}: {error}", target.id))?;
+            let context = ReachContext {
+                revision,
+                profile: builtins
+                    .reach_identity(profile)
+                    .map_err(|error| anyhow!("profile {}: {error}", profile.id))?,
+            };
             let mut features = Vec::new();
             if matches!(target.backend.as_str(), "c" | "llvm") {
                 let needs =
                     crate::dependencies_for(&config_roots, target)?.with_packages(&packages)?;
                 features.push(loop_answer(builtins, &resolved_target, profile, &needs));
             }
-            let reached = reached_features(
-                &snapshot,
-                symbols.iter().copied(),
-                nodes.iter().copied(),
-                ReachContext {
-                    revision,
-                    profile: builtins
-                        .reach_identity(profile)
-                        .map_err(|error| anyhow!("profile {}: {error}", profile.id))?,
-                },
-                |_| None,
-            );
-            // The reach walk's own failure is this target's answer, said on
-            // its row: the other products and targets still list, and the
+            // What the product reaches, or why that is unknown, said on its
+            // own row: the other products and targets still list, and the
             // command then fails.
+            let reached = roots.clone().and_then(|(symbols, nodes)| {
+                reached_features(&snapshot, symbols, nodes, context, |_| None)
+                    .map_err(|error| format!("the reach walk failed: {error:?}"))
+            });
             let reach_error = match reached {
                 Ok(reached) => {
                     features.extend(reached_answers(
@@ -453,19 +459,22 @@ fn project(
                     ));
                     None
                 }
-                Err(error) => {
-                    let why = format!("{error:?}");
+                Err(why) => {
                     features.push(FeatureAnswer {
                         feature: REACH_ROW.to_owned(),
-                        answer: format!("the reach walk failed: {why}"),
+                        answer: why.clone(),
                     });
                     Some(why)
                 }
             };
             listed.push(ProductTarget {
-                product: name.to_owned(),
+                product: selected.name.to_owned(),
                 target: target.id.clone(),
                 os: target.os.clone(),
+                arch: target
+                    .arch
+                    .clone()
+                    .unwrap_or_else(|| crate::host_arch().to_owned()),
                 backend: target.backend.clone(),
                 profile: profile.id.clone(),
                 features,
@@ -476,15 +485,60 @@ fn project(
     Ok(listed)
 }
 
-/// The roots a product publishes, as `nts build` roots it: module evaluation
-/// of its entry for every product, and the entry's exports for a library or
-/// addon, whose host calls them.
+/// A product and its targets under the listing's profile.
+struct Selected<'a> {
+    name: &'a str,
+    product: &'a nts_build::config::Product,
+    targets: Vec<&'a nts_build::config::Target>,
+}
+
+impl<'a> Selected<'a> {
+    /// The chosen products with a target under `only`, filtered before any
+    /// product is read: one with no such target is not read at all.
+    fn under(resolved: &'a nts_build::config::Resolved, only: Option<&str>) -> Result<Vec<Self>> {
+        Ok(crate::chosen_products(resolved)?
+            .into_iter()
+            .filter_map(|(name, product)| {
+                let targets: Vec<_> = product
+                    .targets
+                    .iter()
+                    .filter(|target| only.is_none_or(|id| id == target.profile))
+                    .collect();
+                (!targets.is_empty()).then_some(Self {
+                    name,
+                    product,
+                    targets,
+                })
+            })
+            .collect())
+    }
+}
+
+/// The roots a product publishes, as `nts build` roots it: an executable is
+/// the program its tsconfig names, rooted at module evaluation; a library or
+/// addon is its entry, rooted at the entry's module evaluation and exports.
+/// An entry the program does not contain is that product's failure, as it is
+/// the build's.
 fn published_roots(
     snapshot: &SemanticSnapshot,
-    entry: &Utf8Path,
+    entry_files: &[String],
+    directory: &Utf8Path,
     product: &nts_build::config::Product,
-) -> Result<(Vec<SymbolId>, Vec<NodeId>)> {
-    let uris = nts_frontend_ts::entry_uris_for(std::slice::from_ref(&entry.to_owned()), snapshot);
+) -> std::result::Result<(Vec<SymbolId>, Vec<NodeId>), String> {
+    let library = crate::Shape::of(&product.kind) != crate::Shape::Executable;
+    let uris = if library {
+        let entry = directory.join(&product.entry);
+        let uris = nts_frontend_ts::entry_uris_for(std::slice::from_ref(&entry), snapshot);
+        if uris.is_empty() {
+            return Err(format!(
+                "its entry `{}` is no source in this program, so what it publishes is unknown",
+                product.entry
+            ));
+        }
+        uris
+    } else {
+        entry_files.to_vec()
+    };
     let modules: Vec<_> = snapshot
         .modules
         .iter()
@@ -495,13 +549,9 @@ fn published_roots(
                 .is_some_and(|source| uris.contains(&source.uri))
         })
         .collect();
-    if modules.is_empty() {
-        bail!("its entry `{entry}` is no source in this program");
-    }
-    let exported = crate::Shape::of(&product.kind) != crate::Shape::Executable;
     let symbols = modules
         .iter()
-        .filter(|_| exported)
+        .filter(|_| library)
         .flat_map(|module| module.exports.iter().map(|(_, symbol)| *symbol))
         .collect();
     let nodes = modules.iter().map(|module| module.root).collect();

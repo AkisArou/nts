@@ -4385,7 +4385,7 @@ fn build(rest: &[String]) -> Result<()> {
         // the same rule as everywhere else rather than an exception to it.
         let ids: Vec<String> = resolved.targets.clone().unwrap_or_default();
         if resolved.native.iter().any(|entry| entry.header.is_some()) && !ids.is_empty() {
-            generate_bindings(&tsconfig, &ids)?;
+            generate_bindings(&tsconfig, &ids, &mut std::io::stdout())?;
             println!("{config_path} declares no products; bound what its sources import");
             return Ok(());
         }
@@ -4491,7 +4491,11 @@ fn build(rest: &[String]) -> Result<()> {
             // whole class of project. A correctness refusal that runs only
             // sometimes is worth less than what the gate costs.
             //
-            let config_roots = generate_bindings(&tsconfig, std::slice::from_ref(&target.id))?;
+            let config_roots = generate_bindings(
+                &tsconfig,
+                std::slice::from_ref(&target.id),
+                &mut std::io::stdout(),
+            )?;
             let mut native = native_sources(&config_roots, target)?;
             // **At configuration time, naming the package**, which is the whole
             // point of a package declaring what it supports: the alternative is
@@ -4694,7 +4698,13 @@ fn imported_names(file: &Utf8Path, module: &str) -> Result<(Vec<String>, Vec<Str
 /// `c:notifications` exists under exactly one. Refusing per target reported "0
 /// native roots with a header for android-29" for a module only `linux.ts`
 /// imports, which is a true sentence about the wrong question.
-fn generate_bindings(tsconfig: &Utf8Path, targets: &[String]) -> Result<Vec<Utf8PathBuf>> {
+/// Each binding it writes is announced on `progress`: a build's own output,
+/// and a listing's diagnostic stream, whose stdout is the listing.
+fn generate_bindings(
+    tsconfig: &Utf8Path,
+    targets: &[String],
+    progress: &mut dyn std::io::Write,
+) -> Result<Vec<Utf8PathBuf>> {
     let mut source = frontend_for(tsconfig)?;
     // Errors are the point of this snapshot, so they are not reported here.
     let snapshot = capture_project(&mut source, tsconfig)?;
@@ -4753,14 +4763,20 @@ fn generate_bindings(tsconfig: &Utf8Path, targets: &[String]) -> Result<Vec<Utf8
         {
             continue;
         }
-        bind_one(&module, &file, targets, project)?;
+        bind_one(&module, &file, targets, project, progress)?;
     }
     Ok(roots)
 }
 
 /// Generate one binding: the module a file imports, from the header its package
 /// names.
-fn bind_one(module: &str, file: &Utf8Path, targets: &[String], into: &Utf8Path) -> Result<()> {
+fn bind_one(
+    module: &str,
+    file: &Utf8Path,
+    targets: &[String],
+    into: &Utf8Path,
+    progress: &mut dyn std::io::Write,
+) -> Result<()> {
     {
         // **`c:types` and `@nts/scalars` are the compiler's, and no header
         // declares them.** They hold the memory vocabulary (`Ptr`, `Struct`)
@@ -4878,10 +4894,12 @@ fn bind_one(module: &str, file: &Utf8Path, targets: &[String], into: &Utf8Path) 
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-        println!(
+        writeln!(
+            progress,
             "  bound {module} from {} into {out}",
             entry.header.as_deref().unwrap_or_default()
-        );
+        )
+        .context("announcing a generated binding")?;
     }
     Ok(())
 }
