@@ -122,9 +122,20 @@ pub fn expected(forms: usize, cases: usize) -> String {
 /// under hundreds of marks, kept (marks nothing composes with, already in
 /// canonical order, after a starter that decomposes and recomposes) and
 /// changed (a composition first or last, marks out of order), alone and
-/// between other segments.
+/// between other segments. And segments a kept answer must sort: é over
+/// overlays and an acute decomposes with its acute first, so the run is put
+/// back in order before it composes to the input again, on either side of
+/// the length where a runtime's sort leaves its stack scratch.
 fn long_segments() -> Vec<Vec<u16>> {
     let mut strings = Vec::new();
+    for count in [31usize, 32, 33, 62, 63, 64, 65, 100, 150, 190, 200, 300] {
+        strings.push(
+            std::iter::once(0xE9)
+                .chain(std::iter::repeat_n(0x0334, count))
+                .chain(std::iter::once(0x0301))
+                .collect(),
+        );
+    }
     for count in [200usize, 254, 255, 256, 300, 600] {
         let mark = |unit: u16| std::iter::repeat_n(unit, count);
         // Kept: `q` composes with no mark.

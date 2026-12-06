@@ -302,6 +302,9 @@ static inline uint32_t nts_norm_class(uint32_t c) {
  * decided against the input instead (`nts_norm_kept`). `here` is
  * where the code point being decomposed starts in the input, and `mark` the
  * output's length then. */
+/* The output's stack buffer, in units. */
+#define NTS_NORM_STACK 256u
+
 typedef struct NtsNormOut {
   uint16_t *units;
   uint16_t *stack;
@@ -367,10 +370,13 @@ __attribute__((noinline)) static void nts_norm_sort_run(NtsNormOut *out) {
   out->unsorted = 0;
   const size_t start = out->run;
   const size_t end = out->length;
-  /* Room for the entries and, for a long run, a second copy. */
-  uint32_t stack[128];
+  /* Room for the entries and, for a long run, a second copy. A run is
+   * never longer than the output, and a pending output never outgrows its
+   * stack buffer (`NTS_NORM_PENDING_LIMIT`), so only an output already made
+   * real sorts on the heap: an input the form keeps allocates nothing. */
+  uint32_t stack[2u * NTS_NORM_STACK];
   uint32_t *entries = stack;
-  if (end - start > 64u) {
+  if (end - start > NTS_NORM_STACK) {
     entries = nts_storage_alloc((end - start) * 2u * sizeof(uint32_t));
     if (!entries) {
       nts_norm_out_of_memory();
@@ -683,7 +689,6 @@ static int nts_norm_closes(const NtsString *s, uint32_t at, int form) {
  * asserted here; the longest compatibility one, U+FDFA's, is 18), so the
  * stack buffer never grows while nothing has differed, and the probe's
  * allocation count would say so if it did. */
-#define NTS_NORM_STACK 256u
 #define NTS_NORM_PENDING_LIMIT (NTS_NORM_STACK - 64u)
 _Static_assert(__nts_NORM_LENGTH_MASK < 64u,
                "a canonical decomposition past the pending headroom");
