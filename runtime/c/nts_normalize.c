@@ -160,11 +160,43 @@ static inline int nts_norm_check(uint32_t c, int form) {
 }
 
 /* The index of the first unit that may change, or `length`. */
+/* Every form's floor is above ASCII, so an ASCII byte is a starter every
+ * form keeps and the quick check skips ASCII 16 bytes at a time. */
+_Static_assert(__nts_NORM_MIN_NFD >= 0x80u && __nts_NORM_MIN_NFC >= 0x80u &&
+                   __nts_NORM_MIN_NFKC >= 0x80u && __nts_NORM_MIN_NFKD >= 0x80u,
+               "a normalization floor below 0x80");
+
+static inline int nts_norm_ascii16(const unsigned char *bytes) {
+  uint64_t low;
+  uint64_t high;
+  memcpy(&low, bytes, sizeof low);
+  memcpy(&high, bytes + 8, sizeof high);
+  return ((low | high) & UINT64_C(0x8080808080808080)) == 0;
+}
+
+/* The length of the ASCII prefix, or at least where it ends to within 16
+ * bytes; the final block overlaps the one before rather than reading past
+ * the string. */
+static inline uint32_t nts_norm_ascii_prefix(const unsigned char *bytes,
+                                             uint32_t length) {
+  uint32_t at = 0;
+  while (at + 16u <= length) {
+    if (!nts_norm_ascii16(bytes + at)) {
+      return at;
+    }
+    at += 16u;
+  }
+  if (at < length && length >= 16u && nts_norm_ascii16(bytes + length - 16u)) {
+    return length;
+  }
+  return at;
+}
+
 static inline uint32_t nts_norm_span8(const unsigned char *bytes,
                                       uint32_t length, int form) {
   const uint32_t floor = nts_norm_floor(form);
   int previous = 0;
-  for (uint32_t at = 0; at < length; at++) {
+  for (uint32_t at = nts_norm_ascii_prefix(bytes, length); at < length; at++) {
     const uint32_t c = bytes[at];
     if (c < floor) {
       previous = 0;
@@ -296,7 +328,8 @@ static void nts_norm_grow(NtsNormOut *out, size_t more) {
   out->capacity = next;
 }
 
-static inline void nts_norm_write(NtsNormOut *out, uint32_t c) {
+__attribute__((always_inline)) static inline void
+nts_norm_write(NtsNormOut *out, uint32_t c) {
   if (out->length + 2u > out->capacity) {
     nts_norm_grow(out, 2u);
   }
@@ -378,7 +411,8 @@ __attribute__((noinline)) static void nts_norm_sort_run(NtsNormOut *out) {
   }
 }
 
-static inline void nts_norm_close_run(NtsNormOut *out) {
+__attribute__((always_inline)) static inline void
+nts_norm_close_run(NtsNormOut *out) {
   if (out->unsorted) {
     nts_norm_sort_run(out);
   }
@@ -478,7 +512,8 @@ __attribute__((noinline)) static void nts_norm_compose(NtsNormOut *out) {
 }
 
 /* A starter is about to begin a new segment: finish the one before it. */
-static inline void nts_norm_open_segment(NtsNormOut *out) {
+__attribute__((always_inline)) static inline void
+nts_norm_open_segment(NtsNormOut *out) {
   nts_norm_close_run(out);
   if (out->length - out->segment > 1u) {
     nts_norm_compose(out);
@@ -487,7 +522,8 @@ static inline void nts_norm_open_segment(NtsNormOut *out) {
 }
 
 /* Write a starter (class 0) and start a new run after it. */
-static inline void nts_norm_starter(NtsNormOut *out, uint32_t c) {
+__attribute__((always_inline)) static inline void
+nts_norm_starter(NtsNormOut *out, uint32_t c) {
   nts_norm_close_run(out);
   nts_norm_write(out, c);
   out->run = out->length;
@@ -495,8 +531,8 @@ static inline void nts_norm_starter(NtsNormOut *out, uint32_t c) {
 }
 
 /* Write one fully decomposed code point whose canonical value is `v`. */
-static inline void nts_norm_emit(NtsNormOut *out, uint32_t c, uint16_t v,
-                                 int form) {
+__attribute__((always_inline)) static inline void
+nts_norm_emit(NtsNormOut *out, uint32_t c, uint16_t v, int form) {
   if (v >= __nts_NORM_MARK && (v & 0xFFu) != 0) {
     const uint32_t class = v & 0xFFu;
     if (class < out->last_class) {
