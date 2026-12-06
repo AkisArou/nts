@@ -10,10 +10,10 @@
 //! The runtime's own roots are not a bound: what the cycle collector may walk
 //! is decided once homes are known (`roots`), and only obligates.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use super::Reason;
-use super::graph::{Graph, Object, Slot};
+use super::graph::{Graph, Node, Object, Slot};
 use super::report::Proof;
 
 pub(super) struct Context<'a> {
@@ -85,6 +85,53 @@ pub(super) struct Result {
     pub witnesses: Vec<usize>,
     pub proofs: Vec<Proof>,
     pub steps: Vec<Step>,
+}
+
+/// Whether any live name, including a container's contents, may reach either
+/// instance of the site. The candidate instances must be singleton classes.
+/// A failed walk supplies no absence proof.
+pub(super) fn reaches_site(
+    graph: &mut Graph,
+    live: impl IntoIterator<Item = Node>,
+    site: usize,
+) -> Option<bool> {
+    let mut pending = Vec::new();
+    for node in live {
+        if !graph.charge_many(graph.values[node].objects.len().saturating_add(1)) {
+            return None;
+        }
+        pending.extend(graph.values[node].objects.iter().copied());
+    }
+    let mut visited = BTreeSet::new();
+    while let Some(object) = pending.pop() {
+        if !graph.charge() {
+            return None;
+        }
+        if graph.objects[object].site == Some(site) {
+            return Some(true);
+        }
+        if !visited.insert(object) {
+            continue;
+        }
+        let start = graph.work;
+        let mut work = start;
+        for (_, node) in graph
+            .slots
+            .range((object, Slot::Field(String::new()))..(object + 1, Slot::Field(String::new())))
+        {
+            let aliases = &graph.values[*node].objects;
+            work = work.saturating_add(aliases.len().saturating_add(1));
+            if work > graph.work_limit {
+                graph.failure.get_or_insert(Reason::WorkBudget);
+                return None;
+            }
+            pending.extend(aliases.iter().copied());
+        }
+        if !graph.charge_many(work - start) {
+            return None;
+        }
+    }
+    Some(false)
 }
 
 fn joined(old: &Bound, incoming: &Bound, contexts: &[Context<'_>]) -> Option<Bound> {

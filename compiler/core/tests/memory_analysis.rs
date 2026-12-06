@@ -2758,6 +2758,195 @@ fn made_at<'r>(report: &'r Report, source: &str, marker: &str) -> Vec<&'r hir::m
     sites
 }
 
+const LOOP_BOX: &str = "
+class Box {
+  value: number;
+  constructor(value: number) { this.value = value; }
+}
+";
+
+fn check_loop_instances(name: &str, body: &str, overlaps: bool) -> Report {
+    let source = format!("{LOOP_BOX}{body}");
+    let report = inline_for(name, &source, Memory::NoGc);
+    for site in made_at(&report, &source, "const made = new Box") {
+        use hir::memory::Multiplicity;
+        let producer = report
+            .values
+            .iter()
+            .find(|value| value.context == site.context && value.value == site.id.value)
+            .expect("the site has a producer");
+        let recent = format!("{}:%{}:Object:recent", site.context, site.id.value);
+        let older = format!("{}:%{}:Object:older", site.context, site.id.value);
+        assert!(producer.aliases.contains(&recent), "{producer:?}");
+        if overlaps {
+            assert!(matches!(site.home, Home::Heap(_)), "{site:?}");
+            assert!(
+                site.obligations.contains(&Reason::RepeatedInstances),
+                "{site:?}"
+            );
+            assert!(producer.aliases.contains(&older), "{producer:?}");
+            let Multiplicity::Unbounded { witness } = &site.multiplicity else {
+                panic!("{site:?}");
+            };
+            assert!(witness.contains("older instance retained"), "{witness}");
+        } else {
+            assert_eq!(site.home, Home::Frame, "{site:?}");
+            assert!(
+                !site.obligations.contains(&Reason::RepeatedInstances),
+                "{site:?}"
+            );
+            assert_eq!(producer.aliases, [recent], "{producer:?}");
+            let Multiplicity::One { witness } = &site.multiplicity else {
+                panic!("{site:?}");
+            };
+            assert!(
+                witness.starts_with(&format!("{}:%{}:", site.context, site.id.value)),
+                "{witness}"
+            );
+            assert!(
+                witness.contains("live-before values at the producer in bb"),
+                "{witness}"
+            );
+            assert!(
+                witness.contains("reach no older instance through points-to or slots"),
+                "{witness}"
+            );
+        }
+    }
+    report
+}
+
+#[test]
+fn loop_instances_die_before_the_next_allocation() {
+    check_loop_instances(
+        "loop-local-instances",
+        "
+function read(box: Box, n: number): number {
+  let total = 0;
+  for (let j = 0; j < n; j++) total += box.value + (j & 1);
+  return total;
+}
+
+export function work(n: number): number {
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const made = new Box(i);
+    total += read(made, 2 + (n & 1));
+  }
+  return total;
+}
+",
+        false,
+    );
+}
+
+#[test]
+fn loop_instances_survive_in_a_carried_accumulator() {
+    check_loop_instances(
+        "loop-carried-instances",
+        "
+export function work(n: number): number {
+  let last: Box | null = null;
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const made = new Box(i);
+    if (last !== null) total += last.value;
+    last = made;
+  }
+  return total;
+}
+",
+        true,
+    );
+}
+
+#[test]
+fn loop_instances_survive_through_a_live_containers_slot() {
+    check_loop_instances(
+        "loop-slot-instances",
+        "
+export function work(n: number): number {
+  const keeper: { last: Box | null } = { last: null };
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const made = new Box(i);
+    const last = keeper.last;
+    if (last !== null) total += last.value;
+    keeper.last = made;
+  }
+  return total;
+}
+",
+        true,
+    );
+}
+
+#[test]
+fn loop_instances_survive_on_the_raise_edge() {
+    let body = "
+function risky(i: number): void {
+  if ((i & 1) !== 0) throw i;
+}
+
+export function work(n: number): number {
+  let last: Box | null = null;
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    try {
+      const made = new Box(i);
+      risky(i);
+      last = made;
+    } catch (e) {
+      if (last !== null) total += last.value;
+    }
+  }
+  return total;
+}
+";
+    let report = check_loop_instances("loop-raised-instances", body, true);
+    for site in made_at(
+        &report,
+        &format!("{LOOP_BOX}{body}"),
+        "const made = new Box",
+    ) {
+        let outcome = report
+            .outcomes
+            .iter()
+            .find(|outcome| {
+                outcome.context == site.context
+                    && outcome.reason == "unsealed body outcome: risky@raises"
+            })
+            .expect("the raising call's exceptional continuation");
+        assert!(outcome.raised_target.is_some(), "{outcome:?}");
+        assert!(!outcome.live.contains(&site.id.value), "{outcome:?}");
+        let older = format!("{}:%{}:Object:older", site.context, site.id.value);
+        assert!(
+            report.values.iter().any(|value| {
+                value.context == site.context
+                    && outcome.live.contains(&value.value)
+                    && value.aliases.contains(&older)
+            }),
+            "an older instance is live on the raise edge: {outcome:?}"
+        );
+    }
+
+    // A local throw has the same exceptional read without an outcome fence
+    // of its own. The cyclic proof must still see the carried instance.
+    let local = body.replace("risky(i);", "if ((i & 1) !== 0) throw i;");
+    let report = check_loop_instances("loop-local-throw", &local, true);
+    for site in made_at(
+        &report,
+        &format!("{LOOP_BOX}{local}"),
+        "const made = new Box",
+    ) {
+        assert_eq!(
+            site.retention_frontier,
+            format!("frame {}", site.context),
+            "{site:?}"
+        );
+    }
+}
+
 fn held(site: &hir::memory::Site) -> bool {
     let obligated = site.obligations.contains(&Reason::RuntimeRootContract);
     assert_eq!(obligated, site.collector_root.is_some(), "{site:?}");
@@ -2853,12 +3042,15 @@ class Node {
 
 export function work(seed: number): number {
   const row = /*row*/new Row(seed);
+  let previous: Node | null = null;
   let total = 0;
   for (let i = 0; i < 3; i++) {
     const node = /*node*/new Node();
     node.rows = [row];
     node.next = node;
     total = total + node.rows[0].n;
+    if (previous !== null) total = total + previous.rows[0].n;
+    previous = node;
   }
   return total + row.n;
 }
@@ -2867,8 +3059,10 @@ export function work(seed: number): number {
 /// The wrong accept the collector walk exists for: a frame candidate stored
 /// in an acyclic array, which a buffered heap object holds. The array is
 /// never buffered on its own, but trial deletion walks through it from the
-/// node, so the row is held through the node. The control differs only in
-/// the node's descriptor: without its `next` field it is acyclic, never a
+/// node, so the row is held through the node. Reading `previous` after the
+/// allocation keeps an older node live and makes the node a heap site.
+/// The control differs only in the node's descriptor: without its `next`
+/// field it is acyclic, never a
 /// candidate, and the row stays in the frame. Under `NoGc` neither is held.
 #[test]
 fn a_buffered_root_holds_what_it_reaches_through_an_acyclic_array() {

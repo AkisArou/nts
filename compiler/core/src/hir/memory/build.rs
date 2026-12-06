@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use super::super::contents::{CollectionSlot, Tags, Unknown, ValueFact};
 use super::super::{
     BinOp, BlockId, Callee, Func, HirType, ManagedType, Memory, OpKind, Program, Terminator, UnOp,
-    ValueId, cfg, facts, own, reachable, regions, runtime, tables, verify,
+    ValueId, cfg, facts, liveness, own, reachable, regions, runtime, tables, verify,
 };
 use super::graph::{Graph, Instance, Node, OUTSIDE, Object, ObjectInfo, Slot, Watch};
 use super::lifetime::{self, Bound, Exposure};
@@ -812,10 +812,9 @@ mod tests {
         assert_eq!(scanner.reached.edge, super::super::Edge::Scope);
     }
 
-    /// A loop inside the frontier repeats instances within one activation, and
-    /// the witness names the cyclic block.
+    /// The allocation is dead on the back edge within the same frame.
     #[test]
-    fn a_loop_inside_the_frontier_keeps_repeated_instances() {
+    fn a_loop_inside_the_frontier_can_prove_one_instance() {
         let (object, layout) = boxed(HirType::NUMBER);
         let root = function("root#init".to_owned(), vec![call("parse")]);
         let mut parse = looping(
@@ -841,12 +840,12 @@ mod tests {
         );
         assert!(report.failure.is_none(), "{:?}", report.failure);
         let made = site(&report, "parse");
-        assert_eq!(made.home, Home::Heap(Reason::RepeatedInstances));
-        let Multiplicity::Unbounded { witness } = &made.multiplicity else {
+        assert_eq!(made.home, Home::Frame);
+        let Multiplicity::One { witness } = &made.multiplicity else {
             panic!("{:?}", made.multiplicity)
         };
         assert!(
-            witness.contains("producing block bb1 is cyclic"),
+            witness.contains("live-before values at the producer in bb1 reach no older instance"),
             "{witness}"
         );
     }
@@ -2767,10 +2766,13 @@ struct Allocation {
     id: SiteId,
     context: usize,
     object: Object,
+    older: Option<Object>,
     repeated: bool,
     /// The producing block when it lies on a cycle of its own function (or
     /// its CFG is unknown): one activation can run it more than once.
     cyclic_block: Option<BlockId>,
+    /// A cyclic producer proved to have no live older instance at this op.
+    loop_nonoverlap: Option<BlockId>,
     /// Growth storage, reallocated as its owner grows.
     backing: bool,
     fallback: bool,
@@ -2783,6 +2785,24 @@ enum Purpose {
 }
 
 type FixedArrayArguments<'a> = dyn Fn(&Func, &Callee, &[ValueId]) -> Vec<usize> + 'a;
+
+// Successful construction enumerates the same contexts from the call index
+// on each solve. Use their identities, not their printed names.
+type LoopProofs = BTreeMap<usize, BTreeSet<(ValueId, Storage)>>;
+
+struct LifetimeInputs {
+    fences: outcomes::Fences,
+    outcomes: Vec<Outcome>,
+    frontiers: Vec<Frontier>,
+    intervals: Intervals,
+    lifetimes: lifetime::Result,
+}
+
+struct SiteObligations {
+    reasons: Vec<BTreeSet<Reason>>,
+    repetitions: Vec<Option<String>>,
+    objects: Vec<Vec<Object>>,
+}
 
 struct Builder<'p> {
     program: &'p Program,
@@ -2812,6 +2832,7 @@ struct Builder<'p> {
     foreign_counts: Option<bool>,
     parameters: Vec<Vec<(ValueId, u32)>>,
     allocations: Vec<Allocation>,
+    loop_proofs: LoopProofs,
     roots: Vec<(Node, Exposure)>,
     outside_results: BTreeMap<Node, &'p HirType>,
     outside_inputs: BTreeMap<Node, (Object, Option<&'p HirType>)>,
@@ -2837,13 +2858,7 @@ struct Builder<'p> {
 }
 
 pub(super) fn analyze(program: &Program, provider: Memory, limits: Limits) -> Report {
-    let mut build = solved(program, limits, Purpose::MemoryReport);
-    let start = build.graph.work;
-    build.effects();
-    build
-        .stages
-        .push(("effects".to_owned(), build.graph.work - start));
-    build.finish(provider)
+    solved(program, limits, Purpose::MemoryReport).finish(provider)
 }
 
 fn solved(program: &Program, limits: Limits, purpose: Purpose) -> Builder<'_> {
@@ -2853,6 +2868,10 @@ fn solved(program: &Program, limits: Limits, purpose: Purpose) -> Builder<'_> {
 fn solve(mut build: Builder<'_>) -> Builder<'_> {
     let program = build.program;
     let purpose = build.purpose;
+    let indexed_work = build
+        .stages
+        .iter()
+        .fold(0usize, |total, (_, work)| total.saturating_add(*work));
     if purpose == Purpose::MemoryReport {
         build.graph.preserve_lifetime_scopes();
     }
@@ -2912,10 +2931,9 @@ fn solve(mut build: Builder<'_>) -> Builder<'_> {
         let context = build.context(unseen, None, None);
         build.seed_parameters(context);
     }
-    build.stages.push((
-        "construction".to_owned(),
-        build.graph.work - build.stages[0].1,
-    ));
+    build
+        .stages
+        .push(("construction".to_owned(), build.graph.work - indexed_work));
     let start = build.graph.work;
     build.graph.solve();
     build
@@ -4409,6 +4427,16 @@ impl<'p> FunctionIndex<'p> {
 
 impl<'p> Builder<'p> {
     fn new(program: &'p Program, limits: Limits, purpose: Purpose) -> Self {
+        Self::with_loop_proofs(program, limits, purpose, LoopProofs::new(), 0)
+    }
+
+    fn with_loop_proofs(
+        program: &'p Program,
+        limits: Limits,
+        purpose: Purpose,
+        loop_proofs: LoopProofs,
+        prior_work: usize,
+    ) -> Self {
         let index = FunctionIndex::of(program);
         let calls = CallGraph::of(program, purpose);
         let operations = program
@@ -4430,7 +4458,8 @@ impl<'p> Builder<'p> {
             input.saturating_mul(limits.work_per_operation),
             input.saturating_mul(limits.edges_per_operation),
         );
-        graph.work = calls.work.saturating_add(index.work);
+        let index_work = calls.work.saturating_add(index.work);
+        graph.work = prior_work.saturating_add(index_work);
         graph.failure = index.failure;
         if graph.work > graph.work_limit {
             graph.failure.get_or_insert(Reason::WorkBudget);
@@ -4438,6 +4467,11 @@ impl<'p> Builder<'p> {
         graph.alias_limit = limits.aliases_per_value;
         let globals = program.globals.iter().map(|_| graph.node()).collect();
         let parameters = parameters(program, &mut graph, &index.cycles);
+        let mut stages = Vec::new();
+        if prior_work != 0 {
+            stages.push(("loop-instance-proof".to_owned(), prior_work));
+        }
+        stages.push(("call-and-cfg-index".to_owned(), index_work));
         let mut build = Self {
             program,
             limits,
@@ -4466,6 +4500,7 @@ impl<'p> Builder<'p> {
             foreign_counts: None,
             parameters,
             allocations: Vec::new(),
+            loop_proofs,
             roots: Vec::new(),
             outside_results: BTreeMap::new(),
             outside_inputs: BTreeMap::new(),
@@ -4473,10 +4508,7 @@ impl<'p> Builder<'p> {
             outside_entries: BTreeSet::new(),
             calls: Vec::new(),
             operations,
-            stages: vec![(
-                "call-and-cfg-index".to_owned(),
-                calls.work.saturating_add(index.work),
-            )],
+            stages,
             cycles: index.cycles,
             value_blocks: index.value_blocks,
             summaries: Vec::new(),
@@ -4703,7 +4735,18 @@ impl<'p> Builder<'p> {
             },
             value,
         );
-        if repeated {
+        // An allocation outside a block walk has no acyclic witness.
+        let cyclic_block = match self.block {
+            Some((_, false)) => None,
+            Some((block, true)) => Some(block),
+            None => Some(BlockId(u32::MAX)),
+        };
+        let loop_nonoverlap = cyclic_block.filter(|_| {
+            self.loop_proofs
+                .get(&context)
+                .is_some_and(|sites| sites.contains(&(id, storage)))
+        });
+        let older = (repeated && loop_nonoverlap.is_none()).then(|| {
             let older_value = self.graph.node();
             let older = self.graph.object(
                 ObjectInfo {
@@ -4716,16 +4759,10 @@ impl<'p> Builder<'p> {
                 older_value,
             );
             self.graph.join_instances(object, older);
-            // Until a CFG memory-version proof distinguishes executions, a
-            // repeated SSA producer conservatively denotes either instance.
+            // Until non-overlap is proved, uses can name either instance.
             self.graph.copy(older_value, value);
-        }
-        // An allocation outside a block walk has no acyclic witness.
-        let cyclic_block = match self.block {
-            Some((_, false)) => None,
-            Some((block, true)) => Some(block),
-            None => Some(BlockId(u32::MAX)),
-        };
+            older
+        });
         self.allocations.push(Allocation {
             id: SiteId {
                 function: function.name.clone(),
@@ -4734,8 +4771,10 @@ impl<'p> Builder<'p> {
             },
             context,
             object,
+            older,
             repeated,
             cyclic_block,
+            loop_nonoverlap,
             backing: false,
             fallback: self.contexts[context].fallback,
         });
@@ -5888,8 +5927,10 @@ impl<'p> Builder<'p> {
             },
             context,
             object,
+            older: None,
             repeated: true,
             cyclic_block: None,
+            loop_nonoverlap: None,
             backing: true,
             fallback: self.contexts[context].fallback,
         });
@@ -6678,7 +6719,9 @@ impl<'p> Builder<'p> {
         }
         let here = &self.contexts[allocation.context];
         let mut why = Vec::new();
-        if let Some(block) = allocation.cyclic_block {
+        if let Some(block) = allocation.cyclic_block
+            && allocation.loop_nonoverlap.is_none()
+        {
             why.push(format!(
                 "producing block bb{} is cyclic (or its CFG is unknown) in {}",
                 block.0, here.key
@@ -6844,11 +6887,11 @@ impl<'p> Builder<'p> {
         roots::obligate(&self.graph, provider, &candidates)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one detachment of the solved graph into canonical diagnostic tables"
-    )]
-    fn finish(mut self, provider: Memory) -> Report {
+    fn analyze_lifetimes(&mut self) -> LifetimeInputs {
+        let start = self.graph.work;
+        self.effects();
+        self.stages
+            .push(("effects".to_owned(), self.graph.work - start));
         let outcome_start = self.graph.work;
         let fences = self
             .outcome_index
@@ -6912,18 +6955,277 @@ impl<'p> Builder<'p> {
             .collect();
         // A value stored into the universal outside object is held by
         // storage the program cannot see (`Graph::escapes`).
-        let mut roots = self.roots.clone();
-        roots.extend(self.graph.escapes.iter().map(|node| {
+        self.roots.extend(self.graph.escapes.iter().map(|node| {
             (
                 *node,
                 Exposure::Outside("stored into storage outside the program".to_owned()),
             )
         }));
-        self.roots = roots;
-        let mut lifetimes = lifetime::analyze(&mut self.graph, &hierarchy, &self.roots);
+        let lifetimes = lifetime::analyze(&mut self.graph, &hierarchy, &self.roots);
         self.stages
             .push(("exposure".to_owned(), self.graph.work - exposure_start));
-        let mut frontiers = self.held_past_their_interval(frontiers, &lifetimes, &chains);
+        let frontiers = self.held_past_their_interval(frontiers, &lifetimes, &chains);
+        LifetimeInputs {
+            fences,
+            outcomes,
+            frontiers,
+            intervals,
+            lifetimes,
+        }
+    }
+
+    fn finish(self, provider: Memory) -> Report {
+        let (build, inputs) = self.refine_loop_instances(provider);
+        build.report(provider, inputs)
+    }
+
+    /// Certify on the conservative graph. A narrower solve cannot justify
+    /// removing an instance it never included in the first place.
+    fn refine_loop_instances(mut self, provider: Memory) -> (Self, LifetimeInputs) {
+        let inputs = self.analyze_lifetimes();
+        let start = self.graph.work;
+        let mut proofs = self.prove_loop_instances(&inputs.lifetimes.bounds);
+        if provider == Memory::ReferenceCounting
+            && !proofs.is_empty()
+            && self.graph.charge_many(
+                self.graph
+                    .objects
+                    .len()
+                    .saturating_add(self.allocations.len()),
+            )
+        {
+            // Buffered cycles can survive the last program read. Seal the
+            // proof with the collector's reach on the graph that still has
+            // both instances and all the original placement obligations.
+            let sites = self.site_obligations(&inputs.lifetimes.bounds, &inputs.intervals);
+            let (held, _) = self.collector_roots(provider, &sites.reasons, &sites.objects);
+            for (allocation, held) in self.allocations.iter().zip(held) {
+                if held.is_some()
+                    && let Some(sites) = proofs.get_mut(&allocation.context)
+                {
+                    sites.remove(&(ValueId(allocation.id.value), allocation.id.storage));
+                }
+            }
+            proofs.retain(|_, sites| !sites.is_empty());
+        }
+        if proofs.is_empty() || self.graph.failure.is_some() {
+            self.stages
+                .push(("loop-instance-proof".to_owned(), self.graph.work - start));
+            return (self, inputs);
+        }
+
+        let (program, limits, purpose, prior_work) =
+            (self.program, self.limits, self.purpose, self.graph.work);
+        drop(inputs);
+        drop(self);
+        let mut refined = solve(Self::with_loop_proofs(
+            program, limits, purpose, proofs, prior_work,
+        ));
+        let inputs = refined.analyze_lifetimes();
+        (refined, inputs)
+    }
+
+    fn prove_loop_instances(&mut self, bounds: &[Bound]) -> LoopProofs {
+        let mut proofs = LoopProofs::new();
+        if self.graph.failure.is_some() {
+            return proofs;
+        }
+        let mut candidates = BTreeMap::<_, BTreeMap<_, BTreeMap<_, _>>>::new();
+        for (site, allocation) in self.allocations.iter().enumerate() {
+            let (Some(block), Some(older)) = (allocation.cyclic_block, allocation.older) else {
+                continue;
+            };
+            let context = &self.contexts[allocation.context];
+            // External storage and an activation merged with its descendants
+            // can hold references outside this function's local live names.
+            if context.repeats.own
+                || bounds[allocation.object] != Bound::Frame(allocation.context)
+                || bounds[older] != Bound::Frame(allocation.context)
+                || self.graph.is_widened(allocation.object)
+                || self.graph.is_widened(older)
+                || self.cycles[context.function]
+                    .as_ref()
+                    .ok()
+                    .and_then(|cfg| cfg.is_cyclic(block))
+                    != Some(true)
+            {
+                continue;
+            }
+            if !self.graph.charge() {
+                return proofs;
+            }
+            candidates
+                .entry(context.function)
+                .or_default()
+                .entry((allocation.context, block))
+                .or_default()
+                .insert(ValueId(allocation.id.value), site);
+        }
+        for (function, blocks) in candidates {
+            let function = &self.program.funcs[function];
+            let live =
+                liveness::analyze_limited(function, &mut |work| self.graph.charge_many(work));
+            let live = match live {
+                Ok(live) => live,
+                Err(failure) => {
+                    let _ = failure.for_optional();
+                    self.graph.failure.get_or_insert(Reason::WorkBudget);
+                    return proofs;
+                }
+            };
+            for ((context, block), sites) in blocks {
+                if !self.prove_loop_block(context, block, live.live_out(block), &sites, &mut proofs)
+                {
+                    return proofs;
+                }
+            }
+        }
+        proofs
+    }
+
+    fn prove_loop_block(
+        &mut self,
+        context_index: usize,
+        block: BlockId,
+        live_out: &rustc_hash::FxHashSet<ValueId>,
+        sites: &BTreeMap<ValueId, usize>,
+        proofs: &mut LoopProofs,
+    ) -> bool {
+        let context = &self.contexts[context_index];
+        let function = &self.program.funcs[context.function];
+        let block = &function.blocks[block.0 as usize];
+        // The lowered raise test is an ordinary branch in this CFG. Its
+        // exceptional continuation contributes live-out and edge operands.
+        let operands = super::super::operands_of_terminator(&block.terminator);
+        if !self
+            .graph
+            .charge_many(live_out.len().saturating_add(operands.len()))
+        {
+            return false;
+        }
+        let mut before: BTreeSet<_> = live_out.iter().copied().chain(operands).collect();
+        let mut remaining = sites.len();
+        for &id in block.ops.iter().rev() {
+            let operands = verify::operands(&function.value(id).kind);
+            if !self.graph.charge_many(operands.len().saturating_add(1)) {
+                return false;
+            }
+            before.remove(&id);
+            before.extend(operands);
+            if let Some(&site) = sites.get(&id) {
+                let roots = before.iter().map(|value| context.values[value]);
+                match lifetime::reaches_site(&mut self.graph, roots, site) {
+                    Some(false) => {
+                        proofs
+                            .entry(context_index)
+                            .or_default()
+                            .insert((id, self.allocations[site].id.storage));
+                    }
+                    Some(true) => {}
+                    None => return false,
+                }
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        true
+    }
+
+    fn one_instance(
+        &self,
+        allocation: &Allocation,
+        frontier: &str,
+        provider: Memory,
+    ) -> Multiplicity {
+        let cause = allocation.loop_nonoverlap.map_or_else(
+            || "acyclic placed producer".to_owned(),
+            |block| {
+                let collector = if provider == Memory::ReferenceCounting {
+                    " and no buffered collector root reaches the site"
+                } else {
+                    ""
+                };
+                format!(
+                    "live-before values at the producer in bb{} reach no older instance through points-to or slots{collector}",
+                    block.0
+                )
+            },
+        );
+        Multiplicity::One {
+            witness: format!(
+                "{}:%{}: {cause}, one instance per activation of its frontier {frontier}",
+                self.contexts[allocation.context].key, allocation.id.value
+            ),
+        }
+    }
+
+    /// The placement obligations that seed the collector's walk, shared by
+    /// the conservative loop proof and the graph published in the report.
+    fn site_obligations(&self, bounds: &[Bound], intervals: &Intervals) -> SiteObligations {
+        let mut reasons = vec![BTreeSet::new(); self.allocations.len()];
+        let mut objects = vec![Vec::new(); self.allocations.len()];
+        for (object, info) in self.graph.objects.iter().enumerate() {
+            let Some(site) = info.site else { continue };
+            objects[site].push(object);
+            // A widened member keeps its class's lifetime, not its
+            // singleton permissions.
+            if self.graph.is_widened(object) {
+                reasons[site].insert(Reason::WeakUnionBudget);
+            }
+            let reason = match &bounds[object] {
+                Bound::Frame(context) if *context == info.context => None,
+                Bound::Frame(context) => {
+                    Some(Reason::OutlivesFrame(self.contexts[*context].key.clone()))
+                }
+                Bound::Interval(child) => Some(Reason::OutlivesFrame(
+                    intervals[*child].clone().unwrap_or_default(),
+                )),
+                Bound::Outside(reason) => Some(reason.clone()),
+            };
+            reasons[site].extend(reason);
+        }
+        let repetitions: Vec<_> = self
+            .allocations
+            .iter()
+            .map(|allocation| self.repetition(allocation, &bounds[allocation.object]))
+            .collect();
+        for ((allocation, reasons), repetition) in
+            self.allocations.iter().zip(&mut reasons).zip(&repetitions)
+        {
+            if allocation.fallback {
+                reasons.insert(Reason::ContextBudget);
+            }
+            if repetition.is_some() {
+                reasons.insert(Reason::RepeatedInstances);
+            }
+            if allocation.id.storage != Storage::Object {
+                reasons.insert(Reason::StorageBoundUnproved);
+            }
+            if allocation.id.storage == Storage::Native {
+                reasons.insert(Reason::ManualStorage);
+            }
+        }
+        SiteObligations {
+            reasons,
+            repetitions,
+            objects,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one detachment of the solved graph into canonical diagnostic tables"
+    )]
+    fn report(mut self, provider: Memory, inputs: LifetimeInputs) -> Report {
+        let LifetimeInputs {
+            fences,
+            outcomes,
+            mut frontiers,
+            intervals,
+            mut lifetimes,
+        } = inputs;
         let start = self.graph.work;
         let (mut captures, event_changes, memory_events) = self.store_order(&lifetimes, &fences);
         self.stages
@@ -6978,60 +7280,11 @@ impl<'p> Builder<'p> {
                 capture.later_write = super::LaterWrite::Unknown(reason.clone());
             }
         }
-        let mut site_reasons = vec![BTreeSet::new(); self.allocations.len()];
-        let mut site_proofs = vec![Vec::new(); self.allocations.len()];
-        let mut site_objects = vec![Vec::new(); self.allocations.len()];
-        for (object, info) in self.graph.objects.iter().enumerate() {
-            if let Some(site) = info.site {
-                site_objects[site].push(object);
-                // A widened member keeps its class's lifetime, not its
-                // singleton permissions.
-                if self.graph.is_widened(object) {
-                    site_reasons[site].insert(Reason::WeakUnionBudget);
-                }
-                let reason = match &lifetimes.bounds[object] {
-                    Bound::Frame(context) if *context == info.context => None,
-                    Bound::Frame(context) => {
-                        Some(Reason::OutlivesFrame(self.contexts[*context].key.clone()))
-                    }
-                    Bound::Interval(child) => Some(Reason::OutlivesFrame(
-                        intervals[*child].clone().unwrap_or_default(),
-                    )),
-                    Bound::Outside(reason) => Some(reason.clone()),
-                };
-                site_reasons[site].extend(reason);
-                site_proofs[site].push(lifetimes.witnesses[object]);
-            }
-        }
-        // Each context's own reasons, then the collector's roots over the
-        // homes they give (`roots`). S2-S4 discharge beside this hook:
-        // instance overlap (`repetition`, #1410), activation-local
-        // recursion (`repetition`'s own-repeat arm, #1411) and the string
-        // storage bound (`StorageBoundUnproved`, #1412).
-        let repetitions: Vec<_> = self
-            .allocations
-            .iter()
-            .map(|allocation| self.repetition(allocation, &lifetimes.bounds[allocation.object]))
-            .collect();
-        for ((allocation, reasons), repetition) in self
-            .allocations
-            .iter()
-            .zip(&mut site_reasons)
-            .zip(&repetitions)
-        {
-            if allocation.fallback {
-                reasons.insert(Reason::ContextBudget);
-            }
-            if repetition.is_some() {
-                reasons.insert(Reason::RepeatedInstances);
-            }
-            if allocation.id.storage != Storage::Object {
-                reasons.insert(Reason::StorageBoundUnproved);
-            }
-            if allocation.id.storage == Storage::Native {
-                reasons.insert(Reason::ManualStorage);
-            }
-        }
+        let SiteObligations {
+            reasons: mut site_reasons,
+            repetitions,
+            objects: site_objects,
+        } = self.site_obligations(&lifetimes.bounds, &intervals);
         let (held, root_work) = self.collector_roots(provider, &site_reasons, &site_objects);
         for (reasons, held) in site_reasons.iter_mut().zip(&held) {
             if held.is_some() {
@@ -7083,7 +7336,10 @@ impl<'p> Builder<'p> {
         for (index, allocation) in self.allocations.iter().enumerate() {
             let context = &self.contexts[allocation.context];
             let reasons = site_reasons[index].clone();
-            let proofs = site_proofs[index].clone();
+            let proofs = site_objects[index]
+                .iter()
+                .map(|&object| lifetimes.witnesses[object])
+                .collect();
             debug_assert_eq!(self.graph.objects[allocation.object].site, Some(index));
             let repetition = &repetitions[index];
             let home = if let Some(failure) = &self.graph.failure {
@@ -7127,15 +7383,18 @@ impl<'p> Builder<'p> {
                 context: context.key.clone(),
                 context_id: super::ContextId(allocation.context),
                 multiplicity: if let Some(failure) = &self.graph.failure {
-                    Multiplicity::Unbounded { witness: format!("no finite-instance proof: {failure:?}") }
+                    Multiplicity::Unbounded {
+                        witness: format!("no finite-instance proof: {failure:?}"),
+                    }
                 } else if let Some(why) = repetition {
-                    Multiplicity::Unbounded { witness: format!(
-                        "{}:%{}: {why}; older instance retained",
-                        context.key, allocation.id.value) }
+                    Multiplicity::Unbounded {
+                        witness: format!(
+                            "{}:%{}: {why}; older instance retained",
+                            context.key, allocation.id.value
+                        ),
+                    }
                 } else {
-                    Multiplicity::One { witness: format!(
-                        "{}:%{}: acyclic placed producer, one instance per activation of its frontier {}",
-                        context.key, allocation.id.value, retention_frontier) }
+                    self.one_instance(allocation, &retention_frontier, provider)
                 },
                 retention_frontier,
                 bytes_held_to_frontier,

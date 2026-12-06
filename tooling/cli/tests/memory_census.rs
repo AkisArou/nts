@@ -711,11 +711,15 @@ fn check_counters(sites: &[serde_json::Value], stats: &serde_json::Value, reused
 }
 
 fn compare(project: &str, flags: &[&str]) -> Output {
+    regions_projection(project, "--compare", flags)
+}
+
+fn regions_projection(project: &str, projection: &str, flags: &[&str]) -> Output {
     let project = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/memory")
         .join(project);
     Command::new(env!("CARGO_BIN_EXE_nts"))
-        .args(["regions", "--compare", "--no-acquire", "--checkers", "1"])
+        .args(["regions", projection, "--no-acquire", "--checkers", "1"])
         .args(["--main", "--entry", "work"])
         .args(flags)
         .arg(&project)
@@ -723,12 +727,37 @@ fn compare(project: &str, flags: &[&str]) -> Output {
         .unwrap()
 }
 
-/// `abstract-dispatch` allocates in a loop, where today's frame placement
-/// reuses one slot and the stage-2 analysis proves no bound on live
-/// instances. The control, `tuple-cycle`, agrees in every context: its
-/// cyclic tuples are collector roots, on the heap in both placements. The
-/// projection lists only the difference, with the witness that decided it,
-/// the same way each run.
+fn assert_buffered_tuple_instances(flags: &[&str]) {
+    let census = succeeded(regions_projection("tuple-cycle", "--census", flags));
+    let census: serde_json::Value = serde_json::from_slice(&census.stdout).unwrap();
+    let sites = census["census"]["sites"].as_array().unwrap();
+    for function in ["work", "work#whole"] {
+        let loop_node = sites
+            .iter()
+            .find(|site| site["id"]["function"] == function && site["id"]["storage"] == "object")
+            .unwrap_or_else(|| panic!("{flags:?}: no loop allocation in {function}"));
+        let contexts = loop_node["contexts"].as_array().unwrap();
+        assert!(!contexts.is_empty(), "{flags:?}: {loop_node}");
+        for context in contexts {
+            // Dropping the HIR local does not end the buffered cycle.
+            assert_eq!(context["home"], "heap", "{flags:?}: {context}");
+            let count = &context["multiplicity"];
+            assert_eq!(count["kind"], "unbounded", "{flags:?}: {count}");
+            assert!(count["limit"].is_null(), "{flags:?}: {count}");
+            let obligations = context["obligations"].as_array().unwrap();
+            for kind in ["repeated_instances", "runtime_root_contract"] {
+                assert!(
+                    obligations.iter().any(|reason| reason["kind"] == kind),
+                    "{flags:?}: {context}"
+                );
+            }
+        }
+    }
+}
+
+/// The board in `a-field-behind-an-assertion` still has a repetition
+/// obligation at its unknown frontier. The projection lists the placement
+/// difference with its witness, the same way each run.
 #[test]
 fn the_placement_comparison_lists_each_difference_with_its_witness() {
     for flags in [
@@ -737,7 +766,7 @@ fn the_placement_comparison_lists_each_difference_with_its_witness() {
         &["--backend", "llvm"],
         &["--backend", "llvm", "--rc"],
     ] {
-        let output = succeeded(compare("abstract-dispatch", flags));
+        let output = succeeded(compare("a-field-behind-an-assertion", flags));
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         let comparison = &json["comparison"];
         assert_eq!(comparison["schema"], 2);
@@ -759,18 +788,45 @@ fn the_placement_comparison_lists_each_difference_with_its_witness() {
         assert_eq!(repeated["witness"]["multiplicity"]["kind"], "unbounded");
         for _ in 0..2 {
             assert_eq!(
-                succeeded(compare("abstract-dispatch", flags)).stdout,
+                succeeded(compare("a-field-behind-an-assertion", flags)).stdout,
                 output.stdout,
                 "{flags:?}: the projection is not byte-stable"
             );
         }
 
-        let control = succeeded(compare("tuple-cycle", flags));
+        let control = succeeded(compare("abstract-dispatch", flags));
         let control: serde_json::Value = serde_json::from_slice(&control.stdout).unwrap();
         let control = &control["comparison"];
         assert_ne!(control["contexts"], 0, "{flags:?}");
         assert_eq!(control["agreeing"], control["contexts"], "{flags:?}");
         assert_eq!(control["differences"], serde_json::json!([]), "{flags:?}");
+
+        let tuples = succeeded(compare("tuple-cycle", flags));
+        let tuples: serde_json::Value = serde_json::from_slice(&tuples.stdout).unwrap();
+        let tuples = &tuples["comparison"];
+        assert_ne!(tuples["contexts"], 0, "{flags:?}");
+        if flags.contains(&"--rc") {
+            // Both placements keep the buffered tuples on the heap.
+            assert_eq!(tuples["agreeing"], tuples["contexts"], "{flags:?}");
+            assert_eq!(tuples["differences"], serde_json::json!([]), "{flags:?}");
+
+            assert_buffered_tuple_instances(flags);
+        } else {
+            let differences = tuples["differences"].as_array().unwrap();
+            assert!(!differences.is_empty(), "{flags:?}");
+            for row in differences {
+                assert_eq!(row["agreement"], "proved", "{flags:?}: {row}");
+                let count = &row["witness"]["multiplicity"];
+                assert_eq!(count["kind"], "one", "{flags:?}: {row}");
+                assert!(
+                    count["witness"]
+                        .as_str()
+                        .unwrap()
+                        .contains("reach no older instance through points-to or slots"),
+                    "{flags:?}: {row}"
+                );
+            }
+        }
     }
     let host = compare("abstract-dispatch", &["--backend", "jvm"]);
     assert!(!host.status.success());
