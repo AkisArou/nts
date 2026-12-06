@@ -33,6 +33,8 @@
 
 use crate::{NodeId, NodeKind, SemanticSnapshot, SymbolId, TypeId, syntax};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 /// Increasing checked demand for a declaration's effects. Escaping a value
 /// includes construction; constructing a class alone does not call its methods.
@@ -278,7 +280,7 @@ pub fn from_roots_with(
     snapshot: &SemanticSnapshot,
     roots: impl IntoIterator<Item = SymbolId>,
     nodes: impl IntoIterator<Item = NodeId>,
-    evaluates: &FxHashMap<NodeId, Vec<NodeId>>,
+    evaluates: &HashMap<NodeId, Vec<NodeId>, impl BuildHasher>,
     mut follow: impl FnMut(NodeId, Edge, Demand) -> Option<Demand>,
 ) -> Reachability {
     let mut result = Reachability::default();
@@ -394,13 +396,7 @@ pub fn from_roots_with(
             );
         }
 
-        // A module evaluation this node starts reaches that module's
-        // statements as startup reaches the root modules': by evaluation.
-        if let Some(modules) = evaluates.get(&node) {
-            worklist.extend(modules.iter().filter_map(|root| {
-                follow(node, Edge::Evaluates(*root), demanded).map(|_| (*root, Demand::Definition))
-            }));
-        }
+        evaluate(evaluates, node, demanded, &mut follow, &mut worklist);
 
         // A resolved call reaches its callee even when nothing else does — the
         // callee may be a private helper that no export names directly.
@@ -419,6 +415,23 @@ pub fn from_roots_with(
     }
 
     result
+}
+
+/// The module evaluations `node` starts, onto the worklist: each module's
+/// statements reached as startup reaches the root modules', by evaluation,
+/// once the policy follows the edge.
+fn evaluate(
+    evaluates: &HashMap<NodeId, Vec<NodeId>, impl BuildHasher>,
+    node: NodeId,
+    demanded: Demand,
+    follow: &mut impl FnMut(NodeId, Edge, Demand) -> Option<Demand>,
+    worklist: &mut Vec<(NodeId, Demand)>,
+) {
+    for root in evaluates.get(&node).into_iter().flatten() {
+        if follow(node, Edge::Evaluates(*root), demanded).is_some() {
+            worklist.push((*root, Demand::Definition));
+        }
+    }
 }
 
 /// The types a node's own facts name: its type, and the signature it declares
