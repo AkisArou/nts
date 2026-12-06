@@ -245,7 +245,9 @@ pub fn from_roots(
     roots: impl IntoIterator<Item = SymbolId>,
     nodes: impl IntoIterator<Item = NodeId>,
 ) -> Reachability {
-    from_roots_with(snapshot, roots, nodes, |_, _, _| Some(Demand::Value))
+    from_roots_with(snapshot, roots, nodes, &FxHashMap::default(), |_, _, _| {
+        Some(Demand::Value)
+    })
 }
 
 /// An edge in the checked declaration graph. Policies can exclude syntax
@@ -256,6 +258,9 @@ pub enum Edge {
     Declaration(SymbolId),
     Heritage(NodeId),
     Call(NodeId),
+    /// A reached node starts a module's evaluation -- an `import()` its
+    /// module's first time -- and this is that module's root.
+    Evaluates(NodeId),
 }
 
 /// The same declaration walk with a pure edge policy. The policy is consulted
@@ -263,11 +268,17 @@ pub enum Edge {
 /// effects; `None` excludes
 /// it. A later demand reopens a definition without duplicating graph identity.
 /// The third policy argument says whether the source node is demanded.
+///
+/// `evaluates` names the module evaluations a node starts when it is
+/// reached (an `import()`'s, which the module graph does not record): each
+/// module root is then reached as the root `nodes` are, by evaluation, once
+/// the policy follows its [`Edge::Evaluates`].
 #[must_use]
 pub fn from_roots_with(
     snapshot: &SemanticSnapshot,
     roots: impl IntoIterator<Item = SymbolId>,
     nodes: impl IntoIterator<Item = NodeId>,
+    evaluates: &FxHashMap<NodeId, Vec<NodeId>>,
     mut follow: impl FnMut(NodeId, Edge, Demand) -> Option<Demand>,
 ) -> Reachability {
     let mut result = Reachability::default();
@@ -381,6 +392,14 @@ pub fn from_roots_with(
                     .iter()
                     .map(|node| (*node, symbol_demand)),
             );
+        }
+
+        // A module evaluation this node starts reaches that module's
+        // statements as startup reaches the root modules': by evaluation.
+        if let Some(modules) = evaluates.get(&node) {
+            worklist.extend(modules.iter().filter_map(|root| {
+                follow(node, Edge::Evaluates(*root), demanded).map(|_| (*root, Demand::Definition))
+            }));
         }
 
         // A resolved call reaches its callee even when nothing else does — the

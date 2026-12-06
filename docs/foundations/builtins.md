@@ -203,11 +203,12 @@ build does not run the reach walk before something consumes it.
 
 `nts providers` prints each provider in the catalogue and what each profile
 chooses for every feature, and why. `nts providers <project>` prints, per
-product and target (by OS, architecture and backend), its profile, its loop,
-and each feature the product reaches from the roots `nts build` gives it,
-with the provider chosen. Every product is rooted at module evaluation,
-which runs every code module of the program its tsconfig names, and a library
-or addon also at its entry's exports. A library or addon whose entry the
+product and target (by OS, the architecture the target declares, if any,
+and backend), its profile, its loop, and each feature the product reaches
+from the roots `nts build` gives it, with the provider chosen. Every product
+is rooted at the module evaluation that runs at startup, and a library or
+addon also at its entry's exports. A module only an `import()` reaches
+counts where a reached `import()` evaluates it. A library or addon whose entry the
 program does not contain, or whose reach walk fails, says why on its rows, the rest still
 lists, and the command exits non-zero. `--profile <id>` filters the products
 before any is read. `--json` prints either as JSON, and the notices of

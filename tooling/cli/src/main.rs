@@ -2923,6 +2923,10 @@ fn prepare_as(
         // `product_roots`, the emitters' own, so an addon's `--entry` is open
         // here as it is there.
         roots: emission::product_roots(emission.shape, entry.as_deref(), configured),
+        // The loop's checkpoint, as the emitters prepare with it
+        // (`Emission::callbacks_checkpoint`): without it a GTK program's
+        // suspending bridge is refused here and accepted by `emit-c`.
+        callbacks_checkpoint: emission.callbacks_checkpoint(backend),
         provided: emission::provided(backend),
         ..hir::Options::new(backend, emission.shape.entry_unwind())
     };
@@ -9577,6 +9581,20 @@ impl Emission<'_> {
             Some((_, product)) => product_abis(product),
             None => nts_core::hir::native::Targets::only(self.abi),
         }
+    }
+
+    /// Whether a callback returning to this emission's loop is a checkpoint
+    /// (`hir::Options::callbacks_checkpoint`): the native backends under a
+    /// loop host that checkpoints after callbacks. One answer for every
+    /// preparation of the emission, so `hir --prepared` shows the program the
+    /// emitters receive -- a GTK program's suspending bridges included.
+    fn callbacks_checkpoint(&self, backend: nts_codegen_common::Backend) -> bool {
+        matches!(
+            backend,
+            nts_codegen_common::Backend::C | nts_codegen_common::Backend::Llvm
+        ) && self
+            .host
+            .is_some_and(nts_codegen_c::LoopHost::checkpoints_after_callbacks)
     }
 
     /// The LLVM module that takes `program.c`'s place, when this emission

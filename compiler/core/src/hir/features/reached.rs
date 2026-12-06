@@ -193,11 +193,56 @@ impl FeatureReachPlan {
     }
 }
 
+/// What module evaluation runs, as lowering plans it
+/// (`lower::module_roles`): the modules `module#init` evaluates at startup,
+/// and, for each `import()`, the modules its first call evaluates. A module
+/// only an `import()` reaches runs when a reached `import()` asks for it,
+/// never at startup, so a product's requirements start from
+/// [`Self::startup`] and [`reached_features`] follows the rest.
+#[derive(Debug, Clone, Default)]
+pub struct ModuleEvaluation {
+    startup: Vec<NodeId>,
+    on_import: rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
+}
+
+impl ModuleEvaluation {
+    /// The program's module evaluation. Declaration files are no module
+    /// that runs: they declare what another provides.
+    #[must_use]
+    pub fn of(snapshot: &SemanticSnapshot) -> Self {
+        let roles = crate::hir::lower::module_roles(snapshot);
+        let runs = |at: &usize| {
+            let module = &snapshot.modules[*at];
+            snapshot
+                .sources
+                .get(module.file.0 as usize)
+                .is_some_and(|source| !reachability::is_declaration_file(&source.uri))
+                .then_some(module.root)
+        };
+        Self {
+            startup: roles.at_startup().filter_map(|at| runs(&at)).collect(),
+            on_import: roles
+                .on_import(snapshot)
+                .map(|(call, modules)| (call, modules.iter().filter_map(runs).collect()))
+                .collect(),
+        }
+    }
+
+    /// The roots of the modules evaluated at startup: what an executable
+    /// runs, and a library or addon on load, before anything calls it.
+    #[must_use]
+    pub fn startup(&self) -> &[NodeId] {
+        &self.startup
+    }
+}
+
 /// Compute requirements from the build's roots over the checked declaration
 /// graph. `available` is one immutable target/profile decision per feature,
 /// not the compiler's source-level table and not a provider chosen by a use.
 /// Unknown guards retain both arms. Results and witnesses have stable ordering
-/// independent of root/discovery order.
+/// independent of root/discovery order. A reached `import()` evaluates its
+/// module ([`ModuleEvaluation`]); `nodes` are the evaluation that needs no
+/// call to start, usually [`ModuleEvaluation::startup`].
 pub fn reached_features(
     snapshot: &SemanticSnapshot,
     roots: impl IntoIterator<Item = SymbolId>,
@@ -207,6 +252,7 @@ pub fn reached_features(
 ) -> Result<ReachedFeatures, SnapshotError> {
     let roots = ordered(roots);
     let nodes = ordered(nodes);
+    let evaluates = ModuleEvaluation::of(snapshot).on_import;
     let contexts = contexts(snapshot)?;
     let mut facts = Facts::new(snapshot, &contexts, available)?;
     // Branches are selected before their edges reach a declaration. Guard
@@ -216,6 +262,7 @@ pub fn reached_features(
         snapshot,
         roots.iter().copied(),
         nodes.iter().copied(),
+        &evaluates,
         |from, edge, demanded| {
             if failure.is_some() {
                 return None;

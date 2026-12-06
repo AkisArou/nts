@@ -16,6 +16,7 @@ use self::assignments::{compound_operator, logical_assignment};
 use self::body_entries::lower_object_literal_members;
 use self::bound_functions::bound_functions;
 use self::branch_values::Connective;
+use self::call_site::imports_dynamically;
 use self::capture_discovery::{
     Capture, ClosureInfo, ClosureSource, boxed_symbols, class_closure_variants, closure_index,
     closure_variants, collect_closures, const_alias_of, const_function_aliases, default_setter,
@@ -103,6 +104,7 @@ use self::module_bindings::{
     initialized_before_use, reassigned_anywhere,
 };
 pub use self::module_evaluation::evaluates_module_scope;
+pub(crate) use self::module_evaluation::module_roles;
 #[cfg(test)]
 use self::module_evaluation::module_statements;
 use self::module_evaluation::{

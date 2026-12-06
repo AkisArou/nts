@@ -7071,6 +7071,7 @@ fn each_product_lists_from_its_own_roots_and_fails_alone() {
         "import { defineConfig, app, library, target } from \"@nts/config\";\n\
          export default defineConfig({ products: {\n\
            outside: app.linux({ entry: \"./private/main.ts\", backend: \"c\" }),\n\
+           jar: library.jvm({ entry: \"./src/main.ts\", javaPackage: \"nts.gen\" }),\n\
            unread: library.staticNative({ entry: \"./private/main.ts\", targets: [target.linux()] }),\n\
            windows: app({ kind: \"executable\", entry: \"./src/main.ts\", targets: [\n\
              target.windows({ arch: \"x86_64\", backend: \"c\" }),\n\
@@ -7135,6 +7136,138 @@ fn each_product_lists_from_its_own_roots_and_fails_alone() {
         .map(|row| row["arch"].as_str().expect("an arch"))
         .collect();
     assert_eq!(arches, ["x86_64", "aarch64"], "{stdout}");
+
+    // A jar is for every architecture: the listing names none for it.
+    let (ok, stdout, stderr) = providers(&project, &["--product", "jar", "--json"]);
+    assert!(ok, "{stdout}{stderr}");
+    let listing: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    assert!(listing["project"][0]["arch"].is_null(), "{stdout}");
+    let (ok, stdout, stderr) = providers(&project, &["--product", "jar"]);
+    assert!(ok, "{stdout}{stderr}");
+    assert!(stdout.contains("(jvm, jvm)"), "{stdout}");
+}
+
+/// `nts hir --prepared` prepares with the loop `--profile` resolves, as the
+/// emitters do: under the gtk profile a callback's return to `GLib`'s loop is
+/// a checkpoint, so an `async` callback bridged to C is accepted, and under
+/// the native profile, the control, the same program is refused (NTS2006).
+#[test]
+fn prepared_hir_takes_the_profiles_callback_checkpoint() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = native_fixture("prepared-hir-checkpoint");
+    std::fs::write(
+        project.join("native/digest.h"),
+        "#ifndef PROBE_DIGEST_H\n#define PROBE_DIGEST_H\n\
+         void each_upto(void (*f)(int, void *), void *data, int upto);\n#endif\n",
+    )
+    .expect("the header");
+    std::fs::write(
+        project.join("native/digest.c"),
+        "#include \"digest.h\"\nvoid each_upto(void (*f)(int, void *), void *data, int upto) \
+         { for (int n = 1; n <= upto; n++) f(n, data); }\n",
+    )
+    .expect("the body");
+    std::fs::create_dir_all(project.join("types")).expect("types");
+    std::fs::write(
+        project.join("types/digest.d.ts"),
+        "/**\n * @ntsHeader \"digest.h\"\n */\ndeclare module \"c:digest\" {\n\
+           import type { ScopedClosure } from \"c:types\";\n\
+           import type { c_int } from \"@nts/scalars\";\n\
+           export function each_upto(f: ScopedClosure<(n: c_int) => void>, upto: c_int): void;\n\
+         }\n",
+    )
+    .expect("the declaration");
+    std::fs::write(
+        project.join("src/main.ts"),
+        "import { each_upto } from \"c:digest\";\nimport type { c_int } from \"@nts/scalars\";\n\
+         let seen = 0;\nexport function count(): number {\n\
+           each_upto(async (n) => {\n    await 0;\n    seen += n;\n  }, 3 as c_int);\n\
+           return seen;\n}\n",
+    )
+    .expect("an async callback bridged to C");
+    let refusals = |profile: &str| {
+        let output = output_of(
+            Command::new(env!("CARGO_BIN_EXE_nts"))
+                .arg("hir")
+                .arg(project.join("tsconfig.json"))
+                .args([
+                    "--no-acquire",
+                    "--prepared",
+                    "--backend",
+                    "c",
+                    "--profile",
+                    profile,
+                ]),
+        )
+        .expect("running nts hir");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (text.matches("NTS2006").count(), text)
+    };
+    let (refused, text) = refusals("gtk");
+    assert_eq!(
+        refused, 0,
+        "the gtk profile's checkpoint was dropped:\n{text}"
+    );
+    let (refused, text) = refusals("native");
+    assert!(
+        refused > 0,
+        "the control bridged without a checkpoint:\n{text}"
+    );
+}
+
+/// What a product reaches starts at the evaluation `module#init` runs: a
+/// module only an `import()` reaches is evaluated where a reached `import()`
+/// asks, so one only an uncalled export imports adds nothing. The control
+/// differs in one line, a module-scope `import()` of the same module.
+#[test]
+fn a_module_only_an_uncalled_import_reaches_is_not_listed() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = fixture(
+        "providers-lazy-module",
+        "import { defineConfig, app } from \"@nts/config\";\n\
+         export default defineConfig({ products: {\n\
+           probe: app.cli({ entry: \"./src/main.ts\", backend: \"c\" }),\n\
+         } });\n",
+    );
+    std::fs::write(
+        project.join("src/thrower.ts"),
+        "export const before = 1;\nthrow new RangeError(\"thrower failed\");\n",
+    )
+    .expect("a module whose evaluation throws");
+    let main = format!(
+        "{ENTRY}export async function later(): Promise<number> {{\n\
+           return (await import(\"./thrower.ts\")).before;\n\
+         }}\n"
+    );
+    std::fs::write(project.join("src/main.ts"), &main).expect("an uncalled import");
+    let (ok, stdout, stderr) = providers(&project, &["--json"]);
+    assert!(ok, "{stdout}{stderr}");
+    assert!(
+        !stdout.contains("es:RangeError"),
+        "a module no reached `import()` evaluates was listed:\n{stdout}"
+    );
+
+    std::fs::write(
+        project.join("src/main.ts"),
+        format!("{main}void import(\"./thrower.ts\").catch(() => 0);\n"),
+    )
+    .expect("a module-scope import");
+    let (ok, stdout, stderr) = providers(&project, &["--json"]);
+    assert!(ok, "{stdout}{stderr}");
+    assert!(
+        stdout.contains("es:RangeError"),
+        "a reached `import()` did not evaluate its module:\n{stdout}"
+    );
 }
 
 /// The Demo library's header, for [`gir_library`].

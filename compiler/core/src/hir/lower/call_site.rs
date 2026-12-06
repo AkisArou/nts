@@ -157,6 +157,15 @@ impl CallSite {
     }
 }
 
+/// Whether `id` is `import(...)`, over the snapshot alone: the same call-site
+/// view as [`FuncBuilder::call_site`], for questions asked before there is a
+/// builder (which modules evaluate lazily, which a reach walk follows).
+pub(crate) fn imports_dynamically(snapshot: &SemanticSnapshot, id: NodeId) -> bool {
+    CallSite::from_snapshot(snapshot, id).is_some_and(|site| {
+        !site.construct && probe_kind(snapshot, site.callee) == Some(syntax::IMPORT_KEYWORD)
+    })
+}
+
 impl FuncBuilder<'_> {
     /// Calls, tagged templates and construction share the invocation view.
     /// A tag supplies a template object followed by its substitutions.

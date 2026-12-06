@@ -4,7 +4,7 @@ use super::{
     BinOp, Callee, Copy, Diagnostic, Exit, Func, FuncBuilder, Handler, HirType, LayoutCollector,
     Lowered, LoweringSnapshot, MODULE_INIT, ModuleScope, NO_FOREIGN, NodeId, OpKind, Origin,
     SemanticSnapshot, Shared, Terminator, TypeId, ValueId, dead_zone_reads, declares_a_class,
-    dynamic_import_target, initialization, is_a_dynamic_import, is_declaration_file, spell, syntax,
+    dynamic_import_target, imports_dynamically, initialization, is_declaration_file, spell, syntax,
 };
 use rustc_hash::FxHashMap;
 
@@ -366,7 +366,7 @@ pub(super) fn module_statements(
 /// Which modules are evaluated at startup, and which only when an `import()`
 /// first reaches them.
 #[derive(Clone, Debug, Default)]
-pub(super) struct ModuleRoles {
+pub(crate) struct ModuleRoles {
     /// By module index: reached only through `import()` -- and through the static
     /// imports of modules that are -- so evaluated by its own `#evaluate` the first
     /// time a dynamic import asks, and never by `module#init`.
@@ -374,6 +374,48 @@ pub(super) struct ModuleRoles {
     /// By module index: the namespace an `import()` naming it resolves with -- the
     /// checker's type for it, which is `Promise<namespace>`'s argument.
     pub(super) namespace: Vec<Option<TypeId>>,
+    /// Every `import()` whose module the checker resolved: the call, and the
+    /// module it names, by index.
+    imports: Vec<(NodeId, usize)>,
+}
+
+impl ModuleRoles {
+    /// The modules `module#init` evaluates, by index: every module no
+    /// `import()` alone reaches.
+    pub(crate) fn at_startup(&self) -> impl Iterator<Item = usize> + '_ {
+        self.lazy
+            .iter()
+            .enumerate()
+            .filter_map(|(at, lazy)| (!lazy).then_some(at))
+    }
+
+    /// Every resolved `import()` and the modules its first call evaluates, by
+    /// index: the module it names, and what that one statically imports which
+    /// startup has not already evaluated -- its own `#evaluate`'s order.
+    pub(crate) fn on_import<'a>(
+        &'a self,
+        snapshot: &'a SemanticSnapshot,
+    ) -> impl Iterator<Item = (NodeId, Vec<usize>)> + 'a {
+        self.imports.iter().map(move |&(call, module)| {
+            let mut evaluated = Vec::new();
+            let mut seen = vec![false; self.lazy.len()];
+            let mut queue = vec![module];
+            while let Some(at) = queue.pop() {
+                if seen[at] || !self.lazy[at] {
+                    continue;
+                }
+                seen[at] = true;
+                evaluated.push(at);
+                queue.extend(
+                    snapshot.modules[at]
+                        .imports
+                        .iter()
+                        .map(|target| target.0 as usize),
+                );
+            }
+            (call, evaluated)
+        })
+    }
 }
 
 /// The two globals a lazy module's evaluation keeps.
@@ -408,17 +450,21 @@ const FAILED: i128 = 3;
 /// and no `import()` names. Lazy is what an `import()` target reaches through
 /// static imports and the eager set does not. A module in neither (a component
 /// with nothing outside it) stays as it was: evaluated at startup.
-pub(super) fn module_roles(snapshot: &LoweringSnapshot<'_>) -> ModuleRoles {
-    let probe = FuncBuilder::probe(snapshot);
+///
+/// Over the snapshot alone, so lowering and the feature walk that precedes it
+/// (`features::ModuleEvaluation`) read one answer.
+pub(crate) fn module_roles(snapshot: &SemanticSnapshot) -> ModuleRoles {
     let count = snapshot.modules.len();
     let mut namespace: Vec<Option<TypeId>> = vec![None; count];
+    let mut imports = Vec::new();
     for at in 0..snapshot.nodes.len() {
         let call = NodeId(u32::try_from(at).unwrap_or(u32::MAX));
-        if !is_a_dynamic_import(&probe, call) {
+        if !imports_dynamically(snapshot, call) {
             continue;
         }
         if let Some((module, target)) = dynamic_import_target(snapshot, call) {
             namespace[module].get_or_insert(target);
+            imports.push((call, module));
         }
     }
     let mut imported = vec![false; count];
@@ -456,7 +502,11 @@ pub(super) fn module_roles(snapshot: &LoweringSnapshot<'_>) -> ModuleRoles {
         (0..count).filter(|at| namespace[*at].is_some()).collect(),
         &eager,
     );
-    ModuleRoles { lazy, namespace }
+    ModuleRoles {
+        lazy,
+        namespace,
+        imports,
+    }
 }
 
 /// The name a lazy module's evaluation is emitted under. By index, because two

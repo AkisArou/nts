@@ -15,7 +15,9 @@ use nts_build::features::{
     Builtins, CensusRow, Demand, EventLoop, FeatureId, LoopAdapter, Platform, Requirements,
     choice_reason, describe, kind, standing,
 };
-use nts_core::hir::features::{FeatureUse, ReachContext, ReachedFeatures, reached_features};
+use nts_core::hir::features::{
+    FeatureUse, ModuleEvaluation, ReachContext, ReachedFeatures, reached_features,
+};
 use nts_semantic_schema::{Library, NodeId, SemanticSnapshot, SymbolId};
 
 /// The profile a bare `emit-*` or `hir` resolves under: `--profile`, or
@@ -248,15 +250,15 @@ impl Listing {
             }
             Self::Project(targets) => {
                 for target in targets {
+                    let arch = target
+                        .arch
+                        .as_deref()
+                        .map(|arch| format!("{arch}, "))
+                        .unwrap_or_default();
                     writeln!(
                         out,
-                        "product `{}`, target {} ({}, {}, {}): profile {}",
-                        target.product,
-                        target.target,
-                        target.os,
-                        target.arch,
-                        target.backend,
-                        target.profile
+                        "product `{}`, target {} ({}, {arch}{}): profile {}",
+                        target.product, target.target, target.os, target.backend, target.profile
                     )?;
                     for feature in &target.features {
                         writeln!(out, "  {:<24} {}", feature.feature, feature.answer)?;
@@ -354,8 +356,10 @@ struct ProductTarget {
     product: String,
     target: String,
     os: String,
-    /// What tells a config's targets of one OS apart.
-    arch: String,
+    /// What tells a config's targets of one OS apart: the architecture the
+    /// target declares, and none where it declares none -- a JVM jar is
+    /// for every architecture, and the listing does not invent one.
+    arch: Option<String>,
     backend: String,
     profile: String,
     features: Vec<FeatureAnswer>,
@@ -420,9 +424,10 @@ fn project(
             .map_err(|error| anyhow!("the checked program's identity: {error:?}"))?,
     );
     let directory = tsconfig.parent().unwrap_or_else(|| Utf8Path::new("."));
+    let evaluation = ModuleEvaluation::of(&snapshot);
     let mut listed = Vec::new();
     for selected in products {
-        let roots = published_roots(&snapshot, directory, selected.product);
+        let roots = published_roots(&snapshot, &evaluation, directory, selected.product);
         for target in selected.targets {
             let profile = builtins
                 .profile(&target.profile)
@@ -471,10 +476,7 @@ fn project(
                 product: selected.name.to_owned(),
                 target: target.id.clone(),
                 os: target.os.clone(),
-                arch: target
-                    .arch
-                    .clone()
-                    .unwrap_or_else(|| crate::host_arch().to_owned()),
+                arch: target.arch.clone(),
                 backend: target.backend.clone(),
                 profile: profile.id.clone(),
                 features,
@@ -514,12 +516,15 @@ impl<'a> Selected<'a> {
     }
 }
 
-/// The roots a product publishes, as `nts build` roots it: module
-/// evaluation, which `module#init` runs for every code module of the
-/// program, and for a library or addon its entry's exports. An entry the
-/// program does not contain is that product's failure, as it is the build's.
+/// The roots a product publishes, as `nts build` roots it: the module
+/// evaluation `module#init` runs at startup, and for a library or addon its
+/// entry's exports. A module only an `import()` reaches is not among them:
+/// the walk evaluates it where a reached `import()` asks
+/// ([`ModuleEvaluation`]). An entry the program does not contain is that
+/// product's failure, as it is the build's.
 fn published_roots(
     snapshot: &SemanticSnapshot,
+    evaluation: &ModuleEvaluation,
     directory: &Utf8Path,
     product: &nts_build::config::Product,
 ) -> std::result::Result<(Vec<SymbolId>, Vec<NodeId>), String> {
@@ -543,17 +548,7 @@ fn published_roots(
             .flat_map(|module| module.exports.iter().map(|(_, symbol)| *symbol))
             .collect()
     };
-    let nodes = snapshot
-        .modules
-        .iter()
-        .filter(|module| {
-            source_of(module).is_some_and(|source| {
-                !nts_semantic_schema::reachability::is_declaration_file(&source.uri)
-            })
-        })
-        .map(|module| module.root)
-        .collect();
-    Ok((symbols, nodes))
+    Ok((symbols, evaluation.startup().to_vec()))
 }
 
 /// A native product's `host:loop` answer.
