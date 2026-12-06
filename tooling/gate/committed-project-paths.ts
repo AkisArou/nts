@@ -26,6 +26,18 @@ export function committedProjectPaths(source:{tree:string;revision:string},probe
     return path.split('/');
   };
   return {
+    /** Whether the committed tree proves `path` absent: some prefix has no
+     * entry, and none before it is an alias. A path reached through an alias,
+     * or present, is not proven absent; a failed tree read throws. */
+    provenAbsent(path:string):boolean{
+      const names=parts(path),tree=index();
+      for(let i=0;i<names.length;i++){
+        const entry=tree.get(names.slice(0,i+1).join('/'));
+        if(!entry)return true;
+        if(entry.mode==='120000')return false;
+      }
+      return false;
+    },
     hasAlias(path:string):boolean{
       const names=parts(path),tree=index();
       return names.some((_,i)=>tree.get(names.slice(0,i+1).join('/'))?.mode==='120000');

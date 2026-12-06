@@ -80,8 +80,12 @@ export function removedProjectMatches<R extends ProjectMatch>(source:string,rows
   const owner=projectDiscoveryOwner(source),queries=new Map<string,ProjectMatch>(),paths=committedProjectPaths({tree:source,revision});
   try{for(const row of rows){
     // A newly declared config is already an exact byte input of its reader;
-    // it supplies no discovery request at the old source.
+    // it supplies no discovery request at the old source. Nor does a
+    // generated project whose directory the change adds: the base tree, read
+    // at the committed revision, proves no project there to have matched a
+    // deleted path. A failed read refuses rather than skipping.
     if(!existsSync(resolve(source,row.request.path)))continue;
+    if(row.request.kind==='generated'&&paths.provenAbsent(row.request.directory))continue;
     const key=JSON.stringify(row.request);
     let before=queries.get(key);if(!before){before=owner.read(row.request);queries.set(key,before);}
     const current=new Set(row.files),subjects=new Set<string>();

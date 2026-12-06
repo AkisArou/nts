@@ -72,6 +72,36 @@ test('committed native matches retain deleted roots without selecting unrelated 
   }}finally{owner.close();}
 });
 
+test('a generated project the change adds replays nothing at the base beside a deletion',t=>{
+  const before=fixture(t),current=fixture(t);
+  before.write('src/gone.ts','export {};');
+  mkdirSync(join(current.root,'added'));current.write('added/case.ts','export {};');
+  const revision=committed(t,before.root),owner=projectDiscoveryOwner(current.root);
+  try{
+    const row=owner.read({kind:'generated',path:'base.json',directory:'added',include:'typescript-tree'});
+    assert.deepEqual(row.files,['added/case.ts']);
+    assert.equal(removedProjectMatches(before.root,[row],[{path:'src/gone.ts',deleted:true}],revision).size,0);
+    // Control: a base tree that cannot be read proves nothing absent, and
+    // the selection refuses rather than skipping the project.
+    assert.throws(()=>removedProjectMatches(before.root,[row],[{path:'src/gone.ts',deleted:true}],'0'.repeat(40)),/committed project identity ls-tree/);
+  }finally{owner.close();}
+});
+
+test('a generated directory the base revision holds is replayed, whatever the base checkout lacks',t=>{
+  const before=fixture(t),current=fixture(t);
+  before.write('src/gone.ts','export {};');
+  for(const f of [before,current]){mkdirSync(join(f.root,'added'));f.write('added/case.ts','export {};');}
+  const revision=committed(t,before.root);
+  // The committed tree, not the disk, proves an absence: a directory missing
+  // only from the checkout is replayed, and its failed replay refuses.
+  rmSync(join(before.root,'added'),{recursive:true});
+  const owner=projectDiscoveryOwner(current.root);
+  try{
+    const row=owner.read({kind:'generated',path:'base.json',directory:'added',include:'typescript-tree'});
+    assert.throws(()=>removedProjectMatches(before.root,[row],[{path:'src/gone.ts',deleted:true}],revision),/cannot be parsed/);
+  }finally{owner.close();}
+});
+
 test('native logical names retain their base physical deletion through a retargeted alias chain',t=>{
   const before=fixture(t),current=fixture(t),request={kind:'config',path:'tsconfig.json'} as const;
   for(const f of [before,current]){
