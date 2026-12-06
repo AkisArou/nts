@@ -422,7 +422,7 @@ fn project(
     let directory = tsconfig.parent().unwrap_or_else(|| Utf8Path::new("."));
     let mut listed = Vec::new();
     for selected in products {
-        let roots = published_roots(&snapshot, &entry_files, directory, selected.product);
+        let roots = published_roots(&snapshot, directory, selected.product);
         for target in selected.targets {
             let profile = builtins
                 .profile(&target.profile)
@@ -514,19 +514,20 @@ impl<'a> Selected<'a> {
     }
 }
 
-/// The roots a product publishes, as `nts build` roots it: an executable is
-/// the program its tsconfig names, rooted at module evaluation; a library or
-/// addon is its entry, rooted at the entry's module evaluation and exports.
-/// An entry the program does not contain is that product's failure, as it is
-/// the build's.
+/// The roots a product publishes, as `nts build` roots it: module
+/// evaluation, which `module#init` runs for every code module of the
+/// program, and for a library or addon its entry's exports. An entry the
+/// program does not contain is that product's failure, as it is the build's.
 fn published_roots(
     snapshot: &SemanticSnapshot,
-    entry_files: &[String],
     directory: &Utf8Path,
     product: &nts_build::config::Product,
 ) -> std::result::Result<(Vec<SymbolId>, Vec<NodeId>), String> {
-    let library = crate::Shape::of(&product.kind) != crate::Shape::Executable;
-    let uris = if library {
+    let source_of =
+        |module: &&nts_semantic_schema::ModuleRecord| snapshot.sources.get(module.file.0 as usize);
+    let symbols = if crate::Shape::of(&product.kind) == crate::Shape::Executable {
+        Vec::new()
+    } else {
         let entry = directory.join(&product.entry);
         let uris = nts_frontend_ts::entry_uris_for(std::slice::from_ref(&entry), snapshot);
         if uris.is_empty() {
@@ -535,26 +536,23 @@ fn published_roots(
                 product.entry
             ));
         }
-        uris
-    } else {
-        entry_files.to_vec()
+        snapshot
+            .modules
+            .iter()
+            .filter(|module| source_of(module).is_some_and(|source| uris.contains(&source.uri)))
+            .flat_map(|module| module.exports.iter().map(|(_, symbol)| *symbol))
+            .collect()
     };
-    let modules: Vec<_> = snapshot
+    let nodes = snapshot
         .modules
         .iter()
         .filter(|module| {
-            snapshot
-                .sources
-                .get(module.file.0 as usize)
-                .is_some_and(|source| uris.contains(&source.uri))
+            source_of(module).is_some_and(|source| {
+                !nts_semantic_schema::reachability::is_declaration_file(&source.uri)
+            })
         })
+        .map(|module| module.root)
         .collect();
-    let symbols = modules
-        .iter()
-        .filter(|_| library)
-        .flat_map(|module| module.exports.iter().map(|(_, symbol)| *symbol))
-        .collect();
-    let nodes = modules.iter().map(|module| module.root).collect();
     Ok((symbols, nodes))
 }
 

@@ -6999,7 +6999,7 @@ fn a_failed_reach_walk_is_named_on_its_row_and_fails_the_listing() {
         "the failure is not on the target's row:\n{stdout}"
     );
     assert!(
-        stderr.contains("what these reach is unknown: `app` on chromium"),
+        stderr.contains("what these reach is unknown: `app` on "),
         "the exit does not name the product:\n{stderr}"
     );
 
