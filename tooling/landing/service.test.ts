@@ -87,7 +87,7 @@ function observedService(overrides: Partial<Config> = {}) {
       advance:(_git,base,tip)=>{trace.push("CAS");return advanceMain(git,base,tip);},
       push:(_git,remote)=>{trace.push("push");return pushMain(git,remote);},
       pushed:(_git,remote)=>pushedMain(git,remote),
-      deleteBranch:(_git,branch,tip,remote)=>{trace.push("delete branch");return deleteBranch(git,branch,tip,remote);},
+      deleteBranch:(_git,...args)=>{trace.push("delete branch");return deleteBranch(git,...args);},
       commits:(_config,base,tip)=>s.git(["rev-list","--reverse",base+".."+tip]).split("\n").filter(Boolean),
     },
     queue:asked=>{assert.equal(asked,home);return queue;},
@@ -533,6 +533,65 @@ test("main moved during a check: the change is checked again on the new main", a
   assert.ok(existsSync(join(f.s.root, "docs/elsewhere.md")) && existsSync(join(f.s.root, "src/a.txt")));
 });
 
+for(const at of ['before','during','after'] as const)test(`landing keeps a worker's local branch when HEAD detaches ${at} release`,async t=>{
+  const f=service(t),branch='1129',task=f.task(branch,{'src/a.txt':'a\n'});
+  const file=workerPresenceFile(task.tree),presence=readFileSync(file,'utf8');
+  const detach=()=>f.s.git(['switch','-q','--detach',task.sha],task.tree);
+  if(at==='before')detach();
+  if(at==='during'){
+    const absent=f.pool.capacity.assertWorkerAbsent.bind(f.pool.capacity);
+    t.mock.method(f.pool.capacity,'assertWorkerAbsent',(...args:Parameters<typeof absent>)=>{
+      assert.equal(args[0],task.tree);
+      detach();absent(...args);
+    },{times:1});
+  }
+  if(at==='after'){
+    const left=join(task.tree,'left.txt');
+    writeFileSync(left,'keep at release');
+    const migrate=f.pool.migratePresence.bind(f.pool);
+    t.mock.method(f.pool,'migratePresence',()=>{
+      f.files.rmSync(left);detach();return migrate();
+    },{times:1});
+  }
+  const entry=f.submit(branch,task.sha);
+  await drain(f.config);
+  const result=f.queue.result(entry.id)!;
+  assert.equal(result.state,'landed');
+  assert.deepEqual(result.branch,[
+    {where:'local',state:'kept',reason:`pool tree 1 still holds ${branch}`},
+    {where:'remote',state:'deleted'},
+  ],result.message);
+  assert.equal(f.s.git(['branch','--show-current'],task.tree),'');
+  assert.equal(f.s.git(['rev-parse','refs/heads/'+branch]),task.sha);
+  assert.equal(readFileSync(file,'utf8'),presence);
+  assert.equal(f.pool.landed().get(branch),task.sha);
+  f.s.git(['switch','-q',branch],task.tree);
+  assert.deepEqual(f.pool.prune().released.map(row=>row.branch),[branch]);
+  assert.equal(f.s.git(['branch','--list',branch]),'');
+});
+
+test('a busy pool keeps the local branch and explains why in a green landing',async t=>{
+  const f=service(t),branch='1129',task=f.task(branch,{'src/a.txt':'a\n'});
+  f.s.git(['switch','-q','--detach',task.sha],task.tree);
+  const entry=f.submit(branch,task.sha);
+  const lock=f.fixture.held(join(f.pool.dir,'.operations.lock'));assert.ok(lock);
+  try{
+    await drain(f.config);
+    const result=f.queue.result(entry.id)!;
+    assert.equal(result.state,'landed');
+    assert.equal(result.pushed,true);
+    assert.deepEqual(result.branch,[
+      {where:'local',state:'kept',reason:`pool operation lock is held for ${f.pool.dir}`},
+      {where:'remote',state:'deleted'},
+    ]);
+    assert.match(result.message,/pool operation lock is held/);
+    assert.ok(f.logs.some(line=>line.includes('local branch kept: pool operation lock is held')));
+    assert.equal(f.s.git(['rev-parse','refs/heads/'+branch]),task.sha);
+  }finally{lock.close();}
+  f.s.git(['switch','-q',branch],task.tree);
+  assert.deepEqual(f.pool.prune().released.map(row=>row.branch),[branch]);
+});
+
 test("a withdrawal asked during the check is answered, and the change does not land", async t => {
   const f = service(t);
   const green = f.config.runSteps;
@@ -777,7 +836,7 @@ test("tidying up after main moved never un-lands a change", async t => {
   const f = service(t);
   const a = f.task("fix/a", { "src/a.txt": "a\n" });
   const ea = f.submit("fix/a", a.sha);
-  f.config.pool = { release: () => { throw new Error("pool lock held by process 1"); } } as unknown as Config["pool"];
+  t.mock.method(f.pool,"release",()=>{throw new Error("pool lock held by process 1");});
   await drain(f.config);
   const r = f.queue.result(ea.id)!;
   assert.equal(r.state, "landed");

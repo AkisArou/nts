@@ -158,7 +158,7 @@ function run(git: Git, args: readonly string[], cwd: string) {
   return { status: r.status ?? 1, stdout: (r.stdout ?? "").trim(), stderr: (r.stderr ?? "").trim() };
 }
 const taskBranch = (branch: string) => /^[A-Za-z0-9._/-]+$/.test(branch) && branch !== "main" && !branch.startsWith("-") && !branch.includes("..");
-const taskOf = (tree: PoolTree) => tree.branch ?? (tree.presence?.state === 'attached' ? tree.presence.recordedBranch ?? null : null);
+const taskOf = (tree: Pick<PoolTree,'branch'|'presence'>) => tree.branch ?? (tree.presence?.state === 'attached' ? tree.presence.recordedBranch ?? null : null);
 /** 1 for a tree with a cargo target, which a task reuses instead of building cold. */
 const compatible = (tree: PoolTree, completed: typeof completedBuild) => (['nts-dev','clippy'] as const).every(name=>completed(tree.path,name,join(tree.path,'target',name))) ? 1 : 0;
 
@@ -250,14 +250,19 @@ export class Pool {
   }
   private mark(branch: string, sha: string): void { this.checked(["update-ref", `${LANDED_REFS}${branch}`, sha], this.git.root); }
   private forget(branch: string | null): void { if (branch) this.checked(["update-ref", "-d", `${LANDED_REFS}${branch}`], this.git.root); }
+  private checkouts(names:string[]) {
+    const registered = new Map(this.effects.worktrees(this.git).map(t => [resolve(t.path), t]));
+    return names.map(name=>{
+      const path=join(this.dir,name),tree=registered.get(path);
+      const checkout=tree&&this.effects.exists(join(path,'.git'))?tree:undefined;
+      return {name,path,checkout,branch:checkout?.branch??null,presence:this.effects.presence(path,tree?.branch??null)};
+    });
+  }
   /** Checkout and presence observations, before inspecting any process users. */
   private inventory(names=this.names()): PoolTree[] {
-    const registered = new Map(this.effects.worktrees(this.git).map(t => [resolve(t.path), t]));
     const main = this.effects.revParse(this.git, "refs/heads/main"), landed = this.landed();
-    return names.map(name => {
-      const path = join(this.dir, name), tree = registered.get(path);
-      const presence=this.effects.presence(path,tree?.branch??null);
-      if (!tree || !this.effects.exists(join(path, ".git"))) return { name, path, state: "missing", branch: null, head: "", changes: [], ahead: 0, behind: 0, movedAt: null, presence };
+    return this.checkouts(names).map(({name,path,checkout:tree,presence}) => {
+      if (!tree) return { name, path, state: "missing", branch: null, head: "", changes: [], ahead: 0, behind: 0, movedAt: null, presence };
       const changes = this.checked(["status", "--porcelain", "--untracked-files=normal"], path).split("\n").filter(Boolean);
       const [behind, ahead] = this.checked(["rev-list", "--left-right", "--count", `${main}...${tree.head}`], path).split(/\s+/).map(Number);
       // A branch marked landed at the commit its tree is still on: the task is done there.
@@ -370,7 +375,8 @@ export class Pool {
         const elsewhere=this.effects.worktrees(this.git).find(tree=>tree.branch===branch);
         if(elsewhere)throw new Error(`${branch} is checked out in ${elsewhere.path}, outside the pool`);
         const candidate=trees.filter(tree=>tree.state==='free'&&!unavailable.has(tree.name))
-          .sort((a,b)=>compatible(b,this.effects.completedBuild)-compatible(a,this.effects.completedBuild)||Number(a.name)-Number(b.name))[0];
+          .sort((a,b)=>compatible(b,this.effects.completedBuild)-compatible(a,this.effects.completedBuild)||Number(a.name)-Number(b.name))
+          .find(tree=>this.observeUsers(tree).state==='free');
         const name=candidate?.name??this.nextName();
         const path=join(this.dir,name),lock=this.treeLock(path);
         try{
@@ -422,7 +428,7 @@ export class Pool {
   /** Trash retains disk bytes until reclamation drains it. Status never deletes. */
   trash():TrashEntry[]{return this.capacity.trash();}
 
-  private taskTree(trees:readonly PoolTree[],branch:string):PoolTree|undefined{
+  private taskTree<T extends Pick<PoolTree,'branch'|'presence'> & {state?:TreeState}>(trees:readonly T[],branch:string):T|undefined{
     const mismatch=trees.find(tree=>tree.branch!==null&&tree.presence?.recordedBranch
       &&(tree.branch===branch||tree.presence.recordedBranch===branch));
     if(mismatch)throw Error(mismatch.presence!.diagnostic);
@@ -522,10 +528,13 @@ export class Pool {
    * once nothing uses it and nothing is left in it.
    */
   release(branch: string, landed: string): { tree: PoolTree | null; state: "reset" | "kept" | "none"; reason?: string } {
-    return this.locked(() => {
+    return this.capacity.poolOperation(() => {
       const tree = this.taskTree(this.inventory(),branch) ?? null;
       if (!tree) return { tree: null, state: "none" };
-      if(tree.state==='held-detached')return {tree,state:'kept',reason:`pool tree ${tree.name} has detached HEAD while its worker is attached`};
+      if(tree.state==='held-detached'){
+        this.markIfBranchAt(branch,landed);
+        return {tree,state:'kept',reason:`pool tree ${tree.name} has detached HEAD while its worker is attached`};
+      }
       // Committed on past what landed: its task goes on there.
       if (tree.head !== landed) return { tree, state: "kept", reason: `pool tree ${tree.name} has commits past the one that landed, so it stays its task's` };
       const kept = (reason: string) => { this.mark(branch, landed); return { tree: this.inventory([tree.name])[0]!, state: "kept" as const, reason }; };
@@ -540,7 +549,27 @@ export class Pool {
       if (reset.users.length) return kept(`pool tree ${tree.name} stays on its branch while ${using(reset.users)} (a shell or editor with its working directory there counts too); the next upkeep resets it once nothing does`);
       this.forget(branch);
       return { tree: this.inventory([tree.name])[0]!, state: "reset" };
+    },()=>{
+      // The landed ref queues a retry. Upkeep still certifies the checkout
+      // and its owners under the pool lock before mutating it.
+      this.markIfBranchAt(branch,landed);
+      throw Error(`pool operation lock is held for ${this.dir}`);
     });
+  }
+
+  private markIfBranchAt(branch:string,landed:string):void{
+    const ref=this.effects.run(this.git,['rev-parse','--verify','--quiet',`refs/heads/${branch}`],this.git.root);
+    if(ref.status===0&&ref.stdout===landed)this.mark(branch,landed);
+  }
+
+  /** Local branch deletion shares the nonwaiting owner used by take and release. */
+  cleanupLocalBranch(branch:string,remove:()=>BranchOutcome):BranchOutcome{
+    try{
+      return this.capacity.poolOperation<BranchOutcome>(()=>{
+        const holder=this.taskTree(this.checkouts(this.names()).filter(slot=>slot.checkout),branch);
+        return holder?{where:'local',state:'kept',reason:`pool tree ${holder.name} still holds ${branch}`} : remove();
+      },()=>{throw Error(`pool operation lock is held for ${this.dir}`);});
+    }catch(error){return {where:'local',state:'kept',reason:(error as Error).message};}
   }
 
   /**

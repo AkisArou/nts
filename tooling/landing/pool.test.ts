@@ -193,7 +193,7 @@ test('take --issue keeps a task branch checked out during the idle process obser
   s.git(['switch','-q','--detach',tree.head],tree.path);
   const file=workerPresenceFile(tree.path),presence=readFileSync(file,'utf8');
   switchDuringObservation=path=>{
-    if(path!==tree.path)return;
+    if(path!==tree.path||!TreePin.users(path).length)return;
     switchDuringObservation=()=>{};
     s.git(['switch','-q','-c','1378'],tree.path);
   };
@@ -203,6 +203,25 @@ test('take --issue keeps a task branch checked out during the idle process obser
   assert.equal(s.git(['branch','--show-current'],tree.path),'1378');
   assert.equal(readFileSync(file,'utf8'),presence);
   assert.match(p.statusTrees()[0]!.presence!.diagnostic!,/record names 1129, tree holds 1378/);
+});
+
+test('take skips an occupied detached slot before trying its held resource lock',t=>{
+  let busy:string|undefined;
+  const f=pool(t,2,{users:path=>path===busy?[{pid:42,command:'worker',where:'its working directory'}]:[]});
+  const {p,s}=f,tree=p.take('1129');
+  p.detach('1129');
+  s.git(['switch','-q','--detach',tree.head],tree.path);
+  const file=workerPresenceFile(tree.path),presence=readFileSync(file,'utf8');
+  busy=tree.path;
+  const lock=f.held(tree.path+'.lock');assert.ok(lock);
+  try{
+    assert.deepEqual(p.statusTrees().map(row=>row.state),['held-detached','free']);
+    const taken=poolCli(f,'take','--issue','1379');
+    assert.equal(taken.status,0,taken.stderr);
+    assert.equal(taken.stdout.split('\n')[0],join(p.dir,'2'));
+    assert.equal(s.git(['branch','--show-current'],tree.path),'');
+    assert.equal(readFileSync(file,'utf8'),presence);
+  }finally{lock.close();}
 });
 
 for(const owner of ['pin','process'] as const)test(`take skips a detached tree with a live ${owner} discovered at revalidation`,t=>{

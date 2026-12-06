@@ -389,21 +389,20 @@ export function openPullBases(git: Git, remote: string): PullBases {
   return { read: bases };
 }
 
-export function deleteBranch(git: Git, branch: string, submitted: string, remote: string | null, bases?: PullBases): BranchOutcome[] {
+export function deleteBranch(git: Git, branch: string, submitted: string, remote: string | null, bases?: PullBases,
+  localCleanup?: (remove: () => BranchOutcome) => BranchOutcome): BranchOutcome[] {
   if (!/^[A-Za-z0-9._/-]+$/.test(branch) || branch === "main" || branch.startsWith("-")) throw new GitError(`not a task branch: ${branch}`);
   const ref = `refs/heads/${branch}`;
-  const out: BranchOutcome[] = [];
-  const local = run(git, ["rev-parse", "--verify", "--quiet", ref]).stdout.trim();
-  if (!local) out.push({ where: "local", state: "absent" });
-  else if (!isAncestor(git, local, submitted)) out.push({ where: "local", state: "kept", reason: `it is at ${local.slice(0, 12)}, with commits ${submitted.slice(0, 12)} does not have` });
-  else {
+  const removeLocal = (): BranchOutcome => {
+    const local = run(git, ["rev-parse", "--verify", "--quiet", ref]).stdout.trim();
+    if (!local) return { where: "local", state: "absent" };
+    if (!isAncestor(git, local, submitted)) return { where: "local", state: "kept", reason: `it is at ${local.slice(0, 12)}, with commits ${submitted.slice(0, 12)} does not have` };
     const holder = worktrees(git).find(t => t.branch === branch);
-    if (holder) out.push({ where: "local", state: "kept", reason: `checked out in ${holder.path}` });
-    else {
-      const r = run(git, ["update-ref", "-d", ref, local]);
-      out.push(r.status === 0 ? { where: "local", state: "deleted" } : { where: "local", state: "kept", reason: r.stderr });
-    }
-  }
+    if (holder) return { where: "local", state: "kept", reason: `checked out in ${holder.path}` };
+    const r = run(git, ["update-ref", "-d", ref, local]);
+    return r.status === 0 ? { where: "local", state: "deleted" } : { where: "local", state: "kept", reason: r.stderr };
+  };
+  const out = [localCleanup ? localCleanup(removeLocal) : removeLocal()];
   if (remote === null) return out;
   const listed = run(git, ["ls-remote", "--heads", remote, ref]);
   if (listed.status !== 0) { out.push({ where: "remote", state: "kept", reason: `cannot read ${remote}: ${listed.stderr}` }); return out; }

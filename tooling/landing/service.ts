@@ -75,7 +75,7 @@ export type Selected = { selection: Selection; kind: ChangeKind; interop: string
   rust?: string[] };
 export type Config = {
   home: string; root: string; remote: string | null; tree: string; target: string;
-  pool: Pick<Pool, "release" | "migratePresence"> & { capacity: Pick<DiskCapacity, "paced"> } | null;
+  pool: Pick<Pool, "release" | "migratePresence" | "cleanupLocalBranch"> & { capacity: Pick<DiskCapacity, "paced"> } | null;
   env?: NodeJS.ProcessEnv;
   effects?: ServiceEffects;
   select: (base: string, tip: string, paths: string[]) => Selected;
@@ -603,7 +603,11 @@ function finishLanding(config: Config, queue: Queue, entry: Entry, base: string,
     catch (error) { config.log(`pool: worker presence migration failed: ${String(error)}`); }
   }
   let branch: BranchOutcome[] = [];
-  try { branch = entry.branch ? effectsOf(config).git.deleteBranch(g, entry.branch, entry.sha, config.remote) : []; }
+  try {
+    const name=entry.branch, poolOwner=config.pool;
+    if(name)branch=effectsOf(config).git.deleteBranch(g,name,entry.sha,config.remote,undefined,
+      poolOwner?remove=>poolOwner.cleanupLocalBranch(name,remove):undefined);
+  }
   catch (error) { branch = [{ where: "local", state: "kept", reason: (error as Error).message }]; }
   const commits = base === tip ? [] : effectsOf(config).git.commits(config, base, tip);
   const kept = branch.filter(b => b.state === "kept").map(b => `${b.where} branch kept: ${b.reason}`);
