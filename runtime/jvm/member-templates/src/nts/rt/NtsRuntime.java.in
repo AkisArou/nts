@@ -1136,6 +1136,26 @@ public final class NtsRuntime {
     }
     public static String strToLowerCase(String s) { return s.toLowerCase(Locale.ROOT); }
     public static String strToUpperCase(String s) { return s.toUpperCase(Locale.ROOT); }
+    // `String.prototype.normalize` on the compiler's own tables (`NtsNormalize`),
+    // the Unicode version every backend answers at.
+    public static String strNormalizeNfc(String s) { return NtsNormalize.normalize(s, NtsNormalize.NFC); }
+    public static String strNormalizeNfd(String s) { return NtsNormalize.normalize(s, NtsNormalize.NFD); }
+    public static String strNormalizeNfkc(String s) { return NtsNormalize.normalize(s, NtsNormalize.NFKC); }
+    public static String strNormalizeNfkd(String s) { return NtsNormalize.normalize(s, NtsNormalize.NFKD); }
+    /** A form chosen at run time, already checked by `strNormalizationForm`. */
+    public static String strNormalize(String s, double form) {
+        return NtsNormalize.normalize(s, (int) form);
+    }
+    /** The form a name spells, 0 to 3 as NFC, NFD, NFKC, NFKD, or -1. */
+    public static double strNormalizationForm(String name) {
+        switch (name) {
+            case "NFC": return 0;
+            case "NFD": return 1;
+            case "NFKC": return 2;
+            case "NFKD": return 3;
+            default: return -1;
+        }
+    }
     public static boolean strIsWellFormed(String s) {
         for (int at = 0; at < s.length(); ++at) {
             char c = s.charAt(at);
