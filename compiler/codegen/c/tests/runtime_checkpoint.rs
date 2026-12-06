@@ -251,7 +251,10 @@ fn collector_progress_and_candidate_indices() {
         ],
     ] {
         let report = run_suite("collector", &flags);
-        assert!(checks(&report) >= 15, "{report}");
+        // 15 admission and index checks, then a retained slice's backing
+        // given back from a garbage cycle, or kept counted once when held
+        // outside it, with their controls.
+        assert!(checks(&report) >= 21, "{report}");
     }
 }
 
@@ -700,7 +703,7 @@ fn the_map_table_agrees_with_node() {
 /// still pointed at goes away. Both checks are regressions of one ordering bug
 /// that leaked a link out of every head-first list and, in a heap one shape
 /// further along, freed an object a live candidate still held.
-/// Six contracts the runtime states, each of which it once broke.
+/// Runtime representation, storage, and ownership contracts.
 ///
 /// Reference counting, because four of the six are about what a retain, a
 /// release or a clear does — and under `NoGC` none of them does anything.
@@ -711,18 +714,47 @@ fn the_map_table_agrees_with_node() {
 /// at `ce2b57a`; every one was reproduced against this runtime before its
 /// repair, and reverting any one of them fails this suite.
 ///
-/// The seventh check runs as its own process because it is expected to
-/// **abort**: `2^127` is the one bigint value that must be refused, a refusal
-/// is a message and `abort`, and the version that admitted it converted an
-/// out-of-range double to `__int128` instead.
+/// The string controls exercise backing ownership and address identity,
+/// including slices that cross a C or storage-lifetime boundary.
 #[test]
 fn the_runtime_keeps_the_contracts_its_header_states() {
-    let report = run_suite("contracts", &["-DNTS_PROVIDER_RC"]);
+    let report = run_suite(
+        "contracts",
+        &[
+            "-DNTS_PROVIDER_RC",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+        ],
+    );
     assert!(
         checks(&report) >= 20,
         "expected at least 20 contract checks, saw {}:\n{report}",
         checks(&report)
     );
+}
+
+/// Appends interleaved with a consumer of the growing string: each consumer
+/// (a JSON quote, a C borrow, `isWellFormed`, `firstEscapeIndex`) leaves the
+/// whole string proved, so the next scans only what was appended since, and
+/// the appends keep writing in place. A settled (hashed) string's facts scan
+/// reads each unit once however many consumers ask, counted.
+#[test]
+fn a_consumer_between_appends_scans_only_what_they_added() {
+    let report = run_suite(
+        "string_interleave",
+        &[
+            "-DNTS_PROVIDER_RC",
+            "-DNTS_COUNT_OPERATIONS",
+            "-DNTS_POISON=1",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+        ],
+    );
+    assert!(
+        report.contains("string interleave checks passed"),
+        "{report}"
+    );
+    assert_eq!(checks(&report), 26, "{report}");
 }
 
 #[test]
@@ -735,14 +767,11 @@ fn bigint_string_ordering_uses_the_integer_grammar_without_rounding() {
     assert!(report.contains("no retained bytes"), "{report}");
 }
 
-/// And the endpoint it must refuse is refused rather than converted.
-///
-/// Separate because a refusal aborts, so it cannot share a process with the
-/// checks above. What makes this a real check rather than an assertion about a
-/// message is that the old code *did not* abort here: it converted `2^127` to a
-/// signed 128-bit integer, which is undefined, and returned.
+/// Each refusal aborts its process. The bigint endpoint triggered undefined
+/// conversion before its guard. The C boundary must refuse an embedded zero
+/// inside the text even when the backing units extend past the slice.
 #[test]
-fn the_bigint_upper_endpoint_is_refused_rather_than_converted() {
+fn invalid_bigint_and_c_string_conversions_are_refused() {
     let root = repository();
     let runtime = root.join("runtime/c");
     let out = crate::scratch::StdScratchDir::path_in_std_target("nts-contracts-abort");
@@ -766,23 +795,52 @@ fn the_bigint_upper_endpoint_is_refused_rather_than_converted() {
         "the contracts suite did not compile:\n{}",
         String::from_utf8_lossy(&compile.stderr)
     );
-    let run = std::process::Command::new("timeout")
-        .args(["120"])
-        .arg(&binary)
-        .arg("abort")
-        .output()
-        .expect("the suite should run");
-    assert!(
-        !run.status.success(),
-        "2^127 was converted rather than refused"
-    );
-    let said = String::from_utf8_lossy(&run.stderr);
-    assert!(
-        said.contains("outside the 128 bits a bigint has"),
-        "the refusal should name the reason:\n{said}"
-    );
+    for (mode, expected) in [
+        ("abort", "outside the 128 bits a bigint has"),
+        ("nul-inline", "U+0000 at index 1"),
+        ("nul-slice", "U+0000 at index 1"),
+        ("nul-utf16-inline", "U+0000 at index 1"),
+        ("nul-utf16-slice", "U+0000 at index 1"),
+    ] {
+        let run = std::process::Command::new("timeout")
+            .args(["120"])
+            .arg(&binary)
+            .arg(mode)
+            .output()
+            .expect("the suite should run");
+        let said = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            !run.status.success() && said.contains(expected),
+            "{mode} must refuse with {expected}:\n{said}"
+        );
+    }
     // Only once both assertions held, as `run_suite_with` keeps a failing
     // suite's binary.
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// The ICU providers are C++17 and include the runtime header through
+/// `nts_icu.h`, so what it declares must be C++ as well as C: a type defined
+/// inside `offsetof`, which C allows, is an error there.
+#[test]
+fn the_runtime_header_is_cpp17_too() {
+    let runtime = repository().join("runtime/c");
+    let out = crate::scratch::StdScratchDir::path_in_std_target("nts-header-cpp17");
+    std::fs::create_dir_all(&out).expect("a build directory");
+    let source = out.join("header.cpp");
+    std::fs::write(&source, "#include \"nts_runtime.h\"\n").expect("the source");
+    let compile = std::process::Command::new("clang++")
+        .args(["-std=c++17", "-fsyntax-only", "-Wall", "-Wextra", "-Werror"])
+        .arg("-I")
+        .arg(&runtime)
+        .arg(&source)
+        .output()
+        .expect("clang++ should run");
+    assert!(
+        compile.status.success(),
+        "nts_runtime.h is not C++17:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
     let _ = std::fs::remove_dir_all(&out);
 }
 

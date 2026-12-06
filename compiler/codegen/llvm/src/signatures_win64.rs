@@ -1084,6 +1084,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_counted_fact_units",
+        returns: "i64",
+        params: &[],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_counted_releases",
         returns: "i64",
         params: &[],
@@ -1597,7 +1603,7 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         name: "nts_json_first_escape",
         returns: "double",
         params: &["ptr", "double"],
-        attributes: &["nounwind", "willreturn", "memory(read)"],
+        attributes: &[],
     },
     Signature {
         name: "nts_json_key_index",
@@ -2835,6 +2841,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         name: "nts_str_resize_owned",
         returns: "ptr",
         params: &["ptr", "i32", "i32", "i32"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_str_scan_facts",
+        returns: "i32",
+        params: &["ptr"],
         attributes: &[],
     },
     Signature {

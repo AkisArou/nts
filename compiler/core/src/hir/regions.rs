@@ -178,7 +178,7 @@ pub(super) fn helper(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Op
         Some(MemoryEffect::Raise) => return Some(Helper::Raises),
         _ => {}
     }
-    if super::runtime::reads_only(name) {
+    if super::runtime::reads_only(name) || super::runtime::records_string_facts(name) {
         return Some(Helper::Reads);
     }
     if let Some(access) = super::tables::column_access(name) {

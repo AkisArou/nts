@@ -138,6 +138,61 @@ static void collector_compaction_updates_indices(void) {
         nts_live_count() == before);
 }
 
+/* A retained slice in a garbage cycle's slots. The collector frees the slice
+ * with the cycle and releases nothing as it frees, so it must account for the
+ * slice's edge to its backing: give the backing back with the garbage when
+ * nothing else holds it, and leave the count of one held elsewhere at exactly
+ * its other holders.
+ *
+ *   length 12  a retained slice: the case
+ *   length 11  copied into the slice's class, no backing kept: the control
+ *   cyclic 0   the same slice in an array no cycle holds: the control
+ *   held       who else holds the backing: nobody; the cycle, through a slot
+ *              too; or the caller, which then finds it counted once */
+typedef enum { HELD_NOWHERE, HELD_BY_THE_CYCLE, HELD_OUTSIDE } Held;
+
+static void a_cycle_gives_back_a_slices_backing(uint32_t length, bool cyclic,
+                                                Held held) {
+  nts_collect_cycles();
+  const size_t count = nts_live_count();
+  const size_t bytes = nts_live_bytes();
+  const char text[] = "abcdefghijklmnopqrstuvwxyz";
+  NtsString *owner = nts_string_from_utf8(text, sizeof text - 1u);
+  NtsString *part = nts_str_slice(owner, 2, 2 + length);
+  const bool sliced = (part->flags & NTS_STRING_SLICE) != 0;
+  NtsArray *a = nts_array_new(&refs, 3);
+  a->header.length = 0;
+  nts_array_push_ref(a, part);
+  if (held == HELD_BY_THE_CYCLE) {
+    nts_retain(owner);
+    nts_array_push_ref(a, owner);
+  }
+  if (held != HELD_OUTSIDE) {
+    nts_release(owner);
+  }
+  if (cyclic) {
+    nts_retain(&a->header);
+    nts_array_push_ref(a, a);
+  }
+  nts_release(&a->header);
+  nts_collect_cycles();
+  bool kept = true;
+  if (held == HELD_OUTSIDE) {
+    kept = owner->reserved == 1u && nts_live_count() == count + 1u;
+    nts_release(owner);
+  }
+  char what[160];
+  snprintf(what, sizeof what, "a %s %u-unit range%s is given back%s",
+           cyclic ? "cycle's" : "dead array's", length,
+           held == HELD_BY_THE_CYCLE ? ", its backing in a slot too,"
+           : held == HELD_OUTSIDE    ? ", its backing held outside,"
+                                     : "",
+           held == HELD_OUTSIDE ? ", the backing counted once"
+                                : " with its backing");
+  check(what, sliced == (length > 11u) && kept && nts_live_count() == count &&
+                  nts_live_bytes() == bytes);
+}
+
 int main(void) {
   /* Three live leaf allocations keep the moving live_count/2 trigger just
    * ahead of one candidate per two allocations in the grown-array arm. */
@@ -150,6 +205,12 @@ int main(void) {
   a_drain_rechecks_deferred_admission();
   swap_removal_and_collector_reset();
   collector_compaction_updates_indices();
+  a_cycle_gives_back_a_slices_backing(12, true, HELD_NOWHERE);
+  a_cycle_gives_back_a_slices_backing(11, true, HELD_NOWHERE);
+  a_cycle_gives_back_a_slices_backing(12, false, HELD_NOWHERE);
+  a_cycle_gives_back_a_slices_backing(12, true, HELD_BY_THE_CYCLE);
+  a_cycle_gives_back_a_slices_backing(12, true, HELD_OUTSIDE);
+  a_cycle_gives_back_a_slices_backing(12, false, HELD_OUTSIDE);
   for (size_t i = 0; i < 3; i++)
     nts_release(anchors[i]);
   nts_collect_cycles();

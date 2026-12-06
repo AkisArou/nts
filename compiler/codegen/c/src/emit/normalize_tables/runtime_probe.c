@@ -11,7 +11,11 @@
  * allocate nothing on the way: the driver links with `--wrap` for malloc,
  * calloc and realloc, so every allocation the runtime makes is counted.
  * The framed inputs run again behind 300 alphas, past the output's stack
- * buffer, and must answer the alphas and then what they answered alone. */
+ * buffer, and must answer the alphas and then what they answered alone.
+ * Every generated input runs again as a range of a larger string, which a
+ * range past its allocation class retains rather than copies: the units are
+ * then read through the slice's data pointer, at either width, and must
+ * answer what the input answered, the slice itself when that is unchanged. */
 #include "nts_unicode.h"
 #include <assert.h>
 #include <stdio.h>
@@ -93,6 +97,10 @@ static uint32_t copies;
 static uint32_t allocating;
 /* Long inputs whose answer is not the alphas and then the short answer. */
 static uint32_t long_disagreements;
+/* Inputs read through a retained slice, and those whose answer differed
+ * from the same units' own. */
+static uint32_t slices;
+static uint32_t slice_disagreements;
 
 static int equal(const NtsString *a, const NtsString *b) {
   if (a->length != b->length) {
@@ -154,8 +162,33 @@ static void run_long(const uint16_t *units, uint32_t length, int form,
   nts_release(source);
 }
 
+/* Padding on each side of an input sliced out of a larger string. */
+#define MARGIN 16u
+
+/* `units` as the middle of a larger string of the same width: a retained
+ * slice when the range is past its allocation class, else a copy. */
+static NtsString *slice_of(const uint16_t *units, uint32_t length, int wide) {
+  static uint16_t padded[MARGIN + 80u + MARGIN];
+  for (uint32_t i = 0; i < MARGIN; i++) {
+    padded[i] = 'x';
+    padded[MARGIN + length + i] = 'y';
+  }
+  for (uint32_t i = 0; i < length; i++) {
+    padded[MARGIN + i] = units[i];
+  }
+  NtsString *backing = make(padded, MARGIN + length + MARGIN, wide);
+  NtsString *range =
+      nts_str_slice(backing, (double)MARGIN, (double)(MARGIN + length));
+  nts_release(backing);
+  if ((range->flags & NTS_STRING_SLICE) != 0) {
+    slices++;
+  }
+  return range;
+}
+
 static void run(const uint16_t *units, uint32_t length, int wide, int framed) {
   NtsString *source = make(units, length, wide);
+  NtsString *range = slice_of(units, length, wide);
   for (int form = 0; form < FORMS; form++) {
     const size_t before = nts_live_count();
     NtsString *result = checked(source, form);
@@ -166,9 +199,18 @@ static void run(const uint16_t *units, uint32_t length, int wide, int framed) {
     if (framed) {
       run_long(units, length, form, result);
     }
+    NtsString *ranged = checked(range, form);
+    if (!equal(ranged, result)) {
+      slice_disagreements++;
+    }
+    if (ranged != range && equal(ranged, range)) {
+      copies++;
+    }
+    nts_release(ranged);
     nts_release(result);
     assert(nts_live_count() == before);
   }
+  nts_release(range);
   /* A missing retain on an unchanged return is a use-after-free here. */
   for (uint32_t i = 0; i < length; i++) {
     assert(unit_at(source, i) == units[i]);
@@ -315,6 +357,11 @@ int main(int argc, char **argv) {
   if (long_disagreements != 0) {
     printf("long inputs disagree %u\n", long_disagreements);
   }
+  if (slice_disagreements != 0) {
+    printf("sliced inputs disagree %u\n", slice_disagreements);
+  }
+  /* Both widths of the runs of 32 are past their slice class. */
+  assert(slices >= 0x110000u / 32u);
   assert(nts_live_count() == 0);
   return 0;
 }

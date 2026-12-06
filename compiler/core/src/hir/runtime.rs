@@ -857,6 +857,7 @@ static SIGNATURES: &[Declared] = &[
     ),
     ("nts_count_release", None, None, Raising::NoRaise),
     ("nts_counted_allocations", None, None, Raising::NoRaise),
+    ("nts_counted_fact_units", None, None, Raising::NoRaise),
     ("nts_counted_releases", None, None, Raising::NoRaise),
     ("nts_counted_retains", None, None, Raising::NoRaise),
     ("nts_counted_typed_deaths", None, None, Raising::NoRaise),
@@ -2196,6 +2197,7 @@ static SIGNATURES: &[Declared] = &[
         Some(HirType::Bool),
         Raising::NoRaise,
     ),
+    ("nts_str_facts", None, None, Raising::NoRaise),
     (
         "nts_str_includes",
         Some(&[None, None]),
@@ -2220,6 +2222,8 @@ static SIGNATURES: &[Declared] = &[
         Some(HirType::Float { bits: 64 }),
         Raising::NoRaise,
     ),
+    ("nts_str_inline_flags", None, None, Raising::NoRaise),
+    ("nts_str_is_inline", None, None, Raising::NoRaise),
     (
         "nts_str_is_well_formed",
         Some(&[None]),
@@ -2292,6 +2296,7 @@ static SIGNATURES: &[Declared] = &[
         Some(HirType::Float { bits: 64 }),
         Raising::NoRaise,
     ),
+    ("nts_str_proved", None, None, Raising::NoRaise),
     ("nts_str_raw", None, None, Raising::NoRaise),
     ("nts_str_relative_at", None, None, Raising::NoRaise),
     (
@@ -2303,6 +2308,7 @@ static SIGNATURES: &[Declared] = &[
     ("nts_str_replace", None, None, Raising::NoRaise),
     ("nts_str_replace_all", None, None, Raising::NoRaise),
     ("nts_str_resize_owned", None, None, Raising::NoRaise),
+    ("nts_str_scan_facts", None, None, Raising::NoRaise),
     (
         "nts_str_slice",
         Some(&[
@@ -2380,6 +2386,7 @@ static SIGNATURES: &[Declared] = &[
         None,
         Raising::NoRaise,
     ),
+    ("nts_str_terminate", None, None, Raising::NoRaise),
     (
         "nts_str_to_lower_case",
         Some(&[None]),
@@ -2691,6 +2698,8 @@ static SIGNATURES: &[Declared] = &[
         }),
         Raising::NoRaise,
     ),
+    ("nts_units", None, None, Raising::NoRaise),
+    ("nts_units_at", None, None, Raising::NoRaise),
     (
         "nts_ushr",
         Some(&[
@@ -3564,7 +3573,6 @@ pub const READS_ONLY: &[&str] = &[
     "nts_is_promise",
     "nts_is_set",
     "nts_is_view_kind",
-    "nts_json_first_escape",
     "nts_json_key_index",
     "nts_json_number",
     "nts_landing_detail",
@@ -3633,6 +3641,20 @@ pub const RETAINS_ONLY_ITS_RESULT: &[&str] = &[
     "nts_map_value_at",
 ];
 
+/// Helpers that read a string and store only what they proved about its
+/// units: its content flags and proved-prefix length (`nts_str_proved`), a
+/// record of what those units already say. They store no program slot, count
+/// or value, allocate nothing and run no program code, so a borrow survives
+/// them and they are quiet. They are not [`READS_ONLY`]: C and LLVM must see
+/// the store, or a fact read after the call folds with one read before it.
+pub const RECORDS_STRING_FACTS: &[&str] = &["nts_json_first_escape"];
+
+/// Whether a runtime helper's only store is a string's proved facts.
+#[must_use]
+pub fn records_string_facts(name: &str) -> bool {
+    RECORDS_STRING_FACTS.contains(&name)
+}
+
 /// Helpers that store nothing and retain nothing, and are still not
 /// [`READS_ONLY`]. `nts_map_entry` answers a number -- the table's generation
 /// and a slot -- which is a reading of the table's shape: the header keeps it
@@ -3699,6 +3721,7 @@ pub(super) fn memory_effect(name: &str) -> Option<MemoryEffect> {
 pub fn stores_nothing(name: &str) -> bool {
     matches!(memory_effect(name), Some(MemoryEffect::ScalarRead))
         || reads_only(name)
+        || records_string_facts(name)
         || CONSUMES_STRING.contains(&name)
         // Raw readers return an optional number without retaining a value.
         || matches!(name, super::tables::GET_F64 | super::tables::ENTRY_GET_F64)

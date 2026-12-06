@@ -2876,7 +2876,7 @@ fn quiet(kind: &OpKind) -> bool {
         OpKind::Call {
             callee: super::Callee::External(name),
             ..
-        } => super::runtime::reads_only(name),
+        } => super::runtime::reads_only(name) || super::runtime::records_string_facts(name),
         // Everything else stores, calls, allocates, or suspends. `Erase` is
         // here for being a boxing operation rather than for being unsafe.
         _ => false,

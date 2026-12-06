@@ -26,9 +26,11 @@
  * retain is a count a count-free clone has no release for.
  *
  * Scan without writing until the first change. If there is one, allocate at
- * the input width and length, copy the unchanged prefix, then map forward.
- * Only a width change or expansion stops the write: count the unconsumed
- * suffix, resize the private result exactly once, and finish that suffix.
+ * the input width and length plus a spare (`NTS_STRING_SPARE_BYTES`), copy
+ * the unchanged prefix, then map forward. Only a width change or expansion
+ * stops the write: count the unconsumed suffix, resize the private result
+ * exactly once, and finish that suffix. A result that grows into the spare
+ * keeps its block.
  * Nothing rescans the converted prefix; the original input stays available
  * for context, and an unchanged string never allocates a result buffer.
  *
@@ -616,7 +618,12 @@ static uint32_t nts_case_identity_span(const uint16_t *source, uint32_t at,
     }                                                                          \
     if (at == length)                                                          \
       return nts_case_unchanged(s);                                            \
-    NtsString *out = nts_str_raw(length, TWO_BYTE);                            \
+    /* Requested with a spare, so that a result growing into it keeps its      \
+     * block; its length is that capacity until it is published. */            \
+    const uint32_t spare = NTS_STRING_SPARE_UNITS(TWO_BYTE);                   \
+    NtsString *out = nts_str_raw(                                              \
+        length <= (uint32_t)NTS_MAX_LENGTH - spare ? length + spare : length,  \
+        TWO_BYTE);                                                             \
     SOURCE *output = NTS_ELEMENTS(out, SOURCE);                                \
     if (at != 0)                                                               \
       memcpy(output, source, (size_t)at * sizeof(SOURCE));                     \
@@ -662,6 +669,7 @@ static uint32_t nts_case_identity_span(const uint16_t *source, uint32_t at,
     }                                                                          \
     if ((TWO_BYTE) && !(facts & __nts_CASE_WIDE))                              \
       return FINISH(s, out, length, facts);                                    \
+    out->length = length;                                                      \
     return out;                                                                \
   }
 

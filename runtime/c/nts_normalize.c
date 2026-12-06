@@ -240,15 +240,18 @@ static inline uint32_t nts_norm_span16(const uint16_t *units, uint32_t length,
 }
 
 /* The code point at `at` in either width, and how many units it took; a lone
- * surrogate is its own unit. */
-static uint32_t nts_norm_at(const NtsString *s, uint32_t at, uint32_t *width) {
+ * surrogate is its own unit. The input is read through its view
+ * (`NtsUnits`), taken once per call: it does not change while it is
+ * normalized, and the loops here store and call between reads, after which
+ * the string's own header would be read again. */
+static uint32_t nts_norm_at(NtsUnits in, uint32_t at, uint32_t *width) {
   *width = 1;
-  if ((s->flags & NTS_TWO_BYTE) == 0) {
-    return NTS_ELEMENTS(s, unsigned char)[at];
+  if (!in.wide) {
+    return ((const unsigned char *)in.data)[at];
   }
-  const uint16_t *units = NTS_ELEMENTS(s, uint16_t);
+  const uint16_t *units = (const uint16_t *)in.data;
   const uint32_t unit = units[at];
-  if (unit - 0xD800u < 0x400u && at + 1u < s->length &&
+  if (unit - 0xD800u < 0x400u && at + 1u < in.length &&
       units[at + 1u] - 0xDC00u < 0x400u) {
     *width = 2;
     return 0x10000u + ((unit - 0xD800u) << 10) + (units[at + 1u] - 0xDC00u);
@@ -257,9 +260,9 @@ static uint32_t nts_norm_at(const NtsString *s, uint32_t at, uint32_t *width) {
 }
 
 /* The start of the code point ending just before `at`. */
-static uint32_t nts_norm_back(const NtsString *s, uint32_t at) {
-  if ((s->flags & NTS_TWO_BYTE) != 0 && at >= 2u) {
-    const uint16_t *units = NTS_ELEMENTS(s, uint16_t);
+static uint32_t nts_norm_back(NtsUnits in, uint32_t at) {
+  if (in.wide && at >= 2u) {
+    const uint16_t *units = (const uint16_t *)in.data;
     if (units[at - 1u] - 0xDC00u < 0x400u &&
         units[at - 2u] - 0xD800u < 0x400u) {
       return at - 2u;
@@ -315,7 +318,7 @@ typedef struct NtsNormOut {
   uint32_t last_class;
   int unsorted;
   int pending;
-  const NtsString *source;
+  NtsUnits source;
   uint32_t base;
   uint32_t here;
   size_t mark;
@@ -535,9 +538,9 @@ __attribute__((noinline)) static void nts_norm_compose(NtsNormOut *out) {
 /* Make the output real: the input before `base`, then what the output
  * holds, in a buffer with room for the rest of the input. */
 __attribute__((noinline)) static void nts_norm_materialize(NtsNormOut *out) {
-  const NtsString *s = out->source;
+  const NtsUnits in = out->source;
   const size_t base = out->base;
-  size_t wanted = (size_t)s->length + 16u;
+  size_t wanted = (size_t)in.length + 16u;
   if (wanted < base + out->length + 16u) {
     wanted = base + out->length + 16u;
   }
@@ -559,13 +562,13 @@ __attribute__((noinline)) static void nts_norm_materialize(NtsNormOut *out) {
   } else if (base > 0) {
     memmove(units + base, units, out->length * sizeof(uint16_t));
   }
-  if ((s->flags & NTS_TWO_BYTE) == 0) {
-    const unsigned char *bytes = NTS_ELEMENTS(s, unsigned char);
+  if (!in.wide) {
+    const unsigned char *bytes = (const unsigned char *)in.data;
     for (size_t at = 0; at < base; at++) {
       units[at] = bytes[at];
     }
   } else if (base > 0) {
-    memcpy(units, NTS_ELEMENTS(s, uint16_t), base * sizeof(uint16_t));
+    memcpy(units, in.data, base * sizeof(uint16_t));
   }
   out->length += base;
   out->run += base;
@@ -577,14 +580,14 @@ __attribute__((noinline)) static void nts_norm_materialize(NtsNormOut *out) {
  * is the input it came from, [base, here), and make the output real when it
  * is not. */
 static void nts_norm_settle(NtsNormOut *out) {
-  const NtsString *s = out->source;
+  const NtsUnits in = out->source;
   const uint32_t from = out->base;
   int same = out->length == (size_t)(out->here - from);
-  if (same && (s->flags & NTS_TWO_BYTE) != 0) {
-    same = memcmp(out->units, NTS_ELEMENTS(s, uint16_t) + from,
+  if (same && in.wide) {
+    same = memcmp(out->units, (const uint16_t *)in.data + from,
                   out->length * sizeof(uint16_t)) == 0;
   } else if (same) {
-    const unsigned char *bytes = NTS_ELEMENTS(s, unsigned char) + from;
+    const unsigned char *bytes = (const unsigned char *)in.data + from;
     for (size_t at = 0; same && at < out->length; at++) {
       same = out->units[at] == bytes[at];
     }
@@ -661,12 +664,12 @@ static void nts_norm_emit_units(NtsNormOut *out, const uint16_t *units,
  * with or reorders across, under any form: then a primary composite before
  * it is already composed and needs no decomposing. The end of the string
  * is one. */
-static int nts_norm_closes(const NtsString *s, uint32_t at, int form) {
-  if (at >= s->length) {
+static int nts_norm_closes(NtsUnits in, uint32_t at, int form) {
+  if (at >= in.length) {
     return 1;
   }
   uint32_t width;
-  const uint32_t c = nts_norm_at(s, at, &width);
+  const uint32_t c = nts_norm_at(in, at, &width);
 #ifdef __nts_NORMALIZE_COMPAT
   if (form >= NTS_NFKC && c >= __nts_NORM_MIN_NFKC && !nts_norm_hangul(c) &&
       nts_norm_compat(c) != 0) {
@@ -702,7 +705,7 @@ _Static_assert(__nts_NORM_LENGTH_MASK < 64u,
  * pool for NFKC, the canonical pool otherwise). A copy of a walk is a
  * position in it. */
 typedef struct NtsNormWalk {
-  const NtsString *s;
+  NtsUnits in;
   uint32_t at;
   uint32_t end;
   int form;
@@ -717,7 +720,7 @@ static uint32_t nts_norm_walk(NtsNormWalk *walk) {
       return NTS_NORM_DONE;
     }
     uint32_t width;
-    const uint32_t c = nts_norm_at(walk->s, walk->at, &width);
+    const uint32_t c = nts_norm_at(walk->in, walk->at, &width);
     walk->at += width;
     if (nts_norm_hangul(c)) {
       const uint32_t index = c - NTS_HANGUL_S;
@@ -829,9 +832,9 @@ static uint32_t nts_norm_sorted(NtsNormSorted *sorted) {
 }
 
 /* Whether the code point at `at` is `c`. */
-static int nts_norm_input_is(const NtsString *s, uint32_t at, uint32_t c) {
+static int nts_norm_input_is(NtsUnits in, uint32_t at, uint32_t c) {
   uint32_t width;
-  return nts_norm_at(s, at, &width) == c;
+  return nts_norm_at(in, at, &width) == c;
 }
 
 /* Whether `form` (NFC or NFKC) keeps the input [from, end), which is whole
@@ -842,9 +845,9 @@ static int nts_norm_input_is(const NtsString *s, uint32_t at, uint32_t c) {
  * comes. Nothing is buffered, so a segment of any length -- a letter under
  * hundreds of marks -- is decided without allocating. */
 __attribute__((noinline)) static int
-nts_norm_kept(const NtsString *s, uint32_t from, uint32_t end, int form) {
+nts_norm_kept(NtsUnits input, uint32_t from, uint32_t end, int form) {
   NtsNormSorted sorted = {0};
-  sorted.walk = (NtsNormWalk){s, from, end, form, NULL, 0, {0, 0, 0}};
+  sorted.walk = (NtsNormWalk){input, from, end, form, NULL, 0, {0, 0, 0}};
   uint32_t in = from;
   int has_starter = 0;
   uint32_t starter = 0;
@@ -867,9 +870,9 @@ nts_norm_kept(const NtsString *s, uint32_t from, uint32_t end, int form) {
       return 0;
     }
     uint32_t width;
-    const uint32_t there = nts_norm_at(s, in, &width);
+    const uint32_t there = nts_norm_at(input, in, &width);
     if (class == 0) {
-      if (has_starter && !nts_norm_input_is(s, starter_at, starter)) {
+      if (has_starter && !nts_norm_input_is(input, starter_at, starter)) {
         return 0;
       }
       has_starter = 1;
@@ -882,16 +885,16 @@ nts_norm_kept(const NtsString *s, uint32_t from, uint32_t end, int form) {
     last = class;
   }
   return in == end &&
-         (!has_starter || nts_norm_input_is(s, starter_at, starter));
+         (!has_starter || nts_norm_input_is(input, starter_at, starter));
 }
 
 /* Where the segment holding `at` ends: the next code point at or past `at`
  * that `nts_normalize_from` would open a segment for, or the end. */
-static uint32_t nts_norm_segment_end(const NtsString *s, uint32_t at, int form,
+static uint32_t nts_norm_segment_end(NtsUnits in, uint32_t at, int form,
                                      uint32_t copy) {
-  while (at < s->length) {
+  while (at < in.length) {
     uint32_t width;
-    const uint32_t c = nts_norm_at(s, at, &width);
+    const uint32_t c = nts_norm_at(in, at, &width);
     if (c < copy || nts_norm_hangul(c)) {
       return at;
     }
@@ -948,12 +951,13 @@ static NtsString *nts_norm_unchanged(const NtsString *s) {
  * output is real from the start. */
 __attribute__((noinline)) static NtsString *
 nts_normalize_from(const NtsString *s, uint32_t span, int form) {
-  const uint32_t length = s->length;
+  const NtsUnits in = nts_units(s);
+  const uint32_t length = in.length;
   uint32_t start = span;
   while (start > 0) {
-    start = nts_norm_back(s, start);
+    start = nts_norm_back(in, start);
     uint32_t width;
-    const uint32_t c = nts_norm_at(s, start, &width);
+    const uint32_t c = nts_norm_at(in, start, &width);
     if (nts_norm_hangul(c) || nts_norm_boundary(nts_norm_canonical(c))) {
       break;
     }
@@ -961,8 +965,8 @@ nts_normalize_from(const NtsString *s, uint32_t span, int form) {
 
   const int composes = nts_norm_composes(form);
   uint16_t stack[NTS_NORM_STACK];
-  NtsNormOut out = {stack, stack, 0, NTS_NORM_STACK, 0,     0, 0,
-                    0,     1,     s, start,          start, 0};
+  NtsNormOut out = {stack, stack, 0,  NTS_NORM_STACK, 0,     0, 0,
+                    0,     1,     in, start,          start, 0};
   if (!composes) {
     nts_norm_materialize(&out);
   }
@@ -975,8 +979,8 @@ nts_normalize_from(const NtsString *s, uint32_t span, int form) {
      * decided where it stands: kept, it is skipped whole; otherwise the
      * output is made real and the segment built on the heap. */
     if (out.pending && out.length > NTS_NORM_PENDING_LIMIT) {
-      const uint32_t end = nts_norm_segment_end(s, at, form, copy);
-      if (nts_norm_kept(s, out.base, end, form)) {
+      const uint32_t end = nts_norm_segment_end(in, at, form, copy);
+      if (nts_norm_kept(in, out.base, end, form)) {
         out.base = end;
         out.length = 0;
         out.run = 0;
@@ -991,7 +995,7 @@ nts_normalize_from(const NtsString *s, uint32_t span, int form) {
     out.here = at;
     out.mark = out.length;
     uint32_t width;
-    const uint32_t c = nts_norm_at(s, at, &width);
+    const uint32_t c = nts_norm_at(in, at, &width);
     at += width;
     if (c < copy) {
       if (composes) {
@@ -1001,7 +1005,7 @@ nts_normalize_from(const NtsString *s, uint32_t span, int form) {
       continue;
     }
     if (nts_norm_hangul(c)) {
-      if (composes && nts_norm_closes(s, at, form)) {
+      if (composes && nts_norm_closes(in, at, form)) {
         nts_norm_open_segment(&out);
         nts_norm_starter(&out, c);
         continue;
@@ -1031,7 +1035,7 @@ nts_normalize_from(const NtsString *s, uint32_t span, int form) {
     const uint16_t v = nts_norm_canonical(c);
     if (v >= __nts_NORM_MIN_DECOMPOSITION && v < __nts_NORM_MARK) {
       if (composes && v >= __nts_NORM_MIN_NFC_YES &&
-          v < __nts_NORM_MIN_NFC_NO && nts_norm_closes(s, at, form)) {
+          v < __nts_NORM_MIN_NFC_NO && nts_norm_closes(in, at, form)) {
         nts_norm_open_segment(&out);
         nts_norm_starter(&out, c);
         continue;

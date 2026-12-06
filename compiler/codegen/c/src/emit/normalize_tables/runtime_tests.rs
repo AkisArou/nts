@@ -5,7 +5,8 @@
 //! NormalizationTest.txt (`nts_unicode::normalization::agreement`, the corpus
 //! the JVM's normalizer answers to as well). Built once per table variant
 //! under the flags the benchmark compiles with, so a table or helper one
-//! variant leaves unused fails here.
+//! variant leaves unused fails here, with the runtime's poisoning on, so a
+//! read through a released or retained string's data pointer is caught.
 
 use std::process::Command;
 
@@ -46,6 +47,7 @@ fn the_runtime_agrees_with_the_reference_on_every_code_point() {
             "-Wextra",
             "-Werror",
             "-DNTS_PROVIDER_RC",
+            "-DNTS_POISON",
             "-fsanitize=address,undefined",
             "-fno-omit-frame-pointer",
             "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc",

@@ -1274,21 +1274,34 @@ void nts_value_release(NtsValue value);
 void nts_handle_family_register(uint32_t tag, void (*retain)(void *),
                                 void (*release)(void *), const char *name);
 
-/* A string's cached hash, in the word after its header, and its inline code
- * units after that.
+/* The common native string layout. Views and slices fill the same prefix
+ * and point at their backing units. Only inline strings have units here. */
+typedef struct NtsInlineString {
+  NtsHeader header;
+  const void *data;
+  uint32_t hash;
+  unsigned char units[];
+} NtsInlineString;
+
+#define NTS_STRING_UNITS offsetof(NtsInlineString, units)
+_Static_assert(NTS_STRING_UNITS % _Alignof(uint16_t) == 0,
+               "inline string storage must align UTF-16 code units");
+
+/* A string's cached hash.
  *
  * Kept on the string because the same strings are looked up again and again:
  * a word-count loop hashes the same vocabulary on every `get` and `set`, and a
  * hash recomputed each time was the largest share of `map-entries-top-k`.
  * Remembered (string design 2026-10-22 §4), `str-map-keys` measured 13.2 ->
  * 5.9 us and the word-count rows a third faster. Valid while `NTS_HASHED` is
- * set; see there for who sets and clears it. */
+ * set; see there for who sets and clears it. Before a string is hashed the
+ * same word may hold its proved prefix (`NTS_STRING_PREFIX`); every reader
+ * asks the flag, never the word. */
 #define NTS_STRING_HASH(s)                                                     \
-  (*(uint32_t *)((unsigned char *)(s) + sizeof(NtsHeader)))
-/* Where a string's code units start: after the header and the hash. */
-#define NTS_STRING_UNITS (sizeof(NtsHeader) + sizeof(uint32_t))
-/* The inline elements of a string. */
-#define NTS_ELEMENTS(a, T) ((T *)((unsigned char *)(a) + NTS_STRING_UNITS))
+  (*(uint32_t *)((unsigned char *)(s) + offsetof(NtsInlineString, hash)))
+#define NTS_STRING_DATA(s)                                                     \
+  (*(const void **)((unsigned char *)(s) + offsetof(NtsInlineString, data)))
+#define NTS_ELEMENTS(s, T) ((T *)NTS_STRING_DATA(s))
 /* The elements of an array, wherever they are. */
 #define NTS_ITEMS(a, T) ((T *)((a)->elements))
 
@@ -1299,8 +1312,8 @@ void nts_handle_family_register(uint32_t tag, void (*retain)(void *),
  * Two representations rather than one, as V8 does: one byte per code unit when
  * every one is below 256, two bytes otherwise. `length` and indexing stay O(1)
  * for all of JavaScript, ordinary text costs one byte per character instead of
- * two, and a one-byte string is directly usable as a C string -- which matters,
- * because talking to C is the point. */
+ * two, and terminated ASCII without a zero unit can cross to C in place.
+ * A view keeps its backing storage's width. */
 #define NTS_TWO_BYTE 1u
 
 /* Allocated with room to grow: `next_pow2(length)` code units rather than
@@ -1340,6 +1353,130 @@ void nts_handle_family_register(uint32_t tag, void (*retain)(void *),
  * (`NTS_PRESENCE_SHIFT`): a string has no optional properties, as an array has
  * none for `NTS_ARRAY_IMMUTABLE`. */
 #define NTS_HASHED 0x80u
+
+/* What a string is known to hold, kept in its flags.
+ *
+ * The content facts: ASCII, JSON-clean (no control unit, quote or
+ * backslash), NUL-free and well-formed UTF-16. Outside `NTS_STRING_PREFIX`
+ * each is a positive proof about the whole string: set means proved, clear
+ * means unknown. They are set where the data is already read -- a literal, a
+ * copy or a slice of a string that has them -- and never by a maker that would
+ * have to test each unit for them: the first consumer proves what it needs.
+ * A one-byte string is well-formed by its width (`NTS_STRING_WIDTH_FACTS`).
+ *
+ * `NTS_STRING_PREFIX`: the four bits are exact, true and false alike, for
+ * the string's first `NTS_STRING_PROVED(s)` units, which a consumer that
+ * asked has already scanned. That count lives in the hash word, which a
+ * string uses for its hash only once hashed (`NTS_HASHED`), and the two are
+ * never set together. An append writes only past the length, so the proved
+ * prefix stays proved and an append neither keeps nor clears a fact: the next
+ * consumer scans only what was appended since (`nts_str_proved`). Every fact
+ * here is per unit and survives extension, except that a lone lead surrogate
+ * at the end can still be paired: a wide prefix never ends just after one.
+ *
+ * `NTS_STRING_EXACT`: the four bits are exact for the whole string, true and
+ * false alike, as a static string's are. A hashed string's hash word holds
+ * its hash, so it keeps no prefix; it is settled, never written again, so
+ * one scan of the whole of it is final, and this bit records that the scan
+ * ran. Without it a hashed string's clear bit would mean unknown, and every
+ * consumer that needs a fact it lacks -- `firstEscapeIndex` on a string with
+ * a quote -- would scan the whole string again. Set only on a hashed string,
+ * by that scan or by hashing a string whose prefix covered it whole.
+ *
+ * `NTS_STRING_TERMINATED`: a zero unit follows the text. No maker writes
+ * one: every inline allocation reserves the unit, and a borrow that needs the
+ * zero writes it there (`nts_str_terminate`), so a string never lent to C
+ * pays nothing. Set by that borrow on a string no append writes into, and
+ * emitted on literals. */
+#define NTS_STRING_ASCII (1u << 8)
+#define NTS_STRING_JSON_CLEAN (1u << 9)
+#define NTS_STRING_WELL_FORMED (1u << 10)
+#define NTS_STRING_TERMINATED (1u << 11)
+#define NTS_STRING_SLICE (1u << 12)
+#define NTS_STRING_STATIC (1u << 13)
+#define NTS_STRING_NUL_FREE (1u << 14)
+#define NTS_STRING_PREFIX (1u << 15)
+#define NTS_STRING_EXACT (1u << 16)
+#define NTS_STRING_CONTENT_FACTS                                               \
+  (NTS_STRING_ASCII | NTS_STRING_JSON_CLEAN | NTS_STRING_NUL_FREE |            \
+   NTS_STRING_WELL_FORMED)
+
+/* The proved prefix's length, under `NTS_STRING_PREFIX` only. */
+#define NTS_STRING_PROVED(s)                                                   \
+  (*(uint32_t *)((unsigned char *)(s) + offsetof(NtsInlineString, hash)))
+
+/* What a string's width proves on its own: a one-byte unit is never a
+ * surrogate, so a one-byte string is well-formed whether or not the bit is
+ * stored. Readers add it, so a maker's flag word is a constant per width. */
+#define NTS_STRING_WIDTH_FACTS(flags)                                          \
+  ((~(uint32_t)(flags) & NTS_TWO_BYTE) * NTS_STRING_WELL_FORMED)
+
+static inline uint32_t nts_str_inline_flags(int wide) {
+  return wide ? NTS_TWO_BYTE : 0u;
+}
+
+/* The content facts proved for the whole of `s`, without reading its units:
+ * clear means unknown. `nts_str_proved` answers the rest. */
+static inline uint32_t nts_str_facts(const NtsString *s) {
+  const uint32_t flags = s->flags;
+  const uint32_t width = NTS_STRING_WIDTH_FACTS(flags);
+  if ((flags & NTS_STRING_PREFIX) != 0 && NTS_STRING_PROVED(s) != s->length) {
+    return width;
+  }
+  return (flags & NTS_STRING_CONTENT_FACTS) | width;
+}
+
+uint32_t nts_str_scan_facts(const NtsString *s);
+
+/* The content facts of `s`, for a consumer that needs `wanted`: what its
+ * flags prove, or else a scan of whatever is not proved yet, kept for the
+ * next consumer. Exact where the answer is known in full: a proved prefix
+ * covering the whole string, a static string, whose facts are emitted exact,
+ * or a hashed one already scanned (`NTS_STRING_EXACT`). */
+static inline uint32_t nts_str_proved(const NtsString *s, uint32_t wanted) {
+  const uint32_t flags = s->flags | NTS_STRING_WIDTH_FACTS(s->flags);
+  if ((flags & NTS_STRING_PREFIX) != 0
+          ? NTS_STRING_PROVED(s) == s->length
+          : (flags & (NTS_STRING_STATIC | NTS_STRING_EXACT)) != 0 ||
+                (flags & wanted) == wanted) {
+    return flags & NTS_STRING_CONTENT_FACTS;
+  }
+  return nts_str_scan_facts(s);
+}
+
+/* Whether `s`'s units start in its own inline storage, which every inline
+ * allocator sizes one unit past the units it can hold. A slice or an adopted
+ * span points elsewhere. */
+static inline bool nts_str_is_inline(const NtsString *s) {
+  return NTS_STRING_DATA(s) ==
+         (const void *)((const unsigned char *)s + NTS_STRING_UNITS);
+}
+
+/* Make `s`'s units readable as a zero-terminated span in place, if its
+ * storage allows: true when it is. Inline storage always has the unit after
+ * the text, unwritten until here. A string that is not growing keeps the
+ * fact; a growing one
+ * (`NTS_GROWN`) is terminated again at each borrow, since its next append
+ * writes over the zero. A slice or an adopted span answers false and the
+ * borrower copies. Static strings are emitted terminated. */
+static inline bool nts_str_terminate(const NtsString *s) {
+  const uint32_t flags = s->flags;
+  if ((flags & NTS_STRING_TERMINATED) != 0) {
+    return true;
+  }
+  if ((flags & NTS_STRING_STATIC) != 0 || !nts_str_is_inline(s)) {
+    return false;
+  }
+  if ((flags & NTS_TWO_BYTE) != 0) {
+    NTS_ELEMENTS(s, uint16_t)[s->length] = 0;
+  } else {
+    NTS_ELEMENTS(s, unsigned char)[s->length] = 0;
+  }
+  if ((flags & NTS_GROWN) == 0) {
+    ((NtsString *)s)->flags = flags | NTS_STRING_TERMINATED;
+  }
+  return true;
+}
 
 /* An array whose source-site storage is immutable. The object and its elements
  * are static; checked when erasure is narrowed to writable array storage. */
@@ -1413,6 +1550,12 @@ extern const NtsDescriptor nts_desc_string2;
 _Static_assert((NTS_COLOR_MASK &
                 (NTS_TWO_BYTE | NTS_GROWN | NTS_BUFFERED | NTS_DYING)) == 0u,
                "a collector colour must not overwrite a representation flag");
+_Static_assert(((NTS_COLOR_MASK | NTS_BUFFERED | NTS_DYING | NTS_TWO_BYTE |
+                 NTS_GROWN | NTS_HASHED) &
+                (NTS_STRING_CONTENT_FACTS | NTS_STRING_TERMINATED |
+                 NTS_STRING_SLICE | NTS_STRING_STATIC | NTS_STRING_PREFIX |
+                 NTS_STRING_EXACT)) == 0u,
+               "string facts and storage bits must be independent");
 
 /* Whether an optional property was written, one bit each, above everything
  * else this word holds.
@@ -1630,6 +1773,11 @@ size_t nts_counted_releases(void);
    thing reference counting cannot: `awfy-bounce` has five counting operations
    in the whole program and allocates a hundred objects an iteration. */
 size_t nts_counted_allocations(void);
+/* Units the content-facts scan read (`nts_str_scan_facts`): the work a
+ * consumer asking for a fact it lacks pays, which a string's kept facts
+ * (`NTS_STRING_PREFIX`, `NTS_STRING_EXACT`) bound to one scan of each unit.
+ * Counted as the others are, only under `NTS_COUNT_OPERATIONS`. */
+size_t nts_counted_fact_units(void);
 void nts_counting_reset(void);
 
 /* # Call regions
@@ -2451,9 +2599,14 @@ NtsString *nts_str_concat_slice(const NtsString *a, const NtsString *s,
  * (`quoteJSONString`, `firstEscapeIndex`), and that file is their
  * specification. `nts_str_append_json_quoted` appends the quoted form without
  * making it, by `nts_str_append_*`'s rules, and `nts_str_concat_json_quoted`
- * is its non-consuming twin. */
+ * is its non-consuming twin.
+ *
+ * `nts_json_first_escape` is not `NTS_READS_ONLY`: the scan records what it
+ * proved in `s`'s flags and proved prefix (`nts_str_proved`), so a fact read
+ * after the call must not be folded with one before it. It stores nothing
+ * else, which `hir::runtime::RECORDS_STRING_FACTS` says for the compiler. */
 NTS_ALLOCATES NtsString *nts_json_quote(const NtsString *s);
-NTS_READS_ONLY double nts_json_first_escape(const NtsString *s, double from);
+double nts_json_first_escape(const NtsString *s, double from);
 NtsString *nts_str_append_json_quoted(NtsString *a, const NtsString *s);
 NtsString *nts_str_concat_json_quoted(const NtsString *a, const NtsString *s);
 
@@ -2492,10 +2645,8 @@ NTS_ALLOCATES NtsString *nts_json_missing(const NtsString *text,
 
 /* Frame storage for a string of at most `units` code units.
  *
- * `uint16_t` because a slice of a wide string is wide, and this has to hold the
- * widest the result can be. The extra unit is the terminating zero every
- * `NtsString` carries so that a one-byte string is directly usable as a C
- * string.
+ * The slot holds the widest possible result. Its extra unit is the
+ * inline string's terminating zero.
  *
  * One of these is declared per allocation *site* rather than per execution of
  * it, which is correct for exactly the reason the whole optimisation is:
@@ -2503,9 +2654,16 @@ NTS_ALLOCATES NtsString *nts_json_missing(const NtsString *text,
 #define NTS_FRAME_STRING(units)                                                \
   struct {                                                                     \
     NtsHeader header;                                                          \
+    const void *data;                                                          \
     uint32_t hash;                                                             \
-    uint16_t data[(units) + 1];                                                \
+    uint16_t inline_units[(units) + 1];                                        \
   }
+
+/* Named, because C++ does not define a type inside `offsetof`, and this
+ * header is included by the C++ providers too. */
+typedef NTS_FRAME_STRING(0) NtsFrameStringLayout;
+_Static_assert(offsetof(NtsFrameStringLayout, inline_units) == NTS_STRING_UNITS,
+               "frame strings share the inline string layout");
 
 /* Build a string from UTF-8, which is how a C caller has one.
  *
@@ -2514,7 +2672,7 @@ NTS_ALLOCATES NtsString *nts_json_missing(const NtsString *text,
  * valid UTF-8 yields U+FFFD for each bad byte, which is what every decoder that
  * has to keep going does. */
 /* An uninitialised string of `length` units, one-byte or two-byte as asked,
- * already NUL-terminated. The caller fills it.
+ * with room for one unit past them. The caller fills it.
  *
  * This is the allocation an in-place conversion wants: `toLowerCase` of an
  * ASCII string knows the output length and the storage width before it starts,
@@ -2523,10 +2681,19 @@ NTS_ALLOCATES NtsString *nts_json_missing(const NtsString *text,
  *
  * Public for the same reason `nts_str_alloc` is -- see below. */
 NtsString *nts_str_raw(uint32_t length, int wide);
-/* Consumes a private, unpublished result buffer. Only `initialized` units
- * contain values, and every one fits the requested width. Preserve those
- * units while resizing to exactly `length`; aliases and hashed/grown strings
- * are excluded. The allocator may return the same address or move the block.
+/* The spare a speculative result is requested with, past the source it is
+ * converted from: a result that grows into it keeps its block. While the
+ * buffer is private its length is its capacity, the units it was requested
+ * for, and the converter sets the real length before publishing it. */
+#define NTS_STRING_SPARE_BYTES 16u
+#define NTS_STRING_SPARE_UNITS(wide)                                           \
+  (NTS_STRING_SPARE_BYTES / ((wide) ? 2u : 1u))
+/* Consumes a private, unpublished result buffer whose length is its
+ * capacity. Only `initialized` units contain values, and every one fits the
+ * requested width. Preserve those units while resizing to exactly `length`;
+ * aliases and hashed/grown strings are excluded. A heap block is kept when
+ * the result fits its capacity with at most `NTS_STRING_SPARE_BYTES` unused;
+ * otherwise the allocator may return the same address or move the block.
  * This is runtime construction machinery, not a borrowed-string operation. */
 NtsString *nts_str_resize_owned(NtsString *buffer, uint32_t initialized,
                                 uint32_t length, int wide);
@@ -2652,9 +2819,9 @@ void nts_dictionary_fill_strings_from_nsdictionary(NtsArray *keys,
  * lone surrogate becomes U+FFFD, as `TextEncoder` and V8's own conversion do.
  * NULL is NULL, for `string | null`, which is why this is `OR_NULL`.
  *
- * **The pair, and not `malloc` and `free`, is the contract.** A one-byte
- * string that is all ASCII is lent: the answer is its own storage, which is
- * NUL-terminated in place. Anything else is a fresh allocation. The release
+ * **The pair, and not `malloc` and `free`, is the contract.** A terminated
+ * one-byte string that is all ASCII can be lent in place. Anything else,
+ * including a slice, is a fresh allocation. The release
  * is given the source so that it can tell the two apart -- and so the answer
  * may alias the string, which is why this is not `NTS_ALLOCATES_OR_NULL`.
  *
@@ -2682,13 +2849,12 @@ NTS_ALLOCATES_OR_NULL char *nts_string_to_owned_cstring(const NtsString *s);
  * four bytes. Borrowed by the callee for the call and handed back to
  * `nts_utf16_release` with the string it came from. NULL is NULL.
  *
- * **A two-byte string is lent in place**, with no copy and no allocation:
- * `nts_str_raw` NUL-terminates both widths, and its comment says it is the one
- * place that has to hold. The callee receives `const`, so a write through the
+ * **A terminated two-byte string is lent in place**, with no allocation.
+ * The callee receives `const`, so a write through the
  * lent pointer is not something a binding can express -- the question the
  * GTK lane settled for one-byte ASCII in `b8e0b3c7`, which must be asked again
- * before this is extended to a writable `LPWSTR`. A one-byte string is widened
- * into a fresh buffer.
+ * before this is extended to a writable `LPWSTR`. A one-byte string or an
+ * unterminated span gets a fresh buffer.
  *
  * A lone surrogate passes through unchanged (see `nts_string_to_cstring` for
  * why the UTF-8 path differs). U+0000 inside the string ends the process
@@ -3829,6 +3995,34 @@ static inline uint16_t nts_unit(const NtsString *s, uint32_t at) {
   return NTS_ELEMENTS(s, unsigned char)[at];
 }
 
+/* A string's units as one operation reads them: its data pointer, length and
+ * width, each loaded once.
+ *
+ * The three are fixed for as long as the string lives, but the compiler
+ * cannot know that: a byte stored anywhere may alias the header, so a loop
+ * that asks `nts_unit(s, i)` reloads the data pointer and the flags after
+ * every store it makes, and a loop that only reads still carries the pointer
+ * through every call it makes. A runtime loop over a string's units, in any
+ * of the runtime's translation units, takes this view first and indexes it. */
+typedef struct NtsUnits {
+  const void *data;
+  uint32_t length;
+  bool wide;
+} NtsUnits;
+
+static inline NtsUnits nts_units(const NtsString *s) {
+  NtsUnits units;
+  units.data = NTS_STRING_DATA(s);
+  units.length = s->length;
+  units.wide = (s->flags & NTS_TWO_BYTE) != 0;
+  return units;
+}
+
+static inline uint16_t nts_units_at(NtsUnits units, uint32_t at) {
+  return units.wide ? ((const uint16_t *)units.data)[at]
+                    : ((const unsigned char *)units.data)[at];
+}
+
 /* `ToIntegerOrInfinity`: truncate toward zero, and NaN becomes zero.
  *
  * An index is not required to be a whole number. `s.charCodeAt(0.5)` is the
@@ -4169,11 +4363,11 @@ static inline NtsString *nts_str_substring_into(NtsHeader *into,
       const uint32_t length = end - start;
       into->descriptor = &nts_desc_string1;
       into->reserved = NTS_IMMORTAL;
-      into->flags = 0;
+      into->flags = nts_str_inline_flags(0) | nts_str_facts(s);
       into->length = length;
+      NTS_STRING_DATA(into) = (unsigned char *)into + NTS_STRING_UNITS;
       unsigned char *bytes = NTS_ELEMENTS(into, unsigned char);
       memcpy(bytes, NTS_ELEMENTS(s, const unsigned char) + start, length);
-      bytes[length] = 0;
       return into;
     }
   }
