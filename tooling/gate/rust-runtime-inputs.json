@@ -7397,6 +7397,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/lower/call_site.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/lower/callable_fields.rs",
       "declarations": {
         "imports": [],
