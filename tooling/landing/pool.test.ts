@@ -157,10 +157,24 @@ test('take --issue leaves an attached task with a detached HEAD in its own tree'
   assert.match(describePool([row],NOW),/held-detached.*1129/);
   assert.deepEqual(JSON.parse(poolCli(f,'status','--json').stdout).trees.map((row:{state:string;task:string})=>[row.state,row.task]),
     [['held-detached','1129'],['held','1379']]);
-  assert.equal(p.take('1129').path,tree.path);
   assert.equal(p.release('1129',tree.head).state,'kept');
   assert.throws(()=>p.give(tree.path),/attached worker holds its detached checkout/);
   assert.equal(readFileSync(file,'utf8'),presence);
+});
+
+test('take --issue retries while its own attached task has a detached HEAD',t=>{
+  const f=pool(t,1),{p,s}=f,tree=p.take('1129');
+  const file=workerPresenceFile(tree.path),presence=readFileSync(file,'utf8');
+  s.git(['switch','-q','--detach',tree.head],tree.path);
+  const refused=poolCli(f,'take','--issue','1129');
+  assert.equal(refused.status,75,refused.stdout+refused.stderr);
+  assert.match(refused.stderr,/1129.*HEAD is detached/);
+  assert.equal(refused.stdout,'');
+  assert.equal(s.git(['branch','--show-current'],tree.path),'');
+  assert.equal(readFileSync(file,'utf8'),presence);
+  s.git(['switch','-q','1129'],tree.path);
+  assert.equal(poolCli(f,'take','--issue','1129').status,0);
+  assert.equal(s.git(['branch','--show-current'],tree.path),'1129');
 });
 
 test('take reuses a detached checkout once its worker detaches and it has no users',t=>{
@@ -170,6 +184,25 @@ test('take reuses a detached checkout once its worker detaches and it has no use
   assert.equal(p.trees()[0]!.state,'free');
   assert.equal(p.take('1379').path,tree.path);
   assert.equal(workerPresence(tree.path,'1379').state,'attached');
+});
+
+test('take --issue keeps a task branch checked out during the idle process observation',t=>{
+  let switchDuringObservation:(path:string)=>void=()=>{};
+  const f=pool(t,2,{users:path=>{switchDuringObservation(path);return [];}}),{p,s}=f,tree=p.take('1129');
+  p.detach('1129');
+  s.git(['switch','-q','--detach',tree.head],tree.path);
+  const file=workerPresenceFile(tree.path),presence=readFileSync(file,'utf8');
+  switchDuringObservation=path=>{
+    if(path!==tree.path)return;
+    switchDuringObservation=()=>{};
+    s.git(['switch','-q','-c','1378'],tree.path);
+  };
+  const taken=poolCli(f,'take','--issue','1379');
+  assert.equal(taken.status,0,taken.stderr);
+  assert.equal(taken.stdout.split('\n')[0],join(p.dir,'2'));
+  assert.equal(s.git(['branch','--show-current'],tree.path),'1378');
+  assert.equal(readFileSync(file,'utf8'),presence);
+  assert.match(p.statusTrees()[0]!.presence!.diagnostic!,/record names 1129, tree holds 1378/);
 });
 
 for(const owner of ['pin','process'] as const)test(`take skips a detached tree with a live ${owner} discovered at revalidation`,t=>{
@@ -863,6 +896,33 @@ test('one tree whose use cannot be observed, or that a process uses, is kept wit
   failing.clear();used.clear();
   assert.deepEqual(p.prune({now:NOW}).released.map(row=>row.tree.name),['1','2'],'kept now, reset once nothing uses it');
   assert.equal(p.landed().size,0);assert.equal(c,join(p.dir,'3'));void b;
+});
+
+test('upkeep keeps a checkout detached during reset and releases the next landed tree',t=>{
+  let detachDuringObservation:(path:string)=>void=()=>{};
+  const {p,s}=pool(t,2,{users:path=>{detachDuringObservation(path);return [];}});
+  const first=p.take('1129'),second=p.take('1379');
+  for(const tree of [first,second]){
+    const left=join(tree.path,'left.txt');
+    writeFileSync(left,'keep at release');
+    assert.equal(p.release(tree.branch!,tree.head).state,'kept');
+    rmSync(left);
+  }
+  const file=workerPresenceFile(first.path),presence=readFileSync(file,'utf8');
+  detachDuringObservation=path=>{
+    if(path!==first.path)return;
+    detachDuringObservation=()=>{};
+    s.git(['switch','-q','--detach',first.head],first.path);
+  };
+  const pruned=p.prune({now:NOW});
+  assert.deepEqual(pruned.waiting.map(row=>row.tree.name),[first.name]);
+  assert.match(pruned.waiting[0]!.why,/attached worker holds its detached checkout/);
+  assert.deepEqual(pruned.released.map(row=>row.tree.name),[second.name]);
+  assert.equal(s.git(['branch','--show-current'],first.path),'');
+  assert.equal(readFileSync(file,'utf8'),presence);
+  assert.equal(p.landed().get('1129'),first.head);
+  s.git(['switch','-q','1129'],first.path);
+  assert.deepEqual(p.prune({now:NOW}).released.map(row=>row.tree.name),[first.name]);
 });
 
 test('a defect in observing a tree, or an unreadable pool, is a hard error, never a retry',t=>{
