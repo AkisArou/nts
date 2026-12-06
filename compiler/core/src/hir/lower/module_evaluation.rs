@@ -4,7 +4,8 @@ use super::{
     BinOp, Callee, Copy, Diagnostic, Exit, Func, FuncBuilder, Handler, HirType, LayoutCollector,
     Lowered, LoweringSnapshot, MODULE_INIT, ModuleScope, NO_FOREIGN, NodeId, OpKind, Origin,
     SemanticSnapshot, Shared, Terminator, TypeId, ValueId, dead_zone_reads, declares_a_class,
-    dynamic_import_target, imports_dynamically, initialization, is_declaration_file, spell, syntax,
+    dynamic_import_target, imports_dynamically, initialization, is_declaration_file,
+    rejects_its_options, spell, syntax,
 };
 use rustc_hash::FxHashMap;
 
@@ -374,8 +375,9 @@ pub(crate) struct ModuleRoles {
     /// By module index: the namespace an `import()` naming it resolves with -- the
     /// checker's type for it, which is `Promise<namespace>`'s argument.
     pub(super) namespace: Vec<Option<TypeId>>,
-    /// Every `import()` whose module the checker resolved: the call, and the
-    /// module it names, by index.
+    /// Every `import()` whose module the checker resolved and which can
+    /// evaluate it -- not one that rejects its options first: the call, and
+    /// the module it names, by index.
     imports: Vec<(NodeId, usize)>,
 }
 
@@ -464,7 +466,11 @@ pub(crate) fn module_roles(snapshot: &SemanticSnapshot) -> ModuleRoles {
         }
         if let Some((module, target)) = dynamic_import_target(snapshot, call) {
             namespace[module].get_or_insert(target);
-            imports.push((call, module));
+            // An import that rejects its options never evaluates the module
+            // it names: no evaluation edge, though the module keeps its role.
+            if !rejects_its_options(snapshot, call) {
+                imports.push((call, module));
+            }
         }
     }
     let mut imported = vec![false; count];

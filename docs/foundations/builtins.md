@@ -151,8 +151,9 @@ entry point runs its profile's loop, so a profile with none cannot build
 one. A library is built under whatever loop its profile pins, because that is
 the loop its host runs and its callbacks return to (whether such a return is
 a checkpoint is the loop's to say), and with none where the profile pins
-none. A bare emission resolves the loop for the backend and OS it emits for;
-the JVM runs no loop of nts's and demands none.
+none. A bare emission resolves the loop for the backend and OS it emits for,
+and an executable's emission under a profile with no loop is refused before
+anything is written; the JVM runs no loop of nts's and demands none.
 
 **A product that links GLib is built for `target.gtk()`.** GLib in a
 product's link, a library's included, (`-lglib-2.0`, from a pkg-config dependency or a binding's
@@ -205,10 +206,16 @@ build does not run the reach walk before something consumes it.
 chooses for every feature, and why. `nts providers <project>` prints, per
 product and target (by OS, the architecture the target declares, if any,
 and backend), its profile, its loop, and each feature the product reaches
-from the roots `nts build` gives it, with the provider chosen. Every product
-is rooted at the module evaluation that runs at startup, and a library or
-addon also at its entry's exports. A module only an `import()` reaches
-counts where a reached `import()` evaluates it. A library or addon whose entry the
+from the roots `nts build` gives it, with the provider chosen for what the
+product takes of it: the uses (call, construct, value) and members it reaches.
+A provider whose manifest claim does not cover them does not provide the
+feature to that product, and the row names what the claim leaves out. A
+well-known symbol naming a member, `[Symbol.iterator]() {}`, is a key the
+compiler resolves, not a member taken from `Symbol`. Every product is rooted at the module evaluation
+that runs at startup, and a library or addon also at its entry's exports. A
+module only an `import()` reaches counts where a reached `import()` evaluates
+it; an `import()` whose options are rejected before the lookup evaluates
+nothing. A library or addon whose entry the
 program does not contain, or whose reach walk fails, says why on its rows, the rest still
 lists, and the command exits non-zero. `--profile <id>` filters the products
 before any is read. `--json` prints either as JSON, and the notices of

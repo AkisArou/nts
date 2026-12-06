@@ -9637,10 +9637,12 @@ impl Emission<'_> {
     /// `--profile` (`providers::bare_loop`).
     ///
     /// # Errors
-    /// A `--profile` that names no profile, or whose loop does not run there.
+    /// A `--profile` that names no profile, or whose loop does not run there,
+    /// or, for an executable (`--main`), whose loop is the host's: a
+    /// standalone program demands one, before anything is written.
     fn for_backend(self, backend: &str, os: &str) -> Result<Self> {
         Ok(Self {
-            host: providers::bare_loop(backend, os)?,
+            host: providers::bare_loop(backend, os, self.shape == Shape::Executable)?,
             ..self
         })
     }

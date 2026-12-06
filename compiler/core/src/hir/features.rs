@@ -33,8 +33,8 @@ pub use identity::{
     AttributionWork, FeatureBindings, GlobalBinding, GlobalMeaning, feature_binding, global_binding,
 };
 pub use reached::{
-    AvailabilityProbe, FeatureId, FeatureReachPlan, FeatureUse, FeatureWitness, ModuleEvaluation,
-    ReachContext, ReachWork, ReachedFeature, ReachedFeatures, reached_features,
+    AvailabilityProbe, FeatureDemand, FeatureId, FeatureReachPlan, FeatureUse, FeatureWitness,
+    ModuleEvaluation, ReachContext, ReachWork, ReachedFeature, ReachedFeatures, reached_features,
 };
 
 use super::{OpKind, Program};

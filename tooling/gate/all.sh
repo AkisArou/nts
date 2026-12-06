@@ -2247,12 +2247,23 @@ step "types" types_check
 # "Testing"). A changed manifest, profile or resolver rule shows here as a
 # diff, regenerated with the command it prints. The probe census, one compiled
 # probe per feature and profile, is not this step.
+#
+# The command's own bytes are compared, through a file: a command
+# substitution strips every trailing newline, so a census ending in extra
+# blank lines read as the record. A failing command fails the step.
 provider_resolution_census() {
-  out=$("${NTS_BIN:-$root/target/release/nts}" providers --census) || return 1
-  printf '%s\n' "$out" | diff -u tests/providers/resolution-census.tsv - || {
-    echo "  the census changed; if that is intended: nts providers --census --write tests/providers/resolution-census.tsv"
+  census=$(mktemp "$TMPDIR/nts-provider-census.XXXXXX") || return 1
+  if ! "${NTS_BIN:-$root/target/release/nts}" providers --census >"$census"; then
+    rm -f "$census"
     return 1
-  }
+  fi
+  if ! cmp -s tests/providers/resolution-census.tsv "$census"; then
+    diff -u tests/providers/resolution-census.tsv "$census"
+    echo "  the census changed; if that is intended: nts providers --census --write tests/providers/resolution-census.tsv"
+    rm -f "$census"
+    return 1
+  fi
+  rm -f "$census"
 }
 step "provider-resolution-census" provider_resolution_census
 step "jvm-verifies" jvm_verifies

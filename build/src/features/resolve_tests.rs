@@ -355,7 +355,8 @@ fn extraction_and_unproved_escape_require_their_own_coverage() {
     f.candidates[a].claim.members = Some(BTreeSet::from(["beta".into()]));
     assert!(
         f.rejected("web:A")
-            .contains(&RejectionReason::ManifestRestriction)
+            .iter()
+            .any(|reason| matches!(reason, RejectionReason::ManifestRestriction { .. }))
     );
 }
 
@@ -1146,9 +1147,12 @@ fn a_candidate_with_no_record_is_selected_as_experimental_on_its_claim() {
     // The claim is its whole coverage: a member it does not list is refused
     // by the manifest's restriction, not by a record.
     f.uses.insert(feature("web:A"), demand(&["beta"]));
+    // It names what the claim leaves out: `beta`, and nothing it lists.
     assert_eq!(
         f.rejected("web:A"),
-        vec![RejectionReason::ManifestRestriction]
+        vec![RejectionReason::ManifestRestriction {
+            outside: demand(&["beta"])
+        }]
     );
 }
 

@@ -105,17 +105,8 @@ impl FuncBuilder<'_> {
     /// `(((x)))` is `x` for every question this compiler asks of an operand, and a
     /// predicate that does not look through them answers about the parentheses.
     /// Bounded rather than recursive so a cycle in the node table cannot hang here.
-    pub(super) fn through_parentheses(&self, mut node: NodeId) -> NodeId {
-        for _ in 0..32 {
-            if self.kind_of(node) != Some(syntax::PARENTHESIZED_EXPRESSION) {
-                return node;
-            }
-            match self.children(node).first() {
-                Some(inner) => node = *inner,
-                None => return node,
-            }
-        }
-        node
+    pub(super) fn through_parentheses(&self, node: NodeId) -> NodeId {
+        through_parentheses(self.snapshot, node)
     }
 
     /// The expression inside any number of parentheses and type assertions --
@@ -675,4 +666,23 @@ impl FuncBuilder<'_> {
         let origin = self.origin(id);
         Ok(self.push(OpKind::ConstBool(answer), HirType::Bool, origin))
     }
+}
+
+/// The expression inside any number of parentheses, over the snapshot alone
+/// ([`FuncBuilder::through_parentheses`]). Bounded rather than recursive so a
+/// cycle in the node table cannot hang here.
+pub(super) fn through_parentheses(
+    snapshot: &nts_semantic_schema::SemanticSnapshot,
+    mut node: NodeId,
+) -> NodeId {
+    for _ in 0..32 {
+        if super::probe_kind(snapshot, node) != Some(syntax::PARENTHESIZED_EXPRESSION) {
+            return node;
+        }
+        match nts_semantic_schema::walk::children(snapshot, node).first() {
+            Some(inner) => node = *inner,
+            None => return node,
+        }
+    }
+    node
 }

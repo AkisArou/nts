@@ -6957,6 +6957,46 @@ fn a_bare_emission_resolves_its_loop_for_the_backend_and_os_it_emits_for() {
         !ok && stderr.contains("no provider profile is named"),
         "{stderr}"
     );
+
+    // An executable demands a loop of nts's: a profile whose loop is its
+    // host's is refused by name before anything is written, to stdout or to
+    // `--out`; the native profile, the control, writes the entry point.
+    if cfg!(target_os = "linux") {
+        let (ok, stderr) = emit(&["emit-c", "--main", "--profile", "node-addon"]);
+        assert!(
+            !ok && stderr.contains("`node-addon`") && stderr.contains("standalone program"),
+            "an executable took the host's loop: {stderr}"
+        );
+        let out = project.join("bare-host-loop");
+        drop(std::fs::remove_dir_all(&out));
+        let out_flag = out.to_string_lossy().into_owned();
+        let (ok, stderr) = emit(&[
+            "emit-c",
+            "--main",
+            "--profile",
+            "node-addon",
+            "--out",
+            &out_flag,
+        ]);
+        assert!(!ok && stderr.contains("`node-addon`"), "{stderr}");
+        assert!(
+            !out.join("program.c").exists(),
+            "the refused executable was written"
+        );
+        let (ok, stderr) = emit(&[
+            "emit-c",
+            "--main",
+            "--profile",
+            "native",
+            "--out",
+            &out_flag,
+        ]);
+        assert!(ok, "{stderr}");
+        assert!(
+            out.join("main.c").exists(),
+            "the native entry point was not written"
+        );
+    }
 }
 
 /// `nts providers <project>` reports a failed reach walk on that target's
@@ -7267,6 +7307,103 @@ fn a_module_only_an_uncalled_import_reaches_is_not_listed() {
     assert!(
         stdout.contains("es:RangeError"),
         "a reached `import()` did not evaluate its module:\n{stdout}"
+    );
+
+    // Options that are no object reject the import before the module is
+    // looked for, so it is never evaluated; `{}`, the control, asks for none.
+    let with = |options: &str| {
+        std::fs::write(
+            project.join("src/main.ts"),
+            format!(
+                "{main}// @ts-expect-error TS2559: a number is not `ImportCallOptions`\n\
+                 void import(\"./thrower.ts\", {options}).catch(() => 0);\n"
+            ),
+        )
+        .expect("an import with options");
+        providers(&project, &["--json"])
+    };
+    let (ok, stdout, stderr) = with("23");
+    assert!(ok, "{stdout}{stderr}");
+    assert!(
+        !stdout.contains("es:RangeError"),
+        "an import that rejects its options evaluated its module:\n{stdout}"
+    );
+    std::fs::write(
+        project.join("src/main.ts"),
+        format!("{main}void import(\"./thrower.ts\", {{}}).catch(() => 0);\n"),
+    )
+    .expect("an import asking for no attributes");
+    let (ok, stdout, stderr) = providers(&project, &["--json"]);
+    assert!(ok, "{stdout}{stderr}");
+    assert!(
+        stdout.contains("es:RangeError"),
+        "an import with empty options did not evaluate its module:\n{stdout}"
+    );
+}
+
+/// A listed builtin is resolved for what the program takes of it: `Date.now`
+/// is a member the compiler's claim for `es:Date` leaves out, so no provider
+/// covers it; the control, a constructed date's `getTime`, is covered.
+#[test]
+fn a_builtin_is_listed_for_the_members_the_program_takes() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = fixture(
+        "providers-demand",
+        "import { defineConfig, library, target } from \"@nts/config\";\n\
+         export default defineConfig({ products: {\n\
+           lib: library.staticNative({ entry: \"./src/main.ts\", targets: [target.linux()] }),\n\
+         } });\n",
+    );
+    let listed = |feature: &str, read: &str| {
+        std::fs::write(
+            project.join("src/main.ts"),
+            format!("export function subject(): boolean {{\n  return {read} > 0;\n}}\n"),
+        )
+        .expect("a builtin read");
+        let (ok, stdout, stderr) = providers(&project, &[]);
+        assert!(ok, "{stdout}{stderr}");
+        stdout
+            .lines()
+            .find(|line| line.trim_start().starts_with(&format!("{feature} ")))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let date = |read: &str| listed("es:Date", read);
+    let now = date("Date.now()");
+    assert!(
+        now.contains("unavailable")
+            && now.contains("@nts/compiler")
+            && now.contains("does not cover `now`"),
+        "`Date.now` was listed as provided, or without the member: {now}"
+    );
+    let constructed = date("new Date(1).getTime()");
+    assert!(
+        constructed.contains("@nts/compiler by"),
+        "a constructed date's `getTime` was not provided: {constructed}"
+    );
+    // A primitive taken as a value has no surface for the program to reach.
+    let infinity = listed("es:Infinity", "Infinity");
+    assert!(
+        infinity.contains("@nts/compiler by"),
+        "`Infinity` read as a value was not provided: {infinity}"
+    );
+    // A well-known symbol naming a member is the compiler's key; read as a
+    // value, it is a member of `Symbol` the compiler does not supply.
+    let keyed = listed(
+        "es:Symbol",
+        "[...new (class { *[Symbol.iterator](): Generator<number> { yield 1; } })()].length",
+    );
+    assert!(
+        keyed.contains("@nts/compiler by"),
+        "a member named by `Symbol.iterator` was not provided: {keyed}"
+    );
+    let read = listed("es:Symbol", "String(Symbol.iterator).length");
+    assert!(
+        read.contains("does not cover `iterator` read as a value"),
+        "`Symbol.iterator` read as a value was listed as provided: {read}"
     );
 }
 

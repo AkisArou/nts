@@ -6,11 +6,12 @@ use std::collections::HashMap;
 use nts_diagnostics::{Digest, Location};
 use nts_semantic_schema::{
     BuiltinBinding, Library, NodeData, NodeId, NodeKind, SemanticSnapshot, SnapshotError, SymbolId,
+    TypeId, TypeKind,
     reachability::{self, Demand, Edge},
     syntax, walk,
 };
 
-use super::{FeatureBindings, GlobalMeaning};
+use super::{FeatureBindings, GlobalMeaning, Use};
 
 /// One canonical library global, independent of aliases and value/type uses.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -53,12 +54,228 @@ pub struct ReachedFeature {
 }
 
 impl ReachedFeature {
+    /// What the program takes of this feature at run time, from its runtime
+    /// witnesses, in the terms a provider's claim and coverage are judged by
+    /// (`members` qualified as the compiler's table qualifies them: `now` is
+    /// static, `prototype.getTime` an instance operation):
+    ///
+    /// - the global called, `Date()`, is [`Use::Call`]; constructed,
+    ///   `new Date()`, [`Use::Construct`];
+    /// - a member read off the global, `Date.now` or `Date["now"]`, is a
+    ///   static member; one reached on a value the feature types,
+    ///   `d.getTime`, an instance member. Either read but not called is also
+    ///   an extracted member: a named method is not an extractable value;
+    /// - the global as a value of its own -- passed, stored, or read with a
+    ///   key computed at run time -- is [`Use::Value`], and an open surface
+    ///   when it is an object, since anything on it may then be reached
+    ///   (`Infinity` or `undefined` as a value has no surface to open);
+    /// - the right of `instanceof` tests membership and demands none of these;
+    /// - a well-known symbol naming a member, `[Symbol.iterator]() {}`, is a
+    ///   key the compiler resolves, not a member taken from the global. Read
+    ///   anywhere else, it is a member like any other.
+    #[must_use]
+    pub fn demand(&self, snapshot: &SemanticSnapshot) -> FeatureDemand {
+        // The program's own references: a declaration's name, and anything a
+        // declaration file says, describe the feature rather than use it.
+        let runtime: Vec<NodeId> = self
+            .witnesses
+            .iter()
+            .filter(|witness| {
+                witness.use_kind == FeatureUse::Runtime
+                    && !definition_name(snapshot, witness.node)
+                    && snapshot
+                        .sources
+                        .get(witness.location.file.0 as usize)
+                        .is_some_and(|source| !reachability::is_declaration_file(&source.uri))
+            })
+            .map(|witness| witness.node)
+            .collect();
+        let mut demand = FeatureDemand::default();
+        for &node in &runtime {
+            if let Some((access, receiver, name)) = member_named_by(snapshot, node) {
+                // On the global itself, the global's own reference names it.
+                if !runtime.contains(&within_parentheses(snapshot, receiver)) {
+                    demand.member(format!("prototype.{name}"), called(snapshot, access));
+                }
+                continue;
+            }
+            let (site, parent) = outside_parentheses(snapshot, node);
+            let kind = walk::kind_of(snapshot, parent);
+            let first = walk::children(snapshot, parent).first() == Some(&site);
+            match kind {
+                Some(syntax::CALL_EXPRESSION) if first => {
+                    demand.uses.insert(Use::Call);
+                }
+                Some(syntax::NEW_EXPRESSION) if first => {
+                    demand.uses.insert(Use::Construct);
+                }
+                Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION)
+                    if walk::child(snapshot, parent, "expression") == Some(site) =>
+                {
+                    match key_of(snapshot, parent) {
+                        // `[Symbol.iterator]() {}`: a well-known symbol naming
+                        // a member is a key the compiler resolves itself.
+                        Some(_) if names_a_member_by_a_well_known_symbol(snapshot, parent) => {}
+                        Some(name) => demand.member(name.to_owned(), called(snapshot, parent)),
+                        None => demand.open_surface = true,
+                    }
+                }
+                Some(syntax::BINARY_EXPRESSION)
+                    if walk::child(snapshot, parent, "right") == Some(site)
+                        && walk::child(snapshot, parent, "operatorToken")
+                            .and_then(|operator| walk::kind_of(snapshot, operator))
+                            == Some(syntax::INSTANCEOF_KEYWORD) => {}
+                _ => {
+                    demand.uses.insert(Use::Value);
+                    demand.open_surface |= !holds_a_primitive(snapshot, site);
+                }
+            }
+        }
+        demand
+    }
+
     #[must_use]
     pub fn requires_provider(&self) -> bool {
         self.witnesses
             .iter()
             .any(|witness| witness.use_kind == FeatureUse::Runtime)
     }
+}
+
+/// What a program takes of one feature ([`ReachedFeature::demand`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FeatureDemand {
+    pub uses: std::collections::BTreeSet<Use>,
+    pub members: std::collections::BTreeSet<String>,
+    pub extracted_members: std::collections::BTreeSet<String>,
+    pub open_surface: bool,
+}
+
+impl FeatureDemand {
+    fn member(&mut self, name: String, called: bool) {
+        if !called {
+            self.extracted_members.insert(name.clone());
+        }
+        self.members.insert(name);
+    }
+}
+
+/// The member access `node` stands for -- the access itself, `x.name` or
+/// `x["name"]`, or its name: the checker gives both the member's symbol --
+/// with its receiver and constant name.
+fn member_named_by(snapshot: &SemanticSnapshot, node: NodeId) -> Option<(NodeId, NodeId, &str)> {
+    let slot = |access: NodeId| match walk::kind_of(snapshot, access) {
+        Some(syntax::PROPERTY_ACCESS_EXPRESSION) => Some("name"),
+        Some(syntax::ELEMENT_ACCESS_EXPRESSION) => Some("argumentExpression"),
+        _ => None,
+    };
+    let access = if slot(node).is_some() {
+        node
+    } else {
+        let access = walk::parent(snapshot, node)?;
+        if walk::child(snapshot, access, slot(access)?) != Some(node) {
+            return None;
+        }
+        access
+    };
+    Some((
+        access,
+        walk::child(snapshot, access, "expression")?,
+        key_of(snapshot, access)?,
+    ))
+}
+
+/// An access's member name, where the program states it: `.name`, or a
+/// string-literal key. `None` for a key computed at run time.
+fn key_of(snapshot: &SemanticSnapshot, access: NodeId) -> Option<&str> {
+    if walk::kind_of(snapshot, access)? == syntax::PROPERTY_ACCESS_EXPRESSION {
+        return walk::text_of(snapshot, walk::child(snapshot, access, "name")?);
+    }
+    let key = walk::child(snapshot, access, "argumentExpression")?;
+    if !matches!(
+        walk::kind_of(snapshot, key),
+        Some(syntax::STRING_LITERAL | syntax::NO_SUBSTITUTION_TEMPLATE_LITERAL)
+    ) {
+        return None;
+    }
+    walk::text_of(snapshot, key)
+}
+
+/// Whether `access` is a computed member name, `[Symbol.iterator]`, that the
+/// checker types as one of the well-known symbols.
+fn names_a_member_by_a_well_known_symbol(snapshot: &SemanticSnapshot, access: NodeId) -> bool {
+    let (site, parent) = outside_parentheses(snapshot, access);
+    walk::kind_of(snapshot, parent) == Some(syntax::COMPUTED_PROPERTY_NAME)
+        && snapshot.node_types.get(&site).is_some_and(|ty| {
+            snapshot
+                .well_known_symbols
+                .values()
+                .any(|known| known == ty)
+        })
+}
+
+/// Whether the checker types `node` as a primitive, or a union of them: a
+/// value with no members of its own for the program to reach.
+fn holds_a_primitive(snapshot: &SemanticSnapshot, node: NodeId) -> bool {
+    let kind = |ty: TypeId| snapshot.types.get(ty.0 as usize).map(|record| &record.kind);
+    let primitive = |ty: TypeId| {
+        matches!(
+            kind(ty),
+            Some(
+                TypeKind::Undefined
+                    | TypeKind::Void
+                    | TypeKind::Null
+                    | TypeKind::Boolean
+                    | TypeKind::Number
+                    | TypeKind::BigInt
+                    | TypeKind::String
+                    | TypeKind::Symbol
+                    | TypeKind::UniqueSymbol
+                    | TypeKind::Literal(_)
+            )
+        )
+    };
+    snapshot
+        .node_types
+        .get(&node)
+        .is_some_and(|&ty| match kind(ty) {
+            Some(TypeKind::Union(parts)) => parts.iter().all(|&part| primitive(part)),
+            _ => primitive(ty),
+        })
+}
+
+/// Whether `node` is called or constructed, rather than read as a value.
+fn called(snapshot: &SemanticSnapshot, node: NodeId) -> bool {
+    let (site, parent) = outside_parentheses(snapshot, node);
+    matches!(
+        walk::kind_of(snapshot, parent),
+        Some(syntax::CALL_EXPRESSION | syntax::NEW_EXPRESSION)
+    ) && walk::children(snapshot, parent).first() == Some(&site)
+}
+
+/// `node` and its nearest enclosing expression, through any parentheses
+/// around it.
+fn outside_parentheses(snapshot: &SemanticSnapshot, mut node: NodeId) -> (NodeId, NodeId) {
+    loop {
+        let Some(parent) = walk::parent(snapshot, node) else {
+            return (node, node);
+        };
+        if walk::kind_of(snapshot, parent) != Some(syntax::PARENTHESIZED_EXPRESSION) {
+            return (node, parent);
+        }
+        node = parent;
+    }
+}
+
+/// The expression inside any parentheses around `node`.
+fn within_parentheses(snapshot: &SemanticSnapshot, mut node: NodeId) -> NodeId {
+    while walk::kind_of(snapshot, node) == Some(syntax::PARENTHESIZED_EXPRESSION) {
+        match walk::children(snapshot, node).first() {
+            Some(inner) => node = *inner,
+            None => break,
+        }
+    }
+    node
 }
 
 /// A supported availability expression and the target/profile's answer. An
@@ -541,6 +758,12 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
         self.work.graph_edges += 1;
         let snapshot = self.snapshot;
         let Edge::Syntax(to) = edge else {
+            // An `import()`'s specifier names its module, and reaching the
+            // name is not evaluating it: whether the call evaluates the
+            // module is its `Edge::Evaluates` (`ModuleEvaluation`).
+            if matches!(edge, Edge::Declaration(_)) && specifies_a_dynamic_import(snapshot, from) {
+                return Ok(None);
+            }
             if matches!(edge, Edge::Declaration(_))
                 && !matches!(
                     walk::kind_of(snapshot, from),
@@ -1033,6 +1256,14 @@ fn function_like(kind: Option<u16>) -> bool {
         )
     )
 }
+/// Whether `node` is the specifier of an `import(...)`.
+fn specifies_a_dynamic_import(snapshot: &SemanticSnapshot, node: NodeId) -> bool {
+    walk::parent(snapshot, node).is_some_and(|call| {
+        crate::hir::lower::imports_dynamically(snapshot, call)
+            && walk::children(snapshot, call).get(1) == Some(&node)
+    })
+}
+
 fn definition_name(snapshot: &SemanticSnapshot, node: NodeId) -> bool {
     if snapshot.nodes[node.0 as usize]
         .symbol

@@ -76,10 +76,11 @@
       },
       "es:BigInt": {
         "compiler": true,
-        "limits": "Machine bigint representation; no boxed BigInt construction.",
+        "limits": "Machine bigint representation; no boxed BigInt construction. toString takes no radix.",
         "members": [
           "asIntN",
-          "asUintN"
+          "asUintN",
+          "prototype.toString"
         ],
         "uses": [
           "call"

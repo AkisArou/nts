@@ -130,11 +130,20 @@ impl CallSite {
             .children(self.id)
             .into_iter()
             .skip(1)
-            .filter(|&node| {
-                probe.kind_of(node).is_some_and(|kind| {
-                    !syntax::is_type_node(kind) && kind != syntax::QUESTION_DOT_TOKEN
-                })
-            })
+            .filter(|&node| is_an_argument(probe.kind_of(node)))
+            .collect()
+    }
+
+    /// [`Self::arguments`] over the snapshot alone, for a call that is not a
+    /// tagged template: the questions asked before there is a builder.
+    pub(super) fn arguments_in(self, snapshot: &SemanticSnapshot) -> Vec<NodeId> {
+        if self.template.is_some() {
+            return vec![];
+        }
+        nts_semantic_schema::walk::children(snapshot, self.id)
+            .into_iter()
+            .skip(1)
+            .filter(|&node| is_an_argument(probe_kind(snapshot, node)))
             .collect()
     }
 
@@ -155,6 +164,12 @@ impl CallSite {
         }
         operands.iter().position(|&node| node == operand)
     }
+}
+
+/// Whether an invocation's child after the callee is a runtime argument:
+/// neither a type argument nor the `?.` token.
+fn is_an_argument(kind: Option<u16>) -> bool {
+    kind.is_some_and(|kind| !syntax::is_type_node(kind) && kind != syntax::QUESTION_DOT_TOKEN)
 }
 
 /// Whether `id` is `import(...)`, over the snapshot alone: the same call-site

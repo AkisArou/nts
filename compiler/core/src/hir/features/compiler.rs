@@ -24,7 +24,7 @@ pub enum ProviderKind {
 }
 
 /// A supported use of the global itself, independent of its members.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Use {
     Call,
@@ -120,8 +120,8 @@ const ROOTS: &[Root] = &[
         library: "es",
         uses: &[Call],
         statics: &["asIntN", "asUintN"],
-        instances: &[],
-        limits: "Machine bigint representation; no boxed BigInt construction.",
+        instances: &["toString"],
+        limits: "Machine bigint representation; no boxed BigInt construction. toString takes no radix.",
     },
     Root {
         global: "Boolean",

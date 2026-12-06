@@ -468,6 +468,46 @@ pub fn describe(error: &ResolutionError) -> String {
     }
 }
 
+/// A demand a claim leaves out, as the listing names it: the uses of the
+/// global, then each member (one read as a value says so), then an open
+/// surface.
+fn outside_terms(outside: &super::Demand) -> String {
+    use super::Use;
+    let mut terms: Vec<String> = outside
+        .uses
+        .iter()
+        .map(|use_| {
+            match use_ {
+                Use::Call => "a call",
+                Use::Construct => "construction",
+                Use::Value => "a use as a value",
+            }
+            .to_owned()
+        })
+        .collect();
+    for member in &outside.members {
+        terms.push(if outside.extracted_members.contains(member) {
+            format!("`{member}` read as a value")
+        } else {
+            format!("`{member}`")
+        });
+    }
+    terms.extend(
+        outside
+            .extracted_members
+            .difference(&outside.members)
+            .map(|member| format!("`{member}` read as a value")),
+    );
+    if outside.open_surface {
+        terms.push("an open surface".to_owned());
+    }
+    if terms.is_empty() {
+        "the use".to_owned()
+    } else {
+        terms.join(", ")
+    }
+}
+
 fn reason(reason: &super::RejectionReason) -> String {
     use super::RejectionReason as R;
     match reason {
@@ -479,7 +519,9 @@ fn reason(reason: &super::RejectionReason) -> String {
         R::MissingRecord => "an override needs a conformance record".into(),
         R::ConflictingRecords => "conflicting records".into(),
         R::Coverage => "its record does not cover the use".into(),
-        R::ManifestRestriction => "its claim does not cover the use".into(),
+        R::ManifestRestriction { outside } => {
+            format!("its claim does not cover {}", outside_terms(outside))
+        }
         R::IncompleteClosure { missing } => format!(
             "its record omits required {}",
             missing

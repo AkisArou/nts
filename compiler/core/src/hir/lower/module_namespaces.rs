@@ -1,11 +1,11 @@
 //! Resolve namespace values and imports, materialize dynamic import jobs, and construct their namespace layouts.
 
 use super::{
-    AsyncResult, Callee, ClosureInfo, ClosureSource, Diagnostic, Facts, Func, FuncBuilder, HirType,
-    Layout, LoweringSnapshot, ManagedType, ModuleRoles, ModuleScope, Naming, NodeId, OpKind, Param,
-    ParamShape, SemanticSnapshot, SymbolRecord, Terminator, TypeId, TypeKind, ValueId,
-    closure_names, closure_type, initializer_function, module_evaluate_name, module_job_fields,
-    probe_kind, syntax,
+    AsyncResult, CallSite, Callee, ClosureInfo, ClosureSource, Diagnostic, Facts, Func,
+    FuncBuilder, HirType, Layout, LoweringSnapshot, ManagedType, ModuleRoles, ModuleScope, Naming,
+    NodeId, OpKind, Param, ParamShape, SemanticSnapshot, SymbolRecord, Terminator, TypeId,
+    TypeKind, ValueId, closure_names, closure_type, initializer_function, module_evaluate_name,
+    module_job_fields, probe_kind, syntax, through_parentheses,
 };
 
 pub(super) fn module_jobs(
@@ -28,6 +28,28 @@ pub(super) fn is_a_dynamic_import(probe: &FuncBuilder, id: NodeId) -> bool {
     probe
         .call_site(id)
         .is_some_and(|site| probe.kind_of(site.callee) == Some(syntax::IMPORT_KEYWORD))
+}
+
+/// Whether an `import(...)` rejects its options before it looks for a module,
+/// so never evaluates one: a second argument that is not an object literal and
+/// whose type is a primitive (`ImportOptions::NotAnObject`), the case
+/// [`FuncBuilder::lower_dynamic_import`] lowers to a `TypeError`. An object
+/// literal asks for no attributes or is refused, and so is anything else the
+/// type does not decide; neither is a rejection.
+pub(super) fn rejects_its_options(snapshot: &SemanticSnapshot, call: NodeId) -> bool {
+    let Some(site) = CallSite::from_snapshot(snapshot, call) else {
+        return false;
+    };
+    let [_, options] = site.arguments_in(snapshot)[..] else {
+        return false;
+    };
+    probe_kind(snapshot, through_parentheses(snapshot, options))
+        != Some(syntax::OBJECT_LITERAL_EXPRESSION)
+        && snapshot
+            .node_types
+            .get(&options)
+            .and_then(|ty| import_options_of_type(snapshot, *ty))
+            == Some(ImportOptions::NotAnObject)
 }
 
 /// The module an `import(...)` names, and its namespace type: the checker's

@@ -46,7 +46,15 @@ fn builtins() -> Result<Builtins> {
 /// A bare emission's loop, under `--profile`, for the backend and OS it
 /// emits for. The JVM runs no loop of nts's, so it demands none; elsewhere
 /// `None` where that profile provides no loop of nts's.
-pub(crate) fn bare_loop(backend: &str, os: &str) -> Result<Option<nts_codegen_c::LoopHost>> {
+///
+/// A standalone program demands a loop as a configured one does
+/// ([`event_loop`]): a profile whose loop is the host's is refused, with the
+/// resolver's reason, before anything is emitted.
+pub(crate) fn bare_loop(
+    backend: &str,
+    os: &str,
+    standalone: bool,
+) -> Result<Option<nts_codegen_c::LoopHost>> {
     let builtins = builtins()?;
     let id = requested_profile();
     let profile = builtins
@@ -67,6 +75,10 @@ pub(crate) fn bare_loop(backend: &str, os: &str) -> Result<Option<nts_codegen_c:
         .map_err(|error| anyhow!("--profile: {error}"))?;
     match builtins.event_loop(&target, profile, None)? {
         EventLoop::Runs { adapter, .. } => Ok(Some(loop_host(adapter))),
+        EventLoop::Host { detail } if standalone => bail!(
+            "--profile `{}` provides no event loop for a standalone program on {os}: {detail}",
+            profile.id
+        ),
         EventLoop::Host { .. } => Ok(None),
     }
 }
@@ -460,6 +472,7 @@ fn project(
                         builtins,
                         &resolved_target,
                         profile,
+                        &snapshot,
                         &reached,
                     ));
                     None
@@ -575,11 +588,31 @@ fn loop_answer(
     }
 }
 
+/// The resolver's form of what a program takes of a feature.
+fn demand(reached: nts_core::hir::features::FeatureDemand) -> Demand {
+    Demand {
+        uses: reached
+            .uses
+            .into_iter()
+            .map(|reached| match reached {
+                nts_core::hir::features::Use::Call => nts_build::features::Use::Call,
+                nts_core::hir::features::Use::Construct => nts_build::features::Use::Construct,
+                nts_core::hir::features::Use::Value => nts_build::features::Use::Value,
+            })
+            .collect(),
+        members: reached.members,
+        extracted_members: reached.extracted_members,
+        open_surface: reached.open_surface,
+        sites: BTreeSet::new(),
+    }
+}
+
 /// What a product reaches at run time, and who provides each.
 fn reached_answers(
     builtins: &Builtins,
     target: &nts_build::features::Target,
     profile: &nts_build::features::Profile,
+    snapshot: &SemanticSnapshot,
     reached: &ReachedFeatures,
 ) -> Vec<FeatureAnswer> {
     let runtime = reached.features().iter().filter(|feature| {
@@ -603,16 +636,22 @@ fn reached_answers(
             _ => None,
         })
         .collect();
-    let uses: BTreeSet<String> = builtin
+    // Each builtin with what the program takes of it: the uses and members
+    // a provider's claim and coverage must admit (`ReachedFeature::demand`).
+    let uses: BTreeMap<String, Demand> = builtin
         .into_iter()
-        .map(|feature| feature_name(&feature.feature))
+        .map(|feature| {
+            (
+                feature_name(&feature.feature),
+                demand(feature.demand(snapshot)),
+            )
+        })
         .collect();
-    for name in uses {
+    for (name, demand) in uses {
         let answer = match FeatureId::parse(name.clone()) {
             Err(_) => "not a feature identity".to_owned(),
             Ok(feature) => {
-                let requirements: Requirements =
-                    BTreeMap::from([(feature.clone(), Demand::default())]);
+                let requirements: Requirements = BTreeMap::from([(feature.clone(), demand)]);
                 match builtins.resolve(target, profile, &requirements) {
                     Ok(plan) => {
                         let selected = &plan.selected[&feature];

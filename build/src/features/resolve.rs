@@ -137,15 +137,28 @@ pub enum RejectionReason {
     NotPreferred,
     MissingCurrentInputs,
     ConflictingCurrentInputs,
-    Record { reason: RecordRejection },
+    Record {
+        reason: RecordRejection,
+    },
     MissingRecord,
     ConflictingRecords,
     Coverage,
-    ManifestRestriction,
-    IncompleteClosure { missing: BTreeSet<FeatureId> },
-    UnknownModule { module: ImplementationModule },
-    InvalidModule { module: ImplementationModule },
-    DifferentSelection { provider: ProviderKey },
+    /// The part of the demand the provider's claim does not list.
+    ManifestRestriction {
+        outside: Demand,
+    },
+    IncompleteClosure {
+        missing: BTreeSet<FeatureId>,
+    },
+    UnknownModule {
+        module: ImplementationModule,
+    },
+    InvalidModule {
+        module: ImplementationModule,
+    },
+    DifferentSelection {
+        provider: ProviderKey,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -229,7 +242,9 @@ impl<'a> Choice<'a> {
     /// The rejection for a demand this choice does not cover.
     fn uncovered(&self, demand: &Demand) -> RejectionReason {
         if self.coverage().is_none_or(|proof| proof.covers(demand)) {
-            RejectionReason::ManifestRestriction
+            RejectionReason::ManifestRestriction {
+                outside: outside_claim(&self.candidate.claim, self.coverage(), demand),
+            }
         } else {
             RejectionReason::Coverage
         }
@@ -288,6 +303,26 @@ fn covers(choice: &Choice<'_>, demand: &Demand) -> bool {
                 // member list alone never proves nothing else is reached.
                 && (!demand.open_surface || proof.is_some_and(|proof| members == &proof.members))
         })
+}
+
+/// What of `demand` a claim leaves out, by [`covers`]'s own terms.
+fn outside_claim(claim: &Claim, proof: Option<&Coverage>, demand: &Demand) -> Demand {
+    let mut outside = Demand::default();
+    if let Some(uses) = &claim.uses {
+        outside.uses = demand.uses.difference(uses).copied().collect();
+        outside.open_surface = demand.open_surface && !uses.contains(&Use::Value);
+    }
+    if let Some(members) = &claim.members {
+        outside.members = demand.members.difference(members).cloned().collect();
+        outside.extracted_members = demand
+            .extracted_members
+            .difference(members)
+            .cloned()
+            .collect();
+        outside.open_surface |=
+            demand.open_surface && proof.is_none_or(|proof| members != &proof.members);
+    }
+    outside
 }
 
 fn unique_choices(choices: Vec<Choice<'_>>) -> Vec<Choice<'_>> {

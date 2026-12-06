@@ -86,7 +86,7 @@ fn witness(row: &CompilerProvider, member: &str) -> String {
                     if member == "toFixed" { "2" } else { "10" },
                 );
             }
-            "BigInt" => return method("(12n)", member, "10"),
+            "BigInt" => return method("(12n)", member, ""),
             "Date" => return method("new Date(0)", member, ""),
             "ArrayBuffer" => {
                 let init = "const a = new ArrayBuffer(8, { maxByteLength: 16 });";

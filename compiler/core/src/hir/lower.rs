@@ -16,7 +16,8 @@ use self::assignments::{compound_operator, logical_assignment};
 use self::body_entries::lower_object_literal_members;
 use self::bound_functions::bound_functions;
 use self::branch_values::Connective;
-use self::call_site::imports_dynamically;
+use self::call_site::CallSite;
+pub(crate) use self::call_site::imports_dynamically;
 use self::capture_discovery::{
     Capture, ClosureInfo, ClosureSource, boxed_symbols, class_closure_variants, closure_index,
     closure_variants, collect_closures, const_alias_of, const_function_aliases, default_setter,
@@ -117,7 +118,7 @@ use self::module_exports::{
 };
 use self::module_namespaces::{
     dynamic_import_target, is_a_dynamic_import, module_jobs, module_namespace_of,
-    module_of_namespace, namespace_of,
+    module_of_namespace, namespace_of, rejects_its_options,
 };
 pub(super) use self::names::instantiation_suffix;
 use self::names::{
@@ -206,6 +207,7 @@ use self::type_tests::{expand_layout_tests, prune_class_tests};
 use self::typed_arrays::{
     declares_storage, inherited_typed_array, numeric_array_method, property_branded,
 };
+use self::typeof_expression::through_parentheses;
 use nts_diagnostics::{Diagnostic, Location};
 use nts_semantic_schema::{
     DeclarationModifiers, HeritageKind, ImportPhase, LiteralValue, MemberKind, NodeData, NodeId,
