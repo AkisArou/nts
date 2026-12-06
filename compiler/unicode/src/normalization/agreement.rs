@@ -28,10 +28,16 @@
 //!
 //! # Unchanged answers are the input
 //!
-//! An answer equal to its input is the input, never an equal copy. The cases
-//! file checks that per case; over the generated inputs a probe counts the
-//! copies and prints `copies <count>` after the digests when there are any,
-//! which no expected output holds.
+//! An answer equal to its input is the input, never an equal copy, and is
+//! reached without allocating. The cases file checks that per case (`case
+//! <index> form <form> allocates for an unchanged input`); over the generated
+//! inputs a probe counts the copies and the allocating answers and prints
+//! `copies <count>` and `allocates <count>` after the digests when there are
+//! any, which no expected output holds. A runtime with a fixed-size first
+//! buffer also runs inputs longer than it: the C probe runs each framed input
+//! behind 300 alphas, and every code point after `q` behind them, and prints
+//! `long inputs disagree <count>` when a long answer is not the alphas and
+//! then the short one.
 
 use std::fmt::Write as _;
 

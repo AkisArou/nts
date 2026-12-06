@@ -7,7 +7,11 @@
  * printed lines. NormalizationTest.txt's strings, with the reference's
  * answers, arrive in `cases.bin` and are compared exactly. Every call must
  * leave the live count where it was once its result is released, and a
- * result equal to its input must be the input itself, not a fresh copy. */
+ * result equal to its input must be the input itself, not a fresh copy, and
+ * allocate nothing on the way: the driver links with `--wrap` for malloc,
+ * calloc and realloc, so every allocation the runtime makes is counted.
+ * The framed inputs run again behind 300 alphas, past the output's stack
+ * buffer, and must answer the alphas and then what they answered alone. */
 #include "nts_unicode.h"
 #include <assert.h>
 #include <stdio.h>
@@ -64,9 +68,31 @@ static uint16_t unit_at(const NtsString *s, uint32_t i) {
                                    : NTS_ELEMENTS(s, uint8_t)[i];
 }
 
+/* Every allocation the runtime makes, by the link's `--wrap`. */
+static size_t allocations;
+void *__real_malloc(size_t bytes);
+void *__real_calloc(size_t count, size_t bytes);
+void *__real_realloc(void *storage, size_t bytes);
+void *__wrap_malloc(size_t bytes) {
+  allocations++;
+  return __real_malloc(bytes);
+}
+void *__wrap_calloc(size_t count, size_t bytes) {
+  allocations++;
+  return __real_calloc(count, bytes);
+}
+void *__wrap_realloc(void *storage, size_t bytes) {
+  allocations++;
+  return __real_realloc(storage, bytes);
+}
+
 static uint32_t digests[4];
-/* Results equal to their input that were nevertheless a fresh string. */
+/* Results equal to their input that were nevertheless a fresh string, and
+ * unchanged answers that allocated on the way. */
 static uint32_t copies;
+static uint32_t allocating;
+/* Long inputs whose answer is not the alphas and then the short answer. */
+static uint32_t long_disagreements;
 
 static int equal(const NtsString *a, const NtsString *b) {
   if (a->length != b->length) {
@@ -87,14 +113,58 @@ static void fold(uint32_t *h, const NtsString *s) {
   *h = (*h ^ (0x10000u + s->length)) * 0x01000193u;
 }
 
-static void run(const uint16_t *units, uint32_t length, int wide) {
+/* Normalize, counting an unchanged answer that allocated on the way. */
+static NtsString *checked(const NtsString *source, int form) {
+  const size_t before = allocations;
+  NtsString *result = normalize(source, form);
+  if (result == source && allocations != before) {
+    allocating++;
+  }
+  return result;
+}
+
+#define ALPHAS 300u
+
+/* `units` behind ALPHAS alphas must answer the alphas, then `alone`. */
+static void run_long(const uint16_t *units, uint32_t length, int form,
+                     const NtsString *alone) {
+  static uint16_t wide[ALPHAS + 80u];
+  for (uint32_t i = 0; i < ALPHAS; i++) {
+    wide[i] = 0x03B1;
+  }
+  for (uint32_t i = 0; i < length; i++) {
+    wide[ALPHAS + i] = units[i];
+  }
+  NtsString *source = make(wide, ALPHAS + length, 1);
+  NtsString *result = checked(source, form);
+  int same = result->length == ALPHAS + alone->length;
+  for (uint32_t i = 0; same && i < ALPHAS; i++) {
+    same = unit_at(result, i) == 0x03B1;
+  }
+  for (uint32_t i = 0; same && i < alone->length; i++) {
+    same = unit_at(result, ALPHAS + i) == unit_at(alone, i);
+  }
+  if (!same) {
+    long_disagreements++;
+  }
+  if (result != source && equal(result, source)) {
+    copies++;
+  }
+  nts_release(result);
+  nts_release(source);
+}
+
+static void run(const uint16_t *units, uint32_t length, int wide, int framed) {
   NtsString *source = make(units, length, wide);
   for (int form = 0; form < FORMS; form++) {
     const size_t before = nts_live_count();
-    NtsString *result = normalize(source, form);
+    NtsString *result = checked(source, form);
     fold(&digests[form], result);
     if (result != source && equal(result, source)) {
       copies++;
+    }
+    if (framed) {
+      run_long(units, length, form, result);
     }
     nts_release(result);
     assert(nts_live_count() == before);
@@ -104,6 +174,29 @@ static void run(const uint16_t *units, uint32_t length, int wide) {
     assert(unit_at(source, i) == units[i]);
   }
   nts_release(source);
+}
+
+/* `q` and every code point behind ALPHAS alphas, under the composing forms:
+ * where the answer is the input (a mark `q` does not compose with, say), it
+ * must be the input itself, unallocated. */
+static void maybes(void) {
+  static uint16_t units[ALPHAS + 3u];
+  for (uint32_t i = 0; i < ALPHAS; i++) {
+    units[i] = 0x03B1;
+  }
+  units[ALPHAS] = 'q';
+  for (uint32_t cp = 0; cp < 0x110000u; cp++) {
+    NtsString *source =
+        make(units, ALPHAS + 1u + encode(units, ALPHAS + 1u, cp), 1);
+    for (int form = 0; form < FORMS; form += 2) {
+      NtsString *result = checked(source, form);
+      if (result != source && equal(result, source)) {
+        copies++;
+      }
+      nts_release(result);
+    }
+    nts_release(source);
+  }
 }
 
 static void flush(const char *group, uint32_t block) {
@@ -119,7 +212,7 @@ static void generated(void) {
     digests[form] = 0x811c9dc5u;
   }
   for (uint32_t cp = 0; cp < 0x110000u; cp++) {
-    run(units, encode(units, 0, cp), (int)(cp & 1u));
+    run(units, encode(units, 0, cp), (int)(cp & 1u), 0);
     if ((cp & 4095u) == 4095u) {
       flush("alone", cp >> 12);
     }
@@ -130,7 +223,7 @@ static void generated(void) {
     n += encode(units, n, cp);
     units[n++] = 0x0301;
     units[n++] = 0x0323;
-    run(units, n, 0);
+    run(units, n, 0, 1);
     if ((cp & 4095u) == 4095u) {
       flush("framed", cp >> 12);
     }
@@ -140,7 +233,7 @@ static void generated(void) {
     for (uint32_t cp = start; cp < start + 32u; cp++) {
       n += encode(units, n, cp);
     }
-    run(units, n, 0);
+    run(units, n, 0, 0);
     if (((start + 32u) & 4095u) == 0) {
       flush("runs", start >> 12);
     }
@@ -179,6 +272,7 @@ static void cases(const char *path) {
       if (form >= FORMS) {
         continue;
       }
+      const size_t before = allocations;
       NtsString *result = normalize(source, form);
       int same = result->length == want;
       for (uint32_t i = 0; same && i < want; i++) {
@@ -188,6 +282,9 @@ static void cases(const char *path) {
         printf("case %u form %d disagrees\n", count, form);
       } else if (result != source && equal(result, source)) {
         printf("case %u form %d copies an unchanged input\n", count, form);
+      } else if (result == source && allocations != before) {
+        printf("case %u form %d allocates for an unchanged input\n", count,
+               form);
       }
       nts_release(result);
     }
@@ -208,8 +305,15 @@ int main(int argc, char **argv) {
   nts_release(name);
   cases(argv[1]);
   generated();
+  maybes();
   if (copies != 0) {
     printf("copies %u\n", copies);
+  }
+  if (allocating != 0) {
+    printf("allocates %u\n", allocating);
+  }
+  if (long_disagreements != 0) {
+    printf("long inputs disagree %u\n", long_disagreements);
   }
   assert(nts_live_count() == 0);
   return 0;

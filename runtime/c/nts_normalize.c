@@ -291,7 +291,16 @@ static inline uint32_t nts_norm_class(uint32_t c) {
  *
  * `segment` (NFC and NFKC) is where the segment being built begins: its
  * starter, or where normalization started. A segment is composed in place
- * when the next boundary arrives, and at the end. */
+ * when the next boundary arrives, and at the end.
+ *
+ * While `pending` (NFC and NFKC), nothing has differed yet: the output holds
+ * only the segment being built, the input up to `base` is what came before
+ * it, and each segment, once composed, is compared with the input it came
+ * from and dropped when equal. The first that differs makes the output real
+ * (`nts_norm_materialize`), so an input the form keeps is answered without
+ * touching the heap unless one segment outgrows the stack buffer. `here` is
+ * where the code point being decomposed starts in the input, and `mark` the
+ * output's length then. */
 typedef struct NtsNormOut {
   uint16_t *units;
   uint16_t *stack;
@@ -301,6 +310,11 @@ typedef struct NtsNormOut {
   size_t segment;
   uint32_t last_class;
   int unsorted;
+  int pending;
+  const NtsString *source;
+  uint32_t base;
+  uint32_t here;
+  size_t mark;
 } NtsNormOut;
 
 static void nts_norm_grow(NtsNormOut *out, size_t more) {
@@ -511,12 +525,86 @@ __attribute__((noinline)) static void nts_norm_compose(NtsNormOut *out) {
   out->length = write;
 }
 
-/* A starter is about to begin a new segment: finish the one before it. */
+/* Make the output real: the input before `base`, then what the output
+ * holds, in a buffer with room for the rest of the input. */
+__attribute__((noinline)) static void nts_norm_materialize(NtsNormOut *out) {
+  const NtsString *s = out->source;
+  const size_t base = out->base;
+  size_t wanted = (size_t)s->length + 16u;
+  if (wanted < base + out->length + 16u) {
+    wanted = base + out->length + 16u;
+  }
+  uint16_t *units = out->units;
+  if (wanted > out->capacity) {
+    if (wanted > (size_t)NTS_MAX_LENGTH * 2u) {
+      nts_norm_out_of_memory();
+    }
+    units = nts_storage_alloc(wanted * sizeof(uint16_t));
+    if (!units) {
+      nts_norm_out_of_memory();
+    }
+    memcpy(units + base, out->units, out->length * sizeof(uint16_t));
+    if (out->units != out->stack) {
+      nts_storage_free(out->units);
+    }
+    out->units = units;
+    out->capacity = wanted;
+  } else if (base > 0) {
+    memmove(units + base, units, out->length * sizeof(uint16_t));
+  }
+  if ((s->flags & NTS_TWO_BYTE) == 0) {
+    const unsigned char *bytes = NTS_ELEMENTS(s, unsigned char);
+    for (size_t at = 0; at < base; at++) {
+      units[at] = bytes[at];
+    }
+  } else if (base > 0) {
+    memcpy(units, NTS_ELEMENTS(s, uint16_t), base * sizeof(uint16_t));
+  }
+  out->length += base;
+  out->run += base;
+  out->segment += base;
+  out->pending = 0;
+}
+
+/* While pending, the segment just composed is the output: drop it when it
+ * is the input it came from, [base, here), and make the output real when it
+ * is not. */
+static void nts_norm_settle(NtsNormOut *out) {
+  const NtsString *s = out->source;
+  const uint32_t from = out->base;
+  int same = out->length == (size_t)(out->here - from);
+  if (same && (s->flags & NTS_TWO_BYTE) != 0) {
+    same = memcmp(out->units, NTS_ELEMENTS(s, uint16_t) + from,
+                  out->length * sizeof(uint16_t)) == 0;
+  } else if (same) {
+    const unsigned char *bytes = NTS_ELEMENTS(s, unsigned char) + from;
+    for (size_t at = 0; same && at < out->length; at++) {
+      same = out->units[at] == bytes[at];
+    }
+  }
+  if (!same) {
+    nts_norm_materialize(out);
+    return;
+  }
+  out->base = out->here;
+  out->length = 0;
+  out->run = 0;
+}
+
+/* A starter is about to begin a new segment: finish the one before it. A
+ * boundary inside a code point's decomposition splits that code point, so
+ * the output differs there. */
 __attribute__((always_inline)) static inline void
 nts_norm_open_segment(NtsNormOut *out) {
+  if (out->pending && out->length != out->mark) {
+    nts_norm_materialize(out);
+  }
   nts_norm_close_run(out);
   if (out->length - out->segment > 1u) {
     nts_norm_compose(out);
+  }
+  if (out->pending) {
+    nts_norm_settle(out);
   }
   out->segment = out->length;
 }
@@ -595,28 +683,6 @@ static NtsString *nts_norm_unchanged(const NtsString *s) {
   return (NtsString *)s;
 }
 
-/* Whether the normalized text is the input's, from `start` (the prefix was
- * copied): a quick-check "maybe" that composes back to itself, as `q` and
- * U+0301 do, answers the input rather than an equal copy. */
-static int nts_norm_same(const NtsString *s, const NtsNormOut *out,
-                         uint32_t start) {
-  if (out->length != s->length) {
-    return 0;
-  }
-  const uint32_t length = s->length;
-  if ((s->flags & NTS_TWO_BYTE) != 0) {
-    return memcmp(out->units + start, NTS_ELEMENTS(s, uint16_t) + start,
-                  (size_t)(length - start) * 2u) == 0;
-  }
-  const unsigned char *bytes = NTS_ELEMENTS(s, unsigned char);
-  for (uint32_t at = start; at < length; at++) {
-    if (out->units[at] != bytes[at]) {
-      return 0;
-    }
-  }
-  return 1;
-}
-
 /* Normalize from the first unit that may change (`span`). Out of line: the
  * quick check is what most calls run, and it is inlined per form.
  *
@@ -626,7 +692,12 @@ static int nts_norm_same(const NtsString *s, const NtsNormOut *out,
  * NFC and NFKC compose each segment in place when the next boundary arrives.
  * A starter below `copy` (no decomposition, combines with nothing before it)
  * is copied as it is, and so, for the composing forms, is a primary
- * composite NFC keeps when what follows it closes its segment. */
+ * composite NFC keeps when what follows it closes its segment.
+ *
+ * The composing forms start pending: a quick-check "maybe" that composes
+ * back to itself, as `q` and U+0301 do, answers the input, unallocated. The
+ * decomposing forms' quick check stops only where the text changes, so their
+ * output is real from the start. */
 __attribute__((noinline)) static NtsString *
 nts_normalize_from(const NtsString *s, uint32_t span, int form) {
   const uint32_t length = s->length;
@@ -640,27 +711,19 @@ nts_normalize_from(const NtsString *s, uint32_t span, int form) {
     }
   }
 
-  uint16_t stack[256];
-  NtsNormOut out = {stack, stack, 0, 256, start, start, 0, 0};
-  if ((size_t)length + 16u > out.capacity) {
-    nts_norm_grow(&out, (size_t)length + 16u);
-  }
-  if ((s->flags & NTS_TWO_BYTE) == 0) {
-    const unsigned char *bytes = NTS_ELEMENTS(s, unsigned char);
-    for (uint32_t at = 0; at < start; at++) {
-      out.units[at] = bytes[at];
-    }
-  } else if (start > 0) {
-    memcpy(out.units, NTS_ELEMENTS(s, uint16_t), (size_t)start * 2u);
-  }
-  out.length = start;
-
   const int composes = nts_norm_composes(form);
+  uint16_t stack[256];
+  NtsNormOut out = {stack, stack, 0, 256, 0, 0, 0, 0, 1, s, start, start, 0};
+  if (!composes) {
+    nts_norm_materialize(&out);
+  }
   const uint32_t floor = nts_norm_floor(form);
   /* Below both the form's floor and the first decomposable code point. */
   const uint32_t copy = floor < __nts_NORM_MIN_NFD ? floor : __nts_NORM_MIN_NFD;
   uint32_t at = start;
   while (at < length) {
+    out.here = at;
+    out.mark = out.length;
     uint32_t width;
     const uint32_t c = nts_norm_at(s, at, &width);
     at += width;
@@ -714,12 +777,14 @@ nts_normalize_from(const NtsString *s, uint32_t span, int form) {
     }
     nts_norm_emit(&out, c, v, form);
   }
+  out.here = length;
+  out.mark = out.length;
   if (composes) {
     nts_norm_open_segment(&out);
   } else {
     nts_norm_close_run(&out);
   }
-  NtsString *result = nts_norm_same(s, &out, start)
+  NtsString *result = out.pending
                           ? nts_norm_unchanged(s)
                           : nts_str_alloc(out.units, (uint32_t)out.length);
   if (out.units != out.stack) {

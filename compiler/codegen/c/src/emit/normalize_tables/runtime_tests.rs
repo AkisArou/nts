@@ -48,6 +48,7 @@ fn the_runtime_agrees_with_the_reference_on_every_code_point() {
             "-DNTS_PROVIDER_RC",
             "-fsanitize=address,undefined",
             "-fno-omit-frame-pointer",
+            "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc",
             "probe.c",
             "nts_normalize.c",
             "nts_runtime.c",
