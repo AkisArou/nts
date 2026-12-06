@@ -8599,6 +8599,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/memory/comparison/wire.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/memory/events.rs",
       "declarations": {
         "imports": [],
@@ -8627,6 +8634,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/memory/placement.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/memory/report.rs",
       "declarations": {
         "imports": [],
@@ -8635,6 +8649,13 @@
     },
     {
       "source": "compiler/core/src/hir/memory/retention.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/src/hir/memory/roots.rs",
       "declarations": {
         "imports": [],
         "assets": []
@@ -8996,6 +9017,13 @@
     },
     {
       "source": "compiler/core/src/hir/tables.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/src/hir/tables/layout.rs",
       "declarations": {
         "imports": [],
         "assets": []
