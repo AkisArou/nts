@@ -1,4 +1,4 @@
-// Cargo runner used by the inner loop, sharing the gate's after-binary check.
+// Cargo runner for the tooling load fixture's test binary (tooling-load.ts), with the gate's per-binary scratch check.
 import {spawn} from 'node:child_process';
 import {join} from 'node:path';
 import {testScratchBase,TestScratch} from './test-scratch.ts';

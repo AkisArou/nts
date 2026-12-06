@@ -1,9 +1,9 @@
 import {fixedMembersUnitCommand} from './test-cgroup-members.ts';
 import {gitArguments} from "./git-arguments/main.ts";
 import {fixtureEnvironment} from "./test-environment.ts";
-// The inner loop's decisions: which crates a change touches, when reference
-// counting is owed, which runtime C is formatted, and which CPUs heavy work
-// may use.
+// The inner loop's decisions: which Rust tests it runs (the landing's
+// selection, every target when that fails), when reference counting is owed,
+// which runtime C is formatted, and which CPUs heavy work may use.
 //
 //   node --test tooling/gate/inner.test.ts
 //
@@ -15,7 +15,7 @@ import {fixtureEnvironment} from "./test-environment.ts";
 import { test, type TestContext } from "node:test";
 import { createInterface } from "node:readline";
 import assert from "node:assert/strict";
-import { cpusOffMeasurement, cratesTouched, formattedRuntimeC, reachesCounting, unitKillSignal, unitStopRequested } from "./inner.ts";
+import { cpusOffMeasurement, formattedRuntimeC, reachesCounting, readSelection, unitKillSignal, unitStopRequested } from "./inner.ts";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -37,26 +37,25 @@ import { startFixtureSlice } from "./tooling-slice-fixture.ts";
 import { UserBusUnreachableError } from "./user-manager.ts";
 import { generatedJavaScript } from "./generated-javascript.ts";
 
-const PACKAGES = [
-  { name: "alpha", dir: "compiler/sample-alpha" },
-  { name: "alpha-backend", dir: "compiler/sample-alpha/backend" },
-  { name: "beta", dir: "tooling/sample-beta" },
-];
+const TARGETS = ["compiler/sample-alpha/src/lib.rs", "tooling/sample-beta/tests/integration.rs"];
 
-test("a path belongs to the package whose directory is its longest prefix", () => {
-  assert.deepEqual(
-    cratesTouched(["compiler/sample-alpha/backend/src/x.rs", "compiler/sample-alpha/src/y.rs"], PACKAGES),
-    ["alpha", "alpha-backend"],
-  );
-});
-
-test("a directory name that only starts like a package's is not in it", () => {
-  // `compiler/sample-alpha-extra` is not `compiler/sample-alpha`.
-  assert.deepEqual(cratesTouched(["compiler/sample-alpha-extra/lib.rs"], PACKAGES), []);
-});
-
-test("a fixture, a doc or a script touches no crate", () => {
-  assert.deepEqual(cratesTouched(["tests/sample/src/main.ts", "docs/sample.md"], PACKAGES), []);
+test("a selection answer is read strictly: only a written answer narrows or skips, anything else runs every target", () => {
+  assert.deepEqual(readSelection(() => JSON.stringify({ base: "b", tip: "t", targets: TARGETS })), { targets: TARGETS });
+  assert.deepEqual(readSelection(() => JSON.stringify({ targets: null })), { targets: null });
+  assert.deepEqual(readSelection(() => JSON.stringify({ targets: "all" })), { targets: "all" });
+  for (const [why, read] of [
+    ["no answer file", () => { throw Object.assign(Error("ENOENT"), { code: "ENOENT" }); }],
+    ["a truncated answer", () => "{\"targets\":[\"compiler"],
+    ["an empty list", () => JSON.stringify({ targets: [] })],
+    ["a blank line, which NTS_RUST_TARGETS would drop", () => JSON.stringify({ targets: ["\n"] })],
+    ["two targets in one entry", () => JSON.stringify({ targets: [TARGETS.join("\n")] })],
+    ["a missing field", () => JSON.stringify({ base: "b" })],
+    ["a line that is no target root", () => JSON.stringify({ targets: ["../outside.rs"] })],
+  ] as const) {
+    const answer = readSelection(read);
+    assert.equal(answer.targets, "all", why);
+    assert.ok(answer.failure, why);
+  }
 });
 
 test("reference counting is owed by the compiler and the runtimes, not by tests alone", () => {
@@ -129,6 +128,11 @@ type InnerFixtureOptions = {
   holdInnerSignal?: boolean;
   killSignal?: "SIGINT";
   pin?: (calls: string) => string;
+  /** The stand-in selection's body, after it has recorded its start; it
+   * writes its answer to \`answer\`. By default it answers TARGETS. */
+  selection?: (calls: string) => string;
+  /** CARGO_TARGET_DIR for the run, relative to the tree; Cargo's default when absent. */
+  targetDirectory?: string;
 };
 
 /**
@@ -141,7 +145,7 @@ type InnerFixtureOptions = {
  * `holdInnerSignal` holds the CLI's handler for the unit's stop signal.
  */
 function innerTree(t: TestContext, { initial = "stale", fails = false, build, admit = "stand-in", holdFmt = false, holdInnerSignal = false,
-  killSignal, pin }: InnerFixtureOptions = {}): InnerTree {
+  killSignal, pin, selection, targetDirectory }: InnerFixtureOptions = {}): InnerTree {
   const root = newTestScratch("inner-compiler"), tree = join(root, "tree"), bin = join(root, "bin");
   const unit = `nts-test-inner-compiler-${randomUUID()}`, { slice } = startFixtureSlice();
   t.after(() => {
@@ -179,7 +183,9 @@ function innerTree(t: TestContext, { initial = "stale", fails = false, build, ad
   writeFileSync(compiler, executable(initial), { mode: 0o755 });
   utimesSync(compiler, 1, 1);
   writeFileSync(join(tree, ".gitignore"), "target/\n");
-  const fresh = `if(!readFileSync(${JSON.stringify(compiler)},'utf8').includes('fresh')) writeFileSync(${JSON.stringify(compiler)},${JSON.stringify(executable("fresh"))},{mode:0o755});`;
+  // The build writes where Cargo would: under CARGO_TARGET_DIR when the run sets it.
+  const builtDirectory = `(process.env.CARGO_TARGET_DIR??${JSON.stringify(join(tree, "target"))})+'/nts-dev'`, built = `(${builtDirectory}+'/nts')`;
+  const fresh = `mkdirSync(${builtDirectory},{recursive:true});if(!existsSync(${built})||!readFileSync(${built},'utf8').includes('fresh')) writeFileSync(${built},${JSON.stringify(executable("fresh"))},{mode:0o755});`;
   writeFileSync(join(bin, "cargo"), `#!${process.execPath}
 import {appendFileSync,existsSync,mkdirSync,watch,writeFileSync,readFileSync} from 'node:fs';import {spawnSync} from 'node:child_process';import assert from 'node:assert/strict';
 import {durableRecord} from '../tree/tooling/gate/durable-record.ts';
@@ -202,16 +208,27 @@ if(args[0]==='clippy') writeFileSync(${JSON.stringify(calls+'.clippy-target')},p
 if(args[0]==='build') {
 ${build ? build({ calls, compiler, fresh }) : `  if(${fails}) process.exit(23);\n  ${fresh}`}
 }
-if(args[0]==='test') {
-  const artifact=${JSON.stringify(join(tree,'target/nts-dev/deps/fixture'))};
-  mkdirSync(${JSON.stringify(join(tree,'target/nts-dev/deps'))},{recursive:true});
-  writeFileSync(artifact,'fixture artifact');
-  fixtureArtifact(testTarget,artifact,{test:true});
-  console.log(JSON.stringify({reason:'build-finished',success:true}));
-  if(process.env.NTS_BIN!==${JSON.stringify(compiler)}||process.env.NTS_CHECKERS!=='1') process.exit(24);
-  const ran=spawnSync(process.env.NTS_BIN,[],{encoding:'utf8'}); if(ran.status!==0||ran.stdout.trim()!=='fresh') process.exit(25);
-}
 `, { mode: 0o755 });
+  // The gate's steps are not under test here: the stand-in records the
+  // environment the tests step was called with, and the compiler it would
+  // test, which must be the fresh build.
+  writeFileSync(join(tree, "tooling/gate/all.sh"), `#!/bin/sh
+[ "$1 $2" = "--call tests" ] || exit 64
+exec node "$(dirname "$0")/tests-stand-in.ts"
+`, { mode: 0o755 });
+  writeFileSync(join(tree, "tooling/gate/tests-stand-in.ts"), `import {appendFileSync,readFileSync} from 'node:fs';
+import {durableRecord} from './durable-record.ts';
+const e=process.env;
+appendFileSync(${JSON.stringify(calls)},JSON.stringify(["tests"])+"\\n");
+durableRecord(${JSON.stringify(calls + ".tests")},{cwd:process.cwd(),NTS_RUST_TARGETS:e.NTS_RUST_TARGETS??null,NTS_BIN:e.NTS_BIN,NTS_CHECKERS:e.NTS_CHECKERS,
+  context:e.NTS_GATE_ENV_CONTEXT?JSON.parse(e.NTS_GATE_ENV_CONTEXT).temporary.path===e.TMPDIR:false,oracle:Boolean(e.NTS_ORACLE_DEPENDENCIES),
+  run:e.NTS_GATE_RUN_DIR??null,compiler:readFileSync(e.NTS_BIN!,"utf8").includes("fresh")});
+`);
+  writeFileSync(join(tree, "tooling/gate/inner-selection.ts"), `import {durableRecord} from './durable-record.ts';
+const [base,answer]=process.argv.slice(2);
+durableRecord(${JSON.stringify(calls + ".selection")},{base,pid:process.pid});
+${selection ? selection(calls) : `durableRecord(answer,{base,tip:base,targets:${JSON.stringify(TARGETS)}});`}
+`);
   // The real admission runner is not under test here. Its private stand-in
   // runs only fake cargo, while the real inner CLI builds its normal commands.
   if (holdFmt) { const made = spawnSync("mkfifo", [calls + ".fmt-go"], { env: fixtureEnvironment(t), encoding: "utf8" }); assert.equal(made.status, 0, made.stderr); }
@@ -237,7 +254,8 @@ process.exitCode = status ?? 1;
   }
   const memory = ownMemory(join(root, "memory"));
   const env = gateEnvironment(hostEnvironment(process.env),
-    { run: join(root, "run"), owned: { ...memory, NTS_TOOLING_SLICE: slice, PATH: bin + ":" + process.env.PATH }, standalone: true }).env;
+    { run: join(root, "run"), owned: { ...memory, NTS_TOOLING_SLICE: slice, PATH: bin + ":" + process.env.PATH,
+      ...(targetDirectory ? { CARGO_TARGET_DIR: join(tree, targetDirectory) } : {}) }, standalone: true }).env;
   const setenv = Object.entries(env).filter((entry): entry is [string,string] => entry[1] !== undefined).map(([key,value]) => `--setenv=${key}=${value}`);
   const unitArgs = (args: readonly string[]) => [...toolingSliceArgs(env,"agent"), `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
     `--property=TimeoutStopSec=${UNIT_STOP_TIMEOUT_MS}ms`, "--property=Nice=19", "--property=LimitCORE=0", "--property=CPUAffinity=0-3 6-31",
@@ -247,20 +265,28 @@ process.exitCode = status ?? 1;
   return { root, memory: join(root, "memory"), tree, calls, script, unit, env, unitArgs, cargoCalls };
 }
 
+type TestsCall = { cwd: string; NTS_RUST_TARGETS: string | null; NTS_BIN: string; NTS_CHECKERS: string; context: boolean; oracle: boolean; run: string | null; compiler: boolean };
+const testsCall = (f: InnerTree): TestsCall => JSON.parse(readFileSync(f.calls + ".tests", "utf8")) as TestsCall;
+
 for (const [initial, fails, keepGoing] of [["stale", false, false], ["fresh", false, false], ["stale", true, false], ["stale", true, true]] as const) {
   test(`--no-agree builds before tests: ${initial}, build fails=${fails}, keep-going=${keepGoing}`, t => {
     const f = innerTree(t, { initial, fails });
     const ran = spawnTestUnit(f.unitArgs(["--no-agree", ...(keepGoing ? ["--keep-going"] : [])]), {env:fixtureEnvironment(t)});
     assert.equal(ran.status, fails ? 1 : 0, ran.stdout + ran.stderr);
     assert.ok(existsSync(f.calls), ran.stdout + ran.stderr);
-    assert.equal(readFileSync(f.calls+'.metadata-environment','utf8'),'canonical inner environment');
     const phases = f.cargoCalls();
     assert.equal(readFileSync(f.calls+".clippy-target","utf8"),join(f.tree,"target/clippy"));
-    const build = phases.findIndex(args => args[0] === "build"), tests = phases.findIndex(args => args[0] === "test");
+    const build = phases.findIndex(args => args[0] === "build"), tests = phases.findIndex(args => args[0] === "tests");
     assert.ok(build >= 0, ran.stdout + ran.stderr);
     assert.deepEqual(phases[build], ["build", "--profile", "nts-dev", "-p", "nts-cli"]);
     if (fails) assert.equal(tests, -1, "a failed build must never test its stale compiler, even with --keep-going");
-    else assert.ok(tests > build, "both stale and fresh controls test only after a successful compiler build");
+    else {
+      assert.ok(tests > build, "both stale and fresh controls test only after a successful compiler build");
+      const called = testsCall(f);
+      assert.equal(called.compiler, true, "the tests step tests the fresh build");
+      assert.equal(called.context, true, "the tests step runs in the run's canonical environment");
+      assert.ok(called.run?.startsWith(join(f.root, "home/.cache/nts-inner") + "/"), JSON.stringify(called));
+    }
   });
 }
 
@@ -350,7 +376,7 @@ for (const { how, admit, holdInnerSignal, signal, status, received } of [
     t.diagnostic(`the build received ${JSON.stringify(drained)}`);
     assert.ok(received.some(list => isDeepStrictEqual(list, drained)),
       `the build received the stop and drained: ${JSON.stringify(drained)} is none of ${JSON.stringify(received)}`);
-    assert.equal(f.cargoCalls().some(args => args[0] === "test"), false, "no phase started after the stop: " + result.stdout + result.stderr);
+    assert.equal(f.cargoCalls().some(args => args[0] === "tests"), false, "no phase started after the stop: " + result.stdout + result.stderr);
     assert.doesNotMatch(result.stdout, /^== tests/m, "the loop did not ask for tests after the stop");
     assert.match(result.stdout, /STOPPED\s+build/);
     assert.ok(result.stdout.includes(`stopped by ${signal}; not started: tests`), result.stdout);
@@ -433,7 +459,9 @@ for (const how of ["main", "unit"] as const) {
     });
     if (!waiting) { const result = await ended; assert.fail("clippy's admission waits for memory its reading does not show: " + result.stdout + result.stderr); }
     const line = f.env.NTS_MEMORY_LEDGER!;
-    assert.deepEqual(lineView(line).waiting.map(entry => entry.what), ["inner loop: clippy"]);
+    // The selection starts with the loop: it has run already, or waits beside clippy.
+    const waits = lineView(line).waiting.map(entry => entry.what);
+    assert.ok(waits.includes("inner loop: clippy") && waits.every(what => ["inner loop: clippy", "inner loop: the Rust test selection"].includes(what)), JSON.stringify(waits));
     const deadline: HangDeadline = stopUnit(t, f.unit, how);
     const result = await ended;
     assert.ok(deadline.remaining() > 0, `not stopped within ${STOPPED_WITHIN_MS} ms of its stop`);
@@ -445,3 +473,93 @@ for (const how of ["main", "unit"] as const) {
     assert.match(result.stdout, /stopped by SIGTERM; not started: build, tests/);
   });
 }
+
+test("the tests step runs the landing's selected targets with one checker per process, the sealed oracle and the fresh compiler from the run's own Cargo target", t => {
+  // The default target holds a stale compiler; the run builds into target-alt.
+  const f = innerTree(t, { targetDirectory: "target-alt" });
+  const ran = spawnTestUnit(f.unitArgs(["--no-agree"]), {env:fixtureEnvironment(t)});
+  assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+  const called = testsCall(f);
+  assert.deepEqual(called.NTS_RUST_TARGETS?.split("\n"), TARGETS, "exactly the selection's targets, as the landing passes them");
+  assert.deepEqual([called.NTS_CHECKERS, called.oracle, called.compiler, called.cwd], ["1", true, true, f.tree]);
+  assert.equal(called.NTS_BIN, join(f.tree, "target-alt/nts-dev/nts"), "the compiler the build made, where Cargo put it");
+  assert.equal(readFileSync(join(f.tree, "target/nts-dev/nts"), "utf8").includes("fresh"), false, "the default target's compiler stayed stale");
+  const asked = JSON.parse(readFileSync(f.calls + ".selection", "utf8")) as { base: string };
+  const main = spawnSync("git", gitArguments(["rev-parse", "main"]), { cwd: f.tree, encoding: "utf8", env: fixtureEnvironment(t) });
+  assert.equal(asked.base, main.stdout.trim(), "the selection is asked of the loop's base");
+  assert.match(ran.stdout, /Rust test targets: 2, the landing's: compiler\/sample-alpha\/src\/lib\.rs tooling\/sample-beta\/tests\/integration\.rs/);
+});
+
+test("a change the selection owes no tests runs none, as at its landing", t => {
+  const f = innerTree(t, { selection: () => `durableRecord(answer,{base,tip:base,targets:null});` });
+  const ran = spawnTestUnit(f.unitArgs(["--no-agree"]), {env:fixtureEnvironment(t)});
+  assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+  assert.equal(existsSync(f.calls + ".tests"), false, "no tests step ran");
+  assert.match(ran.stdout, /the landing's selection owes no Rust tests for this change/);
+  assert.match(ran.stdout, /PASS\s+tests/);
+});
+
+// One failure end to end: readSelection's test covers each kind of bad answer.
+for (const [why, body, reason] of [
+  ["exits non-zero", `process.exit(3);`, /it exited 3/],
+] as const) {
+  test(`a selection that ${why} runs every Rust test target, never fewer`, t => {
+    const f = innerTree(t, { selection: () => body });
+    const ran = spawnTestUnit(f.unitArgs(["--no-agree"]), {env:fixtureEnvironment(t)});
+    assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+    assert.equal(testsCall(f).NTS_RUST_TARGETS, null, "every target: NTS_RUST_TARGETS unset");
+    assert.match(ran.stdout, /the Rust test selection failed \(/);
+    assert.match(ran.stdout, reason);
+    assert.match(ran.stdout, /Rust test targets: every one/);
+  });
+}
+
+test("a loop red before its tests stops the selection it no longer needs, and only that", t => {
+  // The build fails once the selection is running, so the loop has one to stop.
+  const f = innerTree(t, { build: ({ calls }) => `  const held = ${JSON.stringify(calls + ".selection-held")};
+  const fail = () => { if (existsSync(held)) process.exit(23); };
+  watch(${JSON.stringify(dirname(calls))}, fail); fail();`, selection: calls => `
+    import {MessageChannel} from 'node:worker_threads';
+    const {port1: port} = new MessageChannel();
+    port.on('message', () => {});
+    process.on('SIGTERM', () => { durableRecord(${JSON.stringify(calls + ".selection-stopped")}, 'SIGTERM'); port.close(); process.exitCode = 143; });
+    durableRecord(${JSON.stringify(calls + ".selection-held")}, process.pid);
+  ` });
+  const ran = spawnTestUnit(f.unitArgs(["--no-agree"]), {env:fixtureEnvironment(t)});
+  assert.equal(ran.status, 1, ran.stdout + ran.stderr);
+  assert.equal(JSON.parse(readFileSync(f.calls + ".selection-stopped", "utf8")), "SIGTERM", "the selection was stopped");
+  assert.throws(() => process.kill(JSON.parse(readFileSync(f.calls + ".selection-held", "utf8")), 0), /ESRCH/, "nothing of the selection outlives the run");
+  assert.match(ran.stdout, /FAIL\s+build/);
+  assert.doesNotMatch(ran.stdout, /stopped by/, "the loop itself was not stopped");
+  assert.equal(existsSync(f.calls + ".tests"), false);
+});
+
+
+test("a unit stop while the tests wait for the selection starts no tests admission, even before inner's handler runs", async t => {
+  // The build is done and the tests phase waits on a selection still
+  // running. The unit's stop drains the selection first; inner's handler is
+  // held, so only the stop that phase's runChild reconciles can keep the
+  // tests from starting.
+  const f = innerTree(t, { holdInnerSignal: true, selection: calls => `
+    import {MessageChannel} from 'node:worker_threads';
+    const {port1: port} = new MessageChannel();
+    port.on('message', () => {});
+    process.on('SIGTERM', () => { durableRecord(${JSON.stringify(calls + ".selection-stopped")}, 'SIGTERM'); port.close(); process.exitCode = 143; });
+    durableRecord(${JSON.stringify(calls + ".selection-held")}, process.pid);
+  ` });
+  const { child, ended, stopped } = startTestUnit(f.unitArgs(["--no-agree"]), {env:fixtureEnvironment(t)});
+  const awaiting = new Promise<boolean>(resolve => {
+    createInterface({ input: child.stdout }).on("line", line => { if (line === "== tests") resolve(true); });
+    child.on("close", () => resolve(false));
+  });
+  if (!await awaiting) { const result = await ended; assert.fail("the tests phase never began: " + result.stdout + result.stderr); }
+  await waitFor("the selection to be running", () => existsSync(f.calls + ".selection-held"), { stopped });
+  const deadline = stopUnit(t, f.unit, "unit");
+  const result = await ended;
+  assert.ok(deadline.remaining() > 0, `not stopped within ${STOPPED_WITHIN_MS} ms of its stop`);
+  assert.equal(result.status, 143, result.stdout + result.stderr);
+  assert.equal(JSON.parse(readFileSync(f.calls + ".selection-stopped", "utf8")), "SIGTERM", "the selection drained at the stop");
+  assert.equal(f.cargoCalls().some(args => args[0] === "tests"), false, "no tests admission started after the stop");
+  assert.equal(existsSync(f.calls + ".tests"), false);
+  assert.match(result.stdout, /STOPPED\s+tests/);
+});

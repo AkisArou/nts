@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { gitArguments } from "../gate/git-arguments/main.ts";
 import { INVENTORY_STEPS } from "../gate/landing-inventory-output.ts";
 import { isToolingTest } from "../gate/tooling-discovery.ts";
-import { selectRange } from "../gate/owed-range.ts";
+import { selectRange, type RangeSelection } from "../gate/owed-range.ts";
+import { owedRustTestTargets } from "../gate/rust-target-reach.ts";
 import { inCorpus, LANDING } from "../gate/owed.mjs";
 import { STEPS } from "../gate/step-table.mjs";
 import type { Selected } from "./service.ts";
@@ -35,10 +36,11 @@ export function landingToolingScope(root: string, base: string, tip: string, ste
 }
 
 /** The selection for `base..tip` in the repository at `root`, costed from the landing check's record `costs`
- * and, for a narrowed tests step, the landing tree's per-target record `testCosts` (gate-costs/tests.json). */
-export function ruleSelect(root: string, costs: string, budget: Budget, testCosts?: string): (base: string, tip: string, paths: string[]) => Selected {
+ * and, for a narrowed tests step, the landing tree's per-target record `testCosts` (gate-costs/tests.json).
+ * `select` is the range's rule evaluation; a test supplies its answer. */
+export function ruleSelect(root: string, costs: string, budget: Budget, testCosts?: string, select: (root: string, range: string) => RangeSelection = selectRange): (base: string, tip: string, paths: string[]) => Selected {
   return (base, tip, paths) => {
-    const range = selectRange(root, `${base}..${tip}`);
+    const range = select(root, `${base}..${tip}`);
     const catalogue = range.views[range.views.length - 1]!.catalogue;
     const rules = range.views.flatMap(view => view.rules);
     const compilePaths = new Set(range.views.flatMap(view => view.rustCompilePaths ?? []));
@@ -49,7 +51,7 @@ export function ruleSelect(root: string, costs: string, budget: Budget, testCost
     const entries = tooling ? toolingEntries(root, tip) : 0;
     const runs = !tooling ? 0 : tooling.files === null ? entries - tooling.deferred.length : tooling.files.length;
     // The Rust test targets the change owes, when it owes the tests step narrowed.
-    const rust = range.checks.rust && (range.checks.steps === "all" || range.checks.steps.includes("tests")) ? range.checks.rust.split("\n") : undefined;
+    const owedTests = owedRustTestTargets(range.checks), rust = Array.isArray(owedTests) ? owedTests : undefined;
     const share = rust && testCosts ? testsShare((() => { try { return readFileSync(testCosts, "utf8"); } catch { return null; } })(), rust) : undefined;
     const selection = landingSelection({
       owed: { steps: range.checks.steps === "all" ? "all" : [...new Set([...range.checks.steps, ...INVENTORY_STEPS])], reach: owedReach(rules, catalogue) }, paths, catalogue, table: LANDING as Table, inCorpus, rows: ROWS,

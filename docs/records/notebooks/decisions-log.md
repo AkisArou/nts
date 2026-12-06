@@ -5994,3 +5994,16 @@ failures counted as one. The coordinator approved the fix:
   its red run and its own red probe. This is how 6e80ebef5c63's record is
   withdrawn, by the controller and not by editing state.
 
+
+## The inner loop tests the landing's reach selection (12-06)
+
+Supersedes "Contributor proof uses the prepared inner loop (11-12)" for the
+tests it runs. `inner.ts` tested the touched crates plus the three backends.
+The landing tests the targets its reach selection owes. On 12-05 two
+landings, #1045's and #1129's, went red in `tooling/cli`'s harness, which reach
+owes for a core or runtime change and inner never ran. The coordinator approved #1417's
+design: inner reads the landing's selection (`owedRustTestTargets` over
+`selectRange`, the uncommitted work as one unreferenced commit) and runs the
+gate's own `tests` step with it. The backends are no longer added: reach
+includes them for every change that can alter them. A selection that fails
+or runs past its bound runs every target, never fewer.

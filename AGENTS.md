@@ -253,13 +253,18 @@ runs.
 Before a change to `compiler/`, `runtime/`, `tests/`, a Cargo file or a Rust
 crate lands, run `node tooling/gate/inner.ts --no-agree`. It uses the gate's
 formatting and Clippy commands, builds a fresh compiler, seals the oracle
-capability and tests every crate you touched *and the backend crates*
-(`nts-codegen-{c,llvm,jvm}`). Its test owner sets `NTS_CHECKERS=1` to bound each
-test process's checker pool and memory, keeps `--no-fail-fast`, and installs
-the per-binary scratch runner. It also runs
-`clang-format --style=file --dry-run -Werror` on edited `runtime/c` files.
-A core change that passes core's tests has broken a backend's more
-than once. Frontend tests always run: an in-process capture failure is a
+capability and runs the gate's own `tests` step over the Rust test targets the
+landing's reach selection owes for your work, committed or not: the landing's
+targets, from the same selection, never a list of its own. On 2026-12-05 two
+landings went red in `tooling/cli`'s harness, which reach owes for a core or
+runtime change and the touched crates did not include. Reach includes the
+backend crates (`nts-codegen-{c,llvm,jvm}`) for every change that can alter
+them: a core change that passes core's tests has broken a backend's more than
+once. A selection that fails runs every target, never fewer. The step sets
+`NTS_CHECKERS=1` to bound each test process's checker pool and memory, runs
+every selected binary past a failing one, and gives each its own scratch. It
+also runs `clang-format --style=file --dry-run -Werror` on edited `runtime/c`
+files. Frontend tests always run: an in-process capture failure is a
 failure, never a missing executable to skip. Without `--no-fail-fast` cargo stops at the first failing test binary and silently
 skips the rest. Every Rust test build uses `tooling/gate/test-profile.ts`: it owns
 the incremental `nts-dev` profile with no debug info, and checks Cargo's emitted

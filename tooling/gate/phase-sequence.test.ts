@@ -104,6 +104,27 @@ test('a stopped phase whose leader ends first keeps its grace: the close waits f
   assert.deepEqual([timers.armed,timers.fired],[0,0],'and was never killed');
 });
 
+test('a cancelled phase alone gets SIGTERM; the sequence and its other phases keep running',async t=>{
+  const root=testScratch(t,'phase-cancel'),ready=join(root,'ready'),other=join(root,'other'),seen=join(root,'seen');
+  const {own,held,timers}=sequence({graceMs:5000});
+  const cancel=new AbortController();
+  const [command,args]=child(ready,`process.on('SIGTERM',()=>{fs.writeFileSync(${JSON.stringify(seen)},'SIGTERM');process.exit(0);})`);
+  const cancelled=own.run(command,args,{env:testEnvironment(),cancel:cancel.signal});
+  const [otherCommand,otherArgs]=child(other,`process.on('SIGTERM',()=>process.exit(0))`);
+  const kept=own.run(otherCommand,otherArgs,{env:testEnvironment()});
+  await waitFor('both phases to start',()=>existsSync(ready)&&existsSync(other));
+  cancel.abort();
+  const ended=await cancelled;
+  assert.deepEqual([readFileSync(seen,'utf8'),ended.status,ended.stopped],['SIGTERM',0,undefined],'the cancel is the phase\'s own, not a stop');
+  assert.equal(own.stopped,undefined,'the sequence was not stopped');
+  assert.ok(process.kill(Number(readFileSync(other,'utf8')),0),'the other phase still runs');
+  held.closer!.cancel!({kind:'signal',signal:'SIGTERM'});
+  assert.equal((await kept).stopped,'SIGTERM');
+  assert.deepEqual([timers.armed,timers.fired],[0,0]);
+  const late=await own.run('true',[],{env:testEnvironment(),cancel:AbortSignal.abort()});
+  assert.equal(late.started,false,'after the stop nothing starts, cancelled or not');
+});
+
 test('a phase that outlives the grace is killed, and only its own group',async t=>{
   const root=testScratch(t,'phase-escalate'),ready=join(root,'ready');
   const groups:ReturnType<typeof ownedProcessGroup>[]=[];

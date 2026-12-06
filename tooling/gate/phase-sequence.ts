@@ -26,7 +26,10 @@ const DRAIN_POLL_MS=100,DRAIN_POLLS_AFTER_KILL=50;
  * it was stopped before or while the phase ran; such a phase never started
  * when `started` is false. `error` is a spawn failure. */
 export type PhaseResult={started:boolean;status:number|null;signal:NodeJS.Signals|null;stdout:string;stderr:string;stopped?:CommandSignal;error?:Error};
-export type PhaseOptions={cwd?:string;env:NodeJS.ProcessEnv;capture?:boolean};
+/** `cancel` stops this phase alone, as the sequence's stop would (SIGTERM,
+ * then SIGKILL past the grace), leaving the sequence and its other phases
+ * running: a phase the command no longer needs. */
+export type PhaseOptions={cwd?:string;env:NodeJS.ProcessEnv;capture?:boolean;cancel?:AbortSignal};
 type Group={signal(signal:NodeJS.Signals):void;assertEmpty():void};
 export type PhaseEffects={
   spawn:(command:string,args:readonly string[],options:SpawnOptions)=>ChildProcess;
@@ -108,6 +111,12 @@ export class PhaseSequence{
     try{group=running.group=this.#effects.group(child);}catch(cause){error??=cause as Error;}
     this.#running.add(running);
     if(this.#stopped)running.stop(this.#stopped);
+    const cancel=options.cancel;
+    if(cancel){
+      const cancelled=()=>running.stop('SIGTERM');
+      if(cancel.aborted)cancelled();
+      else{cancel.addEventListener('abort',cancelled,{once:true});void running.closed.then(()=>cancel.removeEventListener('abort',cancelled));}
+    }
     return result;
   }
   /** The command's sequence is over; nothing of it is left to stop. */

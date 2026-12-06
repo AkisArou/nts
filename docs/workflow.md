@@ -1375,10 +1375,17 @@ Its `workspace`, `inner`, `frontend` and `doctests` routes select the complete
 workspace, explicit crates, the frontend's ignored native invariants, and
 rustdoc respectively. Contributors use `node tooling/gate/inner.ts --no-agree`.
 It seals the canonical oracle environment, builds a fresh compiler, sets
-`NTS_BIN`, installs the per-binary scratch runner and admits its heavy phases.
-It selects the touched crates plus all three backend crates. `inner.ts`, the
-shell frontend step, the workspace replay and the doctest step call the same
-invocation owner. An executing inner invocation without those prepared
+`NTS_BIN` and admits its heavy phases. Its tests are the gate's own `tests`
+step, the workspace replay, narrowed by `NTS_RUST_TARGETS` to the targets the
+landing's reach selection owes
+([`tooling/gate/inner-selection.ts`](../tooling/gate/inner-selection.ts)):
+`selectRange` over the merge base and the tree's work, uncommitted work
+included as one unreferenced commit, read through
+`rust-target-reach.ts`'s `owedRustTestTargets`, the landing's own derivation.
+The selection runs beside fmt, clippy and the build. One that fails, or runs
+past its bound, runs every target; a change it owes no `tests` step runs none.
+The shell frontend step, the workspace replay and the doctest step call the
+same invocation owner. An executing `inner` route invocation without prepared
 capabilities refuses before Cargo starts and names the contributor command.
 Compile-only `--no-run` invocations need no runtime preparation.
 The admitted compiler preparation builds selected doctest prerequisites in
@@ -3331,9 +3338,14 @@ death; an absent timestamp remains explicit after forced termination.
   through the pinned bootstrap.
 
 - **Contributor proof uses the prepared inner loop.** `inner.ts` prepares the
-  oracle seal, builds the compiler and owns the per-binary runner before
-  invoking the shared Cargo owner with the touched crates and all backends
-  ([log](records/notebooks/decisions-log.md#contributor-proof-uses-the-prepared-inner-loop-11-12)).
+  oracle seal and builds the compiler, then runs the gate's `tests` step over
+  the Rust test targets the landing's reach selection owes, from the same
+  derivation, so a change that passes it is not red in the landing's tests
+  step for a target it skipped. Reach includes the backend crates for every
+  change that can alter them, since a core change that passes core's tests
+  has broken a backend's more than once. A failed selection runs every
+  target
+  ([log](records/notebooks/decisions-log.md#the-inner-loop-tests-the-landings-reach-selection-12-06)).
 
 - **A revert requires proof on current main.** The search proves the steps
   that are still red at its pinned main and defers the revert if main

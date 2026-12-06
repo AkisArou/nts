@@ -122,6 +122,22 @@ export function rustTargetReach(graph:RustTargetGraph):RustTargetReach{
     ofPackage:directory=>walk(`package:${directory}`)};
 }
 
+/** The Rust test targets a range selection's checks owe, by root source:
+ * null when they owe no `tests` step, "all" when they owe it whole (a rule
+ * that could not attribute a path, or the full gate), else the targets. The
+ * one derivation for every caller: the landing's selection (ruleSelect) and
+ * the inner loop's both read it, so neither can run fewer tests than the
+ * other. */
+export function owedRustTestTargets(checks:{steps:'all'|readonly string[];rust?:string|null}):string[]|'all'|null{
+  if(checks.steps!=='all'&&!checks.steps.includes('tests'))return null;
+  return checks.rust?checks.rust.split('\n'):'all';
+}
+
+/** NTS_RUST_TARGETS for owed targets: tests.mjs runs every target when it is unset. */
+export function rustTargetsValue(owed:readonly string[]|'all'):string|undefined{
+  return owed==='all'?undefined:[...owed].join('\n');
+}
+
 /** The landing's narrowing, read from NTS_RUST_TARGETS: one target root
  * source per line, or undefined for every target. A line that is not a
  * repository-relative `.rs` path is refused by name. */
