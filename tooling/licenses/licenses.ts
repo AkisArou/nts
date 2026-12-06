@@ -5,10 +5,10 @@ import {cargoOutput} from '../gate/cargo.ts';
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkBenchmarkInputs } from "./benchmark-inputs.ts";
-import {dataDirectory, directoryMembership, fileInput} from '../gate/reader-inputs/main.ts';
+import {dataDirectory} from '../gate/reader-inputs/main.ts';
 
 const directory = dirname(fileURLToPath(import.meta.url));
 const root = resolve(directory, "../..");
@@ -36,15 +36,13 @@ type Text = Attribution["texts"][number];
 type Vendored = { directory: string; packages: { name: string; version: string; manifest: string }[]; texts: Text[] };
 type VendoredData = { name: string; license: string; texts: Text[] };
 type Component = { directory: string; license: string; program_license: string; texts: Text[] };
-// QuickJS sits outside runtime/c's data directory: the verifier lists its
-// directory's licence names and reads its licence, so it declares both.
-const quickjs = {
-  members: directoryMembership(new URL('../../runtime/ecmascript/third_party/quickjs/',import.meta.url)),
-  license: fileInput(new URL('../../runtime/ecmascript/third_party/quickjs/LICENSE',import.meta.url)),
-};
+// QuickJS sits outside runtime/c's data directory. The verifier lists its
+// licence names and reads them, as for runtime/c's components, so its
+// directory is data of its own.
+const quickjs=dataDirectory(new URL('../../runtime/ecmascript/third_party/quickjs/',import.meta.url));
 const declaredComponents = [
   { directory: "runtime/c/ffc", license: "Apache-2.0 OR MIT OR BSL-1.0", program_license: "BSL-1.0", licenses: ["LICENSE-APACHE", "LICENSE-MIT", "LICENSE-BOOST"] },
-  { directory: relative(root, fileURLToPath(quickjs.members)), license: "MIT", program_license: "MIT", licenses: [basename(fileURLToPath(quickjs.license))] },
+  { directory: relative(root, fileURLToPath(quickjs)), license: "MIT", program_license: "MIT", licenses: ["LICENSE"] },
   { directory: "runtime/c/zmij", license: "MIT", program_license: "MIT", licenses: ["LICENSE"] },
 ];
 // Vendored data inputs are not crates, so Cargo.lock cannot see them; they
