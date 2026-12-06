@@ -189,7 +189,14 @@ pub(super) fn reassigned_anywhere(probe: &FuncBuilder, name_node: NodeId) -> boo
         for id in
             (0..probe.snapshot.nodes.len()).filter_map(|at| u32::try_from(at).ok().map(NodeId))
         {
-            if let Some(symbol) = probe.node(id).symbol
+            let symbol = probe.node(id).symbol.or_else(|| {
+                let member = probe.member_reference(id)?;
+                probe
+                    .node(member.key)
+                    .symbol
+                    .filter(|&symbol| super::is_static_member_symbol(probe.snapshot, symbol))
+            });
+            if let Some(symbol) = symbol
                 && probe.writes_value_at(id)
             {
                 written.entry(symbol).or_default().push(id);

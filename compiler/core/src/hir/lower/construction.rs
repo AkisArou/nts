@@ -406,6 +406,7 @@ impl FuncBuilder<'_> {
                 if names_a_class_element(self.kind_of(member))
                     && super::is_static_member(self.snapshot, member)
                     && self.member_key(member).as_ref()? == key
+                    && self.static_member_installed(member)?
                 {
                     symbol = Some(self.node(self.name_node(member)?).symbol?);
                 }
@@ -416,6 +417,19 @@ impl FuncBuilder<'_> {
             class = self.proven_static_base_class(class)?;
         }
         None
+    }
+
+    fn static_member_installed(&self, member: NodeId) -> Option<bool> {
+        if !self
+            .node(member)
+            .modifiers
+            .contains(DeclarationModifiers::ERASED_STATIC_FIELD)
+        {
+            return Some(true);
+        }
+        // A later assignment can materialize a field erased at class
+        // definition. Without a presence proof the inherited slot is unsafe.
+        (!super::reassigned_anywhere(self, self.name_node(member)?)).then_some(false)
     }
 
     fn compatible_static_member(
@@ -757,10 +771,15 @@ impl FuncBuilder<'_> {
         target: SymbolId,
     ) -> Option<()> {
         let record = &self.snapshot.symbols[target.0 as usize];
-        let owner = record
+        let declaration = record
             .declarations
             .iter()
-            .find_map(|&node| self.enclosing_class(node))?;
+            .copied()
+            .find(|&node| self.enclosing_class(node).is_some())?;
+        if !self.static_member_installed(declaration)? {
+            return None;
+        }
+        let owner = self.enclosing_class(declaration)?;
         if class == owner {
             return Some(());
         }
@@ -781,15 +800,14 @@ impl FuncBuilder<'_> {
             }
             // A checked annotation can name an inherited member even when
             // the actual constructor shadows it with an own static.
-            if self.children(class).into_iter().any(|member| {
-                names_a_class_element(self.kind_of(member))
-                    && self
-                        .node(member)
-                        .modifiers
-                        .contains(nts_semantic_schema::DeclarationModifiers::STATIC)
+            for member in self.children(class) {
+                if names_a_class_element(self.kind_of(member))
+                    && super::is_static_member(self.snapshot, member)
                     && self.member_key(member).is_none_or(|own_key| own_key == key)
-            }) {
-                return None;
+                    && self.static_member_installed(member)?
+                {
+                    return None;
+                }
             }
             class = if self.computed_member_key(access).is_some() {
                 self.proven_static_base_class(class)?

@@ -76,7 +76,7 @@ use crate::origin::Origin;
 /// 57: checked value declaration provenance and compatible ambient-global links.
 /// 58: checked Node timer provider type and entry points.
 /// 59: `GeneratedReason::StackGuard`, the generated origin of a stack check.
-/// 60: `ambient_values` and `ambient_members` with `AmbientValue`, `AmbientAccess` and `AmbientMember`.
+/// 60: `ambient_values` and `ambient_members` with `AmbientValue`, `AmbientAccess` and `AmbientMember`, and the erased-static-field modifier.
 pub const SCHEMA_VERSION: u32 = 60;
 
 /// A TypeScript symbol, as the checker resolved it.
@@ -327,6 +327,8 @@ impl DeclarationModifiers {
     /// lowering to go looking for a token whose kind it shares with the
     /// multiplication operator.
     pub const GENERATOR: Self = Self(1 << 12);
+    /// A source static field that the TypeScript emitter does not install.
+    pub const ERASED_STATIC_FIELD: Self = Self(1 << 13);
 
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {

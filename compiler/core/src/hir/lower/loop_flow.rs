@@ -169,18 +169,17 @@ impl FuncBuilder<'_> {
                     return false;
                 }
                 Some(syntax::BINARY_EXPRESSION) => {
-                    if let [target, operator, _] = self.children(parent).as_slice() {
-                        let token = self.kind_of(*operator).unwrap_or(0);
-                        let writes = token == syntax::EQUALS_TOKEN
-                            || compound_operator(token).is_some()
-                            || logical_assignment(token).is_some();
-                        if writes && *target == child {
-                            return true;
-                        }
+                    if self.written_target(parent) == Some(child) {
+                        return true;
                     }
                 }
-                Some(syntax::PREFIX_UNARY_EXPRESSION | syntax::POSTFIX_UNARY_EXPRESSION) => {
-                    return true;
+                Some(
+                    syntax::PREFIX_UNARY_EXPRESSION
+                    | syntax::POSTFIX_UNARY_EXPRESSION
+                    | syntax::TYPE_OF_EXPRESSION
+                    | syntax::VOID_EXPRESSION,
+                ) => {
+                    return self.written_target(parent) == Some(child);
                 }
                 // A head writes its target once per iteration: the statement's
                 // first child after `for await`'s keyword (`ForOfStatement` is

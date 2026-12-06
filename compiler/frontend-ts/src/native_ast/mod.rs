@@ -83,7 +83,7 @@ pub(crate) fn capture(file: File<'_>, source: SourceId) -> Result<Captured<'_>, 
                 let attrs = node.attributes();
                 let small = small(kind, &attrs)?;
                 let flags = flags(&attrs);
-                let modifiers = modifiers(&attrs);
+                let modifiers = modifiers(node, kind, &attrs);
                 let projection::Projected {
                     present,
                     edges,
@@ -311,8 +311,12 @@ fn flags(attrs: &native::NodeAttributes) -> u32 {
     flags | variable.node_flags()
 }
 
-fn modifiers(attrs: &native::NodeAttributes) -> DeclarationModifiers {
+fn modifiers(node: Node<'_>, kind: u16, attrs: &native::NodeAttributes) -> DeclarationModifiers {
     let m = &attrs.modifiers;
+    let erased_static_field = kind == syntax::PROPERTY_DECLARATION
+        && m.static_
+        && !node.source_file().is_declaration()
+        && node.value_declaration() == Some(false);
     let mut modifiers = DeclarationModifiers::default();
     for (present, flag) in [
         (m.export, DeclarationModifiers::EXPORT),
@@ -328,6 +332,10 @@ fn modifiers(attrs: &native::NodeAttributes) -> DeclarationModifiers {
         (m.const_, DeclarationModifiers::CONST),
         (m.override_, DeclarationModifiers::OVERRIDE),
         (attrs.generator, DeclarationModifiers::GENERATOR),
+        (
+            erased_static_field,
+            DeclarationModifiers::ERASED_STATIC_FIELD,
+        ),
     ] {
         if present {
             modifiers = modifiers.union(flag);
