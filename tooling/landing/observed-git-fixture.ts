@@ -98,7 +98,7 @@ export function observedGit(dir: string, files: Files, clock: () => number) {
         if (flags.includes("--abbrev-ref")) return success(checkouts.get(cwd)?.branch ?? "HEAD");
         const query = /^(.*?)(?:\^\{(tree|commit)\})?$/.exec(last)!;
         const value = resolve(query[1]!, cwd);
-        return value ? success(query[2] === "tree" ? snapshot(value).tree : value) : failure("unknown ref");
+        return value ? success(query[2] === "tree" ? snapshot(value).tree : value) : failure(flags.includes("--quiet") ? "" : "unknown ref");
       }
       case "merge-base": return flags[0] === "--is-ancestor" ? ancestor(flags[1]!, last) ? success() : failure() : missingCall("Git " + args.join(" "));
       case "cat-file": return resolve(last.replace(/\^\{commit\}$/, ""), cwd) ? success() : failure();

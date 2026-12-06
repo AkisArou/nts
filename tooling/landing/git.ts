@@ -29,7 +29,8 @@ function run(git: Git, args: readonly string[], cwd = git.root, env = git.env ??
   if (git.observe) return git.observe(args, cwd, env, input);
   const r = spawnSync("git",gitArguments( args), { cwd, env, encoding: "utf8", maxBuffer: 64 << 20, input });
   if (r.error) throw new GitError(`git ${args[0]}: ${r.error.message}`);
-  return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: (r.stderr ?? "").trim() };
+  if (r.status === null) throw new GitError(`git ${args[0]}: ${r.signal ? `terminated by ${r.signal}` : "no exit status"}`);
+  return { status: r.status, stdout: r.stdout ?? "", stderr: (r.stderr ?? "").trim() };
 }
 function checkedOutput(git: Git, args: readonly string[], cwd = git.root, env?: NodeJS.ProcessEnv, input?: string): string {
   const r = run(git, args, cwd, env, input);
@@ -394,8 +395,13 @@ export function deleteBranch(git: Git, branch: string, submitted: string, remote
   if (!/^[A-Za-z0-9._/-]+$/.test(branch) || branch === "main" || branch.startsWith("-")) throw new GitError(`not a task branch: ${branch}`);
   const ref = `refs/heads/${branch}`;
   const removeLocal = (expectedTip?: string): BranchOutcome => {
-    const local = run(git, ["rev-parse", "--verify", "--quiet", ref]).stdout.trim();
-    if (!local) return { where: "local", state: "absent" };
+    const observed = run(git, ["rev-parse", "--verify", "--quiet", ref]);
+    const local = observed.stdout.trim();
+    if (observed.status === 1 && !local && !observed.stderr) return { where: "local", state: "absent" };
+    if (observed.status !== 0 || !local) {
+      const reason = observed.stderr || (observed.status === 0 ? "missing object ID" : `exit ${observed.status}`);
+      return { where: "local", state: "kept", reason: `cannot read ${ref}: ${reason}` };
+    }
     if (expectedTip !== undefined && local !== expectedTip) return { where: "local", state: "kept", reason: `its tip changed to ${local.slice(0, 12)}` };
     if (!isAncestor(git, local, submitted)) return { where: "local", state: "kept", reason: `it is at ${local.slice(0, 12)}, with commits ${submitted.slice(0, 12)} does not have` };
     const holder = worktrees(git).find(t => t.branch === branch);

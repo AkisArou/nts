@@ -619,7 +619,7 @@ test('landing and upkeep keep a detached local branch while its presence is unre
   assert.equal(f.s.resolve('refs/heads/'+branch),undefined);
 });
 
-for(const next of ['unchanged','advanced','absent','retaken'] as const)test(`upkeep settles deferred local cleanup after reset with the branch ${next}`,async t=>{
+for(const next of ['unchanged','advanced','absent','retaken','unreadable'] as const)test(`upkeep settles deferred local cleanup after reset with the branch ${next}`,async t=>{
   const f=service(t),branch='1129',ref='refs/heads/'+branch,task=f.task(branch,{'src/a.txt':'a\n'});
   const entry=f.submit(branch,task.sha),migrate=f.pool.migratePresence.bind(f.pool);
   let lock:ReturnType<typeof f.fixture.held>|undefined;
@@ -651,6 +651,32 @@ for(const next of ['unchanged','advanced','absent','retaken'] as const)test(`upk
   if(next==='retaken'){
     assert.equal(f.pool.take(branch).state,'held');
     newer=task.sha;
+  }
+  if(next==='unreadable'){
+    let sawTip=false;
+    const run=f.fixture.effects.run;
+    const tipRead=t.mock.method(f.fixture.effects,'run',(...args:Parameters<typeof run>)=>{
+      const result=run(...args),command=args[1];
+      if(command[0]==='for-each-ref'&&command.at(-1)===ref&&result.stdout.includes(task.sha))sawTip=true;
+      return result;
+    });
+    const observe=f.s.gitView.observe!;
+    f.s.gitView.observe=(...args)=>{
+      const command=args[0];
+      if(command[0]==='rev-parse'&&command.includes('--quiet')&&command.at(-1)===ref){
+        assert.ok(sawTip,'upkeep saw the branch tip before attempting local cleanup');
+        return {status:128,stdout:'',stderr:'supplied Git ref read failure'};
+      }
+      return observe(...args);
+    };
+    try{
+      const held=f.pool.prune().branchCleanups;
+      assert.equal(held.length,1);
+      assert.equal(held[0]!.outcome.state,'kept');
+      assert.match(held[0]!.outcome.reason!,/supplied Git ref read failure/);
+      assert.equal(f.s.resolve(ref),task.sha);
+      assert.equal(f.pool.landed().get(branch),task.sha);
+    }finally{f.s.gitView.observe=observe;tipRead.mock.restore();}
   }
   assert.deepEqual(f.pool.prune().released,[]);
   assert.equal(f.s.resolve(ref),newer);
