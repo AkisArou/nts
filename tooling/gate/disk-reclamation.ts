@@ -531,6 +531,9 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
     const current=registered().find(row=>resolve(row.path)===tree);
     if(!current)throw Error('worktree is no longer registered');
     if(current.branch)throw new TaskBranch('branch remains owned: '+current.branch);
+    const presence=workerPresence(tree,null);
+    if(presence?.diagnostic)throw Error(presence.diagnostic);
+    if(presence?.state==='attached')throw new TaskBranch('detached checkout remains owned by an attached worker: '+presence.recordedBranch);
     if(gitRead(pool.git,['status','--porcelain','--untracked-files=all'],tree))throw Error('uncommitted changes');
     if(Number(gitRead(pool.git,['rev-list','--count',revision+'..HEAD'],tree))!==0)throw Error('unpublished detached commits');
   };

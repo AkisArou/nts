@@ -37,10 +37,9 @@ import {gitArguments} from "../gate/git-arguments/main.ts";
 // never refuse for one tree: a tree in use, or one whose use could not be
 // observed, stays on its landed branch with why, and the next upkeep retries it.
 //
-// A tree's state is git's own: a tree with a task's branch checked out is held
-// by that task, a detached clean one is free, and how long a tree has been
-// idle is how long ago its HEAD last moved (its reflog). Nothing else records
-// them, so nothing else can disagree. The landing check gives a task's tree
+// A detached checkout is available only when it is clean and its worker
+// presence, pins and process users certify it idle. A task may still hold
+// its tree with HEAD detached. The landing check gives a task's tree
 // back when the task lands; a tree with uncommitted changes is never reset or
 // removed, so nothing left in it is lost -- `give --discard` is the person's
 // decision. Nor is a tree reset while a process uses it (tree-users.ts): such a
@@ -72,17 +71,15 @@ export const IDLE_LIMIT_MS = 3 * DAY;
 export const WARM_MINIMUM = 2;
 
 /** "landed": held by a task that landed while its tree was in use or had work left in it, and reset once neither holds. */
-export type TreeState = "free" | "held" | "landed" | "dirty" | "missing";
+export type TreeState = "free" | "held" | "held-detached" | "landed" | "dirty" | "missing";
 export type PoolTree = {
   name: string; path: string; state: TreeState; branch: string | null; head: string; changes: string[]; ahead: number; behind: number;
   /** When the tree's HEAD last moved (ms since the epoch): a task taking it, committing in it, or giving it back. */
   movedAt: number | null;
   presence?:WorkerPresence;
 };
-/** A tree as status shows it: what still uses a landed tree (tree-users.ts),
- * observed for display only; a decision observes in its own reset. */
+/** A tree as status shows it, with its observed process users (tree-users.ts). */
 export type StatusTree = PoolTree & {
-  /** What still uses a landed tree; empty for every other state. */
   users: TreeUser[];
   /** The observation could not establish ownership. Never an idle verdict. */
   ownershipError?: string;
@@ -156,6 +153,7 @@ function run(git: Git, args: readonly string[], cwd: string) {
   return { status: r.status ?? 1, stdout: (r.stdout ?? "").trim(), stderr: (r.stderr ?? "").trim() };
 }
 const taskBranch = (branch: string) => /^[A-Za-z0-9._/-]+$/.test(branch) && branch !== "main" && !branch.startsWith("-") && !branch.includes("..");
+const taskOf = (tree: PoolTree) => tree.branch ?? (tree.presence?.state === 'attached' ? tree.presence.recordedBranch ?? null : null);
 /** 1 for a tree with a cargo target, which a task reuses instead of building cold. */
 const compatible = (tree: PoolTree, completed: typeof completedBuild) => (['nts-dev','clippy'] as const).every(name=>completed(tree.path,name,join(tree.path,'target',name))) ? 1 : 0;
 
@@ -190,7 +188,7 @@ export type PoolEffects = {
   pin: typeof TreePin.open;
   treeResource(path:string): {close():void} | null;
   completedBuild: typeof completedBuild;
-  presence: typeof workerPresence;
+  presence(tree:string,branch:string|null):WorkerPresence|undefined;
   assertPresenceWritable: typeof assertWorkerPresenceWritable;
   writePresence: typeof writeWorkerPresence;
   removePresence: typeof removeWorkerPresence;
@@ -247,34 +245,36 @@ export class Pool {
   }
   private mark(branch: string, sha: string): void { this.checked(["update-ref", `${LANDED_REFS}${branch}`, sha], this.git.root); }
   private forget(branch: string | null): void { if (branch) this.checked(["update-ref", "-d", `${LANDED_REFS}${branch}`], this.git.root); }
-  /** Every tree of the pool, by number, with what holds it: Git's state only. */
-  trees(): PoolTree[] {
+  /** Checkout and presence observations, before inspecting any process users. */
+  private inventory(names=this.names()): PoolTree[] {
     const registered = new Map(this.effects.worktrees(this.git).map(t => [resolve(t.path), t]));
     const main = this.effects.revParse(this.git, "refs/heads/main"), landed = this.landed();
-    return this.names().map(name => {
+    return names.map(name => {
       const path = join(this.dir, name), tree = registered.get(path);
-      if (!tree || !this.effects.exists(join(path, ".git"))) return { name, path, state: "missing" as const, branch: null, head: "", changes: [], ahead: 0, behind: 0, movedAt: null };
+      const presence=this.effects.presence(path,tree?.branch??null);
+      if (!tree || !this.effects.exists(join(path, ".git"))) return { name, path, state: "missing", branch: null, head: "", changes: [], ahead: 0, behind: 0, movedAt: null, presence };
       const changes = this.checked(["status", "--porcelain", "--untracked-files=normal"], path).split("\n").filter(Boolean);
       const [behind, ahead] = this.checked(["rev-list", "--left-right", "--count", `${main}...${tree.head}`], path).split(/\s+/).map(Number);
       // A branch marked landed at the commit its tree is still on: the task is done there.
       const done = tree.branch !== null && landed.get(tree.branch) === tree.head;
-      const state: TreeState = done ? "landed" : tree.branch ? "held" : changes.length ? "dirty" : "free";
-      return { name, path, state, branch: tree.branch, head: tree.head, changes, ahead: ahead ?? 0, behind: behind ?? 0, movedAt: this.movedAt(path),
-        ...(tree.branch?{presence:this.effects.presence(path,tree.branch)}:{}) };
+      const state: TreeState = done ? "landed" : tree.branch ? "held" : presence?.state==='attached' ? 'held-detached' : changes.length ? "dirty" : "free";
+      return { name, path, state, branch: tree.branch, head: tree.head, changes, ahead: ahead ?? 0, behind: behind ?? 0, movedAt: this.movedAt(path), presence };
     });
   }
-  /**
-   * Every tree, with what uses each landed one, for display. A failed
-   * observation is that tree's `ownershipError`, and the others are still
-   * read; a defect is a hard error. Decisions never read this: each reset
-   * observes for itself (`resetTree`).
-   */
+  /** A failed ownership observation keeps the tree and names the failure. */
+  private observeUsers(tree: PoolTree, ownPin?:TreePin): StatusTree {
+    const state=tree.branch===null?'held-detached':tree.state;
+    try { const users=this.users(tree.path,ownPin); return { ...tree, state:users.length?state:tree.state, users }; }
+    catch (error) { if (error instanceof PoolOwnershipUnavailable) return { ...tree, state, users: [], ownershipError: error.message }; throw error; }
+  }
+
+  trees(): PoolTree[] {
+    return this.inventory().map(tree=>tree.state==='free'||tree.state==='dirty'?this.observeUsers(tree):tree);
+  }
+
   statusTrees(): StatusTree[] {
-    return this.trees().map(tree => {
-      if (tree.state !== "landed") return { ...tree, users: [] };
-      try { return { ...tree, users: this.users(tree.path) }; }
-      catch (error) { if (error instanceof PoolOwnershipUnavailable) return { ...tree, users: [], ownershipError: error.message }; throw error; }
-    });
+    return this.inventory().map(tree=>tree.state==='free'||tree.state==='dirty'||tree.state==='landed'
+      ?this.observeUsers(tree):{ ...tree, users: [] });
   }
   /** Each tree, with its target measured. */
   measured<T extends PoolTree>(trees: readonly T[]): MeasuredTree<T>[] { return trees.map(t => ({ ...t, targetBytes: this.target(t.path) })); }
@@ -319,7 +319,10 @@ export class Pool {
   /** The lowest number with no folder and no registered tree. */
   private nextName(): string {
     const registered = new Set(this.effects.worktrees(this.git).map(t => resolve(t.path)));
-    for (let n = 1; ; n++) if (!this.effects.exists(join(this.dir, String(n))) && !registered.has(join(this.dir, String(n)))) return String(n);
+    for (let n = 1; ; n++) {
+      const path=join(this.dir,String(n));
+      if (!this.effects.exists(path) && !registered.has(path) && !this.effects.presence(path,null)) return String(n);
+    }
   }
 
   /** Prewarm: create the trees 1..n that are missing, as the disk allows. Never a cap: `take` grows past it. */
@@ -328,7 +331,7 @@ export class Pool {
     if(!this.room().ok)this.capacity.reclaim(this.dir);
     return this.locked(() => {
       for (let i = 1; i <= n; i++) if (!this.effects.exists(join(this.dir, String(i)))) this.grow(String(i));
-      return this.trees();
+      return this.inventory();
     });
   }
 
@@ -343,36 +346,47 @@ export class Pool {
     if (!taskBranch(branch)) throw new Error(`not a task branch: ${branch}`);
     const previous=this.prepareAdmission(branch);
     return this.locked(() => {
+      const unavailable=new Set<string>();
       for(;;){
-        const trees=this.trees(),mine=trees.find(tree=>tree.branch===branch);
+        const trees=this.inventory(),mine=this.taskTree(trees,branch);
         if(mine){
           const result=this.pinned(mine.path,false,pin=>{
             // A legacy give already inside the shared lock finishes before
             // the pin publishes. Select again from the result it left behind.
-            const current=this.trees().find(tree=>tree.name===mine.name&&tree.branch===branch);
+            const current=this.taskTree(this.inventory([mine.name]),branch);
             if(!current)return null;
             this.setPresence(current,'attached',pin,previous);this.inputs(current.path);
-            return this.trees().find(tree=>tree.name===current.name)!;
+            return this.inventory([mine.name])[0]!;
           });
           if(result)return result;continue;
         }
-        const available=this.trees(),elsewhere=this.effects.worktrees(this.git).find(tree=>tree.branch===branch);
+        const elsewhere=this.effects.worktrees(this.git).find(tree=>tree.branch===branch);
         if(elsewhere)throw new Error(`${branch} is checked out in ${elsewhere.path}, outside the pool`);
-        const name=available.filter(tree=>tree.state==='free').sort((a,b)=>compatible(b,this.effects.completedBuild)-compatible(a,this.effects.completedBuild)||Number(a.name)-Number(b.name))[0]?.name??this.nextName();
+        const candidate=trees.filter(tree=>tree.state==='free'&&!unavailable.has(tree.name))
+          .sort((a,b)=>compatible(b,this.effects.completedBuild)-compatible(a,this.effects.completedBuild)||Number(a.name)-Number(b.name))[0];
+        const name=candidate?.name??this.nextName();
         const path=join(this.dir,name),lock=this.treeLock(path);
         try{
           const result=this.pinned(path,true,pin=>{
-            const current=this.trees().find(tree=>tree.name===name);
-            if(current&&current.state!=='free'&&current.state!=='missing')return null;
-            const registered=this.effects.worktrees(this.git).some(tree=>resolve(tree.path)===path);
             this.admit(previous);
-            if(!registered)this.grow(name,pin);
             const exists=this.effects.run(this.git,['rev-parse','--verify','--quiet',`refs/heads/${branch}`],this.git.root).status===0;
+            const current=this.inventory([name])[0]!;
+            if(candidate){
+              if(current.state!=='free'||this.observeUsers(current,pin).state!=='free')return null;
+            }else{
+              if(!pin.created||current.state!=='missing'||current.presence)return null;
+              this.grow(name,pin);
+            }
+            this.effects.assertPresenceWritable(path);
+            // End an idle worker's old record before switching, so a failed
+            // publication can be recovered as an unpublished hold on retry.
+            if(current.presence?.state==='detached')this.effects.removePresence(path);
             this.checked(exists?['switch','-q',branch]:['switch','-q','-c',branch,'refs/heads/main'],path);
-            this.publishPresence(this.trees().find(tree=>tree.name===name)!);
-            this.inputs(path);return this.trees().find(tree=>tree.name===name)!;
+            this.publishPresence(path,branch,'attached');
+            this.inputs(path);return this.inventory([name])[0]!;
           });
           if(result)return result;
+          unavailable.add(name);
         }finally{lock.close();}
       }
     });
@@ -381,16 +395,23 @@ export class Pool {
   /** Reclaim, before the operation owner is taken, when the disk is below its
    * floor; the task's own tree is protected. */
   private prepareAdmission(branch:string):ReclaimReport|null{
-    const tree=this.trees().find(tree=>tree.branch===branch);
+    const tree=this.taskTree(this.inventory(),branch);
     if(this.capacity.reading(this.dir).admitted)return null;
     return this.capacity.reclaim(this.dir,tree?[{root:tree.path,target:join(tree.path,'target')}]:[]);
   }
   /** Trash retains disk bytes until reclamation drains it. Status never deletes. */
   trash():TrashEntry[]{return this.capacity.trash();}
 
+  private taskTree(trees:readonly PoolTree[],branch:string):PoolTree|undefined{
+    const mismatch=trees.find(tree=>tree.branch!==null&&tree.presence?.recordedBranch
+      &&(tree.branch===branch||tree.presence.recordedBranch===branch));
+    if(mismatch)throw Error(mismatch.presence!.diagnostic);
+    return trees.find(tree=>tree.state!=='missing'&&taskOf(tree)===branch);
+  }
+
   private find(asked: string): PoolTree {
-    const trees = this.trees();
-    const tree = trees.find(t => t.name === asked || t.path === resolve(asked) || t.branch === asked);
+    const trees = this.inventory();
+    const tree = trees.find(t => t.name === asked || t.path === resolve(asked)) ?? this.taskTree(trees,asked);
     if (!tree) throw new Error(`no pool tree is ${asked}: ${trees.map(t => `${t.name} ${t.branch ?? t.state}`).join(", ")}`);
     return tree;
   }
@@ -403,26 +424,27 @@ export class Pool {
   }
   /** The task branch a presence record names; refuses a tree no task holds, or a record this reader cannot replace. */
   private presenceBranch(tree:PoolTree):string{
-    if(!tree.branch||tree.state!=='held'&&tree.state!=='landed')throw Error('worker presence requires a held task branch: '+tree.path);
+    const branch=taskOf(tree);
+    if(!branch||tree.state==='missing')throw Error('worker presence requires a held task branch: '+tree.path);
     this.effects.assertPresenceWritable(tree.path);
-    return tree.branch;
+    if(tree.presence?.diagnostic)throw Error(tree.presence.diagnostic);
+    return branch;
   }
   /** Publish presence under the pool operation owner and the tree pin. An
    * attach of a detached tree is admitted like a take, since its output may
    * have been reclaimed; a detach is recorded at once. */
   private setPresence(tree:PoolTree,state:'attached'|'detached',ownPin?:TreePin,previous?:ReclaimReport|null):void{
     if(!ownPin)return this.pinned(tree.path,false,pin=>{
-      const current=this.trees().find(row=>row.path===tree.path&&row.branch===tree.branch);
+      const current=this.taskTree(this.inventory([tree.name]),taskOf(tree)!);
       if(!current)throw new TreeInUse(tree.path);
       return this.setPresence(current,state,pin,previous);
     });
     const branch=this.presenceBranch(tree);
-    if(tree.presence?.diagnostic&&state==='detached')throw Error(tree.presence.diagnostic);
-    if(state==='attached'&&tree.presence?.state==='attached'&&!tree.presence.diagnostic&&tree.state!=='landed')return;
-    const publish=()=>this.capacity.transactions.run('pool-presence',tree.path,()=>{
-      this.effects.writePresence(tree.path,branch,state,this.capacity.host.wallNow());
-      this.capacity.state.advance();
-    });
+    const publish=()=>this.publishPresence(tree.path,branch,state);
+    if(state==='attached'&&tree.presence?.state==='attached'&&tree.state!=='landed'){
+      if(tree.presence.unpublished)publish();
+      return;
+    }
     if(state==='detached'){publish();return;}
     // A detached or landed hold resumes only once no gate run or reclamation
     // holds its resource: either may be using or removing its output.
@@ -430,11 +452,9 @@ export class Pool {
     try{this.admit(previous);publish();}finally{lock.close();}
     if(tree.state==='landed')this.forget(branch);
   }
-  /** A fresh Git hold publishes its initial presence. */
-  private publishPresence(tree:PoolTree):void{
-    const branch=this.presenceBranch(tree);
-    this.capacity.transactions.run('pool-presence',tree.path,()=>{
-      this.effects.writePresence(tree.path,branch,'attached',this.capacity.host.wallNow());
+  private publishPresence(path:string,branch:string,state:WorkerPresence['state']):void{
+    this.capacity.transactions.run('pool-presence',path,()=>{
+      this.effects.writePresence(path,branch,state,this.capacity.host.wallNow());
       this.capacity.state.advance();
     });
   }
@@ -443,13 +463,13 @@ export class Pool {
   private presence(branch:string,state:'attached'|'detached'):PoolTree{
     const previous=state==='attached'?this.prepareAdmission(branch):undefined;
     return this.locked(()=>{
-      const tree=this.trees().find(tree=>tree.branch===branch);
+      const tree=this.taskTree(this.inventory(),branch);
       if(!tree)throw Error('no pool tree holds branch '+branch);
       this.setPresence(tree,state,undefined,previous);
-      const current=this.trees().find(row=>row.name===tree.name);
-      if(state==='detached'&&(!current||current.branch!==branch||current.presence?.diagnostic))
-        throw Error(current?.presence?.diagnostic??'branch changed without presence publication: '+tree.path);
-      return current!;
+      const current=this.inventory([tree.name])[0]!;
+      if(state==='detached'&&(current.presence?.state!=='detached'||(current.branch??current.presence.recordedBranch)!==branch))
+        throw Error(current.presence?.diagnostic??'branch changed without presence publication: '+tree.path);
+      return current;
     });
   }
 
@@ -466,12 +486,12 @@ export class Pool {
       const tree = this.find(asked);
       if (tree.state === "missing") throw new Error(`pool tree ${tree.name} is missing: ${tree.path}`);
       if (tree.changes.length && !discard) throw new Error(`pool tree ${tree.name} has uncommitted changes, kept: ${tree.changes.slice(0, 5).join("; ")}${tree.changes.length > 5 ? "; ..." : ""} (give it back with --discard to drop them)`);
-      const reset = this.resetTree(tree.path, discard);
+      const reset = this.resetTree(tree, discard);
       if (reset.users.length) throw new Error(`cannot reset ${tree.path}: ${using(reset.users)} (a shell or editor with its working directory there counts too, the asking session's own included: give it back from outside the tree)`);
       const branch = discard && tree.branch ? this.effects.deleteBranch(this.git, tree.branch, tree.head, this.remote) : [];
       // A person's give decides for a landed tree too.
       this.forget(tree.branch);
-      return { tree: this.trees().find(t => t.name === tree.name)!, branch };
+      return { tree: this.inventory([tree.name])[0]!, branch };
     });
   }
 
@@ -483,21 +503,22 @@ export class Pool {
    */
   release(branch: string, landed: string): { tree: PoolTree | null; state: "reset" | "kept" | "none"; reason?: string } {
     return this.locked(() => {
-      const tree = this.trees().find(t => t.branch === branch) ?? null;
+      const tree = this.taskTree(this.inventory(),branch) ?? null;
       if (!tree) return { tree: null, state: "none" };
+      if(tree.state==='held-detached')return {tree,state:'kept',reason:`pool tree ${tree.name} has detached HEAD while its worker is attached`};
       // Committed on past what landed: its task goes on there.
       if (tree.head !== landed) return { tree, state: "kept", reason: `pool tree ${tree.name} has commits past the one that landed, so it stays its task's` };
-      const kept = (reason: string) => { this.mark(branch, landed); return { tree: this.trees().find(t => t.name === tree.name)!, state: "kept" as const, reason }; };
+      const kept = (reason: string) => { this.mark(branch, landed); return { tree: this.inventory([tree.name])[0]!, state: "kept" as const, reason }; };
       if (tree.changes.length) return kept(`pool tree ${tree.name} has uncommitted changes: ${tree.changes.slice(0, 3).join("; ")}; it stays on its branch, and the next upkeep resets it once they are gone and nothing uses it`);
       let reset: { users: TreeUser[] };
-      try { reset = this.resetTree(tree.path, false); }
+      try { reset = this.resetTree(tree, false); }
       catch (error) {
         if (!(error instanceof PoolOwnershipUnavailable)&&!(error instanceof TreeInUse)) throw error;
         return kept(`pool tree ${tree.name} stays on its branch: ${error.message}; the next upkeep resets it once a complete observation finds nothing uses it`);
       }
       if (reset.users.length) return kept(`pool tree ${tree.name} stays on its branch while ${using(reset.users)} (a shell or editor with its working directory there counts too); the next upkeep resets it once nothing does`);
       this.forget(branch);
-      return { tree: this.trees().find(t => t.name === tree.name)!, state: "reset" };
+      return { tree: this.inventory([tree.name])[0]!, state: "reset" };
     });
   }
 
@@ -509,9 +530,10 @@ export class Pool {
    */
   private settle(tree: PoolTree, landed: string): { outcome: BranchOutcome[] } | { why: string } | null {
     if (tree.head !== landed) { this.forget(tree.branch); return null; }
+    if (tree.presence?.diagnostic) return {why:tree.presence.diagnostic};
     if (tree.changes.length) return { why: `it has uncommitted changes: ${tree.changes.slice(0, 3).join("; ")}` };
     let reset: { users: TreeUser[] };
-    try { reset = this.resetTree(tree.path, false); }
+    try { reset = this.resetTree(tree, false); }
     catch (error) { if (error instanceof PoolOwnershipUnavailable||error instanceof TreeInUse) return { why: `${error.message}; kept until a complete observation finds nothing uses it` }; throw error; }
     if (reset.users.length) return { why: `${using(reset.users)} (a shell or editor with its working directory there counts too)` };
     const outcome = this.effects.deleteBranch(this.git, tree.branch!, landed, null);
@@ -527,7 +549,8 @@ export class Pool {
    * attach hands the tree out between the observation and the reset. `PoolOwnershipUnavailable` when no
    * complete observation certifies the tree idle.
    */
-  private resetTree(path: string, discard: boolean): { users: TreeUser[] } {
+  private resetTree(tree: PoolTree, discard: boolean): { users: TreeUser[] } {
+    const {path,name}=tree;
     const resource=this.treeLock(path);
     try{
     return this.pinned(path,false,pin=>{
@@ -535,6 +558,10 @@ export class Pool {
     if(users.length)return {users};
     this.capacity.assertWorkerAbsent(path,pin);
     this.effects.assertPresenceWritable(path);
+    const current=this.inventory([name])[0]!;
+    if(current.presence?.diagnostic)throw Error(current.presence.diagnostic);
+    if(current.state==='held-detached')throw Error('cannot reset '+path+': attached worker holds its detached checkout');
+    if(current.branch!==tree.branch||current.head!==tree.head||current.state==='missing')throw new TreeInUse(path);
     if (discard) {
       this.checked(["checkout", "-q", "--detach", "--force", "refs/heads/main"], path);
       this.effects.removePresence(path);
@@ -552,18 +579,22 @@ export class Pool {
   migratePresence(): PresenceUpkeep {
     const out: PresenceUpkeep = { migrated: [], detachWaiting: [] };
     if (!this.effects.exists(this.dir)) return out;
-    const pending = this.trees().filter(tree => tree.presence?.diagnostic || tree.branch && this.effects.migrationPending(tree.path, tree.branch));
+    const pending = this.inventory().filter(tree => {
+      const branch=tree.branch??tree.presence?.recordedBranch;
+      return tree.presence?.diagnostic || branch && this.effects.migrationPending(tree.path,branch);
+    });
     for (const { name } of pending) {
       this.locked(() => {
-        const tree = this.trees().find(row => row.name === name);
-        if (!tree?.branch) return;
+        const tree = this.inventory([name])[0]!;
         if (tree.presence?.diagnostic) {
           out.detachWaiting.push({ tree, why: tree.presence.diagnostic });
           return;
         }
+        const branch=tree.branch??tree.presence?.recordedBranch;
+        if(!branch)return;
         const migrated = this.pinned(tree.path, false, () => this.capacity.transactions.run(
-          'pool-presence-migrate', tree.path, () => this.effects.migratePresence(tree.path, tree.branch!)));
-        if (migrated) out.migrated.push(this.trees().find(row => row.name === name)!);
+          'pool-presence-migrate', tree.path, () => this.effects.migratePresence(tree.path,branch)));
+        if (migrated) out.migrated.push(this.inventory([name])[0]!);
       });
     }
     return out;
@@ -582,23 +613,23 @@ export class Pool {
     if(keep<WARM_MINIMUM)throw Error('pool upkeep must keep at least two warm targets');
     const out: Pruned = { released: [], waiting: [], removed: [], kept: [], free: 0,reclamation:null,migrated:[],detachWaiting:[] };
     if (!this.effects.exists(this.dir)) return out;
-    for (const name of this.locked(() => this.trees().filter(t => t.state === "landed").map(t => t.name))) {
+    for (const name of this.locked(() => this.inventory().filter(t => t.state === "landed").map(t => t.name))) {
       this.locked(() => {
-        const tree = this.trees().find(t => t.name === name), landed = tree?.branch ? this.landed().get(tree.branch) : undefined;
-        if (!tree || landed === undefined) return;
+        const tree = this.inventory([name])[0]!, landed = tree.branch ? this.landed().get(tree.branch) : undefined;
+        if (landed === undefined) return;
         const settled = this.settle(tree, landed);
         if (settled && "why" in settled) out.waiting.push({ tree, why: settled.why });
-        else if (settled) out.released.push({ tree: this.trees().find(t => t.name === name)!, branch: tree.branch!, outcome: settled.outcome });
+        else if (settled) out.released.push({ tree: this.inventory([name])[0]!, branch: tree.branch!, outcome: settled.outcome });
       });
     }
     Object.assign(out, this.migratePresence());
     // A mark whose branch moved on is its task's again, and one whose branch no
     // tree holds was given back by hand or lost its tree: either marks nothing.
     this.locked(() => {
-      const heads = new Map(this.trees().flatMap(t => t.branch ? [[t.branch, t.head] as const] : []));
+      const heads = new Map(this.inventory().flatMap(t => t.branch ? [[t.branch, t.head] as const] : []));
       for (const [branch, landed] of this.landed()) if (heads.get(branch) !== landed) this.forget(branch);
     });
-    const trees=this.trees();
+    const trees=this.inventory();
     out.reclamation=this.capacity.upkeep({before:now-idleMs,keep});
     this.locked(()=>{
       for(const removal of out.reclamation?.removed??[]){
@@ -631,15 +662,16 @@ export function idleFor(ms: number): string {
 export function describePool(trees: readonly (PoolTree | StatusTree | MeasuredTree | MeasuredTree<StatusTree>)[], now = Date.now()): string {
   if (!trees.length) return "  no pool trees";
   return trees.map(t => {
-    const task = t.state === "landed" ? `landed ${t.branch}` : t.branch ? `task ${t.branch}` : t.state;
+    const owner=taskOf(t);
+    const task = t.state === "landed" ? `landed ${owner}` : t.state === 'held-detached' && owner ? `held-detached task ${owner}` : owner ? `task ${owner}` : t.state;
     const where = t.state === "missing" ? "" : `${t.ahead ? `${t.ahead} ahead of main` : ""}${t.ahead && t.behind ? ", " : ""}${t.behind ? `${t.behind} behind` : ""}`;
     const changes = t.changes.length ? `, ${t.changes.length} uncommitted` : "";
-    const landed = !("users" in t) || t.state !== "landed" ? "" : t.ownershipError ? `, ownership observation failed; kept: ${t.ownershipError}`
-      : t.users.length ? `, kept while ${using(t.users)}` : t.changes.length ? "" : ", reset at the next upkeep";
+    const ownership = !("users" in t) ? "" : t.ownershipError ? `, ownership observation failed; kept: ${t.ownershipError}`
+      : t.users.length ? `, kept while ${using(t.users)}` : t.state === 'landed' && !t.changes.length ? ", reset at the next upkeep" : "";
     const idle = t.movedAt === null ? "" : `, idle ${idleFor(now - t.movedAt)}`;
     const target = "targetBytes" in t ? `, ${t.targetBytes === null ? "no target" : `target ${gb(t.targetBytes)}`}` : "";
     const presence=t.presence?.diagnostic?`, worker presence unknown: ${t.presence.diagnostic}`:t.presence?.state==='detached'?', worker detached':'';
-    return `  ${t.name.padStart(2)}  ${t.path}  ${task}${where ? ` (${where})` : ""}${changes}${landed}${idle}${target}${presence}`;
+    return `  ${t.name.padStart(2)}  ${t.path}  ${task}${where ? ` (${where})` : ""}${changes}${ownership}${idle}${target}${presence}`;
   }).join("\n");
 }
 
@@ -659,7 +691,7 @@ export function statusJson(dir: string, trees: readonly MeasuredTree<StatusTree>
     version: 2, pool: dir, trash, idle_limit_ms: IDLE_LIMIT_MS, warm_minimum: WARM_MINIMUM,
     room: { ok: room.ok, free_bytes: room.freeBytes, floor_bytes: room.floorBytes, mount: room.mount, why: room.why },
     trees: trees.map(t => ({
-      name: t.name, path: t.path, state: t.state, task: t.branch, head: t.head, ahead: t.ahead, behind: t.behind, uncommitted: t.changes.length,
+      name: t.name, path: t.path, state: t.state, task: taskOf(t), head: t.head, ahead: t.ahead, behind: t.behind, uncommitted: t.changes.length,
       moved_at: t.movedAt === null ? null : new Date(t.movedAt).toISOString(), idle_ms: t.movedAt === null ? null : Math.max(0, now - t.movedAt), target_bytes: t.targetBytes,
       users: t.users.map(user => ({ pid: user.pid, command: user.command, where: user.where })),
       ...(t.ownershipError?{ownership_error:t.ownershipError}:{}),
@@ -681,8 +713,8 @@ export function reportPoolStatus(pool:Pool,json=false,output:Pick<PoolOutput,'lo
 
 export function presenceUpkeepLines(upkeep: PresenceUpkeep): string[] {
   return [
-    ...upkeep.migrated.map(tree => `pool: rewrote tree ${tree.name}'s worker presence (task ${tree.branch}) in the version-1 shape: ${tree.presence?.state}`),
-    ...upkeep.detachWaiting.map(({ tree, why }) => `pool: worker presence unknown for tree ${tree.name}, task ${tree.branch}: ${why}`),
+    ...upkeep.migrated.map(tree => `pool: rewrote tree ${tree.name}'s worker presence (task ${tree.branch??tree.presence?.recordedBranch}) in the version-1 shape: ${tree.presence?.state}`),
+    ...upkeep.detachWaiting.map(({ tree, why }) => `pool: worker presence unknown for tree ${tree.name}, task ${taskOf(tree)}: ${why}`),
   ];
 }
 
@@ -716,8 +748,8 @@ export function runPoolCommand(argv: string[], open:(dir:string)=>Pool=livePool,
     const target = command === "take" && issue !== undefined ? issueBranch(Number(issue), value("--slug")) : args[1];
     if (command === "status" || command === undefined) {
       return reportPoolStatus(pool,args.includes("--json"),output,now?.());
-    } else if (command === "take" && target) { const t = pool.take(target); output.log(`${t.path}\n  task ${t.branch}, at ${t.head.slice(0, 12)}`); }
-    else if((command==='attach'||command==='detach')&&target){const t=pool[command](target);output.log(`pool tree ${t.name}, task ${t.branch}: ${t.presence!.state}`);}
+    } else if (command === "take" && target) { const t = pool.take(target); output.log(`${t.path}\n  task ${taskOf(t)}, at ${t.head.slice(0, 12)}`); }
+    else if((command==='attach'||command==='detach')&&target){const t=pool[command](target);output.log(`pool tree ${t.name}, task ${target}: ${t.presence!.state}`);}
     else if (command === "give" && target) {
       const given = pool.give(target, { discard: args.includes("--discard") });
       output.log(`pool tree ${given.tree.name} is free, at main ${given.tree.head.slice(0, 12)}`);

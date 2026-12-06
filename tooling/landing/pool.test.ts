@@ -142,6 +142,61 @@ test("a free tree with a warm target is taken before a cold one", t => {
   assert.equal(p.take("fix/b").name, "1");
 });
 
+test('take --issue leaves an attached task with a detached HEAD in its own tree',t=>{
+  const f=pool(t,2),{p,s}=f,tree=p.take('1129');
+  const file=workerPresenceFile(tree.path),presence=readFileSync(file,'utf8');
+  s.git(['switch','-q','--detach',tree.head],tree.path);
+  const taken=poolCli(f,'take','--issue','1379');
+  assert.equal(taken.status,0,taken.stderr);
+  assert.equal(taken.stdout.split('\n')[0],join(p.dir,'2'));
+  assert.equal(s.git(['branch','--show-current'],tree.path),'');
+  assert.equal(s.git(['rev-parse','HEAD'],tree.path),tree.head);
+  assert.equal(readFileSync(file,'utf8'),presence);
+  const row=p.statusTrees().find(row=>row.path===tree.path)!;
+  assert.equal(row.state,'held-detached');
+  assert.match(describePool([row],NOW),/held-detached.*1129/);
+  assert.deepEqual(JSON.parse(poolCli(f,'status','--json').stdout).trees.map((row:{state:string;task:string})=>[row.state,row.task]),
+    [['held-detached','1129'],['held','1379']]);
+  assert.equal(p.take('1129').path,tree.path);
+  assert.equal(p.release('1129',tree.head).state,'kept');
+  assert.throws(()=>p.give(tree.path),/attached worker holds its detached checkout/);
+  assert.equal(readFileSync(file,'utf8'),presence);
+});
+
+test('take reuses a detached checkout once its worker detaches and it has no users',t=>{
+  const f=pool(t,1),{p,s}=f,tree=p.take('1129');
+  s.git(['switch','-q','--detach',tree.head],tree.path);
+  assert.equal(p.detach('1129').presence?.state,'detached');
+  assert.equal(p.trees()[0]!.state,'free');
+  assert.equal(p.take('1379').path,tree.path);
+  assert.equal(workerPresence(tree.path,'1379').state,'attached');
+});
+
+for(const owner of ['pin','process'] as const)test(`take skips a detached tree with a live ${owner} discovered at revalidation`,t=>{
+  const f=pool(t,2),{p,s}=f,tree=p.take('1129');
+  p.detach('1129');
+  s.git(['switch','-q','--detach',tree.head],tree.path);
+  const file=workerPresenceFile(tree.path),presence=readFileSync(file,'utf8');
+  let busy=false,pin:TreePin|undefined;
+  const contender=f.openPool(()=>{},{users:path=>busy&&path===tree.path?[{pid:42,command:'worker',where:'its working directory'}]:[]});
+  const open=f.effects.pin;
+  const inject=t.mock.method(f.effects,'pin',(path:string,create?:boolean)=>{
+    if(path===tree.path){
+      assert.equal(create,true);
+      if(owner==='pin')pin=open(path);else busy=true;
+    }
+    return open(path,create);
+  });
+  try{
+    assert.equal(contender.take('1379').name,'2');
+    assert.equal(contender.statusTrees()[0]!.state,'held-detached');
+    assert.equal(s.git(['branch','--show-current'],tree.path),'');
+    assert.equal(readFileSync(file,'utf8'),presence);
+  }finally{inject.mock.restore();pin?.close();}
+  busy=false;
+  assert.equal(contender.take('1380').path,tree.path);
+});
+
 test('attach, detach and take own worker presence while status stays read-only',t=>{
   const {p}=pool(t,1),tree=p.take('884'),file=workerPresenceFile(tree.path);
   assert.equal(workerPresence(tree.path,'884').state,'attached');
@@ -269,11 +324,12 @@ test('reattachment below the floor reclaims other approved output before refusin
 });
 
 test('a held take recovers inputs after presence publication failed on a fresh take',t=>{
-  const {p,linked}=pool(t,1),tree=join(p.dir,'1'),file=workerPresenceFile(tree);
-  writeFileSync(file,JSON.stringify({version:99}));const before=linked.length;
-  assert.throws(()=>p.take('884'),/unsupported future state version/);
+  const {p,linked,effects}=pool(t,1),tree=join(p.dir,'1'),before=linked.length;
+  const write=t.mock.method(effects,'writePresence',()=>{throw Error('presence publication failed');});
+  assert.throws(()=>p.take('884'),/presence publication failed/);
   assert.equal(p.trees()[0]!.branch,'884');assert.equal(linked.length,before);
-  rmSync(file);p.take('884');assert.equal(linked.length,before+1);assert.equal(linked.at(-1),tree);
+  write.mock.restore();p.take('884');assert.equal(linked.length,before+1);assert.equal(linked.at(-1),tree);
+  assert.equal(workerPresence(tree,'884').unpublished,undefined);
 });
 
 test('ending a hold removes presence on give, landing reset and landed upkeep',t=>{
@@ -315,6 +371,12 @@ test('a branch switch leaves a detached record immutable and protected, with its
   const presence=workerPresence(tree.path,'1031-resumed');assert.equal(presence.state,'attached');
   assert.match(presence.diagnostic!,/branch changed without presence publication: record names 1031, tree holds 1031-resumed/);
   assert.throws(()=>p.detach('1031-resumed'),/branch changed without presence publication/);
+  for(const branch of ['1031','1031-resumed']){
+    const mismatch=/record names 1031, tree holds 1031-resumed/;
+    assert.throws(()=>p.take(branch),mismatch);
+    assert.throws(()=>p.attach(branch),mismatch);
+    assert.throws(()=>p.give(branch),mismatch);
+  }
   const pruned=p.prune({now:NOW});assert.match(pruned.detachWaiting[0]!.why,/branch changed without presence publication/);
   assert.equal(readFileSync(file,'utf8'),bytes);
 });
@@ -536,12 +598,17 @@ test("a tree a process still uses stays on its landed branch, says what uses it,
 });
 
 test('read-only pool status names a failed ownership observation while reset still refuses',t=>{
-  let unreadable=false;
+  let owned:string|undefined,unreadable=false;
   const failure=new TreeOwnershipUnavailable([Error('EACCES: supplied unreadable tool process')]);
-  const {s,p}=pool(t,2,{users:()=>{if(unreadable)throw failure;return [{pid:42,command:'worker',where:'its working directory'}];}});
+  const {s,p}=pool(t,2,{users:path=>{
+    if(path!==owned)return [];
+    if(unreadable)throw failure;
+    return [{pid:42,command:'worker',where:'its working directory'}];
+  }});
   const a=p.take('fix/status'),tip=s.git(['rev-parse','HEAD'],a.path);
+  owned=a.path;
   assert.equal(p.release('fix/status',tip).state,'kept');unreadable=true;
-  assert.deepEqual(names(p),['1 landed fix/status','2 free'],'Git state never reads tree users');
+  assert.deepEqual(names(p),['1 landed fix/status','2 free'],'a failed observation on a landed tree leaves the idle checkout available');
   assert.match(p.prune({now:NOW}).waiting[0]!.why,/^tree ownership keeps root: EACCES/);
   const trees=p.statusTrees();assert.equal(trees[0]!.ownershipError,failure.message);
   assert.equal(trees[1]!.state,'free');
@@ -744,7 +811,7 @@ for(const known of [true,false])test('unreadable nts process '+(known?'owned by 
   chmodSync(join(f.task,'fd'),0);
   try{
     const retry=(error:unknown)=>error instanceof PoolRetry&&poolExit(error)===75&&/unreadable process 42/.test(error.message);
-    assert.equal(p.take('fix/other').name,'2','a landed tree is never a take candidate, so its users are never read');
+    assert.equal(p.take('fix/other').name,known?'2':'3','an unattributed unreadable process keeps existing candidates');
     const kept=p.prune({now:NOW});
     assert.deepEqual(kept.released,[]);assert.deepEqual(kept.waiting.map(row=>row.tree.name),['1']);
     assert.match(kept.waiting[0]!.why,known?/pid 42 worker \(its owned gate run in .*nts-test-inner-compiler-private/:/unreadable process 42.*complete observation/);

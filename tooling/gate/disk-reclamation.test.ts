@@ -65,6 +65,31 @@ test('pressure keeps one compatible free target; ordinary idle upkeep keeps two'
   }
 });
 
+for(const pressure of [false,true])for(const publishAt of ['planning','certification'] as const){
+  test(`${pressure?'pressure':'hourly'} reclamation keeps a detached checkout attached at ${publishAt}`,t=>{
+    const f=fixture(t),held=f.tree('1'),idle=f.tree('2');
+    const heldOutput=f.output(held,'debug',16*GiB),idleOutput=f.output(idle,'debug',4*GiB);
+    f.s.git(['switch','-q','-c','1129'],held);
+    const attach=()=>writeWorkerPresence(held,'1129','attached',0);
+    if(publishAt==='planning')attach();
+    f.s.git(['switch','-q','--detach','HEAD'],held);
+    if(!pressure)f.setFree(100*GiB);
+    const inspected:string[]=[];
+    const report=reclaimDisk({...f.options,...(pressure?{}:{maintenance:{before:Infinity,keep:2}}),ownership(tree){
+      inspected.push(tree);
+      if(tree===held&&publishAt==='certification')attach();
+    }});
+    assert.equal(report.triggered,pressure);
+    assert.equal(inspected.includes(held),publishAt==='certification');
+    assert.ok(report.kept.some(row=>row.reason.includes('detached checkout remains owned by an attached worker: 1129')),JSON.stringify(report));
+    assert.ok(report.removed.some(row=>row.root===idleOutput),JSON.stringify(report));
+    assert.ok(report.removed.every(row=>!row.root.startsWith(join(held,'target'))),JSON.stringify(report));
+    assert.equal(readFileSync(join(heldOutput,'built'),'utf8'),'immutable artifact');
+    assert.equal(f.s.git(['branch','--show-current'],held),'');
+    assert.equal(workerPresence(held,'1129').state,'attached');
+  });
+}
+
 test('every declared non-pool target offers obsolete debug, preserving its own current generation',t=>{
   const f=fixture(t),cache=join(f.s.dir,'cache');f.setFree(0);
   const keep=Object.fromEntries(Object.entries(readKeep()).filter(([,rule])=>rule.kind!=='pool'));
@@ -592,9 +617,9 @@ test('free build output keeps the checkout and one warm target; unbuilt removal 
   assert.equal(trees.filter(path=>existsSync(join(path,'target'))).length,1,JSON.stringify(report?.kept));
 });
 
-test('unbuilt checkout removal ends stale presence but keeps a future record and its tree',t=>{
+test('unbuilt checkout removal clears detached presence and keeps a future record and its tree',t=>{
   const f=fixture(t),old=f.tree('1'),future=f.tree('2');
-  writeWorkerPresence(old,'ended-task','attached',10);
+  writeWorkerPresence(old,'ended-task','detached',10);
   const body=JSON.stringify({version:99});writeFileSync(workerPresenceFile(future),body);
   const report=reclaimDisk(f.options);
   assert.ok(report.removed.some(row=>row.kind==='unbuilt-checkout'&&row.root===old),JSON.stringify(report));

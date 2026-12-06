@@ -13,7 +13,7 @@ import {lstatSync,readFileSync,rmSync} from 'node:fs';
 import {durableRecord} from '../gate/durable-record.ts';
 import {assertStateVersion} from '../gate/state-version.ts';
 
-export type WorkerPresence={state:'attached'|'detached';detachedAt:number|null;diagnostic?:string};
+export type WorkerPresence={state:'attached'|'detached';detachedAt:number|null;diagnostic?:string;recordedBranch?:string;unpublished?:true};
 type PresenceRecord={version:1;branch:string;dev:number;ino:number;state:'attached'|'detached';detachedAt:number|null};
 /** The version-2 record, read only to be migrated. */
 type PendingRecord={version:2;branch:string;dev:number;ino:number;state:'attached'|'detached'|'detach-pending';detachedAt:number|null;
@@ -34,13 +34,14 @@ export type PresenceStore={
 const livePresenceStore:PresenceStore={uid:()=>process.getuid?.(),stat:lstatSync,read:readFileSync,record:durableRecord,
   remove:path=>rmSync(path,{force:true})};
 
-type Read={presence:WorkerPresence;migrate?:{branch:string;state:'attached'|'detached';at:number}};
-function read(tree:string,branch:string,store:PresenceStore):Read{
+type Read={presence?:WorkerPresence;migrate?:{branch:string;state:'attached'|'detached';at:number}};
+function read(tree:string,branch:string|null,store:PresenceStore):Read{
   const file=workerPresenceFile(tree);
+  let recordedBranch:string|undefined;
   try{
     let stat;
     try{stat=store.stat(file);}catch(error){
-      if((error as NodeJS.ErrnoException).code==='ENOENT')return {presence:{state:'attached',detachedAt:null}};
+      if((error as NodeJS.ErrnoException).code==='ENOENT')return {presence:branch===null?undefined:{state:'attached',detachedAt:null,unpublished:true}};
       throw error;
     }
     if(!stat.isFile()||stat.isSymbolicLink()||stat.uid!==store.uid())throw Error('not an owned regular record');
@@ -49,20 +50,26 @@ function read(tree:string,branch:string,store:PresenceStore):Read{
     if(![1,2].includes(row?.version)||typeof row.branch!=='string'||!row.branch||!Number.isSafeInteger(row.dev)||!Number.isSafeInteger(row.ino))throw Error('invalid worker presence');
     const root=store.stat(tree);
     if(!root.isDirectory()||root.isSymbolicLink()||root.dev!==row.dev||root.ino!==row.ino)throw Error('worker presence belongs to another worktree');
-    if(row.branch!==branch)throw Error('branch changed without presence publication: record names '+row.branch+', tree holds '+branch);
+    const recorded=branch===row.branch?{}:{recordedBranch:row.branch};
+    if(branch!==null&&row.branch!==branch){
+      recordedBranch=row.branch;
+      throw Error('branch changed without presence publication: record names '+row.branch+', tree holds '+branch);
+    }
     if(row.state==='detach-pending'){
       // A detach its requester asked for: it no longer waits on anything.
       const at=row.version===2&&time(row.detachRequest?.at)?Number(row.detachRequest!.at):null;
       if(at===null)throw Error('invalid worker presence');
-      return {presence:{state:'detached',detachedAt:at},migrate:{branch,state:'detached',at}};
+      return {presence:{state:'detached',detachedAt:at,...recorded},migrate:{branch:row.branch,state:'detached',at}};
     }
     if(!['attached','detached'].includes(row.state)||!(row.state==='detached'?time(row.detachedAt):row.detachedAt===null))throw Error('invalid worker presence');
-    return {presence:{state:row.state,detachedAt:row.detachedAt},...(row.version===2?{migrate:{branch,state:row.state,at:row.detachedAt??0}}:{})};
-  }catch(error){return {presence:{state:'attached',detachedAt:null,diagnostic:file+': '+(error instanceof Error?error.message:String(error))}};}
+    return {presence:{state:row.state,detachedAt:row.detachedAt,...recorded},...(row.version===2?{migrate:{branch:row.branch,state:row.state,at:row.detachedAt??0}}:{})};
+  }catch(error){return {presence:{state:'attached',detachedAt:null,recordedBranch,diagnostic:file+': '+(error instanceof Error?error.message:String(error))}};}
 }
 
-/** One fail-closed reader for status and reclamation eligibility. */
-export function workerPresence(tree:string,branch:string,store=livePresenceStore):WorkerPresence{return read(tree,branch,store).presence;}
+/** Checked-out branches without a record retain the legacy attached default. */
+export function workerPresence(tree:string,branch:string,store?:PresenceStore):WorkerPresence;
+export function workerPresence(tree:string,branch:string|null,store?:PresenceStore):WorkerPresence|undefined;
+export function workerPresence(tree:string,branch:string|null,store=livePresenceStore):WorkerPresence|undefined{return read(tree,branch,store).presence;}
 
 /** Caller holds the pool operation owner. `now` is when a detach happened. */
 export function writeWorkerPresence(tree:string,branch:string,state:WorkerPresence['state'],now:number,store=livePresenceStore):void{

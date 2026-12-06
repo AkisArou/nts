@@ -126,7 +126,11 @@ export function observedPool(size = 2, options: PoolOptions = {}, dir = "/observ
         };
         for (const tree of trees) {
           const path = tree.path, target = join(path, "target");
-          const state = tree.branch ? workerPresence(path, tree.branch, presence) : null;
+          const state = workerPresence(path, tree.branch, presence);
+          if (!tree.branch && state?.state === 'attached') {
+            keep(path, state.diagnostic ?? 'detached checkout remains owned by an attached worker: ' + state.recordedBranch, !state.diagnostic);
+            continue;
+          }
           if (tree.branch && (!triggered || state?.state !== "detached")) {
             keep(path, "branch remains owned: " + tree.branch, true);
             continue;
@@ -188,7 +192,7 @@ export function observedPool(size = 2, options: PoolOptions = {}, dir = "/observ
     try { return body(); } finally { now = saved; }
   };
   return {
-    s, p, host, files, linked, openPool, completeBuild, held, processFiles, fds, boot, withTime,
+    s, p, host, files, linked, openPool, completeBuild, held, processFiles, fds, boot, withTime, effects,
     at: (ago: number) => new Proxy(p, { get(target, property, receiver) {
       const value = Reflect.get(target, property, receiver);
       return typeof value === "function" ? (...args: unknown[]) => withTime(NOW - ago, () => value.apply(target, args)) : value;
