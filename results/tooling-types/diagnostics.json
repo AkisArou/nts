@@ -895,6 +895,8 @@
         "tooling/gate/infrastructure-probe.test.ts",
         "tooling/gate/infrastructure-probe.ts",
         "tooling/gate/inner-gate-memory.test.ts",
+        "tooling/gate/inner-selection.test.ts",
+        "tooling/gate/inner-selection.ts",
         "tooling/gate/inner.test.ts",
         "tooling/gate/inner.ts",
         "tooling/gate/installed-catalog-fixture.ts",
@@ -1522,7 +1524,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:9e4157de85b63654654d48a8df3806f7632a04d976229083f173c8eea23e4317"
+      "source": "sha256:965d0e16ee1896ebdc2510f6dad0232e2cc37143674c2b8a86dcc988327663cc"
     }
   }
 }
