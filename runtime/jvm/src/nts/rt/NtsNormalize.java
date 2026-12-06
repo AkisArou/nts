@@ -526,6 +526,23 @@ final class NtsNormalize {
         } else {
             out.closeRun();
         }
-        return new String(out.units, 0, out.length);
+        return out.same(s, start) ? s : new String(out.units, 0, out.length);
+    }
+
+    /**
+     * Whether the normalized text is {@code s}'s, from {@code start} (the
+     * prefix was copied): a quick-check "maybe" that composes back to itself,
+     * as {@code q} and U+0301 do, answers the input rather than an equal copy.
+     */
+    private boolean same(String s, int start) {
+        if (length != s.length()) {
+            return false;
+        }
+        for (int at = start; at < length; at++) {
+            if (units[at] != s.charAt(at)) {
+                return false;
+            }
+        }
+        return true;
     }
 }

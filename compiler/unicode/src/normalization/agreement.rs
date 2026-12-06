@@ -23,7 +23,15 @@
 //! and the source's UTF-16 units, then for each form in [`Form::ALL`] order a
 //! `u32` count and the reference's answer. A probe compares each answer
 //! exactly and prints `case <index> form <form> disagrees` for each that is
-//! not, then `cases <count>`.
+//! not, and `case <index> form <form> copies an unchanged input` for an answer
+//! equal to its source that is not the source itself, then `cases <count>`.
+//!
+//! # Unchanged answers are the input
+//!
+//! An answer equal to its input is the input, never an equal copy. The cases
+//! file checks that per case; over the generated inputs a probe counts the
+//! copies and prints `copies <count>` after the digests when there are any,
+//! which no expected output holds.
 
 use std::fmt::Write as _;
 

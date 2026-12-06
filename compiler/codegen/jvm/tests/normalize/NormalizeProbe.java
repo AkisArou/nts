@@ -21,6 +21,8 @@ public final class NormalizeProbe {
     private static final int PRIME = 0x01000193;
     private static final int[] DIGESTS = new int[4];
     private static final StringBuilder OUT = new StringBuilder();
+    /** Results equal to their input that were nevertheless a fresh string. */
+    private static int copies;
 
     private NormalizeProbe() {}
 
@@ -36,6 +38,9 @@ public final class NormalizeProbe {
     private static void run(String source) {
         for (int form = 0; form < 4; form++) {
             String result = NtsRuntime.strNormalize(source, form);
+            if (result != source && result.equals(source)) {
+                copies++;
+            }
             int h = DIGESTS[form];
             for (int i = 0; i < result.length(); i++) {
                 h = (h ^ result.charAt(i)) * PRIME;
@@ -98,8 +103,12 @@ public final class NormalizeProbe {
             String source = read(in);
             for (int form = 0; form < 4; form++) {
                 String expected = read(in);
-                if (!named(source, form).equals(expected)) {
+                String result = named(source, form);
+                if (!result.equals(expected)) {
                     OUT.append("case ").append(count).append(" form ").append(form).append(" disagrees\n");
+                } else if (result != source && result.equals(source)) {
+                    OUT.append("case ").append(count).append(" form ").append(form)
+                        .append(" copies an unchanged input\n");
                 }
             }
             count++;
@@ -143,6 +152,9 @@ public final class NormalizeProbe {
         }
         cases(args[0]);
         generated();
+        if (copies != 0) {
+            OUT.append("copies ").append(copies).append('\n');
+        }
         System.out.print(OUT);
     }
 }

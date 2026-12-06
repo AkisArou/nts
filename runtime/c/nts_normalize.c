@@ -588,6 +588,35 @@ static int nts_norm_closes(const NtsString *s, uint32_t at, int form) {
          (v >= __nts_NORM_MIN_NFC_YES && v < __nts_NORM_MIN_NFC_NO);
 }
 
+/* The answer when nothing would change: the input, retained. Owned (+1)
+ * exactly as a fresh answer is. */
+static NtsString *nts_norm_unchanged(const NtsString *s) {
+  nts_retain((NtsHeader *)s);
+  return (NtsString *)s;
+}
+
+/* Whether the normalized text is the input's, from `start` (the prefix was
+ * copied): a quick-check "maybe" that composes back to itself, as `q` and
+ * U+0301 do, answers the input rather than an equal copy. */
+static int nts_norm_same(const NtsString *s, const NtsNormOut *out,
+                         uint32_t start) {
+  if (out->length != s->length) {
+    return 0;
+  }
+  const uint32_t length = s->length;
+  if ((s->flags & NTS_TWO_BYTE) != 0) {
+    return memcmp(out->units + start, NTS_ELEMENTS(s, uint16_t) + start,
+                  (size_t)(length - start) * 2u) == 0;
+  }
+  const unsigned char *bytes = NTS_ELEMENTS(s, unsigned char);
+  for (uint32_t at = start; at < length; at++) {
+    if (out->units[at] != bytes[at]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 /* Normalize from the first unit that may change (`span`). Out of line: the
  * quick check is what most calls run, and it is inlined per form.
  *
@@ -690,18 +719,13 @@ nts_normalize_from(const NtsString *s, uint32_t span, int form) {
   } else {
     nts_norm_close_run(&out);
   }
-  NtsString *result = nts_str_alloc(out.units, (uint32_t)out.length);
+  NtsString *result = nts_norm_same(s, &out, start)
+                          ? nts_norm_unchanged(s)
+                          : nts_str_alloc(out.units, (uint32_t)out.length);
   if (out.units != out.stack) {
     nts_storage_free(out.units);
   }
   return result;
-}
-
-/* The answer when nothing would change: the input, retained. Owned (+1)
- * exactly as a fresh answer is. */
-static NtsString *nts_norm_unchanged(const NtsString *s) {
-  nts_retain((NtsHeader *)s);
-  return (NtsString *)s;
 }
 
 __attribute__((always_inline)) static inline NtsString *

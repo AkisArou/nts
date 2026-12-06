@@ -1371,6 +1371,20 @@
       }
     },
     {
+      "source": "compiler/codegen/c/src/emit/normalize_tables.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/c/src/emit/normalize_tables/runtime_tests.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/c/src/emit/notices.rs",
       "declarations": {
         "imports": [],
@@ -4408,6 +4422,26 @@
           {
             "kind": "conservative",
             "path": "../../../../runtime/node_modules/"
+          }
+        ]
+      }
+    },
+    {
+      "source": "compiler/codegen/jvm/tests/normalize.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "file",
+            "path": "../../../../runtime/jvm/src/nts/rt/NtsNormalizeCompatTables.java"
+          },
+          {
+            "kind": "file",
+            "path": "../../../../runtime/jvm/src/nts/rt/NtsNormalizeTables.java"
+          },
+          {
+            "kind": "file",
+            "path": "./normalize/NormalizeProbe.java"
           }
         ]
       }
@@ -8334,6 +8368,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/lower/string_normalize.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/lower/string_positions.rs",
       "declarations": {
         "imports": [],
@@ -11882,6 +11923,10 @@
           },
           {
             "kind": "file",
+            "path": "../../../runtime/c/nts_unicode.h"
+          },
+          {
+            "kind": "file",
             "path": "../../../runtime/c/nts_string_view.h"
           }
         ]
@@ -13656,6 +13701,20 @@
     },
     {
       "source": "compiler/test-support/uncaught_text.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/unicode/src/normalization.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/unicode/src/normalization/agreement.rs",
       "declarations": {
         "imports": [],
         "assets": []

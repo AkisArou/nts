@@ -19,6 +19,9 @@ const FORMS: [(&str, &str); 4] = [
     ("NFKD", "nts_str_normalize_nfkd"),
 ];
 
+/// `ToString` of a symbol form, in V8's words.
+const SYMBOL_FORM: &str = "Cannot convert a Symbol value to a string";
+
 /// V8's message, which test262 does not fix and node prints.
 const UNKNOWN_FORM: &str = "The normalization form should be one of NFC, NFD, NFKC, NFKD.";
 
@@ -99,11 +102,7 @@ impl FuncBuilder<'_> {
             HirType::Managed(ManagedType::Symbol) => {
                 // What follows the throw is unreachable; it names NFC only so
                 // the call has a form to be.
-                self.throw_provided_error(
-                    node,
-                    "TypeError",
-                    "Cannot convert a Symbol value to a string",
-                )?;
+                self.throw_provided_error(node, "TypeError", SYMBOL_FORM)?;
                 let unreachable = self.new_block();
                 if !self.is_terminated() {
                     self.terminate(Terminator::Jump {
@@ -143,14 +142,86 @@ impl FuncBuilder<'_> {
                     Branch::Value(form),
                 )
             }
-            // An erased form may be `undefined`, which is NFC, or a symbol,
-            // which throws; the conversion an erased value takes does
-            // neither, so it is refused by name rather than answered wrongly.
-            HirType::Erased => {
-                Err(self.unsupported(node, "`normalize` with a form whose type is not known here"))
-            }
+            HirType::Erased => self.erased_form_name(node, form),
             _ => self.as_string(node, form),
         }
+    }
+
+    /// An erased form's name, decided by its tag: `undefined` is NFC, a
+    /// symbol is `ToString`'s `TypeError`, and anything else converts as
+    /// `String(value)` does -- which spells a symbol rather than throwing,
+    /// so the symbol is tested first.
+    fn erased_form_name(&mut self, node: NodeId, form: ValueId) -> Result<ValueId, Diagnostic> {
+        let text = HirType::Managed(ManagedType::String);
+        let origin = self.origin(node);
+        let int = HirType::Int {
+            bits: 32,
+            signed: true,
+        };
+        let tag = self.push(OpKind::TagOf { value: form }, int.clone(), origin.clone());
+        let merge = self.new_block();
+        let name = self.push_block_param(merge, text.clone(), origin.clone());
+        let is = |this: &mut Self, wanted: u32| {
+            let wanted = this.push(
+                OpKind::ConstInt(i128::from(wanted)),
+                int.clone(),
+                origin.clone(),
+            );
+            this.push(
+                OpKind::Binary {
+                    op: BinOp::Eq,
+                    lhs: tag,
+                    rhs: wanted,
+                },
+                HirType::Bool,
+                origin.clone(),
+            )
+        };
+
+        let absent = self.new_block();
+        let present = self.new_block();
+        let undefined = is(self, crate::hir::tags::UNDEFINED);
+        self.terminate(Terminator::Branch {
+            cond: undefined,
+            then_target: absent,
+            then_args: Vec::new(),
+            else_target: present,
+            else_args: Vec::new(),
+        });
+        self.switch_to(absent);
+        let nfc = self.push(OpKind::ConstString(FORMS[0].0.into()), text, origin.clone());
+        self.terminate(Terminator::Jump {
+            target: merge,
+            args: vec![nfc],
+        });
+
+        self.switch_to(present);
+        let throwing = self.new_block();
+        let converts = self.new_block();
+        let symbol = is(self, crate::hir::tags::SYMBOL);
+        self.terminate(Terminator::Branch {
+            cond: symbol,
+            then_target: throwing,
+            then_args: Vec::new(),
+            else_target: converts,
+            else_args: Vec::new(),
+        });
+        self.switch_to(throwing);
+        self.throw_provided_error(node, "TypeError", SYMBOL_FORM)?;
+        if !self.is_terminated() {
+            self.terminate(Terminator::Unreachable);
+        }
+
+        self.switch_to(converts);
+        let converted = self.printer_text(node, form)?;
+        if !self.is_terminated() {
+            self.terminate(Terminator::Jump {
+                target: merge,
+                args: vec![converted],
+            });
+        }
+        self.switch_to(merge);
+        Ok(name)
     }
 
     /// `normalize` with a form named at run time: the runtime numbers the

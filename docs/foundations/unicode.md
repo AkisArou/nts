@@ -171,7 +171,7 @@ checker's lag recorded as known gaps.
 | | today | with this design |
 |---|---|---|
 | a program that converts case | +10 KB | +12 to +21 KB (tables computed, code estimated) |
-| `normalize` NFC/NFD | refused | about 25–45 KB, estimated |
+| `normalize` | built: the canonical tables, and the compatibility tables only for NFKC, NFKD or a form chosen at run time | about 25–45 KB, estimated |
 | grapheme segmentation | refused | 10–13 KB, computed |
 | RegExp with dynamic `u`/`v` patterns | 191 KB of TypeScript data | about 55 KB, only when reached, estimated |
 | Intl (ICU), English only | refused | about 2.5–3.5 MB, estimated; more for word breaking in CJK or Thai |

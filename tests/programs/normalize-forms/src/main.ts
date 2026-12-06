@@ -5,7 +5,8 @@
 // The forms are named as constants (one helper per form), chosen at run time
 // (one helper that numbers the name), defaulted, and wrong: an unknown name is
 // a RangeError, `null` is its `ToString` "null" and so the same, `undefined`
-// is NFC, and a symbol cannot be converted.
+// is NFC, and a symbol cannot be converted -- whether the form's type says
+// which it is or only its value does.
 
 const code = (s: string) =>
   Array.from(s)
@@ -72,6 +73,37 @@ export function refused(seed: number): string {
     out.push("ok " + "foo".normalize(symbol));
   } catch (e) {
     out.push(e instanceof TypeError ? "TypeError" : "other");
+  }
+  return out.join(";");
+}
+
+// A form whose type is not known here is decided by what it holds:
+// `undefined` is NFC, a symbol is a TypeError, and anything else converts as
+// `String` does -- an array by its elements, a number by its digits.
+function anyForm(form: any): string {
+  return code(MIXED.normalize(form));
+}
+
+export function erased(seed: number): string {
+  const late = (seed | 0) > 1000;
+  const forms: any[] = [
+    undefined,
+    "NFD",
+    late ? "NFC" : "NFKC",
+    ["NFKD"],
+    late ? "NFC" : 42,
+    null,
+    Symbol("form"),
+  ];
+  const out: string[] = [];
+  for (const form of forms) {
+    try {
+      out.push("ok " + anyForm(form));
+    } catch (e) {
+      const kind =
+        e instanceof RangeError ? "RangeError " : e instanceof TypeError ? "TypeError " : "other ";
+      out.push(kind + (e as Error).message);
+    }
   }
   return out.join(";");
 }

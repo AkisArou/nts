@@ -6,7 +6,8 @@
  * digests from `nts_unicode::normalization::normalize` and compares the
  * printed lines. NormalizationTest.txt's strings, with the reference's
  * answers, arrive in `cases.bin` and are compared exactly. Every call must
- * leave the live count where it was once its result is released. */
+ * leave the live count where it was once its result is released, and a
+ * result equal to its input must be the input itself, not a fresh copy. */
 #include "nts_unicode.h"
 #include <assert.h>
 #include <stdio.h>
@@ -64,6 +65,20 @@ static uint16_t unit_at(const NtsString *s, uint32_t i) {
 }
 
 static uint32_t digests[4];
+/* Results equal to their input that were nevertheless a fresh string. */
+static uint32_t copies;
+
+static int equal(const NtsString *a, const NtsString *b) {
+  if (a->length != b->length) {
+    return 0;
+  }
+  for (uint32_t i = 0; i < a->length; i++) {
+    if (unit_at(a, i) != unit_at(b, i)) {
+      return 0;
+    }
+  }
+  return 1;
+}
 
 static void fold(uint32_t *h, const NtsString *s) {
   for (uint32_t i = 0; i < s->length; i++) {
@@ -78,6 +93,9 @@ static void run(const uint16_t *units, uint32_t length, int wide) {
     const size_t before = nts_live_count();
     NtsString *result = normalize(source, form);
     fold(&digests[form], result);
+    if (result != source && equal(result, source)) {
+      copies++;
+    }
     nts_release(result);
     assert(nts_live_count() == before);
   }
@@ -130,7 +148,8 @@ static void generated(void) {
 }
 
 /* cases.bin: records of u32 count, units, then per form u32 count, units,
- * little-endian (`agreement::cases`), which is every host this probe runs on. */
+ * little-endian (`agreement::cases`), which is every host this probe runs on.
+ */
 static uint32_t read32(FILE *in) {
   uint32_t v;
   if (fread(&v, sizeof v, 1, in) != 1) {
@@ -167,6 +186,8 @@ static void cases(const char *path) {
       }
       if (!same) {
         printf("case %u form %d disagrees\n", count, form);
+      } else if (result != source && equal(result, source)) {
+        printf("case %u form %d copies an unchanged input\n", count, form);
       }
       nts_release(result);
     }
@@ -187,6 +208,9 @@ int main(int argc, char **argv) {
   nts_release(name);
   cases(argv[1]);
   generated();
+  if (copies != 0) {
+    printf("copies %u\n", copies);
+  }
   assert(nts_live_count() == 0);
   return 0;
 }
