@@ -9,7 +9,7 @@ fn the_real_compiler_catalogue_keeps_its_partial_claims() {
         include_str!("../../compiler/core/providers/manifest.json"),
     )
     .unwrap();
-    assert_eq!(manifest.provides.len(), 47);
+    assert_eq!(manifest.provides.len(), 48);
     let date = &manifest.provides[&FeatureId::parse("es:Date").unwrap()];
     assert_eq!(date.kind, ProviderKind::Compiler);
     assert!(date.uses.as_ref().unwrap().contains(&Use::Construct));

@@ -1,9 +1,85 @@
 //! Read source, node, and binding facts from the semantic snapshot.
 
+use nts_semantic_schema::{VariableKind, walk};
+
 use super::{
     FuncBuilder, Location, Nameless, NodeData, NodeId, NodeKind, Origin, SemanticSnapshot,
     SymbolFlags, SymbolId, TypeId, feature_of, syntax,
 };
+
+/// Every enclosing piece of this binding's declaration grammar. Nested
+/// patterns have no fixed depth. Stop at the first owning construct so a
+/// parameter or body local cannot inherit an outer loop's binding kind.
+pub(super) fn binding_parents(
+    snapshot: &SemanticSnapshot,
+    declaration: NodeId,
+) -> impl Iterator<Item = NodeId> + '_ {
+    let node = |id: NodeId| snapshot.nodes.get(id.0 as usize);
+    let mut seen = rustc_hash::FxHashSet::default();
+    std::iter::successors(
+        node(declaration).and_then(|node| node.parent),
+        move |&parent| {
+            let parent = node(parent)?;
+            match parent.kind {
+                NodeKind::List
+                | NodeKind::Syntax(
+                    syntax::BINDING_ELEMENT
+                    | syntax::OBJECT_BINDING_PATTERN
+                    | syntax::ARRAY_BINDING_PATTERN
+                    | syntax::VARIABLE_DECLARATION
+                    | syntax::VARIABLE_DECLARATION_LIST,
+                ) => parent.parent,
+                NodeKind::Syntax(_) => None,
+            }
+        },
+    )
+    .take_while(move |parent| seen.insert(*parent))
+}
+
+/// Whether a binding resolves to storage that cannot be reassigned.
+pub(super) fn binding_is_immutable(snapshot: &SemanticSnapshot, symbol: SymbolId) -> bool {
+    let Some(binding) = snapshot.symbols.get(symbol.0 as usize) else {
+        return false;
+    };
+    if binding.declarations.is_empty() {
+        return false;
+    }
+    if binding.aliased.is_some()
+        && !binding.declarations.iter().all(|&declaration| {
+            matches!(
+                walk::kind_of(snapshot, declaration),
+                Some(syntax::IMPORT_SPECIFIER | syntax::EXPORT_SPECIFIER)
+            )
+        })
+    {
+        return false;
+    }
+    let terminal = walk::denoted(snapshot, symbol);
+    snapshot
+        .symbols
+        .get(terminal.0 as usize)
+        .is_some_and(|binding| {
+            binding.aliased.is_none()
+                && !binding.declarations.is_empty()
+                && binding.declarations.iter().all(|&declaration| {
+                    match walk::kind_of(snapshot, declaration) {
+                        Some(syntax::ENUM_MEMBER) => true,
+                        Some(syntax::VARIABLE_DECLARATION | syntax::BINDING_ELEMENT) => {
+                            binding_parents(snapshot, declaration)
+                                .find(|&owner| {
+                                    walk::kind_of(snapshot, owner)
+                                        == Some(syntax::VARIABLE_DECLARATION_LIST)
+                                })
+                                .is_some_and(|owner| {
+                                    VariableKind::from_flags(snapshot.nodes[owner.0 as usize].flags)
+                                        == VariableKind::Const
+                                })
+                        }
+                        _ => false,
+                    }
+                })
+        })
+}
 
 /// Whether a node in an arrow's subtree reads a *name* at all.
 ///
@@ -11,7 +87,21 @@ use super::{
 /// `{ x: 1 }`. Both have symbols, and both are declared outside the arrow, so
 /// without this they would look like captures.
 pub(super) fn reads_a_name(probe: &FuncBuilder, read: NodeId) -> bool {
-    probe.kind_of(read) == Some(syntax::IDENTIFIER) && !probe.names_a_member(read)
+    probe.kind_of(read) == Some(syntax::IDENTIFIER) && !names_a_member(probe.snapshot, read)
+}
+
+/// Whether an identifier names a member rather than a binding.
+///
+/// The names in `p.x` and `{ x: 1 }` have symbols, but evaluate no binding.
+/// A shorthand `{ x }` does read the binding, and a computed key does too.
+pub(super) fn names_a_member(snapshot: &SemanticSnapshot, id: NodeId) -> bool {
+    let Some(parent) = snapshot.nodes[id.0 as usize].parent else {
+        return false;
+    };
+    matches!(
+        walk::kind_of(snapshot, parent),
+        Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::PROPERTY_ASSIGNMENT)
+    ) && walk::child(snapshot, parent, "name") == Some(id)
 }
 
 /// Whether a name is a **type parameter** and so never a value to capture.
@@ -299,59 +389,11 @@ impl<'a> FuncBuilder<'a> {
         Some(at)
     }
 
-    /// Every enclosing piece of this binding's declaration grammar. Nested
-    /// patterns have no fixed depth. Stop at the first owning construct so a
-    /// parameter or body local cannot inherit an outer loop's binding kind.
-    pub(super) fn binding_parents(&self, declaration: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-        let mut seen = rustc_hash::FxHashSet::default();
-        std::iter::successors(self.node(declaration).parent, |parent| {
-            let node = self.node(*parent);
-            if node.kind == NodeKind::List
-                || matches!(
-                    self.kind_of(*parent),
-                    Some(
-                        syntax::BINDING_ELEMENT
-                            | syntax::OBJECT_BINDING_PATTERN
-                            | syntax::ARRAY_BINDING_PATTERN
-                            | syntax::VARIABLE_DECLARATION
-                            | syntax::VARIABLE_DECLARATION_LIST
-                    )
-                )
-            {
-                node.parent
-            } else {
-                None
-            }
-        })
-        .take_while(move |parent| seen.insert(*parent))
-    }
-
     /// Every node at or below `id`, in source order.
     pub(super) fn subtree(&self, id: NodeId, into: &mut Vec<NodeId>) {
         into.push(id);
         for child in self.children(id) {
             self.subtree(child, into);
-        }
-    }
-
-    /// Whether an identifier names a member rather than a binding.
-    ///
-    /// `p.x` and `{ x: 1 }` both put a symbol on `x`, and that symbol is
-    /// declared wherever the type is -- outside whatever is being scanned. So a
-    /// scan for free variables has to know the difference, and the difference
-    /// is entirely positional.
-    pub(super) fn names_a_member(&self, id: NodeId) -> bool {
-        let Some(parent) = self.node(id).parent else {
-            return false;
-        };
-        match self.kind_of(parent) {
-            // `a.b` — the second child is the member. The first is an ordinary
-            // read of `a`, which may well be a capture.
-            Some(syntax::PROPERTY_ACCESS_EXPRESSION) => self.children(parent).first() != Some(&id),
-            // `{ x: v }` — the first child is the key. `{ x }` is both at once,
-            // so it is not a member: it reads `x`.
-            Some(syntax::PROPERTY_ASSIGNMENT) => self.children(parent).first() == Some(&id),
-            _ => false,
         }
     }
 

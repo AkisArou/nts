@@ -88,6 +88,16 @@ fn witness(row: &CompilerProvider, member: &str) -> String {
             }
             "BigInt" => return method("(12n)", member, ""),
             "Date" => return method("new Date(0)", member, ""),
+            "Function" => {
+                let operation = match member {
+                    "apply" => "f.apply(undefined, [1])",
+                    "bind" => "f.bind(undefined, 1)()",
+                    "call" => "f.call(undefined, 1)",
+                    "name" => "f.name",
+                    _ => panic!("missing function witness: {member}"),
+                };
+                return format!("const f = (n: number) => n + 1; return {operation};");
+            }
             "ArrayBuffer" => {
                 let init = "const a = new ArrayBuffer(8, { maxByteLength: 16 });";
                 return match member {

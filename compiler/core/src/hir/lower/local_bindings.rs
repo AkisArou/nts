@@ -1,5 +1,6 @@
 //! Lower local declarations and identifier reads, including evolved types and declaration/initializer facts.
 
+use super::snapshot_queries::binding_parents;
 use super::{
     Diagnostic, FuncBuilder, HirType, Layout, ManagedType, NodeId, OpKind, PatternScope, Place,
     SemanticSnapshot, Settled, SymbolFlags, ValueId, closure_type, in_a_slot,
@@ -576,7 +577,7 @@ impl FuncBuilder<'_> {
         &self,
         declaration: NodeId,
     ) -> Option<nts_semantic_schema::VariableKind> {
-        self.binding_parents(declaration).find_map(|parent| {
+        binding_parents(self.snapshot, declaration).find_map(|parent| {
             (self.kind_of(parent) == Some(syntax::VARIABLE_DECLARATION_LIST))
                 .then(|| nts_semantic_schema::VariableKind::from_flags(self.node(parent).flags))
         })

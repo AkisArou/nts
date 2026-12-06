@@ -16,6 +16,7 @@ use self::assignments::{compound_operator, logical_assignment};
 use self::body_entries::lower_object_literal_members;
 use self::bound_functions::bound_functions;
 use self::branch_values::Connective;
+pub(crate) use self::branch_values::{checked_boolean, decided_boolean, hoists_out_of};
 pub(crate) use self::call_expression::function_typed;
 use self::call_site::CallSite;
 pub(crate) use self::call_site::imports_dynamically;
@@ -190,6 +191,7 @@ use self::snapshot_queries::{
     probe_kind, provided, reads_a_name, walk,
 };
 use self::statement_branches::Branch;
+pub(crate) use self::statement_branches::assigns;
 use self::static_builtins::{Builtin, PrimitiveBuiltin, named_constant, primitive_builtin};
 use self::structural_copies::{
     CallContext, Retyped, Structural, calls_in_a_default, calls_in_the_body_of, member_symbols,

@@ -10,6 +10,7 @@ android	android	jvm	es:Error	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:EvalError	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:Float32Array	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:Float64Array	@nts/compiler	compiler	preference 0	-	experimental
+android	android	jvm	es:Function	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -60,6 +61,7 @@ chromium	linux	c	es:Error	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:EvalError	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Float32Array	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Float64Array	@nts/compiler	compiler	preference 1	-	experimental
+chromium	linux	c	es:Function	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Infinity	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Int16Array	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Int32Array	@nts/compiler	compiler	preference 1	-	experimental
@@ -109,6 +111,7 @@ chromium	linux	llvm	es:Error	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:EvalError	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:Float32Array	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:Float64Array	@nts/compiler	compiler	preference 1	-	experimental
+chromium	linux	llvm	es:Function	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:Infinity	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:Int16Array	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:Int32Array	@nts/compiler	compiler	preference 1	-	experimental
@@ -159,6 +162,7 @@ gtk	linux	c	es:Error	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:EvalError	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Float32Array	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Float64Array	@nts/compiler	compiler	preference 0	-	experimental
+gtk	linux	c	es:Function	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -208,6 +212,7 @@ gtk	linux	llvm	es:Error	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:EvalError	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Float32Array	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Float64Array	@nts/compiler	compiler	preference 0	-	experimental
+gtk	linux	llvm	es:Function	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -257,6 +262,7 @@ jvm	jvm	jvm	es:Error	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:EvalError	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Float32Array	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Float64Array	@nts/compiler	compiler	preference 0	-	experimental
+jvm	jvm	jvm	es:Function	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -307,6 +313,7 @@ macos	macos	c	es:Error	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:EvalError	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Float32Array	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Float64Array	@nts/compiler	compiler	preference 0	-	experimental
+macos	macos	c	es:Function	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -356,6 +363,7 @@ macos	macos	llvm	es:Error	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:EvalError	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Float32Array	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Float64Array	@nts/compiler	compiler	preference 0	-	experimental
+macos	macos	llvm	es:Function	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -405,6 +413,7 @@ native	linux	c	es:Error	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:EvalError	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Float32Array	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Float64Array	@nts/compiler	compiler	preference 0	-	experimental
+native	linux	c	es:Function	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -454,6 +463,7 @@ native	linux	llvm	es:Error	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:EvalError	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Float32Array	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Float64Array	@nts/compiler	compiler	preference 0	-	experimental
+native	linux	llvm	es:Function	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -503,6 +513,7 @@ node-addon	linux	c	es:Error	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:EvalError	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:Float32Array	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:Float64Array	@nts/compiler	compiler	preference 0	-	experimental
+node-addon	linux	c	es:Function	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -552,6 +563,7 @@ node-addon	linux	llvm	es:Error	@nts/compiler	compiler	preference 0	-	experimenta
 node-addon	linux	llvm	es:EvalError	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:Float32Array	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:Float64Array	@nts/compiler	compiler	preference 0	-	experimental
+node-addon	linux	llvm	es:Function	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -605,6 +617,7 @@ windows	windows	c	es:Error	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:EvalError	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Float32Array	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Float64Array	@nts/compiler	compiler	preference 0	-	experimental
+windows	windows	c	es:Function	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -654,6 +667,7 @@ windows	windows	llvm	es:Error	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:EvalError	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:Float32Array	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:Float64Array	@nts/compiler	compiler	preference 0	-	experimental
+windows	windows	llvm	es:Function	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental

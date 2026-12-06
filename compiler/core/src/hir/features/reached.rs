@@ -12,6 +12,7 @@ use nts_semantic_schema::{
 };
 
 use super::{FeatureBindings, GlobalMeaning, Use};
+use crate::hir::lower::{assigns, checked_boolean, decided_boolean, function_typed, hoists_out_of};
 
 /// One canonical library global, independent of aliases and value/type uses.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -65,8 +66,8 @@ impl ReachedFeature {
     ///   static member; one reached on a value the feature types,
     ///   `d.getTime`, an instance member. A method read but not called,
     ///   `const f = Math.floor`, is also an extracted member: a named method
-    ///   is not an extractable value. A data member's read, `Math.PI`, is its
-    ///   ordinary use;
+    ///   is not an extractable value. A data member read, `Math.PI`, and a
+    ///   write, `Math.floor = f`, demand the member alone;
     /// - the value wrappers lowering sees through -- parentheses, `as`, `!`,
     ///   `satisfies`, `<T>` ([`walk::through_value_wrappers`]) -- change none
     ///   of these: `(Math as Math).floor(n)` is `Math.floor(n)`;
@@ -249,19 +250,46 @@ fn holds_a_primitive(snapshot: &SemanticSnapshot, node: NodeId) -> bool {
         })
 }
 
-/// Whether the member read at `access` is a method taken as a value: typed as
-/// a function, as lowering asks, and neither called nor constructed.
+/// Whether `access` reads a function-typed member as a value.
 fn taken(snapshot: &SemanticSnapshot, access: NodeId) -> bool {
-    crate::hir::lower::function_typed(snapshot, access) && !called(snapshot, access)
+    if !function_typed(snapshot, access) {
+        return false;
+    }
+    let (site, parent) = outside_value_wrappers(snapshot, access);
+    match walk::kind_of(snapshot, parent) {
+        Some(syntax::CALL_EXPRESSION | syntax::NEW_EXPRESSION) => {
+            walk::child(snapshot, parent, "expression") != Some(site)
+        }
+        _ => !is_write_target(snapshot, site, parent),
+    }
 }
 
-/// Whether `node` is called or constructed, rather than read as a value.
-fn called(snapshot: &SemanticSnapshot, node: NodeId) -> bool {
-    let (site, parent) = outside_value_wrappers(snapshot, node);
-    matches!(
-        walk::kind_of(snapshot, parent),
-        Some(syntax::CALL_EXPRESSION | syntax::NEW_EXPRESSION)
-    ) && walk::children(snapshot, parent).first() == Some(&site)
+/// Follow destinations through a possible destructuring pattern to its
+/// assignment or iteration head. Property keys, defaults, and iteration
+/// sources still evaluate their values.
+fn is_write_target(snapshot: &SemanticSnapshot, mut site: NodeId, mut parent: NodeId) -> bool {
+    for _ in 0..snapshot.nodes.len() {
+        if site == parent {
+            break;
+        }
+        match walk::kind_of(snapshot, parent) {
+            Some(syntax::BINARY_EXPRESSION) => {
+                return binary_operator(snapshot, parent) == Some(syntax::EQUALS_TOKEN)
+                    && walk::child(snapshot, parent, "left") == Some(site);
+            }
+            Some(syntax::FOR_IN_STATEMENT | syntax::FOR_OF_STATEMENT) => {
+                return walk::child(snapshot, parent, "initializer") == Some(site);
+            }
+            Some(syntax::ARRAY_LITERAL_EXPRESSION | syntax::OBJECT_LITERAL_EXPRESSION) => {}
+            Some(syntax::PROPERTY_ASSIGNMENT)
+                if walk::child(snapshot, parent, "initializer") == Some(site) => {}
+            Some(syntax::SPREAD_ELEMENT | syntax::SPREAD_ASSIGNMENT)
+                if walk::child(snapshot, parent, "expression") == Some(site) => {}
+            _ => return false,
+        }
+        (site, parent) = outside_value_wrappers(snapshot, parent);
+    }
+    false
 }
 
 /// The value inside `node`'s wrappers ([`walk::through_value_wrappers`]).
@@ -546,8 +574,9 @@ pub fn reached_features(
     let demanded = ordered(reached.node_demands);
     facts.work.owner_hops = facts.attribution.work().owner_hops;
     facts.work.alias_hops = facts.attribution.work().alias_hops;
-    let mut guards: Vec<_> = facts
-        .guards
+    let mut guards = facts.profile_guards;
+    guards.extend(facts.guards);
+    let mut guards: Vec<_> = guards
         .into_iter()
         .filter_map(|(node, value)| value.map(|value| (node, value)))
         .collect();
@@ -719,6 +748,8 @@ struct Facts<'a, A> {
     available: A,
     availability: HashMap<FeatureId, Option<bool>>,
     guards: HashMap<NodeId, Option<bool>>,
+    profile_guards: HashMap<NodeId, Option<bool>>,
+    jump_tests: HashMap<NodeId, bool>,
     completions: HashMap<NodeId, u8>,
     indexed_lists: std::collections::HashSet<NodeId>,
     live_statements: std::collections::HashSet<NodeId>,
@@ -742,6 +773,8 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
             available,
             availability: HashMap::new(),
             guards: HashMap::new(),
+            profile_guards: HashMap::new(),
+            jump_tests: HashMap::new(),
             completions: HashMap::new(),
             indexed_lists: std::collections::HashSet::new(),
             live_statements: std::collections::HashSet::new(),
@@ -860,18 +893,24 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
             } else {
                 "expression"
             };
-            if let Some(condition) = walk::child(snapshot, from, slot)
-                && self.guard(condition)? == Some(false)
-                && ["statement", "incrementor"]
-                    .iter()
-                    .any(|slot| walk::child(snapshot, from, slot) == Some(to))
+            if ["statement", "incrementor"]
+                .iter()
+                .any(|slot| walk::child(snapshot, from, slot) == Some(to))
+                && let Some(condition) = walk::child(snapshot, from, slot)
+                && self.profile_guard(condition)? == Some(false)
             {
                 return Ok(false);
             }
         }
-        let (condition, yes, no) = match kind {
-            Some(syntax::IF_STATEMENT) => ("expression", "thenStatement", "elseStatement"),
-            Some(syntax::CONDITIONAL_EXPRESSION) => ("condition", "whenTrue", "whenFalse"),
+        let (answer, yes, no) = match kind {
+            Some(syntax::IF_STATEMENT) => (self.if_guard(from)?, "thenStatement", "elseStatement"),
+            Some(syntax::CONDITIONAL_EXPRESSION) => {
+                let answer = match walk::child(snapshot, from, "condition") {
+                    Some(condition) => self.guard(condition)?,
+                    None => None,
+                };
+                (answer, "whenTrue", "whenFalse")
+            }
             Some(syntax::BINARY_EXPRESSION)
                 if matches!(
                     binary_operator(snapshot, from),
@@ -880,25 +919,90 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
             {
                 if walk::child(snapshot, from, "right") == Some(to)
                     && let Some(left) = walk::child(snapshot, from, "left")
-                    && self.guard(left)?.is_some_and(|answer| {
-                        answer
-                            != (binary_operator(snapshot, from)
-                                == Some(syntax::AMPERSAND_AMPERSAND_TOKEN))
-                    })
                 {
-                    return Ok(false);
+                    let short = binary_operator(snapshot, from) == Some(syntax::BAR_BAR_TOKEN);
+                    if self.guard(left)? == Some(short)
+                        && (!self.in_jump_test(from)? || self.profile_guard(left)? == Some(short))
+                    {
+                        return Ok(false);
+                    }
                 }
                 return Ok(true);
             }
             _ => return Ok(true),
         };
-        if let Some(condition) = walk::child(snapshot, from, condition)
-            && let Some(answer) = self.guard(condition)?
+        if let Some(answer) = answer
             && walk::child(snapshot, from, if answer { no } else { yes }) == Some(to)
         {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    fn if_guard(&mut self, statement: NodeId) -> Result<Option<bool>, SnapshotError> {
+        let Some(condition) = walk::child(self.snapshot, statement, "expression") else {
+            return Ok(None);
+        };
+        let Some(answer) = self.guard(condition)? else {
+            return Ok(None);
+        };
+        let dead = if answer {
+            "elseStatement"
+        } else {
+            "thenStatement"
+        };
+        Ok((!walk::child(self.snapshot, statement, dead)
+            .is_some_and(|arm| hoists_out_of(self.snapshot, arm)))
+        .then_some(answer))
+    }
+
+    /// An undecided statement test can lower its connectives as jumps.
+    /// Lowering visits both sides of those connectives when it builds the
+    /// jumps, even if a nested left operand settles the runtime value.
+    fn in_jump_test(&mut self, mut node: NodeId) -> Result<bool, SnapshotError> {
+        let snapshot = self.snapshot;
+        let mut path = Vec::new();
+        // The syntax contexts already checked parents for cycles. Cache the
+        // path so several connectives can share the enclosing test's answer.
+        let answer = loop {
+            if let Some(&answer) = self.jump_tests.get(&node) {
+                break answer;
+            }
+            path.push(node);
+            let Some(parent) = walk::parent(snapshot, node) else {
+                break false;
+            };
+            match walk::kind_of(snapshot, parent) {
+                Some(syntax::IF_STATEMENT) => {
+                    break walk::child(snapshot, parent, "expression") == Some(node)
+                        && self.if_guard(parent)?.is_none()
+                        && !assigns(snapshot, node);
+                }
+                Some(syntax::WHILE_STATEMENT) => {
+                    break walk::child(snapshot, parent, "expression") == Some(node)
+                        && !assigns(snapshot, node);
+                }
+                Some(syntax::FOR_STATEMENT) => {
+                    break walk::child(snapshot, parent, "condition") == Some(node)
+                        && !assigns(snapshot, node);
+                }
+                Some(syntax::PARENTHESIZED_EXPRESSION) => {}
+                Some(syntax::PREFIX_UNARY_EXPRESSION)
+                    if small(snapshot.nodes[parent.0 as usize].data)
+                        & syntax::prefix_operator::MASK
+                        == syntax::prefix_operator::EXCLAMATION => {}
+                Some(syntax::BINARY_EXPRESSION)
+                    if matches!(
+                        binary_operator(snapshot, parent),
+                        Some(syntax::AMPERSAND_AMPERSAND_TOKEN | syntax::BAR_BAR_TOKEN)
+                    ) => {}
+                _ => break false,
+            }
+            node = parent;
+        };
+        self.jump_tests
+            .extend(path.into_iter().map(|node| (node, answer)));
+        Ok(answer)
     }
 
     fn index_statements(&mut self, list: NodeId) -> Result<(), SnapshotError> {
@@ -971,10 +1075,7 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
             Some(syntax::IF_STATEMENT) => {
                 let yes = flow("thenStatement");
                 let no = flow("elseStatement");
-                let answer = match walk::child(snapshot, node, "expression") {
-                    Some(condition) => self.guard(condition)?,
-                    None => None,
-                };
+                let answer = self.if_guard(node)?;
                 Ok(match answer {
                     Some(true) => yes,
                     Some(false) => no,
@@ -989,7 +1090,16 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
                     "expression"
                 };
                 let condition = match walk::child(snapshot, node, slot) {
-                    Some(condition) => self.guard(condition)?,
+                    Some(condition)
+                        if walk::kind_of(snapshot, node) != Some(syntax::DO_STATEMENT)
+                            && walk::kind_of(snapshot, self.normalized[condition.0 as usize])
+                                == Some(syntax::TRUE_KEYWORD) =>
+                    {
+                        Some(true)
+                    }
+                    // Loop lowering visits the body even when the checker
+                    // knows the condition. Keep its exit possible as well.
+                    Some(condition) => self.profile_guard(condition)?,
                     None => Some(true),
                 };
                 if condition == Some(false)
@@ -1105,15 +1215,28 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
     }
 
     fn guard(&mut self, root: NodeId) -> Result<Option<bool>, SnapshotError> {
+        if let Some(&answer) = self.guards.get(&root) {
+            return Ok(answer);
+        }
+        let answer = match checked_guard(self.snapshot, root) {
+            Some(answer) => Some(answer),
+            None => self.profile_guard(root)?,
+        };
+        self.guards.insert(root, answer);
+        Ok(answer)
+    }
+
+    /// Decisions that depend on the target's answer to an availability probe.
+    fn profile_guard(&mut self, root: NodeId) -> Result<Option<bool>, SnapshotError> {
         let mut pending = vec![(root, false)];
         let mut active = std::collections::HashSet::new();
         while let Some((node, finish)) = pending.pop() {
-            if self.guards.contains_key(&node) {
+            if self.profile_guards.contains_key(&node) {
                 continue;
             }
             if finish {
-                let answer = self.guard_answer(node)?;
-                self.guards.insert(node, answer);
+                let answer = self.profile_guard_answer(node)?;
+                self.profile_guards.insert(node, answer);
                 active.remove(&node);
             } else {
                 if !active.insert(node) {
@@ -1128,25 +1251,23 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
                 );
             }
         }
-        Ok(self.guards[&root])
+        Ok(self.profile_guards[&root])
     }
 
-    fn guard_answer(&mut self, node: NodeId) -> Result<Option<bool>, SnapshotError> {
+    fn profile_guard_answer(&mut self, node: NodeId) -> Result<Option<bool>, SnapshotError> {
         let snapshot = self.snapshot;
         let value = |slot| {
             walk::child(snapshot, node, slot)
-                .and_then(|child| self.guards.get(&child).copied().flatten())
+                .and_then(|child| self.profile_guards.get(&child).copied().flatten())
         };
         let operator = binary_operator(snapshot, node);
-        match walk::kind_of(snapshot, node) {
-            Some(syntax::TRUE_KEYWORD) => Ok(Some(true)),
-            Some(syntax::FALSE_KEYWORD) => Ok(Some(false)),
-            Some(syntax::PARENTHESIZED_EXPRESSION) => Ok(value("expression")),
+        let composed = match walk::kind_of(snapshot, node) {
+            Some(syntax::PARENTHESIZED_EXPRESSION) => value("expression"),
             Some(syntax::PREFIX_UNARY_EXPRESSION)
                 if small(snapshot.nodes[node.0 as usize].data)
                     == syntax::prefix_operator::EXCLAMATION =>
             {
-                Ok(value("operand").map(|value| !value))
+                value("operand").map(|value| !value)
             }
             Some(syntax::BINARY_EXPRESSION)
                 if matches!(
@@ -1154,18 +1275,16 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
                     Some(syntax::AMPERSAND_AMPERSAND_TOKEN | syntax::BAR_BAR_TOKEN)
                 ) =>
             {
-                let (left, right) = (value("left"), value("right"));
-                Ok(if operator == Some(syntax::AMPERSAND_AMPERSAND_TOKEN) {
-                    if left == Some(false) || right == Some(false) {
-                        Some(false)
+                let mut uses_profile = false;
+                let answer = decided_boolean(snapshot, node, |leaf| {
+                    if let Some(answer) = self.profile_guards.get(&leaf).copied().flatten() {
+                        uses_profile = true;
+                        Some(answer)
                     } else {
-                        left.and(right)
+                        checked_boolean(snapshot, leaf)
                     }
-                } else if left == Some(true) || right == Some(true) {
-                    Some(true)
-                } else {
-                    left.and(right)
-                })
+                });
+                answer.filter(|_| uses_profile)
             }
             Some(syntax::BINARY_EXPRESSION) if matches!(operator, Some(34..=37)) => {
                 let Some(left) = walk::child(snapshot, node, "left") else {
@@ -1193,14 +1312,17 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
                         ));
                     }
                 }
-                Ok(None)
+                None
             }
-            Some(syntax::BINARY_EXPRESSION) => {
-                Ok(self.probe(node)?.and_then(|probe| probe.available))
-            }
-            _ => Ok(None),
-        }
+            Some(syntax::BINARY_EXPRESSION) => self.probe(node)?.and_then(|probe| probe.available),
+            _ => None,
+        };
+        Ok(composed)
     }
+}
+
+fn checked_guard(snapshot: &SemanticSnapshot, node: NodeId) -> Option<bool> {
+    decided_boolean(snapshot, node, |leaf| checked_boolean(snapshot, leaf))
 }
 
 fn binary_operator(snapshot: &SemanticSnapshot, node: NodeId) -> Option<u16> {
