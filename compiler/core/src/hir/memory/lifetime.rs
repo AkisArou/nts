@@ -2,10 +2,10 @@
 //! which each root reaches each object. A bound moves toward an ancestor or
 //! outside; selective contexts bound the height. Proofs form a shared DAG.
 //!
-//! A weak alias class has one lifetime. Its representative starts at the join
-//! of every member's allocation scope, every edge into any member reaches the
-//! representative, and each member publishes the representative's bound.
-//! Widening costs precision, never the lifetime proof.
+//! A weak alias class in the memory report shares an allocation scope.
+//! Every holding edge into any member reaches the representative, and each
+//! member publishes its bound. A value may name classes from several scopes;
+//! their allocation scopes do not impose lifetime requirements on each other.
 //!
 //! The runtime's own roots are not a bound: what the cycle collector may walk
 //! is decided once homes are known (`roots`), and only obligates.

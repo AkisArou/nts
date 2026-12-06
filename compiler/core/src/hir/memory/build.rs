@@ -2815,6 +2815,9 @@ fn solved(program: &Program, limits: Limits, purpose: Purpose) -> Builder<'_> {
 fn solve(mut build: Builder<'_>, purpose: Purpose) -> Builder<'_> {
     let program = build.program;
     build.purpose = purpose;
+    if purpose == Purpose::MemoryReport {
+        build.graph.preserve_lifetime_scopes();
+    }
     if purpose == Purpose::ArrayLayout {
         build.outcome_index = None;
         // A summary gives callers the relevant heap effects, but emission
@@ -6257,15 +6260,14 @@ impl<'p> Builder<'p> {
     }
 
     /// The values each caller reads out of each call's result, by caller and
-    /// call context, and the calls a weak class holds part of the result of.
-    /// A charge that fails stops the scan; the failure is the graph's.
+    /// call context. A charge that fails stops the scan; the failure is the
+    /// graph's.
     ///
     /// A source's callers are walked through the lattice's own hierarchy
     /// (`chains`, from `merged_chains`), so a merged context's objects are
     /// read out of the call whose interval its stores can reach.
-    fn frontier_reads(&mut self, chains: &[Option<Vec<usize>>]) -> (Reads, BTreeSet<usize>) {
+    fn frontier_reads(&mut self, chains: &[Option<Vec<usize>>]) -> Reads {
         let mut reads = Reads::new();
-        let mut widened = BTreeSet::new();
         'index: for (parent, context) in self.contexts.iter().enumerate() {
             let function = &self.program.funcs[context.function];
             // A result handed along an edge lives on in the block parameter
@@ -6294,28 +6296,23 @@ impl<'p> Builder<'p> {
                         if self.contexts[owner].parent == Some(parent)
                             && !self.contexts[owner].fallback
                         {
-                            // A shared weak class supplies no caller-specific
-                            // last-use frontier. Its members remain Heap, and
-                            // no interval is proved for the call it came from.
-                            if self.graph.is_widened(object) {
-                                widened.insert(owner);
-                            } else {
-                                reads.entry((parent, owner)).or_default().insert(value);
-                            }
+                            // A weak class has one allocation context. Every
+                            // read of it counts for that context's arrival.
+                            reads.entry((parent, owner)).or_default().insert(value);
                         }
                     }
                 }
             }
         }
-        (reads, widened)
+        reads
     }
 
     /// Each call's frontier in its caller, and for each context whether the
     /// interval its result is held for is proved (`lifetime::Bound::Interval`):
     /// its label, or why not. An interval needs one non-merged call, a caller
-    /// that cannot suspend, every value read out of the result followed (no
-    /// weak class among them), proved hold ends, and no earlier arrival's
-    /// value still live when the call runs again.
+    /// that cannot suspend, every value read out of the result followed,
+    /// proved hold ends, and no earlier arrival's value still live when the
+    /// call runs again.
     fn frontiers(&mut self, chains: &[Option<Vec<usize>>]) -> (Vec<(usize, Frontier)>, Intervals) {
         let mut intervals: Intervals = self
             .contexts
@@ -6330,7 +6327,7 @@ impl<'p> Builder<'p> {
                 })
             })
             .collect();
-        let (reads, widened) = self.frontier_reads(chains);
+        let reads = self.frontier_reads(chains);
         let mut flows = BTreeMap::new();
         let mut frontiers = Vec::new();
         for ((parent, child), values) in reads {
@@ -6383,9 +6380,6 @@ impl<'p> Builder<'p> {
             intervals[child] = match (&ends, &*flow) {
                 _ if self.contexts[parent].effects.suspension => {
                     Err("its caller can suspend".to_owned())
-                }
-                _ if widened.contains(&child) => {
-                    Err("a weak alias class holds part of its result".to_owned())
                 }
                 (Err(why), _) | (_, Err(why)) => Err(why.clone()),
                 (Ok(_), Ok(flow)) => {
@@ -6836,6 +6830,7 @@ impl<'p> Builder<'p> {
                     })
                     .sum::<usize>(),
             )
+            .saturating_add(self.graph.report_alias_cost())
             .saturating_add(lifetimes.proofs.len())
             .saturating_add(self.contexts.len())
             .saturating_add(self.calls.len());
@@ -7217,7 +7212,6 @@ impl<'p> Builder<'p> {
             work_limit: self.graph.work_limit,
             edges: self.graph.edges,
             edge_limit: self.graph.edge_limit,
-            failure: self.graph.failure,
             stages: self.stages,
             state_changes: self
                 .graph
@@ -7225,11 +7219,8 @@ impl<'p> Builder<'p> {
                 .iter()
                 .map(|value| value.changes)
                 .collect(),
-            state_change_limit: self
-                .graph
-                .alias_limit
-                .max(1)
-                .saturating_add(1 + super::graph::SENTINELS),
+            state_change_limit: self.graph.state_change_limit(),
+            failure: self.graph.failure,
         }
     }
 }

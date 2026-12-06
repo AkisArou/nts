@@ -28,12 +28,21 @@ mod tests {
     use crate::hir::{contents::Tags, facts::Facts};
 
     fn allocated(graph: &mut Graph, label: &str) -> (Node, Object) {
+        allocated_in(graph, label, None, 0)
+    }
+
+    fn allocated_in(
+        graph: &mut Graph,
+        label: &str,
+        site: Option<usize>,
+        context: usize,
+    ) -> (Node, Object) {
         let node = graph.node();
         let object = graph.object(
             ObjectInfo {
                 label: label.to_owned(),
-                site: None,
-                context: 0,
+                site,
+                context,
                 instance: Instance::Recent,
                 open: false,
             },
@@ -289,6 +298,109 @@ mod tests {
     }
 
     #[test]
+    fn qualified_weak_aliases_keep_cross_activation_holds() {
+        use super::super::lifetime::{self, Bound, Context, Exposure, Step};
+
+        let contexts = [
+            Context {
+                parent: None,
+                ancestors: &[],
+                key: "caller",
+                fallback: false,
+                interval: Err("no caller"),
+            },
+            Context {
+                parent: Some(0),
+                ancestors: &[0],
+                key: "callee",
+                fallback: false,
+                interval: Err("its calls can repeat"),
+            },
+            Context {
+                parent: Some(0),
+                ancestors: &[0],
+                key: "closure:merged",
+                fallback: false,
+                interval: Err("its calls may reenter"),
+            },
+        ];
+        let published = Bound::Outside(Reason::Outside("module slot".to_owned()));
+        for (case, expected, stored) in [
+            ("borrowed", Bound::Frame(1), false),
+            ("published widened value", published.clone(), false),
+            ("held by caller", Bound::Frame(0), true),
+            ("captured by global", published.clone(), true),
+            ("returned by merged closure", Bound::Frame(0), false),
+        ] {
+            let origin = if case == "returned by merged closure" {
+                2
+            } else {
+                1
+            };
+            let mut graph = Graph::new(10_000, 1_000);
+            graph.preserve_lifetime_scopes();
+            graph.alias_limit = 1;
+            let mut allocation = |context, index| {
+                allocated_in(&mut graph, &format!("object-{index}"), Some(index), context)
+            };
+            let caller = allocation(0, 0);
+            let caller_peer = allocation(0, 1);
+            let child = allocation(origin, 2);
+            let child_peer = allocation(origin, 3);
+
+            // Real cross-activation stores still constrain the child after
+            // the owner's slot and its prior watches migrate into a class.
+            let slot = Slot::Field("captured".to_owned());
+            let loaded = graph.node();
+            graph.load(caller_peer.0, slot.clone(), loaded);
+            if stored {
+                graph.store(caller.0, slot, child.0);
+            }
+
+            // A shared consumer sees both activations, and each overflows.
+            let shared = graph.node();
+            for node in [caller.0, child.0, child_peer.0, caller_peer.0] {
+                graph.copy(node, shared);
+            }
+            graph.solve();
+            assert!(graph.is_widened(caller.1) && graph.is_widened(child.1));
+            assert_ne!(
+                graph.representative(caller.1),
+                graph.representative(child.1)
+            );
+            let roots = match case {
+                "published widened value" => {
+                    vec![(shared, Exposure::Outside("module slot".to_owned()))]
+                }
+                "captured by global" => {
+                    // The owning environment is published via a global.
+                    vec![(caller_peer.0, Exposure::Outside("module slot".to_owned()))]
+                }
+                "returned by merged closure" => vec![(child_peer.0, Exposure::Returned(2))],
+                _ => Vec::new(),
+            };
+            let result = lifetime::analyze(&mut graph, &contexts, &roots);
+            assert!(graph.failure.is_none(), "{case}: {:?}", graph.failure);
+            for object in [child.1, child_peer.1] {
+                assert_eq!(result.bounds[object], expected, "{case}");
+                if stored {
+                    assert!(
+                        matches!(result.steps[result.witnesses[object]], Step::Stored { .. }),
+                        "{case}"
+                    );
+                }
+            }
+            if stored {
+                assert_eq!(
+                    graph.values[loaded].objects,
+                    BTreeSet::from([graph.representative(child.1)]),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn numeric_cycles_widen_without_losing_their_tags() {
         for n in [16, 32, 64] {
             let mut graph = Graph::new(100_000, 10_000);
@@ -339,12 +451,59 @@ pub(super) struct ObjectInfo {
     pub open: bool,
 }
 
+/// Allocation activations have independent lifetime seeds. External storage
+/// has its own contract, even when it is first observed in that activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Scope {
+    Unqualified,
+    Allocation(usize),
+    External(usize),
+}
+
+#[derive(Debug, Clone)]
+enum Weak {
+    One(Scope, Object),
+    Many(BTreeMap<Scope, Object>),
+}
+
+impl Weak {
+    fn get(&self, scope: Scope) -> Option<Object> {
+        match self {
+            Self::One(only, object) => (*only == scope).then_some(*object),
+            Self::Many(classes) => classes.get(&scope).copied(),
+        }
+    }
+
+    /// Keep a handle to the class. Union-find resolves it after migrations.
+    fn remember(&mut self, scope: Scope, object: Object) -> Option<Object> {
+        if let Some(previous) = self.get(scope) {
+            return Some(previous);
+        }
+        match self {
+            Self::One(only, first) => {
+                *self = Self::Many(BTreeMap::from([(*only, *first), (scope, object)]));
+            }
+            Self::Many(classes) => {
+                classes.insert(scope, object);
+            }
+        }
+        None
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::One(..) => 1,
+            Self::Many(classes) => classes.len(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct Value {
     pub objects: BTreeSet<Object>,
     pub payload: Option<ValueFact>,
     pub changes: usize,
-    weak: Option<Object>,
+    weak: Option<Weak>,
     payload_changes: usize,
 }
 
@@ -399,6 +558,7 @@ pub(super) struct Graph {
     pub edge_limit: usize,
     pub failure: Option<Reason>,
     pub alias_limit: usize,
+    lifetime_scopes: bool,
 }
 
 impl Graph {
@@ -443,7 +603,48 @@ impl Graph {
             edge_limit,
             failure: None,
             alias_limit: 8,
+            lifetime_scopes: false,
         }
+    }
+
+    /// The memory report needs activation-qualified slots and escapes. The
+    /// array-layout consumer needs only the unqualified representation join.
+    pub(super) fn preserve_lifetime_scopes(&mut self) {
+        debug_assert_eq!(self.objects.len(), 1);
+        self.lifetime_scopes = true;
+    }
+
+    fn scope(&self, object: Object) -> Scope {
+        let info = &self.objects[object];
+        if !self.lifetime_scopes {
+            Scope::Unqualified
+        } else if info.site.is_some() {
+            Scope::Allocation(info.context)
+        } else {
+            Scope::External(info.context)
+        }
+    }
+
+    pub(super) fn state_change_limit(&self) -> usize {
+        let partitions = self
+            .values
+            .iter()
+            .filter_map(|value| value.weak.as_ref().map(Weak::len))
+            .max()
+            .unwrap_or(1);
+        self.alias_limit
+            .max(1)
+            .saturating_add(partitions + SENTINELS)
+    }
+
+    /// Charge the extra entries that do not fit the report's per-node
+    /// allowance. Insertion and traversal already charge each such entry.
+    pub(super) fn report_alias_cost(&self) -> usize {
+        let allowance = self.alias_limit.max(1).saturating_add(SENTINELS);
+        self.values
+            .iter()
+            .map(|value| value.objects.len().saturating_sub(allowance))
+            .sum()
     }
 
     pub(super) fn charge(&mut self) -> bool {
@@ -509,19 +710,26 @@ impl Graph {
             return;
         }
         let sentinel = self.sentinels[object];
-        if !sentinel && let Some(class) = self.values[value].weak {
+        let already_weak = self.values[value].weak.is_some();
+        if !sentinel
+            && let Some(weak) = &self.values[value].weak
+            && let Some(class) = weak.get(self.scope(object))
+        {
             self.unify(class, object);
             return;
         }
         if self.values[value].objects.contains(&object) {
             return;
         }
-        let precise = self.values[value]
-            .objects
-            .iter()
-            .filter(|other| !self.sentinels[**other])
-            .count();
-        let weak = !sentinel && (self.is_widened(object) || precise >= self.alias_limit.max(1));
+        let weak = !sentinel
+            && (already_weak
+                || self.is_widened(object)
+                || self.values[value]
+                    .objects
+                    .iter()
+                    .filter(|other| !self.sentinels[**other])
+                    .count()
+                    >= self.alias_limit.max(1));
         self.values[value].objects.insert(object);
         if self.opened[value] {
             self.pending.push_back(Event::Open(object));
@@ -532,37 +740,56 @@ impl Graph {
             self.make_weak(value, object);
             self.unify(object, object);
         } else {
-            self.changed(value);
+            self.changed(value, 1);
             self.users[object].insert(value);
             self.pending.push_back(Event::Object(value, object));
         }
     }
 
-    fn changed(&mut self, value: Node) {
-        self.values[value].changes += 1;
+    fn changed(&mut self, value: Node, count: usize) {
+        let state = &mut self.values[value];
+        state.changes += count;
+        let partitions = state.weak.as_ref().map_or(1, Weak::len);
         debug_assert!(
-            self.values[value].changes <= self.alias_limit.max(1).saturating_add(1 + SENTINELS),
+            state.changes
+                <= self
+                    .alias_limit
+                    .max(1)
+                    .saturating_add(partitions + SENTINELS),
             "points-to node {value} changed {} times at limit {}",
-            self.values[value].changes,
+            state.changes,
             self.alias_limit
         );
     }
 
-    /// Weak is terminal. A canonical-ID migration is bookkeeping in this same
-    /// state, charged separately by union migration; it never refills a precise
-    /// set. Class membership retains provenance, not another node-state axis.
+    /// A node widens once per activation partition. A canonical migration
+    /// changes the class handle's resolution without adding another partition
+    /// or scanning the node's other partitions.
     fn make_weak(&mut self, value: Node, class: Object) {
-        if let Some(previous) = self.values[value].weak {
-            self.unions.push((previous, class));
-        } else {
-            self.values[value].weak = Some(class);
-            self.changed(value);
+        let scope = self.scope(class);
+        if let Some(weak) = &mut self.values[value].weak {
+            if let Some(previous) = weak.remember(scope, class) {
+                if previous != class {
+                    self.unions.push((previous, class));
+                }
+            } else {
+                self.changed(value, 1);
+            }
+            return;
         }
+
+        let mut weak = Weak::One(scope, class);
         for &other in &self.values[value].objects {
-            if other != class && !self.sentinels[other] {
-                self.unions.push((class, other));
+            if other != class
+                && !self.sentinels[other]
+                && let Some(previous) = weak.remember(self.scope(other), other)
+            {
+                self.unions.push((previous, other));
             }
         }
+        let partitions = weak.len();
+        self.values[value].weak = Some(weak);
+        self.changed(value, partitions);
     }
 
     fn migrate_users(&mut self, from: Object, into: Object) -> bool {
@@ -628,9 +855,9 @@ impl Graph {
     /// Widen an oversized may-alias set, never SSA equality. Union by member
     /// count bounds migrations; existing/future fields and users share the
     /// same weak class. Member sites remain individually inventoried and lose
-    /// singleton permissions. Their lifetime is the class's: it joins every
-    /// member's allocation scope and every escape of any member
-    /// (`lifetime.rs`). No allocation origin is discarded.
+    /// singleton permissions. In the memory report graph the class shares an
+    /// allocation scope; copies and slot watches still carry every possible
+    /// partition across activations. No allocation origin is discarded.
     fn unify(&mut self, left: Object, right: Object) {
         self.unions.push((left, right));
         if self.merging {
@@ -650,6 +877,7 @@ impl Graph {
             if into == from || self.sentinels[into] || self.sentinels[from] || !self.charge() {
                 continue;
             }
+            debug_assert_eq!(self.scope(into), self.scope(from));
             if (self.members[into].len(), std::cmp::Reverse(into))
                 < (self.members[from].len(), std::cmp::Reverse(from))
             {

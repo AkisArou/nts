@@ -274,6 +274,89 @@ fn three_preparations_have_byte_identical_reports_and_hir() {
     }
 }
 
+/// Like number-strings, independent entries pass locals to a shared reader.
+/// Only the alias limit changes between the two runs.
+#[test]
+fn widening_a_shared_reader_preserves_independent_entry_frames() {
+    let source = "
+interface Item { value: number }
+function checksum(item: Item, rounds: number): number {
+  if (rounds > 0) return checksum(item, rounds - 1);
+  return item.value;
+}
+export function first(n: number): number {
+  return checksum({value: n}, n)
+       + checksum({value: n + 1}, n)
+       + checksum({value: n + 2}, n);
+}
+export function second(n: number): number {
+  return checksum({value: n}, n)
+       + checksum({value: n + 1}, n)
+       + checksum({value: n + 2}, n);
+}
+";
+    let snapshot = inline_snapshot("widened-shared-reader", source);
+    let program = hir::lower::lower(&snapshot).program;
+    for (aliases_per_value, widened) in [(16, false), (1, true)] {
+        let report = Analysis::with_limits(
+            &program,
+            Memory::NoGc,
+            Limits {
+                contexts_per_function: 1,
+                aliases_per_value,
+                ..Limits::default()
+            },
+        )
+        .into_report();
+        assert!(report.failure.is_none(), "{:?}", report.failure);
+        for function in ["first", "second"] {
+            let sites: Vec<_> = report
+                .sites
+                .iter()
+                .filter(|site| site.id.function == function)
+                .collect();
+            assert_eq!(sites.len(), 3, "{sites:?}");
+            let members = sites
+                .iter()
+                .filter(|site| site.obligations.contains(&Reason::WeakUnionBudget))
+                .count();
+            if widened {
+                assert!(members >= 2, "{sites:?}");
+            } else {
+                assert_eq!(members, 0, "{sites:?}");
+            }
+            for site in sites {
+                assert_eq!(
+                    site.retention_frontier,
+                    format!("frame {function}:entry"),
+                    "{site:?}"
+                );
+            }
+        }
+        let merged_reader: Vec<_> = report
+            .values
+            .iter()
+            .filter(|value| {
+                value.context.starts_with("checksum") && value.context.ends_with(":merged")
+            })
+            .collect();
+        assert!(
+            merged_reader.iter().any(|value| {
+                ["first:entry", "second:entry"].iter().all(|origin| {
+                    value.aliases.iter().any(|alias| {
+                        alias.starts_with(origin)
+                            || report.alias_classes.iter().any(|(class, members)| {
+                                class == alias
+                                    && members.iter().any(|member| member.starts_with(origin))
+                            })
+                    })
+                })
+            }),
+            "the merged reader receives both activation partitions: {merged_reader:?}"
+        );
+    }
+}
+
 #[test]
 fn exhausted_budget_has_no_partial_alias_payload_effect_or_home_permission() {
     let prepared = hir::prepare_unverified(
@@ -1208,6 +1291,18 @@ fn inline_prepared(
     provider: Memory,
     backend: hir::backend::Backend,
 ) -> hir::Prepared {
+    let snapshot = inline_snapshot(name, source);
+    let roots = ["work".to_owned(), hir::lower::MODULE_INIT.to_owned()];
+    let options = hir::Options {
+        provider,
+        roots: hir::reachable::Roots::Entry(&roots),
+        ..hir::Options::new(backend, hir::EntryUnwind::Terminal)
+    };
+    hir::RawProgram::lower(&snapshot, options.entry_files, options.foreign)
+        .into_unverified_with_memory(&hir::PreparationOptions::from(&options))
+}
+
+fn inline_snapshot(name: &str, source: &str) -> nts_semantic_schema::SemanticSnapshot {
     let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize_utf8()
@@ -1226,14 +1321,7 @@ fn inline_prepared(
         .snapshot(&tsconfig)
         .expect("the source captures");
     assert!(!snapshot.has_errors(), "{:?}", snapshot.diagnostics);
-    let roots = ["work".to_owned(), hir::lower::MODULE_INIT.to_owned()];
-    let options = hir::Options {
-        provider,
-        roots: hir::reachable::Roots::Entry(&roots),
-        ..hir::Options::new(backend, hir::EntryUnwind::Terminal)
-    };
-    hir::RawProgram::lower(&snapshot, options.entry_files, options.foreign)
-        .into_unverified_with_memory(&hir::PreparationOptions::from(&options))
+    snapshot
 }
 
 const TREE: &str = "class Tree {
@@ -2206,6 +2294,12 @@ fn an_object_reached_through_the_result_and_kept_longer_unholds_the_row() {
         ("pair-read", "", "total = total + pair.a.value;", true),
         ("wide-pair-kept", seeded, "kept.push(pair.a);", false),
         (
+            "wide-both-kept",
+            seeded,
+            "kept.push(pair.a); kept.push(pair.b);",
+            false,
+        ),
+        (
             "wide-pair-read",
             seeded,
             "total = total + pair.a.value;",
@@ -2246,6 +2340,9 @@ export function work(n: number): number {{
 "
             ),
         );
+        if name == "wide-both-kept" {
+            assert_both_returned_leaves_share_a_held_class(&report);
+        }
         let rows: Vec<_> = report
             .frontiers
             .iter()
@@ -2269,6 +2366,40 @@ export function work(n: number): number {{
             }
         }
     }
+}
+
+fn assert_both_returned_leaves_share_a_held_class(report: &Report) {
+    let leaves: Vec<_> = report
+        .sites
+        .iter()
+        .filter(|site| {
+            site.id.function == "make" && site.obligations.contains(&Reason::WeakUnionBudget)
+        })
+        .collect();
+    assert_eq!(leaves.len(), 4, "{leaves:?}");
+    assert!(
+        leaves.iter().all(|leaf| {
+            leaf.obligations
+                .iter()
+                .any(|reason| matches!(reason, Reason::OutlivesFrame(_)))
+        }),
+        "{leaves:?}"
+    );
+    let paired_classes = report
+        .alias_classes
+        .iter()
+        .filter(|(_, members)| {
+            leaves
+                .iter()
+                .filter(|leaf| {
+                    let prefix = format!("{}:%{}:", leaf.context, leaf.id.value);
+                    members.iter().any(|member| member.starts_with(&prefix))
+                })
+                .count()
+                == 2
+        })
+        .count();
+    assert_eq!(paired_classes, 2, "one held pair per call arrival");
 }
 
 /// Every context of the object site made at `marker`'s `new` in the source.
