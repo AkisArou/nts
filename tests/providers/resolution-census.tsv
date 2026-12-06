@@ -14,6 +14,7 @@ android	android	jvm	es:Infinity	@nts/compiler	compiler	preference 0	-	experiment
 android	android	jvm	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:Int8Array	@nts/compiler	compiler	preference 0	-	experimental
+android	android	jvm	es:Intl	-	-	unavailable: es:Intl: no package provides it	-	-
 android	android	jvm	es:JSON	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:Map	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:Math	@nts/compiler	compiler	preference 0	-	experimental
@@ -47,6 +48,7 @@ android	android	jvm	web:clearTimeout	@nts/compiler	compiler	preference 0	-	exper
 android	android	jvm	web:console	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	web:setInterval	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	web:setTimeout	@nts/compiler	compiler	preference 0	-	experimental
+android	android	-	node:*	-	-	denied: This host does not provide the node module family.	-	-
 chromium	linux	c	es:AggregateError	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Array	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:ArrayBuffer	@nts/compiler	compiler	preference 1	-	experimental
@@ -62,6 +64,7 @@ chromium	linux	c	es:Infinity	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Int16Array	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Int32Array	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Int8Array	@nts/compiler	compiler	preference 1	-	experimental
+chromium	linux	c	es:Intl	-	-	unavailable: es:Intl: no package provides it	-	-
 chromium	linux	c	es:JSON	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Map	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Math	@nts/compiler	compiler	preference 1	-	experimental
@@ -110,6 +113,7 @@ chromium	linux	llvm	es:Infinity	@nts/compiler	compiler	preference 1	-	experiment
 chromium	linux	llvm	es:Int16Array	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:Int32Array	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:Int8Array	@nts/compiler	compiler	preference 1	-	experimental
+chromium	linux	llvm	es:Intl	-	-	unavailable: es:Intl: no package provides it	-	-
 chromium	linux	llvm	es:JSON	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:Map	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:Math	@nts/compiler	compiler	preference 1	-	experimental
@@ -143,6 +147,7 @@ chromium	linux	llvm	web:clearTimeout	@nts/compiler	compiler	preference 1	-	exper
 chromium	linux	llvm	web:console	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	web:setInterval	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	web:setTimeout	@nts/compiler	compiler	preference 1	-	experimental
+chromium	linux	-	node:*	-	-	denied: This host does not provide the node module family.	-	-
 gtk	linux	c	es:AggregateError	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Array	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:ArrayBuffer	@nts/compiler	compiler	preference 0	-	experimental
@@ -158,6 +163,7 @@ gtk	linux	c	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Int8Array	@nts/compiler	compiler	preference 0	-	experimental
+gtk	linux	c	es:Intl	-	-	unavailable: es:Intl: no package provides it	-	-
 gtk	linux	c	es:JSON	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Map	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Math	@nts/compiler	compiler	preference 0	-	experimental
@@ -206,6 +212,7 @@ gtk	linux	llvm	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Int8Array	@nts/compiler	compiler	preference 0	-	experimental
+gtk	linux	llvm	es:Intl	-	-	unavailable: es:Intl: no package provides it	-	-
 gtk	linux	llvm	es:JSON	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Map	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Math	@nts/compiler	compiler	preference 0	-	experimental
@@ -254,6 +261,7 @@ jvm	jvm	jvm	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Int8Array	@nts/compiler	compiler	preference 0	-	experimental
+jvm	jvm	jvm	es:Intl	-	-	unavailable: es:Intl: no package provides it	-	-
 jvm	jvm	jvm	es:JSON	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Map	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Math	@nts/compiler	compiler	preference 0	-	experimental
@@ -287,6 +295,7 @@ jvm	jvm	jvm	web:clearTimeout	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	web:console	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	web:setInterval	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	web:setTimeout	@nts/compiler	compiler	preference 0	-	experimental
+jvm	jvm	-	node:*	-	-	denied: This host does not provide the node module family.	-	-
 macos	macos	c	es:AggregateError	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Array	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:ArrayBuffer	@nts/compiler	compiler	preference 0	-	experimental
@@ -302,6 +311,7 @@ macos	macos	c	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Int8Array	@nts/compiler	compiler	preference 0	-	experimental
+macos	macos	c	es:Intl	-	-	unavailable: es:Intl: no package provides it	-	-
 macos	macos	c	es:JSON	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Map	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Math	@nts/compiler	compiler	preference 0	-	experimental
@@ -350,6 +360,7 @@ macos	macos	llvm	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Int8Array	@nts/compiler	compiler	preference 0	-	experimental
+macos	macos	llvm	es:Intl	-	-	unavailable: es:Intl: no package provides it	-	-
 macos	macos	llvm	es:JSON	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Map	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Math	@nts/compiler	compiler	preference 0	-	experimental
@@ -398,6 +409,7 @@ native	linux	c	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Int8Array	@nts/compiler	compiler	preference 0	-	experimental
+native	linux	c	es:Intl	-	-	unavailable: es:Intl: no package provides it	-	-
 native	linux	c	es:JSON	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Map	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Math	@nts/compiler	compiler	preference 0	-	experimental
@@ -446,6 +458,7 @@ native	linux	llvm	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Int8Array	@nts/compiler	compiler	preference 0	-	experimental
+native	linux	llvm	es:Intl	-	-	unavailable: es:Intl: no package provides it	-	-
 native	linux	llvm	es:JSON	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Map	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Math	@nts/compiler	compiler	preference 0	-	experimental
@@ -494,6 +507,7 @@ node-addon	linux	c	es:Infinity	@nts/compiler	compiler	preference 0	-	experimenta
 node-addon	linux	c	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:Int8Array	@nts/compiler	compiler	preference 0	-	experimental
+node-addon	linux	c	es:Intl	-	-	unavailable: es:Intl: no package provides it	-	-
 node-addon	linux	c	es:JSON	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:Map	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:Math	@nts/compiler	compiler	preference 0	-	experimental
@@ -542,6 +556,7 @@ node-addon	linux	llvm	es:Infinity	@nts/compiler	compiler	preference 0	-	experime
 node-addon	linux	llvm	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:Int8Array	@nts/compiler	compiler	preference 0	-	experimental
+node-addon	linux	llvm	es:Intl	-	-	unavailable: es:Intl: no package provides it	-	-
 node-addon	linux	llvm	es:JSON	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:Map	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:Math	@nts/compiler	compiler	preference 0	-	experimental
@@ -576,7 +591,9 @@ node-addon	linux	llvm	web:console	@nts/compiler	compiler	preference 0	-	experime
 node-addon	linux	llvm	web:setInterval	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	web:setTimeout	@nts/compiler	compiler	preference 0	-	experimental
 wasm-js	wasm	-	-	-	-	unavailable: no backend is built for this profile	-	-
+wasm-js	wasm	-	node:*	-	-	denied: This host does not provide the node module family.	-	-
 wasm-standalone	wasm	-	-	-	-	unavailable: no backend is built for this profile	-	-
+wasm-standalone	wasm	-	es:Intl	-	-	denied: The standalone Wasm profile does not provide Intl (D6).	-	-
 windows	windows	c	es:AggregateError	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Array	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:ArrayBuffer	@nts/compiler	compiler	preference 0	-	experimental
@@ -592,6 +609,7 @@ windows	windows	c	es:Infinity	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Int8Array	@nts/compiler	compiler	preference 0	-	experimental
+windows	windows	c	es:Intl	-	-	unavailable: es:Intl: no package provides it	-	-
 windows	windows	c	es:JSON	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Map	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Math	@nts/compiler	compiler	preference 0	-	experimental
@@ -640,6 +658,7 @@ windows	windows	llvm	es:Infinity	@nts/compiler	compiler	preference 0	-	experimen
 windows	windows	llvm	es:Int16Array	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:Int32Array	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:Int8Array	@nts/compiler	compiler	preference 0	-	experimental
+windows	windows	llvm	es:Intl	-	-	unavailable: es:Intl: no package provides it	-	-
 windows	windows	llvm	es:JSON	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:Map	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:Math	@nts/compiler	compiler	preference 0	-	experimental

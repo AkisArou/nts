@@ -12,9 +12,9 @@ mod model;
 mod resolve;
 
 pub use builtins::{
-    Builtins, CENSUS_HEADER, CENSUS_PLATFORMS, EventLoop, HOST_LOOP, LoopAdapter, LoopError,
-    LoopOptions, Platform, builtin_profiles, choice_reason, describe, kind, runtime_manifest,
-    standing,
+    Builtins, CENSUS_HEADER, CENSUS_PLATFORMS, CensusRow, EventLoop, HOST_LOOP, LoopAdapter,
+    LoopError, LoopOptions, Platform, builtin_profiles, choice_reason, describe, kind,
+    runtime_manifest, standing,
 };
 pub use catalog::{CatalogInputs, CatalogWork, EligibilityCatalog};
 pub use manifest::{Claim, FeatureId, Manifest, ProviderKind, Use, parse_manifest};

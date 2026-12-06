@@ -360,3 +360,44 @@ fn every_profile_has_a_census_platform_and_the_census_is_stable() {
         "gtk\tlinux\tllvm\thost:loop\t@nts/runtime\tbinding c:nts_loop\tpin\t{\"adapter\":\"glib\"}\texperimental\n"
     ));
 }
+
+/// Intl is unavailable on every profile today (no provider claims it, and
+/// `wasm-standalone` denies it by name), and the node module family is denied
+/// where the host has none: the census records both, so a provider or a
+/// profile edit that changes either is a census change.
+#[test]
+fn the_census_records_every_denial_and_intl_is_unavailable_everywhere() {
+    let builtins = nts_build::features::Builtins::load().unwrap();
+    let rows = builtins.resolution_census_rows().unwrap();
+    for (id, profile) in &builtins.profiles {
+        let mine: Vec<_> = rows.iter().filter(|row| &row.profile == id).collect();
+        let intl: Vec<_> = mine
+            .iter()
+            .filter(|row| row.feature.as_deref() == Some("es:Intl"))
+            .collect();
+        for backend in profile.backends.iter().flatten() {
+            let row = intl
+                .iter()
+                .find(|row| row.backend.as_deref() == Some(backend))
+                .unwrap_or_else(|| panic!("{id} on {backend}: no es:Intl row"));
+            assert!(row.provider.is_none(), "{id} on {backend}: {row:?}");
+            assert!(row.reason.starts_with("unavailable: "), "{row:?}");
+        }
+        for (pattern, why) in &profile.denied {
+            assert!(
+                mine.iter().any(|row| row.backend.is_none()
+                    && row.feature.as_deref() == Some(pattern.as_str())
+                    && row.reason == format!("denied: {why}")),
+                "{id}: no row for its denial of {pattern}"
+            );
+        }
+    }
+    let denies = |id: &str, pattern: &str| builtins.profiles[id].denied.contains_key(pattern);
+    for id in ["chromium", "jvm", "android", "wasm-js"] {
+        assert!(denies(id, "node:*"), "{id}");
+    }
+    assert!(denies("wasm-standalone", "es:Intl"));
+    for id in ["native", "gtk", "macos", "windows", "node-addon"] {
+        assert!(!denies(id, "node:*"), "{id}");
+    }
+}

@@ -6917,6 +6917,114 @@ fn a_program_that_links_glib_is_driven_by_glib() {
     assert!(!main.contains("nts_checkpoint_after_callbacks"), "{main}");
 }
 
+/// A bare emission resolves `--profile`'s loop for the backend and OS it
+/// emits for: the JVM demands none, and Win32's loop is Windows's, so LLVM
+/// for `--os windows` takes it where C for this Linux machine is refused.
+#[test]
+fn a_bare_emission_resolves_its_loop_for_the_backend_and_os_it_emits_for() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = fixture(
+        "bare-loop-backend",
+        "import { defineConfig, app } from \"@nts/config\";\nexport default defineConfig({\n  products: { tool: app.cli({ entry: \"./src/main.ts\", backend: \"c\" }) },\n});\n",
+    );
+    let emit = |args: &[&str]| {
+        let output = output_of(
+            Command::new(env!("CARGO_BIN_EXE_nts"))
+                .args(args)
+                .arg(project.join("tsconfig.json"))
+                .arg("--no-acquire"),
+        )
+        .expect("running nts");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let (ok, stderr) = emit(&["emit-jvm", "--text", "--profile", "jvm"]);
+    assert!(ok, "the JVM was asked for a loop: {stderr}");
+    let (ok, stderr) = emit(&["emit-llvm", "--os", "windows", "--profile", "windows"]);
+    assert!(ok, "Win32's loop was refused for Windows: {stderr}");
+    if cfg!(target_os = "linux") {
+        let (ok, stderr) = emit(&["emit-c", "--profile", "windows"]);
+        assert!(!ok, "Win32's loop was taken for Linux");
+        assert!(stderr.contains("win32"), "{stderr}");
+    }
+    let (ok, stderr) = emit(&["emit-c", "--profile", "nonexistent"]);
+    assert!(
+        !ok && stderr.contains("no provider profile is named"),
+        "{stderr}"
+    );
+}
+
+/// `nts providers <project>` reports a failed reach walk on that target's
+/// row and exits non-zero, after listing everything else; the control, one
+/// call fewer, lists the DOM features it reaches and exits zero.
+///
+/// The trigger is #1431's: under `target.chromium()`, a library whose export
+/// calls `document.createElement` fails the reach pass's owner check. When
+/// #1431 is fixed this test's first arm lists `web:Document` instead, and
+/// changes with it.
+#[test]
+fn a_failed_reach_walk_is_named_on_its_row_and_fails_the_listing() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let listing = |name: &str, body: &str| {
+        let project = fixture(
+            name,
+            "import { defineConfig, library, target } from \"@nts/config\";\nexport default defineConfig({\n  products: { app: library.staticNative({ entry: \"./src/main.ts\", targets: [target.chromium()] }) },\n});\n",
+        );
+        std::fs::write(
+            project.join("src/main.ts"),
+            format!("export function main(): number {{ {body} }}\n"),
+        )
+        .expect("entry");
+        let output = output_of(
+            Command::new(env!("CARGO_BIN_EXE_nts"))
+                .arg("providers")
+                .arg(project.join("tsconfig.json"))
+                .arg("--no-acquire"),
+        )
+        .expect("running nts providers");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let (ok, stdout, stderr) = listing(
+        "providers-reach-fails",
+        "return document.createElement(\"button\").childElementCount;",
+    );
+    assert!(!ok, "a failed reach walk exited zero:\n{stdout}{stderr}");
+    assert!(
+        stdout.contains("profile chromium") && stdout.contains("host:loop"),
+        "the target's other rows were not listed:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("(reach)") && stdout.contains("the reach walk failed"),
+        "the failure is not on the target's row:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("the reach walk failed for `app`"),
+        "the exit does not name the product:\n{stderr}"
+    );
+
+    let (ok, stdout, stderr) = listing(
+        "providers-reach-control",
+        "return document.childElementCount;",
+    );
+    assert!(ok, "{stdout}{stderr}");
+    assert!(
+        stdout.contains("web:document") && !stdout.contains("(reach)"),
+        "{stdout}"
+    );
+}
+
 /// The Demo library's header, for [`gir_library`].
 const DEMO_HEADER: &str = "#ifndef DEMO_H\n#define DEMO_H\n#include <stddef.h>\n#include <stdint.h>\n\
          typedef struct demo_thing_impl DemoThing;\n\

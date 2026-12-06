@@ -2250,7 +2250,7 @@ step "types" types_check
 provider_resolution_census() {
   out=$("${NTS_BIN:-$root/target/release/nts}" providers --census) || return 1
   printf '%s\n' "$out" | diff -u tests/providers/resolution-census.tsv - || {
-    echo "  the census changed; if that is intended: nts providers --census > tests/providers/resolution-census.tsv"
+    echo "  the census changed; if that is intended: nts providers --census --write tests/providers/resolution-census.tsv"
     return 1
   }
 }

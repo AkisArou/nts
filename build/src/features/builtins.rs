@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::{self, Write as _};
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -539,16 +539,53 @@ pub const CENSUS_PLATFORMS: [(&str, &str, &str); 10] = [
 pub const CENSUS_HEADER: &str =
     "profile\tos\tbackend\tfeature\tprovider\tkind\treason\toptions\tstanding";
 
-impl Builtins {
-    /// The resolution census: for each profile, on each backend it admits,
-    /// what it chooses for every feature a provider claims or a profile pins,
-    /// and why; or why nothing applies. One tab-separated line per row, in a
-    /// stable order. (The probe census, one compiled probe per feature and
-    /// profile, is still to come: `docs/foundations/builtins.md`, "Testing".)
+/// One row of the resolution census: a profile's choice for one feature on
+/// one backend, or why nothing applies there. `None` prints as `-`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CensusRow {
+    pub profile: String,
+    pub os: String,
+    pub backend: Option<String>,
+    pub feature: Option<String>,
+    pub provider: Option<String>,
+    pub kind: Option<String>,
+    /// The pin or preference that chose, or why the feature is unavailable
+    /// or denied.
+    pub reason: String,
+    pub options: Option<BTreeMap<String, serde_json::Value>>,
+    pub standing: Option<String>,
+}
+
+impl CensusRow {
+    /// The row as a census line, without its newline.
     ///
     /// # Errors
-    /// A profile with no census platform, or a profile whose host is not one.
-    pub fn resolution_census(&self) -> Result<String, String> {
+    /// Options that do not serialize.
+    pub fn line(&self) -> Result<String, String> {
+        let dash = |value: &Option<String>| value.clone().unwrap_or_else(|| "-".to_owned());
+        let options = match &self.options {
+            Some(options) => serde_json::to_string(options).map_err(|error| error.to_string())?,
+            None => "-".to_owned(),
+        };
+        Ok([
+            self.profile.clone(),
+            self.os.clone(),
+            dash(&self.backend),
+            dash(&self.feature),
+            dash(&self.provider),
+            dash(&self.kind),
+            self.reason.clone(),
+            options,
+            dash(&self.standing),
+        ]
+        .join("\t"))
+    }
+}
+
+impl Builtins {
+    /// The features the census answers for: every feature a provider claims,
+    /// a profile pins, or a profile denies by name.
+    fn census_features(&self) -> BTreeSet<FeatureId> {
         let mut features: BTreeSet<FeatureId> = self
             .candidates
             .iter()
@@ -556,22 +593,54 @@ impl Builtins {
             .collect();
         for profile in self.profiles.values() {
             features.extend(profile.pins.keys().cloned());
+            features.extend(
+                profile
+                    .denied
+                    .keys()
+                    // A family (`node:*`) is a pattern, not a feature: its
+                    // denial row records it.
+                    .filter(|pattern| !pattern.ends_with('*'))
+                    .filter_map(|pattern| FeatureId::parse(pattern.clone()).ok()),
+            );
         }
-        let mut out = String::from(CENSUS_HEADER);
-        out.push('\n');
+        features
+    }
+
+    /// The resolution census: for each profile, on each backend it admits,
+    /// what it chooses for every feature a provider claims or a profile pins
+    /// or denies by name, and why; or why nothing applies. Then each denial
+    /// the profile declares, as it declares it (`node:*` included). A stable
+    /// order. (The probe census, one compiled probe per feature and profile,
+    /// is still to come: `docs/foundations/builtins.md`, "Testing".)
+    ///
+    /// # Errors
+    /// A profile with no census platform, or a profile whose host is not one.
+    pub fn resolution_census_rows(&self) -> Result<Vec<CensusRow>, String> {
+        let features = self.census_features();
+        let mut rows = Vec::new();
         for (id, profile) in &self.profiles {
             let (_, target_id, os) = CENSUS_PLATFORMS
                 .iter()
                 .find(|(name, _, _)| name == id)
                 .ok_or_else(|| format!("profile `{id}` has no resolution-census platform"))?;
+            let row = |backend: Option<&str>, feature: Option<&str>, reason: String| CensusRow {
+                profile: id.clone(),
+                os: (*os).to_owned(),
+                backend: backend.map(str::to_owned),
+                feature: feature.map(str::to_owned),
+                provider: None,
+                kind: None,
+                reason,
+                options: None,
+                standing: None,
+            };
             let backends: Vec<&String> = profile.backends.iter().flatten().collect();
             if backends.is_empty() {
-                writeln!(
-                    out,
-                    "{id}\t{os}\t-\t-\t-\t-\tunavailable: no backend is built for this profile\t-\t-"
-                )
-                .map_err(|error| error.to_string())?;
-                continue;
+                rows.push(row(
+                    None,
+                    None,
+                    "unavailable: no backend is built for this profile".to_owned(),
+                ));
             }
             for backend in backends {
                 let platform = Platform {
@@ -584,29 +653,48 @@ impl Builtins {
                 let target = self.target(&platform, profile)?;
                 for feature in &features {
                     let uses = BTreeMap::from([(feature.clone(), Demand::default())]);
-                    let row = match self.resolve(&target, profile, &uses) {
+                    rows.push(match self.resolve(&target, profile, &uses) {
                         Ok(plan) => {
                             let selected = &plan.selected[feature];
-                            format!(
-                                "{}\t{}\t{}\t{}\t{}",
-                                selected.provider.package,
-                                kind(&selected.implementation),
-                                choice_reason(&selected.reason),
-                                if selected.options.is_empty() {
-                                    "-".to_owned()
-                                } else {
-                                    serde_json::to_string(&selected.options)
-                                        .map_err(|error| error.to_string())?
-                                },
-                                standing(&selected.standing),
-                            )
+                            CensusRow {
+                                provider: Some(selected.provider.package.clone()),
+                                kind: Some(kind(&selected.implementation)),
+                                options: (!selected.options.is_empty())
+                                    .then(|| selected.options.clone()),
+                                standing: Some(standing(&selected.standing).to_owned()),
+                                ..row(
+                                    Some(backend),
+                                    Some(feature.as_str()),
+                                    choice_reason(&selected.reason),
+                                )
+                            }
                         }
-                        Err(error) => format!("-\t-\tunavailable: {}\t-\t-", describe(&error)),
-                    };
-                    writeln!(out, "{id}\t{os}\t{backend}\t{feature}\t{row}")
-                        .map_err(|error| error.to_string())?;
+                        Err(error) => row(
+                            Some(backend),
+                            Some(feature.as_str()),
+                            format!("unavailable: {}", describe(&error)),
+                        ),
+                    });
                 }
             }
+            for (pattern, why) in &profile.denied {
+                rows.push(row(None, Some(pattern), format!("denied: {why}")));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// [`Self::resolution_census_rows`] as the census file: a header line,
+    /// then one tab-separated line per row.
+    ///
+    /// # Errors
+    /// As [`Self::resolution_census_rows`].
+    pub fn resolution_census(&self) -> Result<String, String> {
+        let mut out = String::from(CENSUS_HEADER);
+        out.push('\n');
+        for row in self.resolution_census_rows()? {
+            out.push_str(&row.line()?);
+            out.push('\n');
         }
         Ok(out)
     }

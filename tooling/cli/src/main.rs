@@ -731,7 +731,8 @@ INSPECTING
   erasure      what the program does with its `any` and `unknown` values
   receivers    every field access, by what its receiver is typed as
   providers    the builtin providers and what each profile chooses; with a project, what each
-               product's target resolves (--profile <id>, --product <name>, --census)
+               product's target resolves (--profile <id>, --product <name>, --json);
+               --census prints the resolution census (--json, or --write <path>)
 
   help         this
   version      version, snapshot schema, and the native frontend
@@ -883,7 +884,7 @@ fn run_command() -> Result<()> {
         Some("bind-objc") => bind_objc(&args.collect::<Vec<String>>()),
         Some("bind-gir") => bind_gir(&args.collect::<Vec<String>>()),
         Some("bind-winmd") => bind_winmd(&args.collect::<Vec<String>>()),
-        Some("emit") => multi_emit::command(&args.collect::<Vec<_>>(), Emission::from_flags()?),
+        Some("emit") => multi_emit::command(&args.collect::<Vec<_>>(), Emission::from_flags()),
         Some("emit-c") => {
             let rest: Vec<String> = args.collect();
             // Through `project`, like every other command that builds a
@@ -904,7 +905,7 @@ fn run_command() -> Result<()> {
                 .map(Utf8PathBuf::from);
             let emission = Emission {
                 census: rest.iter().any(|arg| arg == "--memory-census"),
-                ..Emission::from_flags()?
+                ..Emission::from_flags().for_backend("c", host_os())?
             };
             emit_c(&tsconfig, out.as_deref(), emission).map(|_| ())
         }
@@ -939,7 +940,7 @@ fn run_command() -> Result<()> {
                 } else {
                     nts_codegen_common::release::Counting::Off
                 },
-                ..Emission::from_flags()?
+                ..Emission::from_flags().for_backend("llvm", os)?
             };
             if emission.census && out.is_none() {
                 bail!("--memory-census requires --out and --rc");
@@ -972,7 +973,7 @@ fn run_command() -> Result<()> {
                 &project(&rest)?,
                 out.as_deref(),
                 rest.iter().any(|arg| arg == "--text"),
-                Emission::from_flags()?,
+                Emission::from_flags().for_backend("jvm", host_os())?,
             )
             .map(drop)
         }
@@ -2870,7 +2871,7 @@ fn prepare_as(
         "preparation: backend={} provider={provider:?}",
         backend.name()
     );
-    let emission = Emission::from_flags()?;
+    let emission = Emission::from_flags().for_backend(backend.name(), host_os())?;
     let entry = selected_roots(emission.shape);
     // **The foreign table, which this did not pass and every emitter does.**
     // `prepare_unverified` copies `options.foreign` into `program.foreign`,
@@ -9579,22 +9580,32 @@ impl Emission<'_> {
         })
     }
 
-    /// A bare `emit-*`: the flags are all it has to go on.
-    ///
-    /// # Errors
-    /// A `--profile` that names no profile, or one that cannot run here.
-    fn from_flags() -> Result<Self> {
-        Ok(Self {
+    /// A bare `emit-*`: the flags are all it has to go on. Its loop waits
+    /// for the backend and OS it emits for ([`Self::for_backend`]).
+    fn from_flags() -> Self {
+        Self {
             shape: Shape::from_flags(),
             product: None,
             linking: false,
             allow_partial: false,
-            host: providers::bare_loop()?,
+            host: None,
             // No target was named, so the program is for this machine.
             abi: native_abi(host_os(), host_arch()),
             llvm: None,
             counting: nts_codegen_common::release::Counting::Off,
             census: false,
+        }
+    }
+
+    /// A bare emission for `backend` on `os`: its loop resolved under
+    /// `--profile` (`providers::bare_loop`).
+    ///
+    /// # Errors
+    /// A `--profile` that names no profile, or whose loop does not run there.
+    fn for_backend(self, backend: &str, os: &str) -> Result<Self> {
+        Ok(Self {
+            host: providers::bare_loop(backend, os)?,
+            ..self
         })
     }
 }

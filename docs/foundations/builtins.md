@@ -146,8 +146,16 @@ its link (`LoopHost::for_program`). Pruning drops unreached glue; it never
 changes the pinned choice. `chromium` and `node-addon` provide no loop of
 nts's: the renderer's or node's runs, so neither builds a standalone program.
 
-**A program that links GLib is built for `target.gtk()`.** GLib in a
-product's link (`-lglib-2.0`, from a pkg-config dependency or a binding's
+**A standalone program demands the loop; a library does not.** A program's
+entry point runs its profile's loop, so a profile with none cannot build
+one. A library is built under whatever loop its profile pins, because that is
+the loop its host runs and its callbacks return to (whether such a return is
+a checkpoint is the loop's to say), and with none where the profile pins
+none. A bare emission resolves the loop for the backend and OS it emits for;
+the JVM runs no loop of nts's and demands none.
+
+**A product that links GLib is built for `target.gtk()`.** GLib in a
+product's link, a library's included, (`-lglib-2.0`, from a pkg-config dependency or a binding's
 `@ntsPackage`) under a profile whose loop is not GLib's is refused (NTS1104),
 naming the packages that brought it: otherwise nothing turns libuv while
 `g_application_run` holds the thread.
@@ -195,9 +203,11 @@ build does not run the reach walk before something consumes it.
 
 `nts providers` prints each provider in the catalogue and what each profile
 chooses for every feature, and why. `nts providers <project>` prints, per
-product and target, its profile, its loop, and each feature the program
-reaches with the provider chosen. Sizes (`--sizes`) come with the first
-source providers.
+product and target, its profile, its loop, and each feature the product
+reaches from the roots it publishes (module evaluation of its entry, and a
+library's or addon's exports) with the provider chosen. A target whose
+reach walk fails says why on its row, the rest still lists, and the command
+exits non-zero. `--json` prints either as JSON. Sizes (`--sizes`) come with the first source providers.
 
 ### Diagnostics
 
@@ -236,10 +246,13 @@ per-target check (decision 11). Upstream declarations stay as written.
 - **A profile resolves only to a recorded provider.** Any other is
   `experimental`, and says so.
 - **A resolution census:** the `provider-resolution-census` gate step
-  compares `nts providers --census` (profile, backend and feature, the
-  provider chosen, why, and its standing, or why none applies) with
-  `tests/providers/resolution-census.tsv`. It catches any change to what a
-  profile chooses.
+  compares `nts providers --census` with
+  `tests/providers/resolution-census.tsv`. Its rows are, per profile and
+  backend, every feature a provider claims or a profile pins or denies by
+  name, with the provider chosen, why, and its standing, or why none
+  applies; then each denial the profile declares (`node:*` included). It
+  catches any change to what a profile chooses or refuses.
+  `nts providers --census --write <path>` regenerates it.
 - **A probe census** runs one compiled probe per feature and profile. Still
   to come.
 - **A benchmark row** for each provider of a hot feature.
@@ -312,7 +325,7 @@ its result are [in the records](../records/notebooks/studies/v8-math-random.md).
 |---|---|---|
 | 1 | One diagnostic: NTS1100, fatal on every backend. The study's 51 probes become refusal fixtures, each with a control. `hir::Provider` is renamed `hir::Memory`. | built: NTS1100 and NTS1101, fatal for `nts build`; the rename; all 51 probes under `tests/refusals/builtin-study-*`, each with a control program. A probe whose builtin also meets a lowering gap refuses with the gap's diagnostic until stage 3's classifier tells a missing provider from a lowering gap; a probe the compiler now lowers stays as a guard |
 | 2 | Feature identity, and the compiler's table | built: `SymbolRecord::library` and the global identity marks; the helper slice of `features.rs`; the compiler's provider table, with its members and limits |
-| 3 | Manifests, profiles and the resolver, encoding exactly what exists today. `host:loop` replaces `loop_host()`. `nts providers` and a census step. | built: `@nts/compiler` and `@nts/runtime` as the catalogue, unrecorded providers experimental; a profile per target, with `target.gtk()`; `host:loop` resolved for every native product, NTS1104; `nts providers`; the resolution census step. The probe census is still to come |
+| 3 | Manifests, profiles and the resolver, encoding exactly what exists today. `host:loop` replaces `loop_host()`. `nts providers` and a census step. | built: `@nts/compiler` and `@nts/runtime` as the catalogue, unrecorded providers experimental; a profile per target, with `target.gtk()`; `host:loop` demanded by every native program and read by every native library, NTS1104; `nts providers`; the resolution census step. The probe census is still to come |
 | 4 | One binding table in lowering. `nts:dom` binds by name, and the overlay goes. | open |
 | 5 | The first providers: `AbortController` and the event classes as source; `TextEncoder`, `TextDecoder`, `atob` and `btoa` over `runtime/c`'s SIMD conversions (`host:utf8`, `host:base64`); `JSON.stringify`, which the compiler already generates per type, through the provider table | open |
 | 6 | The clock and randomness (above) | designed |

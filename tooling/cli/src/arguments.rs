@@ -122,6 +122,8 @@ pub(crate) const COMMANDS: &[Command] = &[
                 value("--profile", "id"),
                 value("--product", "name"),
                 switch("--census"),
+                switch("--json"),
+                value("--write", "path"),
             ],
         ],
     ),

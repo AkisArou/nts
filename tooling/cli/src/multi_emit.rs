@@ -72,11 +72,15 @@ fn settings<'a>(
     // Incompatible provider requests belong to this backend, not to
     // the shared input: native emissions still run under a mixed --rc request.
     provider_for(backend)?;
-    if backend == Backend::Llvm {
-        let os = args
-            .windows(2)
+    let os = if backend == Backend::Llvm {
+        args.windows(2)
             .find(|pair| pair[0] == "--os")
-            .map_or(host_os(), |pair| pair[1].as_str());
+            .map_or(host_os(), |pair| pair[1].as_str())
+    } else {
+        host_os()
+    };
+    emission = emission.for_backend(backend.name(), os)?;
+    if backend == Backend::Llvm {
         emission.llvm = Some(llvm_platform(os, host_arch()));
     }
     Ok(BackendEmission {
