@@ -260,8 +260,9 @@ per-target check (decision 11). Upstream declarations stay as written.
   test262's `built-ins/<Name>` for `es:*`, the web-platform tests for `web:*`,
   and node's `test/parallel` for `node:*`.
 - **A record per provider, backend and host,** in `tests/providers/`.
-- **A profile resolves only to a recorded provider.** Any other is
-  `experimental`, and says so.
+- **The resolution census reports each selected provider's standing.** An
+  unrecorded claim can resolve with `experimental` standing. A provider with
+  records is held to them, and an explicit override requires a valid record.
 - **A resolution census:** the `provider-resolution-census` gate step
   compares `nts providers --census` with
   `tests/providers/resolution-census.tsv`. Its rows are, per profile and
