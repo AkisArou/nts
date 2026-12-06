@@ -10468,11 +10468,19 @@ fn write_c_output(
     // `support_files` is the one list, so that the several places which build a
     // program agree about it rather than each remembering.
     let support = emitted.support_files();
-    // A reused output directory must not retain notices for a component this
-    // program no longer links (for example after removing Unicode helpers).
+    // A reused output directory keeps no support file or notice this program
+    // does not link: compiled with the output's other sources, a stale
+    // `nts_normalize.c` would carry tables, unlicensed, into a program that
+    // never normalizes.
     let notices = out.join("notices");
     if notices.exists() {
         std::fs::remove_dir_all(&notices).with_context(|| format!("removing {notices}"))?;
+    }
+    for name in nts_codegen_c::every_support_name() {
+        let stale = out.join(name);
+        if !support.iter().any(|file| file.name == name) && stale.is_file() {
+            std::fs::remove_file(&stale).with_context(|| format!("removing {stale}"))?;
+        }
     }
     for file in &support {
         file.write(out.as_std_path())?;

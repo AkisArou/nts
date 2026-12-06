@@ -79,6 +79,9 @@ mod refused_virtual_slots;
 #[path = "region_placements.rs"]
 mod region_placements;
 
+#[path = "reused_output.rs"]
+mod reused_output;
+
 #[path = "stats.rs"]
 mod stats;
 

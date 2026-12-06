@@ -15387,6 +15387,13 @@
       }
     },
     {
+      "source": "tooling/cli/tests/reused_output.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "tooling/cli/tests/stats.rs",
       "declarations": {
         "imports": [],

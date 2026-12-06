@@ -330,6 +330,30 @@ const WINRT_HELPERS: [&str; 18] = [
     "NTS_TAG_HANDLE_COM",
 ];
 
+/// Every file [`Emitted::support_files`] can write beside `program.c`, for any
+/// program. A reused output directory is cleared of these before a program
+/// writes its own set, so a source an earlier program needed (the
+/// normalization tables, say) is never compiled into one that does not, and
+/// no notice outlives the component it covers.
+#[must_use]
+pub fn every_support_name() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = support_files(UnicodeNeeds::ALL)
+        .iter()
+        .map(|file| file.name)
+        .collect();
+    names.extend([
+        GOBJECT_HEADER_NAME,
+        GOBJECT_SOURCE_NAME,
+        GTK_HEADER_NAME,
+        GTK_SOURCE_NAME,
+        WINRT_SOURCE_NAME,
+        JSON_SOURCE_NAME,
+        "program.h",
+        NATIVE_WITNESS_NAME,
+    ]);
+    names
+}
+
 /// Sources and full notices for exactly the runtime components this program links.
 /// Unicode sources and their notices are selected together when it converts
 /// case or normalizes.
