@@ -606,7 +606,7 @@ function finishLanding(config: Config, queue: Queue, entry: Entry, base: string,
   try {
     const name=entry.branch, poolOwner=config.pool;
     if(name)branch=effectsOf(config).git.deleteBranch(g,name,entry.sha,config.remote,undefined,
-      poolOwner?remove=>poolOwner.cleanupLocalBranch(name,remove):undefined);
+      poolOwner?remove=>poolOwner.cleanupLocalBranch(name,entry.sha,remove):undefined);
   }
   catch (error) { branch = [{ where: "local", state: "kept", reason: (error as Error).message }]; }
   const commits = base === tip ? [] : effectsOf(config).git.commits(config, base, tip);

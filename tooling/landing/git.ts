@@ -390,12 +390,13 @@ export function openPullBases(git: Git, remote: string): PullBases {
 }
 
 export function deleteBranch(git: Git, branch: string, submitted: string, remote: string | null, bases?: PullBases,
-  localCleanup?: (remove: () => BranchOutcome) => BranchOutcome): BranchOutcome[] {
+  localCleanup?: (remove: (expectedTip?: string) => BranchOutcome) => BranchOutcome): BranchOutcome[] {
   if (!/^[A-Za-z0-9._/-]+$/.test(branch) || branch === "main" || branch.startsWith("-")) throw new GitError(`not a task branch: ${branch}`);
   const ref = `refs/heads/${branch}`;
-  const removeLocal = (): BranchOutcome => {
+  const removeLocal = (expectedTip?: string): BranchOutcome => {
     const local = run(git, ["rev-parse", "--verify", "--quiet", ref]).stdout.trim();
     if (!local) return { where: "local", state: "absent" };
+    if (expectedTip !== undefined && local !== expectedTip) return { where: "local", state: "kept", reason: `its tip changed to ${local.slice(0, 12)}` };
     if (!isAncestor(git, local, submitted)) return { where: "local", state: "kept", reason: `it is at ${local.slice(0, 12)}, with commits ${submitted.slice(0, 12)} does not have` };
     const holder = worktrees(git).find(t => t.branch === branch);
     if (holder) return { where: "local", state: "kept", reason: `checked out in ${holder.path}` };

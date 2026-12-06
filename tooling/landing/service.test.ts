@@ -592,6 +592,71 @@ test('a busy pool keeps the local branch and explains why in a green landing',as
   assert.deepEqual(f.pool.prune().released.map(row=>row.branch),[branch]);
 });
 
+test('landing and upkeep keep a detached local branch while its presence is unreadable',async t=>{
+  const f=service(t),branch='1129',task=f.task(branch,{'src/a.txt':'a\n'});
+  const file=workerPresenceFile(task.tree),attached=readFileSync(file,'utf8');
+  const future=JSON.stringify({...JSON.parse(attached),version:99});
+  writeFileSync(file,future);
+  const diagnostic=f.pool.statusTrees()[0]!.presence!.diagnostic;
+  assert.match(diagnostic!,/unsupported future state version 99/);
+  f.s.git(['switch','-q','--detach',task.sha],task.tree);
+  const entry=f.submit(branch,task.sha);
+  await drain(f.config);
+  const result=f.queue.result(entry.id)!;
+  assert.equal(result.state,'landed');
+  assert.deepEqual(result.branch,[
+    {where:'local',state:'kept',reason:diagnostic},
+    {where:'remote',state:'deleted'},
+  ]);
+  assert.deepEqual(f.pool.prune().released,[]);
+  assert.equal(f.s.resolve('refs/heads/'+branch),task.sha);
+  assert.equal(f.pool.landed().get(branch),task.sha);
+  assert.equal(f.pool.statusTrees()[0]!.state,'held-detached');
+  assert.equal(readFileSync(file,'utf8'),future);
+  writeFileSync(file,attached);
+  f.s.git(['switch','-q',branch],task.tree);
+  assert.deepEqual(f.pool.prune().released.map(row=>row.branch),[branch]);
+  assert.equal(f.s.resolve('refs/heads/'+branch),undefined);
+});
+
+for(const next of ['unchanged','advanced','absent','retaken'] as const)test(`upkeep settles deferred local cleanup after reset with the branch ${next}`,async t=>{
+  const f=service(t),branch='1129',ref='refs/heads/'+branch,task=f.task(branch,{'src/a.txt':'a\n'});
+  const entry=f.submit(branch,task.sha),migrate=f.pool.migratePresence.bind(f.pool);
+  let lock:ReturnType<typeof f.fixture.held>|undefined;
+  t.mock.method(f.pool,'migratePresence',()=>{
+    assert.equal(f.s.git(['branch','--show-current'],task.tree),'');
+    assert.equal(existsSync(workerPresenceFile(task.tree)),false);
+    const result=migrate();
+    lock=f.fixture.held(join(f.pool.dir,'.operations.lock'));assert.ok(lock);
+    return result;
+  },{times:1});
+  try{
+    await drain(f.config);
+    const result=f.queue.result(entry.id)!;
+    assert.equal(result.state,'landed');
+    assert.equal(result.pushed,true);
+    assert.deepEqual(result.branch,[
+      {where:'local',state:'kept',reason:`pool operation lock is held for ${f.pool.dir}`},
+      {where:'remote',state:'deleted'},
+    ]);
+    assert.equal(f.s.resolve(ref),task.sha);
+  }finally{lock?.close();}
+  assert.equal(f.pool.landed().get(branch),task.sha);
+  let newer:string|undefined;
+  if(next==='advanced'){
+    newer=f.s.create(task.sha,'task continues',new Map(f.s.snapshot(task.sha).files));
+    f.s.git(['update-ref',ref,newer]);
+  }
+  if(next==='absent')f.s.git(['update-ref','-d',ref,task.sha]);
+  if(next==='retaken'){
+    assert.equal(f.pool.take(branch).state,'held');
+    newer=task.sha;
+  }
+  assert.deepEqual(f.pool.prune().released,[]);
+  assert.equal(f.s.resolve(ref),newer);
+  assert.equal(f.pool.landed().has(branch),false);
+});
+
 test("a withdrawal asked during the check is answered, and the change does not land", async t => {
   const f = service(t);
   const green = f.config.runSteps;
