@@ -41,6 +41,7 @@ import { describeDiskWait } from "../gate/disk-capacity.ts";
 import { landedTimes, landingQueue, submitTo, type LandingAnswer, type LandingQueue } from "./queue.ts";
 import { describeStartFailure, LANDING_HOME, Queue, type StartFailure } from "../landing/queue.ts";
 import { applyAt, applyRecords, recordAt, recordsMessage, runPin, type Applier, type Recorder } from "./records.ts";
+import { ACCEPTED_BASE } from "../gate/accepted-revision-data.ts";
 import { FULL_GATE_RECORD } from "../gate/full-gate-census.ts";
 import { appliedIn, countsText, DELTA_FILE, parseDelta } from "../records/delta.ts";
 import { listedIn, type Listed } from "../records/pending.ts";
@@ -1887,7 +1888,7 @@ export type RecordJob = { part: Part; commit: string; run: string; pin: string; 
  * applies the delta on main.
  */
 export function recordJob(tree: string, job: RecordJob, recorder: Recorder): void {
-  const recorded = recordAt(new Git(tree), job.commit, dir => recorder(dir, job.pin, job.run, job.part));
+  const recorded = recordAt(new Git(tree), job.commit, dir => recorder(dir, job.pin, job.run, job.part, job.commit));
   writeOutcome<RecordsOutcome>(job.outcome, { status: recorded.status, files: recorded.files, refused: recorded.refused });
 }
 
@@ -2799,7 +2800,7 @@ export const RECORDER_LOG = "record-pending.log";
  * lines, past the 256 MiB buffer, and spawnSync killed record-pending (ENOBUFS)
  * before its later kinds ran. The result's output is the log's tail.
  */
-export function recordPending(tree: string, pin: string, run: string, part: Part, options: { nodeInstallations?: string; env?: NodeJS.ProcessEnv;owned?:Record<string,string> } = {}) {
+export function recordPending(tree: string, pin: string, run: string, part: Part, commit: string, options: { nodeInstallations?: string; env?: NodeJS.ProcessEnv;owned?:Record<string,string> } = {}) {
   const script = join(tree, "tooling/records/record-pending.ts");
   if (!existsSync(script)) return { status: 2, output: `no tooling/records/record-pending.ts at this commit` };
   const log = join(run, RECORDER_LOG);
@@ -2810,7 +2811,7 @@ export function recordPending(tree: string, pin: string, run: string, part: Part
     r = candidateCommand(selected.node, {
       // Its jobs reserve their memory in the machine's ledger at the full
       // check's priority, below a landing check's and an agent's.
-      tree, run: join(run, 'records'), owned: { ...options.owned,NTS_BIN: pin, NTS_CHECKERS: '1', NTS_MEMORY_PRIORITY: 'full-check' },
+      tree, run: join(run, 'records'), owned: { ...options.owned,NTS_BIN: pin, NTS_CHECKERS: '1', NTS_MEMORY_PRIORITY: 'full-check', [ACCEPTED_BASE]: commit },
       command: [selected.node, script, "--after", part, run], discardTemporary: true,
     }, selected.env, { output: out });
   } finally { closeSync(out); }

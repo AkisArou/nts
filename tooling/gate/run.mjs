@@ -136,6 +136,7 @@ import {adoptPreparedRunTemporary,ownRunTemporary} from "./run-temporary-lifetim
 import {closeNodeResolutionSession} from "../differential/oracle-resolution.ts";
 import {gateEnvironment,sealOracleRun,oracleStepEnvironment,reportEnvironment} from './canonical-environment.ts';
 import {assignOwnedValues} from './environment-values.ts';
+import {standaloneAcceptedBase} from './accepted-revision-data.ts';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 import {typeScriptOracleDirectory} from '../census/typescript-oracle-capture.ts';
 import {typeScriptOracleHandoff} from '../census/typescript-oracle-results.ts';
@@ -239,7 +240,8 @@ const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "");
 const RUN_DIR = resolve(env.NTS_GATE_RUN_DIR ?? join(homedir(), ".cache/nts-gate/runs", `${stamp}-${process.pid}`));
 try {outsideSource(ROOT,RUN_DIR,"NTS_GATE_RUN_DIR");}
 catch(error){if(isCommandExit(error))throw error;usage(error instanceof Error?error.message:String(error));}
-let normalized = gateEnvironment(argSteps.length && !env[ENVIRONMENT_CONTEXT] ? {...env,NTS_GATE_STEPS:argSteps.join(" ")} : env, { run: RUN_DIR, standalone: !env[ENVIRONMENT_CONTEXT], oracleAdmissionContext: "gate", oracleRoot: ROOT });
+const standalone = !env[ENVIRONMENT_CONTEXT];
+let normalized = gateEnvironment(argSteps.length && standalone ? {...env,NTS_GATE_STEPS:argSteps.join(" ")} : env, { run: RUN_DIR, standalone, oracleAdmissionContext: "gate", oracleRoot: ROOT });
 env = normalized.env;
 // In-process provisioning resolves tools through the run's canonical PATH too.
 if (env.PATH === undefined) delete process.env.PATH;
@@ -1911,6 +1913,9 @@ for (const stream of [process.stdout, process.stderr]) {
 }
 checkTable();
 plan = requested();
+if (standalone && (plan.includes("records") || plan.includes("test-host"))) {
+  assignOwnedValues(env, standaloneAcceptedBase(ROOT, env));
+}
 if (plan.includes("tooling")) {
   const {listed,deferred} = collectorArguments([], env);
   toolingCompiler = toolingNeedsCompiler(listed.length ? listed : null, deferred);

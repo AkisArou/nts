@@ -9,6 +9,7 @@ import {GateResource} from '../gate/gate-resource.ts';
 import {generatedJavaScript} from '../gate/generated-javascript.ts';
 import {hostEnvironment} from '../gate/host-environment.ts';
 import {ownMemory} from '../gate/test-memory.ts';
+import {ACCEPTED_BASE} from '../gate/accepted-revision-data.ts';
 import { waitFor } from '../gate/test-wait.ts';
 import {nodeInstallation} from '../gate/toolchain-fixture.ts';
 import {newToolingSlice,stopToolingSlice,toolingSliceArgs} from '../gate/tooling-slice.ts';
@@ -44,7 +45,7 @@ runAsCommand(import.meta.url,async()=>{
   durableRecord(join(run,'summary.json'),{schema:1,identities:{commit:process.argv[2]},environment:{canonical:true},
     verdict:'green',interrupted:null,scope_cleanup:{state:'complete'},steps:[{name:'tooling',verdict:'PASS'}]});
   durableRecord(join(run,'run-lifecycle.json'),{version:1,events:2,running:[]});
-  durableRecord(${JSON.stringify(ready)},{slice:process.env.NTS_TOOLING_SLICE,scope:requireOwnUnit()});
+  durableRecord(${JSON.stringify(ready)},{slice:process.env.NTS_TOOLING_SLICE,scope:requireOwnUnit(),acceptedBase:process.env[${JSON.stringify(ACCEPTED_BASE)}]});
   await new Promise(()=>{});
 });`);
   const script=`#!/bin/sh
@@ -58,6 +59,7 @@ exec node "$NTS_GATE_TREE/subject.ts" "$1"
 `;
   repo.git(['add','-f','tooling','.tool-versions']);repo.git(['commit','-qm','private active-stop environment']);
   const commit=repo.commit({'tooling/gate/pinned.sh':script,'subject.ts':body},'active measurement');
+  repo.commit({'new-main':'advance main before measuring the selected commit'},'advance main');
   const file=join(repo.dir,'controller.mjs'),fixtureSlice=fixtureToolingSlice(t).slice;
   const owned={...ownMemory(join(repo.dir,'machine')),NTS_TOOLING_SLICE:fixtureSlice};
   const env={...hostEnvironment(repo.env),HOME:repo.dir,...owned};
@@ -81,7 +83,8 @@ runAsCommand(import.meta.url,async()=>{
     await waitFor('the actual pinned measurement to enter its body',()=>existsSync(ready),{
       stopped:()=>{const ended=unitStopped();return existsSync(outcome)?readFileSync(outcome,'utf8')+output:ended;},
     });
-    const membership=JSON.parse(readFileSync(ready,'utf8')) as {slice:string;scope:string};
+    const membership=JSON.parse(readFileSync(ready,'utf8')) as {slice:string;scope:string;acceptedBase:string};
+    assert.equal(membership.acceptedBase,commit);
     slice=membership.slice;
     const active=testUserManager('systemctl', ['show',slice,'-p','ActiveState']);
     assert.equal(active.status,0,active.stderr);

@@ -137,7 +137,7 @@ export async function rerunIn(root: string, tree: string, id: string, step: stri
   if (traceRustInputs) snapshotCostHistory(historyFile({ CARGO_TARGET_DIR: join(tree, "target") }, tree), join(run, "observation-costs", COST_HISTORY_NAME));
   say(`${describeRerun(plan, step)}; runs ${plan.steps.join(" ")}; logs ${run}`);
   const ran = await (options.runSteps ?? runLanding)({
-    tree, target: join(tree, "target"), run, commit: plan.commit, steps: plan.steps, interop: plan.interop, doctests: plan.doctests,
+    tree, target: join(tree, "target"), run, commit: plan.commit, acceptedBase: plan.base ?? undefined, steps: plan.steps, interop: plan.interop, doctests: plan.doctests,
     inventoryPolicy: rerunInventoryPolicy(plan.result.run!),
     ...(plan.recorded.scopes?.tooling ? { tooling: plan.recorded.scopes.tooling } : {}),
     ...(plan.recorded.scopes?.rust ? { rust: plan.recorded.scopes.rust } : {}),

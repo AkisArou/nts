@@ -9,11 +9,21 @@ import {assertNoObservedProcessUsers} from '../landing/tree-users.ts';
 import * as hostEnvironmentAuthority from './host-environment.ts';
 import {FIXED_AMBIENT,measuredCompileEnvironment,nodeCompileCacheRoot} from './host-environment.ts';
 import {assertLandingEnvironment,ENVIRONMENT_EXPERIMENT,oracleEntryInputs,oracleStepEnvironment,reportEnvironment,runPinnedEnvironment,sealOracleRun} from './canonical-environment.ts';
+import {ACCEPTED_BASE} from './accepted-revision-data.ts';
 import {CaseBudgetError,ToolingInstrumentError,completedStep,failedParentCapture,instrumentPolicy,nodeHeapOomReason,readStepInstrument} from './step-result.ts';
 import {environmentFixture,home,oracle,source} from './canonical-environment-fixture.ts';
 import {rejectLiveTestEffects} from './reject-live-test-effects.ts';
 
 beforeEach(t=>rejectLiveTestEffects(t));
+
+test('only the run owner can hand an accepted base to a step',()=>{
+  const {run,base,plan}=environmentFixture(),sha='a'.repeat(40),foreign='b'.repeat(40);
+  const launcher={...base,[ACCEPTED_BASE]:foreign};
+  assert.equal(plan(launcher,{run,standalone:true}).env[ACCEPTED_BASE],undefined);
+  const owner=plan(launcher,{run,standalone:true,owned:{[ACCEPTED_BASE]:sha}});
+  assert.equal(owner.report.canonical,true);
+  assert.equal(plan({...owner.env,[ACCEPTED_BASE]:foreign},{run}).env[ACCEPTED_BASE],sha);
+});
 
 test("owned Node cache storage retains its temporary and ignores a shell cache override",()=>{
   const {run,base,cache}=environmentFixture();

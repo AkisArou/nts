@@ -68,7 +68,7 @@ function changedSince(git: Git, before: ReadonlyMap<string, string>): { files: s
 }
 
 /** record-pending.ts in `tree`, after `part`'s green run in `run`, with `pin`. */
-export type Recorder = (tree: string, pin: string, run: string, part: Part) => { status: number; output: string };
+export type Recorder = (tree: string, pin: string, run: string, part: Part, commit: string) => { status: number; output: string };
 /** main's own record-pending.ts --apply `delta` in `tree`, which is at main; its output goes to `log`. */
 export type Applier = (tree: string, delta: string, log: string) => { status: number; output: string };
 

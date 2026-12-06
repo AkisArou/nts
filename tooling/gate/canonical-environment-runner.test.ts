@@ -6,6 +6,8 @@ import {test,type TestContext} from 'node:test';
 import {existsSync,mkdirSync,readFileSync,symlinkSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {gateEnvironment} from './canonical-environment.ts';
+import {ACCEPTED_BASE} from './accepted-revision-data.ts';
+import {hostEnvironment} from './host-environment.ts';
 import {gateFixtureMemory,writeGateFixtureScript} from './fixed-members-fixture.ts';
 import {copyModuleClosure,overrideStagedModule} from './module-closure-fixture.ts';
 import {runTemporaryIdentity} from './run-temporary.ts';
@@ -18,14 +20,21 @@ import {LEGACY_NATIVE_COUNTS_SKIP,STANDING_GATE_POLICY} from './verdict-policy.t
 
 // The runner seals oracle dependencies through this stand-in, which records
 // that it was called; the step script below is each step's whole command.
-function runnerFixture(t:TestContext,name:string,steps:string,stepScript:string,workspaceCompiler=false){
+function runnerFixture(t:TestContext,name:string,steps:string,stepScript:string,workspaceCompiler=false,standaloneArgs?:readonly string[]){
   const {dir:run,root,git}=scratchRepo(t,name),gate=join(root,'tooling/gate');
   const memory=gateFixtureMemory(join(run,'memory'),root);
+  const acceptedBase=git(['rev-parse','refs/heads/main']);
+  const foreign=standaloneArgs?scratchRepo(t,`${name}-foreign`):undefined;
+  if(foreign)assert.notEqual(foreign.commit({'foreign':'foreign main'},'advance foreign main'),acceptedBase);
   mkdirSync(gate,{recursive:true});
   copyModuleClosure(['tooling/gate/run.mjs','tooling/gate/test-scratch.ts'],root);
   overrideStagedModule(root,'tooling/gate/canonical-environment.ts',staged=>generatedJavaScript(
     `export * from ${JSON.stringify(staged)};
 import {writeFileSync} from 'node:fs';
+${standaloneArgs?`import {gateEnvironment as prepare} from ${JSON.stringify(staged)};
+export function gateEnvironment(env, options) {
+  return prepare(env,{...options,owned:{...options.owned,...${JSON.stringify(memory)}}});
+}`:''}
 export async function sealOracleRun(planned) { writeFileSync(planned.env.NTS_GATE_RUN_DIR+'/sealed',''); return planned; }`));
   symlinkSync(new URL('./times.tsv',import.meta.url).pathname,join(gate,'times.tsv'));
   const quote=(value:string)=>"'"+value.replaceAll("'","'\\''")+"'";
@@ -47,26 +56,43 @@ fi
   const compiler=workspaceCompiler?join(run,'target','nts-dev','nts'):join(run,'fixture-nts');
   if(workspaceCompiler)mkdirSync(join(run,'target','nts-dev'),{recursive:true});
   writeFileSync(compiler,'#!/bin/sh\nexit 99\n',{mode:0o755});
-  const planned=gateEnvironment({...base,LANG:'en_US.UTF-8',NODE_OPTIONS:'--max-old-space-size=8192',PRIVATE_TOKEN:'hidden'},
-    {run:directory,oracleRoot:root,owned:{...STANDING_GATE_POLICY,NTS_GATE_STEPS:steps,
-      CARGO_TARGET_DIR:join(run,'target'),NTS_BIN:compiler,NTS_SUITE_BIN:compiler,...memory}});
-  const cap=JSON.stringify({version:1,source:root,sourceRevision:git(['rev-parse','HEAD']),lockfileSha256:'a'.repeat(64),
-    directory:join(planned.temporary.path,'oracle-dependencies'),admission:{kind:'gate',temporary:runTemporaryIdentity(planned.temporary)},ownerStep:null});
-  mkdirSync(join(planned.temporary.path,'oracle-dependencies'));
-  const handoff=JSON.parse(planned.env[ENVIRONMENT_CONTEXT]!);
-  handoff.owned.NTS_ORACLE_DEPENDENCIES=cap;
-  handoff.report.host.NTS_ORACLE_DEPENDENCIES=cap;
-  const env={...planned.env,[ENVIRONMENT_CONTEXT]:JSON.stringify(handoff),NTS_ORACLE_DEPENDENCIES:cap};
+  const prepared=()=>{
+    const planned=gateEnvironment({...base,LANG:'en_US.UTF-8',NODE_OPTIONS:'--max-old-space-size=8192',PRIVATE_TOKEN:'hidden'},
+      {run:directory,oracleRoot:root,owned:{...STANDING_GATE_POLICY,NTS_GATE_STEPS:steps,
+        CARGO_TARGET_DIR:join(run,'target'),NTS_BIN:compiler,NTS_SUITE_BIN:compiler,...memory}});
+    const cap=JSON.stringify({version:1,source:root,sourceRevision:acceptedBase,lockfileSha256:'a'.repeat(64),
+      directory:join(planned.temporary.path,'oracle-dependencies'),admission:{kind:'gate',temporary:runTemporaryIdentity(planned.temporary)},ownerStep:null});
+    mkdirSync(join(planned.temporary.path,'oracle-dependencies'));
+    const handoff=JSON.parse(planned.env[ENVIRONMENT_CONTEXT]!);
+    handoff.owned.NTS_ORACLE_DEPENDENCIES=cap;
+    handoff.report.host.NTS_ORACLE_DEPENDENCIES=cap;
+    return {planned,env:{...planned.env,[ENVIRONMENT_CONTEXT]:JSON.stringify(handoff),NTS_ORACLE_DEPENDENCIES:cap}};
+  };
+  const {env,planned}=foreign?{env:{...hostEnvironment(base),NTS_GATE_RUN_DIR:directory,GIT_DIR:join(foreign.root,'.git')},planned:undefined}:prepared();
   const unit='nts-1152-canonical-canary-'+run.split('/').pop()!+'.service';
   t.after(()=>{testUserManager('systemctl', ['stop',unit]);});
   const actual=spawnTestUnit(['--quiet','--pipe','--wait','--collect','--unit='+unit,
     '-p','LimitCORE=0','-p','Nice=19','-p','CPUWeight=20','--working-directory='+root,
     ...Object.entries(env).flatMap(([key,value])=>value===undefined?[]:['--setenv='+key+'='+value]),
-    'taskset','-c','0-3,6-31',process.execPath,join(gate,'run.mjs')], { env:fixtureEnvironment(t) });
+    'taskset','-c','0-3,6-31',process.execPath,join(gate,'run.mjs'),...(standaloneArgs??[])], { env:fixtureEnvironment(t) });
   const summary=JSON.parse(readFileSync(join(directory,"summary.json"),"utf8"));
   const step=(name:string)=>summary.steps.find((row:{name:string})=>row.name===name);
-  return {actual,directory,planned,summary,step,sealed:existsSync(join(directory,'sealed'))};
+  return {acceptedBase,actual,directory,planned,summary,step,sealed:existsSync(join(directory,'sealed'))};
 }
+
+for(const args of [['records','test-host'],['records test-host']])test(`standalone gate captures its own main for ${args.length} step argument(s)`,t=>{
+  const {acceptedBase,actual,directory,summary}=runnerFixture(t,`accepted-base-${args.length}`,'records test-host',`
+import {writeFileSync} from 'node:fs';
+const env=process.env, key=${JSON.stringify(ACCEPTED_BASE)};
+writeFileSync(env.NTS_GATE_RUN_DIR+'/accepted-'+env.NTS_GATE_STEP+'.json',JSON.stringify({
+  base:env[key],owned:JSON.parse(env.NTS_GATE_ENV_CONTEXT).owned[key],foreign:env.GIT_DIR??null,
+}));
+`,false,args);
+  assert.equal(actual.status,0,actual.stdout+actual.stderr);
+  assert.deepEqual(summary.steps.map((row:{name:string})=>row.name).sort(),['records','test-host']);
+  for(const name of ['records','test-host'])assert.deepEqual(JSON.parse(readFileSync(join(directory,`accepted-${name}.json`),'utf8')),
+    {base:acceptedBase,owned:acceptedBase,foreign:null});
+});
 
 // What a step's command sees of the oracle, and an oracle entry it may start.
 const observe=`import fs from 'node:fs';
@@ -121,6 +147,7 @@ if(mode==='inconsistent'){
 }
 `,true);
   if(mode==='published'){
+    assert.ok(planned);
     assert.equal(actual.status,0,actual.stdout+actual.stderr);
     assert.equal(step('tests').verdict,'PASS');
     const identity=summary.identities.nts,hash=createHash('sha256').update(freshCompiler).digest('hex');
@@ -155,6 +182,7 @@ test('a run of only treeOnly steps captures no oracle dependencies, and an oracl
 
 test('a run with a step that may use the oracle seals it, and still refuses a treeOnly step\'s oracle entry by name',t=>{
   const {actual,directory,step,sealed,planned}=runnerFixture(t,'oracle-runner','services-smoke records',observe);
+  assert.ok(planned);
   assert.equal(actual.status,1,actual.stdout+actual.stderr);
   assert.equal(sealed,true,'services-smoke is not treeOnly, so the run seals');
   assert.doesNotMatch(actual.stdout,/oracle: not captured/);
@@ -194,6 +222,7 @@ if(env.NTS_GATE_STEP==='services-smoke'){
   }
 }
 `);
+  assert.ok(planned);
   assert.equal(actual.status,0,actual.stdout+actual.stderr);
   assert.equal(summary.environment.canonical,true);assert.equal(summary.environment.host.JAVA_HOME,planned.report.host.JAVA_HOME);
   assert.equal(summary.diagnostics.state,'complete');assert.equal(summary.diagnostics.sourceRun,directory);

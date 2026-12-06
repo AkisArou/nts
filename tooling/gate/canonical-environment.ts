@@ -25,6 +25,7 @@ import {FIXTURE_DEPENDENCY_CACHE} from './cache-capabilities.ts';
 import {assignOwnedValues} from './environment-values.ts';
 import {toolchainDirectories} from './toolchain.ts';
 import {chooseJdk} from './jdk.ts';
+import {ACCEPTED_BASE,standaloneAcceptedBase} from './accepted-revision-data.ts';
 
 const SYSTEM_TOOL_DIRECTORIES = ["/usr/local/bin", "/usr/bin", "/bin", "/usr/local/sbin", "/usr/sbin", "/sbin"];
 // A step's handoff from its run, not capabilities forwarded to programs under
@@ -36,7 +37,7 @@ const PARENT = new Set(["NTS_TOOLING_SLICE", JOB_ENV]);
 // the run's place in the machine's line (a rank of ranks.ts's), which a
 // shell's own value would otherwise let it jump. A shell's is discarded, and
 // named as discarded.
-const CODE_OWNED = new Set(["NTS_MEMORY_PRIORITY"]);
+const CODE_OWNED = new Set(["NTS_MEMORY_PRIORITY",ACCEPTED_BASE]);
 // Handoffs one process consumes, not policy: a live descriptor, a shell
 // re-entry. pinned.sh consumes the lock marker; a later re-entry, whose
 // launcher no longer carries one, must not revive it from the context it
@@ -460,16 +461,19 @@ export function runPinnedEnvironment(argv:string[],base:NodeJS.ProcessEnv,io=pin
   const home = base.HOME || io.home();
   const run = base.NTS_GATE_RUN_DIR ?? join(home, ".cache/nts-gate/runs", io.runName());
   const target = base.NTS_GATE_TARGET ?? join(home, ".cache/nts-gate/target");
+  const standalone=!base[ENVIRONMENT_CONTEXT];
   const owned: NodeJS.ProcessEnv = {
     NTS_GATE_TREE: base.NTS_GATE_TREE ?? join(home, ".cache/nts-gate/tree"), NTS_GATE_TARGET: target,
     CARGO_TARGET_DIR: target, NTS_BIN: join(target, "release/nts"), NTS_SUITE_BIN: join(target, "release/nts-suite"), NTS_CHECKERS: "1",
   };
   for (const name of INFRASTRUCTURE) if (base[name] !== undefined) owned[name] = base[name];
-  const planned = io.prepare(base, { run, owned, standalone: !base[ENVIRONMENT_CONTEXT], oracleAdmissionContext: "gate" });
+  const planned = io.prepare(base, { run, owned, standalone, oracleAdmissionContext: "gate" });
   io.report(planned.report);
   const lifetime=io.lifetime(planned.temporary,planned.env,planned.observations);
   let green=false;
   try{
+    if(standalone&&!base.NTS_GATE_SETUP_ONLY)
+      assignOwnedValues(planned.env,standaloneAcceptedBase(resolve(dirname(script),'../..'),planned.env));
     const result=io.invoke(script,args,planned.env,base.NTS_GATE_LOCK_FD==="8");
     green=result.status===0&&!result.signal&&!result.error;
     if(result.error)throw result.error;

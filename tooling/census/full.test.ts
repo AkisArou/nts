@@ -15,6 +15,7 @@ import {join} from "node:path";
 import {test} from "node:test";
 import {fullPlan, fullEnvironment} from "./full-plan.ts";
 import {testScratch, newTestScratch} from "../gate/test-scratch.ts";
+import {scratchRepo} from "../landing/scratch-repo.ts";
 
 
 test("missing full-run environment refuses before setup", t => {
@@ -68,8 +69,21 @@ test("the default full run refuses a non-main pin and writes nothing", t => {
   assert.equal(main.label, "MAIN");
   assert.equal(main.tree, join(f.home, "tree"));
   assert.equal(main.commit, f.git("rev-parse", "main"));
+  assert.equal(main.acceptedBase, main.commit);
   assert.equal(existsSync(f.home), false);
   assert.equal(f.git("status", "--porcelain"), "");
+});
+
+test("the manual plan resolves its commit, accepted base and subject with a foreign GIT_DIR", t => {
+  const f = fixture(t), foreign = scratchRepo(t,"foreign-full-run");
+  const actual = spawnTest(process.execPath,["--input-type=module","-e",`
+import {fullPlan} from ${JSON.stringify(new URL("./full-plan.ts",import.meta.url).href)};
+const {commit, acceptedBase, subject}=fullPlan(process.cwd(),process.argv[1],[process.argv[2],"--candidate"]);
+process.stdout.write(JSON.stringify({commit, acceptedBase, subject}));
+`,f.home,f.candidate],{cwd:f.root,env:{...f.env,GIT_DIR:join(foreign.root,".git")},encoding:"utf8"});
+  assert.equal(actual.status,0,actual.stdout+actual.stderr);
+  assert.deepEqual(JSON.parse(actual.stdout),{commit:f.candidate,acceptedBase:f.git("rev-parse","main"),subject:"candidate"});
+  assert.equal(existsSync(f.home),false);
 });
 
 test("a plain full run canonically accepts exactly the landing's standing skips",t=>{
@@ -106,6 +120,7 @@ test("candidate setup consumes a sealed sha and cannot write main's records or f
   writeFileSync(join(f.home, "runs/latest"), "main's last full run\n");
   const plan = fullPlan(f.root, f.home, ["candidate", "--candidate"], 456);
   assert.equal(plan.commit, f.candidate);
+  assert.equal(plan.acceptedBase, f.git("rev-parse", "main"));
   assert.equal(plan.label, "CANDIDATE");
   assert.match(plan.run, new RegExp(`/candidates/runs/CANDIDATE-${f.candidate.slice(0, 12)}-456$`));
   assert.equal(plan.tree, join(f.home, "candidates/tree"));
@@ -113,6 +128,7 @@ test("candidate setup consumes a sealed sha and cannot write main's records or f
   // Moving the caller's ref cannot change the sealed candidate.
   f.git("branch", "-f", "candidate", "main");
   const env = fullEnvironment(plan, ["corpus"], { ...f.env, NTS_GATE_RECORD_TIMES: "1", NTS_GATE_TREE: f.root, NTS_GATE_SETUP_ONLY: "1" });
+  assert.equal(env.NTS_GATE_ACCEPTED_BASE, plan.acceptedBase);
   assert.equal(env.NTS_GATE_RECORD_TIMES, "0");
   assert.equal(env.NTS_GATE_RUN_DIR, plan.run);
   const admitted=gateEnvironment(env,{run:plan.run,owned:gateFixtureMemory(join(f.directory,'setup-memory'),f.root)}).env;

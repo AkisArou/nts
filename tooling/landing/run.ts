@@ -88,6 +88,7 @@ import type { Priority } from "../gate/ranks.ts";
 import { validContract, type VerdictContract } from "../gate/verdict-contract.ts";
 import { durableRecord } from "../gate/durable-record.ts";
 import { INVENTORY_POLICY, type InventoryPolicy } from "../gate/landing-inventory-output.ts";
+import { ACCEPTED_BASE } from "../gate/accepted-revision-data.ts";
 import { inventoryPolicyPath } from "./inventories.ts";
 import {readRustRecordDecisions,type RustRecordDecisionAtRevision} from '../gate/rust-selector-decision.ts';
 import {registerCommandCloser} from '../differential/command-entry/main.ts';
@@ -128,6 +129,8 @@ export type Ran = { state: "green" | "red" | "held" | "cancelled"; message: stri
   contract?: VerdictContract; binaries?: BinaryIdentities };
 export type RunOptions = {
   tree: string; target: string; run: string; commit: string;
+  /** The accepted base captured when the landing selected this candidate. */
+  acceptedBase?: string;
   inventoryPolicy?: InventoryPolicy;
   rustRecords?:readonly RustRecordDecisionAtRevision[];
   /** The landing steps, as all.sh names them; `build` is the compiler's build. */
@@ -276,6 +279,7 @@ export function launcherEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJ
   if (own[ENVIRONMENT_CONTEXT]) delete own[FIXTURE_DEPENDENCY_CACHE];
   delete own[ENVIRONMENT_CONTEXT];
   delete own[ENVIRONMENT_EXPERIMENT];
+  delete own[ACCEPTED_BASE];
   return own;
 }
 
@@ -429,6 +433,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
       // A stuck step holds the queue for minutes, not the hour the full check allows.
       ...(options.ceiling !== undefined ? { NTS_GATE_STEP_CEILING_S: String(options.ceiling) } : {}),
       ...options.owned,
+      ...(options.acceptedBase === undefined ? {} : { [ACCEPTED_BASE]: options.acceptedBase }),
       ...(options.inventoryPolicy ? { [INVENTORY_POLICY]: inventoryPolicyPath(run) } : {}),
     };
     if (options.rustTestReceipts && options.steps.includes("tests")) {

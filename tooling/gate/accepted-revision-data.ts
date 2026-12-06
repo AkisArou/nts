@@ -4,6 +4,7 @@ import {spawnSync} from 'node:child_process';
 import {isAbsolute,relative,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {gitArguments} from './git-arguments/main.ts';
+import {FIXED_AMBIENT,hostEnvironment} from './host-environment.ts';
 
 declare const ACCEPTED_DATA:unique symbol;
 export type AcceptedRevisionData={readonly [ACCEPTED_DATA]:true};
@@ -25,6 +26,15 @@ type GitObservation={stdout:string;stderr:string;status:number|null;error?:Error
 /** The root declaration is ''; Git names the whole tree from any cwd by :/. */
 const pathspec=(path:string)=>path===''?':/':path;
 type RevisionGit=(args:string[],maxBuffer?:number)=>GitObservation;
+const revisionGit=(repo:string,env?:NodeJS.ProcessEnv):RevisionGit=>(args,maxBuffer)=>
+  spawnSync('git',gitArguments(args),{cwd:repo,env,encoding:'utf8',maxBuffer});
+export const ACCEPTED_BASE='NTS_GATE_ACCEPTED_BASE';
+
+/** A standalone gate snapshots current main at entry, before running steps. */
+export function standaloneAcceptedBase(repo:string,env:NodeJS.ProcessEnv):NodeJS.ProcessEnv{
+  const main=acceptedRevision(repo,revisionGit(repo,{...hostEnvironment(env),...FIXED_AMBIENT}));
+  return 'error' in main?{}:{[ACCEPTED_BASE]:main.revision};
+}
 
 /** No working-tree URL or path escapes this declaration/read owner. The
  * repository root itself declares the whole tree. */
@@ -37,8 +47,7 @@ export function acceptedRevisionData(url:URL):AcceptedRevisionData{
 
 /** Capture accepted main here, never a caller's candidate commit. Every read
  * uses this immutable revision even if the repository's refs later move. */
-export function acceptedRevision(repo:string,git:RevisionGit=(args,maxBuffer)=>
-  spawnSync('git',gitArguments(args),{cwd:repo,encoding:'utf8',maxBuffer})):AcceptedRevision|{error:string}{
+export function acceptedRevision(repo:string,git=revisionGit(repo)):AcceptedRevision|{error:string}{
   const main=git(['rev-parse','--verify','refs/heads/main^{commit}']);
   const mainSha=main.stdout?.trim();
   if(main.error||main.status!==0||!mainSha||!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(mainSha))

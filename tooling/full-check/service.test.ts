@@ -2,6 +2,7 @@ import { testUserManager } from "../gate/test-unit.ts";
 import { coverage, type OwnBestCoverage } from "../bench/own-best-coverage.ts";
 import { COLUMNS, COMPARATORS, POLICY, parseRun, readRuns, renderFull, sealRun, type Cell } from "../bench/run-record.ts";
 import {pruneRawCosts} from './cost-retention.ts';
+import {ACCEPTED_BASE} from '../gate/accepted-revision-data.ts';
 import {suppliedHost} from '../gate/reject-live-test-effects.ts';
 import {censusReport} from "./census-log-fixture.ts";
 // node --test tooling/full-check/service.test.ts
@@ -6058,18 +6059,19 @@ function recorderTree(tree:string,version:string):void{
 
 test("the recorder runs in the gate's canonical environment, in a temporary folder its run owns", t => {
   const repo=repository(t),tree=join(repo.root,"tree"),run=join(repo.root,"run");
+  const commit='a'.repeat(40);
   recorderTree(tree,"99.1.0");mkdirSync(run);
   const launch=recorderNode(repo,"99.1.0",(request,output)=>{
     assert.equal(request.run,join(run,"records"));
     assert.equal(request.discardTemporary,true,"the records command gives its temporary to the candidate owner");
-    assert.deepEqual(request.owned,{NTS_BIN:"pin",NTS_CHECKERS:"1",NTS_MEMORY_PRIORITY:"full-check"});
+    assert.deepEqual(request.owned,{NTS_BIN:"pin",NTS_CHECKERS:"1",NTS_MEMORY_PRIORITY:"full-check",[ACCEPTED_BASE]:commit});
     const temporary=join(request.run,"tmp");
     mkdirSync(temporary,{recursive:true});
     output(JSON.stringify({canonical:true,tmp:temporary,there:existsSync(temporary),bin:request.owned.NTS_BIN,argv:request.command.slice(2)}));
     rmSync(temporary,{recursive:true});
     return 0;
   });
-  const result=recordPending(tree,"pin",run,"core",launch.options);
+  const result=recordPending(tree,"pin",run,"core",commit,launch.options);
   assert.equal(result.status,0,result.output);
   assert.deepEqual(JSON.parse(readFileSync(join(run,RECORDER_LOG),"utf8")),{canonical:true,tmp:join(run,"records","tmp"),there:true,bin:"pin",argv:["--after","core",run]});
   assert.equal(existsSync(join(run,"records","tmp")),false);
@@ -6086,7 +6088,7 @@ test("the recorder's output reaches the run's log while it runs, so no buffer bo
     output("first line\nstreamed\n");
     return 3;
   });
-  const result=recordPending(tree,"pin",run,"core",launch.options);
+  const result=recordPending(tree,"pin",run,"core",'a'.repeat(40),launch.options);
   assert.equal(result.status,3,readFileSync(log,"utf8"));
   assert.equal(readFileSync(log,"utf8"),"first line\nstreamed\n");
   assert.equal(result.output,"first line\nstreamed\n","the result carries the log's tail");
@@ -6107,7 +6109,7 @@ test('each records run uses its candidate Node and environment and closes its re
       calls.push("close resolution","discard temporary");
       return status;
     });
-    const result=recordPending(tree,"private-pin",run,"core",launch.options);
+    const result=recordPending(tree,"private-pin",run,"core",'a'.repeat(40),launch.options);
     assert.equal(result.status,status,result.output);
     const value=JSON.parse(result.output);
     assert.equal(value.version,version);assert.equal(value.node,join(repo.root,"installed",version,"bin/node"));
@@ -6122,16 +6124,17 @@ test('records use the newly verified environment, in the records tree at the ver
     "tooling/gate/canonical-environment.ts":"new-verified","LOG/tests":"pending: private-case is not recorded in results/fresh.tsv yet\n"},"new verified environment");
   const launch=recorderNode(repo,"99.2.0",(request,output)=>{
     assert.equal(readFileSync(join(request.tree,"tooling/gate/canonical-environment.ts"),"utf8"),"new-verified");
+    assert.equal(request.owned[ACCEPTED_BASE],commit);
     const run=request.command[4]!;
-    recording({"results/fresh.tsv":"fresh row\n"})(request.tree,request.owned.NTS_BIN!,run,"core");
+    recording({"results/fresh.tsv":"fresh row\n"})(request.tree,request.owned.NTS_BIN!,run,"core",commit);
     output("from the newly verified candidate");
     return 0;
   });
-  const fx=harness(repo,fakeGate(repo),{recorder:(tree,pin,run,part)=>{
+  const fx=harness(repo,fakeGate(repo),{recorder:(tree,pin,run,part,measured)=>{
     assert.equal(repo.git.commit("verified"),commit,"verified moves before recording");
     assert.equal(tree,repo.layout.records.core,"the records unit records in the core's records tree");
     assert.equal(new Git(tree,repo.git.env).commit("HEAD"),commit,"recordAt uses that exact tree");
-    return recordPending(tree,pin,run,part,launch.options);
+    return recordPending(tree,pin,run,part,measured,launch.options);
   }});
   await cycle(fx);
   await recordAndApply(fx);
@@ -6296,10 +6299,10 @@ test("each part records after its own green run: the wide kinds after the wide r
   const repo = repository(t);
   const gate = fakeGate(repo);
   const parts: string[] = [];
-  const recorder: Recorder = (tree, pin, run, part) => {
+  const recorder: Recorder = (tree, pin, run, part, commit) => {
     parts.push(part);
     writeFileSync(join(run, RECORDER_LOG), "recorded\n");
-    return recording({ [`results/records/${part}.tsv`]: "row\n" })(tree, pin, run, part);
+    return recording({ [`results/records/${part}.tsv`]: "row\n" })(tree, pin, run, part, commit);
   };
   const schedule = { nightly: "03:00" }, queue = stubQueue();
   const units = stubUnits(), morning = harness(repo, gate, { now: new Date(2026, 10, 6, 9, 0), schedule, recorder, queue, units });

@@ -74,6 +74,7 @@ function describeProof(ran: Ran): string[] {
 
 type ProofOptions = {
   runSteps?: typeof runLanding; home?: string; owned?: Record<string, string>; caller?: NodeJS.ProcessEnv;
+  acceptedBase?: string;
   inventoryPolicy?: InventoryPolicy;
   /** Told, before anything runs, which steps will run now: none when the tree refuses them. */
   plan?: (runs: ReadonlySet<string>) => void;
@@ -178,7 +179,7 @@ async function runProof(root: string, tree: string, commit: string, mode: ProofM
   let ran: Ran;
   try {
     ran = await (options.runSteps ?? runLanding)({
-      tree, target: join(tree, "target"), run, commit, steps, priority: "agent", signal, env,
+      tree, target: join(tree, "target"), run, commit, acceptedBase: options.acceptedBase, steps, priority: "agent", signal, env,
       failFast: !isDryRun, ceiling: landingCeiling(estimate_s),
       ...(tooling ? { tooling } : {}),
       ...(options.inventoryPolicy ? { inventoryPolicy: { ...options.inventoryPolicy, emit: false } } : {}),

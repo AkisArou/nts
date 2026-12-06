@@ -6,6 +6,7 @@ import {createOutcomesFamily} from '../conformance/outcomes-record-family.ts';
 import {completedOutcome,outcomeInventory,outcomeRecord} from '../conformance/outcomes-verdict.ts';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 import {recordPending as fullCheckRecordPending} from '../full-check/service.ts';
+import {ACCEPTED_BASE} from '../gate/accepted-revision-data.ts';
 import {observeFilesystem} from '../full-check/filesystem-observations-fixture.ts';
 import {bindOracleSeal,closeOracleEntry,oracleEntryInputs,oracleEntryStorage,reuseOracleEntry} from '../gate/canonical-environment.ts';
 import type {Context,GateEnvironment} from '../gate/environment-types.ts';
@@ -131,12 +132,13 @@ test('the real full-check recordPending candidate route seals and removes finish
       request=JSON.parse(options.input!);
       return {status,signal:null,stdout:'',stderr:''};
     });
-    const part='core',result=fullCheckRecordPending(tree,'supplied pin',run,part,{nodeInstallations:installations,env:{HOME:root},
+    const part='core',commit='a'.repeat(40),result=fullCheckRecordPending(tree,'supplied pin',run,part,commit,{nodeInstallations:installations,env:{HOME:root},
       owned:{NTS_DISK_CAPACITY:disk}});
     assert.equal(result.status,status,result.output);assert.ok(request);
     assert.equal(request.discardTemporary,true);
     assert.deepEqual(request.command.slice(2),['--after',part,run]);
     assert.equal(request.owned.NTS_DISK_CAPACITY,disk);
+    assert.equal(request.owned[ACCEPTED_BASE],commit);
     const directory=join(oracleEntryStorage(root,undefined).parent,'entry'),temporary=registered(join(directory,'tmp'));
     const before=plan(root,temporary,{source:tree},request.owned);
     assert.equal(oracleEntryInputs(before.env,{}).inherited?.seal,undefined);

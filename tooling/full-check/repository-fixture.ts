@@ -294,14 +294,14 @@ export const applyEveryRow: Applier = (tree, delta, log) => {
 
 /** A recorder that writes these record files, and their delta where the full check's call leaves it; `then` runs after. */
 export function recording(files: Record<string, string>, then: Recorder = () => ({ status: 0, output: "" })): Recorder {
-  return (tree, pin, run, part) => {
+  return (tree, pin, run, part, commit) => {
     const rows = Object.entries(files).map(([record, after]) => {
       mkdirSync(dirname(join(tree, record)), { recursive: true });
       writeFileSync(join(tree, record), after);
       return { kind: "outcomes", record, case: dirname(record), key: dirname(record), before: null, after, sources: "0".repeat(64) };
     });
     writeFileSync(join(run, DELTA_FILE), serializeDelta({ version: 1, commit: null, headers: {}, rows }));
-    return then(tree, pin, run, part);
+    return then(tree, pin, run, part, commit);
   };
 }
 

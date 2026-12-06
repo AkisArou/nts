@@ -29,6 +29,7 @@ import { LANDING_HOME } from "../landing/queue.ts";
 import { committedInventory, hasInventoryWriters, INVENTORY_PATHS, treeOf } from "../landing/git.ts";
 import { FULL_GATE_RECORD, fullGateRetirements, parseFullGateRecord, restoreFullGateAllowances } from "../gate/full-gate-census.ts";
 import { checkedInventoryOutput, INVENTORY_POLICY, INVENTORY_POLICY_STEPS, type InventoryPolicy } from "../gate/landing-inventory-output.ts";
+import { ACCEPTED_BASE } from "../gate/accepted-revision-data.ts";
 import { inventoryPolicyPath } from "../landing/inventories.ts";
 import { measureWithLanding } from "./landing-verdict.ts";
 import {withCargoConfigurationSync} from '../gate/cargo.ts';
@@ -799,7 +800,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       const grants = Object.keys(observations).length ? [`--observations=${JSON.stringify(observations)}`] : [];
       return candidateCommand(selected.node, {
         tree: layout.tree, run, owned: { ...ranked, NTS_TOOLING_SLICE: slice, ...(toolingFiles ? { NTS_TOOLING_FILES: toolingFiles } : {}),
-          ...countEnvironment, ...inventoryEnvironment }, standalone: true,
+          ...countEnvironment, ...inventoryEnvironment, [ACCEPTED_BASE]: commit }, standalone: true,
         command: ['sh', pinned, '--environment-ready', ...countArguments, commit],
       }, launcher, { output: out, treeLock: lock.fd, supervisor: [selected.node, measure, String(bounds.stall_s), bounds.lifecycle_s === null ? "none" : String(bounds.lifecycle_s),
         bounds.cpu_s === null ? "none" : String(bounds.cpu_s), run, slice, placed, runKey(label), `--history=${history}`, ...grants] });

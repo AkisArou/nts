@@ -568,7 +568,7 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
       }
       try { config.prepare(tip); }
       catch (error) { return { answer: queue.answer(entry, { state: "held", base, tip, run, message: `the landing tree could not be prepared at ${short(tip)}: ${(error as Error).message}` }) }; }
-      ran = await config.runSteps({ tree: config.tree, target: config.target, run, commit: tip, steps, interop: selected.interop, doctests: selected.doctests,
+      ran = await config.runSteps({ tree: config.tree, target: config.target, run, commit: tip, acceptedBase: base, steps, interop: selected.interop, doctests: selected.doctests,
         rustTestReceipts: () => queue.results(),
         ...(selected.tooling ? { tooling: selected.tooling } : {}),
         ...(selected.rust ? { rust: selected.rust } : {}),

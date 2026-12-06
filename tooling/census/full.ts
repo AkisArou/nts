@@ -1,4 +1,3 @@
-import {gitArguments} from "../gate/git-arguments/main.ts";
 // The full run: the gate steps a landing leaves out, on a pin of main.
 //
 //   node tooling/census/full.ts            # main's tip
@@ -23,7 +22,7 @@ import {gitArguments} from "../gate/git-arguments/main.ts";
 // gate run does (tooling/gate/run.mjs); this holds no reservation of its own
 // across that run, which would count the run's memory twice.
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -37,7 +36,6 @@ import { exitAfterOutput } from "../differential/command-entry/main.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const HOME = join(homedir(), ".cache/nts-full");
-const git = (args: string[]) => execFileSync("git",gitArguments( args), { cwd: ROOT, encoding: "utf8" }).trim();
 const steps = [...WIDE];
 // No worktree setup before required tools can run.
 try {
@@ -51,12 +49,12 @@ try {
 let plan: ReturnType<typeof fullPlan>;
 try { plan = fullPlan(ROOT, HOME, process.argv.slice(2)); }
 catch (error) { console.log(`  NOT RUN: ${String(error)}`); process.exit(2); }
-const { candidate, commit, label, run } = plan;
+const { candidate, commit, subject, label, run } = plan;
 
 const short = commit.slice(0, 12);
 mkdirSync(run, { recursive: true });
 writeFileSync(join(run, "full-run.json"), JSON.stringify({ mode: label, commit }, null, 2) + "\n");
-console.log(`  ${label} full run of ${short} (${git(["log", "-1", "--format=%s", commit])})`);
+console.log(`  ${label} full run of ${short} (${subject})`);
 console.log(`  steps: ${steps.join(" ")}`);
 console.log(`  logs: ${run}`);
 

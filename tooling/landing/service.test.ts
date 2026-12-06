@@ -112,6 +112,7 @@ function observedService(overrides: Partial<Config> = {}) {
   const slices:number[]=[];
   const runSteps = async (options:RunOptions):Promise<Ran>=>{
     trace.push("check");
+    assert.equal(options.acceptedBase,queue.checking()?.base);
     checked.push(options.commit);
     const red = files.existsSync(join(options.tree,"RED"));
     return {state:red?"red":"green",message:red?`tests FAIL; logs ${options.run}`:"green",run:options.run,wall_s:2,pending:[],refresh:[],

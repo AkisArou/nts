@@ -99,9 +99,9 @@ async function prove(root: string, sha: string, argv: string[], mode: ProofMode)
     return notRun(reason, mode);
   };
   if (!tree || !registeredRunTrees(POOL_HOME, [{ path: tree }]).length) return refused(`they run in a task's pool tree; ${tree || process.cwd()} is not one`);
-  if (!planning) return inOwnTree(tree, "owed tests", signal => runOwedTests(root, tree, sha, selected, signal), refused);
+  if (!planning) return inOwnTree(tree, "owed tests", signal => runOwedTests(root, tree, sha, selected, signal, { acceptedBase: base }), refused);
   return inOwnTree(tree, "dry run", signal => runTreeChecks(root, tree, sha, treeCheckSteps(selected.selection), selected.selection.estimate.seconds, signal,
-    { plan, inventoryPolicy: landingInventoryPolicy({ root }, base) }), refused);
+    { plan, acceptedBase: base, inventoryPolicy: landingInventoryPolicy({ root }, base) }), refused);
 }
 
 /**
