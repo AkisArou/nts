@@ -115,6 +115,37 @@ pub(super) enum Helper {
     Detaches { from: usize },
 }
 
+pub(super) enum PresenceAccess {
+    Read,
+    Write,
+}
+
+/// A presence helper accesses the header's presence bits. It never allocates,
+/// reenters program code or retains a reference. A read answers only a boolean.
+/// The linkable `_fn` companions are backend ABI spellings of these HIR calls.
+/// Callers limit this contract to the memory report until ordinary builds
+/// call `memory::place`.
+pub(super) fn presence_access(
+    name: &str,
+    arity: usize,
+    result: &HirType,
+) -> Option<PresenceAccess> {
+    match (name, arity, result) {
+        // nts_runtime.c:6043 delegates to the inline header mask initializer.
+        ("nts_presence_init", 2, HirType::Void) => Some(PresenceAccess::Write),
+        // nts_runtime.c:6047 and :6051 delegate to the inline header bit setters.
+        ("nts_presence_set" | "nts_presence_clear", 2, HirType::Void) => {
+            Some(PresenceAccess::Write)
+        }
+        // nts_runtime.c:6055 reads the bit; :6035 checks the erased tag and
+        // reference before reading the same bit.
+        ("nts_presence_has" | "nts_presence_has_value", 2, HirType::Bool) => {
+            Some(PresenceAccess::Read)
+        }
+        _ => None,
+    }
+}
+
 /// A table column helper, in its tagged or raw form: the same effect on the
 /// region either way.
 fn column_helper(access: super::tables::ColumnAccess) -> Helper {

@@ -1668,6 +1668,130 @@ mod sealed_outcomes {
     }
 
     #[test]
+    fn presence_bits_keep_the_receiver_in_its_frame() {
+        let presence = |name: &str, receiver, index_or_mask| OpKind::Call {
+            callee: Callee::External(name.into()),
+            args: vec![ValueId(receiver), ValueId(index_or_mask)],
+            frame: None,
+        };
+        let bits = HirType::Int {
+            bits: 32,
+            signed: false,
+        };
+        let mut program = Program {
+            funcs: vec![body(
+                "optional_property",
+                None,
+                vec![
+                    (object(RECEIVER), OpKind::ObjectNew { frame: false }),
+                    (bits.clone(), OpKind::ConstInt(0)),
+                    (bits, OpKind::ConstInt(1)),
+                    (HirType::Void, presence("nts_presence_init", 0, 2)),
+                    (HirType::Void, presence("nts_presence_set", 0, 1)),
+                    (HirType::Bool, presence("nts_presence_has", 0, 1)),
+                    (HirType::Void, presence("nts_presence_clear", 0, 1)),
+                    (
+                        HirType::Erased,
+                        OpKind::Erase {
+                            value: ValueId(0),
+                            absent: Absent::Impossible,
+                            slots: Absent::Impossible,
+                        },
+                    ),
+                    (HirType::Bool, presence("nts_presence_has_value", 7, 1)),
+                ],
+            )],
+            layouts: vec![layout(
+                RECEIVER,
+                Vec::new(),
+                Some(("maybe", HirType::Erased)),
+            )],
+            ..Program::default()
+        };
+        let report = Analysis::of(&program, Memory::ReferenceCounting).into_report();
+        assert!(report.failure.is_none(), "{:?}", report.failure);
+        let site = report
+            .sites
+            .iter()
+            .find(|site| site.id.value == 0)
+            .expect("the receiver's allocation");
+        assert_eq!(site.home, Home::Frame, "{site:?}");
+        assert_eq!(report.sites.len(), 1, "{:?}", report.sites);
+        let [effects] = report.functions.as_slice() else {
+            panic!("expected one function: {:?}", report.functions);
+        };
+        assert_eq!(effects.writes, ["presence bits"]);
+        assert!(!effects.unknown_effects, "{effects:?}");
+
+        // An unknown call on the scalar argument alone can reenter this
+        // activation, even though it never receives the object.
+        program.funcs[0].values.last_mut().unwrap().kind = presence("unknown_presence", 1, 1);
+        let control = Analysis::of(&program, Memory::ReferenceCounting).into_report();
+        assert!(control.failure.is_none(), "{:?}", control.failure);
+        assert_eq!(
+            control.sites[0].home,
+            Home::Heap(Reason::RepeatedInstances),
+            "{:?}",
+            control.sites
+        );
+        assert!(
+            control.sites[0]
+                .obligations
+                .iter()
+                .all(|reason| !matches!(reason, Reason::MissingOutcome(_))),
+            "{:?}",
+            control.sites
+        );
+
+        program.funcs[0].values.last_mut().unwrap().kind = presence("unknown_presence", 0, 1);
+        let control = Analysis::of(&program, Memory::ReferenceCounting).into_report();
+        assert!(control.failure.is_none(), "{:?}", control.failure);
+        let site = &control.sites[0];
+        assert!(matches!(site.home, Home::Heap(_)), "{site:?}");
+        let object = format!("{}:%{}:Object:", site.context, site.id.value);
+        // The unsealed outcome can supersede the direct exposure in the
+        // final witness. The proof still records the argument going outside.
+        assert!(
+            control.proofs.iter().any(|proof| {
+                proof.object.starts_with(&object)
+                    && proof
+                        .bound
+                        .starts_with("outside Outside(\"unknown_presence at ")
+            }),
+            "{:?}",
+            control.proofs
+        );
+    }
+
+    #[test]
+    fn truthiness_keeps_the_object_in_its_frame() {
+        let program = Program {
+            funcs: vec![body(
+                "object_truthiness",
+                None,
+                vec![
+                    (object(RECEIVER), OpKind::ObjectNew { frame: false }),
+                    (
+                        HirType::Bool,
+                        OpKind::Unary {
+                            op: hir::UnOp::Truthy,
+                            operand: ValueId(0),
+                        },
+                    ),
+                ],
+            )],
+            layouts: vec![layout(RECEIVER, Vec::new(), None)],
+            ..Program::default()
+        };
+        let report = Analysis::of(&program, Memory::ReferenceCounting).into_report();
+        assert!(report.failure.is_none(), "{:?}", report.failure);
+        let [site] = report.sites.as_slice() else {
+            panic!("expected one allocation: {:?}", report.sites);
+        };
+        assert_eq!(site.home, Home::Frame, "{site:?}");
+    }
+
+    #[test]
     fn leaf_summary_fences_the_summarized_receiver_erasure() {
         check_leaf_summary_receiver("summarized", "unknown", "read(box)()", true);
     }

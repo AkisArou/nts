@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::super::{Callee, EntryUnwind, HirType, Op, OpKind, Program, ValueId, runtime};
+use super::super::{Callee, EntryUnwind, HirType, Op, OpKind, Program, ValueId, regions, runtime};
 use super::graph::{Graph, Node};
 
 /// A direct-call view of the outcomes that can skip an ownership handoff.
@@ -118,6 +118,7 @@ enum Outcome {
 #[derive(Clone, Copy)]
 enum Query {
     Escape,
+    MemoryReport,
     Handoff,
 }
 
@@ -199,8 +200,14 @@ pub(super) fn escaping(
     edges: &[Vec<usize>],
     by_name: &BTreeMap<&str, usize>,
     exit: Exit,
+    report_presence: bool,
 ) -> (Vec<bool>, Vec<bool>, usize) {
-    propagate(program, edges, by_name, exit, Query::Escape)
+    let query = if report_presence {
+        Query::MemoryReport
+    } else {
+        Query::Escape
+    };
+    propagate(program, edges, by_name, exit, query)
 }
 
 /// Each column promotes once and visits a caller edge at most twice across
@@ -212,6 +219,7 @@ fn propagate(
     exit: Exit,
     query: Query,
 ) -> (Vec<bool>, Vec<bool>, usize) {
+    let report_presence = matches!(query, Query::MemoryReport);
     let mut work = edges.len();
     let mut callers = vec![Vec::new(); edges.len()];
     for (from, targets) in edges.iter().enumerate() {
@@ -243,11 +251,15 @@ fn propagate(
                 } => !by_name.contains_key(name.as_str()),
                 OpKind::Call {
                     callee: Callee::External(name),
+                    args,
                     ..
                 } => {
-                    outcome != Outcome::Terminates
-                        && (super::super::regions::helper(name, program.entry_unwind).is_none()
-                            || runtime::has_exceptional_outcome(name))
+                    outcome != Outcome::Terminates && {
+                        let known = regions::helper(name, program.entry_unwind).is_some()
+                            || (report_presence
+                                && regions::presence_access(name, args.len(), &op.ty).is_some());
+                        !known || runtime::has_exceptional_outcome(name)
+                    }
                 }
                 OpKind::Call { .. }
                 | OpKind::Await { .. }

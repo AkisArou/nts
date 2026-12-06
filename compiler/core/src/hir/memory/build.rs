@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::super::contents::{CollectionSlot, Tags, Unknown, ValueFact};
 use super::super::{
-    BinOp, BlockId, Callee, Func, HirType, ManagedType, Memory, OpKind, Program, Terminator,
+    BinOp, BlockId, Callee, Func, HirType, ManagedType, Memory, OpKind, Program, Terminator, UnOp,
     ValueId, cfg, facts, own, reachable, regions, runtime, tables, verify,
 };
 use super::graph::{Graph, Instance, Node, OUTSIDE, Object, ObjectInfo, Slot, Watch};
@@ -302,7 +302,7 @@ mod tests {
 
         let program = Program::default();
         for n in [16, 64, 256] {
-            let mut build = Builder::new(&program, Limits::default());
+            let mut build = Builder::new(&program, Limits::default(), Purpose::MemoryReport);
             let parent = Effects {
                 writes: (0..n).map(|at| format!("own-{at}")).collect(),
                 ..Effects::default()
@@ -1184,7 +1184,7 @@ mod tests {
     fn a_budget_spent_at_the_collector_roots_publishes_no_completed_proof() {
         let program = collector_root_program();
         let run = |budget: Option<usize>| {
-            let mut build = Builder::new(&program, Limits::default());
+            let mut build = Builder::new(&program, Limits::default(), Purpose::MemoryReport);
             let context = build.context(0, None, None);
             build.body(context);
             build.graph.solve();
@@ -2558,7 +2558,7 @@ mod tests {
             funcs: vec![body],
             ..Program::default()
         };
-        let mut build = Builder::new(&program, Limits::default());
+        let mut build = Builder::new(&program, Limits::default(), Purpose::MemoryReport);
         let context = build.context(0, None, None);
         build.body(context);
         build.graph.solve();
@@ -2639,7 +2639,7 @@ mod tests {
                         program.slot_targets()[&0],
                         (1..=n).rev().collect::<Vec<_>>()
                     );
-                    let calls = CallGraph::of(&program);
+                    let calls = CallGraph::of(&program, Purpose::MemoryReport);
                     assert_eq!(calls.index_edges, n + 1 + usize::from(cyclic));
                     assert!(calls.work <= 20 * n + 32, "n={n}: {}", calls.work);
                     assert_eq!(calls.recursive.contains(&0), cyclic);
@@ -2649,7 +2649,8 @@ mod tests {
                         "memory-cost-control\tcall-index\tn={n}\tclosure={closure}\tcyclic={cyclic}\tedges={}\twork={}",
                         calls.index_edges, calls.work
                     );
-                    let mut build = Builder::new(&program, Limits::default());
+                    let mut build =
+                        Builder::new(&program, Limits::default(), Purpose::MemoryReport);
                     let parent = build.context(0, None, None);
                     build.graph.work_limit = build.graph.work + n - 1;
                     for at in 0..n {
@@ -2809,12 +2810,12 @@ pub(super) fn analyze(program: &Program, provider: Memory, limits: Limits) -> Re
 }
 
 fn solved(program: &Program, limits: Limits, purpose: Purpose) -> Builder<'_> {
-    solve(Builder::new(program, limits), purpose)
+    solve(Builder::new(program, limits, purpose))
 }
 
-fn solve(mut build: Builder<'_>, purpose: Purpose) -> Builder<'_> {
+fn solve(mut build: Builder<'_>) -> Builder<'_> {
     let program = build.program;
-    build.purpose = purpose;
+    let purpose = build.purpose;
     if purpose == Purpose::MemoryReport {
         build.graph.preserve_lifetime_scopes();
     }
@@ -2912,9 +2913,9 @@ impl ArrayGrowthFacts {
         {
             return Self::default();
         }
-        let mut build = Builder::new(program, Limits::default());
+        let mut build = Builder::new(program, Limits::default(), Purpose::ArrayLayout);
         build.fixed_array_arguments = Some(fixed_array_arguments);
-        let mut build = solve(build, Purpose::ArrayLayout);
+        let mut build = solve(build);
         build.array_element_family = Some(element_family);
         build.array_field_owners = Some(
             program
@@ -4032,7 +4033,7 @@ impl DispatchTargets {
 }
 
 impl<'p> CallGraph<'p> {
-    fn of(program: &'p Program) -> Self {
+    fn of(program: &'p Program, purpose: Purpose) -> Self {
         let by_name: BTreeMap<_, _> = program
             .funcs
             .iter()
@@ -4083,8 +4084,13 @@ impl<'p> CallGraph<'p> {
                 .sum::<usize>()
             + edges.len()
             + index_edges;
-        let (_, reenters, outcome_work) =
-            outcomes::escaping(program, &edges, &by_name, outcomes::Exit::of(program));
+        let (_, reenters, outcome_work) = outcomes::escaping(
+            program,
+            &edges,
+            &by_name,
+            outcomes::Exit::of(program),
+            purpose == Purpose::MemoryReport,
+        );
         let work = work.saturating_add(outcome_work);
         let components = super::super::strongly_connected(&edges);
         let recursive = edges
@@ -4365,9 +4371,9 @@ impl<'p> FunctionIndex<'p> {
 }
 
 impl<'p> Builder<'p> {
-    fn new(program: &'p Program, limits: Limits) -> Self {
+    fn new(program: &'p Program, limits: Limits, purpose: Purpose) -> Self {
         let index = FunctionIndex::of(program);
-        let calls = CallGraph::of(program);
+        let calls = CallGraph::of(program, purpose);
         let operations = program
             .funcs
             .iter()
@@ -4444,7 +4450,7 @@ impl<'p> Builder<'p> {
             invalid_input: index.invalid_input,
             block: None,
             immortal: None,
-            purpose: Purpose::MemoryReport,
+            purpose,
         };
         build.summaries = program
             .funcs
@@ -5230,6 +5236,16 @@ impl<'p> Builder<'p> {
                     "promise reaction/thenable",
                 );
             }
+            OpKind::Unary {
+                op: UnOp::Truthy,
+                operand,
+            } if self.purpose == Purpose::MemoryReport
+                && function.value(*operand).ty.may_hold_a_reference()
+                && op.ty == HirType::Bool =>
+            {
+                // Truthiness only inspects the value (nts_runtime.h:984).
+                self.graph.payload(into, known(Tags::BOOLEAN));
+            }
             OpKind::Retain(_)
             | OpKind::Release(_)
             | OpKind::CellReady { .. }
@@ -5432,6 +5448,28 @@ impl<'p> Builder<'p> {
                 || self.table_array_contents(context, name, args))
         {
             return;
+        }
+        if self.purpose == Purpose::MemoryReport {
+            match regions::presence_access(name, args.len(), &op.ty) {
+                Some(regions::PresenceAccess::Write) => {
+                    self.contexts[context]
+                        .effects
+                        .writes
+                        .insert("presence bits".to_owned());
+                    return;
+                }
+                Some(regions::PresenceAccess::Read) => {
+                    self.graph.payload(
+                        into,
+                        ValueFact::Known {
+                            tags: Tags::BOOLEAN,
+                            numbers: facts::Facts::BOTTOM,
+                        },
+                    );
+                    return;
+                }
+                None => {}
+            }
         }
         let table_use = tables::column_use(name);
         let table_access = table_use.map(|use_| use_.access);
