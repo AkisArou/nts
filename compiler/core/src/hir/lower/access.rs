@@ -427,10 +427,54 @@ fn throw_index(
 }
 
 impl FuncBuilder<'_> {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "keep semantic text and key projection beside its existing dispatch"
-    )]
+    fn static_member_read(
+        &mut self,
+        id: NodeId,
+        object: NodeId,
+        member: NodeId,
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        let symbol = self.access_member_symbol(id, member)?;
+        if !is_static_member_symbol(self.snapshot, symbol) {
+            return None;
+        }
+        let rebound = self
+            .checked_computed_static_member(id)
+            .is_some_and(|checked| checked != symbol);
+        if let Some(reason) = self.module.unsupported.get(&symbol.0) {
+            return Some(Err(if rebound {
+                self.unsupported_computed_static(id)
+            } else {
+                self.unsupported(id, reason)
+            }));
+        }
+        if let Some(global) = self.module.variables.get(&symbol.0).copied() {
+            let origin = self.origin(id);
+            let ty = self.module.types[global as usize].clone();
+            let read = self.push(OpKind::GlobalGet(global), ty, origin);
+            if rebound {
+                let source = self.snapshot.symbols[symbol.0 as usize].declarations[0];
+                return Some(self.computed_static_result(id, id, read, source));
+            }
+            return Some(self.narrowed(id, read));
+        }
+        // A method value or accessor needs its own callable representation.
+        if rebound {
+            return Some(Err(self.unsupported_computed_static(id)));
+        }
+        if let Some(read) = self.static_accessor_read(id, object, member) {
+            return Some(read);
+        }
+        // A static method read wraps the direct entry as a stable closure.
+        if let Some(closure) = self.wrapping_closure(symbol, id) {
+            return Some(Ok(closure));
+        }
+        let name = self.literal_name(member).unwrap_or_default();
+        Some(Err(self.unsupported(
+            id,
+            &format!("`{name}`, a static field this compiler gave no storage"),
+        )))
+    }
+
     pub(super) fn lower_property_access(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         self.check_ambient_value_root(id)?;
         self.check_class_binding(id)?;
@@ -457,6 +501,11 @@ impl FuncBuilder<'_> {
         if let [object, dot, member] = children.as_slice()
             && self.kind_of(*dot) == Some(syntax::QUESTION_DOT_TOKEN)
         {
+            if self.checked_computed_static_member(id).is_some()
+                && let Some(read) = self.static_member_read(id, *object, *member)
+            {
+                return read;
+            }
             return self.lower_optional_access(id, *object, *member);
         }
         let [object, member] = children.as_slice() else {
@@ -550,35 +599,8 @@ impl FuncBuilder<'_> {
         // through sent it back to "a class used as a value" -- a message about
         // a construct the read never wanted, which is the thing this arm exists
         // to stop saying.
-        if let Some(symbol) = self.access_member_symbol(id, *member)
-            && is_static_member_symbol(self.snapshot, symbol)
-        {
-            if let Some(reason) = self.module.unsupported.get(&symbol.0) {
-                return Err(self.unsupported(id, reason));
-            }
-            if let Some(global) = self.module.variables.get(&symbol.0).copied() {
-                let origin = self.origin(id);
-                let ty = self.module.types[global as usize].clone();
-                let read = self.push(OpKind::GlobalGet(global), ty, origin);
-                return self.narrowed(id, read);
-            }
-            // A `static get` is not storage and never had any. It is the one
-            // member that reaches here having been lowered successfully.
-            if let Some(read) = self.static_accessor_read(id, *object, *member) {
-                return read;
-            }
-            // **A static method read rather than called**: `C.twice`. It has no
-            // receiver, so it is the free-function case under another name --
-            // one static instance whose `call` forwards directly, and `C.twice
-            // === C.twice` as JavaScript says.
-            if let Some(closure) = self.wrapping_closure(symbol, id) {
-                return Ok(closure);
-            }
-            let name = self.literal_name(*member).unwrap_or_default();
-            return Err(self.unsupported(
-                id,
-                &format!("`{name}`, a static field this compiler gave no storage"),
-            ));
+        if let Some(read) = self.static_member_read(id, *object, *member) {
+            return read;
         }
         // `a?.b.c` short-circuits the *whole* chain: when `a` is absent, `.c`
         // is not evaluated either. That is a property of the chain rather than

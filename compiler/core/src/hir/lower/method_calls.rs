@@ -650,9 +650,23 @@ impl FuncBuilder<'_> {
         }
 
         let args = self.lower_arguments(id, arguments)?;
-        let ty = self
-            .type_of(id)
-            .ok_or_else(|| self.unrepresentable(id, "a call result"))?;
+        let rebound = self.snapshot.rebound_static_calls.contains(&id);
+        let expected = self.type_of(id).ok_or_else(|| {
+            if rebound {
+                self.unsupported_computed_static(self.call_site(id).map_or(id, |site| site.callee))
+            } else {
+                self.unrepresentable(id, "a call result")
+            }
+        })?;
+        let ty = if rebound {
+            let target = &self.snapshot.call_targets[&id];
+            let signature = &self.snapshot.signatures[target.signature.0 as usize];
+            self.represent(signature.return_type).ok_or_else(|| {
+                self.unsupported_computed_static(self.call_site(id).map_or(id, |site| site.callee))
+            })?
+        } else {
+            expected.clone()
+        };
         self.materialize(id, &ty)?;
         // **A bound static, selected the way an instance call already is.**
         // `callee_for` resolves a bound member reached through a receiver; a
@@ -695,7 +709,12 @@ impl FuncBuilder<'_> {
         };
         // The declaration also identifies a generator's concrete frame. The
         // shared call path marks it before a for-of asks how to resume it.
-        self.push_call(id, callee, args, Some(member), Some(ty))
+        let value = self.push_call(id, callee, args, Some(member), Some(ty))?;
+        if rebound {
+            let access = self.call_site(id).map_or(id, |site| site.callee);
+            return self.computed_static_result(id, access, value, member);
+        }
+        Ok(value)
     }
 
     /// `receiver.member(args)` on an **erased** receiver whose type is a union of

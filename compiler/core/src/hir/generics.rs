@@ -749,10 +749,19 @@ pub(super) fn own_signature(
     snapshot: &SemanticSnapshot,
     declaration: nts_semantic_schema::NodeId,
 ) -> Option<&nts_semantic_schema::SignatureRecord> {
-    match snapshot.declared_signatures.get(&declaration) {
-        Some(signature) => snapshot.signatures.get(signature.0 as usize),
-        None => declared_signature(snapshot, declaration),
-    }
+    let signature = own_signature_id(snapshot, declaration)?;
+    snapshot.signatures.get(signature.0 as usize)
+}
+
+pub(super) fn own_signature_id(
+    snapshot: &SemanticSnapshot,
+    declaration: nts_semantic_schema::NodeId,
+) -> Option<nts_semantic_schema::SignatureId> {
+    snapshot
+        .declared_signatures
+        .get(&declaration)
+        .copied()
+        .or_else(|| declared_signature_id(snapshot, declaration))
 }
 
 /// The declaration a call's generic instances are keyed by, and the signature
@@ -780,6 +789,14 @@ pub(super) fn declared_signature(
     snapshot: &SemanticSnapshot,
     declaration: nts_semantic_schema::NodeId,
 ) -> Option<&nts_semantic_schema::SignatureRecord> {
+    let signature = declared_signature_id(snapshot, declaration)?;
+    snapshot.signatures.get(signature.0 as usize)
+}
+
+fn declared_signature_id(
+    snapshot: &SemanticSnapshot,
+    declaration: nts_semantic_schema::NodeId,
+) -> Option<nts_semantic_schema::SignatureId> {
     // The declaration's own type, which the checker records per node. Reading
     // it off the *name*'s symbol also works for a plain function and does not
     // for a generic one, whose symbol carries the declaration's type while the
@@ -799,7 +816,7 @@ pub(super) fn declared_signature(
     let TypeKind::Function(signature) = snapshot.types.get(ty.0 as usize)?.kind else {
         return None;
     };
-    snapshot.signatures.get(signature.0 as usize)
+    Some(signature)
 }
 
 /// Recover `T = number` by matching a generic type against an instantiated one.

@@ -42,6 +42,7 @@ impl FuncBuilder<'_> {
             .find(|at| self.kind_of(*at) == Some(syntax::GET_ACCESSOR))?;
         let owner = if self.ambient_member_kind(id)
             == Some(nts_semantic_schema::AmbientMemberKind::Static)
+            || self.checked_computed_static_member(id).is_some()
         {
             self.declaring_class_name(declaration)?
         } else {
@@ -1073,6 +1074,7 @@ impl FuncBuilder<'_> {
             .find(|at| self.kind_of(*at) == Some(syntax::SET_ACCESSOR))?;
         let owner = if self.ambient_member_kind(access)
             == Some(nts_semantic_schema::AmbientMemberKind::Static)
+            || self.checked_computed_static_member(access).is_some()
         {
             self.declaring_class_name(declaration)?
         } else {

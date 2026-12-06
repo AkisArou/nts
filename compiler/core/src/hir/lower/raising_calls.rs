@@ -800,7 +800,11 @@ impl FuncBuilder<'_> {
     /// The receiver emission will use, including a structural copy's aliases.
     /// Slot seeding reads this same adapter before numbering dispatch families.
     pub(super) fn method_receiver_at(&self, call: NodeId) -> Option<(TypeId, MemberKey)> {
-        let member = self.call_site(call)?.method_member(self)?;
+        let site = self.call_site(call)?;
+        if site.rebound_static_declaration(self).is_some() {
+            return None;
+        }
+        let member = site.method_member(self)?;
         let receiver = member.receiver;
         let key = self.access_key(member.access, "")?;
         let effective = self
@@ -1358,9 +1362,8 @@ impl FuncBuilder<'_> {
         // A method under a computed key is asked by its own symbol, as
         // `a_call_that_can_raise` asks it: the prediction and this verifier have to
         // give one answer ([`a_method_under_a_computed_key`]).
-        let Some(symbol) = self
-            .node(callee)
-            .symbol
+        let Some(symbol) = site
+            .reference_symbol(self, callee)
             .or_else(|| a_method_under_a_computed_key(self, call, callee))
         else {
             return true;

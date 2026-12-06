@@ -1479,7 +1479,7 @@ pub(super) fn a_value_held_call(
         return true;
     }
     let callee = probe.through_assertions(site.callee);
-    match probe.node(callee).symbol {
+    match site.reference_symbol(probe, callee) {
         Some(symbol) => a_value_held_callee(
             snapshot,
             probe,

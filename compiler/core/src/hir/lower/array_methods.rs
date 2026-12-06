@@ -137,6 +137,9 @@ impl FuncBuilder<'_> {
     pub(super) fn lower_element_access(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         self.check_ambient_value_root(id)?;
         self.check_native_brand_read(id)?;
+        if self.checked_computed_static_member(id).is_some() {
+            return self.lower_property_access(id);
+        }
         // `xs?.[i]`, which is three children because the `?.` is a token of its
         // own between the receiver and the index -- the same shape `a?.b` has,
         // and it reaches here before the two-child forms below can fail on it.

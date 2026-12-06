@@ -257,7 +257,25 @@ impl FuncBuilder<'_> {
         }
         // A namespace export may hold a closure. Its value read already
         // evaluates the qualification, so only a direct call does it here.
-        if !self.computed_namespace_callee(callee) {
+        if let Some(member) = member
+            && self.needs_computed_static_receiver(member.access)
+            && let Some(declaration) = self
+                .snapshot
+                .call_targets
+                .get(&id)
+                .and_then(|target| target.callee)
+            && super::is_static_member(self.snapshot, declaration)
+        {
+            let selected = self.computed_static_call(member.access, declaration)?;
+            if self
+                .name_node(declaration)
+                .and_then(|name| self.node(name).symbol)
+                != Some(selected.symbol)
+            {
+                return Err(self.unsupported_computed_static(member.access));
+            }
+            self.check_computed_static_binding(member.access, &selected)?;
+        } else if !self.computed_namespace_callee(callee) {
             self.check_class_binding(callee)?;
         }
         if self.ambient_in_member_key(callee)
@@ -381,6 +399,9 @@ impl FuncBuilder<'_> {
     /// chain can supply absence even when the member names a declared method.
     /// Indexed storage can also supply a value despite carrying a checker symbol.
     pub(super) fn invokes_member_value(&self, site: CallSite) -> bool {
+        if site.rebound_static_declaration(self).is_some() {
+            return false;
+        }
         let Some(member) = site.member(self) else {
             return false;
         };
@@ -465,16 +486,6 @@ impl FuncBuilder<'_> {
                 .contains(nts_semantic_schema::DeclarationModifiers::STATIC)
             && let Some(class_name) = self.declaring_class_name(callee)
         {
-            let access = self.through_assertions(callee_node);
-            if self.computed_member_key(access).is_some()
-                && self.ambient_member_kind(access).is_none()
-                && self.bracket_class_reference(access).is_none()
-            {
-                return Err(self.unsupported(
-                    access,
-                    "a static call with a computed key and no named class receiver",
-                ));
-            }
             return self.lower_static_call(id, &class_name, callee, &arguments);
         }
 

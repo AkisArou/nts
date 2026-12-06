@@ -464,7 +464,7 @@ pub(super) fn walk_one_declaration(
             // to an imported function was `Elsewhere` -- while `call_targets`,
             // which the copy machinery reads, resolved the same call to `f`.
             let named = callee
-                .and_then(|callee| probe.node(callee).symbol)
+                .and_then(|callee| site.reference_symbol(probe, callee))
                 .map(|it| probe.denoted_symbol(it).0);
             // **A `new` is resolved by its type, not by a value.** Which
             // constructor runs is fixed by the name, so a `new X(...)` is
@@ -1224,9 +1224,8 @@ pub(super) fn a_call_that_can_raise(
     // `PipeState#abort`, through `this.#source[kStreamCancelInternal](reason)`, and
     // the four `runtime/node` modules that link it. The declaration's name carries
     // the member's symbol, as an identifier's does.
-    let symbol = probe
-        .node(callee)
-        .symbol
+    let symbol = site
+        .reference_symbol(probe, callee)
         .or_else(|| a_method_under_a_computed_key(probe, call, callee));
     match symbol.map(|it| probe.denoted_symbol(it).0) {
         Some(symbol) if constructs || a_callee_with_a_body(snapshot, probe, symbol) => {

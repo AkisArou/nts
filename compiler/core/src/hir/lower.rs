@@ -1076,6 +1076,12 @@ pub fn lower_with(
             eprintln!("could not record raw lowering: {error}");
         }
     }
+    let (rebound, rebound_sites) = construction::rebind_computed_static_calls(snapshot)
+        .map_or_else(
+            || (None, rustc_hash::FxHashSet::default()),
+            |(snapshot, sites)| (Some(snapshot), sites),
+        );
+    let snapshot = rebound.as_ref().unwrap_or(snapshot);
     // The instantiations generic bodies make of other generics, written into
     // the snapshot first, so every pass below meets them as the checker's
     // own. See `instantiate`. A clone only where there is something to add.
@@ -1083,7 +1089,8 @@ pub fn lower_with(
     // here, not read from the checker: they never proved their ancestry.
     let original_types = snapshot.types.len();
     let materialised = super::instantiate::materialise(snapshot);
-    let indexed = LoweringSnapshot::new(materialised.as_ref().unwrap_or(snapshot));
+    let mut indexed = LoweringSnapshot::new(materialised.as_ref().unwrap_or(snapshot));
+    indexed.rebound_static_calls = rebound_sites;
     let snapshot = &indexed;
     let mut lowered = Lowered::default();
     let mut layout_collector = LayoutCollector::default();

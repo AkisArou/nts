@@ -1,11 +1,15 @@
 //! Constructor selection starts with the referenced value, never its result type.
 
-use nts_semantic_schema::{AmbientMemberKind, Library, SymbolId, TypeId};
+use nts_semantic_schema::{
+    AmbientMemberKind, CallTarget, DeclarationModifiers, DeclarationSite, Library, LiteralValue,
+    SemanticSnapshot, SignatureRecord, SymbolId, TypeId, walk,
+};
+use rustc_hash::FxHashSet;
 
 use super::{
-    Callee, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, TypeKind, ValueId, class_symbol,
-    const_alias_of, declaration_initializer, declares_a_class, instance_type_of,
-    names_a_class_element, syntax, the_constructor_declared_by,
+    Callee, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, TypeKind, ValueId,
+    call_site::CallSite, class_symbol, const_alias_of, declaration_initializer, declares_a_class,
+    instance_type_of, names_a_class_element, syntax, the_constructor_declared_by,
 };
 
 /// A subclass of a builtin with a class in its chain that is not that
@@ -36,6 +40,13 @@ pub(super) struct CheckedGlobalReference {
 pub(super) struct ReferencedValue {
     pub(super) symbol: SymbolId,
     pub(super) bindings: Vec<u32>,
+}
+
+pub(super) struct ComputedStaticMember {
+    pub(super) receiver: NodeId,
+    pub(super) class: NodeId,
+    pub(super) reference: ReferencedValue,
+    pub(super) symbol: SymbolId,
 }
 
 /// A constructor read that can be represented by its identity and the effects
@@ -83,6 +94,50 @@ impl ReferenceStep {
             Self::Terminal(symbol) | Self::Alias { symbol, .. } => symbol,
         }
     }
+}
+
+/// Publish the runtime method before any pass computes reachability, raising
+/// entries or argument conventions from the call table.
+pub(super) fn rebind_computed_static_calls(
+    snapshot: &SemanticSnapshot,
+) -> Option<(SemanticSnapshot, FxHashSet<NodeId>)> {
+    let candidates: Vec<_> = snapshot
+        .call_targets
+        .iter()
+        .filter_map(|(&id, &target)| {
+            let declaration = target.callee?;
+            if !super::is_static_member(snapshot, declaration)
+                || super::probe_kind(snapshot, declaration) != Some(syntax::METHOD_DECLARATION)
+            {
+                return None;
+            }
+            let callee = CallSite::from_snapshot(snapshot, id)?.callee;
+            let access = walk::through_value_wrappers(snapshot, callee).unwrap_or(callee);
+            (super::snapshot_queries::probe_kind(snapshot, access)
+                == Some(syntax::ELEMENT_ACCESS_EXPRESSION))
+            .then_some((id, target))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let indexed = super::LoweringSnapshot::new(snapshot);
+    let probe = FuncBuilder::probe(&indexed);
+    let rebound: Vec<_> = candidates
+        .into_iter()
+        .filter_map(|(id, target)| {
+            probe
+                .rebind_computed_static_call(id, target)
+                .map(|target| (id, target))
+        })
+        .collect();
+    if rebound.is_empty() {
+        return None;
+    }
+    let mut snapshot = snapshot.clone();
+    let sites = rebound.iter().map(|(id, _)| *id).collect();
+    snapshot.call_targets.extend(rebound);
+    Some((snapshot, sites))
 }
 
 impl FuncBuilder<'_> {
@@ -155,12 +210,17 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn access_member_symbol(&self, access: NodeId, key: NodeId) -> Option<SymbolId> {
+        if let Some(checked) = self.checked_computed_static_member(access) {
+            return self
+                .computed_static_member(access, checked)
+                .ok()
+                .map(|member| member.symbol);
+        }
         if let Some(member) = self.snapshot.ambient_members.get(&access) {
             return member.target;
         }
         if self.ambient_in_member_key(access) {
-            self.ambient_key_class_receiver(access)?;
-            return self.node(access).symbol;
+            return None;
         }
         self.node(key).symbol
     }
@@ -169,15 +229,304 @@ impl FuncBuilder<'_> {
         if !self.ambient_in_member_key(access) {
             return None;
         }
-        self.bracket_class_reference(access).map(|(class, _)| class)
+        let checked = self.checked_computed_static_member(access)?;
+        self.computed_static_member(access, checked)
+            .ok()
+            .map(|member| member.class)
     }
 
-    pub(super) fn bracket_class_reference(
+    pub(super) fn checked_computed_static_member(&self, access: NodeId) -> Option<SymbolId> {
+        if !self.needs_computed_static_receiver(access) {
+            return None;
+        }
+        self.node(access)
+            .symbol
+            .filter(|&symbol| super::is_static_member_symbol(self.snapshot, symbol))
+            .or_else(|| {
+                self.checked_member_symbol(access)
+                    .filter(|&symbol| super::is_static_member_symbol(self.snapshot, symbol))
+            })
+    }
+
+    pub(super) fn needs_computed_static_receiver(&self, access: NodeId) -> bool {
+        self.computed_member_key(access).is_some()
+            && self.member_reference(access).is_some_and(|member| {
+                // Super already has a distinct, lexically determined route.
+                self.kind_of(member.receiver) != Some(syntax::SUPER_KEYWORD)
+            })
+    }
+
+    pub(super) fn unsupported_computed_static(&self, access: NodeId) -> Diagnostic {
+        let access = self.through_assertions(access);
+        let receiver = self
+            .member_reference(access)
+            .map_or(access, |member| member.receiver);
+        let receiver = self.through_assertions(receiver);
+        let name = self
+            .node(receiver)
+            .symbol
+            .and_then(|symbol| self.snapshot.symbols[symbol.0 as usize].name.public_name())
+            .or_else(|| self.node(receiver).text.as_ref()?.as_utf8())
+            .unwrap_or("computed receiver");
+        self.unsupported(
+            access,
+            &format!("a computed static member whose binding `{name}` does not supply a compatible class member"),
+        )
+    }
+
+    pub(super) fn computed_static_result(
+        &mut self,
+        id: NodeId,
+        access: NodeId,
+        value: ValueId,
+        source: NodeId,
+    ) -> Result<ValueId, Diagnostic> {
+        let wanted = self
+            .type_of(id)
+            .ok_or_else(|| self.unsupported_computed_static(access))?;
+        let actual = &self.values[value.0 as usize].ty;
+        if *actual == wanted {
+            return Ok(value);
+        }
+        // Erasing to the shared tagged representation preserves the actual
+        // value. A different concrete representation needs a separate proof.
+        if wanted == HirType::Erased {
+            return self
+                .coerce_from(value, &wanted, id, source)
+                .map_err(|_| self.unsupported_computed_static(access));
+        }
+        Err(self.unsupported_computed_static(access))
+    }
+
+    pub(super) fn computed_static_member(
         &self,
         access: NodeId,
-    ) -> Option<(NodeId, ReferencedValue)> {
-        self.computed_member_key(access)?;
-        self.static_class_reference(self.member_reference(access)?.receiver)
+        checked: SymbolId,
+    ) -> Result<ComputedStaticMember, Diagnostic> {
+        let error = || self.unsupported_computed_static(access);
+        let receiver = self.member_reference(access).ok_or_else(error)?.receiver;
+        let (class, reference) = self.static_class_reference(receiver).ok_or_else(error)?;
+        let symbol = if self
+            .class_supplies_static_member(class, access, checked)
+            .is_some()
+        {
+            checked
+        } else {
+            if self.kind_of(class) == Some(syntax::CLASS_DECLARATION)
+                && self
+                    .name_node(class)
+                    .is_some_and(|name| super::reassigned_anywhere(self, name))
+            {
+                return Err(error());
+            }
+            let (_, key) = self.member_access_key(access).ok_or_else(error)?;
+            let actual = self.static_member_on_class(class, &key).ok_or_else(error)?;
+            self.compatible_static_member(access, checked, actual)
+                .ok_or_else(error)?;
+            self.class_supplies_static_member(class, access, actual)
+                .ok_or_else(error)?;
+            actual
+        };
+        Ok(ComputedStaticMember {
+            receiver,
+            class,
+            reference,
+            symbol,
+        })
+    }
+
+    pub(super) fn computed_static_call(
+        &self,
+        access: NodeId,
+        declaration: NodeId,
+    ) -> Result<ComputedStaticMember, Diagnostic> {
+        let checked = self
+            .checked_computed_static_member(access)
+            .or_else(|| self.node(self.name_node(declaration)?).symbol)
+            .ok_or_else(|| self.unsupported_computed_static(access))?;
+        self.computed_static_member(access, checked)
+    }
+
+    fn rebind_computed_static_call(&self, id: NodeId, target: CallTarget) -> Option<CallTarget> {
+        let site = self.call_site(id)?;
+        let member = site.member(self)?;
+        if !self.needs_computed_static_receiver(member.access)
+            || site.optional
+            || site.crosses_optional_chain_boundary(self, member)
+        {
+            return None;
+        }
+        let declaration = target.callee?;
+        let selected = self.computed_static_call(member.access, declaration).ok()?;
+        if self.node(self.name_node(declaration)?).symbol == Some(selected.symbol) {
+            return None;
+        }
+        let [callee] = self.snapshot.symbols[selected.symbol.0 as usize]
+            .declarations
+            .as_slice()
+        else {
+            return None;
+        };
+        if self.kind_of(*callee) != Some(syntax::METHOD_DECLARATION) {
+            return None;
+        }
+        let signature = super::super::generics::own_signature_id(self.snapshot, *callee)?;
+        if !self.compatible_static_signature(
+            &self.snapshot.signatures[signature.0 as usize],
+            &self.snapshot.signatures[target.signature.0 as usize],
+        ) {
+            return None;
+        }
+        let node = self.node(*callee);
+        let location = node.origin.location;
+        let declaration = self
+            .snapshot
+            .source_contexts
+            .get(&location.file)
+            .map(|&source| DeclarationSite {
+                source,
+                span: location.span,
+                kind: syntax::METHOD_DECLARATION,
+            });
+        Some(CallTarget {
+            signature,
+            callee: Some(*callee),
+            declaration,
+        })
+    }
+
+    fn static_member_on_class(
+        &self,
+        mut class: NodeId,
+        key: &nts_semantic_schema::PropertyKey,
+    ) -> Option<SymbolId> {
+        for _ in 0..self.snapshot.types.len() {
+            let mut symbol = None;
+            for member in self.children(class) {
+                if names_a_class_element(self.kind_of(member))
+                    && super::is_static_member(self.snapshot, member)
+                    && self.member_key(member).as_ref()? == key
+                {
+                    symbol = Some(self.node(self.name_node(member)?).symbol?);
+                }
+            }
+            if symbol.is_some() {
+                return symbol;
+            }
+            class = self.proven_static_base_class(class)?;
+        }
+        None
+    }
+
+    fn compatible_static_member(
+        &self,
+        access: NodeId,
+        checked: SymbolId,
+        actual: SymbolId,
+    ) -> Option<()> {
+        let checked = self.snapshot.symbols.get(checked.0 as usize)?;
+        let actual = self.snapshot.symbols.get(actual.0 as usize)?;
+        let [checked_declaration] = checked.declarations.as_slice() else {
+            return None;
+        };
+        let [actual_declaration] = actual.declarations.as_slice() else {
+            return None;
+        };
+        let kind = self.kind_of(*checked_declaration)?;
+        if self.kind_of(*actual_declaration)? != kind
+            || self.node(*checked_declaration).native.is_some()
+            || self.node(*actual_declaration).native.is_some()
+        {
+            return None;
+        }
+        if kind == syntax::METHOD_DECLARATION {
+            let modifiers = self.node(*actual_declaration).modifiers;
+            let unsupported = [
+                DeclarationModifiers::ASYNC,
+                DeclarationModifiers::GENERATOR,
+                DeclarationModifiers::DECLARE,
+            ];
+            if unsupported
+                .into_iter()
+                .any(|modifier| modifiers.contains(modifier))
+                || self.binds_this(*actual_declaration)
+            {
+                return None;
+            }
+            let expected =
+                super::super::generics::own_signature(self.snapshot, *checked_declaration)?;
+            let actual = super::super::generics::own_signature(self.snapshot, *actual_declaration)?;
+            return self
+                .compatible_static_signature(actual, expected)
+                .then_some(());
+        }
+        if kind != syntax::PROPERTY_DECLARATION {
+            return None;
+        }
+        // Static storage is typed from the declaration name. Symbol records
+        // need not carry a type even when both declarations are fully typed.
+        let expected = *self
+            .snapshot
+            .node_types
+            .get(&self.name_node(*checked_declaration)?)?;
+        let held = *self
+            .snapshot
+            .node_types
+            .get(&self.name_node(*actual_declaration)?)?;
+        (self.static_type_fits(held, expected)
+            && (!self.writes_value_at(access)
+                || (!self
+                    .node(*actual_declaration)
+                    .modifiers
+                    .contains(DeclarationModifiers::READONLY)
+                    && self.static_type_fits(expected, held))))
+        .then_some(())
+    }
+
+    pub(super) fn compatible_static_signature(
+        &self,
+        actual: &SignatureRecord,
+        checked: &SignatureRecord,
+    ) -> bool {
+        actual.type_parameters.is_empty()
+            && checked.type_parameters.is_empty()
+            && actual.type_predicate.is_none()
+            && checked.type_predicate.is_none()
+            && actual.this_type == checked.this_type
+            && actual.parameters.len() == checked.parameters.len()
+            && actual
+                .parameters
+                .iter()
+                .zip(&checked.parameters)
+                .all(|(held, expected)| {
+                    held.optional == expected.optional
+                        && held.rest == expected.rest
+                        && held.ty == expected.ty
+                })
+            && self.static_type_fits(actual.return_type, checked.return_type)
+    }
+
+    /// The common scalar widening cases have an explicit coercion in HIR.
+    /// A structural type with a different layout needs its own ABI proof.
+    fn static_type_fits(&self, actual: TypeId, checked: TypeId) -> bool {
+        if actual == checked {
+            return true;
+        }
+        let actual_type = &self.snapshot.types[actual.0 as usize].kind;
+        let checked_type = &self.snapshot.types[checked.0 as usize].kind;
+        match (actual_type, checked_type) {
+            (TypeKind::Union(arms), _) => {
+                arms.iter().all(|&arm| self.static_type_fits(arm, checked))
+            }
+            (_, TypeKind::Union(arms)) => {
+                arms.iter().any(|&arm| self.static_type_fits(actual, arm))
+            }
+            (TypeKind::Literal(LiteralValue::Number(_)), TypeKind::Number)
+            | (TypeKind::Literal(LiteralValue::String(_)), TypeKind::String)
+            | (TypeKind::Literal(LiteralValue::Boolean(_)), TypeKind::Boolean)
+            | (TypeKind::Literal(LiteralValue::BigInt(_)), TypeKind::BigInt) => true,
+            _ => false,
+        }
     }
 
     fn checked_member_symbol(&self, access: NodeId) -> Option<SymbolId> {
@@ -442,11 +791,25 @@ impl FuncBuilder<'_> {
             }) {
                 return None;
             }
-            let instance = instance_type_of(self.snapshot, class)?;
-            let base = *self.snapshot.base_types.get(&instance)?.first()?;
-            class = self.referenced_declaration(SymbolId(class_symbol(self.snapshot, base)?))?;
+            class = if self.computed_member_key(access).is_some() {
+                self.proven_static_base_class(class)?
+            } else {
+                self.static_base_class(class)?
+            };
         }
         None
+    }
+
+    fn static_base_class(&self, class: NodeId) -> Option<NodeId> {
+        let instance = instance_type_of(self.snapshot, class)?;
+        let base = *self.snapshot.base_types.get(&instance)?.first()?;
+        self.referenced_declaration(SymbolId(class_symbol(self.snapshot, base)?))
+    }
+
+    fn proven_static_base_class(&self, class: NodeId) -> Option<NodeId> {
+        let (actual, _) = self.static_class_reference(self.extends_operand(class)?)?;
+        let checked = self.static_base_class(class)?;
+        (actual == checked).then_some(actual)
     }
 
     fn reference_from_symbol(&self, mut symbol: SymbolId) -> Option<ReferencedValue> {

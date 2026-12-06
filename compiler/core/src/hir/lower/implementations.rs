@@ -4,7 +4,7 @@ use std::ops::Deref;
 use std::sync::OnceLock;
 
 use nts_semantic_schema::{NodeId, NodeKind, SemanticSnapshot, SymbolId, TypeKind, syntax};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Analysis probes and body builders borrow the same snapshot and index.
 /// Constructed after generic materialisation, so neither can name an earlier
@@ -13,6 +13,7 @@ pub(super) struct LoweringSnapshot<'a> {
     semantic: &'a SemanticSnapshot,
     probe_context: std::cell::OnceCell<super::ProbeContext>,
     pub(super) scopes: super::scopes::Index,
+    pub(super) rebound_static_calls: FxHashSet<NodeId>,
     implementations: ImplementationIndex,
     /// Every node carrying a symbol, in snapshot order. Shared by probes and
     /// body builders so evolving declarations read only their own mentions.
@@ -39,6 +40,7 @@ impl<'a> LoweringSnapshot<'a> {
             semantic,
             probe_context: std::cell::OnceCell::new(),
             scopes: super::scopes::Index::new(semantic),
+            rebound_static_calls: FxHashSet::default(),
             implementations: ImplementationIndex::build(semantic),
             mentions: OnceLock::new(),
             written: OnceLock::new(),

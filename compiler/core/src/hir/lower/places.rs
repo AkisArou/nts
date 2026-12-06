@@ -363,6 +363,9 @@ impl FuncBuilder<'_> {
         if !is_static_member_symbol(self.snapshot, symbol) {
             return None;
         }
+        let rebound = self
+            .checked_computed_static_member(target)
+            .is_some_and(|checked| checked != symbol);
         if self.ambient_member_kind(target).is_none()
             && let Some(receiver) = self.ambient_key_class_receiver(target)
             && !self.snapshot.symbols[symbol.0 as usize]
@@ -379,10 +382,16 @@ impl FuncBuilder<'_> {
         }
         if let Some(reason) = self.module.unsupported.get(&symbol.0) {
             let reason = reason.clone();
-            return Some(Err(self.unsupported(target, &reason)));
+            return Some(Err(if rebound {
+                self.unsupported_computed_static(target)
+            } else {
+                self.unsupported(target, &reason)
+            }));
         }
-        let global = self.module.variables.get(&symbol.0).copied()?;
-        Some(Ok(Place::Global(global)))
+        if let Some(&global) = self.module.variables.get(&symbol.0) {
+            return Some(Ok(Place::Global(global)));
+        }
+        rebound.then(|| Err(self.unsupported_computed_static(target)))
     }
 
     /// `xs.length = n` on an array, which is not a field store.

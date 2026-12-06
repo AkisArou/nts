@@ -1,6 +1,8 @@
 //! The source reference and arguments of an invocation.
 
-use super::{FuncBuilder, NodeId, syntax};
+use nts_semantic_schema::{SemanticSnapshot, SymbolId};
+
+use super::{FuncBuilder, NodeId, probe_kind, syntax};
 
 #[derive(Clone, Copy)]
 pub(super) struct CallSite {
@@ -21,8 +23,55 @@ pub(super) struct MemberReference {
 }
 
 impl CallSite {
+    pub(super) fn from_snapshot(snapshot: &SemanticSnapshot, id: NodeId) -> Option<Self> {
+        let kind = probe_kind(snapshot, id)?;
+        if !syntax::is_call_expression(kind) && kind != syntax::NEW_EXPRESSION {
+            return None;
+        }
+        let children = &snapshot.nodes[id.0 as usize].children;
+        let &callee = children.first()?;
+        let template = if kind == syntax::TAGGED_TEMPLATE_EXPRESSION {
+            Some(*children.last().filter(|_| children.len() > 1)?)
+        } else {
+            None
+        };
+        let optional = kind == syntax::CALL_EXPRESSION
+            && children.get(1).is_some_and(|&child| {
+                probe_kind(snapshot, child) == Some(syntax::QUESTION_DOT_TOKEN)
+            });
+        Some(Self {
+            id,
+            callee,
+            optional,
+            construct: kind == syntax::NEW_EXPRESSION,
+            template,
+        })
+    }
+
     pub(super) fn member(self, probe: &FuncBuilder) -> Option<MemberReference> {
         probe.member_reference(probe.through_assertions(self.callee))
+    }
+
+    pub(super) fn rebound_static_declaration(self, probe: &FuncBuilder) -> Option<NodeId> {
+        probe
+            .snapshot
+            .rebound_static_calls
+            .contains(&self.id)
+            .then(|| probe.snapshot.call_targets.get(&self.id)?.callee)
+            .flatten()
+    }
+
+    /// A rebound static call has a runtime declaration even when the checked
+    /// access still carries the symbol from its structural annotation.
+    pub(super) fn reference_symbol(
+        self,
+        probe: &FuncBuilder,
+        expression: NodeId,
+    ) -> Option<SymbolId> {
+        if let Some(declaration) = self.rebound_static_declaration(probe) {
+            return probe.node(probe.name_node(declaration)?).symbol;
+        }
+        probe.node(expression).symbol
     }
 
     /// An invocation outside a member's optional chain consumes the value
@@ -112,30 +161,7 @@ impl FuncBuilder<'_> {
     /// Calls, tagged templates and construction share the invocation view.
     /// A tag supplies a template object followed by its substitutions.
     pub(super) fn invocation(&self, id: NodeId) -> Option<CallSite> {
-        let kind = self.kind_of(id)?;
-        if !syntax::is_call_expression(kind) && kind != syntax::NEW_EXPRESSION {
-            return None;
-        }
-        let children = &self.node(id).children;
-        let &callee = children.first()?;
-        let tagged = kind == syntax::TAGGED_TEMPLATE_EXPRESSION;
-        let template = if tagged {
-            let &template = children.last().filter(|_| children.len() > 1)?;
-            Some(template)
-        } else {
-            None
-        };
-        let optional = kind == syntax::CALL_EXPRESSION
-            && children
-                .get(1)
-                .is_some_and(|&child| self.kind_of(child) == Some(syntax::QUESTION_DOT_TOKEN));
-        Some(CallSite {
-            id,
-            callee,
-            optional,
-            construct: kind == syntax::NEW_EXPRESSION,
-            template,
-        })
+        CallSite::from_snapshot(self.snapshot, id)
     }
 
     pub(super) fn call_site(&self, id: NodeId) -> Option<CallSite> {
