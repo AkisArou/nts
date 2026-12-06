@@ -97,9 +97,10 @@ export function unitText(options: UnitOptions): string {
 }
 
 /**
- * The count's service: service.ts --count once, from the controller's tree,
- * holding the tree lock shared while it reads the selected code. A count
- * that hangs is stopped after half an hour, and the next hour counts again.
+ * The hourly service holds the controller tree lock shared across upkeep
+ * and count. The upkeep child has its own shorter deadline. The 30-minute
+ * oneshot bound covers lock acquisition and both phases, so even a wedged
+ * count ends before the next hourly activation.
  */
 type TimedServiceOptions = Pick<UnitOptions, "node" | "layout" | "env"> & { flock: string };
 
@@ -123,7 +124,8 @@ function timedServiceText(options:TimedServiceOptions,description:string,entry:s
 }
 
 export function countServiceText(options:TimedServiceOptions):string {
-  return timedServiceText(options,"the hourly count of branches, worktrees and ~/.cache, after the pool's upkeep","service.ts",["--count"],["TimeoutStartSec=30min"]);
+  return timedServiceText(options,"hourly pool upkeep followed by the count of branches, worktrees and ~/.cache","service.ts",["--count"],
+    ["TimeoutStartSec=30min","KillMode=control-group"]);
 }
 
 export function diskCensusServiceText(options:TimedServiceOptions):string {

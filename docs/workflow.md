@@ -2367,11 +2367,15 @@ the tooling strict checker owns the source's type checking.
   a supplied broken channel never falls back.
   A failed process output disables every session sharing it.
   Only `runs` rules and log rules explicitly marked as gate-run roots in
-  `keep.json` supply raw-cost inventory roots. The hourly count starts all
-  upkeep as one job in the machine's line at full-check rank. Pool
-  upkeep, the aged-scratch sweep and stray-slice stopping can therefore wait
-  behind higher-rank work; disk-pressure reclamation remains independent in
-  `DiskCapacity`. It skips summaries without raw costs or
+  `keep.json` supply raw-cost inventory roots. The hourly unit runs pool
+  upkeep, raw-cost retention and Node cache retention before it joins the
+  machine's line. The selected controller tree stays shared-locked across
+  upkeep and the count. Upkeep has an eight-minute deadline with ten seconds
+  of kill grace. The count requests admission at full-check rank even after
+  an upkeep failure. The count, its approved leftover sweep and its recount
+  share that job. The unit journals upkeep and count outcomes independently.
+  Its 30-minute activation bound covers lock acquisition, upkeep, admission
+  and counting. Raw-cost retention skips summaries without raw costs or
   a detach receipt, validates JSON in bounded chunks retaining only decision
   facts, and rechecks the original byte digest before deletion. Ranking only
   payload-bearing runs conservatively preserves at least the newest three
@@ -2863,16 +2867,16 @@ the first node task.
   inventoried; routine non-runs and known red policy keeps stay quiet.
   Interrupted/cleanup-failed reds stay outside the completed window; invalid
   green completion and unknown/lifecycle/hold refusals remain visible.
-  Summary validation streams bounded
-  decision facts, and the hourly count starts all upkeep as one job in the
-  machine's line at full-check rank; higher-rank work can delay hourly maintenance,
-  independently of pressure reclamation. Cargo
+  Summary validation streams bounded decision facts. Hourly pool and cache
+  upkeep precedes the count's memory admission. Pressure reclamation runs in
+  `DiskCapacity`. Cargo
   `target/tmp` is metadata, outside legacy scratch retirement. Pin waits and
   pidless-lock grace use the shared monotonic clock capability. Every declared target uses its own generation for obsolete profiles;
   current output stays. Pressure keeps one compatible warm free tree, idle
   upkeep two. Compiler tests and interop write into explicit scratch roots;
   only clean free trees offer those roots and the bounded legacy migration
-  ([log](records/notebooks/decisions-log.md#gate-disk-deletion-policies-11-25)).
+  ([reclamation decision](records/notebooks/decisions-log.md#gate-disk-deletion-policies-11-25),
+  [hourly admission decision](records/notebooks/decisions-log.md#hourly-upkeep-precedes-count-admission-12-06)).
 
 
 - **Service incremental state is an LRU counted in builds.** No current-unit

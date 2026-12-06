@@ -39,7 +39,7 @@ test("the hourly count is a service its own timer starts: once from the controll
   const service = countServiceText({ flock: "/opt/host tools/bin/flock", node: "/opt/node/bin/node", layout: layout("/home/u/.cache"), env: ENV });
   const lines = service.split("\n");
   assert.ok(lines.includes(`ExecStart="/opt/host tools/bin/flock" "--shared" "/home/u/.cache/nts-full-check/controller.lock" "/opt/node/bin/node" "/home/u/.cache/nts-full-check/controller/tooling/full-check/service.ts" "--count"`), service);
-  for (const setting of ["Type=oneshot", "WorkingDirectory=/home/u/.cache/nts-full-check/controller", "TimeoutStartSec=30min", ...lowPriority()]) assert.ok(lines.includes(setting), setting);
+  for (const setting of ["Type=oneshot", "WorkingDirectory=/home/u/.cache/nts-full-check/controller", "TimeoutStartSec=30min", "KillMode=control-group", ...lowPriority()]) assert.ok(lines.includes(setting), setting);
   assert.ok(lines.includes('Environment="TZ=UTC"'));
   assert.doesNotMatch(service, /NODE_OPTIONS|SECRET_TOKEN|Restart=|\[Install\]/, "the timer starts it, and only the gate's host capabilities pass");
   const timer = countTimerText().split("\n");

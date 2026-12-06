@@ -19,10 +19,10 @@ import {launcherEnvironment} from '../landing/run.ts';
 import {nodePin} from '../bootstrap/node.ts';
 import { gateCpus, inheritedCpus } from "../gate/affinity.ts";
 import { durableRecord } from "../gate/durable-record.ts";
-import { admitJob } from "../gate/job-admission.ts";
+import { admitJob, type JobAdmission } from "../gate/job-admission.ts";
 import { alive, lineDir, readLine } from "../gate/live-admission.ts";
 import type { Priority } from "../gate/ranks.ts";
-import {nodeToolchain} from '../gate/toolchain.ts';
+import {hostTool,nodeToolchain} from '../gate/toolchain.ts';
 import { CENSUS_RETIREMENTS_TRAILER, sharedCheckout } from "../landing/git.ts";
 import { Pool, POOL_HOME, pruneLines } from "../landing/pool.ts";
 import { prepareTree } from "../landing/service.ts";
@@ -2579,36 +2579,25 @@ export type CountEffects = {
   sweep: (removable: readonly Removable[]) => string[];
   /** Stop the slices the count found stoppable (count.ts's stopSlices), by name, a line each. */
   stopSlices: (stoppable: readonly Stoppable[]) => string[];
-  /** The pool's upkeep (pool.ts's prune), and the lines that say what it removed. */
-  prunePool: () => string[];
-  /** Recomputable cache upkeep, report-only. */
-  pruneNodeCache: () => NodeCacheRetention;
-  pruneCosts: () => CostRetention;
   /** The count's own file (the layout's `count`). */
   file: string;
   now: () => Date;
   log: (line: string) => void;
 };
 
+export type UpkeepEffects = Pick<CountEffects, "log"> & {
+  /** The pool's upkeep (pool.ts's prune), and the lines that say what it removed. */
+  prunePool: () => string[];
+  /** Recomputable cache upkeep, report-only. */
+  pruneNodeCache: () => NodeCacheRetention;
+  pruneCosts: () => CostRetention;
+};
+
 /**
- * The hourly count (`--count`, from its own timer, whatever the controller is
- * doing): the pool's upkeep and the Node compile cache's, then the count, the
- * leftovers it may remove removed and the machine counted again, so it says
- * what remains; and what it found written to the count's own file. It writes
- * nothing of the controller's: the controller is its state's only writer.
+ * The admitted count surveys the machine, sweeps approved leftovers and
+ * counts again if it swept anything. It writes only the count's own file.
  */
 export function countOnce(fx: CountEffects): CountRecord {
-  upkeepPool(fx);
-  try {
-    const costs=fx.pruneCosts();
-    for(const row of costs.removed)fx.log(`raw costs: removed ${row.run}/costs, ${row.allocatedBytes} allocated bytes`);
-    for(const row of costs.kept)if(!row.routine)fx.log(`raw costs: kept ${row.run}: ${row.reason}`);
-  } catch(error){fx.log(`raw costs upkeep warning: ${String(error)}`);}
-  try {
-    const cache = fx.pruneNodeCache();
-    fx.log(`Node compile cache: ${cache.state}, removed ${cache.removed} entries / ${cache.removedBytes} bytes, kept ${cache.keptBytes} bytes`);
-    for (const error of cache.errors) fx.log(`Node compile cache warning: ${error}`);
-  } catch (error) { fx.log(`Node compile cache warning: ${String(error)}`); }
   let result: CountResult;
   try {
     result = fx.count();
@@ -2627,12 +2616,53 @@ export function countOnce(fx: CountEffects): CountRecord {
   return counted;
 }
 
-/** The pool's hourly upkeep, before the count reads the machine; a failure is a line, never a stopped count. */
-function upkeepPool(fx: Pick<CountEffects, "prunePool" | "log">): void {
-  let lines: string[];
-  try { lines = fx.prunePool(); }
-  catch (error) { lines = [`pool: upkeep failed: ${message(error)}`]; }
-  for (const line of lines) fx.log(line);
+/** Complete the bounded upkeep before putting the survey in the machine's line. */
+export async function runHourlyCount(fx: CountEffects, upkeep: () => void,
+  admit: () => Promise<Pick<JobAdmission, "release" | "closed">>): Promise<CountRecord> {
+  try {
+    upkeep();
+    fx.log("upkeep: PASS");
+  } catch (error) {
+    fx.log(`upkeep: INSTRUMENT -- ${message(error)}`);
+  }
+  try {
+    const job = await admit();
+    try { return countOnce(fx); }
+    finally { try { job.release(); } finally { await job.closed; } }
+  } catch (error) {
+    fx.log(`count: INSTRUMENT -- ${message(error)}`);
+    throw error;
+  }
+}
+
+/** Reclaim before requesting resources for the survey. Each owner reports
+ * its own failures so one refusal still lets the other owners run. */
+export function upkeepOnce(fx: UpkeepEffects): boolean {
+  let complete = true;
+  try {
+    for (const line of fx.prunePool()) fx.log(line);
+  } catch (error) {
+    complete = false;
+    fx.log(`pool: upkeep failed: ${message(error)}`);
+  }
+  try {
+    const costs = fx.pruneCosts();
+    for (const row of costs.removed) fx.log(`raw costs: removed ${row.run}/costs, ${row.allocatedBytes} allocated bytes`);
+    for (const row of costs.kept) if (!row.routine) fx.log(`raw costs: kept ${row.run}: ${row.reason}`);
+  } catch (error) {
+    complete = false;
+    fx.log(`raw costs upkeep warning: ${message(error)}`);
+  }
+  try {
+    const cache = fx.pruneNodeCache();
+    fx.log(`Node compile cache: ${cache.state}, removed ${cache.removed} entries / ${cache.removedBytes} bytes, kept ${cache.keptBytes} bytes`);
+    for (const error of cache.errors) fx.log(`Node compile cache warning: ${error}`);
+    if (cache.state === "warning") complete = false;
+  } catch (error) {
+    complete = false;
+    fx.log(`Node compile cache warning: ${message(error)}`);
+  }
+  return complete;
 }
 
 /** The pins the records units record with now: the count keeps them, whatever main and verified are by then. */
@@ -2890,13 +2920,39 @@ function countEffects(layout: Layout): CountEffects {
     },
     sweep: removable => sweepLeftovers(removable, join(homedir(), ".cache")),
     stopSlices: stoppable => stopCountedSlices(stoppable),
-    prunePool: () => pruneLines(new Pool(POOL_HOME, { root: sharedCheckout(ROOT) }).prune()),
-    pruneNodeCache: () => pruneNodeCompileCache(),
-    pruneCosts: () => pruneRawCosts({roots:declaredRunRoots(join(homedir(),'.cache'),readKeep())}),
     file: layout.count,
     now: () => new Date(),
     log: stamp,
   };
+}
+
+function upkeepEffects(): UpkeepEffects {
+  return {
+    prunePool: () => pruneLines(new Pool(POOL_HOME, { root: sharedCheckout(ROOT) }).prune()),
+    pruneNodeCache: () => pruneNodeCompileCache(),
+    pruneCosts: () => pruneRawCosts({ roots: declaredRunRoots(join(homedir(), ".cache"), readKeep()) }),
+    log: stamp,
+  };
+}
+
+const HOURLY_UPKEEP_LIMIT_SECONDS = 8 * 60;
+
+/** The installed flock still owns the tree during the child and its Git
+ * commands. Bound the child group so a wedged scan leaves time for the count. */
+function runBoundedUpkeep(): void {
+  const timeout = hostTool("timeout", process.env);
+  const child = spawnSync(timeout, ["--verbose", "--kill-after=10s", `${HOURLY_UPKEEP_LIMIT_SECONDS}s`,
+    process.execPath, fileURLToPath(import.meta.url), "--count-upkeep"], { cwd: ROOT, stdio: "inherit" });
+  if (child.error) throw child.error;
+  if (child.status === 124) throw Error(`timed out after ${HOURLY_UPKEEP_LIMIT_SECONDS}s`);
+  if (child.status !== 0) throw Error(child.signal ? `stopped by ${child.signal}` : `upkeep exited ${child.status}`);
+}
+
+/** The hourly unit's activation bounds the wait as well as the count. */
+export function admitHourlyCount(env: NodeJS.ProcessEnv, report: (line: string) => void, admit = admitJob): Promise<JobAdmission> {
+  return admit({ key: "full-check-count", what: "hourly full-check count" }, {
+    env: { ...env, NTS_MEMORY_PRIORITY: "full-check" }, report,
+  });
 }
 
 /** The process the service's lock names, and whether it still runs; null when the lock names none. */
@@ -3134,7 +3190,7 @@ export function machineStatus(layout: Layout, now = new Date()): FullCheckStatus
 }
 
 export type Options = {
-  once: boolean; status: boolean; json: boolean; count: boolean;
+  once: boolean; status: boolean; json: boolean; count: "hourly" | "upkeep" | null;
   answer: { id: string; answer: TaskAnswer } | null;
   /** A records unit's work (--record), or the benchmarks unit's (--benchmarks). */
   record: RecordJob | null; benchmarks: MeasureJob | null;
@@ -3147,7 +3203,8 @@ type JobValue = (typeof JOB_VALUES)[number];
 
 export function parseOptions(argv: readonly string[]): Options {
   const schedule = { ...DEFAULT_SCHEDULE };
-  let once = false, status = false, json = false, count = false, benchmarks = false, part: Part | undefined;
+  let once = false, status = false, json = false, benchmarks = false, part: Part | undefined;
+  let count: Options["count"] = null;
   const ignored: string[] = [], values: Partial<Record<JobValue, string>> = {};
   const response: Partial<Record<'answer'|'issue'|'reason',string>> = {};
   const value = (arg: string, name: JobValue) => {
@@ -3175,7 +3232,10 @@ export function parseOptions(argv: readonly string[]): Options {
     if (arg === "--once") once = true;
     else if (arg === "--status") status = true;
     else if (arg === "--json") json = true;
-    else if (arg === "--count") count = true;
+    else if (arg === "--count" || arg === "--count-upkeep") {
+      if (count) throw Error("--count and --count-upkeep are each a command of its own");
+      count = arg === "--count" ? "hourly" : "upkeep";
+    }
     else if (/^--record=(?:core|wide)$/.test(arg)) part = arg.slice(9) as Part;
     else if (arg === "--benchmarks") benchmarks = true;
     else if (new RegExp(`^--(?:${JOB_VALUES.join("|")})=`).test(arg)) value(arg, arg.slice(2, arg.indexOf("=")) as JobValue);
@@ -3207,7 +3267,7 @@ export function parseOptions(argv: readonly string[]): Options {
   const record = part ? { part, ...job<Omit<RecordJob, "part">>("--record", ["commit", "run", "pin", "outcome"]) } : null;
   const measure = benchmarks ? job<MeasureJob>("--benchmarks", ["commit", "run", "bench", "history", "outcome"]) : null;
   if (!record && !measure && Object.keys(values).length) throw new Error(`${Object.keys(values).map(name => `--${name}`).join(", ")} are for --record or --benchmarks`);
-  if ([once, status, count, !!record || !!measure, !!answer].filter(Boolean).length > 1) throw new Error("--once, --status, --count, --record, --benchmarks and --answer are each a command of its own");
+  if ([once, status, count, !!record || !!measure, !!answer].filter(Boolean).length > 1) throw new Error("--once, --status, --count, --count-upkeep, --record, --benchmarks and --answer are each a command of its own");
   return { once, status, json, count, answer, record, benchmarks: measure, schedule, ignored };
 }
 
@@ -3250,16 +3310,17 @@ async function main(argv: readonly string[]): Promise<number> {
     measureJob(ROOT, options.benchmarks, benchWithLock(options.benchmarks.bench, options.benchmarks.history, BENCH_UNIT));
     return 0;
   }
-  // The hourly count, beside the controller: it takes no lock of the controller's.
+  // The hourly unit shares the controller tree lock and writes its own count file.
   if (options.count) {
+    if (ROOT !== layout.controller && ROOT !== layout.controllerRun)
+      throw Error("the hourly count runs only in its installed controller trees");
+    if (options.count === "upkeep") return upkeepOnce(upkeepEffects()) ? 0 : 1;
     if (ROOT === layout.controller) {
       const selected = countWithController(layout);
       if (selected !== null) return selected;
-    } else if (ROOT !== layout.controllerRun) throw Error("the hourly count runs only in its installed controller trees");
-    const job=await admitJob({key:'full-check-count',what:'hourly full-check count'},
-      {env:{...launcherEnvironment(),CARGO_TARGET_DIR:layout.target,NTS_MEMORY_PRIORITY:'full-check'},report:stamp});
-    try{countOnce(countEffects(layout));}
-    finally{job.release();await job.closed;}
+    }
+    const env = { ...launcherEnvironment(), CARGO_TARGET_DIR: layout.target };
+    await runHourlyCount(countEffects(layout), runBoundedUpkeep, () => admitHourlyCount(env, stamp));
     return 0;
   }
   if (ROOT === layout.controller && !options.once) {

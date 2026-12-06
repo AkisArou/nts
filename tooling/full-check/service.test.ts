@@ -30,7 +30,7 @@ const observedGit=(tree:string)=>new Git(tree,{});
 const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(options,observedGit);
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
 import type { Applier, Recorder } from "./records.ts";
-import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
+import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, admitHourlyCount, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, runHourlyCount, statusText, TEST262_NEW_FAILS, upkeepOnce, waitForControllerCycle, type CountEffects, type Effects, type UpkeepEffects} from "./service.ts";
 import {countInstrumentAt,countInstrumentKey,countProbeKey,reachesAny,searchAsync} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
 import { expireMeasurementBudget, readMeasurementUnit, recoverSession, SESSION_JOURNAL, SESSION_UNIT } from "./bench-session.ts";
@@ -45,6 +45,9 @@ import {BENCH_UNIT, lowPriority, recordsUnitName} from "./unit.ts";
 import {GateResource} from "../gate/gate-resource.ts";
 import {collectFullGateCensus, FULL_GATE_RECORD, fullGateProblems, parseFullGateRecord} from "../gate/full-gate-census.ts";
 import {CENSUS_RETIREMENTS_TRAILER} from "../landing/git.ts";
+import {Pool, pruneLines} from "../landing/pool.ts";
+import {assertNoObservedProcessUsers} from "../landing/tree-users.ts";
+import {treeProcessFixture} from "../landing/tree-users-fixture.ts";
 import {Git} from "./git.ts";
 import {ToolingInstrumentError,DiskFullError,publishToolingFailure,readStepInstrument} from '../gate/step-result.ts';
 import {DISK_CAPACITY,DiskCapacity} from '../gate/disk-capacity.ts';
@@ -58,7 +61,9 @@ import { recordLandingFixture } from "../landing/verdict-fixture.ts";
 import { measureWithLanding } from "./landing-verdict.ts";
 import { answerOf, landingQueue, type LandingQueue } from "./queue.ts";
 import { Queue, SERVICE_UNIT, liveQueueEffects, type QueueEffects } from "../landing/queue.ts";
-import {waiterOrder,type Waiter} from '../gate/live-admission.ts';
+import {admitLive, enterLine, leaveLine, lineDir, readLine, waiterOrder, type Waiter} from '../gate/live-admission.ts';
+import {gateEnvironment} from "../gate/canonical-environment.ts";
+import {hostObservations} from "../gate/host-observations.ts";
 import { waitFor } from "../gate/test-wait.ts";
 import { gateCpus, inheritedCpus } from "../gate/affinity.ts";
 import { generatedJavaScript } from "../gate/generated-javascript.ts";
@@ -3632,7 +3637,8 @@ test("a records unit's command is the job its own tree's service.ts parses, and 
   assert.throws(() => parseOptions(["--record=core", "--commit=abc"]), /--commit takes a full commit name/);
   assert.throws(() => parseOptions(["--run=relative/run"]), /--run takes an absolute path/);
   assert.throws(() => parseOptions(["--count", "--once"]), /each a command of its own/);
-  assert.deepEqual([parseOptions(["--count"]).count, parseOptions([]).count, parseOptions([]).record], [true, false, null]);
+  assert.throws(() => parseOptions(["--count-upkeep", "--count"]), /each a command of its own/);
+  assert.deepEqual([parseOptions(["--count"]).count, parseOptions(["--count-upkeep"]).count, parseOptions([]).count], ["hourly", "upkeep", null]);
 });
 
 test("the wide steps follow verified when idle, without waiting for a clock slot", async t => {
@@ -5669,7 +5675,7 @@ test("the benchmarks unit's command is the job its own tree's service.ts parses,
 });
 
 /** The hourly count's effects over the scratch repository's layout: a green machine, an empty cache, unless a test says otherwise. */
-function counting(repo: Repository, options: Partial<CountEffects> = {}): CountEffects & { lines: string[] } {
+function counting(repo: Pick<Repository, "layout">, options: Partial<CountEffects & UpkeepEffects> = {}): CountEffects & UpkeepEffects & { lines: string[] } {
   const lines: string[] = [];
   return {
     count: () => ({ verdict: "PASS", red: [], notes: [], removable: [], stoppable: [] }),
@@ -5686,7 +5692,140 @@ function counting(repo: Repository, options: Partial<CountEffects> = {}): CountE
   };
 }
 
-test("the hourly count runs the pool's upkeep first and writes what it found to its own file; a failed upkeep is a line, not a stopped count", t => {
+for (const legacy of [false, true]) test(legacy
+  ? "the old hourly admission order leaves the landed tree and stale output while an agent waits"
+  : "hourly upkeep resets and reclaims while the count waits, and keeps an in-use tree", async t => {
+  const s = scratchRepo(t, "hourly-pool-admission");
+  const worker = treeProcessFixture(t);
+  const wallNow = Date.UTC(2026, 11, 5, 14, 0, 8), clock = join(s.dir, "clock");
+  writeFileSync(clock, "0");
+  const { env } = gateEnvironment(s.env, { run: join(s.dir, "run"), owned: ownMemory(join(s.dir, "memory"), {
+    wallClock: { kind: "fixed", now: wallNow }, clock: { kind: "file", file: clock },
+    processUsers: { kind: "proc", root: worker.proc },
+  }) });
+  const dir = lineDir(env), host = hostObservations(env);
+  const agent = enterLine(dir, { id: "agent", rank: "agent", arrived: 0, what: "an agent build",
+    pid: 41, boot: "private-boot", start: "1" });
+  t.after(() => leaveLine(agent));
+
+  const gitEnv: NodeJS.ProcessEnv = { ...s.env, [DISK_CAPACITY]: env[DISK_CAPACITY] };
+  const p = new Pool(join(s.dir, "pool"), { root: s.root, env: gitEnv }, () => {}, {
+    host, remote: null,
+    users: tree => {
+      const observed = host.processUsers([tree]);
+      assert.deepEqual(observed.unreadable, []);
+      return observed.users;
+    },
+    reclamation: { services: [], ownership: (tree, target) => assertNoObservedProcessUsers(host.processUsers([tree, target])) },
+  });
+  s.commit({ ".gitignore": "target/\n", "Cargo.toml": "[workspace]\n[profile.nts-dev]\ndebug=0\n" }, "build policy");
+  gitEnv.GIT_COMMITTER_DATE = `@${wallNow / 1_000 - 4 * 86_400} +0000`;
+  p.init(3);
+  const idle = p.take("14240"), busy = p.take("14241");
+  const stale = p.trees().find(tree => tree.state === "free")!;
+  const target = join(stale.path, "target"), artifact = join(target, "release", "artifact");
+  mkdirSync(dirname(artifact), { recursive: true });
+  writeFileSync(join(target, "CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n");
+  writeFileSync(artifact, Buffer.alloc(4096, 1));
+  gitEnv.GIT_COMMITTER_DATE = s.env.GIT_COMMITTER_DATE = `@${wallNow / 1_000} +0000`;
+  const landed = s.commit({ "task.txt": "task output\n" }, "task commit", idle.path);
+  s.git(["merge", "--ff-only", "14240"]);
+  const main = s.commit({ "landed.txt": "newest main\n" }, "advanced main");
+  fs.symlinkSync(join(busy.path, "README.md"), join(worker.task, "fd", "3"));
+  const leftover = join(idle.path, "leftover.txt");
+  writeFileSync(leftover, "present at landing");
+  assert.equal(p.release("14240", landed).state, "kept");
+  assert.equal(p.release("14241", busy.head).state, "kept");
+  rmSync(leftover);
+  assert.ok(existsSync(artifact));
+
+  const agedRun = join(s.dir, "aged-run");
+  writeFileSync(agedRun, "count-dependent leftover");
+  let surveys = 0, releases = 0;
+  const fx = counting({ layout: fullCheckLayout(s.dir) }, {
+    prunePool: () => pruneLines(p.prune({ now: host.wallNow() })),
+    count: () => {
+      surveys++;
+      const removable = existsSync(agedRun) ? [{ path: agedRun, why: "aged run" }] : [];
+      return { verdict: "PASS", red: [], notes: [], removable, stoppable: [] };
+    },
+    sweep: removable => { for (const { path } of removable) rmSync(path); return []; },
+  });
+  const upkeep = () => assert.equal(upkeepOnce(fx), true);
+  const cancelled = Error("fixture ends the count wait");
+  const admit = () => admitHourlyCount(env, fx.log, async (request, options) => {
+    assert.equal(request.key, "full-check-count");
+    assert.ok(options?.env);
+    assert.equal(options.env.NTS_MEMORY_PRIORITY, "full-check");
+    assert.equal(options.signal, undefined, "the unit owns the deadline");
+    const start = await admitLive({
+      rank: "full-check", what: request.what, dir: lineDir(options.env), host, report: options.report,
+      self: { pid: 43, boot: "private-boot", start: "1" }, alive: () => true,
+      wait: async () => {
+        assert.deepEqual(readLine(dir, () => true).map(row => row.rank), ["agent", "full-check"]);
+        assert.equal(surveys, 0);
+        assert.equal(s.git(["rev-parse", "--abbrev-ref", "HEAD"], idle.path), legacy ? "14240" : "HEAD");
+        assert.equal(s.git(["rev-parse", "HEAD"], idle.path), legacy ? landed : main);
+        assert.equal(s.git(["for-each-ref", "--format=%(refname:short)", "refs/heads/14240"]), legacy ? "14240" : "");
+        assert.equal(existsSync(target), legacy);
+        assert.equal(existsSync(artifact), legacy);
+        assert.equal(s.git(["rev-parse", "--abbrev-ref", "HEAD"], busy.path), "14241");
+        assert.equal(p.landed().get("14241"), busy.head);
+        assert.ok(existsSync(agedRun));
+        if (legacy) throw cancelled;
+        assert.deepEqual(p.capacity.trash(), [], "reclamation drained the detached payload");
+        // The Dec 5 16:00 run was admitted after 1,297 seconds, then swept and counted again.
+        writeFileSync(clock, "1297000");
+        leaveLine(agent);
+      },
+    });
+    assert.equal(start.waitedMs, 1_297_000);
+    return { id: start.id, inherited: false, env: {}, release: () => { releases++; }, closed: Promise.resolve() };
+  });
+  if (legacy) {
+    await assert.rejects(admit().then(upkeep), error => error === cancelled);
+    assert.deepEqual(readLine(dir, () => true).map(row => row.rank), ["agent"]);
+  } else {
+    assert.equal((await runHourlyCount(fx, upkeep, admit)).verdict, "PASS");
+    assert.deepEqual(readLine(dir, () => true), []);
+    assert.equal(surveys, 2);
+    assert.equal(releases, 1);
+    assert.equal(existsSync(agedRun), false);
+    assert.match(fx.lines.join("\n"), /pool: reset tree .*14240 landed/);
+    assert.match(fx.lines.join("\n"), /pool: kept tree .*14241: pid 42 worker .*open file/);
+    assert.match(fx.lines.join("\n"), /disk: removed .*free-build-output/);
+    assert.ok(fx.lines.includes("upkeep: PASS"));
+    assert.match(fx.lines.join("\n"), /starts after 1297 s/);
+  }
+  assert.match(fx.lines.join("\n"), /first an agent build \(agent\)/);
+});
+
+test("the hourly count reports its failure separately after successful, failed or timed-out upkeep", async t => {
+  for (const problem of [null, "failed", "timed out"]) {
+    const order: string[] = [];
+    const fx = counting(repository(t), { count: () => {
+      order.push("survey");
+      throw Error("survey failed");
+    } });
+    const result = await runHourlyCount(fx, () => {
+      order.push("upkeep");
+      if (problem) throw Error(problem);
+    }, async () => {
+      order.push("admission");
+      return {
+        release: () => { order.push("release"); },
+        get closed() { order.push("drain"); return Promise.resolve(); },
+      };
+    });
+    assert.deepEqual(order, ["upkeep", "admission", "survey", "release", "drain"]);
+    assert.equal(result.verdict, "INSTRUMENT");
+    assert.deepEqual(result.lines, ["not counted: survey failed"]);
+    assert.equal(fx.lines[0], problem ? `upkeep: INSTRUMENT -- ${problem}` : "upkeep: PASS");
+    assert.equal(fx.lines[1], "count: INSTRUMENT -- 0 red line(s)");
+  }
+});
+
+test("the hourly count runs the pool's upkeep first and writes what it found to its own file", async t => {
   const repo = repository(t);
   const order: string[] = [];
   let fail = false;
@@ -5695,13 +5834,16 @@ test("the hourly count runs the pool's upkeep first and writes what it found to 
     count: () => { order.push("count"); return { verdict: "FAIL", red: ["branch x (on the machine): named by no open issue"], notes: ["not counted: GitHub's branches"], removable: [], stoppable: [] }; },
   });
   const counted = { at: fx.now().toISOString(), verdict: "FAIL", lines: ["branch x (on the machine): named by no open issue", "not counted: GitHub's branches"] };
-  assert.deepEqual(countOnce(fx), counted);
+  const run = () => runHourlyCount(fx, () => {
+    if (!upkeepOnce(fx)) throw Error("upkeep failed");
+  }, async () => ({ release() {}, closed: Promise.resolve() }));
+  assert.deepEqual(await run(), counted);
   assert.deepEqual(order, ["pool", "count"]);
   assert.ok(fx.lines.includes("pool: removed tree 3, free and idle 4d 2h"), fx.lines.join("\n"));
   assert.deepEqual(readCount(repo.layout.count), counted, "the count's own file, in the shape the status gives it");
   assert.equal(existsSync(repo.layout.state), false, "and nothing of the controller's");
   fail = true;
-  countOnce(fx);
+  await run();
   assert.ok(fx.lines.includes("pool: upkeep failed: the pool's lock is held"), fx.lines.join("\n"));
   assert.deepEqual(order, ["pool", "count", "pool", "count"], "and the count still ran");
 });
@@ -5750,18 +5892,20 @@ test("the stand-in tree is a worktree of the scratch repository", async t => {
 });
 
 
-test("cache upkeep runs with the hourly count, and its warnings never change the count's verdict", t => {
+test("cache upkeep reports warnings independently of the count's verdict", t => {
   const repo = repository(t);
   let calls = 0;
   const fx = counting(repo, { pruneNodeCache: () => {
     calls++;
     return {root:"private fixture",state:"warning",removed:2,removedBytes:17,kept:1,keptBytes:9,changed:0,skipped:0,errors:["private cache control"]};
   } });
+  assert.equal(upkeepOnce(fx), false);
   assert.equal(countOnce(fx).verdict, "PASS");
   assert.equal(calls, 1);
   assert.ok(fx.lines.some(line => line.includes("removed 2 entries / 17 bytes")));
   assert.ok(fx.lines.some(line => line.includes("private cache control")));
   fx.pruneNodeCache = () => { calls++; throw new Error("unreadable private cache"); };
+  assert.equal(upkeepOnce(fx), false);
   assert.equal(countOnce(fx).verdict, "PASS");
   assert.equal(calls, 2);
   assert.equal(readCount(repo.layout.count)?.verdict, "PASS");
@@ -6455,9 +6599,9 @@ test('the hourly raw-cost log omits non-runs but names a held collector lock',t=
   writeFileSync(join(runs,'service.log'),'not a run');mkdirSync(join(runs,'probe/costs'),{recursive:true});
   const host=suppliedHost({});
   const fx=counting(repo,{pruneCosts:()=>pruneRawCosts({roots:[runs],host,ownership:()=>{}})});
-  countOnce(fx);assert.ok(!fx.lines.some(line=>line.includes('raw costs')),fx.lines.join('\n'));
+  upkeepOnce(fx);assert.ok(!fx.lines.some(line=>line.includes('raw costs')),fx.lines.join('\n'));
   const lock=GateResource.tryAcquire(runs+'.cost-retention.lock');assert.ok(lock);
-  try{countOnce(fx);assert.ok(fx.lines.some(line=>line.includes('collector lock held')),fx.lines.join('\n'));}
+  try{upkeepOnce(fx);assert.ok(fx.lines.some(line=>line.includes('collector lock held')),fx.lines.join('\n'));}
   finally{lock.close();}
 });
 
@@ -6475,7 +6619,7 @@ test('the hourly raw-cost log keeps a stopped red run quiet and names incomplete
   const red=make('red','red'),green=make('green','green');
   const host=suppliedHost({});
   const fx=counting(repo,{pruneCosts:()=>pruneRawCosts({roots:[runs],host,ownership:()=>{}})});
-  countOnce(fx);
+  upkeepOnce(fx);
   const lines=fx.lines.filter(line=>line.startsWith('raw costs:'));
   assert.equal(lines.length,1,lines.join('\n'));
   assert.ok(lines[0]!.includes(green)&&lines[0]!.includes('green cleanup'),lines.join('\n'));

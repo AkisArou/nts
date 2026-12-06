@@ -6007,3 +6007,14 @@ design: inner reads the landing's selection (`owedRustTestTargets` over
 gate's own `tests` step with it. The backends are no longer added: reach
 includes them for every change that can alter them. A selection that fails
 or runs past its bound runs every target, never fewer.
+
+## Hourly upkeep precedes count admission (12-06)
+
+For #1424, the coordinator approved separating upkeep from the hourly count's
+memory admission. This supersedes the shared admission for hourly upkeep
+associated with [Gate disk deletion policies (11-25)](#gate-disk-deletion-policies-11-25).
+Pool upkeep, raw-cost retention and Node cache retention run first in a
+bounded child while the hourly unit holds the controller tree lock shared.
+The inventory, its dependent sweep and its recount request admission at
+full-check rank. The unit's 30-minute activation bound covers both phases
+and the admission wait.
