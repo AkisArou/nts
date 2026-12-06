@@ -2039,7 +2039,7 @@ pub fn verifies(program: &hir::Program, dir: &Utf8Path) -> Result<(), NotC> {
         names.push(class.binary_name.replace('/', "."));
     }
     let jar = dir.join(nts_codegen_jvm::RUNTIME_JAR_NAME);
-    std::fs::write(&jar, nts_codegen_jvm::runtime_jar().as_ref())
+    std::fs::write(&jar, nts_codegen_jvm::program_runtime(&emitted).jar)
         .map_err(|e| verification_instrument(e.to_string()))?;
 
     let java = std::env::var("JAVA_HOME")
@@ -2805,7 +2805,7 @@ fn write_jvm_artifacts(dir: &Utf8Path, emitted: &nts_codegen_jvm::Emitted) -> Re
         std::fs::write(&path, &class.bytes)?;
     }
     let jar = dir.join(nts_codegen_jvm::RUNTIME_JAR_NAME);
-    std::fs::write(&jar, nts_codegen_jvm::runtime_jar().as_ref())?;
+    std::fs::write(&jar, nts_codegen_jvm::program_runtime(emitted).jar)?;
     Ok(jar)
 }
 

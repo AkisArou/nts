@@ -213,8 +213,17 @@ fn every_sabotage_of_the_jvm_runtime_is_noticed() {
     // (`runtime_jar.rs`) could build the runtime from a sabotaged source in that
     // window and report a jar that does not match its sources: a red `tests`
     // step on two gates of 2026-10-07, on a tree whose jar was right. The copy
-    // carries `build.sh`, which builds the sources beside it.
-    let runtime = scratch.join("jvm");
+    // carries `build.sh`, which builds the sources beside it, at the
+    // repository's own layout: the jar also carries the Unicode License V3
+    // text, which `build.sh` reads from `compiler/unicode/data`.
+    let runtime = scratch.join("runtime/jvm");
+    let notice = scratch.join("compiler/unicode/data");
+    std::fs::create_dir_all(&notice).unwrap();
+    std::fs::copy(
+        root.join("compiler/unicode/data/LICENSE"),
+        notice.join("LICENSE"),
+    )
+    .unwrap();
     copy_tree(&root.join("runtime/jvm/src"), &runtime.join("src"));
     std::fs::copy(root.join("runtime/jvm/build.sh"), runtime.join("build.sh")).unwrap();
     std::fs::copy(

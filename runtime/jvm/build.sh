@@ -53,9 +53,16 @@ trap 'rm -rf "$out" "$out.list"' EXIT
 find "$root/src" -name '*.java' | sort > "$out/sources.txt"
 "$javac" $nts_jdk_flags --release 8 -encoding UTF-8 -Xlint:-options -d "$out" @"$out/sources.txt"
 rm -f "$out/sources.txt"
+# The Unicode License V3 text the normalization tables are printed under. A
+# program's jar keeps it exactly when it keeps the tables
+# (`compiler/codegen/jvm/src/program_runtime.rs`), so every package built from
+# that jar carries it: the APK step keeps a jar's LICENSE files.
+mkdir -p "$out/notices/unicode-data"
+cp "$root/../../compiler/unicode/data/LICENSE" "$out/notices/unicode-data/LICENSE"
 (
   cd "$out"
   find . -name '*.class' | sed 's|^\./||' | sort > "$out.list"
+  echo notices/unicode-data/LICENSE >> "$out.list"
   "$jar" $nts_jdk_flags --create --file "$jar_path" \
       --date="$jar_date" \
       $(cat "$out.list")

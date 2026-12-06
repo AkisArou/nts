@@ -21,6 +21,7 @@ use nts_jvm_emitter::code::{Code, Label};
 use nts_jvm_emitter::{Compare, Kind, Pool, insn};
 
 use crate::body::{Emitter, Placed, RUNTIME, comparison, refuse};
+use crate::program_runtime::{NORMALIZE, NORMALIZE_COMPAT};
 use crate::types::{self, ArrayGrowth};
 
 /// A map call re-spelled to take its key, and a value it stores, unboxed: the
@@ -938,13 +939,13 @@ fn math_external(name: &str) -> Option<(&'static str, &'static str, &'static str
         "nts_str_to_lower_case" => (RUNTIME, "strToLowerCase", STRING_TO_STRING),
         "nts_str_to_upper_case" => (RUNTIME, "strToUpperCase", STRING_TO_STRING),
         "nts_str_to_well_formed" => (RUNTIME, "strToWellFormed", STRING_TO_STRING),
-        // `java.text.Normalizer`, on the JDK's own tables: see
-        // `NtsRuntime.strNormalize` for the version they are of.
-        "nts_str_normalize_nfc" => (RUNTIME, "strNormalizeNfc", STRING_TO_STRING),
-        "nts_str_normalize_nfd" => (RUNTIME, "strNormalizeNfd", STRING_TO_STRING),
-        "nts_str_normalize_nfkc" => (RUNTIME, "strNormalizeNfkc", STRING_TO_STRING),
-        "nts_str_normalize_nfkd" => (RUNTIME, "strNormalizeNfkd", STRING_TO_STRING),
-        "nts_str_normalize" => (RUNTIME, "strNormalize", STRING_D_TO_STRING),
+        // On the compiler's own tables, in classes of their own that a program
+        // ships only when it names them ([`crate::program_runtime`]).
+        "nts_str_normalize_nfc" => (NORMALIZE, "nfc", STRING_TO_STRING),
+        "nts_str_normalize_nfd" => (NORMALIZE, "nfd", STRING_TO_STRING),
+        "nts_str_normalize_nfkc" => (NORMALIZE_COMPAT, "nfkc", STRING_TO_STRING),
+        "nts_str_normalize_nfkd" => (NORMALIZE_COMPAT, "nfkd", STRING_TO_STRING),
+        "nts_str_normalize" => (NORMALIZE_COMPAT, "normalize", STRING_D_TO_STRING),
         "nts_str_normalization_form" => (RUNTIME, "strNormalizationForm", "(Ljava/lang/String;)D"),
         "nts_str_is_well_formed" => (RUNTIME, "strIsWellFormed", "(Ljava/lang/String;)Z"),
         "nts_math_sinh" => (RUNTIME, "mathSinh", "(D)D"),

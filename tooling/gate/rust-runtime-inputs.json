@@ -3480,6 +3480,13 @@
       }
     },
     {
+      "source": "compiler/codegen/jvm/src/program_runtime.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/jvm/src/publication.rs",
       "declarations": {
         "imports": [],
@@ -3997,6 +4004,21 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "json-parse-grows/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../tests/programs/hello/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../tests/programs/normalize-canonical/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../tests/programs/normalize-forms/tsconfig.json"
           }
         ]
       }
@@ -4638,6 +4660,10 @@
           {
             "kind": "file",
             "path": "../../../../runtime/jvm/test-vm-flags.txt"
+          },
+          {
+            "kind": "file",
+            "path": "../../../../compiler/unicode/data/LICENSE"
           }
         ]
       }
@@ -15927,6 +15953,10 @@
           {
             "kind": "file",
             "path": "../../../runtime/jvm/test-vm-flags.txt"
+          },
+          {
+            "kind": "file",
+            "path": "../../../compiler/unicode/data/LICENSE"
           },
           {
             "kind": "project-config",

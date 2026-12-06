@@ -362,6 +362,7 @@ fn the_tables_load_with_their_first_use() {
         [
             "NtsNormalize",
             "NtsNormalizeTables",
+            "NtsNormalizeCompat",
             "NtsNormalizeCompatTables",
         ]
         .into_iter()
@@ -374,7 +375,11 @@ fn the_tables_load_with_their_first_use() {
         Vec::<String>::new(),
         "a program that never normalizes"
     );
-    assert_eq!(loaded("ascii"), ["NtsNormalize"], "text below every floor");
+    assert_eq!(
+        loaded("ascii"),
+        ["NtsNormalize", "NtsNormalizeCompat"],
+        "text below every floor"
+    );
     assert_eq!(
         loaded("canonical"),
         ["NtsNormalize", "NtsNormalizeTables"],
@@ -385,6 +390,7 @@ fn the_tables_load_with_their_first_use() {
         [
             "NtsNormalize",
             "NtsNormalizeTables",
+            "NtsNormalizeCompat",
             "NtsNormalizeCompatTables"
         ],
         "NFKC"

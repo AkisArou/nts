@@ -112,7 +112,11 @@ checker's lag recorded as known gaps.
      the same landing. That ties Unicode stage 1 to the memory contracts.
    - `normalize`: a one-byte string is returned as is for NFC (every Latin-1
      string is already NFC), and an ASCII string for every form. V8 copies the
-     string even then; JSC and Firefox don't.
+     string even then; JSC and Firefox don't. Past the quick check, NFC and
+     NFKC compare each segment they compose with the input and start an
+     output only at the first that differs, so **a string the form keeps is
+     returned as is, with no allocation**, unless one segment (a letter and
+     its marks) outgrows the output's 256-unit stack buffer.
    - The generator checks the facts these paths rely on (for example: only
      U+0130 changes length when lowercased; in Latin-1 only µ, ß and ÿ leave
      one byte when uppercased), so a Unicode upgrade that breaks one fails the
@@ -130,7 +134,14 @@ checker's lag recorded as known gaps.
 
 - **The JVM** uses the same compiler tables as constant arrays, so a user on
   JDK 21 does not get Unicode 15 answers. The JDK stays only where it is
-  provably identical (Latin-1 case conversion). Intl uses ICU4J 78.3.
+  provably identical (Latin-1 case conversion). Intl uses ICU4J 78.3. The
+  runtime jar is built ahead of time with every class, and a program's output
+  holds it less the normalization classes its own classes never name: the
+  canonical group (`NtsNormalize` and its tables) for NFC and NFD, the
+  compatibility group (`NtsNormalizeCompat` and its tables) as well for NFKC,
+  NFKD and a form chosen at run time, and the Unicode License V3 notice beside
+  them, as a C program's output carries it. No class outside a group names
+  it, so a program never ships a class that refers to one it lacks.
 - **Wasm, JS-hosted** (browser, node) uses the host's string methods, Intl and
   RegExp: zero bytes. Results then follow the host's ICU: exact under node,
   the browser's elsewhere.

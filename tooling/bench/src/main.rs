@@ -2566,7 +2566,7 @@ fn jvm_case(
         std::fs::write(&path, &class.bytes)?;
     }
     let jar = dir.join(nts_codegen_jvm::RUNTIME_JAR_NAME);
-    std::fs::write(&jar, nts_codegen_jvm::runtime_jar().as_ref())?;
+    std::fs::write(&jar, nts_codegen_jvm::program_runtime(&emitted).jar)?;
 
     // A case whose workload cannot be written as one call with one scalar
     // supplies its own driver instead.

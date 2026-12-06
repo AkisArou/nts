@@ -13,6 +13,9 @@ nts-core.workspace = true
 nts-diagnostics.workspace = true
 nts-jvm-emitter.workspace = true
 nts-semantic-schema.workspace = true
+# The Unicode License V3 text a program that ships the normalization tables
+# carries (`program_runtime`); the tables' tests read its model as well.
+nts-unicode.workspace = true
 
 rustc-hash.workspace = true
 
@@ -29,9 +32,6 @@ nts-frontend-ts.workspace = true
 # verifies the Android pins with must be one function, because the interesting
 # failure is exactly when two copies disagree.
 nts-build.workspace = true
-# The Unicode model the runtime's normalization tables are printed from and
-# its normalizer is held to (`tests/normalize.rs`).
-nts-unicode.workspace = true
 
 [lints]
 workspace = true

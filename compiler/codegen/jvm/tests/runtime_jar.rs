@@ -250,12 +250,12 @@ fn the_jar_names_no_method_android_spells_differently() {
         return;
     }
     let jar = root().join("runtime/jvm/nts-runtime.jar");
-    let names = nts_codegen_jvm::toolchain::command("sh")
+    let listing = nts_codegen_jvm::toolchain::command("sh")
         .arg("-c")
         .arg(format!("unzip -Z1 '{}' '*.class'", jar.display()))
         .output()
         .expect("listing the jar");
-    let classes: Vec<String> = String::from_utf8_lossy(&names.stdout)
+    let classes: Vec<String> = String::from_utf8_lossy(&listing.stdout)
         .lines()
         .map(|line| line.trim_end_matches(".class").replace('/', "."))
         .collect();
@@ -371,4 +371,83 @@ fn d8_accepts_the_runtime_jar() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(dexed, "d8 reported success and produced no classes.dex");
+}
+
+/// The normalization groups stand apart: no class every program ships names
+/// one, and the canonical group never names the compatibility one.
+///
+/// A program ships a group only when its own classes name the group's entry
+/// class (`nts_codegen_jvm::program_runtime`), so a shipped class that named a
+/// group it did not would fail at its first use with `NoClassDefFoundError` on
+/// the JVM, and fail verification softly on ART. Read from the constant pools,
+/// where every class a class can load by name is.
+#[test]
+fn the_normalization_groups_stand_apart() {
+    use nts_codegen_jvm::program_runtime::{Normalization, group};
+
+    let Some(javap) = tool("javap") else {
+        return;
+    };
+    if std::env::var("NTS_REGENERATE").is_ok_and(|value| value != "0") {
+        eprintln!("SKIP normalization groups: the jar is being regenerated in this run");
+        return;
+    }
+    let jar = root().join("runtime/jvm/nts-runtime.jar");
+    let listing = nts_codegen_jvm::toolchain::command("sh")
+        .arg("-c")
+        .arg(format!("unzip -Z1 '{}' '*.class'", jar.display()))
+        .output()
+        .expect("listing the jar");
+    let classes: Vec<String> = String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .map(|line| line.trim_end_matches(".class").replace('/', "."))
+        .collect();
+    let listed = nts_codegen_jvm::toolchain::command(&javap)
+        .arg("-v")
+        .arg("-p")
+        .arg("-cp")
+        .arg(&jar)
+        .args(&classes)
+        .output()
+        .expect("running javap");
+    assert!(
+        listed.status.success(),
+        "javap could not read the jar:\n{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let text = String::from_utf8_lossy(&listed.stdout);
+    let mut class = String::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut crossings = Vec::new();
+    for line in text.lines() {
+        if let Some(file) = line.strip_prefix("Classfile ") {
+            let (_, name) = file.rsplit_once("!/").expect("a class in the jar");
+            class = name.trim_end_matches(".class").to_owned();
+            seen.insert(group(&class));
+            continue;
+        }
+        let Some((_, named)) = line
+            .split_once("= Class ")
+            .and_then(|(_, rest)| rest.split_once("// "))
+        else {
+            continue;
+        };
+        let named = named.trim().trim_matches('"');
+        if group(named) > group(&class) {
+            crossings.push(format!("{class} names {named}"));
+        }
+    }
+    assert_eq!(
+        seen.into_iter().collect::<Vec<_>>(),
+        [
+            Normalization::None,
+            Normalization::Canonical,
+            Normalization::Compatibility
+        ],
+        "javap printed every group's classes"
+    );
+    assert!(
+        crossings.is_empty(),
+        "a class names a group a program can ship it without: {crossings:#?}"
+    );
 }

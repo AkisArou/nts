@@ -4,6 +4,8 @@ import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 
+import nts.rt.NtsNormalize;
+import nts.rt.NtsNormalizeCompat;
 import nts.rt.NtsRuntime;
 
 /**
@@ -28,16 +30,16 @@ public final class NormalizeProbe {
 
     private static String named(String s, int form) {
         switch (form) {
-            case 0: return NtsRuntime.strNormalizeNfc(s);
-            case 1: return NtsRuntime.strNormalizeNfd(s);
-            case 2: return NtsRuntime.strNormalizeNfkc(s);
-            default: return NtsRuntime.strNormalizeNfkd(s);
+            case 0: return NtsNormalize.nfc(s);
+            case 1: return NtsNormalize.nfd(s);
+            case 2: return NtsNormalizeCompat.nfkc(s);
+            default: return NtsNormalizeCompat.nfkd(s);
         }
     }
 
     private static void run(String source) {
         for (int form = 0; form < 4; form++) {
-            String result = NtsRuntime.strNormalize(source, form);
+            String result = NtsNormalizeCompat.normalize(source, form);
             if (result != source && result.equals(source)) {
                 copies++;
             }

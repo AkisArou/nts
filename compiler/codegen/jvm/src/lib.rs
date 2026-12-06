@@ -54,6 +54,7 @@ mod member_identity;
 mod member_pairs;
 mod optional;
 mod program;
+pub mod program_runtime;
 mod publication;
 pub use program::JvmProgram;
 mod intcall;
@@ -109,7 +110,9 @@ pub fn module_init_method() -> String {
 pub const RUNTIME_JAR: &[u8] = include_bytes!("../../../../runtime/jvm/nts-runtime.jar");
 pub const RUNTIME_JAR_NAME: &str = "nts-runtime.jar";
 
-/// The runtime to ship with an emitted program.
+pub use program_runtime::{ProgramRuntime, program_runtime};
+
+/// The whole runtime jar, which [`program_runtime`] selects from for a program.
 ///
 /// The embedded jar, unless `NTS_JVM_RUNTIME_JAR` names a file -- which lets a
 /// test swap in a deliberately broken runtime without rebuilding this crate.

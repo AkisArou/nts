@@ -3,8 +3,9 @@ package nts.rt;
 /**
  * Unicode normalization: {@code String.prototype.normalize}, all four forms.
  *
- * <p>The data is {@link NtsNormalizeTables} and {@link NtsNormalizeCompatTables},
- * printed from the compiler's Unicode model (UCD 17.0, the version the pinned
+ * <p>The data is {@link NtsNormalizeTables}, and for NFKC and NFKD the
+ * compatibility tables {@link NtsNormalizeCompat} passes in, both printed from
+ * the compiler's Unicode model (UCD 17.0, the version the pinned
  * node reports) and checked against it by
  * {@code compiler/codegen/jvm/tests/normalize.rs}; the encoding is documented in
  * {@code compiler/unicode/build/normalization.rs}. This class is the algorithm
@@ -26,10 +27,15 @@ package nts.rt;
  * next boundary arrives. A starter that cannot change is copied without a
  * lookup below the floor, and with one above it.
  *
+ * <p>NFC and NFD enter here, NFKC, NFKD and a form chosen at run time through
+ * {@link NtsNormalizeCompat}, and this class never names that one or its
+ * tables: an emitted program ships the compatibility classes only when its own
+ * classes name them, and this class runs without them.
+ *
  * <p>Lone surrogates are inert starters: kept where they are, composing with
  * nothing, as in node.
  */
-final class NtsNormalize {
+public final class NtsNormalize {
     static final int NFC = 0;
     static final int NFD = 1;
     static final int NFKC = 2;
@@ -57,26 +63,67 @@ final class NtsNormalize {
      * built begins; it is composed in place when the next boundary arrives,
      * and at the end.
      */
+    /*
+     * While `pending` (NFC and NFKC), nothing has differed yet: `units` holds
+     * only the segment being built, `source` up to `base` is what came before
+     * it, and each segment, once composed, is compared with the input it came
+     * from and dropped when equal. The first that differs makes the output
+     * real (`materialize`). `here` is where the code point being decomposed
+     * starts in the input, and `mark` the output's length then.
+     */
     private final int form;
+    private final String source;
     private char[] units;
     private int length;
     private int run;
     private int segment;
     private int lastClass;
     private boolean unsorted;
+    private boolean pending;
+    private int base;
+    private int here;
+    private int mark;
 
-    private NtsNormalize(int form, int capacity) {
+    private NtsNormalize(int form, String source, int base) {
         this.form = form;
-        this.units = new char[capacity];
+        this.source = source;
+        this.base = base;
+        this.units = new char[32];
+        this.pending = true;
     }
 
-    /** {@code s} in {@code form}; {@code s} itself when it already is. */
-    static String normalize(String s, int form) {
-        int span = span(s, form);
+    /**
+     * The compatibility tables, which {@link NtsNormalizeCompat} supplies for
+     * NFKC and NFKD so that this class never names them. Read through methods,
+     * so the tables load with their first lookup rather than the first call.
+     */
+    abstract static class Compat {
+        /** The compatibility value of {@code c}: 0, or its decomposition in {@link #pool}. */
+        abstract int lookup(int c);
+
+        abstract char[] pool();
+    }
+
+    /** {@code String.prototype.normalize("NFC")}. */
+    public static String nfc(String s) {
+        return normalize(s, NFC, null);
+    }
+
+    /** {@code String.prototype.normalize("NFD")}. */
+    public static String nfd(String s) {
+        return normalize(s, NFD, null);
+    }
+
+    /**
+     * {@code s} in {@code form}; {@code s} itself when it already is. The
+     * compatibility forms need {@code k}.
+     */
+    static String normalize(String s, int form, Compat k) {
+        int span = span(s, form, k);
         if (span == s.length()) {
             return s;
         }
-        return from(s, span, form);
+        return from(s, span, form, k);
     }
 
     /** The tables' strings as one array, for the generated table classes. */
@@ -107,7 +154,7 @@ final class NtsNormalize {
         }
     }
 
-    private static int lookup(char[] top, char[] mid, char[] data, int c) {
+    static int lookup(char[] top, char[] mid, char[] data, int c) {
         if (c >= NtsNormalizeTables.TRIE_LIMIT) {
             return 0;
         }
@@ -119,11 +166,6 @@ final class NtsNormalize {
     private static int canonical(int c) {
         return lookup(NtsNormalizeTables.CANONICAL_TOP, NtsNormalizeTables.CANONICAL_MID,
             NtsNormalizeTables.CANONICAL_DATA, c);
-    }
-
-    private static int compat(int c) {
-        return lookup(NtsNormalizeCompatTables.COMPATIBILITY_TOP, NtsNormalizeCompatTables.COMPATIBILITY_MID,
-            NtsNormalizeCompatTables.COMPATIBILITY_DATA, c);
     }
 
     /** The combining class of {@code c}. */
@@ -149,11 +191,11 @@ final class NtsNormalize {
      * What the quick check makes of one code point at or above the floor: -1
      * when it may change under {@code form}, else its combining class.
      */
-    private static int check(int c, int form) {
+    private static int check(int c, int form, Compat k) {
         if (hangul(c)) {
             return composes(form) ? 0 : -1;
         }
-        if (form >= NFKC && compat(c) != 0) {
+        if (form >= NFKC && k.lookup(c) != 0) {
             return -1;
         }
         int v = canonical(c);
@@ -176,7 +218,7 @@ final class NtsNormalize {
     }
 
     /** The index of the first unit that may change, or the length. */
-    private static int span(String s, int form) {
+    private static int span(String s, int form, Compat k) {
         int floor = floor(form);
         int length = s.length();
         int previous = 0;
@@ -196,7 +238,7 @@ final class NtsNormalize {
                     width = 2;
                 }
             }
-            int cls = check(c, form);
+            int cls = check(c, form, k);
             if (cls < 0 || (cls != 0 && cls < previous)) {
                 return at;
             }
@@ -381,11 +423,55 @@ final class NtsNormalize {
         length = write;
     }
 
-    /** A starter is about to begin a new segment: finish the one before it. */
+    /**
+     * Make the output real: the input before {@code base}, then what the
+     * output holds, with room for the rest of the input.
+     */
+    private void materialize() {
+        char[] real = new char[Math.max(source.length() + 16, base + length + 16)];
+        System.arraycopy(units, 0, real, base, length);
+        source.getChars(0, base, real, 0);
+        units = real;
+        length += base;
+        run += base;
+        segment += base;
+        pending = false;
+    }
+
+    /**
+     * While pending, the segment just composed is the output: drop it when it
+     * is the input it came from, [base, here), and make the output real when
+     * it is not.
+     */
+    private void settle() {
+        boolean same = length == here - base;
+        for (int at = 0; same && at < length; at++) {
+            same = units[at] == source.charAt(base + at);
+        }
+        if (!same) {
+            materialize();
+            return;
+        }
+        base = here;
+        length = 0;
+        run = 0;
+    }
+
+    /**
+     * A starter is about to begin a new segment: finish the one before it. A
+     * boundary inside a code point's decomposition splits that code point, so
+     * the output differs there.
+     */
     private void openSegment() {
+        if (pending && length != mark) {
+            materialize();
+        }
         closeRun();
         if (length - segment > 1) {
             compose();
+        }
+        if (pending) {
+            settle();
         }
         segment = length;
     }
@@ -434,12 +520,12 @@ final class NtsNormalize {
      * composite before it is already composed and needs no decomposing. The
      * end of the string is one.
      */
-    private static boolean closes(String s, int at, int form) {
+    private static boolean closes(String s, int at, int form, Compat k) {
         if (at >= s.length()) {
             return true;
         }
         int c = s.codePointAt(at);
-        if (form >= NFKC && c >= NtsNormalizeTables.MIN_NFKC && !hangul(c) && compat(c) != 0) {
+        if (form >= NFKC && c >= NtsNormalizeTables.MIN_NFKC && !hangul(c) && k.lookup(c) != 0) {
             return false;
         }
         if (c < NtsNormalizeTables.MIN_NFD || hangul(c)) {
@@ -450,8 +536,14 @@ final class NtsNormalize {
             || (v >= NtsNormalizeTables.MIN_NFC_YES && v < NtsNormalizeTables.MIN_NFC_NO);
     }
 
-    /** Normalize from the first unit that may change ({@code span}). */
-    private static String from(String s, int span, int form) {
+    /**
+     * Normalize from the first unit that may change ({@code span}). The
+     * composing forms start pending: a quick-check "maybe" that composes back
+     * to itself, as {@code q} and U+0301 do, answers the input without a copy.
+     * The decomposing forms' quick check stops only where the text changes, so
+     * their output is real from the start.
+     */
+    private static String from(String s, int span, int form, Compat k) {
         int length = s.length();
         int start = span;
         while (start > 0) {
@@ -461,18 +553,18 @@ final class NtsNormalize {
                 break;
             }
         }
-        NtsNormalize out = new NtsNormalize(form, length + 16);
-        s.getChars(0, start, out.units, 0);
-        out.length = start;
-        out.run = start;
-        out.segment = start;
-
+        NtsNormalize out = new NtsNormalize(form, s, start);
         boolean composes = composes(form);
+        if (!composes) {
+            out.materialize();
+        }
         int floor = floor(form);
         // Below both the form's floor and the first decomposable code point.
         int copy = Math.min(floor, NtsNormalizeTables.MIN_NFD);
         int at = start;
         while (at < length) {
+            out.here = at;
+            out.mark = out.length;
             int c = s.codePointAt(at);
             at += Character.charCount(c);
             if (c < copy) {
@@ -483,7 +575,7 @@ final class NtsNormalize {
                 continue;
             }
             if (hangul(c)) {
-                if (composes && closes(s, at, form)) {
+                if (composes && closes(s, at, form, k)) {
                     out.openSegment();
                     out.starter(c);
                     continue;
@@ -500,17 +592,17 @@ final class NtsNormalize {
                 continue;
             }
             if (form >= NFKC) {
-                int k = compat(c);
-                if (k != 0) {
-                    char[] pool = NtsNormalizeCompatTables.COMPATIBILITY_POOL;
-                    out.emitUnits(pool, k + 1, pool[k]);
+                int entry = k.lookup(c);
+                if (entry != 0) {
+                    char[] pool = k.pool();
+                    out.emitUnits(pool, entry + 1, pool[entry]);
                     continue;
                 }
             }
             int v = canonical(c);
             if (v >= NtsNormalizeTables.MIN_DECOMPOSITION && v < NtsNormalizeTables.MARK) {
                 if (composes && v >= NtsNormalizeTables.MIN_NFC_YES && v < NtsNormalizeTables.MIN_NFC_NO
-                        && closes(s, at, form)) {
+                        && closes(s, at, form, k)) {
                     out.openSegment();
                     out.starter(c);
                     continue;
@@ -521,28 +613,13 @@ final class NtsNormalize {
             }
             out.emit(c, v);
         }
+        out.here = length;
+        out.mark = out.length;
         if (composes) {
             out.openSegment();
         } else {
             out.closeRun();
         }
-        return out.same(s, start) ? s : new String(out.units, 0, out.length);
-    }
-
-    /**
-     * Whether the normalized text is {@code s}'s, from {@code start} (the
-     * prefix was copied): a quick-check "maybe" that composes back to itself,
-     * as {@code q} and U+0301 do, answers the input rather than an equal copy.
-     */
-    private boolean same(String s, int start) {
-        if (length != s.length()) {
-            return false;
-        }
-        for (int at = start; at < length; at++) {
-            if (units[at] != s.charAt(at)) {
-                return false;
-            }
-        }
-        return true;
+        return out.pending ? s : new String(out.units, 0, out.length);
     }
 }

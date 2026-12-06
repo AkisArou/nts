@@ -554,6 +554,18 @@ pub fn class_file(bytes: &[u8]) -> Result<ClassFile, Error> {
     class_file_and_pool(bytes).map(|(class, _)| class)
 }
 
+/// Every class the file's constant pool names, in pool order: binary names
+/// (`nts/rt/NtsRuntime`), or descriptors for array classes. Whatever the class
+/// can load by name is here, so it is what a jar shipped with it must hold.
+pub fn class_references(bytes: &[u8]) -> Result<Vec<String>, Error> {
+    let (_, pool) = class_file_and_pool(bytes)?;
+    pool.class
+        .iter()
+        .flatten()
+        .map(|&name| pool.text(name))
+        .collect()
+}
+
 fn class_file_and_pool(bytes: &[u8]) -> Result<(ClassFile, Pool), Error> {
     let mut reader = Reader::new(bytes);
     if reader.u4()? != 0xCAFE_BABE {

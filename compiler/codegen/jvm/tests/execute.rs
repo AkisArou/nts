@@ -112,8 +112,10 @@ fn run_project_with_entry(
         std::fs::create_dir_all(path.parent().expect("a class has a package")).expect("mkdir");
         std::fs::write(&path, &class.bytes).expect("write a class");
     }
+    // The runtime the program ships, as `nts emit-jvm` writes it, so every
+    // case here runs against the selection as well.
     let jar = dir.join(nts_codegen_jvm::RUNTIME_JAR_NAME);
-    std::fs::write(&jar, nts_codegen_jvm::runtime_jar().as_ref()).expect("write the jar");
+    std::fs::write(&jar, nts_codegen_jvm::program_runtime(&emitted).jar).expect("write the jar");
 
     let driver = dir.join("Drive.java");
     std::fs::write(
@@ -1310,4 +1312,37 @@ fn adopted_array_loops_see_their_writes_across_a_detaching_shape_change() {
         return;
     };
     assert_eq!(out, "80:1:5:10,2,3,4\ntailw+:before+:2\n");
+}
+
+/// A program ships the normalization classes its own classes name, and the
+/// Unicode notice with them: none for one that never normalizes, the canonical
+/// group for one that normalizes only to NFC and NFD, and both groups for one
+/// that also chooses a form at run time.
+#[test]
+fn a_program_ships_the_normalization_it_names() {
+    use nts_codegen_jvm::program_runtime::{Normalization, UNICODE_NOTICE, normalization};
+
+    for (example, level) in [
+        ("hello", Normalization::None),
+        ("normalize-canonical", Normalization::Canonical),
+        ("normalize-forms", Normalization::Compatibility),
+    ] {
+        let emitted = emit_project(
+            &repository().join("tests/programs").join(example),
+            example,
+            None,
+        );
+        assert_eq!(normalization(&emitted), level, "{example}");
+        let runtime = nts_codegen_jvm::program_runtime(&emitted);
+        let notices: Vec<_> = runtime.notices.iter().map(|(path, _)| *path).collect();
+        if level == Normalization::None {
+            assert!(notices.is_empty(), "{example}: {notices:?}");
+            assert!(
+                runtime.jar.len() < nts_codegen_jvm::RUNTIME_JAR.len(),
+                "{example} ships the whole runtime"
+            );
+        } else {
+            assert_eq!(notices, [UNICODE_NOTICE], "{example}");
+        }
+    }
 }

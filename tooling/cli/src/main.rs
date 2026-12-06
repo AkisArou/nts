@@ -10027,10 +10027,22 @@ fn emit_jvm_prepared(
             }
             std::fs::write(&path, &class.bytes)?;
         }
-        std::fs::write(
-            out.join(nts_codegen_jvm::RUNTIME_JAR_NAME),
-            nts_codegen_jvm::runtime_jar().as_ref(),
-        )?;
+        // The runtime less the classes this program never names, and the
+        // notices what it ships carries, as a C program's output does: a
+        // reused output must not keep a notice for tables it no longer ships.
+        let runtime = nts_codegen_jvm::program_runtime(&emitted);
+        std::fs::write(out.join(nts_codegen_jvm::RUNTIME_JAR_NAME), &runtime.jar)?;
+        let notices = out.join("notices");
+        if notices.exists() {
+            std::fs::remove_dir_all(&notices)?;
+        }
+        for (path, text) in runtime.notices {
+            let path = out.join(path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, text)?;
+        }
         report.out(format_args!(
             "wrote {} class(es) and the runtime to {out}",
             emitted.classes.len()

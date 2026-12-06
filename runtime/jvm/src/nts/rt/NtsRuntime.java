@@ -1137,16 +1137,10 @@ public final class NtsRuntime {
     }
     public static String strToLowerCase(String s) { return s.toLowerCase(Locale.ROOT); }
     public static String strToUpperCase(String s) { return s.toUpperCase(Locale.ROOT); }
-    // `String.prototype.normalize` on the compiler's own tables (`NtsNormalize`),
-    // the Unicode version every backend answers at.
-    public static String strNormalizeNfc(String s) { return NtsNormalize.normalize(s, NtsNormalize.NFC); }
-    public static String strNormalizeNfd(String s) { return NtsNormalize.normalize(s, NtsNormalize.NFD); }
-    public static String strNormalizeNfkc(String s) { return NtsNormalize.normalize(s, NtsNormalize.NFKC); }
-    public static String strNormalizeNfkd(String s) { return NtsNormalize.normalize(s, NtsNormalize.NFKD); }
-    /** A form chosen at run time, already checked by `strNormalizationForm`. */
-    public static String strNormalize(String s, double form) {
-        return NtsNormalize.normalize(s, (int) form);
-    }
+    // `String.prototype.normalize` itself is `NtsNormalize` (NFC, NFD) and
+    // `NtsNormalizeCompat` (NFKC, NFKD, a form chosen at run time), which
+    // programs call directly: this class names neither, so a program ships
+    // their classes only when its own classes name them.
     /** The form a name spells, 0 to 3 as NFC, NFD, NFKC, NFKD, or -1. */
     public static double strNormalizationForm(String name) {
         switch (name) {
