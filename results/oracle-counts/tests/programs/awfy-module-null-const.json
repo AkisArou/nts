@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/awfy-module-null-const",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/awfy-module-null-const/src/main.ts",
+      "signature": "c2bb5472f0fdea740db4ac35a0bfb58a79c86cef84577ec1caf9924577b4c8cd",
+      "keys": {
+        "c": "94488f6cd1d42f8bb4230233d1e6b3f8",
+        "jvm": "5b88a8fffd96972bff22c52bc8cdb9f1",
+        "llvm": "eab757379618acd960808f60a3fbcd9c"
+      },
+      "cases_sha256": "b201230bb147921020e789cb0fce7686ad8019963a04d93aef72c1ec3a0aa589",
+      "driver_sha256": "90b681883258742992b07226bf37b59106b5ae6200cbcbede2c5783611abf4b8",
+      "populations": {
+        "argument": {
+          "count": 29,
+          "cases_sha256": "5b55aae052f8643f9d79136ce5585b01c6095c4f98179a60b7b61455823ffedf"
+        },
+        "argumentLiteral": {
+          "count": 29,
+          "cases_sha256": "4525f7eb47b750cc4bea052c218b545fa20ba4cce308dd6f3d748bdfb5829f5f"
+        },
+        "arrayFill": {
+          "count": 29,
+          "cases_sha256": "3fc64a0c5fd44a115be8d86e9d59260adaed5546fe9f086b42933599817e56f2"
+        },
+        "arrayFillLiteral": {
+          "count": 29,
+          "cases_sha256": "46858417e07cbf3a5a9c113da3ece69d0fbb854cb1061e4dd5a06b6494d26802"
+        },
+        "boundaries": {
+          "count": 29,
+          "cases_sha256": "44535273be8242e06fbaf58a7c4de17f8a4d3be30f1351a7b331de213d55fd3e"
+        },
+        "comparison": {
+          "count": 29,
+          "cases_sha256": "ee169122a97473c809295ce7df70fa726a622f2628a4e87b9ff4b650b75c35be"
+        },
+        "comparisonLiteral": {
+          "count": 29,
+          "cases_sha256": "9f8eca8e491a72c80e0e109e1a3bd7d436cfc9d85e4b392348eef90defc4c3a5"
+        },
+        "elementStore": {
+          "count": 29,
+          "cases_sha256": "0aacf8e51a356207e4b68f3de46b340f81299c81b424f0d778c54227f15ee53e"
+        },
+        "elementStoreLiteral": {
+          "count": 29,
+          "cases_sha256": "d1795af5633895f5831727525df2ca54da08e440bb234b5593042e0e14e74980"
+        },
+        "fieldStore": {
+          "count": 29,
+          "cases_sha256": "dc324a9b8d62a5c78e2d180cf7ebb43ab59419bab05647d29feff14311502873"
+        },
+        "fieldStoreLiteral": {
+          "count": 29,
+          "cases_sha256": "fafb2a7aabdf29bc5ea4ae5a59644de1990f3deeb325d6efa93bb414cd3bb18e"
+        },
+        "immutableWrite": {
+          "count": 29,
+          "cases_sha256": "2343f082e8a87d03ea0f0c973bb5334013a61574d2ef30c8aabdd8a17afee595"
+        },
+        "importedArgument": {
+          "count": 29,
+          "cases_sha256": "e9ce56e6997649edc6edd26caf505128741ce8bcbc1f3e576a3adb2b315752da"
+        },
+        "importedArgumentLiteral": {
+          "count": 29,
+          "cases_sha256": "cfd8abaae577dd94064c5f5ee8f20c59ddd54011749eb1636b05e75f5105a26a"
+        },
+        "namespaceArgument": {
+          "count": 29,
+          "cases_sha256": "1b3d22edc337609f06fc9063ea693c7d550d0e5f4446284f3ad9f48885208768"
+        },
+        "namespaceArgumentLiteral": {
+          "count": 29,
+          "cases_sha256": "1c4ef1ead0061e8ff715612ec6ffcc8c0109e9b4465bb548a26437883c4f8a72"
+        },
+        "readiness": {
+          "count": 29,
+          "cases_sha256": "a27ee86f111a1ff4be77c3cb19df75a08d05342671dceb3179d272b7d675d7ec"
+        },
+        "result": {
+          "count": 29,
+          "cases_sha256": "44e799eae4b6e2348e20fcfce2f9a8d88bd5884f14a1e61155e858cc6f792245"
+        },
+        "resultLiteral": {
+          "count": 29,
+          "cases_sha256": "1805fdc098a92d646e79465d0fbae69d4ef325318a069a4fc75cf124a361e5b8"
+        }
+      },
+      "complete": true,
+      "count": 551
+    }
+  ]
+}
