@@ -7,10 +7,10 @@
 //! ownership hold it (and its slice owner) through that copy.
 
 use super::{
-    BinOp, Callee, Func, HirType, ManagedType, Memory, Op, OpKind, StringFormat, ValueId, native,
-    operands_of, operands_of_terminator,
+    BinOp, BlockId, Callee, Func, HirType, ManagedType, Op, OpKind, StringFormat, ValueId, native,
+    operands_of, operands_of_terminator, own::ReferenceConsumption,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 const STRING: HirType = HirType::Managed(ManagedType::String);
 pub(super) const FRAGMENT: HirType = HirType::NativePointer(native::Pointee::Void);
@@ -95,16 +95,21 @@ impl Fold {
     }
 }
 
-pub(super) fn plan(func: &Func, provider: Memory) -> Fold {
+pub(super) fn plan(func: &Func, consumes: Option<&ReferenceConsumption>) -> Fold {
     if !func.values.iter().any(|op| concat(op).is_some()) {
         return Fold::default();
     }
     let order = super::flow::reverse_postorder(func);
     let mut reads = vec![Read::None; func.values.len()];
+    let mut locations = vec![(BlockId(0), 0); func.values.len()];
     let mut operations = Vec::new();
-    for block in order {
-        let block = &func.blocks[block.0 as usize];
-        for &id in &block.ops {
+    for at in order {
+        let block = &func.blocks[at.0 as usize];
+        for &id in &block.params {
+            locations[id.0 as usize] = (at, 0);
+        }
+        for (position, &id) in block.ops.iter().enumerate() {
+            locations[id.0 as usize] = (at, position);
             for operand in operands_of(&func.value(id).kind) {
                 reads[operand.0 as usize].record(Some(id));
             }
@@ -116,15 +121,31 @@ pub(super) fn plan(func: &Func, provider: Memory) -> Fold {
             reads[operand.0 as usize].record(None);
         }
     }
-    let carriers = if provider == Memory::ReferenceCounting {
-        accumulating(func, &operations)
-    } else {
-        FxHashSet::default()
+    let mut revisits = FxHashMap::default();
+    let mut same_execution = |producer: ValueId, copy: ValueId| {
+        let producer = locations[producer.0 as usize].0;
+        let copy = locations[copy.0 as usize].0;
+        // A copy block that can run again before its producer would copy the
+        // same prefix repeatedly. Keep that prefix at its original frequency.
+        producer == copy
+            || !*revisits
+                .entry((producer, copy))
+                .or_insert_with(|| super::loops::revisits_without(func, copy, Some(producer)))
     };
+    let destinations = consumes.map_or_else(FxHashSet::default, |consumes| {
+        destinations(
+            func,
+            &operations,
+            &locations,
+            &reads,
+            consumes,
+            &mut same_execution,
+        )
+    });
 
     let mut plan = Fold::default();
     for id in operations.into_iter().rev() {
-        if plan.removed.contains(&id) || carriers.contains(&id) {
+        if plan.removed.contains(&id) || destinations.contains(&id) {
             continue;
         }
         let (lhs, rhs) = concat(func.value(id)).expect("collected concatenation");
@@ -133,8 +154,9 @@ pub(super) fn plan(func: &Func, provider: Memory) -> Fold {
         let mut parts = Vec::new();
         while let Some((parent, value)) = pending.pop() {
             if reads[value.0 as usize].only(parent)
-                && !carriers.contains(&value)
+                && !destinations.contains(&value)
                 && let Some((lhs, rhs)) = concat(func.value(value))
+                && same_execution(value, id)
             {
                 inner.push(value);
                 pending.push((value, rhs));
@@ -162,6 +184,92 @@ pub(super) fn plan(func: &Func, provider: Memory) -> Fold {
         plan.removed.extend(inner);
     }
     plan
+}
+
+fn destinations(
+    func: &Func,
+    concats: &[ValueId],
+    locations: &[(BlockId, usize)],
+    reads: &[Read],
+    consumes: &ReferenceConsumption,
+    same_execution: &mut impl FnMut(ValueId, ValueId) -> bool,
+) -> FxHashSet<ValueId> {
+    let mut destinations = accumulating(func, concats);
+    let live = std::cell::OnceCell::new();
+    let incoming = std::cell::OnceCell::new();
+    let made_with_room = super::appended_results::consumed_left_sides(func);
+    let mut grown = destinations.clone();
+    for &id in concats {
+        let (lhs, _) = concat(func.value(id)).expect("collected concatenation");
+        let (block, position) = locations[id.0 as usize];
+        let consumes_left = !matches!(func.value(lhs).kind, OpKind::ConstString(_))
+            && super::own::fresh(func, lhs, consumes, &mut FxHashSet::default())
+            && live
+                .get_or_init(|| {
+                    super::liveness::analyze(func).map_err(super::liveness::Failure::for_optional)
+                })
+                .as_ref()
+                .is_ok_and(|live| super::own::dies_at(func, live, block.0 as usize, position, lhs));
+        if consumes_left || made_with_room.contains(&id) {
+            grown.insert(id);
+        }
+        let can_fold = concat(func.value(lhs)).is_some()
+            && !destinations.contains(&lhs)
+            && reads[lhs.0 as usize].only(id);
+        // A materialized buffer grown by appends can have spare capacity.
+        // Keep it as a destination when it dies here, so appending the suffix
+        // can reuse its storage. A finite chain's own prefix still folds.
+        if !consumes_left || destinations.contains(&id) || can_fold || !same_execution(lhs, id) {
+            continue;
+        }
+        if has_append_storage(
+            func,
+            lhs,
+            locations,
+            &incoming,
+            &grown,
+            &mut FxHashSet::default(),
+        ) {
+            destinations.insert(id);
+        }
+    }
+    destinations
+}
+
+type Predecessors = Vec<Vec<(BlockId, Vec<ValueId>)>>;
+
+/// A concatenation or an explicit consuming helper can leave a grown buffer.
+/// A parameter the function takes over may be its caller's accumulator.
+/// Plain strings, including constants, give no such evidence.
+fn has_append_storage(
+    func: &Func,
+    id: ValueId,
+    locations: &[(BlockId, usize)],
+    incoming: &std::cell::OnceCell<Predecessors>,
+    grown: &FxHashSet<ValueId>,
+    seen: &mut FxHashSet<ValueId>,
+) -> bool {
+    match &func.value(id).kind {
+        OpKind::Binary {
+            op: BinOp::Concat, ..
+        } => grown.contains(&id),
+        OpKind::Param(_) => true,
+        OpKind::Call {
+            callee: Callee::External(name),
+            ..
+        } => {
+            name == "nts_str_concat_grown"
+                || super::runtime::CONSUMES_STRING.contains(&name.as_str())
+        }
+        OpKind::BlockParam(slot) if seen.insert(id) => {
+            let block = locations[id.0 as usize].0;
+            incoming.get_or_init(|| super::loops::predecessors(func))[block.0 as usize]
+                .iter()
+                .filter_map(|(_, args)| args.get(*slot as usize))
+                .any(|&arg| has_append_storage(func, arg, locations, incoming, grown, seen))
+        }
+        _ => false,
+    }
 }
 
 /// Follow the left spine and the identities that can carry it to the next

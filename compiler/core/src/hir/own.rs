@@ -98,7 +98,7 @@ pub struct Summaries {
     /// [`returning_from_the_stack`].
     stack_returns: rustc_hash::FxHashSet<String>,
     /// Parameter slots each function takes ownership of, by function name.
-    consumes: rustc_hash::FxHashMap<String, rustc_hash::FxHashSet<u32>>,
+    consumes: ReferenceConsumption,
     /// `(what, into)` parameter slots each function stores, by function name.
     /// See [`Summaries::stores_of`].
     stores: rustc_hash::FxHashMap<String, Vec<(u32, u32)>>,
@@ -338,34 +338,7 @@ pub(super) fn summarize_with_foreign_counts(
         })
         .collect();
     let harmless = initializing_only(program, layouts, &inputs);
-    // **Every function some caller cannot see the target of.** Lifted out of
-    // `consumes` below, where it was computed and explained, because a *second*
-    // ownership fact needs the same set and the two must not derive it twice: a
-    // function reached other than by a `Direct` call can neither take a parameter
-    // over nor hand one back, for one reason -- the caller does not know which
-    // body it is calling, so it cannot hold up its end of either convention.
-    //
-    // The comment inside `consumes` carries the argument and the case that forced
-    // it (`Derived#keep(b, h) { h.box = b }` through a `Base`, which freed a live
-    // `Box`). That case is the **parameter** half; `hands_back` is the **return**
-    // half, and it was still wrong.
-    let lent: rustc_hash::FxHashSet<&str> = super::reachable::borrowed_names(program)
-        .into_iter()
-        // A foreign caller holds its input through both return and a throw.
-        // A wrapper cannot observe whether a consuming store ran before an
-        // uncaught call jumped to its landing pad. Published entries therefore
-        // use the same borrowed-input, owned-result convention as dispatch.
-        // Keep the publication decision in the existing surface enumeration.
-        // A region's clone counts nothing, so it takes nothing over: it is lent
-        // its arguments, and its caller gives up its own (`regions`).
-        .chain(
-            program
-                .funcs
-                .iter()
-                .map(|func| func.name.as_str())
-                .filter(|name| super::regions::is_clone(name)),
-        )
-        .collect();
+    let lent = borrowed_entries(program);
     // Computed before the literal because the slot answer is derived from it:
     // a slot mutates when an implementation in it does.
     // One fixpoint for both: a slot reaches a store when an implementation in
@@ -417,58 +390,109 @@ pub(super) fn summarize_with_foreign_counts(
             .map(|func| (func.name.clone(), super::escape::stores_into(func)))
             .filter(|(_, pairs)| !pairs.is_empty())
             .collect(),
-        consumes: {
-            // A function takes over a parameter it stores only if every way
-            // into it hands one over, and only a `Direct` call does
-            // (`handing_over`). Two other ways in lend their arguments:
-            //
-            // - A foreign runtime -- an Objective-C method, a `GObject`
-            //   virtual function, a COM override -- calls through an entry the
-            //   backend emits, passing each argument borrowed, `self` at +0
-            //   as ARC passes it (`ForeignClass::entered`).
-            // - A dispatch: a method some table holds, reached by a
-            //   `Callee::Virtual` whose target the caller cannot see, and a
-            //   closure's body, reached through its table by a
-            //   `Callee::Closure` or by a bridge C calls. A closure's body is
-            //   in its layout's table like any method, which is why closures
-            //   need no line of their own here.
-            //
-            // **The soundness of the second set is a fact about
-            // `Layout::methods`**, not visible from its name: it lists the
-            // slots something fills, and is empty where nothing overrides, so
-            // a method no subclass overrides keeps the handover. A table
-            // filled eagerly -- every class's methods, overridden or not --
-            // would strip the handover everywhere, and nothing would go red,
-            // since the cost is a retain rather than a free.
-            //
-            // Excluding a function adds a retain at its store, so a function
-            // left out needlessly costs a count; one wrongly kept frees what
-            // its store still points at. `Derived#keep(b, h) { h.box = b }`
-            // through a `Base` did: the `Box` was freed and reused.
-            let stored = program
+        consumes: reference_consumption_with(program, layouts, &lent, exit),
+    }
+}
+
+fn borrowed_entries(program: &Program) -> rustc_hash::FxHashSet<&str> {
+    // **Every function some caller cannot see the target of.** Lifted out of
+    // `consumes` below, where it was computed and explained, because a *second*
+    // ownership fact needs the same set and the two must not derive it twice: a
+    // function reached other than by a `Direct` call can neither take a parameter
+    // over nor hand one back, for one reason -- the caller does not know which
+    // body it is calling, so it cannot hold up its end of either convention.
+    //
+    // The comment inside `consumes` carries the argument and the case that forced
+    // it (`Derived#keep(b, h) { h.box = b }` through a `Base`, which freed a live
+    // `Box`). That case is the **parameter** half; `hands_back` is the **return**
+    // half, and it was still wrong.
+    super::reachable::borrowed_names(program)
+        .into_iter()
+        // A foreign caller holds its input through both return and a throw.
+        // A wrapper cannot observe whether a consuming store ran before an
+        // uncaught call jumped to its landing pad. Published entries therefore
+        // use the same borrowed-input, owned-result convention as dispatch.
+        // Keep the publication decision in the existing surface enumeration.
+        // A region's clone counts nothing, so it takes nothing over: it is lent
+        // its arguments, and its caller gives up its own (`regions`).
+        .chain(
+            program
                 .funcs
                 .iter()
-                .filter(|func| !lent.contains(func.name.as_str()))
-                .filter_map(|func| {
-                    let slots = consuming(func, layouts);
-                    (!slots.is_empty()).then(|| (func.name.clone(), slots))
-                })
-                .collect();
-            let mut consumes = appended_parameters(program, layouts, &lent, stored);
-            if exit == Exit::Unknown || super::reachable::host_may_reenter_after_uncaught(program) {
-                // Open entries and unknown products can skip the frame
-                // before it stores an incoming reference. Keep the caller's
-                // reference borrowed when a call can skip that handoff.
-                let effects = DirectEffects::of(program);
-                for func in &program.funcs {
-                    if consumes.contains_key(&func.name) && can_raise_past_frame(func, &effects) {
-                        consumes.remove(&func.name);
-                    }
-                }
+                .map(|func| func.name.as_str())
+                .filter(|name| super::regions::is_clone(name)),
+        )
+        .collect()
+}
+
+pub(super) type ReferenceConsumption = rustc_hash::FxHashMap<String, rustc_hash::FxHashSet<u32>>;
+
+/// The handoffs inferred from the pristine body, before rewrites can hide a
+/// parameter's consuming append.
+pub(super) fn reference_consumption(program: &Program) -> ReferenceConsumption {
+    reference_consumption_with(
+        program,
+        &program.layouts,
+        &borrowed_entries(program),
+        Exit::of(program),
+    )
+}
+
+fn reference_consumption_with(
+    program: &Program,
+    layouts: &[Layout],
+    lent: &rustc_hash::FxHashSet<&str>,
+    exit: Exit,
+) -> ReferenceConsumption {
+    // A function takes over a parameter it stores only if every way
+    // into it hands one over, and only a `Direct` call does
+    // (`handing_over`). Two other ways in lend their arguments:
+    //
+    // - A foreign runtime -- an Objective-C method, a `GObject`
+    //   virtual function, a COM override -- calls through an entry the
+    //   backend emits, passing each argument borrowed, `self` at +0
+    //   as ARC passes it (`ForeignClass::entered`).
+    // - A dispatch: a method some table holds, reached by a
+    //   `Callee::Virtual` whose target the caller cannot see, and a
+    //   closure's body, reached through its table by a
+    //   `Callee::Closure` or by a bridge C calls. A closure's body is
+    //   in its layout's table like any method, which is why closures
+    //   need no line of their own here.
+    //
+    // **The soundness of the second set is a fact about
+    // `Layout::methods`**, not visible from its name: it lists the
+    // slots something fills, and is empty where nothing overrides, so
+    // a method no subclass overrides keeps the handover. A table
+    // filled eagerly -- every class's methods, overridden or not --
+    // would strip the handover everywhere, and nothing would go red,
+    // since the cost is a retain rather than a free.
+    //
+    // Excluding a function adds a retain at its store, so a function
+    // left out needlessly costs a count; one wrongly kept frees what
+    // its store still points at. `Derived#keep(b, h) { h.box = b }`
+    // through a `Base` did: the `Box` was freed and reused.
+    let stored = program
+        .funcs
+        .iter()
+        .filter(|func| !lent.contains(func.name.as_str()))
+        .filter_map(|func| {
+            let slots = consuming(func, layouts);
+            (!slots.is_empty()).then(|| (func.name.clone(), slots))
+        })
+        .collect();
+    let mut consumes = appended_parameters(program, layouts, lent, stored);
+    if exit == Exit::Unknown || super::reachable::host_may_reenter_after_uncaught(program) {
+        // Open entries and unknown products can skip the frame
+        // before it stores an incoming reference. Keep the caller's
+        // reference borrowed when a call can skip that handoff.
+        let effects = DirectEffects::of(program);
+        for func in &program.funcs {
+            if consumes.contains_key(&func.name) && can_raise_past_frame(func, &effects) {
+                consumes.remove(&func.name);
             }
-            consumes
-        },
+        }
     }
+    consumes
 }
 
 fn can_raise_past_frame(func: &Func, effects: &DirectEffects<'_>) -> bool {

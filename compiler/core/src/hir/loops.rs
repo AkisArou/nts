@@ -236,22 +236,30 @@ fn dominated(idom: &[Option<BlockId>], over: BlockId, under: BlockId) -> bool {
 /// spelled through [`reaches`] rather than beside it, because `reaches(b, b)` is
 /// trivially true and a second walk written for this would answer that instead.
 pub(super) fn in_a_cycle(func: &Func, block: BlockId) -> bool {
+    revisits_without(func, block, None)
+}
+
+/// Whether control can visit `block` twice without passing through `excluded`.
+pub(super) fn revisits_without(func: &Func, block: BlockId, excluded: Option<BlockId>) -> bool {
+    if Some(block) == excluded {
+        return false;
+    }
     func.blocks[block.0 as usize]
         .terminator
         .successors()
         .into_iter()
-        .any(|successor| reaches(func, successor, block))
+        .any(|successor| reaches(func, successor, block, excluded))
 }
 
 /// Whether control can get from one block to another.
-fn reaches(func: &Func, from: BlockId, to: BlockId) -> bool {
+fn reaches(func: &Func, from: BlockId, to: BlockId, excluded: Option<BlockId>) -> bool {
     let mut seen = FxHashSet::default();
     let mut stack = vec![from];
     while let Some(block) = stack.pop() {
         if block == to {
             return true;
         }
-        if !seen.insert(block) {
+        if Some(block) == excluded || !seen.insert(block) {
             continue;
         }
         stack.extend(func.blocks[block.0 as usize].terminator.successors());
@@ -368,7 +376,7 @@ pub(super) fn prefix_loops(
             || length.maybe_nan
             || !(0.0..=f64::from(u32::MAX)).contains(&length.lo)
             || !dominates(header, latch)
-            || reaches(func, header, shape.entry)
+            || reaches(func, header, shape.entry, None)
         {
             continue;
         }

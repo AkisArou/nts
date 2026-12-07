@@ -81,7 +81,7 @@ pub(super) fn pass(
     if provider != Memory::ReferenceCounting {
         if exact {
             for func in &mut program.funcs {
-                super::concat::plan(func, provider).apply(func);
+                super::concat::plan(func, None).apply(func);
             }
         }
         return;
@@ -99,10 +99,11 @@ pub(super) fn pass(
     // longer exists; so build, ask, drop and build again until nothing drops.
     // Each round removes a function, so it ends.
     let folds: Vec<_> = if exact {
+        let consumes = super::own::reference_consumption(program);
         program
             .funcs
             .iter()
-            .map(|func| super::concat::plan(func, provider))
+            .map(|func| super::concat::plan(func, Some(&consumes)))
             .collect()
     } else {
         Vec::new()

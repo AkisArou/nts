@@ -1,15 +1,7 @@
-// The first link of a string chain is made with room where only the append
-// after it reads it (`appended_results::consumed_left_sides`,
-// `nts_str_concat_grown`), so the chain is one allocation and the appends
-// after it write in place. The answers are the same either way; the core test
-// `chain_links` says which link is which.
-//
-// `templates`: `${name}:${n},${tag}`, whose first link `name + ":"` is read
-// only by the number's append. `joined`: `"{" + parts.join(",") + "}"`, whose
-// first link only `+ "}"` reads. The controls differ in one thing each:
-// `kept` keeps `name + ":"` in an array, so it is made to fit; `moved` begins
-// with a string it made itself and gives away, which `rc` already appends to
-// in place, so that link stays `nts_str_append`.
+// The core test `chain_links` pins the copies that build the results.
+// `templates` and `joined` have finite chains. `kept` stores the pair in
+// an array. `moved` starts with an owned case-conversion result whose
+// storage fits that result, so the subsequent chain builds one exact copy.
 
 const NAMES = ["ada", "grace", "edsger", "barbara", "ken", "dennis", "niklaus", "tony"];
 const TAGS = ["x", "yy", "zzz", "", "a-tag-long-enough-to-outgrow-the-room", "u", "tt", "s"];
