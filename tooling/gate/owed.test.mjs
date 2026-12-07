@@ -2085,10 +2085,14 @@ test("the N-API backend owes the addon steps", () => {
 
 test("the C backend's actual runtime embed owes C validation without granting its neighbor the same reach", () => {
   const backend = stepsFor("compiler/codegen/c/src/lib.rs");
+  const runtime = reach("runtime/c/nts_runtime.c");
   assert.ok(backend.includes('jvm-members'),'the audit reads compiler source bytes');
-  assert.ok(!reach('runtime/c/nts_runtime.c').includes('jvm-members'),'the audit does not read runtime/c');
-  const semantic=backend.filter((/** @type {string} */ step)=>step!=='jvm-members');
-  superset(reach("runtime/c/nts_runtime.c"), semantic, "runtime/c/nts_runtime.c");
+  assert.ok(!runtime.includes('jvm-members'),'the audit does not read runtime/c');
+  // rust-runtime-structure follows Cargo roots and Rust module edges and checks
+  // declaration identities. C asset bytes are outside that traversal.
+  assert.ok(!runtime.includes('rust-runtime-structure'),'runtime/c/nts_runtime.c should not owe rust-runtime-structure');
+  const semantic=backend.filter((/** @type {string} */ step)=>step!=='jvm-members'&&step!=='rust-runtime-structure');
+  superset(runtime, semantic, "runtime/c/nts_runtime.c");
   // #1243 grants exact include paths. The sibling keeps the standing runtime
   // checks and the digest readers' Rust checks.
   const sibling = owed([{path:"runtime/c/a-file-nobody-includes-yet.c",added:true}]);
