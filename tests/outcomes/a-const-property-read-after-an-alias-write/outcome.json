@@ -1,0 +1,114 @@
+{
+  "version": 1,
+  "check": {
+    "version": 1,
+    "status": "disagrees",
+    "counts": {
+      "functions": 1,
+      "expected": 29,
+      "compared": 29,
+      "unavailable": 0,
+      "runtime_declined": 0,
+      "timeouts": 0,
+      "approximated": 0,
+      "disagreements": 20,
+      "aborts": 0
+    },
+    "oracle": {
+      "expected": 29,
+      "received": 29,
+      "complete": true
+    },
+    "refusals": [],
+    "disagreements": [
+      {
+        "compiled": "subject 2 0000000000000000",
+        "node": "subject 2 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 4 0000000000000000",
+        "node": "subject 4 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 5 0000000000000000",
+        "node": "subject 5 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 6 0000000000000000",
+        "node": "subject 6 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 8 0000000000000000",
+        "node": "subject 8 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 10 0000000000000000",
+        "node": "subject 10 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 12 0000000000000000",
+        "node": "subject 12 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 13 0000000000000000",
+        "node": "subject 13 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 14 0000000000000000",
+        "node": "subject 14 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 15 0000000000000000",
+        "node": "subject 15 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 16 0000000000000000",
+        "node": "subject 16 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 17 0000000000000000",
+        "node": "subject 17 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 18 0000000000000000",
+        "node": "subject 18 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 19 0000000000000000",
+        "node": "subject 19 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 20 0000000000000000",
+        "node": "subject 20 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 22 0000000000000000",
+        "node": "subject 22 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 23 0000000000000000",
+        "node": "subject 23 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 24 0000000000000000",
+        "node": "subject 24 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 26 0000000000000000",
+        "node": "subject 26 3ff0000000000000"
+      },
+      {
+        "compiled": "subject 27 0000000000000000",
+        "node": "subject 27 3ff0000000000000"
+      }
+    ],
+    "aborts": [],
+    "error": null
+  },
+  "run": "check",
+  "category": "wrong-answer",
+  "nts": "disagrees: 29 compared, 29 expected, 20 disagreements",
+  "node": null,
+  "measured_with": "5bf28d228d2babe0",
+  "source": "measured"
+}
