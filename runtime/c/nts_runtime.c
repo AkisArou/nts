@@ -7477,13 +7477,18 @@ nts_write_digit_pair(void *out, uint32_t at, uint32_t pair, bool wide) {
 
 __attribute__((always_inline)) static inline void
 nts_write_u32_digits(void *out, uint32_t n, uint32_t length, bool wide) {
+#if NTS_POISON || !defined(__OPTIMIZE__)
+  assert(length == nts_digits10(n));
+#endif
+  // The formatter has already counted the digits. Use that count for both
+  // addressing and iteration so a bounded count bounds the writing work.
   uint32_t at = length;
-  while (n >= 100u) {
+  while (at > 2u) {
     at -= 2u;
     nts_write_digit_pair(out, at, (n % 100u) * 2u, wide);
     n /= 100u;
   }
-  if (n >= 10u) {
+  if (at == 2u) {
     nts_write_digit_pair(out, 0, n * 2u, wide);
   } else if (wide) {
     ((uint16_t *)out)[0] = (uint16_t)('0' + n);
