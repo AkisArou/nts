@@ -1,4 +1,5 @@
 import * as config from "./config.ts";
+import { config as forwarded } from "./facade.ts";
 import * as live from "./live.ts";
 
 const enum Inline {
@@ -28,4 +29,8 @@ export function importedLet(n: number): number {
   if (live.disabled) return 2;
   live.setDisabled(n > 0);
   return live.disabled ? 1 : 0;
+}
+
+export function reexportedConst(n: number): number {
+  return forwarded.disabled ? /dead/.test("dead") ? 1 : 0 : n + 4;
 }
