@@ -60,24 +60,43 @@ scan, which later consumers reuse.
 | NUL-free (no zero unit) | the same scans | slices; lending a C string in place needs it |
 | well-formed UTF-16 | every Latin-1 string; validated decodes; literals | a slice only after checking its two ends (`"𐀀".slice(0, 1)` is not well-formed) |
 
-A flag means one of two things:
+A flag means one of three things:
 
-- **Without the prefix flag,** set means proved and clear means unknown. A
-  literal's flags are exact, since its text never changes.
+- **Plain,** with neither the prefix nor the exact flag, set means proved and
+  clear means unknown. A literal's flags are exact, since its text never
+  changes.
 - **With the prefix flag (`NTS_STRING_PREFIX`),** the flags are exact, true
   and false alike, over the first `L` units, and say nothing about the rest.
   `L` is kept in the hash word, which a string under the prefix flag has not
   used yet. A consumer that needs a fact (`nts_str_proved`) scans only from
   `L` to the end, then moves `L` there, so a loop that appends and consumes
   in turn does work in proportion to what was appended, not to the whole
-  string. A two-byte prefix never ends just after a high surrogate, whose
-  pair may still arrive. A grown copy starts with no prefix, so its first
-  consumer scans it whole, at most once per doubling. Hashing a string
-  settles it, turning the prefix into plain proofs.
+  string. A two-byte scan holds back only the string's final unit when it is
+  a high surrogate, the one unit whose pair may still arrive. A high
+  surrogate followed by any unit is settled and inside the prefix:
+  `{0xD800, 0xD800}` proves a prefix of length 1, ill-formed. A grown copy
+  starts with no prefix, so its first consumer scans it whole, at most once
+  per doubling. Caching a string's hash settles it and ends the prefix,
+  since the hash takes the word: a prefix that covered the whole string
+  becomes exact facts (below), and a shorter one is dropped, leaving the
+  string plain. Hashing never caches into an immortal header (a frame
+  string, or static data), so a frame string keeps its prefix through every
+  lookup and never reaches exact facts.
+- **With the exact flag (`NTS_STRING_EXACT`),** the four content flags are
+  exact over the whole string, true and false alike, so a clear flag means
+  known false. Only a string whose hash is cached (`NTS_HASHED`) carries it,
+  and such a string is never written again, so the facts cannot go stale.
+  `nts_hash_string` sets it as it caches the hash of a string whose proved
+  prefix covers its whole length, and `nts_str_scan_facts` sets it when it
+  scans a hashed string, recording the whole string's facts, a final lone
+  high surrogate included. A settled
+  string is therefore scanned at most once, however many consumers ask it
+  for a fact it lacks.
 
 Every reader goes through `nts_str_facts` (what is proved without work) or
-`nts_str_proved` (which scans the unproved suffix), so an absent fact always
-reads as unknown.
+`nts_str_proved` (which scans the unproved suffix, and never scans a literal
+or a string with exact facts), so an absent fact reads as unknown unless the
+string's facts are exact.
 
 **Termination is established by the borrow.** Every allocator leaves room
 for one unit past the length, and no maker writes a terminator into it. A C
