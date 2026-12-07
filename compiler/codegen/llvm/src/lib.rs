@@ -42,6 +42,7 @@
 
 mod aggregate;
 mod com;
+mod concat;
 mod entry_parameters;
 mod frames;
 mod gobject;
@@ -4287,6 +4288,21 @@ fn externals(program: &Emission<'_>, platform: Platform) -> Vec<String> {
 /// names, in declaration order: [`externals`] declares each once.
 fn unnamed_helpers(program: &Emission<'_>) -> Vec<&'static str> {
     let mut helpers = Vec::new();
+    for op in program.native_funcs().flat_map(|func| {
+        func.blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .map(|&id| func.value(id))
+    }) {
+        let helper = match op.kind {
+            OpKind::StringFragment { format, .. } => format.helper(),
+            OpKind::ConcatParts(_) => "nts_str_concat_parts",
+            _ => continue,
+        };
+        if !helpers.contains(&helper) {
+            helpers.push(helper);
+        }
+    }
     // A once-bridge calls `nts_closure_unlend_once` from its own body, which
     // no operation above names -- the bridges are emitted from the operations
     // that create them, not from calls.
@@ -5020,6 +5036,10 @@ fn operation(
     let op = &func.values[value.0 as usize];
     let out = name(value);
     Ok(match &op.kind {
+        OpKind::StringFragment { input, format } => {
+            concat::fragment(func, &out, *input, *format, platform)?
+        }
+        OpKind::ConcatParts(parts) => concat::copy(func, &out, parts, platform)?,
         OpKind::Optional { .. } | OpKind::OptionalDefined(_) | OpKind::OptionalPayload(_) => {
             optional::operation(func, value)?
         }

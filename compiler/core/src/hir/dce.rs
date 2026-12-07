@@ -233,6 +233,8 @@ pub(super) fn has_effects(op: &Op) -> bool {
         | OpKind::ConstUndefined
         | OpKind::ClosureStatic
         | OpKind::Binary { .. }
+        | OpKind::StringFragment { .. }
+        | OpKind::ConcatParts(_)
         | OpKind::Unary { .. }
         | OpKind::Convert(_)
         | OpKind::FieldView { .. }

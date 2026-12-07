@@ -3997,6 +3997,13 @@ fn render_op(index: usize, op: &nts_core::hir::Op) -> String {
             format!("%{index} = array.new{fill} %{} : {ty}", length.0)
         }
         OpKind::Length(array) => format!("%{index} = array.len %{} : {ty}", array.0),
+        OpKind::StringFragment { input, format } => {
+            format!("%{index} = str.fragment {format:?} %{} : {ty}", input.0)
+        }
+        OpKind::ConcatParts(parts) => {
+            let inputs: Vec<_> = parts.iter().map(|value| format!("%{}", value.0)).collect();
+            format!("%{index} = str.concat.parts {} : {ty}", inputs.join(", "))
+        }
         OpKind::StringUnitAt {
             string,
             index: at,

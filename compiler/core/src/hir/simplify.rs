@@ -538,9 +538,10 @@ pub fn substitute(kind: &mut OpKind, of: impl Fn(ValueId) -> ValueId) {
         }
         OpKind::Unary { operand, .. }
         | OpKind::Convert(operand)
+        | OpKind::StringFragment { input: operand, .. }
         | OpKind::NativeStringView { string: operand }
         | OpKind::FieldView { value: operand, .. } => *operand = of(*operand),
-        OpKind::Call { args, .. } => {
+        OpKind::Call { args, .. } | OpKind::ConcatParts(args) => {
             for arg in args {
                 *arg = of(*arg);
             }

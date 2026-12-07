@@ -2451,6 +2451,18 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_str_bigint_fragment",
+        returns: "void",
+        params: &["ptr", "i64", "i64"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_str_bool_fragment",
+        returns: "void",
+        params: &["ptr", "i1"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_str_char_at",
         returns: "ptr",
         params: &["ptr", "double"],
@@ -2514,6 +2526,12 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         name: "nts_str_concat_number",
         returns: "ptr",
         params: &["ptr", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_str_concat_parts",
+        returns: "noalias nonnull ptr",
+        params: &["ptr", "i32"],
         attributes: &[],
     },
     Signature {
@@ -2610,6 +2628,12 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         name: "nts_str_normalize_nfkd",
         returns: "ptr",
         params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_str_number_fragment",
+        returns: "void",
+        params: &["ptr", "double"],
         attributes: &[],
     },
     Signature {

@@ -2189,6 +2189,8 @@ static SIGNATURES: &[Declared] = &[
         None,
         Raising::NoRaise,
     ),
+    ("nts_str_bigint_fragment", None, None, Raising::NoRaise),
+    ("nts_str_bool_fragment", None, None, Raising::NoRaise),
     (
         "nts_str_char_at",
         Some(&[None, Some(HirType::Float { bits: 64 })]),
@@ -2269,6 +2271,7 @@ static SIGNATURES: &[Declared] = &[
         None,
         Raising::NoRaise,
     ),
+    ("nts_str_concat_parts", None, None, Raising::NoRaise),
     (
         "nts_str_concat_slice",
         Some(&[
@@ -2373,6 +2376,7 @@ static SIGNATURES: &[Declared] = &[
         None,
         Raising::NoRaise,
     ),
+    ("nts_str_number_fragment", None, None, Raising::NoRaise),
     (
         "nts_str_pad_end",
         Some(&[None, Some(HirType::Float { bits: 64 }), None]),

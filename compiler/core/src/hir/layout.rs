@@ -93,6 +93,10 @@ pub const LENGTH_OFFSET: u32 = 2 * POINTER + 4;
 /// and 32-bit hash. LLVM sizes its frame strings from this same layout.
 pub const STRING_DATA: u32 = HEADER.size;
 pub const STRING_UNITS: u32 = STRING_DATA + POINTER + 4;
+pub const STRING_WIDE: u32 = 1;
+/// The native NtsUnits view is a pointer, a u32 length and a bool width.
+pub const STRING_PART_BYTES: u32 = 16;
+pub const STRING_FRAGMENT_BYTES: u32 = STRING_PART_BYTES + 40;
 
 pub const STRING_ASCII: u32 = 1 << 8;
 pub const STRING_JSON_CLEAN: u32 = 1 << 9;

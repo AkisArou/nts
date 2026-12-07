@@ -193,7 +193,7 @@ struct Edges<'a> {
 /// "The target can reach the source" is not the same question, and inside an
 /// outer loop every edge answers it yes -- so every inner loop's entry edge
 /// counted as a second back edge, and no inner loop had a trip count.
-fn headers(func: &Func, dominates: &impl Fn(BlockId, BlockId) -> bool) -> Vec<BlockId> {
+pub(super) fn headers(func: &Func, dominates: &impl Fn(BlockId, BlockId) -> bool) -> Vec<BlockId> {
     let mut found = Vec::new();
     for (index, block) in func.blocks.iter().enumerate() {
         let from = BlockId(u32::try_from(index).unwrap_or(0));

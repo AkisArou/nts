@@ -700,6 +700,7 @@ impl<'p, 's> Facts<'p, 's> {
             let candidate = match &op.kind {
                 OpKind::ObjectNew { .. }
                 | OpKind::ArrayNew { .. }
+                | OpKind::ConcatParts(_)
                 | OpKind::Binary {
                     op: super::BinOp::Concat,
                     ..
@@ -1136,6 +1137,7 @@ impl<'p, 's> Facts<'p, 's> {
         match kind {
             OpKind::ObjectNew { frame: false }
             | OpKind::ArrayNew { .. }
+            | OpKind::ConcatParts(_)
             | OpKind::Binary {
                 op: super::BinOp::Concat,
                 ..
@@ -1257,7 +1259,8 @@ impl Judged<'_> {
             OpKind::Binary {
                 op: super::BinOp::Concat,
                 ..
-            } => {
+            }
+            | OpKind::ConcatParts(_) => {
                 self.allocates = true;
                 self.appends = true;
             }

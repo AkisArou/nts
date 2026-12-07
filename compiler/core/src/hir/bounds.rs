@@ -666,6 +666,8 @@ fn may_move_a_length(kind: &OpKind) -> bool {
         | OpKind::TagOf { .. }
         | OpKind::Unerase { .. }
         | OpKind::Binary { .. }
+        | OpKind::StringFragment { .. }
+        | OpKind::ConcatParts(_)
         | OpKind::Unary { .. }
         | OpKind::Convert(..)
         | OpKind::FieldView { .. }

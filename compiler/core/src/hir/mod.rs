@@ -34,6 +34,7 @@ pub mod cfg;
 mod class_sets;
 mod view_classes;
 pub use view_classes::ViewClasses;
+mod concat;
 pub mod contents;
 pub mod dce;
 mod destinations;
@@ -1271,9 +1272,38 @@ impl ArrayFill {
     }
 }
 
+/// The pure source conversion a frame-backed string fragment performs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StringFormat {
+    Number,
+    Bool,
+    BigInt,
+}
+
+impl StringFormat {
+    /// Runtime formatter for the fragment, shared by the native emitters.
+    #[must_use]
+    pub const fn helper(self) -> &'static str {
+        match self {
+            Self::Number => "nts_str_number_fragment",
+            Self::Bool => "nts_str_bool_fragment",
+            Self::BigInt => "nts_str_bigint_fragment",
+        }
+    }
+}
+
 /// What an operation does.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OpKind {
+    /// Pure primitive formatting into private frame storage, without a string header.
+    /// The fragment has exactly one consumer, the final concatenation copy.
+    StringFragment {
+        input: ValueId,
+        format: StringFormat,
+    },
+    /// Copy the strings and formatted fragments, in order, into one exact
+    /// inline string. The operation borrows all its inputs throughout the copy.
+    ConcatParts(Vec<ValueId>),
     /// A compiler-proof check, outside optimizer fact authority. It answers
     /// whether the original recipe agrees, and remains effectful until the
     /// validation materializer inserts its failure edge before ownership.
@@ -9070,12 +9100,18 @@ fn prepare_lowered(
     // A string a call builds only for its caller to append is built in the
     // caller's string instead, under counting (`destinations`). Before escape
     // and counting, which have to see the variants and the calls sent to them.
-    destinations::pass(
+    let destinations = destinations::pass(
         &mut program,
         options.provider,
         options.roots,
         foreign_counts,
     );
+    if matches!(
+        options.backend,
+        backend::Backend::C | backend::Backend::Llvm
+    ) {
+        concat::pass(&mut program, options.provider, &destinations);
+    }
 
     // A decided test leaves a jump, not a lifetime boundary. Canonicalize all
     // straight-line chains before escape, ownership and counting: retaining a

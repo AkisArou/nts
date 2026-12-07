@@ -4385,47 +4385,6 @@ static NtsString *nts_str_build(NtsHeader *into, uint32_t length, int wide) {
   return into ? nts_str_place(into, length, wide) : nts_str_raw(length, wide);
 }
 
-/* `a` then `b` into `out`, made for their total at their joint width. */
-__attribute__((always_inline)) static inline NtsString *
-nts_concat_fill(NtsString *out, const NtsString *a, const NtsString *b) {
-  if ((out->flags & NTS_TWO_BYTE) != 0) {
-    uint16_t *units = NTS_ELEMENTS(out, uint16_t);
-    nts_widen(units, a);
-    nts_widen(units + a->length, b);
-  } else {
-    unsigned char *bytes = NTS_ELEMENTS(out, unsigned char);
-    memcpy(bytes, NTS_ELEMENTS(a, unsigned char), a->length);
-    memcpy(bytes + a->length, NTS_ELEMENTS(b, unsigned char), b->length);
-  }
-  /* No content fact is carried: the result's first consumer proves what it
-   * needs in one scan, which every later consumer reuses. Carrying the sides'
-   * facts cost every concatenation more than that scan saves the few that
-   * are consumed. */
-  return out;
-}
-
-/* Concatenation is the only string operation that allocates. A literal does
- * not: it is immutable and known at compile time, so the compiler emits it as
- * static data and references it. */
-NtsString *nts_concat(const NtsString *a, const NtsString *b) {
-  const int wide = ((a->flags | b->flags) & NTS_TWO_BYTE) != 0;
-  return nts_concat_fill(nts_str_raw(a->length + b->length, wide), a, b);
-}
-
-/* The same into the caller's frame. The heap is a separate body, so this one
- * stays small enough to import and inline where the compiler offers a frame:
- * there the sides' lengths are often constants, and the copies fold to
- * stores. */
-NtsString *nts_concat_into(NtsHeader *into, const NtsString *a,
-                           const NtsString *b) {
-  if (into == NULL) {
-    return nts_concat(a, b);
-  }
-  const int wide = ((a->flags | b->flags) & NTS_TWO_BYTE) != 0;
-  return nts_concat_fill(nts_str_place(into, a->length + b->length, wide), a,
-                         b);
-}
-
 /* One code unit, whichever width the string is stored at. */
 static uint16_t nts_unit_at(const NtsString *s, uint32_t at) {
   return (s->flags & NTS_TWO_BYTE) != 0
@@ -4593,6 +4552,101 @@ nts_str_allocate(uint32_t length, int wide, uint32_t flags) {
 
 NtsString *nts_str_raw(uint32_t length, int wide) {
   return nts_str_allocate(length, wide, nts_str_inline_flags(wide));
+}
+
+/* A fixed-width head and tail cover each short span without overreading it.
+ * The length decides how much to copy, including for a view ending at its
+ * owner's last byte. The target is fresh and cannot overlap the source. */
+__attribute__((always_inline)) static inline void
+nts_concat_copy(unsigned char *restrict out, const void *restrict data,
+                uint32_t length) {
+  const unsigned char *in = data;
+  if (length >= 16u) {
+    if (length > 32u) {
+      memcpy(out, in, length);
+    } else {
+      memcpy(out, in, 16u);
+      memcpy(out + length - 16u, in + length - 16u, 16u);
+    }
+  } else if (length >= 8u) {
+    memcpy(out, in, 8u);
+    memcpy(out + length - 8u, in + length - 8u, 8u);
+  } else if (length >= 4u) {
+    memcpy(out, in, 4u);
+    memcpy(out + length - 4u, in + length - 4u, 4u);
+  } else if (length >= 2u) {
+    memcpy(out, in, 2u);
+    memcpy(out + length - 2u, in + length - 2u, 2u);
+  } else if (length != 0u) {
+    *out = *in;
+  }
+}
+
+/* Read every input through its data pointer, which also covers retained views.
+ */
+__attribute__((always_inline)) static inline void
+nts_concat_fill(NtsString *out, NtsUnits a, NtsUnits b, bool wide) {
+  unsigned char *bytes = (unsigned char *)out + NTS_STRING_UNITS;
+  if (wide) {
+    uint16_t *units = (uint16_t *)bytes;
+    nts_widen_units(units, a);
+    nts_widen_units(units + a.length, b);
+  } else {
+    nts_concat_copy(bytes, a.data, a.length);
+    nts_concat_copy(bytes + a.length, b.data, b.length);
+  }
+}
+
+NtsString *nts_concat(const NtsString *a, const NtsString *b) {
+  const NtsUnits left = nts_units(a);
+  const NtsUnits right = nts_units(b);
+  const bool wide = left.wide || right.wide;
+  NtsString *out = nts_str_allocate(left.length + right.length, wide,
+                                    nts_str_inline_flags(wide));
+  nts_concat_fill(out, left, right, wide);
+  return out;
+}
+
+NtsString *nts_concat_into(NtsHeader *into, const NtsString *a,
+                           const NtsString *b) {
+  if (into == NULL) {
+    return nts_concat(a, b);
+  }
+  const NtsUnits left = nts_units(a);
+  const NtsUnits right = nts_units(b);
+  const bool wide = left.wide || right.wide;
+  NtsString *out = nts_str_place(into, left.length + right.length, wide);
+  nts_concat_fill(out, left, right, wide);
+  return out;
+}
+
+NtsString *nts_str_concat_parts(const NtsUnits *parts, uint32_t count) {
+  uint64_t length = 0;
+  bool wide = false;
+  for (uint32_t i = 0; i < count; i++) {
+    length += parts[i].length;
+    wide |= parts[i].wide;
+  }
+  if (length > NTS_MAX_LENGTH) {
+    fprintf(stderr, NTS_REFUSED "a string of %llu code units is too long\n",
+            (unsigned long long)length);
+    abort();
+  }
+  NtsString *out = nts_str_raw((uint32_t)length, wide);
+  unsigned char *bytes = (unsigned char *)out + NTS_STRING_UNITS;
+  uint32_t offset = 0;
+  if (wide) {
+    for (uint32_t i = 0; i < count; i++) {
+      nts_widen_units((uint16_t *)bytes + offset, parts[i]);
+      offset += parts[i].length;
+    }
+  } else {
+    for (uint32_t i = 0; i < count; i++) {
+      nts_concat_copy(bytes + offset, parts[i].data, parts[i].length);
+      offset += parts[i].length;
+    }
+  }
+  return out;
 }
 
 /* How many code units this string can hold without moving. See `NTS_GROWN`. */
@@ -7967,6 +8021,16 @@ NtsString *nts_tag_name(uint32_t tag) {
   }
 }
 
+void nts_str_number_fragment(NtsStringFragment *part, double value) {
+  part->units =
+      (NtsUnits){part->text, nts_number_format(part->text, value), false};
+}
+
+void nts_str_bool_fragment(NtsStringFragment *part, bool value) {
+  part->units =
+      value ? (NtsUnits){"true", 4, false} : (NtsUnits){"false", 5, false};
+}
+
 /* `String(true)`. Two answers and no formatting. */
 NtsString *nts_bool_to_string(bool value) {
   return value ? nts_string_from_utf8("true", 4)
@@ -7982,25 +8046,37 @@ NtsString *nts_bool_to_string(bool value) {
  * The magnitude is taken on the *unsigned* twin: the most negative value of a
  * two's-complement type has no positive counterpart, and negating it in the
  * signed type is undefined. */
-static NtsString *nts_bigint_text(__int128 value, bool inspect) {
-  /* 2^127 is 39 digits; one more for the sign. */
-  char digits[41];
-  size_t at = sizeof digits;
-  if (inspect) {
-    digits[--at] = 'n';
-  }
-  bool negative = value < 0;
+static char *nts_bigint_digits(char *end, __int128 value) {
+  const bool negative = value < 0;
   unsigned __int128 magnitude =
       negative ? (unsigned __int128)0 - (unsigned __int128)value
                : (unsigned __int128)value;
   do {
-    digits[--at] = (char)('0' + (unsigned)(magnitude % 10u));
+    *--end = (char)('0' + (unsigned)(magnitude % 10u));
     magnitude /= 10u;
   } while (magnitude != 0);
   if (negative) {
-    digits[--at] = '-';
+    *--end = '-';
   }
-  return nts_string_from_utf8(digits + at, sizeof digits - at);
+  return end;
+}
+
+static NtsString *nts_bigint_text(__int128 value, bool inspect) {
+  char digits[41]; /* 39 digits, a sign, and an optional suffix. */
+  char *end = digits + sizeof digits;
+  if (inspect) {
+    *--end = 'n';
+  }
+  const char *start = nts_bigint_digits(end, value);
+  return nts_string_from_utf8(start, (size_t)(digits + sizeof digits - start));
+}
+
+void nts_str_bigint_fragment(NtsStringFragment *part, uint64_t low,
+                             uint64_t high) {
+  char *end = part->text + sizeof part->text;
+  const unsigned __int128 bits = ((unsigned __int128)high << 64u) | low;
+  const char *start = nts_bigint_digits(end, (__int128)bits);
+  part->units = (NtsUnits){start, (uint32_t)(end - start), false};
 }
 
 NtsString *nts_bigint_to_string(__int128 value) {

@@ -148,6 +148,8 @@ fn effect(op: &OpKind) -> Effect<'_> {
         | OpKind::TagOf { .. }
         | OpKind::Unerase { .. }
         | OpKind::Binary { .. }
+        | OpKind::StringFragment { .. }
+        | OpKind::ConcatParts(_)
         | OpKind::Unary { .. }
         | OpKind::Convert(_)
         | OpKind::FieldView { .. }

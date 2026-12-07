@@ -3153,6 +3153,7 @@ pub(super) fn produces_owned(kind: &OpKind) -> bool {
             // A block parameter arrives from an edge, and the edge retained for
             // it. Retaining again here would count one reference twice.
             | OpKind::BlockParam(_)
+            | OpKind::ConcatParts(_)
     )
 }
 
@@ -3253,7 +3254,8 @@ fn quiet(kind: &OpKind) -> bool {
         | OpKind::FieldGet { .. }
         | OpKind::ArrayGet { .. }
         | OpKind::GlobalGet(_)
-        | OpKind::StringUnitAt { .. } => true,
+        | OpKind::StringUnitAt { .. }
+        | OpKind::StringFragment { .. } => true,
         // Concatenation allocates. Every other binary is arithmetic or a
         // comparison.
         OpKind::Binary { op, .. } => !matches!(op, super::BinOp::Concat),

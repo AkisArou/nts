@@ -181,6 +181,8 @@ fn intrinsic(op: &Op, by_name: &BTreeMap<&str, usize>, exit: Exit) -> Outcome {
         | OpKind::ArraySet { .. }
         | OpKind::Length(_)
         | OpKind::StringUnitAt { .. }
+        | OpKind::StringFragment { .. }
+        | OpKind::ConcatParts(_)
         | OpKind::TagOf { .. }
         | OpKind::InstanceOf { .. }
         | OpKind::CellReady { .. }

@@ -5927,7 +5927,8 @@ impl<'p> Builder<'p> {
                 | OpKind::NativeMalloc { .. }
                 | OpKind::Binary {
                     op: BinOp::Concat, ..
-                } => {}
+                }
+                | OpKind::ConcatParts(_) => {}
                 OpKind::Call { .. } => {
                     self.opaque(context, id, &[], "invalid input domain");
                     return;
@@ -5965,7 +5966,8 @@ impl<'p> Builder<'p> {
             }
             OpKind::Binary {
                 op: BinOp::Concat, ..
-            } => {
+            }
+            | OpKind::ConcatParts(_) => {
                 self.allocation(context, id, Storage::String, repeated);
                 self.graph.payload(into, known(Tags::STRING));
             }
@@ -6257,6 +6259,7 @@ impl<'p> Builder<'p> {
             | OpKind::CellReady { .. }
             | OpKind::Length(_)
             | OpKind::StringUnitAt { .. }
+            | OpKind::StringFragment { .. }
             | OpKind::InstanceOf { .. }
             | OpKind::TagOf { .. }
             | OpKind::OptionalDefined(_) => {

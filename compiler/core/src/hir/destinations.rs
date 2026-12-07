@@ -65,16 +65,16 @@ const STRING: HirType = HirType::Managed(ManagedType::String);
 
 /// Give every function whose string answer some call only appends a variant
 /// that appends it into the caller's string, and send those calls there,
-/// under counting only (the module note says why). Answers how many calls it
-/// rewrote.
+/// under counting only (the module note says why). Returns the generated
+/// variants, whose destination chain must keep its consuming appends.
 pub(super) fn pass(
     program: &mut Program,
     provider: Memory,
     roots: Roots<'_>,
     foreign_counts: bool,
-) -> usize {
+) -> BTreeSet<String> {
     if provider != Memory::ReferenceCounting {
-        return 0;
+        return BTreeSet::new();
     }
     let answers: FxHashMap<String, BTreeMap<ValueId, ReturnedString>> = program
         .funcs
@@ -100,19 +100,19 @@ pub(super) fn pass(
         // The runtime helpers' appends, in the variants as everywhere else: a
         // variant's first append may become one, and whether it takes its
         // string over is asked of what it will be.
-        let fused: usize = trial.funcs.iter_mut().map(send_helper_appends).sum();
+        for func in &mut trial.funcs {
+            send_helper_appends(func);
+        }
         if wanted.is_empty() {
             *program = trial;
-            return fused;
+            return BTreeSet::new();
         }
         // The calls first, then the question: whether a variant takes its
         // string over is asked of its callers as well (`own`), and these are
         // they.
-        let sent: usize = trial
-            .funcs
-            .iter_mut()
-            .map(|func| send_appends(func, &wanted, &names))
-            .sum();
+        for func in &mut trial.funcs {
+            send_appends(func, &wanted, &names);
+        }
         let summaries =
             super::own::summarize_with_foreign_counts(&trial, &trial.layouts, foreign_counts);
         let refused: Vec<String> = wanted
@@ -131,13 +131,15 @@ pub(super) fn pass(
             .cloned()
             .collect();
         if refused.is_empty() {
-            let rewritten = fused + sent;
             // An original every caller now reaches through its variant is
             // called by nothing, and C refuses an uncalled static function
             // under `-Werror` (`unicodeEscape` in `json-serialize`).
             super::reachable::prune(&mut trial, roots);
             *program = trial;
-            return rewritten;
+            return wanted
+                .into_iter()
+                .map(|name| names[&name].clone())
+                .collect();
         }
         for name in refused {
             wanted.remove(&name);

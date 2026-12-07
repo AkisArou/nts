@@ -3693,6 +3693,15 @@ fn emit_header_constants(writer: &mut CodeWriter, origin: &Origin) {
             nts_core::hir::layout::STRING_UNITS
         ),
     );
+    writer.line(
+        origin,
+        format!(
+            "_Static_assert(NTS_TWO_BYTE == {}u && sizeof(NtsUnits) == {}u && offsetof(NtsUnits, length) == sizeof(void *) && offsetof(NtsUnits, wide) == sizeof(void *) + 4 && sizeof(NtsStringFragment) == {}u, \"string part layout differs\");",
+            nts_core::hir::layout::STRING_WIDE,
+            nts_core::hir::layout::STRING_PART_BYTES,
+            nts_core::hir::layout::STRING_FRAGMENT_BYTES,
+        ),
+    );
     for (flag, value) in [
         ("NTS_STRING_ASCII", nts_core::hir::layout::STRING_ASCII),
         (
@@ -5892,6 +5901,27 @@ fn emit_body(
                 census.map(|_| 0),
             );
         }
+        match &op.kind {
+            OpKind::StringFragment { .. } => {
+                frames.declare(
+                    writer,
+                    &op.origin,
+                    format!("{name}_storage"),
+                    format!("NtsStringFragment {name}_storage;"),
+                    census.map(|_| 0),
+                );
+            }
+            OpKind::ConcatParts(parts) => {
+                frames.declare(
+                    writer,
+                    &op.origin,
+                    format!("{name}_storage"),
+                    format!("NtsUnits {name}_storage[{}];", parts.len()),
+                    census.map(|_| 0),
+                );
+            }
+            _ => {}
+        }
         // An object that does not escape lives here rather than on the heap, so
         // it needs storage as well as a pointer to it. Declared with the other
         // locals, which means one slot per allocation site rather than one per
@@ -7148,6 +7178,35 @@ fn emit_op(
         OpKind::ConstTemplate { site, .. } => {
             context.literals.template(*site);
             format!("{name} = (NtsArray *)(void *)&__nts_template_{site};")
+        }
+        OpKind::StringFragment { input, format } => {
+            let input = value_name(*input);
+            let arguments = match format {
+                nts_core::hir::StringFormat::BigInt => {
+                    format!("(uint64_t){input}, (uint64_t)((unsigned __int128){input} >> 64)")
+                }
+                _ => input,
+            };
+            writer.line(
+                &op.origin,
+                format!("{}(&{name}_storage, {arguments});", format.helper()),
+            );
+            format!("{name} = &{name}_storage;")
+        }
+        OpKind::ConcatParts(parts) => {
+            for (index, &part) in parts.iter().enumerate() {
+                let input = value_name(part);
+                let units = if matches!(func.value(part).kind, OpKind::StringFragment { .. }) {
+                    format!("((const NtsStringFragment *){input})->units")
+                } else {
+                    format!("nts_units({input})")
+                };
+                writer.line(&op.origin, format!("{name}_storage[{index}] = {units};"));
+            }
+            format!(
+                "{name} = nts_str_concat_parts({name}_storage, {}u);",
+                parts.len()
+            )
         }
         OpKind::Binary { op: bin, lhs, rhs } => binary_text(
             func,

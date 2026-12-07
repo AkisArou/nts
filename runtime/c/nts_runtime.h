@@ -4020,6 +4020,21 @@ typedef struct NtsUnits {
   bool wide;
 } NtsUnits;
 
+/* Frame scratch for a primitive conversion used only by the final copy.
+ * The view may point into text or at static bytes. Neither is a string object.
+ */
+typedef struct NtsStringFragment {
+  NtsUnits units;
+  char text[NTS_NUMBER_STRING_MAX];
+} NtsStringFragment;
+
+void nts_str_number_fragment(NtsStringFragment *part, double value);
+void nts_str_bool_fragment(NtsStringFragment *part, bool value);
+void nts_str_bigint_fragment(NtsStringFragment *part, uint64_t low,
+                             uint64_t high);
+NTS_ALLOCATES NtsString *nts_str_concat_parts(const NtsUnits *parts,
+                                              uint32_t count);
+
 static inline NtsUnits nts_units(const NtsString *s) {
   NtsUnits units;
   units.data = NTS_STRING_DATA(s);

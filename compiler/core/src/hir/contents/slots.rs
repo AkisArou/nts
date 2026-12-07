@@ -803,6 +803,8 @@ fn effect(kind: &OpKind) -> Effect {
         | OpKind::TagOf { .. }
         | OpKind::Unerase { .. }
         | OpKind::Binary { .. }
+        | OpKind::StringFragment { .. }
+        | OpKind::ConcatParts(_)
         | OpKind::Unary { .. }
         | OpKind::Convert(_)
         | OpKind::FieldView { .. }

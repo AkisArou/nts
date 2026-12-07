@@ -124,7 +124,8 @@ pub(in crate::hir) fn inventory_with_foreign_counts(
                     OpKind::NativeMalloc { .. } => record(Storage::Native),
                     OpKind::Binary {
                         op: BinOp::Concat, ..
-                    } => record(Storage::String),
+                    }
+                    | OpKind::ConcatParts(_) => record(Storage::String),
                     OpKind::Call { callee, .. } => {
                         if op.ty.is_counted() {
                             record(Storage::CallResult);

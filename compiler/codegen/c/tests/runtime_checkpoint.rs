@@ -978,12 +978,13 @@ fn an_append_writes_in_place_only_into_a_grown_string_nobody_else_holds() {
         &[
             "-DNTS_PROVIDER_RC",
             "-DNTS_POISON=1",
+            "-DNTS_COUNT_OPERATIONS",
             "-fsanitize=address,undefined",
             "-fno-sanitize-recover=all",
         ],
     );
     assert!(report.contains("string append checks passed"), "{report}");
-    assert_eq!(checks(&report), 82, "{report}");
+    assert_eq!(checks(&report), 86, "{report}");
 }
 
 #[test]

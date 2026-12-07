@@ -110,6 +110,26 @@ pub(super) fn prologue(program: &Emission<'_>, func: &Func) -> Vec<Slot> {
                 OpKind::Call {
                     frame: Some(units), ..
                 } => (string_frame_bytes(units), layout::POINTER),
+                OpKind::StringFragment { .. } => {
+                    let bytes = layout::STRING_FRAGMENT_BYTES;
+                    return Some(Slot::new(
+                        name(value),
+                        &format!("[{bytes} x i8]"),
+                        layout::POINTER,
+                        bytes.to_string(),
+                        program.census.map(|_| 0),
+                    ));
+                }
+                OpKind::ConcatParts(ref parts) => {
+                    let bytes = u64::from(layout::STRING_PART_BYTES) * parts.len() as u64;
+                    return Some(Slot::new(
+                        format!("{}.frame", name(value)),
+                        &format!("i8, i64 {bytes}"),
+                        layout::POINTER,
+                        bytes.to_string(),
+                        program.census.map(|_| 0),
+                    ));
+                }
                 OpKind::NativeBlock { .. } => {
                     return Some(Slot::counted_type(
                         format!("{}.block", name(value)),

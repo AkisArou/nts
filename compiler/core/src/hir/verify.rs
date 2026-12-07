@@ -228,6 +228,8 @@ pub enum Invalid {
         op: &'static str,
         found: HirType,
     },
+    /// Frame-backed formatted text may feed exactly one concatenation copy.
+    EscapingStringFragment { func: String, value: ValueId },
     /// A binary operation whose two operands are different types.
     ///
     /// **Nothing checked this**, and the check above deliberately skips `Eq` and
@@ -2108,8 +2110,79 @@ fn verify_func(func: &Func, problems: &mut Vec<Invalid>) {
     }
 
     check_operands(func, problems);
+    check_string_fragments(func, problems);
     check_dominance(func, &reachable, problems);
     super::possibly_undefined::verify(func, &reachable, problems);
+}
+
+fn check_string_fragments(func: &Func, problems: &mut Vec<Invalid>) {
+    if !func.values.iter().any(|op| {
+        matches!(
+            op.kind,
+            OpKind::StringFragment { .. } | OpKind::ConcatParts(_)
+        )
+    }) {
+        return;
+    }
+    fn reject(func: &Func, value: ValueId, problems: &mut Vec<Invalid>) {
+        problems.push(Invalid::EscapingStringFragment {
+            func: func.name.clone(),
+            value,
+        });
+    }
+
+    let mut copies = rustc_hash::FxHashMap::default();
+    for &value in func.blocks.iter().flat_map(|block| &block.ops) {
+        let Some(op) = func.values.get(value.0 as usize) else {
+            continue;
+        };
+        if let OpKind::StringFragment { input, format } = op.kind {
+            copies.entry(value).or_insert(0_u32);
+            let valid_input = func
+                .values
+                .get(input.0 as usize)
+                .is_some_and(|input| match format {
+                    super::StringFormat::Number => {
+                        matches!(input.ty, HirType::Int { .. } | HirType::Float { .. })
+                    }
+                    super::StringFormat::Bool => input.ty == HirType::Bool,
+                    super::StringFormat::BigInt => input.ty == HirType::BigInt,
+                });
+            if op.ty != super::concat::FRAGMENT || !valid_input {
+                reject(func, value, problems);
+            }
+        }
+        let string = HirType::Managed(ManagedType::String);
+        let copy = matches!(op.kind, OpKind::ConcatParts(_));
+        if let OpKind::ConcatParts(parts) = &op.kind
+            && (parts.len() < 2 || op.ty != string)
+        {
+            reject(func, value, problems);
+        }
+        for operand in operands(&op.kind) {
+            let Some(input) = func.values.get(operand.0 as usize) else {
+                continue;
+            };
+            let fragment = matches!(input.kind, OpKind::StringFragment { .. });
+            if copy && fragment {
+                *copies.entry(operand).or_insert(0) += 1;
+            } else if fragment || (copy && input.ty != string) {
+                reject(func, operand, problems);
+            }
+        }
+    }
+    for block in &func.blocks {
+        for operand in terminator_operands(&block.terminator) {
+            if copies.contains_key(&operand) {
+                reject(func, operand, problems);
+            }
+        }
+    }
+    for (fragment, count) in copies {
+        if count != 1 {
+            reject(func, fragment, problems);
+        }
+    }
 }
 
 fn check_parameters(func: &Func, problems: &mut Vec<Invalid>) {
@@ -2906,7 +2979,8 @@ pub(crate) fn reads(kind: &OpKind) -> Reads<'_> {
         | OpKind::Convert(operand)
         | OpKind::NativeStringView { string: operand }
         | OpKind::FieldView { value: operand, .. } => Reads::One(*operand),
-        OpKind::Call { args, .. } => Reads::List(args),
+        OpKind::StringFragment { input, .. } => Reads::One(*input),
+        OpKind::Call { args, .. } | OpKind::ConcatParts(args) => Reads::List(args),
         OpKind::ArrayNew { length, .. } => Reads::One(*length),
         OpKind::Length(array) | OpKind::Retain(array) | OpKind::Release(array) => {
             Reads::One(*array)

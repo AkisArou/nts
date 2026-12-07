@@ -397,6 +397,50 @@ static void pending_through_a_leaf_loop(void) {
         nts_live_count() == live);
 }
 
+static void exact_concat_parts(void) {
+  const size_t live = nts_live_count();
+  NtsString *owner = exact("0123456789abcdefghijklmnop");
+  NtsString *slice = nts_str_slice(owner, 5, 23);
+  const uint16_t wide_units[] = {0xd800u, 0x03a9u, 0xdc00u};
+  NtsString *wide = nts_str_alloc(wide_units, 3);
+  NtsStringFragment number;
+  const size_t before = nts_counted_allocations();
+  nts_str_number_fragment(&number, -1.25);
+  const NtsUnits parts[] = {
+      nts_units(owner), nts_units(slice), number.units,
+      nts_units(wide),  nts_units(owner),
+  };
+  check("concat parts: slice actually borrows the owner",
+        (slice->flags & NTS_STRING_SLICE) != 0 &&
+            nts_units(slice).data == (const char *)nts_units(owner).data + 5);
+  bool matches = true;
+  for (size_t i = 0; i < 128; i++) {
+    NtsString *result = nts_str_concat_parts(parts, 5);
+    bool same = result->length == 78 && (result->flags & NTS_TWO_BYTE) != 0 &&
+                (result->flags & (NTS_GROWN | NTS_STRING_SLICE)) == 0;
+    uint32_t offset = 0;
+    for (size_t j = 0; j < 5; j++) {
+      for (uint32_t k = 0; k < parts[j].length; k++, offset++) {
+        same = same && nts_unit(result, offset) == nts_units_at(parts[j], k);
+      }
+    }
+    matches &= same;
+    nts_release(result);
+  }
+  check("concat parts: exact widened copy including an aliased slice", matches);
+#ifdef NTS_COUNT_OPERATIONS
+  check("concat parts: exactly one allocation per call including the number",
+        nts_counted_allocations() - before == 128);
+#else
+  (void)before;
+#endif
+  nts_release(wide);
+  nts_release(slice);
+  nts_release(owner);
+  check("concat parts: borrowed inputs and result are all reclaimed",
+        nts_live_count() == live);
+}
+
 int main(void) {
   nts_handle_family_register(NTS_TAG_HANDLE_GOBJECT, foreign_retain,
                              foreign_release, "append finalizer control");
@@ -517,6 +561,7 @@ int main(void) {
   pending_append("number", append_number, "1.5");
   pending_append("slice", append_slice, "yz");
   pending_through_a_leaf_loop();
+  exact_concat_parts();
 
   nts_release(text_xyz);
   printf("%s\n", failures ? "FAILED" : "string append checks passed");

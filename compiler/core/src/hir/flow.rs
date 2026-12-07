@@ -86,7 +86,7 @@ fn loop_headers(func: &Func) -> rustc_hash::FxHashSet<BlockId> {
 
 /// A deterministic reverse-postorder of the function CFG. Unreachable blocks
 /// follow the entry component and are never queued by the analysis.
-fn reverse_postorder(func: &Func) -> Vec<BlockId> {
+pub(super) fn reverse_postorder(func: &Func) -> Vec<BlockId> {
     let mut visited = vec![false; func.blocks.len()];
     let mut postorder = Vec::with_capacity(func.blocks.len());
     let mut stack = vec![(BlockId(0), 0_usize)];
