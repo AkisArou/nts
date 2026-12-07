@@ -49,6 +49,19 @@ fn real_writers_prove_scalar_values_and_keep_wider_managed_writes_dynamic() {
         "the wider-alias control must be measured"
     );
     assert!(wider.iter().all(|r| r["value_eligibility"] == "Dynamic"));
+    assert!(wider.iter().any(|r| {
+        r["value_writers"]
+            .as_array()
+            .is_some_and(|writers| !writers.is_empty())
+    }));
+    assert_eq!(value["schema"], 2);
+    assert_eq!(value["memory_solves"].as_array().map(Vec::len), Some(1));
+    assert_eq!(value["memory_solves"][0]["revision"], "before counting");
+    assert!(
+        value["memory_solves"][0]["work"]
+            .as_u64()
+            .is_some_and(|work| work > 0)
+    );
     assert_eq!(value["state"], "PASS");
 }
 

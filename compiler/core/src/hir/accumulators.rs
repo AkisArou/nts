@@ -153,9 +153,25 @@ fn int32(fact: contents::ValueFact) -> bool {
     })
 }
 
-pub(super) fn rewrite(program: &mut Program) -> Report {
+#[derive(Default)]
+pub(super) struct Plan {
+    report: Report,
+    functions: Vec<(usize, Vec<Candidate>)>,
+}
+
+impl Plan {
+    pub(super) fn apply(self, program: &mut Program) -> Report {
+        for (function, candidates) in self.functions {
+            direct(&mut program.funcs[function], &candidates);
+        }
+        self.report
+    }
+}
+
+pub(super) fn plan(program: &Program, collections: Option<&super::memory::Contents<'_>>) -> Plan {
     let mut report = Report::default();
-    for func in &mut program.funcs {
+    let mut functions = Vec::new();
+    for (function, func) in program.funcs.iter().enumerate() {
         if func.values.len() > MAX_VALUES || func.blocks.len() > MAX_BLOCKS {
             report.budget_exhaustions += 1;
             continue;
@@ -187,7 +203,11 @@ pub(super) fn rewrite(program: &mut Program) -> Report {
         let facts = uses
             .as_ref()
             .filter(|uses| candidates.iter().any(|c| uses[c.sum.0 as usize] == 1))
-            .map(|_| contents::FunctionFacts::for_arithmetic(func));
+            .map(|_| {
+                contents::FunctionFacts::of(func, |id| {
+                    collections.and_then(|collections| collections.read(function, id))
+                })
+            });
         if let Some(facts) = &facts {
             report.visits += facts.visits;
             report.budget_exhaustions += facts.budget_exhaustions;
@@ -196,30 +216,7 @@ pub(super) fn rewrite(program: &mut Program) -> Report {
         let first_site = report.sites.len();
         let mut accepted = Vec::new();
         for c in candidates {
-            let decision = if let Some(uses) = &uses {
-                if uses[c.sum.0 as usize] != 1 {
-                    Decision::ExtraSumUse
-                } else if facts
-                    .as_ref()
-                    .is_none_or(|facts| facts.budget_exhaustions != 0)
-                {
-                    Decision::Budget
-                } else if !facts
-                    .as_ref()
-                    .is_some_and(|facts| int32(facts.value(c.lhs)))
-                {
-                    Decision::LeftUnproved
-                } else if !facts
-                    .as_ref()
-                    .is_some_and(|facts| int32(facts.value(c.rhs)))
-                {
-                    Decision::RightUnproved
-                } else {
-                    Decision::Wrapping
-                }
-            } else {
-                Decision::Budget
-            };
+            let decision = decide(c, uses.as_deref(), facts.as_ref());
             report.sites.push(Site {
                 function: func.name.clone(),
                 sink: c.sink,
@@ -234,8 +231,7 @@ pub(super) fn rewrite(program: &mut Program) -> Report {
                 accepted.push(c);
             }
         }
-        // Finish all queries before mutating producers. No stale facts are
-        // reused across graph changes; cleanup asks again after RC insertion.
+        // Finish all queries before mutating producers.
         if accepted.is_empty() {
             continue;
         }
@@ -256,9 +252,32 @@ pub(super) fn rewrite(program: &mut Program) -> Report {
         report.visits += mutation;
         report.mutation_visits += mutation;
         report.rewritten += accepted.len();
-        direct(func, &accepted);
+        functions.push((function, accepted));
     }
-    report
+    Plan { report, functions }
+}
+
+fn decide(
+    candidate: Candidate,
+    uses: Option<&[usize]>,
+    facts: Option<&contents::FunctionFacts>,
+) -> Decision {
+    let Some(uses) = uses else {
+        return Decision::Budget;
+    };
+    if uses[candidate.sum.0 as usize] != 1 {
+        return Decision::ExtraSumUse;
+    }
+    let Some(facts) = facts.filter(|facts| facts.budget_exhaustions == 0) else {
+        return Decision::Budget;
+    };
+    if !int32(facts.value(candidate.lhs)) {
+        Decision::LeftUnproved
+    } else if !int32(facts.value(candidate.rhs)) {
+        Decision::RightUnproved
+    } else {
+        Decision::Wrapping
+    }
 }
 
 fn direct(func: &mut Func, candidates: &[Candidate]) {

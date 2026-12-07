@@ -559,6 +559,7 @@ pub(super) struct Graph {
     pub failure: Option<Reason>,
     pub alias_limit: usize,
     lifetime_scopes: bool,
+    seal_collection_payloads: bool,
 }
 
 impl Graph {
@@ -604,6 +605,7 @@ impl Graph {
             failure: None,
             alias_limit: 8,
             lifetime_scopes: false,
+            seal_collection_payloads: false,
         }
     }
 
@@ -1116,6 +1118,35 @@ impl Graph {
     }
 
     pub(super) fn solve(&mut self) {
+        self.propagate();
+        if self.seal_collection_payloads {
+            self.seal_collection_stores();
+            self.propagate();
+        }
+    }
+
+    pub(super) fn require_collection_payloads(&mut self) {
+        self.seal_collection_payloads = true;
+    }
+
+    fn seal_collection_stores(&mut self) {
+        // Quiescence distinguishes a writer with no provable payload from
+        // a slot that has no writer. Propagate that loss of proof through
+        // the same worklist, including copies and subsequent stores.
+        for at in 0..self.stores.len() {
+            if !self.charge() {
+                return;
+            }
+            let store = &self.stores[at];
+            if matches!(store.slot, Slot::Keys | Slot::Values)
+                && self.values[store.version].payload.is_none()
+            {
+                self.payload(store.version, ValueFact::Unknown(Unknown::RecursiveValue));
+            }
+        }
+    }
+
+    fn propagate(&mut self) {
         while let Some(event) = self.pending.pop_front() {
             if !self.charge() {
                 self.pending.clear();

@@ -636,8 +636,15 @@ fn only_closed_roots_prune_a_new_borrowed_adapter_before_counting() {
         let mut program = base.clone();
         program.roots = roots;
         let foreign_counts = hir::own::holds_foreign_counts(&program);
-        let provided = hir::provide(&mut program, hir::Memory::ReferenceCounting, foreign_counts)
-            .expect("counting accepts the chosen root contract");
+        let provided = hir::provide(
+            &mut program,
+            hir::Memory::ReferenceCounting,
+            hir::backend::Backend::C,
+            true,
+            foreign_counts,
+            &mut Vec::new(),
+        )
+        .expect("counting accepts the chosen root contract");
         program.provider = hir::Memory::ReferenceCounting;
         assert!(provided.entry_decisions.iter().any(|decision| {
             decision.kind == hir::own::EntryDecisionKind::Implementation

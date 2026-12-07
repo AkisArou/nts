@@ -322,6 +322,14 @@ and [objects](../records/notebooks/studies/primitives-objects.md) studies.
 
 ## Decisions
 
+- **Collection contents are proved on the last uncounted HIR revision.**
+  Reference-counted preparation versions ownership entries and slots and
+  prunes their unreachable bodies first. One memory analysis supplies the
+  writer union to native table layout selection and numeric accumulator
+  planning before either rewrites HIR. Preparation lowers the optional
+  erasures those rewrites introduce before inserting counts. The explicit
+  placement census observes the earlier revision before legacy placement.
+  [Decision log](../records/notebooks/decisions-log.md#collection-contents-at-the-provider-boundary-12-07).
 - **Managed comparator sorts permute indices under a private owner**, with
   natural runs, stable binary insertion and powersort merges. Write-back moves
   unchanged ownership and reconciles mutations with counts

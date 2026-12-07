@@ -92,7 +92,7 @@ fn integer(signed: bool) -> Op {
 
 #[test]
 fn exact_widening_and_a_real_nullish_choice_keep_integer_facts() {
-    let facts = FunctionFacts::of(&selected(integer(true)));
+    let facts = facts(&selected(integer(true)));
     assert_eq!(
         facts.value(ValueId(9)).numeric(),
         None,
@@ -117,16 +117,10 @@ fn exact_widening_and_a_real_nullish_choice_keep_integer_facts() {
 fn no_default_or_the_wrong_tag_value_proves_no_integer_range() {
     let mut func = selected(integer(true));
     func.values[12].kind = OpKind::TagOf { value: ValueId(5) };
-    assert_eq!(
-        FunctionFacts::of(&func).value(ValueId(19)).numeric(),
-        Some(Facts::TOP)
-    );
+    assert_eq!(facts(&func).value(ValueId(19)).numeric(), Some(Facts::TOP));
     let mut func = selected(integer(true));
     func.values[17].kind = OpKind::ConstBool(false);
-    assert_eq!(
-        FunctionFacts::of(&func).value(ValueId(19)).numeric(),
-        Some(Facts::TOP)
-    );
+    assert_eq!(facts(&func).value(ValueId(19)).numeric(), Some(Facts::TOP));
 }
 
 #[test]
@@ -140,10 +134,7 @@ fn an_unsupported_boolean_arm_discards_a_partially_refined_answer() {
         lhs: ValueId(12),
         rhs: ValueId(13),
     };
-    assert_eq!(
-        FunctionFacts::of(&func).value(ValueId(19)).numeric(),
-        Some(Facts::TOP)
-    );
+    assert_eq!(facts(&func).value(ValueId(19)).numeric(), Some(Facts::TOP));
 }
 
 #[test]
@@ -166,10 +157,7 @@ fn a_tag_test_beyond_the_unique_jump_limit_stays_unrefined() {
             },
         });
     }
-    assert_eq!(
-        FunctionFacts::of(&func).value(ValueId(19)).numeric(),
-        Some(Facts::TOP)
-    );
+    assert_eq!(facts(&func).value(ValueId(19)).numeric(), Some(Facts::TOP));
 }
 
 #[test]
@@ -178,15 +166,12 @@ fn a_merge_cannot_borrow_one_predecessors_tag_test() {
     if let Terminator::Branch { then_target, .. } = &mut func.blocks[0].terminator {
         *then_target = BlockId(2);
     }
-    assert_eq!(
-        FunctionFacts::of(&func).value(ValueId(19)).numeric(),
-        Some(Facts::TOP)
-    );
+    assert_eq!(facts(&func).value(ValueId(19)).numeric(), Some(Facts::TOP));
 }
 
 #[test]
 fn wide_unsigned_and_rounded_float_storage_stay_conservative() {
-    let unsigned = FunctionFacts::of(&selected(integer(false)));
+    let unsigned = facts(&selected(integer(false)));
     assert_eq!(
         unsigned.value(ValueId(20)).numeric().expect("numeric").hi,
         f64::from(u32::MAX)
@@ -196,7 +181,7 @@ fn wide_unsigned_and_rounded_float_storage_stay_conservative() {
         HirType::Float { bits: 32 },
     ));
     assert_eq!(
-        FunctionFacts::of(&narrow).value(ValueId(20)).numeric(),
+        facts(&narrow).value(ValueId(20)).numeric(),
         Some(Facts::TOP)
     );
 }
@@ -204,7 +189,7 @@ fn wide_unsigned_and_rounded_float_storage_stay_conservative() {
 #[test]
 fn original_zero_sign_and_nonfinite_flags_survive_selection() {
     for number in [-0.0, f64::NAN, f64::INFINITY, 0.5] {
-        let facts = FunctionFacts::of(&selected(op(OpKind::ConstFloat(number), super::number())));
+        let facts = facts(&selected(op(OpKind::ConstFloat(number), super::number())));
         let selected = facts.value(ValueId(20)).numeric().expect("still numeric");
         assert_eq!(
             selected.maybe_negative_zero,

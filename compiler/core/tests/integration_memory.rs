@@ -7,6 +7,9 @@ mod scratch;
 #[path = "allocation_placement.rs"]
 mod allocation_placement;
 
+#[path = "collection_contents.rs"]
+mod collection_contents;
+
 #[path = "counting_moves.rs"]
 mod counting_moves;
 

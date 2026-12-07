@@ -10,7 +10,13 @@
 //! layouts that name the same slot.
 //! In particular, a singleton *site* is never treated as a singleton instance.
 
-use super::{Memory, Program, ValueId};
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::{
+    Callee, Memory, OpKind, Program, ValueId,
+    contents::{CollectionSlot, Unknown, ValueFact},
+    tables::{self, SlotRole},
+};
 
 /// Which storage a field names: two fields with one storage are one slot of
 /// whatever object holds them. A public name is the same slot in every layout
@@ -53,6 +59,173 @@ pub use report::{
     Reached, Report, RetainedBytes, Retention, Root, Site, SlotFact, StoreVersion, Value,
 };
 pub use roots::RootWork;
+
+type ValueSite = (usize, ValueId);
+
+/// The immutable HIR revision a preparation asked the memory solver about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SolveRevision {
+    BeforeLegacyPlacement,
+    BeforeCounting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Solve {
+    pub revision: SolveRevision,
+    pub work: usize,
+}
+
+/// One writer in prepared HIR. A copy is a writer whose payload comes from
+/// the source collection's slot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContentsWriter {
+    pub function: usize,
+    pub operation: ValueId,
+    pub fact: ValueFact,
+}
+
+/// The two independently proved slots of an allocation and their witnesses.
+#[derive(Debug, Clone)]
+pub struct ContentsAllocation {
+    pub function: usize,
+    pub value: ValueId,
+    pub key: ValueFact,
+    pub value_slot: ValueFact,
+    pub key_writers: Vec<ContentsWriter>,
+    pub value_writers: Vec<ContentsWriter>,
+    pub open_route: Option<String>,
+}
+
+#[derive(Default, Debug)]
+struct ContentsProjection {
+    slots: BTreeMap<(usize, ValueId, CollectionSlot), ValueFact>,
+    raw: BTreeSet<ValueSite>,
+    allocations: Vec<ContentsAllocation>,
+    work: usize,
+    failed: Option<Unknown>,
+}
+
+/// Collection payload proofs indexed by the function and value of one
+/// immutable, prepared HIR revision.
+#[derive(Debug)]
+pub struct Contents<'p> {
+    program: &'p Program,
+    projection: ContentsProjection,
+}
+
+impl<'p> Contents<'p> {
+    pub(super) fn needed(
+        program: &Program,
+        provider: Memory,
+        native_layouts: bool,
+        specialize_numbers: bool,
+    ) -> bool {
+        program.funcs.iter().any(|function| {
+            function
+                .blocks
+                .iter()
+                .flat_map(|block| &block.ops)
+                .any(|&id| {
+                    let OpKind::Call {
+                        callee: Callee::External(helper),
+                        ..
+                    } = &function.value(id).kind
+                    else {
+                        return false;
+                    };
+                    match tables::slot_role(helper) {
+                        Some(SlotRole::Allocate) => {
+                            provider == Memory::ReferenceCounting
+                                || (native_layouts && helper == "nts_map_new")
+                        }
+                        Some(SlotRole::Copy) => provider == Memory::ReferenceCounting,
+                        Some(SlotRole::Read { .. }) => {
+                            provider == Memory::ReferenceCounting || specialize_numbers
+                        }
+                        _ => false,
+                    }
+                })
+        })
+    }
+
+    #[must_use]
+    pub fn of(program: &'p Program) -> Self {
+        Self::with_limits(program, Limits::default())
+    }
+
+    #[must_use]
+    pub fn with_limits(program: &'p Program, limits: Limits) -> Self {
+        Self {
+            program,
+            projection: build::contents(program, limits),
+        }
+    }
+
+    #[must_use]
+    pub fn slot(&self, function: usize, receiver: ValueId, slot: CollectionSlot) -> ValueFact {
+        self.projection
+            .slots
+            .get(&(function, receiver, slot))
+            .copied()
+            .unwrap_or(ValueFact::Unknown(
+                self.failure().unwrap_or(Unknown::NotAnalysed),
+            ))
+    }
+
+    pub(super) fn read(&self, function: usize, id: ValueId) -> Option<ValueFact> {
+        let op = self
+            .program
+            .funcs
+            .get(function)?
+            .values
+            .get(id.0 as usize)?;
+        let OpKind::Call {
+            callee: Callee::External(helper),
+            args,
+            ..
+        } = &op.kind
+        else {
+            return None;
+        };
+        let SlotRole::Read { slot, optional } = tables::slot_role(helper)? else {
+            return None;
+        };
+        let fact = self.slot(function, *args.first()?, slot);
+        Some(if optional {
+            fact.join(ValueFact::undefined())
+        } else {
+            fact
+        })
+    }
+
+    #[must_use]
+    pub fn allocations(&self) -> &[ContentsAllocation] {
+        &self.projection.allocations
+    }
+
+    #[must_use]
+    pub const fn work(&self) -> usize {
+        self.projection.work
+    }
+
+    #[must_use]
+    pub const fn failure(&self) -> Option<Unknown> {
+        self.projection.failed
+    }
+
+    pub(super) fn raw_number_column(&self, function: usize, value: ValueId) -> bool {
+        self.projection.raw.contains(&(function, value))
+            && self
+                .slot(function, value, CollectionSlot::Value)
+                .numeric()
+                .is_some()
+    }
+
+    #[must_use]
+    pub const fn program(&self) -> &'p Program {
+        self.program
+    }
+}
 
 /// The layouts of the arrays a storage position can hold. Joining both
 /// alternatives says nothing about whether either allocation can change size.

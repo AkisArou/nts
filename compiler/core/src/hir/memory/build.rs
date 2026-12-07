@@ -15,7 +15,10 @@ use super::report::{
 use super::retention;
 use super::roots;
 use super::summary::Summary;
-use super::{ArrayGrowth, ArrayGrowthFacts, Home, Limits, Multiplicity, Reason, SiteId, Storage};
+use super::{
+    ArrayGrowth, ArrayGrowthFacts, ContentsAllocation, ContentsProjection, ContentsWriter, Home,
+    Limits, Multiplicity, Reason, SiteId, Storage, ValueSite,
+};
 
 #[cfg(test)]
 #[path = "build/outcome_tests.rs"]
@@ -2797,6 +2800,24 @@ impl Allocation {
 enum Purpose {
     MemoryReport,
     ArrayLayout,
+    Contents,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ContentsOpen {
+    Export,
+    ErasedField,
+    Opaque,
+}
+
+impl ContentsOpen {
+    const fn description(self) -> &'static str {
+        match self {
+            Self::Export => "exported value or module slot",
+            Self::ErasedField => "any-typed field",
+            Self::Opaque => "foreign or unresolved operation",
+        }
+    }
 }
 
 type FixedArrayArguments<'a> = dyn Fn(&Func, &Callee, &[ValueId]) -> Vec<usize> + 'a;
@@ -2907,6 +2928,10 @@ struct Builder<'p> {
     /// fields, so one object serves them all without costing alias precision.
     immortal: Option<Object>,
     purpose: Purpose,
+    collection_allocations: BTreeMap<ValueSite, &'p HirType>,
+    contents_open: BTreeMap<ContentsOpen, BTreeSet<Node>>,
+    raw_escapes: BTreeSet<Node>,
+    raw_receivers: BTreeSet<ValueSite>,
 }
 
 pub(super) fn analyze(
@@ -2944,6 +2969,312 @@ impl ForeignCounts {
     }
 }
 
+pub(super) fn contents(program: &Program, limits: Limits) -> ContentsProjection {
+    let mut build = solved(program, limits, Purpose::Contents);
+    match build.project_contents() {
+        Some(mut projection) => {
+            projection.work = build.graph.work;
+            projection
+        }
+        None => ContentsProjection {
+            work: build.graph.work,
+            failed: Some(match build.graph.failure {
+                Some(Reason::WorkBudget | Reason::EdgeBudget | Reason::WeakUnionBudget) => {
+                    Unknown::Budget
+                }
+                _ => Unknown::NotAnalysed,
+            }),
+            ..ContentsProjection::default()
+        },
+    }
+}
+
+fn collection_slot(slot: CollectionSlot) -> Slot {
+    match slot {
+        CollectionSlot::Key => Slot::Keys,
+        CollectionSlot::Value => Slot::Values,
+    }
+}
+
+const COLLECTION_SLOTS: [CollectionSlot; 2] = [CollectionSlot::Key, CollectionSlot::Value];
+
+#[derive(Default)]
+struct CollectionAliases {
+    sites: BTreeSet<ValueSite>,
+    unknown: bool,
+}
+
+impl CollectionAliases {
+    fn raw_site(&self) -> Option<ValueSite> {
+        if self.unknown || self.sites.len() != 1 {
+            return None;
+        }
+        self.sites.first().copied()
+    }
+}
+
+type CollectionSlotSite = (ValueSite, CollectionSlot);
+type OpenCollections = BTreeMap<ValueSite, &'static str>;
+type CollectionValues = BTreeMap<CollectionSlotSite, ValueFact>;
+
+type WriterFacts = BTreeMap<CollectionSlotSite, BTreeMap<ValueSite, ValueFact>>;
+
+impl Builder<'_> {
+    fn collection_site(&self, object: Object) -> Option<ValueSite> {
+        let allocation = self.allocations.get(self.graph.objects[object].site?)?;
+        let site = (
+            self.contexts[allocation.context].function,
+            ValueId(allocation.id.value),
+        );
+        self.collection_allocations
+            .contains_key(&site)
+            .then_some(site)
+    }
+
+    fn collection_aliases(&mut self, node: Node, into: &mut CollectionAliases) -> Option<()> {
+        if !self
+            .graph
+            .charge_many(self.graph.values[node].objects.len().saturating_add(1))
+        {
+            return None;
+        }
+        if self.graph.values[node].objects.is_empty() {
+            into.unknown = true;
+        }
+        let objects: Vec<_> = self.graph.values[node].objects.iter().copied().collect();
+        for object in objects {
+            if self.graph.is_widened(object) {
+                // A weak class can mix another representation into a
+                // receiver. Its members still veto selection of a raw ABI.
+                let work = self.graph.class_members(object).len();
+                if !self.graph.charge_many(work) {
+                    return None;
+                }
+                into.unknown = true;
+                into.sites.extend(
+                    self.graph
+                        .class_members(object)
+                        .iter()
+                        .filter_map(|&member| self.collection_site(member)),
+                );
+            } else if let Some(site) = self.collection_site(object) {
+                into.sites.insert(site);
+            } else {
+                into.unknown = true;
+            }
+        }
+        Some(())
+    }
+
+    fn collection_writers(&mut self) -> Option<WriterFacts> {
+        let mut writers = WriterFacts::new();
+        for at in 0..self.graph.stores.len() {
+            if !self.graph.charge() {
+                return None;
+            }
+            let store = &self.graph.stores[at];
+            let slot = match store.slot {
+                Slot::Keys => CollectionSlot::Key,
+                Slot::Values => CollectionSlot::Value,
+                _ => continue,
+            };
+            let writer = (
+                self.contexts[store.origin.context].function,
+                store.origin.value,
+            );
+            let fact = self.graph.values[store.version]
+                .payload
+                .unwrap_or(ValueFact::Unknown(Unknown::RecursiveValue));
+            let mut targets = CollectionAliases::default();
+            self.collection_aliases(store.base, &mut targets)?;
+            for site in targets.sites {
+                if !self.graph.charge() {
+                    return None;
+                }
+                writers
+                    .entry((site, slot))
+                    .or_default()
+                    .entry(writer)
+                    .and_modify(|previous| *previous = previous.join(fact))
+                    .or_insert(fact);
+            }
+        }
+        Some(writers)
+    }
+
+    fn collection_slots(&mut self) -> Option<(OpenCollections, CollectionValues)> {
+        let mut open_labels = BTreeMap::new();
+        for (&route, roots) in &self.contents_open {
+            lifetime::walk_slots(
+                &mut self.graph,
+                roots.iter().copied(),
+                lifetime::Seeds::Included,
+                |object| {
+                    open_labels.entry(object.label.clone()).or_insert(route);
+                    false
+                },
+            )?;
+        }
+        let mut open = BTreeMap::new();
+        let mut slots: BTreeMap<_, ValueFact> = BTreeMap::new();
+        for object in 0..self.graph.objects.len() {
+            if !self.graph.charge() {
+                return None;
+            }
+            let Some(site) = self.collection_site(object) else {
+                continue;
+            };
+            let representative = self.graph.representative(object);
+            let info = &self.graph.objects[representative];
+            if info.open {
+                let route = open_labels
+                    .get(&info.label)
+                    .map_or("unsealed receiver or containing slot", |route| {
+                        route.description()
+                    });
+                open.insert(site, route);
+            }
+            for slot in COLLECTION_SLOTS {
+                let payload = self
+                    .graph
+                    .slots
+                    .get(&(representative, collection_slot(slot)))
+                    .and_then(|&node| self.graph.values[node].payload)
+                    .unwrap_or_else(ValueFact::empty);
+                slots
+                    .entry((site, slot))
+                    .and_modify(|previous| *previous = previous.join(payload))
+                    .or_insert(payload);
+            }
+        }
+        Some((open, slots))
+    }
+
+    fn incompatible_raw_receivers(
+        &mut self,
+        aliases: &BTreeMap<ValueSite, CollectionAliases>,
+    ) -> Option<BTreeSet<ValueSite>> {
+        let mut raw_blocked = BTreeSet::new();
+        for node in std::mem::take(&mut self.raw_escapes) {
+            let mut escaped = CollectionAliases::default();
+            self.collection_aliases(node, &mut escaped)?;
+            raw_blocked.extend(escaped.sites);
+        }
+        for &(function, id) in &self.raw_receivers {
+            let Some(alias) = aliases.get(&(function, id)) else {
+                continue;
+            };
+            if !self.graph.charge_many(alias.sites.len().saturating_add(1)) {
+                return None;
+            }
+            if alias.raw_site().is_none_or(|site| {
+                self.collection_allocations[&site] != &self.program.funcs[function].value(id).ty
+            }) {
+                raw_blocked.extend(alias.sites.iter().copied());
+            }
+        }
+        Some(raw_blocked)
+    }
+
+    fn project_contents(&mut self) -> Option<ContentsProjection> {
+        if self.graph.failure.is_some() {
+            return None;
+        }
+        let (open, mut slots) = self.collection_slots()?;
+        let mut writers = self.collection_writers()?;
+        // A graph bottom from an unresolved producer is different from a
+        // slot with no stores. If other writers arrived, keep their witnesses
+        // but revoke the entire slot proof.
+        for (&slot, stores) in &writers {
+            if !self.graph.charge_many(stores.len().saturating_add(1)) {
+                return None;
+            }
+            if let Some(unknown) = stores.values().find(|f| matches!(f, ValueFact::Unknown(_))) {
+                slots.insert(slot, *unknown);
+            }
+        }
+
+        let mut output = ContentsProjection::default();
+        let mut aliases: BTreeMap<ValueSite, CollectionAliases> = BTreeMap::new();
+        for context in 0..self.contexts.len() {
+            let function = self.contexts[context].function;
+            for (id, node) in std::mem::take(&mut self.contexts[context].values) {
+                self.collection_aliases(node, aliases.entry((function, id)).or_default())?;
+            }
+        }
+        let raw_blocked = self.incompatible_raw_receivers(&aliases)?;
+        let fact_at = |site, slot| {
+            if open.contains_key(&site) {
+                ValueFact::Unknown(Unknown::OpenWriterSet)
+            } else {
+                let fact = slots
+                    .get(&(site, slot))
+                    .copied()
+                    .unwrap_or_else(ValueFact::empty);
+                match slot {
+                    CollectionSlot::Key => fact.same_value_zero_key(),
+                    CollectionSlot::Value => fact,
+                }
+            }
+        };
+        for ((function, value), alias) in aliases {
+            if !self
+                .graph
+                .charge_many(alias.sites.len().saturating_mul(2).saturating_add(1))
+            {
+                return None;
+            }
+            if alias.sites.is_empty() {
+                continue;
+            }
+            for slot in COLLECTION_SLOTS {
+                let fact = if alias.unknown {
+                    ValueFact::Unknown(Unknown::AmbiguousIdentity)
+                } else {
+                    alias.sites.iter().fold(ValueFact::empty(), |fact, &site| {
+                        fact.join(fact_at(site, slot))
+                    })
+                };
+                output.slots.insert((function, value, slot), fact);
+            }
+            if alias
+                .raw_site()
+                .is_some_and(|site| !raw_blocked.contains(&site))
+            {
+                output.raw.insert((function, value));
+            }
+        }
+        for &(function, value) in self.collection_allocations.keys() {
+            if !self.graph.charge() {
+                return None;
+            }
+            let site = (function, value);
+            let mut take_writers = |slot| {
+                writers
+                    .remove(&(site, slot))
+                    .into_iter()
+                    .flatten()
+                    .map(|((function, operation), fact)| ContentsWriter {
+                        function,
+                        operation,
+                        fact,
+                    })
+                    .collect()
+            };
+            output.allocations.push(ContentsAllocation {
+                function,
+                value,
+                key: fact_at(site, CollectionSlot::Key),
+                value_slot: fact_at(site, CollectionSlot::Value),
+                key_writers: take_writers(CollectionSlot::Key),
+                value_writers: take_writers(CollectionSlot::Value),
+                open_route: open.get(&site).map(ToString::to_string),
+            });
+        }
+        Some(output)
+    }
+}
+
 fn solved(program: &Program, limits: Limits, purpose: Purpose) -> Builder<'_> {
     solve(Builder::new(program, limits, purpose))
 }
@@ -2958,7 +3289,10 @@ fn solve(mut build: Builder<'_>) -> Builder<'_> {
     if purpose == Purpose::MemoryReport {
         build.graph.preserve_lifetime_scopes();
     }
-    if purpose == Purpose::ArrayLayout {
+    if purpose == Purpose::Contents {
+        build.graph.require_collection_payloads();
+    }
+    if purpose != Purpose::MemoryReport {
         build.outcome_index = None;
         // A summary gives callers the relevant heap effects, but emission
         // also names the representation of the values inside its body.
@@ -2971,7 +3305,7 @@ fn solve(mut build: Builder<'_>) -> Builder<'_> {
     } else {
         match purpose {
             Purpose::ArrayLayout => reachable::array_layout_entries(program),
-            Purpose::MemoryReport => reachable::outside_callers(program),
+            Purpose::Contents | Purpose::MemoryReport => reachable::outside_callers(program),
         }
     };
     for (at, function) in program.funcs.iter().enumerate() {
@@ -2993,6 +3327,12 @@ fn solve(mut build: Builder<'_>) -> Builder<'_> {
                 build
                     .outside_results
                     .insert(build.contexts[context].result, &function.return_type);
+            }
+            if purpose == Purpose::Contents
+                && outside_entry
+                && function.return_type.may_hold_a_reference()
+            {
+                build.open_contents(build.contexts[context].result, ContentsOpen::Export);
             }
         }
     }
@@ -4610,6 +4950,10 @@ impl<'p> Builder<'p> {
             block: None,
             immortal: None,
             purpose,
+            collection_allocations: BTreeMap::new(),
+            contents_open: BTreeMap::new(),
+            raw_escapes: BTreeSet::new(),
+            raw_receivers: BTreeSet::new(),
         };
         build.summaries = program
             .funcs
@@ -4728,6 +5072,9 @@ impl<'p> Builder<'p> {
             for (index, global) in self.program.globals.iter().enumerate() {
                 if global.exported && global.ty.may_hold_a_reference() {
                     self.graph.replaceable(self.globals[index]);
+                    if self.purpose == Purpose::Contents {
+                        self.open_contents(self.globals[index], ContentsOpen::Export);
+                    }
                     self.roots.push((
                         self.globals[index],
                         Exposure::Outside(format!("exported module slot {index}")),
@@ -4780,6 +5127,13 @@ impl<'p> Builder<'p> {
             .payload(value, ValueFact::Unknown(Unknown::ExternalValue));
     }
 
+    fn open_contents(&mut self, value: Node, route: ContentsOpen) {
+        if self.graph.charge() {
+            self.contents_open.entry(route).or_default().insert(value);
+            self.graph.open(value);
+        }
+    }
+
     fn seed_parameters(&mut self, context: usize) {
         let index = self.contexts[context].function;
         let function = &self.program.funcs[index];
@@ -4798,8 +5152,15 @@ impl<'p> Builder<'p> {
                         .1 = Some(&function.value(id).ty);
                 }
             } else {
-                self.graph
-                    .payload(value, ValueFact::Unknown(Unknown::ExternalValue));
+                let fact = if self.purpose == Purpose::Contents {
+                    super::super::contents::scalar(function, function.value(id))
+                } else {
+                    None
+                };
+                self.graph.payload(
+                    value,
+                    fact.unwrap_or(ValueFact::Unknown(Unknown::ExternalValue)),
+                );
             }
         }
     }
@@ -4966,7 +5327,11 @@ impl<'p> Builder<'p> {
             if let Some(exposures) = &mut exposures {
                 exposures.push(value);
             }
-            self.graph.open(value);
+            if self.purpose == Purpose::Contents {
+                self.open_contents(value, ContentsOpen::Opaque);
+            } else {
+                self.graph.open(value);
+            }
             self.roots.push((
                 value,
                 Exposure::Outside(format!(
@@ -5061,6 +5426,9 @@ impl<'p> Builder<'p> {
             match &block.terminator {
                 Terminator::Return(Some(id)) => {
                     let value = self.value(context, *id);
+                    if self.purpose == Purpose::Contents && self.graph.charge() {
+                        self.raw_escapes.insert(value);
+                    }
                     self.graph.copy(value, self.contexts[context].result);
                     self.roots.push((value, Exposure::Returned(context)));
                 }
@@ -5138,6 +5506,9 @@ impl<'p> Builder<'p> {
                 _ => return,
             }
         }
+        if self.purpose == Purpose::Contents {
+            self.record_raw_uses(context, id);
+        }
         let known = |tags| ValueFact::Known {
             tags,
             numbers: facts::Facts::BOTTOM,
@@ -5190,14 +5561,15 @@ impl<'p> Builder<'p> {
                 if matches!(binary, BinOp::Eq | BinOp::Ne) || (comparison && (scalar || strings)) {
                     self.graph.payload(into, known(Tags::BOOLEAN));
                 } else if scalar {
-                    self.graph.payload(
-                        into,
-                        if op.ty == HirType::BigInt {
-                            known(Tags::BIGINT)
-                        } else {
-                            ValueFact::number(facts::Facts::TOP)
-                        },
-                    );
+                    let fact = if op.ty == HirType::BigInt {
+                        known(Tags::BIGINT)
+                    } else if self.purpose == Purpose::Contents {
+                        super::super::contents::scalar(function, op)
+                            .unwrap_or(ValueFact::Unknown(Unknown::NotAnalysed))
+                    } else {
+                        ValueFact::number(facts::Facts::TOP)
+                    };
+                    self.graph.payload(into, fact);
                 } else {
                     self.opaque(
                         context,
@@ -5208,6 +5580,13 @@ impl<'p> Builder<'p> {
                 }
             }
             OpKind::Param(_) | OpKind::BlockParam(_) => {}
+            OpKind::ConstInt(_)
+                if self.purpose == Purpose::Contents && !op.ty.may_hold_a_reference() =>
+            {
+                if let Some(fact) = super::super::contents::scalar(function, op) {
+                    self.graph.payload(into, fact);
+                }
+            }
             OpKind::ConstInt(n) if op.ty != HirType::BigInt => {
                 #[allow(clippy::cast_precision_loss)]
                 let number = if n.unsigned_abs() <= 9_007_199_254_740_991 {
@@ -5216,6 +5595,11 @@ impl<'p> Builder<'p> {
                     facts::Facts::TOP
                 };
                 self.graph.payload(into, ValueFact::number(number));
+            }
+            OpKind::ConstFloat(_) if self.purpose == Purpose::Contents => {
+                if let Some(fact) = super::super::contents::scalar(function, op) {
+                    self.graph.payload(into, fact);
+                }
             }
             OpKind::ConstFloat(n) => self
                 .graph
@@ -5259,6 +5643,12 @@ impl<'p> Builder<'p> {
             {
                 self.graph.copy(self.value(context, *value), into);
             }
+            OpKind::Convert(value)
+                if self.purpose == Purpose::Contents
+                    && super::super::contents::scalar(function, op).is_none() =>
+            {
+                self.graph.copy(self.value(context, *value), into);
+            }
             OpKind::Optional { payload, .. } => {
                 self.graph.copy(self.value(context, *payload), into);
                 self.graph.payload(into, ValueFact::undefined());
@@ -5277,7 +5667,12 @@ impl<'p> Builder<'p> {
                     .insert(format!("global:{global}"));
             }
             OpKind::FieldGet { object, field } => {
-                if !self.load_field(
+                if self.purpose == Purpose::Contents
+                    && !op.ty.may_hold_a_reference()
+                    && let Some(fact) = super::super::contents::scalar(function, op)
+                {
+                    self.graph.payload(into, fact);
+                } else if !self.load_field(
                     self.value(context, *object),
                     &function.value(*object).ty,
                     *field,
@@ -5292,6 +5687,11 @@ impl<'p> Builder<'p> {
                 value,
             } => {
                 if let Some(slot) = self.field(&function.value(*object).ty, *field) {
+                    if self.purpose == Purpose::Contents
+                        && function.value(*value).ty == HirType::Erased
+                    {
+                        self.open_contents(self.value(context, *value), ContentsOpen::ErasedField);
+                    }
                     self.contexts[context]
                         .effects
                         .writes
@@ -5345,10 +5745,17 @@ impl<'p> Builder<'p> {
                 }
             }
             OpKind::ArrayGet { array, .. } => {
-                self.graph
-                    .load(self.value(context, *array), Slot::Elements, into);
-                // An element payload fact is not a presence/density proof.
-                self.graph.payload(into, ValueFact::undefined());
+                if self.purpose == Purpose::Contents
+                    && !op.ty.may_hold_a_reference()
+                    && let Some(fact) = super::super::contents::scalar(function, op)
+                {
+                    self.graph.payload(into, fact);
+                } else {
+                    self.graph
+                        .load(self.value(context, *array), Slot::Elements, into);
+                    // An element payload fact is not a presence/density proof.
+                    self.graph.payload(into, ValueFact::undefined());
+                }
             }
             OpKind::ArraySet { array, value, .. } => {
                 self.graph.store(
@@ -5405,7 +5812,7 @@ impl<'p> Builder<'p> {
             OpKind::Unary {
                 op: UnOp::Truthy,
                 operand,
-            } if self.purpose == Purpose::MemoryReport
+            } if self.purpose != Purpose::ArrayLayout
                 && function.value(*operand).ty.may_hold_a_reference()
                 && op.ty == HirType::Bool =>
             {
@@ -5433,6 +5840,10 @@ impl<'p> Builder<'p> {
                     .collect();
                 if op.ty.may_hold_a_reference() || !args.is_empty() {
                     self.opaque(context, id, &args, "unsupported reference operation");
+                } else if self.purpose == Purpose::Contents
+                    && let Some(fact) = super::super::contents::scalar(function, op)
+                {
+                    self.graph.payload(into, fact);
                 } else {
                     self.graph
                         .payload(into, ValueFact::Unknown(Unknown::NotAnalysed));
@@ -5544,6 +5955,145 @@ impl<'p> Builder<'p> {
             .as_deref()
     }
 
+    /// Raw helpers have a stricter ABI contract than the payload proof.
+    /// Record the actual consumers during graph construction and resolve
+    /// their aliases only after all arrivals have reached the graph.
+    fn record_raw_uses(&mut self, context: usize, id: ValueId) {
+        let function_index = self.contexts[context].function;
+        let function = &self.program.funcs[function_index];
+        let op = function.value(id);
+        if matches!(
+            op.kind,
+            OpKind::Retain(_) | OpKind::Release(_) | OpKind::Length(_)
+        ) {
+            return;
+        }
+        if let Some(source) = super::super::carried_source(&op.kind) {
+            let source_type = &function.value(source).ty;
+            if source_type != &op.ty
+                && matches!(source_type, HirType::Managed(ManagedType::Map(..)))
+                && self.graph.charge()
+            {
+                self.raw_escapes.insert(self.value(context, source));
+            }
+            return;
+        }
+        let receiver = match &op.kind {
+            OpKind::Call {
+                callee: Callee::External(name),
+                args,
+                ..
+            } if tables::slot_role(name).is_some_and(|role| match role {
+                tables::SlotRole::Allocate | tables::SlotRole::Copy => false,
+                tables::SlotRole::IntoArray(CollectionSlot::Value) => {
+                    tables::accepts_raw_column(function, args)
+                }
+                _ => true,
+            }) =>
+            {
+                args.first().copied()
+            }
+            _ => None,
+        };
+        let arguments = match &op.kind {
+            OpKind::Call { args, .. } => args.len(),
+            _ => 0,
+        };
+        if !self.graph.charge_many(arguments.saturating_add(1)) {
+            return;
+        }
+        if let Some(receiver) = receiver {
+            self.raw_receivers.insert((function_index, receiver));
+        }
+        for (index, operand) in verify::operands(&op.kind).into_iter().enumerate() {
+            if index == 0 && Some(operand) == receiver {
+                continue;
+            }
+            if function.value(operand).ty.may_hold_a_reference() && self.graph.charge() {
+                self.raw_escapes.insert(self.value(context, operand));
+            }
+        }
+    }
+
+    fn collection_helper(
+        &mut self,
+        context: usize,
+        id: ValueId,
+        name: &str,
+        args: &[ValueId],
+        repeated: bool,
+    ) -> bool {
+        use tables::SlotRole;
+        let Some(role) = tables::slot_role(name) else {
+            return false;
+        };
+        let function_index = self.contexts[context].function;
+        let func = &self.program.funcs[function_index];
+        let into = self.value(context, id);
+        let receiver = args.first().map(|&id| self.value(context, id));
+        match role {
+            SlotRole::Allocate | SlotRole::Copy => {
+                self.allocation(context, id, Storage::CallResult, repeated);
+                self.collection_allocations
+                    .insert((function_index, id), &func.value(id).ty);
+                self.graph.payload(
+                    into,
+                    ValueFact::Known {
+                        tags: Tags::OBJECT,
+                        numbers: facts::Facts::BOTTOM,
+                    },
+                );
+                if role == SlotRole::Copy {
+                    let Some(source) = receiver else {
+                        self.open_contents(into, ContentsOpen::Opaque);
+                        return true;
+                    };
+                    for slot in [Slot::Keys, Slot::Values] {
+                        let copy = self.graph.node();
+                        self.graph.load(source, slot.clone(), copy);
+                        self.graph.store(into, slot, copy);
+                    }
+                }
+            }
+            SlotRole::Write { key, value }
+                if let Some(receiver) = receiver
+                    && let Some(&key) = args.get(key)
+                    && value.is_none_or(|value| args.get(value).is_some()) =>
+            {
+                self.graph
+                    .store(receiver, Slot::Keys, self.value(context, key));
+                if let Some(&value) = value.and_then(|value| args.get(value)) {
+                    self.graph
+                        .store(receiver, Slot::Values, self.value(context, value));
+                }
+                // set() and add() can also supply the receiver to a chain.
+                if func.value(id).ty.may_hold_a_reference() {
+                    self.graph.copy(receiver, into);
+                }
+            }
+            SlotRole::Read { slot, optional } if let Some(receiver) = receiver => {
+                self.graph.load(receiver, collection_slot(slot), into);
+                if optional {
+                    self.graph.payload(into, ValueFact::undefined());
+                }
+            }
+            SlotRole::IntoArray(slot) if let [source, target] = args => {
+                self.transfer_array_contents(
+                    self.value(context, *source),
+                    collection_slot(slot),
+                    self.value(context, *target),
+                );
+            }
+            SlotRole::Observe if receiver.is_some() => {
+                if let Some(fact) = super::super::contents::scalar(func, func.value(id)) {
+                    self.graph.payload(into, fact);
+                }
+            }
+            _ => self.opaque(context, id, args, "collection helper arity"),
+        }
+        true
+    }
+
     fn apply_summary(&mut self, context: usize, id: ValueId, args: &[ValueId], summary: &Summary) {
         let args: Vec<_> = args.iter().map(|arg| self.value(context, *arg)).collect();
         let into = self.value(context, id);
@@ -5627,6 +6177,13 @@ impl<'p> Builder<'p> {
             && (self.array_helper(context, id, name, args, repeated)
                 || self.promise_helper(context, id, name, args, repeated)
                 || self.table_array_contents(context, name, args))
+        {
+            return;
+        }
+        if self.purpose == Purpose::Contents
+            && (self.collection_helper(context, id, name, args, repeated)
+                || self.array_helper(context, id, name, args, repeated)
+                || self.promise_helper(context, id, name, args, repeated))
         {
             return;
         }

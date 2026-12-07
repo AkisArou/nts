@@ -1,20 +1,48 @@
 //! The dynamic boundary, lowered once before boxing and ownership.
 use crate::hir::{Absent, Block, BlockId, Func, HirType, Op, OpKind, Program, Terminator, ValueId};
+use rustc_hash::FxHashSet;
 
 /// A genuine dynamic boundary chooses the tag after testing definedness. Do
 /// this once in core, before `BigInt` boxing and ownership, so no emitter can
 /// turn undefined into zero or allocate a payload on the absent branch.
 pub(in crate::hir) fn lower_erasures(program: &mut Program) {
     for func in &mut program.funcs {
-        lower_func_erasures(func);
+        lower_func_erasures(func, |_| true);
     }
 }
 
-fn lower_func_erasures(func: &mut Func) {
+/// A late rewrite identifies exactly the new boundary operations it owns.
+pub(in crate::hir) fn lower_selected_erasures(func: &mut Func, ids: &FxHashSet<ValueId>) {
+    for &id in ids {
+        assert!(
+            func.values
+                .get(id.0 as usize)
+                .is_some_and(|op| is_optional_erasure(func, op)),
+            "targeted optional erasure does not name an optional Erase: {id:?}"
+        );
+    }
+    let lowered = lower_func_erasures(func, |id| ids.contains(&id));
+    assert_eq!(
+        lowered,
+        ids.len(),
+        "targeted optional erasure is absent from the HIR body"
+    );
+}
+
+fn is_optional_erasure(func: &Func, op: &Op) -> bool {
+    matches!(op.kind, OpKind::Erase { value, .. }
+        if matches!(func.value(value).ty, HirType::PossiblyUndefined(_)))
+}
+
+fn lower_func_erasures(func: &mut Func, selected: impl Fn(ValueId) -> bool) -> usize {
     let initial_blocks = func.blocks.len();
+    let mut lowered = 0;
     for at in 0..initial_blocks {
-        if !func.blocks[at].ops.iter().any(|id| matches!(func.value(*id).kind,
-            OpKind::Erase { value, .. } if matches!(func.value(value).ty, HirType::PossiblyUndefined(_)))) {
+        if !func.blocks[at]
+            .ops
+            .iter()
+            .any(|&id| selected(id) && is_optional_erasure(func, func.value(id)))
+        {
             continue;
         }
         let ops = std::mem::take(&mut func.blocks[at].ops);
@@ -22,6 +50,10 @@ fn lower_func_erasures(func: &mut Func) {
             std::mem::replace(&mut func.blocks[at].terminator, Terminator::Unreachable);
         let mut current = at;
         for id in ops {
+            if !selected(id) {
+                func.blocks[current].ops.push(id);
+                continue;
+            }
             let OpKind::Erase { value, slots, .. } = func.value(id).kind else {
                 func.blocks[current].ops.push(id);
                 continue;
@@ -30,6 +62,7 @@ fn lower_func_erasures(func: &mut Func) {
                 func.blocks[current].ops.push(id);
                 continue;
             };
+            lowered += 1;
             let origin = func.value(id).origin.clone();
             let mut append = |kind, ty| {
                 let id = ValueId(u32::try_from(func.values.len()).expect("HIR value limit"));
@@ -92,6 +125,7 @@ fn lower_func_erasures(func: &mut Func) {
         }
         func.blocks[current].terminator = terminator;
     }
+    lowered
 }
 
 #[cfg(test)]
@@ -199,5 +233,12 @@ mod tests {
             assert_eq!(program.funcs[0].values.len(), 1 + 5 * count as usize);
             assert_eq!(crate::hir::verify::verify(&program), Ok(()));
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "targeted optional erasure does not name an optional Erase")]
+    fn targeted_optional_lowering_rejects_a_parameter() {
+        let mut program = fixture(HirType::NUMBER, 1);
+        lower_selected_erasures(&mut program.funcs[0], &FxHashSet::from_iter([ValueId(0)]));
     }
 }

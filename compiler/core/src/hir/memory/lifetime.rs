@@ -120,7 +120,7 @@ pub(super) fn sites_held_by_incoming(
 }
 
 #[derive(Clone, Copy)]
-enum Seeds {
+pub(super) enum Seeds {
     Included,
     ThroughSlots,
 }
@@ -128,7 +128,7 @@ enum Seeds {
 /// Visit holding edges in the solved graph. The visitor can stop the walk
 /// early. Expansion is deduplicated separately from visiting, so a seed
 /// skipped at depth zero can still be visited through a slot.
-fn walk_slots(
+pub(super) fn walk_slots(
     graph: &mut Graph,
     roots: impl IntoIterator<Item = Node>,
     seeds: Seeds,

@@ -9,7 +9,7 @@ use super::{HirType, ValueId};
 
 mod erasure;
 mod verification;
-pub(super) use erasure::lower_erasures;
+pub(super) use erasure::{lower_erasures, lower_selected_erasures};
 pub(super) use verification::{DefinedPaths, verify};
 
 /// Both components of one SSA value, carried together through copies and phis.

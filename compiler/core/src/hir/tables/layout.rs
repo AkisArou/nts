@@ -4,7 +4,7 @@
 //! A `Map` keeps its keys and values, and a `Set` its keys, in columns of
 //! `NtsValue` by default. When every writer of one fresh, closed allocation
 //! stores a number into a column, and no alias views the allocation at a
-//! different type (`FunctionFacts::raw_number_column`), that column is a run of
+//! different type (`memory::Contents`), that column is a run of
 //! doubles instead: the allocation and every access to it are rewritten
 //! together to the column's raw runtime forms, so a write releases nothing and
 //! a read retains nothing. Anything the proof cannot see keeps the tagged
@@ -15,12 +15,11 @@
 //! touches and how. A collection gains a raw column by adding its rows and the
 //! contents proof for that column.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::super::{
     Absent, BinOp, BlockId, Callee, Func, HirType, ManagedType, Op, OpKind, Program, Terminator,
-    UnOp, ValueId,
-    contents::{CollectionSlot, FunctionFacts},
+    UnOp, ValueId, contents::CollectionSlot, memory::Contents,
 };
 
 pub(in crate::hir) const NEW_F64: &str = "nts_map_new_f64";
@@ -119,10 +118,6 @@ const COLUMN_HELPERS: &[ColumnHelper] = &[
     ),
 ];
 
-/// The bulk copies out of one column into an array, which box or narrow by
-/// the destination array's element (`nts_map_values_into`).
-const BULK_COPIES: &[(&str, CollectionSlot)] = &[("nts_map_values_into", CollectionSlot::Value)];
-
 fn column_helper(name: &str) -> Option<&'static ColumnHelper> {
     if !name.starts_with("nts_map_") && !name.starts_with("nts_set_") {
         return None;
@@ -142,14 +137,6 @@ pub(in crate::hir) fn column_access(name: &str) -> Option<ColumnAccess> {
     column_use(name).map(|use_| use_.access)
 }
 
-/// The column a bulk copy reads, or `None` for any other helper.
-pub(in crate::hir) fn bulk_copy(name: &str) -> Option<CollectionSlot> {
-    BULK_COPIES
-        .iter()
-        .find(|(helper, _)| *helper == name)
-        .map(|&(_, column)| column)
-}
-
 /// Whether a bulk copy's destination array can take a raw column: the runtime
 /// copies doubles into a floating-point array and boxes them into an erased
 /// one. Any other destination widens the source's identity.
@@ -160,84 +147,103 @@ pub(in crate::hir) fn accepts_raw_column(func: &Func, args: &[ValueId]) -> bool 
     })
 }
 
-/// A table allocation and every access to it agree on each column's layout.
-/// Tagged is the default, including whenever a view can escape or widen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Layout {
-    Tagged,
-    F64,
+/// Raw layout choices planned against one immutable HIR revision.
+#[derive(Default)]
+pub(in crate::hir) struct NativeLayouts {
+    functions: Vec<(usize, RawCalls)>,
 }
 
-impl Layout {
-    fn of(facts: &FunctionFacts, func: &Func, receiver: ValueId, column: CollectionSlot) -> Self {
-        if matches!(
-            func.value(receiver).ty,
-            HirType::Managed(ManagedType::Map(..) | ManagedType::Set(..))
-        ) && facts.raw_number_column(receiver, column)
-        {
-            Self::F64
-        } else {
-            Self::Tagged
-        }
-    }
+type RawCalls = FxHashMap<ValueId, (&'static str, ColumnUse)>;
+
+/// A raw read's replacement operation and the original operation whose
+/// contents proof it consumes.
+pub(in crate::hir) struct RewrittenRead {
+    pub function: usize,
+    pub original: ValueId,
+    pub replacement: ValueId,
 }
 
-/// Chooses each native table's column layouts and rewrites its helpers.
-pub(in crate::hir) fn select_native_layouts(program: &mut Program) {
-    for func in &mut program.funcs {
-        select_layouts(func);
-    }
-}
-
-fn select_layouts(func: &mut Func) {
-    if !func.blocks.iter().flat_map(|block| &block.ops).any(|&id| {
-        matches!(&func.value(id).kind, OpKind::Call { callee: Callee::External(name), .. }
-        if column_helper(name).is_some_and(|helper| {
-            helper.tagged == name && helper.use_.access == ColumnAccess::Allocation
-        }))
-    }) {
-        return;
-    }
-    let facts = FunctionFacts::of(func);
-    let mut calls = FxHashMap::default();
-    for id in func.blocks.iter().flat_map(|block| &block.ops).copied() {
-        let OpKind::Call {
-            callee: Callee::External(helper),
-            args,
-            ..
-        } = &func.value(id).kind
-        else {
-            continue;
-        };
-        let Some(helper) = column_helper(helper) else {
-            continue;
-        };
-        let receiver = if helper.use_.access == ColumnAccess::Allocation {
-            id
-        } else {
-            args[0]
-        };
-        if Layout::of(&facts, func, receiver, helper.use_.column) == Layout::F64 {
-            calls.insert(id, (helper.raw, helper.use_));
-        }
-    }
-    if calls.is_empty() {
-        return;
-    }
-    let mut reads = FxHashMap::default();
-    for at in 0..func.blocks.len() {
-        let mut ops = std::mem::take(&mut func.blocks[at].ops);
-        let mut rewritten = Vec::with_capacity(ops.len());
-        for id in ops.drain(..) {
-            if let Some(&(name, column)) = calls.get(&id) {
-                rewrite_access(func, id, name, column, &mut rewritten, &mut reads);
+pub(in crate::hir) fn plan_native_layouts(
+    program: &Program,
+    facts: &Contents<'_>,
+) -> NativeLayouts {
+    let mut plan = NativeLayouts::default();
+    for (function, func) in program.funcs.iter().enumerate() {
+        let mut calls = FxHashMap::default();
+        for id in func.blocks.iter().flat_map(|block| &block.ops).copied() {
+            let OpKind::Call {
+                callee: Callee::External(name),
+                args,
+                ..
+            } = &func.value(id).kind
+            else {
+                continue;
+            };
+            let Some(helper) = column_helper(name) else {
+                continue;
+            };
+            if name != helper.tagged {
+                continue;
             }
-            rewritten.push(id);
+            let receiver = if helper.use_.access == ColumnAccess::Allocation {
+                id
+            } else {
+                args[0]
+            };
+            if matches!(
+                func.value(receiver).ty,
+                HirType::Managed(ManagedType::Map(..))
+            ) && facts.raw_number_column(function, receiver)
+            {
+                calls.insert(id, (helper.raw, helper.use_));
+            }
         }
-        func.blocks[at].ops = rewritten;
+        if !calls.is_empty() {
+            plan.functions.push((function, calls));
+        }
     }
-    rewrite_reads(func, &reads);
-    super::super::dce::collect(func);
+    plan
+}
+
+impl NativeLayouts {
+    pub(in crate::hir) fn is_empty(&self) -> bool {
+        self.functions.is_empty()
+    }
+
+    pub(in crate::hir) fn apply(self, program: &mut Program) -> Vec<RewrittenRead> {
+        let mut rewritten_reads = Vec::new();
+        for (function, calls) in self.functions {
+            let func = &mut program.funcs[function];
+            let mut reads = FxHashMap::default();
+            for at in 0..func.blocks.len() {
+                let ops = std::mem::take(&mut func.blocks[at].ops);
+                let mut rewritten = Vec::with_capacity(ops.len());
+                for id in ops {
+                    if let Some(&(name, column)) = calls.get(&id) {
+                        rewrite_access(func, id, name, column, &mut rewritten, &mut reads);
+                    }
+                    rewritten.push(id);
+                }
+                func.blocks[at].ops = rewritten;
+            }
+            rewrite_reads(func, &reads);
+            super::super::dce::collect(func);
+            let erasures: FxHashSet<_> = func
+                .blocks
+                .iter()
+                .flat_map(|block| &block.ops)
+                .copied()
+                .filter(|id| reads.get(id).is_some_and(|read| read.defined.is_some()))
+                .collect();
+            super::super::possibly_undefined::lower_selected_erasures(func, &erasures);
+            rewritten_reads.extend(reads.into_iter().map(|(original, read)| RewrittenRead {
+                function,
+                original,
+                replacement: read.value,
+            }));
+        }
+        rewritten_reads
+    }
 }
 
 #[derive(Clone, Copy)]

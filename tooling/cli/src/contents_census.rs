@@ -2,11 +2,9 @@
 
 use anyhow::{Result, bail};
 use camino::Utf8Path;
-use nts_core::hir::contents::{
-    FunctionFacts, Inspection, RecognizedWrite, RejectedUse, Tags, Unknown, ValueFact,
-};
-use nts_core::hir::{self, Callee, Func, OpKind, ValueId};
-use rustc_hash::FxHashMap;
+use nts_core::hir::contents::{Tags, Unknown, ValueFact};
+use nts_core::hir::memory::{ContentsAllocation, ContentsWriter, SolveRevision};
+use nts_core::hir::{self, Callee, OpKind};
 use serde_json::{Value, json};
 
 pub(super) fn command(config: &Utf8Path) -> Result<()> {
@@ -25,143 +23,72 @@ pub(super) fn command(config: &Utf8Path) -> Result<()> {
 }
 
 fn report(prepared: &hir::Prepared, preparation: &str) -> Value {
-    let mut rows = Vec::new();
-    let mut visits = 0;
-    let mut exhausted = 0;
-    for (function_index, func) in prepared.program.funcs.iter().enumerate() {
-        let roots: Vec<_> = func
-            .blocks
-            .iter()
-            .flat_map(|b| &b.ops)
-            .filter_map(|&id| match &func.value(id).kind {
-                OpKind::Call {
-                    callee: Callee::External(name),
-                    ..
-                } => match name.as_str() {
-                    // The census reports the logical allocation and the
-                    // writer proof, independent of its selected value column.
-                    "nts_map_new_f64" => Some((id, "nts_map_new")),
-                    "nts_map_new" | "nts_set_new" | "nts_table_new" | "nts_map_copy" => {
-                        Some((id, name.as_str()))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect();
-        if roots.is_empty() {
-            continue;
-        }
-        let inspection = FunctionFacts::inspect(func);
-        visits += inspection.facts.visits;
-        exhausted += inspection.facts.budget_exhaustions;
-        let mut indexed = index(&inspection);
-        rows.extend(roots.into_iter().map(|(id, name)| {
-            allocation(
-                function_index,
-                func,
-                id,
-                name,
-                &inspection.facts,
-                &indexed.remove(&id).unwrap_or_default(),
-            )
-        }));
-    }
+    let rows: Vec<_> = prepared
+        .contents
+        .allocations
+        .iter()
+        .map(|row| allocation(&prepared.program, row))
+        .collect();
+    let solves: Vec<_> = prepared
+        .memory_solves
+        .iter()
+        .map(|solve| {
+            let revision = match solve.revision {
+                SolveRevision::BeforeLegacyPlacement => "before legacy placement",
+                SolveRevision::BeforeCounting => "before counting",
+            };
+            json!({"revision": revision, "work": solve.work})
+        })
+        .collect();
     json!({
-        "schema": 1,
+        "schema": 2,
         "state": "PASS",
         "preparation": preparation,
         "unit": "prepared allocation identities, including named clones",
-        "scope": "current-provider value eligibility, not selected or emitted typed storage; unsupported slot or payload proofs remain explicit",
+        "scope": "key and value payload eligibility from all known writers",
         "functions": prepared.program.funcs.len(),
         "pruned_functions": prepared.pruned,
         "uncompiled_functions": prepared.program.uncompiled.len(),
         "diagnostics": prepared.diagnostics.iter().map(|d| format!("{d:?}")).collect::<Vec<_>>(),
-        "provider_visits": visits,
-        "budget_exhaustions": exhausted,
+        "memory_solves": solves,
+        "contents_and_cleanup_budget_exhaustions": prepared.contents.budget_exhaustions,
+        "proof_failure": prepared.contents.failure.map(Unknown::reason),
         "rows": rows,
     })
 }
 
-#[derive(Default)]
-struct Observations<'a> {
-    fact: Option<ValueFact>,
-    rejected: Vec<&'a RejectedUse>,
-    writes: Vec<&'a RecognizedWrite>,
+fn writer(program: &hir::Program, writer: &ContentsWriter) -> Value {
+    let func = &program.funcs[writer.function];
+    json!({
+        "function": func.name,
+        "operation": writer.operation.0,
+        "origin": format!("{:?}", func.value(writer.operation).origin),
+        "fact": fact_json(writer.fact),
+    })
 }
 
-fn index(inspection: &Inspection) -> FxHashMap<ValueId, Observations<'_>> {
-    let mut indexed: FxHashMap<_, Observations<'_>> = FxHashMap::default();
-    for container in &inspection.facts.containers {
-        indexed.entry(container.value).or_default().fact = Some(container.contents);
-    }
-    for rejected in &inspection.rejected {
-        indexed
-            .entry(rejected.root)
-            .or_default()
-            .rejected
-            .push(rejected);
-    }
-    for write in &inspection.writes {
-        indexed.entry(write.root).or_default().writes.push(write);
-    }
-    indexed
-}
-
-fn allocation(
-    function_index: usize,
-    func: &Func,
-    id: ValueId,
-    constructor: &str,
-    facts: &FunctionFacts,
-    observations: &Observations<'_>,
-) -> Value {
-    let fact = observations.fact;
-    let (value, reason) = fact.map_or_else(
-        || {
-            (
-                "Dynamic",
-                if facts.budget_exhaustions > 0 {
-                    Unknown::Budget.reason()
-                } else {
-                    "allocation kind unsupported by current provider"
-                },
-            )
-        },
-        eligibility,
-    );
-    let rejected: Vec<_> = observations.rejected.iter().map(|r| {
-        let (category, helper, kind) = r.operation.map_or_else(
-            || ("return".to_owned(), None, "Return".to_owned()),
-            |op| {
-                let kind = &func.value(op).kind;
-                let (category, helper) = match kind {
-                    OpKind::Length(_) => ("length".to_owned(), None),
-                    OpKind::Call { callee: Callee::External(name), .. } => ("external".to_owned(), Some(name.as_str())),
-                    OpKind::Call { .. } => ("call".to_owned(), None),
-                    _ => ("operation".to_owned(), None),
-                };
-                (category, helper, format!("{kind:?}"))
-            },
-        );
-        json!({"category": category, "helper": helper, "operation": r.operation.map(|v| v.0),
-            "operand": r.operand.0, "argument": r.argument, "reason": r.reason.reason(), "kind": kind})
-    }).collect();
-    let writes: Vec<_> = observations
-        .writes
-        .iter()
-        .map(|w| json!({"value": w.value.0, "fact": fact_json(facts.value(w.value))}))
-        .collect();
-    json!({"function": func.name, "function_index": function_index, "value": id.0, "constructor": constructor,
-        "origin": format!("{:?}", func.value(id).origin),
-        "value_eligibility": value, "reason": reason,
-        "fact": fact.map(fact_json),
-        "key_eligibility": "Dynamic", "key_reason": "per-identity key summary unprovided",
-        "inspection_complete": facts.budget_exhaustions == 0,
-        "rejected_uses": rejected,
-        // Recognized writes can be incomplete even without budget exhaustion.
-        // They are diagnostic witnesses, never an alternative content proof.
-        "recognized_writes": writes})
+fn allocation(program: &hir::Program, row: &ContentsAllocation) -> Value {
+    let func = &program.funcs[row.function];
+    let op = func.value(row.value);
+    let OpKind::Call {
+        callee: Callee::External(constructor),
+        ..
+    } = &op.kind
+    else {
+        unreachable!("collection allocation proof must name a constructor");
+    };
+    let (value, reason) = eligibility(row.value_slot);
+    let (key, key_reason) = eligibility(row.key);
+    json!({
+        "function": func.name, "function_index": row.function, "value": row.value.0,
+        "constructor": if constructor == "nts_map_new_f64" { "nts_map_new" } else { constructor },
+        "origin": format!("{:?}", op.origin),
+        "value_eligibility": value, "reason": reason, "fact": fact_json(row.value_slot),
+        "key_eligibility": key, "key_reason": key_reason, "key_fact": fact_json(row.key),
+        "open_route": row.open_route,
+        "key_writers": row.key_writers.iter().map(|w| writer(program, w)).collect::<Vec<_>>(),
+        "value_writers": row.value_writers.iter().map(|w| writer(program, w)).collect::<Vec<_>>(),
+    })
 }
 
 fn eligibility(fact: ValueFact) -> (&'static str, &'static str) {
@@ -239,6 +166,7 @@ fn fact_json(fact: ValueFact) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nts_core::hir::contents::Unknown;
     use nts_core::hir::facts::Facts;
 
     #[test]

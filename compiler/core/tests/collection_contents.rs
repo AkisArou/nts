@@ -1,0 +1,191 @@
+//! Preparation must consume the shared contents proof on the promised revision.
+#![allow(clippy::expect_used)]
+
+use camino::Utf8Path;
+use nts_core::hir::{self, Memory, backend::Backend, memory::SolveRevision};
+use nts_frontend_ts::Frontend;
+
+use crate::scratch::ScratchDir;
+
+fn capture(source: &str) -> nts_semantic_schema::SemanticSnapshot {
+    let scratch = ScratchDir::in_target("collection-contents");
+    let manifest = Utf8Path::new(env!("CARGO_MANIFEST_DIR"));
+    let config = scratch.join("tsconfig.json");
+    let fixture_config = manifest
+        .join("../../tsconfig.fixtures.json")
+        .canonicalize_utf8()
+        .expect("fixture config is checked in");
+    std::fs::write(
+        &config,
+        format!(r#"{{"extends":"{fixture_config}","files":["main.ts"]}}"#),
+    )
+    .expect("write fixture config");
+    std::fs::write(scratch.join("main.ts"), source).expect("write fixture");
+    let snapshot = Frontend::new(manifest)
+        .with_checkers(std::num::NonZeroU16::MIN)
+        .snapshot(&config)
+        .expect("capture fixture");
+    assert!(!snapshot.has_errors(), "{:?}", snapshot.diagnostics);
+    snapshot
+}
+
+#[test]
+fn preparation_names_each_memory_solve_revision() {
+    let scalar = capture("export function scalar(n: number): number { return n + 1; }");
+    let map = capture(
+        r"
+        export function map(n: number): number {
+            const m = new Map<number, number>();
+            m.set(1, n);
+            return m.get(1) ?? 0;
+        }
+    ",
+    );
+    for provider in [Memory::NoGc, Memory::ReferenceCounting] {
+        let options = hir::Options {
+            provider,
+            ..hir::Options::new(Backend::C, hir::EntryUnwind::Terminal)
+        };
+        let scalar = hir::prepare_with(&scalar, &options).expect("scalar prepares");
+        assert_eq!(scalar.memory_solves, []);
+        let ordinary = hir::prepare_with(&map, &options).expect("Map prepares");
+        let solves = |prepared: &hir::Prepared| {
+            prepared
+                .memory_solves
+                .iter()
+                .map(|solve| {
+                    assert!(solve.work > 0);
+                    solve.revision
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(solves(&ordinary), [SolveRevision::BeforeCounting]);
+        let diagnostic = hir::RawProgram::lower(&map, options.entry_files, options.foreign)
+            .into_unverified_with_memory(&hir::PreparationOptions::from(&options));
+        assert_eq!(
+            solves(&diagnostic),
+            [
+                SolveRevision::BeforeLegacyPlacement,
+                SolveRevision::BeforeCounting,
+            ]
+        );
+        assert_eq!(
+            format!("{:?}", diagnostic.program),
+            format!("{:?}", ordinary.program)
+        );
+    }
+}
+
+#[test]
+fn cast_away_iterable_type_does_not_authorize_an_assumed_writer() {
+    let snapshot = capture(
+        r#"
+        export function assertedEntries(): number {
+            const stringPairs: [string, string][] = [["key", "value"]];
+            const m = new Map<number, number>(stringPairs as any);
+            return m.size;
+        }
+        export function numericEntries(): number {
+            const numberPairs: [number, number][] = [[11, 42]];
+            const m = new Map<number, number>(numberPairs);
+            return m.get(11) ?? 0;
+        }
+    "#,
+    );
+    for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+        let options = hir::Options::new(backend, hir::EntryUnwind::Terminal);
+        let prepared = hir::prepare_unverified(&snapshot, &options);
+        assert!(prepared.diagnostics.iter().any(|diagnostic| {
+            format!("{diagnostic:?}").contains("which needs the iteration protocol")
+        }));
+        assert!(
+            prepared
+                .program
+                .funcs
+                .iter()
+                .any(|function| function.name == "numericEntries")
+        );
+        assert!(
+            prepared
+                .program
+                .funcs
+                .iter()
+                .all(|function| function.name != "assertedEntries")
+        );
+    }
+}
+
+#[test]
+fn only_lowered_collection_writers_can_enter_the_proof() {
+    let snapshot = capture(
+        r#"
+        export function arraySet(n: number): boolean {
+            const values = new Set<number>([n]);
+            return values.has(n);
+        }
+        export function reflective(n: number): number {
+            const map = new Map<number, unknown>();
+            Map.prototype.set.call(map, 0, n < 0 ? "str" : n);
+            return map.size;
+        }
+        export function bound(n: number): number {
+            const map = new Map<number, unknown>();
+            const store = map.set.bind(map);
+            store(0, n < 0 ? "str" : n);
+            return map.size;
+        }
+        class Derived extends Map<number, unknown> {
+            override set(key: number, value: unknown): this {
+                return super.set(key, typeof value === "number" ? "str" : value);
+            }
+        }
+        export function subclass(n: number): number {
+            const map = new Derived();
+            map.set(0, n);
+            return map.size;
+        }
+        export function cloned(n: number): number {
+            const map = new Map<number, unknown>();
+            map.set(0, n);
+            const other = structuredClone(map);
+            other.set(0, "str");
+            return other.size;
+        }
+        export function grouped(n: number): number {
+            return Map.groupBy([n, n + 1], x => x & 1).size;
+        }
+    "#,
+    );
+    let options = hir::Options {
+        provider: Memory::ReferenceCounting,
+        ..hir::Options::new(Backend::C, hir::EntryUnwind::Terminal)
+    };
+    let prepared = hir::prepare_unverified(&snapshot, &options);
+    let diagnostics = format!("{:?}", prepared.diagnostics);
+    for reason in [
+        "prototype and descriptor reflection",
+        "where a `Map` or a `Set` has only `size`",
+        "a base `Map` of unrepresentable type",
+        "dom:structuredClone",
+        "Map.groupBy",
+    ] {
+        assert!(
+            diagnostics.contains(reason),
+            "missing {reason}: {diagnostics}"
+        );
+    }
+    assert!(prepared.contents.allocations.iter().any(|row| {
+        prepared.program.funcs[row.function].name == "arraySet"
+            && row.key.numeric().is_some()
+            && row.key_writers.len() == 1
+    }));
+    for unavailable in ["reflective", "bound", "subclass", "cloned", "grouped"] {
+        assert!(
+            prepared
+                .program
+                .funcs
+                .iter()
+                .all(|func| func.name != unavailable)
+        );
+    }
+}

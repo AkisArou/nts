@@ -5874,9 +5874,10 @@ pub struct Prepared {
     /// Decisions consumed by the borrowed-entry rewrite, for opt-in inspection.
     /// Kept out of Program and its snapshots and executable identity.
     pub entry_decisions: Vec<own::EntryDecision>,
-    /// Requested pre-counting memory diagnostics. Ordinary preparation does
-    /// not run this analysis while no build consumes it.
+    /// Requested pre-placement memory diagnostics.
     pub memory: Option<memory::Report>,
+    /// The memory solver invocations this preparation actually made.
+    pub memory_solves: Vec<memory::Solve>,
     /// Physical producers for an explicitly instrumented native emission.
     pub memory_sites: Option<Result<memory::EmissionSites, String>>,
     /// Fixed-i32 truncating arithmetic, licensed by coupled runtime facts.
@@ -8625,13 +8626,55 @@ struct ProvidedMemory {
     counting: rc::Report,
     contents: contents::Report,
     entry_decisions: Vec<own::EntryDecision>,
+    accumulators: accumulators::Report,
+}
+
+fn optimize_contents(
+    program: &mut Program,
+    provider: Memory,
+    native: bool,
+    specialize_numbers: bool,
+    memory_solves: &mut Vec<memory::Solve>,
+) -> (accumulators::Report, contents::Inputs, bool) {
+    let facts = memory::Contents::needed(program, provider, native, specialize_numbers)
+        .then(|| memory::Contents::of(program));
+    memory_solves.extend(facts.as_ref().map(|facts| memory::Solve {
+        revision: memory::SolveRevision::BeforeCounting,
+        work: facts.work(),
+    }));
+    let layouts = facts
+        .as_ref()
+        .filter(|_| native)
+        .map_or_else(tables::NativeLayouts::default, |facts| {
+            tables::plan_native_layouts(program, facts)
+        });
+    let mut inputs = facts
+        .as_ref()
+        .filter(|_| provider == Memory::ReferenceCounting)
+        .map_or_else(contents::Inputs::default, contents::Inputs::of);
+    let numeric = if specialize_numbers {
+        accumulators::plan(program, facts.as_ref())
+    } else {
+        accumulators::Plan::default()
+    };
+    let changed_layouts = !layouts.is_empty();
+    let accumulators = numeric.apply(program);
+    let rewritten = layouts.apply(program);
+    if provider == Memory::ReferenceCounting {
+        inputs.map_raw_reads(rewritten);
+    }
+    (accumulators, inputs, changed_layouts)
 }
 
 fn provide(
     program: &mut Program,
     provider: Memory,
+    backend: backend::Backend,
+    specialize_numbers: bool,
     foreign_counts: bool,
+    memory_solves: &mut Vec<memory::Solve>,
 ) -> Result<ProvidedMemory, nts_diagnostics::Diagnostic> {
+    let native = matches!(backend, backend::Backend::C | backend::Backend::Llvm);
     match provider {
         Memory::ReferenceCounting => {
             let mut entry_decisions = own::entries::materialize(program);
@@ -8652,16 +8695,20 @@ fn provide(
                 own::summarize_with_foreign_counts(program, &program.layouts, foreign_counts);
             let slot_versions = contents::slots::versioning::materialize(program, &summaries);
             own::entries::record_slot_copies(&mut entry_decisions, &slot_versions.lineage);
-            if !slot_versions.versions.is_empty() {
-                if let Some(reachable::OwnedRoots::Entry(entries)) = program.roots.clone() {
-                    reachable::prune(program, reachable::Roots::Entry(&entries));
-                }
+            if !slot_versions.versions.is_empty()
+                && let Some(reachable::OwnedRoots::Entry(entries)) = program.roots.clone()
+            {
+                reachable::prune(program, reachable::Roots::Entry(&entries));
+            }
+            let (accumulators, inputs, changed_layouts) =
+                optimize_contents(program, provider, native, specialize_numbers, memory_solves);
+            if changed_layouts || !slot_versions.versions.is_empty() {
                 summaries =
                     own::summarize_with_foreign_counts(program, &program.layouts, foreign_counts);
             }
-            let old_lengths: Vec<_> = program.funcs.iter().map(|func| func.values.len()).collect();
+            let cleanup = inputs.prepare(program);
             let mut counted = rc::insert_summarized(program, &summaries)?;
-            let contents = contents::elide(program, &old_lengths);
+            let contents = contents::elide(program, cleanup);
             counted.retains -= contents.inserted_retains_removed;
             counted.releases -= contents.inserted_releases_removed;
             Ok(ProvidedMemory {
@@ -8669,13 +8716,21 @@ fn provide(
                 counting: counted,
                 contents,
                 entry_decisions,
+                accumulators,
             })
         }
         Memory::NoGc => {
+            let (accumulators, _, _) =
+                optimize_contents(program, provider, native, specialize_numbers, memory_solves);
             floating::sink(program);
-            Ok(ProvidedMemory::default())
+            Ok(ProvidedMemory {
+                accumulators,
+                ..ProvidedMemory::default()
+            })
         }
         Memory::HostGc => {
+            let (accumulators, _, _) =
+                optimize_contents(program, provider, native, specialize_numbers, memory_solves);
             // Lowering also records native frame lifetimes (`for await`).
             // Host references need no such ownership operations. Keep foreign
             // counted handles: a host GC cannot discharge their contract, and
@@ -8692,7 +8747,10 @@ fn provide(
                     });
                 }
             }
-            Ok(ProvidedMemory::default())
+            Ok(ProvidedMemory {
+                accumulators,
+                ..ProvidedMemory::default()
+            })
         }
     }
 }
@@ -8899,15 +8957,6 @@ fn prepare_lowered(
 
     conversions += reconcile(&mut program);
 
-    // Representation and operand widths are settled. Replace only a final
-    // ToInt32 of two proved int32 operands, before DCE/counting and the fresh
-    // final bounds/exactness analyses. No facts survive across this rewrite.
-    let accumulators = if specialize_numbers {
-        accumulators::rewrite(&mut program)
-    } else {
-        accumulators::Report::default()
-    };
-
     // **The same rule again, now that the stores have their fields' types.**
     //
     // `simplify` above runs before `reconcile`, and a field read whose answer
@@ -8960,15 +9009,6 @@ fn prepare_lowered(
     // counting, which have to see the calls that replace them.
     entries::share_with_foreign_counts(&mut program, options.table_entries(), foreign_counts);
 
-    // Decide each native table's column layouts from its closed writer set.
-    // The raw producers have to be visible to optional erasure and ownership.
-    if matches!(
-        options.backend,
-        backend::Backend::C | backend::Backend::Llvm
-    ) {
-        tables::select_native_layouts(&mut program);
-    }
-
     // A scalar survives erasure only when optimization could not recover its
     // concrete representation. Materialize its owned payload now, as ordinary
     // calls visible to escape analysis and reference counting. Erase itself
@@ -8998,6 +9038,13 @@ fn prepare_lowered(
             )
             .into_report()
         });
+    let mut memory_solves: Vec<_> = memory
+        .iter()
+        .map(|report| memory::Solve {
+            revision: memory::SolveRevision::BeforeLegacyPlacement,
+            work: report.work,
+        })
+        .collect();
 
     // Escape analysis before reference counting, because an object that stays
     // in the frame should not be counted at all -- and after dead-code
@@ -9040,7 +9087,16 @@ fn prepare_lowered(
         counting,
         contents,
         entry_decisions,
-    } = provide(&mut program, options.provider, foreign_counts).unwrap_or_else(|failure| {
+        accumulators,
+    } = provide(
+        &mut program,
+        options.provider,
+        options.backend,
+        specialize_numbers,
+        foreign_counts,
+        &mut memory_solves,
+    )
+    .unwrap_or_else(|failure| {
         rejected.push(failure);
         ProvidedMemory::default()
     });
@@ -9128,6 +9184,7 @@ fn prepare_lowered(
         slot_versions,
         entry_decisions,
         memory,
+        memory_solves,
         memory_sites,
         accumulators,
         contents,
@@ -10453,6 +10510,75 @@ mod tests {
             program.cyclic_layouts(),
             vec![true, false, false, true, true, true],
         );
+    }
+
+    #[test]
+    fn raw_map_helpers_keep_the_key_edges_and_the_descriptor_decisions() {
+        let call = |name: &str, args: Vec<ValueId>| OpKind::Call {
+            callee: Callee::External(name.to_owned()),
+            args,
+            frame: None,
+        };
+        let op = |kind, ty| Op {
+            kind,
+            ty,
+            origin: origin(),
+        };
+        let erase = |value| {
+            op(
+                OpKind::Erase {
+                    value: ValueId(value),
+                    absent: Absent::Impossible,
+                    slots: Absent::Impossible,
+                },
+                HirType::Erased,
+            )
+        };
+        for key in [object(1), HirType::Erased] {
+            let map = HirType::Managed(ManagedType::Map(
+                Box::new(key.clone()),
+                Box::new(HirType::Erased),
+            ));
+            let kind = tables::key_kind(&key);
+            let mut program = one_function(
+                vec![
+                    op(OpKind::ConstInt(i128::from(kind)), tables::KIND_TYPE),
+                    op(call("nts_map_new", vec![ValueId(0)]), map.clone()),
+                    op(OpKind::ObjectNew { frame: false }, object(1)),
+                    erase(2),
+                    op(OpKind::ConstFloat(2.5), HirType::NUMBER),
+                    erase(4),
+                    op(
+                        call(
+                            "nts_map_set",
+                            vec![ValueId(1), ValueId(3), ValueId(5), ValueId(0)],
+                        ),
+                        map.clone(),
+                    ),
+                ],
+                HirType::Void,
+            );
+            program.layouts = vec![
+                layout("Key", 1, vec![field("map", map.clone())]),
+                layout("Other", 2, vec![field("payload", HirType::Erased)]),
+            ];
+            let placement = program.cycles();
+            assert_eq!(placement.cyclic, [true, false]);
+            assert!(placement.buffers(&map) && placement.array(&object(1)));
+            let plan = tables::plan_native_layouts(&program, &memory::Contents::of(&program));
+            assert!(!plan.is_empty());
+            plan.apply(&mut program);
+            let rewritten = &program.funcs[0].value(ValueId(1)).kind;
+            assert!(
+                matches!(rewritten, OpKind::Call { callee: Callee::External(name), .. }
+                if name == "nts_map_new_f64")
+            );
+            let emission = program.cycles();
+            assert_eq!(placement.cyclic, emission.cyclic);
+            assert_eq!(placement.buffers(&map), emission.buffers(&map));
+            assert_eq!(placement.array(&object(1)), emission.array(&object(1)));
+            assert_eq!(placement.array(&object(2)), emission.array(&object(2)));
+        }
     }
 
     #[test]

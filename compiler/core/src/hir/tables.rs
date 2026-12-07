@@ -29,12 +29,12 @@
 //! erase themselves (`NtsTable.eraseKeys`) or decline the conversion, so they
 //! read a keyed call's [`operands`] without the kind.
 
-use super::{HirType, ManagedType, ValueId};
+use super::{HirType, ManagedType, ValueId, contents::CollectionSlot};
 
 mod layout;
 pub(super) use layout::{
-    ColumnAccess, ColumnUse, ENTRY_GET_F64, ENTRY_SET_F64, GET_F64, SET_F64, accepts_raw_column,
-    bulk_copy, column_access, column_use, select_native_layouts,
+    ColumnAccess, ColumnUse, ENTRY_GET_F64, ENTRY_SET_F64, GET_F64, NativeLayouts, RewrittenRead,
+    SET_F64, accepts_raw_column, column_access, column_use, plan_native_layouts,
 };
 
 /// A key that may be anything: each one's tag is read.
@@ -71,6 +71,88 @@ pub const KEYED: &[(&str, usize)] = &[
     (SET_F64, 3),
     ("nts_set_add", 2),
 ];
+
+/// Semantic slots a helper touches. The keyed ABI's hash-kind word is never
+/// a stored payload. Raw and tagged helper variants share these roles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SlotRole {
+    Allocate,
+    Copy,
+    Write {
+        key: usize,
+        value: Option<usize>,
+    },
+    Read {
+        slot: CollectionSlot,
+        optional: bool,
+    },
+    IntoArray(CollectionSlot),
+    Observe,
+}
+
+const SLOT_ROLES: &[(&str, SlotRole)] = &[
+    ("nts_map_clear", SlotRole::Observe),
+    ("nts_map_copy", SlotRole::Copy),
+    ("nts_map_delete", SlotRole::Observe),
+    ("nts_map_entry", SlotRole::Observe),
+    ("nts_map_has", SlotRole::Observe),
+    (
+        "nts_map_key_at",
+        SlotRole::Read {
+            slot: CollectionSlot::Key,
+            optional: false,
+        },
+    ),
+    (
+        "nts_map_keys_into",
+        SlotRole::IntoArray(CollectionSlot::Key),
+    ),
+    ("nts_map_next", SlotRole::Observe),
+    ("nts_map_size", SlotRole::Observe),
+    (
+        "nts_map_values_into",
+        SlotRole::IntoArray(CollectionSlot::Value),
+    ),
+    (
+        "nts_set_add",
+        SlotRole::Write {
+            key: 1,
+            value: None,
+        },
+    ),
+    ("nts_set_new", SlotRole::Allocate),
+    ("nts_table_new", SlotRole::Allocate),
+];
+
+pub(super) fn slot_role(helper: &str) -> Option<SlotRole> {
+    if let Some(column) = column_use(helper) {
+        return Some(match column.access {
+            ColumnAccess::Allocation => SlotRole::Allocate,
+            ColumnAccess::Read { optional } => SlotRole::Read {
+                slot: column.column,
+                optional,
+            },
+            ColumnAccess::Write { key_at, value_at } => SlotRole::Write {
+                key: key_at,
+                value: value_at,
+            },
+        });
+    }
+    if !helper.starts_with("nts_map_")
+        && !helper.starts_with("nts_set_")
+        && helper != "nts_table_new"
+    {
+        return None;
+    }
+    assert!(
+        !helper.ends_with("_f64"),
+        "raw collection helper {helper} has no declared slot role"
+    );
+    SLOT_ROLES
+        .binary_search_by_key(&helper, |&(name, _)| name)
+        .ok()
+        .map(|at| SLOT_ROLES[at].1)
+}
 
 /// The kind a key type is hashed and compared by.
 ///
@@ -140,5 +222,13 @@ mod tests {
         let args = [ValueId(0), ValueId(1), ValueId(2)];
         assert_eq!(operands("nts_map_get", &args), &args[..2]);
         assert_eq!(operands("nts_map_clear", &args), &args[..]);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "raw collection helper nts_map_unregistered_f64 has no declared slot role"
+    )]
+    fn raw_helpers_must_declare_their_slot_role() {
+        let _ = slot_role("nts_map_unregistered_f64");
     }
 }

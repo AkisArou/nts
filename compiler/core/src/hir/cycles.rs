@@ -46,6 +46,7 @@
 use super::{
     Callee, Cycles, Field, Func, HirType, ManagedType, Op, OpKind, Program, is_closure_type,
     native, reachable, runtime, strongly_connected,
+    tables::{self, SlotRole},
 };
 use nts_semantic_schema::{PropertyKey, TypeId};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -92,6 +93,7 @@ impl<'a> ErasedSources<'a> {
                 args,
                 ..
             } => {
+                let table_role = tables::slot_role(name);
                 match (name.as_str(), args.as_slice()) {
                     // These array reads can pack a typed slot into a tag.
                     ("nts_array_element" | "nts_array_at_element", [container, ..])
@@ -132,13 +134,13 @@ impl<'a> ErasedSources<'a> {
                         | "nts_array_at_value"
                         | "nts_array_pop_value"
                         | "nts_array_shift_value"
-                        | "nts_map_get"
-                        | "nts_map_entry_get"
-                        | "nts_map_key_at"
-                        | "nts_map_value_at"
                         | "nts_winrt_unbox",
                         _,
                     ) => {}
+                    // Both physical ABIs read existing slots. An f64 value
+                    // has no reference, and the key's tag is still the tag
+                    // supplied by the existing key writer.
+                    _ if matches!(table_role, Some(SlotRole::Read { .. })) => {}
                     // Empty containers introduce no references. Copies and
                     // mutations carry tags already in a container or operand.
                     (
@@ -148,17 +150,16 @@ impl<'a> ErasedSources<'a> {
                         | "nts_array_concat_value"
                         | "nts_array_slice_value"
                         | "nts_array_writable"
-                        | "nts_map_new"
-                        | "nts_map_copy"
-                        | "nts_map_set"
                         | "nts_map_extend"
-                        | "nts_set_new"
-                        | "nts_set_add"
-                        | "nts_table_new"
                         | "nts_promise_new"
                         | "nts_promise_reference",
                         _,
                     ) if op.ty != HirType::Erased => {}
+                    _ if op.ty != HirType::Erased
+                        && matches!(
+                            table_role,
+                            Some(SlotRole::Allocate | SlotRole::Copy | SlotRole::Write { .. })
+                        ) => {}
                     _ => {
                         self.opaque |= has_erased_payload(&op.ty);
                         if runtime::raising(name).is_none() {
