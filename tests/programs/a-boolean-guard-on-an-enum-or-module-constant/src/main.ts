@@ -1,4 +1,5 @@
 import * as config from "./config.ts";
+import * as live from "./live.ts";
 
 const enum Inline {
   Off = 0,
@@ -20,4 +21,11 @@ export function regularEnum(n: number): number {
 
 export function importedConst(n: number): number {
   return config.disabled ? /dead/.test("dead") ? 1 : 0 : n + 3;
+}
+
+export function importedLet(n: number): number {
+  live.setDisabled(false);
+  if (live.disabled) return 2;
+  live.setDisabled(n > 0);
+  return live.disabled ? 1 : 0;
 }
