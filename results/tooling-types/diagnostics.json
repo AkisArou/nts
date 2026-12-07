@@ -6,7 +6,7 @@
         "compiler/codegen/jvm/generate-members.ts"
       ],
       "counts": {},
-      "source": "sha256:93e11ccfcf8609eb38dbc466929066b0dc765215c71b1e49f1996ee37ccb2e81"
+      "source": "sha256:e4138d85a30b43def5af0ba01e62323425462f2b43f639a88173632364d4ae97"
     },
     "runtime/node/tsconfig.bindings.json": {
       "modules": [
@@ -137,7 +137,7 @@
       "counts": {
         "runtime/web-platform/test/wpt/harness.ts": 38
       },
-      "source": "sha256:aa6c132d000da7a2623ca04e13edd0b41ab8f8a8ffa664de66e363df54b71fcc"
+      "source": "sha256:790719df2fbec3173a60d9cff084103d59f257759b4586491ff926b89689a629"
     },
     "tooling/conformance/ecmascript/icu-compiled/tsconfig.c.json": {
       "modules": [
@@ -327,6 +327,7 @@
         "tooling/census/run262.ts",
         "tooling/census/sampling-cli.test.ts",
         "tooling/census/semantic-codes.ts",
+        "tooling/census/step262.ts",
         "tooling/census/suites/typescript-oracle.ts",
         "tooling/census/suites/typescript.ts",
         "tooling/census/test262-census.test.ts",
@@ -559,6 +560,7 @@
         "tooling/conformance/skip-audit.mjs",
         "tooling/conformance/stale-exclusions.mjs",
         "tooling/conformance/surface-load.mjs",
+        "tooling/conformance/terminal-verdict.ts",
         "tooling/conformance/tmpdir.mjs",
         "tooling/conformance/types-check.mjs",
         "tooling/conformance/web-platform-reach.mjs",
@@ -1357,10 +1359,10 @@
         "tooling/bootstrap/node.test.ts": 6,
         "tooling/bootstrap/node.ts": 2,
         "tooling/census/attempt262-worker.ts": 5,
-        "tooling/census/attempt262.ts": 90,
+        "tooling/census/attempt262.ts": 67,
         "tooling/census/audit.test.ts": 3,
         "tooling/census/audit.ts": 14,
-        "tooling/census/conformance262.ts": 145,
+        "tooling/census/conformance262.ts": 110,
         "tooling/census/definitions.ts": 15,
         "tooling/census/erased-calls.ts": 61,
         "tooling/census/fixtures/resident-worker.ts": 15,
@@ -1377,7 +1379,7 @@
         "tooling/census/project.ts": 55,
         "tooling/census/rerun.ts": 37,
         "tooling/census/rows.ts": 42,
-        "tooling/census/run262.ts": 11,
+        "tooling/census/run262.ts": 7,
         "tooling/census/semantic-codes.ts": 34,
         "tooling/census/suites/typescript.ts": 1,
         "tooling/census/test262.ts": 24,
@@ -1438,7 +1440,7 @@
         "tooling/conformance/node-transcription.test.mjs": 5,
         "tooling/conformance/node-work-list.test.ts": 11,
         "tooling/conformance/node-work-list.ts": 7,
-        "tooling/conformance/outcomes-check.ts": 59,
+        "tooling/conformance/outcomes-check.ts": 58,
         "tooling/conformance/outcomes-harness.ts": 3,
         "tooling/conformance/outcomes-verdict.test.ts": 5,
         "tooling/conformance/outcomes-verdict.ts": 5,
@@ -1526,7 +1528,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:530f677dfd7fd1b75d0bd631ddff816d1b0d9832aa83f3ceeb389e644c60882a"
+      "source": "sha256:0f3a7a9102334669d5503cfbf615fe0d9b535c187ceb59abedaf5f5447077a6d"
     }
   }
 }
