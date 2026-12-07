@@ -2864,6 +2864,7 @@ fn prepare_for_listing(
     )
 }
 
+#[derive(Clone, Copy)]
 enum ListingObservation {
     None,
     Memory,

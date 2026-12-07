@@ -30,7 +30,7 @@ fn ordinary_hello_listing_keeps_its_output() {
 
     let listing = run_command("hir", project, &["--prepared", "--rc", "--backend", "c"]);
     assert!(listing.status.success());
-    assert!(listing.stderr.is_empty());
+    assert_eq!(listing.stderr, b"");
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join(project)

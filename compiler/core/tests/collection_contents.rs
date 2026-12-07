@@ -148,7 +148,7 @@ fn a_global_record_read_needs_only_an_explicit_census() {
             if name == "nts_map_get"
             && matches!(lookup.value(args[0]).kind, OpKind::GlobalGet(_)))
     }));
-    assert!(ordinary.memory_solves.is_empty());
+    assert_eq!(ordinary.memory_solves.len(), 0);
 
     let observed = hir::RawProgram::lower(&snapshot, options.entry_files, options.foreign)
         .into_unverified_with_contents(&hir::PreparationOptions::from(&options));
