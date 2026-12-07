@@ -6,7 +6,7 @@ import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { NATIVE_COUNT_PROTOCOL, PLATFORM_PROGRAMS, PLATFORMS_UNRUN_OK, unrunPlatforms, type UnrunPolicy } from "../gate/verdict-policy.ts";
 import { textOnlyDiskFull } from "../differential/command-entry/instrument.ts";
@@ -42,11 +42,13 @@ import { newJob, readOutcome, writeOutcome, type Job, type Outcome, type Units, 
 import { Git } from "./git.ts";
 import { layout as defaultLayout } from "./layout.ts";
 import { NATIVE_COUNTS } from "./counts.ts";
-import { probeInstruments } from "./culprit.ts";
+import { blockerFailures, probeInstruments, type Probe } from "./culprit.ts";
 
 const COUNT_PROBE_ENTRY = relative(fileURLToPath(new URL("../..", import.meta.url)),
   fileURLToPath(new URL("../bench/native-counts.ts", import.meta.url)));
 export const MIXED_PROBE_CANDIDATE = "candidate";
+const MIXED_PROBE_COMBINED = "combined";
+const BLOCKERS_RAW_LOG = "blockers-fixtures.log";
 
 /**
  * The ledger a measured candidate's own code reserves in, an owned value
@@ -124,6 +126,24 @@ const PLATFORM_STEPS = new Set(Object.values(PLATFORM_PROGRAMS).map(programs => 
 type RunText = (path: string) => string | null;
 const runText: RunText = path => existsSync(path) ? readFileSync(path, "utf8") : null;
 const logOf = (run: string, step: string, read: RunText) => { try { return read(join(run, `${step}.log`)) ?? ""; } catch { return ""; } };
+
+export function readBlockerFailures(run: string | undefined): ReturnType<typeof blockerFailures> {
+  if (!run) return undefined;
+  try {
+    const log = runText(join(run, BLOCKERS_RAW_LOG)) ?? (basename(run) === MIXED_PROBE_COMBINED
+      ? runText(join(dirname(run), MIXED_PROBE_CANDIDATE, BLOCKERS_RAW_LOG)) : null);
+    return log === null ? undefined : blockerFailures(log);
+  } catch { return undefined; }
+}
+
+export function withBlockerSubjects(probe: Probe, run = probe.run): Probe {
+  if (probe.verdict !== "red" && probe.verdict !== "green") return probe;
+  if (probe.failures?.blockers !== undefined && probe.unmeasuredSubjects?.blockers !== undefined) return probe;
+  const blockers = readBlockerFailures(run);
+  if (!blockers) return { ...probe, unmeasured: [...new Set([...probe.unmeasured ?? [], "blockers"])] };
+  return { ...probe, failures: { ...probe.failures, blockers: blockers.failed },
+    unmeasuredSubjects: { ...probe.unmeasuredSubjects, blockers: blockers.unmeasured } };
+}
 
 /** Complete census verdict detail only; an exit status or truncated list proves no identity. */
 export function censusFailureIdentity(text: string): string[] | undefined {
@@ -388,11 +408,12 @@ function combineProbe(candidate: Measurement, counts: Measurement, requested: re
   const sources = [candidate, counts].map(measurement => ({ measurement, summary: summaryOf(measurement.run) }));
   const rows = new Map(sources.flatMap(({ measurement, summary }) =>
     (summary.steps ?? []).map(row => [row.name, { ...row, origin: row.origin ?? { run: measurement.run } }] as const)));
-  const run = join(counts.run, "combined");
+  const run = join(counts.run, MIXED_PROBE_COMBINED);
   mkdirSync(run, { recursive: true });
   for (const { measurement } of sources) {
     for (const file of [...Object.keys(measurement.steps).map(step => `${step}.log`),
-      ...(measurement.steps.tooling ? [TOOLING_RAW_LOG] : []), ...(measurement === counts ? [NATIVE_COUNTS] : [])]) {
+      ...(measurement.steps.tooling ? [TOOLING_RAW_LOG] : []), ...(measurement.steps.blockers ? [BLOCKERS_RAW_LOG] : []),
+      ...(measurement === counts ? [NATIVE_COUNTS] : [])]) {
       const path = join(measurement.run, file);
       if (existsSync(path)) symlinkSync(relative(run, path), join(run, file));
     }

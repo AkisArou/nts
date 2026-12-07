@@ -21,9 +21,44 @@ import {fileInput, fixtureInput} from "../gate/reader-inputs/main.ts";
 import {fixtureEnvironment} from "../gate/test-environment.ts";
 import {testScratch} from "../gate/test-scratch.ts";
 import {spawnTest} from "../gate/test-wait.ts";
-import { aim, aimedAt, rejudge, bisect, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, probeInstruments, reachesAny, search as searchAtMain, takenOut, type CountProbeIdentity, type Main, type Measure, type Probe, type SearchInput } from "./culprit.ts";
+import { aim, aimedAt, blockerFailures, rejudge, bisect, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, probeInstruments, reachesAny, search as searchAtMain, takenOut, type CountProbeIdentity, type Main, type Measure, type Probe, type SearchInput } from "./culprit.ts";
 import { assertFramedSearch, elevenTwentySix, interopLog, twoInteropFailures, GOOD, STEPS, undeclaredReader, type History } from "./culprit-history-fixture.ts";
 import {Git} from "./git.ts";
+
+test("blockers identify the failing fixtures only when the detailed log accounts for every unexpected outcome", () => {
+  const rows = "  REGRESSED   guard-b: emits a wrapper\n  CHANGED     refusal-a: refuses differently\n" +
+    "  FIXED       refusal-c: no longer refuses\n  FIXED       refusal-d: no longer refuses\n  DID NOT LINK    addon-e: emitted C does not link\n";
+  assert.deepEqual(blockerFailures(rows + "  6 fixture(s), 1 as expected, 5 needing a person\n"),
+    { failed: ["guard-b", "refusal-a"], unmeasured: ["addon-e"] });
+  assert.equal(blockerFailures(rows + "  6 fixture(s), 0 as expected, 6 needing a person\n"), undefined);
+  assert.equal(blockerFailures(rows), undefined);
+});
+
+for (const parent of ["passes", "covered fixture unmeasured", "active fixture unmeasured"] as const) test(`a blockers boundary scopes history and fresh parent proof (${parent})`, () => {
+  const [covered, active] = ["export-alias-identity", "a-namespace-ambient-ordinary-keys-require-matching-suppliers"];
+  const candidates = ["C", "P", "E", "B", "D"], steps = ["blockers"];
+  const targets = { blockers: [covered, active] };
+  const failedHere: Record<string, string[]> = { C: [covered], E: [covered, active], B: [active], D: [covered, active] };
+  const unmeasured = parent === "passes" ? [] : [parent === "covered fixture unmeasured" ? covered : active];
+  const requests: Parameters<Measure>[] = [];
+  const result = search({ good: "G", candidates, steps, failures: targets, targets, pending: [], reverted: new Map(),
+    greenBoundaries: [{ commit: "B", run: "green-at-B", coverage: { blockers: [covered] } }] }, (base, reverts, requested, fresh) => {
+    requests.push([base, reverts, requested, fresh]);
+    const failures = failedHere[base] ?? [];
+    const unrun = base === "P" ? unmeasured : [];
+    const failed = failures.length || unrun.length ? requested : [];
+    return { base, reverts, steps: requested, run: `probe-${base}`, verdict: failed.length ? "red" : "green", failed,
+      failures: { blockers: failures }, unmeasuredSubjects: { blockers: unrun } };
+  }, { commit: () => "D", reaches: () => true });
+  if (parent === "active fixture unmeasured") {
+    assert.equal(result.kind, "ambiguous");
+    return;
+  }
+  assert.equal(result.kind, "culprit");
+  assert.equal(result.commit, "E");
+  assert.deepEqual(result.failures, { blockers: [active] });
+  assert.ok(requests.some(([base, , , fresh]) => base === "P" && fresh), "the parent was proved afresh");
+});
 
 test("a culprit's native counts use the controller instrument while tooling tests the candidate", () => {
   const steps = ["tooling", "native-counts", "llvm"];

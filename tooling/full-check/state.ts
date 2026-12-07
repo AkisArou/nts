@@ -12,7 +12,7 @@ import {createHash} from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Job } from "./background.ts";
-import type { Probe, ProbeVerdict, Reach } from "./culprit.ts";
+import type { GreenBoundary, Probe, ProbeVerdict, Reach } from "./culprit.ts";
 import type { MeasurementJob } from "./measure.ts";
 import type { LandingAnswer } from "./queue.ts";
 import type { HoldExpectation } from "../landing/queue.ts";
@@ -266,6 +266,7 @@ export type State = {
   version: typeof STATE_VERSION;
   core: PartState & {
     confirmation?: CoreConfirmation;
+    green_boundaries?: GreenBoundary[];
     /** A full core already answered the confirmation at this pin, whatever its verdict. */
     confirmation_attempted?: string;
   };

@@ -1052,11 +1052,23 @@ What follows from a run:
   clean lines. Historical observations retain their original run provenance
   and are keyed by base commit, sorted revert composition and step. Ordinary
   probes can reuse those observations in a later cycle. Fresh confirmations
-  still execute. A red search ends at its pinned tip. The next core cycle
-  takes up later landings, including any fix forward.
-  A revert that conflicts while the pin is current leaves the culprit standing
-  for a fix forward. A conflict at an older pin holds the search and leaves
-  the newer tip for the next cycle to measure.
+  still execute. The historical proof stays valid when main advances. For a
+  core culprit still on main, the controller checks what landed after the
+  pin. If any landing reaches the proved failures, it probes those steps
+  once at the captured newer tip, narrowing tooling to the named test files.
+  A green probe for those failures records a fix forward and keeps its run
+  as a green boundary for the measured subjects in later searches. The
+  boundary remains until a full green core reaches it. A red or
+  inconclusive probe leaves the historical proof in force. Further landings
+  during that probe do not start a new probe or a new bisection. The controller
+  composes the inverse at current main and records that base alongside the
+  original run evidence. The landing publication lock keeps main current
+  through the durable write of a conflict decision. If main has moved by
+  publication, the controller retries applicability on the new base. A
+  published conflict leaves the culprit standing for a fix forward. The next
+  full core owns the new tip's verdict, and any ensuing search takes out
+  pending reverts before attributing the remaining red. A wide search still
+  acts at its pin and leaves a moved tip for the next cycle.
   The full check reverts a still-red culprit (the
   revert passes the landing check like any change), and re-landing it with a
   fix is a task again: the issue the commit names is reopened, with a comment
@@ -3351,11 +3363,14 @@ death; an absent timestamp remains explicit after forced termination.
   target
   ([log](records/notebooks/decisions-log.md#the-inner-loop-tests-the-landings-reach-selection-12-06)).
 
-- **A revert requires proof on current main.** The search proves the steps
-  that are still red at its pinned main and defers the revert if main
-  advances. A green probe records the fix at the measured pin and ends
-  the search. The deciding commit and run stay with the result
-  ([log](records/notebooks/decisions-log.md#green-culprit-probes-end-the-search-at-the-pin-12-03)).
+- **A proved core culprit survives an advance of main.** Red at the culprit
+  and green at its parent stay valid at those commits. If later landings reach
+  the proved failures, one targeted probe can establish a fix forward and
+  give later searches a green boundary for the covered subjects. Otherwise
+  the controller acts on the historical proof, composing the inverse on current
+  main or publishing a conflict under the landing publication lock. A wide
+  search still acts at its pinned main
+  ([log](records/notebooks/decisions-log.md#a-proved-core-culprit-survives-an-advance-of-main-12-07)).
 
 - **A search aims at the red tip's subjects** (12-05). On a step whose
   identity rows are stable subjects, a probe counts as red only when it

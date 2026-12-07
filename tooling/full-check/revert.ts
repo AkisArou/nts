@@ -28,15 +28,17 @@ export type Finding = {
   /** Search-owned explanation of a deliberately unextended range. */
   note?: string;
   probes: string[];
-  /** A fresh as-is main observation, carried only across unrelated inputs. */
+  /** The as-is observation that established the historical search's pin. */
   main: MainProbe;
+  /** A later as-is probe of the failures proved at the culprit. */
+  checked?: { commit: string; run: string };
   /** The failures the proof found red, per step. */
   failures?: Record<string, string[]>;
 };
 
 const short = (sha: string) => sha.slice(0, 12);
 
-export function revertMessage(finding: Finding): string {
+export function revertMessage(finding: Finding, base = finding.main.through): string {
   const runs = finding.probes.length ? `\nProbes: ${finding.probes.join(", ")}.` : "";
   return [
     `Revert "${finding.subject}"`,
@@ -50,6 +52,8 @@ export function revertMessage(finding: Finding): string {
     ...(finding.note ? [finding.note] : []),
     `Newest main remained red at ${short(finding.main.commit)} (probe ${finding.main.run}),`,
     `valid through ${short(finding.main.through)} by the owed rules.`,
+    ...(finding.checked ? [`The culprit's failures repeated at ${short(finding.checked.commit)} (probe ${finding.checked.run}).`] : []),
+    ...(base !== finding.main.through ? [`Revert composed on main at ${short(base)}.`] : []),
     "",
     `Full-check-step: ${finding.steps.join(" ")}`,
     `Full-check-run: ${finding.run}`,
@@ -64,7 +68,7 @@ export function taskLine(finding: Finding, revert: string | null, why?: string):
 }
 
 /** What the full check says on the culprit's issue: the red steps, their logs, the search and the revert. */
-export function issueComment(finding: Finding, revert: string | null, why?: string): string {
+export function issueComment(finding: Finding, revert: string | null, why?: string, base = finding.main.through): string {
   const logs = finding.steps.map(step => `\`${join(finding.run, `${step}.log`)}\``).join(", ");
   const probes = finding.probes.length ? `, measured in ${finding.probes.map(run => `\`${run}\``).join(", ")}` : "";
   return [
@@ -74,9 +78,11 @@ export function issueComment(finding: Finding, revert: string | null, why?: stri
     `- The culprit search chose it among the ${finding.candidates} commit(s) since the last green ${finding.part} run at ${short(finding.good)}${probes}.`,
     ...(finding.note ? [`- ${finding.note}`] : []),
     `- Newest main was still red at ${short(finding.main.commit)} (probe \`${finding.main.run}\`), valid through ${short(finding.main.through)} by the owed rules.`,
+    ...(finding.checked ? [`- The culprit's failures repeated at ${short(finding.checked.commit)} (probe \`${finding.checked.run}\`).`] : []),
+    ...(base !== finding.main.through ? [`- Revert applicability was checked on main at ${short(base)}.`] : []),
     ...(revert ? [`- Its revert, ${short(revert)}, is queued first in the landing check.`] : [
       `- Its revert does not apply on main (${why ?? "no revert"}), so it is not reverted: fix it forward.`,
-      `- Until a commit naming this issue lands after ${short(finding.main.through)}, the full check awaits that fix on ${finding.steps.join(", ")}: it searches none of their failures around this commit, and tells this issue nothing more.`,
+      `- Until a commit naming this issue lands after ${short(base)}, the full check awaits that fix on ${finding.steps.join(", ")}: it searches none of their failures around this commit, and tells this issue nothing more.`,
     ]),
     "",
     revert ? "The task is open again: land it again with a fix." : "The task is open again: fix it forward.",
@@ -130,5 +136,5 @@ export type Reverted = { commit: string } | { conflict: string };
 
 /** The revert of the culprit on top of `main`, or why it cannot be made there. */
 export function makeRevert(git: Git, main: string, finding: Finding): Reverted {
-  return composeReverts(git, main, [finding.culprit], () => revertMessage(finding));
+  return composeReverts(git, main, [finding.culprit], () => revertMessage(finding, main));
 }

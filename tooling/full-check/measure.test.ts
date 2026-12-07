@@ -13,7 +13,8 @@ import { basename, dirname, join, resolve } from "node:path";
 import { test,type TestContext } from "node:test";
 import { toolingTimesReport } from "../gate/tooling-test-runner.ts";
 import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effects.ts";
-import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, interopFailureIdentity, interopUnmeasuredSubjects, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, type Gate, type MeasurementRequest } from "./measure.ts";
+import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, interopFailureIdentity, interopUnmeasuredSubjects, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, withBlockerSubjects, type Gate, type MeasurementRequest } from "./measure.ts";
+import { aimedAt, type Probe } from "./culprit.ts";
 import { MeasurementBound,measurementFailure,measuring,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runKey, runLedger, type MeasurementProgress } from "./measure-command.ts";
 import { admitLive,enterLine, readLine } from "../gate/live-admission.ts";
 import { keyPeak, recordJobPeak } from "../gate/job-admission.ts";
@@ -723,6 +724,40 @@ test("a mixed probe uses the controller gate for counts and the candidate gate f
     assert.equal(readFileSync(path, "utf8"), text);
   }
   for (const call of launches) assert.ok(existsSync(join(call.request!.run, "summary.json")));
+});
+
+test("a mixed blocker and native-count probe retains the candidate fixture evidence", t => {
+  const f = observedGate(t), sidecar = "blockers-fixtures.log";
+  const target = "a-namespace-ambient-ordinary-keys-require-matching-suppliers", skipped = "export-alias-identity";
+  const log = `  reproduces  ${target}\n  NO OUTPUT   ${skipped}: emit-c wrote no program.c\n  2 fixture(s), 1 as expected, 1 needing a person\n`;
+  const { commit } = f.add("99.1.0", { run: request => {
+    if (request.owned.NTS_GATE_STEPS !== "blockers") return 0;
+    writeFileSync(join(request.run, "blockers.log"), "blockers red\n");
+    writeFileSync(join(request.run, sidecar), log);
+    return 1;
+  } });
+  const controller = f.add("99.1.0").commit, steps = ["blockers", "native-counts"];
+  const result = f.gate.run(commit, steps, "core-probe", undefined,
+    { countController: controller, countBase: "/store/base", countSnapshot: "b".repeat(64) });
+  assert.deepEqual(result.steps, { blockers: "FAIL", "native-counts": "PASS" });
+  const targets = { blockers: [target] };
+  const probe: Probe = { base: commit, run: result.run, reverts: [], steps, verdict: "red", failed: ["blockers"] };
+  const linked = join(result.run, sidecar), original = join(dirname(result.run), "candidate", sidecar);
+  assert.equal(resolve(result.run, readlinkSync(linked)), original);
+  // The fixture filesystem exposes the link itself. Supply its followed bytes to the reader.
+  rmSync(linked);
+  writeFileSync(linked, readFileSync(original));
+  assert.equal(aimedAt(withBlockerSubjects(probe), targets).verdict, "green");
+
+  rmSync(linked);
+  const saved = readMeasuredRun(result.run, commit, steps, { status: 1, signal: null });
+  assert.equal(saved.verdict, "red");
+  assert.equal(aimedAt(withBlockerSubjects({ ...probe, run: saved.run }), targets).verdict, "green", "the older combined receipt retains its candidate child");
+  assert.equal(aimedAt(withBlockerSubjects(probe), { blockers: [skipped] }).verdict, "skip");
+
+  rmSync(dirname(original), { recursive: true });
+  assert.equal(aimedAt(withBlockerSubjects(probe), targets).verdict, "skip");
+  assert.equal(aimedAt(withBlockerSubjects({ ...probe, verdict: "green", failed: [] }), targets).verdict, "skip");
 });
 
 test("a mixed probe retains the candidate report hold beside its count rows", t => {

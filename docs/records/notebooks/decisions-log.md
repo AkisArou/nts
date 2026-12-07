@@ -6018,3 +6018,16 @@ bounded child while the hourly unit holds the controller tree lock shared.
 The inventory, its dependent sweep and its recount request admission at
 full-check rank. The unit's 30-minute activation bound covers both phases
 and the admission wait.
+
+## A proved core culprit survives an advance of main (12-07)
+
+For #1455, this supersedes the moving-main deferral in
+[Green culprit probes end the search at the pin (12-03)](#green-culprit-probes-end-the-search-at-the-pin-12-03)
+for proved core culprits. The same culprit and parent were measured five
+times while `verified` stalled. The red and green receipts belong to those
+commits. A single recheck of reached failures can record a fix forward.
+An inconclusive recheck leaves the historical proof in force, and the next
+full core owns the newer tip's verdict. A green recheck retains its run as
+a boundary for the measured subjects until a full green core reaches that
+commit. The controller composes the inverse on current main and publishes
+a conflict under the landing publication lock.

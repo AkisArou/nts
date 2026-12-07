@@ -41,6 +41,7 @@ export function controllerRunReferences(state: State, runs: string): Map<string,
   }
   for(const culprit of state.culprits)keep(culprit.run,'controller\'s standing culprit');
   for(const probe of state.probes)keep(probe.run,'controller\'s cached culprit probe');
+  for (const boundary of state.core.green_boundaries ?? []) keep(boundary.run, "controller's core fix-forward boundary");
   for(let search=state.searching;search;search=search.displaced){
     keep(search.run,'controller\'s active culprit search');
     for(const probe of Object.values(search.probes))keep(probe.run,'controller\'s active culprit probe');

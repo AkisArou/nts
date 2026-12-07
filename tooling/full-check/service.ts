@@ -30,11 +30,11 @@ import { look, newJob, readOutcome, start, startAgain, systemdUnits, writeOutcom
 import { admitController, CONTROLLER_FAILURES, countWithController, prepareMeasurementCode, readControllerSelection, runSupervisor, type ControllerSelection } from "./controller.ts";
 import { pruneNodeCompileCache, type NodeCacheRetention } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountResult, type Removable, type Stoppable } from "./count.ts";
-import { aim, rejudge, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, judgeInitialProbe, reachesAny, searchAsync, type CountInstrument, type CountProbeIdentity, type Probe, type Reach } from "./culprit.ts";
+import { aim, aimedAt, rejudge, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, judgeInitialProbe, reachesAny, searchAsync, type CountInstrument, type CountProbeIdentity, type Probe, type Reach } from "./culprit.ts";
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {owedReach} from '../landing/selection.ts';
 import { composeReverts, firstParents, Git, revertedBy, revertsIn } from "./git.ts";
-import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, measurementResult, measurementUnit, newMeasurement, pinnedGate, readFailureIdentities, readUnmeasuredSubjects, RUN_LIFECYCLE_FLOOR_S, SUBJECT_IDENTITY_STEPS,
+import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, measurementResult, measurementUnit, newMeasurement, pinnedGate, readBlockerFailures, readFailureIdentities, readUnmeasuredSubjects, RUN_LIFECYCLE_FLOOR_S, SUBJECT_IDENTITY_STEPS, withBlockerSubjects,
   TOOLING_RAW_LOG, type Gate, type Measurement, type MeasurementRequest } from "./measure.ts";
 import { measuring, readMeasurementProgress, type MeasurementProgress } from "./measure-command.ts";
 import { describeDiskWait } from "../gate/disk-capacity.ts";
@@ -546,6 +546,11 @@ async function finishPart(fx: Effects, state: State, part: Part, steps: readonly
     const listed = listedIn(m.run);
     record.listed = { pending: listed.pending.length, accepted: listed.accepted.length,...(listed.refresh.length?{refresh:listed.refresh.length}:{}) };
     state[part].last_green = record;
+    if (part === "core") {
+      const remaining = state.core.green_boundaries?.filter(boundary => !fx.git.isAncestor(boundary.commit, commit));
+      if (remaining?.length) state.core.green_boundaries = remaining;
+      else delete state.core.green_boundaries;
+    }
     fx.log(`${part} green at ${short(commit)}; logs ${m.run}`);
     await clearCulprits(fx, state, part, commit);
     if (part === "core") {
@@ -742,14 +747,21 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   }
   fixedForward(fx, state, red.commit);
   const failures = readFailureIdentities(red.run, red.failed);
+  const boundaries = part === "core" ? state.core.green_boundaries?.filter(boundary => fx.git.isAncestor(boundary.commit, red.commit)) : undefined;
+  const blockerSubjects = red.failed.includes("blockers") && boundaries?.some(boundary => boundary.coverage.blockers != null);
+  const knownBlockers = blockerSubjects ? readBlockerFailures(red.run) : undefined;
+  if (knownBlockers) failures.blockers = knownBlockers.failed;
+  const subjectSteps = blockerSubjects ? new Set([...SUBJECT_IDENTITY_STEPS, "blockers"]) : SUBJECT_IDENTITY_STEPS;
   await rejudgeStanding(fx, state, part, red.commit);
   // A culprit whose revert could not be made stands until it is fixed
   // forward: the steps it broke are awaited, not searched around it.
   const standing = state.culprits.filter(c => c.part === part && c.revert === null && !c.reservation && fx.git.isAncestor(c.commit, red.commit));
-  const aimed = aim(red.failed, failures, standing.map(c => ({ commit: c.commit, steps: c.steps, ...(c.failures ? { failures: c.failures } : {}) })), SUBJECT_IDENTITY_STEPS);
+  const failed = knownBlockers && !knownBlockers.failed.length ? red.failed.filter(step => step !== "blockers") : red.failed;
+  const aimed = aim(failed, failures, standing.map(c => ({ commit: c.commit, steps: c.steps, ...(c.failures ? { failures: c.failures } : {}) })), subjectSteps);
+  if (!failed.length) return { result: "held: blockers named no measured failure" };
   if (aimed.awaiting.length) fx.log(`awaiting the fix forward of ${aimed.awaiting.map(a => `${short(a.culprit)} on ${a.step}`).join(", ")}: not searched`);
   if (!aimed.steps.length) return { result: `awaiting the fix forward of ${[...new Set(aimed.awaiting.map(a => short(a.culprit)))].join(" ")}` };
-  const probes = probe(fx, state, part);
+  const probes = probe(fx, state, part, Boolean(aimed.targets.blockers));
   const search = state.searching;
   let start = main;
   let replay: ReturnType<typeof probes.initialReceipt>;
@@ -793,17 +805,44 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
     return chains;
   });
   const chains = toolingAt?.(start);
+  const greenBoundaries = boundaries?.map(boundary => {
+    const files = boundary.coverage.tooling;
+    if (!files || !chains) return boundary;
+    const { named } = toolingNamesOn(fx.git, chains, boundary.commit);
+    const tooling = [...named].flatMap(([file, there]) => files.includes(there) ? [file] : []);
+    return { ...boundary, coverage: { ...boundary.coverage, tooling } };
+  });
   const moved = [...new Set(chains?.flatMap(toolingNamesSince) ?? [])].sort();
   if (moved.length) fx.log(`tooling: the red files had other names since ${short(good)}: ${moved.join(" ")}`);
+  const reach = (base: string, commits: string[]): Reach[] => {
+    // One selection per range for this red run, its stand-down searches included.
+    const tip = commits.at(-1)!;
+    const key = JSON.stringify([base, tip, commits.length]);
+    const known = asked[key];
+    if (known) return known;
+    const started = fx.now().getTime();
+    let reached: Reach[];
+    try {
+      reached = fx.reachEach(base, tip, commits);
+      if (reached.length !== commits.length) throw Error("incomplete range selection");
+      fx.log(`reach of ${commits.length} commit(s) since ${short(base)}: ${reached.filter(one => one === null).length} unknown (${Math.round((fx.now().getTime() - started) / 1000)} s)`);
+    } catch (error) {
+      fx.log(`reach unknown, every commit is searched: ${String(error)}`);
+      reached = commits.map(() => null);
+    }
+    asked[key] = reached;
+    if (state.searching) writeState(fx.layout.state, state);
+    return reached;
+  };
   const result = await searchAsync({ good, candidates, steps: aimed.steps, failures, pending, reverted, ...(Object.keys(aimed.targets).length ? { targets: aimed.targets } : {}),
-    ...(moved.length ? { toolingNames: moved } : {}), start },
-    async (...args) => {
+    ...(moved.length ? { toolingNames: moved } : {}), start, ...(greenBoundaries ? { greenBoundaries } : {}) },
+    async (base, reverts, steps, fresh, toolingScope) => {
       if (replay) {
         const first = replay;
         replay = undefined;
         return first.consume();
       }
-      return probes.measure(...args, toolingAt);
+      return probes.measure(base, reverts, steps, fresh, toolingAt, toolingScope);
     }, {
     commit: () => {
       const main = fx.git.commit("refs/heads/main");
@@ -815,24 +854,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       const candidates = firstParents(fx.git, good, tip);
       return { candidates, reverted: revertsIn(fx.git, candidates) };
     },
-    reach: (good, commits) => {
-      // One selection per range for this red run, its stand-down searches included.
-      const key = JSON.stringify([good, commits.at(-1), commits.length]);
-      const known = asked[key];
-      if (known) return known;
-      const started = fx.now().getTime();
-      let reached: Reach[];
-      try {
-        reached = fx.reachEach(good, commits.at(-1)!, commits);
-        fx.log(`reach of ${commits.length} commit(s) since ${short(good)}: ${reached.filter(one => one === null).length} unknown (${Math.round((fx.now().getTime() - started) / 1000)} s)`);
-      } catch (error) {
-        fx.log(`reach unknown, every commit is searched: ${String(error)}`);
-        reached = commits.map(() => null);
-      }
-      asked[key] = reached;
-      if (state.searching) writeState(fx.layout.state, state);
-      return reached;
-    },
+    reach,
   });
   if ("note" in result && result.note) fx.log(`culprit search: ${result.note}`);
   const evidence = result.main;
@@ -921,6 +943,43 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       if (result.dropped) {
         reportSelectionMiss(fx, state, finding, red.run);
       }
+      const tip = fx.git.commit("refs/heads/main");
+      if (part === "core" && tip && tip !== evidence.through &&
+          !state.culprits.some(c => c.commit === finding.culprit) && culpritOnMain(fx.git, finding.culprit, tip) === "present") {
+        const check = search?.decision ?? tip;
+        const files = result.failed.includes("tooling") ? result.failures?.tooling ?? toolingFiles : undefined;
+        const atCheck = files && toolingChains(fx.git, good, red.commit, check, files);
+        const names = atCheck?.flatMap(chain => [chain.file, ...toolingNamesSince(chain)]);
+        const between = firstParents(fx.git, evidence.through, check);
+        const blockers = result.failed.includes("blockers") ? result.failures?.blockers ??
+          readBlockerFailures(result.probes.findLast(p => p.base === result.commit && p.failed.includes("blockers"))?.run)?.failed : undefined;
+        const changedFixture = blockers?.length && fx.git.output(["diff", "--name-only", "--no-renames", "-z", evidence.through, check,
+          "--", ...blockers.map(name => `tests/refusals/${name}/`)]).length > 0;
+        if (search?.decision || changedFixture || !fx.git.isAncestor(evidence.through, check) ||
+            between.length && reach(evidence.through, between).some(one => reachesAny(one, result.failed, names))) {
+          if (search && !search.decision) {
+            search.decision = check;
+            writeState(fx.layout.state, state);
+          }
+          const next = await probes.measure(check, [], result.failed, true, atCheck && (() => atCheck));
+          const targets = Object.fromEntries(Object.entries(result.failures ?? {}).filter(([step]) => SUBJECT_IDENTITY_STEPS.has(step)));
+          if (files?.length) targets.tooling = files;
+          if (blockers?.length) targets.blockers = blockers;
+          const judged = aimedAt(blockers?.length ? withBlockerSubjects(next) : next, targets);
+          if (next.run) runs.push(next.run);
+          if (judged.verdict === "green") {
+            if (next.run) {
+              const coverage: Record<string, string[] | null> = Object.fromEntries(result.failed.map(step => [step, targets[step] ?? null]));
+              if (atCheck) coverage.tooling = [...toolingNamesOn(fx.git, atCheck, check).named.values()];
+              (state.core.green_boundaries ??= []).push({ commit: check, run: next.run, coverage });
+            }
+            fixedForwardAt(result.failed, check, next.run);
+            return outcome("");
+          }
+          if (judged.verdict === "red") finding.checked = { commit: check, run: next.run };
+          else fx.log(`fix-forward check for ${short(result.commit)} at ${short(check)} was inconclusive (${judged.reason ?? judged.verdict}); using the historical proof`);
+        }
+      }
       const deferred = prepareRevert(fx, state, finding);
       if (deferred) {
         const result = `${deferred.kind}: ${deferred.reason}`;
@@ -952,32 +1011,42 @@ function reportSelectionMiss(fx: Effects, state: State, { culprit, part, steps }
   else task(fx, state, line);
 }
 
-/** Save the finding and exact revert while the proof's pin is still main. */
-function prepareRevert(fx: Effects, state: State, finding: Finding): { kind: "deferred" | "held"; reason: string } | undefined {
+/** Use the proof's pin for wide and the current application base for core. */
+function prepareRevert(fx: Effects, state: State, finding: Finding): { kind: "deferred" | "held" | "settled"; reason: string } | undefined {
   if (state.culprits.some(c => c.commit === finding.culprit)) {
     fx.log(`${short(finding.culprit)} was already found`);
     return undefined;
   }
-  const base = finding.main.through;
-  const tip = fx.git.commit("refs/heads/main");
-  if (!tip) return { kind: "held", reason: "current main is unavailable" };
-  // A moved pin ends this search. Only the next full core can start a search for the new tip.
-  if (tip !== base) return { kind: "deferred", reason: `main advanced from pinned ${short(base)} to ${short(tip)}. The next core checks main` };
-  const made = makeRevert(fx.git, base, finding);
-  const revert = "commit" in made ? made.commit : null, why = "conflict" in made ? made.conflict : undefined;
-  if (why !== undefined) {
-    const main = fx.git.commit("refs/heads/main");
-    if (!main) return { kind: "held", reason: `conflict at pinned ${short(base)} (${why}). Current main is unavailable` };
-    if (main !== base) return { kind: "deferred", reason: `conflict at pinned ${short(base)} (${why}). The next core checks ${short(main)}` };
+  const pin = finding.main.through;
+  for (;;) {
+    const base = fx.git.commit("refs/heads/main");
+    if (!base) return { kind: "held", reason: "current main is unavailable" };
+    if (finding.part === "wide" && base !== pin) {
+      return { kind: "deferred", reason: `main advanced from pinned ${short(pin)} to ${short(base)}. The next core checks main` };
+    }
+    if (finding.part === "core") {
+      const onMain = culpritOnMain(fx.git, finding.culprit, base);
+      if (onMain !== "present") return { kind: "settled", reason: `${short(finding.culprit)} is ${onMain === "reverted" ? "already reverted" : "absent"} on main ${short(base)}` };
+    }
+    const made = makeRevert(fx.git, base, finding);
+    const revert = "commit" in made ? made.commit : null, why = "conflict" in made ? made.conflict : undefined;
+    const culprit: Culprit = { commit: finding.culprit, part: finding.part, steps: finding.steps, run: finding.run,
+      found_at: fx.now().toISOString(), revert: null, ...(why === undefined ? {} : { reason: why, found_on: base }),
+      ...(finding.failures ? { failures: finding.failures } : {}) };
+    const notice = culpritNotice(fx, finding.culprit, issueComment(finding, revert, why, base), taskLine(finding, revert, why));
+    if (revert) {
+      reserveCulpritRevert(culprit, revert, notice);
+      state.culprits.push(culprit);
+      return undefined;
+    }
+    // Keep the state-then-queue lock order used when enqueuing a reservation.
+    const published = withStateLock(fx.layout.state, () => publishCulpritDecision(fx, culprit, base, () => {
+      state.culprits.push(culprit);
+      state.culpritAction = { culprit: finding.culprit, notice };
+      writeState(fx.layout.state, state);
+    }));
+    if (published) return undefined;
   }
-  const culprit: Culprit = { commit: finding.culprit, part: finding.part, steps: finding.steps, run: finding.run,
-    found_at: fx.now().toISOString(), revert: null, ...(why === undefined ? {} : { reason: why, found_on: base }),
-    ...(finding.failures ? { failures: finding.failures } : {}) };
-  state.culprits.push(culprit);
-  const notice = culpritNotice(fx, finding.culprit, issueComment(finding, revert, why), taskLine(finding, revert, why));
-  if (revert) reserveCulpritRevert(culprit, revert, notice);
-  else state.culpritAction = { culprit: finding.culprit, notice };
-  return undefined;
 }
 
 function culpritNotice(fx: Effects, culprit: string, comment: string, task: string): NonNullable<State["culpritAction"]>["notice"] {
@@ -1479,8 +1548,9 @@ function probeCountInputs(fx: Effects, candidate: string): { options: PinnedCoun
  * (toolingNamesOn); its failures are read back under the red run's names, and
  * its cached verdicts are keyed by the list that ran.
  */
-export function probe(fx: Effects, state: State, part: Part) {
+export function probe(fx: Effects, state: State, part: Part, blockerSubjects = false) {
   const occurrences = new Map<string, number>();
+  const subjects = (p: Probe, blockerRun = p.run) => blockerSubjects && p.steps.includes("blockers") ? withBlockerSubjects(p, blockerRun) : p;
   let instrument: { controller: string; inputs: CountInstrument; key: string } | undefined;
   function countRequest(commit: string): CountProbeRequest {
     const inputs = probeCountInputs(fx, commit);
@@ -1500,11 +1570,11 @@ export function probe(fx: Effects, state: State, part: Part) {
       identity: { instrument: instrument.inputs, snapshot, ...(approvals !== undefined ? { approvals } : {}) } } };
   }
 
-  const requestKey = (base: string, reverts: string[], steps: string[], fresh: boolean, count?: ProbeOwner["count"]) =>
-    JSON.stringify([base, reverts, steps, fresh, count?.key ?? null]);
-  function savedProbe(slot: string): Probe | undefined {
+  const requestKey = (base: string, reverts: string[], steps: string[], fresh: boolean, count?: ProbeOwner["count"], toolingScope?: readonly string[]) =>
+    JSON.stringify([base, reverts, steps, fresh, count?.key ?? null, ...(toolingScope ? [[...toolingScope].sort()] : [])]);
+  function savedProbe(slot: string, decision = false): Probe | undefined {
     const saved = state.searching?.probes[slot];
-    if (saved?.verdict !== "red" && saved?.verdict !== "green") return undefined;
+    if (saved?.verdict !== "red" && saved?.verdict !== "green") return decision ? saved : undefined;
     // A receipt saved before its step's identity reader existed names none:
     // read it from the saved run now, as a fresh measurement of that run
     // would. Tooling's names are mapped by the probe that ran it.
@@ -1514,9 +1584,9 @@ export function probe(fx: Effects, state: State, part: Part) {
     const read = unread.length ? readFailureIdentities(saved.run, unread) : {};
     const unrun = saved.unmeasuredSubjects ? {} : readUnmeasuredSubjects(saved.run, saved.steps.filter(step =>
       SUBJECT_IDENTITY_STEPS.has(step) && !saved.unmeasured?.includes(step)));
-    if (!Object.keys(read).length && !Object.keys(unrun).length) return saved;
-    return { ...saved, ...(Object.keys(read).length ? { failures: { ...saved.failures, ...read } } : {}),
-      ...(Object.keys(unrun).length ? { unmeasuredSubjects: unrun } : {}) };
+    if (!Object.keys(read).length && !Object.keys(unrun).length) return subjects(saved);
+    return subjects({ ...saved, ...(Object.keys(read).length ? { failures: { ...saved.failures, ...read } } : {}),
+      ...(Object.keys(unrun).length ? { unmeasuredSubjects: unrun } : {}) });
   }
   function initialReceipt(base: string, steps: string[]) {
     if (!state.searching || !Object.keys(state.searching.probes).length) return undefined;
@@ -1533,7 +1603,8 @@ export function probe(fx: Effects, state: State, part: Part) {
     } };
   }
 
-  const measure = async (base: string, reverts: string[], steps: string[], fresh: boolean, toolingAt?: (base: string) => readonly ToolingChain[]): Promise<Probe> => {
+  const measure = async (base: string, reverts: string[], steps: string[], fresh: boolean,
+    toolingAt?: (base: string) => readonly ToolingChain[], toolingScope?: readonly string[]): Promise<Probe> => {
     if(part==="wide")beforeWideMeasurement(fx,state);
     const result = (verdict: Probe["verdict"], run: string, failed: string[] = [], reason?: string): Probe =>
       ({ base, reverts, steps, verdict, failed, run, ...(reason ? { reason } : {}) });
@@ -1548,11 +1619,12 @@ export function probe(fx: Effects, state: State, part: Part) {
     const { count, options: countProbe } = request;
     // A fresh proof is reusable only at the same call in this interrupted
     // search. A later fresh measurement on the same line still runs again.
-    const key = requestKey(base, reverts, steps, fresh, count);
+    const key = requestKey(base, reverts, steps, fresh, count, toolingScope);
     const occurrence = (occurrences.get(key) ?? 0) + 1;
     occurrences.set(key, occurrence);
     const slot = `${key}:${occurrence}`;
-    const resumed = savedProbe(slot);
+    const search = state.searching;
+    const resumed = savedProbe(slot, search?.part === "core" && search.decision === base);
     if (resumed) return resumed;
     // The clean line: every culprit the search takes out, reverted on top.
     // One whose revert does not apply blocks it, and nothing is measured:
@@ -1561,8 +1633,8 @@ export function probe(fx: Effects, state: State, part: Part) {
     const composed = countLine ?? compose();
     if ("conflict" in composed) return { ...result("blocked", "", [], composed.conflict), blockedBy: composed.culprit };
     const commit = composed.commit;
-    const tooling = steps.includes("tooling") ? toolingAt?.(base) : undefined;
-    const on = tooling?.length ? toolingNamesOn(fx.git, tooling, commit, reverts) : undefined;
+    const tooling = steps.includes("tooling") ? toolingAt?.(base)?.filter(chain => !toolingScope || toolingScope.includes(chain.file)) : undefined;
+    const on = tooling ? toolingNamesOn(fx.git, tooling, commit, reverts) : undefined;
     if (on?.unmeasured.length) return result("skip", "", [], `tooling: ${on.unmeasured.join("; ")}`);
     const named = on?.named;
     const files = named ? [...new Set(named.values())].sort() : undefined;
@@ -1574,9 +1646,9 @@ export function probe(fx: Effects, state: State, part: Part) {
         const failed = steps.filter((_, k) => cached[k]!.verdict === "red");
         const unrun: Record<string, string[]> = Object.assign({}, ...cached.filter(p => p!.run && SUBJECT_IDENTITY_STEPS.has(p!.step))
           .map(p => readUnmeasuredSubjects(p!.run, [p!.step])));
-        return { base, reverts, steps, verdict: failed.length ? "red" : "green", failed, run: cached.find(p => p!.run)?.run ?? "",
+        return subjects({ base, reverts, steps, verdict: failed.length ? "red" : "green", failed, run: cached.find(p => p!.run)?.run ?? "",
           failures: probeFailures(owner, Object.assign({}, ...cached.filter(p => p!.run).map(p => readFailureIdentities(p!.run, [p!.step])))),
-          ...(Object.keys(unrun).length ? { unmeasuredSubjects: unrun } : {}) };
+          ...(Object.keys(unrun).length ? { unmeasuredSubjects: unrun } : {}) }, cached.find(p => p!.step === "blockers")?.run ?? "");
       }
     }
     let all: string[];
@@ -1601,7 +1673,7 @@ export function probe(fx: Effects, state: State, part: Part) {
       ...(reverts.length && present.includes("gate-inputs") ? { censusReverts: reverts } : {}) };
     const m = await measureGate(fx, state, owner, fx.now().toISOString(), { commit, steps: present, label: `${part}-probe`,
       lastGreen: state[part].last_green, options }, { probePart: part });
-    return finishProbe(fx, state, owner, present, options, m);
+    return subjects(finishProbe(fx, state, owner, present, options, m));
   };
   return { initialReceipt, measure };
 }
@@ -1677,14 +1749,15 @@ function finishProbe(fx: Effects, state: State, owner: ProbeOwner, present: read
   // no conclusive receipt and the next attempt checks priority afresh.
   if (search?.part === "wide") delete search.probeNext;
   const main = result.verdict === "held" && search && adopted ? fx.git.commit("refs/heads/main") : null;
-  if (result.verdict === "held" && search && (!main || main === (search.start ?? search.commit))) {
+  const decision = search?.part === "core" && search.decision === base;
+  if (result.verdict === "held" && search && !decision && (!main || main === (search.start ?? search.commit))) {
     const red = state[search.part].last_run;
     if (red?.commit !== search.commit || red.run !== search.run || red.verdict !== "red") throw Error("the held culprit probe has no matching red run");
     // The run's retention reference replaces the measurement reference in one save.
     recordCulpritSearch(fx, state, search, red, `held: ${result.reason}`, [result.run]);
   } else {
-    // On handoff to a newer main, retain the old hold with the other receipts
-    // and let findCulprit pin and measure the new tip.
+    // Keep an inconclusive recheck alongside the completed proof. For a held
+    // historical probe during a handoff, keep its receipt for the resumed search.
     if (search) {
       const previous = search.probes[slot];
       // Older version-3 readers retain runs by enumerating this map. The run
