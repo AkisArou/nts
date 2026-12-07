@@ -21,6 +21,48 @@ fn external(name: &str, args: &[u32]) -> OpKind {
     }
 }
 
+#[test]
+fn a_foreign_key_keeps_a_table_lookup_reentrant() {
+    use crate::hir::native::{Family, Handle, Pointee, Spelling};
+
+    let objc = HirType::NativePointer(Pointee::Opaque(Handle {
+        tag: "Key".into(),
+        ancestors: Vec::new(),
+        family: Family::Objc,
+        interface: false,
+        spelling: Spelling::Tag,
+    }));
+    for (key, kind, reenters) in [
+        (HirType::Managed(ManagedType::String), tables::STRING, false),
+        (objc, tables::OBJC, true),
+    ] {
+        let table = HirType::Managed(ManagedType::Map(
+            Box::new(key.clone()),
+            Box::new(HirType::NUMBER),
+        ));
+        let ops = [
+            (OpKind::Param(0), table.clone()),
+            (OpKind::Param(1), key.clone()),
+            (erase(1), HirType::Erased),
+            (OpKind::ConstInt(i128::from(kind)), tables::KIND_TYPE),
+            (external("nts_map_has", &[0, 2, 3]), HirType::Bool),
+        ];
+        let (kinds, types): (Vec<_>, Vec<_>) = ops.into_iter().unzip();
+        let mut lookup = function("lookup".into(), kinds);
+        lookup.params = vec![parameter("table", table), parameter("key", key)];
+        for (op, ty) in lookup.values.iter_mut().zip(types) {
+            op.ty = ty;
+        }
+        let program = Program {
+            funcs: vec![lookup],
+            ..Program::default()
+        };
+        let foreign_counts = own::holds_foreign_counts(&program);
+        let calls = CallGraph::of(&program, Purpose::MemoryReport, foreign_counts);
+        assert_eq!(calls.reenters, [reenters]);
+    }
+}
+
 fn erase(value: u32) -> OpKind {
     OpKind::Erase {
         value: ValueId(value),

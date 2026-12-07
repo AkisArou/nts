@@ -2267,8 +2267,9 @@ NTS_ALLOCATES NtsMap *nts_table_new(double kind);
 /* An open receiver's record-key membership: -1 when it is not a record,
  * otherwise 0 or 1 from the same lookup as `nts_map_has`. The caller has
  * already applied ToPropertyKey; key is a string or a symbol. No values are
- * read, so a table's value storage does not affect the answer. */
-NTS_READS_ONLY int32_t nts_table_membership(NtsValue receiver, NtsValue key);
+ * read, so a table's value storage does not affect the answer. A string key
+ * can acquire its hash and exact content facts during the lookup. */
+int32_t nts_table_membership(NtsValue receiver, NtsValue key);
 /* # The kind a keyed call names
  *
  * Every helper here that takes a key ends with `kind`, one of `NTS_KEY_*`: the
@@ -2282,20 +2283,20 @@ NTS_READS_ONLY int32_t nts_table_membership(NtsValue receiver, NtsValue key);
  * (`nts_map_fits`), widening the table on a write. A caller that cannot
  * promise anything passes `NTS_KEY_ERASED`.
  *
- * Not `NTS_READS_ONLY`, and the three below are not either.
+ * The tagged `get` and the cursor's tagged key and value reads call
+ * `nts_value_retain` on what they return, so a reference comes back *owned*.
+ * `pure` promises the call can be elided when its result is already available
+ * -- and eliding an ownership acquisition loses a count. Clang at `-O2` does
+ * exactly that across translation units: two identical owned reads become one
+ * retain, and releasing both credits ends one below where it started. That the
+ * table does not change is not the question; the count is a memory effect.
  *
- * Each of them calls `nts_value_retain` on what it returns, so a reference
- * comes back *owned*. `pure` promises the call can be elided when its result is
- * already available -- and eliding an ownership acquisition loses a count.
- * Clang at `-O2` does exactly that across translation units: two identical
- * owned reads become one retain, and releasing both credits ends one below
- * where it started. That the table does not change is not the question; the
- * count is a memory effect.
- *
- * `has` and `next` stay read-only, because they genuinely are. */
+ * A keyed read can settle the lookup string, recording its hash and exact
+ * content facts in the key header. An Objective-C table can also call its
+ * host's hash and equality methods. Iterating with `next` is read-only. */
 NtsValue nts_map_get(const NtsMap *map, NtsValue key, uint32_t kind);
 NtsOptionalF64 nts_map_get_f64(const NtsMap *map, NtsValue key, uint32_t kind);
-NTS_READS_ONLY bool nts_map_has(const NtsMap *map, NtsValue key, uint32_t kind);
+bool nts_map_has(const NtsMap *map, NtsValue key, uint32_t kind);
 /* Returns the collection, which is what `set` and `add` evaluate to. */
 NtsMap *nts_map_set(NtsMap *map, NtsValue key, NtsValue value, uint32_t kind);
 NtsMap *nts_map_set_f64(NtsMap *map, NtsValue key, double value, uint32_t kind);
@@ -2604,7 +2605,7 @@ NtsString *nts_str_concat_slice(const NtsString *a, const NtsString *s,
  * `nts_json_first_escape` is not `NTS_READS_ONLY`: the scan records what it
  * proved in `s`'s flags and proved prefix (`nts_str_proved`), so a fact read
  * after the call must not be folded with one before it. It stores nothing
- * else, which `hir::runtime::RECORDS_STRING_FACTS` says for the compiler. */
+ * else, which `hir::runtime::records_string_facts` says for the compiler. */
 NTS_ALLOCATES NtsString *nts_json_quote(const NtsString *s);
 double nts_json_first_escape(const NtsString *s, double from);
 NtsString *nts_str_append_json_quoted(NtsString *a, const NtsString *s);

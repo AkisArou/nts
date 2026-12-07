@@ -1,10 +1,11 @@
 //! A table key read and then written is looked up once.
 //!
 //! `counts[w] = (counts[w] || 0) + 1` is a `get` of `w` and a `set` of `w`, and
-//! each hashes the key and probes the table: on C and LLVM a string key's hash
-//! is a pass over every code unit, not cached, so the idiom read each word
-//! twice. Here a `set` that a `get` of the same table and key dominates, with
-//! nothing between them that can write anything, shares the `get`'s lookup:
+//! each hashes the key and probes the table. The native runtime can reuse a
+//! heap string's cached hash, and still probes on each call. Here a `set` that
+//! a `get` of the same table and key dominates, with
+//! nothing between them that can overwrite the table or either operand,
+//! shares the `get`'s lookup:
 //!
 //! ```text
 //! e = nts_map_entry(t, k)            -- hash and probe, once
@@ -25,8 +26,9 @@
 //! A generation says the table has not changed shape; it cannot say an entry
 //! came from this table, or for this key. So a pair is two operands that are
 //! one value -- the same value, an erase of one value, or a read of one global
-//! nothing writes in between -- and the window between the two operations
-//! writes nothing at all: no call, no store, no table operation, no suspension.
+//! nothing writes in between -- and no intervening operation can change
+//! the table or its operands. Caching a key's hash preserves those facts
+//! when no host key methods can run.
 //!
 //! In preparation, and only where the backend's tables answer an entry
 //! ([`super::PreparationOptions::table_entries`]): the C runtime's, behind
@@ -86,32 +88,28 @@ fn external(func: &Func, op: ValueId) -> Option<(&str, &[ValueId])> {
     }
 }
 
-/// Whether an operation between the two may write anything a lookup reads, or
-/// hand control to code that might. The removability fact
-/// ([`super::dce::has_effects`]), and the suspensions it calls effect-free only
-/// because none survives to the pass that asks.
-fn writes(func: &Func, op: ValueId) -> bool {
-    let value = &func.values[op.0 as usize];
-    super::dce::has_effects(value)
-        || matches!(
-            value.kind,
-            OpKind::Await { .. } | OpKind::Yield { .. } | OpKind::Suspend { .. }
-        )
-}
-
 /// Share lookups across `program` where its backend's tables answer an
 /// entry; one whose tables do not keeps its plain `get` and `set`.
 pub fn share(program: &mut Program, table_entries: bool) {
+    let foreign_counts = super::own::holds_foreign_counts(program);
+    share_with_foreign_counts(program, table_entries, foreign_counts);
+}
+
+pub(super) fn share_with_foreign_counts(
+    program: &mut Program,
+    table_entries: bool,
+    foreign_counts: bool,
+) {
     if !table_entries {
         return;
     }
     for func in &mut program.funcs {
-        share_entries(func);
+        share_entries(func, foreign_counts);
     }
 }
 
 /// Pair each `set` with the `get` that dominates it, returning how many.
-fn share_entries(func: &mut Func) -> usize {
+fn share_entries(func: &mut Func, foreign_counts: bool) -> usize {
     let (gets, sets) = accesses(func);
     if gets.is_empty() || sets.is_empty() {
         return 0;
@@ -122,6 +120,7 @@ fn share_entries(func: &mut Func) -> usize {
         func,
         idom: &idom,
         predecessors: predecessors(func),
+        foreign_counts,
     };
 
     // Each set's nearest `get` it can share: the latest of those that qualify,
@@ -249,9 +248,27 @@ struct Window<'a> {
     func: &'a Func,
     idom: &'a [Option<BlockId>],
     predecessors: Vec<Vec<BlockId>>,
+    foreign_counts: bool,
 }
 
 impl Window<'_> {
+    /// A barrier can write the table or its operands, or run code that does.
+    /// Cache writes have a separate contract from DCE's removability test.
+    fn writes(&self, op: ValueId) -> bool {
+        if let Some((name, _)) = external(self.func, op)
+            && super::runtime::memory_effect(name)
+                .is_some_and(|effect| effect.preserves_table_entry(self.foreign_counts))
+        {
+            return false;
+        }
+        let value = self.func.value(op);
+        super::dce::has_effects(value)
+            || matches!(
+                value.kind,
+                OpKind::Await { .. } | OpKind::Yield { .. } | OpKind::Suspend { .. }
+            )
+    }
+
     /// Whether `a` runs before `b` on every path to `b`.
     fn dominates(&self, a: At, b: At) -> bool {
         if a.block == b.block {
@@ -289,7 +306,7 @@ impl Window<'_> {
         let Some(between) = self.between(get.at, set.at) else {
             return false;
         };
-        if between.iter().any(|&op| writes(self.func, op)) {
+        if between.iter().any(|&op| self.writes(op)) {
             return false;
         }
         // A global read twice is one value only if nothing wrote it between the
@@ -331,7 +348,7 @@ impl Window<'_> {
         };
         !ops[position + 1..at.index]
             .iter()
-            .any(|&op| writes(self.func, op))
+            .any(|&op| self.writes(op))
     }
 
     /// Every operation that can run after `from` and before `to`, on a path

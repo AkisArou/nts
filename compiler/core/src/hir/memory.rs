@@ -251,6 +251,20 @@ impl<'p> Analysis<'p> {
 
     #[must_use]
     pub fn with_limits(program: &'p Program, provider: Memory, limits: Limits) -> Self {
+        Self::with_foreign_counts(
+            program,
+            provider,
+            limits,
+            super::own::holds_foreign_counts(program),
+        )
+    }
+
+    pub(super) fn with_foreign_counts(
+        program: &'p Program,
+        provider: Memory,
+        limits: Limits,
+        foreign_counts: bool,
+    ) -> Self {
         #[cfg(test)]
         ANALYSIS_RUNS.with(|runs| runs.set(runs.get() + 1));
         // The observable count for a whole process: ordinary builds must
@@ -260,7 +274,7 @@ impl<'p> Analysis<'p> {
         }
         Self {
             program,
-            report: build::analyze(program, provider, limits),
+            report: build::analyze(program, provider, limits, foreign_counts),
         }
     }
 

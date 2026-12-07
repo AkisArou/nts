@@ -48,7 +48,8 @@ impl<'p> DirectEffects<'p> {
             })
             .collect::<Vec<_>>();
         let exit = Exit::of(program);
-        let (skips_handoff, _, _) = propagate(program, &edges, &by_name, exit, Query::Handoff);
+        let (skips_handoff, _, _) =
+            propagate(program, &edges, &by_name, exit, Query::Handoff, true);
         Self {
             by_name,
             skips_handoff,
@@ -204,13 +205,14 @@ pub(super) fn escaping(
     by_name: &BTreeMap<&str, usize>,
     exit: Exit,
     report_presence: bool,
+    foreign_counts: bool,
 ) -> (Vec<bool>, Vec<bool>, usize) {
     let query = if report_presence {
         Query::MemoryReport
     } else {
         Query::Escape
     };
-    propagate(program, edges, by_name, exit, query)
+    propagate(program, edges, by_name, exit, query, foreign_counts)
 }
 
 /// Each column promotes once and visits a caller edge at most twice across
@@ -221,6 +223,7 @@ fn propagate(
     by_name: &BTreeMap<&str, usize>,
     exit: Exit,
     query: Query,
+    foreign_counts: bool,
 ) -> (Vec<bool>, Vec<bool>, usize) {
     let report_presence = matches!(query, Query::MemoryReport);
     let mut work = edges.len();
@@ -258,7 +261,8 @@ fn propagate(
                     ..
                 } => {
                     outcome != Outcome::Terminates && {
-                        let known = regions::helper(name, program.entry_unwind).is_some()
+                        let known = regions::helper(name, program.entry_unwind, foreign_counts)
+                            .is_some()
                             || (report_presence
                                 && regions::presence_access(name, args.len(), &op.ty).is_some());
                         !known || runtime::has_exceptional_outcome(name)
@@ -298,6 +302,7 @@ pub(super) struct Index {
     pub edges: Vec<Vec<usize>>,
     pub slots: BTreeMap<u32, usize>,
     pub erased_summary_seeds: BTreeSet<Node>,
+    pub foreign_counts: bool,
 }
 
 /// Both liveness fences and the event graph read this table of witnesses.
@@ -367,6 +372,7 @@ fn closed_raise_block(
     block: &Block,
     uses: &[usize],
     exit: Option<EntryUnwind>,
+    foreign_counts: bool,
     graph: &mut Graph,
 ) -> Option<bool> {
     let mut confined = BTreeMap::<ValueId, usize>::new();
@@ -392,7 +398,7 @@ fn closed_raise_block(
                 callee: Callee::External(name),
                 args,
                 frame: None,
-            } => match (regions::helper(name, exit), args.as_slice()) {
+            } => match (regions::helper(name, exit, foreign_counts), args.as_slice()) {
                 (Some(regions::Helper::Detaches { from: 0 }), [value]) if closed(*value) => true,
                 (Some(regions::Helper::Raises), [value]) if closed(*value) => false,
                 _ => return Some(false),
@@ -630,6 +636,7 @@ impl Index {
                         block,
                         uses.as_deref().expect("placed uses"),
                         program.entry_unwind,
+                        self.foreign_counts,
                         graph,
                     )?;
                 }

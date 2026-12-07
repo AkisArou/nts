@@ -1795,8 +1795,8 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
     Signature {
         name: "nts_map_has",
         returns: "zeroext i1",
-        params: &["ptr readonly", "ptr align 8 dead_on_return", "i32"],
-        attributes: &["nounwind", "willreturn", "memory(read, argmem: readwrite)"],
+        params: &["ptr", "ptr align 8 dead_on_return", "i32"],
+        attributes: &[],
     },
     Signature {
         name: "nts_map_key_at",
@@ -3120,7 +3120,7 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         name: "nts_table_membership",
         returns: "i32",
         params: &["ptr align 8 dead_on_return", "ptr align 8 dead_on_return"],
-        attributes: &["nounwind", "willreturn", "memory(read, argmem: readwrite)"],
+        attributes: &[],
     },
     Signature {
         name: "nts_table_new",

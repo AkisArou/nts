@@ -1612,7 +1612,7 @@ pub const SIGNATURES: &[Signature] = &[
         name: "nts_map_has",
         returns: "zeroext i1",
         params: &["ptr", "i32", "i64", "i32"],
-        attributes: &["nounwind", "willreturn", "memory(read)"],
+        attributes: &[],
     },
     Signature {
         name: "nts_map_key_at",
@@ -2890,7 +2890,7 @@ pub const SIGNATURES: &[Signature] = &[
         name: "nts_table_membership",
         returns: "i32",
         params: &["i32", "i64", "i32", "i64"],
-        attributes: &["nounwind", "willreturn", "memory(read)"],
+        attributes: &[],
     },
     Signature {
         name: "nts_table_new",

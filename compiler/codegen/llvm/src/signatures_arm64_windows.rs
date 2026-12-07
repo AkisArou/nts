@@ -1739,7 +1739,7 @@ pub const SIGNATURES_ARM64_WINDOWS: &[Signature] = &[
         name: "nts_map_has",
         returns: "i1",
         params: &["ptr", "[2 x i64]", "i32"],
-        attributes: &["nounwind", "willreturn", "memory(read)"],
+        attributes: &[],
     },
     Signature {
         name: "nts_map_key_at",
@@ -3041,7 +3041,7 @@ pub const SIGNATURES_ARM64_WINDOWS: &[Signature] = &[
         name: "nts_table_membership",
         returns: "i32",
         params: &["[2 x i64]", "[2 x i64]"],
-        attributes: &["nounwind", "willreturn", "memory(read)"],
+        attributes: &[],
     },
     Signature {
         name: "nts_table_new",

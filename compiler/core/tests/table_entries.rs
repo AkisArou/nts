@@ -11,8 +11,11 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+
 use camino::Utf8Path;
-use nts_core::hir::{self, Callee, Memory, OpKind, Options};
+use nts_core::hir::{self, Callee, HirType, Memory, Op, OpKind, Options, ValueId, native};
 use nts_frontend_ts::Frontend;
 
 const PROGRAM: &str = "a-table-key-updated-in-place";
@@ -24,10 +27,15 @@ fn prepared(provider: Memory) -> hir::Program {
         .join("tsconfig.json")
         .canonicalize_utf8()
         .unwrap_or_else(|_| panic!("tests/programs/{PROGRAM} is checked in"));
+    prepared_at(&tsconfig, provider)
+}
+
+fn prepared_at(tsconfig: &Utf8Path, provider: Memory) -> hir::Program {
     let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
         .with_checkers(std::num::NonZeroU16::MIN)
-        .snapshot(&tsconfig)
+        .snapshot(tsconfig)
         .expect("snapshot should succeed");
+    assert!(!snapshot.has_errors(), "{:?}", snapshot.diagnostics);
     let options = Options {
         provider,
         ..Options::new(
@@ -42,6 +50,87 @@ fn prepared(provider: Memory) -> hir::Program {
     hir::prepare_with(&snapshot, &options)
         .expect("prepared HIR verifies")
         .program
+}
+
+#[test]
+fn membership_shares_an_entry_when_it_cannot_call_the_host() {
+    let root = scratch::ScratchDir::in_target("table-membership-entry");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["update.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("update.ts"),
+        r"
+        export function stringKey(table: Map<string, number>, keys: Set<string>, key: string) {
+            const count = table.get(key) ?? 0;
+            if (keys.has(key)) table.set(key, count + 1);
+            else table.set(key, count + 2);
+        }
+        class Key { constructor(public value: number) {} }
+        export function objectKey(table: Map<Key, number>, keys: Map<Key, number>, key: Key) {
+            const count = table.get(key) ?? 0;
+            if (keys.has(key)) table.set(key, count + 1);
+            else table.set(key, count + 2);
+        }
+        ",
+    )
+    .unwrap();
+    let plain = prepared_at(&config, Memory::HostGc);
+    let mut foreign = plain.clone();
+    let update = foreign
+        .funcs
+        .iter_mut()
+        .find(|f| f.name == "stringKey")
+        .unwrap();
+    let handle = HirType::NativePointer(native::Pointee::Opaque(native::Handle {
+        tag: "Key".into(),
+        ancestors: Vec::new(),
+        family: native::Family::Objc,
+        interface: false,
+        spelling: native::Spelling::Tag,
+    }));
+    let parameter = u32::try_from(update.params.len()).unwrap();
+    let value = ValueId(u32::try_from(update.values.len()).unwrap());
+    update.params.push(hir::Param {
+        name: "host".into(),
+        ty: handle.clone(),
+        ..update.params[0].clone()
+    });
+    update.values.push(Op {
+        kind: OpKind::Param(parameter),
+        ty: handle,
+        origin: update.origin.clone(),
+    });
+    update.blocks[0].ops.insert(0, value);
+
+    let mut native = plain;
+    hir::entries::share(&mut native, true);
+    hir::entries::share(&mut foreign, true);
+    for (program, name, shared) in [
+        (&native, "stringKey", true),
+        (&foreign, "stringKey", false),
+        (&native, "objectKey", true),
+    ] {
+        assert_eq!(calls(program, name, "nts_map_has"), 1, "{name}");
+        assert_eq!(
+            calls(program, name, hir::entries::ENTRY),
+            usize::from(shared),
+            "{name}"
+        );
+        assert_eq!(
+            calls(program, name, hir::entries::ENTRY_SET),
+            2 * usize::from(shared),
+            "{name}"
+        );
+        assert_eq!(
+            calls(program, name, "nts_map_set"),
+            2 * usize::from(!shared),
+            "{name}"
+        );
+    }
 }
 
 /// How many calls to `helper` the function `name` makes.

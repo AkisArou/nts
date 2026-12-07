@@ -8630,6 +8630,7 @@ struct ProvidedMemory {
 fn provide(
     program: &mut Program,
     provider: Memory,
+    foreign_counts: bool,
 ) -> Result<ProvidedMemory, nts_diagnostics::Diagnostic> {
     match provider {
         Memory::ReferenceCounting => {
@@ -8647,14 +8648,16 @@ fn provide(
             {
                 reachable::prune(program, reachable::Roots::Entry(&entries));
             }
-            let mut summaries = own::summarize(program, &program.layouts);
+            let mut summaries =
+                own::summarize_with_foreign_counts(program, &program.layouts, foreign_counts);
             let slot_versions = contents::slots::versioning::materialize(program, &summaries);
             own::entries::record_slot_copies(&mut entry_decisions, &slot_versions.lineage);
             if !slot_versions.versions.is_empty() {
                 if let Some(reachable::OwnedRoots::Entry(entries)) = program.roots.clone() {
                     reachable::prune(program, reachable::Roots::Entry(&entries));
                 }
-                summaries = own::summarize(program, &program.layouts);
+                summaries =
+                    own::summarize_with_foreign_counts(program, &program.layouts, foreign_counts);
             }
             let old_lengths: Vec<_> = program.funcs.iter().map(|func| func.values.len()).collect();
             let mut counted = rc::insert_summarized(program, &summaries)?;
@@ -8946,11 +8949,16 @@ fn prepare_lowered(
         .map(bounds::answer_erased_reads)
         .sum();
 
+    // Entry sharing, memory, regions and reference counting use the same
+    // foreign-handle capability. The remaining transformations cannot
+    // introduce a handle type absent from this program.
+    let foreign_counts = own::holds_foreign_counts(&program);
+
     // A table key read and then written looks the key up once, where the
     // backend's tables answer an entry (`entries::share`). After simplification,
     // which leaves the reads and writes the program keeps; before escape and
     // counting, which have to see the calls that replace them.
-    entries::share(&mut program, options.table_entries());
+    entries::share_with_foreign_counts(&mut program, options.table_entries(), foreign_counts);
 
     // Decide each native table's column layouts from its closed writer set.
     // The raw producers have to be visible to optional erasure and ownership.
@@ -8971,12 +8979,25 @@ fn prepare_lowered(
     // A string a call builds only for its caller to append is built in the
     // caller's string instead, under counting (`destinations`). Before escape
     // and counting, which have to see the variants and the calls sent to them.
-    destinations::pass(&mut program, options.provider, options.roots);
+    destinations::pass(
+        &mut program,
+        options.provider,
+        options.roots,
+        foreign_counts,
+    );
 
     // Stage 2 has diagnostic readers only. Pay for it on explicit demand,
     // detaching the report before legacy placement mutates this revision.
     let mut memory = (observation != MemoryObservation::Off && options.provider != Memory::HostGc)
-        .then(|| memory::Analysis::of(&program, options.provider).into_report());
+        .then(|| {
+            memory::Analysis::with_foreign_counts(
+                &program,
+                options.provider,
+                memory::Limits::default(),
+                foreign_counts,
+            )
+            .into_report()
+        });
 
     // Escape analysis before reference counting, because an object that stays
     // in the frame should not be counted at all -- and after dead-code
@@ -8994,11 +9015,12 @@ fn prepare_lowered(
     // uncounted clones by.
     let mut region_lineage = rustc_hash::FxHashMap::default();
     let mut regions = if options.provider == Memory::ReferenceCounting {
-        let report = regions::rewrite_observing(&mut program, |original, variant| {
-            if memory.is_some() {
-                region_lineage.insert(variant.to_owned(), original.to_owned());
-            }
-        });
+        let report =
+            regions::rewrite_observing(&mut program, foreign_counts, |original, variant| {
+                if memory.is_some() {
+                    region_lineage.insert(variant.to_owned(), original.to_owned());
+                }
+            });
         // A function every call of which a region now serves is called only as
         // its clone, and a function nothing calls is a C `static` its compiler
         // warns about: `-Werror` refused json-parse's `ascendingByIndex`.
@@ -9018,7 +9040,7 @@ fn prepare_lowered(
         counting,
         contents,
         entry_decisions,
-    } = provide(&mut program, options.provider).unwrap_or_else(|failure| {
+    } = provide(&mut program, options.provider, foreign_counts).unwrap_or_else(|failure| {
         rejected.push(failure);
         ProvidedMemory::default()
     });
@@ -9098,7 +9120,8 @@ fn prepare_lowered(
     // Report against final value/function identities. This inventory only
     // records Unknown facts; it changes no operation or allocation decision.
     if options.provider == Memory::ReferenceCounting {
-        regions.placement = regions::placement::inventory(&program);
+        regions.placement =
+            regions::placement::inventory_with_foreign_counts(&program, foreign_counts);
     }
 
     Prepared {

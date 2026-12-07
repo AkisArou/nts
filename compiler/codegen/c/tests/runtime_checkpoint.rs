@@ -988,7 +988,7 @@ fn an_append_writes_in_place_only_into_a_grown_string_nobody_else_holds() {
 
 #[test]
 fn an_open_records_membership_has_three_distinct_results() {
-    let report = run_suite("table_membership", &[]);
+    let report = run_suite("table_membership", &["-O2"]);
     assert!(
         report.contains("all record membership checks passed"),
         "{report}"

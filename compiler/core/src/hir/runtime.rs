@@ -3580,7 +3580,6 @@ pub const READS_ONLY: &[&str] = &[
     "nts_promise_is_rejected",
     "nts_promise_pair",
     "nts_promise_state",
-    "nts_table_membership",
     "nts_thrown_class",
     "nts_to_index",
     "nts_value_is_view",
@@ -3591,7 +3590,6 @@ pub const READS_ONLY: &[&str] = &[
     "nts_view_bytes",
     "nts_view_get",
     "nts_view_length",
-    "nts_map_has",
     "nts_map_next",
     "nts_map_value_at_f64",
     "nts_str_char_code_at_fn",
@@ -3629,38 +3627,18 @@ pub fn reads_only(name: &str) -> bool {
 /// result, which is counting to do, so a function calling one is not inert.
 /// `nts_array_at_ref` was on `READS_ONLY` until 2026-10-14, and that second half
 /// is the leak it caused: `return xs.find(...)` never released what it found.
-pub const RETAINS_ONLY_ITS_RESULT: &[&str] = &[
-    "nts_array_at_ref",
-    // Table reads retain the returned tagged value, which can hold a reference,
-    // and neither store into a container nor run the program's code. A keyed
-    // read whose kind is not the table's asks the key and widens nothing: only
-    // a write widens (`nts_map_set_unpromised`).
-    "nts_map_entry_get",
-    "nts_map_get",
-    "nts_map_key_at",
-    "nts_map_value_at",
-];
+pub const RETAINS_ONLY_ITS_RESULT: &[&str] =
+    &["nts_array_at_ref", "nts_map_key_at", "nts_map_value_at"];
 
-/// Helpers that read a string and store only what they proved about its
-/// units: its content flags and proved-prefix length (`nts_str_proved`), a
-/// record of what those units already say. They store no program slot, count
-/// or value, allocate nothing and run no program code, so a borrow survives
-/// them and they are quiet. They are not [`READS_ONLY`]: C and LLVM must see
-/// the store, or a fact read after the call folds with one read before it.
-pub const RECORDS_STRING_FACTS: &[&str] = &["nts_json_first_escape"];
-
-/// Whether a runtime helper's only store is a string's proved facts.
+/// Whether a helper only records string header facts. A slot borrow survives
+/// these stores, and the caller must keep the call visible to C and LLVM.
 #[must_use]
 pub fn records_string_facts(name: &str) -> bool {
-    RECORDS_STRING_FACTS.contains(&name)
+    matches!(
+        memory_effect(name),
+        Some(MemoryEffect::StringFacts | MemoryEffect::KeyHeaderCache { host_keys: false })
+    )
 }
-
-/// Helpers that store nothing and retain nothing, and are still not
-/// [`READS_ONLY`]. `nts_map_entry` answers a number -- the table's generation
-/// and a slot -- which is a reading of the table's shape: the header keeps it
-/// off `NTS_READS_ONLY` so that two of them are never taken for one. A borrow
-/// survives it as it survives any read.
-pub const READS_A_SHAPE: &[&str] = &["nts_map_entry"];
 
 /// Helpers that read a settled promise's payload, store nothing, release
 /// nothing, run no program code, and stop by name when the promise is not in
@@ -3687,6 +3665,16 @@ pub const READS_A_SETTLEMENT: &[&str] = &[
 pub(super) enum MemoryEffect {
     /// Scalar computation. Any temporary storage is private to the helper.
     ScalarRead,
+    /// Records content facts and a proved prefix. No slot, value or reference
+    /// count changes.
+    StringFacts,
+    /// May fill a string key's hash and content facts in its header. The
+    /// cache preserves the table and key identities and all program-visible
+    /// state. A helper accepting host keys can also call Objective-C methods.
+    KeyHeaderCache { host_keys: bool },
+    /// May cache a string key's header facts, retain the tagged result, or
+    /// dispatch to Objective-C hash and equality methods for a host key.
+    TableKeyLookup,
     /// Moves a payload into the runtime's pending exception slot.
     Raise,
     /// Moves the pending payload out and clears that slot.
@@ -3696,6 +3684,21 @@ pub(super) enum MemoryEffect {
     SortWriteback,
 }
 
+impl MemoryEffect {
+    /// Knows the key kinds that dispatch into Objective-C hash and equality.
+    pub(super) const fn may_call_host_key_methods(self) -> bool {
+        matches!(
+            self,
+            Self::TableKeyLookup | Self::KeyHeaderCache { host_keys: true }
+        )
+    }
+
+    pub(super) const fn preserves_table_entry(self, foreign_counts: bool) -> bool {
+        matches!(self, Self::KeyHeaderCache { .. })
+            && !(foreign_counts && self.may_call_host_key_methods())
+    }
+}
+
 pub(super) fn memory_effect(name: &str) -> Option<MemoryEffect> {
     Some(match name {
         // pow's operands are doubles. The numeric coercion switches on the
@@ -3703,6 +3706,14 @@ pub(super) fn memory_effect(name: &str) -> Option<MemoryEffect> {
         // returns NaN without running ToPrimitive. Its parser only allocates
         // private scratch, and neither helper releases a program value.
         "nts_math_pow" | "nts_value_to_number" => MemoryEffect::ScalarRead,
+        "nts_json_first_escape" => MemoryEffect::StringFacts,
+        "nts_table_membership" => MemoryEffect::KeyHeaderCache { host_keys: false },
+        "nts_map_has" => MemoryEffect::KeyHeaderCache { host_keys: true },
+        "nts_map_get"
+        | super::entries::ENTRY
+        | super::entries::ENTRY_GET
+        | super::tables::GET_F64
+        | super::tables::ENTRY_GET_F64 => MemoryEffect::TableKeyLookup,
         "nts_raise" => MemoryEffect::Raise,
         "nts_raise_take" => MemoryEffect::TakeRaise,
         "nts_array_sort_writeback_ref" => MemoryEffect::SortWriteback,
@@ -3723,14 +3734,19 @@ pub fn stores_nothing(name: &str) -> bool {
         || reads_only(name)
         || records_string_facts(name)
         || CONSUMES_STRING.contains(&name)
-        // Raw readers return an optional number without retaining a value.
-        || matches!(name, super::tables::GET_F64 | super::tables::ENTRY_GET_F64)
         || RETAINS_ONLY_ITS_RESULT.contains(&name)
-        || READS_A_SHAPE.contains(&name)
         || READS_A_SETTLEMENT.contains(&name)
         || REGION_CALLS.contains(&name)
         || READS_THE_STACK.contains(&name)
         || name == "nts_refused"
+}
+
+/// Whether the call preserves program slots with this program's foreign
+/// handle capability. A native table lookup can still write key header facts.
+pub(super) fn leaves_slots_untouched(name: &str, foreign_counts: bool) -> bool {
+    stores_nothing(name)
+        || (!foreign_counts
+            && memory_effect(name).is_some_and(MemoryEffect::may_call_host_key_methods))
 }
 
 /// The native stack checks. Each reads the stack pointer and its thread's
@@ -3767,8 +3783,8 @@ pub const CONSUMES_STRING: &[&str] = &[
     "nts_str_append_slice",
 ];
 
-/// Helpers that write only the table they are handed first: they store into
-/// that table's own storage and nowhere else, and run no program code.
+/// Helpers whose own slot writes affect only the table they are handed first.
+/// A keyed write can also cache the string key's hash and content facts.
 ///
 /// Checked against `runtime/c/nts_runtime.c`: `nts_map_set` (through
 /// `nts_map_set_as` and `nts_map_set_unpromised`), `nts_map_entry_set`,
@@ -3785,9 +3801,8 @@ pub const CONSUMES_STRING: &[&str] = &[
 ///
 /// No borrow rests on what they write. A table's storage is no field and no
 /// element in HIR -- a table is `ManagedType::Table`, which has no layout --
-/// and every read out of one retains what it hands back
-/// ([`RETAINS_ONLY_ITS_RESULT`]), so nothing is ever borrowed from it. What
-/// they release can free only what nothing else holds, and a borrow's
+/// and table reads retain the references they hand back. What table writes
+/// release can free only what nothing else holds, and a borrow's
 /// container is held by something else: a parameter's caller, an owned local,
 /// a settled global, or the anchored slot it was read from.
 ///
@@ -3810,7 +3825,7 @@ pub const WRITES_ONLY_ITS_TABLE: &[&str] = &[
     "nts_set_add",
 ];
 
-/// Whether a helper writes only the table it is handed first
+/// Whether a helper's own slot writes affect only its first argument
 /// ([`WRITES_ONLY_ITS_TABLE`]).
 #[must_use]
 pub fn writes_only_its_table(name: &str) -> bool {

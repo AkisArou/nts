@@ -67,7 +67,12 @@ const STRING: HirType = HirType::Managed(ManagedType::String);
 /// that appends it into the caller's string, and send those calls there,
 /// under counting only (the module note says why). Answers how many calls it
 /// rewrote.
-pub(super) fn pass(program: &mut Program, provider: Memory, roots: Roots<'_>) -> usize {
+pub(super) fn pass(
+    program: &mut Program,
+    provider: Memory,
+    roots: Roots<'_>,
+    foreign_counts: bool,
+) -> usize {
     if provider != Memory::ReferenceCounting {
         return 0;
     }
@@ -108,7 +113,8 @@ pub(super) fn pass(program: &mut Program, provider: Memory, roots: Roots<'_>) ->
             .iter_mut()
             .map(|func| send_appends(func, &wanted, &names))
             .sum();
-        let summaries = super::own::summarize(&trial, &trial.layouts);
+        let summaries =
+            super::own::summarize_with_foreign_counts(&trial, &trial.layouts, foreign_counts);
         let refused: Vec<String> = wanted
             .iter()
             .filter(|name| {

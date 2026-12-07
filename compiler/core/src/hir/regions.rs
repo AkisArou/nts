@@ -168,22 +168,34 @@ const MAKES_OR_RETAINS_ITS_STRING: [&str; 7] = [
     "nts_str_normalize_nfkd",
 ];
 
-pub(super) fn helper(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Option<Helper> {
+pub(super) fn helper(
+    name: &str,
+    entry_unwind: Option<super::EntryUnwind>,
+    foreign_counts: bool,
+) -> Option<Helper> {
     use super::runtime::MemoryEffect;
     if MAKES_OR_RETAINS_ITS_STRING.contains(&name) {
         return Some(Helper::MakesOrRetains { from: 0 });
     }
     match super::runtime::memory_effect(name) {
-        Some(MemoryEffect::ScalarRead) => return Some(Helper::Reads),
+        Some(MemoryEffect::ScalarRead | MemoryEffect::StringFacts) => return Some(Helper::Reads),
         Some(MemoryEffect::Raise) => return Some(Helper::Raises),
+        Some(effect @ (MemoryEffect::KeyHeaderCache { .. } | MemoryEffect::TableKeyLookup)) => {
+            return (!(foreign_counts && effect.may_call_host_key_methods()))
+                .then_some(Helper::Reads);
+        }
         _ => {}
     }
-    if super::runtime::reads_only(name) || super::runtime::records_string_facts(name) {
+    if super::runtime::reads_only(name) {
         return Some(Helper::Reads);
     }
     if let Some(access) = super::tables::column_access(name) {
         return Some(column_helper(access));
     }
+    helper_by_name(name, entry_unwind)
+}
+
+fn helper_by_name(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Option<Helper> {
     Some(match name {
         "nts_string_eq"
         | "nts_str_index_of"
@@ -211,8 +223,6 @@ pub(super) fn helper(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Op
         | "nts_array_at"
         | "nts_array_at_ref"
         | "nts_array_at_value"
-        | "nts_map_has"
-        | super::entries::ENTRY
         | "nts_map_key_at"
         | "nts_value_of_number"
         | "nts_value_of_boolean"
@@ -435,6 +445,7 @@ type Slot = (HirType, Option<u32>);
 /// Shared names, uses and the direct-call graph, computed once per program.
 struct Shared<'p> {
     program: &'p Program,
+    foreign_counts: bool,
     by_name: FxHashMap<&'p str, usize>,
     uses: Vec<Uses>,
     edges: Vec<Vec<usize>>,
@@ -443,7 +454,12 @@ struct Shared<'p> {
 }
 
 impl<'p> Shared<'p> {
+    #[cfg(test)]
     fn new(program: &'p Program) -> Self {
+        Self::with_foreign_counts(program, super::own::holds_foreign_counts(program))
+    }
+
+    fn with_foreign_counts(program: &'p Program, foreign_counts: bool) -> Self {
         let by_name: FxHashMap<&str, usize> = program
             .funcs
             .iter()
@@ -475,6 +491,7 @@ impl<'p> Shared<'p> {
         let components = super::strongly_connected(&edges);
         Self {
             program,
+            foreign_counts,
             by_name,
             edges,
             callers,
@@ -712,7 +729,7 @@ impl<'p, 's> Facts<'p, 's> {
                     callee: Callee::External(name),
                     ..
                 } => matches!(
-                    helper(name, self.program.entry_unwind),
+                    helper(name, self.program.entry_unwind, self.shared.foreign_counts),
                     Some(
                         Helper::Makes
                             | Helper::MakesOrRetains { .. }
@@ -773,7 +790,7 @@ impl<'p, 's> Facts<'p, 's> {
                 callee: Callee::External(name),
                 args,
                 ..
-            } => match helper(name, self.program.entry_unwind) {
+            } => match helper(name, self.program.entry_unwind, self.shared.foreign_counts) {
                 // The answer is fresh or the retained input itself: fresh
                 // (region-relative) exactly when the input is.
                 Some(Helper::MakesOrRetains { from }) => {
@@ -985,7 +1002,7 @@ impl<'p, 's> Facts<'p, 's> {
                 callee: Callee::External(name),
                 args,
                 ..
-            } => match helper(name, self.program.entry_unwind) {
+            } => match helper(name, self.program.entry_unwind, self.shared.foreign_counts) {
                 Some(Helper::Reads) => Ok(true),
                 // The answer may be the value itself, retained: what is
                 // read out of the answer is read out of the value.
@@ -1132,7 +1149,7 @@ impl<'p, 's> Facts<'p, 's> {
                 ..
             } => (
                 matches!(
-                    helper(name, self.program.entry_unwind),
+                    helper(name, self.program.entry_unwind, self.shared.foreign_counts),
                     Some(
                         Helper::Makes
                             | Helper::MakesOrRetains { .. }
@@ -1299,7 +1316,11 @@ impl Judged<'_> {
                     }
                 }
             }
-            Callee::External(name) => match helper(name, facts.program.entry_unwind) {
+            Callee::External(name) => match helper(
+                name,
+                facts.program.entry_unwind,
+                facts.shared.foreign_counts,
+            ) {
                 Some(Helper::Reads) => {}
                 Some(Helper::Makes) => self.allocates = true,
                 Some(Helper::MakesOrRetains { from }) => {
@@ -1393,11 +1414,11 @@ struct Site {
 /// Which calls in `program` a region could serve.
 #[must_use]
 pub fn analyze(program: &Program) -> Report {
-    judge(program).0
+    judge(program, super::own::holds_foreign_counts(program)).0
 }
 
-fn judge(program: &Program) -> (Report, Vec<Site>) {
-    let shared = Shared::new(program);
+fn judge(program: &Program, foreign_counts: bool) -> (Report, Vec<Site>) {
+    let shared = Shared::with_foreign_counts(program, foreign_counts);
     let mut whole = Facts::new(&shared, Scope::Program);
     whole.settle();
     // One scope per callee, shared by every call to it.
@@ -1689,16 +1710,18 @@ pub fn is_clone(name: &str) -> bool {
 ///
 /// Returns the report the sites were chosen from.
 pub fn rewrite(program: &mut Program) -> Report {
-    rewrite_observing(program, |_, _| {})
+    let foreign_counts = super::own::holds_foreign_counts(program);
+    rewrite_observing(program, foreign_counts, |_, _| {})
 }
 
 /// Observe actual clone creation only when a diagnostic caller requests it.
 /// Ordinary rewriting keeps no lineage table or memory-analysis entries.
 pub(super) fn rewrite_observing(
     program: &mut Program,
+    foreign_counts: bool,
     mut cloned_body: impl FnMut(&str, &str),
 ) -> Report {
-    let (report, sites) = judge(program);
+    let (report, sites) = judge(program, foreign_counts);
     if sites.is_empty() {
         return report;
     }
@@ -1902,7 +1925,7 @@ mod tests {
     #[test]
     fn thrown_values_escape_a_region_through_either_runtime_handover() {
         assert!(
-            helper("nts_uncaught", None).is_none(),
+            helper("nts_uncaught", None, false).is_none(),
             "raw HIR has no product contract"
         );
         for entry_unwind in [

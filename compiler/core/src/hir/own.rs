@@ -265,10 +265,17 @@ pub(super) fn settled_globals(program: &Program) -> rustc_hash::FxHashSet<u32> {
 /// what lets a table write end no borrow ([`HelperEffect::of`]): giving up a
 /// managed value frees memory and gives up its fields, and runs nothing.
 pub(super) fn holds_foreign_counts(program: &Program) -> bool {
-    program
-        .funcs
-        .iter()
-        .any(|func| func.values.iter().any(|op| op.ty.counting().is_some()))
+    program.funcs.iter().any(|func| {
+        func.values.iter().any(|op| {
+            // Erasure lowering can materialize a native handle from an
+            // optional payload after the program capability is computed.
+            let mut ty = &op.ty;
+            while let HirType::PossiblyUndefined(payload) = ty {
+                ty = payload;
+            }
+            ty.counting().is_some()
+        })
+    })
 }
 
 /// What a runtime helper can end of a borrow held across it.
@@ -280,10 +287,10 @@ pub(super) fn holds_foreign_counts(program: &Program) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HelperEffect {
     /// Nothing: it overwrites no storage a borrow depends on and runs no
-    /// program code (`runtime::stores_nothing`, including leaf-string cleanup),
-    /// or it writes only the table it is handed in a program whose releases
-    /// run no foreign code (`runtime::writes_only_its_table`). Table reads
-    /// never lend their storage, so a table write overwrites no borrowed slot.
+    /// program code (`runtime::stores_nothing`, including leaf-string cleanup).
+    /// Without foreign handles, keyed lookups and table writers preserve
+    /// borrows too. Key facts and reference counts do not overwrite slots, and
+    /// table reads do not lend table storage.
     Nothing,
     /// An element borrow: it writes element storage and releases elements,
     /// but no field, and runs no program code (`keeps_field_borrows`).
@@ -295,7 +302,7 @@ enum HelperEffect {
 impl HelperEffect {
     fn of(kind: &OpKind, name: &str, exit: Exit, foreign_counts: bool) -> Self {
         if exit.terminates(kind)
-            || super::runtime::stores_nothing(name)
+            || super::runtime::leaves_slots_untouched(name, foreign_counts)
             || (!foreign_counts && super::runtime::writes_only_its_table(name))
         {
             Self::Nothing
@@ -310,6 +317,14 @@ impl HelperEffect {
 /// Read every function once, before any of them is counted.
 #[must_use]
 pub fn summarize(program: &Program, layouts: &[Layout]) -> Summaries {
+    summarize_with_foreign_counts(program, layouts, holds_foreign_counts(program))
+}
+
+pub(super) fn summarize_with_foreign_counts(
+    program: &Program,
+    layouts: &[Layout],
+    foreign_counts: bool,
+) -> Summaries {
     let exit = Exit::of(program);
     let releases = program.foreign_releases();
     let inputs: rustc_hash::FxHashMap<_, _> = program
@@ -356,11 +371,11 @@ pub fn summarize(program: &Program, layouts: &[Layout]) -> Summaries {
     // One fixpoint for both: a slot reaches a store when an implementation in
     // it does, and a function reaches one when it calls such a slot. Computing
     // them in sequence would settle the first against a stale second.
-    let (mutates, mutating_slots) = mutating(program, exit);
+    let (mutates, mutating_slots) = mutating(program, exit, foreign_counts);
     Summaries {
         exit,
         settled_globals: settled_globals(program),
-        foreign_counts: holds_foreign_counts(program),
+        foreign_counts,
         starts_zero: program
             .globals
             .iter()
@@ -2516,6 +2531,7 @@ struct Surroundings<'a> {
 fn mutating(
     program: &Program,
     exit: Exit,
+    foreign_counts: bool,
 ) -> (rustc_hash::FxHashSet<String>, rustc_hash::FxHashSet<u32>) {
     let mut slots: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
     let mut mutates: rustc_hash::FxHashSet<String> = program
@@ -2564,7 +2580,10 @@ fn mutating(
                 OpKind::Call {
                     callee: super::Callee::External(name),
                     ..
-                } => !exit.terminates(&op.kind) && !super::runtime::stores_nothing(name),
+                } => {
+                    !exit.terminates(&op.kind)
+                        && !super::runtime::leaves_slots_untouched(name, foreign_counts)
+                }
                 OpKind::Call { .. } => true,
                 _ => false,
             });
@@ -5000,10 +5019,9 @@ mod tests {
         );
     }
 
-    /// A table write ends no borrow where no release can run foreign code, and
-    /// every borrow where one can: the one place the two borrow decisions ask.
+    /// A table operation can end borrows when it calls foreign code.
     #[test]
-    fn a_table_write_ends_no_borrow_unless_a_release_can_run_foreign_code() {
+    fn a_table_operation_ends_no_borrow_unless_it_can_run_foreign_code() {
         use super::{Exit, HelperEffect};
         use crate::hir::{Callee, OpKind};
         let effect = |name: &str, foreign| {
@@ -5024,19 +5042,17 @@ mod tests {
                 "{name} may release a foreign handle, whose code can write any slot"
             );
         }
-        // The controls: a helper that stores nothing ends nothing either way,
-        // an array helper ends elements, and an unknown one ends everything.
+        for name in [
+            "nts_map_get",
+            "nts_map_has",
+            crate::hir::tables::GET_F64,
+            crate::hir::tables::ENTRY_GET_F64,
+        ] {
+            assert!(effect(name, false) == HelperEffect::Nothing, "{name}");
+            assert!(effect(name, true) == HelperEffect::Every, "{name}");
+        }
         for foreign in [false, true] {
-            for name in [
-                "nts_map_get",
-                crate::hir::tables::GET_F64,
-                crate::hir::tables::ENTRY_GET_F64,
-            ] {
-                assert!(
-                    effect(name, foreign) == HelperEffect::Nothing,
-                    "{name} preserves borrows"
-                );
-            }
+            assert!(effect("nts_table_membership", foreign) == HelperEffect::Nothing);
             assert!(effect("nts_array_splice", foreign) == HelperEffect::Elements);
             assert!(effect("nts_array_extend_foreign", foreign) == HelperEffect::Every);
             assert!(effect("nts_map_extend", foreign) == HelperEffect::Every);
@@ -5066,5 +5082,11 @@ mod tests {
         assert!(super::holds_foreign_counts(&program));
         let layouts = program.layouts.clone();
         assert!(super::summarize(&program, &layouts).foreign_counts);
+        let value = program.funcs[1]
+            .values
+            .last_mut()
+            .expect("the handle just added");
+        value.ty = super::HirType::PossiblyUndefined(Box::new(value.ty.clone()));
+        assert!(super::holds_foreign_counts(&program));
     }
 }

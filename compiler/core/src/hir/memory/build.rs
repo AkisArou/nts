@@ -50,7 +50,12 @@ mod tests {
 
     /// The analysis under reference counting, the mode with a collector.
     pub(super) fn analyze(program: &Program, limits: Limits) -> Report {
-        super::analyze(program, Memory::ReferenceCounting, limits)
+        super::analyze(
+            program,
+            Memory::ReferenceCounting,
+            limits,
+            own::holds_foreign_counts(program),
+        )
     }
 
     pub(super) fn origin() -> nts_semantic_schema::Origin {
@@ -2675,7 +2680,11 @@ mod tests {
                         program.slot_targets()[&0],
                         (1..=n).rev().collect::<Vec<_>>()
                     );
-                    let calls = CallGraph::of(&program, Purpose::MemoryReport);
+                    let calls = CallGraph::of(
+                        &program,
+                        Purpose::MemoryReport,
+                        own::holds_foreign_counts(&program),
+                    );
                     assert_eq!(calls.index_edges, n + 1 + usize::from(cyclic));
                     assert!(calls.work <= 20 * n + 32, "n={n}: {}", calls.work);
                     assert_eq!(calls.recursive.contains(&0), cyclic);
@@ -2872,7 +2881,7 @@ struct Builder<'p> {
     globals: Vec<Node>,
     globals_opened: bool,
     raised: Option<Node>,
-    foreign_counts: Option<bool>,
+    foreign_counts: ForeignCounts,
     parameters: Vec<Vec<(ValueId, u32)>>,
     allocations: Vec<Allocation>,
     loop_proofs: LoopProofs,
@@ -2900,8 +2909,39 @@ struct Builder<'p> {
     purpose: Purpose,
 }
 
-pub(super) fn analyze(program: &Program, provider: Memory, limits: Limits) -> Report {
-    solved(program, limits, Purpose::MemoryReport).finish(provider)
+pub(super) fn analyze(
+    program: &Program,
+    provider: Memory,
+    limits: Limits,
+    foreign_counts: bool,
+) -> Report {
+    solve(Builder::with_loop_proofs(
+        program,
+        limits,
+        Purpose::MemoryReport,
+        foreign_counts.into(),
+        LoopProofs::new(),
+        Vec::new(),
+    ))
+    .finish(provider)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForeignCounts {
+    Absent,
+    Present,
+}
+
+impl From<bool> for ForeignCounts {
+    fn from(present: bool) -> Self {
+        if present { Self::Present } else { Self::Absent }
+    }
+}
+
+impl ForeignCounts {
+    fn is_present(self) -> bool {
+        self == Self::Present
+    }
 }
 
 fn solved(program: &Program, limits: Limits, purpose: Purpose) -> Builder<'_> {
@@ -4131,7 +4171,7 @@ impl DispatchTargets {
 }
 
 impl<'p> CallGraph<'p> {
-    fn of(program: &'p Program, purpose: Purpose) -> Self {
+    fn of(program: &'p Program, purpose: Purpose, foreign_counts: bool) -> Self {
         let by_name: BTreeMap<_, _> = program
             .funcs
             .iter()
@@ -4188,6 +4228,7 @@ impl<'p> CallGraph<'p> {
             &by_name,
             outcomes::Exit::of(program),
             purpose == Purpose::MemoryReport,
+            foreign_counts,
         );
         let work = work.saturating_add(outcome_work);
         let components = super::super::strongly_connected(&edges);
@@ -4212,6 +4253,7 @@ impl<'p> CallGraph<'p> {
                 edges,
                 slots,
                 erased_summary_seeds: BTreeSet::new(),
+                foreign_counts,
             },
             reenters,
             work,
@@ -4470,18 +4512,26 @@ impl<'p> FunctionIndex<'p> {
 
 impl<'p> Builder<'p> {
     fn new(program: &'p Program, limits: Limits, purpose: Purpose) -> Self {
-        Self::with_loop_proofs(program, limits, purpose, LoopProofs::new(), Vec::new())
+        Self::with_loop_proofs(
+            program,
+            limits,
+            purpose,
+            own::holds_foreign_counts(program).into(),
+            LoopProofs::new(),
+            Vec::new(),
+        )
     }
 
     fn with_loop_proofs(
         program: &'p Program,
         limits: Limits,
         purpose: Purpose,
+        foreign_counts: ForeignCounts,
         loop_proofs: LoopProofs,
         mut stages: Vec<(String, usize)>,
     ) -> Self {
         let index = FunctionIndex::of(program);
-        let calls = CallGraph::of(program, purpose);
+        let calls = CallGraph::of(program, purpose, foreign_counts.is_present());
         let operations = program
             .funcs
             .iter()
@@ -4537,7 +4587,7 @@ impl<'p> Builder<'p> {
             globals,
             globals_opened: false,
             raised: None,
-            foreign_counts: None,
+            foreign_counts,
             parameters,
             allocations: Vec::new(),
             loop_proofs,
@@ -5520,7 +5570,14 @@ impl<'p> Builder<'p> {
         let into = self.value(context, id);
         let op = self.program.funcs[self.contexts[context].function].value(id);
         let argument = |slot: usize| args.get(slot).copied();
-        match (runtime::memory_effect(name), args) {
+        let effect = runtime::memory_effect(name);
+        if self.foreign_counts.is_present()
+            && effect.is_some_and(runtime::MemoryEffect::may_call_host_key_methods)
+        {
+            self.opaque(context, id, args, "host table key lookup");
+            return;
+        }
+        match (effect, args) {
             (Some(runtime::MemoryEffect::Raise), [payload]) => {
                 let raised = self.raised();
                 let payload = self.value(context, *payload);
@@ -5639,7 +5696,12 @@ impl<'p> Builder<'p> {
             }
             return;
         }
-        match regions::helper(name, self.program.entry_unwind) {
+        let helper = regions::helper(
+            name,
+            self.program.entry_unwind,
+            self.foreign_counts.is_present(),
+        );
+        match helper {
             // A detach answers its argument or a heap copy of it, which is
             // the argument as far as what it holds is concerned.
             Some(
@@ -5649,14 +5711,12 @@ impl<'p> Builder<'p> {
                 | Helper::Detaches { .. },
             ) => {
                 self.allocation(context, id, Storage::CallResult, repeated);
-                if let Some(Helper::MakesOrRetains { from } | Helper::Detaches { from }) =
-                    regions::helper(name, self.program.entry_unwind)
+                if let Some(Helper::MakesOrRetains { from } | Helper::Detaches { from }) = helper
                     && let Some(arg) = argument(from)
                 {
                     self.graph.copy(self.value(context, arg), into);
                 }
-                if let Some(Helper::Copies { from }) =
-                    regions::helper(name, self.program.entry_unwind)
+                if let Some(Helper::Copies { from }) = helper
                     && let Some(arg) = argument(from)
                 {
                     let read = self.graph.node();
@@ -5783,10 +5843,7 @@ impl<'p> Builder<'p> {
                 .kind,
         ) {
             self.contexts[context].effects.length = true;
-            if *self
-                .foreign_counts
-                .get_or_insert_with(|| own::holds_foreign_counts(self.program))
-            {
+            if self.foreign_counts.is_present() {
                 // Overwriting an old element releases it and can collect a
                 // pending cycle. Foreign finalizers can run program code.
                 self.opaque(
@@ -5851,8 +5908,11 @@ impl<'p> Builder<'p> {
                 // The runtime builds the pieces with nts_str_slice. Use its
                 // existing contract to prove the pieces hold no source backing.
                 if args.get(from).is_none()
-                    || regions::helper("nts_str_slice", self.program.entry_unwind)
-                        != Some(regions::Helper::Makes)
+                    || regions::helper(
+                        "nts_str_slice",
+                        self.program.entry_unwind,
+                        self.foreign_counts.is_present(),
+                    ) != Some(regions::Helper::Makes)
                 {
                     self.graph.failure.get_or_insert(Reason::ProducerUnproved);
                     return true;
@@ -7110,8 +7170,13 @@ impl<'p> Builder<'p> {
             return (self, inputs, activation);
         }
 
-        let (program, limits, purpose, prior_work) =
-            (self.program, self.limits, self.purpose, self.graph.work);
+        let (program, limits, purpose, foreign_counts, prior_work) = (
+            self.program,
+            self.limits,
+            self.purpose,
+            self.foreign_counts,
+            self.graph.work,
+        );
         drop(inputs);
         drop(self);
         // The entire conservative solve paid for refinement. Keep its
@@ -7127,6 +7192,7 @@ impl<'p> Builder<'p> {
             program,
             limits,
             purpose,
+            foreign_counts,
             proofs,
             prior_stages,
         ));

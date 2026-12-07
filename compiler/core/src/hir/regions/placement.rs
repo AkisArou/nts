@@ -97,6 +97,13 @@ pub struct Report {
 /// grow storage. Known non-storing helpers need no call-storage candidate.
 #[must_use]
 pub fn inventory(program: &Program) -> Report {
+    inventory_with_foreign_counts(program, super::super::own::holds_foreign_counts(program))
+}
+
+pub(in crate::hir) fn inventory_with_foreign_counts(
+    program: &Program,
+    foreign_counts: bool,
+) -> Report {
     let mut report = Report::default();
     for (function, func) in program.funcs.iter().enumerate() {
         for block in &func.blocks {
@@ -122,7 +129,7 @@ pub fn inventory(program: &Program) -> Report {
                         if op.ty.is_counted() {
                             record(Storage::CallResult);
                         }
-                        if !matches!(callee, Callee::External(name) if runtime::stores_nothing(name))
+                        if !matches!(callee, Callee::External(name) if runtime::leaves_slots_untouched(name, foreign_counts))
                         {
                             record(Storage::CallStorage);
                         }
