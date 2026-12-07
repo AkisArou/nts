@@ -2,11 +2,12 @@
 
 use std::fmt::Write as _;
 
-use nts_codegen_common::string_concat::{self, Step};
+use nts_codegen_common::string_concat::{self, ColdCopies, ColdNumber, Step};
 use nts_core::hir::{HirType, OpKind, StringFormat, ValueId, layout};
 
 use super::{
-    Diagnostic, Func, Operand, Platform, Site, conversion, global, name, runtime_call, ty_of,
+    Diagnostic, Func, Operand, Platform, Site, conversion, frames, global, name, runtime_call,
+    ty_of,
 };
 
 // NtsConcatPart's data, length, and tag. Strings carry only the width bit.
@@ -15,18 +16,17 @@ const PART: &str = "{ ptr, i32, i8 }";
 pub(super) fn fragment(
     func: &Func,
     out: &str,
-    input: ValueId,
+    value: &str,
+    ty: &HirType,
     format: StringFormat,
     platform: Platform,
 ) -> Result<String, Diagnostic> {
     let mut lines = String::new();
-    let value = name(input);
     let mut arguments = vec![Operand::new("ptr", out)];
     match format {
         StringFormat::Number => {
-            let ty = &func.value(input).ty;
             let number = if *ty == HirType::NUMBER {
-                value
+                value.to_owned()
             } else {
                 let convert = conversion(ty, &HirType::NUMBER, func)?;
                 let from = ty_of(ty, func)?;
@@ -60,9 +60,10 @@ pub(super) fn emit_wrappers(
     func: &Func,
     source: &str,
     platform: Platform,
-    cold_blocks: &[bool],
+    cold_copies: &ColdCopies,
+    census: bool,
 ) -> Result<(), Diagnostic> {
-    for (block, &cold) in func.blocks.iter().zip(cold_blocks) {
+    for (block, &cold) in func.blocks.iter().zip(&cold_copies.blocks) {
         if !cold {
             continue;
         }
@@ -71,27 +72,71 @@ pub(super) fn emit_wrappers(
                 continue;
             };
             let wrapper = cold_name(source, value);
-            let parameters = (0..parts.len())
-                .map(|index| format!("ptr %input{index}"))
+            let parameters = parts
+                .iter()
+                .enumerate()
+                .map(|(index, &part)| {
+                    let (ty, _) = cold_input(cold_copies, part);
+                    format!("{ty} %input{index}")
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             let _ = writeln!(
                 code,
                 "define internal ptr {wrapper}({parameters}) cold noinline nounwind {{"
             );
+            let mut slots = Vec::new();
+            for (index, &part) in parts.iter().enumerate() {
+                if let Some(number) = cold_copies.number(part) {
+                    let storage = format!("%fragment{index}");
+                    let slot = frames::Slot::string_fragment(storage.clone(), census);
+                    let mut declarations = Vec::new();
+                    slot.declare(func, platform, &mut declarations)?;
+                    for line in declarations {
+                        let _ = writeln!(code, "{line}");
+                    }
+                    code.push_str(&fragment(
+                        func,
+                        &storage,
+                        &format!("%input{index}"),
+                        &func.value(number.input()).ty,
+                        StringFormat::Number,
+                        platform,
+                    )?);
+                    code.push('\n');
+                    slots.push(slot);
+                }
+            }
             code.push_str(&copy_with(func, "%result", parts, platform, |part| {
-                format!("%input{}", part.index)
+                if cold_copies.number(part.source).is_some() {
+                    format!("%fragment{}", part.index)
+                } else {
+                    format!("%input{}", part.index)
+                }
             })?);
+            for slot in slots {
+                if let Some(release) = slot.release(func, platform)? {
+                    let _ = writeln!(code, "{release}");
+                }
+            }
             let _ = writeln!(code, "  ret ptr %result\n}}\n");
         }
     }
     Ok(())
 }
 
-pub(super) fn cold_call(source: &str, value: ValueId, parts: &[ValueId]) -> String {
+pub(super) fn cold_call(
+    source: &str,
+    value: ValueId,
+    parts: &[ValueId],
+    cold_copies: &ColdCopies,
+) -> String {
     let arguments = parts
         .iter()
-        .map(|&part| format!("ptr {}", name(part)))
+        .map(|&part| {
+            let (ty, input) = cold_input(cold_copies, part);
+            format!("{ty} {}", name(input))
+        })
         .collect::<Vec<_>>()
         .join(", ");
     format!(
@@ -99,6 +144,14 @@ pub(super) fn cold_call(source: &str, value: ValueId, parts: &[ValueId]) -> Stri
         name(value),
         cold_name(source, value)
     )
+}
+
+fn cold_input(cold_copies: &ColdCopies, part: ValueId) -> (&'static str, ValueId) {
+    match cold_copies.number(part) {
+        Some(ColdNumber::I32(input)) => ("i32", input),
+        Some(ColdNumber::Double(input)) => ("double", input),
+        None => ("ptr", part),
+    }
 }
 
 fn cold_name(source: &str, value: ValueId) -> String {

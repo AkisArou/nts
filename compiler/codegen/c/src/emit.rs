@@ -38,6 +38,7 @@ mod dispatch_abi;
 pub use dispatch_abi::{PhysicalEntry, PhysicalValue, Plan as EntryAbi, PublishedEntries};
 mod header;
 use nts_codegen_common::literals::Pool as Literals;
+use nts_codegen_common::string_concat::ColdCopies;
 mod normalize_tables;
 mod notices;
 mod regexp;
@@ -5744,10 +5745,10 @@ fn emit_func(
     context: &Context<'_>,
 ) -> Result<String, Diagnostic> {
     let signature = signature(context.program, func)?;
-    let cold_blocks = nts_codegen_common::string_concat::cold_blocks(func);
-    concat::emit_wrappers(writer, func, context, &cold_blocks);
+    let cold_copies = ColdCopies::new(func);
+    concat::emit_wrappers(writer, func, context, &cold_copies);
     writer.line(&func.origin, format!("{signature} {{"));
-    emit_body(writer, func, context, &cold_blocks)?;
+    emit_body(writer, func, context, &cold_copies)?;
     writer.line(&func.origin, "}");
     writer.blank(&func.origin);
     Ok(signature)
@@ -5758,7 +5759,7 @@ fn emit_body(
     writer: &mut CodeWriter,
     func: &Func,
     context: &Context<'_>,
-    cold_blocks: &[bool],
+    cold_copies: &ColdCopies,
 ) -> Result<(), Diagnostic> {
     let order = block_order(func);
 
@@ -5890,6 +5891,7 @@ fn emit_body(
         if matches!(op.kind, OpKind::Param(_))
             || matches!(op.ty, HirType::Void)
             || !declared.contains(&value)
+            || cold_copies.number(value).is_some()
         {
             continue;
         }
@@ -5973,7 +5975,7 @@ fn emit_body(
             func,
             *block,
             next,
-            (targeted.contains(block), cold_blocks[block.0 as usize]),
+            (targeted.contains(block), cold_copies),
             context,
             &frames,
         )?;
@@ -5986,11 +5988,12 @@ fn emit_block(
     func: &Func,
     block: BlockId,
     next: Option<BlockId>,
-    (labelled, cold): (bool, bool),
+    (labelled, cold_copies): (bool, &ColdCopies),
     context: &Context<'_>,
     frames: &FrameSlots<'_>,
 ) -> Result<(), Diagnostic> {
     let record = &func.blocks[block.0 as usize];
+    let cold = cold_copies.blocks[block.0 as usize].then_some(cold_copies);
     let origin = func
         .values
         .get(record.ops.first().map_or(0, |v| v.0 as usize))
@@ -6003,6 +6006,9 @@ fn emit_block(
 
     let mut suspension_slots = FrameSlots::default();
     for &value in &record.ops {
+        if cold_copies.number(value).is_some() {
+            continue;
+        }
         let op = func.value(value);
         let sites = context
             .program
@@ -6933,7 +6939,7 @@ fn emit_op(
     func: &Func,
     value: ValueId,
     context: &Context<'_>,
-    cold: bool,
+    cold: Option<&ColdCopies>,
 ) -> Result<(), Diagnostic> {
     let op = func.value(value);
     let name = value_name(value);

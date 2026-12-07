@@ -1,7 +1,7 @@
-use nts_codegen_common::string_concat::{self, Step};
-use nts_core::hir::{Func, OpKind, ValueId};
+use nts_codegen_common::string_concat::{self, ColdCopies, ColdNumber, Step};
+use nts_core::hir::{Func, OpKind, StringFormat, ValueId};
 
-use super::{CodeWriter, Context, value_name};
+use super::{CodeWriter, Context, FrameSlots, value_name};
 
 fn cold_name(func: &Func, value: ValueId, context: &Context<'_>) -> String {
     string_concat::cold_name(&context.program.function(&func.name), value)
@@ -11,9 +11,9 @@ pub(super) fn emit_wrappers(
     writer: &mut CodeWriter,
     func: &Func,
     context: &Context<'_>,
-    cold_blocks: &[bool],
+    cold_copies: &ColdCopies,
 ) {
-    for (block, &cold) in func.blocks.iter().zip(cold_blocks) {
+    for (block, &cold) in func.blocks.iter().zip(&cold_copies.blocks) {
         if !cold {
             continue;
         }
@@ -23,8 +23,17 @@ pub(super) fn emit_wrappers(
                 continue;
             };
             let name = cold_name(func, value, context);
-            let params: Vec<_> = (0..parts.len())
-                .map(|i| format!("const void *input_{i}"))
+            let params: Vec<_> = parts
+                .iter()
+                .enumerate()
+                .map(|(i, &part)| {
+                    let ty = match cold_copies.number(part) {
+                        Some(ColdNumber::I32(_)) => "int32_t",
+                        Some(ColdNumber::Double(_)) => "double",
+                        None => "const void *",
+                    };
+                    format!("{ty} input_{i}")
+                })
                 .collect();
             writer.line(
                 &op.origin,
@@ -35,9 +44,32 @@ pub(super) fn emit_wrappers(
             );
             writer.indent();
             writer.line(&op.origin, "NtsString *result;");
+            let mut frames = FrameSlots::default();
+            for (index, &part) in parts.iter().enumerate() {
+                if cold_copies.number(part).is_some() {
+                    let storage = format!("fragment_{index}");
+                    frames.declare(
+                        writer,
+                        &func.value(part).origin,
+                        storage.clone(),
+                        format!("NtsStringFragment {storage};"),
+                        context.program.census.map(|_| 0),
+                    );
+                    let helper = StringFormat::Number.helper();
+                    writer.line(
+                        &func.value(part).origin,
+                        format!("{helper}(&{storage}, input_{index});"),
+                    );
+                }
+            }
             emit_copy(writer, func, value, parts, "result", |part| {
-                format!("input_{}", part.index)
+                if cold_copies.number(part.source).is_some() {
+                    format!("&fragment_{}", part.index)
+                } else {
+                    format!("input_{}", part.index)
+                }
             });
+            frames.release(writer);
             writer.line(&op.origin, "return result;");
             writer.dedent();
             writer.line(&op.origin, "}");
@@ -50,13 +82,16 @@ pub(super) fn emit_site(
     func: &Func,
     value: ValueId,
     parts: &[ValueId],
-    cold: bool,
+    cold: Option<&ColdCopies>,
     context: &Context<'_>,
 ) {
     let origin = &func.value(value).origin;
     let out = value_name(value);
-    if cold {
-        let inputs: Vec<_> = parts.iter().copied().map(value_name).collect();
+    if let Some(cold) = cold {
+        let inputs: Vec<_> = parts
+            .iter()
+            .map(|&part| value_name(cold.number(part).map_or(part, ColdNumber::input)))
+            .collect();
         let name = cold_name(func, value, context);
         writer.line(origin, format!("{out} = {name}({});", inputs.join(", ")));
     } else {

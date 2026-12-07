@@ -74,6 +74,7 @@ pub mod signatures_win64;
 
 use nts_codegen_common::literals::Pool as LiteralPool;
 use nts_codegen_common::release::Action;
+use nts_codegen_common::string_concat::ColdCopies;
 use nts_core::hir::JsText;
 use std::fmt::Write as _;
 
@@ -4583,7 +4584,8 @@ fn function(
         }
     }
     prologue.extend(optional::scratch(func, platform)?);
-    let mut frames = frames::prologue(program, func);
+    let cold_copies = ColdCopies::new(func);
+    let mut frames = frames::prologue(program, func, &cold_copies);
     for slot in &frames {
         slot.declare(func, platform, &mut prologue)?;
     }
@@ -4606,8 +4608,14 @@ fn function(
     }
     let (linkage, defined, entry) = definition(program, func, platform);
     let source = program.source_symbols.function(&func.name);
-    let cold_blocks = nts_codegen_common::string_concat::cold_blocks(func);
-    concat::emit_wrappers(&mut out, func, &source, platform, &cold_blocks)?;
+    concat::emit_wrappers(
+        &mut out,
+        func,
+        &source,
+        platform,
+        &cold_copies,
+        program.census.is_some(),
+    )?;
     // `nounwind` on everything this compiler defines, for the reason above: the
     // language has no exceptions, so no frame here can be unwound through.
     //
@@ -4638,12 +4646,15 @@ fn function(
     // be discovered while writing in order.
     let small_fixed_arrays = small_fixed_arrays(func);
     let mut rendered = Vec::with_capacity(func.blocks.len());
-    for (block, &cold) in func.blocks.iter().zip(&cold_blocks) {
+    for (block, &cold) in func.blocks.iter().zip(&cold_copies.blocks) {
         let mut lines = Vec::new();
         let mut suspension_slots = Vec::new();
         for &value in &block.ops {
             let line = match &func.value(value).kind {
-                OpKind::ConcatParts(parts) if cold => concat::cold_call(&source, value, parts),
+                OpKind::StringFragment { .. } if cold_copies.number(value).is_some() => continue,
+                OpKind::ConcatParts(parts) if cold => {
+                    concat::cold_call(&source, value, parts, &cold_copies)
+                }
                 _ => operation(
                     program,
                     &small_fixed_arrays,
@@ -5044,9 +5055,14 @@ fn operation(
     let op = &func.values[value.0 as usize];
     let out = name(value);
     Ok(match &op.kind {
-        OpKind::StringFragment { input, format } => {
-            concat::fragment(func, &out, *input, *format, platform)?
-        }
+        OpKind::StringFragment { input, format } => concat::fragment(
+            func,
+            &out,
+            &name(*input),
+            &func.value(*input).ty,
+            *format,
+            platform,
+        )?,
         OpKind::ConcatParts(parts) => concat::copy(func, &out, parts, platform)?,
         OpKind::Optional { .. } | OpKind::OptionalDefined(_) | OpKind::OptionalPayload(_) => {
             optional::operation(func, value)?

@@ -4,6 +4,7 @@ use super::{
     Diagnostic, Emission, Func, HirType, OpKind, Operand, Platform, Site, ValueId, name,
     object_placement, runtime_call, string_frame_bytes,
 };
+use nts_codegen_common::string_concat::ColdCopies;
 use nts_core::hir::layout;
 
 pub(super) struct Slot {
@@ -30,6 +31,17 @@ impl Slot {
             8,
             format!("ptrtoint (ptr getelementptr ({ty}, ptr null, i32 1) to i64)"),
             site,
+        )
+    }
+
+    pub(super) fn string_fragment(name: String, census: bool) -> Self {
+        let bytes = layout::STRING_FRAGMENT_BYTES;
+        Self::new(
+            name,
+            &format!("[{bytes} x i8]"),
+            layout::POINTER,
+            bytes.to_string(),
+            census.then_some(0),
         )
     }
 
@@ -84,7 +96,7 @@ impl Slot {
     }
 }
 
-pub(super) fn prologue(program: &Emission<'_>, func: &Func) -> Vec<Slot> {
+pub(super) fn prologue(program: &Emission<'_>, func: &Func, cold_copies: &ColdCopies) -> Vec<Slot> {
     // The value arena keeps pruned operations. Preserve the ordinary
     // emission's declarations, and measure only block-held storage.
     let held = program.census.map(|_| {
@@ -111,14 +123,10 @@ pub(super) fn prologue(program: &Emission<'_>, func: &Func) -> Vec<Slot> {
                     frame: Some(units), ..
                 } => (string_frame_bytes(units), layout::POINTER),
                 OpKind::StringFragment { .. } => {
-                    let bytes = layout::STRING_FRAGMENT_BYTES;
-                    return Some(Slot::new(
-                        name(value),
-                        &format!("[{bytes} x i8]"),
-                        layout::POINTER,
-                        bytes.to_string(),
-                        program.census.map(|_| 0),
-                    ));
+                    return cold_copies
+                        .number(value)
+                        .is_none()
+                        .then(|| Slot::string_fragment(name(value), program.census.is_some()));
                 }
                 OpKind::NativeBlock { .. } => {
                     return Some(Slot::counted_type(

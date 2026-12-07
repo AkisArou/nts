@@ -1,6 +1,7 @@
 //! The scalar sizing and fill order shared by the native emitters.
 
-use nts_core::hir::{Callee, Func, OpKind, Terminator, ValueId};
+use nts_core::hir::{Callee, Func, HirType, OpKind, StringFormat, Terminator, ValueId};
+use rustc_hash::FxHashMap;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Part {
@@ -38,10 +39,81 @@ pub fn steps<'a>(func: &'a Func, parts: &'a [ValueId]) -> impl Iterator<Item = S
         }))
 }
 
+/// An already-evaluated scalar passed to a cold copy for pure formatting.
+#[derive(Clone, Copy, Debug)]
+pub enum ColdNumber {
+    I32(ValueId),
+    Double(ValueId),
+}
+
+impl ColdNumber {
+    #[must_use]
+    pub fn input(self) -> ValueId {
+        match self {
+            Self::I32(value) | Self::Double(value) => value,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ColdCopies {
+    pub blocks: Vec<bool>,
+    numbers: FxHashMap<ValueId, ColdNumber>,
+}
+
+impl ColdCopies {
+    #[must_use]
+    pub fn new(func: &Func) -> Self {
+        let blocks = cold_blocks(func);
+        let mut numbers = FxHashMap::default();
+        for (block, &cold) in func.blocks.iter().zip(&blocks) {
+            if !cold {
+                continue;
+            }
+            for &value in &block.ops {
+                let OpKind::ConcatParts(parts) = &func.value(value).kind else {
+                    continue;
+                };
+                for &part in parts {
+                    if let Some(number) = pure_number(func, part) {
+                        numbers.insert(part, number);
+                    }
+                }
+            }
+        }
+        Self { blocks, numbers }
+    }
+
+    /// The HIR verifier gives each fragment exactly one use, its concat copy.
+    #[must_use]
+    pub fn number(&self, part: ValueId) -> Option<ColdNumber> {
+        self.numbers.get(&part).copied()
+    }
+}
+
+// Move only formatting of an exact scalar. Its producer (including a getter
+// or other observable conversion) still executes at its original HIR site.
+fn pure_number(func: &Func, part: ValueId) -> Option<ColdNumber> {
+    let OpKind::StringFragment {
+        input,
+        format: StringFormat::Number,
+    } = func.value(part).kind
+    else {
+        return None;
+    };
+    match func.value(input).ty {
+        HirType::Int {
+            bits: 32,
+            signed: true,
+        } => Some(ColdNumber::I32(input)),
+        HirType::NUMBER => Some(ColdNumber::Double(input)),
+        _ => None,
+    }
+}
+
 /// Blocks that end by throwing or can reach only such blocks. Walk backward
 /// from the terminal sites so a cycle with a possible normal exit stays hot.
-#[must_use]
-pub fn cold_blocks(func: &Func) -> Vec<bool> {
+fn cold_blocks(func: &Func) -> Vec<bool> {
     let count = func.blocks.len();
     let mut cold = vec![false; count];
     if !func
