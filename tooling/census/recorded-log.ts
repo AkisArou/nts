@@ -1,14 +1,16 @@
 import {readFileSync} from 'node:fs';
 import {runAsCommand} from '../differential/command-entry/main.ts';
+import {CENSUS_HELD_STATUS} from './recorded-run.ts';
 
 /** Keep the recorded census's verdict details and require both counters on a green exit. */
 export function recordedCensusLog(raw:string,exit:number):{lines:string[];status:0|1}{
   const source=raw.split('\n');
   const lines=source.filter(line=>
-    (/^  (outcome|pass|fail|refused|unsupported|no-verdict|sum|recorded cases|record age|pass-count|negatives-accepted|against |reconciled|NOT RECONCILED|INSTRUMENT FAILURE|self-checks|compiler)/.test(line)
+    line.startsWith("  COMPLETED FAILURE: ") || ((line===CENSUS_HELD_STATUS
+      ||/^  (outcome|pass|fail|refused|unsupported|no-verdict|sum|recorded cases|record age|pass-count|negatives-accepted|against |reconciled|NOT RECONCILED|INSTRUMENT (FAILURE|HOLD)|TIMEOUT DIAGNOSTIC|self-checks|compiler)/.test(line)
       ||/REGRESSED|CHANGED|MISSING|FIXED|NEW (PASS|FAIL)|^              /.test(line))
     && !/ranked by|by what|by family/.test(line)
-    && !/\((test262-exclusions|features)\.json\)$/.test(line));
+    && !/\((test262-exclusions|features)\.json\)$/.test(line)));
   if(exit!==0)return {lines,status:1};
   for(const [prefix,missing] of [
     ['pass-count','  no pass-count line: the run measured nothing, which is not zero'],

@@ -1471,55 +1471,30 @@ test262() {
 # comes to be rejected is improved; one that newly runs and is accepted is a
 # new fail row, which the full check names in a task line.
 #
-# **Not measured is a failure.** The runner exits 2 when a self-check fails
-# (a control that does not pass, a sabotage that does not throw, a refusal that
-# is not seen) and 1 when the outcomes do not reconcile or a recorded case
-# changed; a missing `pass-count:` line is a run that said nothing, and fails
-# rather than reading as zero.
+# The owner keeps a completed self-check failure or record regression red
+# alongside held and infrastructure observations. A successful child must
+# report both counters; missing counters fail the recorded check.
 #
-# One recorded test262 directory, re-run and held to its record:
-# `test262_recorded <dir> <record>`. Shared by test262-cases,
-# test262-builtins-cases and test262-rest-cases, so the three cannot come to
-# disagree about what "measured" means.
-test262_recorded() {
-  under=$1
-  record=$2
-  if [ ! -d third_party/test262/.git ]; then
-    echo "  SKIP: no test262 checkout, so this says nothing; tooling/bootstrap/bootstrap.sh clones it"
-    return 77
-  fi
-  # Eight at most whatever `jobs` says: memory, not cores, is what a test262
-  # run exhausts -- one unicode-identifier case takes the frontend to the
-  # per-case 6 GB cap, and twelve workers once took this machine into the OOM
-  # killer. `tooling/census/attempt262.ts`'s `capped` has the numbers.
-  cap=$(( ${jobs:-8} > 8 ? 8 : ${jobs:-8} ))
-  out=$(NTS_BIN="${NTS_BIN:-target/release/nts}" node tooling/census/conformance262.ts \
-    --under "$under" --recorded "$record" --jobs "$cap" 2>&1)
-  status=$?
-  printf '%s\n' "$out" | node tooling/census/recorded-log.ts "$status"
-}
 test262_cases() {
-  test262_recorded test/language results/test262/c/language.tsv
+  test262_backend c language
 }
 
 # Test262 `test/built-ins`, the same way, with its own record -- kept apart
 # from the language's so that library surface (RegExp, BigInt, Temporal, typed
 # arrays) neither swamps nor hides the language's signal.
 test262_builtins_cases() {
-  test262_recorded test/built-ins results/test262/c/builtins.tsv
+  test262_backend c builtins
 }
 
 # The rest of the ECMA-262 strict lane: `test/annexB`, `test/staging` and
 # `test/harness` -- 2,685 files the census had never measured until
 # 2026-09-29, when "done" was defined as every strict-lane file ending as a
 # pass or a named boundary. One step, three records, each held to itself by
-# `test262_recorded`. annexB is mostly sloppy-mode and so mostly
+# the shared census step owner. Annex B is mostly sloppy-mode and so mostly
 # scope-excluded; staging is where proposals wait; harness tests the
 # stand-in's own entries. A few seconds.
 test262_rest_cases() {
-  test262_recorded test/annexB results/test262/c/annexb.tsv || return $?
-  test262_recorded test/staging results/test262/c/staging.tsv || return $?
-  test262_recorded test/harness results/test262/c/harness.tsv
+  test262_backend c annexb staging harness
 }
 
 # The recorded test262 slices on another backend: each of the five records
@@ -1543,7 +1518,7 @@ test262_rest_cases() {
 held_to_record() {
   record=$1
   shift
-  # The same cap as test262_recorded's, for the same reason: memory.
+  # The same cap as the test262 step owner, for the same reason: memory.
   cap=$(( ${jobs:-8} > 8 ? 8 : ${jobs:-8} ))
   out=$(NTS_BIN="${NTS_BIN:-target/release/nts}" node tooling/census/conformance262.ts \
     "$@" --recorded "$record" --jobs "$cap" 2>&1)
@@ -1563,21 +1538,8 @@ held_to_record() {
 
 test262_backend() {
   backend=$1
-  if [ ! -d third_party/test262/.git ]; then
-    echo "  SKIP: no test262 checkout, so this says nothing; tooling/bootstrap/bootstrap.sh clones it"
-    return 77
-  fi
-  failed=""
-  for pair in test/language:language test/built-ins:builtins test/annexB:annexb test/staging:staging test/harness:harness; do
-    under=${pair%%:*}
-    record=results/test262/$backend/${pair##*:}.tsv
-    echo "  $under on $backend, against $record:"
-    held_to_record "$record" --backend "$backend" --under "$under" || failed="$failed $under"
-  done
-  if [ -n "$failed" ]; then
-    echo "  not held to their records on $backend:$failed"
-    return 1
-  fi
+  shift
+  node tooling/census/step262.ts --recorded "$backend" "${jobs:-8}" "$@"
 }
 test262_jvm() {
   test262_backend jvm
@@ -1607,35 +1569,7 @@ test262_llvm() {
 # ran, go to a report in the run's folder (census-report.ts), which the
 # conformance summary reads from the full check's last green wide run.
 test262_census() {
-  backend=$1
-  if [ ! -d third_party/test262/.git ]; then
-    echo "  SKIP: no test262 checkout, so this says nothing; tooling/bootstrap/bootstrap.sh clones it"
-    return 77
-  fi
-  # The same cap as test262_recorded's, for the same reason: memory.
-  cap=$(( ${jobs:-8} > 8 ? 8 : ${jobs:-8} ))
-  failed=""
-  for pair in test/language:language test/built-ins:builtins test/annexB:annexb test/staging:staging test/harness:harness; do
-    under=${pair%%:*}
-    record=results/test262/$backend/${pair##*:}.tsv
-    # In the run's folder when there is one: a run by hand keeps no report.
-    report=""
-    [ -z "${NTS_GATE_RUN_DIR:-}" ] || report="$NTS_GATE_RUN_DIR/test262-census/$backend/${pair##*:}.json"
-    echo "  $under on $backend, whole, against $record:"
-    # Stream the census, including its admission, worker count and progress.
-    # A stopped directory must leave the work it reached visible in the log.
-    if NTS_BIN="${NTS_BIN:-target/release/nts}" node tooling/census/conformance262.ts \
-      --backend "$backend" --under "$under" --check "$record" --jobs "$cap" ${report:+--report "$report"} 2>&1; then
-      status=0
-    else
-      status=$?
-    fi
-    [ "$status" -eq 0 ] || failed="$failed $under"
-  done
-  if [ -n "$failed" ]; then
-    echo "  not held to their records on $backend:$failed"
-    return 1
-  fi
+  node tooling/census/step262.ts --check "$1" "${jobs:-8}"
 }
 test262_census_c() {
   test262_census c

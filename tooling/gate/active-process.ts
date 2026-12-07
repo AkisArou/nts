@@ -6,6 +6,7 @@ import {CommandLiveness,validateCommandPolicy,type CommandPolicy} from "./comman
 import {hostObservations} from "./host-observations.ts";
 import {publishHung,publishRunaway,publishToolingFailure,ToolingInstrumentError} from "./step-result.ts";
 import {ownedProcessGroup,waitForObservedGroupEmpty} from './process-group.ts';
+import {PHASE_STOP_GRACE_MS} from './phase-sequence.ts';
 import {processStat,readProcessStat,readProcessStats,readTaskStats,unreadableIsAbsent,type ProcessStat} from '../differential/process-stat/main.ts';
 
 export {COMMAND_IDLE_GUARD_MS,COMMAND_CPU_BUDGET_SECONDS,COMMAND_STARTUP_BOUND_MS} from "./command-liveness.ts";
@@ -134,6 +135,7 @@ export type ActiveResult={stdoutRaw?:Buffer;stderrRaw?:Buffer;status:number|null
 // while its linker spends CPU). Past it the command is stopped and `timeout` says
 // so; nothing is published, because a timeout is the case's outcome, not a hold.
 export type ActiveOptions={cwd:string;env:NodeJS.ProcessEnv;input?:string;signal?:AbortSignal;idleMs?:number;pollMs?:number;cpuBudgetSeconds?:number;ownCpuSeconds?:number;eachProcessCpuSeconds?:number;budgetOwner?:CommandPolicy['budgetOwner'];maxBuffer?:number;maxCombinedBuffer?:number;captureBytes?:boolean;observations?:CommandObservations;boundedEntry?:BoundedEntry;
+  reportLiveness?:false;drainOnBound?:true;
   onActivity?:(event:{cpu:number;elapsedMs:number;pid:number})=>void};
 
 /** Own one process group while retaining the caller's cgroup and resource caps.
@@ -160,6 +162,7 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
     const stdoutPipe=child.stdout!,stderrPipe=child.stderr!;
     let out="",stdout="",stderr="",started:number|undefined,error:Error|undefined,hung:string|undefined,runaway:string|undefined,timeout:string|undefined,instrument:ToolingInstrumentError|undefined;
     let cancelActivity=()=>{},sampledAtBound:ActiveResult['sampledAtBound'],group:ReturnType<typeof ownedProcessGroup>;
+    let drainTimer:ReturnType<typeof setTimeout>|undefined;
     const stop=()=>{
       group?.signal('SIGKILL');
     };
@@ -198,6 +201,7 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
     });
     child.on("error",caught=>{error=caught;});
     const finishGroup=()=>{
+      clearTimeout(drainTimer);
       try{stop();}catch(cause){
         instrument=new ToolingInstrumentError("tooling-cleanup",`cannot finish command group for ${command}: ${String(cause)}`);
         publishToolingFailure(instrument,options.env);
@@ -253,9 +257,16 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
                 ?{pid:child.pid!,cpu_s:own/observations.frequency}
                 :{pid:processOwn.pid,cpu_s:processOwn.cpu/observations.frequency};
             }
-            else if(decision.kind==='runaway'){runaway=decision.reason;publishRunaway(runaway,options.env);}
-            else{hung=decision.reason;publishHung(hung,options.env);}
-            cancelActivity();stop();closePipes();return;
+            else if(decision.kind==='runaway'){runaway=decision.reason;if(options.reportLiveness!==false)publishRunaway(runaway,options.env);}
+            else{hung=decision.reason;if(options.reportLiveness!==false)publishHung(hung,options.env);}
+            cancelActivity();
+            if(options.drainOnBound){
+              // The waited-child recorder handles TERM and publishes before
+              // exiting. Keep the existing group kill as a drain fallback.
+              group!.signal('SIGTERM');
+              drainTimer=setTimeout(()=>{finishGroup();closePipes();},PHASE_STOP_GRACE_MS);
+            }else{stop();closePipes();}
+            return;
           }
           if(previous!==liveness.cpu)options.onActivity?.({cpu:liveness.cpu,elapsedMs:liveness.elapsed(now),pid:child.pid!});
         }catch(error){broken(error);}

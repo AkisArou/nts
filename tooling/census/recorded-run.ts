@@ -1,17 +1,27 @@
 import {isDeepStrictEqual} from 'node:util';
 import {ToolingInstrumentError} from '../gate/step-result.ts';
+import type {CompletedFailure,RunEvidence,RunHold} from '../conformance/terminal-verdict.ts';
+import {parseTest262Record} from './test262-record.ts';
 import {acceptedChange} from '../conformance/outcome-transition.ts';
-import {acceptedLine,pendingLine} from '../records/pending.ts';
+import {acceptedLine,improvedLine,pendingLine} from '../records/pending.ts';
 import {
   compareTypeScriptObservation,observationFromRow,parseTypeScriptRecord,pendingCases,serializeTypeScriptRecord,
   TYPESCRIPT_OBSERVATIONS_VERSION,type TypeScriptObservation,type TypeScriptRecord,
 } from './typescript-record.ts';
+
+export const CENSUS_VERDICT_POLICY = 2;
+export const CENSUS_HELD_STATUS = "  held by the command supervisor";
+
+export type CensusHold = Omit<RunHold,"path">;
+export type CensusTimeout = {path:string;reason:string;detail:string};
+export type CensusEvidence = RunEvidence & {timeouts?:CensusTimeout[]};
 
 export type CheckpointHeader = {
   fingerprint:string;
   under:string;
   harness:string;
   output_prefix:number;
+  verdict_policy:number;
   observations?:number;
   oracleIdentity?:unknown;
 };
@@ -22,7 +32,9 @@ export async function preparedOracleIdentity<T>(prepare:()=>Promise<unknown>,ide
   return identity();
 }
 
-export function resumeCheckpoint<Row extends {path:string}>(file:string,text:string,header:CheckpointHeader,paths:readonly string[]):Map<string,Row>{
+export function resumeCheckpoint<Row extends {path:string;hold?:CensusHold;bucket?:string;timeoutDiagnostic?:string}>(
+  file:string,text:string,header:CheckpointHeader,paths:readonly string[],
+){
   const [first,...rest]=text.split('\n');
   let was:Partial<CheckpointHeader>|null=null;
   try{was=JSON.parse(first!);}catch{}
@@ -33,14 +45,24 @@ export function resumeCheckpoint<Row extends {path:string}>(file:string,text:str
     ||was.output_prefix!==header.output_prefix||header.observations!==undefined&&was.observations!==header.observations){
     throw Error(`${file} was written by ${was?.fingerprint??'no named compiler'} over ${was?.under} with harness ${was?.harness??'unnamed'}; this run is ${header.fingerprint} over ${header.under} with harness ${header.harness}; rows must retain this output-prefix version; TypeScript rows must also retain versioned raw observations`);
   }
-  const wanted=new Set(paths),rows=new Map<string,Row>();
+  const previousPolicy=was.verdict_policy, migrating=previousPolicy!==header.verdict_policy;
+  if(migrating&&previousPolicy!==undefined&&previousPolicy!==1){
+    throw Error(`${file} has census verdict policy ${previousPolicy}; this run requires ${header.verdict_policy}`);
+  }
+  const wanted=new Set(paths),rows=new Map<string,Row>(),obsoleteTimeouts=new Set<string>();
   for(const line of rest){
     // A partial last line from an interrupted write is re-attempted.
     let row:Row;
     try{row=JSON.parse(line);}catch{continue;}
-    if(wanted.has(row.path))rows.set(row.path,row);
+    if(!wanted.has(row.path))continue;
+    obsoleteTimeouts.delete(row.path);
+    if(migrating&&row.bucket==="timeout"&&!row.timeoutDiagnostic){
+      obsoleteTimeouts.add(row.path);
+      rows.delete(row.path);
+    }else if(row.hold)rows.delete(row.path);
+    else rows.set(row.path,row);
   }
-  return rows;
+  return {rows,obsoleteTimeouts,previousPolicy};
 }
 
 type Pin = {sha:string;clean:boolean;applied:unknown};
@@ -60,18 +82,32 @@ export function pendingTypeScriptCases(text:string,under:string,sourcePaths:read
   return pendingCases(record,sourcePaths);
 }
 
-export function observeTypeScriptCases(cases:readonly {record:{path:string};gap:string|null}[],rows:ReadonlyMap<string,unknown>,unmeasuredPending:ReadonlySet<string>):Map<string,TypeScriptObservation>{
+export class TypeScriptUnmeasuredCase extends Error {
+  readonly path: string;
+  readonly detail: string;
+  constructor(path:string,detail:string) {
+    super(`${path}: ${detail}`);
+    this.path=path;
+    this.detail=detail;
+  }
+}
+
+export function observeTypeScriptCases(cases:readonly {record:{path:string};gap:string|null}[],
+  rows:ReadonlyMap<string,unknown>,unmeasuredPending:ReadonlySet<string>,
+  onUnmeasured:(error:TypeScriptUnmeasuredCase|ToolingInstrumentError)=>void=error=>{throw error;},
+):Map<string,TypeScriptObservation>{
   const observed=new Map<string,TypeScriptObservation>();
   for(const {record:{path},gap} of cases){
     if(unmeasuredPending.has(path))continue;
     const row=rows.get(path) as {bucket?:string;why?:string}|undefined;
     if(row?.bucket==='oracle'||row?.bucket==='infrastructure-error'){
-      throw new ToolingInstrumentError('tooling-setup',`${path}: oracle not measured: ${row.why??'no completed oracle observation'}`);
+      onUnmeasured(new ToolingInstrumentError('tooling-setup',`${path}: oracle not measured: ${row.why??'no completed oracle observation'}`));
+      continue;
     }
     try{
       if(gap!==null)throw Error(`harness cannot judge: ${gap}`);
       observed.set(path,observationFromRow(row));
-    }catch(error){throw Error(`${path}: ${error instanceof Error?error.message:String(error)}`,{cause:error});}
+    }catch(error){onUnmeasured(new TypeScriptUnmeasuredCase(path,error instanceof Error?error.message:String(error)));}
   }
   return observed;
 }
@@ -80,6 +116,58 @@ export function fullTypeScriptRecord(record:TypeScriptRecord,sourcePaths:readonl
   const missing=pendingCases(record,sourcePaths);
   if(missing.length)throw Error(`a full record names every case; ${missing.length} were not measured, first ${missing[0]}`);
   return serializeTypeScriptRecord(record);
+}
+
+type Test262ComparedCase={record:{path:string};outcome?:string;detail?:string;cause?:string;unstable?:string[]};
+
+export function compareTest262Run(checkFile:string,contents:string,cases:readonly Test262ComparedCase[],
+  unmeasuredPaths:ReadonlySet<string>,reportMissing:boolean){
+  const before = new Map(parseTest262Record(contents).rows.map(({ path, outcome, detail }) => [path, { outcome, detail }]));
+  const recordUpdates = new Map<string,{outcome:"pass"|"fail";detail:string}>();
+  const now = new Map(cases.map((c) => [c.record.path, c]));
+  const comparison: Record<string,string[]> = { REGRESSED: [], CHANGED: [], MISSING: [], FIXED: [], "NEW PASS": [], "NEW FAIL": [], "ACCEPTED, DIFFERENTLY": [], UNSTABLE: [] };
+  const said = (c: Test262ComparedCase) => `${c.outcome}${c.outcome === "fail" ? `: ${c.detail}` : ""}`;
+  // **An accepted negative's verdict is "accepted"; how it went on is not.** A
+  // program that must not parse and compiled is wrong whatever it did next --
+  // ran, threw, or was refused by a later stage -- and that next step moves with
+  // every unrelated compiler change. Reading it as CHANGED failed a TDZ change
+  // over five yield-identifier and bad-reference negatives that were accepted
+  // before and after (2026-10-03). The record keeps the detail, and a change of
+  // it is listed, but only a change of *verdict* fails the check.
+  const acceptedAsNegative = (detail: string|undefined) => /^accepted:/.test(detail ?? "");
+  for (const [path, was] of before) {
+    if (unmeasuredPaths.has(path)) continue;
+    const c = now.get(path);
+    if (!c) {
+      // A sample does not see the whole record; only a full run may call a
+      // recorded case missing.
+      if (reportMissing) comparison.MISSING!.push(`${path}: recorded, not in the selection`);
+      continue;
+    }
+    if (c.unstable) { comparison.UNSTABLE!.push(`${path}: ${c.unstable.join(" / ")}`); continue; }
+    if (was.outcome === "pass" && c.outcome !== "pass") {
+      comparison.REGRESSED!.push(`${path}: pass -> ${c.outcome} (${c.cause ?? ""})`);
+    }
+    if (was.outcome === "fail" && c.outcome === "pass") {
+      comparison.FIXED!.push(improvedLine(path, checkFile, "fail", "pass"));
+      recordUpdates.set(path, { outcome: "pass", detail: "" });
+    }
+    if (was.outcome === "fail" && c.outcome === "fail" && c.detail !== was.detail) {
+      const kind = acceptedAsNegative(was.detail) && acceptedAsNegative(c.detail) ? "ACCEPTED, DIFFERENTLY" : "CHANGED";
+      comparison[kind]!.push(`${path}: ${was.detail} -> ${c.detail}`);
+    }
+    if (was.outcome === "fail" && c.outcome !== "fail" && c.outcome !== "pass") {
+      comparison.REGRESSED!.push(`${path}: fail -> ${c.outcome} (${c.cause ?? ""})`);
+    }
+  }
+  for (const c of cases) {
+    if (c.outcome !== "pass" && c.outcome !== "fail") continue;
+    if (before.has(c.record.path) || unmeasuredPaths.has(c.record.path)) continue;
+    if (c.unstable) { comparison.UNSTABLE!.push(`${c.record.path}: ${c.unstable.join(" / ")}`); continue; }
+    comparison[c.outcome === "pass" ? "NEW PASS" : "NEW FAIL"]!.push(`${pendingLine(c.record.path, checkFile)}: ${said(c)}`);
+    recordUpdates.set(c.record.path, { outcome: c.outcome, detail: c.outcome === "fail" ? c.detail??"" : "" });
+  }
+  return {comparison,recordUpdates};
 }
 
 export function compareTypeScriptRun(checkFile:string,contents:string,observed:ReadonlyMap<string,TypeScriptObservation>,pendingPaths:readonly string[]){
@@ -113,6 +201,9 @@ export function comparisonProblem(comparison:Readonly<Record<string,readonly str
   return failureKinds.some(kind=>comparison[kind]!.length>0)
     ?'the recorded outcomes changed; see above, then re-record with --record if intended':null;
 }
+export function comparisonFailures(file:string,comparison:Readonly<Record<string,readonly string[]>>,failureKinds:readonly string[]):CompletedFailure[]{
+  return failureKinds.flatMap(kind=>comparison[kind]!.map(reason=>({kind:"record-comparison",subject:file,reason:`${kind} ${reason}`})));
+}
 
 export function comparisonLines(file:string,comparison:Readonly<Record<string,readonly string[]>>,listedWhole:ReadonlySet<string>):string[]{
   const lines=[`  against ${file}:`];
@@ -125,8 +216,8 @@ export function comparisonLines(file:string,comparison:Readonly<Record<string,re
   return lines;
 }
 
-export function pendingRecordWrite(file:string,problems:readonly string[],degraded:boolean,updates:number):{refusal:string}|{write:boolean}{
-  if(problems.length)return {refusal:`  not recorded: ${file} is written only from a reconciled run`};
+export function pendingRecordWrite(file:string,problems:readonly string[],degraded:boolean,updates:number,held=false):{refusal:string}|{write:boolean}{
+  if(problems.length||held)return {refusal:`  not recorded: ${file} is written only from a reconciled run`};
   if(degraded)return {refusal:`  not recorded: ${file} is written only from a run on a machine that was not degraded`};
   return {write:updates>0};
 }

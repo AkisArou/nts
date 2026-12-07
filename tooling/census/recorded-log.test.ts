@@ -41,8 +41,18 @@ test('a failed census still prints its filtered output',()=>{
   assert.equal(stdout(lines),withoutCount(awkOutput,'pass-count'));
 });
 
-test('the recorded census shell step sends its log and exit status through the count guard',()=>{
+test('all recorded C selections go through the census step owner',()=>{
   const gateScript=readFileSync(fileInput(new URL('../gate/all.sh',import.meta.url)),'utf8');
-  const recordedStep=gateScript.match(/^test262_recorded\(\) \{\n([\s\S]*?)^\}/m)?.[1];
-  assert.ok(recordedStep?.split('\n').includes("  printf '%s\\n' \"$out\" | node tooling/census/recorded-log.ts \"$status\""));
+  for(const [step,records] of [
+    ['test262_cases','language'],['test262_builtins_cases','builtins'],['test262_rest_cases','annexb staging harness'],
+  ] as const){
+    assert.ok(gateScript.includes(`${step}() {\n  test262_backend c ${records}\n}`));
+  }
+  assert.match(gateScript,/^  node tooling\/census\/step262\.ts --recorded /m);
+});
+
+test('the recorded census keeps completed failure diagnostics through its log filter',()=>{
+  const failure='  COMPLETED FAILURE: self-check "test/staging: self-check assertion sabotage": a deliberately failing assertion reported strict-pass, not a thrown Test262Error';
+  const audit='  COMPLETED FAILURE: exclusion-audit "test/staging feature:malformed": no authority (features.json)';
+  assert.deepEqual(recordedCensusLog(`${failure}\n${audit}\n`,1),{lines:[failure,audit],status:1});
 });

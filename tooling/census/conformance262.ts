@@ -148,27 +148,34 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { BACKENDS, selfChecks } from "./attempt262.ts";
-import { bodyOf, collectCaseRoots, harnessHashOf, pinCompiler, populationOf } from "./project.ts";
+import { bodyOf, collectCaseRoots, environment, harnessHashOf, pinCompiler, populationOf } from "./project.ts";
 import { mergeTypeScriptRecord, parseTypeScriptRecord, TYPESCRIPT_OBSERVATIONS_VERSION, TYPESCRIPT_RECORD_VERSION } from "./typescript-record.ts";
-import {comparisonLines,comparisonProblem,compareTypeScriptRun,fullTypeScriptRecord,observeTypeScriptCases,oracleCaseVerdict,pendingRecordedLine,pendingRecordWrite,preparedOracleIdentity,
-  pendingTypeScriptCases,recordingCommit,recordWriterProblem,resumeCheckpoint,typeScriptReport} from "./recorded-run.ts";
+import {comparisonFailures,comparisonLines,comparisonProblem,compareTest262Run,compareTypeScriptRun,fullTypeScriptRecord,observeTypeScriptCases,oracleCaseVerdict,pendingRecordedLine,pendingRecordWrite,preparedOracleIdentity,
+  pendingTypeScriptCases,recordingCommit,recordWriterProblem,resumeCheckpoint,typeScriptReport,
+  CENSUS_HELD_STATUS,CENSUS_VERDICT_POLICY,TypeScriptUnmeasuredCase,type CensusEvidence,type CensusHold,type CensusTimeout} from "./recorded-run.ts";
 import { mergeTest262Record, parseTest262Record, serializeTest262Record } from "./test262-record.ts";
 import { CENSUS_OUTCOMES, CENSUS_REPORT_VERSION, writeCensusReport } from "./census-report.ts";
-import { improvedLine, pendingLine } from "../records/pending.ts";
 import { selectTypescript, typescriptOracleIdentity } from "./suites/typescript.ts";
 import { ownCensusScratch } from "./census-scratch.ts";
 import { provenanceOf } from "../conformance/pin.ts";
-import {ToolingInstrumentError,publishToolingFailure} from "../gate/step-result.ts";
+import {ToolingInstrumentError} from "../gate/step-result.ts";
+import {durableRecord} from "../gate/durable-record.ts";
 import { memoryRun, closeMemoryRun } from "./worker-memory.ts";
 import { runMemoryWorkers } from "./worker-pool.ts";
 import { acquireToken, withToken } from "../gate/tokens.mjs";
 import { OUTPUT_PREFIX_VERSION } from "../conformance/output-prefix.ts";
-import { exitAfterOutput } from "../differential/command-entry/main.ts";
+import { exitCommand, isCommandExit, runAsCommand } from "../differential/command-entry/main.ts";
+import {publishRun,reconcileRun,recordRunError,runEvidence,SelfCheckFailure} from "../conformance/terminal-verdict.ts";
 import {ownTemporary} from '../gate/host-environment.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "../..");
 const TYPESCRIPT_CASES=dataDirectory(new URL('../../tests/typescript/',import.meta.url));
+const evidence:CensusEvidence=runEvidence();
+let stepEvidenceFile:string|null=null;
+
+runAsCommand(import.meta.url, async()=> {
+try {
 const argvEarly = process.argv.slice(2);
 // Which suite: test262, upstream and unedited, or the TypeScript cases. The
 // suite's root is what every path is relative to.
@@ -181,7 +188,7 @@ const NTS = process.env.NTS_BIN ?? join(ROOT, "target/release/nts");
 const CC = process.env.CC ?? "cc";
 // Under `~/.cache`, not `/tmp`: `/tmp` is a tmpfs that runs out of inodes
 // before bytes, and a full run makes a runtime build per case.
-const {path:SCRATCH,cleanup:cleanupScratch}=ownCensusScratch(closeMemoryRun);
+const {path:SCRATCH}=ownCensusScratch(closeMemoryRun);
 
 const argv = process.argv.slice(2);
 const flag = (name, fallback) => {
@@ -203,6 +210,7 @@ const FRESH = argv.includes("--fresh");
 const jsonFile = flag("--json", null);
 // The whole run's totals, for the full check to keep (census-report.ts).
 const reportFile = flag("--report", null);
+stepEvidenceFile = flag("--step-evidence", null);
 const sites = Number(flag("--sites", "25"));
 const recordFile = flag("--record", null);
 const recordedFile = flag("--recorded", null);
@@ -220,10 +228,8 @@ const casesNamed = flagAll("--case");
 // How many times test262's writer measures them: it writes a row only where every repeat agrees.
 const repeats = Number(flag("--repeats", "1"));
 
-function cannotMeasure(why) {
-  console.log(`  INSTRUMENT FAILURE: ${why}`);
-  console.log("  A run cannot report cleanly about programs it could not build.");
-  process.exit(2);
+function cannotMeasure(why: string | ToolingInstrumentError): never {
+  throw typeof why === "string" ? new ToolingInstrumentError("tooling-setup",why) : why;
 }
 
 if (!existsSync(NTS)) cannotMeasure(`no compiler at ${NTS}; set NTS_BIN`);
@@ -309,8 +315,7 @@ const describeMachine = (m) =>
 // `llvm` or `jvm`. test262 runs on every backend; each records its own outcomes.
 const BACKEND = flag("--backend", "c");
 if (!(BACKEND in BACKENDS)) {
-  process.stderr.write(`conformance262: --backend ${BACKEND} is none of ${Object.keys(BACKENDS).join(", ")}\n`);
-  process.exit(2);
+  cannotMeasure(`--backend ${BACKEND} is none of ${Object.keys(BACKENDS).join(", ")}`);
 }
 // Before anything runs: comparing against another backend's record would spend
 // the whole run to report a mismatch nothing could act on.
@@ -319,7 +324,7 @@ for (const file of [recordedFile, checkFile]) {
     cannotMeasure(`${file} records the ${recordedBackendOf(file)} backend and this run is ${BACKEND}: a record answers for the backend that wrote it`);
   }
 }
-const TOOLS = { nts: PINNED, cc: CC, memoryCapKb: MEMORY_CAP_KB, objectCache: OBJECT_CACHE, backend: BACKEND, fresh: FRESH };
+const TOOLS = { nts: PINNED, cc: CC, memoryCapKb: MEMORY_CAP_KB, objectCache: OBJECT_CACHE, backend: BACKEND, fresh: FRESH, deferLiveness: true };
 // Census uses the source oracle even when nts itself is a pinned binary.
 // Bind both its verified toolchain and the single-case roots/options contract.
 // Resume and report compare this identity too, so they need the same prepared
@@ -455,6 +460,11 @@ for (const entry of exclusions) {
   }
 }
 
+const exclusionFailures=Object.entries(audit).flatMap(([fault,ids])=>ids.map(id=>({
+  kind:"exclusion-audit" as const,subject:`${under} ${id}`,reason:fault,
+})));
+evidence.failures.push(...exclusionFailures);
+
 // --- the harness boundary ----------------------------------------------------
 //
 // A case the stand-in cannot express is `unsupported` *before* it is compiled,
@@ -503,7 +513,8 @@ const namesHarness = (diagnostic) =>
 
 // --- attempts, in parallel workers -----------------------------------------
 
-async function runAll(all) {
+let poolInterrupted = false;
+async function runAll(all: string[]) {
   let results = new Map();
   let paths = all;
   if (paths.length === 0) return results;
@@ -511,10 +522,17 @@ async function runAll(all) {
   // overload changes which cases typecheck, so rows from two harnesses are two
   // runs even under one compiler.
   const header = { fingerprint: FINGERPRINT, under, harness: HARNESS_HASH, output_prefix: OUTPUT_PREFIX_VERSION,
+    verdict_policy: CENSUS_VERDICT_POLICY,
     ...(TYPESCRIPT ? { observations: TYPESCRIPT_OBSERVATIONS_VERSION, oracleIdentity: SOURCE_ORACLE } : {}) };
   if (rowsFile && resume && existsSync(rowsFile)) {
-    try{results=resumeCheckpoint(rowsFile,readFileSync(rowsFile,"utf8"),header,paths);}
-    catch(error){cannotMeasure(error.message);}
+    try{
+      const saved=resumeCheckpoint(rowsFile,readFileSync(rowsFile,"utf8"),header,paths);
+      results=saved.rows;
+      if(saved.obsoleteTimeouts.size){
+        process.stderr.write(`  resume discarded: ${rowsFile} has census verdict policy ${saved.previousPolicy??"missing"}; measuring ${saved.obsoleteTimeouts.size} legacy timeout row(s) again\n`);
+        for(const path of saved.obsoleteTimeouts)process.stderr.write(`    ${path}\n`);
+      }
+    }catch(error){cannotMeasure(error.message);}
     writeFileSync(rowsFile, [JSON.stringify(header), ...[...results.values()].map((row) => JSON.stringify(row))].join("\n") + "\n");
     process.stderr.write(`  resumed: ${results.size} row(s) kept from ${rowsFile}\n`);
     paths = paths.filter((path) => !results.has(path));
@@ -528,11 +546,11 @@ async function runAll(all) {
   // reservation is outranked the run gives way case by case
   // (`tooling/census/worker-pool.ts`).
   if (paths.length > 0) {
-    await withPreparedOracle(()=>{}, {entry:import.meta.url,ambient:true,owned:oracleCommandOptions(process.env,{CC:'text',NTS_BIN:'text',NTS_CHECKERS:'positive',NTS_CENSUS_MEMORY_CAP_KB:'nonnegative',NTS_TEST262_PROTOCOL:'text',NTS_CENSUS_DIR:'text'})});
     const workers = Math.min(jobs, paths.length);
     const report = (message: string) => process.stderr.write(`  ${message}\n`);
     report(`census start: ${under}; ${paths.length} case(s); ${workers} worker(s)`);
     try {
+      await withPreparedOracle(()=>{}, {entry:import.meta.url,ambient:true,owned:oracleCommandOptions(process.env,{CC:'text',NTS_BIN:'text',NTS_CHECKERS:'positive',NTS_CENSUS_MEMORY_CAP_KB:'nonnegative',NTS_TEST262_PROTOCOL:'text',NTS_CENSUS_DIR:'text'})});
       await runMemoryWorkers({
         paths, jobs: workers, memory: memoryRun(), workerBytes: MEMORY_CAP_KB * 1024, key: `conformance262-${BACKEND}`, what: `conformance262 --backend ${BACKEND}: ${paths.length} case(s)`,
         // One gate token per in-flight case: an elastic step's share follows its work.
@@ -540,10 +558,10 @@ async function runAll(all) {
         args: (index) => [fileURLToPath(new URL("./attempt262-worker.ts", import.meta.url)), join(SCRATCH, `w${index}`), PINNED, CC, SUITE, String(MEMORY_CAP_KB), OBJECT_CACHE, BACKEND, FRESH ? "fresh" : "roots", LANGUAGE],
         report,
         onRow: (row) => {
-          recordCensusPhaseFrame(row.phase_costs);
           results.set(row.path, row);
-          if (rowsFile) appendFileSync(rowsFile, `${JSON.stringify(row)}\n`);
           done += 1;
+          recordCensusPhaseFrame(row.phase_costs);
+          if (rowsFile) appendFileSync(rowsFile, `${JSON.stringify(row)}\n`);
           if (done % 500 === 0) {
             const rate = done / ((Date.now() - started) / 1000);
             lowestAvailableGb = Math.min(lowestAvailableGb, machineState().available_gb);
@@ -552,12 +570,21 @@ async function runAll(all) {
         },
       });
     } catch (error) {
-      cannotMeasure(
-        `${error.message}; ${done} of ${paths.length} case(s) had come back` +
-          (rowsFile ? ` and are kept in ${rowsFile} -- rerun with --resume` : ""),
-      );
+      if(isCommandExit(error))throw error;
+      poolInterrupted = true;
+      recordRunError(evidence,`census ${under}, ${done} of ${paths.length} case(s) delivered`,error);
     }
-    report(`census complete: ${under}; ${done}/${paths.length} attempted; ${workers} worker(s); ${((Date.now()-started)/1000).toFixed(1)} s elapsed`);
+    const missing = paths.filter(path => !results.has(path));
+    if (missing.length) {
+      poolInterrupted = true;
+      const listed = missing.slice(0, sites);
+      const rest = missing.length - listed.length;
+      evidence.instruments.push({kind:"tooling-setup",reason:
+        `${under}: ${missing.length} unmeasured case(s) without a worker row: ${listed.join(", ")}` +
+        (rest > 0 ? ` (+${rest} more)` : "") +
+        (rowsFile ? `; rerun with --resume to reuse rows saved in ${rowsFile}` : "")});
+    }
+    report(`census ${missing.length ? "partial" : "complete"}: ${under}; ${done}/${paths.length} attempted; ${workers} worker(s); ${((Date.now()-started)/1000).toFixed(1)} s elapsed`);
   }
   return results;
 }
@@ -736,7 +763,10 @@ function judgeNegative(row, negative) {
 // their directory (`collectCaseRoots`). A root in use is never collected.
 if (!FRESH) collectCaseRoots();
 // The self-checks are this step's work too, one process at a time: one token.
-const checks = await withToken(() => selfChecks(SCRATCH, TOOLS, cannotMeasure), { project: "self-checks",backend:BACKEND });
+const checks = await withToken(() => selfChecks(SCRATCH, TOOLS), { project: "self-checks",backend:BACKEND }).catch(error=>{
+  recordRunError(evidence,error instanceof SelfCheckFailure?under:`${under} self-checks`,error);
+  finishCensus(undefined,error);
+});
 
 const cases = population.map((record) => {
   const source = readFileSync(join(SUITE, record.path), "utf8");
@@ -747,10 +777,25 @@ const cases = population.map((record) => {
 });
 const toAttempt = cases.filter((c) => c.gap === null).map((c) => c.record.path);
 const rows = await runAll(toAttempt);
+const undelivered = new Set(toAttempt.filter(path => !rows.has(path)));
 // test262's writer measures its listed cases again, from scratch, before it
 // believes any of them: `repeats` runs in all.
 const repeatRows = [];
 for (let repeat = 1; repeat < repeats; repeat++) repeatRows.push(await runAll(toAttempt));
+const heldByPath = new Map<string,CensusHold>();
+const timeouts:CensusTimeout[]=[];
+evidence.timeouts=timeouts;
+for (const observed of [rows,...repeatRows]) {
+  for (const [path,row] of observed) {
+    if (row.hold && !heldByPath.has(path)) heldByPath.set(path,row.hold);
+    if (row.timeoutDiagnostic) {
+      timeouts.push({path,reason:row.why,detail:row.timeoutDiagnostic});
+      console.log(`  TIMEOUT DIAGNOSTIC: ${path}: ${row.timeoutDiagnostic}`);
+    }
+  }
+}
+const holds = evidence.holds;
+holds.push(...[...heldByPath].map(([path,hold]) => ({path,...hold})));
 
 // **Derived from `test/language` only.** A built-ins run has its own positives,
 // but the set means "what valid JavaScript draws from the *checker*", and the
@@ -768,7 +813,7 @@ for (let repeat = 1; repeat < repeats; repeat++) repeatRows.push(await runAll(to
 // **And only when it writes the record.** A whole run held to a record (the
 // census) judges negatives by the set that record was judged by, so its
 // verdicts and the record's agree; a set derived mid-check would move them.
-const derivesEvidence = recordFile !== null && !partial && under === "test/language" && BACKEND === "c" && pathsFromFile === null;
+const derivesEvidence = !poolInterrupted && recordFile !== null && !partial && under === "test/language" && BACKEND === "c" && pathsFromFile === null;
 let evidenceNote;
 if (derivesEvidence) {
   validJsCodes = deriveValidJsCodes(rows);
@@ -803,11 +848,18 @@ for (const entry of OVERRIDES) {
   }
   if (faults.length === 0) overrideCodes.add(entry.code);
   overrideAudit.push({ code: entry.code, faults });
+  if (faults.length) evidence.failures.push({kind:"evidence-override-audit",subject:`${under} ${entry.code}`,reason:`the evidence-override audit failed: ${faults.join("; ")}`});
+
 }
 
 for (const c of cases) {
   if (c.gap !== null) {
     Object.assign(c, { outcome: "unsupported", cause: c.gap });
+    continue;
+  }
+  const hold = heldByPath.get(c.record.path);
+  if (hold) {
+    Object.assign(c, { outcome: "no-verdict", cause: hold.reason });
     continue;
   }
   const row = rows.get(c.record.path);
@@ -826,17 +878,16 @@ if (repeatRows.length > 0) {
   const counted = passedByOverride;
   const said = (judged) => `${judged.outcome}${judged.outcome === "fail" ? `: ${judged.detail}` : ""}`;
   for (const c of cases) {
-    if (c.gap !== null) continue;
-    const again = repeatRows.map((more) => {
+    if (c.gap !== null || heldByPath.has(c.record.path) || undelivered.has(c.record.path)) continue;
+    const again = repeatRows.flatMap((more) => {
       const row = more.get(c.record.path);
-      return row ? said(c.record.negative ? judgeNegative(row, c.record.negative) : classify(row)) : "no-verdict";
+      return row ? [said(c.record.negative ? judgeNegative(row, c.record.negative) : classify(row))] : [];
     });
     if (again.some((verdict) => verdict !== said(c))) c.unstable = [said(c), ...again];
   }
   passedByOverride = counted;
 }
 
-await cleanupScratch();
 
 // --- tallies -------------------------------------------------------------------
 
@@ -907,7 +958,7 @@ const exclusionReport = exclusions.map((entry) => {
 // enters it is news.
 
 const ranRows = cases.filter((c) => c.outcome === "pass" || c.outcome === "fail");
-if (recordFile && derivesEvidence) {
+if (recordFile && derivesEvidence && holds.length === 0) {
   writeFileSync(
     EVIDENCE_FILE,
     `${JSON.stringify({
@@ -949,16 +1000,21 @@ function recordedCommitOf(file) {
   return TYPESCRIPT ? parseTypeScriptRecord(text).metadata.commit : parseTest262Record(text).header.commit;
 }
 
+const unmeasuredPaths = new Set([...heldByPath.keys(), ...undelivered]);
 let typeScriptObserved = null;
+let typeScriptIncomplete = false;
 if (TYPESCRIPT) {
-  try{typeScriptObserved=observeTypeScriptCases(cases,rows,unmeasuredPending);}
-  catch(error){
-    if(error instanceof ToolingInstrumentError)publishToolingFailure(error);
-    cannotMeasure(error.message);
-  }
+  typeScriptObserved=observeTypeScriptCases(cases.filter(c=>!unmeasuredPaths.has(c.record.path)),rows,unmeasuredPending,error=>{
+    typeScriptIncomplete = true;
+    if(error instanceof TypeScriptUnmeasuredCase) {
+      evidence.failures.push({kind:"typescript-unmeasured",subject:error.path,reason:error.detail});
+      console.log(`  INSTRUMENT FAILURE: ${error.message}`);
+    } else recordRunError(evidence,under,error);
+  });
 }
 
-if (recordFile && TYPESCRIPT) {
+const mayRecord = !poolInterrupted && !typeScriptIncomplete && holds.length === 0;
+if (recordFile && mayRecord && TYPESCRIPT) {
   const record = {
     metadata: { version: TYPESCRIPT_RECORD_VERSION, backend: BACKEND, commit: provenanceOf(NTS)?.sha,
       compiler: FINGERPRINT, harness: HARNESS_HASH, under },
@@ -967,7 +1023,7 @@ if (recordFile && TYPESCRIPT) {
   try {
     writeFileSync(recordFile,fullTypeScriptRecord(record,records.map(one=>one.path)));
   } catch (error) { cannotMeasure(`${recordFile}: not recorded: ${error.message}`); }
-} else if (recordFile) {
+} else if (recordFile && mayRecord) {
   writeFileSync(recordFile, serializeTest262Record(
     { under, compiler: FINGERPRINT, commit: recordCommit(), backend: BACKEND, harness: HARNESS_HASH, machine: describeMachine(machineAtStart), jobs },
     ranRows.map((c) => ({ path: c.record.path, outcome: c.outcome, detail: c.detail })),
@@ -990,49 +1046,10 @@ let recordUpdates = new Map();
 if (checkFile && TYPESCRIPT) {
   ({comparison,recordUpdates}=compareTypeScriptRun(checkFile,readFileSync(checkFile,"utf8"),typeScriptObserved,pendingPaths));
 } else if (checkFile) {
-  const before = new Map(parseTest262Record(readFileSync(checkFile, "utf8")).rows.map(({ path, outcome, detail }) => [path, { outcome, detail }]));
-  const now = new Map(cases.map((c) => [c.record.path, c]));
-  comparison = { REGRESSED: [], CHANGED: [], MISSING: [], FIXED: [], "NEW PASS": [], "NEW FAIL": [], "ACCEPTED, DIFFERENTLY": [], UNSTABLE: [] };
-  const said = (c) => `${c.outcome}${c.outcome === "fail" ? `: ${c.detail}` : ""}`;
-  // **An accepted negative's verdict is "accepted"; how it went on is not.** A
-  // program that must not parse and compiled is wrong whatever it did next --
-  // ran, threw, or was refused by a later stage -- and that next step moves with
-  // every unrelated compiler change. Reading it as CHANGED failed a TDZ change
-  // over five yield-identifier and bad-reference negatives that were accepted
-  // before and after (2026-10-03). The record keeps the detail, and a change of
-  // it is listed, but only a change of *verdict* fails the check.
-  const acceptedAsNegative = (detail) => /^accepted:/.test(detail ?? "");
-  for (const [path, was] of before) {
-    const c = now.get(path);
-    if (!c) {
-      // A sample does not see the whole record; only a full run may call a
-      // recorded case missing.
-      if (sample === 0 && (!partial || recordedFile)) comparison.MISSING.push(`${path}: recorded, not in the selection`);
-      continue;
-    }
-    if (c.unstable) { comparison.UNSTABLE.push(`${path}: ${c.unstable.join(" / ")}`); continue; }
-    if (was.outcome === "pass" && c.outcome !== "pass") {
-      comparison.REGRESSED.push(`${path}: pass -> ${c.outcome} (${c.cause ?? ""})`);
-    }
-    if (was.outcome === "fail" && c.outcome === "pass") {
-      comparison.FIXED.push(improvedLine(path, checkFile, "fail", "pass"));
-      recordUpdates.set(path, { outcome: "pass", detail: "" });
-    }
-    if (was.outcome === "fail" && c.outcome === "fail" && c.detail !== was.detail) {
-      const kind = acceptedAsNegative(was.detail) && acceptedAsNegative(c.detail) ? "ACCEPTED, DIFFERENTLY" : "CHANGED";
-      comparison[kind].push(`${path}: ${was.detail} -> ${c.detail}`);
-    }
-    if (was.outcome === "fail" && c.outcome !== "fail" && c.outcome !== "pass") {
-      comparison.REGRESSED.push(`${path}: fail -> ${c.outcome} (${c.cause ?? ""})`);
-    }
-  }
-  for (const c of ranRows) {
-    if (before.has(c.record.path)) continue;
-    if (c.unstable) { comparison.UNSTABLE.push(`${c.record.path}: ${c.unstable.join(" / ")}`); continue; }
-    comparison[c.outcome === "pass" ? "NEW PASS" : "NEW FAIL"].push(`${pendingLine(c.record.path, checkFile)}: ${said(c)}`);
-    recordUpdates.set(c.record.path, { outcome: c.outcome, detail: c.outcome === "fail" ? c.detail : "" });
-  }
+  ({comparison,recordUpdates}=compareTest262Run(checkFile,readFileSync(checkFile,"utf8"),cases,unmeasuredPaths,sample===0&&(!partial||recordedFile!==null)));
 }
+
+if(comparison)evidence.failures.push(...comparisonFailures(checkFile,comparison,COMPARISON_FAILURES));
 
 // --- the report ----------------------------------------------------------------
 
@@ -1183,19 +1200,25 @@ if (comparison) {
   for(const line of comparisonLines(checkFile,comparison,LISTED_WHOLE))say(line);
 }
 
-// The run fails -- exit 1 -- on anything that means it did not measure.
 const problems = [];
-if (summed !== population.length) problems.push(`outcomes sum to ${summed}, not the ${population.length} cases selected`);
-if (rows.size !== toAttempt.length) problems.push(`${toAttempt.length - rows.size} attempted case(s) came back with no row`);
-if (audit.withoutReason.length + audit.naming_nothing.length + audit.unknownKind.length > 0) problems.push("the exclusion audit failed");
+for (const reason of [
+  summed !== population.length && `outcomes sum to ${summed}, not the ${population.length} cases selected`,
+]) {
+  if (!reason) continue;
+  problems.push(reason);
+  evidence.failures.push({kind:"census-reconciliation",subject:under,reason});
+}
+if (exclusionFailures.length) problems.push("the exclusion audit failed");
 if (overrideAudit.some((a) => a.faults.length > 0)) problems.push("the evidence-override audit failed");
 const recordedProblem=comparison&&comparisonProblem(comparison,COMPARISON_FAILURES);
 if(recordedProblem)problems.push(recordedProblem);
 say();
-say(problems.length === 0 ? "  reconciled" : problems.map((p) => `  NOT RECONCILED: ${p}`).join("\n"));
+if(holds.length)say(CENSUS_HELD_STATUS);
+if(recordedProblem)say(`  NOT RECONCILED: ${recordedProblem}`);
+else if(!holds.length)say("  reconciled");
 // The full check's writer: only from a reconciled run, so an improvement a
 // red commit caused is never recorded ahead of that commit's revert.
-const pendingWrite=recordPendingFile&&pendingRecordWrite(recordPendingFile,problems,!TYPESCRIPT&&degraded,recordUpdates.size);
+const pendingWrite=recordPendingFile&&pendingRecordWrite(recordPendingFile,problems,!TYPESCRIPT&&degraded,recordUpdates.size,!mayRecord);
 if(pendingWrite&&"refusal" in pendingWrite)say(pendingWrite.refusal);
 else if(pendingWrite?.write) {
   try {
@@ -1207,12 +1230,12 @@ else if(pendingWrite?.write) {
 }
 console.log(out.join("\n"));
 
-if (jsonFile) {
+if (jsonFile && !poolInterrupted && !typeScriptIncomplete) {
   writeFileSync(jsonFile, JSON.stringify({
     ...(TYPESCRIPT ? typeScriptReport(SOURCE_ORACLE,typeScriptObserved) : {}),
     pin, compiler: NTS, fingerprint: FINGERPRINT, under, machine: { start: machineAtStart, end: machineAtEnd, jobs }, selected: records.length, population: population.length,
     attempted: toAttempt.length, checks, tally, inScope: inScope.length, inScopePass, excluded: excludedCases.length,
-    rankSole, rankFirst, rankAny, rankNamed, exclusions: exclusionReport, comparison, problems,
+    rankSole, rankFirst, rankAny, rankNamed, exclusions: exclusionReport, comparison, problems, holds, timeouts,
     // **The judged outcome of every case**, which a row alone does not carry:
     // a negative's pass is decided by `judgeNegative`, not by its bucket (a
     // runtime negative passes by *throwing*, a parse negative by being
@@ -1221,7 +1244,7 @@ if (jsonFile) {
     outcomes: Object.fromEntries(cases.filter((c) => c.outcome).map((c) => [c.record.path, { outcome: c.outcome, cause: c.cause ?? null }])),
   }, null, 2));
 }
-if (reportFile) {
+if (reportFile && !poolInterrupted) {
   writeCensusReport(reportFile, {
     version: CENSUS_REPORT_VERSION, under, backend: BACKEND, pin, compiler: FINGERPRINT, commit: recordCommit(), harness: HARNESS_HASH, degraded,
     selected: records.length, cases: population.length, attempted: toAttempt.length,
@@ -1231,4 +1254,19 @@ if (reportFile) {
     refused: Object.fromEntries(count(refused, family)),
   });
 }
-exitAfterOutput(problems.length === 0 ? 0 : 1);
+finishCensus(typeScriptIncomplete ? 2 : undefined);
+} catch(error) {
+  if(isCommandExit(error))throw error;
+  recordRunError(evidence,"census",error);
+  finishCensus(undefined,error);
+}
+});
+
+function finishCensus(unmeasuredStatus?:2,cause?:unknown):never {
+  // A directory hands its observations to the step owner. Standalone routes
+  // own their terminal receipt themselves.
+  if(stepEvidenceFile)durableRecord(stepEvidenceFile,evidence);
+  const terminal=stepEvidenceFile ? reconcileRun(evidence) : publishRun(evidence,environment(),cause);
+  if(terminal.reason)console.log(terminal.reason);
+  exitCommand(unmeasuredStatus??terminal.status);
+}

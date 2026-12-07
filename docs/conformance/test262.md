@@ -126,6 +126,20 @@ the population, or the run fails:
 | `unsupported` | the harness cannot run it: scope-excluded, a `$262` test, or a gap in the stand-in |
 | `no-verdict` | crashed, timed out, hit the memory cap, produced invalid HIR, or did not emit or link |
 
+Emission and host compilation allow ten CPU minutes per process. A census
+executable has a 30 CPU-second allowance for its whole run. Differential-call
+calibration measures calls inside the differential harness. The command
+supervisor reports inactivity as a held instrument observation. The census
+lists held cases separately. A completed record regression, audit failure or
+self-check failure takes precedence over holds and infrastructure failures in
+the step's disposition. A timeout comparison identifies the phase and its
+configured CPU allowance. The supervisor's process and CPU sample appear in
+the diagnostic.
+
+Checkpoints bind the census verdict policy. When resuming an older supported
+policy, the census reuses completed rows and measures legacy timeouts that
+carry raw supervisor reasons again. Held cases are always measured again.
+
 A negative test is judged by how the compiler said no, never by whether it did:
 
 - A **parse** or **resolution** negative passes when the checker rejects it

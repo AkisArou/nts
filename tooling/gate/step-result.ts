@@ -25,16 +25,18 @@ export const INSTRUMENT_DISPOSITIONS={
   "step-bound":{verdict:"INSTRUMENT",disposition:"operator-hold"},
   "selector-setup":{verdict:"INSTRUMENT",disposition:"operator-hold"},
   "case-budget":{verdict:"FAIL",disposition:"verdict"},
+  "completed-regression":{verdict:"FAIL",disposition:"verdict"},
 } as const satisfies Record<InstrumentResult["kind"],Disposition>;
 export function instrumentPolicy(kind:unknown,completedFailures:unknown=0):Disposition|undefined {
   if(typeof completedFailures!=="number"||!Number.isSafeInteger(completedFailures)||completedFailures<0)return;
   if(typeof kind!=="string"||!Object.hasOwn(INSTRUMENT_DISPOSITIONS,kind))return;
+  if(kind==="completed-regression"&&completedFailures===0)return;
   // A liveness observation cannot erase a test that already finished failing.
   // The count comes from completed results, never an exit code or log text.
   if(completedFailures>0&&(kind==="hung"||kind==="runaway"))return {verdict:"FAIL",disposition:"verdict"};
   return INSTRUMENT_DISPOSITIONS[kind as InstrumentResult["kind"]];
 }
-function publish(kind:InstrumentResult["kind"],reason:string,env:NodeJS.ProcessEnv,completedFailures=0):void {
+export function publishStepInstrument(kind:InstrumentResult["kind"],reason:string,env:NodeJS.ProcessEnv,completedFailures=0):void {
   const policy=instrumentPolicy(kind,completedFailures);
   if(!policy)throw new Error("invalid completed-failure evidence");
   const path=env.NTS_GATE_STEP_RESULT,step=env.NTS_GATE_STEP,attempt=env.NTS_GATE_STEP_ATTEMPT;
@@ -43,13 +45,13 @@ function publish(kind:InstrumentResult["kind"],reason:string,env:NodeJS.ProcessE
   publishInstrumentResult(result,env);
 }
 export function publishHung(reason:string,env:NodeJS.ProcessEnv=process.env,completedFailures=0):void {
-  publish("hung",reason,env,completedFailures);
+  publishStepInstrument("hung",reason,env,completedFailures);
 }
 export function publishRunaway(reason:string,env:NodeJS.ProcessEnv=process.env,completedFailures=0):void {
-  publish("runaway",reason,env,completedFailures);
+  publishStepInstrument("runaway",reason,env,completedFailures);
 }
 export function publishSelectorFailure(error:unknown,env:NodeJS.ProcessEnv=process.env):void {
-  if(error instanceof Error&&"code" in error&&error.code==="NTS_SELECTION_INFRASTRUCTURE")publish("selector-setup",error.message,env);
+  if(error instanceof Error&&"code" in error&&error.code==="NTS_SELECTION_INFRASTRUCTURE")publishStepInstrument("selector-setup",error.message,env);
 }
 export class PressureError extends Error {
   constructor(reason: string) { super(reason); this.name = "PressureError"; }
@@ -59,7 +61,7 @@ export class CaseBudgetError extends Error {
 }
 export function publishPressure(error: unknown, env: NodeJS.ProcessEnv = process.env): void {
   if (!(error instanceof PressureError || error instanceof CaseBudgetError) || env.NTS_CENSUS_POOL_WORKER === "1") return;
-  publish(error instanceof PressureError ? "memory-pressure" : "case-budget",error.message,env);
+  publishStepInstrument(error instanceof PressureError ? "memory-pressure" : "case-budget",error.message,env);
 }
 export function readStepInstrument(path: string, step: string, attempt: string,read=(file:string)=>readFileSync(file,"utf8")): InstrumentResult | undefined {
   let result;

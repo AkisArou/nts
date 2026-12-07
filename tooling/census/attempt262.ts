@@ -7,19 +7,51 @@
 // disagreed, two reports would describe different programs under one corpus's
 // name. `project.ts` exists for the same reason one step earlier.
 
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 
 import { caseRoot, environment, flagsOf, materialise, placeOf, workspace } from "./project.ts";
 import { jvmRun } from "../jvm/launch.ts";
-import { compileSync } from "./worker-memory.ts";
+import { compileActive } from "./worker-memory.ts";
 import { bundledDependencies } from "../conformance/node-deps.mjs";
 import { beforeTerminalDiagnostic, nativeDecline, outputPrefixes } from "../conformance/output-prefix.ts";
 import { compilerExternalStop, compilerStop, compilerStopped } from "../conformance/compile-diagnostics.ts";
 import { outputOracle } from "./output-oracle.ts";
+import {SelfCheckFailure} from "../conformance/terminal-verdict.ts";
+import { activeCommand, CommandNotMeasuredError, COMPILE_CPU_BOUND_SECONDS, type ActiveOptions } from "../gate/active-process.ts";
+import { ToolingInstrumentError } from "../gate/step-result.ts";
 import {censusPhaseCosts,recordCensusPhaseFrame,type CensusPhaseCosts} from './phase-costs.ts';
+
+// The census runs a whole executable. The differential calibration measures
+// calls through its comparison harness.
+export const CENSUS_EXECUTION_CPU_SECONDS = 30;
+
+export function censusCpuTimeout(phase: "emit" | "host link" | "execution", timeoutDiagnostic: string) {
+  const bound = phase === "execution" ? CENSUS_EXECUTION_CPU_SECONDS : COMPILE_CPU_BOUND_SECONDS;
+  return { bucket: "timeout" as const, why: `${phase} exceeded ${bound} CPU seconds`, timeoutDiagnostic };
+}
+
+type CaseCommandTools = { phaseCosts?: CensusPhaseCosts; deferLiveness?: true };
+
+async function runCaseCommand(tools: CaseCommandTools, command: string, args: string[], options: ActiveOptions) {
+  const result = await (tools.phaseCosts?.run.bind(tools.phaseCosts) ?? activeCommand)(command, args, {
+    ...options, ...(tools.deferLiveness ? { reportLiveness: false as const } : {}),
+  });
+  if (result.hung || result.runaway) throw new CommandNotMeasuredError(result);
+  return result;
+}
+
+async function compileHost(tools: CaseCommandTools & { cc: string }, args: string[], cwd: string, maxBuffer: number) {
+  // This command returns its observation to the caller, which owns the step receipt.
+  const { NTS_GATE_STEP_RESULT: _stepReceipt, ...env } = environment();
+  const result = await runCaseCommand(tools, tools.cc, args, {
+    cwd, env, eachProcessCpuSeconds: COMPILE_CPU_BOUND_SECONDS, maxBuffer,
+  });
+  if (result.timeout || result.status !== 0 || result.error) {
+    throw Object.assign(new Error(`host compiler failed: ${tools.cc}`), result);
+  }
+}
 
 /**
  * What the compiler printed as it stopped, as it printed it: its panic, from
@@ -204,7 +236,7 @@ function includedHeaders(out, source) {
   return [...seen].sort(([a], [b]) => a.localeCompare(b)).map(([n, t]) => `${n}\0${t}`).join("\0");
 }
 
-export function withCachedObjects(printed, out, tools) {
+export async function withCachedObjects(printed, out, tools) {
   const cache = tools.objectCache;
   if (!cache || process.env.NTS_CENSUS_NO_OBJECT_CACHE) return { args: printed, objects: undefined };
   // `program.ll` is the LLVM backend's program, compiled in `program.c`'s
@@ -242,12 +274,7 @@ export function withCachedObjects(printed, out, tools) {
       // Written beside and renamed into place: eight workers can miss on the
       // same key at once, and a reader must never see half an object.
       const partial = join(out, `${source}.o`);
-      (tools.phaseCosts?.exec.bind(tools.phaseCosts)??execFileSync)(tools.cc, [...compileFlags, "-c", source, "-o", partial], {
-        cwd: out,
-        encoding: "utf8",
-        timeout: 180_000,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      await compileHost(tools, [...compileFlags, "-c", source, "-o", partial], out, 1024 * 1024);
       renameSync(partial, object);
     }
     linked.push(object);
@@ -261,7 +288,7 @@ export function withCachedObjects(printed, out, tools) {
 
 /**
  * Applied only to the EXECUTED program. Compiler emission uses resident
- * scopes through compileSync: compressed native pointers reserve 32 GiB.
+ * scopes through compileActive: compressed native pointers reserve 32 GiB.
  *
  * `sh -c 'ulimit -c 0; ulimit -v <cap>; exec "$0" "$@"'` -- the argv that runs
  * `command` with no core file and under an address-space cap, or with no cap
@@ -313,7 +340,7 @@ export function asyncVerdict(printed, objects) {
  * line it printed, through the object cache. `{ objects }` when it linked, an
  * outcome when it did not.
  */
-function linkC(stdout, out, tools) {
+async function linkC(stdout, out, tools) {
   const { cc } = tools;
   const printed = linkCommand(stdout);
   if (!printed) return { bucket: "infrastructure-error", why: "no link command in the emit output" };
@@ -324,31 +351,12 @@ function linkC(stdout, out, tools) {
     const inputs = bundled
       ? [...bundled.include_flags, ...printed.filter(part => part !== "-luv")]
       : printed;
-    ({ args, objects } = withCachedObjects(inputs, out, tools));
+    ({ args, objects } = await withCachedObjects(inputs, out, tools));
     if (bundled) args.push(...bundled.link_flags);
-    (tools.phaseCosts?.exec.bind(tools.phaseCosts)??execFileSync)(cc, args, {
-      cwd: out,
-      encoding: "utf8",
-      timeout: 180_000,
-      maxBuffer: 64 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    await compileHost(tools, args, out, 64 * 1024 * 1024);
   } catch (error) {
-    // A backend declining a function, or C the compiler will not take. Both are
-    // `unsupported`, and this is exactly the gap the census could not see: it
-    // measured lowering, and lowering is not building.
-    //
-    // **A refusal and an unmeasurable run must not look alike**, which is the
-    // rule `tooling/differential` already states for its own timeouts and which
-    // this `catch` broke by discarding the error. Two censuses reported exactly
-    // one `link` failure each, on two different files, and **neither
-    // reproduced** -- three runs apiece in isolation, all `strict-pass`. Both
-    // full runs overlapped a gate, so `cc` was competing for the machine and the
-    // timeout here is 180s. A row that reads `link` both for "the toolchain
-    // refused this C" and for "the toolchain did not finish" is one nobody can
-    // act on, and it cost two investigations that ended in "does not reproduce".
-    const timedOut = error?.signal === "SIGTERM" || error?.code === "ETIMEDOUT";
-    if (timedOut) return { bucket: "timeout", why: "link" };
+    if (error instanceof CommandNotMeasuredError || error instanceof ToolingInstrumentError) throw error;
+    if (error?.timeout) return censusCpuTimeout("host link", error.timeout);
     const said = `${error?.stdout ?? ""}${error?.stderr ?? ""}`;
     // **The toolchain crashing is not the program's fault**, and the third
     // unexplained `link` row in as many censuses is what named it:
@@ -361,7 +369,7 @@ function linkC(stdout, out, tools) {
     // message was kept. `infrastructure-error` is the bucket the runner already
     // has for "this run could not measure anything", and it belongs here rather
     // than in `unsupported`, where it reads as a refusal the compiler made.
-    if (error.signal || (error.status >= 128 && error.status <= 255) ||
+    if (error.error || error.signal || (error.status >= 128 && error.status <= 255) ||
         /internal compiler error|Segmentation fault|Killed|out of memory/i.test(said)) {
       return { bucket: "infrastructure-error", why: "the toolchain did not survive the link" };
     }
@@ -459,35 +467,17 @@ async function attemptWithCosts(dir, body, tools, origin?) {
   const project=tools.phaseCosts?tools.phaseCosts.measure('materialization',materialize):materialize();
   const out = join(dir, "out");
 
-  // **`spawnSync`, because both streams have to be read on success.**
-  //
-  // This was `execFileSync`, which returns stdout and throws away stderr unless
-  // the child fails -- and `emit-c` prints its refusals on **stderr** while
-  // exiting 0. So the `NTS\d{4}` test below read a stream that never carries a
-  // refusal, the `unsupported/lowering` bucket never once fired, and a refused
-  // program went on to be linked and run:
-  //
-  //   it completed  ->  `strict-pass`. A compiler refusal counted as a pass,
-  //                     which is the one rule `docs/conformance/test262.md`
-  //                     says must never be broken.
-  //   it threw      ->  `threw Test262Error`, indistinguishable from a real
-  //                     conformance failure.
-  //
-  // 151 of the first 906 rows were the second, all from one directory, and they
-  // read as 151 correctness bugs. They are one refusal -- `a default on a
-  // property that can be \`null\` as well as missing` -- dropping a method body
-  // whose last statement increments the counter the test then asserts on.
-  //
-  // The two self-checks below could not see it: neither program has a refusal
-  // in it, so the arm that would have fired never ran. `refused()` is that arm.
-  const backend = BACKENDS[tools.backend ?? "c"];
-  if (!backend) return { bucket: "infrastructure-error", why: `no backend \`${tools.backend}\`` };
-  const emit = compileSync(tools, nts, backend.emit(join(project, "tsconfig.json"), out), {
-    encoding: "utf8",
-    timeout: 120_000,
+  const backendName = tools.backend ?? "c";
+  if (!Object.hasOwn(BACKENDS, backendName)) return { bucket: "infrastructure-error", why: `no backend \`${backendName}\`` };
+  const kind = backendName as keyof typeof BACKENDS;
+  const backend = BACKENDS[kind];
+  // The supervisor keeps both streams on success. Emit can report refusals
+  // on stderr and still exit zero.
+  const emit = await compileActive(tools, nts, backend.emit(join(project, "tsconfig.json"), out), {
+    eachProcessCpuSeconds: COMPILE_CPU_BOUND_SECONDS,
+    ...(tools.deferLiveness ? { reportLiveness: false as const } : {}),
     maxBuffer: 64 * 1024 * 1024,
     env: {...environment(),...tools.phaseCosts?.compilerEnvironment()},
-    stdio: ["ignore", "pipe", "pipe"],
   });
   // The remaining worker work interprets diagnostics and program output.
   // Nested host compilation and execution suspend this phase's own counters.
@@ -495,8 +485,9 @@ async function attemptWithCosts(dir, body, tools, origin?) {
   if (emit.memoryKilled) return { bucket: "memory-cap", why: "emit resident scope", residentWorkerBytes: emit.residentLimitBytes, residentRunBytes: emit.residentRunBytes };
   const stdout = emit.stdout ?? "";
   const diagnostics = `${stdout}${emit.stderr ?? ""}`;
-  if (emit.error || emit.status !== 0) {
-    if (emit.error?.code === "ETIMEDOUT") return { bucket: "timeout", why: `emit ${compilerStop(diagnostics, emit.status, emit.signal)}` };
+  if (emit.timeout) return censusCpuTimeout("emit", emit.timeout);
+  if (emit.error) return { bucket: "infrastructure-error", why: `compiler launch: ${emit.error.message}` };
+  if (emit.status !== 0) {
     if (compilerExternalStop(emit.status, emit.signal)) return { bucket: "infrastructure-error", why: `compiler ${compilerStop(diagnostics, emit.status, emit.signal)}` };
     // Only the resident controller above can attribute an OOM to its limit.
     // A native panic/abort belongs to the compiler, never an unsupported case,
@@ -554,70 +545,70 @@ async function attemptWithCosts(dir, body, tools, origin?) {
   // status -- and *both* streams are the diagnostics.
   if (/NTS\d{4}/.test(diagnostics)) return refusal(diagnostics);
 
-  const prepare=()=>backend.prepare(stdout,out,tools);
-  const prepared=tools.phaseCosts?tools.phaseCosts.measure('host_compile_link',prepare):prepare();
-  if (prepared.bucket) return prepared;
+  const prepare = async () => backend.prepare(stdout, out, tools);
+  const prepared = await (tools.phaseCosts ? tools.phaseCosts.measureAsync("host_compile_link", prepare) : prepare());
+  if ("bucket" in prepared) return prepared;
   const { objects } = prepared;
 
-  try {
-    const launch=()=>backend.run(out,tools);
-    const [program,programArgs]=tools.phaseCosts?tools.phaseCosts.measure('host_compile_link',launch):launch();
-    const runTools = backend.capsItself ? { ...tools, memoryCapKb: 0 } : tools;
-    const execute=()=>(tools.phaseCosts?.exec.bind(tools.phaseCosts)??execFileSync)("sh", capped(runTools, program, programArgs), {
-      encoding: "utf8",
-      timeout: 30_000,
-      maxBuffer: 16 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const printed=tools.phaseCosts?tools.phaseCosts.measure('execution',execute):execute();
+  const launch = () => backend.run(out, tools);
+  const [program, programArgs] = tools.phaseCosts ? tools.phaseCosts.measure("host_compile_link", launch) : launch();
+  const runTools = "capsItself" in backend ? { ...tools, memoryCapKb: 0 } : tools;
+  const execute = () => runCaseCommand(tools, "sh", capped(runTools, program, programArgs), {
+    cwd: process.cwd(), env: environment(), eachProcessCpuSeconds: CENSUS_EXECUTION_CPU_SECONDS,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const result = await (tools.phaseCosts ? tools.phaseCosts.measureAsync("execution", execute) : execute());
+  if (result.timeout) return censusCpuTimeout("execution", result.timeout);
+  if (result.error || result.signal === "SIGTERM") {
+    return { bucket: "infrastructure-error", why: `execution stopped: ${result.error?.message ?? result.signal}` };
+  }
+  if (result.status === 0) {
     if (!flagsOf(body).includes("async")) return { bucket: "strict-pass", objects };
-    const verdict = asyncVerdict(printed, objects);
+    const verdict = asyncVerdict(result.stdout, objects);
     return verdict.bucket === "threw"
-      ? { ...verdict, runtimeFailure: { exit: 0, signal: null, output: printed.trimEnd() } }
+      ? { ...verdict, runtimeFailure: { exit: 0, signal: null, output: result.stdout.trimEnd() } }
       : verdict;
-  } catch (error) {
-    if (error.signal === "SIGTERM") return { bucket: "timeout" };
-    const thrown = UNCAUGHT.exec(String(error.stderr ?? ""));
-    if (thrown) {
-      // The line as well as the class: a wrong answer recorded as only
-      // `Test262Error` cannot tell one wrong value from another, so a case that
-      // changes *how* it is wrong would look unchanged.
-      const said = String(error.stderr ?? "").split("\n").find((text) => UNCAUGHT.test(text));
-      // The stand-in's own "I cannot judge this" (harness-throws.ts): a limit
-      // of ours, recorded as the harness refusing, never as the test failing.
-      if (thrown[1] === "StandInCannotJudge") return { bucket: "unsupported", why: "harness", first: said?.trim().slice(0, 200) };
-      return { bucket: "threw", thrown: thrown[1], message: said?.trim().slice(0, 240),
-        runtimeFailure: { exit: error.status ?? null, signal: error.signal ?? null, output: String(error.stderr ?? "").trimEnd() } };
-    }
-    // The program's last word, kept: a runtime refusal prints
-    // `nts: refused: index 1 is outside [0, 1)` and aborts, and a row that says
-    // only SIGABRT sends the next reader to reproduce what was already said.
-    // A host exception no runtime refusal raised -- the JVM's
-    // `Exception in thread "main" java.lang.ClassCastException` -- is a
-    // defect of the program's translation, named by its class, never a
-    // TypeScript throw (both exit 1; stderr tells them apart).
-    const host = /^Exception in thread "[^"]*" ([\w.$]+)/m.exec(String(error.stderr ?? ""));
-    if (host) return { bucket: "crash", why: "host exception", first: host[1],
-      runtimeFailure: { exit: error.status ?? null, signal: error.signal ?? null, output: String(error.stderr ?? "").trimEnd() } };
-    if (nativeDecline(String(error.stderr ?? ""))) {
-      const oracle = tools.oracleOutput !== undefined
-        ? { ok: true as const, output: tools.oracleOutput }
-        : await outputOracle(project, dir, body, tools, (command, args) => capped(tools, command, args));
-      if (!oracle.ok) return { bucket: "infrastructure-error", why: oracle.why };
-      const printed = { stdout: String(error.stdout ?? ""), stderr: beforeTerminalDiagnostic(String(error.stderr ?? ""), "decline") };
-      if (!outputPrefixes(printed, oracle.output)) return {
-        bucket: "wrong-output", printed, nodeOutput: oracle.output,
-        runtimeFailure: { exit: error.status ?? null, signal: error.signal ?? null, output: String(error.stderr ?? "").trimEnd() },
-      };
-    }
-    const said = String(error.stderr ?? "").split("\n").find((text) => text.startsWith("nts: "));
-    return {
-      bucket: "crash",
-      why: error.signal ?? `exit ${error.status}`,
-      runtimeFailure: { exit: error.status ?? null, signal: error.signal ?? null, output: String(error.stderr ?? "").trimEnd() },
-      first: said?.trim().replace(/\d+/g, "N").slice(0, 200),
+  }
+  const thrown = UNCAUGHT.exec(String(result.stderr ?? ""));
+  if (thrown) {
+    // The line as well as the class: a wrong answer recorded as only
+    // `Test262Error` cannot tell one wrong value from another, so a case that
+    // changes *how* it is wrong would look unchanged.
+    const said = String(result.stderr ?? "").split("\n").find((text) => UNCAUGHT.test(text));
+    // The stand-in's own "I cannot judge this" (harness-throws.ts): a limit
+    // of ours, recorded as the harness refusing, never as the test failing.
+    if (thrown[1] === "StandInCannotJudge") return { bucket: "unsupported", why: "harness", first: said?.trim().slice(0, 200) };
+    return { bucket: "threw", thrown: thrown[1], message: said?.trim().slice(0, 240),
+      runtimeFailure: { exit: result.status ?? null, signal: result.signal ?? null, output: String(result.stderr ?? "").trimEnd() } };
+  }
+  // The program's last word, kept: a runtime refusal prints
+  // `nts: refused: index 1 is outside [0, 1)` and aborts, and a row that says
+  // only SIGABRT sends the next reader to reproduce what was already said.
+  // A host exception no runtime refusal raised -- the JVM's
+  // `Exception in thread "main" java.lang.ClassCastException` -- is a
+  // defect of the program's translation, named by its class, never a
+  // TypeScript throw (both exit 1; stderr tells them apart).
+  const host = /^Exception in thread "[^"]*" ([\w.$]+)/m.exec(String(result.stderr ?? ""));
+  if (host) return { bucket: "crash", why: "host exception", first: host[1],
+    runtimeFailure: { exit: result.status ?? null, signal: result.signal ?? null, output: String(result.stderr ?? "").trimEnd() } };
+  if (nativeDecline(String(result.stderr ?? ""))) {
+    const oracle = tools.oracleOutput !== undefined
+      ? { ok: true as const, output: tools.oracleOutput }
+      : await outputOracle(project, dir, body, tools, (command, args) => capped(tools, command, args));
+    if (!oracle.ok) return { bucket: "infrastructure-error", why: oracle.why };
+    const printed = { stdout: String(result.stdout ?? ""), stderr: beforeTerminalDiagnostic(String(result.stderr ?? ""), "decline") };
+    if (!outputPrefixes(printed, oracle.output)) return {
+      bucket: "wrong-output", printed, nodeOutput: oracle.output,
+      runtimeFailure: { exit: result.status ?? null, signal: result.signal ?? null, output: String(result.stderr ?? "").trimEnd() },
     };
   }
+  const said = String(result.stderr ?? "").split("\n").find((text) => text.startsWith("nts: "));
+  return {
+    bucket: "crash",
+    why: result.signal ?? `exit ${result.status}`,
+    runtimeFailure: { exit: result.status ?? null, signal: result.signal ?? null, output: String(result.stderr ?? "").trimEnd() },
+    first: said?.trim().replace(/\d+/g, "N").slice(0, 200),
+  };
 }
 
 // --- self-checks, before the run ------------------------------------------
@@ -625,14 +616,22 @@ async function attemptWithCosts(dir, body, tools, origin?) {
 // Both run through `attempt`, the same path a real test takes. A control that
 // takes a different path proves nothing about the one that matters.
 
-export async function selfChecks(scratch, tools, cannotMeasure) {
+function selfCheckFailed(arm: string, row: {bucket: string; why?: string; timeoutDiagnostic?: string}, detail: string): never {
+  const reason = `self-check ${arm}: ${detail}`;
+  if (row.bucket === "infrastructure-error" || row.bucket === "memory-cap") {
+    throw new ToolingInstrumentError("tooling-setup", `${reason}${row.why ? ` (${row.why})` : ""}`);
+  }
+  throw new SelfCheckFailure(`self-check ${arm}`, [detail, row.timeoutDiagnostic].filter(Boolean).join("\n"));
+}
+
+export async function selfChecks(scratch, tools) {
   const costs=censusPhaseCosts('self-checks',tools.backend??'c');
   tools={...tools,phaseCosts:costs};
   try{
   const dir = workspace(join(scratch, "checks"));
   const control = await attempt(dir, `assert.sameValue(1 + 1, 2, "control");\n`, tools);
   if (control.bucket !== "strict-pass") {
-    cannotMeasure(
+    selfCheckFailed("control", control,
       `the control program does not pass (${control.bucket}${control.why ? `: ${control.why}` : ""}). ` +
         "The materialiser or the toolchain is wrong, not the corpus.",
     );
@@ -643,7 +642,7 @@ export async function selfChecks(scratch, tools, cannotMeasure) {
   // Test262Error` — not merely non-passing, because a crash would satisfy that.
   const sabotage = await attempt(dir, `assert.sameValue(1 + 1, 3, "sabotage");\n`, tools);
   if (sabotage.bucket !== "threw" || sabotage.thrown !== "Test262Error") {
-    cannotMeasure(
+    selfCheckFailed("assertion sabotage", sabotage,
       `a deliberately failing assertion reported ${sabotage.bucket}` +
         `${sabotage.thrown ? ` (${sabotage.thrown})` : ""}, not a thrown Test262Error. ` +
         "The verdict does not depend on what the program did.",
@@ -669,7 +668,7 @@ export async function selfChecks(scratch, tools, cannotMeasure) {
   // `main.js` it went on passing as a *syntax error*, testing nothing.
   const refused = await attempt(dir, 'var matched = /^[a-z]+$/.test("abc");\nassert.sameValue(matched, true, "refusal arm");\n', tools);
   if (refused.bucket !== "unsupported" || refused.why !== "lowering") {
-    cannotMeasure(
+    selfCheckFailed("refusal arm", refused,
       `a program containing a refused construct reported ${refused.bucket}` +
         `${refused.why ? ` (${refused.why})` : ""}, not unsupported. ` +
         "A compiler refusal is being counted as a verdict about the language.",
@@ -681,14 +680,11 @@ export async function selfChecks(scratch, tools, cannotMeasure) {
   // which this compiler refuses on a promise.
   const ASYNC = "/*---\nflags: [async]\n---*/\n";
   const done = await attempt(dir, `${ASYNC}async function f() { await 0; $DONE(); }\nf();\n`, tools);
+  if (done.bucket !== "strict-pass") selfCheckFailed("async completion", done, `expected a pass, observed ${done.bucket}`);
   const failed = await attempt(dir, `${ASYNC}async function f() { await 0; $DONE(new Test262Error("async arm")); }\nf();\n`, tools);
+  if (failed.thrown !== "Test262Error") selfCheckFailed("async error", failed, `expected Test262Error, observed ${failed.thrown ?? failed.bucket}`);
   const silent = await attempt(dir, `${ASYNC}async function f() { await 0; }\nf();\n`, tools);
-  if (done.bucket !== "strict-pass" || failed.thrown !== "Test262Error" || silent.thrown !== "$DONE") {
-    cannotMeasure(
-      `the async arms read ${done.bucket}, ${failed.bucket} ${failed.thrown ?? ""}, ${silent.bucket} ${silent.thrown ?? ""}` +
-        " -- not a pass, a Test262Error and a missing $DONE. An async verdict would not depend on what the test printed.",
-    );
-  }
+  if (silent.thrown !== "$DONE") selfCheckFailed("async missing callback", silent, `expected missing $DONE, observed ${silent.thrown ?? silent.bucket}`);
   return {
     control: control.bucket,
     sabotage: `${sabotage.bucket} ${sabotage.thrown}`,

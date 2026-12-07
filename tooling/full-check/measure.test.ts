@@ -957,6 +957,13 @@ test("census failure identity retains complete verdict detail, independent of or
   assert.notDeepEqual(censusFailureIdentity(censusDetails([a.replace("crash", "refused")])) , censusFailureIdentity(censusDetails([a])));
 });
 
+test("a held directory completes its comparison without supplying a failure identity", () => {
+  const held=censusDetails([]).replace(/^  NOT RECONCILED:.*$/m,"  held by the command supervisor");
+  const regression="test/staging/sm/Array/sort_native_string_nan.js: pass -> fail (threw Test262Error)";
+  assert.equal(censusFailureIdentity(held),undefined);
+  assert.deepEqual(censusFailureIdentity(held+"\n"+censusDetails([regression])),[JSON.stringify(["REGRESSED",regression])]);
+});
+
 test("census failure identity refuses truncated, missing and unrelated failure detail", () => {
   const complete = censusDetails(["test/a.js: pass -> no-verdict (crash)"]);
   for (const text of ["exit 1", "", complete.replace("1  REGRESSED", "21  REGRESSED"),

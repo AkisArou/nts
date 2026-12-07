@@ -56,12 +56,19 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {exitCommand,isCommandExit,runAsCommand} from "../differential/command-entry/main.ts";
+import {publishRun,recordRunError,runEvidence} from "../conformance/terminal-verdict.ts";
+import {ToolingInstrumentError} from "../gate/step-result.ts";
 import { BACKENDS, attempt, selfChecks } from "./attempt262.ts";
-import { pinCompiler, workspace } from "./project.ts";
+import { environment, pinCompiler, workspace } from "./project.ts";
 
 import { serialRun } from "./worker-memory.ts";
 import {ownTemporary} from '../gate/host-environment.ts';
 
+const evidence=runEvidence();
+
+runAsCommand(import.meta.url, async()=> {
+try {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "../..");
 const SUITE = join(ROOT, "third_party/test262");
@@ -88,10 +95,8 @@ const limit = Number(flag("--limit", "0")) || 0;
 const slice1 = argv.includes("--slice1");
 const asJson = argv.includes("--json");
 
-function cannotMeasure(why) {
-  console.log(`  INSTRUMENT FAILURE: ${why}`);
-  console.log("  A run cannot report cleanly about programs it could not build.");
-  process.exit(2);
+function cannotMeasure(why: string): never {
+  throw new ToolingInstrumentError("tooling-setup",why);
 }
 
 if (!existsSync(NTS)) cannotMeasure(`no compiler at ${NTS}; set NTS_BIN`);
@@ -146,12 +151,11 @@ if (limit > 0) chosen = chosen.slice(0, limit);
 // (`attempt262.ts` `BACKENDS`).
 const BACKEND = flag("--backend", "c");
 if (!(BACKEND in BACKENDS)) {
-  process.stderr.write(`run262: --backend ${BACKEND} is none of ${Object.keys(BACKENDS).join(", ")}\n`);
-  process.exit(2);
+  cannotMeasure(`--backend ${BACKEND} is none of ${Object.keys(BACKENDS).join(", ")}`);
 }
-const TOOLS = { nts: PINNED, cc: CC, backend: BACKEND };
+const TOOLS = { nts: PINNED, cc: CC, backend: BACKEND, deferLiveness: true };
 
-const checks = await selfChecks(SCRATCH, TOOLS, cannotMeasure);
+const checks = await selfChecks(SCRATCH, TOOLS);
 
 // --- the run ---------------------------------------------------------------
 
@@ -192,6 +196,7 @@ const report = {
   thrown: Object.fromEntries([...thrownBy].sort((a, b) => b[1] - a[1])),
 };
 
+if(ran!==chosen.length)evidence.failures.push({kind:"census-reconciliation",subject:under,reason:`${chosen.length - ran} attempted file(s) produced no bucket`});
 if (asJson) {
   console.log(JSON.stringify(report, null, 2));
 } else {
@@ -208,8 +213,13 @@ if (asJson) {
   for (const [name, count] of [...thrownBy].sort((a, b) => b[1] - a[1])) {
     console.log(`      ${String(count).padStart(4)}  threw ${name}`);
   }
-  if (ran !== chosen.length) {
-    console.log(`  ${chosen.length - ran} attempted file(s) produced no bucket -- the run did not reconcile`);
-  }
   console.log("  one strict variant per file: `strict-pass` is not a full-file pass");
 }
+} catch(error) {
+  if(isCommandExit(error))throw error;
+  recordRunError(evidence,"test262",error);
+}
+const terminal=publishRun(evidence,environment());
+if(terminal.reason)console.log(terminal.reason);
+return terminal.status;
+});

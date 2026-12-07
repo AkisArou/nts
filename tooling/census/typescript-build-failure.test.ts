@@ -55,7 +55,7 @@ import {workspace} from ${JSON.stringify(new URL("./project.ts", import.meta.url
 import {observationFromRow} from ${JSON.stringify(new URL("./typescript-record.ts", import.meta.url).href)};
 const location=${JSON.stringify(new URL("./worker-memory.ts", import.meta.url).href)},real=await import(location);
 let emitted;
-mock.module(location,{namedExports:{...real,compileSync(){return emitted;}}});
+mock.module(location,{namedExports:{...real,async compileActive(){return emitted;}}});
 const {attempt}=await import(${JSON.stringify(new URL("./attempt262.ts", import.meta.url).href)});
 const dir=workspace(${JSON.stringify(join(scratch, "project"))},'ts');
 const result=[];
@@ -82,14 +82,22 @@ test("the attempt retains the diagnostic and keeps toolchain loss separate", t =
 import {mock} from 'node:test';
 import {workspace} from ${JSON.stringify(new URL("./project.ts", import.meta.url).href)};
 import {observationFromRow} from ${JSON.stringify(new URL("./typescript-record.ts", import.meta.url).href)};
-const child=await import('node:child_process');
-let emitted,linkError;
-mock.module('node:child_process',{namedExports:{...child,execFileSync(){throw linkError;}}});
+import {commandSample,scriptedCommand} from ${JSON.stringify(new URL("../gate/command-observations-fixture.ts", import.meta.url).href)};
+const activeLocation=${JSON.stringify(new URL("../gate/active-process.ts", import.meta.url).href)},active=await import(activeLocation);
+let emitted,linkResult,emitSample,linkSample;
+mock.module(activeLocation,{namedExports:{...active,async activeCommand(command,_args,options){
+  if(command==='sh')return scriptedCommand(command,options,[commandSample(100,{processOwn:{pid:51,cpu:3500}})]);
+  if(options.eachProcessCpuSeconds!==active.COMPILE_CPU_BOUND_SECONDS)throw Error('host compiler did not get the shared CPU bound');
+  return linkSample?scriptedCommand(command,options,[linkSample]):linkResult;
+}}});
 const memoryLocation=${JSON.stringify(new URL("./worker-memory.ts", import.meta.url).href)},realMemory=await import(memoryLocation);
-mock.module(memoryLocation,{namedExports:{...realMemory,compileSync(){return emitted;}}});
+mock.module(memoryLocation,{namedExports:{...realMemory,async compileActive(_tools,_command,_args,options){
+  if(options.eachProcessCpuSeconds!==active.COMPILE_CPU_BOUND_SECONDS)throw Error('emit did not get the shared CPU bound');
+  return emitSample?scriptedCommand(_command,options,[emitSample]):emitted;
+}}});
 const {attempt}=await import(${JSON.stringify(new URL("./attempt262.ts", import.meta.url).href)});
 const dir=workspace(${JSON.stringify(join(scratch, "project"))},'ts');
-const tools={nts:'controlled-compiler',cc:'controlled-linker',fresh:true,language:'ts'};
+const tools={nts:'/tmp/control/nts',cc:'/tmp/control/cc',fresh:true,language:'ts'};
 const run=()=>attempt(dir,'const value:number=1;',tools);
 const result=[];
 for(const [status,stderr] of [[1,'/controlled/program.ll:12:3: error: invalid operand 42'],[101,"thread 'main' (42) panicked at /controlled/lower.rs:12:3: broken route"],
@@ -98,24 +106,33 @@ for(const [status,stderr] of [[1,'/controlled/program.ll:12:3: error: invalid op
  result.push({raw,observation:observationFromRow(raw)});
 }
 emitted={status:0,signal:null,stdout:'cc program.c -o program',stderr:''};
-linkError=Object.assign(new Error('link failed'),{status:1,signal:null,stdout:'',stderr:'/controlled/program.c:12:3: error: invalid operand 42'});
+linkResult={status:1,signal:null,stdout:'',stderr:'/controlled/program.c:12:3: error: invalid operand 42'};
 const link=await run();result.push({raw:link,observation:observationFromRow(link)});
-linkError=Object.assign(new Error('link tool died'),{status:1,signal:null,stdout:'',stderr:'the toolchain was Killed'});
+linkResult={status:1,signal:null,stdout:'',stderr:'the toolchain was Killed'};
 const lost=await run();let rejected=false;try{observationFromRow(lost);}catch{rejected=true;}
 result.push({raw:lost,rejected});
-linkError=Object.assign(new Error('silent link tool death'),{status:null,signal:'SIGSEGV',stdout:'',stderr:''});
+linkResult={status:null,signal:'SIGSEGV',stdout:'',stderr:''};
 const killed=await run();rejected=false;try{observationFromRow(killed);}catch{rejected=true;}
 result.push({raw:killed,rejected});
 emitted={status:1,signal:null,stdout:'',stderr:''};
 result.push({silent:observationFromRow(await run())});
 emitted={status:0,signal:null,stdout:'cc program.c -o program',stderr:''};
-linkError=Object.assign(new Error('silent link failure'),{status:1,signal:null,stdout:'',stderr:''});
+linkResult={status:1,signal:null,stdout:'',stderr:''};
 result.push({silent:observationFromRow(await run())});
+linkResult={status:0,signal:null,stdout:'',stderr:''};
+result.push({execution:await run()});
+emitSample=commandSample(100,{processOwn:{pid:789539,cpu:61493}});
+result.push({emit:await run()});
+emitSample=undefined;
+linkSample=commandSample(100,{processOwn:{pid:789540,cpu:60421}});
+result.push({link:await run()});
 console.log(JSON.stringify(result));
 `);
   const result = spawnTest(process.execPath, ["--experimental-test-module-mocks", helper], { encoding: "utf8" });
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  const rows = JSON.parse(result.stdout) as { raw: { buildDiagnostic?: string }; observation: { stage: string }; silent: object }[];
+  type Timeout = {bucket:string;why:string;timeoutDiagnostic:string};
+  const rows = JSON.parse(result.stdout) as { raw: { buildDiagnostic?: string }; observation: { stage: string }; silent: object;
+    execution?: Timeout; emit?: Timeout; link?: Timeout }[];
   assert.deepEqual(rows.slice(0, 4).map(row => row.observation.stage), ["emit", "compiler-crash", "compiler-crash", "link"]);
   assert.match(rows[0]!.raw.buildDiagnostic!, /\/controlled\/program.ll:12:3/);
   assert.equal(rows[1]!.raw.buildDiagnostic, "thread 'main' panicked: broken route");
@@ -123,10 +140,24 @@ console.log(JSON.stringify(result));
   assert.match(rows[3]!.raw.buildDiagnostic!, /\/controlled\/program.c:12:3/);
   assert.deepEqual(rows[4], { raw: { bucket: "infrastructure-error", why: "the toolchain did not survive the link" }, rejected: true });
   assert.deepEqual(rows[5], rows[4], "a silent toolchain signal is infrastructure too");
-  assert.deepEqual(rows.slice(6).map(row => row.silent), [
+  assert.deepEqual(rows.slice(6,8).map(row => row.silent), [
     { kind: "build-failure", stage: "emit", diagnostic: "emitter exited N" },
     { kind: "build-failure", stage: "link", diagnostic: "linker exited N" },
   ]);
+  for(const [timeout,expected] of [
+    [rows[8]?.execution,"execution exceeded 30 CPU seconds"],
+    [rows[9]?.emit,"emit exceeded 600 CPU seconds"],
+    [rows[10]?.link,"host link exceeded 600 CPU seconds"],
+  ] as const){
+    assert.ok(timeout);
+    assert.equal(timeout.bucket,"timeout");
+    assert.equal(timeout.why,expected);
+    assert.doesNotMatch(timeout.why,/\b(?:process|pid)\s+\d+|[/\\]/i);
+    assert.match(timeout.timeoutDiagnostic,/process \d+ own CPU reached \d+\.\d+ s/);
+  }
+  assert.match(rows[8]?.execution?.timeoutDiagnostic??"",/CPU reached 35\.000 s/);
+  assert.match(rows[9]?.emit?.timeoutDiagnostic??"",/\/tmp\/control\/nts/);
+  assert.match(rows[10]?.link?.timeoutDiagnostic??"",/\/tmp\/control\/cc/);
 });
 
 test("an emit killed by its real memory cap cannot become a compiler-crash record", t => {
@@ -146,7 +177,7 @@ import {workspace} from ${JSON.stringify(new URL("./project.ts", import.meta.url
 import {observationFromRow} from ${JSON.stringify(new URL("./typescript-record.ts", import.meta.url).href)};
 const location=${JSON.stringify(new URL("./worker-memory.ts", import.meta.url).href)};
 const real=await import(location),terminations=[];
-mock.module(location,{namedExports:{...real,compileSync(...args){const result=real.compileSync(...args);terminations.push({signal:result.signal,status:result.status,memoryKilled:result.memoryKilled});return result;}}});
+mock.module(location,{namedExports:{...real,async compileActive(...args){const result=await real.compileActive(...args);terminations.push({signal:result.signal,status:result.status,memoryKilled:result.memoryKilled});return result;}}});
 const {attempt}=await import(${JSON.stringify(new URL("./attempt262.ts", import.meta.url).href)});
 try{
  const dir=workspace(${JSON.stringify(join(scratch, "project"))},'ts');

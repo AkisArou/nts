@@ -20,27 +20,40 @@ export function prepareChildObserver(directory:string,env:NodeJS.ProcessEnv):{ob
 }
 
 
-export function observedSpawnSync(command:string,args:readonly string[],options:SpawnSyncOptionsWithStringEncoding,
-  observer:ChildObserver,record:(usage:ChildUsage|undefined,error?:string)=>void):SpawnSyncReturns<string>{
+export function observeChild(command:string,args:readonly string[],observer:ChildObserver,
+  record:(usage:ChildUsage|undefined,error?:string)=>void){
   const report=join(observer.directory,`child-${process.pid}-${ordinal++}.json`);
-  const result=spawnSync(observer.binary,[report,'--',command,...args],options);
-  let usage:ChildUsage|undefined;
-  try{usage=readChildUsage(JSON.parse(readFileSync(report,'utf8')));}
-  catch(error){record(undefined,String(error));}
-  finally{try{rmSync(report,{force:true});}catch(error){record(undefined,`removing child observation: ${String(error)}`);}}
-  if(usage){
+  const finish=()=>{
+    let usage:ChildUsage;
+    try{usage=readChildUsage(JSON.parse(readFileSync(report,'utf8')));}
+    catch(error){record(undefined,String(error));return {};}
+    finally{try{rmSync(report,{force:true});}catch(error){record(undefined,`removing child observation: ${String(error)}`);}}
     // execvp (and Node) can run executable text through its shell fallback;
     // posix_spawnp deliberately has no such contract. Only a proven no-entry
     // refusal may delegate once. Keep that child's CPU unknown, not zero.
-    if(usage.pid===0&&usage.exec_errno&&getSystemErrorName(-usage.exec_errno)==='ENOEXEC'){
+    const code=usage.exec_errno?getSystemErrorName(-usage.exec_errno):undefined;
+    if(usage.pid===0&&code==='ENOEXEC'){
       record(undefined,'phase observation: ENOEXEC before entry; ordinary launch retained without waited rusage');
-      return spawnSync(command,[...args],options);
+      return {fallback:true};
     }
     record(usage);
+    const error=code===undefined?undefined:Object.assign(Error(`spawn ${command} ${code}`),
+      {code,errno:-usage.exec_errno,path:command,spawnargs:[...args]});
+    return {usage,error};
+  };
+  return {command:observer.binary,args:[report,'--',command,...args],finish};
+}
+
+export function observedSpawnSync(command:string,args:readonly string[],options:SpawnSyncOptionsWithStringEncoding,
+  observer:ChildObserver,record:(usage:ChildUsage|undefined,error?:string)=>void):SpawnSyncReturns<string>{
+  const child=observeChild(command,args,observer,record);
+  const result=spawnSync(child.command,child.args,options);
+  const {usage,fallback,error}=child.finish();
+  if(fallback)return spawnSync(command,[...args],options);
+  if(usage){
     result.pid=usage.pid;
-    if(usage.exec_errno){
-      const code=getSystemErrorName(-usage.exec_errno);
-      result.error=Object.assign(Error(`spawnSync ${command} ${code}`),{code,errno:-usage.exec_errno,path:command,spawnargs:[...args]});
+    if(error){
+      result.error=error;
       result.status=null;result.signal=null;
     }
   }

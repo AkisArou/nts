@@ -5,7 +5,8 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {appendFileSync,existsSync} from 'node:fs';
 import {hostObservations} from '../gate/host-observations.ts';
-import {observedSpawnSync,type ChildObserver} from '../gate/child-rusage.ts';
+import {observeChild,observedSpawnSync,type ChildObserver,type ChildUsage} from '../gate/child-rusage.ts';
+import {activeCommand,type ActiveOptions,type ActiveResult} from '../gate/active-process.ts';
 
 export type WorkerPhase='materialization'|'host_compile_link'|'execution'|'comparison';
 export const CENSUS_PHASE_STEPS=new Set(['typescript-c','typescript-llvm','typescript-jvm','test262-cases','test262-builtins-cases','test262-rest-cases','test262-jvm','test262-llvm',
@@ -72,16 +73,33 @@ export class CensusPhaseCosts {
   measure<T>(phase:WorkerPhase,work:()=>T):T{
     const close=this.span(phase);try{return work();}finally{close();}
   }
+  async measureAsync<T>(phase:WorkerPhase,work:()=>Promise<T>):Promise<T>{
+    const close=this.span(phase);try{return await work();}finally{close();}
+  }
   finish():CensusPhaseFrame{this.#advance();this.#current=undefined;return this.frame;}
   compilerEnvironment():NodeJS.ProcessEnv{
     const id=randomUUID();this.frame.compiler_observations.push(id);return {NTS_GATE_COMPILER_OBSERVATION:id};
   }
+  #recordChild=(command:string,usage:ChildUsage|undefined,error?:string):void=>{
+    if(!usage||!this.#current){this.frame.unmeasured.push(error??`child outside a phase: ${command}`);return;}
+    const row=this.#row(this.#current);row.child_cpu_s+=usage.user_s+usage.sys_s;row.counter_observations++;
+  };
   spawn(command:string,args:readonly string[],options:SpawnSyncOptionsWithStringEncoding):SpawnSyncReturns<string>{
     if(!this.#observer){this.frame.unmeasured.push(`wait4 observer missing: ${command}`);return spawnSync(command,[...args],options);}
-    return observedSpawnSync(command,args,options,this.#observer,(usage,error)=>{
-      if(!usage||!this.#current){this.frame.unmeasured.push(error??`child outside a phase: ${command}`);return;}
-      const row=this.#row(this.#current);row.child_cpu_s+=usage.user_s+usage.sys_s;row.counter_observations++;
-    });
+    return observedSpawnSync(command,args,options,this.#observer,(usage,error)=>this.#recordChild(command,usage,error));
+  }
+  async run(command:string,args:readonly string[],options:ActiveOptions):Promise<ActiveResult>{
+    if(!this.#observer){
+      this.frame.unmeasured.push(`wait4 observer missing: ${command}`);
+      return activeCommand(command,args,options);
+    }
+    const child=observeChild(command,args,this.#observer,(usage,error)=>this.#recordChild(command,usage,error));
+    let result:ActiveResult,observation:ReturnType<typeof child.finish>;
+    try{result=await activeCommand(child.command,child.args,{...options,drainOnBound:true});}
+    finally{observation=child.finish();}
+    if(result.timeout||result.hung||result.runaway||result.error||result.signal)return result;
+    if(observation.fallback)return activeCommand(command,args,options);
+    return observation.error?{...result,error:observation.error,status:null}:result;
   }
   exec(command:string,args:readonly string[],options:ExecFileSyncOptionsWithStringEncoding):string{
     if(!this.#observer){this.frame.unmeasured.push(`wait4 observer missing: ${command}`);return execFileSync(command,[...args],options);}

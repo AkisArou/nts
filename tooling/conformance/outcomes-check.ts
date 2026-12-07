@@ -161,7 +161,8 @@ import { spawnSync } from "node:child_process";
 import {prepareOracle} from "../differential/oracle-emit.ts";
 import {oracleRecipeIdentity} from "../differential/oracle-runtime.ts";
 import {removeOracleSnapshot} from "../differential/oracle-snapshot.ts";
-import {ToolingInstrumentError} from "../gate/step-result.ts";
+import {CaseBudgetError,ToolingInstrumentError} from "../gate/step-result.ts";
+import {CommandNotMeasuredError} from "../gate/active-process.ts";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -169,7 +170,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {runConsumer as supervisedCheck} from "../differential/check-command.ts";
-import {checkOutcome,validateStoredCheckOutcome,reportCheckFailure} from "../differential/check-report.ts";
+import {checkOutcome,validateStoredCheckOutcome} from "../differential/check-report.ts";
 
 import { capped, linkCommand, withCachedObjects } from "../census/attempt262.ts";
 import { compileSync, compileActive, serialRun, closeMemoryRun } from "../census/worker-memory.ts";
@@ -180,12 +181,50 @@ import { completedOutcome, judge, outcomeInventory, outcomeRecord, RECORD } from
 import { provenanceOf } from "./pin.ts";
 import { acceptedLine, pendingLine } from "../records/pending.ts";
 import { beforeTerminalDiagnostic, nativeDecline, outputPrefixes } from "./output-prefix.ts";
-import { exitAfterOutput } from "../differential/command-entry/main.ts";
+import { exitCommand, isCommandExit, runAsCommand } from "../differential/command-entry/main.ts";
 import {ownCensusScratch} from '../census/census-scratch.ts';
 import {openProgramOracleResults} from '../differential/oracle-results.ts';
 import {OUTCOME_CONTROLS} from '../differential/program-oracles.ts';
 import {observeOutcomeNode} from './outcomes-oracle.ts';
+import {assignOwnedValues} from "../gate/environment-values.ts";
+import {publishRun,recordRunError,runEvidence} from "./terminal-verdict.ts";
 
+/**
+ * The root a refused program's record names: the one its **own** first cut
+ * rests on, when it has cuts, else the first root printed. A fixture that
+ * imports runtime code prints that code's refusals first -- an-init-hook-of-
+ * one-parameter's record named `captureStackTrace`, in `internal/errors.ts`,
+ * while what emptied the program was `AsyncHook#enable`'s refusal cutting its
+ * three `createHook(...).enable()` statements. A cut names the function it
+ * calls; that function's cascade line carries the root's text inline
+ * ("`X` cannot be compiled because it calls `Y`, and <root>").
+ */
+export function rootOfTheProgram(said, roots, main) {
+  const lines = said.split("\n").map((l) => l.trim());
+  const reasons = new Map();
+  for (const l of lines) {
+    const m = /NTS1003 `([^`]+)` cannot be compiled because it calls `[^`]+`, and (.*?)(?: is not supported by this lowering yet)?$/.exec(l);
+    if (m && !reasons.has(m[1])) reasons.set(m[1], m[2]);
+  }
+  for (const l of lines) {
+    if (!l.startsWith(`${main}:`)) continue;
+    const cut = /NTS1003 (?:this module-scope statement was dropped|the initializer of `[^`]+` was not compiled) because it calls `([^`]+)`/.exec(l);
+    const reason = cut && reasons.get(cut[1]);
+    const root = reason && roots.find((r) => r.raw === reason);
+    if (root) return root;
+  }
+  return roots[0];
+}
+
+const evidence=runEvidence();
+function finishOutcomes(cause?:unknown):never {
+  const terminal=publishRun(evidence,process.env,cause);
+  if(terminal.reason)console.log(terminal.reason);
+  exitCommand(terminal.status);
+}
+
+runAsCommand(import.meta.url, async()=> {
+try {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "../..");
 const NTS = process.env.NTS_BIN ?? join(ROOT, "target/release/nts");
@@ -205,14 +244,12 @@ const recordingPending = argv.includes("--record-pending");
 const named = argv.filter((a) => !a.startsWith("--"));
 
 if (!existsSync(NTS)) {
-  console.log(`  NOT MEASURED: no compiler at ${NTS}; set NTS_BIN`);
-  process.exit(2);
+  throw new ToolingInstrumentError("tooling-setup",`no compiler at ${NTS}; set NTS_BIN`);
 }
 if (recordingPending) {
   const pin = provenanceOf(NTS);
   if (recording || named.length > 0 || !pin?.clean || pin.applied) {
-    console.log(`  NOT MEASURED: --record-pending writes claims about main: it takes no names, and ${NTS} must be a clean, unpatched pin of main (node tooling/conformance/pin.ts <rev>)`);
-    process.exit(2);
+    throw new ToolingInstrumentError("tooling-setup",`--record-pending writes claims about main: it takes no names, and ${NTS} must be a clean, unpatched pin of main (node tooling/conformance/pin.ts <rev>)`);
   }
 }
 await serialRun(TOOLS);
@@ -246,7 +283,7 @@ const CASCADE = new Set(["NTS1003", "NTS1005"]);
 const rootLine = (d) => `${d.code} ${d.raw}`;
 
 /** Everything the build run observed, reduced to one category and one detail. */
-function runBuild(dir, options = { rc: false, address: false }) {
+async function runBuild(dir, options = { rc: false, address: false }) {
   const out = nativeOutput(SCRATCH, dir);
   const emit = compileSync(TOOLS, NTS, ["emit-c", join(dir, "tsconfig.json"), "--out", out, "--main", ...(options.rc ? ["--rc"] : [])], {
     encoding: "utf8",
@@ -271,7 +308,7 @@ function runBuild(dir, options = { rc: false, address: false }) {
     // `main` "printed nothing", exit 0. So a refused record also says what the
     // artefact did, and a program that runs past its refusal is compared
     // rather than filed.
-    const ran = emit.status === 0 ? buildAndRun(emit, out, options) : { category: "no artefact", nts: `emit-c exited ${emit.status}` };
+    const ran = emit.status === 0 ? await buildAndRun(emit, out, options) : { category: "no artefact", nts: `emit-c exited ${emit.status}` };
     return { category: "refused", nts: rootLine(rootOfTheProgram(said, roots, join(dir, "src/main.ts"))), roots: roots.map(rootLine), ran: ran.category === "completed" || ran.category === "aborted" ? ran.nts : ran.category === "not-measured" ? null : `${ran.category}: ${ran.nts}`,
       printed: ran.printed, nativeDecline: ran.nativeDecline };
   }
@@ -280,7 +317,7 @@ function runBuild(dir, options = { rc: false, address: false }) {
 }
 
 /** Link what `emit-c` wrote into `out` and run it: completed, aborted or uncompilable-c. */
-function buildAndRun(emit, out, options) {
+async function buildAndRun(emit, out, options) {
   const printed = linkCommand(emit.stdout ?? "");
   if (!printed) return { category: "not-measured", nts: "no link command in the emit output" };
   const tools = options.address || options.function ? { ...TOOLS, cc: "clang" } : TOOLS;
@@ -293,8 +330,10 @@ function buildAndRun(emit, out, options) {
       : printed;
   let args;
   try {
-    ({ args } = withCachedObjects(flags, out, tools));
+    ({ args } = await withCachedObjects(flags, out, tools));
   } catch (error) {
+    if (error instanceof CommandNotMeasuredError || error instanceof ToolingInstrumentError) throw error;
+    if (error.timeout) throw new CaseBudgetError(error.timeout);
     return { category: "uncompilable-c", nts: firstCError(`${error.stdout ?? ""}${error.stderr ?? ""}`) };
   }
   const link = spawnSync(tools.cc, args, { cwd: out, encoding: "utf8", timeout: 180_000 });
@@ -337,33 +376,6 @@ function rawRoots(said) {
     if (m && !CASCADE.has(m[1])) raw.push({ code: m[1], raw: m[2].replace(/ is not supported by this lowering yet$/, "") });
   }
   return raw;
-}
-
-/**
- * The root a refused program's record names: the one its **own** first cut
- * rests on, when it has cuts, else the first root printed. A fixture that
- * imports runtime code prints that code's refusals first -- an-init-hook-of-
- * one-parameter's record named `captureStackTrace`, in `internal/errors.ts`,
- * while what emptied the program was `AsyncHook#enable`'s refusal cutting its
- * three `createHook(...).enable()` statements. A cut names the function it
- * calls; that function's cascade line carries the root's text inline
- * ("`X` cannot be compiled because it calls `Y`, and <root>").
- */
-export function rootOfTheProgram(said, roots, main) {
-  const lines = said.split("\n").map((l) => l.trim());
-  const reasons = new Map();
-  for (const l of lines) {
-    const m = /NTS1003 `([^`]+)` cannot be compiled because it calls `[^`]+`, and (.*?)(?: is not supported by this lowering yet)?$/.exec(l);
-    if (m && !reasons.has(m[1])) reasons.set(m[1], m[2]);
-  }
-  for (const l of lines) {
-    if (!l.startsWith(`${main}:`)) continue;
-    const cut = /NTS1003 (?:this module-scope statement was dropped|the initializer of `[^`]+` was not compiled) because it calls `([^`]+)`/.exec(l);
-    const reason = cut && reasons.get(cut[1]);
-    const root = reason && roots.find((r) => r.raw === reason);
-    if (root) return root;
-  }
-  return roots[0];
 }
 
 /**
@@ -418,11 +430,14 @@ async function runCheck(dir, backend, options) {
   // its sanitized executable.
   if (options.address) rest.NTS_SANITIZE = "address";
   const tools = options.address ? { ...TOOLS, memoryCapKb: 0 } : TOOLS;
-  const {format, result} = await supervisedCheck(NTS, dir, "program", {
-    env: backend === null ? rest : {...rest, NTS_BACKEND: backend},
+  const commandEnv=backend===null?rest:{...rest,NTS_BACKEND:backend};
+  assignOwnedValues(commandEnv,{NTS_GATE_STEP_RESULT:undefined});
+  const {format, result, incomplete, stopped} = await supervisedCheck(NTS, dir, "program", {
+    env: commandEnv,
     run: (command, args, activity) => compileActive(tools, command, args, activity),
   });
-  return checkOutcome(format, result.status, result.stdout, result.stderr);
+  if(incomplete)throw incomplete;
+  return {...checkOutcome(format, result.status, result.stdout, result.stderr),stopped};
 }
 
 function fixtureOptions(source) {
@@ -456,8 +471,8 @@ async function measure(name) {
   if (sanitizerProblem) return sanitizerProblem;
   const dir = materialise(name, join(FIXTURES, name, "src"), mode);
   if (mode === "check") return { run: "check", ...await runCheck(dir, backendOf(name), options), node: null };
-  const nts = runBuild(dir, options);
-  if (nts.category === "refused" && nts.ran === null) return { run: "build", category: "not-measured", nts: "a refused program's artefact could not be run to the end", node: null };
+  const nts = await runBuild(dir, options);
+  if ("ran" in nts && nts.ran === null) return { run: "build", category: "not-measured", nts: "a refused program's artefact could not be run to the end", node: null };
   if (nts.nativeDecline) {
     const node = await runNodeObservation(dir);
     if (!node.complete) return { run: "build", category: "not-measured", nts: `output oracle did not complete: ${node.result}`, node: null };
@@ -475,6 +490,11 @@ async function measure(name) {
 // Each through `measure`'s own path. An agreeing program must come back
 // `agrees`; the same program with node told a different story must not; a
 // refused construct must come back `refused`, not "completed".
+
+function selfCheckMeasurement<T extends {category:string;nts:string}>(result:T):T {
+  if(result.category==="not-measured")throw new ToolingInstrumentError("tooling-setup",result.nts);
+  return result;
+}
 
 async function selfCheck() {
   // `// backend:` names a backend on a line of its own and selects it; prose
@@ -500,7 +520,7 @@ async function selfCheck() {
       if(!control)throw Error('outcome self-check has no producer control');
       const d=dirname(reference.project('outcome-control/'+control.name));
       mkdirSync(nativeOutput(SCRATCH,d),{recursive:true});
-      const nts=runBuild(d);
+      const nts=selfCheckMeasurement(await runBuild(d));
       return {nts,node:await runNode(d)};
     }
     removeOracleSnapshot(dir);
@@ -508,7 +528,7 @@ async function selfCheck() {
     writeFileSync(join(dir, "src/main.ts"), text);
     if (compilerOptions) writeFileSync(join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions }));
     const d = materialise("self-run", join(dir, "src"), "build");
-    const nts = runBuild(d);
+    const nts = selfCheckMeasurement(await runBuild(d));
     return { nts, node: await runNode(d) };
   };
   // Exercise ASan's actual compile/cache/run path independently of the
@@ -520,9 +540,9 @@ async function selfCheck() {
       writeFileSync(join(out, "program.c"), source);
       return buildAndRun({ stdout: "cc -std=c11 program.c -o program\n" }, out, { rc: false, address: true });
     };
-    const safe = asan("int main(void) { return 0; }\n");
+    const safe = selfCheckMeasurement(await asan("int main(void) { return 0; }\n"));
     if (safe.category !== "completed" || safe.nts !== "exit 0") return `ASan control: ${JSON.stringify(safe)}`;
-    const fault = asan("__attribute__((noinline)) static volatile int *returned(void) { volatile int value = 7; return &value; }\nint main(void) { return *returned(); }\n");
+    const fault = selfCheckMeasurement(await asan("__attribute__((noinline)) static volatile int *returned(void) { volatile int value = 7; return &value; }\nint main(void) { return *returned(); }\n"));
     if (fault.category !== "aborted" || fault.nts !== "AddressSanitizer: stack-use-after-return") return `ASan fault: ${JSON.stringify(fault)}`;
   }
   if (measured.some((name) => memoryOptions(name).function)) {
@@ -532,9 +552,9 @@ async function selfCheck() {
       writeFileSync(join(out, "program.c"), source);
       return buildAndRun({ stdout: "cc -std=c11 program.c -o program\n" }, out, { rc: false, address: false, function: true });
     };
-    const safe = instrument("static int answer(void *p) { (void)p; return 7; }\nint main(void) { int (*volatile call)(void *) = answer; return call(0) == 7 ? 0 : 1; }\n");
+    const safe = selfCheckMeasurement(await instrument("static int answer(void *p) { (void)p; return 7; }\nint main(void) { int (*volatile call)(void *) = answer; return call(0) == 7 ? 0 : 1; }\n"));
     if (safe.category !== "completed" || safe.nts !== "exit 0") return `function sanitizer control: ${JSON.stringify(safe)}`;
-    const fault = instrument("static int answer(int *p) { (void)p; return 7; }\nint main(void) { int (*volatile call)(void *) = (int (*)(void *))answer; return call(0) == 7 ? 0 : 1; }\n");
+    const fault = selfCheckMeasurement(await instrument("static int answer(int *p) { (void)p; return 7; }\nint main(void) { int (*volatile call)(void *) = (int (*)(void *))answer; return call(0) == 7 ? 0 : 1; }\n"));
     if (fault.category !== "aborted" || fault.nts !== "FunctionSanitizer: incorrect-function-type") return `function sanitizer fault: ${JSON.stringify(fault)}`;
   }
   const control = await probe('observe("sum", String(1 + 2));\ndone();\n');
@@ -545,7 +565,8 @@ async function selfCheck() {
   if (refused.nts.category !== "refused") return `refusal arm came back ${refused.nts.category}: ${refused.nts.nts}`;
   // The refused call sits at the top level, so the artefact runs without it:
   // the harness must say so rather than stop at the refusal.
-  if (typeof refused.nts.ran !== "string" || !/^exit /.test(refused.nts.ran)) return `refusal arm's artefact was not run: ran=${refused.nts.ran}`;
+  const ran = "ran" in refused.nts ? refused.nts.ran : undefined;
+  if (typeof ran !== "string" || !/^exit /.test(ran)) return `refusal arm's artefact was not run: ran=${ran}`;
   // A fixture's own compilerOptions reach the compiler: one read past the end,
   // with and without `noUncheckedIndexedAccess`. With it the read answers
   // `undefined`, as node does; without it the read is typed `number`, and the
@@ -567,22 +588,17 @@ async function selfCheck() {
 
 const all = outcomeFixtures();
 const chosen = named.length > 0 ? named : all;
-if (chosen.length === 0) {
-  console.log("  NOT MEASURED: no fixtures under tooling/conformance/outcomes");
-  process.exit(1);
-}
+const fixturePath = (name:string) => `tests/outcomes/${name}`;
+if (chosen.length === 0) evidence.failures.push({kind:"outcome-inventory",subject:"tests/outcomes",reason:"no fixtures selected"});
 for (const name of chosen) {
-  if (!all.includes(name)) {
-    console.log(`  NOT MEASURED: no fixture named ${name}`);
-    process.exit(1);
-  }
+  if (!all.includes(name)) evidence.failures.push({kind:"outcome-inventory",subject:fixturePath(name),reason:"no fixture named"});
 }
+if(evidence.failures.length)finishOutcomes();
 // Fixtures against their records: a pending one runs only to be recorded, and
 // a stale one, a record whose program is gone, never runs.
 const inventory = outcomeInventory(FIXTURES, chosen);
 const unrecorded = new Set(inventory.pending), gone = new Set(inventory.stale);
 const measured = chosen.filter((name) => !gone.has(name) && (recording || recordingPending || !unrecorded.has(name)));
-const fixturePath = (name) => `tests/outcomes/${name}`;
 
 if (!recording) {
   try {
@@ -592,17 +608,19 @@ if (!recording) {
       if(record.run==="check")validateStoredCheckOutcome(record);
     }
   } catch(error) {
-    console.error(`  NOT MEASURED: invalid stored check outcome: ${error instanceof Error?error.message:String(error)}`);
-    process.exit(reportCheckFailure(error));
+    recordRunError(evidence,"invalid stored check outcome",error);
+    finishOutcomes(error);
   }
 }
 
 console.log(`  compiler ${NTS} (sha256:${FINGERPRINT})`);
-const broken = await selfCheck();
+const broken = await selfCheck().catch(error => {
+  recordRunError(evidence,"outcomes self-check",error);
+  finishOutcomes(error);
+});
 if (broken) {
-  console.log(`  NOT MEASURED: self-check failed -- ${broken}`);
-  console.log("  a harness that cannot tell agreement from disagreement cannot hold a record");
-  process.exit(2);
+  evidence.failures.push({kind:"self-check",subject:"outcomes self-check",reason:broken});
+  finishOutcomes();
 }
 console.log("  self-checks: control agrees with node, refusal arm refused and its artefact run, a fixture's options reach the compiler" +
   (measured.some((name) => memoryOptions(name).address) ? "; ASan control clean, use-after-return fault detected" : ""));
@@ -610,7 +628,6 @@ console.log("  self-checks: control agrees with node, refusal arm refused and it
 // The producer has already drained its SDK workers. This process retains
 // only authenticated answers and materializes no oracle population.
 
-let unexpected = 0;
 let loud = 0;
 const tally = new Map();
 // --record-pending: the pending and improved fixtures' measurements, written
@@ -623,7 +640,7 @@ function writeRecord(name, now) {
 for (const name of inventory.stale) {
   console.log(`  STALE         ${name}: ${RECORD} has no src/main.ts -- the change that deletes a fixture deletes its record`);
   tally.set("STALE", (tally.get("STALE") ?? 0) + 1);
-  unexpected += 1;
+  evidence.failures.push({kind:"outcome-inventory",subject:fixturePath(name),reason:`${RECORD} has no src/main.ts`});
 }
 for (const name of chosen) {
   if (gone.has(name)) continue;
@@ -635,13 +652,15 @@ for (const name of chosen) {
   let now;
   try { now = await measure(name); }
   catch (error) {
-    console.error(`  NOT MEASURED ${name}: ${error instanceof Error ? error.message : String(error)}`);
-    process.exit(reportCheckFailure(error, process.env, unexpected));
+    recordRunError(evidence,fixturePath(name),error);
+    if(error instanceof CommandNotMeasuredError)continue;
+    finishOutcomes(error);
   }
+  if(now.stopped)recordRunError(evidence,fixturePath(name),now.stopped);
   if (recording || unrecorded.has(name)) {
     if (now.category === "not-measured") {
       console.log(`  NOT MEASURED  ${name}: ${now.nts} -- not recorded`);
-      unexpected += 1;
+      evidence.failures.push({kind:"outcome-comparison",subject:fixturePath(name),reason:now.nts});
       continue;
     }
     if (recording) writeRecord(name, now);
@@ -655,11 +674,11 @@ for (const name of chosen) {
   let verdict;
   try { verdict = judge(was, now); }
   catch(error) {
-    console.error(`  NOT MEASURED ${name}: invalid stored check comparison: ${error instanceof Error?error.message:String(error)}`);
-    process.exit(reportCheckFailure(error,process.env,unexpected));
+    recordRunError(evidence,`${fixturePath(name)} invalid stored check comparison`,error);
+    finishOutcomes(error);
   }
   tally.set(verdict.word, (tally.get(verdict.word) ?? 0) + 1);
-  if (!verdict.ok) unexpected += 1;
+  if (!verdict.ok) evidence.failures.push({kind:"outcome-comparison",subject:fixturePath(name),reason:`${verdict.word}: ${verdict.why}`});
   if (verdict.loud) loud += 1;
   if (acceptedChange(verdict)) {
     if (recordingPending) toRecord.set(name, now);
@@ -667,8 +686,10 @@ for (const name of chosen) {
   } else console.log(`  ${verdict.word.padEnd(14)}${name}: ${verdict.why}`);
 }
 
-let written = recording ? chosen : [];
-if (recordingPending && unexpected > 0) console.log(`  not recorded: ${unexpected} fixture(s) need a person; records are written only when none does`);
+const {failures,holds,instruments}=evidence;
+let written = recording ? chosen.filter(name => !holds.some(hold => hold.path === fixturePath(name))) : [];
+if (recordingPending && failures.length) console.log(`  not recorded: ${failures.length} fixture(s) need a person; records are written only when none does`);
+else if (recordingPending && (holds.length||instruments.length)) console.log("  not recorded: some fixtures did not complete");
 else if (recordingPending) {
   for (const [name, now] of toRecord) writeRecord(name, now);
   written = [...toRecord.keys()];
@@ -697,7 +718,8 @@ if (written.length > 0) {
     console.log(`  integrity: the recorded fixture(s) owe ${owed.length} integrity.known entr${owed.length === 1 ? "y" : "ies"} -- add them in this commit`);
     for (const line of owed.slice(0, 20)) console.log(`  ${line.trim()}`);
     if (owed.length === 0) console.log(`  ${said.trim().split("\n").slice(-2).join(" / ")}`);
-    unexpected += 1;
+    if(check.status===1)evidence.failures.push({kind:"outcome-integrity",subject:recorded.join(", "),reason:said.trim()||"integrity exited 1"});
+    else recordRunError(evidence,"recorded fixture integrity",check.error??Error(said.trim()||`exit ${check.status}`));
   }
 }
 
@@ -707,6 +729,12 @@ console.log(
     (recording ? " recorded" : `: ${[...tally].map(([w, n]) => `${n} ${w}`).join(", ")}`) +
     (loud > 0 ? `; ${tally.get("FIXED") ?? 0} fixed, ${tally.get("REFUSES NOW") ?? 0} refusing now, ${tally.get("LOUD NOW") ?? 0} loud now, ${tally.get("REFUSES DIFFERENTLY") ?? 0} refusing differently -- record pending` : "") +
     (recordingPending && written.length > 0 ? `; recorded ${written.length} pending or improved` : "") +
-    (unexpected > 0 ? `; ${unexpected} need a person` : ""),
+    (failures.length ? `; ${failures.length} need a person` : ""),
 );
-exitAfterOutput(unexpected > 0 ? 1 : 0);
+finishOutcomes();
+} catch(error) {
+  if(isCommandExit(error))throw error;
+  recordRunError(evidence,"outcomes",error);
+  finishOutcomes(error);
+}
+});

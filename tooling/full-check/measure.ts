@@ -23,6 +23,7 @@ import {gateInterruption, launcherEnvironment} from '../landing/run.ts';
 import {GateResource} from '../gate/gate-resource.ts';
 import {retainTarget} from '../gate/incremental-retention.ts';
 import {fullOwned} from '../census/full-plan.ts';
+import {CENSUS_HELD_STATUS} from '../census/recorded-run.ts';
 import {refusalCeilingIdentity} from "../census/profile-refusal-pairs.ts";
 import { validContract, type VerdictContract } from "../gate/verdict-contract.ts";
 import { LANDING_HOME } from "../landing/queue.ts";
@@ -145,24 +146,55 @@ export function withBlockerSubjects(probe: Probe, run = probe.run): Probe {
     unmeasuredSubjects: { ...probe.unmeasuredSubjects, blockers: blockers.unmeasured } };
 }
 
+/** Both census reports use the stable timeout reason for culprit identity. */
+function censusTimeoutIdentity(kind:string,path:string,reason:string):string|undefined {
+  const match=/^timeout \((emit|host link|execution) exceeded ([1-9][0-9]*) CPU seconds\)$/.exec(reason);
+  if(!match)return undefined;
+  const seconds=Number(match[2]);
+  return Number.isSafeInteger(seconds)?JSON.stringify([kind,path,match[1],seconds]):undefined;
+}
+
 /** Complete census verdict detail only; an exit status or truncated list proves no identity. */
 export function censusFailureIdentity(text: string): string[] | undefined {
   const lines = stripVTControlCharacters(text).split(/\r?\n/);
   const failures: string[] = [];
-  let sections = 0, active = false, pendingSection = false, kind = "", expected = 0, rows: string[] = [];
+  let active = false, pendingSection = false, kind = "", expected = 0, rows: string[] = [];
   let categories = new Set<string>();
   const finish = () => {
     if (["REGRESSED", "CHANGED", "MISSING"].includes(kind)) {
       if (rows.length !== expected || rows.some(row => row.startsWith("... "))) return false;
-      failures.push(...rows.map(row => JSON.stringify([kind, row])));
+      for(const row of rows){
+        const timeout=kind==="REGRESSED"?/^(.+): (?:pass|fail) -> no-verdict \((timeout .+)\)$/.exec(row):null;
+        if(timeout){
+          const identity=censusTimeoutIdentity(kind,timeout[1]!,timeout[2]!);
+          if(!identity)return false;
+          failures.push(identity);
+        }else failures.push(JSON.stringify([kind,row]));
+      }
     }
     return true;
   };
   for (const line of lines) {
+    const completed=/^  COMPLETED FAILURE: ([a-z-]+) ("(?:[^"\\]|\\.)*"): (.*)$/.exec(line);
+    if(completed){
+      const [,type,encoded,reason]=completed;
+      try{
+        const subject=JSON.parse(encoded!) as string;
+        // The old TypeScript receipt put the suite in its subject and the
+        // actual path in its diagnostic. It cannot certify a stable identity.
+        if(type==="typescript-unmeasured"&&!/\.(?:tsx?|mts|cts)$/.test(subject))return;
+        const prefix="unmeasured case: ";
+        if(type==="typescript-unmeasured"&&reason!.startsWith(prefix+"timeout (")){
+          const identity=censusTimeoutIdentity(type,subject,reason!.slice(prefix.length));
+          if(!identity)return;
+          failures.push(identity);
+        }else failures.push(JSON.stringify([type,subject]));
+      }catch{return;}
+    }
     if (/^  against .+:$/.test(line)) {
       if (!finish() || pendingSection) return;
       pendingSection = true; categories = new Set();
-      sections++; active = true; kind = ""; rows = []; expected = 0;
+      active = true; kind = ""; rows = []; expected = 0;
     } else if (active) {
       const header = /^    +([0-9]+)  ([A-Z][A-Z ,]*|pending)$/.exec(line);
       if (header) {
@@ -176,13 +208,13 @@ export function censusFailureIdentity(text: string): string[] | undefined {
         active = false; kind = ""; rows = [];
       }
     }
-    if (pendingSection && (/^  NOT RECONCILED:/.test(line) || line === "  reconciled")) {
+    if (pendingSection && (/^  NOT RECONCILED:/.test(line) || line === "  reconciled" || line === CENSUS_HELD_STATUS)) {
       if (!categories.has("REGRESSED") || !categories.has("CHANGED")) return;
       pendingSection = false;
     }
     if (line.includes("NOT RECONCILED:") && line.trim() !== "NOT RECONCILED: the recorded outcomes changed; see above, then re-record with --record if intended") return;
   }
-  if (!finish() || pendingSection || !sections || !failures.length) return;
+  if (!finish() || pendingSection || !failures.length) return;
   return [...new Set(failures)].sort();
 }
 

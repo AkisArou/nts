@@ -1,61 +1,143 @@
-import {fixtureEnvironment} from "./test-environment.ts";
-// The gate's census function streams a child still running, keeps its
-// diagnostics and exit status, and checks every directory after a red one.
 import assert from "node:assert/strict";
+import {reconcileRun,runEvidence} from "../conformance/terminal-verdict.ts";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
-import {mkdirSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {existsSync,mkdirSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
-import {test} from "node:test";
-import {newTestScratch} from "./test-scratch.ts";
+import {test,type TestContext} from "node:test";
+import {fixtureEnvironment} from "./test-environment.ts";
+import {copyModuleClosure} from "./module-closure-fixture.ts";
+import {completedStep,readStepInstrument} from "./step-result.ts";
+import {testScratch} from "./test-scratch.ts";
 import {waitFor} from "./test-wait.ts";
 
-test("the census streams progress before a child completes and keeps a failure while checking the remaining records",async t=>{
-  const root=newTestScratch("census-stream"),bin=join(root,"bin"),release=join(root,"release"),calls=join(root,"calls");
-  mkdirSync(bin);mkdirSync(join(root,"third_party/test262/.git"),{recursive:true});
-  const fn=readFileSync(new URL("./all.sh",import.meta.url),"utf8").match(/^test262_census\(\) \{\n[\s\S]*?^\}/m)?.[0];
-  assert.ok(fn);
-  writeFileSync(join(root,"census.sh"),`set -eu\njobs=24\n${fn}\ntest262_census c\n`);
-  writeFileSync(join(bin,"node"),`#!/bin/sh
-printf '%s\\n' "$5 $3 $9" >> ${JSON.stringify(calls)}
-echo "  census start: $5; 1 case(s); $9 worker(s)"
-if [ "$5" = test/language ];then
-  echo '  500/1000 attempted (50.0/s)'
-  exec ${JSON.stringify(process.execPath)} --input-type=module -e 'import {existsSync,watch} from "node:fs";const path=process.argv[1];if(!existsSync(path))await new Promise(resolve=>{const check=()=>{if(existsSync(path)){w.close();resolve();}};const w=watch(process.argv[2],check);check();});console.error("  REGRESSED: the fixture case changed");process.exit(1);' ${JSON.stringify(release)} ${JSON.stringify(root)}
-fi
-echo "  census complete: $5; 1/1 attempted; $9 worker(s); 0.1 s elapsed"
-`,{mode:0o755});
-  const child=spawn("sh",[join(root,"census.sh")],{cwd:root,env:{...fixtureEnvironment(t),PATH:`${bin}:${process.env.PATH}`},stdio:["ignore","pipe","pipe"]});
-  let output="";child.stdout.on("data",b=>{output+=b;});child.stderr.on("data",b=>{output+=b;});
-  const done=once(child,"close");
-  t.after(async()=>{writeFileSync(release,"released");await done;rmSync(root,{recursive:true,force:true});});
-  await waitFor("progress from the unfinished census",()=>output.includes("500/1000 attempted"),{stopped:()=>child.exitCode!==null?output:undefined});
-  assert.equal(child.exitCode,null,"the progress arrived before the held child completed");
-  writeFileSync(release,"released");
-  assert.deepEqual(await done,[1,null],output);
-  assert.match(output,/REGRESSED: the fixture case changed/);
-  assert.match(output,/not held to their records on c: test\/language/);
-  assert.deepEqual(readFileSync(calls,"utf8").trim().split("\n"),["test/language c 8","test/built-ins c 8","test/annexB c 8","test/staging c 8","test/harness c 8"]);
+const held="test/staging/sm/String/string-upper-lower-mapping.js";
+const manager="systemd user bus unreachable during test/harness resident-slice self-checks";
+const step="test262-census-llvm",attempt="census-control";
+const dirs=["test/language","test/built-ins","test/annexB","test/staging","test/harness"];
+
+function census(t:TestContext,mode:"stream"|"hold"|"instrument"|"pass"){
+  const root=testScratch(t,"census-step"),calls=join(root,"calls"),receipt=join(root,"step.json"),release=join(root,"release");
+  copyModuleClosure(["tooling/census/step262.ts"],root);
+  mkdirSync(join(root,"third_party/test262/.git"),{recursive:true});
+  writeFileSync(join(root,"tooling/census/conformance262.ts"),`
+import {appendFileSync,existsSync,watch} from "node:fs";
+import {UserBusUnreachableError} from "../differential/command-entry/host-state.ts";
+import {durableRecord} from "../gate/durable-record.ts";
+import "../gate/step-result.ts";
+
+const mode=${JSON.stringify(mode)};
+const arg=name=>process.argv.includes(name)?process.argv[process.argv.indexOf(name)+1]:null;
+const under=arg("--under"),evidence=arg("--step-evidence");
+appendFileSync(${JSON.stringify(calls)},JSON.stringify({under,jobs:arg("--jobs"),evidence,report:arg("--report"),
+  receipt:process.env.NTS_GATE_STEP_RESULT})+"\\n");
+if(mode==="stream"&&under==="test/language"){
+  console.log("  500/1000 attempted (50.0/s)");
+  const release=${JSON.stringify(release)};
+  if(!existsSync(release))await new Promise(resolve=>{
+    const check=()=>{if(existsSync(release)){watcher.close();resolve();}};
+    const watcher=watch(${JSON.stringify(root)},check);check();
+  });
+  durableRecord(evidence,{failures:[{kind:"record-comparison",subject:"test/language/a.js",reason:"REGRESSED: the fixture case changed"}],holds:[],instruments:[]});
+  console.error("  REGRESSED: the fixture case changed");
+  process.exitCode=1;
+}else if(under==="test/staging"&&mode==="hold"){
+  const path=${JSON.stringify(held)},reason="emit stopped making progress";
+  durableRecord(evidence,{failures:[],holds:[{path,reason,kind:"hung"}],instruments:[]});
+  console.log("  INSTRUMENT HOLD: "+path+": "+reason);
+  process.exitCode=124;
+}else if(under==="test/harness"&&mode==="instrument"){
+  throw new UserBusUnreachableError("tooling-setup",${JSON.stringify(manager)});
+}else{
+  durableRecord(evidence,{failures:[],holds:[],instruments:[]});
+  console.log("  pass-count: 1");
+}
+`);
+  const start=(run?:string,route:"--check"|"--recorded"="--check")=>{
+    rmSync(calls,{force:true});
+    rmSync(receipt,{force:true});
+    const env=fixtureEnvironment(t,{NTS_GATE_RUN_DIR:run,NTS_GATE_STEP:step,NTS_GATE_STEP_ATTEMPT:attempt,NTS_GATE_STEP_RESULT:receipt});
+    const child=spawn(process.execPath,[join(root,"tooling/census/step262.ts"),route,"llvm","24"],{
+      cwd:root,env,stdio:["ignore","pipe","pipe"],
+    });
+    let text="";
+    child.stdout.on("data",data=>{text+=data;});
+    child.stderr.on("data",data=>{text+=data;});
+    const done=once(child,"close");
+    t.after(async()=>{if(child.exitCode===null)writeFileSync(release,"released");await done;});
+    return {child,done,output:()=>text};
+  };
+  return {start,release,root,receipt,calls:()=>readFileSync(calls,"utf8").trim().split("\n").map(line=>JSON.parse(line))};
+}
+
+test("the wide census streams progress and continues after a directory fails",async t=>{
+  const fixture=census(t,"stream");
+  const {child,done,output}=fixture.start();
+  await waitFor("progress from the unfinished census",()=>output().includes("500/1000 attempted"),{stopped:()=>child.exitCode!==null?output():undefined});
+  assert.equal(child.exitCode,null,"progress arrived before the directory completed");
+  assert.equal(existsSync(fixture.receipt),false);
+  writeFileSync(fixture.release,"released");
+  assert.deepEqual(await done,[1,null],output());
+  assert.match(output(),/REGRESSED: the fixture case changed/);
+  assert.match(output(),/not held to their records on llvm: test\/language/);
+  assert.deepEqual(fixture.calls().map(call=>call.under),dirs);
 });
 
-test("the census gives each directory's report a place in the run's folder, and a run by hand keeps none",async t=>{
-  const root=newTestScratch("census-report-path"),bin=join(root,"bin"),calls=join(root,"calls");
-  t.after(()=>rmSync(root,{recursive:true,force:true}));
-  mkdirSync(bin);mkdirSync(join(root,"third_party/test262/.git"),{recursive:true});
-  const fn=readFileSync(new URL("./all.sh",import.meta.url),"utf8").match(/^test262_census\(\) \{\n[\s\S]*?^\}/m)?.[0];
-  assert.ok(fn);
-  writeFileSync(join(root,"census.sh"),`set -eu\njobs=24\n${fn}\ntest262_census llvm\n`);
-  // Each argument as it arrives, so a path with a space in it must come as one.
-  writeFileSync(join(bin,"node"),`#!/bin/sh\nshift\nprintf '%s\\037' "$@" >> ${JSON.stringify(calls)}\nprintf '\\n' >> ${JSON.stringify(calls)}\n`,{mode:0o755});
-  const run=async(env:NodeJS.ProcessEnv)=>{
-    rmSync(calls,{force:true});
-    const {NTS_GATE_RUN_DIR:_,...ambient}=fixtureEnvironment(t);
-    const child=spawn("sh",[join(root,"census.sh")],{cwd:root,env:{...ambient,PATH:`${bin}:${process.env.PATH}`,...env},stdio:"ignore"});
-    assert.deepEqual(await once(child,"close"),[0,null]);
-    return readFileSync(calls,"utf8").trim().split("\n").map(line=>line.split("\x1f").slice(-3,-1).join(" "));
-  };
-  const folder=join(root,"run folder");
-  assert.deepEqual(await run({NTS_GATE_RUN_DIR:folder}),["language","builtins","annexb","staging","harness"]
-    .map(slice=>`--report ${folder}/test262-census/llvm/${slice}.json`));
-  assert.deepEqual((await run({})).map(args=>args.split(" ")[0]),["--jobs","--jobs","--jobs","--jobs","--jobs"]);
+test("each census directory has private evidence and its report path depends on the route",async t=>{
+  const fixture=census(t,"pass"),folder=join(fixture.root,"run folder");
+  for(const [run,route] of [[folder,"--check"],[undefined,"--check"],[folder,"--recorded"]] as const){
+    const {done,output}=fixture.start(run,route);
+    assert.deepEqual(await done,[0,null],output());
+    const calls=fixture.calls();
+    assert.deepEqual(calls.map(call=>call.under),dirs);
+    assert.deepEqual(calls.map(call=>call.jobs),Array(5).fill("8"));
+    for(const field of ["receipt","evidence"]){
+      const privatePaths=new Set(calls.map(call=>call[field]));
+      assert.equal(privatePaths.size,5);
+      assert.ok([...privatePaths].every(path=>path&&path!==fixture.receipt&&!existsSync(path)));
+    }
+    assert.deepEqual(calls.map(call=>call.report),run&&route==="--check"
+      ?["language","builtins","annexb","staging","harness"].map(slice=>join(run,"test262-census","llvm",slice+".json"))
+      :Array(5).fill(null));
+  }
+});
+
+test("census holds alone yield NOT RUN",async t=>{
+  const fixture=census(t,"hold");
+  const {done,output}=fixture.start();
+  assert.deepEqual(await done,[124,null],output());
+  const frame=readStepInstrument(fixture.receipt,step,attempt)!;
+  assert.equal(frame.kind,"hung");
+  assert.equal(completedStep(124,null,output(),frame).verdict,"NOT RUN");
+});
+
+test("a census user-manager failure alone yields INSTRUMENT",async t=>{
+  const fixture=census(t,"instrument");
+  const {done,output}=fixture.start();
+  assert.deepEqual(await done,[2,null],output());
+  const frame=readStepInstrument(fixture.receipt,step,attempt)!;
+  assert.equal(frame.kind,"user-manager");
+  assert.equal(completedStep(2,null,output(),frame).verdict,"INSTRUMENT");
+});
+
+test("completed census failures take precedence over every mix of holds and infrastructure receipts",()=>{
+  const observations=["pass","record-comparison","evidence-override-audit","self-check","hold","manager failure"] as const;
+  const combinations=Array.from({length:dirs.length}).reduce<(typeof observations[number])[][]>(
+    mixes=>mixes.flatMap(mix=>observations.map(observation=>[...mix,observation])),[[]]);
+  for(const mix of combinations){
+    const evidence=runEvidence();
+    for(const [i,result] of mix.entries()){
+      const subject=dirs[i]!;
+      switch(result){
+        case "pass": break;
+        case "hold": evidence.holds.push({path:subject,reason:"stopped making progress",kind:"hung"}); break;
+        case "manager failure": evidence.instruments.push({kind:"user-manager",reason:subject}); break;
+        default: evidence.failures.push({kind:result,subject,reason:"completed failure"});
+      }
+    }
+    const terminal=reconcileRun(evidence);
+    const completedFailures=mix.filter(result=>result==="record-comparison"||result==="evidence-override-audit"||result==="self-check").length;
+    assert.equal(terminal.completedFailures,completedFailures,mix.join(", "));
+    assert.equal(terminal.verdict,completedFailures?"FAIL":mix.includes("hold")?"NOT RUN":mix.includes("manager failure")?"INSTRUMENT":"PASS",mix.join(", "));
+  }
 });

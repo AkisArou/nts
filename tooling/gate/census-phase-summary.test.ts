@@ -2,6 +2,37 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {censusPhaseSummary} from './census-phase-summary.ts';
 import {CENSUS_PHASE_STEPS,CensusPhaseCosts,censusPhaseCosts,readCensusPhaseFrame,type PhaseSample} from '../census/phase-costs.ts';
+import {prepareChildObserver} from './child-rusage.ts';
+import {commandObservationFixture} from './command-observations-fixture.ts';
+import {fixtureEnvironment} from './test-environment.ts';
+import {testScratch} from './test-scratch.ts';
+import {readStepInstrument} from './step-result.ts';
+import {join} from 'node:path';
+
+test('a census bound drains the waited-child recorder and leaves publication to the caller',async t=>{
+  const cwd=testScratch(t,'census-bound-rusage');
+  const env={...fixtureEnvironment(t),NTS_GATE_STEP:'test262-census-c',NTS_GATE_STEP_ATTEMPT:'waited-bound',
+    NTS_GATE_STEP_RESULT:join(cwd,'step.json')};
+  const {observer,error}=prepareChildObserver(cwd,env);
+  assert.ok(observer,error??'missing waited-child observer');
+  for(const kind of ['timeout','hung'] as const){
+    const control=commandObservationFixture();
+    const costs=new CensusPhaseCosts('fixture','c','test262-census-c',()=>({wall:0,user:0,sys:0}),observer);
+    const ready='require("node:fs").writeSync(1,"ready")';
+    const child=kind==='timeout'?`${ready};for(;;){}`
+      :`require("node:net").createServer().listen("./held.sock",()=>${ready})`;
+    const result=await costs.measureAsync('execution',()=>costs.run(process.execPath,['-e',child],{
+      cwd,env,observations:control.observations,eachProcessCpuSeconds:1,idleMs:500,reportLiveness:false,
+      onActivity:()=>control.sample(1000,kind==='timeout'?{processCpu:110,busy:true}:{}),
+    }));
+    assert.ok(result[kind]);
+    assert.equal(result.signal,'SIGTERM');
+    const frame=costs.finish();
+    assert.deepEqual(frame.unmeasured,[]);
+    assert.ok(frame.phases[0]!.child_cpu_s>0);
+    assert.equal(readStepInstrument(env.NTS_GATE_STEP_RESULT,env.NTS_GATE_STEP,env.NTS_GATE_STEP_ATTEMPT),undefined);
+  }
+});
 
 test('unrelated steps do not open census observations or enable child wrappers',()=>{
   for(const step of ['tooling','benches'])assert.equal(censusPhaseCosts('fixture','c',{

@@ -12,13 +12,16 @@ import { UserBusUnreachableError } from "./user-manager.ts";
 test("one exhaustive disposition table validates every kind and decides operator holds",t=>{
   const dir=testScratch(t,"step-result-policies"),path=join(dir,"result.json");
   for(const [kind,policy] of Object.entries(INSTRUMENT_DISPOSITIONS)){
-    const instrument={version:1,kind,verdict:policy.verdict,step:"control",attempt:"one",reason:"observed result"};
+    const completedFailures=kind==="completed-regression"?1:undefined;
+    const instrument={version:1,kind,verdict:policy.verdict,step:"control",attempt:"one",reason:"observed result",completedFailures};
     writeFileSync(path,JSON.stringify(instrument));assert.equal(readStepInstrument(path,"control","one")?.kind,kind);
-    assert.deepEqual(instrumentPolicy(kind),policy);
+    assert.deepEqual(instrumentPolicy(kind,completedFailures),policy);
     for(const verdict of ["PASS","FAIL","NOT RUN","INSTRUMENT"].filter(value=>value!==policy.verdict)){
       writeFileSync(path,JSON.stringify({...instrument,verdict}));assert.throws(()=>readStepInstrument(path,"control","one"),/invalid instrument/);
     }
   }
+  assert.equal(instrumentPolicy("completed-regression"),undefined);
+  assert.deepEqual(instrumentPolicy("tooling-setup",1),{verdict:"INSTRUMENT",disposition:"operator-hold"});
   writeFileSync(path,JSON.stringify({version:1,kind:"unclassified",step:"control",attempt:"one",reason:"unknown"}));
   assert.throws(()=>readStepInstrument(path,"control","one"),/invalid instrument/);
 });

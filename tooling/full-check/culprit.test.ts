@@ -6,6 +6,7 @@
 import {censusReport, recordedCensus} from "./census-log-fixture.ts";
 import {censusFailureIdentity, interopFailureIdentity, readFailureIdentities, readUnmeasuredSubjects, SUBJECT_IDENTITY_STEPS} from "./measure.ts";
 import {readProfileBaseline} from "../census/profile-refusal-pairs.ts";
+import {censusCpuTimeout} from "../census/attempt262.ts";
 import assert from "node:assert/strict";
 import {mkdirSync, readFileSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
@@ -381,6 +382,33 @@ test("an initial newer main extends only the original run's matching identities"
     range: () => ({ candidates: m.candidates, reverted: new Map() }) });
   assert.equal(result.kind === "culprit" && result.commit, m.candidates[2]);
   assert.deepEqual("range" in result && result.range, {tip: m.candidates[15], candidates: 16});
+});
+
+test("a repeated census CPU timeout extends the culprit range when its supervisor samples differ", t => {
+  const step="test262-census-llvm",path="test/staging/sm/String/string-upper-lower-mapping.js";
+  const identity=(detail:string)=>{
+    const row=censusCpuTimeout("emit",detail);
+    const transcript=censusReport([`${path}: pass -> no-verdict (timeout (${row.why}))`])+
+      `\n  TIMEOUT DIAGNOSTIC: ${path}: ${row.timeoutDiagnostic}`;
+    const filtered=recordedCensus(t,transcript);
+    assert.ok(filtered.stdout.includes(row.timeoutDiagnostic));
+    const failures=censusFailureIdentity(filtered.stdout);
+    assert.ok(failures);
+    return failures;
+  };
+  const original=identity("systemd-run used its 600 s CPU bound: process 789539 own CPU reached 614.930 s");
+  const later=identity("systemd-run used its 600 s CPU bound: process 912347 own CPU reached 603.710 s");
+  const m=model(16,{2:[step]}),input=m.input([step]);
+  input.candidates=input.candidates.slice(0,8);
+  input.failures={[step]:original};
+  const tip=m.candidates.at(-1)!;
+  const result=search(input,(...args)=>{
+    const probe=m.measure(...args);
+    return probe.verdict==="red"?{...probe,failures:{[step]:later}}:probe;
+  },{commit:()=>tip,reaches:()=>true,range:()=>({candidates:m.candidates,reverted:new Map()})});
+  assert.deepEqual(original,later);
+  assert.equal(result.kind==="culprit"&&result.commit,m.candidates[2]);
+  assert.deepEqual("range" in result&&result.range,{tip,candidates:16});
 });
 
 test("an initial newer main cannot turn an original flake into a later culprit", () => {

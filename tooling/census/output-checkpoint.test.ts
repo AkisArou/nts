@@ -6,11 +6,27 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HARNESS_HASH } from "./project.ts";
 import { OUTPUT_PREFIX_VERSION } from "../conformance/output-prefix.ts";
+import { CENSUS_VERDICT_POLICY, resumeCheckpoint } from "./recorded-run.ts";
 import { spawnTest } from "../gate/test-wait.ts";
 
 import { test } from "node:test";
 import { newTestScratch } from "../gate/test-scratch.ts";
 import { ownMemoryEnv } from "../gate/test-memory.ts";
+
+test("a policy migration reuses rows other than raw timeout observations", () => {
+  const header={fingerprint:"fixture",under:"test/staging",harness:HARNESS_HASH,
+    output_prefix:OUTPUT_PREFIX_VERSION,verdict_policy:CENSUS_VERDICT_POLICY};
+  const rows=[
+    {path:"raw",bucket:"timeout",why:"emit stopped by SIGTERM"},
+    {path:"normalized",bucket:"timeout",why:"emit exceeded 600 CPU seconds",timeoutDiagnostic:"sample"},
+    {path:"passed",bucket:"strict-pass"},
+    {path:"failed",bucket:"threw",thrown:"Test262Error"},
+  ];
+  const text=[{...header,verdict_policy:1},...rows].map(row=>JSON.stringify(row)).join("\n");
+  const resumed=resumeCheckpoint("fixture.jsonl",text,header,rows.map(row=>row.path));
+  assert.deepEqual([...resumed.rows.values()],rows.slice(1));
+  assert.deepEqual([...resumed.obsoleteTimeouts],["raw"]);
+});
 
 test("a JavaScript checkpoint from before prefix validation cannot be resumed", () => {
   const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -35,7 +51,7 @@ test("a JavaScript checkpoint from before prefix validation cannot be resumed", 
     for (const mode of ["old","current","degraded"] as const) {
       const version=mode==="old"?undefined:OUTPUT_PREFIX_VERSION;
       if(mode==="degraded")writeFileSync(protocol,`#!${process.execPath}\nimport {writeFileSync} from "node:fs";writeFileSync(${JSON.stringify(join(scratch,"memory/meminfo"))},"MemTotal: 64000000 kB\\nMemAvailable: 3145728 kB\\nSwapTotal: 0 kB\\nSwapFree: 0 kB\\n");console.log(${JSON.stringify(selected.map(row=>JSON.stringify(row)).join("\n"))});\n`,{mode:0o700});
-      writeFileSync(rows, JSON.stringify({ fingerprint, under: "test/language", harness: HARNESS_HASH,
+      writeFileSync(rows, JSON.stringify({ fingerprint, under: "test/language", harness: HARNESS_HASH, verdict_policy: CENSUS_VERDICT_POLICY,
         ...(version === undefined ? {} : { output_prefix: version }) }) + "\n" +
         JSON.stringify({ path, bucket: "strict-pass" }) + "\n");
       rmSync(report, { force: true });

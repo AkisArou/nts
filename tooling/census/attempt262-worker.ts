@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 
 import { attempt } from "./attempt262.ts";
+import { CommandNotMeasuredError } from "../gate/active-process.ts";
 import { inResidentWorker } from "./worker-memory.ts";
 import { workspace } from "./project.ts";
 import {oracle} from "./suites/typescript-oracle.ts";
@@ -42,6 +43,7 @@ const tools = {
   objectCache,
   backend: backend ?? "c",
   fresh: fresh === "fresh",
+  deferLiveness: true as const,
   language: language === "ts" || language === 'oracle' ? ("ts" as const) : ("js" as const),
 };
 if (!inResidentWorker()) throw new Error("resident cap: census worker was started without its bounded scope");
@@ -86,7 +88,11 @@ for await (const path of lines) {
     // A throw out of `attempt` is this instrument failing, not the test: it is
     // reported as such, never dropped, so the orchestrator's reconciliation
     // still counts one row per case.
-    outcome = {
+    outcome = error instanceof CommandNotMeasuredError ? {
+      bucket: "infrastructure-error",
+      why: error.message,
+      hold: { kind: error.kind, reason: error.message },
+    } : {
       bucket: "infrastructure-error",
       why: `the attempt threw: ${String(error?.stack ?? error)}`,
     };

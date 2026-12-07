@@ -11,7 +11,7 @@ import {mergeTypeScriptRecord,parseObservation,parseTypeScriptRecord,serializeTy
   TYPESCRIPT_OBSERVATIONS_VERSION,TYPESCRIPT_RECORD_VERSION,type TypeScriptObservation} from "./typescript-record.ts";
 import {comparisonLines,comparisonProblem,compareTypeScriptRun,fullTypeScriptRecord,observeTypeScriptCases,oracleCaseVerdict,
   pendingRecordedLine,pendingRecordWrite,pendingTypeScriptCases,preparedOracleIdentity,recordingCommit,recordWriterProblem,
-  resumeCheckpoint,typeScriptReport,type CheckpointHeader} from "./recorded-run.ts";
+  resumeCheckpoint,typeScriptReport,CENSUS_VERDICT_POLICY,type CheckpointHeader} from "./recorded-run.ts";
 
 const pass: TypeScriptObservation = { kind: "pass" };
 const wrong: TypeScriptObservation = { kind: "wrong", errorClass: "Test262Error",
@@ -78,7 +78,7 @@ test("the CLI holds every recorded outcome and fails closed before recorded sele
   const readFileSync=(path:string,_encoding:"utf8")=>{assert.ok(files.has(path),path);return files.get(path)!;};
   const oneRecord=serializeTypeScriptRecord({metadata:base,cases:new Map([[target,pass]])});
   const header=(under:string,oracleIdentity:unknown=sourceOracle,observations=TYPESCRIPT_OBSERVATIONS_VERSION):CheckpointHeader=>({
-    fingerprint,under,harness:base.harness,output_prefix:OUTPUT_PREFIX_VERSION,observations,oracleIdentity,
+    fingerprint,under,harness:base.harness,output_prefix:OUTPUT_PREFIX_VERSION,verdict_policy:CENSUS_VERDICT_POLICY,observations,oracleIdentity,
   });
   function invoke(contents:string,observed:object,observations=TYPESCRIPT_OBSERVATIONS_VERSION,
     oracleIdentity:ReturnType<typeof identity>|null=sourceOracle,consumerOracle=sourceOracle) {
@@ -111,7 +111,7 @@ test("the CLI holds every recorded outcome and fails closed before recorded sele
       const paths=selected.population.map((record:{path:string})=>record.path);
       const wantedPending=sample>0?pending.filter(path=>paths.includes(path)):pending;
       const skipped=new Set(writer?[]:wantedPending);
-      const checkpoint=resumeCheckpoint<{path:string;bucket:string;why?:string}>(rows,readFileSync(rows,"utf8"),header(under,consumerOracle),paths.filter((path:string)=>!skipped.has(path)));
+      const {rows:checkpoint}=resumeCheckpoint<{path:string;bucket:string;why?:string}>(rows,readFileSync(rows,"utf8"),header(under,consumerOracle),paths.filter((path:string)=>!skipped.has(path)));
       writeFileSync(rows,[JSON.stringify(header(under,consumerOracle)),...[...checkpoint.values()].map(row=>JSON.stringify(row))].join("\n")+"\n");
       const observations=observeTypeScriptCases(selected.population.map((record:{path:string})=>({record,gap:null})),checkpoint,skipped);
       if(mode==="--record"){
