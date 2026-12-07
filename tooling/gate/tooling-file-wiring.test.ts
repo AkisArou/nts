@@ -199,25 +199,37 @@ if(rows.length!==2||rows.some(row=>row.bucket!=='tooling'||row.result.status!==0
 
 test('a file reads its final registered cap after the startup handoff',async t=>{
   const own=testScratch(t,'tooling-cap-handoff'),root=join(own,'repo'),marker=join(own,'controller-started');
+  const handoff=join(own,'cap-registered');
   copyModuleClosure(['tooling/gate/tooling-file-worker.ts'],root);
   const worker=join(root,'tooling/gate/tooling-file-worker.ts'),before=readFileSync(worker,'utf8');
   const anchor='const bootstrapMemoryMax=readLimits(process.env.NTS_CENSUS_WORKER_GROUP!).max;';
   assert.ok(before.includes(anchor));
   writeFileSync(worker,before.replace(anchor,anchor+`\n(await import('node:fs')).writeFileSync(${JSON.stringify(marker)},'ready');`));
   const entry=join(own,'cap.test.mjs');
-  writeFileSync(entry,generatedJavaScript(`import{test}from'node:test';import{hostObservations}from ${JSON.stringify(join(root,'tooling/gate/host-observations.ts'))};import{readLimits}from ${JSON.stringify(join(root,'tooling/gate/scopes/memory-limits.ts'))};
-  test('final file cap',()=>{const group=hostObservations({}).ownCgroup();if(readLimits(group).max!==512*2**20)throw Error('file cached its startup cap');});`));
+  writeFileSync(entry,generatedJavaScript(`import{test}from'node:test';import{existsSync}from'node:fs';import{hostObservations}from ${JSON.stringify(join(root,'tooling/gate/host-observations.ts'))};import{readLimits}from ${JSON.stringify(join(root,'tooling/gate/scopes/memory-limits.ts'))};
+  test('final file cap',()=>{
+    if(!existsSync(${JSON.stringify(handoff)}))throw Error('file dispatched before the cap handoff');
+    const group=hostObservations({}).ownCgroup();if(readLimits(group).max!==512*2**20)throw Error('file cached its startup cap');
+  });`));
   const helper=join(own,'handoff.mjs');
-  writeFileSync(helper,generatedJavaScript(`import{existsSync}from'node:fs';
+  writeFileSync(helper,generatedJavaScript(`import{existsSync,writeFileSync}from'node:fs';
 import{testUserManager}from ${JSON.stringify(new URL('./test-unit.ts',source).href)};
 import{MemoryRun}from ${JSON.stringify(new URL('../census/worker-memory.ts',source).href)};import{runMemoryWorkers}from ${JSON.stringify(new URL('../census/worker-pool.ts',source).href)};import{runAsCommand}from ${JSON.stringify(new URL('../differential/command-entry/main.ts',source).href)};
 runAsCommand(import.meta.url,async()=>{const memory=new MemoryRun({budgetBytes:1024*2**20}),make=memory.worker.bind(memory),property=(unit,bytes)=>{const r=testUserManager('systemctl',['set-property','--runtime',unit,'MemoryMax='+bytes]);if(r.status!==0)throw Error(r.stderr);};
 memory.worker=(...args)=>{const worker=make(...args),ready=worker.ready.bind(worker);property(worker.slice,256*2**20);let raised=false;
-worker.ready=scope=>{if(!ready(scope)||!existsSync(${JSON.stringify(marker)}))return false;if(!raised){property(worker.slice,512*2**20);property(scope.unit,512*2**20);raised=true;}return true;};return worker;};
+worker.ready=scope=>{
+  if(!ready(scope)||!existsSync(${JSON.stringify(marker)}))return false;
+  if(!raised){property(worker.slice,512*2**20);property(scope.unit,512*2**20);writeFileSync(${JSON.stringify(handoff)},'ready');raised=true;}
+  return true;
+};return worker;};
 const rows=[];await runMemoryWorkers({paths:[${JSON.stringify(entry)}],jobs:1,memory,workerBytes:512*2**20,token:async()=>()=>{},args:()=>[${JSON.stringify(worker)},JSON.stringify({files:[${JSON.stringify(entry)}],complete:${JSON.stringify(join(own,'complete.json'))},nonce:'handoff'})],onRow:row=>rows.push(row)});
 if(rows.length!==1||rows[0].result?.status!==0)throw Error(JSON.stringify(rows));});`));
-  const planned=gateEnvironment(fixtureEnvironment(t),{run:join(own,'environment'),owned:ownMemory(join(own,'memory'))});
-  const child=start(t,own,planned.env,helper);assert.equal(await child.closed,0,child.output());
+  // The fixture waits for publication under the test unit's hang guard.
+  const memory=ownMemory(join(own,'memory'),{clock:{kind:'fixed',now:0}});
+  const planned=gateEnvironment(fixtureEnvironment(t),{run:join(own,'environment'),owned:memory});
+  const child=start(t,own,planned.env,helper);
+  await waitFor('the resident worker cap handoff',()=>existsSync(handoff),{stopped:child.stopped});
+  assert.equal(await child.closed,0,child.output());
   assert.match(child.output(),/"bootstrapBoundBytes":268435456,"fileBoundBytes":536870912/);
 });
 

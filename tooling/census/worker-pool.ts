@@ -17,7 +17,7 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { createFeed, type CaseToken,type FeedOffer } from "../gate/admission.ts";
 import { admitJob, type JobAdmission } from "../gate/job-admission.ts";
-import { parseCgroupCharge as cgroupCharge } from "../gate/host-observations.ts";
+import { hostObservations, parseCgroupCharge as cgroupCharge } from "../gate/host-observations.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { MemoryRun, memoryCause, memoryDisposition, caseBudgetMessage, type MemoryCounters, type MemoryCause } from "./worker-memory.ts";
@@ -272,10 +272,11 @@ async function round({ jobs, memory, workerBytes, command = process.execPath, ar
           finally { returnToken();resolveClosed(); }
         });
         const start = async () => {
-          const deadline = Date.now() + 15_000;
+          const host = hostObservations();
+          const deadline = host.now() + 15_000;
           while (!current.ready(scope)) {
             if (ending()) return; // close classifies startup pressure or setup failure.
-            if (Date.now() >= deadline) throw new Error(`resident cap: worker ${index} scope did not become ready`);
+            if (host.now() >= deadline) throw new Error(`resident cap: worker ${index} scope did not become ready`);
             await new Promise((resume) => setTimeout(resume, 10));
           }
           await dispatch(offered);
