@@ -402,7 +402,7 @@ pub(super) fn measured_rows(
     );
     if stopped || !signal.is_null() || done != Some(rows.len()) || rows.len() < coverage.count {
         bail!(
-            "oracle not measured: delivered {} of {} promised rows; done={done:?}, exit={exit:?}, signal={signal:?}, supervisor_stop={stopped}",
+            "oracle not measured: delivered {} of {} promised rows; done={done:?}, exit={exit:?}, signal={signal:?}, supervisor_stop={stop}",
             rows.len(),
             coverage.count
         );
@@ -567,18 +567,24 @@ mod tests {
             budget: None,
         };
         let status = json!({"version":2,"exit_code":0,"signal":null,"stop":null});
-        assert!(measured_rows(vec!["one".into()], None, &status, &coverage).is_err());
-        let killed =
-            json!({"version":2,"exit_code":null,"signal":"SIGKILL","stop":{"kind":"hung"}});
-        assert!(
-            measured_rows(
-                vec!["one".into(), "two".into()],
-                Some(2),
-                &killed,
-                &coverage
-            )
-            .is_err()
-        );
+        assert!(measured_rows(vec!["one".into(), "two".into()], None, &status, &coverage).is_err());
+        assert!(measured_rows(vec!["one".into()], Some(1), &status, &coverage).is_err());
+        let killed = json!({"version":2,"exit_code":null,"signal":"SIGKILL",
+            "stop":{"kind":"hung","reason":"no activity for 300000 ms"}});
+        for (rows, done) in [
+            (vec!["one".into()], None),
+            (vec!["one".into(), "two".into()], Some(2)),
+        ] {
+            let held = measured_rows(rows, done, &killed, &coverage)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                held.contains(
+                    r#"supervisor_stop={"kind":"hung","reason":"no activity for 300000 ms"}"#
+                ),
+                "{held}"
+            );
+        }
         let own124 = json!({"version":2,"exit_code":124,"signal":null,"stop":null});
         assert_eq!(
             measured_rows(

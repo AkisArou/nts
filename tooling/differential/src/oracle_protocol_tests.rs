@@ -73,7 +73,19 @@ fn protocol_exit_flushes_buffered_program_output() {
     let finished = execute(
         &scratch,
         r#"
+import {readFileSync} from "node:fs";
 export function output() {
+  for (const stream of [process.stdout, process.stderr]) {
+    const write = stream.write;
+    stream.write = function(chunk, ...args) {
+      if (chunk !== "") return write.call(this, chunk, ...args);
+      return write.call(this, chunk, () => {
+        const rows = readFileSync(process.env.NTS_DIFF_RESULTS, "utf8");
+        if (rows.includes("\ndone ")) throw new Error("terminal marker preceded the output flush");
+        args[0]();
+      });
+    };
+  }
   process.stdout.write("x".repeat(2 * 1024 * 1024));
   process.stderr.write("y".repeat(2 * 1024 * 1024));
   setTimeout(() => {}, 60000);

@@ -1,11 +1,12 @@
 // A command's exit decides its result. Silence can only leave it unmeasured.
 import {execFileSync,spawn} from "node:child_process";
-import {readdirSync} from "node:fs";
+import {opendirSync,readFileSync,readdirSync,readlinkSync} from "node:fs";
+import {basename} from "node:path";
 import {StringDecoder} from "node:string_decoder";
 import {CommandLiveness,validateCommandPolicy,type CommandPolicy} from "./command-liveness.ts";
 import {hostObservations} from "./host-observations.ts";
 import {publishHung,publishRunaway,publishToolingFailure,ToolingInstrumentError} from "./step-result.ts";
-import {ownedProcessGroup,waitForObservedGroupEmpty} from './process-group.ts';
+import {assertProcessGroupIdentity,ownedProcessGroup,waitForObservedGroupEmpty,type ProcessGroupBirth} from './process-group.ts';
 import {PHASE_STOP_GRACE_MS} from './phase-sequence.ts';
 import {processStat,readProcessStat,readProcessStats,readTaskStats,unreadableIsAbsent,type ProcessStat} from '../differential/process-stat/main.ts';
 
@@ -36,6 +37,104 @@ export function threadsBusy(pid:number):boolean {
 }
 function processAt(pid:number) {
   const record=readProcessStat(pid);return record&&processActivityOf(record);
+}
+
+const INACTIVITY_SNAPSHOT_MS=200;
+const INACTIVITY_SNAPSHOT_FDS=64;
+type UnavailableDiagnostic={unavailable:string};
+
+function diagnosticRead<T>(read:()=>T):T|UnavailableDiagnostic{
+  try{return read();}catch(error){return {unavailable:String(error)};}
+}
+
+function descriptorSnapshot(directory:string,expired:()=>boolean){
+  const entries:{fd:string;target:string|UnavailableDiagnostic}[]=[];
+  let omitted=0;
+  const descriptors=opendirSync(directory);
+  try{
+    while(!expired()){
+      const entry=descriptors.readSync();
+      if(!entry)return {entries,omitted};
+      if(entries.length<INACTIVITY_SNAPSHOT_FDS)
+        entries.push({fd:entry.name,target:diagnosticRead(()=>readlinkSync(`${directory}/${entry.name}`))});
+      else omitted++;
+    }
+    return {entries,omitted,scanIncomplete:true};
+  }finally{descriptors.closeSync();}
+}
+
+function processCgroup(pid:number):string|undefined{
+  return /^0::(\/.*)$/m.exec(readFileSync(`/proc/${pid}/cgroup`,'utf8'))?.[1];
+}
+
+/** A systemd scope may retain a helper that opened a new session. Observe
+ * only an explicitly named launch scope that the owned leader has entered. */
+function commandScope(pid:number,command:string,args:readonly string[]):string|undefined{
+  if(basename(command)!=='systemd-run'||!args.includes('--scope'))return;
+  const unitOption=args.indexOf('--unit');
+  const argument=args.find(value=>value.startsWith('--unit='))?.slice('--unit='.length)
+    ??(unitOption<0?undefined:args[unitOption+1]);
+  if(!argument||!/^[a-zA-Z0-9_.:@-]+$/.test(argument))return;
+  const unit=argument.endsWith('.scope')?argument:argument+'.scope';
+  const scope=diagnosticRead(()=>processCgroup(pid));
+  return typeof scope==='string'&&scope.endsWith('/'+unit)?scope:undefined;
+}
+
+function* snapshotPids(leader:number,expired:()=>boolean):Generator<number>{
+  yield leader;
+  const proc=opendirSync('/proc');
+  try{
+    while(!expired()){
+      const entry=proc.readSync();
+      if(!entry)return;
+      if(/^\d+$/.test(entry.name)&&Number(entry.name)!==leader)yield Number(entry.name);
+    }
+  }finally{proc.closeSync();}
+}
+
+/** Evidence only. Read procfs links without opening their targets. A process
+ * must still have the sampled birth at the end of its snapshot. */
+function inactivitySnapshot(birth:ProcessGroupBirth,command:string,args:readonly string[],now:()=>number):string{
+  const report=diagnosticRead(()=>{
+    const deadline=now()+INACTIVITY_SNAPSHOT_MS;
+    const expired=()=>now()>=deadline;
+    const expected={started:birth.started,group:birth.pid,session:birth.pid};
+    const leader=readProcessStat(birth.pid);
+    assertProcessGroupIdentity(birth.pid,expected,leader);
+    const scope=leader?.live?commandScope(birth.pid,command,args):undefined;
+    const belongs=(pid:number,stat:ProcessStat)=>stat.started>=birth.started&&(
+      stat.session===birth.pid||scope!==undefined&&diagnosticRead(()=>{
+        const path=processCgroup(pid);
+        return path===scope||path?.startsWith(scope+'/')===true;
+      })===true);
+    const processes:unknown[]=[];
+    if(!leader)processes.push({pid:birth.pid,disposition:'departed before capture'});
+    else if(!leader.live)processes.push({pid:birth.pid,comm:leader.comm,state:leader.state,disposition:'exited before capture'});
+    for(const pid of snapshotPids(birth.pid,expired)){
+      if(expired())break;
+      const observed=pid===birth.pid?leader:readProcessStat(pid,undefined,unreadableIsAbsent);
+      if(!observed?.live||!belongs(pid,observed))continue;
+      const root=`/proc/${pid}`;
+      const state=diagnosticRead(()=>{
+        const state=/^State:[ \t]*(.+)$/m.exec(readFileSync(`${root}/status`,'utf8'))?.[1];
+        if(!state)throw Error('missing State in '+root+'/status');
+        return state;
+      });
+      const wchan=diagnosticRead(()=>readFileSync(`${root}/wchan`,'utf8').trim());
+      const fds=diagnosticRead(()=>descriptorSnapshot(`${root}/fd`,expired));
+      const current=diagnosticRead(()=>readProcessStat(pid));
+      if(!current)processes.push({pid,disposition:'departed during capture'});
+      else if('unavailable' in current)processes.push({pid,disposition:'stat unreadable during capture',...current});
+      else if(current.started!==observed.started)processes.push({pid,disposition:'birth changed during capture'});
+      else if(!current.live)processes.push({pid,comm:current.comm,state:current.state,disposition:'exited during capture'});
+      else if(!belongs(pid,current))processes.push({pid,disposition:'ownership changed during capture'});
+      else processes.push({pid,comm:observed.comm,state,wchan,fds});
+    }
+    assertProcessGroupIdentity(birth.pid,expected,readProcessStat(birth.pid));
+    return {scope,processes,...(expired()?{scanIncomplete:true}:{}),
+      ...(!processes.length?{unavailable:'no live owned process was readable'}:{})};
+  });
+  return JSON.stringify({leader:birth.pid,...report});
 }
 /** Read-only identity and counters; a rooted observer gains no signal owner. */
 export function commandProcessIdentity(pid:number){return processAt(pid);}
@@ -258,7 +357,10 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
                 :{pid:processOwn.pid,cpu_s:processOwn.cpu/observations.frequency};
             }
             else if(decision.kind==='runaway'){runaway=decision.reason;if(options.reportLiveness!==false)publishRunaway(runaway,options.env);}
-            else{hung=decision.reason;if(options.reportLiveness!==false)publishHung(hung,options.env);}
+            else{
+              hung=decision.reason+'; command inactivity snapshot: '+inactivitySnapshot(group!.observation,command,args,observations.now);
+              if(options.reportLiveness!==false)publishHung(hung,options.env);
+            }
             cancelActivity();
             if(options.drainOnBound){
               // The waited-child recorder handles TERM and publishes before

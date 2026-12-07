@@ -3245,14 +3245,13 @@ fn driver_cases(import: &str, cases: &[DriverCase<'_>], engine: Engine) -> Strin
             };
         }
     }
-    // The terminal marker, the same as the compiled side's: a driver that died
-    // after three cases must not read as a run of three.
+    // The terminal marker follows both the cases and their printed output.
     let _ = writeln!(
         driver,
-        "emit(\"done {count}\\n\"); closeSync(resultsFd); \
-         await new Promise(resolve => completeTurn(resolve)); \
+        "await new Promise(resolve => completeTurn(resolve)); \
          await Promise.all([process.stdout, process.stderr].map(stream => \
-           new Promise(resolve => stream.write(\"\", resolve)))); process.exit(0);"
+           new Promise(resolve => stream.write(\"\", resolve)))); \
+         emit(\"done {count}\\n\"); closeSync(resultsFd); process.exit(0);"
     );
     driver
 }
