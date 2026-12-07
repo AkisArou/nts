@@ -1859,11 +1859,10 @@ fn a_recursive_builders_tree_is_held_for_its_own_raise() {
     }
 }
 
-/// A recursive reader passes the tree's nodes as arguments to its own
-/// raising calls. Those arguments still fence the tree at the reader's
-/// unsealed outcome (#1439).
+/// A stack overflow still raises, but its payload cannot hold the subtree
+/// handed to the recursive call. The tree keeps the iterative reader's interval.
 #[test]
-fn a_recursive_reader_keeps_the_builders_tree_on_its_unsealed_outcome() {
+fn a_recursive_reader_holds_the_builders_tree_for_the_call_interval() {
     let source = thrown_builder(
         TREE,
         RECURSIVE_TREE_SUM,
@@ -1872,14 +1871,68 @@ fn a_recursive_reader_keeps_the_builders_tree_on_its_unsealed_outcome() {
     );
     let report = inline("thrown-recursive-builder-and-reader", &source);
     for site in recursive_builder_nodes(&report, &source) {
-        let frontier = &site.retention_frontier;
-        assert!(
-            frontier.starts_with("unknown frontier: MissingOutcome(")
-                && frontier.contains("/sum@raises:%")
-                && frontier.ends_with(": unsealed body outcome: sum@raises\")"),
-            "{site:?}"
-        );
+        assert_risky_call_interval(site);
     }
+    assert!(
+        report.outcomes.iter().any(|outcome| {
+            outcome.function == "sum@raises"
+                && outcome.reason == "unsealed body outcome: sum@raises"
+                && outcome.raised_target.is_some()
+                && outcome.live.is_empty()
+        }),
+        "the recursive call still has a raised outcome: {:?}",
+        report.outcomes
+    );
+}
+
+#[test]
+fn a_recursive_reader_can_raise_a_fresh_error_without_holding_its_subtree() {
+    check_recursive_reader_error("recursive-reader-fresh-error", "");
+}
+
+#[test]
+fn a_recursive_reader_can_store_its_subtree_in_the_thrown_error() {
+    check_recursive_reader_error("recursive-reader-error-holds-tree", "error.tree = tree;");
+}
+
+fn check_recursive_reader_error(name: &str, store: &str) {
+    let reader = format!(
+        "class ReadError {{ tree: Tree | null = null; }}\n{}",
+        RECURSIVE_TREE_SUM.replace(
+            "  let total = tree.value;",
+            &format!(
+                "  if (tree.value === 2) {{
+    const error = new ReadError();
+    {store}
+    throw error;
+  }}
+  let total = tree.value;"
+            )
+        )
+    );
+    let source = thrown_builder(TREE, &reader, "new Error(\"deep\")", "total = total + 1;");
+    let report = inline(name, &source);
+    for site in recursive_builder_nodes(&report, &source) {
+        if store.is_empty() {
+            assert_risky_call_interval(site);
+        } else {
+            assert!(
+                site.retention_frontier
+                    .starts_with("unknown frontier: MissingOutcome("),
+                "{site:?}"
+            );
+        }
+    }
+    assert!(
+        report.outcomes.iter().any(|outcome| {
+            outcome.function == "sum@raises"
+                && outcome.reason == "unsealed body outcome: sum@raises"
+                && outcome.raised_target.is_some()
+                && outcome.live.is_empty() == store.is_empty()
+        }),
+        "{name}: {:?}",
+        report.outcomes
+    );
 }
 
 fn recursive_builder_nodes<'a>(report: &'a Report, source: &str) -> Vec<&'a hir::memory::Site> {
@@ -2180,6 +2233,103 @@ mod sealed_outcomes {
             .expect("the raising call");
         assert_eq!(outcome.raised_target, Some(1));
         assert!(outcome.live.is_empty(), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_recursive_components_outcome_keeps_arguments_when_any_member_is_unproved() {
+        for (case, extra) in [
+            ("closed", None),
+            (
+                "missing body",
+                Some(call(Callee::Direct("unavailable".into()), 0)),
+            ),
+            ("open dispatch", Some(call(Callee::Closure { slot: 91 }, 0))),
+            (
+                "unknown producer",
+                Some(call(Callee::External("unknown_raise".into()), 0)),
+            ),
+            (
+                "pending exception read",
+                Some(OpKind::Call {
+                    callee: Callee::External("nts_raise_take".into()),
+                    args: Vec::new(),
+                    frame: None,
+                }),
+            ),
+        ] {
+            let tree = object(RECEIVER);
+            let mut program = raise_test_with_tree();
+            let caller = &mut program.funcs[0];
+            caller.values[3].kind = call(Callee::Direct("raiser".into()), 0);
+            caller.blocks[0].ops.swap(4, 5);
+
+            let mut peer = body(
+                "peer",
+                Some(tree.clone()),
+                vec![
+                    (tree.clone(), OpKind::Param(0)),
+                    (HirType::Void, call(Callee::Direct("raiser".into()), 0)),
+                ],
+            );
+            let raiser = &mut program.funcs[1];
+            raiser.params.clone_from(&peer.params);
+            raiser.values.extend([
+                Op {
+                    kind: OpKind::Param(0),
+                    ty: tree.clone(),
+                    origin: origin(),
+                },
+                Op {
+                    kind: call(Callee::Direct("peer".into()), 3),
+                    ty: HirType::Void,
+                    origin: origin(),
+                },
+            ]);
+            raiser.blocks.insert(
+                0,
+                Block {
+                    params: Vec::new(),
+                    ops: vec![ValueId(3), ValueId(4)],
+                    terminator: Terminator::Jump {
+                        target: hir::BlockId(1),
+                        args: Vec::new(),
+                    },
+                },
+            );
+            if let Some(kind) = extra {
+                let ty = if case == "pending exception read" {
+                    HirType::Erased
+                } else {
+                    HirType::Void
+                };
+                peer.values.push(Op {
+                    kind,
+                    ty,
+                    origin: origin(),
+                });
+                peer.blocks[0].ops.push(ValueId(2));
+            }
+            if case == "missing body" {
+                let mut unavailable = body("unavailable", Some(tree), Vec::new());
+                unavailable.blocks.clear();
+                unavailable.abstract_declaration = true;
+                program.funcs.push(unavailable);
+            }
+            program.funcs.push(peer);
+            let report = Analysis::of(&program, Memory::ReferenceCounting).into_report();
+            assert!(report.failure.is_none(), "{case}: {:?}", report.failure);
+            let outcome = report
+                .outcomes
+                .iter()
+                .find(|outcome| {
+                    outcome.function == "caller#init"
+                        && outcome.reason == "unsealed body outcome: raiser"
+                })
+                .expect("the caller's raised outcome");
+            assert_eq!(outcome.raised_target, Some(1), "{case}: {outcome:?}");
+            let expected: &[u32] = if case == "closed" { &[] } else { &[0] };
+            assert_eq!(outcome.live, expected, "{case}: {outcome:?}");
+        }
     }
 
     #[test]

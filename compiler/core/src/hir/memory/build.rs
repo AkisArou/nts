@@ -6050,8 +6050,8 @@ impl<'p> Builder<'p> {
     }
 
     /// The shared liveness authority runs once per affected function, not
-    /// once per call/context. Walk backward so operands whose final read is
-    /// the failing operation are included; an output does not yet exist.
+    /// once per call/context. Walk backward to preserve last-use operands
+    /// for outcomes that may retain them. The output does not yet exist.
     fn outcome_fences(&mut self, fences: &outcomes::Fences) -> Vec<Outcome> {
         let mut reports = Vec::new();
         for (function_index, unsealed) in fences.iter().enumerate() {
@@ -6095,7 +6095,7 @@ impl<'p> Builder<'p> {
         &mut self,
         context: usize,
         live: &super::super::liveness::Liveness,
-        unsealed: &BTreeMap<ValueId, String>,
+        unsealed: &BTreeMap<ValueId, outcomes::Fence>,
         reports: &mut Vec<Outcome>,
     ) -> bool {
         let function = &self.program.funcs[self.contexts[context].function];
@@ -6137,17 +6137,23 @@ impl<'p> Builder<'p> {
                         before.insert(operand);
                     }
                 }
-                let Some(reason) = unsealed.get(&id) else {
+                let Some(fence) = unsealed.get(&id) else {
                     continue;
                 };
+                let reason = &fence.reason;
                 let raised = super::super::lower::raise_test(
                     function,
                     &block.ops[position..],
                     &block.terminator,
                 );
                 let raised_live = if let Some((target, args)) = raised {
+                    let retained_operands = if fence.retains_arguments {
+                        operands.as_slice()
+                    } else {
+                        &[]
+                    };
                     let Some(retained) =
-                        self.live_on_raise(live.live_in(target), args, &operands, &before)
+                        self.live_on_raise(live.live_in(target), args, retained_operands, &before)
                     else {
                         return false;
                     };
@@ -6202,10 +6208,9 @@ impl<'p> Builder<'p> {
         ) {
             return None;
         }
-        // The invoked code may hold its operands even at their last use.
-        // Other existing values must be needed on the raised continuation,
-        // including values supplied to its block parameters. Intersect with
-        // live-before references so the call's result cannot enter the fence.
+        // Include what the outcome can retain and what the raised continuation
+        // needs, including values supplied to its block parameters. Intersect
+        // with live-before references so the call's result cannot enter the fence.
         Some(
             entering
                 .iter()
@@ -6301,8 +6306,7 @@ impl<'p> Builder<'p> {
                     let unsealed = fences
                         .get(info.function)
                         .and_then(|fences| fences.get(&id))
-                        .cloned()
-                        .map(Reason::MissingOutcome)
+                        .map(|fence| Reason::MissingOutcome(fence.reason.clone()))
                         .or_else(|| self.graph.unknown_events.get(&origin).cloned());
                     if let Some(reason) = &unsealed {
                         context_unknown
@@ -6982,6 +6986,7 @@ impl<'p> Builder<'p> {
                     self.program,
                     &self.by_name,
                     &self.unsealed_targets,
+                    &self.components,
                     &mut self.graph,
                     self.contexts.iter().map(|c| (c.function, &c.values)),
                 )

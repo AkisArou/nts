@@ -4,7 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::super::{Callee, EntryUnwind, HirType, Op, OpKind, Program, ValueId, regions, runtime};
+use super::super::{
+    Block, Callee, EntryUnwind, Func, HirType, Op, OpKind, Program, Terminator, ValueId,
+    operands_of_terminator, regions, runtime, verify,
+};
 use super::graph::{Graph, Node};
 
 /// A direct-call view of the outcomes that can skip an ownership handoff.
@@ -298,7 +301,172 @@ pub(super) struct Index {
 }
 
 /// Both liveness fences and the event graph read this table of witnesses.
-pub(super) type Fences = Vec<BTreeMap<ValueId, String>>;
+pub(super) type Fences = Vec<BTreeMap<ValueId, Fence>>;
+
+pub(super) struct Fence {
+    pub reason: String,
+    pub retains_arguments: bool,
+}
+
+fn explicit_raise(op: &Op) -> bool {
+    matches!(&op.kind, OpKind::Call { callee: Callee::External(name), .. }
+        if matches!(runtime::memory_effect(name), Some(runtime::MemoryEffect::Raise)))
+}
+
+fn takes_raise(op: &Op) -> bool {
+    matches!(&op.kind, OpKind::Call { callee: Callee::External(name), .. }
+        if matches!(runtime::memory_effect(name), Some(runtime::MemoryEffect::TakeRaise)))
+}
+
+/// Count placed uses, including those outside the producer's block. A value
+/// from a dominating block can be used without a block argument.
+fn placed_uses(body: &Func, graph: &mut Graph) -> Option<Vec<usize>> {
+    if !graph.charge_many(body.values.len()) {
+        return None;
+    }
+    let mut uses = vec![0; body.values.len()];
+    for block in &body.blocks {
+        for id in &block.ops {
+            let operands = verify::operands(&body.value(*id).kind);
+            if !graph.charge_many(operands.len().saturating_add(1)) {
+                return None;
+            }
+            for operand in operands {
+                uses[operand.0 as usize] += 1;
+            }
+        }
+        let operands = operands_of_terminator(&block.terminator);
+        if !graph.charge_many(operands.len().saturating_add(1)) {
+            return None;
+        }
+        for operand in operands {
+            uses[operand.0 as usize] += 1;
+        }
+    }
+    Some(uses)
+}
+
+fn literal(kind: &OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::ConstInt(_)
+            | OpKind::ConstFloat(_)
+            | OpKind::ConstBool(_)
+            | OpKind::ConstNull
+            | OpKind::ConstUndefined
+            | OpKind::ConstString(_)
+    )
+}
+
+/// A producer block that only builds and raises values from fresh storage and
+/// literals. Track uses of each mutable identity and its wrappers, so no alias
+/// can be published or written through an unexamined use. Detach can be shallow
+/// because every edge the block installs is already closed.
+fn closed_raise_block(
+    body: &Func,
+    block: &Block,
+    uses: &[usize],
+    exit: Option<EntryUnwind>,
+    graph: &mut Graph,
+) -> Option<bool> {
+    let mut confined = BTreeMap::<ValueId, usize>::new();
+    for &id in &block.ops {
+        let op = body.value(id);
+        let operands = verify::operands(&op.kind);
+        if !graph.charge_many(operands.len().saturating_add(1)) {
+            return None;
+        }
+        let closed = |value| confined.contains_key(&value) || literal(&body.value(value).kind);
+        let carries = match &op.kind {
+            kind if literal(kind) => false,
+            OpKind::ObjectNew { frame: false } => true,
+            OpKind::FieldSet { object, value, .. }
+                if matches!(body.value(*object).kind, OpKind::ObjectNew { frame: false })
+                    && confined.contains_key(object)
+                    && closed(*value) =>
+            {
+                false
+            }
+            OpKind::Erase { value, .. } if closed(*value) => true,
+            OpKind::Call {
+                callee: Callee::External(name),
+                args,
+                frame: None,
+            } => match (regions::helper(name, exit), args.as_slice()) {
+                (Some(regions::Helper::Detaches { from: 0 }), [value]) if closed(*value) => true,
+                (Some(regions::Helper::Raises), [value]) if closed(*value) => false,
+                _ => return Some(false),
+            },
+            _ => return Some(false),
+        };
+        for operand in operands {
+            if let Some(count) = confined.get_mut(&operand) {
+                *count -= 1;
+            }
+        }
+        if carries {
+            confined.insert(id, uses[id.0 as usize]);
+        }
+    }
+    let exit_is_closed = match &block.terminator {
+        Terminator::Return(None) => true,
+        Terminator::Return(Some(value)) => literal(&body.value(*value).kind),
+        Terminator::Jump { args, .. } => args.is_empty(),
+        _ => false,
+    };
+    Some(exit_is_closed && confined.values().all(|count| *count == 0))
+}
+
+#[derive(Clone, Copy, Default)]
+struct RaiseEffects {
+    raises: bool,
+    retains_arguments: bool,
+}
+
+impl RaiseEffects {
+    fn join(&mut self, other: Self) {
+        self.raises |= other.raises;
+        self.retains_arguments |= other.retains_arguments;
+    }
+}
+
+/// Fold in Tarjan's component order (callees before callers). All members of
+/// a component must independently close their local producers; a recursive
+/// call supplies no proof of its own. A dependency on indirect dispatch has
+/// already made argument retention unproved during the placed scan.
+fn component_effects(
+    edges: &[Vec<usize>],
+    components: &[usize],
+    local: &[RaiseEffects],
+    graph: &mut Graph,
+) -> Option<Vec<RaiseEffects>> {
+    if !graph.charge_many(components.len().saturating_mul(3)) {
+        return None;
+    }
+    let mut members = vec![Vec::new(); components.iter().max().map_or(0, |id| id + 1)];
+    for (body, &component) in components.iter().enumerate() {
+        members[component].push(body);
+    }
+    let mut effects = Vec::with_capacity(members.len());
+    for (component, members) in members.into_iter().enumerate() {
+        let mut summary = RaiseEffects::default();
+        for body in members {
+            summary.join(local[body]);
+            if !graph.charge_many(edges[body].len()) {
+                return None;
+            }
+            for &callee in &edges[body] {
+                let target = components[callee];
+                debug_assert!(target <= component);
+                if target != component {
+                    summary.join(effects[target]);
+                }
+            }
+        }
+        effects.push(summary);
+    }
+    Some(effects)
+}
 
 /// Use the report's solved aliases for the receiver's outside provenance.
 /// Erasure is tracked on the existing copy edges, including instantiated
@@ -396,6 +564,7 @@ impl Index {
         program: &Program,
         by_name: &BTreeMap<&str, usize>,
         incomplete: &BTreeSet<u32>,
+        components: &[usize],
         graph: &mut Graph,
         contexts: impl Iterator<Item = (usize, &'a BTreeMap<ValueId, Node>)>,
     ) -> Option<Fences> {
@@ -405,81 +574,91 @@ impl Index {
             closed_receivers(program, graph, contexts, self.erased_summary_seeds)?
         };
         let exit = Exit::of(program);
-        let mut pending = VecDeque::new();
-        let mut raises = vec![false; self.edges.len()];
-        let mut fences = vec![BTreeMap::new(); program.funcs.len()];
+        let mut local = vec![RaiseEffects::default(); self.edges.len()];
+        let mut fences = Vec::with_capacity(program.funcs.len());
         let mut calls = Vec::new();
         for (at, body) in program.funcs.iter().enumerate() {
+            let mut body_fences = BTreeMap::new();
             let mut escapes = body.abstract_declaration || body.blocks.is_empty();
-            for &id in body.blocks.iter().flat_map(|block| &block.ops) {
-                if !graph.charge() {
-                    return None;
-                }
-                let op = body.value(id);
-                if let Some(slot) = dispatch_slot(&op.kind) {
-                    if let Some(&target) = self.slots.get(&slot)
-                        && !incomplete.contains(&slot)
-                        && closed.contains(&(at, id))
+            let mut retains = escapes;
+            let mut uses = None;
+            for block in &body.blocks {
+                let mut raises_here = false;
+                for &id in &block.ops {
+                    if !graph.charge() {
+                        return None;
+                    }
+                    let op = body.value(id);
+                    // The pending slot can supply aliases to a supposedly
+                    // fresh outcome. We do not prove how such aliases are used.
+                    retains |= takes_raise(op);
+                    if let Some(slot) = dispatch_slot(&op.kind) {
+                        retains = true;
+                        if let Some(&target) = self.slots.get(&slot)
+                            && !incomplete.contains(&slot)
+                            && closed.contains(&(at, id))
+                        {
+                            calls.push((at, id, target));
+                            continue;
+                        }
+                    } else if let OpKind::Call {
+                        callee: Callee::Direct(name),
+                        ..
+                    } = &op.kind
                     {
-                        calls.push((at, id, target));
+                        if let Some(&target) = by_name.get(name.as_str()) {
+                            calls.push((at, id, target));
+                            continue;
+                        }
+                    } else if !Query::Escape.includes(report_intrinsic(op, by_name, exit)) {
                         continue;
                     }
-                } else if let OpKind::Call {
-                    callee: Callee::Direct(name),
-                    ..
-                } = &op.kind
-                {
-                    if let Some(&target) = by_name.get(name.as_str()) {
-                        calls.push((at, id, target));
-                        continue;
+                    if explicit_raise(op) {
+                        raises_here = true;
+                    } else {
+                        retains = true;
                     }
-                } else if !Query::Escape.includes(report_intrinsic(op, by_name, exit)) {
-                    continue;
+                    escapes = true;
+                    body_fences.insert(id, witness(op, false, true));
                 }
-                escapes = true;
-                fences[at].insert(id, witness(op, false));
-            }
-            if escapes {
-                raises[at] = true;
-                pending.push_back(at);
-            }
-        }
-        if !graph.charge_many(self.edges.len()) {
-            return None;
-        }
-        let mut callers = vec![Vec::new(); self.edges.len()];
-        for (from, targets) in self.edges.into_iter().enumerate() {
-            if !graph.charge_many(targets.len()) {
-                return None;
-            }
-            for to in targets {
-                callers[to].push(from);
-            }
-        }
-        // A body or slot changes from sealed to escaping at most once, even
-        // when they form a recursive component.
-        while let Some(child) = pending.pop_front() {
-            if !graph.charge_many(callers[child].len()) {
-                return None;
-            }
-            for &parent in &callers[child] {
-                if !raises[parent] {
-                    raises[parent] = true;
-                    pending.push_back(parent);
+                if raises_here && !retains {
+                    if uses.is_none() {
+                        uses = Some(placed_uses(body, graph)?);
+                    }
+                    retains = !closed_raise_block(
+                        body,
+                        block,
+                        uses.as_deref().expect("placed uses"),
+                        program.entry_unwind,
+                        graph,
+                    )?;
                 }
             }
+            local[at] = RaiseEffects {
+                raises: escapes,
+                retains_arguments: retains,
+            };
+            fences.push(body_fences);
         }
+        if calls.is_empty() {
+            return Some(fences);
+        }
+        let effects = component_effects(&self.edges, components, &local, graph)?;
         for (at, id, target) in calls {
-            if raises[target] {
-                fences[at].insert(id, witness(program.funcs[at].value(id), true));
+            let summary = effects[components[target]];
+            if summary.raises {
+                let op = program.funcs[at].value(id);
+                let retains_arguments =
+                    dispatch_slot(&op.kind).is_some() || summary.retains_arguments;
+                fences[at].insert(id, witness(op, true, retains_arguments));
             }
         }
         Some(fences)
     }
 }
 
-fn witness(op: &Op, closed_dispatch: bool) -> String {
-    match &op.kind {
+fn witness(op: &Op, closed_dispatch: bool, retains_arguments: bool) -> Fence {
+    let reason = match &op.kind {
         OpKind::Call {
             callee: Callee::Direct(name),
             ..
@@ -495,5 +674,9 @@ fn witness(op: &Op, closed_dispatch: bool) -> String {
         }
         OpKind::Call { callee, .. } => format!("unsealed call outcome: {callee:?}"),
         _ => "unsealed producer outcome".to_owned(),
+    };
+    Fence {
+        reason,
+        retains_arguments,
     }
 }
