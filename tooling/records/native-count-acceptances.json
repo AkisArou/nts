@@ -160,26 +160,26 @@
     {
       "path": "benchmarks/cases/clbg-k-nucleotide",
       "backend": "c",
-      "perOp": 17669265,
+      "perOp": 17777831,
       "source": "9feff02a5d8977b9d8ef0aa11279fc5e20f73c635ce50dc6e27b95fe23bd05dd",
       "driver": "04d81548deb8e344b4e646cf0da8495a5edf2a6e9cc725610cdf423c9cedaa0d",
-      "commit": "cfe869fc486261a9e1e6c27f2cfc26533923423f",
-      "evidence": "~/.cache/nts-scratch/1129/evidence/native-count-caps.md",
-      "sha256": "b6ed46fd97fd89cce308d81f73b9ad3c857f8fa46897f53fbe062c4c52a32eba",
-      "decision": "#1416 residual, owner 2026-12-05",
-      "issue": 1129
+      "commit": "cafbab87f236dc919b9077488fb05fdc0552da24",
+      "evidence": "~/.cache/nts-scratch/1046/evidence/stage-d-clbg-cafbab87f2/acceptance.md",
+      "sha256": "5c001167050982b4ea7809d68b0b61e9ff2c51431efea2fb2c857e971e3737d5",
+      "decision": "#1416 residual, owner 2026-12-05. Signalbox #1046 decision 2135, accepted by the coordinator as downstream optimizer shape; follow-up #1460. Combined measurement under decision 2276.",
+      "issue": 1046
     },
     {
       "path": "benchmarks/cases/clbg-k-nucleotide",
       "backend": "llvm",
-      "perOp": 17651911,
+      "perOp": 17760438,
       "source": "9feff02a5d8977b9d8ef0aa11279fc5e20f73c635ce50dc6e27b95fe23bd05dd",
       "driver": "04d81548deb8e344b4e646cf0da8495a5edf2a6e9cc725610cdf423c9cedaa0d",
-      "commit": "cfe869fc486261a9e1e6c27f2cfc26533923423f",
-      "evidence": "~/.cache/nts-scratch/1129/evidence/native-count-caps.md",
-      "sha256": "b6ed46fd97fd89cce308d81f73b9ad3c857f8fa46897f53fbe062c4c52a32eba",
-      "decision": "#1416 residual, owner 2026-12-05",
-      "issue": 1129
+      "commit": "cafbab87f236dc919b9077488fb05fdc0552da24",
+      "evidence": "~/.cache/nts-scratch/1046/evidence/stage-d-clbg-cafbab87f2/acceptance.md",
+      "sha256": "5c001167050982b4ea7809d68b0b61e9ff2c51431efea2fb2c857e971e3737d5",
+      "decision": "#1416 residual, owner 2026-12-05. Signalbox #1046 decision 2135, accepted by the coordinator as downstream optimizer shape; follow-up #1460. Combined measurement under decision 2276.",
+      "issue": 1046
     },
     {
       "path": "benchmarks/cases/event-state",
