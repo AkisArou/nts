@@ -23,7 +23,6 @@ pub(crate) fn run_through(name: &str, wrap: impl FnOnce(Command) -> Command) -> 
         .output()
         .unwrap_or_else(|error| panic!("self test {name}: spawn: {error}"));
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
     let summary = stdout
         .lines()
         .rev()
@@ -33,8 +32,16 @@ pub(crate) fn run_through(name: &str, wrap: impl FnOnce(Command) -> Command) -> 
             && summary.is_some_and(
                 |line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")
             ),
-        "self test {name} must run exactly one passing test: {}\n{stdout}\n{stderr}",
-        output.status
+        "self test {name} must run exactly one passing test: {}\n  child stderr:\n    {}\n  child stdout:\n    {}",
+        output.status,
+        indented(&String::from_utf8_lossy(&output.stderr)),
+        indented(&stdout)
     );
     output
+}
+
+// Keep nested libtest markers inside the parent's failure block. Log readers
+// use unindented markers such as `test result:` to find its boundaries.
+fn indented(stream: &str) -> String {
+    stream.trim_end_matches('\n').replace('\n', "\n    ")
 }

@@ -455,7 +455,7 @@ mod tests {
                 ("llvm", true),
             ] {
                 eprintln!("native prefix arm starts: {backend}, RC={rc}");
-                let output = crate::self_test::run(NAME, |command| {
+                crate::self_test::run(NAME, |command| {
                     command
                         .env("NTS_OUTPUT_PREFIX_ARM", backend)
                         .env("NTS_BACKEND", backend);
@@ -465,13 +465,6 @@ mod tests {
                         command.env_remove("NTS_RC");
                     }
                 });
-                assert!(
-                    output.status.success(),
-                    "{backend}, RC={rc}: child exit {}; stdout: {}; stderr: {}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
             }
             return;
         }
