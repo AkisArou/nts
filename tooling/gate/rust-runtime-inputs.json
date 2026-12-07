@@ -10943,29 +10943,11 @@
         "imports": [],
         "assets": [
           {
-            "kind": "project-config",
+            "kind": "project-members",
             "role": "compiled-program",
-            "path": "../../../tests/memory/traversal/tsconfig.json"
-          },
-          {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/memory/shared-tail/tsconfig.json"
-          },
-          {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/memory/no-escape/tsconfig.json"
-          },
-          {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/memory/a-tree-builder-site-is-proved-control/tsconfig.json"
-          },
-          {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/memory/a-tree-builder-site-is-proved/tsconfig.json"
+            "path": "../../../tests/memory/",
+            "prefix": "",
+            "optional": true
           },
           {
             "kind": "project-config",
@@ -15251,6 +15233,57 @@
           {
             "kind": "optional-file",
             "path": "../../../tests/memory/traversal/pnpm-workspace.yaml"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/memory/a-field-behind-an-assertion/tsconfig.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/memory/a-field-behind-an-assertion/.git"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/memory/a-field-behind-an-assertion/nts.config.ts"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/memory/a-field-behind-an-assertion/pnpm-workspace.yaml"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/memory/abstract-dispatch/tsconfig.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/memory/abstract-dispatch/.git"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/memory/abstract-dispatch/nts.config.ts"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/memory/abstract-dispatch/pnpm-workspace.yaml"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/memory/tuple-cycle/tsconfig.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/memory/tuple-cycle/.git"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/memory/tuple-cycle/nts.config.ts"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/memory/tuple-cycle/pnpm-workspace.yaml"
           }
         ]
       }
