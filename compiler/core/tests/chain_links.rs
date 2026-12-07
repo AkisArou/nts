@@ -158,7 +158,8 @@ fn a_callee_can_build_into_the_callers_accumulator() {
         assert_eq!(copies(kinds, 3), 1);
     });
     check_shape(&program, "recursiveCallee", |kinds| {
-        assert_eq!(direct_calls(kinds, "even#into"), 1);
-        assert_eq!(copies(kinds, 3), 0);
+        assert_eq!(direct_calls(kinds, "even"), 1);
+        assert_eq!(direct_calls(kinds, "even#into"), 0);
+        assert_eq!(copies(kinds, 3), 1);
     });
 }

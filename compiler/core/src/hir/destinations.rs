@@ -94,6 +94,7 @@ pub(super) fn pass(
         .collect();
     let mut wanted = wanted(program, &answers);
     let names = variant_names(program, &wanted);
+    let pristine_size = (program.funcs.len(), names.len());
     // A variant whose string the ownership rule does not take over is
     // dropped, which can leave another handing its string to one that no
     // longer exists; so build, ask, drop and build again until nothing drops.
@@ -160,6 +161,7 @@ pub(super) fn pass(
             send_helper_appends(func);
         }
         if wanted.is_empty() {
+            debug_assert_eq!((program.funcs.len(), names.len()), pristine_size);
             *program = trial;
             return;
         }
@@ -169,6 +171,11 @@ pub(super) fn pass(
         for func in &mut trial.funcs {
             send_appends(func, &wanted, &names);
         }
+        // A variant any original has stopped using can still name others.
+        // Its calls cannot lend a parameter to a reachable variant. Prune
+        // this trial before asking ownership and keep the pristine inputs.
+        super::reachable::prune(&mut trial, roots);
+        debug_assert_eq!((program.funcs.len(), names.len()), pristine_size);
         let summaries =
             super::own::summarize_with_foreign_counts(&trial, &trial.layouts, foreign_counts);
         let refused: Vec<String> = wanted
@@ -187,10 +194,6 @@ pub(super) fn pass(
             .cloned()
             .collect();
         if refused.is_empty() {
-            // An original every caller now reaches through its variant is
-            // called by nothing, and C refuses an uncalled static function
-            // under `-Werror` (`unicodeEscape` in `json-serialize`).
-            super::reachable::prune(&mut trial, roots);
             *program = trial;
             return;
         }
@@ -200,9 +203,9 @@ pub(super) fn pass(
     }
 }
 
-/// A direct return can hand back another function's loop builder unchanged.
-/// Start with actual local accumulators and propagate their property to a
-/// fixpoint. A recursive cycle with no builder to hand back adds nothing.
+/// A forwarding function can promise to return a loop builder once every
+/// return arm is a direct call to a known builder. A recursive cycle of
+/// forwarding calls cannot establish that fact.
 fn returned_builders(
     program: &Program,
     answers: &FxHashMap<String, BTreeMap<ValueId, ReturnedString>>,
@@ -212,13 +215,14 @@ fn returned_builders(
         .funcs
         .iter()
         .zip(accumulations)
-        .filter_map(|(func, accumulation)| accumulation.returned.then(|| func.name.clone()))
+        .filter(|(_, accumulation)| accumulation.returned)
+        .map(|(func, _)| func.name.clone())
         .collect();
     loop {
         let before = builders.len();
         for func in &program.funcs {
             if answers.get(&func.name).is_some_and(|returns| {
-                returns.values().any(|answer| {
+                !returns.is_empty() && returns.values().all(|answer| {
                     matches!(answer, ReturnedString::Call(call) if direct_callee(func, *call).is_some_and(|callee| builders.contains(callee)))
                 })
             }) {
