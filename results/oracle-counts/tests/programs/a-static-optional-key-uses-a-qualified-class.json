@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-static-optional-key-uses-a-qualified-class",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-static-optional-key-uses-a-qualified-class/src/main.ts",
+      "signature": "a800a1043ac5ef1be29c9facad57ff1924441922bed277c05c2aaf06a425348d",
+      "keys": {
+        "c": "5544b91d9b7dd333ba1e03297bec237b",
+        "jvm": "9bfe263db488517f16052e5273d1e3f7",
+        "llvm": "13f93e2caa6da5b8bef13cac10450c39"
+      },
+      "cases_sha256": "8e3aa25b3fb6218fc968fdf3cda5c2f9eda1f26a77116c264220ec62a8ed267f",
+      "driver_sha256": "fbe1c349879782353e2e356c066a3281ca7e4b1b84fdc582e41a1ca89cc0caa0",
+      "populations": {
+        "lexicalControl": {
+          "count": 29,
+          "cases_sha256": "519a01169c6faf2263eafc1f8b974fe0145fda2763dd0d0fc2ce731df5f78a7d"
+        },
+        "optionalAlias": {
+          "count": 29,
+          "cases_sha256": "d76104d39ea71205f1fc702b957587f2f1ccea5eb942ee6688e4087cbdb9b722"
+        },
+        "optionalQualified": {
+          "count": 29,
+          "cases_sha256": "fae2495e5a68f049fb4cc8424af0799e8a8df07b52d038ba71ce29a4f854d2b2"
+        }
+      },
+      "complete": true,
+      "count": 87
+    }
+  ]
+}

@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-computed-template-tag-reads-a-record",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-computed-template-tag-reads-a-record/src/main.ts",
+      "signature": "f142bd29c99d0ce661661282d5fc9c2727535e24e61e45ef6220056598f6b74f",
+      "keys": {
+        "c": "b746b463628acbee4e4faa368ecdea87",
+        "jvm": "a7ca32e54ce18d7d8228dfbb72dce4a4",
+        "llvm": "cc89569e2d3b325bbe4c8a08f2c050b0"
+      },
+      "cases_sha256": "60ac0825a96018cec17f79831217726eb107d9257887bc25562fb9c70d1b4962",
+      "driver_sha256": "71008495f44043fa3a30ae40c6af3a1b4f5b44f3937ad806487085eb534abf49",
+      "populations": {
+        "ambientKey": {
+          "count": 1,
+          "cases_sha256": "7d988f3518a7865c2b52d360aff43b71b348e5031c8a81ca056a52cc11457e98"
+        },
+        "catchComputedTag": {
+          "count": 1,
+          "cases_sha256": "77a700d97b2f051ee89271a4d123a47be45106d7160d0ba81273ac76e626d869"
+        },
+        "catchControl": {
+          "count": 1,
+          "cases_sha256": "893bb817037ee1c42dc465c83f542a91ab902164ee8378ea872d91ebf906e67d"
+        },
+        "computed": {
+          "count": 1,
+          "cases_sha256": "7a2ba94caf67744d219cf6cd9f99c971eafa45bba359203ea0bb3a026df1d833"
+        },
+        "control": {
+          "count": 1,
+          "cases_sha256": "e3bd7f5165ae9468f69165ac3fc561d12b77264691163baba3c2f31f2a32ec0d"
+        },
+        "evaluationOrder": {
+          "count": 1,
+          "cases_sha256": "3cb838ef1cfcaab5385a2f8bd83b45c70d509d88b337914f5900768373ce4a2a"
+        },
+        "evaluationOrderControl": {
+          "count": 1,
+          "cases_sha256": "72724a3edcf68898d2c67286b3d879bcdde8bcf79011c1ba4b1e911b46c6b294"
+        }
+      },
+      "complete": true,
+      "count": 7
+    }
+  ]
+}

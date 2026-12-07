@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/normalize-absent-forms",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/normalize-absent-forms/src/main.ts",
+      "signature": "3bf3ad28684da6ac1696ee69fcb64c3e54b6e2609c150ee2a68a5bd696be087f",
+      "keys": {
+        "c": "c60891c2ee65e6d7eea008de52b23954",
+        "jvm": "fb62ff9ab7869e9747247ee63fc2a60f",
+        "llvm": "6f99ba914a7154e8db248bca3fa336c3"
+      },
+      "cases_sha256": "3e8126b48c6254fc4e26924fdfe402d278a02b260054939ec9f5dbe2c66fa294",
+      "driver_sha256": "af6b260db85884ef23c45aa3be63e58eb98238c7439035cfaf5e341cda144bab",
+      "populations": {
+        "objectOrNull": {
+          "count": 29,
+          "cases_sha256": "647f1a48d832bde8c1ffb1abd444785ba09f7ed32ab4b9d702633c4fa27b9527"
+        },
+        "objectOrUndefined": {
+          "count": 29,
+          "cases_sha256": "4ce5d8205e10312f04af67ba04a4d8a39104a4214c8d79188bb64d85f4a8d140"
+        },
+        "symbolOrUndefined": {
+          "count": 29,
+          "cases_sha256": "db346593ba814b2d2cb057e9112e657e22b1611565cdbc2a0f7ae006cccb2ed0"
+        },
+        "undefinedCall": {
+          "count": 29,
+          "cases_sha256": "adb67122205b18d30188681ce1413389a907eaa23339a88a0c8c92c479cd967b"
+        }
+      },
+      "complete": true,
+      "count": 116
+    }
+  ]
+}

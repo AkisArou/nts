@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/normalize-mark-runs",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/normalize-mark-runs/src/main.ts",
+      "signature": "3b278c49d3632d6a8b6df6f409f190b7302fdcdab3d66f5c89d195b74965bb58",
+      "keys": {
+        "c": "0d7d6dc33fe3683697f1a79cf095953c",
+        "jvm": "34c18b397034efc8fc133b6885a77062",
+        "llvm": "f579a13dd7256683972ecd5e0d808c44"
+      },
+      "cases_sha256": "96992748400b32f7b34bc81939824b9dc5134643a430d1eafb8d17686b0f5167",
+      "driver_sha256": "9eb3a4970c00687881c39bc1ffeec32f75bf4f75915791c653c0b438334c65a7",
+      "populations": {
+        "crossing": {
+          "count": 29,
+          "cases_sha256": "22a3147a6ba28d93b77add8bf083a89f41b6068bea70aeb7a696a14610452ce9"
+        },
+        "long": {
+          "count": 29,
+          "cases_sha256": "64e662de1ce5c5e6aa21b180d8d8cb2b4ece8e2f6d30e4b632ed786f3a46fe50"
+        }
+      },
+      "complete": true,
+      "count": 58
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-wrapped-optional-chain-invokes-its-result-inside-a-try",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-wrapped-optional-chain-invokes-its-result-inside-a-try/src/main.ts",
+      "signature": "69b19490abf4f713a6ead62b22300831887762634c7118853a523a7d01f19421",
+      "keys": {
+        "c": "98405bdede51101ee3693eec84e48ea4",
+        "jvm": "b70831840a3754f35a72a03319ac219e",
+        "llvm": "693cb74b26783abad98088f7d567d5d2"
+      },
+      "cases_sha256": "835036832f14d2efb7757bf05d11ff85e052d59a0111550f17c650b57065bbc7",
+      "driver_sha256": "f9a0dd9dd9a73d0fb968a1e67c778098c5b8221d7cb87e37dea248b5cd33ecd8",
+      "populations": {
+        "callControl": {
+          "count": 29,
+          "cases_sha256": "50a99e7d2205f2c40f80f9093519319ad556b69b36bda73c40bc122e79e3432c"
+        },
+        "control": {
+          "count": 29,
+          "cases_sha256": "6393f453fde83f0eb54ff20426d78ecf53819ace3a51bd2c8dc3dc79297a7dfb"
+        },
+        "direct": {
+          "count": 29,
+          "cases_sha256": "3aa32d7d3a8d2988894064aa3f7a826dd0be67d2a0f33e75130562b024fc51eb"
+        },
+        "subject": {
+          "count": 29,
+          "cases_sha256": "15bd2c9560f1489e4a33be43ed4984552af21fe2e35727f6f86627698b37df93"
+        },
+        "tagControl": {
+          "count": 29,
+          "cases_sha256": "a098c26d8c8ec37f306c336052c68a87215c3bd06872b38e2886b72a4533a160"
+        }
+      },
+      "complete": true,
+      "count": 145
+    }
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-static-method-uses-the-class-held-by-an-annotated-binding",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-static-method-uses-the-class-held-by-an-annotated-binding/src/main.ts",
+      "signature": "0a98f2b069b75197a215286d956b2af7a04a19d43fd182aca4f79bf8bbe0b2bf",
+      "keys": {
+        "c": "bc6515805f4b9261f0e329dfa43770c6",
+        "jvm": "0b877063e161215bb5cb9917df299b06",
+        "llvm": "7644650286c6f9182e15033ff0b5019c"
+      },
+      "cases_sha256": "66b323393f1e12994b5159d5566b1a1cb06fd48714a5d66fce4fc021fa7d43de",
+      "driver_sha256": "ee116bcb63a163ea249953509c7406d43f81c95206d52f58c25e453bd60faec5",
+      "populations": {
+        "control": {
+          "count": 1,
+          "cases_sha256": "e3bd7f5165ae9468f69165ac3fc561d12b77264691163baba3c2f31f2a32ec0d"
+        },
+        "inheritedRaising": {
+          "count": 1,
+          "cases_sha256": "f61e69a9a07ee5699bcc21f7ca351dcfe7cb659be842e23954dd234cfdca9af2"
+        },
+        "inheritedRaisingControl": {
+          "count": 1,
+          "cases_sha256": "eb346f9d4e778ecaf32e9252e9a9cff05d68b29b1d602e0c55838abc2f9a5c7d"
+        },
+        "matchingAnnotation": {
+          "count": 1,
+          "cases_sha256": "e71db7358da78ff4a0e3da506d670eee71b40867ee7e21c725b8c2b8be1edebc"
+        },
+        "narrowerResult": {
+          "count": 1,
+          "cases_sha256": "b17a8367408c7aa6be5f37e79ccaafb399b28674dc7a5a8a78553f2c834967c7"
+        },
+        "subject": {
+          "count": 1,
+          "cases_sha256": "24a5624718f566fe2da13ff4ab304ef61db3027db9f38aa3e5fb8b4cc5981457"
+        }
+      },
+      "complete": true,
+      "count": 6
+    }
+  ]
+}

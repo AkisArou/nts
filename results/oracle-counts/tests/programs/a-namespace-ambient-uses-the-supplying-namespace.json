@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-namespace-ambient-uses-the-supplying-namespace",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-namespace-ambient-uses-the-supplying-namespace/src/main.ts",
+      "signature": "b81f1138cc697eb5236d77b2dcad5185f1d377a0f845808291b25a87713aba2f",
+      "keys": {
+        "c": "21c3eb1bbee2447d0b684a79aa45dc14",
+        "jvm": "4e8b727acfd4cb124dc9a74479f77ae3",
+        "llvm": "14ca24f89beb87cf2d4ed373ce8354a0"
+      },
+      "cases_sha256": "ef8d52384d1c6ab28c34c2d68ef22aba62f6ee2b26c8d20c83dc85038c6e01d0",
+      "driver_sha256": "e1154598347770c652f6eb68569b9a5b489fa17e620d2b8e15ddf52ff455be98",
+      "populations": {
+        "control": {
+          "count": 1,
+          "cases_sha256": "e3bd7f5165ae9468f69165ac3fc561d12b77264691163baba3c2f31f2a32ec0d"
+        },
+        "nestedControl": {
+          "count": 1,
+          "cases_sha256": "a2d6d930c3e883d455b7d4f6bc875951b930665e4fda91eaec1ef90ab52fb2e2"
+        },
+        "read": {
+          "count": 1,
+          "cases_sha256": "887de9ab9cdf2f56b1250901fec2445cca2dc77179d8b8523a63c8a0074d689a"
+        },
+        "readNested": {
+          "count": 1,
+          "cases_sha256": "7149ba31bb63bb87df2c0ae57d45c36e7b54e3c125d402b84132c433532d3e0d"
+        },
+        "readWrapped": {
+          "count": 1,
+          "cases_sha256": "153d0d79a6f3ef45eef34be4aacf36a076cc66580dca1045ac3aa25bb6519154"
+        }
+      },
+      "complete": true,
+      "count": 5
+    }
+  ]
+}

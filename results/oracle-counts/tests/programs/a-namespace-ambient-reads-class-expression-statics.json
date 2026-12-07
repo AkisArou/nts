@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-namespace-ambient-reads-class-expression-statics",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-namespace-ambient-reads-class-expression-statics/src/main.ts",
+      "signature": "ba338b95febd8a4863b5f38f3095dc45245cb8ea6ec75a0e3faa4a99b0227e7f",
+      "keys": {
+        "c": "b54fb9ee6f76a91ba45083d4970ed868",
+        "jvm": "125ba771944ddd9c13ec4ab0262b4cfc",
+        "llvm": "2c4571d8411999b0fec8e80813691cc4"
+      },
+      "cases_sha256": "ba15d4ea79101ebe0fb45105c2fad2b3b4208f9745ce95b0a27998eaac8b49b4",
+      "driver_sha256": "fbe1775b1b0e788913b621e2d9f10b44f2da8adeaa6bf9b1a0081bd24498e722",
+      "populations": {
+        "armCall": {
+          "count": 1,
+          "cases_sha256": "685b190128f112de77619858a9e61989ed925db6e6df77750d633417b511b1d1"
+        },
+        "armHeritage": {
+          "count": 1,
+          "cases_sha256": "af1072da6df479f847fabaed77661bd12742297105856e971fe205dbd2a30e8a"
+        },
+        "armRead": {
+          "count": 1,
+          "cases_sha256": "f2c53b1aeea8f3ec22d972f92cebed675278213a58f238af292be63709c22181"
+        },
+        "controlCall": {
+          "count": 1,
+          "cases_sha256": "99fa7b4bba86634fa449231e052f20c9286f0768b7166b54bba7ba2a3f5c7669"
+        },
+        "controlHeritage": {
+          "count": 1,
+          "cases_sha256": "142987bc0c760fece6d3e3cc6bf6b648b6101875da2e5697336d1503a9fe07b0"
+        },
+        "controlRead": {
+          "count": 1,
+          "cases_sha256": "fbcf68cd865a7e71a1d8202e91fd45af5e9b17c95acd023abbc9fc8939c61aa2"
+        }
+      },
+      "complete": true,
+      "count": 6
+    }
+  ]
+}

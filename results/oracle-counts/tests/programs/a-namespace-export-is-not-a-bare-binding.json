@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-namespace-export-is-not-a-bare-binding",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-namespace-export-is-not-a-bare-binding/src/main.ts",
+      "signature": "8a43e841d3d26a4ea0a43f42ee7b780a0514101127c3500751d9ecf97bf5c1da",
+      "keys": {
+        "c": "93fed74add28d9c63dc4150a00fe6bcb",
+        "jvm": "0696ae0e8b7859d5e9a60edde80034ab",
+        "llvm": "836397bd531891adaaa230f73b3819f1"
+      },
+      "cases_sha256": "afe617a3d5f00b60a1e92c5ab61dc56c5215657d274b9f2563e40e2fe431fe07",
+      "driver_sha256": "a7506586b58320a962553e8f99fd5f4849e2556cb4d0b28ef9e4ede78493634f",
+      "populations": {
+        "bare": {
+          "count": 1,
+          "cases_sha256": "cadda6c9f8534675f3344a5a703841e476f6b958a2192817e2666ded56bc39c9"
+        },
+        "bareControl": {
+          "count": 1,
+          "cases_sha256": "ed0b2041e10668d88ed7a76d5281451bb27ccf44f00ba12d5cb1bca8f5b2be03"
+        },
+        "exportedValueControl": {
+          "count": 1,
+          "cases_sha256": "026b3d8fe4db4bbdec29a92cf43afd02a93fcc36b8defc9a1cb93bf08a05e092"
+        },
+        "lexicalAbsentControl": {
+          "count": 1,
+          "cases_sha256": "f1c06d245f5db08a6ba3a3d5bbde304d5e8be62506349a0b724859a0be33ff42"
+        },
+        "property": {
+          "count": 1,
+          "cases_sha256": "245043ddc75a3c9c0f68a792e3d51f7b29407a1f7d3054d777363cf0eab29f16"
+        },
+        "propertyControl": {
+          "count": 1,
+          "cases_sha256": "96efb467354e14f70f23f1f68073879e7871821631a7ce2ca8ef54ff19f73b2d"
+        }
+      },
+      "complete": true,
+      "count": 6
+    }
+  ]
+}

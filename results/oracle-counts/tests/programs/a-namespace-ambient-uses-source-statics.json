@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-namespace-ambient-uses-source-statics",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-namespace-ambient-uses-source-statics/src/main.ts",
+      "signature": "436490a927a8812d8c2d669c1d27ad8469f508fedb302686a3221f2e849ada12",
+      "keys": {
+        "c": "04ed8662837ab7db4fe46c3ffa755c05",
+        "jvm": "7a6361ed4052faeddb42b08b223970cc",
+        "llvm": "255f5428a7797483afae596b87e39eaf"
+      },
+      "cases_sha256": "b4a29930984e7fb7d79365334f88eb8dc16f49c7df35df21cf45b69bab45bde6",
+      "driver_sha256": "c754d2c7df40e98969ea65c725b9b303b93b52fed205e9d3610bcbd95321ae7e",
+      "populations": {
+        "accessorControl": {
+          "count": 1,
+          "cases_sha256": "f3e3f33b54f0fad294e7ac76d0caa2ae3ea3d527f686f8134f0387a4668b7840"
+        },
+        "caught": {
+          "count": 29,
+          "cases_sha256": "e9cc96d4e5a113c7e0d4205d51b73ce2d504d8ced0f86d116ef83d64f753e1a0"
+        },
+        "caughtControl": {
+          "count": 29,
+          "cases_sha256": "b33c744aa41a1d422cf120311d1109669510f13ede899f497685c24d8134d203"
+        },
+        "fieldControl": {
+          "count": 1,
+          "cases_sha256": "80a3984f3bd403f7a65790f22c82ca3d1eca61d01bc5e59fa8fc16da873ca697"
+        },
+        "methodControl": {
+          "count": 1,
+          "cases_sha256": "6c22ccb949d7ba273b4c352576858d6a3fe781b001c04db163290d31ff39dd8d"
+        },
+        "readAccessor": {
+          "count": 1,
+          "cases_sha256": "c1c4de64aaaa93e1934bc0f745a116afef6ed6ba337c824c1ab4a08128c941f6"
+        },
+        "readBracket": {
+          "count": 1,
+          "cases_sha256": "52b7b80cc8f72cc27a873cb7109ba5ea08feb320314aafc60ca728219fc30ab4"
+        },
+        "readField": {
+          "count": 1,
+          "cases_sha256": "28c0a65817a41ee025a07bc04e49fbe3e1a6859878fe992d429f19892f8d9530"
+        },
+        "readMethod": {
+          "count": 1,
+          "cases_sha256": "6e51dfbce9d022046b8624c2c651621b9dee472412d0b6dd24e96b0fa1fa6a51"
+        },
+        "writeBracket": {
+          "count": 1,
+          "cases_sha256": "15489e37b8256fdec370ff1d2ba9ad44465528dd63a4d58993d8f8e0ee101511"
+        },
+        "writeControl": {
+          "count": 1,
+          "cases_sha256": "e9cdf0feedfc559d063065f137e8227d61bc1c6b7e08273adc294884df374939"
+        },
+        "writeField": {
+          "count": 1,
+          "cases_sha256": "9c70390c7815cd43d162b740c8a632d2cd4e2f20d124d4f19a7bc56ca64bd045"
+        }
+      },
+      "complete": true,
+      "count": 68
+    }
+  ]
+}

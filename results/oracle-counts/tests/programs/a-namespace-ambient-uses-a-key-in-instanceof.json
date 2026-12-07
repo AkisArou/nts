@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-namespace-ambient-uses-a-key-in-instanceof",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-namespace-ambient-uses-a-key-in-instanceof/src/main.ts",
+      "signature": "25691d18eee25cd8413c1c824424714f6955bb74e56eb4a62b5e2f2e135624cf",
+      "keys": {
+        "c": "c31bb07d0673a9878c280da13151a74f",
+        "jvm": "3451158312f5f9785af2407123818dae",
+        "llvm": "1efb416aa71108f923648219490c6d96"
+      },
+      "cases_sha256": "4af2def9a413453e2673bc6668ab58935fbdd771bba2aaf78c8784f0fafa4477",
+      "driver_sha256": "c41ea123419cef866edd1b20d25fed317e1b1ffb52e9e9124df218c4b66e82ae",
+      "populations": {
+        "arm": {
+          "count": 1,
+          "cases_sha256": "ac696c8cad764551f17814611e70542543986a2c89fbf8a4936c280bfb366a97"
+        },
+        "control": {
+          "count": 1,
+          "cases_sha256": "e3bd7f5165ae9468f69165ac3fc561d12b77264691163baba3c2f31f2a32ec0d"
+        }
+      },
+      "complete": true,
+      "count": 2
+    }
+  ]
+}

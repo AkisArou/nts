@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-namespace-ambient-uses-a-named-default-class",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-namespace-ambient-uses-a-named-default-class/src/main.ts",
+      "signature": "3f99519e0ff36f8752c68fb72727ef57c6f4d8124530598e70df7df932858c7c",
+      "keys": {
+        "c": "07596b3105748228f1426e6f518c6384",
+        "jvm": "1e214fcf3d3d3c422d583b6536b0d7d0",
+        "llvm": "213ce7bb19d947b8a09696f37be39a1a"
+      },
+      "cases_sha256": "4af2def9a413453e2673bc6668ab58935fbdd771bba2aaf78c8784f0fafa4477",
+      "driver_sha256": "d55ea2b5acfa8be9ae040f0461d09dc33b4fcf43e7830709938f647f4ceaf5d0",
+      "populations": {
+        "arm": {
+          "count": 1,
+          "cases_sha256": "ac696c8cad764551f17814611e70542543986a2c89fbf8a4936c280bfb366a97"
+        },
+        "control": {
+          "count": 1,
+          "cases_sha256": "e3bd7f5165ae9468f69165ac3fc561d12b77264691163baba3c2f31f2a32ec0d"
+        }
+      },
+      "complete": true,
+      "count": 2
+    }
+  ]
+}

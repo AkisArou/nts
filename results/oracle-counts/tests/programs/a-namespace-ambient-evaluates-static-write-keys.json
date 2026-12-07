@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-namespace-ambient-evaluates-static-write-keys",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-namespace-ambient-evaluates-static-write-keys/src/main.ts",
+      "signature": "d364cb77bb4e7753d8d6a14207f0aa8b2be8f7dde1f99b01bb5107afb87e2dc6",
+      "keys": {
+        "c": "8dacb4cb686010f6349b06351f79cb4c",
+        "jvm": "7587ba5189756a0e671339fa688673b5",
+        "llvm": "26a3628cb1341560dc169c8f239a150b"
+      },
+      "cases_sha256": "f0759f8487a9ec8114b7262a66f0a7be765af5e3fc620811ad5bfbf1327a61a8",
+      "driver_sha256": "407beea9eb7ec5d8a89ca1c3b964e9f79ece98a612c9e826dfd56b7552cd067b",
+      "populations": {
+        "computed": {
+          "count": 1,
+          "cases_sha256": "7a2ba94caf67744d219cf6cd9f99c971eafa45bba359203ea0bb3a026df1d833"
+        },
+        "computedControl": {
+          "count": 1,
+          "cases_sha256": "37c10c004ac7e93d870213723794a04e9676a5cc4c03ba4e7d9b09ac271602f3"
+        },
+        "keyOnly": {
+          "count": 1,
+          "cases_sha256": "983d277bad7c2162c90dbd4406df946020ea5addef0e06282f7e74576bd838e4"
+        },
+        "keyOnlyControl": {
+          "count": 1,
+          "cases_sha256": "cf9326e088dddf5ed95013b2a1d7827f46c9eb7d1688d26879bb4dc6983a0931"
+        }
+      },
+      "complete": true,
+      "count": 4
+    }
+  ]
+}

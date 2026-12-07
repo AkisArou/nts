@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-static-field-uses-the-class-held-by-an-annotated-binding",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-static-field-uses-the-class-held-by-an-annotated-binding/src/main.ts",
+      "signature": "d5b7c667400cc19e6498970626cfb3d6123ab601b80a8281cad205d865ae8d77",
+      "keys": {
+        "c": "57c4aaff02c2a147e0af15e8f1aa0d82",
+        "jvm": "ba7cb2275361334c41adea4cda8601d7",
+        "llvm": "349e28521078789d59c9a01d2e74564e"
+      },
+      "cases_sha256": "1f81742ef9f6c9b2092dc9843e583852c6ea02d15eb7569e6473fb05a64fc0c6",
+      "driver_sha256": "ab2dbef33d2f7a31b638aead14f3b4d9febedb8f67a2b1c1b7d9287364d7c769",
+      "populations": {
+        "control": {
+          "count": 1,
+          "cases_sha256": "e3bd7f5165ae9468f69165ac3fc561d12b77264691163baba3c2f31f2a32ec0d"
+        },
+        "matchingAnnotation": {
+          "count": 1,
+          "cases_sha256": "e71db7358da78ff4a0e3da506d670eee71b40867ee7e21c725b8c2b8be1edebc"
+        },
+        "narrowerField": {
+          "count": 1,
+          "cases_sha256": "c1473230864e00b1d86ac2c224aa03810de9c4034911c76c78ae1b62888ba32b"
+        },
+        "subject": {
+          "count": 1,
+          "cases_sha256": "24a5624718f566fe2da13ff4ab304ef61db3027db9f38aa3e5fb8b4cc5981457"
+        },
+        "writeThroughAnnotation": {
+          "count": 1,
+          "cases_sha256": "25f0ea7b17198a9befe396a02948fc164801959859fd57a9fa01e096246a9b88"
+        }
+      },
+      "complete": true,
+      "count": 5
+    }
+  ]
+}

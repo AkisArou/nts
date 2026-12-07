@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-symbol-keyed-tag-selects-its-symbol-method",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-symbol-keyed-tag-selects-its-symbol-method/src/main.ts",
+      "signature": "98ee31410016874884200e117ac1e1243b57778a796a9fe5c4f760d682dbe3b2",
+      "keys": {
+        "c": "b8b0f05955826a69792e0529862de750",
+        "jvm": "b6596c82345ed40cda8aa1e87918a7e7",
+        "llvm": "90c7e3f2c597c9cc4848fa47c41a3ca6"
+      },
+      "cases_sha256": "80a54b11e9a6670b0e1e00af0a7e7814eae382630bb7f72f2ced4ff9c2059e89",
+      "driver_sha256": "b872534b785cd91d9c704c32b26775f72998e9aba0b7d16ddac41add7c930feb",
+      "populations": {
+        "control": {
+          "count": 1,
+          "cases_sha256": "e3bd7f5165ae9468f69165ac3fc561d12b77264691163baba3c2f31f2a32ec0d"
+        },
+        "plainTag": {
+          "count": 1,
+          "cases_sha256": "e79f1f11db30fb243588f7234516a4fde996f6723916f7c1e064d8a245b2aab5"
+        },
+        "publicControl": {
+          "count": 1,
+          "cases_sha256": "a467f87f5ad285525682bb677e07de86876558d1ff02cabac39ec521c939cdf7"
+        },
+        "subject": {
+          "count": 1,
+          "cases_sha256": "24a5624718f566fe2da13ff4ab304ef61db3027db9f38aa3e5fb8b4cc5981457"
+        },
+        "subjectCall": {
+          "count": 1,
+          "cases_sha256": "f5099d7169faa6a356dbc518381abd7df5a5b2ed61a96750946be9de5daaf737"
+        }
+      },
+      "complete": true,
+      "count": 5
+    }
+  ]
+}

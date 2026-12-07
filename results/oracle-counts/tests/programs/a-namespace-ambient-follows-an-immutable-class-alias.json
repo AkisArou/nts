@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-namespace-ambient-follows-an-immutable-class-alias",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-namespace-ambient-follows-an-immutable-class-alias/src/main.ts",
+      "signature": "23754aaaaf43000c7aba036fc00cda8d2950b8e7120648ceb55b6b538380ec1f",
+      "keys": {
+        "c": "8518efb13f9e223f9dc47e9ff0d63cb2",
+        "jvm": "9c19cc61dbff16c9c876104c0097443d",
+        "llvm": "37b0ee181c9ab1b13d9a583baec3f883"
+      },
+      "cases_sha256": "b430c5fd61cd342c0156edfb56ed83110c39b71cf3da49913034c5a2c8426cca",
+      "driver_sha256": "296e896a240dc150cff7eaa80ef171bfbc8d3eaec8c11bb19488673e4907b471",
+      "populations": {
+        "fieldControl": {
+          "count": 1,
+          "cases_sha256": "80a3984f3bd403f7a65790f22c82ca3d1eca61d01bc5e59fa8fc16da873ca697"
+        },
+        "methodControl": {
+          "count": 1,
+          "cases_sha256": "6c22ccb949d7ba273b4c352576858d6a3fe781b001c04db163290d31ff39dd8d"
+        },
+        "readField": {
+          "count": 1,
+          "cases_sha256": "28c0a65817a41ee025a07bc04e49fbe3e1a6859878fe992d429f19892f8d9530"
+        },
+        "readMethod": {
+          "count": 1,
+          "cases_sha256": "6e51dfbce9d022046b8624c2c651621b9dee472412d0b6dd24e96b0fa1fa6a51"
+        }
+      },
+      "complete": true,
+      "count": 4
+    }
+  ]
+}

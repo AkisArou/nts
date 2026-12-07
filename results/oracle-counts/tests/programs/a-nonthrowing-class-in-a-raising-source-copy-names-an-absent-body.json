@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-nonthrowing-class-in-a-raising-source-copy-names-an-absent-body",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-nonthrowing-class-in-a-raising-source-copy-names-an-absent-body/src/main.ts",
+      "signature": "6e4088214594c17e5ab67c5028d813c3f2db10eeb6441d99876a569761677f5a",
+      "keys": {
+        "c": "78243cf511aa4bb9d8b5218db678db86",
+        "jvm": "2b29db8fbf847b7a699ffaae5d87f999",
+        "llvm": "0ba6cec984d56b7e3e7711abff5bfaa1"
+      },
+      "cases_sha256": "c9435f84044b9e4345e1e1b343c5e108fdef446961e9fffdee3eea52a72142c3",
+      "driver_sha256": "0d712bb26306f2c9438c91c664dea99893b055a1199b007c8c8e73b93a34816f",
+      "populations": {
+        "control": {
+          "count": 29,
+          "cases_sha256": "6393f453fde83f0eb54ff20426d78ecf53819ace3a51bd2c8dc3dc79297a7dfb"
+        },
+        "missing": {
+          "count": 29,
+          "cases_sha256": "8903389bd7780320e1dd1c20857840be0ab85e7d8ec2cce96e6f6430925eefdb"
+        }
+      },
+      "complete": true,
+      "count": 58
+    }
+  ]
+}

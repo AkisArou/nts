@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/an-inherited-static-field-can-be-read-by-unary-minus",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/an-inherited-static-field-can-be-read-by-unary-minus/src/main.ts",
+      "signature": "d2181abb9278eb9a30d376b95e33e36081ad044f4656c4b9d1448334983ff4d8",
+      "keys": {
+        "c": "47a21c3c2a1250a999ee3a25fb8a3e09",
+        "jvm": "3fea5f51b63e8430afcf8644fd413ec4",
+        "llvm": "fa4422b958168de10ed7cf41f48538d7"
+      },
+      "cases_sha256": "ee4e086b48b53b0a957a935e553fc97b3810773b0640163d7883b4d806108b51",
+      "driver_sha256": "f95babfb634eb84074d7b11c652c3bdac89ba444dde4a4b074dd833a6ec3b74a",
+      "populations": {
+        "dotControl": {
+          "count": 1,
+          "cases_sha256": "c0dc7f3dd23df8e4198e7b662b53afffe9222e5cf5d13cf2a15c21cb7a2fae84"
+        },
+        "plainControl": {
+          "count": 1,
+          "cases_sha256": "f7b979b7124695498443cd06b1e28b27283a84f8c9f4013b6de03d66281c06b6"
+        },
+        "subject": {
+          "count": 1,
+          "cases_sha256": "24a5624718f566fe2da13ff4ab304ef61db3027db9f38aa3e5fb8b4cc5981457"
+        }
+      },
+      "complete": true,
+      "count": 3
+    }
+  ]
+}

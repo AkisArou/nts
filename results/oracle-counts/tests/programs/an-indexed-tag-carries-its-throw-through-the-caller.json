@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/an-indexed-tag-carries-its-throw-through-the-caller",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/an-indexed-tag-carries-its-throw-through-the-caller/src/main.ts",
+      "signature": "a4a05f8d2fc7baace28d4228ef11d92c0944be2bb636a841d4e6299b98263508",
+      "keys": {
+        "c": "a40c927b82a2c84b46198126f9b906c9",
+        "jvm": "32b7eb56bd3b58e9fe885d6f03b59eee",
+        "llvm": "b40df1137bdaf48cf05bfc5c13ac3ca4"
+      },
+      "cases_sha256": "ffdd1181af8871ce8c0f1b7a72e1e4052c8cf2908cd40721dc9f20548440e18e",
+      "driver_sha256": "afb04023d45fcc61a7037d663128ff9c5c03111793b976ec1e092d8baf134a9a",
+      "populations": {
+        "control": {
+          "count": 29,
+          "cases_sha256": "6393f453fde83f0eb54ff20426d78ecf53819ace3a51bd2c8dc3dc79297a7dfb"
+        },
+        "subject": {
+          "count": 29,
+          "cases_sha256": "15bd2c9560f1489e4a33be43ed4984552af21fe2e35727f6f86627698b37df93"
+        },
+        "subjectCall": {
+          "count": 29,
+          "cases_sha256": "ee596efffd588bb3ba060e88d94d55533992689c4a87796e8aa7bca01572a3cd"
+        }
+      },
+      "complete": true,
+      "count": 87
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-namespace-ambient-resolves-nested-namespace-heritage",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-namespace-ambient-resolves-nested-namespace-heritage/src/main.ts",
+      "signature": "28c790614883c1c872d480c6264f3fc328968f3945ab5fb35d84b9b0546506c9",
+      "keys": {
+        "c": "7977e2baf299771ec13a412ee6d2e82b",
+        "jvm": "e514c029e576c900e80e2a91d158dbc3",
+        "llvm": "1b420c078b8744320a463efe7d9788bc"
+      },
+      "cases_sha256": "6954f47090231c1658f6795ff3b39434f795a6732fee05b2476fc3734e973ee7",
+      "driver_sha256": "15ee58c2276a56bf626e06a18d7faedeb74aa1c684d8edfa92f9be23235be18a",
+      "populations": {
+        "bracket": {
+          "count": 1,
+          "cases_sha256": "9121e4c4fabd861856aa3fdb4bb48efee8d3d7cea8773f003b7f5b56ef82e597"
+        },
+        "direct": {
+          "count": 1,
+          "cases_sha256": "a821521f4a53b1a183457bfb12429e41c9f5f689b0d67958ddf0fb3ee687ae78"
+        }
+      },
+      "complete": true,
+      "count": 2
+    }
+  ]
+}

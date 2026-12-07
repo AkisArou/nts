@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-namespace-ambient-evaluates-ordinary-bracket-keys",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-namespace-ambient-evaluates-ordinary-bracket-keys/src/main.ts",
+      "signature": "4e487e826b96608fabbbb5542a2d35260881437811626133ee96e73a1190153c",
+      "keys": {
+        "c": "dd5f6def7ee261f54a0d6fe0b4471d30",
+        "jvm": "ef773b6b5ba4a936675568044f7419a0",
+        "llvm": "67224e0bd57cc7d0b3decad6a8a346e2"
+      },
+      "cases_sha256": "5ab0bcba9029305d52ea6e1577e53a36a070aeaed63ab8911f5d1a4f0a1f9e1a",
+      "driver_sha256": "b75fef8658ee2f3d37ad17223f910a51af84327c8b25087103ab130357251050",
+      "populations": {
+        "assignment": {
+          "count": 1,
+          "cases_sha256": "7da0c638fc4ffeed97c51c36b5825461484e236c463d158f656309e144655960"
+        },
+        "binding": {
+          "count": 1,
+          "cases_sha256": "343831e6422072f94a54742f2b1ae1f2d471c7adcf8496ca6851075143c607f2"
+        },
+        "bufferOptionEffects": {
+          "count": 1,
+          "cases_sha256": "ebf05399c3c7eb0466ec9d9354d0015b4f958b968b72f5803af1e279faadcc8b"
+        },
+        "call": {
+          "count": 1,
+          "cases_sha256": "a95f193e70414340e76c0977ad5a6c715a12a1001891b25cb90c7441e792a3e2"
+        },
+        "enumeration": {
+          "count": 1,
+          "cases_sha256": "0165ecfbc7ea409c10971f4c69f2272b5b56b20cd5935062a86e55faceab4488"
+        },
+        "errorOptionEffects": {
+          "count": 1,
+          "cases_sha256": "9b42bc801aaba45155ab102289842d407378e532da5a136aeec1d622289bd38f"
+        },
+        "literal": {
+          "count": 1,
+          "cases_sha256": "fa4cbfa3686118992e3277eebf55a8b2ececb8bb2e5fb0bdbae3f5b6bda2da63"
+        },
+        "literalAliasControl": {
+          "count": 1,
+          "cases_sha256": "67548c494dd129ce0eb52e4ad3920a50fe45d48effee9a0b06962bb21dabc644"
+        },
+        "membership": {
+          "count": 1,
+          "cases_sha256": "6ecb186fc30e503d052bb4b132c88319ed882cb429e6772e796ebd68e770b669"
+        },
+        "optional": {
+          "count": 2,
+          "cases_sha256": "3737624c177278bc99db8e561d47799b2df232c95eb9fd30c627b91a7597c7af"
+        },
+        "own": {
+          "count": 1,
+          "cases_sha256": "1cd4dac269a3751ab3d2951f32fdd1d0d681025fe3413033cbf20c473da17ccf"
+        },
+        "read": {
+          "count": 1,
+          "cases_sha256": "887de9ab9cdf2f56b1250901fec2445cca2dc77179d8b8523a63c8a0074d689a"
+        },
+        "reflected": {
+          "count": 1,
+          "cases_sha256": "29888311ceaa363a7a38726a8ad3013524ac130d296dac06afa53735f78f4aa5"
+        },
+        "singletonParameter": {
+          "count": 1,
+          "cases_sha256": "79840a633788096e0d2819d69a4bcb9ff81b7a180a82563788ae20be6f7747fb"
+        },
+        "staticSelection": {
+          "count": 1,
+          "cases_sha256": "87b765db6f249a0d1b0a33abb347b7b87373e788975e86292cb18c1d03f89f42"
+        },
+        "superGetterEffects": {
+          "count": 1,
+          "cases_sha256": "81d6c8f25fcecbc0ff4899004d9efe7c6c468ef1073fde85d142800120a75eaa"
+        },
+        "superMethodEffects": {
+          "count": 1,
+          "cases_sha256": "4c59f5bd457d84731ae9d902d2b996817e6950f0c4e4a26e8af799b4eb61dce8"
+        },
+        "superSetterEffects": {
+          "count": 1,
+          "cases_sha256": "cd5eb853f8a5f256ecb75bcc35432a67f63eb56072427d1a04b9bee229bc15b2"
+        },
+        "write": {
+          "count": 1,
+          "cases_sha256": "64580954fd5b1c136bb2da9c0504ff05752277e8dc85471a2d1246851e1eed78"
+        }
+      },
+      "complete": true,
+      "count": 20
+    }
+  ]
+}

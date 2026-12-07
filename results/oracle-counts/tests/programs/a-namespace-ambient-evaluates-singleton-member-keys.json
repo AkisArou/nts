@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-namespace-ambient-evaluates-singleton-member-keys",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-namespace-ambient-evaluates-singleton-member-keys/src/main.ts",
+      "signature": "f0fa5bf70fdc609c2887a79f735a48fc54755e1d747c48e7f83a8eeb89e3c5c9",
+      "keys": {
+        "c": "f884ab1a3fc0308a0e2711fb6b1a0f93",
+        "jvm": "a51878b09c796da5e02df1d429c364c8",
+        "llvm": "c6a4324e0d5afab31d183cbf39f76d67"
+      },
+      "cases_sha256": "4148c0989a6c459994752960176fefad7e65eec91076e4c8fdc6f2997c505f84",
+      "driver_sha256": "4a05a8c841ac6aad89096c5b5279572073d0fc04ac93f862b9dc7f29b4e49648",
+      "populations": {
+        "arm": {
+          "count": 1,
+          "cases_sha256": "ac696c8cad764551f17814611e70542543986a2c89fbf8a4936c280bfb366a97"
+        },
+        "control": {
+          "count": 1,
+          "cases_sha256": "e3bd7f5165ae9468f69165ac3fc561d12b77264691163baba3c2f31f2a32ec0d"
+        },
+        "effect": {
+          "count": 1,
+          "cases_sha256": "a2f0298b31b4802174c73d88fad13298dd3b5a6f6bf04bd0d7b4315621a4009f"
+        },
+        "effectControl": {
+          "count": 1,
+          "cases_sha256": "c22eed5b16c70d03b87d6047231a15bdd2c4d0a304b74ea91affec5c4f642336"
+        },
+        "readAndWrite": {
+          "count": 1,
+          "cases_sha256": "a03a26cae8c888e4fe09ccdab9f50d42ed6bc7b74a5993732428ced41dc9b8ec"
+        },
+        "readAndWriteControl": {
+          "count": 1,
+          "cases_sha256": "837338c554dcb29f89db2ccc8df408810fb08f64ec8639ecfcea8eea915bf30d"
+        }
+      },
+      "complete": true,
+      "count": 6
+    }
+  ]
+}

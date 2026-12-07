@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-wrapped-ambient-method-carries-its-throw",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-wrapped-ambient-method-carries-its-throw/src/main.ts",
+      "signature": "5a7ed994cf3300573598a65fb9716cf782143cbed944bf6e4cf1c1f09f975965",
+      "keys": {
+        "c": "e5339e3607c12afafc8f5e916f353655",
+        "jvm": "e30808b36d2860c720a8fa94f359b2d4",
+        "llvm": "0ca1ccbd0ab2e79daf61674aba72299e"
+      },
+      "cases_sha256": "ca9bcc33ec4e0969f455a24e9baab2c259aca2ecd691fad2461b7ffc58b9f8fd",
+      "driver_sha256": "686ce3542d7a8a01d7d1d7c620cda2e9e4de36d9e6a4e3f0e60fe8e0ed2556ab",
+      "populations": {
+        "angleAssertionArm": {
+          "count": 29,
+          "cases_sha256": "ccc0ae11606698425a9db5164eaa973248cf2e59e859b0ccd73f86f8ba561043"
+        },
+        "asAssertionArm": {
+          "count": 29,
+          "cases_sha256": "2189f20c731b1c5d7fb674ade0345ef484c0625aa53dc75f27ba46aaf29c7cd0"
+        },
+        "callArm": {
+          "count": 29,
+          "cases_sha256": "fa468e0e095fb05e79f33c27a827944cbae73f59d8f7a10c086791fed9e160d0"
+        },
+        "dotArm": {
+          "count": 29,
+          "cases_sha256": "7c61e62a4556eefb7b1d24561a95eef3192bd4420a82eec72eb85517d08b5961"
+        },
+        "nonNullArm": {
+          "count": 29,
+          "cases_sha256": "a2817c8bfedb6c7d805910ffba64b84ac16d2f9f39df65274f5d64983220af98"
+        },
+        "parenthesesArm": {
+          "count": 29,
+          "cases_sha256": "8e2226d3bd05aa3ab2304ba0a0205571641ac4bbe24892ec2750df0c85e6516d"
+        },
+        "satisfiesArm": {
+          "count": 29,
+          "cases_sha256": "0e2b9fae861904bca5cfd5c5178e40e49d262978230eb0c94a7323edaf46b3cb"
+        }
+      },
+      "complete": true,
+      "count": 203
+    }
+  ]
+}

@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "check": {
+    "version": 4,
+    "incomplete": [],
+    "status": "disagrees",
+    "counts": {
+      "programs": 1,
+      "functions": 0,
+      "expected": 1,
+      "compared": 1,
+      "unavailable": 0,
+      "runtime_declined": 0,
+      "timeouts": 0,
+      "approximated": 0,
+      "disagreements": 3,
+      "aborts": 1
+    },
+    "oracle": {
+      "expected": 1,
+      "received": 1,
+      "complete": true
+    },
+    "refusals": [],
+    "disagreements": [
+      {
+        "compiled": "output 0: (no line)",
+        "node": "output 0: false"
+      },
+      {
+        "compiled": "output 1: (no line)",
+        "node": "output 1: true"
+      },
+      {
+        "compiled": "output 2: (no line)",
+        "node": "output 2: true"
+      }
+    ],
+    "aborts": [
+      "nts: refused at run time: the field `@@iterator` read through structural cast `{ [\"@@iterator\"]?: unknown }` at nts-workspace:///src/main.ts:10:27 on an object whose layout supplies no accessor for it"
+    ],
+    "error": null
+  },
+  "run": "check",
+  "category": "wrong-answer",
+  "nts": "nts: refused at run time: the field `@@iterator` read through structural cast `{ [\"@@iterator\"]?: unknown }` at nts-workspace:///src/main.ts:10:27 on an object whose layout supplies no accessor for it",
+  "node": null,
+  "measured_with": "1c93ddfa2563a5a8",
+  "source": "measured"
+}

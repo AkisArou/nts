@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-namespace-ambient-follows-emission",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-namespace-ambient-follows-emission/src/main.ts",
+      "signature": "93734fd7614da68435e3bdefdf6c9bcb7e9c25d27b9c29d704b6a02c3b3f8f66",
+      "keys": {
+        "c": "0e98de3e03f2be5c0e990b18720fff51",
+        "jvm": "8dfd2b61b5aeb4f0817d7ddf48df6dd2",
+        "llvm": "e1b257ae2f8b763cad2fd33bf0331c75"
+      },
+      "cases_sha256": "7a4b75602985a80ec0f05b00e65d7802aea866adb9a7a487e47de6abce44d12d",
+      "driver_sha256": "195096c5f665c2c5a42d68aa6cbfbf3cc2ba093d7448670c284fbd693b6b25b5",
+      "populations": {
+        "booleanControl": {
+          "count": 2,
+          "cases_sha256": "659c86c6bade3bc6a1dd14242695a3967acfebbf8b5589a12b0c94d84f8474c5"
+        },
+        "enclosingChoice": {
+          "count": 1,
+          "cases_sha256": "5fe3ab6da048e83eba31f292db766e5aed68f1c4967b7d6a11d045f92f9e714d"
+        },
+        "enumControl": {
+          "count": 1,
+          "cases_sha256": "c2f1104d2749f5cf2e42474dc213bf18c8bc70ec57c4c10b7c8185f7d8906658"
+        },
+        "numberControl": {
+          "count": 29,
+          "cases_sha256": "8bf88a208ba3cb03b821f98df08eee9792aec8cc8f298b3f442384262a5bdb01"
+        },
+        "shadowedBracket": {
+          "count": 1,
+          "cases_sha256": "2e9e4d1496f842f56dd1681cfb08c94ce5bf8e1e780d0d70632c6fddd53d685b"
+        },
+        "shadowedDot": {
+          "count": 1,
+          "cases_sha256": "73498489cad1ed8df302b47145e566d788890e2fa91fdde2b95ad5d1d1b1aa44"
+        },
+        "tagControl": {
+          "count": 1,
+          "cases_sha256": "face69512b0b59e13c86e6aaba1bdc5922442fd01bd9105abb4cfce709114749"
+        },
+        "throughAmbientBoolean": {
+          "count": 2,
+          "cases_sha256": "b3927a8ad1d0ceb083726b692435f853ecd0f83859d76d6fdefebc986f55b42d"
+        },
+        "throughAmbientNumber": {
+          "count": 29,
+          "cases_sha256": "4a514a638e95d7fb07ae2397527e040ef38636b402ce52ef57a8387cbf8a94a0"
+        },
+        "throughAmbientTag": {
+          "count": 1,
+          "cases_sha256": "aead3703050da21415b809423aedc6c60c89e10bb64ac116a3c123989dfe281c"
+        },
+        "unshadowedBracket": {
+          "count": 1,
+          "cases_sha256": "f1c801b816e454f1f23d621effb7d2b49a6ab593d8f528f57bc63811c3ecd65c"
+        },
+        "unshadowedDot": {
+          "count": 1,
+          "cases_sha256": "f0d803aa6fecfff25eff3136ab4ddb719c4e151696a2a934750481b36c6b0058"
+        }
+      },
+      "complete": true,
+      "count": 70
+    }
+  ]
+}

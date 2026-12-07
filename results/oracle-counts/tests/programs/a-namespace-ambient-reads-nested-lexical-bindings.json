@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-namespace-ambient-reads-nested-lexical-bindings",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-namespace-ambient-reads-nested-lexical-bindings/src/main.ts",
+      "signature": "4f7799bfbe769ff4ef77de573b3fc0e65af91b590ec4eafaf2580b7d87580720",
+      "keys": {
+        "c": "0a1df1b360d0723ed3299c4a296c2525",
+        "jvm": "0163e47f326c312249ade7c60ef11980",
+        "llvm": "dbd5fa2cea8a5a7cc98d63f0700fb1ec"
+      },
+      "cases_sha256": "aa2445a1bb45e4e6abea79057b7368d293772747198af21a07af15caf20449b8",
+      "driver_sha256": "4a27594afdf5a9db0d3673ab849e145fcab78bc26ded501efab4156443f2a0ce",
+      "populations": {
+        "middleAmbient": {
+          "count": 29,
+          "cases_sha256": "b753041636664d164689eff644e968211899fc7cb8290cc1a8db98159131668c"
+        },
+        "middleLexical": {
+          "count": 29,
+          "cases_sha256": "2b5f206cf7b6ad7fb5b6b8a0d4b2da79e8b7f2682e17c2f36ce9f967872d84ad"
+        },
+        "outerAmbient": {
+          "count": 1,
+          "cases_sha256": "46179a6052a783bda73a316d034dfd90b1abbd22b2ebaac178a03d9cad84039d"
+        },
+        "outerLexical": {
+          "count": 1,
+          "cases_sha256": "7d1f305fb6a1612da57ff84fe1c148771211410fa24d7ec77ece207d26d32ebc"
+        }
+      },
+      "complete": true,
+      "count": 60
+    }
+  ]
+}

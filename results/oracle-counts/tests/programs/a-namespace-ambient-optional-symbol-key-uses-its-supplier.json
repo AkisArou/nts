@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-namespace-ambient-optional-symbol-key-uses-its-supplier",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-namespace-ambient-optional-symbol-key-uses-its-supplier/src/main.ts",
+      "signature": "919f588baa0d2ae8d64581dc3868d9cad681996ecf4c1cffa3d700c10dfef1d2",
+      "keys": {
+        "c": "0eace391ca5f5821925e4a10ea10a448",
+        "jvm": "e82b36624220a808c45466e4e78fcc8b",
+        "llvm": "347dc43eb7e7bd4a3fc89a2372294427"
+      },
+      "cases_sha256": "96bea09d5af3dc10e47be29bae81259c6da2ba29f6782699fbf72e3944be17d4",
+      "driver_sha256": "d16b726a89b0ba23a1dc23c9f91bf66199378c7f1d50232934e29c13e5e37cd9",
+      "populations": {
+        "lexicalCall": {
+          "count": 2,
+          "cases_sha256": "bff90654b23dee953a8d3463a8834f245fdec980414b5ff2a2d7867693e245eb"
+        },
+        "lexicalRead": {
+          "count": 2,
+          "cases_sha256": "672bfb5ce73bf7934ae3970cfc4b8b18a4e7f455ffacaa2c0b4a2f636628c757"
+        },
+        "optionalCall": {
+          "count": 2,
+          "cases_sha256": "fae46ca123b28141080bcd4cf83ae19fffb855cdeb76d13c626604c5d38ecf0b"
+        },
+        "optionalRead": {
+          "count": 2,
+          "cases_sha256": "b02ce1febd5a876c9c376caa025aaf5f7e779e6cdafbc2147f02c2333b890a9c"
+        }
+      },
+      "complete": true,
+      "count": 8
+    }
+  ]
+}

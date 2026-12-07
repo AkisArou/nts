@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-namespace-ambient-record-tag-is-a-call",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-namespace-ambient-record-tag-is-a-call/src/main.ts",
+      "signature": "5279e0396e9922a8a14a4cbb215536b548c060bbebc97e7036135d1e5081f3c7",
+      "keys": {
+        "c": "fca09f0086d1843892d40077625f20f8",
+        "jvm": "b38aa5ef94224c24103f1148451a2457",
+        "llvm": "abbe49833aedaac07c051b79822c3718"
+      },
+      "cases_sha256": "43aa832af08087ace4ab0137761290b276a5db5aad250944fb8e1e1f23766e19",
+      "driver_sha256": "ad235d3fc6795465603cd43d2073e244680b7bed4ed72af19d82641761aba920",
+      "populations": {
+        "callControlComputed": {
+          "count": 1,
+          "cases_sha256": "4f9d0cfca2a2c764cefd89b630f822409a336b07532df0b107c8d5735a2b8107"
+        },
+        "callControlDot": {
+          "count": 1,
+          "cases_sha256": "b35a6174c93f424e178f761eecf1cc3c0392033b05acc6357dc0091b86ad6040"
+        },
+        "callControlLiteral": {
+          "count": 1,
+          "cases_sha256": "4cbd381c833517d3b4e33870f40db16810e6413d8045a6cfdbef4cdd5fd36ba2"
+        },
+        "callSubjectComputed": {
+          "count": 1,
+          "cases_sha256": "ca510c1687cfbbadecaf6918d01d7e58b9a9818cce9bffdeed85570ec0b4ec59"
+        },
+        "callSubjectDot": {
+          "count": 1,
+          "cases_sha256": "6e5fed1aef6715cbb72852c7e5993d34bceaa87776018b938ac9cd90a8c7fb71"
+        },
+        "callSubjectLiteral": {
+          "count": 1,
+          "cases_sha256": "1e04b7ea6fe4351289a8d5d0a246d6d3b0d4a36d460e44ed6021c456f8a0643c"
+        },
+        "controlComputed": {
+          "count": 1,
+          "cases_sha256": "51a2d2a56115344c0de6f5f57c692dc372ea48f1d2a1dbb589b56c0d842ba105"
+        },
+        "controlDot": {
+          "count": 1,
+          "cases_sha256": "a148586b11cfd5c4cc7d06b38f579c76fc2be69b28a6581086a2a194f5d1b350"
+        },
+        "controlLiteral": {
+          "count": 1,
+          "cases_sha256": "924988ed9334ddd801410f11b6f2493b3b15798b4afe413420f9ee6d0edd3a4b"
+        },
+        "subjectComputed": {
+          "count": 1,
+          "cases_sha256": "99388458a927ce463e9e099087829a1ebea43a5670c8b994dfb56ba6ff23c238"
+        },
+        "subjectDot": {
+          "count": 1,
+          "cases_sha256": "7162c9ba174015933c243677b20a6b59cc96e8dc8c6b7b0db05083efc0f254ef"
+        },
+        "subjectLiteral": {
+          "count": 1,
+          "cases_sha256": "c4a54a71e784b862257fd94d7909ef9daa098c08272f7e4b3810bdd51714db5e"
+        }
+      },
+      "complete": true,
+      "count": 12
+    }
+  ]
+}

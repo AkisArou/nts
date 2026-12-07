@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/an-erased-static-field-without-a-constructor-write-is-inherited",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/an-erased-static-field-without-a-constructor-write-is-inherited/src/main.ts",
+      "signature": "942cae6d284b325ecc8c12c439e0a0ef40a809263283b7d305d67b745e8d0ad0",
+      "keys": {
+        "c": "e362242d5c7659ff99838f7fe8cad95f",
+        "jvm": "b342f39debce3f649d2d8b4838bda742",
+        "llvm": "7b0652f3222c3d451deabfb749567c00"
+      },
+      "cases_sha256": "e8cfdd72344848b72ff53c4f7f4b62d7d2c65c80f95e7a985e24ce8a18e60be6",
+      "driver_sha256": "fd53c8bf25b6cb6a15487891e2c87867a30203e3885cf55277fd949f7e1de637",
+      "populations": {
+        "control": {
+          "count": 1,
+          "cases_sha256": "e3bd7f5165ae9468f69165ac3fc561d12b77264691163baba3c2f31f2a32ec0d"
+        },
+        "subject": {
+          "count": 1,
+          "cases_sha256": "24a5624718f566fe2da13ff4ab304ef61db3027db9f38aa3e5fb8b4cc5981457"
+        }
+      },
+      "complete": true,
+      "count": 2
+    }
+  ]
+}

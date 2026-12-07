@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-namespace-ambient-evaluates-heritage-constructor",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-namespace-ambient-evaluates-heritage-constructor/src/main.ts",
+      "signature": "3e34e85fcaa5a6f5717646e9c534ceaaf5737a9ac14bddf2236233a74a4b4af4",
+      "keys": {
+        "c": "6a588318b5096a4d3ba947f5606a9098",
+        "jvm": "81ee12af6434c0da2e889b960106c7c0",
+        "llvm": "1fad23097fcf85eb444abf85b9c51ca2"
+      },
+      "cases_sha256": "519aeb06c2655d5327870ad009402977a5f62709bc1c3e3574dca2848bccc081",
+      "driver_sha256": "112c30ab655d036b3877a535f1afe6b91b63b49408d25c16a4dd60e7034757cf",
+      "populations": {
+        "control": {
+          "count": 1,
+          "cases_sha256": "e3bd7f5165ae9468f69165ac3fc561d12b77264691163baba3c2f31f2a32ec0d"
+        },
+        "indexed": {
+          "count": 1,
+          "cases_sha256": "97adf63b13e69dcd2852adcde5c6b30ccc2131817a923aa25657ffda8be97ccc"
+        },
+        "wrappers": {
+          "count": 1,
+          "cases_sha256": "35430297e2a4f893df17d26b327722f7cadc63dbc91944d1e7b91f6fa0ccc96a"
+        }
+      },
+      "complete": true,
+      "count": 3
+    }
+  ]
+}

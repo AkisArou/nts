@@ -1,0 +1,102 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-namespace-ambient-reads-its-lexical-supplier",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-namespace-ambient-reads-its-lexical-supplier/src/main.ts",
+      "signature": "442484b23fe89b510e9decb3cbbe28cea63663586f8167c66ef3744a960778b1",
+      "keys": {
+        "c": "e2662f987dc09ba19ed912658ed88a18",
+        "jvm": "7546fefc0ba0f894badce8e8a4118c0e",
+        "llvm": "ea08196240cf86ce3981658d5049c1f8"
+      },
+      "cases_sha256": "6b78c7ef1c06b48257ea624951a56a39caf6673c0dea0c5d66bcd1749bdc85d0",
+      "driver_sha256": "4b53e76958ebf23759e2a6e4f01c44b2d582219b79ebaf1177216165fae2ade3",
+      "populations": {
+        "callControl": {
+          "count": 29,
+          "cases_sha256": "50a99e7d2205f2c40f80f9093519319ad556b69b36bda73c40bc122e79e3432c"
+        },
+        "called": {
+          "count": 29,
+          "cases_sha256": "a91ea3889833ed32248f605b15de6f482f3c98a2f17a2c290350982aa30ac023"
+        },
+        "defaultControl": {
+          "count": 1,
+          "cases_sha256": "00fb4b4ae9de20ebbcb964c15a26006a60c280584d880dd57151f1c1301c20b4"
+        },
+        "defaultValue": {
+          "count": 1,
+          "cases_sha256": "225bd2bec1ac22eb6cade873cf538c22ef966fc68b53884134d50bc00395c679"
+        },
+        "exported": {
+          "count": 29,
+          "cases_sha256": "ba66e04699a26c201a4ef631db3f61b200b5a6d2183006c9e34d1c2141061395"
+        },
+        "exportedControl": {
+          "count": 29,
+          "cases_sha256": "25049d5314a6c6c03525fe4c2f93903069b905042c5062059af4b88a270441d4"
+        },
+        "global": {
+          "count": 29,
+          "cases_sha256": "24dbf702b3c32739e8a499dbe70d5fe7fd2d51b68712ec1b453af01081deec0c"
+        },
+        "globalControl": {
+          "count": 29,
+          "cases_sha256": "c18e87133c69c33bbd36d04ede46b30a263cdcae4efd7d48e0effa83b39a2901"
+        },
+        "hoisted": {
+          "count": 1,
+          "cases_sha256": "0fe8e8f5e3776f3bc3f900bc38d488fdd111cba0373e8821a458c14de288c6d7"
+        },
+        "hoistedControl": {
+          "count": 1,
+          "cases_sha256": "ea9fe28d7798c1c3cc41345f42d5740e85dee8de728cc914e4d9ed8c4ae3d44f"
+        },
+        "importControl": {
+          "count": 29,
+          "cases_sha256": "53a1ebe7c1c4d1cbc2296a480e0cb03a89731f340f55c6df364fdea7b85d2657"
+        },
+        "imported": {
+          "count": 29,
+          "cases_sha256": "b08e98388b6a2965b4eb399cb6088b6abca21e4cb488841111b1e0f79682d727"
+        },
+        "math": {
+          "count": 29,
+          "cases_sha256": "b4cf0f5ea5c4c79f11e87c0b31a71d4154a00303de3361a3e66ef0ea3a975d0a"
+        },
+        "mathControl": {
+          "count": 29,
+          "cases_sha256": "3ffe777e2cf3999132d46fd9b444c965c9655e4fefd3238fae1a1653eb9ed88c"
+        },
+        "shadowed": {
+          "count": 29,
+          "cases_sha256": "0acaccfe9a90cf2eb72b7960009a76886250d5a1f7e332027f73d2be53479cf3"
+        },
+        "shadowedControl": {
+          "count": 29,
+          "cases_sha256": "73cd04df549052527ee12d0134652321d396d5917e112ee2c44cdad42df3d0e2"
+        },
+        "shorthand": {
+          "count": 29,
+          "cases_sha256": "052bbc5e26a0d3056646f265832319cdf5edc09910bf4648a381fe04ba370406"
+        },
+        "shorthandControl": {
+          "count": 29,
+          "cases_sha256": "3e1da6395584e6a0c0a7a4efcc3b21a5e7542583c4875f23482d7b17a4c55599"
+        },
+        "source": {
+          "count": 29,
+          "cases_sha256": "a1cd6f7db4395124bb3a703817f5f8d6668c9c8afb26f46bf9a49f0956366c9f"
+        },
+        "sourceControl": {
+          "count": 29,
+          "cases_sha256": "7bf901999a37b0047af924091c4788c90ece8bc49599d6912fadc9132f6cccbd"
+        }
+      },
+      "complete": true,
+      "count": 468
+    }
+  ]
+}
