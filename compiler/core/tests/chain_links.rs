@@ -147,6 +147,31 @@ fn a_loop_accumulator_keeps_its_seed() {
 }
 
 #[test]
+fn a_captured_accumulator_keeps_its_destination_until_the_next_read() {
+    let program = prepared("a-concat-keeps-a-captured-accumulator");
+    check_shape(&program, "captured", |kinds| {
+        assert_eq!(copies(kinds, 3), 1, "one exact copy of the right-hand side");
+        assert_eq!(
+            copies(kinds, 4),
+            0,
+            "the cell's previous value is the destination"
+        );
+        assert_eq!(binary_concats(kinds), 1, "the cell value is borrowed here");
+        assert_eq!(calls(kinds, "nts_str_append"), 0);
+    });
+    for name in ["observed", "recreated"] {
+        check_shape(&program, name, |kinds| {
+            assert_eq!(
+                copies(kinds, 4),
+                1,
+                "{name} has a fresh copy including the cell's value"
+            );
+            assert_eq!(calls(kinds, "nts_str_append"), 0, "{name}");
+        });
+    }
+}
+
+#[test]
 fn a_callee_can_build_into_the_callers_accumulator() {
     let program = prepared("a-concat-keeps-its-accumulator-seed");
     check_shape(&program, "builderCallee", |kinds| {

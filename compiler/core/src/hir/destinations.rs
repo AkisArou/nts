@@ -101,11 +101,7 @@ pub(super) fn pass(
     // Each round removes a function, so it ends.
     let folds: Vec<_> = if exact {
         let consumes = super::own::reference_consumption(program);
-        let accumulations: Vec<_> = program
-            .funcs
-            .iter()
-            .map(super::concat::accumulation)
-            .collect();
+        let accumulations = super::concat::accumulations(program);
         let builders = returned_builders(program, &answers, &accumulations);
         program
             .funcs

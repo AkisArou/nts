@@ -2478,7 +2478,7 @@ fn track(
 /// Listed by what cannot, so that an operation added later is an observation
 /// until someone says otherwise -- the cost of a wrong answer here is a field
 /// narrowed below what it holds.
-fn runs_elsewhere(kind: &OpKind) -> bool {
+pub(super) fn runs_elsewhere(kind: &OpKind) -> bool {
     !matches!(
         kind,
         OpKind::Param(_)

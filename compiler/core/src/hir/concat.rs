@@ -12,6 +12,8 @@ use super::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
+mod cells;
+
 const STRING: HirType = HirType::Managed(ManagedType::String);
 pub(super) const FRAGMENT: HirType = HirType::NativePointer(native::Pointee::Void);
 
@@ -288,13 +290,25 @@ pub(super) struct Accumulation {
 /// A chain that flows into a loop accumulator's seed keeps its destination.
 /// A chain used as an append's right-hand side is a fresh exact copy. Only a
 /// left operand or an identity carries the accumulation into the next link.
-pub(super) fn accumulation(func: &Func) -> Accumulation {
-    if !func.blocks.iter().any(|block| {
+pub(super) fn accumulations(program: &super::Program) -> Vec<Accumulation> {
+    let captures = cells::Facts::new(program);
+    program
+        .funcs
+        .iter()
+        .enumerate()
+        .map(|(index, func)| accumulation(func, index, &captures))
+        .collect()
+}
+
+fn accumulation(func: &Func, index: usize, captures: &cells::Facts<'_>) -> Accumulation {
+    let string_phi = func.blocks.iter().any(|block| {
         block
             .params
             .iter()
             .any(|&value| func.value(value).ty == STRING)
-    }) {
+    });
+    let stores: Vec<_> = cells::stores(func).collect();
+    if !string_phi && stores.is_empty() {
         return Accumulation::default();
     }
     let mut edges = vec![Vec::new(); func.values.len()];
@@ -321,7 +335,25 @@ pub(super) fn accumulation(func: &Func) -> Accumulation {
     if concats.is_empty() {
         return Accumulation::default();
     }
-    let components = super::strongly_connected(&edges);
+    let mut result = if string_phi {
+        classify_accumulation(func, &edges, &concats)
+    } else {
+        Accumulation::default()
+    };
+    if captures.add_edges(func, index, &stores, &mut edges) {
+        // A cell recurrence prevents copying the accumulator. Its access
+        // rules do not certify a destination that a caller can take over.
+        result.appends = classify_accumulation(func, &edges, &concats).appends;
+    }
+    result
+}
+
+fn classify_accumulation(
+    func: &Func,
+    edges: &[Vec<usize>],
+    concats: &[(ValueId, ValueId)],
+) -> Accumulation {
+    let components = super::strongly_connected(edges);
     let cyclic: Vec<_> = concats
         .iter()
         .filter(|&&(id, lhs)| components[id.0 as usize] == components[lhs.0 as usize])
@@ -337,11 +369,11 @@ pub(super) fn accumulation(func: &Func) -> Accumulation {
         }
     }
     let upstream = walk(&incoming, &cyclic);
-    let downstream = walk(&edges, &cyclic);
+    let downstream = walk(edges, &cyclic);
     Accumulation {
         appends: concats
-            .into_iter()
-            .filter_map(|(id, _)| upstream.contains(&(id.0 as usize)).then_some(id))
+            .iter()
+            .filter_map(|&(id, _)| upstream.contains(&(id.0 as usize)).then_some(id))
             .collect(),
         returned: func.blocks.iter().any(|block| {
             matches!(block.terminator, Terminator::Return(Some(result)) if downstream.contains(&(result.0 as usize)))
