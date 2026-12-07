@@ -213,6 +213,42 @@ pub(crate) fn is_objc_object(pointee: &super::native::Pointee) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hir::runtime::{self, AllocationDescriptor};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn collection_slot_roles_agree_with_runtime_allocation_descriptors() {
+        let header = include_str!("../../../../runtime/c/nts_runtime.h");
+        let probe = include_str!("../../tests/runtime_array_descriptors.c");
+        let declared_allocators: BTreeSet<_> = header
+            .lines()
+            .filter_map(|line| line.strip_prefix("NTS_ALLOCATES NtsMap *"))
+            .filter_map(|declaration| declaration.split_once('(').map(|(name, _)| name))
+            .collect();
+        let slot_allocators: BTreeSet<_> = runtime::helper_names()
+            .filter(|name| matches!(slot_role(name), Some(SlotRole::Allocate | SlotRole::Copy)))
+            .collect();
+        assert_eq!(slot_allocators, declared_allocators);
+        assert!(slot_allocators.contains("nts_map_new_f64"));
+        for name in slot_allocators {
+            assert_eq!(
+                runtime::allocation_descriptor(name),
+                Some(AllocationDescriptor::Cyclic),
+                "{name}"
+            );
+            // The native probe checks the registered descriptor against the
+            // actual header returned by this helper.
+            assert!(
+                probe.lines().any(|line| {
+                    line.trim_start()
+                        .strip_prefix("FIXED(")
+                        .and_then(|call| call.split_once(','))
+                        .is_some_and(|(helper, _)| helper == name)
+                }),
+                "the native descriptor probe must exercise {name}"
+            );
+        }
+    }
 
     #[test]
     fn the_keyed_helpers_are_sorted_and_end_with_their_kind() {

@@ -6031,6 +6031,7 @@ full core owns the newer tip's verdict. A green recheck retains its run as
 a boundary for the measured subjects until a full green core reaches that
 commit. The controller composes the inverse on current main and publishes
 a conflict under the landing publication lock.
+
 ## Collection contents at the provider boundary (12-07)
 
 The coordinator approved the pipeline for #1046. Reference-counted preparation
