@@ -1188,6 +1188,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn contents_stops_constructing_when_the_work_budget_expires() {
+        let program = collector_root_program();
+        let mut build = Builder::new(&program, Limits::default(), Purpose::Contents);
+        let limit = build.graph.work + 1;
+        build.graph.work_limit = limit;
+
+        let mut build = solve(build);
+        assert_eq!(build.graph.failure, Some(Reason::WorkBudget));
+        assert_eq!(build.graph.work, limit);
+        assert!(build.allocations.is_empty());
+        assert!(build.project_contents().is_none());
+    }
+
     /// The runtime's roots are an obligation column: an `unknown[]` the
     /// collector may walk, the object in its elements and that object's
     /// field child all carry `RuntimeRootContract` and stay off the frame; an
@@ -2929,6 +2943,7 @@ struct Builder<'p> {
     immortal: Option<Object>,
     purpose: Purpose,
     collection_allocations: BTreeMap<ValueSite, &'p HirType>,
+    collection_instances: Vec<Object>,
     contents_open: BTreeMap<ContentsOpen, BTreeSet<Node>>,
     raw_escapes: BTreeSet<Node>,
     raw_receivers: BTreeSet<ValueSite>,
@@ -3016,6 +3031,7 @@ impl CollectionAliases {
 type CollectionSlotSite = (ValueSite, CollectionSlot);
 type OpenCollections = BTreeMap<ValueSite, &'static str>;
 type CollectionValues = BTreeMap<CollectionSlotSite, ValueFact>;
+type CollectionMembers = BTreeMap<Object, BTreeSet<ValueSite>>;
 
 type WriterFacts = BTreeMap<CollectionSlotSite, BTreeMap<ValueSite, ValueFact>>;
 
@@ -3031,7 +3047,12 @@ impl Builder<'_> {
             .then_some(site)
     }
 
-    fn collection_aliases(&mut self, node: Node, into: &mut CollectionAliases) -> Option<()> {
+    fn collection_aliases(
+        &mut self,
+        node: Node,
+        members: &CollectionMembers,
+        into: &mut CollectionAliases,
+    ) -> Option<()> {
         if !self
             .graph
             .charge_many(self.graph.values[node].objects.len().saturating_add(1))
@@ -3046,17 +3067,13 @@ impl Builder<'_> {
             if self.graph.is_widened(object) {
                 // A weak class can mix another representation into a
                 // receiver. Its members still veto selection of a raw ABI.
-                let work = self.graph.class_members(object).len();
-                if !self.graph.charge_many(work) {
-                    return None;
-                }
                 into.unknown = true;
-                into.sites.extend(
-                    self.graph
-                        .class_members(object)
-                        .iter()
-                        .filter_map(|&member| self.collection_site(member)),
-                );
+                if let Some(sites) = members.get(&self.graph.representative(object)) {
+                    if !self.graph.charge_many(sites.len()) {
+                        return None;
+                    }
+                    into.sites.extend(sites.iter().copied());
+                }
             } else if let Some(site) = self.collection_site(object) {
                 into.sites.insert(site);
             } else {
@@ -3066,7 +3083,7 @@ impl Builder<'_> {
         Some(())
     }
 
-    fn collection_writers(&mut self) -> Option<WriterFacts> {
+    fn collection_writers(&mut self, members: &CollectionMembers) -> Option<WriterFacts> {
         let mut writers = WriterFacts::new();
         for at in 0..self.graph.stores.len() {
             if !self.graph.charge() {
@@ -3086,7 +3103,7 @@ impl Builder<'_> {
                 .payload
                 .unwrap_or(ValueFact::Unknown(Unknown::RecursiveValue));
             let mut targets = CollectionAliases::default();
-            self.collection_aliases(store.base, &mut targets)?;
+            self.collection_aliases(store.base, members, &mut targets)?;
             for site in targets.sites {
                 if !self.graph.charge() {
                     return None;
@@ -3102,37 +3119,28 @@ impl Builder<'_> {
         Some(writers)
     }
 
-    fn collection_slots(&mut self) -> Option<(OpenCollections, CollectionValues)> {
+    fn collection_slots(
+        &mut self,
+    ) -> Option<(OpenCollections, CollectionValues, CollectionMembers)> {
         let mut open_labels = BTreeMap::new();
-        for (&route, roots) in &self.contents_open {
-            lifetime::walk_slots(
-                &mut self.graph,
-                roots.iter().copied(),
-                lifetime::Seeds::Included,
-                |object| {
-                    open_labels.entry(object.label.clone()).or_insert(route);
-                    false
-                },
-            )?;
-        }
-        let mut open = BTreeMap::new();
+        let mut open_instances = Vec::new();
         let mut slots: BTreeMap<_, ValueFact> = BTreeMap::new();
-        for object in 0..self.graph.objects.len() {
+        let mut members = CollectionMembers::new();
+        for &object in &self.collection_instances {
             if !self.graph.charge() {
                 return None;
             }
             let Some(site) = self.collection_site(object) else {
-                continue;
+                unreachable!("collection instance must name its allocation site");
             };
             let representative = self.graph.representative(object);
             let info = &self.graph.objects[representative];
+            if self.graph.is_widened(representative) {
+                members.entry(representative).or_default().insert(site);
+            }
             if info.open {
-                let route = open_labels
-                    .get(&info.label)
-                    .map_or("unsealed receiver or containing slot", |route| {
-                        route.description()
-                    });
-                open.insert(site, route);
+                open_labels.entry(info.label.clone()).or_insert(None);
+                open_instances.push((site, representative));
             }
             for slot in COLLECTION_SLOTS {
                 let payload = self
@@ -3147,17 +3155,45 @@ impl Builder<'_> {
                     .or_insert(payload);
             }
         }
-        Some((open, slots))
+        if !open_labels.is_empty() {
+            for (&route, roots) in &self.contents_open {
+                lifetime::walk_slots(
+                    &mut self.graph,
+                    roots.iter().copied(),
+                    lifetime::Seeds::Included,
+                    |object| {
+                        if let Some(witness) = open_labels.get_mut(&object.label) {
+                            witness.get_or_insert(route);
+                        }
+                        false
+                    },
+                )?;
+            }
+        }
+        let mut open = OpenCollections::new();
+        for (site, representative) in open_instances {
+            if !self.graph.charge() {
+                return None;
+            }
+            let label = &self.graph.objects[representative].label;
+            let route = open_labels[label].map_or(
+                "unsealed receiver or containing slot",
+                ContentsOpen::description,
+            );
+            open.insert(site, route);
+        }
+        Some((open, slots, members))
     }
 
     fn incompatible_raw_receivers(
         &mut self,
         aliases: &BTreeMap<ValueSite, CollectionAliases>,
+        members: &CollectionMembers,
     ) -> Option<BTreeSet<ValueSite>> {
         let mut raw_blocked = BTreeSet::new();
         for node in std::mem::take(&mut self.raw_escapes) {
             let mut escaped = CollectionAliases::default();
-            self.collection_aliases(node, &mut escaped)?;
+            self.collection_aliases(node, members, &mut escaped)?;
             raw_blocked.extend(escaped.sites);
         }
         for &(function, id) in &self.raw_receivers {
@@ -3176,12 +3212,44 @@ impl Builder<'_> {
         Some(raw_blocked)
     }
 
+    fn aliases_by_value(
+        &mut self,
+        members: &CollectionMembers,
+    ) -> Option<BTreeMap<ValueSite, CollectionAliases>> {
+        let mut aliases = BTreeMap::new();
+        for function in 0..self.contexts_of.len() {
+            let Some(&first) = self.contexts_of[function].first() else {
+                continue;
+            };
+            let count = self.contexts_of[function].len();
+            // All contexts of a function share its placed value domain.
+            // Join unknown arrivals before dropping values with no collection
+            // site, so a known arrival cannot stand in for every caller.
+            for (id, node) in std::mem::take(&mut self.contexts[first].values) {
+                let mut alias = CollectionAliases::default();
+                self.collection_aliases(node, members, &mut alias)?;
+                for position in 1..count {
+                    let context = self.contexts_of[function][position];
+                    let node = self.value(context, id);
+                    self.collection_aliases(node, members, &mut alias)?;
+                }
+                if !alias.sites.is_empty() {
+                    aliases.insert((function, id), alias);
+                }
+            }
+            for &context in &self.contexts_of[function][1..] {
+                self.contexts[context].values.clear();
+            }
+        }
+        Some(aliases)
+    }
+
     fn project_contents(&mut self) -> Option<ContentsProjection> {
         if self.graph.failure.is_some() {
             return None;
         }
-        let (open, mut slots) = self.collection_slots()?;
-        let mut writers = self.collection_writers()?;
+        let (open, mut slots, members) = self.collection_slots()?;
+        let mut writers = self.collection_writers(&members)?;
         // A graph bottom from an unresolved producer is different from a
         // slot with no stores. If other writers arrived, keep their witnesses
         // but revoke the entire slot proof.
@@ -3195,14 +3263,8 @@ impl Builder<'_> {
         }
 
         let mut output = ContentsProjection::default();
-        let mut aliases: BTreeMap<ValueSite, CollectionAliases> = BTreeMap::new();
-        for context in 0..self.contexts.len() {
-            let function = self.contexts[context].function;
-            for (id, node) in std::mem::take(&mut self.contexts[context].values) {
-                self.collection_aliases(node, aliases.entry((function, id)).or_default())?;
-            }
-        }
-        let raw_blocked = self.incompatible_raw_receivers(&aliases)?;
+        let aliases = self.aliases_by_value(&members)?;
+        let raw_blocked = self.incompatible_raw_receivers(&aliases, &members)?;
         let fact_at = |site, slot| {
             if open.contains_key(&site) {
                 ValueFact::Unknown(Unknown::OpenWriterSet)
@@ -3223,9 +3285,6 @@ impl Builder<'_> {
                 .charge_many(alias.sites.len().saturating_mul(2).saturating_add(1))
             {
                 return None;
-            }
-            if alias.sites.is_empty() {
-                continue;
             }
             for slot in COLLECTION_SLOTS {
                 let fact = if alias.unknown {
@@ -3286,6 +3345,9 @@ fn solve(mut build: Builder<'_>) -> Builder<'_> {
         .stages
         .iter()
         .fold(0usize, |total, (_, work)| total.saturating_add(*work));
+    if build.contents_failed() {
+        return build;
+    }
     if purpose == Purpose::MemoryReport {
         build.graph.preserve_lifetime_scopes();
     }
@@ -3309,6 +3371,9 @@ fn solve(mut build: Builder<'_>) -> Builder<'_> {
         }
     };
     for (at, function) in program.funcs.iter().enumerate() {
+        if build.contents_failed() {
+            break;
+        }
         let outside_entry = outside.contains(function.name.as_str());
         if outside_entry || function.name.ends_with("#init") {
             let context = build.context(at, None, None);
@@ -3339,9 +3404,15 @@ fn solve(mut build: Builder<'_>) -> Builder<'_> {
     // Any body left after pruning but reached only by an opaque protocol or
     // host route is a real external entry, never an empty-caller proof.
     let mut unseen = 0;
-    loop {
+    'construction: loop {
         while let Some(context) = build.pending.pop_front() {
+            if build.contents_failed() {
+                break 'construction;
+            }
             build.body(context);
+        }
+        if build.contents_failed() {
+            break;
         }
         while unseen < build.counts.len()
             && (build.counts[unseen] != 0 || build.summary_used[unseen])
@@ -3357,6 +3428,9 @@ fn solve(mut build: Builder<'_>) -> Builder<'_> {
     build
         .stages
         .push(("construction".to_owned(), build.graph.work - indexed_work));
+    if build.contents_failed() {
+        return build;
+    }
     let start = build.graph.work;
     build.graph.solve();
     build
@@ -4851,6 +4925,10 @@ impl<'p> FunctionIndex<'p> {
 }
 
 impl<'p> Builder<'p> {
+    fn contents_failed(&self) -> bool {
+        self.purpose == Purpose::Contents && self.graph.failure.is_some()
+    }
+
     fn new(program: &'p Program, limits: Limits, purpose: Purpose) -> Self {
         Self::with_loop_proofs(
             program,
@@ -4951,6 +5029,7 @@ impl<'p> Builder<'p> {
             immortal: None,
             purpose,
             collection_allocations: BTreeMap::new(),
+            collection_instances: Vec::new(),
             contents_open: BTreeMap::new(),
             raw_escapes: BTreeSet::new(),
             raw_receivers: BTreeSet::new(),
@@ -5404,6 +5483,9 @@ impl<'p> Builder<'p> {
             verify::reverse_postorder(function)
         };
         for block_id in blocks {
+            if self.contents_failed() {
+                return;
+            }
             let cyclic = self.cycles[function_index]
                 .as_ref()
                 .ok()
@@ -5412,12 +5494,19 @@ impl<'p> Builder<'p> {
             self.block = Some((block_id, cyclic));
             let repeated = self.contexts[context].repeats.cumulative || cyclic;
             for &id in &function.blocks[block_id.0 as usize].ops {
-                // Inventory still completes after exhaustion. Graph mutations
-                // stop charging/publishing facts, and every home becomes Heap.
+                // The placement report still inventories after exhaustion so
+                // every site has a Heap row. Contents publishes no partial
+                // projection and has no site inventory to complete.
                 if function.values.get(id.0 as usize).is_some() {
                     self.graph.charge();
+                    if self.contents_failed() {
+                        return;
+                    }
                     self.operation(context, id, repeated);
                 }
+            }
+            if self.contents_failed() {
+                return;
             }
             if self.invalid_input {
                 continue;
@@ -5508,6 +5597,9 @@ impl<'p> Builder<'p> {
         }
         if self.purpose == Purpose::Contents {
             self.record_raw_uses(context, id);
+            if self.contents_failed() {
+                return;
+            }
         }
         let known = |tags| ValueFact::Known {
             tags,
@@ -5913,6 +6005,9 @@ impl<'p> Builder<'p> {
             }
         }
         for target in targets {
+            if self.contents_failed() {
+                return;
+            }
             let body = &self.program.funcs[target];
             if body.blocks.is_empty()
                 || (matches!(callee, Callee::Direct(_)) && body.abstract_declaration)
@@ -6040,7 +6135,15 @@ impl<'p> Builder<'p> {
         let receiver = args.first().map(|&id| self.value(context, id));
         match role {
             SlotRole::Allocate | SlotRole::Copy => {
-                self.allocation(context, id, Storage::CallResult, repeated);
+                let object = self.allocation(context, id, Storage::CallResult, repeated);
+                self.collection_instances.push(object);
+                if let Some(older) = self
+                    .allocations
+                    .last()
+                    .and_then(|allocation| allocation.older)
+                {
+                    self.collection_instances.push(older);
+                }
                 self.collection_allocations
                     .insert((function_index, id), &func.value(id).ty);
                 self.graph.payload(
