@@ -1,8 +1,6 @@
-// expect: emit-jvm -> storing a `Node<
-// Only the unused Comparable<K> constraint on RedBlackTree changes.
-// The source creates Node<Key, number>; the constrained helper copy instead
-// receives Node<Comparable<Key>, number>, while its call still carries Node<Key, number>.
-// This is a lowering substitution finding, not a second source-level instantiation.
+// The helper must receive Node<Key, number> from the constrained tree.
+// The control in an-unconstrained-tree-walk-keeps-its-key-at-a-generic-helper-call
+// removes only the Comparable<K> constraint from RedBlackTree.
 // Copyright (c) 2001-2010, Purdue University. All rights reserved.
 // Copyright (C) 2015 Apple Inc. All rights reserved.
 //

@@ -1,23 +1,18 @@
-// expect: NTS1001 indexing an object type, which is not an array
+// expect: NTS1001 a computed property name is not supported by this lowering yet
 //
 // **A member keyed by `Symbol.iterator` is refused where it is read through an
-// object type.** `iteratorOf` views an `unknown` as a record whose one member
-// is `[Symbol.iterator]` and reads it; the read is the refused construct. The
-// refusal cuts the three module-scope prints that call `iteratorOf`: the
-// program prints nothing, and node prints `true`, `true`, `true`.
+// object type.** `hasIterator` views an `unknown` as a record whose one
+// member is `[Symbol.iterator]` and tests whether that member is callable.
+// The refusal cuts the three module-scope prints that call `hasIterator`.
+// The program prints nothing, and node prints `false`, `true`, `true`.
 //
-// The view's spelling does not matter: a named interface with the same
-// member (`indexing `MaybeIterable`, which is not an array`) and
-// `Partial<Iterable<unknown>>` are refused alike, and so is the key held in a
-// `symbol`-typed `const`, whose initialiser `Symbol.iterator` is also refused
-// as "a global member with no definition here".
+// The checker identifies the unique symbol. Lowering reaches the member
+// read, which requires a textual property name here.
 //
-// **Control**, measured and not kept in this file: the same program with the
-// key written `"@@iterator"`, in the view's type and in the read, a one-key
-// difference. It compiles on all three compilers below and prints node's lines
-// for it, `false`, `true`, `true` (an array has no `@@iterator` member).
-//
-// **Measured the same** on 2e8eedb17, efc71ad44 and bcf750d4b.
+// **Control** replaces the key with `"@@iterator"` in the view's type and in
+// the read. The two objects supply the string key with a callable and a number,
+// respectively. This agrees with node on C, LLVM and JVM, printing `true`,
+// `true`, `true`.
 //
 // **Found by the React lane.** `getIteratorFn`
 // (runtime/react/packages/shared/src/ReactSymbols.ts:35), React's test for an
@@ -32,18 +27,15 @@
 // initialisers of `reconcileChildFibers` and `mountChildFibers`; beginWork's
 // `reconcileChildren` and `updatePortalComponent` stop there. Today the GTK
 // counter's chain from `main` stops earlier, at the LazyComponent root.
-function iteratorOf(value: unknown): ((this: unknown) => Iterator<unknown>) | null {
+function hasIterator(value: unknown): boolean {
   if (value === null || typeof value !== "object") {
-    return null;
+    return false;
   }
   const record = value as { [Symbol.iterator]?: unknown };
   const method = record[Symbol.iterator];
-  if (typeof method === "function") {
-    return method as (this: unknown) => Iterator<unknown>;
-  }
-  return null;
+  return typeof method === "function";
 }
 
-console.log(iteratorOf([1, 2]) !== null);
-console.log(iteratorOf({ a: 1 }) === null);
-console.log(iteratorOf("s") === null);
+console.log(hasIterator({ "@@iterator": () => 1 }));
+console.log(!hasIterator({ "@@iterator": 1 }));
+console.log(!hasIterator("s"));

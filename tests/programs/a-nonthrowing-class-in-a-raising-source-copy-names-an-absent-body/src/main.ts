@@ -1,9 +1,6 @@
-// expect: `Quiet#then@raises`, which nothing in this program defines
-// The directly guarded interface call already seeds this family on main.
-// Its nonthrowing member uses the ordinary body, but a concrete source copy
-// still names an absent raising body. The ordinary call is the control.
-// Calls through a helper must use the same raising interface family as
-// directly guarded calls. Negative inputs throw; the positive control does not.
+// A guarded interface call seeds the raising family. The concrete copy for
+// Quiet must call its ordinary body, since Quiet cannot raise. The control
+// calls the same method directly instead of through the guarded helper.
 interface Wakeable { then(resolve: () => unknown, reject: () => unknown): unknown }
 function invoke(value: Wakeable): number {
   value.then(() => undefined, () => undefined);

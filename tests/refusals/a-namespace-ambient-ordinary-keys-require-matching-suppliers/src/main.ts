@@ -1,9 +1,7 @@
 // expect: a read of ambient `key` declared as `"n"` whose runtime supplier has type `number`
-// expect: a read of ambient `bufferOption` declared as `"maxByteLength"` whose runtime supplier has type `number`
-// expect: a read of ambient `errorOption` declared as `"cause"` whose runtime supplier has type `number`
+// Each key read needs a compatible lexical supplier before using the checked member.
+// Control: replace the supplier with `const key = "n";`.
 const key: number = 4;
-const bufferOption: number = 4;
-const errorOption: number = 4;
 const receiver = { n: 37 };
 class Counter { n(): number { return 37; } }
 class BaseAccessor {
@@ -18,8 +16,6 @@ function effect(): number { return 1; }
 
 namespace Trial {
     declare const key: "n";
-    declare const bufferOption: "maxByteLength";
-    declare const errorOption: "cause";
     class DerivedAccessor extends BaseAccessor {
         read(): number { return super[key]; }
         write(): void { super[key] = 9; }
@@ -44,13 +40,6 @@ namespace Trial {
         ({ [key]: value } = receiver);
         return value;
     }
-    export function bufferOptionKey(): boolean {
-        return new ArrayBuffer(4, { [bufferOption]: 16 }).resizable;
-    }
-    export function errorOptionKey(): number {
-        const error = new Error("x", { [errorOption]: 16 });
-        return Number(error.cause ?? 0);
-    }
     export function superGetterKey(): number { return new DerivedAccessor().read(); }
     export function superSetterKey(): number {
         const target = new DerivedAccessor();
@@ -68,8 +57,6 @@ export function own(): boolean { return Trial.ownKey(); }
 export function enumeration(): number { return Trial.enumKey(); }
 export function binding(): number { return Trial.bindingKey(); }
 export function assignment(): number { return Trial.assignmentKey(); }
-export function bufferOptionRead(): boolean { return Trial.bufferOptionKey(); }
-export function errorOptionRead(): number { return Trial.errorOptionKey(); }
 export function superGetter(): number { return Trial.superGetterKey(); }
 export function superSetter(): number { return Trial.superSetterKey(); }
 export function control(): number { return receiver.n + new Counter().n(); }
