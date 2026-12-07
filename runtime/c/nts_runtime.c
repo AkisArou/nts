@@ -7476,10 +7476,8 @@ nts_write_digit_pair(void *out, uint32_t at, uint32_t pair, bool wide) {
 }
 
 __attribute__((always_inline)) static inline void
-nts_write_u32_digits(void *out, uint32_t n, uint32_t length, bool wide) {
-#if NTS_POISON || !defined(__OPTIMIZE__)
-  assert(length == nts_digits10(n));
-#endif
+nts_write_u32_digits_at_width(void *out, uint32_t n, uint32_t length,
+                              bool wide) {
   // The formatter has already counted the digits. Use that count for both
   // addressing and iteration so a bounded count bounds the writing work.
   uint32_t at = length;
@@ -7494,6 +7492,20 @@ nts_write_u32_digits(void *out, uint32_t n, uint32_t length, bool wide) {
     ((uint16_t *)out)[0] = (uint16_t)('0' + n);
   } else {
     ((char *)out)[0] = (char)('0' + n);
+  }
+}
+
+__attribute__((always_inline)) static inline void
+nts_write_u32_digits(void *out, uint32_t n, uint32_t length, bool wide) {
+#if NTS_POISON || !defined(__OPTIMIZE__)
+  assert(length == nts_digits10(n));
+#endif
+  // Width is already decided by the allocation. Specialize the whole fill
+  // once so that each pair can use its destination width directly.
+  if (wide) {
+    nts_write_u32_digits_at_width(out, n, length, true);
+  } else {
+    nts_write_u32_digits_at_width(out, n, length, false);
   }
 }
 
