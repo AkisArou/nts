@@ -53,7 +53,7 @@ export const PREPARATIONS=[
  {backend:'c',provider:'nogc'},{backend:'c',provider:'rc'},{backend:'llvm',provider:'nogc'},{backend:'llvm',provider:'rc'},
 ] as const;
 export type Preparation=typeof PREPARATIONS[number];
-export const COMPARISON_VERSION=2;
+export const COMPARISON_VERSION=3;
 export const COMPARISON_WIRE_KINDS={
  agreement:['conservative','proved','unmapped'],
  edge:['scope','exposure','stored','joined'],
@@ -90,14 +90,15 @@ export type Difference={
   holders:{slot:string;holder:string}[];proofs:number[]};
 };
 export type Proof={id:number;object:string;bound:string;causes:number[];edge:string};
-export type Comparison={schema:number;failure:{kind:string;detail:string|null}|null;comparison_failure:string|null;complete_inputs:boolean;contexts:number;agreeing:number;differences:Difference[];proofs:Proof[]};
+export type StringStorage={id:Difference['id'];context_id:number;context:string;units:number};
+export type Comparison={schema:number;failure:{kind:string;detail:string|null}|null;comparison_failure:string|null;complete_inputs:boolean;contexts:number;agreeing:number;differences:Difference[];string_storage:StringStorage[];proofs:Proof[]};
 export type Observation={preparation:string;sources:unknown[];uncompiled_functions:number;comparison:Comparison};
 
 /** The wire contract, and every agreement against the homes it compares. */
 export function validateComparison(value:unknown,preparation:Preparation):Observation{
  const envelope=object(value),comparison=object(envelope.comparison);
  fields(envelope,'preparation sources uncompiled_functions comparison');
- fields(comparison,'schema failure comparison_failure complete_inputs contexts agreeing differences proofs');
+ fields(comparison,'schema failure comparison_failure complete_inputs contexts agreeing differences string_storage proofs');
  assert.equal(envelope.preparation,`preparation: backend=${preparation.backend} provider=${preparation.provider==='rc'?'ReferenceCounting':'NoGc'}`,'foreign placement comparison preparation');
  count(envelope.uncompiled_functions);
  assert.equal(comparison.schema,COMPARISON_VERSION,'foreign placement comparison version');
@@ -111,6 +112,17 @@ export function validateComparison(value:unknown,preparation:Preparation):Observ
   assert.ok(!proofs.has(id),'duplicate comparison proof');proofs.set(id,list(proof.causes).map(count));
  }
  for(const causes of proofs.values())for(const cause of causes)assert.ok(proofs.has(cause),'a comparison proof rests on an unpublished proof');
+ const stringStorage=new Set<string>();
+ for(const value of list(comparison.string_storage)){
+  const witness=object(value),id=object(witness.id);
+  fields(witness,'id context_id context units');fields(id,'function value storage');
+  assert.equal(id.storage,'call_result','a string capacity is a call-result proof');
+  const key=JSON.stringify([text(id.function),count(id.value),count(witness.context_id)]);
+  assert.ok(!stringStorage.has(key),'duplicate string storage witness');stringStorage.add(key);
+  text(witness.context);assert.ok(count(witness.units)<=128,'a string capacity is at most 128 UTF-16 units');
+ }
+ assert.ok(stringStorage.size<=count(comparison.contexts),'more storage proofs than contexts');
+ assert.ok(comparison.failure===null||stringStorage.size===0,'failed analysis published a storage proof');
  const differences=list(comparison.differences),keys=new Set<string>();
  assert.equal(differences.length,count(comparison.contexts)-count(comparison.agreeing),'every context that does not agree is listed');
  for(const value of differences){
@@ -191,6 +203,7 @@ export function causeOf(row:Difference):string{
 }
 
 export type Configuration={corpus:CorpusName;project:string;backend:string;provider:string;status:'compared'|'unavailable';contexts:number;agreeing:number;differences:number;failure:string;comparison_failure:string;complete_inputs:string;note:string};
+export type LocatedStringStorage=StringStorage&{corpus:CorpusName;project:string;backend:string;provider:string};
 export type Located=Difference&{corpus:CorpusName;project:string;backend:string;provider:string;proofs:Proof[]};
 
 const cell=(value:unknown)=>String(value).replace(/[\t\n\r]/g,' ');
@@ -256,11 +269,12 @@ function closure(proofs:readonly Proof[],named:readonly number[]):Proof[]{
  return [...seen].sort((a,b)=>a-b).map(id=>byId.get(id)!);
 }
 
-export function locate(corpus:CorpusName,project:string,preparation:Preparation,observation:Observation):{configuration:Configuration;rows:Located[]}{
+export function locate(corpus:CorpusName,project:string,preparation:Preparation,observation:Observation):{configuration:Configuration;rows:Located[];stringStorage:LocatedStringStorage[]}{
  const comparison=observation.comparison;
  return {
   configuration:{corpus,project,...preparation,status:'compared',contexts:comparison.contexts,agreeing:comparison.agreeing,differences:comparison.differences.length,
    failure:comparison.failure?.kind??'',comparison_failure:comparison.comparison_failure??'',complete_inputs:String(comparison.complete_inputs),note:''},
+  stringStorage:comparison.string_storage.map(witness=>({corpus,project,...preparation,...witness})),
   rows:comparison.differences.map(row=>({corpus,project,...preparation,...row,proofs:closure(comparison.proofs,row.witness.proofs)})),
  };
 }
@@ -275,7 +289,7 @@ function unavailable(job:Job,status:number|null,signal:string|null,stderr:string
   note:`${signal?`signal ${signal}`:`exit ${status}`}: ${lines.slice(-3).join(' | ')||'no diagnostic'}`};
 }
 
-export async function compareCorpus(options:{root:string;binary:string;environment:NodeJS.ProcessEnv;out:string;jobs:number;corpora:readonly CorpusName[];only:readonly string[];say:(line:string)=>void}):Promise<{configurations:Configuration[];rows:Located[]}>{
+export async function compareCorpus(options:{root:string;binary:string;environment:NodeJS.ProcessEnv;out:string;jobs:number;corpora:readonly CorpusName[];only:readonly string[];say:(line:string)=>void}):Promise<{configurations:Configuration[];rows:Located[];stringStorage:LocatedStringStorage[]}>{
  const {root,binary,out,say}=options;
  const scratch=mkdtempSync(join(out,'configs-'));
  const jobs:Job[]=[];
@@ -289,6 +303,7 @@ export async function compareCorpus(options:{root:string;binary:string;environme
  }
  assert.ok(jobs.length>0,'placement comparison selected no project');
  const configurations:Configuration[]=new Array(jobs.length),located:Located[][]=new Array(jobs.length);
+ const storageProofs:LocatedStringStorage[][]=new Array(jobs.length);
  // One project file per benchmark, written once: rewriting it while another
  // preparation of the same project reads it fails that preparation.
  const projects=new Map<string,string>();
@@ -309,25 +324,27 @@ export async function compareCorpus(options:{root:string;binary:string;environme
     let observation:Observation;
     try{observation=validateComparison(JSON.parse(result.stdout),job.preparation);}
     catch(error){throw new Error(`placement comparison INSTRUMENT FAILURE: ${path} ${job.preparation.backend}/${job.preparation.provider}: ${(error as Error).message}`);}
-    const placed=locate(job.corpus.name,job.project,job.preparation,observation);configurations[at]=placed.configuration;located[at]=placed.rows;
-   }else{configurations[at]=unavailable(job,result.status,result.signal,result.stderr);located[at]=[];}
+    const placed=locate(job.corpus.name,job.project,job.preparation,observation);configurations[at]=placed.configuration;located[at]=placed.rows;storageProofs[at]=placed.stringStorage;
+   }else{configurations[at]=unavailable(job,result.status,result.signal,result.stderr);located[at]=[];storageProofs[at]=[];}
    if(++done%200===0)say(`compared ${done} of ${jobs.length} preparations`);
   }
  };
  try{await Promise.all(Array.from({length:Math.min(options.jobs,jobs.length)},worker));}
  finally{rmSync(scratch,{recursive:true,force:true});}
- return {configurations,rows:located.flat()};
+ return {configurations,rows:located.flat(),stringStorage:storageProofs.flat()};
 }
 
 const sha=(bytes:string|Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
 
-export function writeReport(out:string,binary:string,configurations:readonly Configuration[],rows:readonly Located[]):Record<string,unknown>{
+export function writeReport(out:string,binary:string,configurations:readonly Configuration[],rows:readonly Located[],stringStorage:readonly LocatedStringStorage[]):Record<string,unknown>{
  const header=['corpus','project','backend','provider','status','contexts','agreeing','differences','failure','comparison_failure','complete_inputs','note'] as const;
  const files:Record<string,string|Uint8Array>={
   'configurations.tsv':tsv(header,configurations.map(row=>header.map(name=>row[name]))),
   'differences.jsonl.gz':gzipSync(rows.map(row=>JSON.stringify(row)).join('\n')+(rows.length?'\n':'')),
   'causes.tsv':causesTable(rows),
   'obligations.tsv':obligationsTable(rows),
+  'string-storage.tsv':tsv(['corpus','project','backend','provider','function','value','context_id','context','utf16_units'],
+   stringStorage.map(row=>[row.corpus,row.project,row.backend,row.provider,row.id.function,row.id.value,row.context_id,row.context,row.units])),
  };
  const pin=provenanceOf(binary);
  const summary={
@@ -335,6 +352,9 @@ export function writeReport(out:string,binary:string,configurations:readonly Con
   preparations:configurations.length,compared:configurations.filter(row=>row.status==='compared').length,
   unavailable:configurations.filter(row=>row.status==='unavailable').length,
   contexts:configurations.reduce((sum,row)=>sum+row.contexts,0),agreeing:configurations.reduce((sum,row)=>sum+row.agreeing,0),differences:rows.length,
+  string_storage_proofs:Object.fromEntries(PREPARATIONS.map(({backend,provider})=>[
+   `${backend}/${provider}`,stringStorage.filter(row=>row.backend===backend&&row.provider===provider).length,
+  ])),
   analysis_failures:configurations.filter(row=>row.failure!=='').length,comparison_failures:configurations.filter(row=>row.comparison_failure!=='').length,
   causes:causesTable(rows).trimEnd().split('\n').length-1,
   files:Object.fromEntries(Object.entries(files).map(([name,bytes])=>[name,sha(bytes)])),
@@ -362,7 +382,7 @@ runAsCommand(import.meta.url,async()=>{
  const root=resolve(ROOT),options=parseArguments(process.argv.slice(2)),binary=resolve(process.env.NTS_BIN??join(root,'target/release/nts'));
  assert.ok(existsSync(binary),`no compiler at ${binary}; set NTS_BIN`);
  mkdirSync(options.out,{recursive:true});
- const {configurations,rows}=await compareCorpus({root,binary,environment:process.env,...options,say:console.log});
- const summary=writeReport(options.out,binary,configurations,rows);
+ const {configurations,rows,stringStorage}=await compareCorpus({root,binary,environment:process.env,...options,say:console.log});
+ const summary=writeReport(options.out,binary,configurations,rows,stringStorage);
  console.log(JSON.stringify(summary,null,1));
 });

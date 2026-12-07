@@ -2805,9 +2805,45 @@ struct LifetimeInputs {
     lifetimes: lifetime::Result,
 }
 
+enum ArrayResultElements {
+    CopyInputs(usize),
+    StringSlices { from: usize },
+}
+
+struct ArrayResultModel {
+    elements: ArrayResultElements,
+    fresh_in_all_purposes: bool,
+}
+
+impl ArrayResultModel {
+    fn of(name: &str) -> Option<Self> {
+        use ArrayResultElements::{CopyInputs, StringSlices};
+
+        let (elements, fresh_in_all_purposes) = match name {
+            "nts_array_slice"
+            | "nts_array_slice_ref"
+            | "nts_array_slice_value"
+            | "nts_array_slice_foreign"
+            | "nts_array_splice"
+            | "nts_array_splice_ref" => (CopyInputs(1), false),
+            "nts_array_concat"
+            | "nts_array_concat_ref"
+            | "nts_array_concat_value"
+            | "nts_array_concat_foreign" => (CopyInputs(2), false),
+            "nts_str_split" => (StringSlices { from: 0 }, true),
+            _ => return None,
+        };
+        Some(Self {
+            elements,
+            fresh_in_all_purposes,
+        })
+    }
+}
+
 struct SiteObligations {
     reasons: Vec<BTreeSet<Reason>>,
     repetitions: Vec<Option<String>>,
+    string_frame_units: Vec<Option<u32>>,
     objects: Vec<Vec<Object>>,
 }
 
@@ -5524,6 +5560,12 @@ impl<'p> Builder<'p> {
             }
             _ => {}
         }
+        if self.purpose == Purpose::MemoryReport
+            && ArrayResultModel::of(name).is_some_and(|model| model.fresh_in_all_purposes)
+            && self.array_helper(context, id, name, args, repeated)
+        {
+            return;
+        }
         if self.purpose == Purpose::ArrayLayout
             && (self.array_helper(context, id, name, args, repeated)
                 || self.promise_helper(context, id, name, args, repeated)
@@ -5795,23 +5837,48 @@ impl<'p> Builder<'p> {
             );
             return true;
         }
-        let source_count = match name {
-            "nts_array_slice"
-            | "nts_array_slice_ref"
-            | "nts_array_slice_value"
-            | "nts_array_slice_foreign"
-            | "nts_array_splice"
-            | "nts_array_splice_ref" => 1,
-            "nts_array_concat"
-            | "nts_array_concat_ref"
-            | "nts_array_concat_value"
-            | "nts_array_concat_foreign" => 2,
-            "nts_str_split" => 0,
-            _ => return false,
+        let Some(model) = ArrayResultModel::of(name) else {
+            return false;
         };
         self.allocation(context, id, Storage::CallResult, repeated);
-        for &source in args.iter().take(source_count) {
-            self.transfer_array_contents(self.value(context, source), Slot::Elements, into);
+        match model.elements {
+            ArrayResultElements::CopyInputs(count) => {
+                for &source in args.iter().take(count) {
+                    self.transfer_array_contents(self.value(context, source), Slot::Elements, into);
+                }
+            }
+            ArrayResultElements::StringSlices { from } => {
+                // The runtime builds the pieces with nts_str_slice. Use its
+                // existing contract to prove the pieces hold no source backing.
+                if args.get(from).is_none()
+                    || regions::helper("nts_str_slice", self.program.entry_unwind)
+                        != Some(regions::Helper::Makes)
+                {
+                    self.graph.failure.get_or_insert(Reason::ProducerUnproved);
+                    return true;
+                }
+                let elements = self.graph.node();
+                // One context-local summary represents all pieces the
+                // runtime returns, including its shared short strings.
+                self.graph.object(
+                    ObjectInfo {
+                        label: format!("{}:%{}:split strings", self.contexts[context].key, id.0),
+                        site: None,
+                        context,
+                        instance: Instance::Summary,
+                        open: false,
+                    },
+                    elements,
+                );
+                self.graph.payload(
+                    elements,
+                    ValueFact::Known {
+                        tags: Tags::STRING,
+                        numbers: facts::Facts::BOTTOM,
+                    },
+                );
+                self.graph.store(into, Slot::Elements, elements);
+            }
         }
         true
     }
@@ -6883,11 +6950,13 @@ impl<'p> Builder<'p> {
             let function = &self.program.funcs[self.contexts[allocation.context].function];
             // Growth storage is its owner's backing, never a header the
             // collector buffers on its own.
-            let buffered = allocation.id.storage != Storage::CallStorage
+            let buffered = self.graph.failure.is_none()
+                && allocation.id.storage != Storage::CallStorage
                 && roots::buffered(
                     provider,
                     cycles.as_ref(),
-                    &function.value(ValueId(allocation.id.value)).ty,
+                    function,
+                    ValueId(allocation.id.value),
                 );
             candidates.push(roots::Candidate {
                 objects: &objects[index],
@@ -7301,6 +7370,7 @@ impl<'p> Builder<'p> {
                 )
             })
             .collect();
+        let mut string_frame_units = Vec::with_capacity(self.allocations.len());
         for ((allocation, reasons), repetition) in
             self.allocations.iter().zip(&mut reasons).zip(&repetitions)
         {
@@ -7310,7 +7380,17 @@ impl<'p> Builder<'p> {
             if repetition.is_some() {
                 reasons.insert(Reason::RepeatedInstances);
             }
-            if allocation.id.storage != Storage::Object {
+            let units = if self.graph.failure.is_none() {
+                super::storage::string_frame_units(
+                    &self.program.funcs[self.contexts[allocation.context].function],
+                    ValueId(allocation.id.value),
+                    allocation.id.storage,
+                )
+            } else {
+                None
+            };
+            string_frame_units.push(units);
+            if allocation.id.storage != Storage::Object && units.is_none() {
                 reasons.insert(Reason::StorageBoundUnproved);
             }
             if allocation.id.storage == Storage::Native {
@@ -7320,6 +7400,7 @@ impl<'p> Builder<'p> {
         SiteObligations {
             reasons,
             repetitions,
+            string_frame_units,
             objects,
         }
     }
@@ -7398,6 +7479,7 @@ impl<'p> Builder<'p> {
         let SiteObligations {
             reasons: mut site_reasons,
             repetitions,
+            string_frame_units,
             objects: site_objects,
         } = self.site_obligations(&lifetimes.bounds, &intervals, activation);
         let (held, root_work) = self.collector_roots(provider, &site_reasons, &site_objects);
@@ -7519,6 +7601,7 @@ impl<'p> Builder<'p> {
                 retention_frontier,
                 bytes_held_to_frontier,
                 home,
+                string_frame_units: string_frame_units[index],
                 obligations: reasons.into_iter().collect(),
                 candidate_owner,
                 proofs,

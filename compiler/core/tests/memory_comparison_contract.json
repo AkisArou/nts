@@ -430,7 +430,19 @@
         "object": "object 2"
       }
     ],
-    "schema": 2
+    "schema": 3,
+    "string_storage": [
+      {
+        "context": "root",
+        "context_id": 0,
+        "id": {
+          "function": "fixture",
+          "storage": "call_result",
+          "value": 0
+        },
+        "units": 128
+      }
+    ]
   },
   "preparation": "preparation: backend=c provider=ReferenceCounting",
   "sources": [

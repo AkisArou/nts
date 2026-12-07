@@ -769,7 +769,7 @@ fn the_placement_comparison_lists_each_difference_with_its_witness() {
         let output = succeeded(compare("a-field-behind-an-assertion", flags));
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         let comparison = &json["comparison"];
-        assert_eq!(comparison["schema"], 2);
+        assert_eq!(comparison["schema"], 3);
         let differences = comparison["differences"].as_array().unwrap();
         assert_eq!(
             differences.len() as u64,

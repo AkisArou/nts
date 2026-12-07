@@ -3110,6 +3110,126 @@ pub fn has_exceptional_outcome(name: &str) -> bool {
     }
 }
 
+/// The descriptor attached to a helper's result. The contract is about the
+/// emitted header, including the cyclic bit even where the HIR type cannot
+/// form cycles. Some helpers take a descriptor or preserve an input's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocationDescriptor {
+    Acyclic,
+    Cyclic,
+    /// The output has the first argument's descriptor.
+    FirstArgument,
+    /// The emitted call passes a descriptor explicitly.
+    PassedIn,
+    /// A projected payload keeps the descriptor its own producer supplied.
+    FromPayload,
+    /// The allocation has no managed header.
+    Unmanaged,
+}
+
+/// Descriptor contracts for array-returning and allocating runtime helpers.
+/// The runtime declaration coverage test checks every corresponding helper.
+#[must_use]
+pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
+    use AllocationDescriptor::{Acyclic, Cyclic, FirstArgument, FromPayload, PassedIn, Unmanaged};
+    Some(match name {
+        // This getter can carry a concrete HIR array type, but returns the
+        // existing promise payload with the descriptor that payload had.
+        "nts_promise_reference" => FromPayload,
+        "nts_alloc" | "nts_string_to_owned_cstring" | "nts_strings_to_cstrings" => Unmanaged,
+        "nts_array_new"
+        | "nts_array_new_uninitialized"
+        | "nts_array_from_handles"
+        | "nts_object_new" => PassedIn,
+        "nts_array_concat"
+        | "nts_array_concat_foreign"
+        | "nts_array_concat_ref"
+        | "nts_array_concat_value"
+        | "nts_array_fill"
+        | "nts_array_fill_bool"
+        | "nts_array_fill_foreign"
+        | "nts_array_fill_ref"
+        | "nts_array_of_values"
+        | "nts_array_reverse"
+        | "nts_array_reverse_ref"
+        | "nts_array_slice"
+        | "nts_array_slice_foreign"
+        | "nts_array_slice_ref"
+        | "nts_array_slice_value"
+        | "nts_array_sort_str"
+        | "nts_array_splice"
+        | "nts_array_splice_ref"
+        | "nts_array_writable"
+        | "nts_region_detach" => FirstArgument,
+        "nts_command_line_argv"
+        | "nts_command_line_exec_argv"
+        | "nts_map_keys_str"
+        | "nts_str_split"
+        | "nts_strings_from_cstrings"
+        | "nts_winrt_received_strings"
+        | "nts_map_new"
+        | "nts_map_new_f64"
+        | "nts_map_copy"
+        | "nts_set_new"
+        | "nts_table_new"
+        | "nts_promise_all"
+        | "nts_promise_new"
+        | "nts_promise_race"
+        | "nts_view_new"
+        | "nts_view_subarray"
+        | "nts_view_slice"
+        | "nts_view_from_bytes"
+        | "nts_view_from_elements"
+        | "nts_winrt_received" => Cyclic,
+        "nts_array_of_numbers"
+        | "nts_json_tape"
+        | "nts_date_new"
+        | "nts_symbol_new"
+        | "nts_symbol_to_string"
+        | "nts_buffer_new"
+        | "nts_buffer_new_resizable"
+        | "nts_buffer_slice"
+        | "nts_buffer_transfer"
+        | "nts_dataview_over"
+        | "nts_dataview_part"
+        | "nts_concat"
+        | "nts_str_slice"
+        | "nts_str_substring"
+        | "nts_str_substring_general"
+        | "nts_str_at"
+        | "nts_str_char_at"
+        | "nts_str_relative_at"
+        | "nts_str_repeat"
+        | "nts_str_pad_start"
+        | "nts_str_pad_end"
+        | "nts_str_to_well_formed"
+        | "nts_str_to_lower_case"
+        | "nts_str_to_upper_case"
+        | "nts_str_normalize"
+        | "nts_str_normalize_nfc"
+        | "nts_str_normalize_nfd"
+        | "nts_str_normalize_nfkc"
+        | "nts_str_normalize_nfkd"
+        | "nts_string_from_char_code"
+        | "nts_string_from_code_point"
+        | "nts_string_from_utf8"
+        | "nts_string_from_cstring"
+        | "nts_string_from_required_cstring"
+        | "nts_string_from_view"
+        | "nts_string_from_required_view"
+        | "nts_number_to_string"
+        | "nts_number_to_string_radix"
+        | "nts_number_to_fixed"
+        | "nts_array_join_str"
+        | "nts_json_quote"
+        | "nts_json_syntax_message"
+        | "nts_json_string"
+        | "nts_json_mismatch"
+        | "nts_json_missing" => Acyclic,
+        _ => return None,
+    })
+}
+
 /// What `name` declares its parameters to be, if the runtime declares it.
 #[must_use]
 pub fn parameters(name: &str) -> Option<&'static [Option<HirType>]> {

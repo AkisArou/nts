@@ -136,6 +136,16 @@ pub struct CensusId {
     pub storage: CensusStorageKind,
 }
 
+impl From<&super::SiteId> for CensusId {
+    fn from(id: &super::SiteId) -> Self {
+        Self {
+            function: id.function.clone(),
+            value: id.value,
+            storage: id.storage.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct CensusLocation {
     pub file: u32,
@@ -362,11 +372,7 @@ impl Report {
                     })
                     .collect();
                 CensusSite {
-                    id: CensusId {
-                        function: id.function.clone(),
-                        value: id.value,
-                        storage: id.storage.into(),
-                    },
+                    id: id.into(),
                     origin,
                     contexts,
                 }
@@ -410,6 +416,7 @@ mod tests {
                 witness: "footprint unsealed".to_owned(),
             },
             home,
+            string_frame_units: None,
             obligations: Vec::new(),
             candidate_owner: None,
             proofs: Vec::new(),

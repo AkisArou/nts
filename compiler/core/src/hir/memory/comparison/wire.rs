@@ -16,7 +16,7 @@ use super::super::census::{
 use super::super::report::{Edge, Hold, Holder, LegacyAgreement, Report, Root, Site};
 use super::super::{Decision, SiteId};
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 wire_kinds! { AgreementKind {
     Conservative => "conservative",
@@ -50,8 +50,18 @@ pub struct Comparison {
     pub contexts: usize,
     pub agreeing: usize,
     pub differences: Vec<Difference>,
+    /// Storage witnesses for all call-result strings with a frame capacity.
+    pub string_storage: Vec<StringStorage>,
     /// Every lifetime proof a difference names, with the proofs it rests on.
     pub proofs: Vec<WireProof>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StringStorage {
+    pub id: CensusId,
+    pub context_id: usize,
+    pub context: String,
+    pub units: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -185,6 +195,18 @@ impl Report {
             contexts: self.sites.len(),
             agreeing,
             differences,
+            string_storage: self
+                .sites
+                .iter()
+                .filter_map(|site| {
+                    Some(StringStorage {
+                        id: (&site.id).into(),
+                        context_id: site.context_id.0,
+                        context: site.context.clone(),
+                        units: site.string_frame_units?,
+                    })
+                })
+                .collect(),
             proofs: self.proof_closure(named),
         }
     }
@@ -233,11 +255,7 @@ impl Report {
             }
         }
         Difference {
-            id: CensusId {
-                function: site.id.function.clone(),
-                value: site.id.value,
-                storage: site.id.storage.into(),
-            },
+            id: (&site.id).into(),
             origin: (&site.origin).into(),
             context_id: site.context_id.0,
             context: site.context.clone(),
@@ -350,6 +368,7 @@ mod tests {
                 witness: "footprint unsealed".to_owned(),
             },
             home,
+            string_frame_units: None,
             obligations: Vec::new(),
             candidate_owner: None,
             proofs: Vec::new(),
@@ -391,7 +410,9 @@ mod tests {
     /// One row of each agreement kind, every edge and root kind, and a proof
     /// chain; the agreeing context is counted and not listed.
     fn report() -> Report {
-        let agrees = site(0, Home::Frame, &["frame"]);
+        let mut agrees = site(0, Home::Frame, &["frame"]);
+        agrees.id.storage = Storage::CallResult;
+        agrees.string_frame_units = Some(128);
         let mut conservative = site(1, Home::Heap(Reason::RepeatedInstances), &["frame"]);
         conservative.obligations = vec![Reason::RepeatedInstances, Reason::StorageBoundUnproved];
         conservative.multiplicity = Multiplicity::Unbounded {

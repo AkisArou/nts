@@ -38,6 +38,7 @@ mod placement;
 mod report;
 mod retention;
 mod roots;
+pub(super) mod storage;
 mod summary;
 
 pub use super::regions::placement::Storage;

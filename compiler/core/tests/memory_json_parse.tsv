@@ -165,7 +165,7 @@ driver	source	%24	String	@2592	heap StorageBoundUnproved; frontier own; one; sco
 driver	source	%26	String	@2592	heap StorageBoundUnproved; frontier own; one; scope; scope of source%26:String; holders {}; obligations {"StorageBoundUnproved"}; legacy ["heap"] agrees
 driver	source	%34	String	@2592	heap StorageBoundUnproved; frontier own; one; scope; scope of source%34:String; holders {}; obligations {"StorageBoundUnproved"}; legacy ["heap"] agrees
 driver	source	%36	String	@2592	heap StorageBoundUnproved; frontier own; one; scope; scope of source%36:String; holders {}; obligations {"StorageBoundUnproved"}; legacy ["heap"] agrees
-driver	source	%42	CallResult	@2790	heap StorageBoundUnproved; frontier own; one; scope; scope of source%42:CallResult; holders {}; obligations {"StorageBoundUnproved"}; legacy ["frame"] conservative StorageBoundUnproved
+driver	source	%42	CallResult	@2790	Frame; frontier own; one; scope; scope of source%42:CallResult; holders {}; obligations {}; legacy ["frame"] agrees
 driver	source	%44	String	@2592	heap StorageBoundUnproved; frontier own; one; scope; scope of source%44:String; holders {}; obligations {"StorageBoundUnproved"}; legacy ["heap"] agrees
 driver	source	%46	String	@2592	heap RepeatedInstances; frontier own; unbounded; scope; scope of source%46:String; holders {"Elements of source%1:Array"}; obligations {"RepeatedInstances", "StorageBoundUnproved"}; legacy ["heap"] agrees
 driver	source	%47	CallStorage	@2575	heap RepeatedInstances; frontier own; unbounded; scope; scope of source%47:CallStorage; holders {"Backing of source%1:Array"}; obligations {"RepeatedInstances", "StorageBoundUnproved"}; legacy ["heap"] agrees

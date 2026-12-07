@@ -14,8 +14,9 @@ const RC={backend:'c',provider:'rc'} as const;
 
 test('the compiler contract validates, and every difference is located with its proofs',()=>{
  const observation=validateComparison(contract(),RC);
- const {configuration,rows}=locate('memory','fixture',RC,observation);
+ const {configuration,rows,stringStorage}=locate('memory','fixture',RC,observation);
  assert.equal(configuration.status,'compared');
+ assert.deepEqual(stringStorage.map(row=>[row.id.function,row.context,row.units]),[['fixture','root',128]]);
  assert.equal(configuration.differences,observation.comparison.contexts-observation.comparison.agreeing);
  assert.deepEqual(rows.map(row=>row.agreement),['conservative','proved','unmapped','proved','proved','conservative']);
  // The proved row's proof and its premises travel with it; the others name none.
@@ -26,6 +27,7 @@ test('the compiler contract validates, and every difference is located with its 
 test('a projection that contradicts itself or the wire is an instrument failure',()=>{
  const broken=(edit:(value:any)=>void)=>{const value=contract();edit(value);return ()=>validateComparison(value,RC);};
  assert.throws(broken(value=>{value.comparison.schema=1;}),/version/);
+ assert.throws(broken(value=>{value.comparison.string_storage[0].units=129;}),/at most 128/);
  assert.throws(()=>validateComparison(contract(),{backend:'llvm',provider:'rc'}),/preparation/);
  assert.throws(broken(value=>{value.comparison.agreeing=0;}),/every context that does not agree is listed/);
  assert.throws(broken(value=>{value.comparison.differences[0].today[0].home='heap';}),/agreeing context is listed/);

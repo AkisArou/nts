@@ -8736,6 +8736,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/memory/storage.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/memory/summary.rs",
       "declarations": {
         "imports": [],
@@ -10942,6 +10949,34 @@
       "declarations": {
         "imports": [],
         "assets": [
+          {
+            "kind": "file",
+            "path": "../../../runtime/c/nts_runtime.c"
+          },
+          {
+            "kind": "file",
+            "path": "../../../runtime/c/nts_runtime.h"
+          },
+          {
+            "kind": "file",
+            "path": "../../../runtime/c/nts_string_view.h"
+          },
+          {
+            "kind": "file",
+            "path": "../../../runtime/c/nts_json.c"
+          },
+          {
+            "kind": "file",
+            "path": "../../../runtime/c/zmij/zmij-c.h"
+          },
+          {
+            "kind": "file",
+            "path": "../../../runtime/c/zmij/zmij.c"
+          },
+          {
+            "kind": "file",
+            "path": "../../../runtime/c/ffc/ffc.h"
+          },
           {
             "kind": "project-members",
             "role": "compiled-program",

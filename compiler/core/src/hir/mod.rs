@@ -1607,7 +1607,7 @@ pub enum OpKind {
         /// Only for an external helper that returns a *fresh* string. Set by
         /// [`place_allocations`] where two facts hold together: the result does
         /// not escape ([`escape`]), and its length cannot exceed this capacity
-        /// ([`flow::string_span`]). The helper then fills storage the caller
+        /// ([`memory::storage::string_span`]). The helper then fills storage the caller
         /// supplies instead of calling the allocator, and the result is
         /// `NTS_IMMORTAL`, so the release the counting pass emits is a no-op.
         ///
@@ -5115,8 +5115,9 @@ impl Cycles {
     /// string, a template, a boxed bigint and a date hold no reference. Any
     /// other type keeps the conservative answer: buffered.
     ///
-    /// The memory analysis's collector roots (`memory::roots`) ask exactly
-    /// this; the escape analysis's `buffers` asks its array half.
+    /// This is the type-derived descriptor for generated objects and arrays.
+    /// Runtime-produced headers also need [`Self::buffers_allocation`].
+    /// The escape analysis's `buffers` asks the array half.
     #[must_use]
     pub fn buffers(&self, ty: &HirType) -> bool {
         match ty {
@@ -5136,6 +5137,70 @@ impl Cycles {
             ) => false,
             _ => ty.may_hold_a_reference(),
         }
+    }
+
+    /// Whether the producer can put a buffered header in this value. Array
+    /// types describe elements, but runtime helpers choose their descriptor.
+    /// A copied array carries the source header's descriptor. If that header
+    /// cannot be followed to a producer, it may carry a cyclic descriptor.
+    ///
+    /// # Panics
+    ///
+    /// A registered runtime helper producing an array must describe its
+    /// descriptor. Missing metadata is an internal compiler error.
+    #[must_use]
+    pub fn buffers_allocation(&self, func: &Func, value: ValueId) -> bool {
+        use runtime::AllocationDescriptor::{
+            Acyclic, Cyclic, FirstArgument, FromPayload, PassedIn, Unmanaged,
+        };
+
+        fn is_array(ty: &HirType) -> bool {
+            match ty {
+                HirType::PossiblyUndefined(payload) => is_array(payload),
+                HirType::Managed(ManagedType::Array(_)) => true,
+                _ => false,
+            }
+        }
+
+        let mut current = value;
+        // The chain follows only identity projections and descriptor copies.
+        // An unknown producer or an exhausted walk may be buffered.
+        for _ in 0..=8 {
+            let Some(op) = func.values.get(current.0 as usize) else {
+                return true;
+            };
+            match &op.kind {
+                OpKind::Call {
+                    callee: Callee::External(name),
+                    args,
+                    ..
+                } => match runtime::allocation_descriptor(name) {
+                    Some(Acyclic | Unmanaged) => return false,
+                    Some(Cyclic | FromPayload | PassedIn) => return true,
+                    Some(FirstArgument) => {
+                        let Some(&source) = args.first() else {
+                            return true;
+                        };
+                        current = source;
+                    }
+                    None if is_array(&op.ty) => {
+                        assert!(
+                            runtime::raising(name).is_none(),
+                            "runtime array producer {name} has no allocation descriptor contract"
+                        );
+                        return true;
+                    }
+                    None => return self.buffers(&op.ty),
+                },
+                OpKind::Convert(source) => current = *source,
+                OpKind::ArrayNew { .. } | OpKind::ObjectNew { .. } => return self.buffers(&op.ty),
+                _ if is_array(&op.ty) => {
+                    return true;
+                }
+                _ => return self.buffers(&op.ty),
+            }
+        }
+        true
     }
 }
 
@@ -9340,7 +9405,7 @@ fn place_allocations(program: &mut Program) -> usize {
             if matches!(func.values[index].kind, OpKind::ObjectNew { frame: false }) {
                 func.values[index].kind = OpKind::ObjectNew { frame: true };
                 framed += 1;
-            } else if let Some(units) = frame_capacity(func, value)
+            } else if let Some(units) = memory::storage::frame_capacity(func, value)
                 && let OpKind::Call { frame, .. } = &mut func.values[index].kind
             {
                 *frame = Some(units);
@@ -9349,82 +9414,6 @@ fn place_allocations(program: &mut Program) -> usize {
         }
     }
     framed
-}
-
-/// Frame storage for a fresh string, where one is worth having.
-///
-/// An object's size is its type's, so keeping one in the frame needs no number.
-/// A string's is not, and nothing at the allocation site says what it will be —
-/// which is why this needs [`flow::string_span`], and why a *tokenizer* is the
-/// program that gains: it makes strings whose length is written down nowhere.
-///
-/// The caller has already established the other half, that the reference does
-/// not outlive the frame. Both are required and neither implies the other.
-fn frame_capacity(func: &Func, value: ValueId) -> Option<u32> {
-    /// Code units a frame string may hold.
-    ///
-    /// Storage is per allocation *site*, so a function with several pays for all
-    /// of them for its whole call — and a deep recursion pays again per level.
-    /// Past this the heap is the right answer, and a long slice is one where the
-    /// allocation is a smaller share of the copy anyway.
-    const LIMIT: u32 = 128;
-
-    let OpKind::Call {
-        callee: Callee::External(name),
-        ..
-    } = &func.values[value.0 as usize].kind
-    else {
-        return None;
-    };
-    // One code unit, whatever the argument is: `fromCharCode` truncates to
-    // sixteen bits and yields exactly one. The other helpers below are bounded
-    // by a string they were given, which is what `string_span` reads; this one
-    // is bounded by what it *is*, and asking `string_span` about a `double`
-    // argument would get no answer.
-    if name == "nts_string_from_char_code" {
-        return Some(1);
-    }
-    // Two, by the same argument and for the same reason it is a different
-    // function: a code point above 0xFFFF is a surrogate *pair*, and one at or
-    // below it is a single unit. Either way the bound is on what the helper is
-    // rather than on any argument, which is what lets it be stated here.
-    //
-    // The guard is what makes this exact rather than optimistic. Anything that
-    // is not an integer in [0, 0x10FFFF] throws before the call -- see
-    // `lower::guard_code_point` -- so there is no argument reaching this helper
-    // whose result is longer than two units.
-    if name == "nts_string_from_code_point" {
-        return Some(2);
-    }
-    // `String(x)`, whose length is bounded by what a double *is* rather than by
-    // any argument: the shortest round-tripping decimal needs at most 17
-    // significant digits, and the widest shape around them is
-    // `-1.2345678901234567e-308` at twenty-four characters.
-    //
-    // This is the difference between `String(x)` and `toLowerCase`, which
-    // cannot be placed at all: one has a bound the compiler can know before the
-    // call and the other's output length is its input's. `NTS_NUMBER_STRING_MAX`
-    // in the runtime header is the same number, and `nts_number_to_string_into`
-    // takes the heap rather than trusting it if a value ever exceeds it.
-    if name == "nts_number_to_string" {
-        return Some(40);
-    }
-    // The helpers with an `_into` form: each returns a *fresh* string, so
-    // nothing else can hold the one this builds.
-    if !matches!(
-        name.as_str(),
-        "nts_str_substring" | "nts_str_slice" | "nts_str_char_at" | "nts_concat"
-    ) {
-        return None;
-    }
-    let span = flow::string_span(func, value, 0)?;
-    if !(span.hi >= 0.0 && span.hi <= f64::from(LIMIT)) {
-        return None;
-    }
-    // Exact: the test above put it inside `0..=LIMIT`, and every whole number
-    // there is representable in both.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    Some(span.hi as u32)
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@
 //! - **heap storage:** a frame object's header is immortal, so its count
 //!   never changes and it is never buffered;
 //! - **a cyclic descriptor:** an acyclic one is never buffered on its own,
-//!   which [`Cycles::buffers`] answers exactly as the backends emit it;
+//!   which [`Cycles::buffers_allocation`] answers from the producer;
 //! - **a collector at all:** `NoGc` has none.
 //!
 //! A root is an allocation meeting all three. Everything it reaches through
@@ -33,7 +33,7 @@
 use std::collections::VecDeque;
 
 use super::graph::{Graph, Object, Slot};
-use crate::hir::{Cycles, Memory};
+use crate::hir::{Cycles, Func, Memory, ValueId};
 
 /// One analysed context of an allocation site, as the worklist reads it.
 pub(super) struct Candidate<'a> {
@@ -74,16 +74,18 @@ pub struct RootWork {
     pub turned: usize,
 }
 
-/// Whether a heap allocation of `ty` is a candidate the collector buffers,
-/// under `provider`. The descriptor answer is [`Cycles::buffers`], never a
-/// second derivation of it.
+/// Whether the allocation can carry a header the active collector buffers.
 pub(super) fn buffered(
     provider: Memory,
     cycles: Option<&Cycles>,
-    ty: &crate::hir::HirType,
+    function: &Func,
+    value: ValueId,
 ) -> bool {
     provider == Memory::ReferenceCounting
-        && cycles.map_or_else(|| ty.may_hold_a_reference(), |cycles| cycles.buffers(ty))
+        && cycles.map_or_else(
+            || function.value(value).ty.may_hold_a_reference(),
+            |cycles| cycles.buffers_allocation(function, value),
+        )
 }
 
 /// The descriptor answers for `program`, or `None` when an operation names a

@@ -13,6 +13,8 @@ pub struct Site {
     pub retention_frontier: String,
     pub bytes_held_to_frontier: RetainedBytes,
     pub home: Home,
+    /// A frame-capable call result holds at most this many UTF-16 code units.
+    pub string_frame_units: Option<u32>,
     /// All unsealed obligations, even when another reason selects the home.
     pub obligations: Vec<Reason>,
     /// Caller interval awaiting independent retention/runtime reset proofs.
@@ -508,6 +510,13 @@ impl Report {
     }
     fn render_site(out: &mut String, site: &Site) {
         Self::render_legacy_site(out, site);
+        if let Some(units) = site.string_frame_units {
+            let _ = writeln!(
+                out,
+                "string-frame-capacity\t{:?}\t%{}\t{:?}\t{units}",
+                site.id.function, site.id.value, site.context
+            );
+        }
         let _ = writeln!(
             out,
             "site\t{:?}\t%{}\t{:?}\t{:?}\t{:?}\t{:?}\tlegacy={:?}\towner={:?}\tobligations={:?}\tproofs={:?}\torigin={:?}\tretention={:?}\theld-bytes={:?}\treached={:?}\tholders={:?}\tcollector-root={:?}\tagreement={:?}",

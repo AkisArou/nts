@@ -1671,66 +1671,6 @@ fn held_by(ty: &super::HirType) -> Option<Facts> {
     Some(Facts::new(lo, hi, true, false, false))
 }
 
-pub(super) fn string_span(func: &Func, value: ValueId, depth: u32) -> Option<Facts> {
-    /// A slice of a slice of a slice is worth following; an unbounded chain is
-    /// not, and a cheap cap means this needs no reasoning about cycles.
-    const MAX_DEPTH: u32 = 8;
-
-    if depth > MAX_DEPTH {
-        return None;
-    }
-    let span = |of: ValueId| Some(string_span(func, of, depth + 1)?.hi);
-    Some(match &func.values[value.0 as usize].kind {
-        // A literal's length is written down in the literal. It is the count of
-        // UTF-16 code units and not of characters, which is what
-        // `String::length` means -- an emoji is two.
-        OpKind::ConstString(text) => {
-            let units = text.encode_utf16().count();
-            Facts::constant(f64::from(u32::try_from(units).unwrap_or(u32::MAX)))
-        }
-        OpKind::Binary {
-            op: super::BinOp::Concat,
-            lhs,
-            rhs,
-        } => upto(span(*lhs)? + span(*rhs)?),
-        OpKind::Call {
-            callee: super::Callee::External(name),
-            args,
-            ..
-        } => match (name.as_str(), args.first()) {
-            // Both clamp into the receiver, so neither can be longer than it.
-            ("nts_str_substring" | "nts_str_slice", Some(&source)) => upto(span(source)?),
-            // At most one code unit, for two different reasons: `charAt` clamps
-            // into the receiver and yields none where the index is out of
-            // range, while `fromCharCode` truncates its argument to sixteen
-            // bits and always yields exactly one.
-            //
-            // `hir::frame_capacity` has known the second since it was written.
-            // Saying it *here* too is what lets a **concatenation** of two of
-            // them be bounded -- and `String.fromCharCode(hi, lo)`, the
-            // surrogate pair every astral character goes through, was three of
-            // the eight allocations `node-utf8` made per decoded string.
-            ("nts_str_at" | "nts_str_char_at" | "nts_string_from_char_code", _) => upto(1.0),
-            // One or two: a code point above the basic plane is a surrogate
-            // pair, which is what makes this a different function.
-            ("nts_string_from_code_point", _) => upto(2.0),
-            // `a.concat(b)`. The `a + b` spelling is a `BinOp::Concat` and is
-            // handled above.
-            ("nts_concat", _) => match (args.first(), args.get(1)) {
-                (Some(&a), Some(&b)) => upto(span(a)? + span(b)?),
-                _ => return None,
-            },
-            _ => return None,
-        },
-        _ => return None,
-    })
-}
-
-/// `[0, hi]`, saturating at the largest length a string can have.
-fn upto(hi: f64) -> Facts {
-    Facts::new(0.0, hi.min(facts::U32_MAX), true, false, false)
-}
-
 /// What a **bound Java member** returns, from the descriptor in its own name.
 ///
 /// `from_jvm_descriptor` has existed and been tested since the day the binding
@@ -2131,7 +2071,9 @@ fn transfer_op(
                 }
                 // A string's length is bounded by the string it was made
                 // from, however many slices back that is.
-                _ => string_span(func, *array, 0).unwrap_or(bound).narrow(bound),
+                _ => super::memory::storage::string_span(func, *array)
+                    .unwrap_or(bound)
+                    .narrow(bound),
             }
         }
         // A parameter keeps what its declared type said. It is an operation

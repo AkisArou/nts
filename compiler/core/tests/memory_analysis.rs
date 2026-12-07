@@ -3465,14 +3465,355 @@ fn a_frame_container_is_held_only_when_a_buffered_root_reaches_it() {
     }
 }
 
+/// The one call-result string in the fixture, in each analysed context.
+fn string_sites<'r>(report: &'r Report, source: &str) -> Vec<&'r hir::memory::Site> {
+    let at = source.find("/*string*/").expect("the string marker") + "/*string*/".len();
+    let sites: Vec<_> = report
+        .sites
+        .iter()
+        .filter(|site| {
+            site.id.storage == hir::memory::Storage::CallResult
+                && site.origin.location.span.start as usize == at
+        })
+        .collect();
+    assert!(
+        !sites.is_empty(),
+        "no string allocation at {at}: {:?}",
+        report.sites
+    );
+    sites
+}
+
+#[test]
+fn string_call_storage_counts_utf16_units_and_requires_a_bound() {
+    use hir::contents::{Unknown, ValueFact};
+
+    let bounded = format!(r#""{}""#, "🦀".repeat(64));
+    let over = format!(r#""{}x""#, "🦀".repeat(64));
+    for (receiver, expected) in [
+        (bounded.as_str(), Some(128)),
+        (&over, None),
+        ("input", None),
+    ] {
+        let source = format!(
+            "export function work(first: number, last: number, input: string): number {{
+                const value = /*string*/{receiver}.slice(first, last);
+                return value.charCodeAt(0);
+            }}"
+        );
+        let report = inline("string-call-storage", &source);
+        for site in string_sites(&report, &source) {
+            let result = report
+                .values
+                .iter()
+                .find(|value| {
+                    value.function == site.id.function
+                        && value.context == site.context
+                        && value.value == site.id.value
+                })
+                .expect("the direct slice has a report row");
+            assert_eq!(result.payload, ValueFact::Unknown(Unknown::NotAnalysed));
+            assert_eq!(site.string_frame_units, expected, "{site:?}");
+            if expected.is_some() {
+                assert_eq!(site.home, Home::Frame, "{site:?}");
+                assert!(
+                    !site.obligations.contains(&Reason::StorageBoundUnproved),
+                    "{site:?}"
+                );
+            } else {
+                assert!(matches!(site.home, Home::Heap(_)), "{site:?}");
+                assert!(
+                    site.obligations.contains(&Reason::StorageBoundUnproved),
+                    "{site:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_split_array_keeps_a_proved_string_out_of_the_reference_counted_frame() {
+    for (producer, provider, buffered) in [
+        (r#""a,b".split(separator)"#, Memory::ReferenceCounting, true),
+        (r#"["a", "b"]"#, Memory::ReferenceCounting, false),
+        (r#""a,b".split(separator)"#, Memory::NoGc, false),
+    ] {
+        let source = format!(
+            "export function work(seed: number, separator: string): number {{
+                const array = {producer};
+                const value = /*string*/String.fromCharCode(seed);
+                array[0] = value;
+                return array[0]!.charCodeAt(0) + array.length;
+            }}"
+        );
+        let report = inline_for("string-collector-root", &source, provider);
+        for site in string_sites(&report, &source) {
+            assert_eq!(site.string_frame_units, Some(1), "{site:?}");
+            if buffered {
+                assert!(matches!(site.home, Home::Heap(_)), "{site:?}");
+                assert!(
+                    site.obligations.contains(&Reason::RuntimeRootContract),
+                    "{site:?}"
+                );
+                assert!(held(site), "{site:?}");
+            } else {
+                assert_eq!(site.home, Home::Frame, "{site:?}");
+                assert!(!held(site), "{site:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_original_split_element_has_a_string_payload_and_an_identity() {
+    use hir::contents::{Tags, ValueFact};
+
+    let source = r"
+        export function work(input: string, separator: string, index: number): number {
+            const parts = input.split(separator);
+            return parts[index]?.length ?? 0;
+        }
+    ";
+    for provider in [Memory::NoGc, Memory::ReferenceCounting] {
+        let prepared = inline_prepared(
+            "original-split-element",
+            source,
+            provider,
+            hir::backend::Backend::C,
+        );
+        let report = prepared.memory.expect("requested report");
+        assert!(report.failure.is_none(), "{:?}", report.failure);
+        let work = prepared
+            .program
+            .funcs
+            .iter()
+            .find(|func| func.name == "work")
+            .expect("work");
+        let index = work
+            .values
+            .iter()
+            .position(|op| matches!(op.kind, hir::OpKind::ArrayGet { .. }))
+            .expect("an original split element is read");
+        let read = report
+            .values
+            .iter()
+            .find(|value| value.function == work.name && value.value as usize == index)
+            .expect("the element read has a report row");
+        assert_eq!(read.aliases.len(), 1, "{read:?}");
+        assert!(read.aliases[0].ends_with(":split strings"), "{read:?}");
+        assert!(
+            matches!(read.payload, ValueFact::Known { tags, .. }
+            if tags == Tags::STRING.union(Tags::UNDEFINED)),
+            "{read:?}"
+        );
+    }
+}
+
+#[test]
+fn returning_split_elements_allows_the_copied_source_to_stay_in_its_frame() {
+    let source = r#"
+        export function work(first: number, last: number, separator: string): string[] {
+            const input = /*string*/"abcdefghijklmnopqrstuvwx".slice(first, last);
+            return input.split(separator);
+        }
+    "#;
+    for provider in [Memory::NoGc, Memory::ReferenceCounting] {
+        let report = inline_for("split-copied-source", source, provider);
+        for site in string_sites(&report, source) {
+            assert_eq!(site.home, Home::Frame, "{site:?}");
+            assert!(site.holders.is_empty(), "{site:?}");
+        }
+    }
+}
+
+#[test]
+fn an_array_read_from_a_promise_keeps_its_producers_descriptor() {
+    let source = "
+        export async function work(seed: number): Promise<number> {
+            const values = await Promise.all([Promise.resolve(seed)]);
+            return values[0] ?? 0;
+        }
+    ";
+    let prepared = inline_prepared(
+        "array-from-promise",
+        source,
+        Memory::ReferenceCounting,
+        hir::backend::Backend::C,
+    );
+    let report = prepared.memory.expect("the array payload is analysed");
+    assert!(report.failure.is_none(), "{:?}", report.failure);
+    let cycles = prepared.program.cycles();
+    let mut checked = 0;
+    for func in &prepared.program.funcs {
+        for (index, op) in func.values.iter().enumerate() {
+            if matches!(&op.kind, hir::OpKind::Call { callee: hir::Callee::External(name), .. }
+                if name == "nts_promise_reference")
+                && matches!(op.ty, hir::HirType::Managed(hir::ManagedType::Array(_)))
+            {
+                assert!(
+                    cycles.buffers_allocation(
+                        func,
+                        hir::ValueId(u32::try_from(index).expect("value"))
+                    )
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0, "the preparation reads a promise payload");
+}
+
+/// Every declared array result, plus every helper marked as allocating.
+fn runtime_descriptor_declarations() -> Vec<(String, bool)> {
+    let header = include_str!("../../../runtime/c/nts_runtime.h");
+    let mut lines = header.lines().map(str::trim_start);
+    let mut declarations = Vec::new();
+    while let Some(line) = lines.next() {
+        let (first, marked) = match line.split_once(' ') {
+            Some(("NTS_ALLOCATES" | "NTS_ALLOCATES_OR_NULL", rest)) => (rest, true),
+            _ => (line, false),
+        };
+        let array = first
+            .strip_prefix("NtsArray *")
+            .is_some_and(|tail| tail.trim().is_empty() || tail.trim_start().starts_with("nts_"));
+        if !marked && !array {
+            continue;
+        }
+        let mut declaration = first.to_owned();
+        while !declaration.contains('(') {
+            declaration.push(' ');
+            declaration.push_str(lines.next().expect("a helper's parameter list"));
+        }
+        let (before, _) = declaration.split_once('(').expect("a parameter list");
+        let name = before
+            .trim_end()
+            .rsplit(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+            .next()
+            .expect("a name");
+        assert!(name.starts_with("nts_"), "{declaration}");
+        declarations.push((name.to_owned(), array));
+    }
+    declarations
+}
+
+#[test]
+fn every_allocating_runtime_declaration_has_a_descriptor_contract() {
+    let declarations = runtime_descriptor_declarations();
+    assert!(
+        declarations.len() >= 60,
+        "the allocation declarations were not read"
+    );
+    for (name, _) in declarations {
+        assert!(
+            hir::runtime::allocation_descriptor(&name).is_some(),
+            "runtime allocator {name} has no descriptor contract"
+        );
+        assert!(
+            hir::runtime::raising(&name).is_some(),
+            "descriptor for {name} is outside the runtime registry"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_runtime_array_descriptors() {
+    use hir::runtime::{AllocationDescriptor, allocation_descriptor};
+    use std::{collections::BTreeSet, process::Command};
+
+    let runtime = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/c");
+    let scratch = crate::scratch::ScratchDir::in_target("runtime-array-descriptors");
+    let driver = scratch.join("driver.c");
+    let binary = scratch.join("descriptors");
+    std::fs::write(&driver, include_str!("runtime_array_descriptors.c")).expect("write the probe");
+    let compile = Command::new("clang")
+        .args([
+            "-std=gnu11",
+            "-DNTS_PROVIDER_RC",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-Wl,--gc-sections",
+            "-pthread",
+            "-I",
+        ])
+        .arg(&runtime)
+        .arg(&driver)
+        .arg(runtime.join("nts_runtime.c"))
+        .arg(runtime.join("nts_json.c"))
+        .args(["-lm", "-o"])
+        .arg(&binary)
+        .output()
+        .expect("clang is required for the native descriptor probe");
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let run = Command::new(&binary)
+        .output()
+        .expect("native descriptor probe");
+    let stdout = String::from_utf8(run.stdout).expect("descriptor rows");
+    assert!(
+        run.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let mut checked = BTreeSet::new();
+    for line in stdout.lines() {
+        let fields: Vec<_> = line.split('\t').collect();
+        let [name, contract, cyclic] = fields.as_slice() else {
+            panic!("invalid native descriptor row: {line}");
+        };
+        let emitted = match (*contract, *cyclic) {
+            ("fixed", "0") => AllocationDescriptor::Acyclic,
+            ("fixed", "1") => AllocationDescriptor::Cyclic,
+            ("first", "0" | "1") => AllocationDescriptor::FirstArgument,
+            ("payload", "0" | "1") => AllocationDescriptor::FromPayload,
+            ("explicit", "0" | "1") => AllocationDescriptor::PassedIn,
+            _ => panic!("invalid native descriptor row: {line}"),
+        };
+        assert_eq!(allocation_descriptor(name), Some(emitted), "{line}");
+        checked.insert(*name);
+    }
+    // WinRT helpers aren't linked into a Linux executable. Read this producer's
+    // allocation from the implementation and compare it to the same descriptor
+    // that the native split and argv probe above observes.
+    let winrt = include_str!("../../../runtime/c/nts_winrt.c");
+    let (body, _) = winrt
+        .split_once("NtsArray *nts_winrt_received_strings(")
+        .and_then(|(_, tail)| tail.split_once("\n}"))
+        .expect("the WinRT string array producer");
+    assert!(
+        body.contains("nts_array_new(&nts_desc_ref, count)"),
+        "{body}"
+    );
+    assert_eq!(
+        allocation_descriptor("nts_winrt_received_strings"),
+        Some(AllocationDescriptor::Cyclic)
+    );
+    checked.insert("nts_winrt_received_strings");
+
+    for (name, _) in runtime_descriptor_declarations()
+        .into_iter()
+        .filter(|(_, array)| *array)
+    {
+        assert!(
+            checked.contains(name.as_str()),
+            "the native probe needs a row for {name}"
+        );
+    }
+}
+
 /// One root predicate: the analysis's collector roots are exactly the heap
 /// sites the emitted descriptors make the collector buffer. For every
 /// `tests/memory` case, on C and LLVM, under each provider, a site is its own
 /// root exactly when its placement is the heap, it is an object header (not
-/// growth storage) and [`hir::Cycles::buffers`] over the program the backend
-/// emits answers yes for its type. Under `NoGc` there is no root at all.
+/// growth storage) and [`hir::Cycles::buffers_allocation`] over the program
+/// the backend emits answers yes for its producer. Under `NoGc` there is no root at all.
 #[test]
 fn collector_roots_agree_with_the_emitted_descriptors() {
+    #[cfg(target_os = "linux")]
+    check_runtime_array_descriptors();
     let cases = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/memory");
     let mut names: Vec<String> = std::fs::read_dir(&cases)
         .expect("the corpus")
@@ -3577,7 +3918,7 @@ fn roots_agree(
             .is_some_and(|held| held.starts_with("root"));
         let expected = heap[&site.id]
             && site.id.storage != hir::memory::Storage::CallStorage
-            && cycles.buffers(&op.ty);
+            && cycles.buffers_allocation(function, hir::ValueId(site.id.value));
         assert_eq!(
             root, expected,
             "{at}: {own} ({:?}) root {:?}, home {:?}",
