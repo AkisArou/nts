@@ -5827,8 +5827,15 @@ impl<'p> Builder<'p> {
             | OpKind::InstanceOf { .. }
             | OpKind::TagOf { .. }
             | OpKind::OptionalDefined(_) => {
-                self.graph
-                    .payload(into, ValueFact::Unknown(Unknown::NotAnalysed));
+                let fact = if self.purpose == Purpose::Contents {
+                    super::super::contents::scalar(function, op)
+                } else {
+                    None
+                };
+                self.graph.payload(
+                    into,
+                    fact.unwrap_or(ValueFact::Unknown(Unknown::NotAnalysed)),
+                );
             }
             // Implicit calls must already be explicit HIR calls. Any operation
             // not covered here that can touch references is an opaque effect,

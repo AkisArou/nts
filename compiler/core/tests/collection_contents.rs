@@ -2,7 +2,7 @@
 #![allow(clippy::expect_used)]
 
 use camino::Utf8Path;
-use nts_core::hir::{self, Memory, backend::Backend, memory::SolveRevision};
+use nts_core::hir::{self, Callee, Memory, OpKind, backend::Backend, memory::SolveRevision};
 use nts_frontend_ts::Frontend;
 
 use crate::scratch::ScratchDir;
@@ -73,6 +73,48 @@ fn preparation_names_each_memory_solve_revision() {
             format!("{:?}", diagnostic.program),
             format!("{:?}", ordinary.program)
         );
+    }
+}
+
+#[test]
+fn an_array_length_writer_keeps_the_raw_number_column() {
+    let snapshot = capture(
+        r#"
+        export function index(names: readonly string[]): number {
+            const at = new Map<string, number>();
+            const kept: string[] = [];
+            for (const name of names) {
+                const prior = at.get(name);
+                if (prior === undefined) {
+                    at.set(name, kept.length);
+                    kept.push(name);
+                } else {
+                    kept[prior] = name;
+                }
+            }
+            return at.get("") ?? -1;
+        }
+    "#,
+    );
+    for backend in [Backend::C, Backend::Llvm] {
+        for provider in [Memory::NoGc, Memory::ReferenceCounting] {
+            let options = hir::Options {
+                provider,
+                ..hir::Options::new(backend, hir::EntryUnwind::Terminal)
+            };
+            let prepared = hir::prepare_with(&snapshot, &options).expect("index prepares");
+            let index = prepared
+                .program
+                .funcs
+                .iter()
+                .find(|func| func.name == "index")
+                .expect("index is a compiled entry");
+            assert!(index.blocks.iter().flat_map(|block| &block.ops).any(|&id| {
+                matches!(&index.value(id).kind,
+                    OpKind::Call { callee: Callee::External(name), .. }
+                    if name == "nts_map_new_f64")
+            }));
+        }
     }
 }
 
