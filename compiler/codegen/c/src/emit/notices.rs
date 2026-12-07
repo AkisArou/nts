@@ -1,109 +1,181 @@
 //! Components carry their sources and full notices through one selection.
 //! Replacing an optional component replaces the whole group, including notices.
+//!
+//! One catalog names every file and says when it travels; a file's contents
+//! are rendered only for a program that reaches it. Generated Unicode tables
+//! run to hundreds of kilobytes, so asking which files exist (as a reused
+//! output's cleanup does) reads names alone.
 
 use super::{Support, UnicodeNeeds};
 
-struct Component {
-    sources: Vec<Support<'static>>,
-    notices: Vec<Support<'static>>,
+/// When a catalogued file travels with a program.
+#[derive(Clone, Copy)]
+enum Reach {
+    Always,
+    /// Any Unicode helper: the shared header and the Unicode data notice.
+    /// Case conversion and normalization print tables from the same UCD
+    /// model, under one notice.
+    Unicode,
+    Case,
+    Normalization,
 }
 
-fn file(name: &'static str, contents: &'static str, compiled: bool) -> Support<'static> {
-    Support {
+impl Reach {
+    fn reached(self, needs: UnicodeNeeds) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Unicode => needs.any(),
+            Self::Case => needs.case(),
+            Self::Normalization => needs.normalization(),
+        }
+    }
+}
+
+struct Catalogued {
+    name: &'static str,
+    /// Rendered only once the file is reached.
+    contents: fn(UnicodeNeeds) -> &'static str,
+    compiled: bool,
+    reach: Reach,
+}
+
+const fn file(
+    name: &'static str,
+    contents: fn(UnicodeNeeds) -> &'static str,
+    compiled: bool,
+    reach: Reach,
+) -> Catalogued {
+    Catalogued {
         name,
         contents,
         compiled,
+        reach,
     }
 }
 
+/// In output order: each component's sources, then its notices.
+static CATALOG: [Catalogued; 13] = [
+    // The runtime. Apache-2.0 WITH LLVM-exception exempts embedded nts
+    // runtime code from program notice files; third-party groups keep their
+    // terms.
+    file(
+        super::RUNTIME_HEADER_NAME,
+        |_| super::RUNTIME_HEADER,
+        false,
+        Reach::Always,
+    ),
+    file(
+        super::STRING_VIEW_HEADER_NAME,
+        |_| super::STRING_VIEW_HEADER,
+        false,
+        Reach::Always,
+    ),
+    file(
+        super::RUNTIME_SOURCE_NAME,
+        |_| super::RUNTIME_SOURCE,
+        true,
+        Reach::Always,
+    ),
+    // nts_runtime.c includes both zmij sources, so they always travel.
+    file(
+        super::ZMIJ_HEADER_NAME,
+        |_| super::ZMIJ_HEADER,
+        false,
+        Reach::Always,
+    ),
+    file(
+        super::ZMIJ_SOURCE_NAME,
+        |_| super::ZMIJ_SOURCE,
+        false,
+        Reach::Always,
+    ),
+    file(
+        "notices/zmij/LICENSE",
+        |_| include_str!("../../../../../runtime/c/zmij/LICENSE"),
+        false,
+        Reach::Always,
+    ),
+    // FFC is used under BSL-1.0: machine-executable object code needs no
+    // notice. Its unchanged source header carries the full text; all three
+    // upstream alternatives stay in compiler attributions.
+    file(
+        super::FFC_HEADER_NAME,
+        |_| super::FFC_HEADER,
+        false,
+        Reach::Always,
+    ),
+    // Unicode: one component, under one notice.
+    file(
+        super::UNICODE_HEADER_NAME,
+        |_| super::UNICODE_HEADER,
+        false,
+        Reach::Unicode,
+    ),
+    file(
+        super::unicode_tables::HEADER_NAME,
+        super::unicode_tables::header,
+        false,
+        Reach::Case,
+    ),
+    file(
+        super::UNICODE_SOURCE_NAME,
+        |_| super::UNICODE_SOURCE,
+        true,
+        Reach::Case,
+    ),
+    file(
+        super::normalize_tables::HEADER_NAME,
+        super::normalize_tables::header,
+        false,
+        Reach::Normalization,
+    ),
+    file(
+        super::NORMALIZE_SOURCE_NAME,
+        |_| super::NORMALIZE_SOURCE,
+        true,
+        Reach::Normalization,
+    ),
+    file(
+        "notices/unicode-data/LICENSE",
+        |_| nts_unicode::LICENSE,
+        false,
+        Reach::Unicode,
+    ),
+];
+
 pub(super) fn support_files(needs: UnicodeNeeds) -> Vec<Support<'static>> {
-    let mut components = vec![
-        Component {
-            sources: vec![
-                file(super::RUNTIME_HEADER_NAME, super::RUNTIME_HEADER, false),
-                file(
-                    super::STRING_VIEW_HEADER_NAME,
-                    super::STRING_VIEW_HEADER,
-                    false,
-                ),
-                file(super::RUNTIME_SOURCE_NAME, super::RUNTIME_SOURCE, true),
-            ],
-            // Apache-2.0 WITH LLVM-exception exempts embedded nts runtime code
-            // from program notice files; third-party groups keep their terms.
-            notices: Vec::new(),
-        },
-        // nts_runtime.c includes both sources, so these groups always travel.
-        Component {
-            sources: vec![
-                file(super::ZMIJ_HEADER_NAME, super::ZMIJ_HEADER, false),
-                file(super::ZMIJ_SOURCE_NAME, super::ZMIJ_SOURCE, false),
-            ],
-            notices: vec![file(
-                "notices/zmij/LICENSE",
-                include_str!("../../../../../runtime/c/zmij/LICENSE"),
-                false,
-            )],
-        },
-        Component {
-            sources: vec![file(super::FFC_HEADER_NAME, super::FFC_HEADER, false)],
-            // FFC is used under BSL-1.0: machine-executable object code needs
-            // no notice. Its unchanged source header carries the full text;
-            // all three upstream alternatives stay in compiler attributions.
-            notices: Vec::new(),
-        },
-    ];
-    let mut unicode_sources = Vec::new();
-    if needs.any() {
-        unicode_sources.push(file(
-            super::UNICODE_HEADER_NAME,
-            super::UNICODE_HEADER,
-            false,
-        ));
-    }
-    if needs.case() {
-        unicode_sources.push(file(
-            super::unicode_tables::HEADER_NAME,
-            super::unicode_tables::header(needs),
-            false,
-        ));
-        unicode_sources.push(file(
-            super::UNICODE_SOURCE_NAME,
-            super::UNICODE_SOURCE,
-            true,
-        ));
-    }
-    if needs.normalization() {
-        unicode_sources.push(file(
-            super::normalize_tables::HEADER_NAME,
-            super::normalize_tables::header(needs),
-            false,
-        ));
-        unicode_sources.push(file(
-            super::NORMALIZE_SOURCE_NAME,
-            super::NORMALIZE_SOURCE,
-            true,
-        ));
-    }
-    if needs.any() {
-        // One component: case conversion and normalization print tables
-        // from the same UCD model, under one notice.
-        components.push(Component {
-            sources: unicode_sources,
-            notices: vec![file(
-                "notices/unicode-data/LICENSE",
-                nts_unicode::LICENSE,
-                false,
-            )],
-        });
-    }
-    components
-        .into_iter()
-        .flat_map(|group| group.sources.into_iter().chain(group.notices))
+    CATALOG
+        .iter()
+        .filter(|file| file.reach.reached(needs))
+        .map(|file| Support {
+            name: file.name,
+            contents: (file.contents)(needs),
+            compiled: file.compiled,
+        })
         .collect()
+}
+
+/// Every catalogued file's name, whatever a program reaches, with no
+/// contents rendered.
+pub(super) fn every_name() -> impl Iterator<Item = &'static str> {
+    CATALOG.iter().map(|file| file.name)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Generated table headers rendered on this thread, by either table
+    /// generator's accessor.
+    pub(super) static TABLES_RENDERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{TABLES_RENDERED, UnicodeNeeds};
+
+    fn rendered() -> usize {
+        TABLES_RENDERED.with(std::cell::Cell::get)
+    }
+
     #[test]
     fn program_notices_cover_exactly_the_third_party_components() {
         for (unicode, expected) in [
@@ -128,5 +200,30 @@ mod tests {
                     .all(|file| !file.compiled && !file.contents.is_empty())
             );
         }
+    }
+
+    /// What a program that reaches no Unicode helper is given, and the
+    /// names a reused output is cleared of, render no generated table; one
+    /// that reaches them all renders them, which shows the count counts.
+    #[test]
+    fn listing_names_renders_no_table() {
+        let before = rendered();
+        let names: Vec<_> = crate::emit::every_support_name();
+        let plain = super::support_files(UnicodeNeeds::NONE);
+        assert_eq!(rendered(), before, "a plain program rendered a table");
+        assert!(plain.iter().all(|file| names.contains(&file.name)));
+
+        let all = super::support_files(UnicodeNeeds::ALL);
+        assert_eq!(
+            rendered(),
+            before + 2,
+            "both table headers render once each"
+        );
+        let every: Vec<_> = super::every_name().collect();
+        assert_eq!(
+            all.iter().map(|file| file.name).collect::<Vec<_>>(),
+            every,
+            "a program that reaches everything is given every catalogued file"
+        );
     }
 }

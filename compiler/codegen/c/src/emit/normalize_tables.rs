@@ -28,6 +28,8 @@ pub(super) const HEADER_NAME: &str = "nts_normalize_tables.h";
 pub(super) fn header(needs: UnicodeNeeds) -> &'static str {
     static CANONICAL: LazyLock<String> = LazyLock::new(|| generate(false));
     static BOTH: LazyLock<String> = LazyLock::new(|| generate(true));
+    #[cfg(test)]
+    super::notices::TABLES_RENDERED.with(|count| count.set(count.get() + 1));
     match needs.normalization {
         Normalization::Compatibility => &BOTH,
         Normalization::Canonical => &CANONICAL,

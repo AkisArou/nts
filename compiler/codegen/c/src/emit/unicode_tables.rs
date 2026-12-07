@@ -56,6 +56,8 @@ pub(super) fn header(needs: UnicodeNeeds) -> &'static str {
         })
     });
     static BOTH: LazyLock<String> = LazyLock::new(|| generate(UnicodeNeeds::ALL));
+    #[cfg(test)]
+    super::notices::TABLES_RENDERED.with(|count| count.set(count.get() + 1));
     match (needs.lower, needs.upper) {
         (true, true) => &BOTH,
         (true, false) => &LOWER,

@@ -331,16 +331,15 @@ const WINRT_HELPERS: [&str; 18] = [
 ];
 
 /// Every file [`Emitted::support_files`] can write beside `program.c`, for any
-/// program. A reused output directory is cleared of these before a program
+/// program, by name: no file's contents are rendered, so the generated
+/// Unicode tables cost nothing to a program that never reaches them. A
+/// reused output directory is cleared of these before a program
 /// writes its own set, so a source an earlier program needed (the
 /// normalization tables, say) is never compiled into one that does not, and
 /// no notice outlives the component it covers.
 #[must_use]
 pub fn every_support_name() -> Vec<&'static str> {
-    let mut names: Vec<&'static str> = support_files(UnicodeNeeds::ALL)
-        .iter()
-        .map(|file| file.name)
-        .collect();
+    let mut names: Vec<&'static str> = notices::every_name().collect();
     names.extend([
         GOBJECT_HEADER_NAME,
         GOBJECT_SOURCE_NAME,
