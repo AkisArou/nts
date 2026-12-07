@@ -1,3 +1,9 @@
+// expect-ir: c llvm: count str.concat.parts in getterChain == 2
+// expect-ir: c llvm: count str.concat.parts in getterTemplate == 2
+// expect-ir: c llvm: count str.concat.parts in primitiveOrder == 1
+// expect-ir: c llvm: count str.concat.parts in templateConversionOrder == 1
+// expect-ir: c llvm: count str.concat.parts in charCodeAndSlice == 1
+// expect-ir: c llvm: no concat in charCodeAndSlice
 // expect-ir: c llvm: count str.concat.parts in arithmetic == 1
 // expect-ir: c llvm: count str.fragment in arithmetic == 2
 // expect-ir: c llvm: no concat in arithmetic
@@ -103,4 +109,24 @@ export function readStoredConversion(n: number): string {
 
 export function primitiveWidths(n: number): string {
   return `${(n & 1) !== 0}:${BigInt(n | 0)}:${n}:${String.fromCharCode(0xd800 | (n & 15))}`;
+}
+
+export function charCodeAndSlice(text: string, n: number): string {
+  return text + text.slice(1, 21) + String.fromCharCode(n | 0);
+}
+
+export function rhsAccumulation(a: string, b: string, c: string, n: number): string {
+  let out = "";
+  for (let i = 0; i < (n & 3); i++) {
+    out += a + b + c;
+  }
+  return out;
+}
+
+export function leftSpineAccumulation(a: string, b: string, c: string, n: number): string {
+  let out = "";
+  for (let i = 0; i < (n & 3); i++) {
+    out = out + a + b + c;
+  }
+  return out;
 }

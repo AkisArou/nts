@@ -9100,18 +9100,13 @@ fn prepare_lowered(
     // A string a call builds only for its caller to append is built in the
     // caller's string instead, under counting (`destinations`). Before escape
     // and counting, which have to see the variants and the calls sent to them.
-    let destinations = destinations::pass(
+    destinations::pass(
         &mut program,
         options.provider,
         options.roots,
+        options.backend,
         foreign_counts,
     );
-    if matches!(
-        options.backend,
-        backend::Backend::C | backend::Backend::Llvm
-    ) {
-        concat::pass(&mut program, options.provider, &destinations);
-    }
 
     // A decided test leaves a jump, not a lifetime boundary. Canonicalize all
     // straight-line chains before escape, ownership and counting: retaining a

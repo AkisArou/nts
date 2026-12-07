@@ -63,18 +63,28 @@ use super::{
 
 const STRING: HirType = HirType::Managed(ManagedType::String);
 
-/// Give every function whose string answer some call only appends a variant
-/// that appends it into the caller's string, and send those calls there,
-/// under counting only (the module note says why). Returns the generated
-/// variants, whose destination chain must keep its consuming appends.
+/// Reserve the consuming variants of original builders, then fold fresh native
+/// chains before routing the remaining appends. A finite chain can otherwise
+/// disappear into its last operand's destination variant, leaving a temporary
+/// prefix the exact copy no longer sees.
 pub(super) fn pass(
     program: &mut Program,
     provider: Memory,
     roots: Roots<'_>,
+    backend: super::backend::Backend,
     foreign_counts: bool,
-) -> BTreeSet<String> {
+) {
+    let exact = matches!(
+        backend,
+        super::backend::Backend::C | super::backend::Backend::Llvm
+    );
     if provider != Memory::ReferenceCounting {
-        return BTreeSet::new();
+        if exact {
+            for func in &mut program.funcs {
+                super::concat::plan(func, provider).apply(func);
+            }
+        }
+        return;
     }
     let answers: FxHashMap<String, BTreeMap<ValueId, ReturnedString>> = program
         .funcs
@@ -88,6 +98,15 @@ pub(super) fn pass(
     // dropped, which can leave another handing its string to one that no
     // longer exists; so build, ask, drop and build again until nothing drops.
     // Each round removes a function, so it ends.
+    let folds: Vec<_> = if exact {
+        program
+            .funcs
+            .iter()
+            .map(|func| super::concat::plan(func, provider))
+            .collect()
+    } else {
+        Vec::new()
+    };
     loop {
         let mut trial = program.clone();
         for name in &wanted {
@@ -95,7 +114,18 @@ pub(super) fn pass(
                 continue;
             };
             let variant = variant(func, &answers[name], &wanted, &names);
+            debug_assert!(
+                !variant
+                    .values
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::ConcatParts(_))),
+                "destination variant {} must be built from pristine HIR",
+                variant.name
+            );
             trial.funcs.push(variant);
+        }
+        for (func, fold) in trial.funcs.iter_mut().zip(&folds) {
+            fold.apply(func);
         }
         // The runtime helpers' appends, in the variants as everywhere else: a
         // variant's first append may become one, and whether it takes its
@@ -105,7 +135,7 @@ pub(super) fn pass(
         }
         if wanted.is_empty() {
             *program = trial;
-            return BTreeSet::new();
+            return;
         }
         // The calls first, then the question: whether a variant takes its
         // string over is asked of its callers as well (`own`), and these are
@@ -136,10 +166,7 @@ pub(super) fn pass(
             // under `-Werror` (`unicodeEscape` in `json-serialize`).
             super::reachable::prune(&mut trial, roots);
             *program = trial;
-            return wanted
-                .into_iter()
-                .map(|name| names[&name].clone())
-                .collect();
+            return;
         }
         for name in refused {
             wanted.remove(&name);
