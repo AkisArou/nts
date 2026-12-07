@@ -402,7 +402,7 @@ mod tests {
             funcs: vec![body.clone()],
             ..Program::default()
         };
-        let contents = hir::memory::Contents::of(&program);
+        let contents = hir::memory::Contents::observe(&program);
         FunctionFacts::of(body, |id| contents.read(0, id))
     }
 
@@ -471,7 +471,7 @@ mod tests {
                 ),
                 reverse,
             );
-            let contents = Contents::of(&program);
+            let contents = Contents::observe(&program);
             assert_eq!(contents.failure(), None);
             let [row] = contents.allocations() else {
                 panic!("one Map allocation")
@@ -497,7 +497,7 @@ mod tests {
                 ),
             ] {
                 let (program, _) = through_callee(stored, reverse);
-                let contents = Contents::of(&program);
+                let contents = Contents::observe(&program);
                 for (function, receiver) in [(0, ValueId(1)), (0, ValueId(7)), (1, ValueId(0))] {
                     let fact = contents.slot(function, receiver, CollectionSlot::Value);
                     assert!(
@@ -513,7 +513,7 @@ mod tests {
     fn an_unknown_arrival_vetoes_a_known_collection_in_another_context() {
         let (mut program, _) = through_callee(op(OpKind::ConstFloat(9.0), number()), false);
         program.funcs[1].exported = true;
-        let contents = Contents::of(&program);
+        let contents = Contents::observe(&program);
 
         let [row] = contents.allocations() else {
             panic!("one Map allocation");
@@ -533,7 +533,7 @@ mod tests {
             &mut program.funcs[1],
             call("unknown_writer", &[0], HirType::Void),
         );
-        let contents = Contents::of(&program);
+        let contents = Contents::observe(&program);
         let [row] = contents.allocations() else {
             panic!("one Map allocation")
         };
@@ -543,7 +543,7 @@ mod tests {
         );
         assert_eq!(row.value_slot, ValueFact::Unknown(Unknown::OpenWriterSet));
         assert_eq!(row.value_writers.len(), 2);
-        let bounded = Contents::with_limits(
+        let bounded = Contents::observe_with_limits(
             &program,
             Limits {
                 work_per_operation: 1,
@@ -574,7 +574,7 @@ mod tests {
             funcs: vec![body],
             ..Program::default()
         };
-        let contents = Contents::of(&program);
+        let contents = Contents::observe(&program);
         for slot in [CollectionSlot::Key, CollectionSlot::Value] {
             assert!(contents.slot(0, ValueId(1), slot).has_only(Tags::STRING));
         }
@@ -600,7 +600,7 @@ mod tests {
             ],
             ..Program::default()
         };
-        let contents = Contents::of(&program);
+        let contents = Contents::observe(&program);
         let key = contents
             .slot(0, ValueId(1), CollectionSlot::Key)
             .numeric()
@@ -663,7 +663,7 @@ mod tests {
                 }],
                 ..Program::default()
             };
-            let contents = Contents::of(&program);
+            let contents = Contents::observe(&program);
             let [row] = contents.allocations() else {
                 panic!("one Map allocation")
             };

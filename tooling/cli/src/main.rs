@@ -2856,7 +2856,18 @@ fn prepare_for_listing(
     tsconfig: &Utf8Path,
     snapshot: &nts_semantic_schema::SemanticSnapshot,
 ) -> Result<(String, hir::Prepared, Option<String>)> {
-    prepare_as(hir_preparation()?, tsconfig, snapshot, false)
+    prepare_as(
+        hir_preparation()?,
+        tsconfig,
+        snapshot,
+        ListingObservation::None,
+    )
+}
+
+enum ListingObservation {
+    None,
+    Memory,
+    Contents,
 }
 
 /// [`prepare_for_listing`] for a backend the caller names, which is how
@@ -2865,7 +2876,7 @@ fn prepare_as(
     (backend, provider): (nts_codegen_common::Backend, hir::Memory),
     tsconfig: &Utf8Path,
     snapshot: &nts_semantic_schema::SemanticSnapshot,
-    observe_memory: bool,
+    observation: ListingObservation,
 ) -> Result<(String, hir::Prepared, Option<String>)> {
     let header = format!(
         "preparation: backend={} provider={provider:?}",
@@ -2934,10 +2945,10 @@ fn prepare_as(
     // complaints are returned beside the program rather than in its place.
     let raw = hir::RawProgram::lower(snapshot, options.entry_files, options.foreign);
     let preparation = hir::PreparationOptions::from(&options);
-    let prepared = if observe_memory {
-        raw.into_unverified_with_memory(&preparation)
-    } else {
-        raw.into_unverified(&preparation)
+    let prepared = match observation {
+        ListingObservation::None => raw.into_unverified(&preparation),
+        ListingObservation::Memory => raw.into_unverified_with_memory(&preparation),
+        ListingObservation::Contents => raw.into_unverified_with_contents(&preparation),
     };
     let invalid = prepared
         .check()
@@ -2977,7 +2988,7 @@ fn check_expectations(tsconfig: &Utf8Path) -> Result<()> {
             (backend, provider_for(backend)?),
             tsconfig,
             &snapshot,
-            false,
+            ListingObservation::None,
         )?;
         if let Some(invalid) = invalid {
             bail!(
@@ -3170,7 +3181,12 @@ enum MemoryView {
 fn dump_regions(tsconfig: &Utf8Path, view: MemoryView) -> Result<()> {
     let snapshot = typechecked_snapshot(tsconfig)?;
     let mut locations = SourceLocations::new(&snapshot.sources);
-    let (header, prepared, invalid) = prepare_as(hir_preparation()?, tsconfig, &snapshot, true)?;
+    let (header, prepared, invalid) = prepare_as(
+        hir_preparation()?,
+        tsconfig,
+        &snapshot,
+        ListingObservation::Memory,
+    )?;
     if view != MemoryView::Listing {
         if let Some(invalid) = invalid {
             bail!("the prepared program does not verify:\n{invalid}");

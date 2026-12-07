@@ -71,7 +71,7 @@ fn constant(n: f64) -> Op {
 fn run(func: &mut Func) -> Report {
     let mut program = Program::default();
     program.funcs.push(func.clone());
-    let report = plan(&program, None).apply(&mut program);
+    let report = discover(&program).plan(&program, None).apply(&mut program);
     *func = program.funcs.remove(0);
     report
 }

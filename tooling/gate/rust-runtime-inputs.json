@@ -15106,6 +15106,11 @@
           {
             "kind": "project-config",
             "role": "compiled-program",
+            "path": "../../../tests/programs/hello/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
             "path": "../../../tests/programs/invalid/tsconfig.json"
           },
           {
@@ -15119,6 +15124,18 @@
           {
             "kind": "optional-file",
             "path": "../../../tests/programs/container-content-facts/nts.config.ts"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/hello/pnpm-workspace.yaml"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/hello/.git"
+          },
+          {
+            "kind": "optional-module",
+            "path": "../../../tests/programs/hello/nts.config.ts"
           },
           {
             "kind": "optional-file",

@@ -641,6 +641,7 @@ fn only_closed_roots_prune_a_new_borrowed_adapter_before_counting() {
             hir::Memory::ReferenceCounting,
             hir::backend::Backend::C,
             true,
+            false,
             foreign_counts,
             &mut Vec::new(),
         )

@@ -119,6 +119,103 @@ fn an_array_length_writer_keeps_the_raw_number_column() {
 }
 
 #[test]
+fn a_global_record_read_needs_only_an_explicit_census() {
+    let snapshot = capture(
+        r"
+        const records: Record<string, { score: number }> = {};
+        export function put(key: string, value: number): void {
+            records[key] = { score: value };
+        }
+        export function lookup(key: string): number {
+            const row = records[key];
+            return row ? row.score : -1;
+        }
+        ",
+    );
+    let options = hir::Options {
+        provider: Memory::ReferenceCounting,
+        ..hir::Options::new(Backend::C, hir::EntryUnwind::Terminal)
+    };
+    let ordinary = hir::prepare_with(&snapshot, &options).expect("ordinary Record prepares");
+    let lookup = ordinary
+        .program
+        .funcs
+        .iter()
+        .find(|func| func.name == "lookup")
+        .expect("lookup is a compiled entry");
+    assert!(lookup.values.iter().any(|op| {
+        matches!(&op.kind, OpKind::Call { callee: Callee::External(name), args, .. }
+            if name == "nts_map_get"
+            && matches!(lookup.value(args[0]).kind, OpKind::GlobalGet(_)))
+    }));
+    assert!(ordinary.memory_solves.is_empty());
+
+    let observed = hir::RawProgram::lower(&snapshot, options.entry_files, options.foreign)
+        .into_unverified_with_contents(&hir::PreparationOptions::from(&options));
+    let [solve] = observed.memory_solves.as_slice() else {
+        panic!("the contents census requests exactly one solve");
+    };
+    assert_eq!(solve.revision, SolveRevision::BeforeCounting);
+    assert!(solve.work > 0);
+    assert!(!observed.contents.allocations.is_empty());
+    assert_eq!(
+        format!("{:?}", ordinary.program),
+        format!("{:?}", observed.program)
+    );
+}
+
+#[test]
+fn a_local_numeric_record_read_demands_cleanup_proof() {
+    let snapshot = capture(
+        r"
+        export function count(key: string, value: number): number {
+            const counts: Record<string, number> = {};
+            counts[key] = value;
+            return counts[key] ?? 0;
+        }
+        ",
+    );
+    let options = hir::Options {
+        provider: Memory::ReferenceCounting,
+        ..hir::Options::new(Backend::C, hir::EntryUnwind::Terminal)
+    };
+    let prepared = hir::prepare_with(&snapshot, &options).expect("local Record prepares");
+    assert_eq!(prepared.memory_solves.len(), 1);
+    assert!(
+        prepared
+            .contents
+            .reads
+            .iter()
+            .any(|read| read.fact.is_inert())
+    );
+    assert!(prepared.contents.inserted_releases_removed > 0);
+}
+
+#[test]
+fn a_record_read_demands_numeric_proof_only_when_it_feeds_the_accumulator() {
+    let options = hir::Options {
+        provider: Memory::NoGc,
+        ..hir::Options::new(Backend::C, hir::EntryUnwind::Terminal)
+    };
+    for (addend, solves) in [("held", 1), ("(value | 0)", 0)] {
+        let snapshot = capture(&format!(
+            r"
+            export function count(key: string, value: number): number {{
+                const counts: Record<string, number> = {{}};
+                counts[key] = value | 0;
+                const held = counts[key] ?? 0;
+                let total = value | 0;
+                for (let i = 0; i < 8; i++) total = (total + {addend}) | 0;
+                return total + held;
+            }}
+            "
+        ));
+        let prepared = hir::prepare_with(&snapshot, &options).expect("Record prepares");
+        assert_eq!(prepared.memory_solves.len(), solves, "{addend}");
+    }
+}
+
+#[test]
 fn cast_away_iterable_type_does_not_authorize_an_assumed_writer() {
     let snapshot = capture(
         r#"

@@ -76,6 +76,7 @@ pub(super) struct Inputs {
     visits: usize,
     exhausted: usize,
     failure: Option<Unknown>,
+    has_consumers: bool,
 }
 
 impl Inputs {
@@ -85,6 +86,7 @@ impl Inputs {
             .funcs
             .iter()
             .enumerate()
+            .filter(|(function, _)| contents.demanded(*function))
             .flat_map(|(function, func)| {
                 func.blocks
                     .iter()
@@ -102,6 +104,7 @@ impl Inputs {
             visits: contents.work(),
             exhausted: usize::from(contents.failure() == Some(Unknown::Budget)),
             failure: contents.failure(),
+            has_consumers: contents.has_consumers(),
         }
     }
 
@@ -127,7 +130,12 @@ impl Inputs {
             budget_exhaustions: self.exhausted,
             ..Report::default()
         };
-        let allocated: FxHashSet<_> = report.allocations.iter().map(|row| row.function).collect();
+        let allocated: FxHashSet<_> = report
+            .allocations
+            .iter()
+            .filter(|_| self.has_consumers)
+            .map(|row| row.function)
+            .collect();
         let mut functions = Vec::with_capacity(program.funcs.len());
         for (index, function) in program.funcs.iter().enumerate() {
             let read = |id| self.reads.get(&(index, id)).copied();

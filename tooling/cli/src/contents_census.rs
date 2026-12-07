@@ -14,7 +14,12 @@ pub(super) fn command(config: &Utf8Path) -> Result<()> {
     let mut frontend = super::frontend_for(config)?;
     let snapshot = super::capture_project(&mut frontend, config)?;
     super::emission::snapshot_diagnostics(&snapshot, &mut super::emission::Report::live())?;
-    let (preparation, prepared, invalid) = super::prepare_for_listing(config, &snapshot)?;
+    let (preparation, prepared, invalid) = super::prepare_as(
+        super::hir_preparation()?,
+        config,
+        &snapshot,
+        super::ListingObservation::Contents,
+    )?;
     if let Some(invalid) = invalid {
         bail!("the prepared program does not verify:\n{invalid}");
     }

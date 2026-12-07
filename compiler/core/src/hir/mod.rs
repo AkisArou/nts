@@ -6553,6 +6553,17 @@ impl RawProgram {
         )
     }
 
+    /// Observe every collection allocation on the usual pre-counting revision.
+    #[must_use]
+    pub fn into_unverified_with_contents(self, options: &PreparationOptions<'_>) -> Prepared {
+        prepare_lowered(
+            self.lowered,
+            self.foreign,
+            options,
+            MemoryObservation::Contents,
+        )
+    }
+
     /// Prepare a native census emission with the usual verification.
     ///
     /// # Errors
@@ -8634,10 +8645,16 @@ fn optimize_contents(
     provider: Memory,
     native: bool,
     specialize_numbers: bool,
+    observe_contents: bool,
     memory_solves: &mut Vec<memory::Solve>,
 ) -> (accumulators::Report, contents::Inputs, bool) {
-    let facts = memory::Contents::needed(program, provider, native, specialize_numbers)
-        .then(|| memory::Contents::of(program));
+    let candidates = if specialize_numbers {
+        accumulators::discover(program)
+    } else {
+        accumulators::Discovery::default()
+    };
+    let facts =
+        memory::Contents::for_preparation(program, provider, native, &candidates, observe_contents);
     memory_solves.extend(facts.as_ref().map(|facts| memory::Solve {
         revision: memory::SolveRevision::BeforeCounting,
         work: facts.work(),
@@ -8652,11 +8669,7 @@ fn optimize_contents(
         .as_ref()
         .filter(|_| provider == Memory::ReferenceCounting)
         .map_or_else(contents::Inputs::default, contents::Inputs::of);
-    let numeric = if specialize_numbers {
-        accumulators::plan(program, facts.as_ref())
-    } else {
-        accumulators::Plan::default()
-    };
+    let numeric = candidates.plan(program, facts.as_ref());
     let changed_layouts = !layouts.is_empty();
     let accumulators = numeric.apply(program);
     let rewritten = layouts.apply(program);
@@ -8671,6 +8684,7 @@ fn provide(
     provider: Memory,
     backend: backend::Backend,
     specialize_numbers: bool,
+    observe_contents: bool,
     foreign_counts: bool,
     memory_solves: &mut Vec<memory::Solve>,
 ) -> Result<ProvidedMemory, nts_diagnostics::Diagnostic> {
@@ -8700,8 +8714,14 @@ fn provide(
             {
                 reachable::prune(program, reachable::Roots::Entry(&entries));
             }
-            let (accumulators, inputs, changed_layouts) =
-                optimize_contents(program, provider, native, specialize_numbers, memory_solves);
+            let (accumulators, inputs, changed_layouts) = optimize_contents(
+                program,
+                provider,
+                native,
+                specialize_numbers,
+                observe_contents,
+                memory_solves,
+            );
             if changed_layouts || !slot_versions.versions.is_empty() {
                 summaries =
                     own::summarize_with_foreign_counts(program, &program.layouts, foreign_counts);
@@ -8720,8 +8740,14 @@ fn provide(
             })
         }
         Memory::NoGc => {
-            let (accumulators, _, _) =
-                optimize_contents(program, provider, native, specialize_numbers, memory_solves);
+            let (accumulators, _, _) = optimize_contents(
+                program,
+                provider,
+                native,
+                specialize_numbers,
+                observe_contents,
+                memory_solves,
+            );
             floating::sink(program);
             Ok(ProvidedMemory {
                 accumulators,
@@ -8729,8 +8755,14 @@ fn provide(
             })
         }
         Memory::HostGc => {
-            let (accumulators, _, _) =
-                optimize_contents(program, provider, native, specialize_numbers, memory_solves);
+            let (accumulators, _, _) = optimize_contents(
+                program,
+                provider,
+                native,
+                specialize_numbers,
+                observe_contents,
+                memory_solves,
+            );
             // Lowering also records native frame lifetimes (`for await`).
             // Host references need no such ownership operations. Keep foreign
             // counted handles: a host GC cannot discharge their contract, and
@@ -8841,6 +8873,7 @@ enum MemoryObservation {
     Off,
     Report,
     Emission,
+    Contents,
 }
 
 #[expect(
@@ -9028,7 +9061,10 @@ fn prepare_lowered(
 
     // Stage 2 has diagnostic readers only. Pay for it on explicit demand,
     // detaching the report before legacy placement mutates this revision.
-    let mut memory = (observation != MemoryObservation::Off && options.provider != Memory::HostGc)
+    let mut memory = (matches!(
+        observation,
+        MemoryObservation::Report | MemoryObservation::Emission
+    ) && options.provider != Memory::HostGc)
         .then(|| {
             memory::Analysis::with_foreign_counts(
                 &program,
@@ -9093,6 +9129,7 @@ fn prepare_lowered(
         options.provider,
         options.backend,
         specialize_numbers,
+        observation == MemoryObservation::Contents,
         foreign_counts,
         &mut memory_solves,
     )
@@ -10565,7 +10602,7 @@ mod tests {
             let placement = program.cycles();
             assert_eq!(placement.cyclic, [true, false]);
             assert!(placement.buffers(&map) && placement.array(&object(1)));
-            let plan = tables::plan_native_layouts(&program, &memory::Contents::of(&program));
+            let plan = tables::plan_native_layouts(&program, &memory::Contents::observe(&program));
             assert!(!plan.is_empty());
             plan.apply(&mut program);
             let rewritten = &program.funcs[0].value(ValueId(1)).kind;

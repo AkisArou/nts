@@ -168,7 +168,21 @@ impl Plan {
     }
 }
 
-pub(super) fn plan(program: &Program, collections: Option<&super::memory::Contents<'_>>) -> Plan {
+struct FunctionCandidates {
+    function: usize,
+    candidates: Vec<Candidate>,
+    operations: usize,
+    uses: Option<Vec<usize>>,
+    spent: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Discovery {
+    report: Report,
+    functions: Vec<FunctionCandidates>,
+}
+
+pub(super) fn discover(program: &Program) -> Discovery {
     let mut report = Report::default();
     let mut functions = Vec::new();
     for (function, func) in program.funcs.iter().enumerate() {
@@ -200,61 +214,123 @@ pub(super) fn plan(program: &Program, collections: Option<&super::memory::Conten
         let scanned = spent;
         let uses = uses(func, &mut spent);
         report.visits += spent.min(WORK).saturating_sub(scanned);
-        let facts = uses
-            .as_ref()
-            .filter(|uses| candidates.iter().any(|c| uses[c.sum.0 as usize] == 1))
-            .map(|_| {
-                contents::FunctionFacts::of(func, |id| {
-                    collections.and_then(|collections| collections.read(function, id))
-                })
-            });
-        if let Some(facts) = &facts {
-            report.visits += facts.visits;
-            report.budget_exhaustions += facts.budget_exhaustions;
-        }
         report.budget_exhaustions += usize::from(uses.is_none());
-        let first_site = report.sites.len();
-        let mut accepted = Vec::new();
-        for c in candidates {
-            let decision = decide(c, uses.as_deref(), facts.as_ref());
-            report.sites.push(Site {
-                function: func.name.clone(),
-                sink: c.sink,
-                sum: c.sum,
-                lhs: c.lhs,
-                rhs: c.rhs,
-                bin: c.bin,
-                origin: func.value(c.sink).origin.clone(),
-                decision,
-            });
-            if decision == Decision::Wrapping {
-                accepted.push(c);
+        functions.push(FunctionCandidates {
+            function,
+            candidates,
+            operations,
+            uses,
+            spent,
+        });
+    }
+    Discovery { report, functions }
+}
+
+impl Discovery {
+    /// Only run the operand query for functions with a placed collection read.
+    /// The scalar provider carries facts through views and block arguments.
+    pub(super) fn reads_contents(
+        &self,
+        function: usize,
+        func: &Func,
+        is_read: impl Fn(ValueId) -> bool,
+    ) -> bool {
+        let Ok(at) = self
+            .functions
+            .binary_search_by_key(&function, |input| input.function)
+        else {
+            return false;
+        };
+        let input = &self.functions[at];
+        let Some(uses) = &input.uses else {
+            return false;
+        };
+        let operands: Vec<_> = input
+            .candidates
+            .iter()
+            .filter(|candidate| uses[candidate.sum.0 as usize] == 1)
+            .flat_map(|candidate| [candidate.lhs, candidate.rhs])
+            .collect();
+        super::carried_values_from(func, operands)
+            .into_iter()
+            .any(is_read)
+    }
+
+    pub(super) fn plan(
+        self,
+        program: &Program,
+        collections: Option<&super::memory::Contents<'_>>,
+    ) -> Plan {
+        let Self {
+            mut report,
+            functions: discovered,
+        } = self;
+        let mut functions = Vec::new();
+        for FunctionCandidates {
+            function,
+            candidates,
+            operations,
+            uses,
+            spent,
+        } in discovered
+        {
+            let func = &program.funcs[function];
+            let collections = collections.filter(|contents| contents.demanded(function));
+            let facts = uses
+                .as_ref()
+                .filter(|uses| candidates.iter().any(|c| uses[c.sum.0 as usize] == 1))
+                .map(|_| {
+                    contents::FunctionFacts::of(func, |id| {
+                        collections.and_then(|collections| collections.read(function, id))
+                    })
+                });
+            if let Some(facts) = &facts {
+                report.visits += facts.visits;
+                report.budget_exhaustions += facts.budget_exhaustions;
             }
-        }
-        // Finish all queries before mutating producers.
-        if accepted.is_empty() {
-            continue;
-        }
-        // Reserve the two indexed tables, one linear block rebuild (including
-        // output growth), and the new conversions/producer edits before any
-        // mutation. A dense function cannot multiply work by its site count.
-        let mutation = 2 * func.values.len() + 3 * operations + 8 * accepted.len();
-        if mutation > WORK.saturating_sub(spent) {
-            report.visits += WORK.saturating_sub(spent);
-            report.budget_exhaustions += 1;
-            for site in &mut report.sites[first_site..] {
-                if site.decision == Decision::Wrapping {
-                    site.decision = Decision::Budget;
+            let first_site = report.sites.len();
+            let mut accepted = Vec::new();
+            for c in candidates {
+                let decision = decide(c, uses.as_deref(), facts.as_ref());
+                report.sites.push(Site {
+                    function: func.name.clone(),
+                    sink: c.sink,
+                    sum: c.sum,
+                    lhs: c.lhs,
+                    rhs: c.rhs,
+                    bin: c.bin,
+                    origin: func.value(c.sink).origin.clone(),
+                    decision,
+                });
+                if decision == Decision::Wrapping {
+                    accepted.push(c);
                 }
             }
-            continue;
+            // Finish all queries before mutating producers.
+            if accepted.is_empty() {
+                continue;
+            }
+            // Reserve the two indexed tables, one linear block rebuild (including
+            // output growth), and the new conversions/producer edits before any
+            // mutation. A dense function cannot multiply work by its site count.
+            let mutation = 2 * func.values.len() + 3 * operations + 8 * accepted.len();
+            if mutation > WORK.saturating_sub(spent) {
+                report.visits += WORK.saturating_sub(spent);
+                report.budget_exhaustions += 1;
+                for site in &mut report.sites[first_site..] {
+                    if site.decision == Decision::Wrapping {
+                        site.decision = Decision::Budget;
+                    }
+                }
+                continue;
+            }
+            report.visits += mutation;
+            report.mutation_visits += mutation;
+            report.rewritten += accepted.len();
+            functions.push((function, accepted));
         }
-        report.visits += mutation;
-        report.mutation_visits += mutation;
-        report.rewritten += accepted.len();
-        functions.push((function, accepted));
+        Plan { report, functions }
     }
-    Plan { report, functions }
 }
 
 fn decide(

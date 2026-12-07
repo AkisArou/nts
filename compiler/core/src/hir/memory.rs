@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    Callee, Memory, OpKind, Program, ValueId,
+    Callee, Func, HirType, ManagedType, Memory, OpKind, Program, ValueId, accumulators,
     contents::{CollectionSlot, Unknown, ValueFact},
     tables::{self, SlotRole},
 };
@@ -111,58 +111,148 @@ struct ContentsProjection {
 pub struct Contents<'p> {
     program: &'p Program,
     projection: ContentsProjection,
+    demand: Vec<bool>,
+    observation: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ContentsConsumer {
+    MapAllocation,
+    CleanupAllocation,
+    Read {
+        receiver: ValueId,
+        slot: CollectionSlot,
+        optional: bool,
+        global_record: bool,
+    },
+}
+
+impl ContentsConsumer {
+    fn of(function: &Func, id: ValueId) -> Option<Self> {
+        let op = function.values.get(id.0 as usize)?;
+        let OpKind::Call {
+            callee: Callee::External(helper),
+            args,
+            ..
+        } = &op.kind
+        else {
+            return None;
+        };
+        match tables::slot_role(helper)? {
+            SlotRole::Allocate if helper == "nts_table_new" => None,
+            SlotRole::Allocate if helper == "nts_set_new" => Some(Self::CleanupAllocation),
+            SlotRole::Allocate => Some(Self::MapAllocation),
+            SlotRole::Copy => Some(Self::CleanupAllocation),
+            SlotRole::Read { slot, optional } => {
+                let receiver = *args.first()?;
+                let base = function.value(receiver);
+                Some(Self::Read {
+                    receiver,
+                    slot,
+                    optional,
+                    global_record: matches!(base.ty, HirType::Managed(ManagedType::Table(..)))
+                        && matches!(base.kind, OpKind::GlobalGet(_)),
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 impl<'p> Contents<'p> {
-    pub(super) fn needed(
-        program: &Program,
+    pub(super) fn for_preparation(
+        program: &'p Program,
         provider: Memory,
         native_layouts: bool,
-        specialize_numbers: bool,
-    ) -> bool {
-        program.funcs.iter().any(|function| {
-            function
-                .blocks
-                .iter()
-                .flat_map(|block| &block.ops)
-                .any(|&id| {
-                    let OpKind::Call {
-                        callee: Callee::External(helper),
-                        ..
-                    } = &function.value(id).kind
-                    else {
-                        return false;
-                    };
-                    match tables::slot_role(helper) {
-                        Some(SlotRole::Allocate) => {
-                            provider == Memory::ReferenceCounting
-                                || (native_layouts && helper == "nts_map_new")
-                        }
-                        Some(SlotRole::Copy) => provider == Memory::ReferenceCounting,
-                        Some(SlotRole::Read { .. }) => {
-                            provider == Memory::ReferenceCounting || specialize_numbers
-                        }
-                        _ => false,
+        numbers: &accumulators::Discovery,
+        observation: bool,
+    ) -> Option<Self> {
+        let counting = provider == Memory::ReferenceCounting;
+        let mut demand = Vec::with_capacity(program.funcs.len());
+        let mut readers = Vec::new();
+        for (index, function) in program.funcs.iter().enumerate() {
+            let mut required = false;
+            let mut local_read = false;
+            let mut any_read = false;
+            for &id in function.blocks.iter().flat_map(|block| &block.ops) {
+                match ContentsConsumer::of(function, id) {
+                    Some(ContentsConsumer::MapAllocation) => required |= counting || native_layouts,
+                    Some(ContentsConsumer::CleanupAllocation) => required |= counting,
+                    Some(ContentsConsumer::Read { global_record, .. }) => {
+                        local_read |= !global_record;
+                        any_read = true;
                     }
-                })
-        })
+                    None => {}
+                }
+            }
+            if counting && any_read {
+                readers.push(index);
+            }
+            if local_read {
+                required |= counting
+                    || numbers.reads_contents(index, function, |id| {
+                        matches!(
+                            ContentsConsumer::of(function, id),
+                            Some(ContentsConsumer::Read {
+                                global_record: false,
+                                ..
+                            })
+                        )
+                    });
+            }
+            demand.push(required);
+        }
+        // A direct global Record read can use the shared proof when another
+        // consumer already needs it. Such a read had no closed local proof.
+        if demand.iter().any(|&required| required) {
+            for function in readers {
+                demand[function] = true;
+            }
+        } else if !observation {
+            return None;
+        }
+        Some(Self::solve(program, Limits::default(), demand, observation))
+    }
+
+    /// Ask explicitly for the whole revision's contents, including allocations
+    /// with no production optimization consumer.
+    #[must_use]
+    pub fn observe(program: &'p Program) -> Self {
+        Self::observe_with_limits(program, Limits::default())
     }
 
     #[must_use]
-    pub fn of(program: &'p Program) -> Self {
-        Self::with_limits(program, Limits::default())
+    pub fn observe_with_limits(program: &'p Program, limits: Limits) -> Self {
+        Self::solve(program, limits, Vec::new(), true)
     }
 
-    #[must_use]
-    pub fn with_limits(program: &'p Program, limits: Limits) -> Self {
+    fn solve(program: &'p Program, limits: Limits, demand: Vec<bool>, observation: bool) -> Self {
+        debug_assert!(
+            observation || demand.iter().any(|&required| required),
+            "collection contents solve requires a consumer"
+        );
         Self {
             program,
             projection: build::contents(program, limits),
+            demand,
+            observation,
         }
+    }
+
+    pub(super) fn demanded(&self, function: usize) -> bool {
+        self.demand.get(function).copied().unwrap_or(false)
+    }
+
+    pub(super) fn has_consumers(&self) -> bool {
+        self.demand.iter().any(|&required| required)
     }
 
     #[must_use]
     pub fn slot(&self, function: usize, receiver: ValueId, slot: CollectionSlot) -> ValueFact {
+        debug_assert!(
+            self.observation || self.demanded(function),
+            "collection contents queried without demand in function {function}"
+        );
         self.projection
             .slots
             .get(&(function, receiver, slot))
@@ -173,24 +263,16 @@ impl<'p> Contents<'p> {
     }
 
     pub(super) fn read(&self, function: usize, id: ValueId) -> Option<ValueFact> {
-        let op = self
-            .program
-            .funcs
-            .get(function)?
-            .values
-            .get(id.0 as usize)?;
-        let OpKind::Call {
-            callee: Callee::External(helper),
-            args,
+        let ContentsConsumer::Read {
+            receiver,
+            slot,
+            optional,
             ..
-        } = &op.kind
+        } = ContentsConsumer::of(self.program.funcs.get(function)?, id)?
         else {
             return None;
         };
-        let SlotRole::Read { slot, optional } = tables::slot_role(helper)? else {
-            return None;
-        };
-        let fact = self.slot(function, *args.first()?, slot);
+        let fact = self.slot(function, receiver, slot);
         Some(if optional {
             fact.join(ValueFact::undefined())
         } else {
@@ -497,6 +579,31 @@ mod tests {
     use super::analysis_runs;
     use crate::hir::{self, Memory, Options, PreparationOptions, RawProgram};
     use nts_semantic_schema::SemanticSnapshot;
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "collection contents solve requires a consumer")]
+    fn a_contents_solve_requires_program_demand() {
+        super::Contents::solve(
+            &hir::Program::default(),
+            super::Limits::default(),
+            Vec::new(),
+            false,
+        );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "collection contents queried without demand in function 1")]
+    fn a_contents_query_requires_demand_in_its_function() {
+        let contents = super::Contents {
+            program: &hir::Program::default(),
+            projection: super::ContentsProjection::default(),
+            demand: vec![true, false],
+            observation: false,
+        };
+        let _ = contents.slot(1, hir::ValueId(0), super::CollectionSlot::Value);
+    }
 
     #[test]
     #[allow(clippy::expect_used)]
