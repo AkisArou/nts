@@ -481,7 +481,17 @@ fn add_marks(ucd: &Ucd, composed: &Compositions, shaped: &mut CanonicalPool) {
 }
 
 /// The compatibility pool: its values, its units and its longest entry.
-fn compatibility_pool(ucd: &Ucd) -> (Vec<u16>, BTreeMap<u32, u16>, usize) {
+/// The longest full (recursive) compatibility decomposition the runtime is
+/// built for, in code points: U+FDFA's, the longest in the UCD. Each code
+/// point is at most two UTF-16 units, so the units a decomposition writes
+/// stay within twice this, inside the per-code-point headroom
+/// `NTS_NORM_PENDING_LIMIT` keeps in `runtime/c/nts_normalize.c`.
+pub(crate) const MAX_COMPATIBILITY_CODE_POINTS: usize = 18;
+
+/// The compatibility pool, its offsets, and the longest decomposition in
+/// UTF-16 units. A full compatibility decomposition past
+/// [`MAX_COMPATIBILITY_CODE_POINTS`] fails the build.
+pub(crate) fn compatibility_pool(ucd: &Ucd) -> (Vec<u16>, BTreeMap<u32, u16>, usize) {
     // Only where the full decompositions differ.
     let mut compatibility_pool: Vec<u16> = vec![0];
     let mut compatibility_values: BTreeMap<u32, u16> = BTreeMap::new();
@@ -497,6 +507,12 @@ fn compatibility_pool(ucd: &Ucd) -> (Vec<u16>, BTreeMap<u32, u16>, usize) {
         if compatibility == ucd.decomposed(cp, false) {
             continue;
         }
+        assert!(
+            compatibility.len() <= MAX_COMPATIBILITY_CODE_POINTS,
+            "the full compatibility decomposition of U+{cp:04X} is {} code points; the runtime \
+             is built for at most {MAX_COMPATIBILITY_CODE_POINTS}",
+            compatibility.len()
+        );
         let units = utf16_len(&compatibility);
         max_compatibility_units = max_compatibility_units.max(units);
         compatibility_values.insert(
@@ -559,11 +575,6 @@ pub(crate) fn build(ucd: &Ucd, exclusions: &BTreeSet<u32>) -> Shaped {
     assert!(
         decomposing_floor > 0x7F && compatibility_floor > 0x7F,
         "an ASCII code point is no longer inert in every form; the ASCII path is unsound"
-    );
-    assert!(
-        max_compatibility_units <= 36,
-        "a compatibility decomposition of {max_compatibility_units} units; the runtime's \
-         per-code-point capacity assumes at most 18 code points"
     );
     assert!(
         max_canonical_units <= 8,

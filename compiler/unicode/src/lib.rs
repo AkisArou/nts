@@ -18,6 +18,9 @@
 
 pub mod normalization;
 
+#[cfg(test)]
+mod build_guards;
+
 /// The UCD release the tables were generated from. Must equal the version
 /// the pinned node reports; `tooling/gate/unicode-version.test.ts` fails
 /// otherwise.

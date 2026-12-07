@@ -748,6 +748,8 @@ fn emitted_programs_ship_only_the_notices_for_their_linked_components() {
 /// builds under the warnings that reject an unused table: NFC and NFD (and
 /// the default) only the canonical tables, NFKC, NFKD and a form named at run
 /// time the compatibility tables too, and none of them case conversion's.
+// The link check uses `--no-undefined`, an ELF linker flag.
+#[cfg(target_os = "linux")]
 #[test]
 fn normalization_programs_ship_and_build_only_their_tables() {
     require_clang();

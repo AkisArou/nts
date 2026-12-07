@@ -15,13 +15,16 @@ use std::path::PathBuf;
 
 #[path = "build/normalization.rs"]
 mod normalization;
+#[path = "build/ucd_text.rs"]
+mod ucd_text;
+
+use ucd_text::{parse_cp, parse_mapping, parse_u32};
 
 /// The vendored release. Equals the Unicode version of the node pinned in
 /// `.tool-versions` (decision D2); `src/lib.rs` names the same version.
 const UCD_DIR: &str = "data/ucd-17.0.0";
 const UNICODE_VERSION: (u32, u32, u32) = (17, 0, 0);
 
-const MAX_CP: u32 = 0x10_FFFF;
 const SURROGATE_LO: u32 = 0xD800;
 const SURROGATE_HI: u32 = 0xDFFF;
 
@@ -61,22 +64,6 @@ fn assert_version(text: &str, name: &str) {
         version, UNICODE_VERSION,
         "{name} is UCD {version:?} but the compiler is pinned to {UNICODE_VERSION:?} (D2)"
     );
-}
-
-fn parse_u32(s: &str, radix: u32, ctx: &str) -> u32 {
-    u32::from_str_radix(s.trim(), radix)
-        .unwrap_or_else(|e| panic!("{ctx}: {s:?} is not a number: {e}"))
-}
-
-fn parse_cp(s: &str, ctx: &str) -> u32 {
-    let cp = parse_u32(s, 16, ctx);
-    assert!(cp <= MAX_CP, "{ctx}: U+{cp:X} is out of range");
-    cp
-}
-
-/// A mapping field: empty (no mapping), or space-separated hex code points.
-fn parse_mapping(s: &str, ctx: &str) -> Vec<u32> {
-    s.split_whitespace().map(|p| parse_cp(p, ctx)).collect()
 }
 
 /// The model one direction of case conversion needs, before shaping.

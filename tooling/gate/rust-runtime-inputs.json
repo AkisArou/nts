@@ -13733,6 +13733,27 @@
       }
     },
     {
+      "source": "compiler/unicode/build/normalization.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/unicode/build/ucd_text.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/unicode/src/build_guards.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/unicode/src/normalization.rs",
       "declarations": {
         "imports": [],

@@ -16,7 +16,8 @@ use nts_unicode::normalization::tables as t;
 
 use super::{Normalization, UnicodeNeeds};
 
-#[cfg(all(test, unix))]
+// The probe counts allocations through GNU ld's `--wrap`, an ELF linker flag.
+#[cfg(all(test, target_os = "linux"))]
 #[path = "normalize_tables/runtime_tests.rs"]
 mod runtime_tests;
 
