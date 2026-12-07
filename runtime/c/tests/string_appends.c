@@ -22,8 +22,12 @@
  * a narrow string and an all-narrow slice of a wide one keeping it narrow, and
  * a slice of the string being appended to, in place and through a copy. */
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "nts_runtime.h"
 
@@ -397,6 +401,65 @@ static void pending_through_a_leaf_loop(void) {
         nts_live_count() == live);
 }
 
+/* Exercise the scalar runtime entry points with the widths and lengths
+ * known to each control. This is the generated copy with explicit parts. */
+static NtsString *copy_parts(const NtsConcatPart *parts, size_t count,
+                             uint64_t length, int wide) {
+  NtsString *out = nts_str_concat_alloc(length, wide);
+  uint32_t offset = 0;
+  for (size_t i = 0; i < count; i++) {
+    NtsConcatPart part = parts[i];
+    nts_str_concat_write_part(out, offset, part.data, part.length, part.kind,
+                              wide);
+    offset += part.length;
+  }
+  return out;
+}
+
+static bool concat_stops_at_bound(bool fused, uint64_t length) {
+  int err[2];
+  if (pipe(err) != 0) {
+    return false;
+  }
+  fflush(NULL);
+  pid_t child = fork();
+  if (child == 0) {
+    struct rlimit no_core = {0, 0};
+    if (setrlimit(RLIMIT_CORE, &no_core) != 0 || dup2(err[1], 2) < 0) {
+      _exit(2);
+    }
+    close(err[0]);
+    close(err[1]);
+    if (fused) {
+      (void)nts_str_concat_alloc(length, 0);
+    } else {
+      const char byte = 'x';
+      NtsInlineString left = {.header = {.length = (uint32_t)(length / 2u)},
+                              .data = &byte};
+      NtsInlineString right = {
+          .header = {.length = (uint32_t)((length + 1u) / 2u)}, .data = &byte};
+      (void)nts_concat((const NtsString *)&left, (const NtsString *)&right);
+    }
+    _exit(0);
+  }
+  close(err[1]);
+  char message[128] = {0};
+  size_t end = 0;
+  ssize_t size;
+  while (end + 1u < sizeof message &&
+         (size = read(err[0], message + end, sizeof message - 1u - end)) > 0) {
+    end += (size_t)size;
+  }
+  close(err[0]);
+  int status = 0;
+  char want[96];
+  (void)snprintf(want, sizeof want, "a string of %llu code units is too long",
+                 (unsigned long long)length);
+  return child > 0 && waitpid(child, &status, 0) == child &&
+         WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT &&
+         strstr(message, want) != NULL;
+}
+
 static void exact_concat_parts(void) {
   const size_t live = nts_live_count();
   NtsString *owner = exact("0123456789abcdefghijklmnop");
@@ -415,7 +478,7 @@ static void exact_concat_parts(void) {
             nts_units(slice).data == (const char *)nts_units(owner).data + 5);
   bool matches = true;
   for (size_t i = 0; i < 128; i++) {
-    NtsString *result = nts_str_concat_parts(parts, 5);
+    NtsString *result = copy_parts(parts, 5, 78, 1);
     bool same = result->length == 78 && (result->flags & NTS_TWO_BYTE) != 0 &&
                 (result->flags & (NTS_GROWN | NTS_STRING_SLICE)) == 0;
     uint32_t offset = 0;
@@ -440,8 +503,8 @@ static void exact_concat_parts(void) {
   nts_str_number_fragment(&number, (double)INT32_MIN);
   const NtsConcatPart narrow_parts[] = {number.part, nts_concat_part(owner)};
   const NtsConcatPart wide_parts[] = {number.part, nts_concat_part(wide)};
-  NtsString *narrow_result = nts_str_concat_parts(narrow_parts, 2);
-  NtsString *wide_result = nts_str_concat_parts(wide_parts, 2);
+  NtsString *narrow_result = copy_parts(narrow_parts, 2, 37, 0);
+  NtsString *wide_result = copy_parts(wide_parts, 2, 14, 1);
   check("concat parts: a signed integer keeps magnitude and length",
         number.part.kind == (NTS_CONCAT_INTEGER | NTS_CONCAT_NEGATIVE) &&
             number.storage.magnitude == 2147483648u &&
@@ -594,6 +657,12 @@ int main(void) {
   pending_append("slice", append_slice, "yz");
   pending_through_a_leaf_loop();
   exact_concat_parts();
+  const uint64_t passed_bound = (uint64_t)NTS_MAX_LENGTH + 1u;
+  check("concat's scalar allocation rejects the same length as a pair",
+        concat_stops_at_bound(false, passed_bound) &&
+            concat_stops_at_bound(true, passed_bound));
+  check("concat's scalar allocation checks the whole u64 length",
+        concat_stops_at_bound(true, UINT64_C(0x100000001)));
 
   nts_release(text_xyz);
   printf("%s\n", failures ? "FAILED" : "string append checks passed");

@@ -94,7 +94,7 @@ pub const LENGTH_OFFSET: u32 = 2 * POINTER + 4;
 pub const STRING_DATA: u32 = HEADER.size;
 pub const STRING_UNITS: u32 = STRING_DATA + POINTER + 4;
 pub const STRING_WIDE: u32 = 1;
-/// The native NtsUnits view is a pointer, a u32 length and a bool width.
+/// A native concat part holds a data pointer, a u32 length and a byte tag.
 pub const STRING_PART_BYTES: u32 = 16;
 pub const STRING_FRAGMENT_BYTES: u32 = STRING_PART_BYTES + 40;
 

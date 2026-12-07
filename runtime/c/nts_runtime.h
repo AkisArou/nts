@@ -4055,8 +4055,12 @@ void nts_str_number_fragment(NtsStringFragment *part, double value);
 void nts_str_bool_fragment(NtsStringFragment *part, bool value);
 void nts_str_bigint_fragment(NtsStringFragment *part, uint64_t low,
                              uint64_t high);
-NTS_ALLOCATES NtsString *nts_str_concat_parts(const NtsConcatPart *parts,
-                                              uint32_t count);
+/* The emitters sum at width u64, check once, then fill disjoint unit spans
+ * of the fresh inline allocation. The descriptors borrow through the copy. */
+NTS_ALLOCATES NtsString *nts_str_concat_alloc(uint64_t length, int wide);
+void nts_str_concat_write_part(NtsString *string, uint32_t offset,
+                               const void *data, uint32_t length, uint32_t kind,
+                               int wide);
 
 static inline NtsConcatPart nts_concat_part(const NtsString *s) {
   NtsConcatPart part;

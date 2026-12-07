@@ -3568,6 +3568,12 @@ void nts_cell_unready(const char *name) {
   abort();
 }
 
+/* Keep the boxed formatter out of the other erased arms' frame. */
+static NTS_NOINLINE NtsString *nts_boxed_bigint_to_string(NtsValue value) {
+  return nts_bigint_to_string(
+      nts_bigint_unbox((const NtsBigIntBox *)nts_value_reference(value)));
+}
+
 /* `String(v)` where `v` carries its own tag. Primitives spell themselves;
  * objects ask their descriptor, whose selected printer can return a null
  * string placeholder with a language raise pending. Forward both unchanged:
@@ -3586,8 +3592,7 @@ NtsString *nts_value_to_string(NtsValue value) {
   case NTS_TAG_NUMBER:
     return nts_number_to_string(nts_value_number(value));
   case NTS_TAG_BIGINT:
-    return nts_bigint_to_string(
-        nts_bigint_unbox((const NtsBigIntBox *)nts_value_reference(value)));
+    return nts_boxed_bigint_to_string(value);
   case NTS_TAG_STRING: {
     NtsString *text = (NtsString *)nts_value_reference(value);
     nts_retain((NtsHeader *)text);
@@ -4612,11 +4617,18 @@ NtsString *nts_concat_into(NtsHeader *into, const NtsString *a,
   if (into == NULL) {
     return nts_concat(a, b);
   }
-  const NtsUnits left = nts_units(a);
-  const NtsUnits right = nts_units(b);
-  const bool wide = left.wide || right.wide;
-  NtsString *out = nts_str_place(into, left.length + right.length, wide);
-  nts_concat_fill(out, left, right, wide);
+  /* The caller's known lengths can turn these copies into stores. */
+  const int wide = ((a->flags | b->flags) & NTS_TWO_BYTE) != 0;
+  NtsString *out = nts_str_place(into, a->length + b->length, wide);
+  if (wide) {
+    uint16_t *units = NTS_ELEMENTS(out, uint16_t);
+    nts_widen(units, a);
+    nts_widen(units + a->length, b);
+  } else {
+    unsigned char *bytes = NTS_ELEMENTS(out, unsigned char);
+    memcpy(bytes, NTS_ELEMENTS(a, unsigned char), a->length);
+    memcpy(bytes + a->length, NTS_ELEMENTS(b, unsigned char), b->length);
+  }
   return out;
 }
 
@@ -4633,10 +4645,19 @@ static NtsString *nts_str_exact_total(uint64_t length, bool wide) {
 __attribute__((always_inline)) static inline void
 nts_write_u32_digits(void *out, uint32_t n, uint32_t length, bool wide);
 
-__attribute__((always_inline)) static inline void
-nts_write_concat_part(unsigned char *out, NtsConcatPart part, bool wide) {
-  if ((part.kind & NTS_CONCAT_INTEGER) != 0) {
-    const uint32_t sign = (part.kind & NTS_CONCAT_NEGATIVE) != 0;
+/* The emitters supply one scalar descriptor per part. ThinLTO can specialize
+ * each fill to its part and width without importing a variable-arity loop. */
+NtsString *nts_str_concat_alloc(uint64_t length, int wide) {
+  return nts_str_exact_total(length, wide != 0);
+}
+
+__attribute__((always_inline)) void
+nts_str_concat_write_part(NtsString *string, uint32_t offset, const void *data,
+                          uint32_t length, uint32_t kind, int wide) {
+  unsigned char *out = (unsigned char *)string + NTS_STRING_UNITS +
+                       ((size_t)offset << (wide != 0));
+  if ((kind & NTS_CONCAT_INTEGER) != 0) {
+    const uint32_t sign = (kind & NTS_CONCAT_NEGATIVE) != 0;
     if (sign != 0u) {
       if (wide) {
         *(uint16_t *)out = '-';
@@ -4644,43 +4665,14 @@ nts_write_concat_part(unsigned char *out, NtsConcatPart part, bool wide) {
         *out = '-';
       }
     }
-    nts_write_u32_digits(out + (wide ? 2u : 1u) * sign,
-                         *(const uint32_t *)part.data, part.length - sign,
-                         wide);
+    nts_write_u32_digits(out + (wide ? 2u : 1u) * sign, *(const uint32_t *)data,
+                         length - sign, wide != 0);
   } else if (wide) {
-    nts_widen_units(
-        (uint16_t *)out,
-        (NtsUnits){part.data, part.length, (part.kind & NTS_CONCAT_WIDE) != 0});
+    nts_widen_units((uint16_t *)out,
+                    (NtsUnits){data, length, (kind & NTS_CONCAT_WIDE) != 0});
   } else {
-    nts_copy_narrow_units(out, part.data, part.length);
+    memcpy(out, data, length);
   }
-}
-
-/* The backends supply a fixed arity, so the linker can specialize the size
- * and copy loops to the actual operands when linking optimized code. */
-__attribute__((always_inline)) NtsString *
-nts_str_concat_parts(const NtsConcatPart *parts, uint32_t count) {
-  uint64_t length = 0;
-  bool wide = false;
-  for (uint32_t i = 0; i < count; i++) {
-    length += parts[i].length;
-    wide |= (parts[i].kind & NTS_CONCAT_WIDE) != 0;
-  }
-  NtsString *out = nts_str_exact_total(length, wide);
-  unsigned char *bytes = (unsigned char *)out + NTS_STRING_UNITS;
-  uint32_t offset = 0;
-  if (wide) {
-    for (uint32_t i = 0; i < count; i++) {
-      nts_write_concat_part(bytes + (size_t)offset * 2u, parts[i], true);
-      offset += parts[i].length;
-    }
-  } else {
-    for (uint32_t i = 0; i < count; i++) {
-      nts_write_concat_part(bytes + offset, parts[i], false);
-      offset += parts[i].length;
-    }
-  }
-  return out;
 }
 
 /* How many code units this string can hold without moving. See `NTS_GROWN`. */

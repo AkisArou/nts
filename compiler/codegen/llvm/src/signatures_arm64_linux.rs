@@ -2493,6 +2493,12 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {
+        name: "nts_str_concat_alloc",
+        returns: "noalias nonnull ptr",
+        params: &["i64", "i32"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_str_concat_at",
         returns: "ptr",
         params: &["ptr", "ptr", "double"],
@@ -2529,15 +2535,15 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &[],
     },
     Signature {
-        name: "nts_str_concat_parts",
-        returns: "noalias nonnull ptr",
-        params: &["ptr", "i32"],
-        attributes: &[],
-    },
-    Signature {
         name: "nts_str_concat_slice",
         returns: "ptr",
         params: &["ptr", "ptr", "double", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_str_concat_write_part",
+        returns: "void",
+        params: &["ptr", "i32", "ptr", "i32", "i32", "i32"],
         attributes: &[],
     },
     Signature {

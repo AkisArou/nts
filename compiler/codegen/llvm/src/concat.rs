@@ -2,16 +2,15 @@
 
 use std::fmt::Write as _;
 
+use nts_codegen_common::string_concat::{self, Step};
 use nts_core::hir::{HirType, OpKind, StringFormat, ValueId, layout};
 
-use super::{Diagnostic, Func, Operand, Platform, Site, conversion, name, runtime_call, ty_of};
+use super::{
+    Diagnostic, Func, Operand, Platform, Site, conversion, global, name, runtime_call, ty_of,
+};
 
 // NtsConcatPart's data, length, and tag. Strings carry only the width bit.
 const PART: &str = "{ ptr, i32, i8 }";
-
-fn parts_type(count: usize) -> String {
-    format!("[{count} x {PART}]")
-}
 
 pub(super) fn fragment(
     func: &Func,
@@ -56,49 +55,146 @@ pub(super) fn fragment(
     Ok(lines)
 }
 
+pub(super) fn emit_wrappers(
+    code: &mut String,
+    func: &Func,
+    source: &str,
+    platform: Platform,
+    cold_blocks: &[bool],
+) -> Result<(), Diagnostic> {
+    for (block, &cold) in func.blocks.iter().zip(cold_blocks) {
+        if !cold {
+            continue;
+        }
+        for &value in &block.ops {
+            let OpKind::ConcatParts(parts) = &func.value(value).kind else {
+                continue;
+            };
+            let wrapper = cold_name(source, value);
+            let parameters = (0..parts.len())
+                .map(|index| format!("ptr %input{index}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                code,
+                "define internal ptr {wrapper}({parameters}) cold noinline nounwind {{"
+            );
+            code.push_str(&copy_with(func, "%result", parts, platform, |part| {
+                format!("%input{}", part.index)
+            })?);
+            let _ = writeln!(code, "  ret ptr %result\n}}\n");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn cold_call(source: &str, value: ValueId, parts: &[ValueId]) -> String {
+    let arguments = parts
+        .iter()
+        .map(|&part| format!("ptr {}", name(part)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{} = call ptr {}({arguments})",
+        name(value),
+        cold_name(source, value)
+    )
+}
+
+fn cold_name(source: &str, value: ValueId) -> String {
+    global(&string_concat::cold_name(source, value))
+}
+
 pub(super) fn copy(
     func: &Func,
     out: &str,
     parts: &[ValueId],
     platform: Platform,
 ) -> Result<String, Diagnostic> {
+    copy_with(func, out, parts, platform, |part| name(part.source))
+}
+
+fn copy_with(
+    func: &Func,
+    out: &str,
+    parts: &[ValueId],
+    platform: Platform,
+    input: impl Fn(string_concat::Part) -> String,
+) -> Result<String, Diagnostic> {
     let mut code = String::new();
-    let parts_type = parts_type(parts.len());
-    for (index, &part) in parts.iter().enumerate() {
-        let slot = format!("{out}.part{index}");
-        let input = name(part);
-        let _ = writeln!(
-            code,
-            "{slot} = getelementptr inbounds {parts_type}, ptr {out}.frame, i32 0, i32 {index}"
-        );
-        if matches!(func.value(part).kind, OpKind::StringFragment { .. }) {
-            let _ = writeln!(code, "{slot}.fragment = load {PART}, ptr {input}, align 8");
-            let _ = writeln!(code, "store {PART} {slot}.fragment, ptr {slot}, align 8");
-        } else {
-            string_units(&mut code, &slot, &input);
+    let mut total = "0".to_owned();
+    let mut kind = "0".to_owned();
+    let mut offset = "0".to_owned();
+    for step in string_concat::steps(func, parts) {
+        match step {
+            Step::Size(part) => {
+                let slot = format!("{out}.part{}", part.index);
+                let input = input(part);
+                if part.fragment {
+                    let _ = writeln!(code, "{slot}.fragment = load {PART}, ptr {input}, align 8");
+                    for (field, index) in [("data", 0), ("length", 1), ("kind", 2)] {
+                        let _ = writeln!(
+                            code,
+                            "{slot}.{field} = extractvalue {PART} {slot}.fragment, {index}"
+                        );
+                    }
+                } else {
+                    string_part(&mut code, &slot, &input);
+                }
+                let _ = writeln!(code, "{slot}.size = zext i32 {slot}.length to i64");
+                let _ = writeln!(code, "{slot}.total = add i64 {total}, {slot}.size");
+                let _ = writeln!(code, "{slot}.combined = or i8 {kind}, {slot}.kind");
+                total = format!("{slot}.total");
+                kind = format!("{slot}.combined");
+            }
+            Step::Allocate => {
+                let _ = writeln!(code, "{out}.flag = and i8 {kind}, {}", layout::STRING_WIDE);
+                let _ = writeln!(code, "{out}.iswide = icmp ne i8 {out}.flag, 0");
+                let _ = writeln!(code, "{out}.wide = zext i1 {out}.iswide to i32");
+                let alloc = runtime_call::call(
+                    Site::function(func),
+                    platform,
+                    "nts_str_concat_alloc",
+                    &[
+                        Operand::new("i64", total.as_str()),
+                        Operand::new("i32", format!("{out}.wide")),
+                    ],
+                )?;
+                let _ = writeln!(code, "{out} = {alloc}");
+            }
+            Step::Write { index, advance } => {
+                let slot = format!("{out}.part{index}");
+                let _ = writeln!(code, "{slot}.tag = zext i8 {slot}.kind to i32");
+                let write = runtime_call::call(
+                    Site::function(func),
+                    platform,
+                    "nts_str_concat_write_part",
+                    &[
+                        Operand::new("ptr", out),
+                        Operand::new("i32", offset.as_str()),
+                        Operand::new("ptr", format!("{slot}.data")),
+                        Operand::new("i32", format!("{slot}.length")),
+                        Operand::new("i32", format!("{slot}.tag")),
+                        Operand::new("i32", format!("{out}.wide")),
+                    ],
+                )?;
+                let _ = writeln!(code, "{write}");
+                if advance {
+                    let _ = writeln!(code, "{slot}.end = add i32 {offset}, {slot}.length");
+                    offset = format!("{slot}.end");
+                }
+            }
         }
     }
-    let call = runtime_call::call(
-        Site::function(func),
-        platform,
-        "nts_str_concat_parts",
-        &[
-            Operand::new("ptr", format!("{out}.frame")),
-            Operand::new("i32", parts.len().to_string()),
-        ],
-    )?;
-    let _ = write!(code, "{out} = {call}");
     Ok(code)
 }
 
-fn string_units(code: &mut String, slot: &str, input: &str) {
-    for (index, (field, offset, ty, align)) in [
+fn string_part(code: &mut String, slot: &str, input: &str) {
+    for (field, offset, ty, align) in [
         ("data", layout::STRING_DATA, "ptr", 8),
         ("length", layout::LENGTH_OFFSET, "i32", 4),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+        ("flags", layout::LENGTH_OFFSET - 4, "i32", 4),
+    ] {
         let _ = writeln!(
             code,
             "{slot}.{field}.addr = getelementptr inbounds i8, ptr {input}, i32 {offset}"
@@ -107,30 +203,11 @@ fn string_units(code: &mut String, slot: &str, input: &str) {
             code,
             "{slot}.{field} = load {ty}, ptr {slot}.{field}.addr, align {align}"
         );
-        let _ = writeln!(
-            code,
-            "{slot}.{field}.out = getelementptr inbounds {PART}, ptr {slot}, i32 0, i32 {index}"
-        );
-        let _ = writeln!(
-            code,
-            "store {ty} {slot}.{field}, ptr {slot}.{field}.out, align {align}"
-        );
     }
-    let flags_offset = layout::LENGTH_OFFSET - 4;
-    let wide_flag = layout::STRING_WIDE;
-    let _ = writeln!(
-        code,
-        "{slot}.flags.addr = getelementptr inbounds i8, ptr {input}, i32 {flags_offset}"
-    );
-    let _ = writeln!(
-        code,
-        "{slot}.flags = load i32, ptr {slot}.flags.addr, align 4"
-    );
     let _ = writeln!(code, "{slot}.flags.byte = trunc i32 {slot}.flags to i8");
-    let _ = writeln!(code, "{slot}.wide = and i8 {slot}.flags.byte, {wide_flag}");
     let _ = writeln!(
         code,
-        "{slot}.wide.out = getelementptr inbounds {PART}, ptr {slot}, i32 0, i32 2"
+        "{slot}.kind = and i8 {slot}.flags.byte, {}",
+        layout::STRING_WIDE
     );
-    let _ = writeln!(code, "store i8 {slot}.wide, ptr {slot}.wide.out, align 1");
 }

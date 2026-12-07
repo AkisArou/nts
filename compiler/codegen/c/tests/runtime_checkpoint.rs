@@ -984,7 +984,7 @@ fn an_append_writes_in_place_only_into_a_grown_string_nobody_else_holds() {
         ],
     );
     assert!(report.contains("string append checks passed"), "{report}");
-    assert_eq!(checks(&report), 86, "{report}");
+    assert_eq!(checks(&report), 91, "{report}");
 }
 
 #[test]

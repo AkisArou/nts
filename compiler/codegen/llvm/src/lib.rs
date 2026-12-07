@@ -4294,13 +4294,15 @@ fn unnamed_helpers(program: &Emission<'_>) -> Vec<&'static str> {
             .flat_map(|block| &block.ops)
             .map(|&id| func.value(id))
     }) {
-        let helper = match op.kind {
-            OpKind::StringFragment { format, .. } => format.helper(),
-            OpKind::ConcatParts(_) => "nts_str_concat_parts",
+        let names: &[&str] = match op.kind {
+            OpKind::StringFragment { format, .. } => &[format.helper()],
+            OpKind::ConcatParts(_) => &["nts_str_concat_alloc", "nts_str_concat_write_part"],
             _ => continue,
         };
-        if !helpers.contains(&helper) {
-            helpers.push(helper);
+        for &name in names {
+            if !helpers.contains(&name) {
+                helpers.push(name);
+            }
         }
     }
     // A once-bridge calls `nts_closure_unlend_once` from its own body, which
@@ -4603,6 +4605,9 @@ fn function(
             .map_or(Ok(()), |why| Err(refuse(func, why)))?;
     }
     let (linkage, defined, entry) = definition(program, func, platform);
+    let source = program.source_symbols.function(&func.name);
+    let cold_blocks = nts_codegen_common::string_concat::cold_blocks(func);
+    concat::emit_wrappers(&mut out, func, &source, platform, &cold_blocks)?;
     // `nounwind` on everything this compiler defines, for the reason above: the
     // language has no exceptions, so no frame here can be unwound through.
     //
@@ -4633,28 +4638,31 @@ fn function(
     // be discovered while writing in order.
     let small_fixed_arrays = small_fixed_arrays(func);
     let mut rendered = Vec::with_capacity(func.blocks.len());
-    for block in &func.blocks {
+    for (block, &cold) in func.blocks.iter().zip(&cold_blocks) {
         let mut lines = Vec::new();
         let mut suspension_slots = Vec::new();
-        for value in &block.ops {
-            let line = operation(
-                program,
-                &small_fixed_arrays,
-                func,
-                *value,
-                platform,
-                templates,
-                pool,
-            )?;
+        for &value in &block.ops {
+            let line = match &func.value(value).kind {
+                OpKind::ConcatParts(parts) if cold => concat::cold_call(&source, value, parts),
+                _ => operation(
+                    program,
+                    &small_fixed_arrays,
+                    func,
+                    value,
+                    platform,
+                    templates,
+                    pool,
+                )?,
+            };
             if !line.is_empty() {
                 let sites = program
                     .census
-                    .map_or(0, |census| census.operation(func, *value).packed());
+                    .map_or(0, |census| census.operation(func, value).packed());
                 if sites != 0 {
                     lines.push(census_scope(func, platform, &sites.to_string())?);
                 }
-                if matches!(func.value(*value).kind, OpKind::Suspend { .. }) {
-                    let slot = frames::Slot::task(*value, program.census.is_some());
+                if matches!(func.value(value).kind, OpKind::Suspend { .. }) {
+                    let slot = frames::Slot::task(value, program.census.is_some());
                     slot.declare(func, platform, &mut lines)?;
                     suspension_slots.push(slot);
                 }

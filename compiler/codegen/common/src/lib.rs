@@ -40,6 +40,7 @@ pub mod provider;
 pub mod publication;
 pub mod regexp;
 pub mod release;
+pub mod string_concat;
 pub mod string_hash;
 
 pub mod callback_abi;

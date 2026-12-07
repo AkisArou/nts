@@ -32,6 +32,7 @@ use nts_semantic_schema::{JsText, Origin};
 use rustc_hash::FxHashSet;
 use std::cell::RefCell;
 
+mod concat;
 mod dispatch_abi;
 /// The C ABI of program-owned entry points, also read by native consumers.
 pub use dispatch_abi::{PhysicalEntry, PhysicalValue, Plan as EntryAbi, PublishedEntries};
@@ -5743,8 +5744,10 @@ fn emit_func(
     context: &Context<'_>,
 ) -> Result<String, Diagnostic> {
     let signature = signature(context.program, func)?;
+    let cold_blocks = nts_codegen_common::string_concat::cold_blocks(func);
+    concat::emit_wrappers(writer, func, context, &cold_blocks);
     writer.line(&func.origin, format!("{signature} {{"));
-    emit_body(writer, func, context)?;
+    emit_body(writer, func, context, &cold_blocks)?;
     writer.line(&func.origin, "}");
     writer.blank(&func.origin);
     Ok(signature)
@@ -5755,6 +5758,7 @@ fn emit_body(
     writer: &mut CodeWriter,
     func: &Func,
     context: &Context<'_>,
+    cold_blocks: &[bool],
 ) -> Result<(), Diagnostic> {
     let order = block_order(func);
 
@@ -5901,26 +5905,14 @@ fn emit_body(
                 census.map(|_| 0),
             );
         }
-        match &op.kind {
-            OpKind::StringFragment { .. } => {
-                frames.declare(
-                    writer,
-                    &op.origin,
-                    format!("{name}_storage"),
-                    format!("NtsStringFragment {name}_storage;"),
-                    census.map(|_| 0),
-                );
-            }
-            OpKind::ConcatParts(parts) => {
-                frames.declare(
-                    writer,
-                    &op.origin,
-                    format!("{name}_storage"),
-                    format!("NtsConcatPart {name}_storage[{}];", parts.len()),
-                    census.map(|_| 0),
-                );
-            }
-            _ => {}
+        if matches!(op.kind, OpKind::StringFragment { .. }) {
+            frames.declare(
+                writer,
+                &op.origin,
+                format!("{name}_storage"),
+                format!("NtsStringFragment {name}_storage;"),
+                census.map(|_| 0),
+            );
         }
         // An object that does not escape lives here rather than on the heap, so
         // it needs storage as well as a pointer to it. Declared with the other
@@ -5981,7 +5973,7 @@ fn emit_body(
             func,
             *block,
             next,
-            targeted.contains(block),
+            (targeted.contains(block), cold_blocks[block.0 as usize]),
             context,
             &frames,
         )?;
@@ -5994,7 +5986,7 @@ fn emit_block(
     func: &Func,
     block: BlockId,
     next: Option<BlockId>,
-    labelled: bool,
+    (labelled, cold): (bool, bool),
     context: &Context<'_>,
     frames: &FrameSlots<'_>,
 ) -> Result<(), Diagnostic> {
@@ -6036,7 +6028,7 @@ fn emit_block(
                 Some(0),
             );
         }
-        emit_op(writer, func, value, context)?;
+        emit_op(writer, func, value, context, cold)?;
         if sites != 0 {
             writer.line(&op.origin, "(void)nts_census_site(UINT64_C(0));");
         }
@@ -6941,6 +6933,7 @@ fn emit_op(
     func: &Func,
     value: ValueId,
     context: &Context<'_>,
+    cold: bool,
 ) -> Result<(), Diagnostic> {
     let op = func.value(value);
     let name = value_name(value);
@@ -7194,19 +7187,8 @@ fn emit_op(
             format!("{name} = &{name}_storage;")
         }
         OpKind::ConcatParts(parts) => {
-            for (index, &part) in parts.iter().enumerate() {
-                let input = value_name(part);
-                let part = if matches!(func.value(part).kind, OpKind::StringFragment { .. }) {
-                    format!("((const NtsStringFragment *){input})->part")
-                } else {
-                    format!("nts_concat_part({input})")
-                };
-                writer.line(&op.origin, format!("{name}_storage[{index}] = {part};"));
-            }
-            format!(
-                "{name} = nts_str_concat_parts({name}_storage, {}u);",
-                parts.len()
-            )
+            concat::emit_site(writer, func, value, parts, cold, context);
+            return Ok(());
         }
         OpKind::Binary { op: bin, lhs, rhs } => binary_text(
             func,
