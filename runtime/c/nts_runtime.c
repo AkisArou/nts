@@ -4558,8 +4558,8 @@ NtsString *nts_str_raw(uint32_t length, int wide) {
  * The length decides how much to copy, including for a view ending at its
  * owner's last byte. The target is fresh and cannot overlap the source. */
 __attribute__((always_inline)) static inline void
-nts_concat_copy(unsigned char *restrict out, const void *restrict data,
-                uint32_t length) {
+nts_copy_narrow_units(unsigned char *restrict out, const void *restrict data,
+                      uint32_t length) {
   const unsigned char *in = data;
   if (length >= 16u) {
     if (length > 32u) {
@@ -4592,8 +4592,8 @@ nts_concat_fill(NtsString *out, NtsUnits a, NtsUnits b, bool wide) {
     nts_widen_units(units, a);
     nts_widen_units(units + a.length, b);
   } else {
-    nts_concat_copy(bytes, a.data, a.length);
-    nts_concat_copy(bytes + a.length, b.data, b.length);
+    nts_copy_narrow_units(bytes, a.data, a.length);
+    nts_copy_narrow_units(bytes + a.length, b.data, b.length);
   }
 }
 
@@ -4620,6 +4620,16 @@ NtsString *nts_concat_into(NtsHeader *into, const NtsString *a,
   return out;
 }
 
+/* Lengths are summed before allocation, without rounding or wrapping. */
+static NtsString *nts_str_exact_total(uint64_t length, bool wide) {
+  if (length > NTS_MAX_LENGTH) {
+    fprintf(stderr, NTS_REFUSED "a string of %llu code units is too long\n",
+            (unsigned long long)length);
+    abort();
+  }
+  return nts_str_raw((uint32_t)length, wide);
+}
+
 NtsString *nts_str_concat_parts(const NtsUnits *parts, uint32_t count) {
   uint64_t length = 0;
   bool wide = false;
@@ -4627,12 +4637,7 @@ NtsString *nts_str_concat_parts(const NtsUnits *parts, uint32_t count) {
     length += parts[i].length;
     wide |= parts[i].wide;
   }
-  if (length > NTS_MAX_LENGTH) {
-    fprintf(stderr, NTS_REFUSED "a string of %llu code units is too long\n",
-            (unsigned long long)length);
-    abort();
-  }
-  NtsString *out = nts_str_raw((uint32_t)length, wide);
+  NtsString *out = nts_str_exact_total(length, wide);
   unsigned char *bytes = (unsigned char *)out + NTS_STRING_UNITS;
   uint32_t offset = 0;
   if (wide) {
@@ -4642,7 +4647,7 @@ NtsString *nts_str_concat_parts(const NtsUnits *parts, uint32_t count) {
     }
   } else {
     for (uint32_t i = 0; i < count; i++) {
-      nts_concat_copy(bytes + offset, parts[i].data, parts[i].length);
+      nts_copy_narrow_units(bytes + offset, parts[i].data, parts[i].length);
       offset += parts[i].length;
     }
   }
@@ -6613,35 +6618,53 @@ NtsString *nts_view_join(const NtsView *view, const NtsString *sep) {
   return out;
 }
 
-NtsString *nts_array_join_str(const NtsArray *a, const NtsString *sep) {
-  const NtsString *const *items = NTS_ITEMS(a, const NtsString *);
-  uint32_t count = a->header.length;
-  uint32_t total = count > 1u ? sep->length * (count - 1u) : 0u;
-  int wide = count > 1u && (sep->flags & NTS_TWO_BYTE) != 0;
-  /* **An absent element joins as nothing.** A `(string | undefined)[]` or a
-   * `(string | null)[]` keeps its absent slots as null references, and JS
-   * joins `null` and `undefined` alike as the empty string. Read without the
-   * test, the slot's length was a load through null: SIGSEGV on C and LLVM
-   * (tooling/conformance/outcomes/a-join-over-an-absent-string-element). */
-  for (uint32_t at = 0; at < count; at++) {
-    if (!items[at]) {
-      continue;
-    }
-    total += items[at]->length;
-    wide |= (items[at]->flags & NTS_TWO_BYTE) != 0;
+/* Advance a cursor in a fresh string of the chosen width. */
+__attribute__((always_inline)) static inline unsigned char *
+nts_join_copy_part(unsigned char *out, NtsUnits part, bool wide) {
+  if (wide) {
+    nts_widen_units((uint16_t *)out, part);
+    return out + (size_t)part.length * 2u;
   }
-  NtsString *out = nts_str_build(NULL, total, wide);
-  uint32_t written = 0;
+  nts_copy_narrow_units(out, part.data, part.length);
+  return out + part.length;
+}
+
+/* Instantiate one loop per output width, chosen before copying any part. */
+__attribute__((always_inline)) static inline void
+nts_array_join_str_fill(unsigned char *out, const NtsString *const *items,
+                        uint32_t count, NtsUnits separator, bool wide) {
   for (uint32_t at = 0; at < count; at++) {
     if (at != 0) {
-      nts_copy_units(out, written, sep, wide);
-      written += sep->length;
+      out = nts_join_copy_part(out, separator, wide);
     }
-    if (!items[at]) {
-      continue;
+    const NtsString *item = items[at];
+    if (item != NULL) {
+      out = nts_join_copy_part(out, nts_units(item), wide);
     }
-    nts_copy_units(out, written, items[at], wide);
-    written += items[at]->length;
+  }
+}
+
+NtsString *nts_array_join_str(const NtsArray *a, const NtsString *sep) {
+  const NtsString *const *items = NTS_ITEMS(a, const NtsString *);
+  const uint32_t count = a->header.length;
+  const NtsUnits separator = count > 1u ? nts_units(sep) : (NtsUnits){0};
+  uint64_t total = count > 1u ? (uint64_t)separator.length * (count - 1u) : 0u;
+  bool wide = separator.wide;
+  /* Holes, undefined and null contribute no units. Their separator positions
+   * are still counted, so the fill emits one between every pair of slots. */
+  for (uint32_t at = 0; at < count; at++) {
+    const NtsString *item = items[at];
+    if (item != NULL) {
+      total += item->length;
+      wide |= (item->flags & NTS_TWO_BYTE) != 0;
+    }
+  }
+  NtsString *out = nts_str_exact_total(total, wide);
+  unsigned char *units = (unsigned char *)out + NTS_STRING_UNITS;
+  if (wide) {
+    nts_array_join_str_fill(units, items, count, separator, true);
+  } else {
+    nts_array_join_str_fill(units, items, count, separator, false);
   }
   return out;
 }
