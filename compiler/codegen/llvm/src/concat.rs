@@ -6,6 +6,7 @@ use nts_core::hir::{HirType, OpKind, StringFormat, ValueId, layout};
 
 use super::{Diagnostic, Func, Operand, Platform, Site, conversion, name, runtime_call, ty_of};
 
+// NtsConcatPart's data, length, and tag. Strings carry only the width bit.
 const PART: &str = "{ ptr, i32, i8 }";
 
 fn parts_type(count: usize) -> String {
@@ -71,8 +72,8 @@ pub(super) fn copy(
             "{slot} = getelementptr inbounds {parts_type}, ptr {out}.frame, i32 0, i32 {index}"
         );
         if matches!(func.value(part).kind, OpKind::StringFragment { .. }) {
-            let _ = writeln!(code, "{slot}.units = load {PART}, ptr {input}, align 8");
-            let _ = writeln!(code, "store {PART} {slot}.units, ptr {slot}, align 8");
+            let _ = writeln!(code, "{slot}.fragment = load {PART}, ptr {input}, align 8");
+            let _ = writeln!(code, "store {PART} {slot}.fragment, ptr {slot}, align 8");
         } else {
             string_units(&mut code, &slot, &input);
         }

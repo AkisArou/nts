@@ -3696,7 +3696,7 @@ fn emit_header_constants(writer: &mut CodeWriter, origin: &Origin) {
     writer.line(
         origin,
         format!(
-            "_Static_assert(NTS_TWO_BYTE == {}u && sizeof(NtsUnits) == {}u && offsetof(NtsUnits, length) == sizeof(void *) && offsetof(NtsUnits, wide) == sizeof(void *) + 4 && sizeof(NtsStringFragment) == {}u, \"string part layout differs\");",
+            "_Static_assert(NTS_CONCAT_WIDE == {}u && sizeof(NtsConcatPart) == {}u && offsetof(NtsConcatPart, length) == sizeof(void *) && offsetof(NtsConcatPart, kind) == sizeof(void *) + 4 && sizeof(NtsStringFragment) == {}u, \"string part layout differs\");",
             nts_core::hir::layout::STRING_WIDE,
             nts_core::hir::layout::STRING_PART_BYTES,
             nts_core::hir::layout::STRING_FRAGMENT_BYTES,
@@ -5916,7 +5916,7 @@ fn emit_body(
                     writer,
                     &op.origin,
                     format!("{name}_storage"),
-                    format!("NtsUnits {name}_storage[{}];", parts.len()),
+                    format!("NtsConcatPart {name}_storage[{}];", parts.len()),
                     census.map(|_| 0),
                 );
             }
@@ -7196,12 +7196,12 @@ fn emit_op(
         OpKind::ConcatParts(parts) => {
             for (index, &part) in parts.iter().enumerate() {
                 let input = value_name(part);
-                let units = if matches!(func.value(part).kind, OpKind::StringFragment { .. }) {
-                    format!("((const NtsStringFragment *){input})->units")
+                let part = if matches!(func.value(part).kind, OpKind::StringFragment { .. }) {
+                    format!("((const NtsStringFragment *){input})->part")
                 } else {
-                    format!("nts_units({input})")
+                    format!("nts_concat_part({input})")
                 };
-                writer.line(&op.origin, format!("{name}_storage[{index}] = {units};"));
+                writer.line(&op.origin, format!("{name}_storage[{index}] = {part};"));
             }
             format!(
                 "{name} = nts_str_concat_parts({name}_storage, {}u);",

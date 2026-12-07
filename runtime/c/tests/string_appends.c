@@ -406,9 +406,9 @@ static void exact_concat_parts(void) {
   NtsStringFragment number;
   const size_t before = nts_counted_allocations();
   nts_str_number_fragment(&number, -1.25);
-  const NtsUnits parts[] = {
-      nts_units(owner), nts_units(slice), number.units,
-      nts_units(wide),  nts_units(owner),
+  const NtsConcatPart parts[] = {
+      nts_concat_part(owner), nts_concat_part(slice), number.part,
+      nts_concat_part(wide),  nts_concat_part(owner),
   };
   check("concat parts: slice actually borrows the owner",
         (slice->flags & NTS_STRING_SLICE) != 0 &&
@@ -421,7 +421,9 @@ static void exact_concat_parts(void) {
     uint32_t offset = 0;
     for (size_t j = 0; j < 5; j++) {
       for (uint32_t k = 0; k < parts[j].length; k++, offset++) {
-        same = same && nts_unit(result, offset) == nts_units_at(parts[j], k);
+        const NtsUnits span = {parts[j].data, parts[j].length,
+                               (parts[j].kind & NTS_CONCAT_WIDE) != 0};
+        same = same && nts_unit(result, offset) == nts_units_at(span, k);
       }
     }
     matches &= same;
@@ -434,6 +436,36 @@ static void exact_concat_parts(void) {
 #else
   (void)before;
 #endif
+  const size_t integer_before = nts_counted_allocations();
+  nts_str_number_fragment(&number, (double)INT32_MIN);
+  const NtsConcatPart narrow_parts[] = {number.part, nts_concat_part(owner)};
+  const NtsConcatPart wide_parts[] = {number.part, nts_concat_part(wide)};
+  NtsString *narrow_result = nts_str_concat_parts(narrow_parts, 2);
+  NtsString *wide_result = nts_str_concat_parts(wide_parts, 2);
+  check("concat parts: a signed integer keeps magnitude and length",
+        number.part.kind == (NTS_CONCAT_INTEGER | NTS_CONCAT_NEGATIVE) &&
+            number.storage.magnitude == 2147483648u &&
+            number.part.length == 11u);
+  bool integer_matches = narrow_result->length == 37u &&
+                         wide_result->length == 14u &&
+                         (narrow_result->flags & NTS_TWO_BYTE) == 0 &&
+                         (wide_result->flags & NTS_TWO_BYTE) != 0;
+  const char *integer = "-2147483648";
+  for (uint32_t i = 0; i < 11u; i++) {
+    integer_matches &=
+        nts_unit(narrow_result, i) == (unsigned char)integer[i] &&
+        nts_unit(wide_result, i) == (unsigned char)integer[i];
+  }
+  check("concat parts: the same integer writes directly at each width",
+        integer_matches);
+#ifdef NTS_COUNT_OPERATIONS
+  check("concat parts: integer fragments allocate only the final strings",
+        nts_counted_allocations() - integer_before == 2);
+#else
+  (void)integer_before;
+#endif
+  nts_release(wide_result);
+  nts_release(narrow_result);
   nts_release(wide);
   nts_release(slice);
   nts_release(owner);

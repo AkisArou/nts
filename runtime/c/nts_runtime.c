@@ -4630,24 +4630,53 @@ static NtsString *nts_str_exact_total(uint64_t length, bool wide) {
   return nts_str_raw((uint32_t)length, wide);
 }
 
-NtsString *nts_str_concat_parts(const NtsUnits *parts, uint32_t count) {
+__attribute__((always_inline)) static inline void
+nts_write_u32_digits(void *out, uint32_t n, uint32_t length, bool wide);
+
+__attribute__((always_inline)) static inline void
+nts_write_concat_part(unsigned char *out, NtsConcatPart part, bool wide) {
+  if ((part.kind & NTS_CONCAT_INTEGER) != 0) {
+    const uint32_t sign = (part.kind & NTS_CONCAT_NEGATIVE) != 0;
+    if (sign != 0u) {
+      if (wide) {
+        *(uint16_t *)out = '-';
+      } else {
+        *out = '-';
+      }
+    }
+    nts_write_u32_digits(out + (wide ? 2u : 1u) * sign,
+                         *(const uint32_t *)part.data, part.length - sign,
+                         wide);
+  } else if (wide) {
+    nts_widen_units(
+        (uint16_t *)out,
+        (NtsUnits){part.data, part.length, (part.kind & NTS_CONCAT_WIDE) != 0});
+  } else {
+    nts_copy_narrow_units(out, part.data, part.length);
+  }
+}
+
+/* The backends supply a fixed arity, so the linker can specialize the size
+ * and copy loops to the actual operands when linking optimized code. */
+__attribute__((always_inline)) NtsString *
+nts_str_concat_parts(const NtsConcatPart *parts, uint32_t count) {
   uint64_t length = 0;
   bool wide = false;
   for (uint32_t i = 0; i < count; i++) {
     length += parts[i].length;
-    wide |= parts[i].wide;
+    wide |= (parts[i].kind & NTS_CONCAT_WIDE) != 0;
   }
   NtsString *out = nts_str_exact_total(length, wide);
   unsigned char *bytes = (unsigned char *)out + NTS_STRING_UNITS;
   uint32_t offset = 0;
   if (wide) {
     for (uint32_t i = 0; i < count; i++) {
-      nts_widen_units((uint16_t *)bytes + offset, parts[i]);
+      nts_write_concat_part(bytes + (size_t)offset * 2u, parts[i], true);
       offset += parts[i].length;
     }
   } else {
     for (uint32_t i = 0; i < count; i++) {
-      nts_copy_narrow_units(bytes + offset, parts[i].data, parts[i].length);
+      nts_write_concat_part(bytes + offset, parts[i], false);
       offset += parts[i].length;
     }
   }
@@ -7444,22 +7473,36 @@ static uint32_t nts_digits10(uint32_t n) {
   return 10;
 }
 
-static int nts_u32toa(char *buf, uint32_t n) {
-  const uint32_t length = nts_digits10(n);
-  char *at = buf + length;
+__attribute__((always_inline)) static inline void
+nts_write_digit_pair(void *out, uint32_t at, uint32_t pair, bool wide) {
+  if (wide) {
+    ((uint16_t *)out)[at] = (unsigned char)nts_digit_pairs[pair];
+    ((uint16_t *)out)[at + 1u] = (unsigned char)nts_digit_pairs[pair + 1u];
+  } else {
+    memcpy((char *)out + at, nts_digit_pairs + pair, 2u);
+  }
+}
+
+__attribute__((always_inline)) static inline void
+nts_write_u32_digits(void *out, uint32_t n, uint32_t length, bool wide) {
+  uint32_t at = length;
   while (n >= 100u) {
-    const uint32_t pair = (n % 100u) * 2u;
+    at -= 2u;
+    nts_write_digit_pair(out, at, (n % 100u) * 2u, wide);
     n /= 100u;
-    *--at = nts_digit_pairs[pair + 1u];
-    *--at = nts_digit_pairs[pair];
   }
   if (n >= 10u) {
-    const uint32_t pair = n * 2u;
-    *--at = nts_digit_pairs[pair + 1u];
-    *--at = nts_digit_pairs[pair];
+    nts_write_digit_pair(out, 0, n * 2u, wide);
+  } else if (wide) {
+    ((uint16_t *)out)[0] = (uint16_t)('0' + n);
   } else {
-    *--at = (char)('0' + n);
+    ((char *)out)[0] = (char)('0' + n);
   }
+}
+
+static int nts_u32toa(char *buf, uint32_t n) {
+  const uint32_t length = nts_digits10(n);
+  nts_write_u32_digits(buf, n, length, false);
   return (int)length;
 }
 
@@ -8044,14 +8087,27 @@ NtsString *nts_tag_name(uint32_t tag) {
   }
 }
 
-void nts_str_number_fragment(NtsStringFragment *part, double value) {
-  part->units =
-      (NtsUnits){part->text, nts_number_format(part->text, value), false};
+__attribute__((always_inline)) void
+nts_str_number_fragment(NtsStringFragment *part, double value) {
+  const int32_t whole =
+      value >= -2147483648.0 && value <= 2147483647.0 ? (int32_t)value : 0;
+  if ((double)whole == value) {
+    const bool negative = whole < 0;
+    const uint32_t magnitude =
+        negative ? 0u - (uint32_t)whole : (uint32_t)whole;
+    part->storage.magnitude = magnitude;
+    part->part = (NtsConcatPart){
+        &part->storage.magnitude, nts_digits10(magnitude) + (uint32_t)negative,
+        NTS_CONCAT_INTEGER | (negative ? NTS_CONCAT_NEGATIVE : 0u)};
+    return;
+  }
+  char *text = part->storage.text;
+  part->part = (NtsConcatPart){text, nts_number_format(text, value), 0};
 }
 
 void nts_str_bool_fragment(NtsStringFragment *part, bool value) {
-  part->units =
-      value ? (NtsUnits){"true", 4, false} : (NtsUnits){"false", 5, false};
+  part->part =
+      value ? (NtsConcatPart){"true", 4, 0} : (NtsConcatPart){"false", 5, 0};
 }
 
 /* `String(true)`. Two answers and no formatting. */
@@ -8096,10 +8152,10 @@ static NtsString *nts_bigint_text(__int128 value, bool inspect) {
 
 void nts_str_bigint_fragment(NtsStringFragment *part, uint64_t low,
                              uint64_t high) {
-  char *end = part->text + sizeof part->text;
+  char *end = part->storage.text + sizeof part->storage.text;
   const unsigned __int128 bits = ((unsigned __int128)high << 64u) | low;
   const char *start = nts_bigint_digits(end, (__int128)bits);
-  part->units = (NtsUnits){start, (uint32_t)(end - start), false};
+  part->part = (NtsConcatPart){start, (uint32_t)(end - start), 0};
 }
 
 NtsString *nts_bigint_to_string(__int128 value) {

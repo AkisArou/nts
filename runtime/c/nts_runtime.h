@@ -4020,20 +4020,51 @@ typedef struct NtsUnits {
   bool wide;
 } NtsUnits;
 
-/* Frame scratch for a primitive conversion used only by the final copy.
- * The view may point into text or at static bytes. Neither is a string object.
- */
+/* A borrowed span or a decimal integer whose digits go straight into the
+ * final copy. The width bit uses the string header's spelling. */
+enum {
+  NTS_CONCAT_WIDE = NTS_TWO_BYTE,
+  NTS_CONCAT_INTEGER = 2u,
+  NTS_CONCAT_NEGATIVE = 4u,
+};
+_Static_assert((NTS_CONCAT_WIDE | NTS_CONCAT_INTEGER | NTS_CONCAT_NEGATIVE) <=
+                   UINT8_MAX,
+               "concat part tag fits in one byte");
+_Static_assert((NTS_CONCAT_WIDE & (NTS_CONCAT_INTEGER | NTS_CONCAT_NEGATIVE)) ==
+                   0u,
+               "concat part width bit is separate from integer tags");
+
+typedef struct NtsConcatPart {
+  const void *data;
+  uint32_t length;
+  uint8_t kind;
+} NtsConcatPart;
+
+/* Scratch for a primitive conversion with one final copy as its consumer.
+ * An integer keeps only its magnitude. Other numbers keep their formatted
+ * bytes here, and booleans can point at static bytes. */
 typedef struct NtsStringFragment {
-  NtsUnits units;
-  char text[NTS_NUMBER_STRING_MAX];
+  NtsConcatPart part;
+  union {
+    uint32_t magnitude;
+    char text[NTS_NUMBER_STRING_MAX];
+  } storage;
 } NtsStringFragment;
 
 void nts_str_number_fragment(NtsStringFragment *part, double value);
 void nts_str_bool_fragment(NtsStringFragment *part, bool value);
 void nts_str_bigint_fragment(NtsStringFragment *part, uint64_t low,
                              uint64_t high);
-NTS_ALLOCATES NtsString *nts_str_concat_parts(const NtsUnits *parts,
+NTS_ALLOCATES NtsString *nts_str_concat_parts(const NtsConcatPart *parts,
                                               uint32_t count);
+
+static inline NtsConcatPart nts_concat_part(const NtsString *s) {
+  NtsConcatPart part;
+  part.data = NTS_STRING_DATA(s);
+  part.length = s->length;
+  part.kind = (uint8_t)(s->flags & NTS_CONCAT_WIDE);
+  return part;
+}
 
 static inline NtsUnits nts_units(const NtsString *s) {
   NtsUnits units;
