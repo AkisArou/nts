@@ -7,8 +7,8 @@
 //! ownership hold it (and its slice owner) through that copy.
 
 use super::{
-    BinOp, BlockId, Callee, Func, HirType, ManagedType, Op, OpKind, StringFormat, ValueId, native,
-    operands_of, operands_of_terminator, own::ReferenceConsumption,
+    BinOp, BlockId, Callee, Func, HirType, ManagedType, Op, OpKind, StringFormat, Terminator,
+    ValueId, native, operands_of, operands_of_terminator, own::ReferenceConsumption,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -95,7 +95,7 @@ impl Fold {
     }
 }
 
-pub(super) fn plan(func: &Func, consumes: Option<&ReferenceConsumption>) -> Fold {
+pub(super) fn plan(func: &Func, reuse: Option<Reuse<'_>>) -> Fold {
     if !func.values.iter().any(|op| concat(op).is_some()) {
         return Fold::default();
     }
@@ -132,13 +132,13 @@ pub(super) fn plan(func: &Func, consumes: Option<&ReferenceConsumption>) -> Fold
                 .entry((producer, copy))
                 .or_insert_with(|| super::loops::revisits_without(func, copy, Some(producer)))
     };
-    let destinations = consumes.map_or_else(FxHashSet::default, |consumes| {
+    let destinations = reuse.map_or_else(FxHashSet::default, |reuse| {
         destinations(
             func,
             &operations,
             &locations,
             &reads,
-            consumes,
+            reuse,
             &mut same_execution,
         )
     });
@@ -186,15 +186,22 @@ pub(super) fn plan(func: &Func, consumes: Option<&ReferenceConsumption>) -> Fold
     plan
 }
 
+pub(super) struct Reuse<'a> {
+    pub(super) consumes: &'a ReferenceConsumption,
+    pub(super) accumulation: &'a Accumulation,
+    pub(super) builders: FxHashSet<ValueId>,
+}
+
 fn destinations(
     func: &Func,
     concats: &[ValueId],
     locations: &[(BlockId, usize)],
     reads: &[Read],
-    consumes: &ReferenceConsumption,
+    reuse: Reuse<'_>,
     same_execution: &mut impl FnMut(ValueId, ValueId) -> bool,
 ) -> FxHashSet<ValueId> {
-    let mut destinations = accumulating(func, concats);
+    let mut destinations = reuse.builders;
+    destinations.extend(reuse.accumulation.appends.iter().copied());
     let live = std::cell::OnceCell::new();
     let incoming = std::cell::OnceCell::new();
     let made_with_room = super::appended_results::consumed_left_sides(func);
@@ -203,7 +210,7 @@ fn destinations(
         let (lhs, _) = concat(func.value(id)).expect("collected concatenation");
         let (block, position) = locations[id.0 as usize];
         let consumes_left = !matches!(func.value(lhs).kind, OpKind::ConstString(_))
-            && super::own::fresh(func, lhs, consumes, &mut FxHashSet::default())
+            && super::own::fresh(func, lhs, reuse.consumes, &mut FxHashSet::default())
             && live
                 .get_or_init(|| {
                     super::liveness::analyze(func).map_err(super::liveness::Failure::for_optional)
@@ -272,25 +279,34 @@ fn has_append_storage(
     }
 }
 
-/// Follow the left spine and the identities that can carry it to the next
-/// iteration. An append in a cycle can reuse the previous iteration's
-/// storage. A separate string built within the loop, or made from its result
-/// after the loop, has no path back to its own prefix.
-fn accumulating(func: &Func, concats: &[ValueId]) -> FxHashSet<ValueId> {
+#[derive(Default)]
+pub(super) struct Accumulation {
+    appends: FxHashSet<ValueId>,
+    pub(super) returned: bool,
+}
+
+/// A chain that flows into a loop accumulator's seed keeps its destination.
+/// A chain used as an append's right-hand side is a fresh exact copy. Only a
+/// left operand or an identity carries the accumulation into the next link.
+pub(super) fn accumulation(func: &Func) -> Accumulation {
     if !func.blocks.iter().any(|block| {
         block
             .params
             .iter()
             .any(|&value| func.value(value).ty == STRING)
     }) {
-        return FxHashSet::default();
+        return Accumulation::default();
     }
     let mut edges = vec![Vec::new(); func.values.len()];
+    let mut concats = Vec::new();
     for &id in func.blocks.iter().flat_map(|block| &block.ops) {
         let kind = &func.value(id).kind;
-        let prefix = concat(func.value(id))
-            .map(|(lhs, _)| lhs)
-            .or_else(|| super::carried_source(kind));
+        let prefix = if let Some((lhs, _)) = concat(func.value(id)) {
+            concats.push((id, lhs));
+            Some(lhs)
+        } else {
+            super::carried_source(kind)
+        };
         if let Some(prefix) = prefix {
             edges[prefix.0 as usize].push(id.0 as usize);
         }
@@ -302,13 +318,44 @@ fn accumulating(func: &Func, concats: &[ValueId]) -> FxHashSet<ValueId> {
             }
         }
     }
+    if concats.is_empty() {
+        return Accumulation::default();
+    }
     let components = super::strongly_connected(&edges);
-    concats
+    let cyclic: Vec<_> = concats
         .iter()
-        .copied()
-        .filter(|&id| {
-            let (lhs, _) = concat(func.value(id)).expect("collected concatenation");
-            components[lhs.0 as usize] == components[id.0 as usize]
-        })
-        .collect()
+        .filter(|&&(id, lhs)| components[id.0 as usize] == components[lhs.0 as usize])
+        .map(|&(id, _)| id.0 as usize)
+        .collect();
+    if cyclic.is_empty() {
+        return Accumulation::default();
+    }
+    let mut incoming = vec![Vec::new(); edges.len()];
+    for (from, targets) in edges.iter().enumerate() {
+        for &to in targets {
+            incoming[to].push(from);
+        }
+    }
+    let upstream = walk(&incoming, &cyclic);
+    let downstream = walk(&edges, &cyclic);
+    Accumulation {
+        appends: concats
+            .into_iter()
+            .filter_map(|(id, _)| upstream.contains(&(id.0 as usize)).then_some(id))
+            .collect(),
+        returned: func.blocks.iter().any(|block| {
+            matches!(block.terminator, Terminator::Return(Some(result)) if downstream.contains(&(result.0 as usize)))
+        }),
+    }
+}
+
+fn walk(edges: &[Vec<usize>], roots: &[usize]) -> FxHashSet<usize> {
+    let mut reached = FxHashSet::default();
+    let mut pending = roots.to_vec();
+    while let Some(at) = pending.pop() {
+        if reached.insert(at) {
+            pending.extend(&edges[at]);
+        }
+    }
+    reached
 }

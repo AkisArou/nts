@@ -60,6 +60,12 @@ fn calls(kinds: &[&OpKind], helper: &str) -> usize {
     }).count()
 }
 
+fn direct_calls(kinds: &[&OpKind], target: &str) -> usize {
+    kinds.iter().filter(|kind| {
+        matches!(kind, OpKind::Call { callee: Callee::Direct(called), .. } if called == target)
+    }).count()
+}
+
 fn copies(kinds: &[&OpKind], arity: usize) -> usize {
     kinds
         .iter()
@@ -112,5 +118,47 @@ fn a_materialized_prefix_is_consumed_at_its_last_read() {
     check_shape(&program, "branchLocalLastRead", |kinds| {
         assert_eq!(calls(kinds, "nts_str_append_number"), 1);
         assert_eq!(copies(kinds, 2), 0);
+    });
+}
+
+#[test]
+fn a_loop_accumulator_keeps_its_seed() {
+    let program = prepared("a-concat-keeps-its-accumulator-seed");
+    check_shape(&program, "plainSeed", |kinds| {
+        assert_eq!(calls(kinds, "nts_str_append_number"), 1);
+        assert_eq!(copies(kinds, 3), 0);
+    });
+    check_shape(&program, "serializerSeed", |kinds| {
+        assert_eq!(direct_calls(kinds, "numberText#into"), 1);
+        assert_eq!(
+            copies(kinds, 3),
+            1,
+            "the right-hand side of the loop append"
+        );
+    });
+    check_shape(&program, "finite", |kinds| {
+        assert_eq!(calls(kinds, "nts_str_append_number"), 0);
+        assert_eq!(copies(kinds, 3), 1);
+    });
+    check_shape(&program, "mergedSeed", |kinds| {
+        assert_eq!(calls(kinds, "nts_str_append_number"), 2);
+        assert_eq!(copies(kinds, 3), 0);
+    });
+}
+
+#[test]
+fn a_callee_can_build_into_the_callers_accumulator() {
+    let program = prepared("a-concat-keeps-its-accumulator-seed");
+    check_shape(&program, "builderCallee", |kinds| {
+        assert_eq!(direct_calls(kinds, "buildInLoop#into"), 1);
+        assert_eq!(copies(kinds, 3), 0);
+    });
+    check_shape(&program, "finiteCallee", |kinds| {
+        assert_eq!(direct_calls(kinds, "buildOnce#into"), 0);
+        assert_eq!(copies(kinds, 3), 1);
+    });
+    check_shape(&program, "recursiveCallee", |kinds| {
+        assert_eq!(direct_calls(kinds, "even#into"), 1);
+        assert_eq!(copies(kinds, 3), 0);
     });
 }

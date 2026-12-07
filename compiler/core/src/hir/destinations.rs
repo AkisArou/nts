@@ -100,10 +100,35 @@ pub(super) fn pass(
     // Each round removes a function, so it ends.
     let folds: Vec<_> = if exact {
         let consumes = super::own::reference_consumption(program);
+        let accumulations: Vec<_> = program
+            .funcs
+            .iter()
+            .map(super::concat::accumulation)
+            .collect();
+        let builders = returned_builders(program, &answers, &accumulations);
         program
             .funcs
             .iter()
-            .map(|func| super::concat::plan(func, Some(&consumes)))
+            .zip(&accumulations)
+            .map(|(func, accumulation)| {
+                let appends_into_builders = appended_calls(func)
+                    .into_iter()
+                    .filter(|&call| {
+                        direct_callee(func, call).is_some_and(|callee| {
+                            wanted.contains(callee) && builders.contains(callee)
+                        })
+                    })
+                    .filter_map(|call| eligible_appending(func, call).map(|(_, append, _)| append))
+                    .collect();
+                super::concat::plan(
+                    func,
+                    Some(super::concat::Reuse {
+                        consumes: &consumes,
+                        accumulation,
+                        builders: appends_into_builders,
+                    }),
+                )
+            })
             .collect()
     } else {
         Vec::new()
@@ -171,6 +196,37 @@ pub(super) fn pass(
         }
         for name in refused {
             wanted.remove(&name);
+        }
+    }
+}
+
+/// A direct return can hand back another function's loop builder unchanged.
+/// Start with actual local accumulators and propagate their property to a
+/// fixpoint. A recursive cycle with no builder to hand back adds nothing.
+fn returned_builders(
+    program: &Program,
+    answers: &FxHashMap<String, BTreeMap<ValueId, ReturnedString>>,
+    accumulations: &[super::concat::Accumulation],
+) -> FxHashSet<String> {
+    let mut builders: FxHashSet<_> = program
+        .funcs
+        .iter()
+        .zip(accumulations)
+        .filter_map(|(func, accumulation)| accumulation.returned.then(|| func.name.clone()))
+        .collect();
+    loop {
+        let before = builders.len();
+        for func in &program.funcs {
+            if answers.get(&func.name).is_some_and(|returns| {
+                returns.values().any(|answer| {
+                    matches!(answer, ReturnedString::Call(call) if direct_callee(func, *call).is_some_and(|callee| builders.contains(callee)))
+                })
+            }) {
+                builders.insert(func.name.clone());
+            }
+        }
+        if builders.len() == before {
+            return builders;
         }
     }
 }
@@ -462,13 +518,9 @@ fn send_appends(
         if !wanted.contains(&callee) {
             continue;
         }
-        let Some((block, appended, lhs)) = appending(func, call) else {
+        let Some((block, appended, lhs)) = eligible_appending(func, call) else {
             continue;
         };
-        if !defined_before(func, lhs, call) || !gives_itself_away(func, block, call, appended, lhs)
-        {
-            continue;
-        }
         let OpKind::Call { args, frame, .. } = func.values[call.0 as usize].kind.clone() else {
             continue;
         };
@@ -490,6 +542,12 @@ fn send_appends(
         rewritten += 1;
     }
     rewritten
+}
+
+fn eligible_appending(func: &Func, call: ValueId) -> Option<(usize, ValueId, ValueId)> {
+    let (block, appended, lhs) = appending(func, call)?;
+    (defined_before(func, lhs, call) && gives_itself_away(func, block, call, appended, lhs))
+        .then_some((block, appended, lhs))
 }
 
 /// The runtime helper that appends what `helper` would have answered,
