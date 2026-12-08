@@ -112,13 +112,23 @@ fn span_at(func: &Func, value: ValueId, depth: u32) -> Option<Facts> {
                 .try_fold(0.0, |sum, &part| Some(sum + span(part)?))?,
         ),
         OpKind::StringFragment { input, format } => upto(match format {
-            StringFormat::Number => match func.values.get(input.0 as usize)?.ty {
-                HirType::Int {
-                    bits: 32,
-                    signed: true,
-                } => 11.0, // Ten digits and a sign.
-                _ => f64::from(NUMBER_STRING_MAX),
-            },
+            StringFormat::Number => {
+                let input = func.values.get(input.0 as usize)?;
+                // Widening an i32 to the formatter's double preserves its digits.
+                let ty = match input.kind {
+                    OpKind::Convert(source) if input.ty == HirType::NUMBER => {
+                        &func.values.get(source.0 as usize)?.ty
+                    }
+                    _ => &input.ty,
+                };
+                match ty {
+                    HirType::Int {
+                        bits: 32,
+                        signed: true,
+                    } => 11.0, // Ten digits and a sign.
+                    _ => f64::from(NUMBER_STRING_MAX),
+                }
+            }
             StringFormat::Bool => 5.0,    // "false"
             StringFormat::BigInt => 40.0, // A signed native i128 has up to 39 digits and a sign.
         }),

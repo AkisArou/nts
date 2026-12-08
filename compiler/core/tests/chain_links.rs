@@ -9,6 +9,10 @@ use nts_core::hir::{self, BinOp, Callee, Memory, OpKind, Options};
 use nts_frontend_ts::Frontend;
 
 fn prepared(project: &str) -> hir::Program {
+    prepared_for(project, Memory::ReferenceCounting)
+}
+
+fn prepared_for(project: &str, provider: Memory) -> hir::Program {
     let tsconfig = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/programs")
         .join(project)
@@ -20,7 +24,7 @@ fn prepared(project: &str) -> hir::Program {
         .snapshot(&tsconfig)
         .expect("snapshot should succeed");
     let options = Options {
-        provider: Memory::ReferenceCounting,
+        provider,
         ..Options::new(
             nts_core::hir::backend::Backend::C,
             nts_core::hir::EntryUnwind::Terminal,
@@ -107,30 +111,32 @@ fn a_finite_chain_has_one_exact_copy() {
 
 #[test]
 fn a_substring_keeps_the_concat_span_in_its_frame() {
-    let program = prepared("a-substring-keeps-its-concat-bound");
-    for (name, units) in [
-        ("pair", 2),
-        ("triple", 3),
-        ("integerPart", 13),
-        ("numberPart", 42),
-        ("booleanPart", 7),
-        ("bigintPart", 42),
-    ] {
-        check_shape(&program, name, |kinds| {
-            let frames: Vec<_> = kinds
-                .iter()
-                .filter_map(|kind| match kind {
-                    OpKind::Call {
-                        callee: Callee::External(helper),
-                        frame,
-                        ..
-                    } if helper == "nts_str_substring" => Some(*frame),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(frames, [Some(units)], "{name}");
-            assert_eq!(copies(kinds, 3), usize::from(name != "pair"), "{name}");
-        });
+    for (provider, pair_frame) in [(Memory::NoGc, Some(2)), (Memory::ReferenceCounting, None)] {
+        let program = prepared_for("a-substring-keeps-its-concat-bound", provider);
+        for (name, frame) in [
+            ("pair", pair_frame),
+            ("triple", Some(3)),
+            ("integerPart", Some(13)),
+            ("numberPart", Some(42)),
+            ("booleanPart", Some(7)),
+            ("bigintPart", Some(42)),
+        ] {
+            check_shape(&program, name, |kinds| {
+                let frames: Vec<_> = kinds
+                    .iter()
+                    .filter_map(|kind| match kind {
+                        OpKind::Call {
+                            callee: Callee::External(helper),
+                            frame,
+                            ..
+                        } if helper == "nts_str_substring" => Some(*frame),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(frames, [frame], "{name} ({provider:?})");
+                assert_eq!(copies(kinds, 3), usize::from(name != "pair"), "{name}");
+            });
+        }
     }
 }
 
