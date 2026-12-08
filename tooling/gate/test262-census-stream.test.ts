@@ -53,11 +53,11 @@ if(mode==="stream"&&under==="test/language"){
   console.log("  pass-count: 1");
 }
 `);
-  const start=(run?:string,route:"--check"|"--recorded"="--check")=>{
+  const start=(run?:string,route:"--check"|"--recorded"="--check",selection:readonly string[]=[])=>{
     rmSync(calls,{force:true});
     rmSync(receipt,{force:true});
     const env=fixtureEnvironment(t,{NTS_GATE_RUN_DIR:run,NTS_GATE_STEP:step,NTS_GATE_STEP_ATTEMPT:attempt,NTS_GATE_STEP_RESULT:receipt});
-    const child=spawn(process.execPath,[join(root,"tooling/census/step262.ts"),route,"llvm","24"],{
+    const child=spawn(process.execPath,[join(root,"tooling/census/step262.ts"),route,"llvm","24",...selection],{
       cwd:root,env,stdio:["ignore","pipe","pipe"],
     });
     let text="";
@@ -99,6 +99,31 @@ test("each census directory has private evidence and its report path depends on 
     assert.deepEqual(calls.map(call=>call.report),run&&route==="--check"
       ?["language","builtins","annexb","staging","harness"].map(slice=>join(run,"test262-census","llvm",slice+".json"))
       :Array(5).fill(null));
+  }
+});
+
+test("the census selects the same directory by slice name and record path",async t=>{
+  const fixture=census(t,"pass"),record="results/test262/llvm/staging.tsv";
+  for(const input of ["staging",record]){
+    const {done,output}=fixture.start(undefined,"--check",[input]);
+    assert.deepEqual(await done,[0,null],output());
+    assert.ok(output().includes(`against ${record}:`),output());
+    assert.deepEqual(fixture.calls().map(call=>call.under),["test/staging"]);
+  }
+});
+
+test("the census refuses invalid and repeated record selections before running a directory",async t=>{
+  const fixture=census(t,"pass"),language="results/test262/llvm/language.tsv";
+  for(const [selection,reason] of [
+    [["results/test262/llvm/unknown.tsv"],"unknown test262 record for llvm: results/test262/llvm/unknown.tsv"],
+    [["results/test262/c/language.tsv"],"unknown test262 record for llvm: results/test262/c/language.tsv"],
+    [[language,language],`repeated test262 record: ${language}`],
+    [["language",language],`repeated test262 record: ${language}`],
+  ] as const){
+    const {done,output}=fixture.start(undefined,"--recorded",selection);
+    assert.deepEqual(await done,[1,null],output());
+    assert.ok(output().includes(reason),output());
+    assert.equal(existsSync(fixture.receipt),false);
   }
 });
 

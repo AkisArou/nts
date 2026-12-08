@@ -43,9 +43,10 @@ test('a failed census still prints its filtered output',()=>{
 
 test('all recorded C selections go through the census step owner',()=>{
   const gateScript=readFileSync(fileInput(new URL('../gate/all.sh',import.meta.url)),'utf8');
-  for(const [step,records] of [
-    ['test262_cases','language'],['test262_builtins_cases','builtins'],['test262_rest_cases','annexb staging harness'],
+  for(const [step,slices] of [
+    ['test262_cases',['language']],['test262_builtins_cases',['builtins']],['test262_rest_cases',['annexb','staging','harness']],
   ] as const){
+    const records=slices.map(slice=>`results/test262/c/${slice}.tsv`).join(' ');
     assert.ok(gateScript.includes(`${step}() {\n  test262_backend c ${records}\n}`));
   }
   assert.match(gateScript,/^  node tooling\/census\/step262\.ts --recorded /m);

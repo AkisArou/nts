@@ -31,10 +31,16 @@ function stepName(mode:string,backend:string,selection:readonly string[]):string
 runAsCommand(import.meta.url,async()=>{
   const [mode,backend,slots,...selection]=process.argv.slice(2);
   if((mode!=="--recorded"&&mode!=="--check")||!backend||!slots)
-    throw Error("usage: step262.ts --recorded|--check <backend> <jobs> [<record> ...]");
-  const slices=selection.length?SLICES.filter(([,slice])=>selection.includes(slice)):SLICES;
-  if(selection.length&&slices.length!==selection.length)
-    throw Error(`unknown or repeated test262 record selection: ${selection.join(" ")}`);
+    throw Error("usage: step262.ts --recorded|--check <backend> <jobs> [<slice>|results/test262/<backend>/<slice>.tsv ...]");
+  const records=SLICES.map(([under,slice])=>({under,slice,record:`results/test262/${backend}/${slice}.tsv`}));
+  const selected=new Set<string>();
+  for(const input of selection){
+    const match=records.find(({record,slice})=>record===input||slice===input);
+    if(!match)throw Error(`unknown test262 record for ${backend}: ${input}`);
+    if(selected.has(match.slice))throw Error(`repeated test262 record: ${input}`);
+    selected.add(match.slice);
+  }
+  const slices=selected.size?records.filter(({slice})=>selected.has(slice)):records;
   if(!existsSync("third_party/test262/.git")){
     console.log("  SKIP: no test262 checkout, so this says nothing; tooling/bootstrap/bootstrap.sh clones it");
     return 77;
@@ -45,10 +51,9 @@ runAsCommand(import.meta.url,async()=>{
   const evidence=runEvidence();
   const failed:string[]=[],unreportedKills:string[]=[],missingEvidence:string[]=[];
   const jobs=String(Math.min(8,Number(slots)));
-  const step=stepName(mode,backend,selection);
+  const step=stepName(mode,backend,slices.map(({slice})=>slice));
   try{
-    for(const [under,slice] of slices){
-      const record=`results/test262/${backend}/${slice}.tsv`;
+    for(const {under,slice,record} of slices){
       const comparison=join(dir,`${slice}.comparison.json`),receipt=join(dir,`${slice}.instrument.json`);
       const own={...env};
       assignOwnedValues(own,{

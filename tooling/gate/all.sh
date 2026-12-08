@@ -1476,14 +1476,14 @@ test262() {
 # report both counters; missing counters fail the recorded check.
 #
 test262_cases() {
-  test262_backend c language
+  test262_backend c results/test262/c/language.tsv
 }
 
 # Test262 `test/built-ins`, the same way, with its own record -- kept apart
 # from the language's so that library surface (RegExp, BigInt, Temporal, typed
 # arrays) neither swamps nor hides the language's signal.
 test262_builtins_cases() {
-  test262_backend c builtins
+  test262_backend c results/test262/c/builtins.tsv
 }
 
 # The rest of the ECMA-262 strict lane: `test/annexB`, `test/staging` and
@@ -1494,7 +1494,7 @@ test262_builtins_cases() {
 # scope-excluded; staging is where proposals wait; harness tests the
 # stand-in's own entries. A few seconds.
 test262_rest_cases() {
-  test262_backend c annexb staging harness
+  test262_backend c results/test262/c/annexb.tsv results/test262/c/staging.tsv results/test262/c/harness.tsv
 }
 
 # The recorded test262 slices on another backend: each of the five records
