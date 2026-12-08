@@ -41,6 +41,7 @@ test('the hourly sweep removes only settled old runs and names every protected o
   const obsolete=f.run('cited-obsolete'), cited=f.run('cited'), bench=f.run('bench-abc123-1795762795298'), comment=f.run('wide-probe-comment');
   const latest=f.run('latest-target'), verified=f.run('verified-core'), records=f.run('records'), delta=f.run('delta');
   const search=f.run('search-base'), probe=f.run('search-probe'), held=f.run('held-probe'), cached=f.run('cached-probe');
+  const heldWide=f.run('wide-held'), completedWide=f.run('wide-completed'), wideBoundary=f.run('wide-boundary');
   const cwd=f.run('cwd-owner'), descriptor=f.run('fd-owner'), unit=f.run('unit-owner');
   const young=f.run('young',2), boundary=f.run('exactly-three-days',3), recent=f.run('recent-write',4,1);
   symlinkSync(basename(latest),join(f.paths.runs,'latest'));
@@ -48,6 +49,9 @@ test('the hourly sweep removes only settled old runs and names every protected o
   state.core.last_green=runRecord(verified);
   state.core.last_run={...base,search:{result:'held: waiting',at:base.at,probe_runs:[held]}};
   state.wide.records={commit:base.commit,at:base.at,run:records,delta:join(delta,'record.delta'),submitted:null,result:'waiting'};
+  state.wide.last_run=runRecord(heldWide,'held');
+  state.wide.last_completed={commit:base.commit,run:completedWide,coverage:{'compile-time':null}};
+  state.wide.green_boundaries=[{commit:base.commit,run:wideBoundary,coverage:{interop:[JSON.stringify(['failed','winui-hello'])]}}];
   state.searching={part:'core',commit:base.commit,run:search,probes:{one:{base:base.commit,reverts:[],steps:[],verdict:'skip',failed:[],run:probe}}};
   state.probes=[{key:'cached',step:'build',verdict:'red',run:cached,at:base.at}];
   writeState(f.paths.state,state);
@@ -79,6 +83,7 @@ test('the hourly sweep removes only settled old runs and names every protected o
   assert.equal(existsSync(bench),false);
   for(const [path,reason] of [[cited,'committed record'],[comment,'open issue #1175'],[latest,'target of latest'],
     [verified,'last green core run'],[records,'wide records run'],[delta,'wide records delta'],[search,'active culprit search'],[probe,'active culprit probe'],
+    [heldWide,'last wide run'],[completedWide,'last completed wide run'],[wideBoundary,'wide fix-forward boundary'],
     [held,'held culprit search'],[cached,'cached culprit probe'],[cwd,'owns cwd'],[descriptor,'owns fd/3'],[unit,'owns ExecStart argument'],[recent,'changed within 3 days']] as const){
     assert.ok(existsSync(path),path);
     assert.ok(lines.split('\n').some(line=>line.includes(basename(path)+':')&&line.includes(reason)),lines);
@@ -86,6 +91,10 @@ test('the hourly sweep removes only settled old runs and names every protected o
   for(const path of [young,boundary])assert.ok(existsSync(path)&&!lines.includes(basename(path)),lines);
   assert.ok(!lines.includes('obsolete'),lines);
   assert.ok(lstatSync(join(f.paths.runs,'latest')).isSymbolicLink());
+  delete state.wide.last_completed;
+  delete state.wide.green_boundaries;
+  writeState(f.paths.state,state);
+  assert.deepEqual(f.count().removable.map(row=>row.path),[wideBoundary,completedWide]);
 });
 
 test('the sweep rechecks age, citations, link, state, directory identity and owners before removal',t=>{

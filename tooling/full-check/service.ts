@@ -14,6 +14,7 @@ import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, fstatSy
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import {candidateCommand} from '../landing/candidate-environment.ts';
 import {launcherEnvironment} from '../landing/run.ts';
 import {nodePin} from '../bootstrap/node.ts';
@@ -30,11 +31,11 @@ import { look, newJob, pinnedModuleChanges, readOutcome, start, startAgain, syst
 import { admitController, CONTROLLER_FAILURES, countWithController, prepareMeasurementCode, readControllerSelection, runSupervisor, type ControllerSelection } from "./controller.ts";
 import { pruneNodeCompileCache, type NodeCacheRetention } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountResult, type Removable, type Stoppable } from "./count.ts";
-import { aim, aimedAt, rejudge, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, judgeInitialProbe, reachesAny, searchAsync, type CountInstrument, type CountProbeIdentity, type Probe, type Reach } from "./culprit.ts";
+import { aim, aimedAt, rejudge, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, judgeInitialProbe, reachesAny, searchAsync, type CountInstrument, type CountProbeIdentity, type GreenBoundary, type Probe, type Reach } from "./culprit.ts";
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {owedReach} from '../landing/selection.ts';
 import { composeReverts, firstParents, Git, revertedBy, revertsIn } from "./git.ts";
-import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, measurementResult, measurementUnit, newMeasurement, pinnedGate, readBlockerFailures, readFailureIdentities, readUnmeasuredSubjects, RUN_LIFECYCLE_FLOOR_S, SUBJECT_IDENTITY_STEPS, withBlockerSubjects,
+import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, interopUnmeasuredSubjects, measurementResult, measurementUnit, newMeasurement, pinnedGate, readBlockerFailures, readFailureIdentities, readSummary, readUnmeasuredSubjects, RUN_LIFECYCLE_FLOOR_S, SUBJECT_IDENTITY_STEPS, withBlockerSubjects,
   TOOLING_RAW_LOG, type Gate, type Measurement, type MeasurementRequest } from "./measure.ts";
 import { measuring, readMeasurementProgress, type MeasurementProgress } from "./measure-command.ts";
 import { describeDiskWait } from "../gate/disk-capacity.ts";
@@ -53,7 +54,7 @@ import { issuesNamed } from "../tasks/links.ts";
 import { benchmarkVerdict, benchWithLock, measureJob, publishAt, publishRecord, recoverLostBenchmark, type BenchmarkResult, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
 import { BENCH_SESSION_STOP_MS, expireMeasurementBudget, legacyMeasurementUnits, readMeasurementUnit, stopBenchmarkMeasurement } from "./bench-session.ts";
 import { DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, type Schedule } from "./schedule.ts";
-import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type Searching, type State } from "./state.ts";
+import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type Searching, type State, type WidePassEvidence } from "./state.ts";
 import { BENCH_UNIT, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
 import { acceptCounts, countApprovalFault, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
 import { COUNT_BACKENDS, absorbedCountApprovals, checkCountAcceptances, countApprovalKey, readCountAcceptancesAt, readSnapshots } from "../records/native-counts.ts";
@@ -533,6 +534,7 @@ async function finishPart(fx: Effects, state: State, part: Part, steps: readonly
   if (m.verdict !== "held") finishCoreConfirmation(fx, state, part, commit);
   if (m.verdict === "interrupted") {
     const reason = `interrupted: ${m.reason}`;
+    if (part === "wide") rememberCompletedWide(state);
     state[part].last_run = { commit, run: m.run, verdict: "held", at, failed: [], interrupted: true, reason };
     consumeMeasurement(state);
     writeState(fx.layout.state, state);
@@ -549,16 +551,26 @@ async function finishPart(fx: Effects, state: State, part: Part, steps: readonly
     return;
   }
   state[part].last_run = record;
+  const completed = part === "wide" ? completedWide(record) : undefined;
+  if (completed) {
+    state.wide.last_completed = completed;
+    const standing = state.culprits.filter(c => c.part === "wide" && c.revert === null && !c.reservation && !c.cleared);
+    for (const culprit of standing) await recoverWideCulprit(fx, state, culprit, completed);
+  }
   if (m.verdict === "green") {
     // Read once: the status counts them, and the records are written from them.
     const listed = listedIn(m.run);
     record.listed = { pending: listed.pending.length, accepted: listed.accepted.length,...(listed.refresh.length?{refresh:listed.refresh.length}:{}) };
-    state[part].last_green = record;
-    if (part === "core") {
-      const remaining = state.core.green_boundaries?.filter(boundary => !fx.git.isAncestor(boundary.commit, commit));
-      if (remaining?.length) state.core.green_boundaries = remaining;
-      else delete state.core.green_boundaries;
+    if (completed && steps.includes("interop") && !completed.full_interop) {
+      state.wide.search_base ??= state.wide.last_green?.commit;
+      if (Object.keys(completed.coverage).length) rememberWideBoundary(fx, state, completed);
+    } else {
+      if (part === "wide") delete state.wide.search_base;
+      const remaining = state[part].green_boundaries?.filter(boundary => !fx.git.isAncestor(boundary.commit, commit));
+      if (remaining?.length) state[part].green_boundaries = remaining;
+      else delete state[part].green_boundaries;
     }
+    state[part].last_green = record;
     fx.log(`${part} green at ${short(commit)}; logs ${m.run}`);
     await clearCulprits(fx, state, part, commit);
     if (part === "core") {
@@ -633,7 +645,10 @@ function acceptVerifiedCounts(fx: Effects, commit: string, run: string, previous
 }
 
 function held(fx: Effects, state: State, part: Part, record: RunRecord): void {
-  if (part === "wide") clearWidePostponement(state);
+  if (part === "wide") {
+    clearWidePostponement(state);
+    rememberCompletedWide(state);
+  }
   finishCoreConfirmation(fx, state, part, record.commit);
   state[part].last_run = record;
   writeState(fx.layout.state, state);
@@ -744,7 +759,7 @@ function carriedCensus(git: Git, commit: string, message: string): boolean {
  */
 async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRecord, main: string, asked: Record<string, Reach[]>):
   Promise<{ result: string; heldRuns?: string[]; confirmation?: CoreConfirmation }> {
-  const good = state[part].last_green?.commit;
+  const good = (part === "wide" ? state.wide.search_base : undefined) ?? state[part].last_green?.commit;
   if (!good) {
     task(fx, state, `- The full check's ${part} run is red at ${short(red.commit)} in ${red.failed.join(", ")} (${red.run}), and it has no green run to search from: fix it on main.`);
     return { result: "no green run" };
@@ -755,7 +770,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   }
   fixedForward(fx, state, red.commit);
   const failures = readFailureIdentities(red.run, red.failed);
-  const boundaries = part === "core" ? state.core.green_boundaries?.filter(boundary => fx.git.isAncestor(boundary.commit, red.commit)) : undefined;
+  const boundaries = state[part].green_boundaries?.filter(boundary => fx.git.isAncestor(boundary.commit, red.commit));
   const blockerSubjects = red.failed.includes("blockers") && boundaries?.some(boundary => boundary.coverage.blockers != null);
   const knownBlockers = blockerSubjects ? readBlockerFailures(red.run) : undefined;
   if (knownBlockers) failures.blockers = knownBlockers.failed;
@@ -769,6 +784,20 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   if (!failed.length) return { result: "held: blockers named no measured failure" };
   if (aimed.awaiting.length) fx.log(`awaiting the fix forward of ${aimed.awaiting.map(a => `${short(a.culprit)} on ${a.step}`).join(", ")}: not searched`);
   if (!aimed.steps.length) return { result: `awaiting the fix forward of ${[...new Set(aimed.awaiting.map(a => short(a.culprit)))].join(" ")}` };
+  if (part === "wide" && aimed.steps.includes("interop") && !aimed.targets.interop) {
+    const lastGreen = state.wide.last_green?.commit;
+    const acrossPartial = (commit: string) => commit !== good && fx.git.isAncestor(good, commit) &&
+      !boundaries?.some(boundary => boundary.coverage.interop === null && fx.git.isAncestor(commit, boundary.commit));
+    const partialGreen = lastGreen && fx.git.isAncestor(lastGreen, red.commit) && acrossPartial(lastGreen);
+    const partialBoundary = boundaries?.some(boundary =>
+      Array.isArray(boundary.coverage.interop) && acrossPartial(boundary.commit));
+    if (partialGreen || partialBoundary) {
+      const reason = "interop has no failure identity across a wide run with only project-level interop evidence";
+      fx.log(`culprit search held for interop: ${reason}`);
+      aimed.steps = aimed.steps.filter(step => step !== "interop");
+      if (!aimed.steps.length) return { result: `held: ${reason}` };
+    }
+  }
   const probes = probe(fx, state, part, Boolean(aimed.targets.blockers));
   const search = state.searching;
   let start = main;
@@ -1208,6 +1237,10 @@ async function followHeldCulpritAction(fx: Effects, state: State): Promise<void>
 
 /** Await a fix forward after a conflict or a terminal queue answer. */
 async function standDown(fx: Effects, state: State, culprit: Culprit, main: string, why: string, disposition: "withdraw" | "withdrawn" | "terminal" = "withdraw"): Promise<boolean> {
+  if (culprit.part === "wide") {
+    const completed = rememberCompletedWide(state);
+    if (completed && await recoverWideCulprit(fx, state, culprit, completed)) return true;
+  }
   const entry = culprit.revert!, revert = culprit.revertCommit ?? entry;
   const told: StandDown = { part: culprit.part, culprit: culprit.commit, subject: fx.git.subject(culprit.commit), steps: culprit.steps, revert, main, why };
   const forward = `Fix ${culprit.commit} forward because its ${why}. The full check awaits a fix for ${culprit.steps.join(", ")}.`;
@@ -2954,13 +2987,117 @@ async function clearCulprit(fx: Effects, state: State, culprit: Culprit, at: str
   await settleCulpritAction(fx, state);
 }
 
+/** Use the wide run's explicit PASS rows and the projects interop observed passing. */
+function completedWide(run: RunRecord): WidePassEvidence {
+  const { commit } = run;
+  const evidence: WidePassEvidence = { commit, run: run.run, coverage: {} };
+  try {
+    const summary = JSON.parse(readFileSync(join(run.run, "summary.json"), "utf8")) as {
+      steps?: { name: string; verdict: string; origin?: unknown; coverage?: string }[];
+    };
+    const explicit = (summary.steps ?? []).filter(row => row?.verdict === "PASS" && row.origin === undefined &&
+      (row.coverage === undefined || row.coverage === "full")).map(row => row.name);
+    const measured = readSummary(run.run, commit, explicit);
+    if (!measured.reason) {
+      for (const step of explicit) if (measured.steps[step] === "PASS" && step !== "interop") evidence.coverage[step] = null;
+      if (explicit.includes("interop") && measured.steps.interop === "PASS") {
+        const log = stripVTControlCharacters(readFileSync(join(run.run, "interop.log"), "utf8"));
+        const skipped = new Set(interopUnmeasuredSubjects(log));
+        const projects = [...log.matchAll(/^  (\S+) +ok\r?$/gm)]
+          .map(row => JSON.stringify(["failed", row[1]]));
+        const passed = [...new Set(projects)].filter(row => !skipped.has(row));
+        if (passed.length) evidence.coverage.interop = passed;
+        const counts = [...log.matchAll(/^  ([1-9][0-9]*) built and ran, 0 skipped\r?$/gm)];
+        if (counts.length === 1 && Number(counts[0]![1]) === passed.length && passed.length === projects.length && !skipped.size) {
+          evidence.full_interop = true;
+        }
+      }
+    }
+  } catch { /* Missing or unreadable evidence cannot clear a step. */ }
+  return evidence;
+}
+
+/** Old state can supply evidence from its last run until a hold replaces it. */
+function rememberCompletedWide(state: State): State["wide"]["last_completed"] {
+  const wide = state.wide, run = wide.last_run;
+  if (run && run.verdict !== "held" && (wide.last_completed?.run !== run.run || wide.last_completed.commit !== run.commit)) {
+    wide.last_completed = completedWide(run);
+  }
+  return wide.last_completed;
+}
+
+/** Keep the newest proof for each covered step or named subject on this line. */
+function rememberWideBoundary(fx: Effects, state: State, { commit, run, coverage }: GreenBoundary): void {
+  const boundaries = state.wide.green_boundaries ?? [];
+  for (const boundary of boundaries) {
+    if (!fx.git.isAncestor(boundary.commit, commit)) continue;
+    for (const [step, subjects] of Object.entries(coverage)) {
+      if (subjects === null) { delete boundary.coverage[step]; continue; }
+      const prior = boundary.coverage[step];
+      if (!prior) continue;
+      const remaining = prior.filter(row => !subjects.includes(row));
+      if (remaining.length) boundary.coverage[step] = remaining;
+      else delete boundary.coverage[step];
+    }
+  }
+  state.wide.green_boundaries = [...boundaries.filter(boundary => Object.keys(boundary.coverage).length), { commit, run, coverage: { ...coverage } }];
+}
+
+/** Returns true when every step has recovered and the culprit was cleared. */
+async function recoverWideCulprit(fx: Effects, state: State, culprit: Culprit, run: WidePassEvidence): Promise<boolean> {
+  if (!fx.git.isAncestor(culprit.commit, run.commit)) return false;
+  const coverage: GreenBoundary["coverage"] = {}, remaining: string[] = [];
+  const failuresByStep = culprit.failures;
+  for (const step of culprit.steps) {
+    const passed = run.coverage[step];
+    if (passed === undefined) { remaining.push(step); continue; }
+    const failures = failuresByStep?.[step];
+    // A red without a project identity requires proof from the entire interop step.
+    if (passed === null || (step === "interop" && run.full_interop && !failures?.length)) coverage[step] = null;
+    else {
+      if (!failuresByStep || !failures?.length) { remaining.push(step); continue; }
+      const recovered = failures.filter(row => passed.includes(row));
+      if (!recovered.length) { remaining.push(step); continue; }
+      coverage[step] = recovered;
+      const unmeasured = failures.filter(row => !passed.includes(row));
+      if (unmeasured.length) {
+        remaining.push(step);
+        failuresByStep[step] = unmeasured;
+        continue;
+      }
+    }
+    if (failuresByStep) delete failuresByStep[step];
+  }
+  if (!Object.keys(coverage).length) return false;
+  const evidence = `the wide run at ${short(run.commit)} (${run.run})`;
+  const searchCoverage = run.full_interop && coverage.interop ? { ...coverage, interop: null } : coverage;
+  rememberWideBoundary(fx, state, { ...run, coverage: searchCoverage });
+  if (remaining.length) {
+    culprit.steps = remaining;
+    writeState(fx.layout.state, state);
+  } else {
+    if (state.heldCulpritAction?.culprit === culprit.commit) delete state.heldCulpritAction;
+    await clearCulprit(fx, state, culprit, run.commit, `${short(culprit.commit)} cleared: all its remaining steps passed in ${evidence}`);
+  }
+  for (const [step, subjects] of Object.entries(coverage)) {
+    const passed = subjects ? `${step} on ${subjects.join(", ")}` : step;
+    fx.log(`${short(culprit.commit)} no longer awaits ${passed}: it passed in ${evidence}`);
+  }
+  return remaining.length === 0;
+}
+
 async function clearCulprits(fx: Effects, state: State, part: Part, green: string): Promise<void> {
   for (const culprit of state.culprits) {
     if (culprit.part !== part || !fx.git.isAncestor(culprit.commit, green)) continue;
+    // Standing wide culprits recover at result intake and legacy ones at stand-down.
+    if (part === "wide" && (!culprit.revert || !culprit.revertCommit)) continue;
     const answer = culprit.revert ? fx.queue.answer(culprit.revert, { wake: false }) : null;
     const main = fx.git.commit("refs/heads/main");
     if (!main || clearLandedCulprit(fx, state, culprit, main, answer) || (culprit.cleared && culprit.revert)) continue;
-    await clearCulprit(fx, state, culprit, green, `${short(culprit.commit)} is no culprit: ${part} was green after it at ${short(green)}`);
+    if (part === "wide") {
+      const completed = state.wide.last_completed;
+      if (completed) await recoverWideCulprit(fx, state, culprit, completed);
+    } else await clearCulprit(fx, state, culprit, green, `${short(culprit.commit)} is no culprit: ${part} was green after it at ${short(green)}`);
   }
 }
 

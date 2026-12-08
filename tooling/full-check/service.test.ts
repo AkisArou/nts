@@ -55,7 +55,7 @@ import {treeProcessFixture} from "../landing/tree-users-fixture.ts";
 import {Git} from "./git.ts";
 import {ToolingInstrumentError,DiskFullError,publishToolingFailure,readStepInstrument} from '../gate/step-result.ts';
 import {DISK_CAPACITY,DiskCapacity} from '../gate/disk-capacity.ts';
-import {censusFailureIdentity,measurementResult,newMeasurement,readFailureIdentities,readMeasuredRun,runMeasurementJob,TOOLING_RAW_LOG,verdictOf} from './measure.ts';
+import {censusFailureIdentity,interopFailureIdentity,measurementResult,newMeasurement,readFailureIdentities,readMeasuredRun,runMeasurementJob,TOOLING_RAW_LOG,verdictOf} from './measure.ts';
 import type {StepResult} from './measure.ts';
 import {durableRecord} from '../gate/durable-record.ts';
 import { versionedRecord } from "../gate/state-file.ts";
@@ -2384,6 +2384,433 @@ test("a legacy culprit with only a revert SHA stands down without touching a mat
   assert.deepEqual(submitted, [revert.sha]);
   assert.equal(fx.told.filter(row => row.comment.includes("legacy record has no owned landing entry")).length, 1);
 });
+
+const wideCulpritSteps = ["compile-time", "compile-time-rc", "integrity-runtime"];
+
+function wideFixtureSummary(run: string, commit: string, steps: { name: string; verdict: string; accepted?: boolean }[]): void {
+  writeFileSync(join(run, "summary.json"), JSON.stringify({ identities: { commit }, environment: { canonical: true }, steps }));
+}
+
+for (const outcome of ["all pass", "one still red", "accepted skip", "older revision"] as const) {
+  test(`wide step recovery for a standing culprit (${outcome})`, async t => {
+    const repo = repository(t);
+    const other = "integrity", wide = [...wideCulpritSteps, other];
+    const gate = fakeGate(repo, { all: ["build", ...wide], wide });
+    const fx = harness(repo, gate, { idle: true });
+    const good = repo.commit({ "src.txt": "green" }, "last green wide");
+    const culprit = repo.commit(Object.fromEntries(wideCulpritSteps.map(step => [`RED/${step}`, "broken"])), "wide culprit\n\nFixes #893");
+    const standing = wideCulpritSteps[2]!;
+    const tip = repo.commit({
+      "RED/compile-time": null, "RED/compile-time-rc": null,
+      ...(outcome === "one still red" ? {} : { [`RED/${standing}`]: null }),
+      ...(outcome === "all pass" ? { [`RED/${other}`]: "unrelated failure" } : {}),
+    }, "later revision");
+    const measured = outcome === "older revision" ? good : tip;
+    repo.git.run(["update-ref", "refs/heads/verified", measured]);
+    const state = oweNightlyWide(repo, good);
+    state.wide.last_green = state.wide.last_run;
+    const failures = Object.fromEntries(wideCulpritSteps.map(step => [step, [`${step} failure`]]));
+    state.culprits.push({ commit: culprit, part: "wide", steps: [...wideCulpritSteps], failures,
+      run: "old-red", found_at: fx.now().toISOString(), found_on: culprit, revert: null });
+    writeState(repo.layout.state, state);
+    const run = gate.run;
+    gate.run = (...args) => {
+      const m = run(...args);
+      if (m.verdict === "interrupted" || args[2] !== "wide") return m;
+      const steps = Object.entries(m.steps).map(([name, verdict]) => outcome === "accepted skip" && name === standing
+        ? { name, verdict: "SKIPPED", accepted: true } : { name, verdict });
+      wideFixtureSummary(m.run, m.commit, steps);
+      return readMeasuredRun(m.run, m.commit, args[1], { status: 0, signal: null });
+    };
+
+    assert.equal(await cycle(fx), "wide");
+    const after = readState(repo.layout.state);
+    assert.equal(after.wide.last_run?.verdict, outcome === "all pass" || outcome === "one still red" ? "red" : "green");
+    const recovered = outcome === "older revision" ? [] : outcome === "all pass" ? wideCulpritSteps : wideCulpritSteps.slice(0, 2);
+    assert.deepEqual(fx.lines.filter(line => line.includes("no longer awaits")).map(line => /no longer awaits (.+?):/.exec(line)?.[1]), recovered);
+    const remaining = after.culprits.find(row => row.commit === culprit);
+    if (outcome === "all pass") {
+      assert.equal(remaining, undefined);
+      assert.ok(gate.measured.some(row => row.label === "wide-probe" && row.steps.includes(other)));
+    } else if (outcome === "older revision") {
+      assert.deepEqual(remaining?.steps, wideCulpritSteps);
+    } else {
+      assert.deepEqual(remaining?.steps, [standing]);
+      assert.deepEqual(remaining?.failures, { [standing]: failures[standing] });
+    }
+    if (outcome === "one still red") {
+      assert.equal(after.wide.last_run?.search?.result, `awaiting the fix forward of ${culprit.slice(0, 12)}`);
+      assert.deepEqual(fx.lines.filter(line => line.includes("awaiting the fix forward")),
+        [`awaiting the fix forward of ${culprit.slice(0, 12)} on ${standing}: not searched`]);
+      assert.ok(!gate.measured.some(row => row.label === "wide-probe"));
+    }
+
+    if (outcome === "one still red" || outcome === "all pass") {
+      const later = repo.commit({ "RED/compile-time": "new failure", [`RED/${other}`]: null }, "a recovered step fails again");
+      repo.git.run(["update-ref", "refs/heads/verified", later]);
+      const laterFx = harness(repo, gate, { idle: true, now: new Date(fx.now().getTime() + 5 * 3_600_000) });
+      assert.equal(await cycle(laterFx), "wide");
+      const regressed = readState(repo.layout.state);
+      assert.equal(regressed.wide.last_run?.search?.result, `culprit ${later.slice(0, 12)}`);
+      assert.deepEqual(regressed.culprits.find(row => row.commit === later)?.steps, ["compile-time"]);
+      assert.deepEqual(regressed.culprits.find(row => row.commit === culprit)?.steps, outcome === "one still red" ? [standing] : undefined);
+      assert.equal(laterFx.submitted.length, 1);
+      assert.match(repo.git.run(["log", "-1", "--format=%B", laterFx.submitted[0]!.commit]), new RegExp(`This reverts commit ${later}\\.`));
+    }
+    assert.ok(!fx.told.some(row => row.n === 893));
+  });
+}
+
+test("wide step recovery clears the #893 legacy withdrawn revert without a fix-forward notice", async t => {
+  const repo = repository(t), gate = fakeGate(repo);
+  const fx = harness(repo, gate, { now: new Date("2026-12-05T09:53:59Z") });
+  const good = repo.commit({ "src.txt": "green" }, "last green wide");
+  const culprit = repo.commit({ "src.txt": "broken" }, "wide culprit\n\nFixes #893");
+  const revert = repo.git.run(["commit-tree", `${good}^{tree}`, "-p", culprit, "-m", `This reverts commit ${culprit}.`]);
+  fx.queue.submit(revert);
+  assert.equal(fx.queue.withdraw(revert), "withdrawn");
+  fx.queue.answers.set(revert, { state: "withdrawn", at: "2026-12-05T09:00:00Z", message: "withdrawn" });
+  const tip = repo.commit({ "src.txt": "fixed" }, "all three wide steps recover");
+  repo.git.run(["update-ref", "refs/heads/verified", tip]);
+  const run = join(repo.layout.runs, "wide-legacy");
+  mkdirSync(run, { recursive: true });
+  wideFixtureSummary(run, tip, [...wideCulpritSteps.map(name => ({ name, verdict: "PASS" })), { name: "integrity", verdict: "FAIL" }]);
+  const state = readState(repo.layout.state);
+  state.core.last_run = { commit: tip, run: "green-core", verdict: "green", failed: [], at: "2026-12-05T08:00:00Z" };
+  state.wide.last_run = { commit: tip, run, verdict: "red", failed: ["integrity"],
+    at: "2026-12-05T08:57:47Z", ended_at: "2026-12-05T09:53:57Z" };
+  state.culprits.push({ commit: culprit, part: "wide", steps: [...wideCulpritSteps], run: "old-red",
+    found_at: "2026-12-04T10:00:00Z", revert });
+  writeState(repo.layout.state, state);
+
+  assert.equal(await cycle(fx), "idle");
+  const after = readState(repo.layout.state);
+  assert.deepEqual(after.culprits, []);
+  assert.deepEqual(fx.told, []);
+  assert.deepEqual(after.tasks, []);
+  assert.deepEqual(fx.withdrawn, [revert]);
+  assert.deepEqual(gate.measured, []);
+});
+
+for (const format of ["owned", "legacy"] as const) {
+  test(`wide step recovery narrows the notice when a live ${format} revert is withdrawn during measurement`, async t => {
+    const repo = repository(t), steps = ["compile-time", "integrity-runtime"];
+    const gate = fakeGate(repo, { all: ["build", ...steps], wide: steps });
+    const good = repo.commit({ "src.txt": "green" }, "last green wide");
+    const culprit = repo.commit({ "RED/compile-time": "broken", "RED/integrity-runtime": "broken" }, "wide culprit\n\nFixes #893");
+    const revert = repo.git.run(["commit-tree", `${good}^{tree}`, "-p", culprit, "-m", `This reverts commit ${culprit}.`]);
+    const tip = repo.commit({ "RED/compile-time": null }, "compile-time recovers");
+    const fx = measuredInline(harness(repo, gate, { idle: true }), tip);
+    const entry = format === "owned" ? randomUUID() : revert;
+    fx.queue.submit(revert, format === "owned" ? { id: entry } : undefined);
+    repo.git.run(["update-ref", "refs/heads/verified", tip]);
+    const state = oweNightlyWide(repo, good);
+    state.wide.last_green = state.wide.last_run;
+    state.culprits.push({ commit: culprit, part: "wide", steps, run: "old-red", found_at: fx.now().toISOString(),
+      revert: entry, ...(format === "owned" ? { revertCommit: revert } : {}) });
+    writeState(repo.layout.state, state);
+    const run = gate.run;
+    gate.run = (...args) => {
+      const m = run(...args);
+      if (args[2] !== "wide" || m.verdict === "interrupted") return m;
+      assert.equal(readState(repo.layout.state).measurement?.owner, "wide");
+      assert.equal(fx.queue.answer(entry), "waiting");
+      assert.equal(fx.queue.withdraw(entry), "withdrawn");
+      fx.queue.answers.set(revert, { state: "withdrawn", at: fx.now().toISOString(), message: "withdrawn during wide" });
+      wideFixtureSummary(m.run, m.commit, Object.entries(m.steps).map(([name, verdict]) => ({ name, verdict })));
+      return m;
+    };
+
+    assert.equal(await cycle(fx), "wide");
+    const after = readState(repo.layout.state);
+    assert.deepEqual(after.culprits.map(row => [row.commit, row.revert, row.steps]), [[culprit, null, ["integrity-runtime"]]]);
+    assert.equal(after.wide.last_run?.search?.result, `awaiting the fix forward of ${culprit.slice(0, 12)}`);
+    assert.deepEqual(fx.told.map(row => row.n), [893]);
+    assert.equal(fx.told[0]?.comment.split("The full check awaits a fix for ").at(-1), "integrity-runtime.");
+  });
+}
+
+for (const stop of ["held", "interrupted"] as const) {
+  test(`wide step recovery uses the latest completed result after a ${stop} attempt`, async t => {
+    const repo = repository(t), other = "rust-inputs", wide = [...wideCulpritSteps, other];
+    const gate = fakeGate(repo, { all: ["build", ...wide], wide });
+    const queue = stubQueue();
+    queue.busy = () => null;
+    const good = repo.commit({ "src.txt": "green" }, "last green wide");
+    const culprit = repo.commit({ "src.txt": "broken" }, "wide culprit\n\nFixes #893");
+    const revert = repo.git.run(["commit-tree", `${good}^{tree}`, "-p", culprit, "-m", `This reverts commit ${culprit}.`]);
+    queue.submit(revert);
+    const completed = repo.commit({ "src.txt": "fixed", [`RED/${other}`]: "unrelated failure" }, "all three culprit steps recover");
+    repo.git.run(["update-ref", "refs/heads/verified", completed]);
+    const first = measuredInline(harness(repo, gate, { queue, idle: true }), completed);
+    const state = oweNightlyWide(repo, good);
+    state.culprits.push({ commit: culprit, part: "wide", steps: [...wideCulpritSteps], run: "old-red",
+      found_at: first.now().toISOString(), revert });
+    writeState(repo.layout.state, state);
+    const runGate = gate.run;
+    gate.run = (...args) => {
+      const m = runGate(...args);
+      if (args[2] !== "wide" || m.verdict === "interrupted") return m;
+      if (m.commit === completed) {
+        wideFixtureSummary(m.run, m.commit, Object.entries(m.steps).map(([name, verdict]) => ({ name, verdict })));
+        return m;
+      }
+      assert.equal(readState(repo.layout.state).measurement?.owner, "wide");
+      assert.equal(queue.withdraw(revert), "withdrawn");
+      queue.answers.set(revert, { state: "withdrawn", at: first.now().toISOString(), message: "withdrawn during next wide" });
+      return { ...m, verdict: stop, reason: "fixture attempt stopped" };
+    };
+
+    assert.equal(await cycle(first), "wide");
+    const after = readState(repo.layout.state);
+    assert.equal(after.wide.last_run?.verdict, "red");
+    assert.equal(after.culprits[0]?.revert, revert);
+    assert.deepEqual(first.told, []);
+    const next = repo.commit({ [`RED/${other}`]: null }, "new wide pin");
+    repo.git.run(["update-ref", "refs/heads/verified", next]);
+    const later = measuredInline(harness(repo, gate, { queue, idle: true, now: new Date(first.now().getTime() + 5 * 3_600_000) }), next);
+    after.core.last_run = { commit: next, run: "green-core", verdict: "green", failed: [], at: later.now().toISOString() };
+    // The interrupted arm also exercises upgrading from state with only last_run.
+    if (stop === "interrupted") delete after.wide.last_completed;
+    writeState(repo.layout.state, after);
+    assert.equal(await cycle(later), "wide");
+    const held = readState(repo.layout.state);
+    assert.equal(held.wide.last_run?.verdict, "held");
+    assert.deepEqual(held.wide.last_completed, { commit: completed, run: after.wide.last_run?.run,
+      coverage: Object.fromEntries(wideCulpritSteps.map(step => [step, null])) });
+    await cycle(later);
+    assert.deepEqual(readState(repo.layout.state).culprits, []);
+    assert.deepEqual(later.told, []);
+  });
+}
+
+for (const outcome of ["skipped", "ok"] as const) {
+  for (const route of ["standing", "legacy", "owned"] as const) {
+    test(`wide step recovery uses interop project evidence for a ${route} culprit (${outcome})`, async t => {
+      const repo = repository(t), other = "rust-inputs", wide = ["interop", other];
+      const gate = fakeGate(repo, { all: ["build", ...wide], wide });
+      const good = repo.commit({ "src.txt": "green" }, "last green wide");
+      const project = "winui-hello", target = JSON.stringify(["failed", project]);
+      const java = "java-from-ts", javaTarget = JSON.stringify(["failed", java]);
+      const culprit = repo.commit({ "RED/interop": "broken", "LOG/interop": interopLog({ [project]: "failed", [java]: "failed" }) },
+        "breaks interop projects\n\nFixes #893");
+      const count = outcome === "ok" ? "  2 built and ran, 1 skipped:\n" : "  1 built and ran, 2 skipped:\n";
+      const tip = repo.commit({ "RED/interop": null, "LOG/interop": interopLog({ [project]: outcome, [java]: "ok", "windows-hello": "skipped" }) + count,
+        ...(route === "owned" ? {} : { [`RED/${other}`]: "unrelated failure" }) }, "aggregate interop PASS");
+      repo.git.run(["update-ref", "refs/heads/verified", tip]);
+      const fx = harness(repo, gate, { idle: route !== "legacy" });
+      const revert = repo.git.run(["commit-tree", `${good}^{tree}`, "-p", culprit, "-m", `This reverts commit ${culprit}.`]);
+      const entry = `${revert.slice(0, 12)}-12345678`;
+      if (route === "owned") fx.queue.submit(revert, { id: entry });
+      if (route === "legacy") fx.queue.answers.set(revert, { state: "withdrawn", at: fx.now().toISOString(), message: "withdrawn" });
+      const state = oweNightlyWide(repo, good);
+      state.wide.last_green = state.wide.last_run;
+      state.culprits.push({ commit: culprit, part: "wide", steps: ["interop"], failures: { interop: [target, javaTarget] },
+        run: "old-red", found_at: fx.now().toISOString(), revert: route === "standing" ? null : route === "legacy" ? revert : entry,
+        ...(route === "owned" ? { revertCommit: revert } : {}) });
+      const run = gate.run;
+      gate.run = (...args) => {
+        const m = run(...args);
+        if (args[2] !== "wide" || m.verdict === "interrupted") return m;
+        wideFixtureSummary(m.run, m.commit, Object.entries(m.steps).map(([name, verdict]) => ({ name, verdict })));
+        return m;
+      };
+      if (route === "legacy") {
+        const measured = gate.run(tip, wide, "wide");
+        state.wide.last_run = { commit: tip, run: measured.run, verdict: "red", failed: [other], at: fx.now().toISOString() };
+        state.core.last_run = { commit: tip, run: "green-core", verdict: "green", failed: [], at: fx.now().toISOString() };
+        state.nightly = fx.now().toISOString();
+      }
+      writeState(repo.layout.state, state);
+
+      assert.equal(await cycle(fx), route === "legacy" ? "idle" : "wide");
+      const after = readState(repo.layout.state);
+      const remaining = after.culprits.find(row => row.commit === culprit);
+      const subjects = (after.wide.green_boundaries ?? []).flatMap(boundary => {
+        assert.ok(boundary.coverage.interop !== null, "an aggregate interop pass never proves unmeasured projects");
+        return boundary.coverage.interop ?? [];
+      });
+      if (outcome === "skipped") {
+        assert.deepEqual(remaining?.steps, ["interop"]);
+        assert.deepEqual(remaining?.failures?.interop, [target]);
+        assert.deepEqual(subjects, [javaTarget]);
+        assert.equal(remaining?.revert, route === "owned" ? entry : null);
+      } else {
+        assert.equal(remaining, undefined);
+        assert.deepEqual([...new Set(subjects)].sort(), [javaTarget, target].sort());
+      }
+      if (route === "legacy" && outcome === "skipped") {
+        assert.deepEqual(fx.told.map(row => row.n), [893]);
+        assert.match(fx.told[0]!.comment, /awaits a fix for interop\./);
+      } else assert.ok(!fx.told.some(row => row.n === 893));
+      if (route === "owned") {
+        assert.deepEqual(fx.withdrawn, outcome === "ok" ? [revert] : []);
+        assert.equal(after.wide.last_green?.commit, tip);
+        assert.equal(after.wide.search_base, good);
+      }
+      if (route === "standing") {
+        const later = repo.commit({ "RED/interop": "winui failure", [`RED/${other}`]: null,
+          "LOG/interop": interopLog({ [project]: "failed", [java]: "ok" }) }, "winui fails when Windows is back");
+        repo.git.run(["update-ref", "refs/heads/verified", later]);
+        const laterFx = harness(repo, gate, { idle: true, now: new Date(fx.now().getTime() + 5 * 3_600_000) });
+        assert.equal(await cycle(laterFx), "wide");
+        const searched = readState(repo.layout.state).wide.last_run?.search?.result;
+        if (outcome === "skipped") {
+          assert.equal(searched, `awaiting the fix forward of ${culprit.slice(0, 12)}`);
+          assert.deepEqual(laterFx.submitted, []);
+        } else {
+          assert.equal(searched, `culprit ${later.slice(0, 12)}`);
+          assert.deepEqual(readState(repo.layout.state).culprits.find(row => row.commit === later)?.failures?.interop, [target]);
+        }
+      }
+    });
+  }
+}
+
+for (const route of ["standing", "legacy"] as const) {
+  for (const outcome of ["ok", "skipped"] as const) {
+    test(`wide step recovery for an identity-less ${route} interop culprit (${outcome})`, async t => {
+      const repo = repository(t), wide = ["interop"];
+      const gate = fakeGate(repo, { all: ["build", ...wide], wide });
+      const fx = harness(repo, gate, { idle: true });
+      const good = repo.commit({ "src.txt": "green" }, "last green wide");
+      const noIdentity = interopLog({ "java-from-ts": "ok", "winui-hello": "no-verdict" });
+      assert.equal(interopFailureIdentity(noIdentity), undefined);
+      const culprit = repo.commit({ "RED/interop": "no verdict", "LOG/interop": noIdentity }, "interop lane ends without a verdict\n\nFixes #893");
+      repo.git.run(["update-ref", "refs/heads/verified", culprit]);
+      const state = oweNightlyWide(repo, good);
+      state.wide.last_green = state.wide.last_run;
+      state.nightly = fx.now().toISOString();
+      state.core.last_run = { commit: culprit, run: "green-core", verdict: "green", failed: [], at: fx.now().toISOString() };
+      writeState(repo.layout.state, state);
+      const run = gate.run;
+      gate.run = (...args) => {
+        const m = run(...args);
+        if (args[2] === "wide" && m.verdict !== "interrupted") {
+          wideFixtureSummary(m.run, m.commit, Object.entries(m.steps).map(([name, verdict]) => ({ name, verdict })));
+        }
+        return m;
+      };
+
+      assert.equal(await cycle(fx), "wide");
+      const found = readState(repo.layout.state);
+      assert.equal(found.wide.last_run?.search?.result, `culprit ${culprit.slice(0, 12)}`);
+      const finding = found.culprits[0]!;
+      assert.equal(finding.failures?.interop, undefined);
+      const entry = finding.revert!, revert = finding.revertCommit!;
+      assert.equal(fx.queue.answer(entry), "waiting");
+      const withdraw = () => {
+        assert.equal(fx.queue.withdraw(entry), "withdrawn");
+        fx.queue.answers.set(revert, { state: "withdrawn", at: fx.now().toISOString(), message: "withdrawn" });
+      };
+      if (route === "standing") {
+        withdraw();
+        await cycle(fx);
+        assert.equal(readState(repo.layout.state).culprits[0]?.revert, null);
+      } else {
+        finding.revert = revert;
+        delete finding.revertCommit;
+        writeState(repo.layout.state, found);
+        fx.queue.busy = () => null;
+      }
+
+      const passingLog = interopLog({ "java-from-ts": "ok", "winui-hello": outcome }) +
+        (outcome === "ok" ? "  2 built and ran, 0 skipped\n" : "  1 built and ran, 1 skipped:\n");
+      const recovery = repo.commit({ "RED/interop": null, "LOG/interop": passingLog }, "aggregate interop recovers");
+      repo.git.run(["update-ref", "refs/heads/verified", recovery]);
+      const recoveredFx = harness(repo, gate, { queue: fx.queue, idle: true, now: new Date(fx.now().getTime() + 5 * 3_600_000) });
+      const beforeRecovery = readState(repo.layout.state);
+      beforeRecovery.core.last_run = { commit: recovery, run: "green-core", verdict: "green", failed: [], at: recoveredFx.now().toISOString() };
+      writeState(repo.layout.state, beforeRecovery);
+      assert.equal(await cycle(recoveredFx), "wide", recoveredFx.lines.join("\n"));
+      if (route === "legacy") {
+        assert.equal(readState(repo.layout.state).culprits[0]?.revert, revert);
+        withdraw();
+        await cycle(recoveredFx);
+      }
+      const recovered = readState(repo.layout.state);
+      assert.equal(recovered.wide.last_completed?.full_interop, outcome === "ok" ? true : undefined);
+      const remaining = recovered.culprits.find(row => row.commit === culprit);
+      assert.deepEqual(remaining?.steps, outcome === "ok" ? undefined : ["interop"]);
+      if (remaining) assert.equal(remaining.revert, null);
+      assert.deepEqual(recoveredFx.told.map(row => row.n), route === "legacy" && outcome === "skipped" ? [893] : []);
+
+      const later = repo.commit({ "RED/interop": "winui failure", "LOG/interop": interopLog({ "java-from-ts": "ok", "winui-hello": "failed" }) },
+        "WinUI fails with a project identity");
+      repo.git.run(["update-ref", "refs/heads/verified", later]);
+      const laterFx = harness(repo, gate, { queue: fx.queue, idle: true, now: new Date(recoveredFx.now().getTime() + 5 * 3_600_000) });
+      recovered.core.last_run = { commit: later, run: "green-core", verdict: "green", failed: [], at: laterFx.now().toISOString() };
+      writeState(repo.layout.state, recovered);
+      const submissionsBefore = fx.submitted.length;
+      assert.equal(await cycle(laterFx), "wide", laterFx.lines.join("\n"));
+      const after = readState(repo.layout.state);
+      if (outcome === "ok") {
+        assert.equal(after.wide.last_run?.search?.result, `culprit ${later.slice(0, 12)}`);
+        assert.deepEqual(after.culprits.find(row => row.commit === later)?.failures?.interop, [JSON.stringify(["failed", "winui-hello"])]);
+        assert.equal(laterFx.submitted.length, submissionsBefore + 1);
+        assert.match(repo.git.run(["log", "-1", "--format=%B", laterFx.submitted.at(-1)!.commit]), new RegExp(`This reverts commit ${later}\\.`));
+      } else {
+        assert.equal(after.wide.last_run?.search?.result, `awaiting the fix forward of ${culprit.slice(0, 12)}`);
+        assert.equal(laterFx.submitted.length, submissionsBefore);
+      }
+    });
+  }
+}
+
+for (const boundary of ["full green", "full interop on red", "partial green", "partial red", "partial green with another regression"] as const) {
+  test(`wide step recovery searches an identity-less interop failure after ${boundary}`, async t => {
+    const repo = repository(t), other = "rust-inputs", wide = ["interop", other];
+    const gate = fakeGate(repo, { all: ["build", ...wide], wide });
+    const fx = harness(repo, gate, { idle: true });
+    const good = repo.commit({ "src.txt": "green" }, "last green wide");
+    const older = repo.commit({ "RED/interop": "broken", "LOG/interop": interopLog({ "java-from-ts": "failed" }) }, "older Java failure");
+    const full = boundary === "full green" || boundary === "full interop on red";
+    const red = boundary === "partial red" || boundary === "full interop on red";
+    const passingLog = interopLog({ "java-from-ts": "ok", "winui-hello": full ? "ok" : "skipped" }) +
+      (full ? "  2 built and ran, 0 skipped\n" : "  1 built and ran, 1 skipped:\n");
+    const recovery = repo.commit({ "RED/interop": null, "LOG/interop": passingLog,
+      ...(red ? { [`RED/${other}`]: "unrelated failure" } : {}) }, "aggregate interop recovers");
+    repo.git.run(["update-ref", "refs/heads/verified", recovery]);
+    const state = oweNightlyWide(repo, good);
+    state.wide.last_green = state.wide.last_run;
+    if (red) state.culprits.push({ commit: older, part: "wide", steps: ["interop"],
+      failures: { interop: [JSON.stringify(["failed", "java-from-ts"])] }, run: "old-red", found_at: fx.now().toISOString(), revert: null });
+    writeState(repo.layout.state, state);
+    const run = gate.run;
+    gate.run = (...args) => {
+      const m = run(...args);
+      if (args[2] === "wide" && m.verdict !== "interrupted") {
+        wideFixtureSummary(m.run, m.commit, Object.entries(m.steps).map(([name, verdict]) => ({ name, verdict })));
+      }
+      return m;
+    };
+    assert.equal(await cycle(fx), "wide");
+    const after = readState(repo.layout.state);
+    assert.equal(after.wide.last_green?.commit, red ? good : recovery);
+    if (red) assert.deepEqual(after.wide.green_boundaries?.find(row => row.commit === recovery)?.coverage.interop,
+      full ? null : [JSON.stringify(["failed", "java-from-ts"])]);
+
+    const noIdentity = interopLog({ "java-from-ts": "ok", "winui-hello": "no-verdict" });
+    assert.equal(interopFailureIdentity(noIdentity), undefined);
+    const mixed = boundary === "partial green with another regression";
+    const later = repo.commit({ "RED/interop": "no verdict", "LOG/interop": noIdentity,
+      [`RED/${other}`]: mixed ? "new unrelated failure" : null }, "a later interop lane ends without a verdict");
+    repo.git.run(["update-ref", "refs/heads/verified", later]);
+    const laterFx = harness(repo, gate, { idle: true, now: new Date(fx.now().getTime() + 5 * 3_600_000) });
+    assert.equal(await cycle(laterFx), "wide");
+    const result = readState(repo.layout.state);
+    if (full || mixed) {
+      assert.equal(result.wide.last_run?.search?.result, `culprit ${later.slice(0, 12)}`);
+      assert.deepEqual(result.culprits.find(row => row.commit === later)?.steps, [full ? "interop" : other]);
+      assert.equal(laterFx.submitted.length, 1);
+      assert.match(repo.git.run(["log", "-1", "--format=%B", laterFx.submitted[0]!.commit]), new RegExp(`This reverts commit ${later}\\.`));
+    } else {
+      assert.match(result.wide.last_run?.search?.result ?? "", /^held: interop has no failure identity/);
+      assert.deepEqual(laterFx.submitted, []);
+    }
+    if (!full) assert.ok(laterFx.lines.some(line => line.includes("culprit search held for interop")));
+  });
+}
 
 test("an interrupted held revert replacement submits the journaled commit once", async t => {
   const { repo, fx, queue, revert, submitted, hold } = await culpritLandingFixture(t);

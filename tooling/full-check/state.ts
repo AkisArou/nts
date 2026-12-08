@@ -265,6 +265,8 @@ type WideSearch = SearchProgress & { part: "wide"; probeNext?: true; displaced?:
  */
 export type Searching = WideSearch | (SearchProgress & { part: "core"; displaced?: WideSearch });
 
+export type WidePassEvidence = GreenBoundary & { full_interop?: true };
+
 export type State = {
   version: typeof STATE_VERSION;
   core: PartState & {
@@ -274,6 +276,12 @@ export type State = {
     confirmation_attempted?: string;
   };
   wide: PartState & {
+    /** Step and subject PASS evidence from the latest completed wide run, retained across holds. */
+    last_completed?: WidePassEvidence;
+    /** Recovered steps enter a later red search after the run that passed them. */
+    green_boundaries?: GreenBoundary[];
+    /** Keep earlier search history when a green wide run has only project-level interop evidence. */
+    search_base?: string;
     /** Verified pin whose owed wide has the next eligible turn over an ordinary stale core. */
     postponed_for_verified?: string;
     /** A confirmation used the postponement, so the owed wide also precedes later confirmations. */

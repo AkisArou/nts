@@ -28,6 +28,7 @@ export function controllerRunReferences(state: State, runs: string): Map<string,
     const part = relative(runs,path);
     if(part && part!=='..' && !part.startsWith('..'+sep) && !isAbsolute(part))references.set(part.split(sep)[0]!,why);
   };
+  keep(state.wide.last_completed?.run,"controller's last completed wide run");
   for(const part of PARTS){
     const {last_run,last_green,records} = state[part];
     keep(last_run?.run,`controller's last ${part} run`);
@@ -41,7 +42,7 @@ export function controllerRunReferences(state: State, runs: string): Map<string,
   }
   for(const culprit of state.culprits)keep(culprit.run,'controller\'s standing culprit');
   for(const probe of state.probes)keep(probe.run,'controller\'s cached culprit probe');
-  for (const boundary of state.core.green_boundaries ?? []) keep(boundary.run, "controller's core fix-forward boundary");
+  for(const part of PARTS)for(const boundary of state[part].green_boundaries??[])keep(boundary.run,`controller's ${part} fix-forward boundary`);
   for(let search=state.searching;search;search=search.displaced){
     keep(search.run,'controller\'s active culprit search');
     for(const probe of Object.values(search.probes))keep(probe.run,'controller\'s active culprit probe');
