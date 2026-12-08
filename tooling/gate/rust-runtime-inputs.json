@@ -13809,6 +13809,13 @@
       }
     },
     {
+      "source": "compiler/test-support/repo_input.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/test-support/scratch.rs",
       "declarations": {
         "imports": [],
@@ -15552,6 +15559,13 @@
             "path": "../../../compiler/core/tests/programs/refused-virtual-slot-arity/nts.config.ts"
           }
         ]
+      }
+    },
+    {
+      "source": "tooling/cli/tests/repo_input.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
       }
     },
     {

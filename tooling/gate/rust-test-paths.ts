@@ -38,6 +38,31 @@ export function rustTokens(source:string):RustToken[]{
   return tokens();
 }
 
+export function rustArgumentTokens(tokens:readonly RustToken[]):RustToken[][]{
+  const args:RustToken[][]=[[]];
+  for(const token of tokens)if(token.text===',')args.push([]);else args.at(-1)!.push(token);
+  return args.filter(arg=>arg.length);
+}
+
+type CfgBounds={low:boolean;high:boolean};
+const unknownCfg:CfgBounds={low:false,high:true};
+function cfgWithoutTest(tokens:readonly RustToken[]):CfgBounds{
+  if(tokens.length===1&&tokens[0]!.text==='test')return {low:false,high:false};
+  const operation=tokens[0]?.text,group=tokens[1];
+  if(tokens.length!==2||group?.text!=='('||!group.children)return unknownCfg;
+  const args=rustArgumentTokens(group.children).map(cfgWithoutTest);
+  if(operation==='all')return {low:args.every(arg=>arg.low),high:args.every(arg=>arg.high)};
+  if(operation==='any')return {low:args.some(arg=>arg.low),high:args.some(arg=>arg.high)};
+  if(operation==='not'&&args.length===1)return {low:!args[0]!.high,high:!args[0]!.low};
+  return unknownCfg;
+}
+
+/** A test attribute or a cfg predicate that cannot hold without test. */
+export function rustTestOnlyAttribute(attribute:readonly RustToken[]):boolean{
+  return attribute.length===1&&attribute[0]!.text==='test'
+    ||attribute[0]?.text==='cfg'&&attribute[1]?.children!==undefined&&!cfgWithoutTest(attribute[1].children).high;
+}
+
 const code=(tokens:readonly RustToken[]):string=>tokens.map(token=>token.literal?'':token.children?token.text+code(token.children)+({'(':')','[':']','{':'}'}[token.text]??''):token.text).join('');
 const containsPid=(tokens:readonly RustToken[])=>/(?:\bprocess::id|\bgetpid)\(\)/.test(code(tokens));
 function hasTest(tokens:readonly RustToken[],negated=false):boolean{

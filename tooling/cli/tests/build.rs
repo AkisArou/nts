@@ -4654,6 +4654,20 @@ export default defineConfig({
     );
 }
 
+#[test]
+fn the_harness_exposes_repository_files_and_directories() {
+    let apps = crate::repo_input::directory("tests/workspace/apps");
+    assert!(
+        std::fs::read_dir(apps.as_path())
+            .expect("open the declared workspace apps")
+            .next()
+            .is_some()
+    );
+
+    let config = crate::repo_input::file("tsconfig.fixtures.json");
+    assert!(std::fs::read_to_string(config).is_ok());
+}
+
 /// The workspace fixture builds, which nothing in the tree checked.
 ///
 /// **`tests/workspace` is the config language's only multi-package fixture

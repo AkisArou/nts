@@ -1,5 +1,6 @@
 //! The public census route produces JSON and names unavailable host-GC facts.
 #![allow(clippy::unwrap_used)]
+use crate::repo_input;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -15,7 +16,7 @@ fn succeeded(output: Output) -> Output {
 
 #[test]
 fn census_is_json_and_host_gc_is_not_an_empty_graph() {
-    let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/memory/traversal");
+    let project = repo_input::project("tests/memory/traversal");
     let run = |flags: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_nts"))
             .args(["regions", "--census", "--no-acquire", "--checkers", "1"])
@@ -51,8 +52,7 @@ fn census_is_json_and_host_gc_is_not_an_empty_graph() {
 
 #[test]
 fn instrumented_native_sites_and_runtime_agree() {
-    let project =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/memory/allocation-census");
+    let project = repo_input::project("tests/memory/allocation-census");
     let scratch = crate::scratch::ScratchDir::in_target("allocation-census");
     let root = &*scratch;
     let driver = root.join("driver.c");
@@ -719,25 +719,26 @@ fn check_counters(sites: &[serde_json::Value], stats: &serde_json::Value, reused
     }
 }
 
-fn compare(project: &str, flags: &[&str]) -> Output {
+fn compare(project: impl AsRef<Path>, flags: &[&str]) -> Output {
     regions_projection(project, "--compare", flags)
 }
 
-fn regions_projection(project: &str, projection: &str, flags: &[&str]) -> Output {
-    let project = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/memory")
-        .join(project);
+fn regions_projection(project: impl AsRef<Path>, projection: &str, flags: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_nts"))
         .args(["regions", projection, "--no-acquire", "--checkers", "1"])
         .args(["--main", "--entry", "work"])
         .args(flags)
-        .arg(&project)
+        .arg(project.as_ref())
         .output()
         .unwrap()
 }
 
 fn assert_buffered_tuple_instances(flags: &[&str]) {
-    let census = succeeded(regions_projection("tuple-cycle", "--census", flags));
+    let census = succeeded(regions_projection(
+        repo_input::project("tests/memory/tuple-cycle"),
+        "--census",
+        flags,
+    ));
     let census: serde_json::Value = serde_json::from_slice(&census.stdout).unwrap();
     let sites = census["census"]["sites"].as_array().unwrap();
     for function in ["work", "work#whole"] {
@@ -775,7 +776,8 @@ fn the_placement_comparison_lists_each_difference_with_its_witness() {
         &["--backend", "llvm"],
         &["--backend", "llvm", "--rc"],
     ] {
-        let output = succeeded(compare("a-field-behind-an-assertion", flags));
+        let project = repo_input::project("tests/memory/a-field-behind-an-assertion");
+        let output = succeeded(compare(&project, flags));
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         let comparison = &json["comparison"];
         assert_eq!(comparison["schema"], 3);
@@ -797,20 +799,26 @@ fn the_placement_comparison_lists_each_difference_with_its_witness() {
         assert_eq!(repeated["witness"]["multiplicity"]["kind"], "unbounded");
         for _ in 0..2 {
             assert_eq!(
-                succeeded(compare("a-field-behind-an-assertion", flags)).stdout,
+                succeeded(compare(&project, flags)).stdout,
                 output.stdout,
                 "{flags:?}: the projection is not byte-stable"
             );
         }
 
-        let control = succeeded(compare("abstract-dispatch", flags));
+        let control = succeeded(compare(
+            repo_input::project("tests/memory/abstract-dispatch"),
+            flags,
+        ));
         let control: serde_json::Value = serde_json::from_slice(&control.stdout).unwrap();
         let control = &control["comparison"];
         assert_ne!(control["contexts"], 0, "{flags:?}");
         assert_eq!(control["agreeing"], control["contexts"], "{flags:?}");
         assert_eq!(control["differences"], serde_json::json!([]), "{flags:?}");
 
-        let tuples = succeeded(compare("tuple-cycle", flags));
+        let tuples = succeeded(compare(
+            repo_input::project("tests/memory/tuple-cycle"),
+            flags,
+        ));
         let tuples: serde_json::Value = serde_json::from_slice(&tuples.stdout).unwrap();
         let tuples = &tuples["comparison"];
         assert_ne!(tuples["contexts"], 0, "{flags:?}");
@@ -837,14 +845,15 @@ fn the_placement_comparison_lists_each_difference_with_its_witness() {
             }
         }
     }
-    let host = compare("abstract-dispatch", &["--backend", "jvm"]);
+    let abstract_dispatch = repo_input::project("tests/memory/abstract-dispatch");
+    let host = compare(&abstract_dispatch, &["--backend", "jvm"]);
     assert!(!host.status.success());
     assert_eq!(host.stdout, [] as [u8; 0]);
     assert!(
         String::from_utf8_lossy(&host.stderr)
             .contains("placement comparison is unavailable for the host-GC provider")
     );
-    let both = compare("abstract-dispatch", &["--census", "--rc"]);
+    let both = compare(&abstract_dispatch, &["--census", "--rc"]);
     assert!(!both.status.success());
     assert!(String::from_utf8_lossy(&both.stderr).contains("two projections"));
 }

@@ -6,9 +6,9 @@ import {createHash} from 'node:crypto';
 import {metadataParents} from './reader-metadata.ts';
 import {isAbsolute,resolve,relative,sep} from 'node:path';
 import {posix} from 'node:path';
-import {rustTokens,type RustToken} from './rust-test-paths.ts';
+import {rustTestOnlyAttribute,rustTokens,type RustToken} from './rust-test-paths.ts';
 
-export type RustModuleEdge={name:string;candidates:string[];explicitPath:boolean};
+export type RustModuleEdge={name:string;candidates:string[];explicitPath:boolean;testOnly?:true};
 function pathLiteral(token:RustToken|undefined,file:string):string{
   if(!token?.literal)throw Error('Rust module path is not literal: '+file);
   let path:string;
@@ -27,8 +27,9 @@ const contains=(nodes:readonly RustToken[],word:string):boolean=>nodes.some(node
  * load uses foo/, while foo/mod.rs uses foo/. Inline scopes keep that base. */
 export function rustModuleEdges(file:string,source:string,directory:string):RustModuleEdge[]{
   const edges:RustModuleEdge[]=[];
-  function walk(nodes:readonly RustToken[],moduleDirectory:string,pathDirectory:string):void{
+  function walk(nodes:readonly RustToken[],moduleDirectory:string,pathDirectory:string,inTest=false):void{
     let selectedPath:string|undefined;
+    let pendingTest=false;
     for(let index=0;index<nodes.length;index++){
       const node=nodes[index]!;
       if(node.text==='#'){
@@ -39,6 +40,7 @@ export function rustModuleEdges(file:string,source:string,directory:string):Rust
           if(inner||values.length!==3||values[1]?.text!=='='||selectedPath!==undefined)throw Error('unsupported Rust module path attribute: '+file);
           selectedPath=pathLiteral(values[2],file);
         }else if(values[0]?.text==='cfg_attr'&&contains(values,'path'))throw Error('conditional Rust module path needs an explicit owner: '+file);
+        else if(rustTestOnlyAttribute(values)){if(inner)inTest=true;else pendingTest=true;}
         index+=inner?2:1;continue;
       }
       if(node.text==='pub'&&!node.rawIdentifier){
@@ -48,21 +50,22 @@ export function rustModuleEdges(file:string,source:string,directory:string):Rust
       if(node.text==='mod'&&!node.rawIdentifier){
         const name=nodes[++index]?.text,body=nodes[++index];
         if(!name||!/^[A-Za-z_]\w*$/.test(name)||!body)throw Error('unsupported Rust module declaration: '+file);
+        const testOnly=inTest||pendingTest;
         if(body.text==='{'){
           const next=selectedPath===undefined?posix.join(moduleDirectory,name):posix.join(pathDirectory,selectedPath);
-          walk(body.children??[],next,next);
+          walk(body.children??[],next,next,testOnly);
         }else if(body.text===';'){
           const candidates=selectedPath===undefined?[posix.join(moduleDirectory,name+'.rs'),posix.join(moduleDirectory,name,'mod.rs')]:[posix.join(pathDirectory,selectedPath)];
-          edges.push({name,candidates,explicitPath:selectedPath!==undefined});
+          edges.push({name,candidates,explicitPath:selectedPath!==undefined,...(testOnly?{testOnly:true}:{})});
         }else throw Error('unsupported Rust module body: '+file);
-        selectedPath=undefined;continue;
+        selectedPath=undefined;pendingTest=false;continue;
       }
       if(node.children){
         if(contains(node.children,'mod'))throw Error('Rust module inside an unsupported item or macro needs an explicit owner: '+file);
         // Other items have no file module edges. Do not interpret quoted source,
         // function bodies or macro token trees as compiled module declarations.
-        if(node.text==='{')selectedPath=undefined;
-      }else if(node.text===';')selectedPath=undefined;
+        if(node.text==='{'){selectedPath=undefined;pendingTest=false;}
+      }else if(node.text===';'){selectedPath=undefined;pendingTest=false;}
     }
     if(selectedPath!==undefined)throw Error('Rust module path has no module declaration: '+file);
   }
@@ -76,6 +79,25 @@ export function rustChildDirectory(path:string,explicitPath:boolean):string{
 
 export type RustModuleCandidate={reader:string;path:string;present:boolean};
 export type BuildModuleInputs={imports:ReadonlyMap<string,readonly string[]>;files:ReadonlySet<string>;candidates:readonly RustModuleCandidate[];sources:readonly {path:string;sha256:string}[]};
+type RustModuleFiles={read(path:string):Buffer;isFile(path:string):boolean};
+
+function worktreeModules(root:string):RustModuleFiles{
+  const absolute=(path:string)=>{
+    const file=resolve(root,path);metadataParents(root,file,'Rust module');return file;
+  };
+  return {
+    read(path){
+      const file=absolute(path),stat=lstatSync(file);
+      if(!stat.isFile()||stat.isSymbolicLink())throw Error('Rust module is not an owned source file: '+path);
+      return readFileSync(file);
+    },
+    isFile(path){
+      const file=absolute(path);
+      try{const stat=lstatSync(file);if(stat.isSymbolicLink()||!stat.isFile())throw Error('Rust module is not an owned source file: '+path);return true;}
+      catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;return false;}
+    },
+  };
+}
 /** A one-call composition may reuse a root's structural result only until
  * this complete source/candidate replay, before any target is returned. */
 export function validateRustBuildModules(root:string,build:BuildModuleInputs):void{
@@ -96,36 +118,34 @@ export function validateRustBuildModules(root:string,build:BuildModuleInputs):vo
 /** Each target retains its actual module directory contexts. The imports map
  * merges only contexts within this one target; another target is discovered
  * independently. Every compiled source still needs its explicit reader row. */
-export function rustBuildModules(root:string,entry:string,declared:(path:string)=>boolean):BuildModuleInputs{
+export function rustBuildModules(root:string,entry:string,declared:(path:string)=>boolean,tree=worktreeModules(root)):
+  BuildModuleInputs&{testMountedFiles:ReadonlySet<string>}{
   const imports=new Map<string,string[]>(),files=new Set<string>(),seen=new Set<string>(),candidates=new Map<string,RustModuleCandidate>(),sources=new Map<string,string>();
-  const queue=[{path:entry,directory:posix.dirname(entry)}];
+  const testMountedFiles=new Set<string>();
+  const queue=[{path:entry,directory:posix.dirname(entry),inTest:false}];
   const owned=(path:string):string=>{
     const part=relative(root,resolve(root,path));
     if(isAbsolute(part)||part==='..'||part.startsWith('..'+sep))throw Error('Rust module escapes source root: '+path);
     return part.split(sep).join('/');
   };
   while(queue.length){
-    const {path,directory}=queue.pop()!,key=JSON.stringify([path,directory]);if(seen.has(key))continue;seen.add(key);
+    const {path,directory,inTest}=queue.pop()!,key=JSON.stringify([path,directory,inTest]);if(seen.has(key))continue;seen.add(key);
     if(!declared(path))throw Error('Rust runtime inputs: traversed Rust reader has no declaration: '+path);
-    const absolute=resolve(root,path);metadataParents(root,absolute,'Rust module');
-    if(!lstatSync(absolute).isFile()||lstatSync(absolute).isSymbolicLink())throw Error('Rust module is not an owned source file: '+path);
+    if(inTest)testMountedFiles.add(path);
     files.add(path);const edges=imports.get(path)??[];imports.set(path,edges);
-    const bytes=readFileSync(absolute),sha256=createHash('sha256').update(bytes).digest('hex'),previous=sources.get(path);
+    const bytes=tree.read(path),sha256=createHash('sha256').update(bytes).digest('hex'),previous=sources.get(path);
     if(previous&&previous!==sha256)throw Error('Rust module source changed during discovery: '+path);sources.set(path,sha256);
     for(const edge of rustModuleEdges(path,bytes.toString('utf8'),directory)){
       const choices=edge.candidates.map(owned),present=choices.filter(candidate=>{
-        metadataParents(root,resolve(root,candidate),'Rust module');
-        let exists=false;
-        try{const stat=lstatSync(resolve(root,candidate));if(stat.isSymbolicLink()||!stat.isFile())throw Error('Rust module is not an owned source file: '+candidate);exists=true;}
-        catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+        const exists=tree.isFile(candidate);
         const row={reader:path,path:candidate,present:exists},key=JSON.stringify([path,candidate]),before=candidates.get(key);
         if(before&&before.present!==exists)throw Error('Rust module candidate changed during discovery: '+candidate);
         candidates.set(key,row);return exists;
       });
       if(present.length!==1)throw Error('Rust module '+edge.name+' has '+present.length+' source candidates in '+path+': '+choices.join(', '));
       const target=present[0]!;if(!edges.includes(target))edges.push(target);
-      queue.push({path:target,directory:rustChildDirectory(target,edge.explicitPath)});
+      queue.push({path:target,directory:rustChildDirectory(target,edge.explicitPath),inTest:inTest||edge.testOnly===true});
     }
   }
-  return {imports,files,candidates:[...candidates.values()],sources:[...sources].map(([path,sha256])=>({path,sha256}))};
+  return {imports,files,testMountedFiles,candidates:[...candidates.values()],sources:[...sources].map(([path,sha256])=>({path,sha256}))};
 }

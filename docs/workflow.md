@@ -195,8 +195,17 @@ from the crate graph, the harness layout and the declarations, read fresh:
   none of these attributes owe every target, under a rule that names the path.
   So does a hand-written rule that owes `tests`, unless it declares its
   targets are its path's reach (`rustTargets: "reach"`).
-- The Rust input coverage check (`rust-inputs`) holds the same line: a path a
-  test opened is reached only by a change that owes that test's target.
+- The `rust-runtime-structure` tree check requires declarations for the
+  literal paths passed to `repo_input::file`, `repo_input::project` and
+  `repo_input::directory`. The shared owner under `compiler/test-support/`
+  resolves those paths from the harness's compiled-in manifest directory and
+  workspace depth. A declared directory can enumerate its entries and join
+  dynamically selected descendants within its scope.
+- The tree check also audits raw repository path construction in Rust tests.
+  Existing sites are tracked in `tooling/gate/rust-runtime-path-debt.json`.
+  Run `node tooling/gate/rust-runtime-structure.ts --record` when retiring
+  sites. The inventory can only shrink. The wide `rust-inputs` check verifies
+  actual reads, including those made by subprocesses, against target reach.
 
 The landing passes the targets, by root source, in `NTS_RUST_TARGETS`, which
 only its code sets. `tests.mjs` still builds the workspace's tests, since a

@@ -7,6 +7,9 @@ mod entry_decisions;
 #[path = "../../../compiler/test-support/scratch.rs"]
 mod scratch;
 
+#[path = "repo_input.rs"]
+mod repo_input;
+
 #[path = "../../../compiler/codegen/common/test-support/c_symbols.rs"]
 mod c_symbols;
 

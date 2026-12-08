@@ -1,30 +1,10 @@
 // Production publication has one owner. Rust's token tree keeps comments,
 // literals and actual test-only items separate from executable references.
-import {rustTokens,type RustToken} from './rust-test-paths.ts';
+import {rustArgumentTokens,rustTestOnlyAttribute,rustTokens,type RustToken} from './rust-test-paths.ts';
 import {posix} from 'node:path';
 
-type Bounds={low:boolean;high:boolean};
-const unknown:Bounds={low:false,high:true};
-function argumentsOf(tokens:readonly RustToken[]):RustToken[][]{
-  const args:RustToken[][]=[[]];for(const token of tokens)if(token.text===',')args.push([]);else args.at(-1)!.push(token);
-  return args.filter(arg=>arg.length);
-}
-function withoutTest(tokens:readonly RustToken[]):Bounds{
-  if(tokens.length===1&&tokens[0]!.text==='test')return {low:false,high:false};
-  const operation=tokens[0]?.text,group=tokens[1];
-  if(tokens.length!==2||group?.text!=='('||!group.children)return unknown;
-  const args=argumentsOf(group.children).map(withoutTest);
-  if(operation==='all')return {low:args.every(arg=>arg.low),high:args.every(arg=>arg.high)};
-  if(operation==='any')return {low:args.some(arg=>arg.low),high:args.some(arg=>arg.high)};
-  if(operation==='not'&&args.length===1)return {low:!args[0]!.high,high:!args[0]!.low};
-  return unknown;
-}
-function testOnly(attribute:readonly RustToken[]):boolean{
-  return attribute.length===1&&attribute[0]!.text==='test'||attribute[0]?.text==='cfg'&&attribute[1]?.children!==undefined&&!withoutTest(attribute[1].children).high;
-}
-
 function useBindings(tokens:readonly RustToken[],prefix:string[],bind:(name:string,path:string[])=>void):void{
-  for(const part of argumentsOf(tokens)){
+  for(const part of rustArgumentTokens(tokens)){
     const group=part.findIndex(token=>token.text==='{');
     if(group>=0){useBindings(part[group]!.children??[],[...prefix,...part.slice(0,group).filter(token=>token.text!=='::').map(token=>token.text)],bind);continue;}
     const alias=part.findIndex(token=>token.text==='as'),path=part.slice(0,alias<0?part.length:alias).filter(token=>token.text!=='::').map(token=>token.text);
@@ -45,7 +25,7 @@ export function publicationTestFiles(sources:ReadonlyMap<string,string>,seeds:Re
       for(let i=0;i<tokens.length;i++){
         const token=tokens[i]!;
         if(token.text==='#'&&tokens[i+1]?.children){
-          const attribute=tokens[++i]!.children!;pending||=testOnly(attribute);
+          const attribute=tokens[++i]!.children!;pending||=rustTestOnlyAttribute(attribute);
           if(attribute[0]?.text==='path'&&attribute[1]?.text==='='&&attribute[2]?.literal){try{path=JSON.parse(attribute[2].text) as string;}catch{throw Error('publication audit cannot decode Rust module path: '+file);}}
           continue;
         }
@@ -86,7 +66,7 @@ export function inspectRustPublication(file:string,source:string,testFile=false)
       if(token.text==='#'){
         const inner=tokens[i+1]?.text==='!',attribute=tokens[i+(inner?2:1)];
         if(attribute?.text==='['&&attribute.children){
-          if(testOnly(attribute.children)){if(inner)inTest=true;else pendingTest=true;}
+          if(rustTestOnlyAttribute(attribute.children)){if(inner)inTest=true;else pendingTest=true;}
           i+=inner?2:1;continue;
         }
       }
