@@ -976,7 +976,8 @@ llvm_rc() { ( NTS_BACKEND=llvm NTS_RC=1; export NTS_BACKEND NTS_RC
   # (a2), so the counting floor equals its sibling's again.
   # The source-plan audit revealed 13 partial subjects whose refused exports
   # were previously omitted. The same 10 existing partials kept their comparisons.
-  backend_examples 393 "through the LLVM backend, counting" 23 ); }
+  # +2: normalize-forms and normalize-canonical each compare only part of their cases until #1296 (out-of-range indexed reads); #1296 lowers this back to 23.
+  backend_examples 393 "through the LLVM backend, counting" 25 ); }
 
 # The floor was 80 of 89 until six examples that *compare nothing* stopped being
 # counted as agreements -- `advanced`, `calls`, `classes`, `jsx`,
@@ -1036,7 +1037,8 @@ llvm() { ( NTS_BACKEND=llvm; export NTS_BACKEND
   # b535ed908510 measured 663 of 663, the same ten partials.
   # Evidence: ~/.cache/nts-scratch/jvm/floors-b535ed908/llvm.log.
   # The 23 partials are the original 10 plus 13 exposed by the source-plan audit.
-  backend_examples 676 "through the LLVM backend" 23 ); }
+  # +2: normalize-forms and normalize-canonical each compare only part of their cases until #1296 (out-of-range indexed reads); #1296 lowers this back to 23.
+  backend_examples 676 "through the LLVM backend" 25 ); }
 # The third backend, against the same oracle and with the same ratchet.
 #
 # No `jvm-rc` sibling: TypeScript objects live in the platform collector's
@@ -1351,7 +1353,8 @@ jvm() { ( NTS_BACKEND=jvm; export NTS_BACKEND
   # b535ed908510 measured 663 of 663, the same ten partials.
   # Evidence: ~/.cache/nts-scratch/jvm/floors-b535ed908/jvm.log.
   # The 23 partials are the original 10 plus 13 exposed by the source-plan audit.
-  backend_examples 676 "through the JVM backend" 23 ); }
+  # +2: normalize-forms and normalize-canonical each compare only part of their cases until #1296 (out-of-range indexed reads); #1296 lowers this back to 23.
+  backend_examples 676 "through the JVM backend" 25 ); }
 # Everything it writes goes into the run's folder, or the tree's own target/
 # for a run by hand: the tree under check is only read (#1182).
 corpus() {
