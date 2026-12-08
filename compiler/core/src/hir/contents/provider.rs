@@ -484,6 +484,46 @@ mod tests {
     }
 
     #[test]
+    fn membership_caches_do_not_write_slots_and_only_map_has_accepts_a_raw_receiver() {
+        // Pass the same receiver directly in both arms to isolate the helper's
+        // ABI rule from the erasure that normally precedes table membership.
+        for (membership, raw) in [
+            (call("nts_map_has", &[1, 3, 0], HirType::Bool), true),
+            (
+                call(
+                    "nts_table_membership",
+                    &[1, 3],
+                    HirType::Int {
+                        bits: 32,
+                        signed: true,
+                    },
+                ),
+                false,
+            ),
+        ] {
+            let mut caller = fixture(op(OpKind::ConstFloat(4.0), number()));
+            caller.blocks[0].ops.retain(|id| !matches!(id.0, 6 | 7));
+            caller.values[8] = call("nts_map_set", &[1, 3, 5, 0], map(number()));
+            push(&mut caller, membership);
+            let program = Program {
+                funcs: vec![caller],
+                ..Program::default()
+            };
+            let contents = Contents::observe(&program);
+            assert_eq!(contents.failure(), None);
+            let [row] = contents.allocations() else {
+                panic!("one Map allocation")
+            };
+            assert_eq!(row.open_route, None);
+            assert_eq!(row.value_slot, ValueFact::number(Facts::constant(4.0)));
+            for writers in [&row.key_writers, &row.value_writers] {
+                assert!(matches!(writers.as_slice(), [writer] if writer.operation == ValueId(8)));
+            }
+            assert_eq!(contents.raw_number_column(0, ValueId(1)), raw);
+        }
+    }
+
+    #[test]
     fn widened_writer_joins_the_actual_payload_in_either_order() {
         for reverse in [false, true] {
             for (stored, tags) in [

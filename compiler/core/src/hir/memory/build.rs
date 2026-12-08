@@ -2984,8 +2984,19 @@ impl ForeignCounts {
     }
 }
 
-pub(super) fn contents(program: &Program, limits: Limits) -> ContentsProjection {
-    let mut build = solved(program, limits, Purpose::Contents);
+pub(super) fn contents(
+    program: &Program,
+    limits: Limits,
+    foreign_counts: bool,
+) -> ContentsProjection {
+    let mut build = solve(Builder::with_loop_proofs(
+        program,
+        limits,
+        Purpose::Contents,
+        foreign_counts.into(),
+        LoopProofs::new(),
+        Vec::new(),
+    ));
     match build.project_contents() {
         Some(mut projection) => {
             projection.work = build.graph.work;
@@ -5782,6 +5793,7 @@ impl<'p> Builder<'p> {
                     if self.purpose == Purpose::Contents
                         && function.value(*value).ty == HirType::Erased
                     {
+                        // Erased fields may expose aliases beyond the modeled array and Map slot flows.
                         self.open_contents(self.value(context, *value), ContentsOpen::ErasedField);
                     }
                     self.contexts[context]
@@ -6080,6 +6092,8 @@ impl<'p> Builder<'p> {
             }
             return;
         }
+        // A key cache write does not affect the column ABI. The erased
+        // receiver of nts_table_membership has no collection slot role.
         let receiver = match &op.kind {
             OpKind::Call {
                 callee: Callee::External(name),

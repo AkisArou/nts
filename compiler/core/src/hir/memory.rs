@@ -166,6 +166,7 @@ impl<'p> Contents<'p> {
         native_layouts: bool,
         numbers: &accumulators::Discovery,
         observation: bool,
+        foreign_counts: bool,
     ) -> Option<Self> {
         let counting = provider == Memory::ReferenceCounting;
         let mut demand = Vec::with_capacity(program.funcs.len());
@@ -211,7 +212,13 @@ impl<'p> Contents<'p> {
         } else if !observation {
             return None;
         }
-        Some(Self::solve(program, Limits::default(), demand, observation))
+        Some(Self::solve(
+            program,
+            Limits::default(),
+            demand,
+            observation,
+            foreign_counts,
+        ))
     }
 
     /// Ask explicitly for the whole revision's contents, including allocations
@@ -223,17 +230,29 @@ impl<'p> Contents<'p> {
 
     #[must_use]
     pub fn observe_with_limits(program: &'p Program, limits: Limits) -> Self {
-        Self::solve(program, limits, Vec::new(), true)
+        Self::solve(
+            program,
+            limits,
+            Vec::new(),
+            true,
+            super::own::holds_foreign_counts(program),
+        )
     }
 
-    fn solve(program: &'p Program, limits: Limits, demand: Vec<bool>, observation: bool) -> Self {
+    fn solve(
+        program: &'p Program,
+        limits: Limits,
+        demand: Vec<bool>,
+        observation: bool,
+        foreign_counts: bool,
+    ) -> Self {
         debug_assert!(
             observation || demand.iter().any(|&required| required),
             "collection contents solve requires a consumer"
         );
         Self {
             program,
-            projection: build::contents(program, limits),
+            projection: build::contents(program, limits, foreign_counts),
             demand,
             observation,
         }
@@ -588,6 +607,7 @@ mod tests {
             &hir::Program::default(),
             super::Limits::default(),
             Vec::new(),
+            false,
             false,
         );
     }

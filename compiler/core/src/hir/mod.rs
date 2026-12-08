@@ -8643,18 +8643,26 @@ struct ProvidedMemory {
 fn optimize_contents(
     program: &mut Program,
     provider: Memory,
-    native: bool,
+    backend: backend::Backend,
     specialize_numbers: bool,
     observe_contents: bool,
+    foreign_counts: bool,
     memory_solves: &mut Vec<memory::Solve>,
 ) -> (accumulators::Report, contents::Inputs, bool) {
+    let native = matches!(backend, backend::Backend::C | backend::Backend::Llvm);
     let candidates = if specialize_numbers {
         accumulators::discover(program)
     } else {
         accumulators::Discovery::default()
     };
-    let facts =
-        memory::Contents::for_preparation(program, provider, native, &candidates, observe_contents);
+    let facts = memory::Contents::for_preparation(
+        program,
+        provider,
+        native,
+        &candidates,
+        observe_contents,
+        foreign_counts,
+    );
     memory_solves.extend(facts.as_ref().map(|facts| memory::Solve {
         revision: memory::SolveRevision::BeforeCounting,
         work: facts.work(),
@@ -8688,7 +8696,6 @@ fn provide(
     foreign_counts: bool,
     memory_solves: &mut Vec<memory::Solve>,
 ) -> Result<ProvidedMemory, nts_diagnostics::Diagnostic> {
-    let native = matches!(backend, backend::Backend::C | backend::Backend::Llvm);
     match provider {
         Memory::ReferenceCounting => {
             let mut entry_decisions = own::entries::materialize(program);
@@ -8717,9 +8724,10 @@ fn provide(
             let (accumulators, inputs, changed_layouts) = optimize_contents(
                 program,
                 provider,
-                native,
+                backend,
                 specialize_numbers,
                 observe_contents,
+                foreign_counts,
                 memory_solves,
             );
             if changed_layouts || !slot_versions.versions.is_empty() {
@@ -8743,9 +8751,10 @@ fn provide(
             let (accumulators, _, _) = optimize_contents(
                 program,
                 provider,
-                native,
+                backend,
                 specialize_numbers,
                 observe_contents,
+                foreign_counts,
                 memory_solves,
             );
             floating::sink(program);
@@ -8758,9 +8767,10 @@ fn provide(
             let (accumulators, _, _) = optimize_contents(
                 program,
                 provider,
-                native,
+                backend,
                 specialize_numbers,
                 observe_contents,
+                foreign_counts,
                 memory_solves,
             );
             // Lowering also records native frame lifetimes (`for await`).
