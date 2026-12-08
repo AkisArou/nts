@@ -1335,6 +1335,13 @@
       }
     },
     {
+      "source": "compiler/codegen/c/src/emit/concat.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/c/src/emit/dispatch_abi.rs",
       "declarations": {
         "imports": [],
@@ -3200,6 +3207,13 @@
       }
     },
     {
+      "source": "compiler/codegen/common/src/string_concat.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/common/src/string_hash.rs",
       "declarations": {
         "imports": [],
@@ -5052,6 +5066,13 @@
     },
     {
       "source": "compiler/codegen/llvm/src/com.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/llvm/src/concat.rs",
       "declarations": {
         "imports": [],
         "assets": []
@@ -6931,6 +6952,20 @@
     },
     {
       "source": "compiler/core/src/hir/class_sets.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/src/hir/concat.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/src/hir/concat/cells.rs",
       "declarations": {
         "imports": [],
         "assets": []
