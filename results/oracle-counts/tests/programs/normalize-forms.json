@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/normalize-forms",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/normalize-forms/src/main.ts",
+      "signature": "0532166ab89358d585ca4c8da33394681607950423c1508d36ea32cb7aa326e4",
+      "keys": {
+        "c": "5637130e7f1e53eb9387fb30ee564057",
+        "jvm": "bb5753ccde113e06ad71754f6734034d",
+        "llvm": "5f94ae9262ae35d94a0aeff01f668779"
+      },
+      "cases_sha256": "aa8457f26918b65905b7080c8f247f71edb6bf070f6bbf22b709d52a1f7d4d0a",
+      "driver_sha256": "195d8cc161a477ad38ecdc6b5aa59f1189cb3153a398f7d632106849872927b1",
+      "populations": {
+        "chosen": {
+          "count": 29,
+          "cases_sha256": "df49a6cf359c3de0011000ac0e7d439ceeb8ac5a4d1c6a1ae3b959824c9fa400"
+        },
+        "compatibility": {
+          "count": 29,
+          "cases_sha256": "e66a464340bf0d8ef5a3865bd5866545c7a65efdc98bf554bb2493a5f3cc42b4"
+        },
+        "constants": {
+          "count": 29,
+          "cases_sha256": "6e89b846cb6e5488d8fc64ec26b3cbefb34aaf81925f5b4e9a2f5c7a6abac7b5"
+        },
+        "defaulted": {
+          "count": 29,
+          "cases_sha256": "1c74c392686e5ef2b81737b26c440fe47fe991806d819cb10a6efe1779adea91"
+        },
+        "erased": {
+          "count": 29,
+          "cases_sha256": "83af9fb459393303e65bdd85a31f4c0087dec03e465228a04520004f9065c4cb"
+        },
+        "hangul": {
+          "count": 29,
+          "cases_sha256": "0eef4ea81c05badc96c660712b99ea0bbdb416451440aeba41bf26f7b056583f"
+        },
+        "ordering": {
+          "count": 29,
+          "cases_sha256": "ab318461b674fab327e96d22e9cffbcb7c1d92ee24d8aec7c11e02ecf3167985"
+        },
+        "refused": {
+          "count": 29,
+          "cases_sha256": "96c4cdec5338736ee41cdb3f8b93a306a3dbf40abb32e42f9d8827efaac71908"
+        },
+        "unchanged": {
+          "count": 29,
+          "cases_sha256": "9b3cdad3453dc744100146ea0014c320392601de3cc6531cddd2b7b03667ee3e"
+        }
+      },
+      "complete": true,
+      "count": 261
+    }
+  ]
+}
