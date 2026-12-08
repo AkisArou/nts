@@ -384,6 +384,7 @@
         "tooling/conformance/addon-manifest.ts",
         "tooling/conformance/assembles.ts",
         "tooling/conformance/audit.mjs",
+        "tooling/conformance/blocker-evidence.ts",
         "tooling/conformance/blockers-check.mjs",
         "tooling/conformance/blockers-child.mjs",
         "tooling/conformance/blockers-child.test.mjs",
@@ -1528,7 +1529,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:f28653201901c61656bacb847f524073f1700bda10d912b3143b232c5646e2dd"
+      "source": "sha256:967a486b36402700b776153c199a2386d398d89178687f07e25a62d84f0cfdfb"
     }
   }
 }
