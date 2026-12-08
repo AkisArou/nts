@@ -10,10 +10,9 @@
 // expect-ir: all: no concat in joined
 // expect-ir: all: no concat in nested
 //
-// The control is `joinedAtRunTime`: the same chain with one link computed at run
-// time, so no two constants meet and every `concat` stays.
+// The run-time link in `joinedAtRunTime` keeps all four operands distinct in the native concatenation.
 //
-// expect-ir: all: count concat in joinedAtRunTime >= 3
+// expect-ir: c llvm: count str.concat.parts in joinedAtRunTime == 1
 
 export function joined(): number {
   const text = "0 1 -1 " + "42 -7 " + "1e3 " + "x";
