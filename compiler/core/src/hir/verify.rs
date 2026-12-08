@@ -2116,6 +2116,13 @@ fn verify_func(func: &Func, problems: &mut Vec<Invalid>) {
 }
 
 fn check_string_fragments(func: &Func, problems: &mut Vec<Invalid>) {
+    fn reject(func: &Func, value: ValueId, problems: &mut Vec<Invalid>) {
+        problems.push(Invalid::EscapingStringFragment {
+            func: func.name.clone(),
+            value,
+        });
+    }
+
     if !func.values.iter().any(|op| {
         matches!(
             op.kind,
@@ -2124,13 +2131,6 @@ fn check_string_fragments(func: &Func, problems: &mut Vec<Invalid>) {
     }) {
         return;
     }
-    fn reject(func: &Func, value: ValueId, problems: &mut Vec<Invalid>) {
-        problems.push(Invalid::EscapingStringFragment {
-            func: func.name.clone(),
-            value,
-        });
-    }
-
     let mut copies = rustc_hash::FxHashMap::default();
     for &value in func.blocks.iter().flat_map(|block| &block.ops) {
         let Some(op) = func.values.get(value.0 as usize) else {

@@ -99,34 +99,8 @@ pub(super) fn pass(
     // dropped, which can leave another handing its string to one that no
     // longer exists; so build, ask, drop and build again until nothing drops.
     // Each round removes a function, so it ends.
-    let folds: Vec<_> = if exact {
-        let consumes = super::own::reference_consumption(program);
-        let accumulations = super::concat::accumulations(program);
-        let builders = returned_builders(program, &answers, &accumulations);
-        program
-            .funcs
-            .iter()
-            .zip(&accumulations)
-            .map(|(func, accumulation)| {
-                let appends_into_builders = appended_calls(func)
-                    .into_iter()
-                    .filter(|&call| {
-                        direct_callee(func, call).is_some_and(|callee| {
-                            wanted.contains(callee) && builders.contains(callee)
-                        })
-                    })
-                    .filter_map(|call| eligible_appending(func, call).map(|(_, append, _)| append))
-                    .collect();
-                super::concat::plan(
-                    func,
-                    Some(super::concat::Reuse {
-                        consumes: &consumes,
-                        accumulation,
-                        builders: appends_into_builders,
-                    }),
-                )
-            })
-            .collect()
+    let folds = if exact {
+        plan_original_folds(program, &answers, &wanted)
     } else {
         Vec::new()
     };
@@ -197,6 +171,41 @@ pub(super) fn pass(
             wanted.remove(&name);
         }
     }
+}
+
+/// Compute the exact copies once from the original bodies before any trial
+/// adds destination variants.
+fn plan_original_folds(
+    program: &Program,
+    answers: &FxHashMap<String, BTreeMap<ValueId, ReturnedString>>,
+    wanted: &BTreeSet<String>,
+) -> Vec<super::concat::Fold> {
+    let consumes = super::own::reference_consumption(program);
+    let accumulations = super::concat::accumulations(program);
+    let builders = returned_builders(program, answers, &accumulations);
+    program
+        .funcs
+        .iter()
+        .zip(&accumulations)
+        .map(|(func, accumulation)| {
+            let appends_into_builders = appended_calls(func)
+                .into_iter()
+                .filter(|&call| {
+                    direct_callee(func, call)
+                        .is_some_and(|callee| wanted.contains(callee) && builders.contains(callee))
+                })
+                .filter_map(|call| eligible_appending(func, call).map(|(_, append, _)| append))
+                .collect();
+            super::concat::plan(
+                func,
+                Some(super::concat::Reuse {
+                    consumes: &consumes,
+                    accumulation,
+                    builders: appends_into_builders,
+                }),
+            )
+        })
+        .collect()
 }
 
 /// A forwarding function can promise to return a loop builder once every
