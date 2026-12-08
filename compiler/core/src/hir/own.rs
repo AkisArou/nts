@@ -5553,6 +5553,10 @@ mod tests {
     /// [`super::RUNTIME_HANDS_BACK`], each for its reason.
     const NOT_HANDED_BACK: &[(&str, &str)] = &[
         (
+            "nts_bigint_digits",
+            "returns an address in caller scratch, which holds no managed reference",
+        ),
+        (
             "nts_str_place",
             "writes into the frame buffer it is given, which holds no count",
         ),

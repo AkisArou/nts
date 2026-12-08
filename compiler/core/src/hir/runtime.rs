@@ -849,6 +849,7 @@ static SIGNATURES: &[Declared] = &[
     ("nts_command_line_exec_argv", None, None, Raising::NoRaise),
     ("nts_concat", None, None, Raising::NoRaise),
     ("nts_concat_into", None, None, Raising::NoRaise),
+    ("nts_concat_part", None, None, Raising::NoRaise),
     (
         "nts_console_write",
         Some(&[None, Some(HirType::Bool)]),
@@ -2189,7 +2190,22 @@ static SIGNATURES: &[Declared] = &[
         None,
         Raising::NoRaise,
     ),
-    ("nts_str_bigint_fragment", None, None, Raising::NoRaise),
+    (
+        "nts_str_bigint_fragment",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 64,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 64,
+                signed: false,
+            }),
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
     ("nts_str_bool_fragment", None, None, Raising::NoRaise),
     (
         "nts_str_char_at",
@@ -2245,7 +2261,18 @@ static SIGNATURES: &[Declared] = &[
         Some(HirType::Float { bits: 64 }),
         Raising::NoRaise,
     ),
-    ("nts_str_concat_alloc", None, None, Raising::NoRaise),
+    (
+        "nts_str_concat_alloc",
+        Some(&[
+            Some(HirType::Int {
+                bits: 64,
+                signed: false,
+            }),
+            None,
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
     (
         "nts_str_concat_at",
         Some(&[None, None, Some(HirType::Float { bits: 64 })]),
@@ -3304,6 +3331,7 @@ pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
         | "nts_dataview_over"
         | "nts_dataview_part"
         | "nts_concat"
+        | "nts_str_concat_alloc"
         | "nts_str_slice"
         | "nts_str_substring"
         | "nts_str_substring_general"

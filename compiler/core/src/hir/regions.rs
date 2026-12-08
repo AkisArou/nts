@@ -1000,6 +1000,8 @@ impl<'p, 's> Facts<'p, 's> {
             | OpKind::TagOf { .. }
             | OpKind::InstanceOf { .. }
             | OpKind::Binary { .. }
+            | OpKind::StringFragment { .. }
+            | OpKind::ConcatParts(_)
             | OpKind::Unary { .. } => Ok(false),
             OpKind::Call {
                 callee: Callee::External(name),

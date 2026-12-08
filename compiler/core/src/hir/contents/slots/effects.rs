@@ -284,7 +284,11 @@ fn foreign_values(func: &Func, foreign: impl Fn(&HirType) -> bool) -> Vec<bool> 
             let op = &func.values[at];
             match op.kind {
                 OpKind::Erase { value, .. } => at = value.0 as usize,
-                OpKind::ConstNull | OpKind::ConstUndefined => break false,
+                // The verified fragment is frame formatting storage. Its
+                // pointer cannot carry or keep a foreign reference alive.
+                OpKind::ConstNull | OpKind::ConstUndefined | OpKind::StringFragment { .. } => {
+                    break false;
+                }
                 _ => break foreign(&op.ty),
             }
         };

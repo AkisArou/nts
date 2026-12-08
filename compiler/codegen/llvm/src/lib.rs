@@ -4652,9 +4652,14 @@ fn function(
         for &value in &block.ops {
             let line = match &func.value(value).kind {
                 OpKind::StringFragment { .. } if cold_copies.number(value).is_some() => continue,
-                OpKind::ConcatParts(parts) if cold => {
-                    concat::cold_call(&source, value, parts, &cold_copies)
-                }
+                OpKind::ConcatParts(parts) if cold => concat::cold_call(
+                    Site::function(func),
+                    platform,
+                    &source,
+                    value,
+                    parts,
+                    &cold_copies,
+                )?,
                 _ => operation(
                     program,
                     &small_fixed_arrays,

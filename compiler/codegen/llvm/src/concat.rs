@@ -126,11 +126,13 @@ pub(super) fn emit_wrappers(
 }
 
 pub(super) fn cold_call(
+    site: Site<'_>,
+    platform: Platform,
     source: &str,
     value: ValueId,
     parts: &[ValueId],
     cold_copies: &ColdCopies,
-) -> String {
+) -> Result<String, Diagnostic> {
     let arguments = parts
         .iter()
         .map(|&part| {
@@ -139,11 +141,9 @@ pub(super) fn cold_call(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    format!(
-        "{} = call ptr {}({arguments})",
-        name(value),
-        cold_name(source, value)
-    )
+    let callee = runtime_call::DirectCallee::global(site, platform, cold_name(source, value))?;
+    let call = runtime_call::direct("ptr", &callee, arguments);
+    Ok(format!("{} = {call}", name(value)))
 }
 
 fn cold_input(cold_copies: &ColdCopies, part: ValueId) -> (&'static str, ValueId) {
