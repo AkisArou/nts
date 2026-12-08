@@ -5,7 +5,7 @@ import {testEnvironment} from "./test-environment.ts";
 import assert from "node:assert/strict";
 import {readDoctestCalls,readInputTraceIndex,type InputIndexObservation,type InputSubject} from "./rust-test-inputs.ts";
 import {authenticateRustInputTrace} from './rust-input-authentication.ts';
-import {retainedFileObserverReceipt} from './file-input-observer.ts';
+import {readFileObservation,retainedFileObserverReceipt,type InputAttempt,type ObservationEnd,type ObservationRow} from './file-input-observer.ts';
 import {readStepInstrument} from "./step-result.ts";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { createRequire } from 'node:module';
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { gzipSync } from "node:zlib";
 import { pruneTestArtifacts } from "./test-artifacts.ts";
 
 function assertFixtureToolchain(root:string):void {
@@ -88,6 +89,30 @@ test("the gate tests helper names a spawn failure before checking its outcome", 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("the file input observer distinguishes an incomplete drain from unreadable attempt facts", async () => {
+  const root=mkdtempSync(join(tmpdir(),'nts-test-fact-verdict-'));
+  try {
+    const empty={hex:'',error:0,truncated:false,null:false};
+    const attempt:InputAttempt={kind:'attempt',id:'1',tid:1,tgid:1,ppid:0,birth:'1',parentBirth:'0',
+      syscall:'openat',operation:'open',outcome:'unknown',canceled:true,factsComplete:false,args:['0','0','0','0','0','0'],
+      cwd:{...empty,error:2},image:empty,argvRead:false,argv:empty,paths:[],dirfds:[]};
+    const rows:ObservationRow[]=[{kind:'start',version:2,mechanism:'seccomp-user-notification',noNewPrivileges:true},
+      {kind:'root-start',root:1},attempt,{kind:'root-exit',root:1,exit:0,signal:0}];
+    const end:ObservationEnd={kind:'complete',complete:false,root:1,entered:true,execErrno:0,exit:0,signal:0,
+      attempts:1,errors:1,drainComplete:true,observerSignal:0};
+    for(const [drainComplete,message] of [
+      [true,'file input observer: unreadable or truncated attempt facts'],
+      [false,'file input observer: incomplete census (attempts 1/1, errors 1)'],
+    ] as const){
+      const file=join(root,`drain-${drainComplete}.gz`);
+      writeFileSync(file,gzipSync([...rows,{...end,drainComplete}].map(row=>JSON.stringify(row)+'\n').join('')));
+      const visited:ObservationRow['kind'][]=[];
+      await assert.rejects(readFileObservation(file,row=>{visited.push(row.kind);}),{message});
+      assert.deepEqual(visited,['start','root-start']);
+    }
+  } finally { rmSync(root,{recursive:true,force:true}); }
+});
+
 test("the gate tests helper replays Cargo's environment from incremental nts-dev artifacts", async () => {
   const root = mkdtempSync(join(tmpdir(), "nts-test-build-env-"));
   try {
@@ -128,8 +153,8 @@ test("the gate tests helper replays Cargo's environment from incremental nts-dev
     // Mutate only the private staged observer: successful product tests with
     // incomplete observations must keep their named instrument diagnostic.
     const observer=join(root,'tooling/gate/file-input-observer.c'),before=readFileSync(observer,'utf8');
-    const broken=before.replace('bool complete = drained && !errors && !output_failed;',
-      'bool complete = drained && !errors && !output_failed && strstr(argv[command_index], "/deps/") == NULL;');
+    const completion='bool complete = drained && !errors && !output_failed;';
+    const broken=before.replace(completion,'if (strstr(argv[command_index], "/deps/")) drained = false;\n  '+completion);
     assert.notEqual(broken,before);writeFileSync(observer,broken);
     const stepResult=join(root,'step-result.json');
     const step = {NTS_GATE_STEP:'tests',NTS_GATE_STEP_ATTEMPT:'trace-control',NTS_GATE_STEP_RESULT:stepResult};
@@ -144,8 +169,8 @@ test("the gate tests helper replays Cargo's environment from incremental nts-dev
     assertFailedReplay(product);
     assert.equal(existsSync(stepResult),false);
     // Break the first pass census before replay. The child explains its early end on stderr.
-    writeFileSync(observer,before.replace('bool complete = drained && !errors && !output_failed;',
-      'bool complete = false;'));
+    const incompleteDrain=before.replace(completion,'drained = false;\n  '+completion);
+    writeFileSync(observer,incompleteDrain);
     const early = runTestsHelper(root, join(root, "incomplete-cargo-trace"));
     assert.throws(() => assertFailedReplay(early), (error: unknown) => {
       assert.ok(error instanceof assert.AssertionError);
@@ -154,8 +179,12 @@ test("the gate tests helper replays Cargo's environment from incremental nts-dev
       assert.match(error.message, /-- stderr --\nNOT MEASURED: Rust test inputs: Error: file input observer: incomplete census/);
       return true;
     });
-    // The first pass executes doctests. The same broken census must preserve
-    // the Cargo owner's failed doctest status.
+    // Force incomplete facts on the first attempt as well as an incomplete
+    // drain. The combined faults must preserve the Cargo owner's failed status.
+    const attemptRow='  fprintf(output,\n          "{\\"kind\\":\\"attempt\\",';
+    const incompleteFacts=incompleteDrain.replace(attemptRow,'  if (attempts == 0) complete = false;\n'+attemptRow);
+    assert.notEqual(incompleteFacts,incompleteDrain);
+    writeFileSync(observer,incompleteFacts);
     appendFileSync(join(root,'src/lib.rs'),'\n/// ```\n/// panic!("doctest-product-control");\n/// ```\npub fn failing_doc_input() {}\n');
     const doctest = runTestsHelper(root, join(root, "failed-doctest-trace"), step);
     const diagnostic = assertHelperOutcome(doctest, "failed doctest", 1, /test result: FAILED\. 1 passed; 1 failed/);

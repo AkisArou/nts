@@ -151,7 +151,7 @@ export function readObservationRow(value:unknown):ObservationRow{
 export type CaptureArtifact={sha256:string;bytes:number};
 export async function readFileObservation(file:string,visit:(row:ObservationRow)=>void|Promise<void>):Promise<{terminal:ObservationEnd;artifact:CaptureArtifact}>{
   let start=false,version:ObservationStart['version']|undefined,end:ObservationEnd|undefined,attempts=0,root:number|undefined,exited:RootExit|undefined;
-  let readerRecipe:string|null|undefined,readerEnded=false;
+  let readerRecipe:string|null|undefined,readerEnded=false,unreadableAttempt=false;
   const consume=async(value:unknown)=>{
     const row=readObservationRow(value);
     if(end)throw Error('file input observer: data follows completion');
@@ -173,7 +173,7 @@ export async function readFileObservation(file:string,visit:(row:ObservationRow)
       if(version!>=4&&row.paths.some(path=>!path.resolution))throw Error('file input observer: missing capture-time resolution fact');
       if(version!>=5&&row.paths.some(path=>path.resolution?.state!=='unavailable'&&typeof path.resolution?.finalComponent!=='boolean'))
         throw Error('file input observer: missing final-component fact');
-      if(!row.factsComplete&&!canceledLifetime(row))throw Error('file input observer: unreadable or truncated attempt facts');
+      if(!row.factsComplete&&!canceledLifetime(row))unreadableAttempt=true;
     }
     if(row.kind==='image-reader-end'){
       if(!readerRecipe||readerEnded)throw Error('file input observer: unbound or repeated image-reader drain');readerEnded=true;
@@ -184,12 +184,17 @@ export async function readFileObservation(file:string,visit:(row:ObservationRow)
         throw Error('file input observer: inconsistent terminal root status');
       end=row;
     }
-    await visit(row);
+    // Later rows can depend on the attempt we cannot hand to the visitor.
+    if(!unreadableAttempt)await visit(row);
   };
   const artifact=await readCompressedRecords(file,consume,header=>OBSERVATION_ROW_BOUNDS.get(Number(object(header).version))!);
-  if(!end||!end.complete||!end.drainComplete||end.errors||end.attempts!==attempts)
-    throw Error('file input observer: incomplete census'+(end?' (attempts '+attempts+'/'+end.attempts+', errors '+end.errors+')':''));
-  return {terminal:end,artifact};
+  // Missing census evidence takes precedence over bad facts, which take
+  // precedence over the producer's aggregate failure status.
+  if(end&&end.drainComplete&&end.attempts===attempts){
+    if(unreadableAttempt)throw Error('file input observer: unreadable or truncated attempt facts');
+    if(end.complete&&!end.errors)return {terminal:end,artifact};
+  }
+  throw Error('file input observer: incomplete census'+(end?' (attempts '+attempts+'/'+end.attempts+', errors '+end.errors+')':''));
 }
 
 /** Shared bounded codec for native records and attributed census indices. */
