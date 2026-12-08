@@ -6532,18 +6532,18 @@ test("a records run the controller recorded synchronously before units, cut shor
 });
 
 /** Real receipt validation around the existing deterministic gate fixture. */
-function receiptGate(repo: Repository) {
-  const gate = fakeGate(repo), original = gate.run.bind(gate), home = join(repo.root, "landing-verdicts");
+function receiptGate(repo: Repository, gate = fakeGate(repo)) {
+  const original = gate.run.bind(gate), home = join(repo.root, "landing-verdicts");
   const files = {
     mkdir: mkdirSync, write: writeFileSync, read: readFileSync,
     record: versionedRecord, timestamp: () => "2026-11-06T12:00:00.000Z",
   };
-  const calls: { commit: string; steps: string[]; label: string; reuse: boolean }[] = [];
+  const calls: { commit: string; steps: string[]; label: string; reuse: boolean; blockers?: readonly string[] }[] = [];
   let observations = 0;
   const record = (commit: string, steps: string[]) => recordLandingFixture(home, commit,
     repo.git.run(["rev-parse", `${commit}^{tree}`]), steps, { files });
   gate.run = (commit, steps, label, lastGreen, options) => {
-    calls.push({ commit, steps: [...steps], label, reuse: options?.reuseLanding === true });
+    calls.push({ commit, steps: [...steps], label, reuse: options?.reuseLanding === true, ...(options?.blockers ? { blockers: options.blockers } : {}) });
     const measure = (execute: readonly string[]) => {
       const result = original(commit, execute, label, lastGreen);
       writeFileSync(join(result.run, "summary.json"), JSON.stringify({
@@ -6554,7 +6554,7 @@ function receiptGate(repo: Repository) {
     };
     if (!options?.reuseLanding) return measure(steps);
     return measureWithLanding({
-      home, commit, requested: steps, contract: fixtureContract(), lastGreen,
+      home, commit, requested: steps, blockers: options.blockers, contract: fixtureContract(), lastGreen,
       tree: repo.git.run(["rev-parse", `${commit}^{tree}`]),
       evidenceRun: join(repo.layout.runs, "evidence-" + ++observations), log: () => {}, measure,
       verdictStore: files,
@@ -6562,6 +6562,47 @@ function receiptGate(repo: Repository) {
   };
   return { gate, record, calls };
 }
+
+test("a named blockers search measures an identity-free landing PASS and proves the next regression", async t => {
+  const repo = repository(t), steps = ["blockers"];
+  const alias = "export-alias-identity", cascade = "cascade-with-no-root";
+  const file = (name: string) => `RED/blockers.${name}`;
+  const gate = fakeGate(repo, { all: steps, wide: [] }), run = gate.run.bind(gate);
+  gate.run = (commit, requested, ...rest) => {
+    const observation = run(commit, requested, ...rest);
+    if (requested.includes("blockers")) {
+      const broken = new Set(repo.git.run(["ls-tree", "-r", "--name-only", commit, "--", "RED/"]).split("\n"));
+      const names = [alias, cascade], red = names.filter(name => broken.has(file(name)));
+      const rows = names.map(name => red.includes(name) ? `  CHANGED     ${name}: refuses differently` : `  reproduces  ${name}`);
+      writeFileSync(join(observation.run, "blockers-fixtures.log"),
+        [...rows, `  2 fixture(s), ${2 - red.length} as expected, ${red.length} needing a person\n`].join("\n"));
+    }
+    return observation;
+  };
+  const f = receiptGate(repo, gate), fx = harness(repo, gate);
+  repo.commit({ "base.txt": "good\n" }, "green");
+  await cycle(fx);
+  repo.commit({ [file(alias)]: "first\n" }, "C breaks export-alias-identity");
+  const parent = repo.commit({ "parent.txt": "P\n" }, "P has a landing PASS without fixture evidence");
+  const culprit = repo.commit({ [file(cascade)]: "broken\n" }, "E breaks cascade-with-no-root");
+  const fixed = repo.commit({ [file(alias)]: null }, "B fixes only export-alias-identity");
+  const boundary = gate.run(fixed, steps, "core-probe").run;
+  const state = readState(repo.layout.state);
+  state.core.green_boundaries = [{ commit: fixed, run: boundary, coverage: { blockers: [alias] } }];
+  writeState(repo.layout.state, state);
+  repo.commit({ [file(alias)]: "again\n" }, "D regresses export-alias-identity");
+  assert.equal(f.record(parent, steps).steps[0]!.blockerFixtures, undefined);
+
+  assert.equal(await cycle(fx), "core");
+  assert.deepEqual(f.calls.filter(call => call.label === "core-probe" && call.commit === parent && call.reuse)
+    .map(call => call.blockers), [[cascade]]);
+  const finished = readState(repo.layout.state);
+  assert.deepEqual(finished.culprits.map(row => [row.commit, row.failures]), [[culprit, { blockers: [cascade] }]],
+    finished.core.last_run?.search?.result ?? "no search result");
+  assert.equal(gate.measured.filter(call => call.label === "core-probe" && call.commit === parent).length, 2,
+    "P executes for bisection and again for the fresh parent proof");
+  assert.equal(fx.submitted.length, 1);
+});
 
 test("the controller reuses exact landing passes in core and still executes the whole wide part", async t => {
   const repo = repository(t), first = repo.commit({ "a.txt": "first\n" }, "first");

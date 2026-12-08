@@ -32,6 +32,7 @@ import { FULL_GATE_RECORD, fullGateRetirements, parseFullGateRecord, restoreFull
 import { checkedInventoryOutput, INVENTORY_POLICY, INVENTORY_POLICY_STEPS, type InventoryPolicy } from "../gate/landing-inventory-output.ts";
 import { ACCEPTED_BASE } from "../gate/accepted-revision-data.ts";
 import { inventoryPolicyPath } from "../landing/inventories.ts";
+import type { VerdictStore } from "../landing/verdict.ts";
 import { measureWithLanding } from "./landing-verdict.ts";
 import {withCargoConfigurationSync} from '../gate/cargo.ts';
 import { PRIORITIES, RANK_SLICES, rankOfSlice, type Priority } from "../gate/ranks.ts";
@@ -43,13 +44,13 @@ import { newJob, readOutcome, writeOutcome, type Job, type Outcome, type Units, 
 import { Git } from "./git.ts";
 import { layout as defaultLayout } from "./layout.ts";
 import { NATIVE_COUNTS } from "./counts.ts";
-import { blockerFailures, probeInstruments, type Probe } from "./culprit.ts";
+import { BLOCKERS_RAW_LOG, blockerFailures } from "../conformance/blocker-evidence.ts";
+import { probeInstruments, type Probe } from "./culprit.ts";
 
 const COUNT_PROBE_ENTRY = relative(fileURLToPath(new URL("../..", import.meta.url)),
   fileURLToPath(new URL("../bench/native-counts.ts", import.meta.url)));
 export const MIXED_PROBE_CANDIDATE = "candidate";
 const MIXED_PROBE_COMBINED = "combined";
-const BLOCKERS_RAW_LOG = "blockers-fixtures.log";
 
 /**
  * The ledger a measured candidate's own code reserves in, an owned value
@@ -475,6 +476,7 @@ export type Gate = {
 /**
  * `tooling`: the test files the `tooling` step runs, passed as the code-owned
  * NTS_TOOLING_FILES; a candidate whose collector takes no list runs every file.
+ * `blockers`: fixture names a landing PASS must cover to answer this probe.
  * `countBase`: the snapshot the `native-counts` step compares with, or `seed`
  * for an explicit seeding, passed as the code-owned NTS_COUNT_BASE.
  * `countController`: the pinned controller revision for a culprit count probe.
@@ -482,7 +484,7 @@ export type Gate = {
  * `countApprovals`: the pinned approval policy fingerprint for probe reuse.
  * The controller declares the protocol for this step even if the base is missing.
  */
-export type RunOptions = { reuseLanding?: boolean; rank?: Priority; tooling?: readonly string[]; countBase?: string;
+export type RunOptions = { reuseLanding?: boolean; rank?: Priority; tooling?: readonly string[]; blockers?: readonly string[]; countBase?: string;
   countController?: string; countSnapshot?: string; countApprovals?: string; censusReverts?: readonly string[] };
 type CountMode = { kind: "seed" } | { kind: "probe"; snapshot: string };
 
@@ -702,6 +704,7 @@ export function cachedCensusRevert(home: string, culprit: string, observe: () =>
 /** The production gate: pinned.sh from the controller's tree, measuring in the full check's. */
 export function pinnedGate(layout: Layout, controller: string, log: (line: string) => void, options:{
   nodeInstallations?:string;env?:NodeJS.ProcessEnv;owned?:Readonly<Record<string,string>>;landingHome?:string;
+  verdictStore?: Pick<VerdictStore, "read">;
   host?:HostObservations;pin?:typeof nodePin;
 }={}): Gate {
   const pinned = join(controller, "tooling/gate/pinned.sh");
@@ -970,7 +973,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
         }
         return measureWithLanding({
           home: options.landingHome ?? LANDING_HOME, commit, tree, contract,
-          requested, evidenceRun, lastGreen, log, measure: measureAt,
+          requested, blockers: reuse.blockers, evidenceRun, lastGreen, log, measure: measureAt, verdictStore: options.verdictStore,
         });
       };
       if (!countRun) return measureCandidate(plan.candidate);

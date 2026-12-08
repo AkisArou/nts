@@ -4,7 +4,8 @@ import {STEP_CPU_MEASURE,GNU_CPU_MEASURE,validGnuTime} from '../gate/step-time.t
 // Durable step evidence from the service's actual checked tip. Queue answers
 // and log retention can change independently of this portable receipt.
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { BLOCKERS_RAW_LOG, blockerFixtureEvidence } from "../conformance/blocker-evidence.ts";
 import { validContract, type VerdictContract } from "../gate/verdict-contract.ts";
 import { unrunPlatforms, type UnrunPlatform } from "../gate/verdict-policy.ts";
 import { isListedLine } from "../records/pending.ts";
@@ -17,6 +18,7 @@ export type CheckedStep = {
   coverage: "full" | "selected";
   notices: string[];
   platforms: UnrunPlatform[];
+  blockerFixtures?: ReturnType<typeof blockerFixtureEvidence>;
 };
 export type LandingVerdict = {
   version: 1;
@@ -74,7 +76,13 @@ export function writeLandingVerdict(home: string, input: {
   const steps: CheckedStep[] = ran.steps.filter(outcome => !input.toolingInventoryChanged || outcome.name !== "tooling-types").map(outcome => {
     const selection = selected.selection.landing.find(step => step.step === outcome.name);
     if (!selection) throw Error("landing verdict has an unselected step: " + outcome.name);
-    const log = store.read(outcome.log ?? join(ran.run, outcome.name + ".log"), "utf8");
+    const logPath = outcome.log ?? join(ran.run, outcome.name + ".log");
+    const log = store.read(logPath, "utf8");
+    let blockerFixtures: CheckedStep["blockerFixtures"];
+    if (outcome.name === "blockers" && outcome.verdict === "PASS") {
+      try { blockerFixtures = blockerFixtureEvidence(store.read(join(dirname(logPath), BLOCKERS_RAW_LOG), "utf8")); }
+      catch { /* Older runners need not have written fixture evidence. */ }
+    }
     const narrowed = selection.form === "sample" ||
       outcome.name === "interop" && !!selected.interop ||
       outcome.name === "doctests" && !!selected.doctests ||
@@ -83,6 +91,7 @@ export function writeLandingVerdict(home: string, input: {
       outcome:{...outcome,...(outcome.cpu!==undefined?{cpu_measure:outcome.cpu_measure??GNU_CPU_MEASURE}:{})}, coverage: narrowed ? "selected" : "full",
       notices: [...new Set(log.split("\n").filter(isListedLine).map(line => line.trim()))],
       platforms: unrunPlatforms(outcome.name, log),
+      ...(blockerFixtures ? { blockerFixtures } : {}),
     };
   });
   const receipt: LandingVerdict = {

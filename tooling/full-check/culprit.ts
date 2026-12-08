@@ -132,7 +132,7 @@ export type Probe = {
 };
 
 type StepProbeRequest = [base: string, reverts: string[], steps: string[], fresh: boolean];
-type ProbeRequest = [...StepProbeRequest, tooling?: readonly string[]];
+type ProbeRequest = [...StepProbeRequest, tooling?: readonly string[], blockers?: readonly string[]];
 export type Measure = (...args: ProbeRequest) => Probe;
 type ProbeFlow<T> = Generator<ProbeRequest, T, Probe>;
 
@@ -306,22 +306,7 @@ export function aimedAt(p: Probe, targets: Record<string, string[]> | undefined)
   return { ...p, verdict: "green", failed: [] };
 }
 
-/** The gate's failing fixture rows and the fixtures it could not judge. */
-export function blockerFailures(log: string): { failed: string[]; unmeasured: string[] } | undefined {
-  const total = /^  \d+ fixture\(s\), \d+ as expected, (\d+) needing a person/m.exec(log);
-  const unexpected = new Map<string, string>();
-  for (const [, kind, name] of log.matchAll(/^  (CHANGED|REGRESSED|FIXED|NO OUTPUT|NOT ITS OWN|NOTHING EMITTED|DID NOT LINK|DID NOT LOAD|PROBE FAILED|CONTROL FAILED) +([^\s/:]+):/gm)) {
-    if (unexpected.has(name!)) return undefined;
-    unexpected.set(name!, kind!);
-  }
-  if (!total || unexpected.size !== Number(total[1])) return undefined;
-  const failed: string[] = [], unmeasured: string[] = [];
-  for (const [name, kind] of unexpected) {
-    if (kind === "CHANGED" || kind === "REGRESSED") failed.push(name);
-    else if (kind !== "FIXED") unmeasured.push(name);
-  }
-  return { failed: failed.sort(), unmeasured: unmeasured.sort() };
-}
+export { blockerFailures } from "../conformance/blocker-evidence.ts";
 
 /** A new failure outside the targets must still reach the newest-main identity check. */
 function aimedAtMain(p: Probe, failures: Probe["failures"], targets: SearchInput["targets"]): Probe {
@@ -478,7 +463,9 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
         unmeasuredSubjects: Object.fromEntries(steps.flatMap((step, index) => known[index]?.unmeasured ? [[step, known[index]!.unmeasured!]] : [])),
       }, targets);
     }
-    const observed = yield tooling ? [base, reverts, steps, fresh, tooling] : [base, reverts, steps, fresh];
+    const blockers = !fresh && steps.includes("blockers") ? targets?.blockers : undefined;
+    const observed = yield blockers ? [base, reverts, steps, fresh, tooling, blockers]
+      : tooling ? [base, reverts, steps, fresh, tooling] : [base, reverts, steps, fresh];
     const p = aimedAt(observed, targets);
     // A line that could not be built ran nothing, and observes nothing.
     if (p.verdict !== "blocked") { probes.push(p); remember(observed, fresh, tooling); }

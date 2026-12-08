@@ -836,13 +836,13 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   };
   const result = await searchAsync({ good, candidates, steps: aimed.steps, failures, pending, reverted, ...(Object.keys(aimed.targets).length ? { targets: aimed.targets } : {}),
     ...(moved.length ? { toolingNames: moved } : {}), start, ...(greenBoundaries ? { greenBoundaries } : {}) },
-    async (base, reverts, steps, fresh, toolingScope) => {
+    async (base, reverts, steps, fresh, toolingScope, blockers) => {
       if (replay) {
         const first = replay;
         replay = undefined;
         return first.consume();
       }
-      return probes.measure(base, reverts, steps, fresh, toolingAt, toolingScope);
+      return probes.measure(base, reverts, steps, fresh, toolingAt, toolingScope, blockers);
     }, {
     commit: () => {
       const main = fx.git.commit("refs/heads/main");
@@ -1570,8 +1570,10 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
       identity: { instrument: instrument.inputs, snapshot, ...(approvals !== undefined ? { approvals } : {}) } } };
   }
 
-  const requestKey = (base: string, reverts: string[], steps: string[], fresh: boolean, count?: ProbeOwner["count"], toolingScope?: readonly string[]) =>
-    JSON.stringify([base, reverts, steps, fresh, count?.key ?? null, ...(toolingScope ? [[...toolingScope].sort()] : [])]);
+  const requestKey = (base: string, reverts: string[], steps: string[], fresh: boolean, count?: ProbeOwner["count"],
+    toolingScope?: readonly string[], blockers?: readonly string[]) =>
+    JSON.stringify([base, reverts, steps, fresh, count?.key ?? null, ...(toolingScope ? [[...toolingScope].sort()] : []),
+      ...(blockers?.length ? [{ blockers: [...blockers].sort() }] : [])]);
   function savedProbe(slot: string, decision = false): Probe | undefined {
     const saved = state.searching?.probes[slot];
     if (saved?.verdict !== "red" && saved?.verdict !== "green") return decision ? saved : undefined;
@@ -1604,7 +1606,7 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
   }
 
   const measure = async (base: string, reverts: string[], steps: string[], fresh: boolean,
-    toolingAt?: (base: string) => readonly ToolingChain[], toolingScope?: readonly string[]): Promise<Probe> => {
+    toolingAt?: (base: string) => readonly ToolingChain[], toolingScope?: readonly string[], blockers?: readonly string[]): Promise<Probe> => {
     if(part==="wide")beforeWideMeasurement(fx,state);
     const result = (verdict: Probe["verdict"], run: string, failed: string[] = [], reason?: string): Probe =>
       ({ base, reverts, steps, verdict, failed, run, ...(reason ? { reason } : {}) });
@@ -1619,7 +1621,7 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
     const { count, options: countProbe } = request;
     // A fresh proof is reusable only at the same call in this interrupted
     // search. A later fresh measurement on the same line still runs again.
-    const key = requestKey(base, reverts, steps, fresh, count, toolingScope);
+    const key = requestKey(base, reverts, steps, fresh, count, toolingScope, blockers);
     const occurrence = (occurrences.get(key) ?? 0) + 1;
     occurrences.set(key, occurrence);
     const slot = `${key}:${occurrence}`;
@@ -1669,7 +1671,7 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
       yieldAtProbeBoundary(fx, state);
     }
     const options = { reuseLanding: part === "core" && !fresh, rank: CULPRIT_SEARCH_RANK,
-      ...(files?.length ? { tooling: files } : {}), ...countProbe,
+      ...(files?.length ? { tooling: files } : {}), ...(blockers?.length ? { blockers } : {}), ...countProbe,
       ...(reverts.length && present.includes("gate-inputs") ? { censusReverts: reverts } : {}) };
     const m = await measureGate(fx, state, owner, fx.now().toISOString(), { commit, steps: present, label: `${part}-probe`,
       lastGreen: state[part].last_green, options }, { probePart: part });

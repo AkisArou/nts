@@ -20,6 +20,11 @@ import { admitLive,enterLine, readLine } from "../gate/live-admission.ts";
 import { keyPeak, recordJobPeak } from "../gate/job-admission.ts";
 import { historyFile } from "../gate/step-scheduling.ts";
 import { standalonePolicy } from "../gate/canonical-environment.ts";
+import { gitArguments } from "../gate/git-arguments/main.ts";
+import { fixtureContract } from "../gate/verdict-contract-fixture.ts";
+import { recordLandingFixture } from "../landing/verdict-fixture.ts";
+import { verdictPath } from "../landing/verdict.ts";
+import { Git } from "./git.ts";
 import {EventEmitter} from "node:events";
 import {PassThrough} from "node:stream";
 import { fullCheckStatus, liveMeasurement, statusText } from "./service.ts";
@@ -33,7 +38,7 @@ import {type TemporaryDiskWait} from "../gate/disk-capacity.ts";
 import {GateResource} from '../gate/gate-resource.ts';
 import {ownMemory} from '../gate/test-memory.ts';
 import {repository as observedRepository} from "./repository-observations-fixture.ts";
-import {observeFilesystem} from "./filesystem-observations-fixture.ts";
+import {observeFilesystem, type ObservedCommand} from "./filesystem-observations-fixture.ts";
 import {candidateCommand,type CandidateCommand} from '../landing/candidate-environment.ts';
 import { writeOutcome } from "./background.ts";
 import { stubUnits } from "./repository-fixture.ts";
@@ -394,6 +399,7 @@ test("a run that spins after its last step is held at its lifecycle bound, with 
 });
 
 type ObservedCandidate = {
+  landingContract?: boolean;
   ranks?:string[];
   slice?:string;
   run?:(request:CandidateCommand, launcher:NodeJS.ProcessEnv, supervisor:readonly string[])=>number|SpawnSyncReturns<string>;
@@ -405,6 +411,7 @@ function spawnResult(status:number|null,stdout="",signal:NodeJS.Signals|null=nul
 
 function observedGate(t:TestContext,parentSlice?:string, configuration:{bench?:boolean;skipTarget?:boolean;ownHistory?:boolean}={}){
   const repo=observedRepository(t), installed=join(repo.root,"installed"),lines:string[]=[];
+  const landingHome=join(repo.root,"landing-receipts");
   const paths=configuration.bench?{...repo.layout,tree:repo.layout.bench,target:repo.layout.benchTarget}:repo.layout;
   const controller=configuration.bench?paths.controllerRun:repo.dir;
   mkdirSync(controller,{recursive:true});
@@ -429,6 +436,10 @@ function observedGate(t:TestContext,parentSlice?:string, configuration:{bench?:b
         variant?.slice??childSlice(parent,"run"+"a".repeat(32)));
       return spawnResult(0);
     }
+    if(request.command[1]===join(paths.tree,"tooling/gate/verdict-contract.ts")){
+      writeFileSync(request.command.at(-1)!,JSON.stringify(fixtureContract()));
+      return spawnResult(0);
+    }
     launches.push({kind:"run",commit:at,node,request,supervisor:args,env:options.env});
     assert.equal(request.command.at(-1),at);
     const outcome=variants.get(at)?.run?.(request,options.env!,args)??0;
@@ -445,7 +456,16 @@ function observedGate(t:TestContext,parentSlice?:string, configuration:{bench?:b
   };
   repo.absent.add("/.cargo/config");
   repo.absent.add("/.cargo/config.toml");
-  repo.commands.set("rustup",(_exe,args)=>{assert.deepEqual(args,["override","list"]);return spawnResult(0,"no overrides\n");});
+  const queries: Record<string, ObservedCommand> = {
+    rustup(_exe,args){assert.deepEqual(args,["override","list"]);return spawnResult(0,"no overrides\n");},
+    git(_exe,args,options){
+      assert.equal(options.cwd,paths.tree);
+      const request=["rev-parse","--verify","--end-of-options",`${at}^{tree}`];
+      assert.deepEqual(args,gitArguments(request));
+      return spawnResult(0,repo.git.run(request));
+    },
+  };
+  for(const [command,observe] of Object.entries(queries))repo.commands.set(command,observe);
   repo.commands.set("sh",(_exe,args,options)=>{
     at=args[1]!;
     assert.equal(args[0],join(controller,"tooling/gate/pinned.sh"));
@@ -457,15 +477,16 @@ function observedGate(t:TestContext,parentSlice?:string, configuration:{bench?:b
       mkdirSync(dirname(join(paths.tree,module)),{recursive:true});
       writeFileSync(join(paths.tree,module),"provided");
     }
+    if(variants.get(at)?.landingContract)writeFileSync(join(paths.tree,"tooling/gate/verdict-contract.ts"),"provided");
     return spawnResult(0);
   });
   const host=suppliedHost({machineWidth:()=>24,now:()=>0,wallNow:()=>1_790_000_000_000});
-  const gate=pinnedGate(paths,controller,line=>lines.push(line),{host,owned,nodeInstallations:installed,
+  const gate=pinnedGate(paths,controller,line=>lines.push(line),{host,owned,landingHome,verdictStore:{read:readFileSync},nodeInstallations:installed,
     pin:(_root,commit)=>variants.get(commit!)!.node,
     env:{HOME:repo.root,CARGO_HOME:join(repo.root,"cargo"),RUSTUP_HOME:join(repo.root,"rustup"),NTS_TOOLING_SLICE:parentSlice},
   });
   return {
-    gate,lines,paths,launches,controller,owned,
+    gate,lines,paths,launches,controller,owned,landingHome,
     add(version:string,options:ObservedCandidate&{available?:boolean}={}){
       const commit=repo.commit({".tool-versions":"nodejs "+version+"\n"},"candidate "+variants.size);
       variants.set(commit,{node:version,...options});
@@ -725,6 +746,52 @@ test("a mixed probe uses the controller gate for counts and the candidate gate f
   }
   for (const call of launches) assert.ok(existsSync(join(call.request!.run, "summary.json")));
 });
+
+for (const mode of ["missing", "complete", "partial", "unmeasured", "malformed", "full-step"] as const) {
+  test(`landing blockers reuse respects fixture coverage (${mode})`, t => {
+    const f = observedGate(t), kept = "cascade-with-no-root", other = "export-alias-identity";
+    const sidecar = "blockers-fixtures.log";
+    const keptRow = `  guard ok    ${kept}\n`, otherRow = `  FIXED       ${other}: no longer refuses\n`;
+    const complete = keptRow + otherRow + "  2 fixture(s), 1 as expected, 1 needing a person\n";
+    const { commit } = f.add("99.1.0", { landingContract: true, run: request => {
+      assert.equal(request.owned.NTS_GATE_STEPS, "blockers");
+      writeFileSync(join(request.run, sidecar), complete);
+      return 0;
+    } });
+    const tree = new Git(f.controller).run(["rev-parse", `${commit}^{tree}`]);
+    const source = join(f.landingHome, "landing", commit);
+    if (mode === "complete" || mode === "partial" || mode === "unmeasured") {
+      mkdirSync(source, { recursive: true });
+      const evidence = mode === "partial" ? keptRow + `  reproduces  ${other}-extra\n  2 fixture(s), 2 as expected, 0 needing a person\n`
+        : mode === "unmeasured" ? complete.replace("FIXED", "DID NOT LINK") : complete;
+      writeFileSync(join(source, sidecar), evidence);
+    }
+    const receipt = recordLandingFixture(f.landingHome, commit, tree, ["blockers", "tests"]);
+    if (mode === "complete") {
+      assert.deepEqual(receipt.steps[0]!.blockerFixtures, [[kept, "guard ok"], [other, "FIXED"]]);
+    }
+    if (mode === "malformed") {
+      receipt.steps[0]!.blockerFixtures = [[kept, "guard ok"], [other, "FIXED"], [other, "FIXED"]];
+      writeFileSync(verdictPath(f.landingHome, commit), JSON.stringify(receipt));
+    }
+    rmSync(source, { recursive: true });
+
+    const names = [kept, other], steps = ["blockers", "tests"];
+    const result = f.gate.run(commit, steps, "core-probe", undefined,
+      { reuseLanding: true, ...(mode === "full-step" ? {} : { blockers: names }) });
+    assert.deepEqual(result.steps, { blockers: "PASS", tests: "PASS" }, [...Object.values(result.reasons), ...f.lines].join("\n"));
+    const reuseBlockers = mode === "complete" || mode === "full-step";
+    assert.deepEqual(result.reused, reuseBlockers ? steps : ["tests"]);
+    assert.equal(f.launches.filter(call => call.kind === "run").length, reuseBlockers ? 0 : 1);
+    if (mode === "full-step") {
+      assert.equal(existsSync(join(result.run, sidecar)), false);
+    } else {
+      const observed = withBlockerSubjects({ base: commit, reverts: [], steps, run: result.run, verdict: "green", failed: [] });
+      assert.deepEqual(observed.failures?.blockers, []);
+      assert.equal(aimedAt(observed, { blockers: names }).verdict, "green");
+    }
+  });
+}
 
 test("a mixed blocker and native-count probe retains the candidate fixture evidence", t => {
   const f = observedGate(t), sidecar = "blockers-fixtures.log";

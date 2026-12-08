@@ -4,6 +4,7 @@ import type {StepDiagnostics} from '../gate/step-result.ts';
 // The caller supplies the candidate's current contract under its tree lock.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { BLOCKERS_RAW_LOG, blockerFixtureLog, coversBlockerFixtures } from "../conformance/blocker-evidence.ts";
 import { readLandingVerdict, type VerdictStore } from "../landing/verdict.ts";
 import type { VerdictContract } from "../gate/verdict-contract.ts";
 import type { RunRecord } from "./state.ts";
@@ -38,7 +39,7 @@ function preparationCpu(run: string): number | null {
 
 export function measureWithLanding(options: {
   home: string; commit: string; tree: string; contract: VerdictContract; requested: readonly string[];
-  evidenceRun: string; lastGreen?: RunRecord; log: (line: string) => void;
+  evidenceRun: string; blockers?: readonly string[]; lastGreen?: RunRecord; log: (line: string) => void;
   measure: (steps: readonly string[], lastGreen?: RunRecord) => Measurement;
   verdictStore?: Pick<VerdictStore, "read">;
 }): Measurement {
@@ -47,12 +48,14 @@ export function measureWithLanding(options: {
     options.log("core landing reuse: " + plan.reason);
     return options.measure(options.requested, options.lastGreen);
   }
+  const blockers = plan.reused.find(step => step.outcome.name === "blockers" && step.outcome.verdict === "PASS")?.blockerFixtures;
+  const namedBlockers = options.blockers?.length ? options.blockers : undefined;
+  const blockerEvidence = namedBlockers && coversBlockerFixtures(blockers, namedBlockers) ? blockers : undefined;
   // Outcome receipts transfer evidence. The core's build obligation also
   // supplies current release artifacts for its consumers and the records pin.
-  if (options.requested.includes("build")) {
-    plan.reused = plan.reused.filter(step => step.outcome.name !== "build");
-    plan.execute = options.requested.filter(name => !plan.reused.some(step => step.outcome.name === name));
-  }
+  plan.reused = plan.reused.filter(({ outcome }) => outcome.name !== "build" &&
+    (outcome.name !== "blockers" || !namedBlockers || blockerEvidence));
+  plan.execute = options.requested.filter(name => !plan.reused.some(step => step.outcome.name === name));
   options.log(`core landing reuse: ${plan.reused.length} checked step(s) from ${plan.receipt.landing}; executing ${plan.execute.join(" ") || "none"}`);
   if (!plan.reused.length) return options.measure(options.requested, options.lastGreen);
   const fresh = plan.execute.length ? options.measure(plan.execute, options.lastGreen) : undefined;
@@ -67,6 +70,7 @@ export function measureWithLanding(options: {
   }
   const run = fresh?.run ?? options.evidenceRun;
   mkdirSync(run, { recursive: true });
+  if (blockerEvidence) writeFileSync(join(run, BLOCKERS_RAW_LOG), blockerFixtureLog(blockerEvidence));
   const summary: Summary = fresh ? summaryOf(run) : { wall_s: 0 };
   const reasons: Measurement["reasons"] = { ...fresh?.reasons };
   const rows = new Map((summary.steps ?? []).map(step => [step.name, step]));
