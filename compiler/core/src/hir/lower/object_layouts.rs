@@ -1307,7 +1307,9 @@ mod recursive_layout_tests {
     };
 
     fn collection(snapshot: &mut SemanticSnapshot, ty: TypeId, name: &str, args: Vec<TypeId>) {
-        snapshot.types[ty.0 as usize].symbol = Some(SymbolId(0));
+        snapshot.types[ty.0 as usize].symbol = Some(SymbolId(
+            u32::try_from(snapshot.symbols.len()).expect("the test uses at most two symbols"),
+        ));
         snapshot.symbols.push(SymbolRecord {
             name: name.into(),
             flags: SymbolFlags::INTERFACE,
@@ -1322,6 +1324,66 @@ mod recursive_layout_tests {
             value_provenance: None,
         });
         snapshot.type_arguments.insert(ty, args);
+    }
+
+    #[test]
+    fn recursive_collection_diagnostics_spell_the_back_edge() {
+        let set = TypeId(0);
+        let map = TypeId(1);
+        let union = TypeId(2);
+        let number = TypeId(3);
+        let structured = TypeRecord {
+            kind: TypeKind::Structured,
+            symbol: None,
+        };
+        let union_of = |members| TypeRecord {
+            kind: TypeKind::Union(members),
+            symbol: None,
+        };
+        let mut snapshot = SemanticSnapshot::default();
+        snapshot.types.extend([
+            structured.clone(),
+            structured,
+            union_of(vec![number, set]),
+            NUMBER,
+        ]);
+        collection(&mut snapshot, set, "Set", vec![union]);
+        collection(&mut snapshot, map, "Map", vec![number, union]);
+        assert_eq!(
+            describe(&snapshot, set),
+            "`Set<a union of number | recursive `Set`>`"
+        );
+        snapshot.types[union.0 as usize] = union_of(vec![number, map]);
+        assert_eq!(
+            describe(&snapshot, map),
+            "`Map<number, a union of number | recursive `Map`>`"
+        );
+        snapshot.type_arguments.insert(set, vec![map]);
+        snapshot.type_arguments.insert(map, vec![number, set]);
+        assert_eq!(
+            describe(&snapshot, set),
+            "`Set<`Map<number, recursive `Set`>`>`"
+        );
+        snapshot.type_arguments.insert(set, vec![number]);
+        assert_eq!(describe(&snapshot, map), "`Map<number, `Set<number>`>`");
+    }
+
+    #[test]
+    fn recursive_anonymous_union_has_a_stable_spelling() {
+        let union = TypeId(0);
+        let number = TypeId(1);
+        let mut snapshot = SemanticSnapshot::default();
+        snapshot.types.extend([
+            TypeRecord {
+                kind: TypeKind::Union(vec![number, union]),
+                symbol: None,
+            },
+            NUMBER,
+        ]);
+        assert_eq!(
+            describe(&snapshot, union),
+            "a union of a recursive type | number"
+        );
     }
 
     fn layout(builder: &mut FuncBuilder, ty: TypeId) -> Layout {

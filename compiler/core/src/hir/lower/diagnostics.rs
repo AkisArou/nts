@@ -1,5 +1,7 @@
 //! Describe semantic types and attribute lowering refusals.
 
+use crate::hir::native::TypePath;
+
 use super::{
     Copy, Diagnostic, FuncBuilder, HirType, LiteralValue, Lowered, LoweringSnapshot, ManagedType,
     Nameless, NodeId, OpKind, Origin, SemanticSnapshot, Shared, SymbolFlags, SymbolId, Terminator,
@@ -587,6 +589,10 @@ pub(super) fn drop_refusals_the_program_contradicts(lowered: &mut Lowered) {
 
 /// A union member's name, short enough to put several on one line.
 pub(super) fn short(snapshot: &SemanticSnapshot, ty: TypeId) -> String {
+    short_within(snapshot, ty, &mut TypePath::default())
+}
+
+fn short_within(snapshot: &SemanticSnapshot, ty: TypeId, path: &mut TypePath) -> String {
     let Some(record) = snapshot.types.get(ty.0 as usize) else {
         return "?".to_owned();
     };
@@ -608,8 +614,8 @@ pub(super) fn short(snapshot: &SemanticSnapshot, ty: TypeId) -> String {
             clippy::match_same_arms,
             reason = "keep audited semantic type variants explicit"
         )]
-        TypeKind::NonPrimitive | TypeKind::UniqueSymbol => describe(snapshot, ty),
-        _ => describe(snapshot, ty),
+        TypeKind::NonPrimitive | TypeKind::UniqueSymbol => describe_within(snapshot, ty, path),
+        _ => describe_within(snapshot, ty, path),
     }
 }
 
@@ -687,6 +693,24 @@ fn named_or(snapshot: &SemanticSnapshot, record: &TypeRecord, fallback: &str) ->
 
 #[must_use]
 pub fn describe(snapshot: &SemanticSnapshot, ty: TypeId) -> String {
+    describe_within(snapshot, ty, &mut TypePath::default())
+}
+
+fn describe_within(snapshot: &SemanticSnapshot, ty: TypeId, path: &mut TypePath) -> String {
+    // A collection argument can reach the same collection through a union.
+    // Both spellings share the path, so only a back edge closes the expansion.
+    path.within(ty, |path| Some(describe_type(snapshot, ty, path)))
+        .unwrap_or_else(|| {
+            named(snapshot, ty)
+                .filter(|_| !is_anonymous_shape(snapshot, ty))
+                .map_or_else(
+                    || "a recursive type".to_owned(),
+                    |name| format!("recursive `{name}`"),
+                )
+        })
+}
+
+fn describe_type(snapshot: &SemanticSnapshot, ty: TypeId, path: &mut TypePath) -> String {
     if let Some(name) = crate::hir::native::pointer(snapshot, ty) {
         return format!("an opaque C pointer to {name}");
     }
@@ -721,7 +745,7 @@ pub fn describe(snapshot: &SemanticSnapshot, ty: TypeId) -> String {
         TypeKind::Union(members) => {
             let mut named: Vec<String> = members
                 .iter()
-                .map(|member| short(snapshot, *member))
+                .map(|member| short_within(snapshot, *member, path))
                 .collect();
             named.sort();
             named.dedup();
@@ -761,7 +785,7 @@ pub fn describe(snapshot: &SemanticSnapshot, ty: TypeId) -> String {
                 Some(arguments) if !arguments.is_empty() => {
                     let spelled: Vec<String> = arguments
                         .iter()
-                        .map(|argument| short(snapshot, *argument))
+                        .map(|argument| short_within(snapshot, *argument, path))
                         .collect();
                     format!("`{name}<{}>`", spelled.join(", "))
                 }
@@ -786,7 +810,7 @@ pub fn describe(snapshot: &SemanticSnapshot, ty: TypeId) -> String {
                 // type" is the one part of it the reader already knew. Nine
                 // array literals in `runtime/web-platform` said nothing but
                 // this.
-                format!("an array of {}", describe(snapshot, *element))
+                format!("an array of {}", describe_within(snapshot, *element, path))
             }
         }
         // A placeholder the decomposition did not open. The flags say which
