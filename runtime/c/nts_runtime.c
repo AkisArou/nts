@@ -7476,15 +7476,35 @@ nts_write_digit_pair(void *out, uint32_t at, uint32_t pair, bool wide) {
 }
 
 __attribute__((always_inline)) static inline void
+nts_write_trailing_digit_pair(void *out, uint32_t *at, uint32_t *n, bool wide) {
+  *at -= 2u;
+  const uint32_t quotient = *n / 100u;
+  nts_write_digit_pair(out, *at, (*n - quotient * 100u) * 2u, wide);
+  *n = quotient;
+}
+
+__attribute__((always_inline)) static inline void
 nts_write_u32_digits_at_width(void *out, uint32_t n, uint32_t length,
                               bool wide) {
-  // The formatter has already counted the digits. Use that count for both
-  // addressing and iteration so a bounded count bounds the writing work.
+  /* A uint32 has at most four trailing pairs before its leading digit or
+   * pair. The exact length selects the first write, including none for short
+   * numbers. */
   uint32_t at = length;
-  while (at > 2u) {
-    at -= 2u;
-    nts_write_digit_pair(out, at, (n % 100u) * 2u, wide);
-    n /= 100u;
+  switch ((length - 1u) / 2u) {
+  case 4:
+    nts_write_trailing_digit_pair(out, &at, &n, wide);
+    __attribute__((fallthrough));
+  case 3:
+    nts_write_trailing_digit_pair(out, &at, &n, wide);
+    __attribute__((fallthrough));
+  case 2:
+    nts_write_trailing_digit_pair(out, &at, &n, wide);
+    __attribute__((fallthrough));
+  case 1:
+    nts_write_trailing_digit_pair(out, &at, &n, wide);
+    __attribute__((fallthrough));
+  case 0:
+    break;
   }
   if (at == 2u) {
     nts_write_digit_pair(out, 0, n * 2u, wide);
