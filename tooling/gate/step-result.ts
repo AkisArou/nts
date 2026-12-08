@@ -101,6 +101,14 @@ type StepInstrument=Pick<InstrumentResult,'kind'|'reason'|'completedFailures'>|{
 type StepCompletion={verdict:"PASS"|"SKIPPED"|"FAIL"|"NOT RUN"|"INSTRUMENT";reason:string;
   instrument?:StepInstrument|OutputDiskFull|{kind:"tooling-setup";verdict:"INSTRUMENT"}};
 
+// Prefixed lines explain an outcome in the log without supplying verdict evidence.
+export const DIAGNOSTIC_ONLY_PREFIX = "[nts-diagnostic] ";
+export function stepVerdictText(text:string):string {
+  return text.includes(DIAGNOSTIC_ONLY_PREFIX)
+    ? text.split("\n").filter(line=>!line.startsWith(DIAGNOSTIC_ONLY_PREFIX)).join("\n")
+    : text;
+}
+
 /** Classify an ordinary step exit and its own instrument after scope checks. */
 export function completedStep(code:number|null,signal:NodeJS.Signals|null,text:string,instrument?:StepInstrument):StepCompletion{
   const status=signal?`killed by ${signal}`:`exit ${code}`;
@@ -111,11 +119,12 @@ export function completedStep(code:number|null,signal:NodeJS.Signals|null,text:s
   if(signal||code!==null&&code>=128)return {verdict:"INSTRUMENT",reason:`${status}; top-level termination is not a completed verdict`,
     instrument:{kind:"tooling-setup",verdict:"INSTRUMENT"}};
   if(code===0)return {verdict:"PASS",reason:""};
-  if(code===77)return {verdict:"SKIPPED",reason:text.split("\n").map(line=>line.trim()).filter(Boolean).at(-1)||"exited 77 without a reason"};
-  const heap=nodeHeapOomReason(text);
+  const evidence=stepVerdictText(text);
+  if(code===77)return {verdict:"SKIPPED",reason:evidence.split("\n").map(line=>line.trim()).filter(Boolean).at(-1)||"exited 77 without a reason"};
+  const heap=nodeHeapOomReason(evidence);
   const failed={verdict:"FAIL" as const,reason:heap?`${heap}; ${status}`:status};
   // ENOSPC is infrastructure only on evidence: its own output's tail.
-  const full=diskFullFromOutput(text,failed);
+  const full=diskFullFromOutput(evidence,failed);
   return full?{verdict:"INSTRUMENT",reason:full.reason,instrument:full}:failed;
 }
 

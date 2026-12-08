@@ -51,7 +51,7 @@ import {publishInputTrace,readTestArtifactTargets,readTestBuildStatus,readDoctes
 import {pinWorkspaceTestCompiler,publishWorkspaceTestPin,testInvocation} from './test-profile.ts';
 import {assignOwnedValues} from './environment-values.ts';
 import {cargoConfiguration} from './cargo.ts';
-import {ToolingInstrumentError,publishToolingFailure,readStepInstrument} from './step-result.ts';
+import {DIAGNOSTIC_ONLY_PREFIX,ToolingInstrumentError,publishToolingFailure,readStepInstrument} from './step-result.ts';
 import {durableRecord} from './durable-record.ts';
 import {prepareRustTestExecution} from './rust-test-execution.ts';
 import {prepareObserverImageReader,observerImageSession} from './file-input-observer-session.ts';
@@ -62,6 +62,63 @@ import {rustTestCommands,writeRustTestObservations} from './rust-test-measuremen
 
 /** @param {unknown} error */
 function traceFailure(error){return new ToolingInstrumentError('tooling-setup','Rust test inputs: '+String(error),{cause:error});}
+
+// Clip wide command lines individually so the linker's stderr can follow.
+const CARGO_FAILURE_LINE_BYTES = 2048;
+// Limit each rustc diagnostic so later errors and Cargo summaries fit.
+const CARGO_DIAGNOSTIC_CONTINUATIONS = 40;
+// Keep the report at the same line budget as the former summary filter.
+const CARGO_FAILURE_LINES = 60;
+
+/** @param {string} out @param {boolean} cargoStatusKnown */
+function cargoFailureReport(out, cargoStatusKnown) {
+  const lines = out.split('\n');
+  const isSummary = cargoStatusKnown
+    ? /^(error|NOT MEASURED|warning: unused|test .* FAILED|failures:|---- |test result:)/
+    : /^(error|warning: unused|test .* FAILED|failures:|---- )/;
+  // Reserve the original one-line report before spending space on continuations.
+  let summaryCount = 0;
+  for (const [index, line] of lines.entries()) {
+    if (line.startsWith(DIAGNOSTIC_ONLY_PREFIX))
+      throw new Error(`Cargo failure output line ${index + 1} begins with reserved marker ${DIAGNOSTIC_ONLY_PREFIX.trimEnd()}`);
+    if (isSummary.test(line)) summaryCount++;
+  }
+  let summarySpace = Math.min(CARGO_FAILURE_LINES, summaryCount);
+  let diagnosticSpace = CARGO_FAILURE_LINES - summarySpace;
+  const kept = [];
+  let continuations;
+  let lastDiagnostic;
+  for (const line of lines) {
+    if (isSummary.test(line)) {
+      if (summarySpace === 0) break;
+      summarySpace--;
+      kept.push(line);
+      continuations = /^error(?:\[[^\]]+\])?:/.test(line) ? 0 : undefined;
+      continue;
+    }
+    if (!/^[ \t]/.test(line)) continuations = undefined;
+    if (continuations === undefined || continuations > CARGO_DIAGNOSTIC_CONTINUATIONS) continue;
+    if (diagnosticSpace === 0) {
+      // Spend the last diagnostic slot on the marker, keeping every summary.
+      if (lastDiagnostic !== undefined) kept[lastDiagnostic] = DIAGNOSTIC_ONLY_PREFIX + '... [remaining Cargo diagnostic lines omitted]';
+      lastDiagnostic = undefined;
+      continue;
+    }
+    let entry = DIAGNOSTIC_ONLY_PREFIX + (continuations === CARGO_DIAGNOSTIC_CONTINUATIONS
+      ? '... [remaining rustc diagnostic lines omitted]' : line);
+    diagnosticSpace--;
+    continuations++;
+    if (Buffer.byteLength(entry) > CARGO_FAILURE_LINE_BYTES) {
+      const marker = ' ... [line truncated]';
+      const prefix = Buffer.alloc(CARGO_FAILURE_LINE_BYTES - Buffer.byteLength(marker));
+      const count = prefix.write(entry);
+      entry = prefix.toString('utf8', 0, count) + marker;
+    }
+    lastDiagnostic = kept.length;
+    kept.push(entry);
+  }
+  return kept.join('\n');
+}
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const nativeTail=process.argv.includes('--native-tail');
@@ -192,7 +249,7 @@ catch(error){if(isCommandExit(error))throw error;cargoTraceFailure??=traceFailur
 if(cargoStatusKnown&&cargoStatus!==0){
   // The first pass executes real doctests. Its owner's Cargo status is product
   // evidence even when the separate filesystem census could not complete.
-  console.log(firstOut.split("\n").filter((l)=>/^(error|NOT MEASURED|warning: unused|test .* FAILED|failures:|---- |test result:)/.test(l)).slice(0,60).join("\n"));
+  console.log(cargoFailureReport(firstOut, true));
   console.log(`  test-profile workspace (building, doctests, recording) exited ${cargoStatus??first.signal}`);
   if(cargoTraceFailure)console.error('NOT MEASURED: '+cargoTraceFailure.message);
   exitCommand(1);
@@ -206,7 +263,7 @@ const compiled = (Date.now() - started) / 1000;
 
 if (first.status !== 0) {
   // A compile error, or a doctest that failed: cargo's own output says which.
-  console.log(firstOut.split("\n").filter((l) => /^(error|warning: unused|test .* FAILED|failures:|---- )/.test(l)).slice(0, 60).join("\n"));
+  console.log(cargoFailureReport(firstOut, false));
   console.log(`  test-profile workspace (building, doctests, recording) exited ${first.status ?? first.signal}`);
   exitCommand(1);
 }

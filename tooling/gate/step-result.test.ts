@@ -1,14 +1,158 @@
-import {fixtureEnvironment} from "./test-environment.ts";
+import {assignTestValues, fixtureEnvironment} from "./test-environment.ts";
 import {spawnTest} from "./test-wait.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join,resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CaseBudgetError, completedStep, DISK_FULL_TAIL_LINES, DiskFullError, INSTRUMENT_DISPOSITIONS, diskFullFromOutput, PressureError, ToolingInstrumentError, instrumentPolicy, publishHung, publishRunaway, publishPressure, publishSelectorFailure, publishToolingFailure, readStepInstrument } from "./step-result.ts";
+import { CaseBudgetError, completedStep, DIAGNOSTIC_ONLY_PREFIX, DISK_FULL_TAIL_LINES, DiskFullError, INSTRUMENT_DISPOSITIONS, diskFullFromOutput, PressureError, ToolingInstrumentError, instrumentPolicy, publishHung, publishRunaway, publishPressure, publishSelectorFailure, publishToolingFailure, readStepInstrument, stepVerdictText } from "./step-result.ts";
 import { memoryDisposition, caseBudgetMessage } from "../census/worker-memory.ts";
 import { testScratch } from "./test-scratch.ts";
 import { UserBusUnreachableError } from "./user-manager.ts";
+import { fixtureCargoEvidence } from "./cargo-artifact-fixture.ts";
+import { gitArguments } from "./git-arguments/main.ts";
+import { copyModuleClosure } from "./module-closure-fixture.ts";
+import { ownMemory } from "./test-memory.ts";
+
+test("the tests step logs bounded Cargo diagnostic blocks and keeps Cargo's verdict", t => {
+  const root = testScratch(t, "cargo-link-diagnostic");
+  const step = fileURLToPath(new URL("./tests.mjs", import.meta.url));
+  const entry = relative(fileURLToPath(new URL("../../", import.meta.url)), step);
+  copyModuleClosure([entry], root);
+  mkdirSync(join(root, "node_modules"));
+  symlinkSync(dirname(createRequire(import.meta.url).resolve("typescript/package.json")), join(root, "node_modules/typescript"));
+  const target = join(root, "target");
+  const binary = join(target, "nts-dev/deps/fixture");
+  mkdirSync(dirname(binary), { recursive: true });
+  mkdirSync(join(target, "nts-dev/.fingerprint"));
+  writeFileSync(binary, "#!/bin/sh\nprintf 'test result: ok. 1 passed; 0 failed; 0 ignored\\n'\n", { mode: 0o755 });
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  const input = join(root, "cargo-output.json");
+  const receipt = join(root, "step.json");
+  const env = fixtureEnvironment(t, {
+    ...ownMemory(join(root, "owned")), CARGO_TARGET_DIR: target, NTS_BIN: join(root, "unused-nts"),
+    NTS_GATE_STEP: "tests", NTS_GATE_STEP_ATTEMPT: "cargo-output", NTS_GATE_STEP_RESULT: receipt,
+  });
+  assignTestValues(env, { PATH: [bin, env.PATH].join(delimiter) });
+  const options = { cwd: root, env, encoding: "utf8" as const };
+  const initialized = spawnTest("git", gitArguments(["init", "--quiet"]), options);
+  assert.equal(initialized.status, 0, initialized.stderr);
+  writeFileSync(join(bin, "cargo"), `#!${process.execPath}
+const {readFileSync}=require('node:fs'),{spawnSync}=require('node:child_process');
+${fixtureCargoEvidence}
+const target=fixtureTarget('fixture','bin');
+if(process.argv[2]==='metadata'){
+  if(process.argv.includes('--no-deps'))console.log(JSON.stringify({packages:[]}));
+  else fixtureMetadata([target]);
+}else{
+  const messages=JSON.parse(readFileSync(${JSON.stringify(input)},'utf8'));
+  if(messages){
+    for(const message of messages){
+      if(typeof message==='string')console.log(JSON.stringify({reason:'compiler-message',message:{rendered:message}}));
+      else console.log(message.statusLine);
+    }
+    console.log(JSON.stringify({reason:'build-finished',success:false}));
+    console.error('error: could not compile \x60nts-suite\x60 (bin "nts-suite" test) due to 1 previous error');
+    process.exitCode=101;
+  }else{
+    const binary=${JSON.stringify(binary)};
+    fixtureArtifact(target,binary,{executable:binary,test:true});
+    console.log(JSON.stringify({reason:'build-finished',success:true}));
+    const runner=Object.entries(process.env).find(([name])=>/^CARGO_TARGET_.*_RUNNER$/.test(name))[1];
+    const recorded=spawnSync(runner,[binary],{stdio:'inherit'});
+    if(recorded.status!==0)throw Error('fixture Cargo failed to record its test executable');
+  }
+}
+`, { mode: 0o755 });
+
+  const run = (messages: (string | { statusLine: string })[] | null) => {
+    writeFileSync(input, JSON.stringify(messages));
+    const ran = spawnTest(process.execPath, [join(root, entry)], options);
+    const log = ran.stdout + ran.stderr;
+    assert.equal(ran.status, messages ? 1 : 0, log);
+    assert.equal(readStepInstrument(receipt, "tests", "cargo-output"), undefined, log);
+    return { log, completion: JSON.stringify(completedStep(ran.status, ran.signal, log)) };
+  };
+  const linker = "  = note: rust-lld: error: undefined symbol: fixture_missing\n          >>> referenced by fixture.rs:1\n          rust-lld: error: No space left on device";
+  const command = '  = note: "cc" '.concat("🦀".repeat(80_000));
+  const messages = [
+    `error: linking with \`cc\` failed: exit status: 1\n${command}\n${linker}\n\n`,
+    "error: fixture second diagnostic\n  = help: second diagnostic detail\n",
+    { statusLine: "test result: FAILED. 0 passed; 1 failed; 0 ignored" },
+    "warning: unused variable\n  = note: hidden warning details\n",
+    ["error[E0308]: mismatched types", "  --> src/fixture.rs:1:1",
+      ...Array.from({ length: 70 }, (_, index) => `   | source detail ${index + 1}`), ""].join("\n"),
+  ];
+  const failure = run(messages);
+  const display = failure.log.split("\n").map(line => line.startsWith(DIAGNOSTIC_ONLY_PREFIX)
+    ? line.slice(DIAGNOSTIC_ONLY_PREFIX.length) : line).join("\n");
+  assert.match(display, /note: "cc" .* \[line truncated\]\n  = note: rust-lld: error: undefined symbol: fixture_missing/);
+  const commandLine = failure.log.split("\n").find(line => line.startsWith(DIAGNOSTIC_ONLY_PREFIX + '  = note: "cc" '))!;
+  assert.ok(Buffer.byteLength(commandLine) <= 2048);
+  assert.doesNotMatch(commandLine, /\uFFFD/);
+  assert.ok(display.includes(`${linker}\nerror: fixture second diagnostic\n  = help: second diagnostic detail\n`), failure.log);
+  assert.match(display, /test result: FAILED[^\n]*\nwarning: unused variable\nerror\[E0308\]: mismatched types\n  --> src\/fixture\.rs:1:1/);
+  assert.doesNotMatch(failure.log, /hidden warning details|source detail 70/);
+  assert.match(failure.log, /\[remaining rustc diagnostic lines omitted\]\nerror: could not compile[\s\S]*workspace \(building, doctests, recording\) exited 101/);
+  assert.equal(completedStep(1, null, display).instrument?.kind, "disk-full", "without the marker, the linker note would cause a retry");
+
+  const longDiagnostics = run([
+    ...["first_symbol", "second_symbol"].map(symbol => `error: linking with \`cc\` failed: exit status: 1\n  = note: rust-lld: undefined symbol: ${symbol}\n${"          >>> referenced by fixture.rs:1\n".repeat(69)}\n`),
+    { statusLine: "error: could not compile `first-target` due to 1 previous error" },
+  ]);
+  assert.match(longDiagnostics.log, /\[remaining Cargo diagnostic lines omitted\]\nerror: could not compile `first-target`[^\n]*\nerror: could not compile `nts-suite`/);
+  assert.match(longDiagnostics.log, /note: rust-lld: undefined symbol: second_symbol/);
+  assert.equal(longDiagnostics.log.split("\n").slice(1, -2).length, 60);
+  const many = run(Array.from({ length: 70 }, (_, index) => `error: fixture error ${index + 1}\n`));
+  assert.equal(many.log.split("\n").filter(line => line.startsWith("error: fixture error")).length, 60);
+  const diskMessages = ["error: failed to write object file: No space left on device\n  = note: the output directory was full\n"];
+  const disk = run(diskMessages);
+  assert.equal(JSON.parse(disk.completion).instrument.kind, "disk-full");
+  const collision = run([
+    { statusLine: "unselected Cargo output" },
+    { statusLine: DIAGNOSTIC_ONLY_PREFIX + "No space left on device" },
+  ]);
+  assert.match(collision.log, /Cargo failure output line 2 begins with reserved marker \[nts-diagnostic\]/);
+  assert.equal(collision.completion, JSON.stringify({ verdict: "FAIL", reason: "exit 1" }));
+  const success = run(null);
+  assert.match(success.log, /1 test binaries, 0 doctest crate\(s\): 1 passed, 0 failed/);
+
+  // Restore the old line filter in the private fixture and compare verdicts.
+  const staged = join(root, entry);
+  const source = readFileSync(staged, "utf8");
+  const oldFilter = 'firstOut.split("\\n").filter(line => /^(error|NOT MEASURED|warning: unused|test .* FAILED|failures:|---- |test result:)/.test(line)).slice(0, 60).join("\\n")';
+  assert.ok(source.includes("cargoFailureReport(firstOut, true)"));
+  writeFileSync(staged, source.replace("cargoFailureReport(firstOut, true)", oldFilter));
+  const control = run(messages);
+  assert.doesNotMatch(control.log, /fixture_missing|No space left on device/);
+  assert.ok(control.log.split("\n").every(line => !line.startsWith(DIAGNOSTIC_ONLY_PREFIX)));
+  assert.equal(stepVerdictText(failure.log), control.log);
+  assert.equal(failure.completion, JSON.stringify({ verdict: "FAIL", reason: "exit 1" }));
+  assert.equal(success.completion, JSON.stringify({ verdict: "PASS", reason: "" }));
+  assert.equal(control.completion, failure.completion);
+  const diskControl = run(diskMessages);
+  assert.equal(stepVerdictText(disk.log), diskControl.log);
+  assert.equal(disk.completion, diskControl.completion);
+  assert.equal(run(null).completion, success.completion);
+});
+
+test("an unmarked Node tooling failure keeps its prior completion", () => {
+  const toolingLog = "checking tooling modules\nFATAL ERROR: Reached heap limit Allocation failed\n";
+  assert.equal(stepVerdictText(toolingLog), toolingLog);
+  assert.equal(JSON.stringify(completedStep(7, null, toolingLog)),
+    JSON.stringify({ verdict: "FAIL", reason: "Node/V8 heap out of memory diagnostic; exit 7" }));
+});
+
+test("tooling transcript indentation preserves disk-full evidence", () => {
+  const toolingLog = "  ✖ failing tests:\n  [diagnostic] No space left on device\n";
+  assert.equal(stepVerdictText(toolingLog), toolingLog);
+  const completion = completedStep(1, null, toolingLog);
+  assert.equal(completion.verdict, "INSTRUMENT");
+  assert.equal(completion.instrument?.kind, "disk-full");
+});
+
 test("one exhaustive disposition table validates every kind and decides operator holds",t=>{
   const dir=testScratch(t,"step-result-policies"),path=join(dir,"result.json");
   for(const [kind,policy] of Object.entries(INSTRUMENT_DISPOSITIONS)){
