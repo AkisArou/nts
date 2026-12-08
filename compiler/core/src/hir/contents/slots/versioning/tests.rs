@@ -478,3 +478,93 @@ fn actual_overwrite_entries_and_first_arrival_calls_keep_memory_source_lineage()
         );
     }
 }
+
+#[test]
+fn a_counted_foreign_handle_does_not_make_string_fragments_foreign() {
+    use camino::Utf8Path;
+    use nts_frontend_ts::Frontend;
+
+    let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize_utf8()
+        .expect("repository root");
+    let scratch = crate::scratch::ScratchDir::in_target("overwrite-with-foreign-counts");
+    std::fs::write(
+        scratch.join("handle.ts"),
+        r#"
+import type { GObjectClass } from "c:types";
+type Handle = GObjectClass<"SlotAuditHandle">;
+export function holdForeign(value: Handle): Handle {
+  return value;
+}
+"#,
+    )
+    .expect("write the counted foreign boundary");
+    for fixture in ["field-overwrite-in-loop", "field-overwrite-in-loop-control"] {
+        let config = scratch.join("tsconfig.json");
+        std::fs::write(
+            &config,
+            format!(
+                r#"{{"extends":"{root}/tsconfig.fixtures.json","files":["{root}/tests/memory/{fixture}/src/main.ts","handle.ts","{root}/runtime/native/libc.d.ts"]}}"#
+            ),
+        )
+        .expect("write the overwrite control config");
+        let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
+            .with_checkers(std::num::NonZeroU16::MIN)
+            .snapshot(&config)
+            .expect("the fixture with a counted foreign handle captures");
+        assert!(!snapshot.has_errors(), "{:?}", snapshot.diagnostics);
+        let roots = ["work", "holdForeign", "module#init"].map(str::to_owned);
+        let options = hir::Options {
+            provider: hir::Memory::ReferenceCounting,
+            roots: hir::reachable::Roots::Entry(&roots),
+            ..hir::Options::new(hir::backend::Backend::C, hir::EntryUnwind::Terminal)
+        };
+        let prepared = hir::prepare_with(&snapshot, &options).expect("prepared HIR verifies");
+        let program = &prepared.program;
+        assert!(hir::own::holds_foreign_counts(program));
+        let versions: Vec<_> = prepared
+            .slot_versions
+            .versions
+            .iter()
+            .map(|version| {
+                (
+                    version.original.as_str(),
+                    version.entry.as_str(),
+                    version.removed,
+                )
+            })
+            .collect();
+        assert_eq!(
+            versions,
+            [
+                ("fill", "@slots:fill:1.0_1.1", 2),
+                ("work", "work:first-arrival", 2),
+                ("work#whole", "work#whole:first-arrival", 2),
+            ],
+            "{fixture}"
+        );
+        let fill = program
+            .funcs
+            .iter()
+            .find(|func| func.name == "fill")
+            .expect("fill remains");
+        let fragments: Vec<_> = fill
+            .blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .copied()
+            .filter(|&value| matches!(fill.value(value).kind, OpKind::StringFragment { .. }))
+            .collect();
+        let [fragment] = fragments.as_slice() else {
+            panic!("{fixture}: expected one folded numeric fragment");
+        };
+        let inputs = Inputs::of(
+            fill,
+            &program.layouts,
+            &program.globals,
+            &program.foreign_releases(),
+        );
+        assert!(!inputs.before(*fragment) && !inputs.after(*fragment));
+    }
+}
