@@ -9687,6 +9687,21 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../tests/programs/a-string-chain-made-with-room/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-concat-keeps-a-grown-destination/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-concat-keeps-its-accumulator-seed/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-concat-keeps-a-captured-accumulator/tsconfig.json"
           }
         ]
       }
