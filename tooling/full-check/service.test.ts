@@ -17,7 +17,7 @@ import {censusReport} from "./census-log-fixture.ts";
 import assert from "node:assert/strict";
 import childProcess, { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import fs, {existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync} from "node:fs";
+import fs, {appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync} from "node:fs";
 import {syncBuiltinESMExports} from "node:module";
 import {basename, dirname, join} from "node:path";
 import {test, type TestContext} from "node:test";
@@ -31,7 +31,7 @@ const observedGit=(tree:string)=>new Git(tree,{});
 const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(options,observedGit);
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
 import type { Applier, Recorder } from "./records.ts";
-import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, admitHourlyCount, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, runHourlyCount, statusText, TEST262_NEW_FAILS, upkeepOnce, waitForControllerCycle, type CountEffects, type Effects, type UpkeepEffects} from "./service.ts";
+import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, admitHourlyCount, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_SILENCE_MS, RECORDS_UNIT_LOG, recordsUnit, recordsWallGuard, runHourlyCount, statusText, TEST262_NEW_FAILS, upkeepOnce, waitForControllerCycle, type CountEffects, type Effects, type UpkeepEffects} from "./service.ts";
 import {aimedAt,countInstrumentAt,countInstrumentKey,countProbeKey,reachesAny,searchAsync} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
 import { expireMeasurementBudget, readMeasurementUnit, recoverSession, SESSION_JOURNAL, SESSION_UNIT } from "./bench-session.ts";
@@ -39,6 +39,9 @@ import {CommandLifetime} from "../differential/command-entry/main.ts";
 import { fileLockDeadline, lockFileSync } from "../differential/file-lock.ts";
 import type {CandidateCommand} from "../landing/candidate-environment.ts";
 import {DELTA_FILE, serializeDelta} from "../records/delta.ts";
+import {RECORDS_CHECKPOINT_ENV} from "../records/recorder-command.ts";
+import {createRecorder, RECORDING_SUPERSEDED} from "../records/recorder-core.ts";
+import {RECORD_FAMILIES, recordsCheckpoint} from "../records/record-pending.ts";
 import {refreshLine} from "../records/pending.ts";
 import {reopenIssue, type Gh} from "./revert.ts";
 import {emptyState, probeKey, readCount, readState, writeState, newTask, type CountRecord, type Part, type State} from "./state.ts";
@@ -72,7 +75,7 @@ import { fixtureToolingSlice } from "../gate/tooling-slice-fixture.ts";
 import { ownMemory } from "../gate/test-memory.ts";
 import { fixtureEnvironment } from "../gate/test-environment.ts";
 import { scratchRepo } from "../landing/scratch-repo.ts";
-import { readOutcome, systemdUnits, writeOutcome } from "./background.ts";
+import { pinnedModuleChanges, readOutcome, systemdUnits, writeOutcome } from "./background.ts";
 import { layout as fullCheckLayout } from "./layout.ts";
 import { OOM_SCORE, rankOfSlice, readOomScore } from "../gate/ranks.ts";
 import { readMeasurementProgress } from "./measure-command.ts";
@@ -1266,7 +1269,7 @@ function recordIn(fx: Harness, part: Part = "core"): void {
   fx.units.finish(recordsUnitName(part), spec => {
     const job = parseOptions(spec.command.slice(2)).record;
     assert.ok(job, spec.command.join(" "));
-    recordJob(spec.cwd, job, fx.recorder);
+    recordJob(spec.cwd, job, fx.recorder, fx.now);
   });
 }
 
@@ -3705,7 +3708,7 @@ test("a controller that restarts while a records unit records adopts it by name,
   repo.commit(NEW_CASE, "a new case");
   assert.equal(await cycle(harness(repo, gate, { recorder: newCase(), units })), "core");
   const { job, run } = readState(repo.layout.state).core.records!;
-  assert.deepEqual(job, { unit: recordsUnitName("core"), outcome: join(run!, RECORDS_OUTCOME), at: job!.at, starts: 1 }, "the state names the unit and its outcome");
+  assert.deepEqual(job, { unit: recordsUnitName("core"), outcome: join(run!, RECORDS_OUTCOME), at: job!.at, starts: 1, guard: {hours: 8, fallback: true} }, "the state names the unit, its outcome and its wall budget");
   // The controller stops and a new one starts on its state; the unit runs on.
   const after = harness(repo, gate, { recorder: newCase(), units });
   assert.equal(await cycle(after), "idle");
@@ -3718,6 +3721,316 @@ test("a controller that restarts while a records unit records adopts it by name,
   assert.equal(await cycle(next), "records");
   assert.equal(next.submitted.length, 1);
   assert.equal(repo.git.run(["rev-parse", `${next.submitted[0]!.commit}^`]), moved);
+});
+
+function recordsDuration(runs: string, name: string, startedAt: string, endedAt: string, status = 0, summary?: string): string {
+  const run = join(runs, name);
+  writeOutcome(join(run, RECORDS_OUTCOME), { status, files: [], refused: [], startedAt }, new Date(endedAt));
+  if (summary) writeFileSync(join(run, RECORDER_LOG), summary + "\n");
+  return run;
+}
+
+test("the records wall guard keeps its measured budget without ratcheting past the ceiling", t => {
+  const { layout } = repository(t);
+  assert.deepEqual(recordsWallGuard(layout.runs), { hours: 8, fallback: true });
+  const started = "2026-11-06T00:00:00Z";
+  const summary = "record-pending: 301 row(s) recorded, 1 problem(s); nothing is committed";
+  recordsDuration(layout.runs, "core-interrupted", started, "2026-11-06T23:00:00Z", 1);
+  const held = recordsDuration(layout.runs, "core-held", started, "2026-11-06T23:00:00Z", 1, summary);
+  durableRecord(join(held, "record-pending.disposition.json"), { outcome: "held", reason: "controller requested a stop while the unit was exiting" });
+  assert.deepEqual(recordsWallGuard(layout.runs), { hours: 8, fallback: true }, "held and interrupted runs do not supply durations");
+  recordsDuration(layout.runs, "core-short", started, "2026-11-06T01:30:00Z", 1, summary);
+  assert.deepEqual(recordsWallGuard(layout.runs), { hours: 8, fallback: false }, "a completed run with family errors counts, with the original calibration retained");
+  recordsDuration(layout.runs, "near-limit", started, "2026-11-06T07:30:00Z");
+  assert.deepEqual(recordsWallGuard(layout.runs), { hours: 8, fallback: false }, "finishing near the deadline cannot extend it");
+  recordsDuration(layout.runs, "wide-old-over-limit", started, "2026-11-06T09:01:00Z", 1, summary);
+  assert.deepEqual(recordsWallGuard(layout.runs), { hours: 8, fallback: false });
+});
+
+test("silent records are stopped by name while a gate is active, with their rows pending", async t => {
+  const repo = repository(t), gate = fakeGate(repo), units = stubUnits();
+  const start = new Date("2026-11-06T12:00:00Z");
+  const fx = harness(repo, gate, { units, now: start });
+  const commit = repo.commit(NEW_CASE, "a pending case");
+  await cycle(fx);
+  const original = readState(repo.layout.state).core.records!;
+  const log = join(original.run!, RECORDER_LOG);
+  writeFileSync(log, "a family started\n");
+  utimesSync(log, start, start);
+  writeFileSync(join(original.run!, DELTA_FILE), "partial delta must stay unpublished\n");
+  assert.equal(await cycle(fx), "idle");
+  const tip = repo.commit({ "main.txt": "moved\n" }, "new main");
+  finishGreenCore(repo, detached(fx, tip), tip);
+  assert.ok(units.running(TEST_MEASUREMENT));
+  const deadline = new Date(+start + RECORDS_SILENCE_MS);
+  utimesSync(log, deadline, deadline);
+  const stopped: string[] = [], stop = units.stop.bind(units);
+  units.stop = name => { stopped.push(name); stop(name); };
+  const later = harness(repo, gate, { units, now: deadline });
+  assert.equal(await cycle(later), "idle");
+  assert.deepEqual(stopped, [recordsUnitName("core")], "touching the log without adding bytes does not renew the silence deadline");
+  assert.equal(await cycle(later), "idle");
+  const settled = readState(repo.layout.state);
+  assert.deepEqual([settled.core.records?.commit, settled.core.records?.outcome, settled.core.records?.job?.starts], [commit, "held", 1]);
+  assert.match(settled.core.records!.result, /no growth in record-pending\.log for 60 min/);
+  assert.ok(settled.tasks.some(task => task.line.includes("Their rows stay pending")));
+  assert.deepEqual(settled.core.last_green?.listed, { pending: 1, accepted: 0 });
+  assert.equal(later.submitted.length, 0);
+  assert.equal(units.specs.filter(spec => spec.name === recordsUnitName("core")).length, 1);
+});
+
+for (const systemdExpired of [false, true]) test(`growing records survive the silence window and are held at the measured wall bound (${systemdExpired ? "unit already expired" : "named stop"})`, async t => {
+  const repo = repository(t), gate = fakeGate(repo), units = stubUnits();
+  const start = new Date("2026-11-06T12:00:00Z");
+  recordsDuration(repo.layout.runs, "core-previous", "2026-11-06T08:00:00Z", "2026-11-06T09:30:00Z");
+  const fx = harness(repo, gate, { units, now: start });
+  repo.commit(NEW_CASE, "a pending case");
+  await cycle(fx);
+  const records = readState(repo.layout.state).core.records!;
+  const spec = units.specs.find(one => one.name === recordsUnitName("core"))!;
+  assert.deepEqual(spec.properties?.map(setting => setting.split("=")), [["RuntimeMaxSec", "8h"]]);
+  const log = join(records.run!, RECORDER_LOG);
+  const unit = recordsUnitName("core");
+  for (const elapsed of [0.5, 1.5, 3.5, 7.5, 8].map(hours => hours * RECORDS_SILENCE_MS)) {
+    const now = new Date(+start + elapsed);
+    appendFileSync(log, "a case finished\n");
+    utimesSync(log, now, now);
+    const later = harness(repo, gate, { units, now });
+    if (systemdExpired && elapsed === 8 * RECORDS_SILENCE_MS) units.stop(unit);
+    await cycle(later);
+    if (elapsed < 8 * RECORDS_SILENCE_MS) assert.ok(units.running(unit), "recent log growth renews the silence budget");
+    else {
+      assert.equal(units.running(unit), false);
+      await cycle(later);
+      const held = readState(repo.layout.state).core.records!;
+      assert.equal(held.outcome, "held");
+      assert.match(held.result, /wall bound of 8 h reached/);
+      assert.equal(held.job?.starts, 1);
+      assert.equal(later.submitted.length, 0);
+    }
+  }
+});
+
+test("records state without guard fields loads and adopts the current wall guard", async t => {
+  const repo = repository(t), gate = fakeGate(repo), units = stubUnits();
+  const start = new Date("2026-11-06T12:00:00Z");
+  const fx = harness(repo, gate, { units, now: start });
+  repo.commit(NEW_CASE, "a pending case");
+  await cycle(fx);
+  const before = readState(repo.layout.state);
+  delete before.core.records!.job!.guard;
+  writeState(repo.layout.state, before);
+  assert.equal(readState(repo.layout.state).core.records?.restartAt, undefined);
+  assert.equal(readState(repo.layout.state).core.records?.job?.guard, undefined);
+  const later = harness(repo, gate, { units, now: new Date(+start + 23 * RECORDS_SILENCE_MS) });
+  await cycle(later);
+  await cycle(later);
+  const held = readState(repo.layout.state).core.records!;
+  assert.equal(held.outcome, "held");
+  assert.match(held.result, /wall bound of 8 h reached \(fallback with no retained completed records durations\)/);
+});
+
+for (const scenario of ["expired with a partial delta", "adopted without a guard", "timely but observed late"] as const) test(`a records receipt ${scenario} is judged at completion time`, async t => {
+  const repo = repository(t), gate = fakeGate(repo), units = stubUnits();
+  const start = new Date("2026-11-06T09:00:00Z");
+  const fx = harness(repo, gate, { units, now: start });
+  repo.commit(NEW_CASE, "a pending case");
+  await cycle(fx);
+  const owned = readState(repo.layout.state), records = owned.core.records!;
+  if (scenario === "adopted without a guard") {
+    delete records.job!.guard;
+    writeState(repo.layout.state, owned);
+  }
+  const timely = scenario === "timely but observed late";
+  const completed = new Date(+start + (timely ? 7.5 : 8.5) * RECORDS_SILENCE_MS);
+  units.finish(recordsUnitName("core"), spec => {
+    const job = parseOptions(spec.command.slice(2)).record!;
+    newCase()(spec.cwd, job.pin, job.run, job.part, job.commit);
+    // At expiry an interrupted child can yield a nonzero receipt and leave a valid partial delta.
+    // Before rollout a unit without RuntimeMaxSec could reach its normal summary after that deadline.
+    if (scenario === "adopted without a guard") writeFileSync(join(job.run, RECORDER_LOG), "record-pending: 1 row(s) recorded; nothing is committed\n");
+    writeOutcome(job.outcome, { status: scenario === "expired with a partial delta" ? 1 : 0, files: [], refused: [], startedAt: start.toISOString() }, completed);
+  });
+  const after = harness(repo, gate, { units, now: new Date(+start + 9 * RECORDS_SILENCE_MS) });
+  await cycle(after);
+  const settled = readState(repo.layout.state).core.records!;
+  assert.equal(settled.outcome, timely ? "submitted" : "held");
+  assert.equal(after.submitted.length, timely ? 1 : 0);
+  assert.equal(settled.job?.starts, 1);
+  if (!timely) {
+    assert.match(settled.result, /wall bound of 8 h reached/);
+    assert.ok(existsSync(join(records.run!, DELTA_FILE)), "the held delta remains evidence and its rows stay pending");
+  }
+});
+
+test("a vanished records unit is held when the manager query crosses the wall deadline", async t => {
+  const repo = repository(t), gate = fakeGate(repo), units = stubUnits();
+  const start = new Date("2026-11-06T09:00:00Z");
+  const fx = harness(repo, gate, { units, now: start });
+  repo.commit(NEW_CASE, "a pending case");
+  await cycle(fx);
+  const unit = recordsUnitName("core"), deadline = +start + 8 * RECORDS_SILENCE_MS;
+  let observed = new Date(deadline - 1);
+  const running = units.running.bind(units);
+  units.running = name => {
+    if (name === unit && running(name)) {
+      units.stop(unit);
+      observed = new Date(deadline + 1);
+    }
+    return running(name);
+  };
+  const after = harness(repo, gate, { units });
+  after.now = () => observed;
+  await cycle(after);
+  const held = readState(repo.layout.state).core.records!;
+  assert.equal(held.outcome, "held");
+  assert.match(held.result, /wall bound of 8 h reached/);
+  assert.equal(held.job?.starts, 1);
+  assert.equal(units.specs.filter(spec => spec.name === unit).length, 1);
+  assert.equal(after.submitted.length, 0);
+});
+
+test("the first ordinary records unit loss survives a controller restart and polling past the wall deadline", async t => {
+  const repo = repository(t), gate = fakeGate(repo), units = stubUnits();
+  const start = new Date("2026-11-06T09:00:00Z"), deadline = +start + 8 * RECORDS_SILENCE_MS;
+  const original = harness(repo, gate, { units, now: start });
+  const commit = repo.commit(NEW_CASE, "a pending case");
+  await cycle(original);
+  const tip = repo.commit({ "main.txt": "moved\n" }, "new main");
+  const monitor = detached(harness(repo, gate, { units, now: new Date(deadline - 5000) }), tip);
+  finishGreenCore(repo, monitor, tip);
+  const unit = recordsUnitName("core"), run = readState(repo.layout.state).core.records!.run!;
+  const log = join(run, RECORDER_LOG), lastGrowth = new Date(deadline - 10_000);
+  writeFileSync(log, "a family completed\n");
+  utimesSync(log, lastGrowth, lastGrowth);
+  units.stop(unit);
+  assert.equal(await cycle(monitor), "idle");
+  const lost = readState(repo.layout.state);
+  assert.equal(lost.core.records?.job?.guard?.lost?.at, deadline - 5000);
+
+  const adopted = detached(harness(repo, gate, { units, now: new Date(deadline) }), tip);
+  assert.equal(await cycle(adopted), "idle");
+  assert.equal(readState(repo.layout.state).core.records?.outcome, "recording");
+  units.finish(TEST_MEASUREMENT, () => runMeasurementJob(lost.measurement!, tip, gate));
+  assert.equal(await cycle(adopted), "core");
+  assert.equal(await cycle(adopted), "idle");
+  const retried = readState(repo.layout.state).core.records!;
+  assert.deepEqual([retried.commit, retried.outcome, retried.job?.starts], [commit, "recording", 2]);
+  assert.equal(retried.job?.guard?.lost, undefined, "the retry owns a fresh observation");
+  assert.ok(units.running(unit));
+});
+
+const RECORDER_CONFIG = "tooling/gate/tsconfig.tooling-types.json";
+const ADDED_BINDING = "runtime/node/crypto/bindings.node.mjs";
+const OTHER_MODULE = "runtime/node/crypto/other.node.mjs";
+const ADDED_PROJECT_ROOT = "tooling/bench/compile-feed-yield.test.ts";
+const EXCLUDED_PROJECT_ROOT = "tooling/bench/excluded.test.ts";
+const OUTSIDE_PROJECT_ROOT = "docs/compile-feed-yield.test.ts";
+const OLD_PROJECT_ROOT = "tooling/bench/retired.test.ts";
+// The crypto binding added in 96e7a02f7c began with these two local imports and Node's crypto.
+const BINDING_SOURCE = 'import "../internal/bindings.node.mjs";\nimport "../stream/bindings.node.mjs";\nimport crypto from "node:crypto";\nexport default crypto;\n';
+const RECORDER_FIXTURE = {
+  "tooling/records/record-pending.ts": 'import "./lib.ts";\n',
+  "tooling/records/lib.ts": 'import "./recipe.ts";\nimport {fileInput,moduleMembers,projectConfig} from "../gate/reader-inputs/main.ts";\nfileInput(new URL("../gate/tsconfig.tooling-types.json", import.meta.url));\nmoduleMembers(new URL("../../runtime/node/", import.meta.url), "bindings.node.mjs");\nprojectConfig(new URL("../tsconfig.json", import.meta.url), "type-check");\n',
+  "tooling/records/recipe.ts": "export {};\n",
+  "tooling/gate/reader-inputs/main.ts": "export const fileInput = (url: URL) => url;\nexport const moduleMembers = (url: URL, member: string) => ({url, member});\nexport const projectConfig = (url: URL, role: string) => ({url, role});\n",
+  [RECORDER_CONFIG]: "{}\n",
+  "tooling/tsconfig.json": '{"extends":"../tsconfig.base.json","include":["**/*.ts","**/*.mjs"],"exclude":["**/node_modules/**","bench/excluded.test.ts"]}\n',
+  "tsconfig.base.json": '{"compilerOptions":{"types":[],"allowJs":true,"checkJs":true,"noEmit":true}}\n',
+  [OLD_PROJECT_ROOT]: "export {};\n",
+  "runtime/node/internal/bindings.node.mjs": "export {};\n",
+  "runtime/node/stream/bindings.node.mjs": "export {};\n",
+};
+
+for (const scenario of ["transitive module", "green raced the boundary", "declared bytes", "added binding", "added project root"] as const) test(`records yield at a declared tooling change and resume on a matching green pin (${scenario})`, async t => {
+  const repo = diskRepository(t), gate = fakeGate(repo);
+  const entry = "tooling/records/record-pending.ts";
+  const changed: Record<string, string> = scenario === "declared bytes" ? { [RECORDER_CONFIG]: '{"compilerOptions":{}}\n' }
+    : scenario === "added binding" ? { [ADDED_BINDING]: BINDING_SOURCE }
+    : scenario === "added project root" ? { [ADDED_PROJECT_ROOT]: "export {};\n" }
+    : { "tooling/records/recipe.ts": "export const fixed = true;\n" };
+  const racing = scenario === "green raced the boundary";
+  const old = repo.commit({ ...NEW_CASE, ...RECORDER_FIXTURE }, "old recorder");
+  let main = "";
+  const fx = harness(repo, gate, { recorder(tree, pin, run, part, measured) {
+    assert.equal(measured, old);
+    const git = new Git(tree, repo.git.env);
+    const checkpoint = recordsCheckpoint(git, entry);
+    if (scenario !== "added project root") {
+      for (const unrelated of [EXCLUDED_PROJECT_ROOT, OUTSIDE_PROJECT_ROOT, OTHER_MODULE]) {
+        repo.commit({ [unrelated]: "export {};\n" }, "an unmatched source lands");
+        assert.equal(checkpoint(), true, `${unrelated} is outside the declared file populations`);
+      }
+    }
+    const family = RECORD_FAMILIES["oracle-counts"].family;
+    const recorder = createRecorder({
+      first: { steps: [], part, family: { ...family, pending() {
+        newCase()(tree, pin, run, part, measured);
+        main = repo.commit(changed, "declared recorder input changed");
+        return [];
+      }, refresh: undefined } },
+      second: { steps: [], part, family: { ...family, pending() { assert.fail("stale recorder entered the next family"); } } },
+    }, undefined, { checkpoint });
+    const status = recorder.recordPending(tree, ["first", "second"]);
+    assert.equal(status, RECORDING_SUPERSEDED);
+    return { status, output: "" };
+  } });
+  assert.equal(await cycle(fx), "core");
+  const unit = recordsUnitName("core");
+  if (racing) {
+    // Let the newer green finish after the boundary is reached but while the
+    // old unit still owns its tree and before the controller sees its receipt.
+    const spec = fx.units.specs[0]!;
+    recordJob(spec.cwd, parseOptions(spec.command.slice(2)).record!, fx.recorder, fx.now);
+    assert.equal(await cycle(fx), "core");
+    assert.equal(verified(repo), main);
+    assert.equal(fx.units.specs.length, 1);
+    fx.units.finish(unit, () => {});
+  } else recordIn(fx);
+  assert.equal(await cycle(fx), "core");
+  const current = readState(repo.layout.state).core.records!;
+  assert.equal(current.commit, main);
+  assert.equal(current.outcome, "recording");
+  assert.equal(JSON.parse(readFileSync(join(dirname(current.pin!), "provenance.json"), "utf8")).sha, main);
+  assert.equal(fx.submitted.length, 0, "the stale run's partial delta was never applied");
+  assert.equal(gate.measured.filter(run => run.commit === main && run.label === "core").length, racing ? 2 : 1);
+});
+
+for (const changed of [RECORDER_CONFIG, ADDED_BINDING, OTHER_MODULE, ADDED_PROJECT_ROOT, EXCLUDED_PROJECT_ROOT, OUTSIDE_PROJECT_ROOT, OLD_PROJECT_ROOT]) test(`an adopted recorder's terminal delta after main changes ${changed}`, async t => {
+  const repo = diskRepository(t), gate = fakeGate(repo), units = stubUnits();
+  const entry = "tooling/records/record-pending.ts";
+  const old = repo.commit({ ...NEW_CASE, ...RECORDER_FIXTURE }, "old recorder");
+  const before = harness(repo, gate, { units, recorder: newCase() });
+  assert.equal(await cycle(before), "core");
+  const legacy = readState(repo.layout.state);
+  delete legacy.core.records!.job!.guard;
+  writeState(repo.layout.state, legacy);
+  const body = changed === RECORDER_CONFIG ? '{"compilerOptions":{}}\n' : changed === OLD_PROJECT_ROOT ? null
+    : changed === ADDED_BINDING || changed === OTHER_MODULE ? BINDING_SOURCE : "export {};\n";
+  const main = repo.commit({ [changed]: body }, "new main");
+  recordIn(before);
+  const after = detached(harness(repo, gate, { units }), main);
+  after.recordsToolingChanged = (tree, measured, tip) => pinnedModuleChanges(new Git(tree, repo.git.env), measured, entry)(tip)?.path;
+  if ([OTHER_MODULE, EXCLUDED_PROJECT_ROOT, OUTSIDE_PROJECT_ROOT].includes(changed)) {
+    assert.equal(await cycle(after), "records");
+    const records = readState(repo.layout.state).core.records!;
+    assert.equal(records.outcome, "submitted");
+    assert.equal(records.commit, old);
+    assert.equal(repo.git.run(["rev-parse", `${records.submitted}^`]), main);
+    return;
+  }
+  const abandoned = cycle(after);
+  await waitFor("the fresh main proof to start", () => units.running(TEST_MEASUREMENT));
+  const pending = readState(repo.layout.state);
+  assert.deepEqual([pending.core.records?.commit, pending.core.records?.outcome, pending.core.records?.restartAt], [old, "stale", main]);
+  assert.ok(pending.core.records!.result.includes(`${changed} changed`));
+  assert.equal(after.submitted.length, 0);
+  units.finish(TEST_MEASUREMENT, () => runMeasurementJob(pending.measurement!, main, after.gate));
+  assert.equal(await cycle(after), "core");
+  const restarted = readState(repo.layout.state).core.records!;
+  assert.equal(restarted.commit, main);
+  assert.equal(restarted.outcome, "recording");
+  void abandoned;
 });
 
 test("a records unit gone without an outcome is started once more in a tree set up afresh, and then it is a task", async t => {
@@ -3799,9 +4112,11 @@ test("a records unit's command is the job its own tree's service.ts parses, and 
   checkoutIn(repo, repo.layout.records.wide)(commit);
   const run = join(repo.root, "run");
   mkdirSync(run);
-  const spec = recordsUnit(repo.layout, "wide", { commit, run, pin: "/pins/x/nts" }, "/node");
+  const spec = recordsUnit(repo.layout, "wide", { commit, run, pin: "/pins/x/nts" }, "/node", 6);
   const outcome = join(run, RECORDS_OUTCOME), tree = repo.layout.records.wide;
-  assert.deepEqual(spec, { name: "nts-full-check-records-wide", cwd: tree, log: join(run, RECORDS_UNIT_LOG),
+  const { properties, ...launch } = spec;
+  assert.deepEqual(properties?.map(setting => setting.split("=")), [["RuntimeMaxSec", "6h"]]);
+  assert.deepEqual(launch, { name: "nts-full-check-records-wide", cwd: tree, log: join(run, RECORDS_UNIT_LOG),
     command: ["/node", join(tree, "tooling/full-check/service.ts"), "--record=wide", `--commit=${commit}`, `--run=${run}`, "--pin=/pins/x/nts", `--outcome=${outcome}`] });
   const job = parseOptions(spec.command.slice(2)).record!;
   assert.deepEqual(job, { part: "wide", commit, run, pin: "/pins/x/nts", outcome });
@@ -6242,7 +6557,7 @@ test("the recorder runs in the gate's canonical environment, in a temporary fold
   const launch=recorderNode(repo,"99.1.0",(request,output)=>{
     assert.equal(request.run,join(run,"records"));
     assert.equal(request.discardTemporary,true,"the records command gives its temporary to the candidate owner");
-    assert.deepEqual(request.owned,{NTS_BIN:"pin",NTS_CHECKERS:"1",NTS_MEMORY_PRIORITY:"full-check",[ACCEPTED_BASE]:commit});
+    assert.deepEqual(request.owned,{NTS_BIN:"pin",NTS_CHECKERS:"1",NTS_MEMORY_PRIORITY:"full-check",[ACCEPTED_BASE]:commit,[RECORDS_CHECKPOINT_ENV]:"1"});
     const temporary=join(request.run,"tmp");
     mkdirSync(temporary,{recursive:true});
     output(JSON.stringify({canonical:true,tmp:temporary,there:existsSync(temporary),bin:request.owned.NTS_BIN,argv:request.command.slice(2)}));
@@ -6490,6 +6805,10 @@ test("each part records after its own green run: the wide kinds after the wide r
   }, "each part lists a case of its own");
   assert.equal(await cycle(morning), "core");
   // The core's records unit still records when wide becomes eligible: each part owns its unit and tree.
+  const coreLog = join(readState(repo.layout.state).core.records!.run!, RECORDER_LOG);
+  const progress = new Date(2026, 10, 6, 10, 0);
+  writeFileSync(coreLog, "a core record finished\n");
+  utimesSync(coreLog, progress, progress);
   const later = harness(repo, gate, { now: new Date(2026, 10, 6, 10, 30), idle: true, schedule, recorder, queue, units });
   assert.equal(await cycle(later), "wide");
   assert.ok(units.running(recordsUnitName("core")) && units.running(recordsUnitName("wide")), "the two parts' records units run at once");

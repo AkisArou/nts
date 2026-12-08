@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {mkdirSync,readdirSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {test} from 'node:test';
-import {projectDiscoveryOwner,projectRequest,removedProjectMatches,type ProjectRequest} from './project-discovery.ts';
+import {changedProjectMember,projectDiscoveryOwner,projectRequest,removedProjectMatches,type ProjectRequest} from './project-discovery.ts';
 import {projectInputs} from './project-inputs.ts';
 import {testScratch} from './test-scratch.ts';
 import {execFileSync} from 'node:child_process';
@@ -40,6 +40,26 @@ test('native matched queries ignore nonmatching outputs and notice matching addi
     assert.deepEqual(owner.read(request).files,['src/excluded.ts']);
   }finally{owner.close();}
   assert.throws(()=>owner.read(request),/owner is closed/);
+});
+
+test('pinned project discovery projects added and removed roots without writing files',t=>{
+  const f=fixture(t),owner=projectDiscoveryOwner(f.root);
+  f.write('base.json','{"compilerOptions":{"types":[]},"include":["src/**/*.ts"],"exclude":["src/excluded.ts"]}');
+  f.write('tsconfig.json','{"extends":"./base.json"}');
+  f.write('explicit.json','{"files":["src/main.ts","listed.ts"]}');
+  const readAdded=()=>assert.fail('finding a source root needs its name, not its contents');
+  try{
+    const project=owner.read({kind:'config',path:'tsconfig.json'});
+    assert.equal(changedProjectMember(f.root,[project],[{path:'src/nested/added.ts',added:true}],readAdded),'src/nested/added.ts');
+    assert.equal(changedProjectMember(f.root,[project],[{path:'src/excluded.ts',added:true}],readAdded),undefined);
+    assert.equal(changedProjectMember(f.root,[project],[{path:'outside.ts',added:true}],readAdded),undefined);
+    assert.equal(changedProjectMember(f.root,[project],[{path:'src/main.ts',deleted:true}],readAdded),'src/main.ts');
+    const explicit=owner.read({kind:'config',path:'explicit.json'});
+    assert.equal(changedProjectMember(f.root,[explicit],[{path:'listed.ts',added:true}],readAdded),'listed.ts');
+    assert.equal(changedProjectMember(f.root,[explicit],[{path:'src/unlisted.ts',added:true}],readAdded),undefined);
+    assert.deepEqual(readdirSync(join(f.root,'src')),['main.ts']);
+    assert.deepEqual(owner.read(project.request),project);
+  }finally{owner.close();}
 });
 
 test('each referenced project retains its own native matching query',t=>{

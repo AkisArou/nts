@@ -32,6 +32,12 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { systemdEnvironment } from "../gate/environment.ts";
 import { toolingSlice, toolingSliceArgs } from "../gate/tooling-slice.ts";
 import { oomRank, rankOfSlice, withOomScore, type Priority } from "../gate/ranks.ts";
+import { moduleGraph } from "../gate/module-closure.ts";
+import { matchesModuleMember, selectionInput } from "../gate/reader-inputs/main.ts";
+import { parseNameStatus } from "../gate/change-paths.ts";
+import { changedProjectMember, type ProjectMatch } from "../gate/project-discovery.ts";
+import { userManager, userManagerFailure } from "../gate/user-manager.ts";
+import type { Git } from "./git.ts";
 
 /** One unit: its name, the tree it works in and whose code it runs, its command, and the file its output goes to. */
 export type UnitSpec = {
@@ -51,7 +57,11 @@ export type Units = {
   start(spec: UnitSpec): string | null;
   /** Whether a unit of that name is loaded: starting, running or stopping. Throws when that cannot be told. */
   running(name: string): boolean;
+  /** Request a stop by name. The owner still waits for the unit to be gone. */
+  stop?(name: string): void;
 };
+
+type LostJob = { state: "lost"; why: string; again: boolean };
 
 /** A piece of background work as the controller's state records it. */
 export type Job = {
@@ -64,6 +74,8 @@ export type Job = {
   starts: number;
   /** When its outcome was read. */
   ended?: string;
+  /** This attempt's wall budget, log growth, first loss and saved decision to stop. */
+  guard?: { hours: number; fallback: boolean; progress?: { bytes: number; at: number }; lost?: LostJob & { at: number }; stopped?: string };
 };
 
 /** How many times a job is started: once, and once more after a unit that was gone without an outcome. */
@@ -71,6 +83,40 @@ export const STARTS = 2;
 
 /** What every outcome says: when the work ended, and its exit status. Each kind of work adds its own fields. */
 export type Outcome = { version: 1; at: string; status: number };
+
+/** Use the pinned entry's reader declarations. Compare committed paths so a
+ * writer in that worktree cannot turn an output into a change to its code. */
+export function pinnedModuleChanges(git: Git, measured: string, entry: string) {
+  let checked = measured, reads: ((path: string) => boolean) | undefined;
+  let projects: readonly ProjectMatch[] = [];
+  return (main = git.run(["rev-parse", "refs/heads/main"])): { main: string; path: string } | undefined => {
+    if (main === checked) return undefined;
+    if (!reads) {
+      if (git.run(["rev-parse", "HEAD"]) !== measured) throw Error(`records tooling tree is no longer at ${measured}`);
+      const graph = moduleGraph({ sourceRoot: git.cwd, corpusProjects: "declared" });
+      try {
+        const { files, directories, optionalFiles, projectMatches } = graph.describe([entry]);
+        projects = projectMatches;
+        const exact = new Set(files);
+        for (const row of optionalFiles) if (!row.inspectionOnly && selectionInput(row)) exact.add(row.path);
+        // A recursive declaration selects new members as well as the paths
+        // tracked in the pinned tree. Use the same matcher as module discovery.
+        const populations = directories.filter(row => row.kind !== "inspection" && !row.fixture)
+          .map(({ directory, member }) => ({ prefix: directory ? `${directory}/` : "", member }));
+        reads = path => path !== "" && (exact.has(path) || populations.some(({ prefix, member }) =>
+          path.startsWith(prefix) && (member === undefined || matchesModuleMember(path.slice(prefix.length), member))));
+      }
+      finally { graph.close(); }
+    }
+    const changes = parseNameStatus(git.output(["diff", "--name-status", "--no-renames", "-z", measured, main, "--"]));
+    const declared = reads;
+    const path = changes.find(change => declared(change.path))?.path ??
+      changedProjectMember(git.cwd, projects, changes, file => git.output(["show", `${main}:${file}`]));
+    if (path) return { main, path };
+    checked = main;
+    return undefined;
+  };
+}
 
 /** The outcome, whole: written beside itself and renamed into place, so a reader finds all of it or nothing. */
 export function writeOutcome<T extends object>(file: string, value: T & { status: number }, at = new Date()): void {
@@ -109,7 +155,7 @@ export type Seen<T extends object> =
   | { state: "running" }
   | { state: "ended"; outcome: Outcome & T }
   /** Gone without an outcome it can read, and why; `again` when it may be started once more (startAgain). */
-  | { state: "lost"; why: string; again: boolean };
+  | LostJob;
 
 /** What a job is now, by its unit's name. An ended job is marked so. */
 export function look<T extends object = object>(job: Job, units: Units, now: Date): Seen<T> {
@@ -166,6 +212,10 @@ export function systemdUnits(properties: (rank: Priority) => readonly string[], 
       if (r.error || r.status !== 0) throw new Error(`systemctl --user show ${name}.service: ${r.error?.message ?? r.stderr.trim()}`);
       const unit = shown(r.stdout);
       return unit.LoadState === "loaded" && unit.ActiveState !== "inactive" && unit.ActiveState !== "failed";
+    },
+    stop(name) {
+      const result = userManager("systemctl", ["--no-block", "stop", `${name}.service`], { phase: "tooling-cleanup", timeoutMs: 5_000 });
+      if (result.status !== 0) throw new Error(`cannot stop ${name}: ${userManagerFailure(result)}`);
     },
   };
 }

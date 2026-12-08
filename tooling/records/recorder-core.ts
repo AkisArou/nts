@@ -12,6 +12,8 @@ export type Part='core'|'wide';
 export type Pending={kind:string;name:string;record:string};
 export type RecordCase=Omit<Pending,'kind'>;
 export type Runner=(args:string[],root:string,kind:string)=>number;
+/** A supervised transaction yielded at a checkpoint and its delta must not be applied. */
+export const RECORDING_SUPERSEDED=75;
 /** What this records run has written so far: each record path it changed from
  * its committed bytes, with the SHA-256 of the bytes it left there. A path
  * already dirty when the run first touched it never enters the ledger. */
@@ -19,7 +21,7 @@ export type RecordRun={readonly written:ReadonlyMap<string,string>};
 /** The context of a question asked outside any records run. */
 export const NO_RUN:RecordRun={written:new Map()};
 export type ApplyOptions={say?:(line:string)=>void;identities?:(root:string,paths:readonly string[])=>Promise<Map<string,{source:string;driver:string}>>};
-export type RecordContext={environment?:Readonly<NodeJS.ProcessEnv>;recordingRun?:string};
+export type RecordContext={environment?:Readonly<NodeJS.ProcessEnv>;recordingRun?:string;checkpoint?:()=>boolean};
 export interface RecordFamily{
  /** Bind detached input observations to one record/apply transaction. */
  scope?(root:string,context?:RecordContext):RecordFamily;
@@ -252,6 +254,7 @@ function recordPending(root: string, kinds: readonly string[], run: Runner = def
   const committedAtStart = new Map<string, boolean>(), written = new Map<string, string>(), ledger: RecordRun = { written };
   const problem = (kind: string, what: string, error: unknown) => { say(`  ${kind}: REFUSED ${what}: ${error instanceof Error ? error.message : String(error)}`); failed += 1; };
   for (const kind of kinds) {
+    if (context.checkpoint?.() === false) return RECORDING_SUPERSEDED;
     let missing: Pending[], refreshes: Pending[];
     // One family's failed question is its own problem; later families still record.
     try {
@@ -314,6 +317,7 @@ function recordPending(root: string, kinds: readonly string[], run: Runner = def
       storage.delta(delta, out);
     }
   }
+  if (context.checkpoint?.() === false) return RECORDING_SUPERSEDED;
   if (delta) say(`record-pending: the delta of its ${out.rows.length} row(s) is ${delta}`);
   say(`record-pending: ${recorded} row(s) recorded${failed ? `, ${failed} problem(s)` : ""}; nothing is committed`);
   return failed ? 1 : 0;

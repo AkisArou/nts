@@ -99,9 +99,10 @@ export type LandingOutcome = "submitted" | "failed" | "landed" | "nothing" | "gi
  * started or started once more; then as its records commit stands
  * (LandingOutcome). It is `nothing` too when the recorder recorded nothing,
  * `failed` when the recorder or its start went wrong past saving, and
- * `given-up` when its unit ended without an outcome as often as it is started.
+ * `given-up` when its unit ended without an outcome as often as it is started,
+ * `held` when a watchdog stopped it, and `stale` when its tooling was superseded.
  */
-export type RecordsRunOutcome = "recording" | LandingOutcome;
+export type RecordsRunOutcome = "recording" | "held" | "stale" | LandingOutcome;
 
 /**
  * A part's last records run, and what came of it. It records in the part's
@@ -136,6 +137,8 @@ export type RecordsRun = {
   settled?: string;
   /** Where it stands, typed; `result` says the same in words. */
   outcome?: RecordsRunOutcome;
+  /** A superseded recorder can resume from a green run at or beyond this main. */
+  restartAt?: string;
 };
 
 /**

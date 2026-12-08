@@ -12,11 +12,13 @@ import {memoryCensusFamily} from './memory-census-record-family.ts';
 import {rustSelectorFamily} from '../gate/rust-selector-record-family.ts';
 import {fullGateFamily} from '../gate/full-gate-record-family.ts';
 import {fileURLToPath} from 'node:url';
-import {resolve} from 'node:path';
+import {relative,resolve} from 'node:path';
 import {WIDE} from '../gate/owed.mjs';
 import {runAsCommand} from '../differential/command-entry/main.ts';
-import {createRecorderCommand,recorderRequest,type RecorderAdmission,type RecorderCommandTable} from './recorder-command.ts';
+import {createRecorderCommand,recorderRequest,RECORDS_CHECKPOINT_ENV,type RecorderAdmission,type RecorderCommandTable} from './recorder-command.ts';
 import {createRecorder} from './recorder-core.ts';
+import {pinnedModuleChanges} from '../full-check/background.ts';
+import {Git} from '../full-check/git.ts';
 import {withPreparedOracle} from '../gate/canonical-environment.ts';
 import {oracleCommandOptions} from '../gate/oracle-entry-options.ts';
 import type {RecordFamily,Part} from './recorder-core.ts';
@@ -41,11 +43,24 @@ export const recorder=createRecorder(RECORD_FAMILIES);
 export const KINDS=Object.keys(RECORD_FAMILIES) as Kind[];
 export const {partOf,acceptedIn,findPending,recorderRuns,auditRecord,sourceDigests,recordPending,applyDelta,applyCommand}=recorder;
 export const KIND_STEPS=Object.fromEntries(Object.entries(RECORD_FAMILIES).map(([kind,row])=>[kind,row.steps])) as Readonly<Record<Kind,readonly string[]>>;
+
+export function recordsCheckpoint(git:Git,entry:string,say=(line:string)=>console.log(line)):()=>boolean {
+ const changes=pinnedModuleChanges(git,git.run(['rev-parse','HEAD']),entry);
+ return ()=>{
+  const changed=changes();
+  if(!changed)return true;
+  say(`record-pending: yielding at a family boundary, ${changed.path} changed on main ${changed.main}`);
+  return false;
+ };
+}
+
 runAsCommand(import.meta.url,async()=>{
  const request=recorderRequest(process.argv.slice(2),KINDS,process.env);
  if('apply' in request){process.exitCode=await recorder.applyCommand(ROOT,request.apply);return;}
  if('status' in request){process.exitCode=request.status;return;}
- process.exitCode=await withPreparedOracle(env=>createRecorderCommand(RECORD_FAMILIES,env).command(request,ROOT),{
+ const checkpoint=request.after&&process.env[RECORDS_CHECKPOINT_ENV]==='1'
+  ?recordsCheckpoint(new Git(ROOT),relative(ROOT,fileURLToPath(import.meta.url))):undefined;
+ process.exitCode=await withPreparedOracle(env=>createRecorderCommand(RECORD_FAMILIES,env,checkpoint).command(request,ROOT),{
   entry:import.meta.url,ambient:true,owned:oracleCommandOptions(process.env,{NTS_BIN:'text'}),
   admission:{key:'records-oracle-setup',what:'records oracle setup'},admissionScope:'setup',
  })??0;
