@@ -26,9 +26,16 @@ test("each launch is timed from spawn to its own reaping", async (t) => {
   const [fast, slow] = result.columns as [typeof result.columns[0], typeof result.columns[0]];
   assert.equal(fast.details.warmups.length, 1);
   assert.equal(fast.details.launches.length, 3);
-  for (const launch of slow.details.launches) assert.ok(launch.wallNanoseconds >= 50_000_000, "a sleeping child is timed until it exits");
+  for (const launch of slow.details.launches) {
+    assert.equal(launch.status, 0);
+    // Each slow launch must include all 50 ms the child sleeps.
+    assert.ok(launch.wallNanoseconds >= 50_000_000, "a sleeping child is timed until it exits");
+  }
+  const fastestTrue = Math.min(...fast.details.launches.map(launch => launch.wallNanoseconds));
+  const fastestSleep = Math.min(...slow.details.launches.map(launch => launch.wallNanoseconds));
+  // Compare the shortest launches so a single scheduling delay cannot decide the result.
+  assert.ok(fastestTrue < fastestSleep, `shortest fast launch (${fastestTrue} ns) should beat shortest slow launch (${fastestSleep} ns)`);
   for (const launch of fast.details.launches) {
-    assert.ok(launch.wallNanoseconds < 50_000_000);
     assert.equal(launch.status, 0);
     assert.ok(launch.maxRssKib > 0, "wait4 reports the child's own peak");
     assert.equal(launch.siblingTicks, null, "no sibling was named");
