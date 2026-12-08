@@ -325,14 +325,14 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
             "{name} is emitted only by native backends"
         );
     }
-    let unrendered: Vec<&&str> = NATIVE_COLUMN_HELPERS
+    let uncounted: Vec<&&str> = NATIVE_COLUMN_HELPERS
         .iter()
+        .chain(&NATIVE_CONCAT_ABI_HELPERS)
         .filter(|name| !refused_names.contains(**name))
         .collect();
     assert!(
-        unrendered.is_empty(),
-        "the native-only raw column helpers are counted in the floor as refused here, and \
-         these are not: {unrendered:?}"
+        uncounted.is_empty(),
+        "expected these native-only helpers in the refusal count: {uncounted:?}"
     );
     assert!(
         refused <= REFUSED_FLOOR,
@@ -514,7 +514,10 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
 // 152 for NATIVE_COLUMN_HELPERS, below: only native preparation produces them.
 // 158 includes four literal RegExp constructor/test/index helpers and its
 // two wide backtracking helpers. C and LLVM compile their matchers.
-const REFUSED_FLOOR: usize = 158;
+// 160 for NATIVE_CONCAT_ABI_HELPERS, below: only native emitters call them.
+const REFUSED_FLOOR: usize = 160;
+
+const NATIVE_CONCAT_ABI_HELPERS: [&str; 2] = ["nts_str_bigint_fragment", "nts_str_concat_alloc"];
 
 /// The raw f64 column forms of a `Map`'s helpers (`hir::tables::layout`). Only
 /// the C and LLVM preparation selects them; this lane keeps its own tables and
