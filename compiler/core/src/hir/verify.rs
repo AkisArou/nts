@@ -1509,6 +1509,17 @@ pub(super) fn compatible(found: &HirType, want: &HirType) -> bool {
     {
         return false;
     }
+    // A RegExp is runtime storage of its own: its operations call through the
+    // matcher it holds. No other reference is one, and it is none of them.
+    if (*found == HirType::Managed(super::ManagedType::RegExp))
+        != (*want == HirType::Managed(super::ManagedType::RegExp))
+        && found.may_hold_a_reference()
+        && want.may_hold_a_reference()
+        && *found != HirType::Erased
+        && *want != HirType::Erased
+    {
+        return false;
+    }
     // Two references are two pointers, however their types relate. A `Square`
     // where a `Shape` is expected is a no-op cast under base-first layout, and
     // a `Promise<void>` slot holding a `Promise<number>` is one pointer either
@@ -3725,6 +3736,21 @@ mod tests {
         }]
         .into();
         program
+    }
+
+    /// An object is no `RegExp`'s storage, nor the reverse. Two objects stay
+    /// interchangeable pointers, and a `RegExp` passes only as itself.
+    #[test]
+    fn a_regexp_is_compatible_only_with_itself() {
+        use nts_semantic_schema::TypeId;
+        let regexp = HirType::Managed(ManagedType::RegExp);
+        let object = HirType::Managed(ManagedType::Object(TypeId(1)));
+        let base = HirType::Managed(ManagedType::Object(TypeId(2)));
+        assert!(compatible(&object, &base));
+        assert!(compatible(&regexp, &regexp));
+        assert!(!compatible(&object, &regexp));
+        assert!(!compatible(&regexp, &object));
+        assert!(!compatible(&HirType::Managed(ManagedType::Date), &regexp));
     }
 
     #[test]

@@ -354,6 +354,17 @@ impl FuncBuilder<'_> {
             if have.is_managed() != want.is_managed() {
                 return Err(self.unsupported(id, &representation_mismatch(&have, want)));
             }
+            // **A RegExp is its own storage, not a layout an object shares.**
+            // Its compiled operations read the matcher and `lastIndex` from
+            // the runtime's RegExp struct, so a pointer to any other managed
+            // value is not a pointer to one, and the reverse reads that struct
+            // as fields. A source class asserted as `RegExpConstructor` builds
+            // its own instance ([`Self::regexp_source_representation`]), and
+            // passing it on as a `RegExp` handed an `OwnPattern` to
+            // `nts_regexp_test`, which called through its first field.
+            if let Some(why) = self.crossing_regexp_storage(&have, want) {
+                return Err(self.unsupported(id, &why));
+            }
             // **And base-first layout is a fact about a base, not about every
             // pair of object types.** The sentence above was true of the case it
             // was written for -- a subclass reaching a base-typed slot -- and the

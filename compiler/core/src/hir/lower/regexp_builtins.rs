@@ -2,7 +2,7 @@
 
 use super::{
     Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, ValueId, class_symbol,
-    declares_a_class, instance_type_of, syntax,
+    declares_a_class, instance_type_of, representation_word, syntax,
 };
 use crate::hir::{native::Pointee, regexp};
 use nts_semantic_schema::VariableKind;
@@ -53,6 +53,29 @@ impl FuncBuilder<'_> {
         }
         self.represent(instance)
             .filter(|ty| matches!(ty, HirType::Managed(ManagedType::Object(_))))
+    }
+
+    /// Why a managed value cannot be read as another across `RegExp` storage.
+    ///
+    /// Only a `RegExp` holds a matcher. Every other managed representation,
+    /// including the instance of a class asserted as `RegExpConstructor`, is
+    /// a different struct; the conversion is refused by name rather than made
+    /// a pointer cast that the runtime would call through.
+    pub(super) fn crossing_regexp_storage(&self, have: &HirType, want: &HirType) -> Option<String> {
+        let regexp = HirType::Managed(ManagedType::RegExp);
+        if (*have == regexp) == (*want == regexp) {
+            return None;
+        }
+        let word = |ty: &HirType| match ty {
+            HirType::Managed(ManagedType::Object(at)) => self.type_in_a_message(*at),
+            _ => representation_word(ty).to_owned(),
+        };
+        Some(format!(
+            "{} where {} is wanted -- a RegExp keeps its compiled matcher and `lastIndex` in \
+             the runtime's own storage, so a pointer to one is not a pointer to the other",
+            word(have),
+            word(want)
+        ))
     }
 
     pub(super) fn lower_regexp_literal(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
