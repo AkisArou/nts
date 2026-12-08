@@ -9,10 +9,15 @@
 //
 // expect-ir: all: no concat in joined
 // expect-ir: all: no concat in nested
+// expect-ir: c llvm: no str.concat.parts in joined
+// expect-ir: c llvm: no str.concat.parts in nested
 //
-// The run-time link in `joinedAtRunTime` keeps all four operands distinct in the native concatenation.
+// The run-time link in `joinedAtRunTime` keeps all four operands distinct.
+// C and LLVM copy them in one operation, and the JVM keeps the three binary joins.
 //
+// expect-ir: c llvm: no concat in joinedAtRunTime
 // expect-ir: c llvm: count str.concat.parts in joinedAtRunTime == 1
+// expect-ir: jvm: count concat in joinedAtRunTime >= 3
 
 export function joined(): number {
   const text = "0 1 -1 " + "42 -7 " + "1e3 " + "x";
