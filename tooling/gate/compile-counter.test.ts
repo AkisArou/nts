@@ -216,11 +216,12 @@ test("the real tripwire fails missed and legacy readings and stale rows, and lis
   writeFileSync(join(kept, "meta.json"), JSON.stringify(meta));
   const valid = { work_profile: COMPILE_WORK_PROFILE, work_settings: COMPILE_WORK_SETTINGS, counter_scope: COUNTER_SCOPE, arm: "nogc", status: 0, signal: null, cpu_s: 10, instructions: 100e9 };
   const env = counterEnvironment(t, root);
-  const check = (row: object, preflight = counterReading) => {
+  const runCheck = (preflight = counterReading) => spawnTest(process.execPath, [join(root, counterEntry)], { encoding: "utf8", env: {
+    ...env, NTS_COUNTER_TEST_PREFLIGHT: preflight, NTS_BIN: process.execPath, NTS_COMPILE_TIMES_FROM: kept, NTS_GATE_RUN_DIR: join(root, "run"),
+  } });
+  const check = (row: object, preflight?: string) => {
     writeFileSync(join(kept, "runtime_node_subject.json"), JSON.stringify(row));
-    return spawnTest(process.execPath, [join(root, counterEntry)], { encoding: "utf8", env: {
-      ...env, NTS_COUNTER_TEST_PREFLIGHT: preflight, NTS_BIN: process.execPath, NTS_COMPILE_TIMES_FROM: kept, NTS_GATE_RUN_DIR: join(root, "run"),
-    } });
+    return runCheck(preflight);
   };
   assert.equal(check(valid).status, 0);
   // Inside the band either way nothing is listed, so no drift is ever absorbed.
@@ -277,19 +278,21 @@ test("the real tripwire fails missed and legacy readings and stale rows, and lis
   const legacy = check(valid);
   assert.equal(legacy.status, 2);
   assert.match(legacy.stdout, /NOT MEASURED: incompatible counter scope/);
-  writeFileSync(join(kept, "meta.json"), JSON.stringify(meta));
-  for (const arm of [undefined, "rc"]) {
-    writeFileSync(join(kept, "meta.json"), JSON.stringify({ ...meta, arm }));
-    const wrong = check(valid);
-    assert.equal(wrong.status, 2);
-    assert.match(wrong.stdout, /NOT MEASURED: incompatible preparation arm/);
-  }
-  // The live-count preflight precedes the kept metadata, which precedes row validation.
+  writeFileSync(join(kept, "meta.json"), JSON.stringify({ ...meta, arm: undefined }));
+  const missingArm = check(valid);
+  assert.equal(missingArm.status, 2);
+  assert.match(missingArm.stdout, /NOT MEASURED: incompatible preparation arm/);
+  // The preflight takes precedence over the incompatible metadata.
+  writeFileSync(join(kept, "meta.json"), JSON.stringify({ ...meta, arm: "rc" }));
   const failedPreflight = check(valid, counterReading.replace(/^.* seconds sys\n/m, ""));
   assert.equal(failedPreflight.status, 2, failedPreflight.stdout + failedPreflight.stderr);
   assert.match(failedPreflight.stdout, /NOT MEASURED: cannot count instructions here: no waited-command CPU measurement/);
+  // A good preflight reaches the metadata before it validates the kept row.
+  const wrongArm = check({ ...valid, cpu_s: undefined });
+  assert.equal(wrongArm.status, 2, wrongArm.stdout + wrongArm.stderr);
+  assert.match(wrongArm.stdout, /NOT MEASURED: incompatible preparation arm/);
   writeFileSync(join(kept, "meta.json"), JSON.stringify(meta));
-  const missingCpu = check({ ...valid, cpu_s: undefined });
+  const missingCpu = runCheck();
   assert.equal(missingCpu.status, 1, missingCpu.stdout + missingCpu.stderr);
   assert.match(missingCpu.stdout, /NOT MEASURED +runtime\/node\/subject: no waited-command CPU measurement/);
   const mixed = check({ ...valid, arm: "rc" });
