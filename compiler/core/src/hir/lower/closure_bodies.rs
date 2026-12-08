@@ -908,13 +908,25 @@ impl FuncBuilder<'_> {
             // `null` with nothing expected is not a reference -- while the same
             // body written `{ return null; }` compiled. The two spellings are the
             // same function, which is the sentence four lines above this one.
-            self.lower_expecting(body, &return_type).map(|value| {
+            //
+            // **And returned through the same coercion**, for the same
+            // reason: the expected type guides the lowering but does not
+            // decide the value's representation. A concise body returned
+            // as lowered left every mismatch to the verifier, which aborts
+            // the whole program with no location where `{ return v; }`
+            // refused one function by name.
+            self.lower_expecting(body, &return_type).and_then(|value| {
                 // `x => f(x)` where `f` returns nothing. The call happens and
                 // there is no value to carry: C cannot `return` one from a
                 // void function, and the emitter declares no variable for a
                 // void-typed value to live in.
-                let carried = (!matches!(return_type, HirType::Void)).then_some(value);
+                let carried = if matches!(return_type, HirType::Void) {
+                    None
+                } else {
+                    Some(self.coerce(value, &return_type, body)?)
+                };
                 self.terminate(Terminator::Return(carried));
+                Ok(())
             })
         };
         self.returns = enclosing;
