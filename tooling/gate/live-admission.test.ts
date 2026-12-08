@@ -23,7 +23,7 @@ import { partsToCome } from "./step-scheduling.ts";
 import { observedRun } from "../landing/run-observations-fixture.ts";
 import { FAIL_FAST_STOP } from "./fail-fast.ts";
 import { killCause } from "./scopes/step-scope.ts";
-import { hostObservations, parseMemoryProtection, parseUnreclaimed } from "./host-observations.ts";
+import { CgroupObservations, hostObservations, parseMemoryProtection, parseUnreclaimed } from "./host-observations.ts";
 import { MeasurementBusy, measurementAdmission, measurementQueue } from "./measurement-admission.ts";
 import { assignTestValues } from "./test-environment.ts";
 import { ownMemory } from "./test-memory.ts";
@@ -214,7 +214,7 @@ function landingHost(state: { stat: string; full: number; machineFull: number; f
     cgroupText: (_group: string, file: string) => { if (state.fail || file !== "memory.stat") throw new Error("gone"); return state.stat; },
     cgroupMemoryLow: () => parseMemoryProtection(state.low ?? "0"),
     cgroupChildren: () => [rankGroup({ ownCgroup: () => own }, "landing")],
-    cgroupPopulation: () => ({ pids: state.populated === false ? [] : [1], unnamed: 0 }),
+    landingCharge: () => state.populated === false ? null : parseUnreclaimed(state.stat),
     cgroupCharge: () => { throw new Error("the charge is not the p90's basis"); },
   } as unknown as HostObservations;
   return host;
@@ -988,4 +988,59 @@ test("a fixture's line keeps its own landing protection, never the host's, whate
   const bare = liveObservation(hostObservations(capability), join(root, "bare", "line"), () => []);
   assert.equal(bare.landingProtectionBytes, 0);
   assert.match(bare.landingUnread!, /host observation protection is missing/);
+});
+
+test("a live-resident fixture's line uses its owned landing charge beside a populated landing", t => {
+  const dir = testScratch(t, "live-admission-owned-charge");
+  const runner = { ownCgroup: () => "/fixture-runner" };
+  const parent = rankParentGroup(runner), landing = rankGroup(runner, "landing"), child = `${landing}/check.scope`;
+  const stat = STAT(5 * GiB, GiB / 2, GiB / 2, 8 * GiB);
+  let present = true, members = "0\n";
+  const cgroups = new CgroupObservations({
+    inode: () => "1",
+    children: group => group === parent && present ? [RANK_SLICES.landing] : group === landing ? ["check.scope"] : [],
+    text: (group, file) => {
+      if (file === "cgroup.procs") return group === child ? members : "";
+      assert.deepEqual([group, file], [landing, "memory.stat"]);
+      return stat;
+    },
+  });
+  const capability = ownMemory(dir, { availableKiB: 8 * 2 ** 20, resident: { kind: "live" }, protection: { default: 8 * GiB }, landingChargeBytes: 2 * GiB });
+  const host = { ...hostObservations(capability), ...runner,
+    // Model the generic live-resident reads so this control also exercises main's path.
+    cgroupChildren: cgroups.children.bind(cgroups), cgroupPopulation: cgroups.population.bind(cgroups), cgroupText: cgroups.text.bind(cgroups),
+  };
+  const observe = () => liveObservation(host, capability.NTS_MEMORY_LEDGER, () => []);
+  const observation = observe(), decision = decideStart(waiter("agent", "agent", 1), [], observation);
+  assert.deepEqual([decision.start, decision.headroomBytes], [false, 6 * GiB]);
+  assert.equal(observation.landingChargeBytes, 2 * GiB);
+  assert.equal(observation.landingUnread, undefined);
+
+  // The live adapter keeps the former computation, including unnamed members in descendants.
+  const live = hostObservations({}, undefined, cgroups);
+  const population = host.cgroupPopulation(landing);
+  assert.deepEqual(population, { pids: [], unnamed: 1 });
+  assert.equal(live.landingCharge(landing), parseUnreclaimed(host.cgroupText(landing, "memory.stat")));
+  assert.equal(live.landingCharge(landing), 6 * GiB);
+  members = "";
+  assert.equal(live.landingCharge(landing), null, "an empty landing slice");
+  present = false;
+  assert.equal(live.landingCharge(landing), null, "an absent landing slice");
+  assert.equal(observe().landingChargeBytes, 2 * GiB, "owned charge survives a host landing's departure");
+
+  ownMemory(dir, { availableKiB: 8 * 2 ** 20 });
+  assert.equal(observe().landingChargeBytes, 2 * GiB, "memory updates keep the owned charge");
+  ownMemory(dir, { landingChargeBytes: null });
+  const absent = observe();
+  assert.equal(absent.landingChargeBytes, null);
+  assert.equal(absent.landingUnread, undefined, "explicit null is a reading");
+  const file = capability.NTS_HOST_OBSERVATIONS, packet = JSON.parse(readFileSync(file, "utf8"));
+  for (const resident of [packet.resident, { kind: "fixed", defaultBytes: 0 }]) {
+    for (const landingChargeBytes of [undefined, "not bytes", -1, 0.5]) {
+      writeFileSync(file, JSON.stringify({ ...packet, resident, landingChargeBytes }));
+      const unread = observe();
+      assert.equal(unread.landingChargeBytes, null);
+      assert.match(unread.landingUnread!, /host observation landingChargeBytes is missing or invalid/);
+    }
+  }
 });

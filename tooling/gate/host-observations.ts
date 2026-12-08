@@ -190,6 +190,7 @@ export type HostObservationFixture = {
    * no fixture's line keeps the host's landing protection (#1357). Absent, the
    * observation fails by name. */
   protection?:{default:number;cgroups?:Record<string,number>};
+  landingChargeBytes?:number|null;
 };
 
 export interface HostObservations {
@@ -213,6 +214,8 @@ export interface HostObservations {
   cgroupMemoryPeak(path:string,inode?:string):number;
   /** A cgroup's memory.low, in bytes (`max` as the largest safe integer). */
   cgroupMemoryLow(path:string):number;
+  /** The landing slice's unreclaimed bytes, or null without a populated slice. */
+  landingCharge(path:string):number|null;
   /** The child cgroups directly beneath `path`, as absolute cgroup paths.
    * A fixture's cgroups are the keys of its fixed `resident.cgroups`. */
   cgroupChildren(path:string):string[];
@@ -445,8 +448,7 @@ function paging(file:string){
 
 /** No fixture method falls back to a live observation. Reloading its owned
  * file lets the fixture move one resource without replacing its capability. */
-export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(path:string)=>readFileSync(path,'utf8')):HostObservations {
-  const cgroups=new CgroupObservations();
+export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(path:string)=>readFileSync(path,'utf8'),cgroups=new CgroupObservations()):HostObservations {
   const file=env[HOST_OBSERVATIONS];
   if(file!==undefined){
     if(!file)throw new HostObservationError('host observation capability path is missing or invalid');
@@ -650,6 +652,12 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(p
         if(value===undefined)throw new HostObservationError('host observation protection is missing');
         return number(value.cgroups?.[path]??value.default,'protection.cgroups.'+path);
       },
+      landingCharge:()=>{
+        const value=read().landingChargeBytes;
+        if(value===null)return null;
+        if(typeof value==='number'&&Number.isSafeInteger(value)&&value>=0)return value;
+        throw new HostObservationError('host observation landingChargeBytes is missing or invalid');
+      },
       cgroupMemoryPeak:(path,inode)=>{const value=read().scopePeak;if(value.kind==='live')return cgroups.peak(path,inode);fixtureScope(path,inode);return number(value.bytes,'scopePeak.bytes');},
       cgroupChildren:path=>{
         checkedGroup(path);const resident=read().resident;
@@ -697,6 +705,12 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(p
     cgroupText:(path,file)=>{cgroups.inode(path);return cgroups.text(path,file);},
     cgroupMemoryPeak:(path,inode)=>cgroups.peak(path,inode),
     cgroupMemoryLow:path=>{cgroups.inode(path);return parseMemoryProtection(cgroups.text(path,'memory.low'));},
+    landingCharge:path=>{
+      if(!cgroups.children(dirname(path)).includes(path))return null;
+      const {pids,unnamed}=cgroups.population(path);
+      if(pids.length+unnamed===0)return null;
+      cgroups.inode(path);return parseUnreclaimed(cgroups.text(path,'memory.stat'));
+    },
     cgroupChildren:path=>cgroups.children(path),
     cgroupCpu:path=>liveCgroupCpu(path,cgroups),
     ownCpu:liveOwnCpu,

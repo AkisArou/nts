@@ -647,11 +647,7 @@ export function rankParentGroup(host: Pick<HostObservations, "ownCgroup">): stri
 /** The cgroup of a rank's slice. */
 export const rankGroup = (host: Pick<HostObservations, "ownCgroup">, rank: Priority) => `${rankParentGroup(host)}/${RANK_SLICES[rank]}`;
 
-/**
- * The landing slice's kernel protection (memory.low) through `host`; zero
- * while there is no landing slice. A fixture's own capability supplies it
- * (host-observations.ts's `protection`), never the host's slice.
- */
+/** The landing slice's memory.low through `host`; zero without the slice. */
 export function landingKernelProtection(host: Pick<HostObservations, "ownCgroup" | "cgroupChildren" | "cgroupMemoryLow">): number {
   const landing = rankGroup(host, "landing");
   if (!host.cgroupChildren(rankParentGroup(host)).includes(landing)) return 0;
@@ -662,26 +658,16 @@ export function landingKernelProtection(host: Pick<HostObservations, "ownCgroup"
 export function liveObservation(host: HostObservations, dir: string, growth: () => readonly AdmittedGrowth[] = () => startedGrowth(dir, host)): AdmissionObservation {
   const { availableBytes } = host.memory();
   const memoryFullAvg10 = host.machinePressure().resources.memory.full.avg10;
-  const landing = rankGroup(host, "landing");
   let landingChargeBytes: number | null = null, landingProtectionBytes = 0;
   const unread: string[] = [];
-  // No `nts.slice` or landing slice yet is no landing. The machine's memory
-  // and pressure above decide, and fail by name when they cannot be read.
-  try {
-    if (host.cgroupChildren(rankParentGroup(host)).includes(landing)) {
-      const population = host.cgroupPopulation(landing);
-      if (population.pids.length + population.unnamed > 0) landingChargeBytes = parseUnreclaimed(host.cgroupText(landing, "memory.stat"));
-    }
-  } catch (error) {
+  const reportUnread = (error: unknown) => {
     if (!(error instanceof HostObservationError)) throw error;
     unread.push(error.message);
-  }
-  // Read on its own: a protection that cannot be read is named, and the line's own p90 still stands.
+  };
+  try { landingChargeBytes = host.landingCharge(rankGroup(host, "landing")); }
+  catch (error) { reportUnread(error); }
   try { landingProtectionBytes = landingKernelProtection(host); }
-  catch (error) {
-    if (!(error instanceof HostObservationError)) throw error;
-    unread.push(error.message);
-  }
+  catch (error) { reportUnread(error); }
   return { availableBytes, memoryFullAvg10, landingChargeBytes, landingP90Bytes: landingProtection(dir), landingProtectionBytes,
     ...(unread.length ? { landingUnread: unread.join("; ") } : {}), growth: growth() };
 }
