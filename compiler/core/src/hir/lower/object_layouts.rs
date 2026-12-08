@@ -219,6 +219,11 @@ pub(super) fn feature_of(record: &nts_semantic_schema::SymbolRecord) -> Option<S
 pub(super) const SHARED_BUFFER_REFUSAL: &str = "`new SharedArrayBuffer`, which would carry `ArrayBuffer`'s descriptor and answer \
      `instanceof ArrayBuffer` with `true`";
 
+enum LayoutProgress {
+    Ready(Layout),
+    Interfaces(TypeId),
+}
+
 pub(super) fn collect_anonymous_objects(
     snapshot: &SemanticSnapshot,
     probe: &FuncBuilder,
@@ -944,28 +949,103 @@ impl FuncBuilder<'_> {
             })
     }
 
+    /// A managed field stores a reference to a type. Its storage does not
+    /// depend on the field offsets of the referenced layout.
+    pub(super) fn require_layout_identity(
+        &mut self,
+        id: NodeId,
+        ty: TypeId,
+    ) -> Result<(), Diagnostic> {
+        let ty = self.class_behind(ty);
+        if self.layouts_in_progress.contains_key(&ty) {
+            return Ok(());
+        }
+        self.layout_of(id, ty).map(drop)
+    }
+
     pub(super) fn layout_of(&mut self, id: NodeId, ty: TypeId) -> Result<Layout, Diagnostic> {
-        // Before the lookup below, so `this` and its class share one layout:
-        // see [`Self::class_behind`].
+        let root = match self.begin_layout(id, ty)? {
+            LayoutProgress::Ready(layout) => return Ok(layout),
+            LayoutProgress::Interfaces(ty) => ty,
+        };
+
+        // Keep the existing interface-first collection order for layout
+        // merging. A pending layout already has its identity, and a layout
+        // here also has its complete fields for any base-prefix query.
+        let mut pending = vec![(root, 0)];
+        loop {
+            let Some((ty, next)) = pending.last_mut() else {
+                unreachable!("the root finishes the layout walk");
+            };
+            let ty = *ty;
+            let layout = self.layouts_in_progress[&ty]
+                .as_ref()
+                .expect("an interface walk has a complete layout");
+            if let Some(&face) = layout.interfaces.get(*next) {
+                *next += 1;
+                if !self
+                    .layouts_in_progress
+                    .contains_key(&self.class_behind(face))
+                    && let Ok(LayoutProgress::Interfaces(face)) = self.begin_layout(id, face)
+                {
+                    pending.push((face, 0));
+                }
+                continue;
+            }
+            pending.pop();
+            let layout = self
+                .layouts_in_progress
+                .remove(&ty)
+                .flatten()
+                .expect("the walk publishes a layout once");
+            if pending.is_empty() {
+                self.layouts.push(layout.clone());
+                return Ok(layout);
+            }
+            self.layouts.push(layout);
+        }
+    }
+
+    fn begin_layout(&mut self, id: NodeId, ty: TypeId) -> Result<LayoutProgress, Diagnostic> {
+        // `this` uses its class's layout and its place in the walk.
         let ty = self.class_behind(ty);
         if let Some(known) = self
             .layouts
             .iter()
             .find(|layout| layout.types.contains(&ty))
         {
-            return Ok(known.clone());
+            return Ok(LayoutProgress::Ready(known.clone()));
         }
+        if let Some(layout) = self.layouts_in_progress.get(&ty) {
+            return layout.clone().map(LayoutProgress::Ready).ok_or_else(|| {
+                self.unsupported(id, "a layout that requires its own field offsets")
+            });
+        }
+        // Register the identity before reading any field. Field references
+        // can bind to it immediately. Only completed shapes enter the layout
+        // collector and its structural-merge index.
+        self.layouts_in_progress.insert(ty, None);
+        let result = self.build_layout(id, ty);
+        if !matches!(result, Ok(LayoutProgress::Interfaces(_))) {
+            self.layouts_in_progress.remove(&ty);
+        }
+        result
+    }
+
+    fn build_layout(&mut self, id: NodeId, ty: TypeId) -> Result<LayoutProgress, Diagnostic> {
         // Before the snapshot lookup, because the union this stands for is not
         // a `TypeKind::Object` and would be refused as "not an object type"
         // three lines down.
         if let Some(provided) = self.provided_iterator_layout(id, ty) {
-            return provided;
+            return provided.map(LayoutProgress::Ready);
         }
         // The box a GLib boxed record lives in: a synthetic type, laid out
         // here rather than read from the snapshot.
         if ty == TypeId(crate::hir::BOXED_RECORD) {
             self.boxed_record_layout();
-            return self.layout_of(id, ty);
+            return Ok(LayoutProgress::Ready(
+                self.layouts[self.layouts.len() - 1].clone(),
+            ));
         }
         let record =
             self.snapshot.types.get(ty.0 as usize).ok_or_else(|| {
@@ -974,7 +1054,7 @@ impl FuncBuilder<'_> {
         if matches!(record.kind, TypeKind::Function(_)) {
             let layout = signature_layout(self.snapshot, ty);
             self.layouts.push(layout.clone());
-            return Ok(layout);
+            return Ok(LayoutProgress::Ready(layout));
         }
         // **A module's namespace has no fields either.** Its properties are the
         // module's exports, and a read of one goes to the export itself, through
@@ -984,7 +1064,7 @@ impl FuncBuilder<'_> {
         // module's one static instance (`ClosureStatic`), the same object on
         // every `import()`, and nothing in it is read.
         if let Some(module) = module_of_namespace(self.snapshot, ty) {
-            return Ok(self.namespace_layout(module, ty));
+            return Ok(LayoutProgress::Ready(self.namespace_layout(module, ty)));
         }
         // A tuple is a fixed-length heterogeneous sequence, which is what an
         // object with positional fields already is. Naming the fields `0`, `1`
@@ -998,13 +1078,15 @@ impl FuncBuilder<'_> {
         // neither.
         if let TypeKind::Tuple(elements) = &record.kind {
             let elements = elements.elements.clone();
-            return self.tuple_layout(id, ty, &elements);
+            return self
+                .tuple_layout(id, ty, &elements)
+                .map(LayoutProgress::Ready);
         }
         // A class this compiler provides rather than decomposes. It never
         // reaches the arm below, because it is never an `Object`: `Error`
         // arrives as a structured type and stays one.
         if let Some(layout) = self.provided_layout(ty) {
-            return Ok(layout);
+            return Ok(LayoutProgress::Ready(layout));
         }
         // The abstract generator, which the frontend does not decompose: it is
         // `lib.d.ts`'s `Generator<T, …>`, and its members describe a protocol
@@ -1012,7 +1094,7 @@ impl FuncBuilder<'_> {
         // every frame that yields `T` extends.
         if let Some(layout) = self.abstract_generator_layout(ty) {
             self.layouts.push(layout.clone());
-            return Ok(layout);
+            return Ok(LayoutProgress::Ready(layout));
         }
         let TypeKind::Object { properties } = &record.kind else {
             return Err(self.not_decomposed(id, ty));
@@ -1154,29 +1236,205 @@ impl FuncBuilder<'_> {
             if self.layouts[at].name.starts_with("Type") && !name.starts_with("Type") {
                 self.layouts.rename(at, name);
             }
-            return Ok(self.layouts[at].clone());
+            return Ok(LayoutProgress::Ready(self.layouts[at].clone()));
         }
 
         // Transitively closed and sorted -- see `Layout::interfaces`. Each one
         // is laid out here, because a backend handed a type id needs a layout
         // to get a name from and an interface reached only as a local's
         // declared type had none.
-        let interfaces = self.hierarchy.interfaces_of(ty);
-        for face in &interfaces {
-            let _ = self.layout_of(id, *face);
-        }
         let layout = Layout {
             types: vec![ty],
             name,
             // Transitively closed and sorted -- see `Layout::interfaces`. The
             // JVM does not walk `interface A extends B` at a call site, and a
             // hash-ordered list would make one input emit two byte sequences.
-            interfaces: interfaces.clone(),
+            interfaces: self.hierarchy.interfaces_of(ty),
             fields,
             methods,
             base,
         };
-        self.layouts.push(layout.clone());
-        Ok(layout)
+        if layout.interfaces.is_empty() {
+            self.layouts.push(layout.clone());
+            return Ok(LayoutProgress::Ready(layout));
+        }
+        self.layouts_in_progress.insert(ty, Some(layout));
+        Ok(LayoutProgress::Interfaces(ty))
+    }
+}
+
+#[cfg(test)]
+mod recursive_layout_tests {
+    use super::*;
+    use crate::hir::lower::LoweringSnapshot;
+    use nts_semantic_schema::{
+        Library, MemberKind, PropertyRecord, SymbolFlags, SymbolId, SymbolRecord, TupleElementKind,
+        TupleType,
+    };
+
+    fn record(name: &str, ty: TypeId) -> TypeRecord {
+        TypeRecord {
+            kind: TypeKind::Object {
+                properties: vec![PropertyRecord {
+                    name: name.into(),
+                    ty,
+                    readonly: false,
+                    optional: false,
+                    declaration: None,
+                    kind: MemberKind::Field,
+                    own: true,
+                }],
+            },
+            symbol: None,
+        }
+    }
+
+    fn tuple(first: TypeId, second: TypeId) -> TypeRecord {
+        TypeRecord {
+            kind: TypeKind::Tuple(TupleType {
+                elements: vec![first, second],
+                element_flags: vec![TupleElementKind::Required; 2],
+                fixed_length: 2,
+                readonly: false,
+            }),
+            symbol: None,
+        }
+    }
+
+    const NUMBER: TypeRecord = TypeRecord {
+        kind: TypeKind::Number,
+        symbol: None,
+    };
+
+    fn collection(snapshot: &mut SemanticSnapshot, ty: TypeId, name: &str, args: Vec<TypeId>) {
+        snapshot.types[ty.0 as usize].symbol = Some(SymbolId(0));
+        snapshot.symbols.push(SymbolRecord {
+            name: name.into(),
+            flags: SymbolFlags::INTERFACE,
+            builtin: None,
+            declarations: Vec::new(),
+            declaration_sites: Vec::new(),
+            ty: Some(ty),
+            aliased: None,
+            owner: None,
+            constructor_value: None,
+            library: Some(Library::Es),
+            value_provenance: None,
+        });
+        snapshot.type_arguments.insert(ty, args);
+    }
+
+    fn layout(builder: &mut FuncBuilder, ty: TypeId) -> Layout {
+        match builder.layout_of(NodeId(0), ty) {
+            Ok(layout) => layout,
+            Err(error) => panic!("layout of {ty:?} refused: {}", error.message),
+        }
+    }
+
+    #[test]
+    fn recursive_collection_fields_keep_their_payload_identity() {
+        let owner = TypeId(0);
+        let field = TypeId(1);
+        let number = TypeId(2);
+        let object = Box::new(HirType::Managed(ManagedType::Object(owner)));
+        for (name, args, expected) in [
+            ("Set", vec![owner], ManagedType::Set(object.clone())),
+            (
+                "Map",
+                vec![number, owner],
+                ManagedType::Map(Box::new(HirType::NUMBER), object),
+            ),
+        ] {
+            let mut snapshot = SemanticSnapshot::default();
+            snapshot
+                .types
+                .extend([record("links", field), record("unused", number), NUMBER]);
+            collection(&mut snapshot, field, name, args);
+            let lowering = LoweringSnapshot::new(&snapshot);
+            let mut hierarchy = Hierarchy::default();
+            hierarchy.implements.insert(owner, vec![owner]);
+            let mut builder = FuncBuilder::probe(&lowering);
+            builder.hierarchy = &hierarchy;
+            for _ in 0..2 {
+                let result = layout(&mut builder, owner);
+                assert_eq!(result.types, [owner]);
+                assert_eq!(result.fields[0].ty, HirType::Managed(expected.clone()));
+            }
+            assert_eq!(builder.layouts.len(), 1);
+            assert!(builder.layouts_in_progress.is_empty());
+        }
+    }
+
+    #[test]
+    fn recursive_tuple_element_uses_its_owners_identity() {
+        let owner = TypeId(0);
+        let pair = TypeId(1);
+        let number = TypeId(2);
+        let mut snapshot = SemanticSnapshot::default();
+        snapshot
+            .types
+            .extend([record("pair", pair), tuple(owner, number), NUMBER]);
+        let lowering = LoweringSnapshot::new(&snapshot);
+        let mut builder = FuncBuilder::probe(&lowering);
+        assert_eq!(
+            layout(&mut builder, owner).fields[0].ty,
+            HirType::Managed(ManagedType::Object(pair))
+        );
+        assert_eq!(
+            layout(&mut builder, pair).fields[0].ty,
+            HirType::Managed(ManagedType::Object(owner))
+        );
+        assert_eq!(builder.layouts.len(), 2);
+        assert!(builder.layouts_in_progress.is_empty());
+    }
+
+    #[test]
+    fn field_and_interface_walks_share_the_same_identities() {
+        let first = TypeId(0);
+        let second = TypeId(1);
+        let pair = TypeId(2);
+        let number = TypeId(3);
+        let mut snapshot = SemanticSnapshot::default();
+        snapshot.types.extend([
+            record("pair", pair),
+            record("back", first),
+            tuple(second, number),
+            NUMBER,
+        ]);
+        let lowering = LoweringSnapshot::new(&snapshot);
+        let mut hierarchy = Hierarchy::default();
+        hierarchy.implements.insert(first, vec![second]);
+        hierarchy.implements.insert(second, vec![first]);
+        let mut builder = FuncBuilder::probe(&lowering);
+        builder.hierarchy = &hierarchy;
+        assert!(layout(&mut builder, first).interfaces.contains(&second));
+        let second_layout = layout(&mut builder, second);
+        assert!(second_layout.interfaces.contains(&first));
+        assert_eq!(
+            second_layout.fields[0].ty,
+            HirType::Managed(ManagedType::Object(first))
+        );
+        assert_eq!(builder.layouts.len(), 3);
+        assert!(builder.layouts_in_progress.is_empty());
+    }
+
+    #[test]
+    fn acyclic_interface_is_collected_before_its_implementer() {
+        let object = TypeId(0);
+        let face = TypeId(1);
+        let number = TypeId(2);
+        let mut snapshot = SemanticSnapshot::default();
+        snapshot
+            .types
+            .extend([record("value", number), record("count", number), NUMBER]);
+        let lowering = LoweringSnapshot::new(&snapshot);
+        let mut hierarchy = Hierarchy::default();
+        hierarchy.implements.insert(object, vec![face]);
+        let mut builder = FuncBuilder::probe(&lowering);
+        builder.hierarchy = &hierarchy;
+        assert_eq!(layout(&mut builder, object).interfaces, [face]);
+        assert_eq!(builder.layouts[0].types, [face]);
+        assert_eq!(builder.layouts[1].types, [object]);
+        assert!(builder.layouts_in_progress.is_empty());
     }
 }

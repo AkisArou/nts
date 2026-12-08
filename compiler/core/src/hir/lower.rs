@@ -1598,6 +1598,7 @@ struct FuncBuilder<'a> {
     catch: catch_calls::Context,
     /// Layouts discovered while lowering this function.
     layouts: BuilderLayouts,
+    layouts_in_progress: rustc_hash::FxHashMap<TypeId, Option<Layout>>,
     /// Whose signature a particular call's arguments answer to, where the call
     /// node's own resolved target names something else.
     ///
@@ -1996,6 +1997,7 @@ impl<'a> FuncBuilder<'a> {
             returns: HirType::Void,
             selected_result: None,
             layouts: BuilderLayouts::default(),
+            layouts_in_progress: rustc_hash::FxHashMap::default(),
             callee_signature: None,
             argument_declaration: None,
             delegated_signature: None,

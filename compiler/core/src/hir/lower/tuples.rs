@@ -309,7 +309,7 @@ impl FuncBuilder<'_> {
             if let HirType::Managed(ManagedType::Object(inner)) = &field
                 && *inner != ty
             {
-                self.layout_of(id, *inner)?;
+                self.require_layout_identity(id, *inner)?;
             }
             fields.push(Field {
                 // `_0`, not `0`: the name reaches C as a struct member and

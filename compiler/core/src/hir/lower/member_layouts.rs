@@ -710,7 +710,7 @@ impl FuncBuilder<'_> {
                 && *inner != ty
                 && (self.is_tuple(*inner) || self.is_a_signature(*inner))
             {
-                self.layout_of(id, *inner)?;
+                self.require_layout_identity(id, *inner)?;
             }
             // An optional field's absence has to live somewhere, and a tag is
             // where. This used to be refused outright -- "an optional field
