@@ -29,6 +29,13 @@ impl Project {
     fn capture(&self) -> SemanticSnapshot {
         capture(&self.0)
     }
+    fn set_compiler_option(&self, name: &str, value: serde_json::Value) {
+        let path = self.0.join("tsconfig.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["compilerOptions"][name] = value;
+        std::fs::write(path, config.to_string()).unwrap();
+    }
 }
 fn capture(root: &Utf8Path) -> SemanticSnapshot {
     let snapshot = Frontend::new(root)
@@ -75,6 +82,151 @@ fn runtime(result: &ReachedFeatures) -> Vec<&str> {
         .filter(|f| f.requires_provider())
         .map(|f| f.feature.name.as_str())
         .collect()
+}
+
+#[test]
+fn library_facets_reach_their_runtime_members() {
+    for (feature, member, source) in [
+        (
+            "Function",
+            "apply",
+            "export function subject(f: (x: number) => number) { return f.apply(null, [1]); }",
+        ),
+        (
+            "Function",
+            "bind",
+            "export function subject(f: (x: number) => number) { return f.bind(null, 1)(); }",
+        ),
+        (
+            "Function",
+            "call",
+            "export function subject(f: (x: number) => number) { return f.call(null, 1); }",
+        ),
+        (
+            "Function",
+            "name",
+            "export function subject(f: (x: number) => number) { return f.name; }",
+        ),
+        (
+            "Function",
+            "bind",
+            "class C { constructor(readonly x: number) {} } export function subject() { return C.bind(null, 1); }",
+        ),
+        (
+            "Array",
+            "map",
+            "export function subject(ro: ReadonlyArray<number>) { return ro.map(x => x + 1); }",
+        ),
+        (
+            "Map",
+            "get",
+            "export function subject(rm: ReadonlyMap<string, number>) { return rm.get('one'); }",
+        ),
+        (
+            "Set",
+            "has",
+            "export function subject(rs: ReadonlySet<number>) { return rs.has(1); }",
+        ),
+    ] {
+        let project = Project::new(member, source);
+        let snapshot = project.capture();
+        let result = reached(&snapshot, &["subject"], |_| None);
+        assert_eq!(runtime(&result), [feature], "{source}");
+        let binding = result
+            .features()
+            .iter()
+            .find(|f| f.requires_provider())
+            .unwrap();
+        assert_eq!(binding.feature.library, Library::Es, "{source}");
+        let demand = binding.demand(&snapshot);
+        assert_eq!(
+            demand.members,
+            [format!("prototype.{member}")].into(),
+            "{source}"
+        );
+        if feature == "Function" {
+            assert!(snapshot.semantics.strict_bind_call_apply);
+            project.set_compiler_option("strictBindCallApply", false.into());
+            let loose = project.capture();
+            assert!(!loose.semantics.strict_bind_call_apply);
+            let result = reached(&loose, &["subject"], |_| None);
+            assert_eq!(runtime(&result), ["Function"], "{source}");
+            let binding = result
+                .features()
+                .iter()
+                .find(|f| f.requires_provider())
+                .unwrap();
+            assert_eq!(binding.feature.library, Library::Es, "{source}");
+            assert_eq!(binding.demand(&loose), demand, "{source}");
+        }
+    }
+
+    let snapshot = Project::new(
+        "source-owned-facets",
+        "interface CallableFunction { call(x: number): number }\n\
+         interface ReadonlyArray { map(x: number): number }\n\
+         interface ReadonlyMap<K, V> { get(key: K): V }\n\
+         export function subject(f: CallableFunction, ro: ReadonlyArray, rm: ReadonlyMap<string, number>) {\n\
+             return f.call(1) + ro.map(2) + rm.get('one');\n\
+         }",
+    )
+    .capture();
+    assert_eq!(
+        runtime(&reached(&snapshot, &["subject"], |_| None)),
+        [] as [&str; 0]
+    );
+}
+
+#[test]
+fn a_library_facet_keeps_its_builtin_member_among_augmentations() {
+    let project = Project::new(
+        "augmented-readonly-map",
+        "
+        declare global { interface ReadonlyMap<K, V> { extra(): void } }
+        export function builtin(rm: ReadonlyMap<string, number>) { return rm.get('one'); }
+        export function own(rm: ReadonlyMap<string, number>) { rm.extra(); }
+        export function external(rm: ReadonlyMap<string, number>) { rm.packageMethod(); }
+        ",
+    );
+    let extension = project.0.join("node_modules/@types/extension");
+    std::fs::create_dir_all(&extension).unwrap();
+    std::fs::write(
+        extension.join("index.d.ts"),
+        "interface ReadonlyMap<K, V> { packageMethod(): void }",
+    )
+    .unwrap();
+    project.set_compiler_option("types", serde_json::json!(["extension"]));
+    let snapshot = project.capture();
+    let package_member = snapshot
+        .symbols
+        .iter()
+        .find(|symbol| symbol.name.public_name() == Some("packageMethod"))
+        .unwrap();
+    assert_eq!(
+        package_member.library,
+        Some(Library::Package("@types/extension".into()))
+    );
+    let owner = &snapshot.symbols[package_member.owner.unwrap().0 as usize];
+    assert_eq!(owner.name.public_name(), Some("ReadonlyMap"));
+    assert_eq!(owner.library, None);
+    let builtin = reached(&snapshot, &["builtin"], |_| None);
+    assert_eq!(runtime(&builtin), ["Map"]);
+    let map = builtin
+        .features()
+        .iter()
+        .find(|feature| feature.requires_provider())
+        .unwrap();
+    assert!(
+        map.demand(&snapshot).members.contains("prototype.get"),
+        "{builtin:?}"
+    );
+    for extension in ["own", "external"] {
+        assert_eq!(
+            runtime(&reached(&snapshot, &[extension], |_| None)),
+            [] as [&str; 0],
+            "{extension}"
+        );
+    }
 }
 
 #[test]
@@ -445,7 +597,8 @@ fn actual_owner_and_alias_work_is_amortized_across_symbols_and_repeated_uses() {
     for count in [4, 16, 64] {
         // Raw chains retain checked leaf/owner provenance. No claim is made
         // that these synthetic intermediate namespaces were captured by tsrs.
-        let mut symbols = snapshot.symbols.clone();
+        let mut staged = snapshot.clone();
+        let symbols = &mut staged.symbols;
         let mut parent = root;
         let mut chain = Vec::new();
         for index in 0..count {
@@ -467,7 +620,7 @@ fn actual_owner_and_alias_work_is_amortized_across_symbols_and_repeated_uses() {
             aliases.push(symbol);
             parent = symbol;
         }
-        let mut bindings = FeatureBindings::new(&symbols);
+        let mut bindings = FeatureBindings::new(&staged);
         assert!(
             bindings
                 .global(chain[0], GlobalMeaning::Value)
@@ -499,8 +652,8 @@ fn actual_owner_and_alias_work_is_amortized_across_symbols_and_repeated_uses() {
         }
         assert_eq!(bindings.work(), work);
         println!("owner chain={count} aliases={count} repeated=20 actual work={work:?}");
-        let mut missing = symbols.clone();
-        missing[root.0 as usize].flags.0 &= !SymbolFlags::GLOBAL_VALUE.0;
+        let mut missing = staged.clone();
+        missing.symbols[root.0 as usize].flags.0 &= !SymbolFlags::GLOBAL_VALUE.0;
         let mut bindings = FeatureBindings::new(&missing);
         assert!(
             bindings
@@ -518,8 +671,8 @@ fn actual_owner_and_alias_work_is_amortized_across_symbols_and_repeated_uses() {
             );
         }
         assert_eq!(bindings.work(), work);
-        let mut cyclic = symbols;
-        cyclic[chain[0].0 as usize].owner = Some(chain[0]);
+        let mut cyclic = staged;
+        cyclic.symbols[chain[0].0 as usize].owner = Some(chain[0]);
         let mut bindings = FeatureBindings::new(&cyclic);
         assert!(bindings.get(parent, GlobalMeaning::Value).is_err());
         let work = bindings.work();
@@ -656,7 +809,7 @@ fn primitive_members_keep_their_checked_owner_and_source_decoys_do_not() {
         .filter(|(_, ty)| ty.symbol == Some(owner))
         .collect();
     println!("captured declaring owner types: {owner_types:?}");
-    let feature = feature_binding(&snapshot.symbols, member, GlobalMeaning::Value)
+    let feature = feature_binding(&snapshot, member, GlobalMeaning::Value)
         .unwrap()
         .unwrap();
     assert_eq!(feature.name(), "String");
@@ -680,7 +833,7 @@ fn primitive_members_keep_their_checked_owner_and_source_decoys_do_not() {
         .unwrap();
     assert!(
         feature_binding(
-            &snapshot.symbols,
+            &snapshot,
             SymbolId(u32::try_from(own.0).unwrap()),
             GlobalMeaning::Value
         )
@@ -691,14 +844,14 @@ fn primitive_members_keep_their_checked_owner_and_source_decoys_do_not() {
     missing.symbols[owner.0 as usize].flags.0 &= !SymbolFlags::GLOBAL_VALUE.0;
     missing.symbols[owner.0 as usize].constructor_value = None;
     assert!(
-        feature_binding(&missing.symbols, member, GlobalMeaning::Value)
+        feature_binding(&missing, member, GlobalMeaning::Value)
             .unwrap()
             .is_none()
     );
     let mut cyclic = snapshot.clone();
     cyclic.symbols[member.0 as usize].owner = Some(member);
     assert!(cyclic.validate().is_err());
-    assert!(feature_binding(&cyclic.symbols, member, GlobalMeaning::Value).is_err());
+    assert!(feature_binding(&cyclic, member, GlobalMeaning::Value).is_err());
     cyclic.symbols[member.0 as usize].owner = Some(SymbolId(u32::MAX));
     assert!(cyclic.validate().is_err());
 }
@@ -726,7 +879,7 @@ fn a_member_whose_owner_value_is_the_librarys_keeps_its_global() {
     let owner = record.owner.expect("actual member declaring owner").0 as usize;
     snapshot.symbols[owner].library = None;
     assert_eq!(snapshot.symbols[owner].value_library(), Some(&Library::Es));
-    let feature = feature_binding(&snapshot.symbols, member, GlobalMeaning::Value)
+    let feature = feature_binding(&snapshot, member, GlobalMeaning::Value)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -778,7 +931,7 @@ fn constructor_interfaces_require_the_actual_global_value_and_type_identity() {
     let static_owner = &snapshot.symbols[static_member.1.owner.unwrap().0 as usize];
     assert!(static_owner.constructor_value.is_some(), "{static_owner:?}");
     assert_eq!(
-        feature_binding(&snapshot.symbols, static_id, GlobalMeaning::Value)
+        feature_binding(&snapshot, static_id, GlobalMeaning::Value)
             .unwrap()
             .unwrap()
             .name(),

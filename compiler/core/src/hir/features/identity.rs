@@ -3,7 +3,10 @@
 //! Scope membership and provenance come from the checker-owned symbol record.
 //! A written name, a type with that name, or a module export is not that fact.
 
-use nts_semantic_schema::{Library, SnapshotError, SymbolFlags, SymbolId, SymbolRecord};
+use nts_semantic_schema::{
+    DeclarationSource, Library, SemanticSnapshot, SnapshotError, SymbolFlags, SymbolId,
+    SymbolRecord,
+};
 
 /// The two independent meanings in the checker's global binding tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -140,23 +143,79 @@ pub fn global_binding(
     Err(SnapshotError::Project("cyclic global binding alias".into()))
 }
 
-/// The canonical global supplying this checked reference, including a member
-/// declared by that global. Owners are followed only through library-owned
-/// symbols; an own source member never inherits a builtin's attribution.
+/// The feature supplying this checked reference. Owners are followed only
+/// through library-owned symbols, so a source member keeps its own attribution.
 pub fn feature_binding(
-    symbols: &[SymbolRecord],
+    snapshot: &SemanticSnapshot,
     symbol: SymbolId,
     meaning: GlobalMeaning,
-) -> Result<Option<GlobalBinding<'_>>, SnapshotError> {
-    FeatureBindings::new(symbols).get(symbol, meaning)
+) -> Result<Option<FeatureBinding<'_>>, SnapshotError> {
+    FeatureBindings::new(snapshot).get(symbol, meaning)
 }
 
-type Answer = Result<Option<(SymbolId, GlobalMeaning)>, std::sync::Arc<str>>;
+/// A checked declaration and the feature it supplies. A library instance
+/// interface can supply a runtime feature without declaring its global value.
+#[derive(Debug, Clone, Copy)]
+pub struct FeatureBinding<'a> {
+    symbol: SymbolId,
+    record: &'a SymbolRecord,
+    name: &'a str,
+    library: &'a Library,
+}
+
+impl<'a> FeatureBinding<'a> {
+    #[must_use]
+    pub const fn symbol(self) -> SymbolId {
+        self.symbol
+    }
+    #[must_use]
+    pub const fn record(self) -> &'a SymbolRecord {
+        self.record
+    }
+    #[must_use]
+    pub const fn name(self) -> &'a str {
+        self.name
+    }
+    #[must_use]
+    pub const fn library(self) -> &'a Library {
+        self.library
+    }
+}
+
+impl<'a> From<GlobalBinding<'a>> for FeatureBinding<'a> {
+    fn from(binding: GlobalBinding<'a>) -> Self {
+        Self {
+            symbol: binding.symbol,
+            record: binding.record,
+            name: binding.name,
+            library: binding.library,
+        }
+    }
+}
+
+// Checked ES global interfaces that supply instance members of a different
+// runtime feature. Direct references to these interfaces remain type bindings.
+const ES_INSTANCE_FACETS: &[(&str, &str)] = &[
+    ("CallableFunction", "Function"),
+    ("NewableFunction", "Function"),
+    ("ReadonlyArray", "Array"),
+    ("ReadonlyMap", "Map"),
+    ("ReadonlySet", "Set"),
+];
+
+#[derive(Debug, Clone, Copy)]
+enum Identity {
+    Global(SymbolId, GlobalMeaning),
+    EsFacet(SymbolId, &'static str),
+}
+
+type Answer = Result<Option<Identity>, std::sync::Arc<str>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Projection {
     Reference,
-    Owner,
+    // A merged owner can have members declared by more than one library.
+    Owner { es_member: bool },
     Global,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -167,7 +226,7 @@ struct Key {
 }
 
 enum Step<'a> {
-    Done(Option<(SymbolId, GlobalMeaning)>),
+    Done(Option<Identity>),
     Next(Key, Check<'a>),
 }
 enum Check<'a> {
@@ -190,15 +249,17 @@ pub struct AttributionWork {
 #[derive(Debug)]
 pub struct FeatureBindings<'a> {
     symbols: &'a [SymbolRecord],
+    declaration_sources: &'a [DeclarationSource],
     answers: rustc_hash::FxHashMap<Key, Answer>,
     work: AttributionWork,
 }
 
 impl<'a> FeatureBindings<'a> {
     #[must_use]
-    pub fn new(symbols: &'a [SymbolRecord]) -> Self {
+    pub fn new(snapshot: &'a SemanticSnapshot) -> Self {
         Self {
-            symbols,
+            symbols: &snapshot.symbols,
+            declaration_sources: &snapshot.declaration_sources,
             answers: rustc_hash::FxHashMap::default(),
             work: AttributionWork::default(),
         }
@@ -211,32 +272,46 @@ impl<'a> FeatureBindings<'a> {
         &mut self,
         symbol: SymbolId,
         meaning: GlobalMeaning,
-    ) -> Result<Option<GlobalBinding<'a>>, SnapshotError> {
-        self.binding(Key {
+    ) -> Result<Option<FeatureBinding<'a>>, SnapshotError> {
+        match self.identity(Key {
             symbol,
             meaning,
             projection: Projection::Reference,
-        })
+        })? {
+            Some(Identity::Global(symbol, meaning)) => {
+                Ok(global_binding(self.symbols, symbol, meaning)?.map(FeatureBinding::from))
+            }
+            Some(Identity::EsFacet(symbol, name)) => Ok(Some(FeatureBinding {
+                symbol,
+                record: &self.symbols[symbol.0 as usize],
+                name,
+                library: &Library::Es,
+            })),
+            None => Ok(None),
+        }
     }
     pub fn global(
         &mut self,
         symbol: SymbolId,
         meaning: GlobalMeaning,
     ) -> Result<Option<GlobalBinding<'a>>, SnapshotError> {
-        self.binding(Key {
+        match self.identity(Key {
             symbol,
             meaning,
             projection: Projection::Global,
-        })
-    }
-    fn binding(&mut self, key: Key) -> Result<Option<GlobalBinding<'a>>, SnapshotError> {
-        match self
-            .resolve(key)
-            .map_err(|error| SnapshotError::Project(error.to_string()))?
-        {
-            Some((symbol, meaning)) => global_binding(self.symbols, symbol, meaning),
+        })? {
+            Some(Identity::Global(symbol, meaning)) => {
+                global_binding(self.symbols, symbol, meaning)
+            }
+            Some(Identity::EsFacet(..)) => Err(SnapshotError::Project(
+                "global lookup reached a library instance facet".into(),
+            )),
             None => Ok(None),
         }
+    }
+    fn identity(&mut self, key: Key) -> Result<Option<Identity>, SnapshotError> {
+        self.resolve(key)
+            .map_err(|error| SnapshotError::Project(error.to_string()))
     }
     fn resolve(&mut self, root: Key) -> Answer {
         let mut path = Vec::new();
@@ -289,10 +364,16 @@ impl<'a> FeatureBindings<'a> {
             .map_err(failure)?
             .is_some()
         {
-            return Ok(Step::Done(Some((key.symbol, key.meaning))));
+            return Ok(Step::Done(Some(Identity::Global(key.symbol, key.meaning))));
         }
         if key.projection == Projection::Global {
             return Ok(Step::Done(None));
+        }
+        if matches!(key.projection, Projection::Owner { es_member: true })
+            && key.meaning == GlobalMeaning::Value
+            && let Some(runtime) = self.es_instance_facet(key.symbol, record)?
+        {
+            return Ok(Step::Done(Some(Identity::EsFacet(key.symbol, runtime))));
         }
         let Some(library) = record.library.as_ref() else {
             return Ok(Step::Done(None));
@@ -300,7 +381,7 @@ impl<'a> FeatureBindings<'a> {
         if !record.declarations.is_empty() || record.declaration_sites.is_empty() {
             return Err("contradictory library member ownership".into());
         }
-        if key.projection == Projection::Owner
+        if matches!(key.projection, Projection::Owner { .. })
             && let Some(value) = record.constructor_value
         {
             self.work.constructor_hops += 1;
@@ -328,18 +409,59 @@ impl<'a> FeatureBindings<'a> {
         Ok(Step::Next(
             Key {
                 symbol: owner,
-                projection: Projection::Owner,
+                projection: Projection::Owner {
+                    es_member: *library == Library::Es,
+                },
                 ..key
             },
             Check::Owner(library),
         ))
     }
+
+    fn es_instance_facet(
+        &self,
+        symbol: SymbolId,
+        record: &SymbolRecord,
+    ) -> Result<Option<&'static str>, std::sync::Arc<str>> {
+        if !record
+            .flags
+            .contains(SymbolFlags::GLOBAL_TYPE.union(SymbolFlags::INTERFACE))
+        {
+            return Ok(None);
+        }
+        let Some(&(_, runtime)) = ES_INSTANCE_FACETS
+            .iter()
+            .find(|&&(facet, _)| record.name.public_name() == Some(facet))
+        else {
+            return Ok(None);
+        };
+        if let Some(binding) =
+            global_binding(self.symbols, symbol, GlobalMeaning::Type).map_err(failure)?
+        {
+            return Ok((*binding.library() == Library::Es).then_some(runtime));
+        }
+        // A source augmentation makes the merged symbol's library field
+        // empty. Its checked ES declaration still supplies ES-owned members.
+        let has_es_declaration = !record.declarations.is_empty()
+            && record.declaration_sites.iter().any(|site| {
+                self.declaration_sources
+                    .get(site.source.0 as usize)
+                    .is_some_and(|source| {
+                        Library::of_path(source.path.as_str()) == Some(Library::Es)
+                    })
+            });
+        Ok(has_es_declaration.then_some(runtime))
+    }
+
     /// A resolved global's library as [`global_binding`] reads it for that
     /// meaning: a value's from its value declarations, a type's from its
     /// symbol. A target's surface may declare a lib's interface in the
     /// program's files (`target.chromium()`'s `HTMLButtonElement`) while its
     /// value stays the library's; the value binding is still the library's.
-    fn library_of(&self, (symbol, meaning): (SymbolId, GlobalMeaning)) -> Option<&'a Library> {
+    fn library_of(&self, identity: Identity) -> Option<&'a Library> {
+        let Identity::Global(symbol, meaning) = identity else {
+            return Some(&Library::Es);
+        };
         let record = self.symbols.get(symbol.0 as usize)?;
         match meaning {
             GlobalMeaning::Value => record.value_library(),
@@ -366,5 +488,23 @@ fn failure(error: SnapshotError) -> std::sync::Arc<str> {
     match error {
         SnapshotError::Project(message) => message.into(),
         error => error.to_string().into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_es_instance_facet_names_a_manifest_feature() {
+        let manifest = super::super::compiler_providers();
+        for &(facet, runtime) in ES_INSTANCE_FACETS {
+            assert!(
+                manifest
+                    .iter()
+                    .any(|provider| { provider.feature.strip_prefix("es:") == Some(runtime) }),
+                "{facet} points to a missing provider feature {runtime}"
+            );
+        }
     }
 }

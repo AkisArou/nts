@@ -30,7 +30,8 @@ mod reached;
 pub(super) use compiler::compiler_global;
 pub use compiler::{CompilerProvider, ProviderKind, Use, compiler_providers};
 pub use identity::{
-    AttributionWork, FeatureBindings, GlobalBinding, GlobalMeaning, feature_binding, global_binding,
+    AttributionWork, FeatureBinding, FeatureBindings, GlobalBinding, GlobalMeaning,
+    feature_binding, global_binding,
 };
 pub use reached::{
     AvailabilityProbe, FeatureDemand, FeatureId, FeatureReachPlan, FeatureUse, FeatureWitness,

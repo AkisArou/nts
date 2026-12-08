@@ -786,7 +786,7 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
             normalized,
             bindings: HashMap::new(),
             probes: HashMap::new(),
-            attribution: FeatureBindings::new(&snapshot.symbols),
+            attribution: FeatureBindings::new(snapshot),
         })
     }
 

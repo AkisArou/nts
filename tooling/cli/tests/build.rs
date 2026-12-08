@@ -8017,6 +8017,94 @@ fn providers_list_only_the_function_members_lowering_supplies() {
     assert!(hir.contains("NTS1001") && hir.contains("`length`"), "{hir}");
 }
 
+#[test]
+fn providers_list_function_members_with_strict_bind_call_apply() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = demand_fixture("providers-function-calls");
+    for expression in [
+        "f.call(null, 1)",
+        "f.apply(null, [1])",
+        "f.bind(null, 1)()",
+        "f.name",
+    ] {
+        let source = format!(
+            "export function subject(n: number) {{ const f = (x: number) => x + n; return {expression}; }}\n"
+        );
+        let listing = listing_of(&project, &source);
+        let hir = prepared_c_hir(&project);
+        assert!(
+            hir.contains("func subject(") && hir.contains("nothing refused"),
+            "{expression}: {hir}"
+        );
+        assert!(
+            row_of(&listing, "es:Function").contains("@nts/compiler by"),
+            "{expression}: {listing}"
+        );
+    }
+}
+
+#[test]
+fn providers_list_es_function_members_alongside_package_augmentation() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = demand_fixture("providers-function-augmentation");
+    let config_file = project.join("tsconfig.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config_file).expect("fixture config"))
+            .expect("fixture config JSON");
+    config["compilerOptions"]["types"] = serde_json::json!(["extension"]);
+    config["compilerOptions"]["strictBindCallApply"] = true.into();
+    std::fs::write(config_file, config.to_string()).expect("fixture config with augmentation");
+    let extension = project.join("node_modules/@types/extension");
+    std::fs::create_dir_all(&extension).expect("package directory");
+    std::fs::write(
+        extension.join("index.d.ts"),
+        "interface CallableFunction { packageMethod(): number }",
+    )
+    .expect("package declaration");
+
+    let features = |expression| {
+        std::fs::write(
+            project.join("src/main.ts"),
+            format!(
+                "declare global {{ interface CallableFunction {{ sourceMethod(): number }} }}\n\
+                 export function subject(f: (x: number) => number) {{ return {expression}; }}\n"
+            ),
+        )
+        .expect("entry with source augmentation");
+        let (ok, stdout, stderr) = providers(&project, &["--json"]);
+        assert!(ok, "{expression}: {stdout}{stderr}");
+        let listing: serde_json::Value = serde_json::from_str(&stdout).expect("provider listing");
+        listing["project"][0]["features"].clone()
+    };
+    let package_only = features("f.packageMethod()");
+    assert_eq!(package_only.as_array().expect("feature rows").len(), 1);
+    assert_eq!(package_only[0]["feature"], "host:loop");
+    let builtin = features("f.call(null, 1)");
+    assert!(
+        builtin
+            .as_array()
+            .expect("feature rows")
+            .iter()
+            .any(|row| row["feature"] == "es:Function"
+                && row["answer"]
+                    .as_str()
+                    .is_some_and(|answer| answer.starts_with("@nts/compiler by"))),
+        "{builtin}"
+    );
+    for expression in [
+        "f.call(null, 1) + f.packageMethod()",
+        "f.packageMethod() + f.call(null, 1)",
+    ] {
+        assert_eq!(features(expression), builtin, "{expression}");
+    }
+}
+
 /// The Demo library's header, for [`gir_library`].
 const DEMO_HEADER: &str = "#ifndef DEMO_H\n#define DEMO_H\n#include <stddef.h>\n#include <stdint.h>\n\
          typedef struct demo_thing_impl DemoThing;\n\
