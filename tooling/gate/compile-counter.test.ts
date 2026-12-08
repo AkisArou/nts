@@ -3,15 +3,57 @@ import {FIXED_AMBIENT} from './host-environment.ts';
 import assert from "node:assert/strict";
 import {chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync} from "node:fs";
 import {createHash} from "node:crypto";
-import {join,relative} from "node:path";
+import {delimiter,join,relative} from "node:path";
 import {fileURLToPath} from "node:url";
 import {copyModuleClosure} from "./module-closure-fixture.ts";
-import {test} from "node:test";
+import {fixtureInput} from "./reader-inputs/main.ts";
+import {test, type TestContext} from "node:test";
 import {COUNTER_SCOPE, COMPILE_WORK_PROFILE, COMPILE_WORK_SETTINGS, compileWorkSettings, compileWorkProblem, counterProblem, readCounterTable, calibratedTable, calibrationRecord, withCalibratedModule, withTableLines, withCalibrationEntries, tableLines, calibrationEntries, compileArm, compileCommand, compileTimeModules, discoverCompileTimeFixtures} from "./compile-counter.ts";
 import {testScratch} from "./test-scratch.ts";
 import {ownMemoryEnv} from "./test-memory.ts";
+import {spawnTest, waitFor, TEST_HANG_MS} from "./test-wait.ts";
 
-const counterEntry=relative(fileURLToPath(new URL('../..',import.meta.url)),fileURLToPath(new URL('./compile-time.mjs',import.meta.url)));
+const counterFixture = fixtureInput(new URL("./compile-time.mjs", import.meta.url), {
+  dataNamespaces: {
+    "runtime/node": "compile counter CLI control",
+    "runtime/web-platform": "compile counter CLI control",
+    "tests/compile-time": "compile counter CLI control",
+  },
+});
+const counterEntry = relative(fileURLToPath(new URL("../..", import.meta.url)), fileURLToPath(counterFixture.url));
+
+const counterReading = "100000000000 instructions:u\n9.000000000 seconds user\n1.000000000 seconds sys\n";
+
+function counterEnvironment(t: TestContext, root: string) {
+  const bin = join(root, "counter-tools");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "getconf"), `#!/bin/sh
+[ "$1" = CLK_TCK ] || exit 2
+printf '100\\n'
+`, { mode: 0o755 });
+  // The probe reports on stderr; a counted launch keeps its report in -o.
+  writeFileSync(join(bin, "perf"), `#!/usr/bin/env node
+import {spawnSync} from "node:child_process";
+import {writeFileSync} from "node:fs";
+const args = process.argv.slice(2);
+const target = args.indexOf("--");
+if (args[0] !== "stat" || target < 0 || !args[target + 1]) throw new Error("expected perf stat to launch a command");
+const output = args.indexOf("-o");
+if (output < 0) {
+  const reading = process.env.NTS_COUNTER_TEST_PREFLIGHT;
+  if (!reading) throw new Error("missing fixture preflight reading");
+  process.stderr.write(reading);
+} else {
+  const child = spawnSync(args[target + 1], args.slice(target + 2), {stdio: "inherit"});
+  if (child.error) throw child.error;
+  writeFileSync(args[output + 1], ${JSON.stringify(counterReading)});
+  if (child.signal) process.kill(process.pid, child.signal);
+  else process.exitCode = child.status;
+}
+`, { mode: 0o755 });
+  const { PATH } = fixtureEnvironment(t);
+  return fixtureEnvironment(t, { PATH: [bin, PATH].join(delimiter), NTS_COUNTER_TEST_PREFLIGHT: counterReading });
+}
 
 test("compile-time fixture discovery requires a config and includes each configured directory", t => {
   const root = testScratch(t, "counter-discovery");
@@ -43,8 +85,6 @@ test("counted work requires observed upstream single-threaded and Rayon settings
     {work_profile:COMPILE_WORK_PROFILE,work_settings:{...work_settings,checkers:4}},
   ])assert.ok(compileWorkProblem(row));
 });
-import {instructionsWork, spawnCounted} from "./cputime.mjs";
-import {spawnTest, waitFor, TEST_HANG_MS} from "./test-wait.ts";
 
 test("old attached counts and positive but missed-worker counts fail closed", () => {
   const valid = { work_profile: COMPILE_WORK_PROFILE, work_settings: COMPILE_WORK_SETTINGS, counter_scope: COUNTER_SCOPE, instructions: 590879145142, cpu_s: 45.99, status: 0 };
@@ -158,7 +198,7 @@ test("the recorder rejects a module the tree does not have before creating a run
   assert.equal(existsSync(out), false);
 });
 
-test("the real tripwire fails missed and legacy readings and stale rows, and lists pending and improved modules", { skip: instructionsWork() ?? false }, t => {
+test("the real tripwire fails missed and legacy readings and stale rows, and lists pending and improved modules", t => {
   const root = testScratch(t, "counter-guard");
   const gate = join(root, "tooling/gate"), kept = join(root, "kept"), tableFile = join(root, "results/compile-times.tsv");
   mkdirSync(gate, { recursive: true });
@@ -167,7 +207,7 @@ test("the real tripwire fails missed and legacy readings and stale rows, and lis
   mkdirSync(join(root, "runtime/node/subject"), { recursive: true });
   writeFileSync(join(root, "runtime/node/subject/tsconfig.json"), "{}");
   for(const input of ["tests/compile-time","runtime/web-platform"])mkdirSync(join(root,input),{recursive:true});
-  copyModuleClosure([counterEntry], root,{dataNamespaces:{"runtime/node":"compile counter CLI control","runtime/web-platform":"compile counter CLI control","tests/compile-time":"compile counter CLI control"}});
+  copyModuleClosure([counterFixture], root);
   assert.deepEqual(compileTimeModules(root),["runtime/node/subject"],"the counter sees only its private project");
   const sha256 = createHash("sha256").update(readFileSync(process.execPath)).digest("hex");
   const meta = { work_profile: COMPILE_WORK_PROFILE, work_settings: COMPILE_WORK_SETTINGS, counter_scope: COUNTER_SCOPE, arm: "nogc", sha256, nts: process.execPath };
@@ -175,10 +215,11 @@ test("the real tripwire fails missed and legacy readings and stale rows, and lis
   writeFileSync(tableFile, table);
   writeFileSync(join(kept, "meta.json"), JSON.stringify(meta));
   const valid = { work_profile: COMPILE_WORK_PROFILE, work_settings: COMPILE_WORK_SETTINGS, counter_scope: COUNTER_SCOPE, arm: "nogc", status: 0, signal: null, cpu_s: 10, instructions: 100e9 };
-  const check = (row: object) => {
+  const env = counterEnvironment(t, root);
+  const check = (row: object, preflight = counterReading) => {
     writeFileSync(join(kept, "runtime_node_subject.json"), JSON.stringify(row));
     return spawnTest(process.execPath, [join(root, counterEntry)], { encoding: "utf8", env: {
-      ...fixtureEnvironment(t), NTS_BIN: process.execPath, NTS_COMPILE_TIMES_FROM: kept, NTS_GATE_RUN_DIR: join(root, "run"),
+      ...env, NTS_COUNTER_TEST_PREFLIGHT: preflight, NTS_BIN: process.execPath, NTS_COMPILE_TIMES_FROM: kept, NTS_GATE_RUN_DIR: join(root, "run"),
     } });
   };
   assert.equal(check(valid).status, 0);
@@ -243,7 +284,14 @@ test("the real tripwire fails missed and legacy readings and stale rows, and lis
     assert.equal(wrong.status, 2);
     assert.match(wrong.stdout, /NOT MEASURED: incompatible preparation arm/);
   }
+  // The live-count preflight precedes the kept metadata, which precedes row validation.
+  const failedPreflight = check(valid, counterReading.replace(/^.* seconds sys\n/m, ""));
+  assert.equal(failedPreflight.status, 2, failedPreflight.stdout + failedPreflight.stderr);
+  assert.match(failedPreflight.stdout, /NOT MEASURED: cannot count instructions here: no waited-command CPU measurement/);
   writeFileSync(join(kept, "meta.json"), JSON.stringify(meta));
+  const missingCpu = check({ ...valid, cpu_s: undefined });
+  assert.equal(missingCpu.status, 1, missingCpu.stdout + missingCpu.stderr);
+  assert.match(missingCpu.stdout, /NOT MEASURED +runtime\/node\/subject: no waited-command CPU measurement/);
   const mixed = check({ ...valid, arm: "rc" });
   assert.equal(mixed.status, 1);
   assert.match(mixed.stdout, /incompatible preparation arm/);
@@ -253,14 +301,12 @@ test("the real tripwire fails missed and legacy readings and stale rows, and lis
   assert.match(config.stdout, /NOT MEASURED: project config can spawn descendants/);
 });
 
-test("a complete listing followed by a wrapped signal remains not measured", { skip: instructionsWork() ?? false }, t => {
+test("a complete listing followed by a wrapped signal remains not measured", t => {
   const dir = testScratch(t, "counter-listing");
+  const env = counterEnvironment(t, dir);
   const nts = join(dir, "nts");
   writeFileSync(nts, `#!/usr/bin/env node
-const args=process.argv.slice(2),started=process.cpuUsage();
-// A successful arm supplies positive waited-command CPU even when perf rounds
-// its footer to milliseconds. The negative arm still ends by its own signal.
-while(process.cpuUsage(started).user+process.cpuUsage(started).system<20_000){}
+const args=process.argv.slice(2);
 if(args[0]==="hir")process.stdout.write(\`func module#init() -> void {
 b0:
   return
@@ -274,7 +320,7 @@ if(args[1]==="--prepared"&&process.env.NTS_COUNTER_TEST_ENDING==="signal")proces
     const kept = join(dir, ending);
     const frame = join(dir, `${ending}-instrument.json`);
     const result = spawnTest(process.execPath, [fileURLToPath(new URL("../conformance/integrity.ts", import.meta.url)), "runtime/node/counter-test"], {
-      encoding: "utf8", env: { ...fixtureEnvironment(t), NTS_BIN: nts, NTS_INTEGRITY_KEEP: kept, NTS_COUNTER_TEST_ENDING: ending,
+      encoding: "utf8", env: { ...env, NTS_BIN: nts, NTS_INTEGRITY_KEEP: kept, NTS_COUNTER_TEST_ENDING: ending,
         NTS_GATE_COSTS_DIR: join(dir, "costs"), NTS_GATE_TOKENS: "", NTS_GATE_TOKEN_HELD: "1", NTS_GATE_CASE_COSTS_DIR: "", NTS_GATE_RUN_DIR: dir, NTS_GATE_STEP: "integrity", NTS_GATE_STEP_ATTEMPT: "counter-control", NTS_GATE_STEP_RESULT: frame },
     });
     const row = JSON.parse(readFileSync(join(kept, "runtime_node_counter-test.json"), "utf8"));
@@ -294,7 +340,13 @@ if(args[1]==="--prepared"&&process.env.NTS_COUNTER_TEST_ENDING==="signal")proces
   }
 });
 
-test("from-exec inheritance counts a late thread and fork, and termination reaches the command", { skip: instructionsWork() ?? false }, async t => {
+test("from-exec inheritance counts a late thread and fork, and termination reaches the command", async t => {
+  const {instructionsWork, spawnCounted} = await import("./cputime.mjs");
+  const unavailable = instructionsWork();
+  if (unavailable) {
+    t.skip(unavailable);
+    return;
+  }
   const dir = testScratch(t, "counter-run");
   const binary = join(dir, "counter-thread");
   const compiled = spawnTest("cc", ["-O2", "-pthread", "-o", binary, fileURLToPath(new URL("fixtures/counter-thread.c", import.meta.url))], { encoding: "utf8" });
@@ -357,14 +409,14 @@ test("preparation arms have distinct commands, tables and complete calibration e
     modules: [{ module: "subject", runs: runs.map(r => ({ ...r, arm: "nogc" as const })) }] }, ["subject"]), /five-repeat/);
 });
 
-test("RC runs fresh with --rc despite a valid NoGC shared measurement, and owns its guard", { skip: instructionsWork() ?? false }, t => {
+test("RC runs fresh with --rc despite a valid NoGC shared measurement, and owns its guard", t => {
   const root = testScratch(t, "counter-rc");
   const gate = join(root, "tooling/gate"), kept = join(root, "kept"), results = join(root, "results");
   mkdirSync(gate, { recursive: true }); mkdirSync(kept); mkdirSync(results);
   mkdirSync(join(root, "runtime/node/subject"), { recursive: true });
   writeFileSync(join(root, "runtime/node/subject/tsconfig.json"), "{}");
   for(const input of ["tests/compile-time","runtime/web-platform"])mkdirSync(join(root,input),{recursive:true});
-  copyModuleClosure([counterEntry], root,{dataNamespaces:{"runtime/node":"compile counter CLI control","runtime/web-platform":"compile counter CLI control","tests/compile-time":"compile counter CLI control"}});
+  copyModuleClosure([counterFixture], root);
   assert.deepEqual(compileTimeModules(root),["runtime/node/subject"],"the counter sees only its private project");
   const commands = join(root, "commands.jsonl"), nts = join(root, "nts");
   writeFileSync(nts, `#!/usr/bin/env node
@@ -377,8 +429,9 @@ require('node:fs').appendFileSync(${JSON.stringify(commands)}, JSON.stringify({a
   const table = `# counter-scope: ${COUNTER_SCOPE}\n# work-profile: ${COMPILE_WORK_PROFILE}\n# regression-ratio: 1.10\nruntime/node/subject\t100\n`;
   writeFileSync(join(results, "compile-times.tsv"), table);
   writeFileSync(join(results, "compile-times-rc.tsv"), `# arm: rc\n${table}`);
+  const env = counterEnvironment(t, root);
   const check = (arm: string) => spawnTest(process.execPath, [join(root, counterEntry), "--arm", arm], {
-    encoding: "utf8", env: { ...fixtureEnvironment(t), NTS_BIN: nts, NTS_COMPILE_TIMES_FROM: kept,
+    encoding: "utf8", env: { ...env, NTS_BIN: nts, NTS_COMPILE_TIMES_FROM: kept,
       NTS_GATE_RUN_DIR: join(root, "run"), LC_ALL: "C", TZ: "Pacific/Kiritimati", NTS_GATE_TOKEN_HELD: "1", NTS_GATE_TOKENS: "" },
   });
   assert.equal(check("nogc").status, 0);
