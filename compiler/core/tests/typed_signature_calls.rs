@@ -157,3 +157,34 @@ fn a_counted_slot_resolution_enters_no_typed_signature() {
         );
     }
 }
+
+/// A closure body returning a closure it captured records that closure's
+/// arrival at the signature as a closure, by its id, though the body's own
+/// builder never laid it out. Counted opaque, it marked `Reader` as entered
+/// without a record, and the calls through `Reader` took the erased entry.
+/// `concise` and `block` return it from a concise and a block body.
+#[test]
+fn a_captured_closure_returned_by_a_closure_keeps_its_signature_typed() {
+    let config = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/programs/typed-signature-captured-closure/tsconfig.json");
+    let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
+        .with_checkers(std::num::NonZeroU16::MIN)
+        .snapshot(&config)
+        .expect("snapshot");
+    assert!(!snapshot.has_errors());
+    let prepared = hir::prepare(
+        &snapshot,
+        nts_core::hir::backend::Backend::Jvm,
+        nts_core::hir::EntryUnwind::Terminal,
+    )
+    .expect("prepared HIR");
+    let program = &prepared.program;
+    assert!(program.uncompiled.is_empty(), "{:?}", program.uncompiled);
+    // `Reader` is the one signature the program calls through.
+    assert_eq!(
+        program.typed_signatures.len(),
+        1,
+        "{:?}",
+        program.typed_signatures
+    );
+}

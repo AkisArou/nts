@@ -4,8 +4,8 @@ use super::{
     Absent, Arrival, Arrivals, Block, Callee, ClosureInfo, ClosureSource, Facts, Func, FuncBuilder,
     Hierarchy, HirType, Layout, LayoutCollector, Location, LoweringSnapshot, ManagedType, NodeId,
     NodeKind, Op, OpKind, Origin, Param, ParamShape, Program, RAISING_SUFFIX, SemanticSnapshot,
-    Shared, Terminator, TypeId, TypeKind, ValueId, closure_names, declaration_shell, erasable,
-    fill_raising_member_slots, is_a_declaration_path, is_signature_name, member_origins,
+    Shared, Terminator, TypeId, TypeKind, ValueId, closure_index, closure_names, declaration_shell,
+    erasable, fill_raising_member_slots, is_a_declaration_path, is_signature_name, member_origins,
     objects_in, representation, result_crosses, shared_generator_result, signature_name, syntax,
     uniform_inputs, virtual_returns,
 };
@@ -1312,18 +1312,28 @@ impl FuncBuilder<'_> {
             self.arrivals.signature_flows.push((*from, *to));
             return;
         }
-        let closure = self
+        // A builder holds only the layouts it discovered itself, so a closure
+        // made by another builder -- one a closure body captured and returns
+        // -- is not among them. It is still a closure by its id, and calling
+        // it opaque marked its signature as entered without a record, which
+        // cost every call through that signature its typed entry.
+        let closure = match self
             .layouts
             .iter()
             .find(|layout| layout.types.contains(from))
-            .is_some_and(|layout| {
+        {
+            Some(layout) => {
                 !is_signature_name(&layout.name)
                     && layout
                         .methods
                         .iter()
                         .flatten()
                         .any(|m| m.ends_with("#call"))
-            });
+            }
+            None => {
+                crate::hir::is_closure_type(*from) && closure_index(*from) < self.closures.len()
+            }
+        };
         if !closure {
             self.arrivals.opaque_arrivals.push(*to);
             return;
