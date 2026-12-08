@@ -1,10 +1,13 @@
 //! Bounds on storage at a producer, independent of how long it lives.
 
 use super::super::{
-    BinOp, Callee, Func, OpKind, ValueId,
+    BinOp, Callee, Func, HirType, OpKind, StringFormat, ValueId,
     facts::{self, Facts},
 };
 use super::Storage;
+
+// NTS_NUMBER_STRING_MAX in the native runtime header.
+const NUMBER_STRING_MAX: u32 = 40;
 
 /// The bound witness for a dynamically sized allocation. Fixed-layout
 /// objects take their size from the layout.
@@ -52,7 +55,7 @@ pub(in crate::hir) fn frame_capacity(func: &Func, value: ValueId) -> Option<u32>
     // in the runtime header is the same number, and `nts_number_to_string_into`
     // takes the heap rather than trusting it if a value ever exceeds it.
     if name == "nts_number_to_string" {
-        return Some(40);
+        return Some(NUMBER_STRING_MAX);
     }
     // The helpers with an `_into` form: each returns a *fresh* string, so
     // nothing else can hold the one this builds.
@@ -103,6 +106,22 @@ fn span_at(func: &Func, value: ValueId, depth: u32) -> Option<Facts> {
             lhs,
             rhs,
         } => upto(span(*lhs)? + span(*rhs)?),
+        OpKind::ConcatParts(parts) => upto(
+            parts
+                .iter()
+                .try_fold(0.0, |sum, &part| Some(sum + span(part)?))?,
+        ),
+        OpKind::StringFragment { input, format } => upto(match format {
+            StringFormat::Number => match func.values.get(input.0 as usize)?.ty {
+                HirType::Int {
+                    bits: 32,
+                    signed: true,
+                } => 11.0, // Ten digits and a sign.
+                _ => f64::from(NUMBER_STRING_MAX),
+            },
+            StringFormat::Bool => 5.0,    // "false"
+            StringFormat::BigInt => 40.0, // A signed native i128 has up to 39 digits and a sign.
+        }),
         OpKind::Call {
             callee: Callee::External(name),
             args,

@@ -106,6 +106,35 @@ fn a_finite_chain_has_one_exact_copy() {
 }
 
 #[test]
+fn a_substring_keeps_the_concat_span_in_its_frame() {
+    let program = prepared("a-substring-keeps-its-concat-bound");
+    for (name, units) in [
+        ("pair", 2),
+        ("triple", 3),
+        ("integerPart", 13),
+        ("numberPart", 42),
+        ("booleanPart", 7),
+        ("bigintPart", 42),
+    ] {
+        check_shape(&program, name, |kinds| {
+            let frames: Vec<_> = kinds
+                .iter()
+                .filter_map(|kind| match kind {
+                    OpKind::Call {
+                        callee: Callee::External(helper),
+                        frame,
+                        ..
+                    } if helper == "nts_str_substring" => Some(*frame),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(frames, [Some(units)], "{name}");
+            assert_eq!(copies(kinds, 3), usize::from(name != "pair"), "{name}");
+        });
+    }
+}
+
+#[test]
 fn a_materialized_prefix_is_consumed_at_its_last_read() {
     let program = prepared("a-concat-keeps-a-grown-destination");
     check_shape(&program, "lastRead", |kinds| {
