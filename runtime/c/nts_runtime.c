@@ -7447,6 +7447,20 @@ static int nts_number_digits(double magnitude, char *digits, int *point) {
   return length;
 }
 
+static char *nts_decimal_exponential(char *out, const char *digits, int length,
+                                     int point) {
+  *out++ = digits[0];
+  if (length > 1) {
+    *out++ = '.';
+    memcpy(out, digits + 1, (size_t)(length - 1));
+    out += length - 1;
+  }
+  *out++ = 'e';
+  const int exponent = point - 1;
+  *out++ = exponent < 0 ? '-' : '+';
+  return out + nts_u32toa(out, (uint32_t)(exponent < 0 ? -exponent : exponent));
+}
+
 /* ECMAScript's Number::toString(x) in radix 10, written into `out`, its length
  * returned: the one formatter behind every sink -- `String(n)`, templates and
  * `+`, JSON's numbers, `join`.
@@ -7503,22 +7517,221 @@ static uint32_t nts_number_format(char *out, double x) {
     memcpy(q, digits, (size_t)length);
     q += length;
   } else {
-    *q++ = digits[0];
-    if (length != 1) {
-      *q++ = '.';
-      memcpy(q, digits + 1, (size_t)(length - 1));
-      q += length - 1;
-    }
-    *q++ = 'e';
-    const int exponent = point - 1;
-    *q++ = exponent < 0 ? '-' : '+';
-    q += nts_u32toa(q, (uint32_t)(exponent < 0 ? -exponent : exponent));
+    q = nts_decimal_exponential(q, digits, length, point);
   }
   return (uint32_t)(q - out);
 }
 
 NtsString *nts_number_to_string(double x) {
   return nts_number_to_string_into(NULL, x);
+}
+
+/* A negative binary exponent needs at most 767 decimal digits
+ * (2^53 * 5^1074 has 767). An integer needs at most 309. */
+enum {
+  NTS_DECIMAL_LIMBS = 86,
+  /* toFixed reads at most 21 integer digits, 100 fraction digits, one
+   * rounding digit and the rest of that limb. */
+  NTS_DECIMAL_DIGITS = 130,
+};
+
+static int nts_decimal_multiply(uint32_t *limbs, int used, uint32_t factor) {
+  uint64_t carry = 0;
+  for (int i = 0; i < used; i++) {
+    const uint64_t product = (uint64_t)limbs[i] * factor + carry;
+    limbs[i] = (uint32_t)(product % 1000000000u);
+    carry = product / 1000000000u;
+  }
+  if (carry != 0) {
+    limbs[used++] = (uint32_t)carry;
+  }
+  return used;
+}
+
+/* If the reduced binary64 is m / 2^k, its exact decimal coefficient is
+ * m * 5^k and its scale is k. Batching powers fits each limb operation in u64.
+ */
+static int nts_decimal_exact(double magnitude, char *digits, int *point,
+                             int limit) {
+  uint64_t bits;
+  memcpy(&bits, &magnitude, sizeof bits);
+  const int biased = (int)(bits >> 52);
+  uint64_t coefficient = bits & UINT64_C(0xfffffffffffff);
+  int exponent = -1074;
+  if (biased != 0) {
+    coefficient |= UINT64_C(1) << 52;
+    exponent = biased - 1075;
+  } else if (coefficient == 0) {
+    digits[0] = '0';
+    *point = 1;
+    return 1;
+  }
+  if (exponent < 0) {
+    const int zeros = __builtin_ctzll(coefficient);
+    const int cancel = zeros < -exponent ? zeros : -exponent;
+    coefficient >>= cancel;
+    exponent += cancel;
+  }
+  if (exponent == 0) {
+    *point = nts_u53toa(digits, coefficient);
+    return *point;
+  }
+  uint32_t limbs[NTS_DECIMAL_LIMBS];
+  limbs[0] = (uint32_t)(coefficient % 1000000000u);
+  limbs[1] = (uint32_t)(coefficient / 1000000000u);
+  int used = limbs[1] != 0 ? 2 : 1;
+  const int scale = exponent < 0 ? -exponent : 0;
+  if (scale != 0) {
+    static const uint32_t powers_of_five[] = {
+        1,     5,      25,      125,     625,      3125,      15625,
+        78125, 390625, 1953125, 9765625, 48828125, 244140625,
+    };
+    int left = scale;
+    while (left >= 12) {
+      used = nts_decimal_multiply(limbs, used, powers_of_five[12]);
+      left -= 12;
+    }
+    if (left != 0) {
+      used = nts_decimal_multiply(limbs, used, powers_of_five[left]);
+    }
+  } else {
+    while (exponent >= 29) {
+      used = nts_decimal_multiply(limbs, used, 1u << 29);
+      exponent -= 29;
+    }
+    if (exponent != 0) {
+      used = nts_decimal_multiply(limbs, used, 1u << exponent);
+    }
+  }
+  int length = nts_u32toa(digits, limbs[--used]);
+  *point = length + used * 9 - scale;
+  while (used > 0 && length < limit) {
+    uint32_t limb = limbs[--used];
+    char *end = digits + length + 9;
+    for (int pair = 0; pair < 4; pair++) {
+      const uint32_t index = (limb % 100u) * 2u;
+      limb /= 100u;
+      *--end = nts_digit_pairs[index + 1u];
+      *--end = nts_digit_pairs[index];
+    }
+    *--end = (char)('0' + limb);
+    length += 9;
+  }
+  return length;
+}
+
+/* Carry across every retained digit moves the point and preserves the width. */
+static void nts_decimal_round(char *digits, int length, int keep, int *point) {
+  if (keep >= length) {
+    memset(digits + length, '0', (size_t)(keep - length));
+    return;
+  }
+  if (digits[keep] < '5') {
+    return;
+  }
+  for (int i = keep - 1; i >= 0; i--) {
+    if (digits[i] != '9') {
+      digits[i]++;
+      return;
+    }
+    digits[i] = '0';
+  }
+  digits[0] = '1';
+  (*point)++;
+}
+
+static char *nts_decimal_fixed(char *out, const char *digits, int length,
+                               int point) {
+  if (point >= length) {
+    memcpy(out, digits, (size_t)length);
+    memset(out + length, '0', (size_t)(point - length));
+    return out + point;
+  }
+  if (point > 0) {
+    memcpy(out, digits, (size_t)point);
+    out[point] = '.';
+    memcpy(out + point + 1, digits + point, (size_t)(length - point));
+    return out + length + 1;
+  }
+  *out++ = '0';
+  *out++ = '.';
+  memset(out, '0', (size_t)-point);
+  memcpy(out - point, digits, (size_t)length);
+  return out - point + length;
+}
+
+NtsString *nts_number_to_fixed(double x, double digits) {
+  if (!isfinite(x) || fabs(x) >= 1e21) {
+    return nts_number_to_string(x);
+  }
+
+  char exact[NTS_DECIMAL_DIGITS];
+  int point;
+  const int fraction = (int)digits;
+  const int length = nts_decimal_exact(fabs(x), exact, &point, 22 + fraction);
+  int keep = point + fraction;
+  if (keep <= 0) {
+    if (keep == 0 && exact[0] >= '5') {
+      exact[0] = '1';
+      point++;
+      keep = 1;
+    } else {
+      point = 1;
+      keep = 1 + fraction;
+      memset(exact, '0', (size_t)keep);
+    }
+  } else {
+    nts_decimal_round(exact, length, keep, &point);
+    if (point + fraction > keep) {
+      exact[keep++] = '0';
+    }
+  }
+  char output[128];
+  char *start = output;
+  if (x < 0) {
+    *start++ = '-';
+  }
+  const char *end = nts_decimal_fixed(start, exact, keep, point);
+  return nts_string_from_utf8(output, (size_t)(end - output));
+}
+
+static NtsString *nts_number_to_significant_digits(double x, int width,
+                                                   bool exponential) {
+  char digits[NTS_DECIMAL_DIGITS];
+  int point;
+  if (width > 0) {
+    const int length = nts_decimal_exact(fabs(x), digits, &point, width + 1);
+    nts_decimal_round(digits, length, width, &point);
+  } else if (x != 0) {
+    width = nts_number_digits(fabs(x), digits, &point);
+  } else {
+    digits[0] = '0';
+    width = point = 1;
+  }
+
+  char output[128];
+  char *start = output;
+  if (x < 0) {
+    *start++ = '-';
+  }
+  const char *end = exponential || point <= -6 || point > width
+                        ? nts_decimal_exponential(start, digits, width, point)
+                        : nts_decimal_fixed(start, digits, width, point);
+  return nts_string_from_utf8(output, (size_t)(end - output));
+}
+
+NtsString *nts_number_to_exponential(double x, double digits) {
+  if (!isfinite(x)) {
+    return nts_number_to_string(x);
+  }
+  return nts_number_to_significant_digits(x, (int)digits + 1, true);
+}
+
+NtsString *nts_number_to_precision(double x, double digits) {
+  if (!isfinite(x)) {
+    return nts_number_to_string(x);
+  }
+  return nts_number_to_significant_digits(x, (int)digits, false);
 }
 
 /* `n.toString(radix)`. V8's `DoubleToRadixCString`, which is the only
@@ -7534,75 +7747,6 @@ NtsString *nts_number_to_string(double x) {
  * double this is. Rounding up carries through the fraction and, if it runs off
  * the front, into the integer part -- which is why the integer part is written
  * after the fraction and not before. */
-/* `n.toFixed(d)`. The header carries why this is not `printf("%.*f")`. */
-NtsString *nts_number_to_fixed(double x, double digits) {
-  int d = (int)digits;
-  if (x != x)
-    return nts_string_from_utf8("NaN", 3);
-  if (x > 1.7976931348623157e308)
-    return nts_string_from_utf8("Infinity", 8);
-  if (x < -1.7976931348623157e308)
-    return nts_string_from_utf8("-Infinity", 9);
-  /* The specification defers to `ToString` here, so the exponential form is
-   * the right answer rather than a fallback. */
-  if (fabs(x) >= 1e21)
-    return nts_number_to_string(x);
-
-  /* `x < 0`, as the specification says, and not the sign bit: `(-0).toFixed(2)`
-   * is `"0.00"` in node and `(-0.4).toFixed(0)` is `"-0"` -- the sign survives
-   * a magnitude that rounds away because -0.4 < 0, and negative zero has no
-   * sign to survive because -0 < 0 is false. The sign bit answers both with a
-   * `-`, and `fuzz-statements.mjs` found the difference at seed 35. */
-  bool negative = x < 0;
-  double magnitude = fabs(x);
-
-  /* The exact expansion. A double's decimal expansion terminates, and 1080
-   * places is past the last significant digit of the smallest denormal, so
-   * nothing is truncated before the rounding position. */
-  char buffer[1200];
-  snprintf(buffer, sizeof buffer, "%.*f", d + 40, magnitude);
-
-  char *point = strchr(buffer, '.');
-  size_t keep = (size_t)(point - buffer) + (d > 0 ? (size_t)d + 1u : 0u);
-  /* The first digit dropped, which is the whole of the rounding decision: at
-   * zero digits it sits one past the point rather than at `keep`. */
-  char dropped = buffer[keep + (d > 0 ? 0u : 1u)];
-  buffer[keep] = '\0';
-
-  if (dropped >= '5') {
-    size_t at = keep;
-    bool carried = true;
-    while (at > 0) {
-      at--;
-      if (buffer[at] == '.')
-        continue;
-      if (buffer[at] < '9') {
-        buffer[at]++;
-        carried = false;
-        break;
-      }
-      buffer[at] = '0';
-    }
-    /* `9.99` at two digits carries off the front and grows the number. */
-    if (carried) {
-      size_t length = strlen(buffer);
-      memmove(buffer + 1, buffer, length + 1);
-      buffer[0] = '1';
-      keep = length + 1;
-    }
-  }
-
-  /* `(-0.4).toFixed(0)` is `"-0"` in JavaScript: the sign survives a magnitude
-   * that rounded away. Taken from `signbit` rather than from `x < 0`, which is
-   * false for negative zero. */
-  if (negative) {
-    size_t length = strlen(buffer);
-    memmove(buffer + 1, buffer, length + 1);
-    buffer[0] = '-';
-  }
-  return nts_string_from_utf8(buffer, strlen(buffer));
-}
-
 NtsString *nts_number_to_string_radix(double x, double radix) {
   /* The lowering has bounded ToIntegerOrInfinity(radix) to 2..36, so the
      truncation is the radix, for the base-10 shortcut and for every digit

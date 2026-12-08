@@ -5,6 +5,33 @@ use super::{
     Terminator, UnOp, ValueId,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumberFormat {
+    Fixed,
+    Precision,
+    Exponential,
+}
+
+const STRING: HirType = HirType::Managed(ManagedType::String);
+
+impl NumberFormat {
+    fn helper(self) -> &'static str {
+        match self {
+            Self::Fixed => "nts_number_to_fixed",
+            Self::Precision => "nts_number_to_precision",
+            Self::Exponential => "nts_number_to_exponential",
+        }
+    }
+
+    fn range_error(self) -> &'static str {
+        match self {
+            Self::Fixed => "toFixed() digits argument must be between 0 and 100",
+            Self::Precision => "toPrecision() argument must be between 1 and 100",
+            Self::Exponential => "toExponential() argument must be between 0 and 100",
+        }
+    }
+}
+
 impl FuncBuilder<'_> {
     /// `n.toString(radix)`, with node's domain check in front of it.
     ///
@@ -152,29 +179,78 @@ impl FuncBuilder<'_> {
 
             return self.lower_radix_to_string(id, value, radix, &origin);
         }
-        // `n.toFixed(d)`, which the widened statement fuzzer reached and
-        // nothing else had: 14 draws in 3,000 cases, and the only wall in
-        // that run that was not already a decision.
-        //
-        // The digits are range-checked the way `toString`'s radix is, in
-        // node's own sentence, because the specification throws for the
-        // same reason: a `RangeError` at run time is the answer, and there
-        // is nowhere at compile time to put it.
-        if name == "toFixed" && arguments.len() == 1 {
-            let digits = self.lower_expression(arguments[0])?;
-            let digits = self.builtin_number_argument(
-                (id, arguments[0]),
-                NumericBuiltin::NumberMethod(&name),
-                1,
-                digits,
-            )?;
-            let digits = self.coerce(digits, &HirType::NUMBER, arguments[0])?;
-            let value = self.coerce(receiver, &HirType::NUMBER, receiver_node)?;
-            let origin = self.origin(id);
-
-            return self.lower_fixed_to_string(id, value, digits, &origin);
+        let format = match name.as_str() {
+            "toFixed" => NumberFormat::Fixed,
+            "toPrecision" => NumberFormat::Precision,
+            "toExponential" => NumberFormat::Exponential,
+            _ => return Err(self.unsupported(id, &format!("`{name}` on a number"))),
+        };
+        let builtin = NumericBuiltin::NumberMethod(&name);
+        let raw = self.builtin_raw_arguments(builtin, arguments, Some(1))?;
+        let value = self.coerce(receiver, &HirType::NUMBER, receiver_node)?;
+        let origin = self.origin(id);
+        let Some((&source, &digits)) = arguments.first().zip(raw.first()) else {
+            return Ok(self.number_format_default(value, format, &origin));
+        };
+        if format == NumberFormat::Fixed {
+            return self.lower_number_format_digits(id, value, (source, digits, builtin), format);
         }
-        Err(self.unsupported(id, &format!("`{name}` on a number")))
+        if self.undefined_argument(source).is_some()
+            || matches!(self.values[digits.0 as usize].kind, OpKind::ConstUndefined)
+        {
+            return Ok(self.number_format_default(value, format, &origin));
+        }
+        let Some(undefined) = self.builtin_argument_maybe_undefined(id, source, digits)? else {
+            return self.lower_number_format_digits(id, value, (source, digits, builtin), format);
+        };
+        let default = self.new_block();
+        let explicit = self.new_block();
+        let done = self.new_block();
+        let result = self.push_block_param(done, STRING, origin.clone());
+        self.terminate(Terminator::Branch {
+            cond: undefined,
+            then_target: default,
+            then_args: Vec::new(),
+            else_target: explicit,
+            else_args: Vec::new(),
+        });
+        self.switch_to(default);
+        let formatted = self.number_format_default(value, format, &origin);
+        self.terminate(Terminator::Jump {
+            target: done,
+            args: vec![formatted],
+        });
+        self.switch_to(explicit);
+        let formatted =
+            self.lower_number_format_digits(id, value, (source, digits, builtin), format)?;
+        self.terminate(Terminator::Jump {
+            target: done,
+            args: vec![formatted],
+        });
+        self.switch_to(done);
+        Ok(result)
+    }
+
+    fn number_format_default(
+        &mut self,
+        value: ValueId,
+        format: NumberFormat,
+        origin: &Origin,
+    ) -> ValueId {
+        let count = match format {
+            NumberFormat::Precision => {
+                return self.runtime_call(
+                    "nts_number_to_string",
+                    vec![value],
+                    STRING,
+                    origin.clone(),
+                );
+            }
+            NumberFormat::Fixed => 0.0,
+            NumberFormat::Exponential => -1.0,
+        };
+        let digits = self.push(OpKind::ConstFloat(count), HirType::NUMBER, origin.clone());
+        self.runtime_call(format.helper(), vec![value, digits], STRING, origin.clone())
     }
 
     /// `ToIntegerOrInfinity` after the caller has performed `ToNumber`.
@@ -262,33 +338,33 @@ impl FuncBuilder<'_> {
         integer
     }
 
-    /// `n.toFixed(d)`, with the domain the specification gives it.
-    ///
-    /// The same shape as [`Self::lower_radix_to_string`] and for the same
-    /// reason: the bound belongs here rather than in the runtime because a
-    /// provided `RangeError` is a *class* and the runtime has no way to
-    /// construct one.
-    ///
-    /// `nts_number_to_fixed` carries why the formatting is not `printf` -- the
-    /// specification rounds half *away from zero* and C rounds half to even,
-    /// which disagree on every exact tie.
-    fn lower_fixed_to_string(
+    /// Conversion can throw even for a non-finite receiver. Precision and
+    /// exponential formatting skip the integer bounds for such a receiver;
+    /// fixed formatting always checks them.
+    fn lower_number_format_digits(
         &mut self,
         id: NodeId,
         value: ValueId,
-        digits: ValueId,
-        origin: &Origin,
+        (source, digits, builtin): (NodeId, ValueId, NumericBuiltin<'_>),
+        format: NumberFormat,
     ) -> Result<ValueId, Diagnostic> {
-        let origin = origin.clone();
+        let origin = self.origin(id);
+        let digits = self.builtin_number_argument((id, source), builtin, 1, digits)?;
+        let digits = self.coerce(digits, &HirType::NUMBER, source)?;
         let digits = self.lower_to_integer_or_infinity(digits, &origin);
-        let throwing = self.new_block();
+        let out_of_range = self.new_block();
         let carry_on = self.new_block();
-        let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
+        let minimum = if format == NumberFormat::Precision {
+            1.0
+        } else {
+            0.0
+        };
+        let minimum = self.push(OpKind::ConstFloat(minimum), HirType::NUMBER, origin.clone());
         let below = self.push(
             OpKind::Binary {
                 op: BinOp::Lt,
                 lhs: digits,
-                rhs: zero,
+                rhs: minimum,
             },
             HirType::Bool,
             origin.clone(),
@@ -296,7 +372,7 @@ impl FuncBuilder<'_> {
         let checking = self.new_block();
         self.terminate(Terminator::Branch {
             cond: below,
-            then_target: throwing,
+            then_target: out_of_range,
             then_args: Vec::new(),
             else_target: checking,
             else_args: Vec::new(),
@@ -315,19 +391,32 @@ impl FuncBuilder<'_> {
         );
         self.terminate(Terminator::Branch {
             cond: above,
-            then_target: throwing,
+            then_target: out_of_range,
             then_args: Vec::new(),
             else_target: carry_on,
             else_args: Vec::new(),
         });
 
-        self.switch_to(throwing);
-        // Node's exact sentence: `RangeError: toFixed() digits argument must be
-        // between 0 and 100`.
-        let text = HirType::Managed(ManagedType::String);
+        self.switch_to(out_of_range);
+        if format != NumberFormat::Fixed {
+            // Conversion effects already happened. Only an invalid count
+            // needs to distinguish a finite receiver from a non-finite one.
+            let finite =
+                self.runtime_call("nts_is_finite", vec![value], HirType::Bool, origin.clone());
+            let throwing = self.new_block();
+            self.terminate(Terminator::Branch {
+                cond: finite,
+                then_target: throwing,
+                then_args: Vec::new(),
+                else_target: carry_on,
+                else_args: Vec::new(),
+            });
+            self.switch_to(throwing);
+        }
+
         let message = self.push(
-            OpKind::ConstString("toFixed() digits argument must be between 0 and 100".into()),
-            text,
+            OpKind::ConstString(format.range_error().into()),
+            STRING,
             origin.clone(),
         );
         self.throw_provided_error_text(id, "RangeError", message)?;
@@ -339,12 +428,7 @@ impl FuncBuilder<'_> {
         }
 
         self.switch_to(carry_on);
-        Ok(self.runtime_call(
-            "nts_number_to_fixed",
-            vec![value, digits],
-            HirType::Managed(ManagedType::String),
-            origin,
-        ))
+        Ok(self.runtime_call(format.helper(), vec![value, digits], STRING, origin))
     }
 
     /// A global function this compiler implements, if this call names one.

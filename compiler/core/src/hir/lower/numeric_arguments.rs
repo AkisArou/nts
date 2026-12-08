@@ -54,7 +54,7 @@ fn contract(builtin: Builtin<'_>, position: usize) -> Option<Undefined> {
         | (
             B::GlobalPredicate
             | B::BigIntWidth
-            | B::NumberMethod("toFixed")
+            | B::NumberMethod("toFixed" | "toPrecision" | "toExponential")
             | B::Method(_, "at" | "slice")
             | B::Method(Array, "splice" | "toSpliced" | "with" | "copyWithin")
             | B::Method(
@@ -169,6 +169,28 @@ impl FuncBuilder<'_> {
                 self.builtin_number_argument((at, *source), builtin, index + 1, value)
             })
             .collect()
+    }
+
+    /// Test the raw value before numeric coercion can erase the distinction
+    /// between an omitted width and an explicit NaN.
+    pub(super) fn builtin_argument_maybe_undefined(
+        &mut self,
+        at: NodeId,
+        source: NodeId,
+        value: ValueId,
+    ) -> Result<Option<ValueId>, Diagnostic> {
+        let ty = &self.values[value.0 as usize].ty;
+        if *ty != HirType::Erased
+            && (!ty.is_managed()
+                || self
+                    .absences_of(source)
+                    .is_some_and(|absent| !absent.contains(&tags::UNDEFINED)))
+        {
+            return Ok(None);
+        }
+        let value = self.coerce(value, &HirType::Erased, source)?;
+        let tag = self.push(OpKind::TagOf { value }, I32, self.origin(at));
+        Ok(Some(is_tag(self, at, tag, tags::UNDEFINED)))
     }
 
     pub(super) fn builtin_number_argument(

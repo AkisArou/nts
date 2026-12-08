@@ -1243,44 +1243,203 @@ public final class NtsRuntime {
      * could not change which double this is.
      */
     /**
-     * {@code n.toFixed(d)}.
-     *
-     * <p>Not {@code String.format("%.2f", x)}: the specification picks the
-     * integer {@code n} for which {@code n / 10^f - x} is closest to zero and,
-     * on a tie, the <em>larger</em> n -- half away from zero. Java's formatter
-     * and C's {@code printf} both round half to even, so the two disagree on
-     * every exact tie: {@code (0.5).toFixed(0)} is {@code "1"} and
-     * {@code (2.5).toFixed(0)} is {@code "3"}.
-     *
-     * <p>{@code new BigDecimal(double)} takes the double's <em>exact</em>
-     * value, which is what the specification's "closest n" operates on, so
-     * {@code HALF_UP} over it is correct by construction rather than by
-     * approximation. {@code 1.005} is really 1.00499999999999989..., so it
-     * rounds down and agrees with node for the reason node does.
-     *
-     * <p>At or above 1e21 the specification defers to {@code ToString}, which
-     * is why the exponential form comes back rather than twenty-one zeroes.
+     * Exact-width formatting follows the C runtime's base-10^9 coefficient.
+     * Each call uses only primitive arithmetic between taking the thread's
+     * scratch and copying the output into a String, so it cannot call back
+     * into user code while the scratch is live.
      */
+    private static final class DecimalScratch {
+        static final ThreadLocal<DecimalScratch> LOCAL = new ThreadLocal<DecimalScratch>() {
+            @Override
+            protected DecimalScratch initialValue() {
+                return new DecimalScratch();
+            }
+        };
+        private static final int BASE = 1000000000;
+        private static final int[] POWERS_OF_FIVE = {
+            1, 5, 25, 125, 625, 3125, 15625, 78125, 390625, 1953125, 9765625, 48828125, 244140625
+        };
+
+        // 2^53 * 5^1074 has 767 digits. An integer double needs at most 309.
+        final int[] limbs = new int[86];
+        // The largest requested prefix is 21 integer digits, 100 fraction
+        // digits, one rounding digit and the rest of that limb.
+        final char[] digits = new char[130];
+        final char[] output = new char[128];
+        int point;
+
+        int multiply(int used, int factor) {
+            long carry = 0;
+            for (int i = 0; i < used; ++i) {
+                long product = (long) limbs[i] * factor + carry;
+                limbs[i] = (int) (product % BASE);
+                carry = product / BASE;
+            }
+            if (carry != 0) { limbs[used++] = (int) carry; }
+            return used;
+        }
+
+        int exact(double magnitude, int limit) {
+            long bits = Double.doubleToRawLongBits(magnitude);
+            int biased = (int) (bits >>> 52);
+            long coefficient = bits & 0x000fffffffffffffL;
+            int exponent = -1074;
+            if (biased != 0) {
+                coefficient |= 1L << 52;
+                exponent = biased - 1075;
+            } else if (coefficient == 0) {
+                digits[0] = '0';
+                point = 1;
+                return 1;
+            }
+            // m / 2^k = (m * 5^k) / 10^k after cancelling powers of two.
+            int cancel = Math.min(Math.max(0, -exponent), Long.numberOfTrailingZeros(coefficient));
+            coefficient >>>= cancel;
+            exponent += cancel;
+            limbs[0] = (int) (coefficient % BASE);
+            limbs[1] = (int) (coefficient / BASE);
+            int used = limbs[1] == 0 ? 1 : 2;
+            int scale = Math.max(0, -exponent);
+            if (scale != 0) {
+                int left = scale;
+                while (left >= 12) {
+                    used = multiply(used, POWERS_OF_FIVE[12]);
+                    left -= 12;
+                }
+                if (left != 0) { used = multiply(used, POWERS_OF_FIVE[left]); }
+            } else {
+                while (exponent >= 29) {
+                    used = multiply(used, 1 << 29);
+                    exponent -= 29;
+                }
+                if (exponent != 0) { used = multiply(used, 1 << exponent); }
+            }
+
+            int high = limbs[--used];
+            int length = 1;
+            for (int rest = high; rest >= 10; rest /= 10) { ++length; }
+            for (int i = length - 1; i >= 0; --i) {
+                digits[i] = (char) ('0' + high % 10);
+                high /= 10;
+            }
+            point = length + used * 9 - scale;
+            while (used > 0 && length < limit) {
+                int limb = limbs[--used];
+                length += 9;
+                for (int i = length - 1; i >= length - 9; --i) {
+                    digits[i] = (char) ('0' + limb % 10);
+                    limb /= 10;
+                }
+            }
+            return length;
+        }
+
+        void round(int length, int keep) {
+            if (keep >= length) {
+                Arrays.fill(digits, length, keep, '0');
+                return;
+            }
+            if (digits[keep] < '5') { return; }
+            for (int i = keep - 1; i >= 0; --i) {
+                if (digits[i] != '9') {
+                    ++digits[i];
+                    return;
+                }
+                digits[i] = '0';
+            }
+            digits[0] = '1';
+            ++point;
+        }
+
+        String fixed(int length, boolean negative) {
+            int at = 0;
+            if (negative) { output[at++] = '-'; }
+            if (point >= length) {
+                System.arraycopy(digits, 0, output, at, length);
+                Arrays.fill(output, at + length, at + point, '0');
+                at += point;
+            } else {
+                int lead = Math.max(0, point);
+                if (lead == 0) {
+                    output[at++] = '0';
+                } else {
+                    System.arraycopy(digits, 0, output, at, lead);
+                    at += lead;
+                }
+                output[at++] = '.';
+                int zeros = Math.max(0, -point);
+                Arrays.fill(output, at, at + zeros, '0');
+                at += zeros;
+                System.arraycopy(digits, lead, output, at, length - lead);
+                at += length - lead;
+            }
+            return new String(output, 0, at);
+        }
+
+        String exponential(int length, boolean negative) {
+            int at = 0;
+            if (negative) { output[at++] = '-'; }
+            output[at++] = digits[0];
+            if (length > 1) {
+                output[at++] = '.';
+                System.arraycopy(digits, 1, output, at, length - 1);
+                at += length - 1;
+            }
+            return new String(output, 0, writeExponent(output, at, point));
+        }
+    }
+
     public static String numberToFixed(double x, double digits) {
-        int d = (int) digits;
-        if (Double.isNaN(x)) {
-            return "NaN";
-        }
-        if (Double.isInfinite(x)) {
-            return x > 0 ? "Infinity" : "-Infinity";
-        }
-        if (Math.abs(x) >= 1e21) {
+        if (!Double.isFinite(x) || Math.abs(x) >= 1e21) {
             return numberToString(x);
         }
-        String body = new BigDecimal(Math.abs(x))
-                .setScale(d, RoundingMode.HALF_UP)
-                .toPlainString();
-        /* `x < 0`, as the specification says. `(-0.4).toFixed(0)` is `"-0"`
-         * because -0.4 < 0 -- the sign survives a magnitude that rounded
-         * away -- and `(-0).toFixed(2)` is `"0.00"` because -0 < 0 is false.
-         * The sign bit, which this read until 2026-09-22, answers both with a
-         * `-`; `fuzz-statements.mjs` found the difference at seed 35. */
-        return (x < 0 ? "-" : "") + body;
+        DecimalScratch scratch = DecimalScratch.LOCAL.get();
+        int fraction = (int) digits;
+        int length = scratch.exact(Math.abs(x), 22 + fraction);
+        int keep = scratch.point + fraction;
+        if (keep <= 0) {
+            if (keep == 0 && scratch.digits[0] >= '5') {
+                scratch.digits[0] = '1';
+                ++scratch.point;
+                keep = 1;
+            } else {
+                scratch.point = 1;
+                keep = 1 + fraction;
+                Arrays.fill(scratch.digits, 0, keep, '0');
+            }
+        } else {
+            scratch.round(length, keep);
+            if (scratch.point + fraction > keep) {
+                scratch.digits[keep++] = '0';
+            }
+        }
+        return scratch.fixed(keep, x < 0);
+    }
+
+    private static String significantDigits(double x, int width, boolean exponential) {
+        if (!Double.isFinite(x)) {
+            return numberToString(x);
+        }
+        DecimalScratch scratch = DecimalScratch.LOCAL.get();
+        int length = scratch.exact(Math.abs(x), width + 1);
+        scratch.round(length, width);
+        return exponential || scratch.point <= -6 || scratch.point > width
+                ? scratch.exponential(width, x < 0)
+                : scratch.fixed(width, x < 0);
+    }
+
+    public static String numberToPrecision(double x, double digits) {
+        return significantDigits(x, (int) digits, false);
+    }
+
+    public static String numberToExponential(double x, double digits) {
+        if (digits >= 0) {
+            return significantDigits(x, (int) digits + 1, true);
+        }
+        if (!Double.isFinite(x)) {
+            return numberToString(x);
+        }
+        return x == 0 ? "0e+0" : shortestDecimal(x, true);
     }
 
     public static String numberToStringRadix(double x, double radix) {
@@ -1412,6 +1571,10 @@ public final class NtsRuntime {
             return Long.toString((long) x);
         }
 
+        return shortestDecimal(x, false);
+    }
+
+    private static String shortestDecimal(double x, boolean exponential) {
         boolean negative = x < 0;
         double magnitude = Math.abs(x);
 
@@ -1430,7 +1593,7 @@ public final class NtsRuntime {
             while (length > 1 && SHORTEST_DIGITS[length - 1] == '0') {
                 length--;
             }
-            return layoutDigits(SHORTEST_DIGITS, length, point, negative);
+            return layoutDigits(SHORTEST_DIGITS, length, point, negative, exponential);
         }
 
         java.math.BigDecimal exact = new java.math.BigDecimal(magnitude);
@@ -1466,7 +1629,7 @@ public final class NtsRuntime {
         // `n` in the specification: the position of the decimal point, so that
         // the value is `0.digits * 10^n`.
         int n = digits.length() - shortest.scale();
-        return layout(digits, n, negative);
+        return layout(digits, n, negative, exponential);
     }
 
     /**
@@ -1566,7 +1729,7 @@ public final class NtsRuntime {
         return at + count;
     }
 
-    private static String layoutDigits(byte[] digits, int k, int n, boolean negative) {
+    private static String layoutDigits(byte[] digits, int k, int n, boolean negative, boolean exponential) {
         // A `char[]`, not the `byte[]` this used to be, and the difference is
         // one object per formatted number on ART.
         //
@@ -1588,14 +1751,14 @@ public final class NtsRuntime {
         char[] out = LAYOUT;
         int at = 0;
         if (negative) { out[at++] = '-'; }
-        if (k <= n && n <= 21) {
+        if (!exponential && k <= n && n <= 21) {
             at = copyDigits(digits, 0, out, at, k);
             for (int i = k; i < n; ++i) { out[at++] = '0'; }
-        } else if (0 < n && n <= 21) {
+        } else if (!exponential && 0 < n && n <= 21) {
             at = copyDigits(digits, 0, out, at, n);
             out[at++] = '.';
             at = copyDigits(digits, n, out, at, k - n);
-        } else if (-6 < n && n <= 0) {
+        } else if (!exponential && -6 < n && n <= 0) {
             out[at++] = '0';
             out[at++] = '.';
             for (int i = 0; i < -n; ++i) { out[at++] = '0'; }
@@ -1606,31 +1769,32 @@ public final class NtsRuntime {
                 out[at++] = '.';
                 at = copyDigits(digits, 1, out, at, k - 1);
             }
-            out[at++] = 'e';
-            int exponent = n - 1;
-            if (exponent >= 0) {
-                out[at++] = '+';
-            } else {
-                out[at++] = '-';
-                exponent = -exponent;
-            }
-            if (exponent >= 100) { out[at++] = (char) ('0' + exponent / 100); }
-            if (exponent >= 10) { out[at++] = (char) ('0' + (exponent / 10) % 10); }
-            out[at++] = (char) ('0' + exponent % 10);
+            at = writeExponent(out, at, n);
         }
         return new String(out, 0, at);
     }
 
-    private static String layout(CharSequence digits, int n, boolean negative) {
+    private static int writeExponent(char[] out, int at, int point) {
+        out[at++] = 'e';
+        int exponent = point - 1;
+        out[at++] = exponent < 0 ? '-' : '+';
+        exponent = Math.abs(exponent);
+        if (exponent >= 100) { out[at++] = (char) ('0' + exponent / 100); }
+        if (exponent >= 10) { out[at++] = (char) ('0' + (exponent / 10) % 10); }
+        out[at++] = (char) ('0' + exponent % 10);
+        return at;
+    }
+
+    private static String layout(CharSequence digits, int n, boolean negative, boolean exponential) {
         int k = digits.length();
         StringBuilder out = new StringBuilder(25);
         if (negative) { out.append('-'); }
-        if (k <= n && n <= 21) {
+        if (!exponential && k <= n && n <= 21) {
             out.append(digits);
             for (int i = k; i < n; ++i) { out.append('0'); }
-        } else if (0 < n && n <= 21) {
+        } else if (!exponential && 0 < n && n <= 21) {
             out.append(digits, 0, n).append('.').append(digits, n, k);
-        } else if (-6 < n && n <= 0) {
+        } else if (!exponential && -6 < n && n <= 0) {
             out.append("0.");
             for (int i = 0; i < -n; ++i) { out.append('0'); }
             out.append(digits);

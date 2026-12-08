@@ -373,7 +373,9 @@
           "isInteger",
           "isNaN",
           "isSafeInteger",
+          "prototype.toExponential",
           "prototype.toFixed",
+          "prototype.toPrecision",
           "prototype.toString"
         ],
         "uses": [

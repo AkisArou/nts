@@ -873,7 +873,9 @@ fn core_external(name: &str) -> Option<(&'static str, &'static str, &'static str
         // `String.format("%.2f", x)` is not this either: it rounds half to
         // even and the specification rounds half away from zero. See
         // `numberToFixed`.
+        "nts_number_to_exponential" => (RUNTIME, "numberToExponential", "(DD)Ljava/lang/String;"),
         "nts_number_to_fixed" => (RUNTIME, "numberToFixed", "(DD)Ljava/lang/String;"),
+        "nts_number_to_precision" => (RUNTIME, "numberToPrecision", "(DD)Ljava/lang/String;"),
         _ => return None,
     })
 }

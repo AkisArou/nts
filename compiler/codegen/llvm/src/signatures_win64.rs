@@ -2100,7 +2100,19 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_number_to_exponential",
+        returns: "ptr",
+        params: &["double", "double"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_number_to_fixed",
+        returns: "ptr",
+        params: &["double", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_number_to_precision",
         returns: "ptr",
         params: &["double", "double"],
         attributes: &[],

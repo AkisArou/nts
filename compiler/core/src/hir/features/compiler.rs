@@ -244,7 +244,7 @@ const ROOTS: &[Root] = &[
             "isNaN",
             "isSafeInteger",
         ],
-        instances: &["toFixed", "toString"],
+        instances: &["toExponential", "toFixed", "toPrecision", "toString"],
         limits: "Primitive numeric conversion and formatting; no boxed Number construction.",
     },
     Root {

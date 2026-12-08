@@ -139,9 +139,12 @@ accessors read and write the low 64 bits.
   **zmij** (vendored, unedited), placed in ECMAScript's layout;
 - **`toString(radix)`** is V8's algorithm, the one that agrees with node on the
   fraction;
-- **`toFixed(d)`** expands the double exactly and rounds as the specification
-  says;
-- `toPrecision` and `toExponential` are refused (`NTS1001`).
+- **`toFixed(d)`, `toPrecision(p)` and `toExponential(d)` with a width**
+  share exact decimal digits. They round the absolute value once, up on a
+  tie, then place the sign, decimal point and exponent;
+- **`toPrecision()`** uses the default Number string. **`toExponential()`**
+  uses the same shortest round-trip digits in exponential notation.
+  An explicit `undefined` selects the omitted-width behavior.
 
 A number appended to a string being built is written where it is appended
 ([strings](strings.md)).
@@ -212,6 +215,12 @@ including `Math` on the JVM (J3).
 
 ## Decisions
 
+- **Explicit decimal widths use the same exact digit algorithm on every built
+  backend.** The binary64 coefficient is scaled exactly in bounded base-10⁹
+  limbs. The formatter reads through the first discarded digit and rounds once.
+  No host printf or locale participates in the digit path. Omitted exponential
+  width uses the shortest round-trip digits.
+
 - **x86-64 builds default to x86-64-v3,** with a clear error on an older CPU, a
   portable opt-out (`cpu: "baseline"`), run-time dispatch kept in vendored SIMD
   kernels, 32-byte array alignment, and `-ffp-contract=off`
@@ -249,6 +258,7 @@ including `Math` on the JVM (J3).
 
 - `number-format`
 - `number-format-double`
+- `number-format-significant`
 - `parse-int-decimal`
 - `parse-int-default`
 - `parse-int-runtime`

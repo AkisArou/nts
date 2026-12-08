@@ -1678,7 +1678,25 @@ static SIGNATURES: &[Declared] = &[
     ("nts_nsset_of_strings", None, None, Raising::NoRaise),
     ("nts_nsstring_of", None, None, Raising::NoRaise),
     (
+        "nts_number_to_exponential",
+        Some(&[
+            Some(HirType::Float { bits: 64 }),
+            Some(HirType::Float { bits: 64 }),
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_number_to_fixed",
+        Some(&[
+            Some(HirType::Float { bits: 64 }),
+            Some(HirType::Float { bits: 64 }),
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_number_to_precision",
         Some(&[
             Some(HirType::Float { bits: 64 }),
             Some(HirType::Float { bits: 64 }),
@@ -3227,7 +3245,9 @@ pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
         | "nts_string_from_required_view"
         | "nts_number_to_string"
         | "nts_number_to_string_radix"
+        | "nts_number_to_exponential"
         | "nts_number_to_fixed"
+        | "nts_number_to_precision"
         | "nts_array_join_str"
         | "nts_json_quote"
         | "nts_json_syntax_message"
