@@ -1,4 +1,4 @@
-// expect: NTS1001 a `new` of unrepresentable type (`RegExp`) is not supported by this lowering yet
+// expect: NTS1001 dynamic `new RegExp` construction is not supported by this lowering yet
 //
 // `new RegExp(searchentry.text, "i")`, as the Search corpus port
 // filters its list. There is no representation for a RegExp value yet.

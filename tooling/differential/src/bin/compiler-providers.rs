@@ -64,14 +64,18 @@ mod tests {
         let claims = value["nts"]["provides"]
             .as_object()
             .expect("provides is an object");
-        assert_eq!(claims.len(), 48);
+        assert_eq!(claims.len(), 49);
         assert_eq!(claims["es:JSON"]["members"], json!(["stringify"]));
         assert_eq!(claims["web:console"]["compiler"], true);
         assert!(claims.values().all(|claim| claim.get("kind").is_none()));
         assert!(!claims.contains_key("host:utf8"));
         assert!(!claims.contains_key("web:structuredClone"));
         assert!(!claims.contains_key("nts_console_write"));
-        assert!(!claims.contains_key("es:RegExp"));
+        assert_eq!(claims["es:RegExp"]["uses"], json!([]));
+        assert_eq!(
+            claims["es:RegExp"]["members"],
+            json!(["prototype.lastIndex", "prototype.test"])
+        );
         assert_eq!(
             value,
             manifest(),

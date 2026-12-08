@@ -90,7 +90,7 @@ a-member-read-through-a-bracket 1 a variable key, which is a member decided at r
 # leaving the napi wrapper to report the effect with the cause unsaid.
 advanced 2 an exported generic function this program never instantiates
 a-method-accepting-the-erased-argument 1 the unused structural `put` method declaration refuses; the unknown-parameter control's exported work still compares all 29 calls
-module-evaluation 1 a regular expression literal
+module-evaluation 1 deliberate eval refusal
 calls 1 an erased value where a concrete representation is wanted
 # Its `try` returns `handler(await failing(...))`, and `handler` is a function
 # value: if it threw, the `catch` beside it would not run. It does not throw here,

@@ -28,11 +28,6 @@
 //     class field    a property `table` of unrepresentable type (`WeakMap`
 //                    with no recorded arguments)
 //
-// That is the same shape `RegExp` has -- see `regexp-as-a-property`, whose
-// property form is one of three, and the note in `docs/records/notebooks/node-ledger.md`
-// on the entry set deciding which message a defect gets. Counting sites by
-// message text counts texts, not causes.
-//
 // The eight sites: `internal/async-hooks.ts:83` (promise identities, and the
 // root of that file's whole cascade -- ten functions in `async-hooks` are
 // NTS1003 behind it, and every module imports `internal/`),

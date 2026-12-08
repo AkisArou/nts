@@ -23,7 +23,7 @@ builtin-study-es-proxy	control	subject	refuses	NTS1001
 builtin-study-es-reflect	control	subject	refuses	NTS1001
 builtin-study-es-regexp-ctor	control	subject	refuses	NTS1001
 builtin-study-es-regexp-replace	control	subject	refuses	NTS1001
-builtin-study-es-regexp-test	control	subject	refuses	NTS1001
+builtin-study-es-regexp-test	control	subject	lowers	
 builtin-study-es-temporal	control	subject	refuses	NTS1100
 builtin-study-es-tofixed	control	subject	lowers	
 builtin-study-es-tolocalestring	control	subject	refuses	NTS1001

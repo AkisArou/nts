@@ -21,14 +21,15 @@ implementation of each builtin.
 | **Per-backend helpers** | A source can test `typeof nts_helper === "function"` on an `@ntsAbi intrinsic` declaration. Each backend's preparation answers it from that backend's own helper table (`hir/features.rs`). So one TypeScript source calls a native helper where it exists and runs its own body elsewhere. |
 | **Chromium** | 374 `@ntsBoundBy` tags bind lib.dom's declarations to Blink through `nts:dom`. Whether a tag or the compiler's own intrinsic wins depends on whether the overlay file is in the program, and on code order in lowering. |
 | **The event loop** | The only per-target provider choice that is built: `host:loop`, resolved under the target's profile (`Builtins::event_loop` in `build/src/features/builtins.rs`) to one of `@nts/runtime`'s loop adapters. |
-| **nts's own implementations** | `runtime/ecmascript` has Intl, Temporal, RegExp and a full Date; `runtime/web-platform` has JSON, TextEncoder, streams, fetch and WebSocket, and `runtime/node/url` has `URL`. No program can reach them as builtins. |
+| **nts's own implementations** | `runtime/ecmascript` has Intl, Temporal, a dynamic RegExp interpreter and a full Date; `runtime/web-platform` has JSON, TextEncoder, streams, fetch and WebSocket, and `runtime/node/url` has `URL`. These source providers have no builtin binding. |
+| **RegExp literals** | The C and LLVM backends generate matchers for literal patterns using characters, classes, anchors, alternatives, groups and quantifiers. `test` uses UTF-16 indices, with per-instance `lastIndex` for `g` and `y`. |
 | **`node:*`** | 28 modules are in `runtime/node`, but no resolver exists, so a native program cannot `import "node:fs"`. |
 
 What this costs:
 - **A target cannot add what its host has, or say what it lacks.** Wasm in a
   browser refuses `JSON.parse`, although the host has it.
-- **nts's own implementations are unreachable.** So Intl, RegExp and Temporal
-  are refused everywhere.
+- **Source provider bindings are still missing.** Intl, dynamic RegExp
+  construction and Temporal refuse at their use sites.
 - **Duplicates have no rule choosing between them:** two Dates, two
   `URLSearchParams`, and two each of `Blob` and `File`.
 - **A helper a backend lacks fails late,** in that backend's own words. Each

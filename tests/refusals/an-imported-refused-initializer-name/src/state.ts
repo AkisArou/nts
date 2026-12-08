@@ -1,3 +1,3 @@
 import "./constant.ts";
-function refusedInitializer(): boolean { return /a+/.test("aaa"); }
+function refusedInitializer(): boolean { return eval("true"); }
 export const sha256 = refusedInitializer();

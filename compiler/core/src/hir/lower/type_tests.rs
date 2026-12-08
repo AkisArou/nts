@@ -523,13 +523,6 @@ impl FuncBuilder<'_> {
         // no class for`. Nothing went red when it was added, because a refusal
         // does not fail when it expires.
         //
-        // **Two functions decide this.** [`Self::instanceof_builtin`] makes the
-        // same argument for `RegExp` and routes it through `Builtin::Never`
-        // instead of answering here, because it shares a path with `Array`,
-        // `Object` and `Function`. The *guard* is one fact, so it is written
-        // once in [`Self::has_no_representation`] and consulted from both --
-        // the lists differ because the dispatch does, and that is the only
-        // thing about them that should.
         if matches!(
             name.as_str(),
             "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry"
@@ -557,6 +550,7 @@ impl FuncBuilder<'_> {
             // contents are the specification's time value.
             //
             ("Date", _) => "nts_is_date",
+            ("RegExp", _) => "nts_is_regexp",
             // One struct serves both -- a Set is a Map that holds no values --
             // so `holds_values` is the whole of the difference and the two
             // predicates are one test and its negation. Two independent tests
@@ -828,19 +822,6 @@ impl FuncBuilder<'_> {
             Some("Array") => Builtin::Array,
             Some("Object") => Builtin::Object,
             Some("Function") => Builtin::Function,
-            // **Nothing a compiled program holds is a `RegExp`**, which is the
-            // argument `instanceof_native` already makes for `WeakMap`,
-            // `WeakSet` and `WeakRef`: the test is not unanswerable, it is
-            // answerable and the answer is `false`. Guarded on the fact rather
-            // than asserting it, so the day a regular expression represents
-            // this falls through to the refusal it has today.
-            Some("RegExp")
-                if global
-                    .as_ref()
-                    .is_some_and(|it| self.has_no_representation(it)) =>
-            {
-                Builtin::Never
-            }
             _ => return Ok(None),
         };
         if matches!(wanted, Builtin::Array) {
@@ -866,14 +847,6 @@ impl FuncBuilder<'_> {
             let origin = self.origin(id);
             return Ok(Some(self.push(
                 OpKind::ConstBool(answer),
-                HirType::Bool,
-                origin,
-            )));
-        }
-        if matches!(wanted, Builtin::Never) {
-            let origin = self.origin(id);
-            return Ok(Some(self.push(
-                OpKind::ConstBool(false),
                 HirType::Bool,
                 origin,
             )));

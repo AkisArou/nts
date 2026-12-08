@@ -4326,6 +4326,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                         | ManagedType::BoxedBigInt
                         | ManagedType::Template
                         | ManagedType::Date
+                        | ManagedType::RegExp
                         | ManagedType::Region
                         | ManagedType::Buffer
                         | ManagedType::View(_)

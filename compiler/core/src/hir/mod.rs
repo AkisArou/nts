@@ -103,6 +103,7 @@ pub mod project_policy;
 pub mod rc;
 pub mod reachable;
 mod refused;
+pub mod regexp;
 pub mod regions;
 pub mod runtime;
 pub mod scalarize;
@@ -331,6 +332,8 @@ pub enum ManagedType {
     /// than a generated one, so a layout for it would have a field nothing may
     /// read.
     Date,
+    /// A `RegExp` instance with its own `lastIndex` and a shared matcher.
+    RegExp,
     /// A call region's handle (`regions`): a box on the heap whose death
     /// resets the region. Only reference counting makes one, from the calls
     /// `regions::rewrite` emits, and the program never reads it. A managed type
@@ -1497,6 +1500,8 @@ pub enum OpKind {
     DispatchSlot(u32),
     ConstBool(bool),
     ConstString(nts_semantic_schema::JsText),
+    /// The immutable descriptor of a compiled literal matcher.
+    RegExpMatcher(std::sync::Arc<regexp::Matcher>),
     /// `typeof` of an `@ntsAbi intrinsic` declaration, a string: `"function"`
     /// where the backend the program is prepared for provides the helper,
     /// `"undefined"` where it does not. Lowering is shared by every backend and
@@ -4326,6 +4331,7 @@ impl Program {
                 | ManagedType::BoxedBigInt
                 | ManagedType::Template
                 | ManagedType::Date
+                | ManagedType::RegExp
                 | ManagedType::Region
                 | ManagedType::Buffer
                 | ManagedType::AnyView
@@ -5133,7 +5139,8 @@ impl Cycles {
                 ManagedType::String
                 | ManagedType::Template
                 | ManagedType::BoxedBigInt
-                | ManagedType::Date,
+                | ManagedType::Date
+                | ManagedType::RegExp,
             ) => false,
             _ => ty.may_hold_a_reference(),
         }

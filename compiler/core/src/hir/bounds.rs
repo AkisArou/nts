@@ -659,6 +659,7 @@ fn may_move_a_length(kind: &OpKind) -> bool {
         | OpKind::DispatchSlot(..)
         | OpKind::ConstBool(..)
         | OpKind::ConstString(..)
+        | OpKind::RegExpMatcher(_)
         | OpKind::Provided(..)
         | OpKind::ConstTemplate { .. }
         | OpKind::Erase { .. }

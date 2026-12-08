@@ -147,6 +147,13 @@ fn witness(row: &CompilerProvider, member: &str) -> String {
                     _ => panic!("missing table witness: {member}"),
                 };
             }
+            "RegExp" => {
+                return match member {
+                    "lastIndex" => "const a = /a/g; a.lastIndex = 1; return a.lastIndex;".into(),
+                    "test" => "return /a/.test(\"a\");".into(),
+                    _ => panic!("missing RegExp witness: {member}"),
+                };
+            }
             "Promise" => {
                 return match member {
                     "then" => "return Promise.resolve(1).then(x => x + 1);".into(),

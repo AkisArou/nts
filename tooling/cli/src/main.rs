@@ -3509,6 +3509,7 @@ fn render(ty: &HirType) -> String {
         HirType::Managed(ManagedType::BoxedBigInt) => "managed<bigint-box>".to_owned(),
         HirType::Managed(ManagedType::Symbol) => "managed<sym>".to_owned(),
         HirType::Managed(ManagedType::Date) => "managed<date>".to_owned(),
+        HirType::Managed(ManagedType::RegExp) => "managed<regexp>".to_owned(),
         HirType::Managed(ManagedType::Region) => "managed<region>".to_owned(),
         HirType::Managed(ManagedType::Buffer) => "managed<buffer>".to_owned(),
         HirType::Managed(ManagedType::View(element)) => {
@@ -3829,6 +3830,12 @@ fn render_arms(arms: &[nts_core::hir::FieldArm]) -> String {
 fn render_op(index: usize, op: &nts_core::hir::Op) -> String {
     let ty = render(&op.ty);
     match &op.kind {
+        OpKind::RegExpMatcher(matcher) => format!(
+            "%{index} = regexp.matcher {:?}, flags {}, {} continuations : {ty}",
+            matcher.source,
+            matcher.flags,
+            matcher.steps.len()
+        ),
         OpKind::Validation(witness) => {
             format!("%{index} = validation {witness:?} : {ty}")
         }

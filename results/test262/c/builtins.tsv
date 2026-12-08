@@ -510,7 +510,6 @@ test/built-ins/Promise/resolve/S25.4.4.5_A2.1_T1.js	fail	nts: uncaught Test262Er
 test/built-ins/Promise/resolve/arg-non-thenable.js	pass	
 test/built-ins/Promise/resolve/resolve-non-obj.js	pass	
 test/built-ins/Promise/resolve/resolve-non-thenable.js	pass	
-test/built-ins/RegExp/15.10.4.1-4.js	pass	
 test/built-ins/RegExp/property-escapes/binary-property-with-value-ASCII_-_F-negated.js	fail	accepted: was refused later (lowering)
 test/built-ins/RegExp/property-escapes/binary-property-with-value-ASCII_-_F.js	fail	accepted: was refused later (lowering)
 test/built-ins/RegExp/property-escapes/binary-property-with-value-ASCII_-_Invalid-negated.js	fail	accepted: was refused later (lowering)

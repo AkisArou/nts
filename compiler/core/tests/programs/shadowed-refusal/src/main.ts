@@ -10,8 +10,7 @@
 
 class Holder {
   names(): number {
-    const pattern = /a+/;
-    return pattern.source.length;
+    return eval("2");
   }
 }
 
@@ -22,8 +21,7 @@ function names(): number {
 }
 
 /// Reads the cascade, which is where the wrong cause was printed: "it calls
-/// `names`, and a regular expression literal", about a function containing no
-/// regular expression.
+/// `names`, and an unavailable eval call", about a function with no eval call.
 export function caller(): number {
   return names();
 }
@@ -36,8 +34,7 @@ export function holds(): number {
 
 class Tagger {
   tag(): number {
-    const pattern = /b+/;
-    return pattern.source.length;
+    return eval("2");
   }
 }
 
@@ -63,8 +60,7 @@ class Statics {
   /// name. Recorded as `Statics#named` it was one character from findable, and
   /// the caller below read "which was refused above" with nothing above.
   static named(): number {
-    const pattern = /c+/;
-    return pattern.source.length;
+    return eval("2");
   }
 }
 
@@ -78,8 +74,7 @@ class Reader {
   /// Emitted as `Reader#get size`, so `size` is not the key anything asks with
   /// -- and it is a key a module-scope `function size` would also own.
   get size(): number {
-    const pattern = /d+/;
-    return pattern.source.length;
+    return eval("2");
   }
 }
 

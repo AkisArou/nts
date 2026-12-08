@@ -266,6 +266,14 @@ const ROOTS: &[Root] = &[
         limits: "Representable payloads; all/race take arrays of promises, not arbitrary thenables or iterables.",
     },
     Root {
+        global: "RegExp",
+        library: "es",
+        uses: &[],
+        statics: &[],
+        instances: &["lastIndex", "test"],
+        limits: "Compiled literals on C and LLVM; string test inputs; literal flags g and y.",
+    },
+    Root {
         global: "Set",
         library: "es",
         uses: &[Construct],

@@ -439,6 +439,15 @@
           "value"
         ]
       },
+      "es:RegExp": {
+        "compiler": true,
+        "limits": "Compiled literals on C and LLVM; string test inputs; literal flags g and y.",
+        "members": [
+          "prototype.lastIndex",
+          "prototype.test"
+        ],
+        "uses": []
+      },
       "es:Set": {
         "compiler": true,
         "limits": "keys/values/entries only as recognised iterable walks; forEach requires an inline callback.",

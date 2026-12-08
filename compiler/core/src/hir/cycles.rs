@@ -481,6 +481,7 @@ impl<'a> Graph<'a> {
                 | ManagedType::BoxedBigInt
                 | ManagedType::Template
                 | ManagedType::Date
+                | ManagedType::RegExp
                 | ManagedType::Region
                 | ManagedType::Buffer
                 | ManagedType::AnyView
@@ -794,6 +795,7 @@ impl ForeignReleases {
                 | ManagedType::BoxedBigInt
                 | ManagedType::Template
                 | ManagedType::Date
+                | ManagedType::RegExp
                 | ManagedType::Region
                 | ManagedType::Buffer
                 | ManagedType::AnyView
@@ -832,6 +834,7 @@ fn holds_foreign(ty: &HirType) -> bool {
             | ManagedType::BoxedBigInt
             | ManagedType::Template
             | ManagedType::Date
+            | ManagedType::RegExp
             | ManagedType::Region
             | ManagedType::Buffer
             | ManagedType::AnyView

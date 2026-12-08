@@ -1496,6 +1496,12 @@ pub fn lower_with(
     for func in &mut lowered.program.funcs {
         super::cse::reads_once(func);
     }
+    // A literal syntax error is fatal even if its containing body was cut.
+    lowered.rejected.extend(
+        lowered
+            .diagnostics
+            .extract_if(.., |error| error.code == super::regexp::SYNTAX_DIAGNOSTIC),
+    );
     lowered
 }
 
@@ -2158,7 +2164,13 @@ impl<'a> FuncBuilder<'a> {
             return Some(HirType::Erased);
         }
         let ty = self.snapshot.node_types.get(&id)?;
-        self.represent(*ty)
+        let representation = self.represent(*ty)?;
+        if representation == HirType::Managed(ManagedType::RegExp)
+            && let Some(source) = self.regexp_source_representation(id)
+        {
+            return Some(source);
+        }
+        Some(representation)
     }
 
     /// A type's machine representation, with this instantiation's substitution
@@ -2600,6 +2612,7 @@ mod raising_copies;
 mod raising_reachability;
 mod receiver_binding;
 mod reference_index;
+mod regexp_builtins;
 mod representations;
 mod returns;
 mod scopes;

@@ -996,6 +996,7 @@ pub fn descriptor(shape: Shape<'_>, ty: &HirType) -> Option<String> {
         // different objects and a `Date | null` needs an absence a `double`
         // has no room for.
         HirType::Managed(ManagedType::Date) => nts_jvm_emitter::descriptor::object(DATE),
+        HirType::Managed(ManagedType::RegExp) => return None,
         HirType::Managed(ManagedType::Region) => return None, // native counting only
         // A description and an identity. The identity is the whole of it --
         // two symbols with the same description are different values -- so it
@@ -1051,6 +1052,7 @@ pub fn kind(ty: &HirType) -> Option<Kind> {
             };
         }
         HirType::Managed(ManagedType::Region) => return None,
+        HirType::Managed(ManagedType::RegExp) => return None,
         HirType::Erased
         | HirType::BigInt
         | HirType::Managed(
@@ -1142,6 +1144,7 @@ pub fn vtype(shape: Shape<'_>, ty: &HirType) -> Option<VType> {
                 VType::Object(object_reference(shape.package, program, *id))
             }
             HirType::Managed(ManagedType::Date) => VType::Object(DATE.to_owned()),
+            HirType::Managed(ManagedType::RegExp) => return None,
             HirType::Managed(ManagedType::Symbol) => VType::Object(SYMBOL.to_owned()),
             HirType::Managed(ManagedType::Buffer) => VType::Object(BUFFER.to_owned()),
             HirType::Managed(ManagedType::DataView) => VType::Object(VIEW.to_owned()),
@@ -1189,6 +1192,7 @@ pub fn describe(ty: &HirType) -> String {
         HirType::Managed(ManagedType::Template) => "an immutable template object".to_owned(),
         HirType::Managed(ManagedType::Symbol) => "a symbol".to_owned(),
         HirType::Managed(ManagedType::Date) => "a date".to_owned(),
+        HirType::Managed(ManagedType::RegExp) => "a regular expression".to_owned(),
         HirType::Managed(ManagedType::Buffer) => "an array buffer".to_owned(),
         // Was the refusal string, written once so `grep -c` counted the arms
         // left to fill in; the count is zero and this is a description again.

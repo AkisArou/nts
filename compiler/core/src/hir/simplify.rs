@@ -511,6 +511,7 @@ pub fn substitute(kind: &mut OpKind, of: impl Fn(ValueId) -> ValueId) {
         | OpKind::DispatchSlot(_)
         | OpKind::ConstBool(_)
         | OpKind::ConstString(_)
+        | OpKind::RegExpMatcher(_)
         | OpKind::Provided(_)
         | OpKind::ConstTemplate { .. }
         | OpKind::ConstNull
@@ -806,6 +807,7 @@ const fn leaves_fields_alone(kind: &OpKind) -> bool {
             | OpKind::DispatchSlot(_)
             | OpKind::ConstBool(_)
             | OpKind::ConstString(_)
+            | OpKind::RegExpMatcher(_)
             | OpKind::ConstTemplate { .. }
             | OpKind::ConstNull
             | OpKind::ConstUndefined

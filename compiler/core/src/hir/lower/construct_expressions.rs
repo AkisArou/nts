@@ -883,6 +883,9 @@ impl FuncBuilder<'_> {
                 Some(self.lower_new_promise(id, ty, &payload))
             }
             HirType::Managed(ManagedType::Date) => Some(self.lower_new_date(id)),
+            HirType::Managed(ManagedType::RegExp) => Some(Err(
+                self.unsupported(id, "dynamic `new RegExp` construction")
+            )),
             HirType::Managed(ManagedType::Buffer) => Some(self.lower_new_buffer(id)),
             HirType::Managed(ManagedType::DataView) => Some(self.lower_new_data_view(id)),
             _ => None,

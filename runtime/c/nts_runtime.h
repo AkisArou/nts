@@ -1936,6 +1936,42 @@ NTS_ALLOCATES NtsDate *nts_date_new(double ms);
 /* `getTime()` and `valueOf()`, which are the same operation under two names. */
 NTS_READS_ONLY double nts_date_value(const NtsDate *date);
 
+typedef struct NtsRegExp NtsRegExp;
+typedef struct NtsRegExpScratch NtsRegExpScratch;
+
+/* The generated function searches from a UTF-16 offset. Success returns
+ * the start in the high word and the end in the low word; UINT64_MAX is
+ * failure. The subject and scratch are borrowed for this call. The generated
+ * function only runs matcher control flow and storage primitives, and cannot
+ * raise a JavaScript exception. */
+typedef uint64_t (*NtsRegExpSearch)(const void *data, uint32_t length,
+                                    uint32_t wide, uint32_t from,
+                                    NtsRegExpScratch *scratch);
+typedef struct NtsRegExpMatcher {
+  NtsRegExpSearch search;
+  uint32_t repeat_slots;
+  uint32_t flags;
+} NtsRegExpMatcher;
+
+NTS_ALLOCATES NtsRegExp *nts_regexp_new(const NtsRegExpMatcher *matcher);
+bool nts_regexp_test(NtsRegExp *regexp, const NtsString *input);
+NTS_READS_ONLY double nts_regexp_last_index(const NtsRegExp *regexp);
+void nts_regexp_set_last_index(NtsRegExp *regexp, double index);
+
+/* Storage primitives for generated matchers. A choice remembers the input
+ * position and undo length. UINT64_MAX means there is no remaining choice. */
+void nts_regexp_choice(NtsRegExpScratch *scratch, uint32_t next, uint32_t at);
+uint64_t nts_regexp_backtrack(NtsRegExpScratch *scratch);
+void nts_regexp_begin_repeat(NtsRegExpScratch *scratch, uint32_t slot);
+uint32_t nts_regexp_repeat(NtsRegExpScratch *scratch, uint32_t slot,
+                           uint32_t at, uint32_t min, uint64_t max,
+                           uint32_t body, uint32_t next, uint32_t greedy);
+uint32_t nts_regexp_advance_repeat(NtsRegExpScratch *scratch, uint32_t slot,
+                                   uint32_t at, uint32_t min);
+NTS_READS_ONLY uint32_t nts_regexp_find(const void *data, uint32_t length,
+                                        uint32_t wide, uint32_t at,
+                                        const uint32_t *ranges, uint32_t count);
+
 /* `ArrayBuffer`.
  *
  * The lengths are `double` because that is what the language hands over, and
@@ -3929,6 +3965,7 @@ NTS_READS_ONLY bool nts_is_view_kind(NtsValue value, double kind);
 NTS_READS_ONLY bool nts_is_buffer(NtsValue value);
 NTS_READS_ONLY bool nts_is_data_view(NtsValue value);
 NTS_READS_ONLY bool nts_is_date(NtsValue value);
+NTS_READS_ONLY bool nts_is_regexp(NtsValue value);
 NTS_READS_ONLY bool nts_is_map(NtsValue value);
 NTS_READS_ONLY bool nts_is_set(NtsValue value);
 

@@ -2262,6 +2262,7 @@ impl Type {
                 ManagedType::Promise(_) => "NtsPromise *",
                 ManagedType::Map(..) | ManagedType::Table(..) | ManagedType::Set(_) => "NtsMap *",
                 ManagedType::Date => "NtsDate *",
+                ManagedType::RegExp => "NtsRegExp *",
                 ManagedType::Buffer => "NtsBuffer *",
                 ManagedType::View(_) | ManagedType::AnyView | ManagedType::DataView => "NtsView *",
                 ManagedType::Symbol => "NtsSymbol *",

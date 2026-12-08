@@ -25,6 +25,7 @@ android	android	jvm	es:Object	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:Promise	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:RangeError	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:ReferenceError	@nts/compiler	compiler	preference 0	-	experimental
+android	android	jvm	es:RegExp	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:String	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
@@ -76,6 +77,7 @@ chromium	linux	c	es:Object	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Promise	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:RangeError	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:ReferenceError	@nts/compiler	compiler	preference 1	-	experimental
+chromium	linux	c	es:RegExp	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Set	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:String	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Symbol	@nts/compiler	compiler	preference 1	-	experimental
@@ -126,6 +128,7 @@ chromium	linux	llvm	es:Object	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:Promise	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:RangeError	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:ReferenceError	@nts/compiler	compiler	preference 1	-	experimental
+chromium	linux	llvm	es:RegExp	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:Set	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:String	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:Symbol	@nts/compiler	compiler	preference 1	-	experimental
@@ -177,6 +180,7 @@ gtk	linux	c	es:Object	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Promise	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:RangeError	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:ReferenceError	@nts/compiler	compiler	preference 0	-	experimental
+gtk	linux	c	es:RegExp	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:String	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
@@ -227,6 +231,7 @@ gtk	linux	llvm	es:Object	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Promise	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:RangeError	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:ReferenceError	@nts/compiler	compiler	preference 0	-	experimental
+gtk	linux	llvm	es:RegExp	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:String	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
@@ -277,6 +282,7 @@ jvm	jvm	jvm	es:Object	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Promise	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:RangeError	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:ReferenceError	@nts/compiler	compiler	preference 0	-	experimental
+jvm	jvm	jvm	es:RegExp	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:String	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
@@ -328,6 +334,7 @@ macos	macos	c	es:Object	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Promise	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:RangeError	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:ReferenceError	@nts/compiler	compiler	preference 0	-	experimental
+macos	macos	c	es:RegExp	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:String	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
@@ -378,6 +385,7 @@ macos	macos	llvm	es:Object	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Promise	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:RangeError	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:ReferenceError	@nts/compiler	compiler	preference 0	-	experimental
+macos	macos	llvm	es:RegExp	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:String	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
@@ -428,6 +436,7 @@ native	linux	c	es:Object	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Promise	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:RangeError	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:ReferenceError	@nts/compiler	compiler	preference 0	-	experimental
+native	linux	c	es:RegExp	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:String	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
@@ -478,6 +487,7 @@ native	linux	llvm	es:Object	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Promise	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:RangeError	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:ReferenceError	@nts/compiler	compiler	preference 0	-	experimental
+native	linux	llvm	es:RegExp	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:String	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
@@ -528,6 +538,7 @@ node-addon	linux	c	es:Object	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:Promise	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:RangeError	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:ReferenceError	@nts/compiler	compiler	preference 0	-	experimental
+node-addon	linux	c	es:RegExp	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:String	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
@@ -578,6 +589,7 @@ node-addon	linux	llvm	es:Object	@nts/compiler	compiler	preference 0	-	experiment
 node-addon	linux	llvm	es:Promise	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:RangeError	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:ReferenceError	@nts/compiler	compiler	preference 0	-	experimental
+node-addon	linux	llvm	es:RegExp	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:String	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
@@ -632,6 +644,7 @@ windows	windows	c	es:Object	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Promise	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:RangeError	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:ReferenceError	@nts/compiler	compiler	preference 0	-	experimental
+windows	windows	c	es:RegExp	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:String	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
@@ -682,6 +695,7 @@ windows	windows	llvm	es:Object	@nts/compiler	compiler	preference 0	-	experimenta
 windows	windows	llvm	es:Promise	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:RangeError	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:ReferenceError	@nts/compiler	compiler	preference 0	-	experimental
+windows	windows	llvm	es:RegExp	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:String	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental

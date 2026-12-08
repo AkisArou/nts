@@ -626,6 +626,7 @@ fn value_external(name: &str) -> Option<(&'static str, &'static str, &'static st
         // everything else is `NaN` rather than converted. See the method.
         "nts_value_number_or" => (types::VALUE, "numberOr", "(Lnts/rt/NtsValue;D)D"),
         "nts_is_date" => (types::VALUE, "isDate", "(Lnts/rt/NtsValue;)Z"),
+        "nts_is_regexp" => (types::VALUE, "isRegExp", "(Lnts/rt/NtsValue;)Z"),
         // One class serves both, so these two read a bit rather than test a
         // type; see `NtsValue.isMap`. The C lane spells it the same way --
         // `nts_is_map_like(value, holds_values)` -- for the same reason.
@@ -8973,6 +8974,7 @@ impl Emitter<'_> {
 fn unsupported(kind: &OpKind) -> String {
     match kind {
         OpKind::ConstNull | OpKind::ConstUndefined => "an absent value".to_owned(),
+        OpKind::RegExpMatcher(_) => "a compiled RegExp literal, available on C and LLVM".to_owned(),
         OpKind::ClosureStatic => "a function used as a value".to_owned(),
         OpKind::CellReady { .. } => "a captured binding".to_owned(),
         OpKind::Retain(_) | OpKind::Release(_) => {

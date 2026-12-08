@@ -14,10 +14,9 @@
 // anyway. That is the invariant: what survives the excision must compute what
 // node computes, not merely exist.
 
-// Refused: a regular expression literal needs an engine this compiler does not
-// have yet. Everything downstream of `pattern` goes with it.
+// Manufactured refusal. Ahead-of-time builds leave eval unavailable.
 function classify(text: string): boolean {
-  return /^[a-z]+$/.test(text);
+  return eval("text === 'abc'");
 }
 
 const pattern = classify("abc");

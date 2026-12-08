@@ -843,6 +843,10 @@ public final class NtsValue {
         return ref instanceof NtsDate;
     }
 
+    public static boolean isRegExp(NtsValue value) {
+        return false; // The JVM backend has no RegExp values.
+    }
+
     /**
      * `instanceof Map` and `instanceof Set`, which are **one class here**.
      *

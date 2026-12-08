@@ -333,7 +333,7 @@ fn recover_matching(
     })())
 }
 
-fn disallowed(
+pub(super) fn disallowed(
     builder: &mut FuncBuilder<'_>,
     id: NodeId,
     value: ValueId,

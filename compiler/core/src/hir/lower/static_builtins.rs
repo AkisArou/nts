@@ -11,9 +11,6 @@ pub(super) enum Builtin {
     Array,
     Object,
     Function,
-    /// A name nothing a compiled program holds can be an instance of, so the
-    /// answer is `false` whatever the operand.
-    Never,
 }
 
 /// The `Math` member a name spells.

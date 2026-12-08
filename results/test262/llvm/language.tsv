@@ -2539,7 +2539,6 @@ test/language/literals/numeric/numeric-separators/numeric-separator-literal-sign
 test/language/literals/numeric/numeric-separators/numeric-separator-literal-sign-plus-dds-nsl-dd.js	pass	
 test/language/literals/numeric/octal.js	pass	
 test/language/literals/regexp/7.8.5-1gs.js	pass	
-test/language/literals/regexp/7.8.5-2gs.js	pass	
 test/language/literals/string/S7.8.4_A2.1_T1.js	pass	
 test/language/literals/string/S7.8.4_A2.1_T2.js	pass	
 test/language/literals/string/S7.8.4_A2.2_T1.js	pass	
@@ -2629,9 +2628,7 @@ test/language/module-code/top-level-await/syntax/export-dft-class-decl-await-exp
 test/language/module-code/top-level-await/syntax/export-dft-class-decl-await-expr-template-literal.js	pass	
 test/language/module-code/top-level-await/syntax/export-dft-class-decl-await-expr-this.js	pass	
 test/language/module-code/top-level-await/syntax/export-lex-decl-await-expr-func-expression.js	pass	
-test/language/module-code/top-level-await/syntax/export-lex-decl-await-expr-regexp.js	pass	
 test/language/module-code/top-level-await/syntax/export-var-await-expr-func-expression.js	pass	
-test/language/module-code/top-level-await/syntax/export-var-await-expr-regexp.js	pass	
 test/language/reserved-words/await-script.js	pass	
 test/language/rest-parameters/rest-index.js	pass	
 test/language/rest-parameters/rest-parameters-call.js	pass	

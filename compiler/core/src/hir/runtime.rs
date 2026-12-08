@@ -1169,6 +1169,12 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_is_regexp",
+        Some(&[None]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
+    (
         "nts_is_safe_integer",
         Some(&[Some(HirType::Float { bits: 64 })]),
         Some(HirType::Bool),
@@ -1951,6 +1957,77 @@ static SIGNATURES: &[Declared] = &[
     ("nts_raise_take", None, None, Raising::NoRaise),
     ("nts_raising", None, None, Raising::NoRaise),
     ("nts_refused", None, None, Raising::Diverges),
+    ("nts_regexp_advance_repeat", None, None, Raising::NoRaise),
+    (
+        "nts_regexp_backtrack",
+        Some(&[None]),
+        Some(HirType::Int {
+            bits: 64,
+            signed: false,
+        }),
+        Raising::NoRaise,
+    ),
+    ("nts_regexp_begin_repeat", None, None, Raising::NoRaise),
+    ("nts_regexp_choice", None, None, Raising::NoRaise),
+    ("nts_regexp_find", None, None, Raising::NoRaise),
+    (
+        "nts_regexp_last_index",
+        Some(&[None]),
+        Some(HirType::NUMBER),
+        Raising::NoRaise,
+    ),
+    ("nts_regexp_new", Some(&[None]), None, Raising::NoRaise),
+    (
+        "nts_regexp_repeat",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 64,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+        ]),
+        Some(HirType::Int {
+            bits: 32,
+            signed: false,
+        }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_regexp_set_last_index",
+        Some(&[None, Some(HirType::NUMBER)]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_regexp_test",
+        Some(&[None, None]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
     ("nts_region_begin", None, None, Raising::NoRaise),
     (REGION_DETACH, None, None, Raising::NoRaise),
     ("nts_region_end_call", None, None, Raising::NoRaise),
@@ -3212,6 +3289,7 @@ pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
         "nts_array_of_numbers"
         | "nts_json_tape"
         | "nts_date_new"
+        | "nts_regexp_new"
         | "nts_symbol_new"
         | "nts_symbol_to_string"
         | "nts_buffer_new"
@@ -3590,6 +3668,7 @@ pub const READS_ONLY: &[&str] = &[
     "nts_is_class",
     "nts_is_data_view",
     "nts_is_date",
+    "nts_is_regexp",
     "nts_is_map",
     "nts_is_promise",
     "nts_is_set",
@@ -3613,6 +3692,8 @@ pub const READS_ONLY: &[&str] = &[
     "nts_view_length",
     "nts_map_next",
     "nts_map_value_at_f64",
+    "nts_regexp_find",
+    "nts_regexp_last_index",
     "nts_str_char_code_at_fn",
     "nts_str_char_code_at_int_fn",
     "nts_str_code_point_at",

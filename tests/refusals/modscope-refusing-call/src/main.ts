@@ -42,8 +42,8 @@
 // function could not be lowered.
 //
 // This contradicts what the ledger recorded, and the distinction is fine enough
-// that the first three attempts to reproduce it failed. A refused *literal* at
-// module scope really is skipped alone -- `const pattern = /a+/` next to
+// that the first three attempts to reproduce it failed. A refused initializer at
+// module scope is skipped alone when it has no compiled callee, next to
 // `const data = info()` costs only the export that reads `pattern`, and that
 // holds whether the refusal is written above or below, and whether it is in this
 // module or an imported one. All of that was measured before this was found. A
@@ -67,7 +67,7 @@ declare function info(): [string, string];
 const data = info();
 
 function bad(): boolean {
-  return /a+/.test("aaa");
+  return eval("true");
 }
 const flag = bad();
 

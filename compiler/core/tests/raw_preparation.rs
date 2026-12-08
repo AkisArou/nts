@@ -1,8 +1,7 @@
 //! A backend branch starts at pristine lowering, including its bookkeeping.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-#[path = "../../test-support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 use nts_core::hir::{self, Memory, Options, PreparationOptions, RawProgram, native, reachable};
 use nts_frontend_ts::Frontend;

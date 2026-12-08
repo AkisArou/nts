@@ -74,20 +74,19 @@ fn a_member_does_not_publish_its_reason_under_the_bare_member_name() {
     // where nothing was refused, which is the shape a fixture fails silently
     // in.
     assert_eq!(
-        reason_for(&lowered, "Holder#names").map(|why| why.contains("regular expression")),
+        reason_for(&lowered, "Holder#names").map(|why| why.contains("`eval` is never provided")),
         Some(true),
-        "the member must refuse for the regular expression; `uncompiled` holds {:?}",
+        "the member must refuse for the eval call; `uncompiled` holds {:?}",
         held(&lowered)
     );
     assert_eq!(
-        reason_for(&lowered, "Tagger#tag").map(|why| why.contains("regular expression")),
+        reason_for(&lowered, "Tagger#tag").map(|why| why.contains("`eval` is never provided")),
         Some(true),
         "the second member must refuse the same way; `uncompiled` holds {:?}",
         held(&lowered)
     );
 
-    // **The lost cause.** `names` is refused for reflection, not for a regular
-    // expression, and before the fix the reflection sentence was recorded under
+    // **The lost cause.** `names` is refused for reflection, and the method refuses for eval, and before the fix the reflection sentence was recorded under
     // no name at all -- the key was taken.
     let why = reason_for(&lowered, "names").unwrap_or_else(|| {
         panic!(
@@ -100,7 +99,7 @@ fn a_member_does_not_publish_its_reason_under_the_bare_member_name() {
         "`names` must carry its own cause rather than the member's; it carries {why:?}"
     );
     assert!(
-        !why.contains("regular expression"),
+        !why.contains("`eval` is never provided"),
         "`names` carries the member's cause: {why:?}"
     );
 
@@ -161,7 +160,7 @@ fn a_static_members_refusal_is_recorded_under_its_emitted_name() {
     let lowered = lower_at("tests/programs/shadowed-refusal");
 
     assert_eq!(
-        reason_for(&lowered, "Statics.named").map(|why| why.contains("regular expression")),
+        reason_for(&lowered, "Statics.named").map(|why| why.contains("`eval` is never provided")),
         Some(true),
         "a refused static belongs under `Statics.named`; `uncompiled` holds {:?}",
         held(&lowered)
@@ -197,7 +196,7 @@ fn a_static_members_refusal_is_recorded_under_its_emitted_name() {
         )
     };
     assert!(
-        cascade.contains("regular expression"),
+        cascade.contains("`eval` is never provided"),
         "the cascade must name the static's cause rather than \"refused above\"; \
          it says {cascade:?}"
     );
@@ -214,7 +213,7 @@ fn an_accessors_refusal_is_recorded_under_its_emitted_name() {
     let lowered = lower_at("tests/programs/shadowed-refusal");
 
     assert_eq!(
-        reason_for(&lowered, "Reader#get size").map(|why| why.contains("regular expression")),
+        reason_for(&lowered, "Reader#get size").map(|why| why.contains("`eval` is never provided")),
         Some(true),
         "a refused getter belongs under `Reader#get size`; `uncompiled` holds {:?}",
         held(&lowered)
@@ -241,7 +240,7 @@ fn an_accessors_refusal_is_recorded_under_its_emitted_name() {
         )
     };
     assert!(
-        cascade.contains("regular expression"),
+        cascade.contains("`eval` is never provided"),
         "the cascade must name the accessor's cause rather than \"refused above\"; \
          it says {cascade:?}"
     );

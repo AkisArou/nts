@@ -39,9 +39,10 @@ export const PROGRAM_EMIT_PROJECTS=Object.freeze([
   'classes','enums','string-enum',
 ]);
 export type ProgramOracleTask={subject:string;project:string;entry:string;mode:'calls'|'observation';program:boolean;observations:HostObservation[]};
+export const OUTCOME_REFUSAL_CONTROL = 'function classify(text: string): boolean { return eval("text.length === 3"); }\nobserve("r", String(classify("abc")));\ndone();\n';
 export const OUTCOME_CONTROLS=Object.freeze([
   {name:'control',text:'observe("sum", String(1 + 2));\ndone();\n'},
-  {name:'refusal',text:'function classify(text: string): boolean { return /^[a-z]+$/.test(text); }\nobserve("r", String(classify("abc")));\ndone();\n'},
+  {name:'refusal',text:OUTCOME_REFUSAL_CONTROL},
   {name:'unchecked',text:'const xs = [1, 2];\nobserve("past the end", String(xs["ab".length]));\ndone();\n',options:{noUncheckedIndexedAccess:true}},
   {name:'typed',text:'const xs = [1, 2];\nobserve("past the end", String(xs["ab".length]));\ndone();\n'},
 ]);

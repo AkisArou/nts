@@ -58,6 +58,7 @@ fn managed_word(managed: &ManagedType) -> &'static str {
         ManagedType::Table(_, _) => "a table",
         ManagedType::Set(_) => "a set",
         ManagedType::Date => "a date",
+        ManagedType::RegExp => "a regular expression",
         ManagedType::Region => "a region's handle",
         ManagedType::Buffer => "a buffer",
         ManagedType::View(_) | ManagedType::AnyView => "a typed array",

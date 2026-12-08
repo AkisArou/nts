@@ -656,17 +656,14 @@ export async function selfChecks(scratch, tools) {
   // program was linked and run anyway. One that completed came back
   // `strict-pass`.
   //
-  // The regex must be **reached**, not merely written. `const pattern = /x/;`
-  // with no reader is a dead binding and lowers clean, which is the same trap
-  // the sabotage arm hit once with an unused `any`: the arm tested the compiler
-  // on a program the compiler had deleted.
+  // Keep the permanently unavailable eval call live through the assertion.
   //
   // Required to be exactly `unsupported` from *lowering*, not merely "not a
   // pass". A crash or a throw would satisfy the weaker test while still
   // meaning the refusal went unread -- and so would the checker: this arm was
   // written in TypeScript (`text: string`), and when the test became
   // `main.js` it went on passing as a *syntax error*, testing nothing.
-  const refused = await attempt(dir, 'var matched = /^[a-z]+$/.test("abc");\nassert.sameValue(matched, true, "refusal arm");\n', tools);
+  const refused = await attempt(dir, 'var matched = eval("true");\nassert.sameValue(matched, true, "refusal arm");\n', tools);
   if (refused.bucket !== "unsupported" || refused.why !== "lowering") {
     selfCheckFailed("refusal arm", refused,
       `a program containing a refused construct reported ${refused.bucket}` +

@@ -39,6 +39,7 @@ mod header;
 use nts_codegen_common::literals::Pool as Literals;
 mod normalize_tables;
 mod notices;
+mod regexp;
 mod unicode_tables;
 
 /// The C runtime, as source.
@@ -597,6 +598,7 @@ pub(super) struct Emission<'a> {
     source_symbols: std::rc::Rc<nts_codegen_common::source_symbols::SourceSymbols<'a>>,
     helper_names: [String; 8],
     native_symbols: std::rc::Rc<nts_codegen_common::native_symbols::NativeSymbols<'a>>,
+    regexps: nts_codegen_common::regexp::Pool<'a>,
     census: Option<&'a nts_core::hir::memory::EmissionSites>,
 }
 
@@ -617,6 +619,7 @@ impl<'a> Emission<'a> {
             source_symbols: std::rc::Rc::clone(&plan.source_symbols),
             helper_names,
             native_symbols: std::rc::Rc::clone(&plan.native_symbols),
+            regexps: nts_codegen_common::regexp::Pool::new(plan.program()),
             census: None,
         }
     }
@@ -1398,6 +1401,9 @@ pub fn emit_planned_for_census<'p>(
     // not <stdlib.h>, which declares `div`, a name a TypeScript program is
     // entitled to use.
     writer.line(&origin, format!("#include \"{RUNTIME_HEADER_NAME}\""));
+    for line in regexp::emit(&program.regexps).lines() {
+        writer.line(&origin, line);
+    }
     if let Some(census) = census {
         writer.line(
             &origin,
@@ -5474,6 +5480,7 @@ fn erased_tag(ty: &HirType) -> Option<(&'static str, &'static str)> {
             // making once.
             | ManagedType::AnyView
             | ManagedType::Date
+            | ManagedType::RegExp
             | ManagedType::Buffer
             | ManagedType::DataView
             // A promise too. Its settled value lives in the descriptor's
@@ -5592,6 +5599,7 @@ fn c_type(ty: &HirType, origin: &Origin) -> Result<&'static str, Diagnostic> {
         HirType::Managed(ManagedType::BoxedBigInt) => "NtsBigIntBox *",
         HirType::Managed(ManagedType::Symbol) => "NtsSymbol *",
         HirType::Managed(ManagedType::Date) => "NtsDate *",
+        HirType::Managed(ManagedType::RegExp) => "NtsRegExp *",
         HirType::Managed(ManagedType::Region) => "NtsHeader *",
         HirType::Managed(ManagedType::Buffer) => "NtsBuffer *",
         // One C type for both, because it is one runtime object: `NtsView`
@@ -7133,6 +7141,10 @@ fn emit_op(
             let literal = literal_name(context.literals, text);
             format!("{name} = (NtsString *)(void *)&{literal};")
         }
+        OpKind::RegExpMatcher(matcher) => {
+            let id = context.program.regexps.index(matcher);
+            format!("{name} = (void *)&__nts_regexp_{id};")
+        }
         OpKind::ConstTemplate { site, .. } => {
             context.literals.template(*site);
             format!("{name} = (NtsArray *)(void *)&__nts_template_{site};")
@@ -7509,7 +7521,7 @@ mod tests {
     /// match arm is not evidence that anything was tested.
     fn every_managed_variant() -> Vec<ManagedType> {
         use nts_semantic_schema::schema::TypeId;
-        const COUNT: usize = 16;
+        const COUNT: usize = 17;
         fn position(kind: &ManagedType) -> usize {
             match kind {
                 ManagedType::String => 0,
@@ -7528,6 +7540,7 @@ mod tests {
                 ManagedType::Template => 13,
                 ManagedType::BoxedBigInt => 14,
                 ManagedType::Region => 15,
+                ManagedType::RegExp => 16,
             }
         }
         let number = || Box::new(HirType::NUMBER);
@@ -7540,6 +7553,7 @@ mod tests {
             ManagedType::Table(number(), number()),
             ManagedType::Set(number()),
             ManagedType::Date,
+            ManagedType::RegExp,
             ManagedType::Buffer,
             ManagedType::View(Box::new(HirType::Int {
                 bits: 8,

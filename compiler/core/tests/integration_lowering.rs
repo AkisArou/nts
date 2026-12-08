@@ -1,6 +1,9 @@
 // Case ownership is checked by tooling/gate/test-layout.ts.
 // Add a case module here; Cargo never discovers one binary per file.
 
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+
 #[path = "destructuring_reference.rs"]
 mod destructuring_reference;
 
@@ -18,3 +21,6 @@ mod printed;
 
 #[path = "raw_preparation.rs"]
 mod raw_preparation;
+
+#[path = "regexp_literals.rs"]
+mod regexp_literals;

@@ -672,6 +672,7 @@ pub(super) fn objects_in(ty: &HirType, into: &mut Vec<TypeId>) {
         | ManagedType::BoxedBigInt
         | ManagedType::Template
         | ManagedType::Date
+        | ManagedType::RegExp
         | ManagedType::Region
         | ManagedType::Buffer
         | ManagedType::AnyView

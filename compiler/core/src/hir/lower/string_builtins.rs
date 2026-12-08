@@ -347,11 +347,11 @@ impl FuncBuilder<'_> {
     /// Whether a typed object converts to a string through its descriptor, as
     /// an erased one does: every object but those the type proves the runtime
     /// would refuse, which are refused here instead -- a `Date`, whose text
-    /// depends on the time zone, and a tuple, which is laid out as a record and
-    /// not as the array node joins.
+    /// depends on the time zone, a `RegExp`, which has no descriptor printer,
+    /// and a tuple, which is laid out as a record.
     fn prints_off_its_descriptor(&self, value: ValueId) -> bool {
         match &self.values[value.0 as usize].ty {
-            HirType::Managed(ManagedType::Date) => false,
+            HirType::Managed(ManagedType::Date | ManagedType::RegExp) => false,
             HirType::Managed(ManagedType::Object(ty)) => !matches!(
                 self.snapshot
                     .types

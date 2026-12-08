@@ -156,6 +156,7 @@ fn result_guard(snapshot: &SemanticSnapshot, ty: &HirType) -> Option<ResultGuard
                 ManagedType::Buffer => "nts_is_buffer",
                 ManagedType::DataView => "nts_is_data_view",
                 ManagedType::Date => "nts_is_date",
+                ManagedType::RegExp => "nts_is_regexp",
                 ManagedType::Map(_, _) => "nts_is_map",
                 ManagedType::Set(_) => "nts_is_set",
                 ManagedType::Promise(_) => "nts_is_promise",

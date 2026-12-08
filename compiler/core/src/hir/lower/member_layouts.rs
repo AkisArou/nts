@@ -1042,6 +1042,20 @@ impl FuncBuilder<'_> {
         if let Some(child) = self.template_child(id, value, member_name) {
             return Ok(child);
         }
+        if self.values[value.0 as usize].ty == HirType::Managed(ManagedType::RegExp) {
+            if member_name != "lastIndex" {
+                return Err(
+                    self.unsupported(id, &format!("a read of `RegExp.prototype.{member_name}`"))
+                );
+            }
+            let origin = self.origin(id);
+            return Ok(self.call_runtime(
+                "nts_regexp_last_index",
+                vec![value],
+                HirType::NUMBER,
+                &origin,
+            ));
+        }
         if let Some(place) = self.program_objc_instance_place(id, value, member_name)? {
             return self.read_place(id, &place);
         }

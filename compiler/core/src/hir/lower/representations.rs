@@ -48,6 +48,7 @@ pub(super) fn named_representation(ty: &HirType) -> &'static str {
             ManagedType::Symbol => "a symbol",
             ManagedType::View(_) | ManagedType::AnyView => "a typed array",
             ManagedType::Date => "a date",
+            ManagedType::RegExp => "a regular expression",
             ManagedType::Region => "a region's handle",
             ManagedType::Buffer => "a buffer",
             ManagedType::DataView => "a data view",
@@ -177,6 +178,7 @@ pub fn erasable(ty: &HirType) -> bool {
                     // cannot get into the thing being tested.
                     | ManagedType::DataView
                     | ManagedType::Date
+                    | ManagedType::RegExp
                     // A `Map` and a `Set` are ordinary references too, and a
                     // predicate that cannot be asked of a constructed value is
                     // half a feature -- which is what `DataView` was until an
@@ -432,6 +434,13 @@ fn provided_representation(
     // that reads nothing further.
     if provided(snapshot, ty) == Some("Date") {
         return Some(HirType::Managed(ManagedType::Date));
+    }
+    if provided(snapshot, ty) == Some("RegExp")
+        && record.symbol.is_some_and(|symbol| {
+            snapshot.symbols[symbol.0 as usize].library == Some(nts_semantic_schema::Library::Es)
+        })
+    {
+        return Some(HirType::Managed(ManagedType::RegExp));
     }
 
     // A runtime-immutable source-site object, rather than TypeScript's purely

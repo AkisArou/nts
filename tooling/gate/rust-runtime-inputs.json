@@ -12018,6 +12018,15 @@
       }
     },
     {
+      "source": "compiler/core/tests/regexp_literals.rs",
+      "declarations": {
+        "imports": [
+          "../../../tooling/conformance/ecmascript/regexp-literal-oracle.ts"
+        ],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/tests/region_sites.rs",
       "declarations": {
         "imports": [],

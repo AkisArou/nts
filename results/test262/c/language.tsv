@@ -4833,7 +4833,6 @@ test/language/literals/numeric/octal-invalid-truncated.js	pass
 test/language/literals/numeric/octal-invalid-unicode.js	pass	
 test/language/literals/numeric/octal.js	pass	
 test/language/literals/regexp/7.8.5-1gs.js	pass	
-test/language/literals/regexp/7.8.5-2gs.js	pass	
 test/language/literals/regexp/S7.8.5_A1.2_T1.js	pass	
 test/language/literals/regexp/S7.8.5_A1.2_T2.js	pass	
 test/language/literals/regexp/S7.8.5_A1.3_T1.js	pass	
@@ -5326,9 +5325,7 @@ test/language/module-code/top-level-await/syntax/export-dft-class-decl-await-exp
 test/language/module-code/top-level-await/syntax/export-dft-class-decl-await-expr-template-literal.js	pass	
 test/language/module-code/top-level-await/syntax/export-dft-class-decl-await-expr-this.js	pass	
 test/language/module-code/top-level-await/syntax/export-lex-decl-await-expr-func-expression.js	pass	
-test/language/module-code/top-level-await/syntax/export-lex-decl-await-expr-regexp.js	pass	
 test/language/module-code/top-level-await/syntax/export-var-await-expr-func-expression.js	pass	
-test/language/module-code/top-level-await/syntax/export-var-await-expr-regexp.js	pass	
 test/language/punctuators/S7.7_A2_T1.js	pass	
 test/language/punctuators/S7.7_A2_T10.js	pass	
 test/language/punctuators/S7.7_A2_T2.js	pass	

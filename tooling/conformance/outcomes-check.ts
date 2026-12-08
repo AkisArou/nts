@@ -184,7 +184,7 @@ import { beforeTerminalDiagnostic, nativeDecline, outputPrefixes } from "./outpu
 import { exitCommand, isCommandExit, runAsCommand } from "../differential/command-entry/main.ts";
 import {ownCensusScratch} from '../census/census-scratch.ts';
 import {openProgramOracleResults} from '../differential/oracle-results.ts';
-import {OUTCOME_CONTROLS} from '../differential/program-oracles.ts';
+import {OUTCOME_CONTROLS,OUTCOME_REFUSAL_CONTROL} from '../differential/program-oracles.ts';
 import {observeOutcomeNode} from './outcomes-oracle.ts';
 import {assignOwnedValues} from "../gate/environment-values.ts";
 import {publishRun,recordRunError,runEvidence} from "./terminal-verdict.ts";
@@ -561,7 +561,7 @@ async function selfCheck() {
   if (control.nts.category !== "completed" || control.nts.nts !== control.node || !/Observed: sum=3;/.test(control.node)) {
     return `control: nts said ${JSON.stringify(control.nts)}, node said ${control.node}`;
   }
-  const refused = await probe('function classify(text: string): boolean { return /^[a-z]+$/.test(text); }\nobserve("r", String(classify("abc")));\ndone();\n');
+  const refused = await probe(OUTCOME_REFUSAL_CONTROL);
   if (refused.nts.category !== "refused") return `refusal arm came back ${refused.nts.category}: ${refused.nts.nts}`;
   // The refused call sits at the top level, so the artefact runs without it:
   // the harness must say so rather than stop at the refusal.

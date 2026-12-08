@@ -1,4 +1,4 @@
-// expect: NTS1001 a `new` of unrepresentable type (`RegExp`) is not supported by this lowering yet
+// expect: NTS1001 dynamic `new RegExp` construction is not supported by this lowering yet
 //
 // Builtins study probe es-regexp-ctor; original.ts is the byte-identical archived
 // input, excluded from this project's include. Historical verdict: PARTIAL: NTS1001 a `new` of unrepresentable type (`RegExp`) | NTS1003 this module-scope statement was dropped because it calls `main`, which was refused above; the rest of the module's evaluation still runs, so the program this builds does less than its source says.

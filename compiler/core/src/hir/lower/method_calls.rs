@@ -338,6 +338,9 @@ impl FuncBuilder<'_> {
         if let HirType::Managed(ManagedType::Date) = self.values[receiver.0 as usize].ty {
             return self.lower_date_method(id, receiver, member, arguments);
         }
+        if let HirType::Managed(ManagedType::RegExp) = self.values[receiver.0 as usize].ty {
+            return self.lower_regexp_method(id, receiver, member, arguments);
+        }
 
         if let HirType::Managed(ManagedType::Buffer) = self.values[receiver.0 as usize].ty {
             return self.lower_buffer_method(id, receiver, member, arguments);

@@ -333,9 +333,8 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
 
 /// Runtime names `hir` declares that this lane cannot render.
 ///
-/// Measured, not chosen. Most are deliberate -- `Date`, `RegExp` and the
-/// generator helpers are refused on every backend -- and the rest are the
-/// queue. It may fall; it may not rise.
+/// Most are deliberate: `Date`, native `RegExp` literals and the generator
+/// helpers are unavailable on this lane. The rest are the queue.
 ///
 /// 75 since the C-boundary helpers: `nts_string_to_cstring`,
 /// `nts_cstring_release` and the `nts_closure_*` three exist to hand a string
@@ -501,7 +500,9 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
 // nts_view_lend_bytes has no such parameter record and does not add to this
 // measured count.
 // 152 for NATIVE_COLUMN_HELPERS, below: only native preparation produces them.
-const REFUSED_FLOOR: usize = 152;
+// 158 includes four literal RegExp constructor/test/index helpers and its
+// two wide backtracking helpers. C and LLVM compile their matchers.
+const REFUSED_FLOOR: usize = 158;
 
 /// The raw f64 column forms of a `Map`'s helpers (`hir::tables::layout`). Only
 /// the C and LLVM preparation selects them; this lane keeps its own tables and

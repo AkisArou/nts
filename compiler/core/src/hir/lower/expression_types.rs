@@ -4,8 +4,8 @@
 use super::view_class_tests;
 use super::{
     Absent, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Program, TypeId,
-    TypeKind, ValueId, ViewClass, declares_a_class, interfaces, named, named_class_source,
-    readable_back, syntax,
+    TypeKind, ValueId, ViewClass, assertions, declares_a_class, interfaces, named,
+    named_class_source, readable_back, syntax,
 };
 
 /// The program's view classes ([`ViewClass`]): each class extending a typed
@@ -381,6 +381,24 @@ impl FuncBuilder<'_> {
                 id,
                 &format!("an `unknown` narrowed to {want:?}, which it cannot be read back as"),
             ));
+        }
+        self.read_narrowed_representation(id, value, want)
+    }
+
+    fn read_narrowed_representation(
+        &mut self,
+        id: NodeId,
+        value: ValueId,
+        want: HirType,
+    ) -> Result<ValueId, Diagnostic> {
+        if want == HirType::Managed(ManagedType::RegExp) {
+            // Erased objects share a tag. Establish matcher storage before
+            // exposing the pointer to a compiled RegExp operation.
+            let origin = self.origin(id);
+            let brand = self.call_runtime("nts_is_regexp", vec![value], HirType::Bool, &origin);
+            let allowed = self.absences_of(id).unwrap_or_default();
+            let wrong = assertions::disallowed(self, id, value, brand, &allowed);
+            assertions::decline_when(self, id, wrong, "a value without a RegExp matcher");
         }
         // An unerase is where an erased value acquires a class, so this is one
         // of the places a layout has to exist and nothing else asks for one.

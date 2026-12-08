@@ -1230,10 +1230,7 @@ impl FuncBuilder<'_> {
                 }
             }
             Some(syntax::VOID_EXPRESSION) => self.lower_void(id),
-            Some(syntax::REGULAR_EXPRESSION_LITERAL) => Err(self.unsupported(
-                id,
-                "a regular expression literal, which needs a regular expression engine",
-            )),
+            Some(syntax::REGULAR_EXPRESSION_LITERAL) => self.lower_regexp_literal(id),
             // Named, because the fallthrough below does not name anything and a
             // refusal nobody can group by is a refusal nobody can rank. Every
             // `yield` in the node profile was reported as "this expression",

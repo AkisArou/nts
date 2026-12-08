@@ -538,6 +538,19 @@ impl FuncBuilder<'_> {
         if let Some(place) = self.array_length_place(object, member) {
             return Ok(place);
         }
+        if self.values[object.0 as usize].ty == HirType::Managed(ManagedType::RegExp) {
+            let name = self.called_member_name(member).unwrap_or_default();
+            if name != "lastIndex" {
+                return Err(self.unsupported(target, &format!("a write to `RegExp.{name}`")));
+            }
+            return Ok(Place::Setter {
+                object: Some(object),
+                callee: Callee::External("nts_regexp_set_last_index".into()),
+                getter: Some(Callee::External("nts_regexp_last_index".into())),
+                wants: Some(HirType::NUMBER),
+                at: target,
+            });
+        }
         if let Some(name) = self.called_member_name(member)
             && let Some(place) = self.program_objc_instance_place(target, object, &name)?
         {

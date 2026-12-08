@@ -2873,6 +2873,7 @@ pub(crate) fn reads(kind: &OpKind) -> Reads<'_> {
         | OpKind::DispatchSlot(_)
         | OpKind::ConstBool(_)
         | OpKind::ConstString(_)
+        | OpKind::RegExpMatcher(_)
         | OpKind::Provided(_)
         | OpKind::ConstTemplate { .. }
         | OpKind::ConstNull

@@ -58,7 +58,8 @@ fn callback_raises(owner: &str, target: &str) -> Option<bool> {
         | ("nts_cancel_delayed", "cancel_delayed")
         | ("nts_node_timer_now", "timer_now")
         | ("nts_node_timer_refer", "timer_refer")
-        | ("nts_post_from_any_thread", "post_from_any_thread") => Some(false),
+        | ("nts_post_from_any_thread", "post_from_any_thread")
+        | ("nts_regexp_test", "search") => Some(false),
         _ => None,
     }
 }
