@@ -7617,7 +7617,8 @@ function seedApprovalCore(f: CountFixture) {
 }
 
 function approvalCoreRun(f: CountFixture, m: CountRun, base: ReturnType<typeof seedApprovalCore>, mixed?: "step" | "rise"): CountRun {
-  const count = { kind: "counted" as const, instructions: mixed === "rise" ? 657_381 : 657_380, reps: 1 };
+  // 657,446 is the first count past the 1 bp band above 657,380.
+  const count = { kind: "counted" as const, instructions: mixed === "rise" ? 657_446 : 657_380, reps: 1 };
   const observations = new Map([[towersApproval.path, count]]);
   const llvm = compareCounts({ backend: "llvm", base, revision: m.commit, band: 1,
     identities: new Map([[towersApproval.path, towersIdentity]]), observations, repeats: observations,

@@ -360,17 +360,18 @@ export function compareCounts({ backend, base, revision, identities, observation
       }
       if (direction > 0 && again?.kind === "counted") {
         const matching = approval.matching.get(path);
-        const entry = matching?.entry;
         const line = `${text}; its repeat agrees (${perOp(again)} per op)`;
-        if (entry && Math.max(perOp(observed), perOp(again)) <= entry.perOp) {
+        if (matching && [observed, again].every(count =>
+          changeBasisPoints({ instructions: matching.entry.perOp, reps: 1 }, count).exceeds(band) <= 0)) {
           // A rise within the approval is already red if its evidence failed.
-          if (matching?.evidenceValid) {
+          if (matching.evidenceValid) {
+            const { entry } = matching;
             result.acceptedRises.push({ path, text: `${line}; ${acceptanceName(entry)}; evidence ${entry.evidence} (SHA-256 ${entry.sha256})` });
             result.absorbed.push(acceptanceDigest(entry));
             result.snapshot.rows.push({ path, value: fresh(observed) });
           }
         } else {
-          if (entry) result.droppedAcceptances.push({ path, text: `${acceptanceName(entry)}; observed count exceeds the approved count`, cause: "count" });
+          if (matching) result.droppedAcceptances.push({ path, text: `${acceptanceName(matching.entry)}; a count exceeds the approved count by more than the ${band} bp band`, cause: "count" });
           result.rose.push({ path, text: line });
         }
       } else if (direction < 0) { result.dropped.push({ path, text }); result.snapshot.rows.push({ path, value: fresh(observed) }); }

@@ -912,9 +912,10 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   in the measured checkout. The verdict names each inert approval and why the
   case is absent or unselected. An entry for a case gone from the policy's own
   tree is removable. A selected case that yields no count keeps its ordinary
-  failure or unmeasured outcome. An approval can rebase a comparable rise
-  when the equal-work repeat agrees and both displayed counts are at or below
-  the approved count. A higher reproduced count stays red. A changed identity,
+  failure or unmeasured outcome. For a comparable rise with an agreeing
+  equal-work repeat, the approval covers both counts up to the approved count
+  plus the column's band, and drops with a red row if either count exceeds
+  that limit. A changed identity,
   missing evidence, or mismatched evidence drops an active approval by name
   and is red. The verdict reports the drop before an incompatible driver can
   hold the probe. A

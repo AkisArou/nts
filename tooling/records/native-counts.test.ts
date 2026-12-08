@@ -75,16 +75,34 @@ test("the approved reproduced rise becomes the new baseline and its verified rec
   assert.deepEqual(retired.absorbed, []);
 });
 
-test("an approval never excuses a higher count, an out-of-cap repeat, or the same count in another cell", () => {
-  const input = approvalInput();
-  for (const perOp of [657_381, 657_500]) {
-    const higher = new Map([[towers, counted(perOp * 154, 154)]]);
-    const result = compareCounts({ ...input, observations: higher, repeats: higher });
-    assert.equal(verdictOf([result]), "fail");
-    assert.match(result.droppedAcceptances[0]!.text, /approval #1337 .*exceeds the approved count/);
+test("an approval covers an observation or repeat at the upper edge of the column's band", () => {
+  const input = { ...approvalInput(), band: 2, acceptances: [{ ...approval, perOp: 660_000 }] };
+  const atApproval = new Map([[towers, counted(660_000 * 154, 154)]]);
+  const atEdge = new Map([[towers, counted(660_132 * 154, 154)]]);
+  for (const [observations, repeats] of [[atEdge, atApproval], [atApproval, atEdge]] as const) {
+    const result = compareCounts({ ...input, observations, repeats });
+    assert.equal(verdictOf([result]), "pass");
+    assert.deepEqual(result.acceptedRises.map(line => line.path), [towers]);
+    assert.deepEqual(result.droppedAcceptances, []);
   }
-  const higherRepeat = new Map([[towers, counted(657_381 * 154, 154)]]);
-  assert.equal(verdictOf([compareCounts({ ...input, repeats: higherRepeat })]), "fail");
+});
+
+test("an observation or repeat past the approval's band drops it and makes the rise red", () => {
+  const input = { ...approvalInput(), band: 2, acceptances: [{ ...approval, perOp: 660_000 }] };
+  const atEdge = new Map([[towers, counted(660_132 * 154, 154)]]);
+  const pastEdge = new Map([[towers, counted(660_132 * 154 + 1, 154)]]);
+  for (const [observations, repeats] of [[pastEdge, atEdge], [atEdge, pastEdge]] as const) {
+    const result = compareCounts({ ...input, observations, repeats });
+    assert.equal(verdictOf([result]), "fail");
+    assert.deepEqual(result.rose.map(line => line.path), [towers]);
+    assert.deepEqual(result.acceptedRises, []);
+    assert.deepEqual(result.droppedAcceptances.map(line => line.cause), ["count"]);
+    assert.match(result.droppedAcceptances[0]!.text, /approval #1337 .*exceeds the approved count by more than the 2 bp band/);
+  }
+});
+
+test("an approval requires a repeat and only covers its own cell", () => {
+  const input = approvalInput();
   assert.equal(verdictOf([compareCounts({ ...input, repeats: new Map() })]), "held");
   const otherBackend = compareCounts({ ...input, backend: "c", base: { ...input.base, metadata: { ...input.base.metadata, backend: "c" } } });
   assert.equal(verdictOf([otherBackend]), "fail");
@@ -111,12 +129,13 @@ test("a changed identity or damaged or missing evidence makes the approval red b
   writeFileSync(file, evidence);
   assert.equal(verdictOf([compareCounts({ ...input, readEvidence })]), "pass");
   writeFileSync(file, evidence + "edited\n");
-  const bad = compareCounts({ ...input, readEvidence });
+  const withinBand = new Map([[towers, counted(657_381 * 154, 154)]]);
+  const bad = compareCounts({ ...input, observations: withinBand, repeats: withinBand, readEvidence });
   assert.equal(verdictOf([bad]), "fail");
   assert.match(bad.droppedAcceptances[0]!.text, /approval #1337 .*core\.log has SHA-256 .*expected/);
   assert.deepEqual(bad.rose, []);
   assert.deepEqual(bad.acceptedRises, []);
-  const higher = new Map([[towers, counted(657_381 * 154, 154)]]);
+  const higher = new Map([[towers, counted(657_446 * 154, 154)]]);
   const higherWithBadEvidence = compareCounts({ ...input, observations: higher, repeats: higher, readEvidence });
   assert.deepEqual(higherWithBadEvidence.rose.map(line => line.path), [towers]);
   assert.deepEqual(higherWithBadEvidence.droppedAcceptances.map(line => line.cause), ["evidence", "count"]);
