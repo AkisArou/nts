@@ -5487,7 +5487,8 @@ NtsString *nts_str_substring(const NtsString *s, double from, double to) {
 
 static uint32_t nts_number_format(char *out, double x);
 static uint32_t nts_digits10(uint32_t n);
-static int nts_u32toa(char *buf, uint32_t n);
+__attribute__((always_inline)) static inline int nts_u32toa(char *buf,
+                                                            uint32_t n);
 
 /* The units of an append's target (`nts_str_room`). */
 #define NTS_ROOM(out, T) ((T *)((unsigned char *)(out) + NTS_STRING_UNITS))
@@ -6553,7 +6554,8 @@ static void nts_copy_units(NtsString *out, uint32_t offset,
  * string operation and belongs beside the other one, while the digit loop
  * belongs beside `nts_number_to_string`. Moving either to satisfy C's ordering
  * would put one of them in the wrong chapter. */
-static int nts_u32toa(char *buf, uint32_t n);
+__attribute__((always_inline)) static inline int nts_u32toa(char *buf,
+                                                            uint32_t n);
 static uint32_t nts_number_format(char *out, double x);
 
 /* One element of a numeric `join`, formatted into `out` and its length
@@ -7529,7 +7531,10 @@ nts_write_u32_digits(void *out, uint32_t n, uint32_t length, bool wide) {
   }
 }
 
-static int nts_u32toa(char *buf, uint32_t n) {
+/* The ordinary formatters know a range or a digit count at these calls.
+ * Inline through the count dispatch so unused writes disappear there. */
+__attribute__((always_inline)) static inline int nts_u32toa(char *buf,
+                                                            uint32_t n) {
   const uint32_t length = nts_digits10(n);
   nts_write_u32_digits(buf, n, length, false);
   return (int)length;
