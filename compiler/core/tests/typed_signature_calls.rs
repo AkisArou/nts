@@ -11,9 +11,11 @@
 //! once `class_sets` knows the classes, call each closure's own body.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use nts_core::hir::{self, Callee, OpKind};
 use nts_frontend_ts::Frontend;
+
+use crate::repo_input;
 
 #[test]
 fn a_signature_call_is_typed_only_where_every_arriving_closure_agrees() {
@@ -165,9 +167,12 @@ fn a_counted_slot_resolution_enters_no_typed_signature() {
 /// `concise` and `block` return it from a concise and a block body.
 #[test]
 fn a_captured_closure_returned_by_a_closure_keeps_its_signature_typed() {
-    let config = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/programs/typed-signature-captured-closure/tsconfig.json");
-    let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
+    let project = Utf8PathBuf::try_from(repo_input::project(
+        "compiler/core/tests/programs/typed-signature-captured-closure",
+    ))
+    .expect("a UTF-8 fixture path");
+    let config = project.join("tsconfig.json");
+    let snapshot = Frontend::new(project)
         .with_checkers(std::num::NonZeroU16::MIN)
         .snapshot(&config)
         .expect("snapshot");

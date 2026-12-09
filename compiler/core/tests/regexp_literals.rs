@@ -1,10 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use camino::Utf8Path;
 use nts_core::hir::{self, JsText, regexp};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, process::Command};
 
+use crate::repo_input;
 use crate::scratch;
 
 fn shape(expr: &regexp::Expr) -> Value {
@@ -44,10 +44,10 @@ fn shape(expr: &regexp::Expr) -> Value {
 
 #[test]
 fn test262_literal_grammar_matches_the_typescript_parser() {
-    let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let oracle = Command::new("node")
-        .arg(root.join("tooling/conformance/ecmascript/regexp-literal-oracle.ts"))
-        .arg(root.join("third_party/test262/test/language/literals/regexp"))
+        .arg(repo_input::file(
+            "tooling/conformance/ecmascript/regexp-literal-oracle.ts",
+        ))
         .output()
         .expect("run the TypeScript parser");
     assert!(
@@ -71,7 +71,7 @@ fn test262_literal_grammar_matches_the_typescript_parser() {
         )
         .unwrap();
     }
-    let snapshot = nts_frontend_ts::Frontend::new(env!("CARGO_MANIFEST_DIR"))
+    let snapshot = nts_frontend_ts::Frontend::new(scratch.to_path_buf())
         .with_checkers(std::num::NonZeroU16::MIN)
         .snapshot(&config)
         .expect("check Test262 literal tokens");
@@ -139,7 +139,7 @@ fn unchecked_javascript_braced_quantifier_requires_an_atom() {
         r#"{"compilerOptions":{"target":"esnext","allowJs":true,"types":[]},"files":["main.js"]}"#,
     )
     .unwrap();
-    let mut frontend = nts_frontend_ts::Frontend::new(env!("CARGO_MANIFEST_DIR"))
+    let mut frontend = nts_frontend_ts::Frontend::new(scratch.to_path_buf())
         .with_checkers(std::num::NonZeroU16::MIN);
     for (pattern, invalid) in [("{2", false), ("{2}", true)] {
         fs::write(

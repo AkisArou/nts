@@ -2,7 +2,8 @@
 // lexically complete RegExp tokens. The Rust integration test checks them
 // against the native frontend and the literal matcher parser.
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Script } from "node:vm";
 import { Parser } from "acorn";
 import {
@@ -35,8 +36,10 @@ function shape(node: PatternNode): unknown {
   }
 }
 
-const corpus = process.argv[2];
-if (corpus === undefined) throw new Error("expected the Test262 RegExp literals directory");
+// Like the other Test262 readers, the oracle names the installed corpus
+// itself; the Rust test that runs it names only this script.
+const corpus = join(dirname(fileURLToPath(import.meta.url)),
+  "../../../third_party/test262/test/language/literals/regexp");
 const rows = new Map<string, { token: string; path: string; ast?: unknown; error?: string }>();
 
 for (const file of readdirSync(corpus, { recursive: true, withFileTypes: true })) {

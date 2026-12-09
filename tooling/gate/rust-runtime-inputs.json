@@ -12462,6 +12462,13 @@
       }
     },
     {
+      "source": "compiler/core/tests/support/repo_input.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/tests/symbol_values.rs",
       "declarations": {
         "imports": [],
@@ -12592,6 +12599,11 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "programs/typed-signature-narrowed/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "programs/typed-signature-captured-closure/tsconfig.json"
           }
         ]
       }

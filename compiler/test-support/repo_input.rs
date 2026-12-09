@@ -28,6 +28,7 @@ pub(crate) fn file(path: &'static str) -> PathBuf {
 }
 
 /// A directory whose tsconfig.json is a declared compiled-program input.
+#[allow(dead_code)] // A harness can use only the input forms it needs.
 pub(crate) fn project(path: &'static str) -> PathBuf {
     owned_path(workspace(), path, Path::new(path))
 }
