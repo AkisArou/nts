@@ -52,6 +52,7 @@ import { selectionInfrastructure } from "../gate/owed-range.ts";
 import { linkTree } from "../inputs/linker.ts";
 import { writeLandingVerdict } from "./verdict.ts";
 import {reportRustRecordDecisions} from '../gate/rust-selector-decision.ts';
+import {reportAbsent} from '../gate/candidate-workspace.ts';
 import {DiskCapacity,type DiskReading,type PacedDisk} from '../gate/disk-capacity.ts';
 import {setTimeout as pause} from 'node:timers/promises';
 import {retainTarget} from '../gate/incremental-retention.ts';
@@ -72,7 +73,9 @@ export type Selected = { selection: Selection; kind: ChangeKind; interop: string
   /** The tooling step's files and slow-list deferrals (selection.ts); absent, the whole suite. */
   tooling?: import('./selection.ts').ToolingScope;
   /** The Rust test targets the tests step runs, by root source; absent, every target. */
-  rust?: string[] };
+  rust?: string[];
+  /** What the base's rules owe that the candidate's Cargo workspace no longer has (candidate-workspace.ts). */
+  absent?: import('../gate/candidate-workspace.ts').AbsentFromCandidate };
 export type Config = {
   home: string; root: string; remote: string | null; tree: string; target: string;
   pool: Pick<Pool, "release" | "migratePresence" | "cleanupLocalBranch"> & { capacity: Pick<DiskCapacity, "paced"> } | null;
@@ -550,6 +553,7 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
     const selectedAt = effectsOf(config).wallNow();
     const steps = landingSteps(selected.selection);
     reportRustRecordDecisions(selected.rustRecords,config.log);
+    reportAbsent(selected.absent,line=>config.log(`${short(tip)}: ${line}`));
     const run = join(config.home, "runs", `${short(tip)}-${selectedAt}`);
     if (observations) durableRecord(join(run, inventoryObservations), observations);
     queue.update({ run, selected_at: new Date(selectedAt).toISOString() });

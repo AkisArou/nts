@@ -14,6 +14,7 @@ import { homedir } from "node:os";
 import {basename,dirname,isAbsolute,join,relative,resolve} from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { unionChecks, type Checks } from "./checks.ts";
+import {cargoWorkspace,resolveInCandidate,type AbsentFromCandidate} from "./candidate-workspace.ts";
 import {committedChanges,type PathChange} from "./change-paths.ts";
 import {linkTree} from "../inputs/linker.ts";
 import {cargoConfigurationFailure,withCargoConfigurationSync} from './cargo.ts';
@@ -28,7 +29,8 @@ export type StepSuccessors = Record<string, { steps: string[]; reason?: string }
 /** `corpusProjects`: how this endpoint's graph read the corpus projects; an
  * endpoint whose rules predate the corpus region omits it. */
 export type RuleView = { revision: string; checks: Checks; catalogue: string[]; successors?: StepSuccessors; rules: Rule[]; corpusProjects?: CorpusProjects; rustCompilePaths?: string[]; selector?: { identity: string | null; existing: RuleView; decision?:RustRecordDecision } };
-export type RangeSelection = { base: string; tip: string; checks: Checks; views: RuleView[]; candidateNewPaths?: { identity: string; paths: string[] }; acceptedRustRecord?: {revision:string;blob:string}|null;rustRecords?:RustRecordDecisionAtRevision[] };
+/** `absent`: what the base's rules owe that the candidate's Cargo workspace no longer has, dropped from `checks` (candidate-workspace.ts). */
+export type RangeSelection = { base: string; tip: string; checks: Checks; views: RuleView[]; absent?: AbsentFromCandidate; candidateNewPaths?: { identity: string; paths: string[] }; acceptedRustRecord?: {revision:string;blob:string}|null;rustRecords?:RustRecordDecisionAtRevision[] };
 const SELF = fileURLToPath(import.meta.url);
 const INFRASTRUCTURE_CODE = "NTS_SELECTION_INFRASTRUCTURE";
 const INFRASTRUCTURE_EXIT = 75;
@@ -362,7 +364,7 @@ const batchAnswers = (directory: string, endpoint: number) => join(directory, `a
  * first (the tip's trust names the base's catalog and tree); then one
  * fan-out process watches each endpoint's progress independently.
  */
-function askEndpoints(repo:string,revisions:readonly [string,string],sources:SelectorSources,request:{ changes: PathChange[] } | { batch: Batch },paths:Iterable<string>,installation:NodeJS.ProcessEnv,serializeRequest:RequestSerializer=JSON.stringify):string[]{
+function askEndpoints(repo:string,revisions:readonly [string,string],sources:SelectorSources,request:{ changes: PathChange[] } | { batch: Batch },paths:Iterable<string>,installation:NodeJS.ProcessEnv,serializeRequest:RequestSerializer=JSON.stringify):{answers:string[];trees:string[]}{
   const acceptedRustRecord=infrastructure('selector accepted record identity',()=>acceptedRustSelectorIdentity(repo));
   const questions:EndpointQuestion[]=[];let dependencyCatalog:RustSelectorTrust['dependencyCatalog']=null,projectBase:EndpointTrust['projectBase'],corpusProjects:CorpusProjects='checked';
   for(const [index,revision]of revisions.entries()){
@@ -387,14 +389,14 @@ function askEndpoints(repo:string,revisions:readonly [string,string],sources:Sel
   const answers=withCargoConfigurationSync([...questions.map(question=>question.tree),...(env.NTS_TEST_SCRATCH_ROOT?[env.NTS_TEST_SCRATCH_ROOT]:[])],env,()=>
     readEndpointAnswers(questions,env,serializeRequest));
   // In endpoint order: the base's failure is reported before the tip's.
-  return answers.map((answer,index)=>{
+  return {trees:questions.map(question=>question.tree),answers:answers.map((answer,index)=>{
     const revision=questions[index]!.revision;
     const exited=`selector endpoint ${revision} ${answer.error?`could not run: ${answer.error}`:answer.signal?`stopped by ${answer.signal}`:`exited ${answer.status}`}: ${answer.stderr.trim()}`;
     if(answer.error||answer.signal||answer.status===null||answer.status===INFRASTRUCTURE_EXIT)
       throw new SelectionInfrastructureError(`selector worker unavailable at ${revision}: ${exited}`);
     if(answer.status!==0)throw new Error(`cannot evaluate owed rules at ${revision}: ${exited}`);
     return answer.stdout;
-  });
+  })};
 }
 
 function readEndpointAnswers(questions:readonly EndpointQuestion[],env:NodeJS.ProcessEnv,serializeRequest:RequestSerializer):EndpointAnswer[]{
@@ -490,7 +492,8 @@ export function selectRange(repo:string,range:string,installation:NodeJS.Process
   const acceptedRustRecord=infrastructure('selector accepted record identity',()=>acceptedRustSelectorIdentity(repo));
   const changes=infrastructure('selector committed paths',()=>committedChanges(repo,base,tip));
   return withSelectorSources(repo,[base,tip],sources=>{
-    const views=askEndpoints(repo,[base,tip],sources,{changes},changes.map(change=>change.path),installation).map((text,index)=>readView(JSON.parse(text),index?tip:base));
+    const {answers,trees}=askEndpoints(repo,[base,tip],sources,{changes},changes.map(change=>change.path),installation);
+    const views=answers.map((text,index)=>readView(JSON.parse(text),index?tip:base));
     // Code and policy data are unchanged: candidate reach for an added path
     // is the same selector evaluated in the tree where that path exists.
     // Existing paths retain their independent base obligations.
@@ -498,7 +501,14 @@ export function selectRange(repo:string,range:string,installation:NodeJS.Process
     const stable=identity&&identity===views[1].selector?.identity;
     const rustRecords=views.flatMap(view=>view.selector?.decision?[{revision:view.revision,decision:view.selector.decision}]:[]);
     if(stable)views[0]=views[0].selector!.existing;
-    return { base, tip, checks: unionViews(views), views,acceptedRustRecord:acceptedRustRecord??null,
+    // The candidate is the tree the landing builds: a crate or target only
+    // the base has (a deleted or renamed crate) cannot be asked of it.
+    const {checks,absent}=resolveInCandidate(unionViews(views),endpoint=>{
+      const tree=trees[endpoint==='base'?0:1]!,env=process.env;
+      return infrastructure(`selector ${endpoint} Cargo workspace`,()=>withCargoConfigurationSync([tree,...(env.NTS_TEST_SCRATCH_ROOT?[env.NTS_TEST_SCRATCH_ROOT]:[])],env,()=>cargoWorkspace(tree,env)));
+    });
+    return { base, tip, checks, views,acceptedRustRecord:acceptedRustRecord??null,
+      ...(absent.doctests.length||absent.rust.length?{absent}:{}),
       ...(rustRecords.length?{rustRecords}:{}),
       ...(stable?{candidateNewPaths:{identity,paths:changes.filter(change=>change.added).map(change=>change.path)}}:{}) };
   },installation);

@@ -22,11 +22,13 @@ import {durableRecord} from './durable-record.ts';
 import {runAsCommand} from '../differential/command-entry/main.ts';
 import {selectRange,type RangeSelection} from './owed-range.ts';
 import {owedRustTestTargets} from './rust-target-reach.ts';
+import {reportAbsent,type AbsentFromCandidate} from './candidate-workspace.ts';
 
 const ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 
 /** What the selection answers: the range it read and the targets it owes. */
-export type InnerSelection={base:string;tip:string;targets:string[]|'all'|null};
+/** `absent`: what the base's rules owe that the candidate's Cargo workspace no longer has. */
+export type InnerSelection={base:string;tip:string;targets:string[]|'all'|null;absent?:AbsentFromCandidate};
 
 function git(root:string,args:readonly string[],env:NodeJS.ProcessEnv=process.env,input?:string):string{
   const result=spawnSync('git',gitArguments(args),{cwd:root,env,encoding:'utf8',maxBuffer:1<<26,...(input===undefined?{}:{input})});
@@ -63,12 +65,15 @@ export function innerSelection(root:string,base:string,env:NodeJS.ProcessEnv=pro
   select:(root:string,range:string,env:NodeJS.ProcessEnv)=>RangeSelection=selectRange):InnerSelection{
   const tip=snapshotWork(root,env);
   const from=git(root,['merge-base',base,tip],env);
-  return {base:from,tip,targets:owedRustTestTargets(select(root,from+'..'+tip,env).checks)};
+  const range=select(root,from+'..'+tip,env);
+  return {base:from,tip,targets:owedRustTestTargets(range.checks),...(range.absent?{absent:range.absent}:{})};
 }
 
 runAsCommand(import.meta.url,async()=>{
   const [base,answer]=process.argv.slice(2);
   if(!base||!answer){console.error('usage: node tooling/gate/inner-selection.ts <base> <answer.json>');return 2;}
-  durableRecord(answer,innerSelection(ROOT,base));
+  const selection=innerSelection(ROOT,base);
+  reportAbsent(selection.absent,line=>console.log('inner loop: '+line));
+  durableRecord(answer,selection);
   return 0;
 },{realpath:true});

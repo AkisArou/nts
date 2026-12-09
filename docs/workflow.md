@@ -208,7 +208,13 @@ from the crate graph, the harness layout and the declarations, read fresh:
   actual reads, including those made by subprocesses, against target reach.
 
 The landing passes the targets, by root source, in `NTS_RUST_TARGETS`, which
-only its code sets. `tests.mjs` still builds the workspace's tests, since a
+only its code sets. The range's doctest crates and test targets are resolved
+against the candidate's own `cargo metadata`
+([`tooling/gate/candidate-workspace.ts`](../tooling/gate/candidate-workspace.ts)):
+a crate or target only the base has, because the change deletes or renames it,
+is dropped and named in the landing's log, while its dependants stay owed
+through the files the change touches. A scope left empty drops its step, and a
+name neither workspace has is refused as a rule defect. `tests.mjs` still builds the workspace's tests, since a
 subset of packages would unify Cargo features differently, and replays only
 the named targets' binaries. The landing wall estimate uses the per-target
 elapsed costs in `gate-costs/tests.json`. The runner's CPU and memory forecasts

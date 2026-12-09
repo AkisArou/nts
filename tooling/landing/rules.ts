@@ -60,6 +60,6 @@ export function ruleSelect(root: string, costs: string, budget: Budget, testCost
       ...(share ? { testsShare: share } : {}),
     });
 
-    return { selection, kind, interop: range.checks.interop, doctests: range.checks.doctests ?? null, ...(tooling ? { tooling } : {}), ...(rust ? { rust } : {}),...(range.rustRecords?{rustRecords:range.rustRecords}:{}) };
+    return { selection, kind, interop: range.checks.interop, doctests: range.checks.doctests ?? null, ...(tooling ? { tooling } : {}), ...(rust ? { rust } : {}),...(range.rustRecords?{rustRecords:range.rustRecords}:{}),...(range.absent?{absent:range.absent}:{}) };
   };
 }

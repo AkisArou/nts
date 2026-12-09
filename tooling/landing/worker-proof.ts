@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gitArguments } from "../gate/git-arguments/main.ts";
+import { reportAbsent } from "../gate/candidate-workspace.ts";
 import type { ProofMode } from "./dry-run.ts";
 import { runWorkerProof } from "./worker-proof-archive.ts";
 
@@ -184,6 +185,7 @@ async function prove({ root, common, tree, sha, main, mode, args }: Submission, 
     const planning = mode === "--dry-run";
     const plan = (runs: ReadonlySet<string>) => {
       rust.reportRustRecordDecisions(selected.rustRecords, say);
+      reportAbsent(selected.absent, say);
       say(`${note}: ${paths.length} path(s); ${selected.kind === "rust" ? "recompiles Rust" : "recompiles no Rust"}`);
       console.log(selection.describeSelection(selected.selection, runs));
       if (selected.rust) say(`tests: ${selected.rust.length} Rust test target(s): ${selected.rust.join(" ")}`);
