@@ -2960,12 +2960,11 @@ fn open_field_chain(
                 descriptor_for(context.program, layout, Some(arm.ty))
             ),
         );
-        match stored {
-            Some(value) => writer.line(&op.origin, format!("  {place} = {};", value_name(value))),
-            None => {
-                let read = slot_load(place, slot.ty == HirType::Erased);
-                writer.line(&op.origin, format!("  {name} = {read};"));
-            }
+        if let Some(value) = stored {
+            writer.line(&op.origin, format!("  {place} = {};", value_name(value)));
+        } else {
+            let read = slot_load(place, slot.ty == HirType::Erased);
+            writer.line(&op.origin, format!("  {name} = {read};"));
         }
     }
     writer.line(&op.origin, "} else {");
