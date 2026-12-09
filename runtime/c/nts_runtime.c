@@ -13914,7 +13914,9 @@ static void nts_reaction_trace_fields(NtsHeader *object,
 static void nts_promise_release_fields(NtsHeader *object) {
   NtsPromise *promise = (NtsPromise *)object;
   nts_release((NtsHeader *)promise->reactions);
-  if (NTS_TAG_IS_MANAGED(promise->value.tag)) {
+  /* The tag check gives Clang a short exit for scalar promises before the
+   * managed-tag dispatch. Only the managed arm reads the payload. */
+  if (NTS_TAG_IS_MANAGED(nts_value_tag(promise->value))) {
     nts_release(nts_value_reference(nts_value_load(&promise->value)));
   }
 }
