@@ -258,8 +258,8 @@ instrument failure naming its revision.
 **A tooling-only change proves with both `check.ts <commit> --dry-run` and
 `check.ts <commit> --owed-tests`**, without `inner.ts`. The dry run runs the
 owed tree checks (below). The owed-tests command runs the selected landing
-tooling files with the landing's slow-list deferrals in the clean pool tree
-at the commit, at agent rank. The landing runs its own tooling step.
+tooling files with the landing's slow-list deferrals on the same candidate,
+at agent rank. The landing runs its own tooling step.
 `inner.ts --no-agree` is for a
 change to `compiler/`, `runtime/`, `tests/`, a Cargo file or a Rust crate.
 
@@ -607,25 +607,42 @@ sample; everything else runs after landing. A change's landing steps are what
 it owes, mapped through that table. An estimate from each step's measured
 cost keeps them under ten minutes, moving the costliest deferrable ones to
 the full check. `node tooling/landing/check.ts <commit> --dry-run` prints the
-landing steps, the deferred ones and the estimate from the submitted history.
+landing steps, the deferred ones and the estimate for the landing candidate.
 
 **A dry run runs the owed tree checks.** The landing steps a change owes
 whose step-table row is `treeOnly` run in the dry run. This includes the
 tooling diagnostic inventory check and the other checks that need no compiler build.
-They run through the landing's runner and the tree's
-own gate, as `rerun` runs a step (`tooling/landing/dry-run.ts`). They run in
-the caller's pool tree at its HEAD, which must be the commit, clean, on a
-current installation catalog and with no live gate runner (the preconditions
-`rerun` shares, `tooling/landing/own-tree.ts`), at an agent's rank, with the
-caller's host capabilities and the landing's ceiling, once the selection has
-ended. The diagnostic check uses the submitted range's
-accepted base and leaves the checkout untouched. The dry run continues after a
-FAIL, names every red tree check and prints its log. The
-step list marks the steps that run now; every other step is an estimate.
-The last line gives the tree checks' wall time, which is what they add to
-the dry run. It exits 0 only when they ran green, 1 when one is red, and 3
-when they could not run here, with the reason. The landing runs them again
-on the change rebased onto the newest `main`.
+Both worker proofs use accepted `main` to orchestrate replay, admission,
+selection and the landing runner. The gate and tooling tests come from the
+candidate itself. The landing's replay rules apply to each submission,
+including the filtering of generated inventories. The proof names conflicts
+and withdrawals before selecting any steps. A clean pool checkout whose
+tree matches the replayed candidate runs directly at its HEAD. A different
+candidate uses an owned private index and checkout in issue scratch, with its
+linked inputs and the pool's existing build target.
+The accepted launcher also works from pool trees whose local launcher
+predates this route. Keep the pool tree as the working directory.
+
+```sh
+node ~/Projects/nts/tooling/landing/check.ts <commit> --dry-run
+```
+
+The pool tree must be clean and at the submitted commit, with no live gate
+runner. Gate steps run at an agent's rank, with the caller's host capabilities,
+the candidate's current installation catalog, and the landing's ceiling.
+The diagnostic check uses the accepted base and leaves the pool checkout
+untouched. The dry run continues after a FAIL, names every red tree check
+and prints its log. If `main` advances during either worker proof, the
+proof is held and names the two revisions in its output. A proof that reached
+the runner also archives those revisions in its held receipt. The worker
+publishes the accepted step results, including any successful retries, and
+updates the shared latest link only after checking `main` at completion.
+A held run retains its measurements under diagnostic names. Hourly upkeep
+counts a completed proof once and prunes its eligible raw cost measurements
+under the same policy as other runs. The step list marks the checks that
+run now and estimates the others. The last line gives the tree checks'
+wall time. It exits 0 when they run green, 1 for a replay refusal, withdrawal
+or red check, and 3 when the checks cannot run, with the reason.
 
 **A landing stops at its first red step.** The landing runs the gate with
 `NTS_GATE_FAIL_FAST=1`, a value the landing owns like its step ceiling. When
@@ -4103,7 +4120,7 @@ death; an absent timestamp remains explicit after forced termination.
 
 - **A dry run runs the owed tree checks** (11-29): the owed landing steps the
   step table marks `treeOnly` run in the dry run through the landing's
-  runner, in the caller's tree at the commit, so a source audit a dry run
+  runner, on the same candidate as the landing, so a source audit a dry run
   shows green cannot refuse the landing. The timing lint is such a step,
   `test-timing`, rather than a whole-tree assertion inside the tooling suite
   ([log](records/notebooks/decisions-log.md#a-dry-run-runs-the-owed-tree-checks-11-29)).

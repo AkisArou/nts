@@ -2,7 +2,7 @@
 // This owner removes only costs/, under its own collector lock. It never
 // discovers historical temporaries or changes a summary or a run log.
 import {lstatSync,readFileSync,readdirSync,realpathSync,renameSync,rmSync,unlinkSync,type Stats} from 'node:fs';
-import {join,resolve} from 'node:path';
+import {dirname,join,resolve} from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
 import {durableRecord} from '../gate/durable-record.ts';
 import {readSummaryFacts,summaryDigest} from './summary-facts.ts';
@@ -10,6 +10,7 @@ import {GateResource} from '../gate/gate-resource.ts';
 import {liveReclaimOwnership,type ReclaimOwnership} from '../gate/disk-reclamation.ts';
 import {hostObservations,type HostObservations} from '../gate/host-observations.ts';
 import {MEASUREMENT_HOLD,MEASUREMENT_INTERRUPTION,MEASUREMENT_PROGRESS} from './measure-command.ts';
+import {proofAttempts,proofGateDirectory,proofVerdictDirectory} from '../landing/worker-proof-archive.ts';
 
 export const RAW_COST_COMPLETED_RUNS=3;
 export type CostRetention={removed:{run:string;allocatedBytes:number}[];kept:{run:string;reason:string;routine:boolean}[]};
@@ -48,8 +49,8 @@ function terminalState(run:string){
   return {lifecycleDigest:createHash('sha256').update(lifecycleText).digest('hex'),
     progressDigest:progressText===null?null:createHash('sha256').update(progressText).digest('hex')};
 }
-function terminal(run:string){
-  const state=terminalState(run),summary=readSummaryFacts(join(run,'summary.json'));
+function terminal(run:string,file=join(run,'summary.json')){
+  const state=terminalState(run),summary=readSummaryFacts(file);
   const scalar=(path:string)=>{const fact=summary.facts.get(path);return fact?.kind==='scalar'?fact.value:undefined;};
   if(scalar('schema')!==1)throw Error('unknown summary schema');
   const verdict=scalar('verdict');
@@ -78,6 +79,16 @@ function terminal(run:string){
 }
 class RoutineKeep extends Error{}
 
+function checkTerminal(run:string,file:string,expected:ReturnType<typeof terminal>):void{
+  const current=terminalState(run);
+  if(summaryDigest(file)!==expected.summaryDigest||current.lifecycleDigest!==expected.lifecycleDigest||current.progressDigest!==expected.progressDigest)
+    throw Error('terminal record changed');
+}
+
+function hasRawCosts(run:string):boolean{
+  return lstatExists(join(run,'costs'))||lstatExists(join(run,'.cost-retention.json'));
+}
+
 export function pruneRawCosts(options:Options):CostRetention{
   const result:CostRetention={removed:[],kept:[]};
   const keep=(run:string,error:unknown,routine=error instanceof RoutineKeep)=>result.kept.push({run,reason:String(error),routine});
@@ -89,7 +100,7 @@ export function pruneRawCosts(options:Options):CostRetention{
       try{rootIdentity=directory(root);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')continue;throw error;}
       lock=GateResource.tryAcquire(root+'.cost-retention.lock');
       if(!lock){keep(root,'raw-cost collector lock held');continue;}
-      const completed:{run:string;identity:Stats;terminal:ReturnType<typeof terminal>}[]=[];
+      const completed:{run:string;identity:Stats;summary:string;summaryDir:Stats;gate:string;payloads:string[];terminal:ReturnType<typeof terminal>}[]=[];
       for(const name of readdirSync(root)){
         if(name.startsWith('.'))continue;
         const run=join(root,name);
@@ -97,9 +108,21 @@ export function pruneRawCosts(options:Options):CostRetention{
           const info=lstatSync(run);
           if(!info.isDirectory()||info.isSymbolicLink())throw new RoutineKeep('not a run directory');
           const identity=directory(run);
-          if(!lstatExists(join(run,'costs'))&&!lstatExists(join(run,'.cost-retention.json')))throw new RoutineKeep('no raw costs or detach receipt');
-          if(!lstatExists(join(run,'summary.json')))throw new RoutineKeep('no summary.json');
-          completed.push({run,identity,terminal:terminal(run)});
+          let gate=run,summary=join(run,'summary.json'),summaryDir=identity,payloads=[run];
+          if(!hasRawCosts(run)){
+            // Until the proof publishes a completed summary, its attempts are
+            // diagnostic evidence and do not enter the completed window.
+            const verdict=proofVerdictDirectory(run), published=join(verdict,'summary.json');
+            if(!/^(dry-run|owed-tests)-[a-f0-9]{12}-\d+$/.test(name)||!lstatExists(published))throw new RoutineKeep('no raw costs or detach receipt');
+            summaryDir=directory(verdict);
+            gate=proofGateDirectory(run);
+            directory(gate);
+            summary=published;
+            payloads=proofAttempts(gate).filter(hasRawCosts);
+            if(!payloads.length)throw new RoutineKeep('no raw costs or detach receipt');
+          }
+          if(!lstatExists(summary))throw new RoutineKeep('no summary.json');
+          completed.push({run,identity,summary,summaryDir,gate,payloads,terminal:terminal(gate,summary)});
         }catch(error){keep(run,error);}
       }
       // Runs with no raw payload cannot lose evidence. Ranking the remaining
@@ -112,38 +135,47 @@ export function pruneRawCosts(options:Options):CostRetention{
           if(index<RAW_COST_COMPLETED_RUNS)throw new RoutineKeep('newest three completed runs');
           if(row.terminal.verdict!=='green')throw new RoutineKeep('non-green run');
           if(row.terminal.reason)throw Error(row.terminal.reason);
-          const receipt=join(run,'.cost-retention.json');
-          type Detach={version:1;name:string;dev:number;ino:number;uid:number;summary:string};
-          let parked:Detach|null=null;
-          try{
-            const value=record(receipt);
-            if(value.version!==1||typeof value.name!=='string'||!/^\.retired-costs-[a-f0-9-]{36}$/.test(value.name)||
-              !['dev','ino','uid'].every(key=>Number.isSafeInteger(value[key]))||typeof value.summary!=='string')throw Error('unknown raw-cost detach receipt');
-            parked=value as Detach;
-          }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
-          const digest=row.terminal.summaryDigest;
-          if(parked&&parked.summary!==digest)throw Error('raw-cost detach summary changed');
-          const ordinary=join(run,'costs'),detached=join(run,parked?.name??'.retired-costs-'+randomUUID());
-          const path=parked&&lstatExists(detached)?detached:ordinary;
-          let identity:Stats;
-          try{identity=directory(path);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')continue;throw error;}
-          if(parked&&(parked.dev!==identity.dev||parked.ino!==identity.ino||parked.uid!==identity.uid))throw Error('raw-cost detach identity changed');
-          const allocatedBytes=host.allocatedBytes(path);
-          ownership(run,path);
-          if(!same(rootIdentity,directory(root))||!same(row.identity,directory(run))||!same(identity,directory(path)))throw Error('raw-cost directory identity changed');
-          const current=terminalState(run);
-          if(summaryDigest(join(run,'summary.json'))!==row.terminal.summaryDigest||current.lifecycleDigest!==row.terminal.lifecycleDigest||current.progressDigest!==row.terminal.progressDigest)throw Error('terminal record changed');
-          if(options.inventoryOnly){keep(run,new RoutineKeep('inventory only: eligible raw costs'));continue;}
-          // A private sibling detachment fixes the deletion grant to the
-          // observed directory. A new producer at costs/ is outside it.
-          if(path===ordinary){
-            durableRecord(receipt,{version:1,name:detached.slice(run.length+1),dev:identity.dev,ino:identity.ino,uid:identity.uid,summary:digest});
-            renameSync(path,detached);
-          }
-          const remove=()=>rmSync(detached,{recursive:true});
-          if(options.removePayload)options.removePayload(detached,remove);else remove();
-          unlinkSync(receipt);
-          result.removed.push({run,allocatedBytes});
+          let removedBytes:number|undefined;
+          for(const measurement of row.payloads)try{
+            const measurementIdentity=directory(measurement);
+            const evidenceFile=join(measurement,'summary.json');
+            const evidence=evidenceFile===row.summary?row.terminal:terminal(measurement);
+            if(evidence.reason)throw Error(evidence.reason);
+            const receipt=join(measurement,'.cost-retention.json');
+            type Detach={version:1;name:string;dev:number;ino:number;uid:number;summary:string};
+            let parked:Detach|null=null;
+            try{
+              const value=record(receipt);
+              if(value.version!==1||typeof value.name!=='string'||!/^\.retired-costs-[a-f0-9-]{36}$/.test(value.name)||
+                !['dev','ino','uid'].every(key=>Number.isSafeInteger(value[key]))||typeof value.summary!=='string')throw Error('unknown raw-cost detach receipt');
+              parked=value as Detach;
+            }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+            const digest=evidence.summaryDigest;
+            if(parked&&parked.summary!==digest)throw Error('raw-cost detach summary changed');
+            const ordinary=join(measurement,'costs'),detached=join(measurement,parked?.name??'.retired-costs-'+randomUUID());
+            const path=parked&&lstatExists(detached)?detached:ordinary;
+            let identity:Stats;
+            try{identity=directory(path);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')continue;throw error;}
+            if(parked&&(parked.dev!==identity.dev||parked.ino!==identity.ino||parked.uid!==identity.uid))throw Error('raw-cost detach identity changed');
+            const allocatedBytes=host.allocatedBytes(path);
+            ownership(run,path);
+            if(!same(rootIdentity,directory(root))||!same(row.identity,directory(run))||!same(row.summaryDir,directory(dirname(row.summary)))||
+                !same(measurementIdentity,directory(measurement))||!same(identity,directory(path)))throw Error('raw-cost directory identity changed');
+            checkTerminal(row.gate,row.summary,row.terminal);
+            if(evidenceFile!==row.summary)checkTerminal(measurement,evidenceFile,evidence);
+            if(options.inventoryOnly){keep(run,new RoutineKeep('inventory only: eligible raw costs'));continue;}
+            // A private sibling detachment fixes the deletion grant to the
+            // observed directory. A new producer at costs/ is outside it.
+            if(path===ordinary){
+              durableRecord(receipt,{version:1,name:detached.slice(measurement.length+1),dev:identity.dev,ino:identity.ino,uid:identity.uid,summary:digest});
+              renameSync(path,detached);
+            }
+            const remove=()=>rmSync(detached,{recursive:true});
+            if(options.removePayload)options.removePayload(detached,remove);else remove();
+            unlinkSync(receipt);
+            removedBytes=(removedBytes??0)+allocatedBytes;
+          }catch(error){keep(run,error);}
+          if(removedBytes!==undefined)result.removed.push({run,allocatedBytes:removedBytes});
         }catch(error){keep(run,error);}
       }
     }catch(error){keep(root,error);}

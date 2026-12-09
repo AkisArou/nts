@@ -9,7 +9,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { acquire } from "./lock.ts";
@@ -29,6 +29,7 @@ import { gitArguments } from '../gate/git-arguments/main.ts';
 import { oracleWorkspaceEnvironment } from '../differential/oracle-workspace-fixture.ts';
 import { FIXTURE_DEPENDENCY_CACHE } from '../gate/cache-capabilities.ts';
 import { copyModuleClosure } from '../gate/module-closure-fixture.ts';
+import { directoryMembership, fileInput } from '../gate/reader-inputs/main.ts';
 import { STEPS } from '../gate/step-table.mjs';
 import { REVIEWED_TEST_TIMING } from '../gate/test-timing-reviewed.ts';
 import { runOwedTests, runTreeChecks, selectProof, treeCheckSteps } from './dry-run.ts';
@@ -37,6 +38,7 @@ import { landingSelection, machineBudget, type StepRow } from './selection.ts';
 import { ruleSelect } from './rules.ts';
 import { fileLockDeadline, lockFileSync } from "../differential/file-lock.ts";
 import { spawnTest, waitFor } from "../gate/test-wait.ts";
+import { pruneRawCosts } from "../full-check/cost-retention.ts";
 
 const CHECK = fileURLToPath(new URL("./check.ts", import.meta.url));
 
@@ -46,8 +48,8 @@ function cli(t: TestContext) {
   mkdirSync(landing, { recursive: true });
   const env = { PATH: process.env.PATH!, HOME: home, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
     GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "a@a", GIT_COMMITTER_NAME: "a", GIT_COMMITTER_EMAIL: "a@a" };
-  const run = (args: string[], cwd = s.root, extra: Record<string, string> = {}) => {
-    const r = spawnSync(process.execPath, [CHECK, ...args], { cwd, env: { ...env, ...extra }, encoding: "utf8" });
+  const run = (args: string[], cwd = s.root, extra: Record<string, string> = {}, entry = CHECK) => {
+    const r = spawnSync(process.execPath, [entry, ...args], { cwd, env: { ...env, ...extra }, encoding: "utf8" });
     return { status: r.status, out: `${r.stdout}${r.stderr}` };
   };
   return { s, home, landing, env, queue: new Queue(landing), run };
@@ -431,9 +433,32 @@ test("a dry run runs exactly the owed landing steps the step table marks treeOnl
   for (const step of ["test-host", "test-timing", "tooling-types", "old-paths"]) assert.equal(rows.get(step)?.treeOnly, true, step);
 });
 
+function stageProofLauncher(s: ReturnType<typeof scratchRepo>): void {
+  const linker = join(s.root, "tooling/inputs/link.sh");
+  const privateLinker = readFileSync(linker);
+  rmSync(linker);
+  // The capability reader observes the interop directory's membership and
+  // opens selected project modules. Stage its observed ordinary files too.
+  const interop = directoryMembership(new URL("../../tests/interop/", import.meta.url));
+  const members = readdirSync(interop, { withFileTypes: true });
+  for (const entry of members.filter(entry => entry.isDirectory())) {
+    mkdirSync(join(s.root, "tests/interop", entry.name), { recursive: true });
+  }
+  const files = members.filter(entry => entry.isFile());
+  copyModuleClosure(["tooling/landing/check.ts", ...files.map(entry => ({
+    kind: "file" as const, url: fileInput(new URL(entry.name, interop)),
+  }))], s.root);
+  writeFileSync(linker, privateLinker);
+  // The stub gate exercises the replay and launcher without installing a package graph.
+  for (const manifest of ["pnpm-lock.yaml", "package.json"]) rmSync(join(s.root, manifest), { force: true });
+}
+
 test("--owed-tests refuses mixed modes and shell tooling scopes before acting", t => {
   const c = cli(t);
   assert.match(c.run(["HEAD", "--dry-run", "--owed-tests"]).out, /usage: check\.ts <commit> --owed-tests/);
+  stageProofLauncher(c.s);
+  c.s.git(["add", "-A"]);
+  c.s.git(["commit", "-qm", "accepted proof modules"]);
   for (const variable of ["NTS_TOOLING_FILES", "NTS_TOOLING_DEFERRED"]) {
     const ran = c.run(["HEAD", "--owed-tests"], c.s.root, { [variable]: "tooling/a.test.ts" });
     assert.equal(ran.status, 2, ran.out);
@@ -724,4 +749,279 @@ test("a dry run runs no tree check where the tree cannot stand for the commit, a
   const none = await a.dryRun(second, []);
   assert.equal(none.status, 0, none.out);
   assert.match(none.out, /tree checks: the change owes none/);
+});
+
+
+test("worker proofs use accepted orchestration and admission, and check the replayed candidate's gate", t => {
+  const c = cli(t), { s } = c;
+  const tree = join(c.home, ".cache", "nts-pool", "1");
+  const launch = "tooling/landing/check.ts", subject = "tooling/subject.test.ts";
+  const orchestration = "tooling/landing/worker-proof.ts", diagnostics = "results/tooling-types/diagnostics.json";
+  const acceptedDiagnostics = '{"version":2,"projects":{}}\n';
+  const advance = join(s.dir, "advance-proof-main.json");
+  const runs = join(c.landing, "runs"), latest = join(runs, "latest");
+  const scope = "tooling/gate/scopes/bound-slice.ts", memory = "tooling/landing/selection-memory.ts";
+  stageProofLauncher(s);
+  const originalScope = readFileSync(join(s.root, scope), "utf8");
+  const originalMemory = readFileSync(join(s.root, memory), "utf8");
+  const originalProof = readFileSync(join(s.root, orchestration), "utf8");
+  s.git(["add", "-A"]);
+  s.git(["commit", "-qm", "proof launcher and dependencies"]);
+  const old = s.commit({
+    [orchestration]: 'throw Error("old proof orchestration was imported");\n',
+    [scope]: 'throw Error("old scope module was imported");\n',
+    [memory]: 'throw Error("old selection admission was imported");\n',
+    [subject]: 'console.log("original tooling test");\n',
+    "tooling/gate/run.mjs": 'console.log(JSON.stringify({"rust-runtime-structure":[],format:[],tooling:[]}));\n',
+    "tooling/gate/rust-runtime-structure.ts": 'console.log("old audit passed");\n',
+  }, "old accepted base");
+  s.git(["worktree", "add", "-qb", "1501", tree, old]);
+  const fixture = (path: string, from: string, to: string, implementation: string) => {
+    const source = readFileSync(join(s.root, path), "utf8");
+    assert.ok(source.includes(from), `${path} must own ${from}`);
+    return source.replace(from, to) + "\n" + implementation;
+  };
+  const main = s.commit({
+    [diagnostics]: acceptedDiagnostics,
+    "tooling/landing/advance-proof-fixture.ts": `import { existsSync, readFileSync, readlinkSync } from "node:fs";
+import { advanceMain } from "./git.ts";
+export function advanceProofMain(phase) {
+  const trigger = ${JSON.stringify(advance)};
+  if (!existsSync(trigger)) return;
+  const { base, next, at, previousLatest } = JSON.parse(readFileSync(trigger, "utf8"));
+  if (phase !== at) return;
+  if (phase === "runner" && readlinkSync(${JSON.stringify(latest)}) !== previousLatest) {
+    throw Error("the runner updated the shared latest link before the proof was validated");
+  }
+  const result = advanceMain({ root: ${JSON.stringify(s.root)} }, base, next);
+  if (!result.ok) throw Error(JSON.stringify(result));
+  console.log("advanced main at " + phase);
+}
+`,
+    [orchestration]: originalProof.replace("export async function startWorkerProof(", "async function acceptedWorkerProof(") + `
+export async function startWorkerProof(...args: Parameters<typeof acceptedWorkerProof>) {
+  console.log("accepted orchestration");
+  await acceptedWorkerProof(...args);
+}
+`,
+    [scope]: originalScope.replace("export function rankedScopeArgs(", "function unusedScope(") +
+      '\nexport function rankedScopeArgs(){ return null; }\n',
+    [memory]: originalMemory.replace("export function holdSelection(", "function unusedHold(") +
+      `\nimport { advanceProofMain } from "./advance-proof-fixture.ts";
+export async function holdSelection() {
+  console.log("accepted admission");
+  advanceProofMain("admission");
+  return { release(){ console.log("released admission"); }, closed:Promise.resolve() };
+}\n`,
+    "tooling/landing/rules.ts": `import { advanceProofMain } from "./advance-proof-fixture.ts";
+import { landingSelection, machineBudget } from "./selection.ts";
+export const ruleSelect = () => (base,tip,paths) => {
+  console.log("selected fixture candidate");
+  advanceProofMain("selection");
+  if (paths.length !== 1 || paths[0] !== ${JSON.stringify(subject)}) throw Error("wrong replay range: " + paths.join(","));
+  const landing = ["rust-runtime-structure","format","tooling"], table = {"rust-runtime-structure":{form:"tree"},format:{form:"tree"},tooling:{form:"as-is"}};
+  const tooling = {files:[${JSON.stringify(subject)}],deferred:[]};
+  return { kind:"other", tooling, selection:landingSelection({owed:{steps:landing},paths,catalogue:landing,table,
+    inCorpus:()=>false,rows:new Map(),cost:()=>({cpu:1,measured:false,source:"fixture"}),budget:machineBudget(32),tooling}) };
+};\n`,
+    "tooling/landing/run.ts": fixture("tooling/landing/run.ts", "export async function runLanding(", "async function runLandingInFixture(", `
+import { spawnSync } from "node:child_process";
+import { renameSync, symlinkSync } from "node:fs";
+import { advanceProofMain } from "./advance-proof-fixture.ts";
+export async function runLanding(options) {
+  const { tree,target,run,commit,acceptedBase } = options;
+  const runnerStart = Date.parse("2026-12-01T12:00:00Z");
+  let now = runnerStart;
+  console.log("candidate " + tree + " target " + target + " commit " + commit + " base " + acceptedBase);
+  const measured = await runLandingInFixture(options, {
+    ...liveLandingRunEffects,
+    host: () => ({ wallNow: () => now }),
+    toolchain: (_tree, env) => ({ node: process.execPath, env }),
+    environment: () => null,
+    command: () => ({ command: process.execPath, args: [] }),
+    candidate: async (_node, request) => {
+      const response = { status: 1, signal: null, stdout: "", stderr: "" };
+      if (!request.owned.NTS_GATE_STEPS) return response;
+      const dir = request.run;
+      const retry = readFileSync(join(tree, ${JSON.stringify(subject)}), "utf8").includes("retry memory pressure");
+      const retryStep = options.tooling ? "tooling" : "rust-runtime-structure";
+      const start = runnerStart + (dir === run ? 150_000 : 240_000);
+      now = start + 60_000;
+      const rows = request.owned.NTS_GATE_STEPS.split(" ").map(name => {
+        const source = name === "tooling" ? options.tooling.files[0] : "tooling/gate/rust-runtime-structure.ts";
+        const command = name === "format" ? ["-e", ""] : [join(tree, source)];
+        const outcome = spawnSync(process.execPath, command, { cwd: tree, encoding: "utf8" });
+        const log = join(dir, name + ".log");
+        writeFileSync(log, outcome.stdout + outcome.stderr);
+        if (retry && name === retryStep && dir === run) return { name, log, verdict: "INSTRUMENT", instrument: { kind: "memory-pressure" } };
+        return { name, log, verdict: outcome.status === 0 ? "PASS" : "FAIL" };
+      });
+      const red = rows.some(row => row.verdict !== "PASS");
+      writeFileSync(join(dir, "summary.json"), JSON.stringify({
+        schema: 1, verdict: red ? "red" : "green", identities: { commit, dirty: 0 }, environment: { canonical: true },
+        started: new Date(start).toISOString(), wall_s: 60, interrupted: null, scope_execution: true, scope_cleanup: { state: "complete" },
+        steps: rows, case_costs: { version: 1, status: "complete", error_count: 0, errors: [],
+          steps: Object.fromEntries(rows.map(row => [row.name, { source: dir }])) },
+      }));
+      if (retry && options.tooling) {
+        mkdirSync(join(dir, "costs"));
+        writeFileSync(join(dir, "costs", "events.jsonl"), '{}\\n');
+        writeFileSync(join(dir, "run-lifecycle.json"), JSON.stringify({ version: 1, events: 0, running: [] }));
+      }
+      writeFileSync(join(dir, "summary.tsv"), "step\\tverdict\\n" + rows.map(row => row.name + "\\t" + row.verdict).join("\\n"));
+      const last = join(dirname(dir), "latest");
+      symlinkSync(dir, last + ".fixture");
+      renameSync(last + ".fixture", last);
+      return { ...response, status: red ? 1 : 0 };
+    },
+  });
+  if (JSON.parse(readFileSync(join(run, "landing.json"), "utf8")).state !== measured.state) {
+    throw Error("the runner had not archived its measured verdict");
+  }
+  advanceProofMain("runner");
+  return measured;
+}`),
+    "tooling/gate/rust-runtime-structure.ts": `import { readFileSync } from "node:fs";
+if (readFileSync(${JSON.stringify(diagnostics)}, "utf8") !== ${JSON.stringify(acceptedDiagnostics)}) throw Error("checked discarded inventory");
+if (readFileSync(${JSON.stringify(subject)},"utf8").includes("missing declaration")) { console.error("missing reader declaration"); process.exitCode = 1; }\n`,
+  }, "accepted proof policy and reader audit");
+  const red = s.commit({ [subject]: 'throw Error("candidate tooling: missing declaration");\n' }, "old-base red candidate", tree);
+  const green = s.commit({ [subject]: 'console.log("candidate tooling passed");\n' }, "old-base green candidate", tree);
+  const proofRuns = (mode: string, commit: string) => readdirSync(runs)
+    .filter(name => name.startsWith(`${mode.slice(2)}-${commit.slice(0, 12)}-`)).map(name => join(runs, name));
+  const report = (path: string) => JSON.parse(readFileSync(path, "utf8"));
+  const gitState = () => [["worktree", "list", "--porcelain"], ["for-each-ref"], ["stash", "list"]].map(args =>
+    execFileSync("git", gitArguments(args), { cwd: s.root, env: s.env, encoding: "utf8" }));
+  const verify = (commit: string, mode: string, status: number) => {
+    const before = gitState();
+    const ran = c.run([commit, mode], tree, {}, join(tree, launch));
+    assert.equal(ran.status, status, ran.out);
+    assert.match(ran.out, /accepted orchestration/);
+    assert.match(ran.out, /accepted admission/);
+    assert.match(ran.out, new RegExp(`replay of ${commit.slice(0, 12)} onto main ${main.slice(0, 12)}`));
+    assert.ok(ran.out.includes(`target ${join(tree, "target")}`), ran.out);
+    assert.deepEqual(gitState(), before);
+    assert.equal(existsSync(join(c.home,".cache","nts-scratch","1501","dry-run",commit.slice(0,12))), false);
+    return ran.out;
+  };
+  assert.match(verify(green, "--dry-run", 0), /PASS\s+rust-runtime-structure/);
+  const goTo = (commit: string) => s.git(["reset", "--hard", commit], tree);
+  goTo(red);
+  assert.match(verify(red, "--dry-run", 1), /FAIL\s+rust-runtime-structure[\s\S]*missing reader declaration/);
+  assert.match(verify(red, "--owed-tests", 1), /candidate tooling: missing declaration/);
+  goTo(main);
+  const current = s.commit({ [subject]: 'console.log("current-base tooling passed");\n' }, "current-base candidate", tree);
+  const unchanged = c.run([current,"--dry-run"], tree);
+  assert.equal(unchanged.status, 0, unchanged.out);
+  assert.ok(unchanged.out.includes(`on current base ${main.slice(0, 12)}`), unchanged.out);
+  assert.ok(unchanged.out.includes(`candidate ${tree} target ${join(tree,"target")}`), unchanged.out);
+  assert.match(unchanged.out, /PASS\s+rust-runtime-structure/);
+  const [currentRun] = proofRuns("--dry-run", current);
+  assert.equal(report(join(currentRun!, "landing.json")).state, "green");
+  assert.equal(report(join(currentRun!, "summary.json")).verdict, "green");
+  assert.equal(readlinkSync(latest), currentRun);
+
+  goTo(main);
+  const retried = s.commit({ [subject]: 'console.log("retry memory pressure");\n' }, "current-base tooling with a retry", tree);
+  for (const [mode, step] of [["--dry-run", "rust-runtime-structure"], ["--owed-tests", "tooling"]] as const) {
+    const ran = c.run([retried, mode], tree);
+    assert.equal(ran.status, 0, ran.out);
+    assert.match(ran.out, /memory pressure kept .* from measuring/);
+    const [run] = proofRuns(mode, retried);
+    const summary = report(join(run!, "summary.json"));
+    const receipt = report(join(run!, "landing.json"));
+    const gate = join(run!, "measurements", "gate");
+    assert.equal(summary.verdict, "green");
+    assert.equal(receipt.state, "green");
+    assert.equal(report(join(gate, "summary.json")).verdict, "red");
+    assert.equal(summary.steps.find((row: { name: string }) => row.name === step).attempt, 2);
+    assert.deepEqual(summary.steps, receipt.steps);
+    assert.equal(summary.case_costs.steps[step].source, join(gate, "attempt-2"));
+    assert.deepEqual(summary.attempts.map((row: { summary: string }) => row.summary),
+      [join(gate, "summary.json"), join(gate, "attempt-2", "summary.json")]);
+    assert.match(readFileSync(join(run!, "summary.tsv"), "utf8"), new RegExp(`^${step}\\tPASS\\t`, "m"));
+    assert.deepEqual(report(join(latest, "summary.json")), summary);
+  }
+  const [owedArchive] = proofRuns("--owed-tests", retried);
+  const gate = join(owedArchive!, "measurements", "gate");
+  const retrySummary = report(join(gate, "attempt-2", "summary.json"));
+  const laterRuns = [330, 360, 390].map(seconds => {
+    const later = join(runs, `later-${seconds}`);
+    mkdirSync(join(later, "costs"), { recursive: true });
+    writeFileSync(join(later, "costs", "events.jsonl"), "{}\n");
+    writeFileSync(join(later, "summary.json"), JSON.stringify({ ...retrySummary, started: "2026-12-01T12:00:00Z", wall_s: seconds }));
+    writeFileSync(join(later, "run-lifecycle.json"), JSON.stringify({ version: 1, events: 0, running: [] }));
+    return later;
+  });
+  const host = { ...hostObservations(ownMemory(join(s.dir, "retention-host"))), allocatedBytes: () => 4096 };
+  const upkeep = pruneRawCosts({ roots: [runs], host, ownership: () => {} });
+  for (const later of laterRuns) assert.ok(existsSync(join(later, "costs", "events.jsonl")), `newest three lost raw costs: ${JSON.stringify(upkeep.removed)}`);
+  assert.deepEqual(upkeep.removed.map(row => row.run), [owedArchive]);
+  const summary = report(join(owedArchive!, "summary.json"));
+  assert.equal(report(join(owedArchive!, "landing.json")).wall_s, 300);
+  assert.equal(summary.started, "2026-12-01T12:02:30.000Z");
+  assert.equal(summary.wall_s, 150);
+
+  goTo(main);
+  const inventoryOnly = s.commit({ [diagnostics]: acceptedDiagnostics + "\n" }, "hand-edited inventory", tree);
+  for (const mode of ["--dry-run", "--owed-tests"]) {
+    const withdrawn = c.run([inventoryOnly, mode], tree);
+    assert.equal(withdrawn.status, 1, withdrawn.out);
+    assert.match(withdrawn.out, /withdrawn: nothing left after replay; submitted inventory edits were discarded/);
+    assert.doesNotMatch(withdrawn.out, /accepted admission|runs now/);
+  }
+  const mixed = s.commit({ [subject]: 'console.log("current-base source with inventory edit");\n' }, "current-base source change", tree);
+  assert.match(verify(mixed, "--dry-run", 0), /PASS\s+rust-runtime-structure/);
+  assert.equal(readFileSync(join(tree, diagnostics), "utf8"), acceptedDiagnostics + "\n");
+
+  s.commit({ [subject]: 'console.log("main changed the same line");\n' }, "conflicting main update");
+  goTo(red);
+  const before = gitState();
+  const conflict = c.run([red, "--dry-run"], tree);
+  assert.equal(conflict.status, 1, conflict.out);
+  assert.match(conflict.out, /conflicts with main .* in tooling\/subject\.test\.ts .*rebase it onto main/);
+  assert.doesNotMatch(conflict.out, /accepted admission/);
+  assert.deepEqual(gitState(), before);
+
+  for (const mode of ["--dry-run", "--owed-tests"]) {
+    for (const phase of ["admission", "selection", "runner"]) {
+      const base = s.git(["rev-parse", "HEAD"]);
+      goTo(base);
+      const submission = s.commit({ [subject]: 'console.log("candidate before main advances");\n' }, "current-base proof", tree);
+      s.git(["switch", "-q", "-c", `advance-${phase}${mode}`]);
+      const next = s.commit({ "README.md": `New accepted revision at ${phase} in ${mode}\n` }, "advance main during proof");
+      s.git(["switch", "-q", "main"]);
+      const previousLatest = readlinkSync(latest);
+      writeFileSync(advance, JSON.stringify({ base, next, at: phase, previousLatest }));
+      const held = c.run([submission, mode], tree);
+      assert.equal(held.status, 3, held.out);
+      assert.match(held.out, new RegExp(`advanced main at ${phase}`));
+      assert.match(held.out, new RegExp(`(?:NOT RUN:|held in).*main moved from ${base.slice(0, 12)} to ${next.slice(0, 12)}`));
+      assert.match(held.out, /released admission/);
+      assert.doesNotMatch(held.out, /^  (PASS|FAIL)\s|(?:tree checks|owed tooling tests) (?:green|red) in/m);
+      if (phase === "admission") assert.doesNotMatch(held.out, /selected fixture candidate/);
+      if (phase !== "runner") assert.doesNotMatch(held.out, /^candidate /m);
+      assert.equal(s.git(["rev-parse", "HEAD"]), next);
+      assert.equal(s.git(["rev-parse", "HEAD"], tree), submission);
+      assert.equal(readlinkSync(latest), previousLatest);
+      const archives = proofRuns(mode, submission);
+      if (phase === "runner") {
+        assert.equal(archives.length, 1);
+        const [run] = archives;
+        const verdict = report(join(run!, "landing.json"));
+        assert.equal(verdict.state, "held");
+        assert.equal(verdict.run, run);
+        assert.deepEqual(verdict.proofMain, { accepted: base, observed: next });
+        assert.deepEqual(verdict.steps, []);
+        for (const name of ["summary.json", "summary.tsv"]) assert.equal(existsSync(join(run!, name)), false);
+        const measurement = join(run!, "measurements", "gate");
+        assert.equal(report(join(measurement, "measured-landing.json")).state, "green");
+        assert.equal(report(join(measurement, "measured-summary.json")).verdict, "green");
+        for (const name of ["landing.json", "summary.json", "summary.tsv"]) assert.equal(existsSync(join(measurement, name)), false);
+        assert.equal(existsSync(join(run!, "measurements", "latest")), false);
+      } else {
+        assert.deepEqual(archives, []);
+      }
+    }
+  }
 });

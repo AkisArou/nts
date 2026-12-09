@@ -9,6 +9,7 @@ import {GateResource} from '../gate/gate-resource.ts';
 import {pruneRawCosts} from './cost-retention.ts';
 import {MEASUREMENT_INTERRUPTION,MEASUREMENT_PROGRESS} from './measure-command.ts';
 import {declaredRunRoots,readKeep} from './keep.ts';
+import {proofGateDirectory,proofVerdictDirectory} from '../landing/worker-proof-archive.ts';
 
 function fixture(t:TestContext){
   const root=testScratch(t,'cost-retention'),runs=join(root,'runs');mkdirSync(runs);
@@ -23,8 +24,22 @@ function fixture(t:TestContext){
     return run;
   };
   const newer=()=>{for(const name of ['10','11','12'])make(name);};
+  const proof=(name:string,held=false)=>{
+    const run=join(runs,`dry-run-0123456789ab-${name}`),gate=proofGateDirectory(run),verdict=proofVerdictDirectory(run);
+    mkdirSync(join(run,'measurements'),{recursive:true});
+    renameSync(make(name,held?'green':'red'),gate);
+    const retry=join(gate,'attempt-2');
+    renameSync(make('2'),retry);
+    mkdirSync(verdict);
+    if(!held){
+      const summary=JSON.parse(readFileSync(join(retry,'summary.json'),'utf8'));
+      writeFileSync(join(verdict,'summary.json'),JSON.stringify({...summary,wall_s:Number(name)}));
+      symlinkSync(join('verdict','summary.json'),join(run,'summary.json'));
+    }
+    return {run,gate,retry};
+  };
   const options={roots:[runs],host,ownership:()=>{}};
-  return {root,runs,make,newer,options};
+  return {root,runs,make,newer,proof,options};
 }
 
 test('the fourth completed green run loses raw bytes, keeping summaries and logs byte for byte',t=>{
@@ -36,6 +51,25 @@ test('the fourth completed green run loses raw bytes, keeping summaries and logs
   assert.deepEqual(readFileSync(join(old,'summary.json')),summary);assert.deepEqual(readFileSync(join(old,'step.log')),log);
   for(const name of ['10','11','12'])assert.ok(existsSync(join(f.runs,name,'costs')));
   assert.deepEqual(pruneRawCosts(f.options).removed,[],'idempotent collection');
+});
+
+test('hourly upkeep prunes both cost payloads of an older completed worker proof and keeps a held proof',t=>{
+  const f=fixture(t),old=f.proof('1'),held=f.proof('20',true);f.newer();
+  const files=[join(old.run,'summary.json'),join(old.gate,'summary.json'),join(old.retry,'summary.json'),join(old.retry,'step.log')];
+  const evidence=files.map(file=>readFileSync(file));
+  const report=pruneRawCosts(f.options);
+  assert.deepEqual(report.removed,[{run:old.run,allocatedBytes:8192}]);
+  for(const attempt of [old.gate,old.retry])assert.equal(existsSync(join(attempt,'costs')),false);
+  for(const attempt of [held.gate,held.retry])assert.ok(existsSync(join(attempt,'costs/events.jsonl')));
+  for(const name of ['10','11','12'])assert.ok(existsSync(join(f.runs,name,'costs/events.jsonl')));
+  assert.deepEqual(files.map(file=>readFileSync(file)),evidence);
+  assert.deepEqual(pruneRawCosts(f.options).removed,[]);
+});
+
+test('a proof with a retry occupies one place in the newest-three window',t=>{
+  const f=fixture(t),old=f.make('1');f.make('10');f.proof('11');
+  assert.deepEqual(pruneRawCosts(f.options).removed,[]);
+  assert.ok(existsSync(join(old,'costs/events.jsonl')));
 });
 
 for(const control of ['red','held','missing summary','unreadable summary','future summary','missing terminal','unreadable terminal','future terminal',
