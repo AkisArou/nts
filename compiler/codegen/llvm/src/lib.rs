@@ -4616,6 +4616,13 @@ fn function(
         &cold_copies,
         program.census.is_some(),
     )?;
+    // A function `cold_regions` made of throw-only blocks stays out of its
+    // caller, whose machine code is then the hot code alone.
+    let cold = if program.outlined.contains_key(&func.name) {
+        " cold noinline"
+    } else {
+        ""
+    };
     // `nounwind` on everything this compiler defines, for the reason above: the
     // language has no exceptions, so no frame here can be unwound through.
     //
@@ -4625,7 +4632,7 @@ fn function(
     // would licence it to delete the loop.
     let _ = writeln!(
         out,
-        "define {linkage}{}{returns} {defined}({}) nounwind {{",
+        "define {linkage}{}{returns} {defined}({}) nounwind{cold} {{",
         platform.extension(&func.return_type),
         params.join(", ")
     );

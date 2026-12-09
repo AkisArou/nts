@@ -13,6 +13,9 @@ mod async_catch;
 #[path = "carried_iteration_return.rs"]
 mod carried_iteration_return;
 
+#[path = "cold_regions.rs"]
+mod cold_regions;
+
 #[path = "dead_code.rs"]
 mod dead_code;
 

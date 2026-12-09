@@ -2486,11 +2486,13 @@ const ENTRY_POINT: &str = "#if defined(__ELF__) || defined(__APPLE__)\n#pragma G
 /// Every layout that is a class, by name.
 ///
 /// A name appearing before a `#` in some function is one: it has methods, and
-/// its behaviour is not carried by its fields.
+/// its behaviour is not carried by its fields. A function's outlined cold
+/// region (`@cold:total`) names its source function, not a class.
 fn class_names(program: &hir::Program) -> FxHashSet<String> {
     program
         .funcs
         .iter()
+        .filter(|f| !program.outlined.contains_key(&f.name))
         .filter_map(|f| {
             hir::own::source_name(&f.name)
                 .split_once('#')

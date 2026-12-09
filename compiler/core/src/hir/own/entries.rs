@@ -146,6 +146,7 @@ pub(in crate::hir) fn materialize(program: &mut Program) -> Vec<EntryDecision> {
 /// | `layouts.methods, printed/printed_classes, foreign_classes` | Keep borrowed dispatch/printing/foreign targets. |
 /// | `public_api/namespaces/functions, roots, opaque_signatures, optional_scalars` | Keep publication names and boundary contracts. |
 /// | `function_names, member_origins, uncompiled` | Keep observable source identities and refusal causes. |
+/// | `outlined` | A source that is an entry names its moved body, which holds the code that calls the region. |
 /// | `NativeBridge/NativeCallback targets in ops` | Keep borrowed targets; only Direct calls are rewritten. |
 /// | `native_dispatch; ownership/bounds/backend name indexes` | Not built yet; rebuilt from final functions. |
 /// | `can_overflow` | Lowering's verdict on the whole program's cycles; an entry adds none. |
@@ -164,6 +165,7 @@ fn move_metadata(program: &mut Program, entries: &FxHashMap<String, String>) {
         guarded_dispatch,
         constructed_as,
         generators,
+        outlined,
         member_origins: _,
         closure_slot: _,
         erased_call_slot: _,
@@ -211,6 +213,11 @@ fn move_metadata(program: &mut Program, entries: &FxHashMap<String, String>) {
         module_evaluation_cuts: _,
     } = program;
     debug_assert!(native_dispatch.is_none(), "native tables are planned later");
+    for source in outlined.values_mut() {
+        if let Some(body) = entries.get(source.as_str()) {
+            source.clone_from(body);
+        }
+    }
     for (entry, body) in entries {
         if let Some(owner) = interface_access.storage_bodies.remove(entry) {
             let previous = interface_access.storage_bodies.insert(body.clone(), owner);

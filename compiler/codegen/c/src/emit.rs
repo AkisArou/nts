@@ -5689,12 +5689,15 @@ fn signature(program: &Emission<'_>, func: &Func) -> Result<String, Diagnostic> 
             dispatch_abi::channel_type(program, ty, false, &func.origin)?
         ));
     }
-    Ok(format_signature(
-        &program.function(&func.name),
-        &returns,
-        &params,
-        public,
-    ))
+    let signature = format_signature(&program.function(&func.name), &returns, &params, public);
+    // Throw-only blocks moved out of a hot function (`cold_regions`): kept
+    // out of every caller, so its blocks never rejoin the caller's machine
+    // function, and weighed as never run.
+    Ok(if program.outlined.contains_key(&func.name) {
+        format!("__attribute__((cold, noinline)) {signature}")
+    } else {
+        signature
+    })
 }
 
 /// Argument positions locate actual parameter definitions, not arena indices.

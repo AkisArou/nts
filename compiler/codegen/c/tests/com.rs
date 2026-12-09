@@ -360,8 +360,7 @@ export function run(): string {
         text.contains("nts_com_take("),
         "the object written to `result` is not taken:\n{text}"
     );
-    let checked = text
-        .find("nts_hresult_message(")
+    let checked = crate::c_cold_regions::reached(text, "nts_hresult_message(")
         .unwrap_or_else(|| panic!("no HRESULT is checked:\n{text}"));
     for name in ["result", "returnValue"] {
         let layout = prepared

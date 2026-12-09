@@ -189,11 +189,14 @@ fn fixed_digit_domains_remove_only_the_impossible_raise_edges() {
             .collect();
         assert!(!copies.is_empty(), "{name} must be emitted");
         for func in copies {
-            let has_raise = live(func).any(|op| {
-                matches!(op,
-                    OpKind::Call { callee: hir::Callee::External(name), .. }
-                    if name == "nts_raise" || name == "nts_uncaught"
-                )
+            // A raise moved to a throw-only region of its own still runs.
+            let has_raise = prepared.program.parts_of(&func.name).any(|part| {
+                live(part).any(|op| {
+                    matches!(op,
+                        OpKind::Call { callee: hir::Callee::External(name), .. }
+                        if name == "nts_raise" || name == "nts_uncaught"
+                    )
+                })
             });
             assert_eq!(has_raise, raises, "{}", func.name);
         }

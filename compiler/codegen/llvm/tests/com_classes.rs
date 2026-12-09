@@ -971,13 +971,21 @@ fn super_in_an_override_calls_the_base_through_its_slot() {
         .take_while(|line| *line != "}")
         .collect::<Vec<_>>()
         .join("\n");
+    let body_at: usize = text
+        .lines()
+        .take(start + 1)
+        .map(|line| line.len() + 1)
+        .sum();
     assert!(
         body.contains("nts_com_base("),
         "the base's implementation is not asked for:\n{body}"
     );
     assert!(body.contains("[6])("), "no call through slot 6:\n{body}");
+    // Checked here, or by a call here into the cold region that builds the
+    // failure.
     assert!(
-        body.contains("nts_hresult_message("),
+        crate::c_cold_regions::reached(text, "nts_hresult_message(")
+            .is_some_and(|at| (body_at..body_at + body.len()).contains(&at)),
         "the HRESULT is not checked:\n{body}"
     );
     assert!(

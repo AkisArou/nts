@@ -27,6 +27,63 @@ use camino::Utf8Path;
 use nts_core::hir;
 use nts_frontend_ts::Frontend;
 
+/// Throw-only blocks are a function of their own, `cold` and never inlined,
+/// so clang cannot put them back into the loop's machine function
+/// (`hir::cold_regions`, #1481).
+#[test]
+fn throw_only_blocks_stay_out_of_their_caller() {
+    let (module, program) = rendered(
+        "cold-regions",
+        r#"class Reader {
+          pos = 0;
+          state = 0;
+          field = -1;
+          finish(): void {
+            if (this.state !== 0) {
+              let where = "";
+              if (this.pos >= 0) where = " at " + this.pos;
+              if (this.field === 7) throw new TypeError("bad field" + where);
+              throw new TypeError("unexpected end" + where);
+            }
+          }
+        }
+        export function total(n: number, state: number): number {
+          let sum = 0;
+          for (let i = 0; i < n; i++) {
+            const reader = new Reader();
+            reader.state = state;
+            reader.finish();
+            sum += reader.pos;
+          }
+          return sum;
+        }"#,
+    );
+    let outlined = program
+        .outlined
+        .iter()
+        .find(|(_, from)| from.starts_with("Reader#finish"))
+        .map(|(into, _)| into.clone())
+        .expect("finish's throws are outlined");
+    let symbol = format!(
+        "@{}(",
+        crate::c_function_symbol::function_symbol(&module, &outlined)
+    );
+    let header = module
+        .lines()
+        .find(|line| line.starts_with("define ") && line.contains(&symbol))
+        .unwrap_or_else(|| panic!("no definition of {symbol}"));
+    assert!(
+        header.ends_with("nounwind cold noinline {"),
+        "the outlined function is cold and never inlined: {header}"
+    );
+    assert!(
+        module
+            .lines()
+            .any(|line| line.contains("call ") && line.contains(&symbol)),
+        "its caller calls it"
+    );
+}
+
 #[test]
 fn read_only_literals_carry_settled_native_hashes() {
     let (module, _) = rendered(

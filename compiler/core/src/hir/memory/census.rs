@@ -110,6 +110,24 @@ impl EmissionSites {
             .copied()
             .unwrap_or_default()
     }
+
+    /// Keep each site with its operation where cold-region outlining moved it
+    /// to a function of its own ([`crate::hir::cold_regions`]).
+    pub fn follow(&mut self, outlinings: &[crate::hir::cold_regions::Outlining]) {
+        for outlining in outlinings {
+            let Some(from) = self.by_function.get(&outlining.from) else {
+                continue;
+            };
+            let moved: FxHashMap<ValueId, SiteSlots> = outlining
+                .values
+                .iter()
+                .filter_map(|(old, new)| from.get(old).map(|slots| (*new, *slots)))
+                .collect();
+            if !moved.is_empty() {
+                self.by_function.insert(outlining.into.clone(), moved);
+            }
+        }
+    }
 }
 
 wire_kinds! { CensusHomeKind {

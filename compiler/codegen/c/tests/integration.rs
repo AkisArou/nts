@@ -16,11 +16,17 @@ mod c_symbols;
 #[path = "../../common/test-support/c_function_symbol.rs"]
 mod c_function_symbol;
 
+#[path = "../../common/test-support/c_cold_regions.rs"]
+mod c_cold_regions;
+
 #[path = "bitwise.rs"]
 mod bitwise;
 
 #[path = "class_factories.rs"]
 mod class_factories;
+
+#[path = "cold_regions.rs"]
+mod cold_regions;
 
 #[path = "com.rs"]
 mod com;

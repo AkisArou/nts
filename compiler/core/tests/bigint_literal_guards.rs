@@ -128,11 +128,16 @@ fn a_discarded_unsigned_mask_drops_storage_but_keeps_its_width_throw() {
         .find(|f| f.name == "discardedMask")
         .expect("the exported mask remains");
     // DCE removes instructions from blocks without compacting the value arena.
-    let live: Vec<_> = body
-        .blocks
-        .iter()
-        .flat_map(|block| &block.ops)
-        .map(|id| &body.values[id.0 as usize])
+    // The throw may have moved to a throw-only region of its own.
+    let live: Vec<_> = prepared
+        .program
+        .parts_of("discardedMask")
+        .flat_map(|part| {
+            part.blocks
+                .iter()
+                .flat_map(|block| &block.ops)
+                .map(|id| &part.values[id.0 as usize])
+        })
         .collect();
     assert_eq!(
         live.iter()

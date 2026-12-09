@@ -16,6 +16,9 @@ mod c_symbols;
 #[path = "../../common/test-support/c_function_symbol.rs"]
 mod c_function_symbol;
 
+#[path = "../../common/test-support/c_cold_regions.rs"]
+mod c_cold_regions;
+
 #[path = "agrees_with_c.rs"]
 mod agrees_with_c;
 

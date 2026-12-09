@@ -32,6 +32,7 @@ mod boxing;
 pub mod builtin;
 pub mod cfg;
 mod class_sets;
+pub mod cold_regions;
 mod view_classes;
 pub use view_classes::ViewClasses;
 mod concat;
@@ -3471,6 +3472,13 @@ pub struct Program {
     /// entry -- a method whose key is computed at run time -- stops by name
     /// when asked.
     pub function_names: std::collections::BTreeMap<String, FunctionName>,
+    /// Functions [`cold_regions`] made from another's throw-only blocks: each
+    /// one's name, then the name of the function its blocks came from.
+    ///
+    /// A backend renders these `cold` and never inlined, which is what keeps
+    /// them out of the hot code's machine function. Nothing a program can
+    /// observe names one: see [`cold_regions`] for why.
+    pub outlined: std::collections::BTreeMap<String, String>,
     /// See [`Program::erased_call_slot`]. The entry that **records an uncaught
     /// `throw` and returns** rather than ending the program, which a call inside a
     /// `try` takes when it knows the signature and not the class.
@@ -3936,6 +3944,19 @@ pub struct Global {
 }
 
 impl Program {
+    /// The function `name` and each function [`cold_regions`] moved its
+    /// throw-only blocks into: every operation the source function runs,
+    /// wherever preparation placed it.
+    pub fn parts_of<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Func> + 'a {
+        self.funcs.iter().filter(move |func| {
+            func.name == name
+                || self
+                    .outlined
+                    .get(&func.name)
+                    .is_some_and(|from| from == name)
+        })
+    }
+
     /// Bodies actually dropped by lowering or preparation. Diagnostic explanation
     /// entries remain in `uncompiled` for cascade and dispatch reason lookup.
     pub fn refused_bodies(&self) -> impl Iterator<Item = &Uncompiled> {
@@ -9181,7 +9202,7 @@ fn prepare_lowered(
         slot_versions,
         counting,
         contents,
-        entry_decisions,
+        mut entry_decisions,
         accumulators,
     } = provide(
         &mut program,
@@ -9257,7 +9278,7 @@ fn prepare_lowered(
             &slot_versions.lineage,
         );
     }
-    let memory_sites = memory
+    let mut memory_sites = memory
         .as_ref()
         .filter(|_| observation == MemoryObservation::Emission)
         .map(|report| {
@@ -9268,6 +9289,24 @@ fn prepare_lowered(
                 &slot_versions.lineage,
             )
         });
+
+    // Last, once nothing reads or rewrites a function as a whole: each native
+    // function's throw-only blocks into a cold function of their own, so the
+    // hot code's machine code is its own (`cold_regions`). The census keeps
+    // its sites where their operations went.
+    if matches!(
+        options.backend,
+        backend::Backend::C | backend::Backend::Llvm
+    ) {
+        let outlinings = cold_regions::outline(&mut program);
+        if let Some(Ok(sites)) = &mut memory_sites {
+            sites.follow(&outlinings);
+        }
+        if options.provider == Memory::ReferenceCounting {
+            entry_decisions.extend(outlinings.iter().map(cold_regions::entry_decision));
+            entry_decisions.sort_by(|a, b| a.function.cmp(&b.function));
+        }
+    }
 
     // Report against final value/function identities. This inventory only
     // records Unknown facts; it changes no operation or allocation decision.

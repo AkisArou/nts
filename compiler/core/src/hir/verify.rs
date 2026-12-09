@@ -22,6 +22,13 @@ use super::{
 /// A way the IR was malformed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Invalid {
+    /// An outlined function ([`Program::outlined`]) whose source is gone, or
+    /// that is not in the program.
+    OutlinedSource { func: String, source: String },
+    /// Frame storage across an outlined function's boundary: handed out of
+    /// the one that placed it, native stack storage in one, or the caller's
+    /// passed into one. See `cold_regions`.
+    OutlinedFrameStorage { func: String, value: ValueId },
     /// A placed definition or executed operand names no operation in its arena.
     ValueDomain {
         func: String,
@@ -435,6 +442,7 @@ pub fn verify(program: &Program) -> Result<(), Vec<Invalid>> {
     check_native_dispatch(program, &mut problems);
     check_typed_signatures(program, &mut problems);
     check_exact(program, &mut problems);
+    check_outlined(program, &mut problems);
     if problems.is_empty() {
         Ok(())
     } else {
@@ -540,6 +548,65 @@ pub(super) fn check_program_operand(
             global,
             available: program.globals.len(),
         })
+}
+
+/// Frame storage stays on its side of an outlined function's boundary.
+///
+/// The region it came from ran in its caller's frame; it now runs in its own,
+/// which ends at its return. So an outlined function hands nothing out that
+/// holds storage it placed ([`super::cold_regions::frame_leaks`]) and holds no
+/// native stack storage, and no caller passes it a value that is or holds
+/// storage in the caller's frame.
+fn check_outlined(program: &Program, problems: &mut Vec<Invalid>) {
+    if program.outlined.is_empty() {
+        return;
+    }
+    let names: FxHashSet<&str> = program.funcs.iter().map(|f| f.name.as_str()).collect();
+    for (func, source) in &program.outlined {
+        if !names.contains(func.as_str()) || !names.contains(source.as_str()) {
+            problems.push(Invalid::OutlinedSource {
+                func: func.clone(),
+                source: source.clone(),
+            });
+        }
+    }
+    let leak = |func: &Func, value: ValueId| Invalid::OutlinedFrameStorage {
+        func: func.name.clone(),
+        value,
+    };
+    for func in &program.funcs {
+        if program.outlined.contains_key(&func.name) {
+            for value in super::cold_regions::frame_leaks(func) {
+                problems.push(leak(func, value));
+            }
+        }
+        let mut frame = None;
+        for &value in func.blocks.iter().flat_map(|block| &block.ops) {
+            let kind = &func.values[value.0 as usize].kind;
+            if program.outlined.contains_key(&func.name)
+                && super::cold_regions::bound_to_its_frame(kind)
+            {
+                problems.push(leak(func, value));
+            }
+            let OpKind::Call {
+                callee: Callee::Direct(callee),
+                args,
+                ..
+            } = kind
+            else {
+                continue;
+            };
+            if !program.outlined.contains_key(callee) {
+                continue;
+            }
+            let frame = frame.get_or_insert_with(|| super::cold_regions::frame_storage(func));
+            for arg in args {
+                if frame.contains(arg) {
+                    problems.push(leak(func, *arg));
+                }
+            }
+        }
+    }
 }
 
 /// Every operation marked exact is still the arithmetic, at the type, its
