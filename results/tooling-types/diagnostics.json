@@ -757,6 +757,8 @@
         "tooling/gate/cache-capabilities.ts",
         "tooling/gate/cache-environment.ts",
         "tooling/gate/call-cost-calibration.test.ts",
+        "tooling/gate/candidate-workspace.test.ts",
+        "tooling/gate/candidate-workspace.ts",
         "tooling/gate/canonical-environment-fixture.ts",
         "tooling/gate/canonical-environment-runner.test.ts",
         "tooling/gate/canonical-environment.test.ts",
@@ -1535,7 +1537,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:2a92a8b56f5549a338241c9b12c5643d6f2508c131afd7be9bd45f2af0752e09"
+      "source": "sha256:ed9485d97c9e8ee446d4ef224b3009f7f2acc295cea3e2ddddd3c9cef2a551a6"
     }
   }
 }
