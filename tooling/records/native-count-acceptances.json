@@ -408,6 +408,18 @@
       "sha256": "b6ed46fd97fd89cce308d81f73b9ad3c857f8fa46897f53fbe062c4c52a32eba",
       "decision": "1129-residual-rows-20261207",
       "issue": 1129
+    },
+    {
+      "path": "benchmarks/cases/uniform-callback-arguments",
+      "backend": "c",
+      "perOp": 31783,
+      "source": "143de1788ad6a1520e7a55bb57bf220dc8d403576e72a20c9e1fbfdf673410af",
+      "driver": "04d81548deb8e344b4e646cf0da8495a5edf2a6e9cc725610cdf423c9cedaa0d",
+      "commit": "d366472ac24df492e1257084e2007509c34dd312",
+      "evidence": "~/.cache/nts-scratch/1504/1402-uniform-callback-count.tsv",
+      "sha256": "8c0eb6d952125caeb5d547114f4d1328236afe4fc6d47c8692acca0d6514ef64",
+      "decision": "1402-accept-uniform-callback-rise",
+      "issue": 1504
     }
   ]
 }
