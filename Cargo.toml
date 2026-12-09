@@ -17,6 +17,7 @@ members = [
     "tooling/cli",
     "tooling/deps",
     "tooling/bench",
+    "tooling/bench-workload",
     "tooling/differential",
     "tooling/surfaces",
     "tooling/publication",
@@ -37,6 +38,7 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates. Kept here so a version or path move happens in one place.
+nts-bench-workload = { path = "tooling/bench-workload" }
 nts-build = { path = "build" }
 nts-codegen-c = { path = "compiler/codegen/c" }
 nts-codegen-jvm = { path = "compiler/codegen/jvm" }

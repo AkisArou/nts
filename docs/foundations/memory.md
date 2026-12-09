@@ -181,10 +181,15 @@ capacity through reset and caching. While the block is active, other sites
 reserve their occupied slices. On reuse, the first attributed site in the
 new activation takes ownership. Blocks awaiting their first attributed site
 have a shared reservation total. Runtime-owned collector buffers and native
-frame slots without a site count as unattributed. The six stage-0 workloads
-record one `work(seed)` call on each backend and compare its answer with Node.
-The measurement joins each backend to the static graph emitted from the same
-preparation.
+frame slots without a site count as unattributed.
+
+The measured cases are `array-copying-methods`, `cyclic-churn`,
+`immutable-update`, `record-word-counts`, `release-acyclic`, `sort-objects`
+and `tree-teardown`. For each case, the census uses the benchmark harness's
+shared workload selector to resolve the exported function and its numeric
+seed. It runs that call once on C and LLVM and compares both answers with
+Node. Each measurement joins the backend's counters to the static graph
+emitted from the same preparation.
 
 ### The one memory analysis
 

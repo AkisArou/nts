@@ -6512,24 +6512,6 @@
       "count": 1
     },
     {
-      "file": "tooling/bench/src/workload.rs",
-      "kind": "manifest-directory",
-      "expression": "Utf8Path::new(env ! (\"CARGO_MANIFEST_DIR\"))",
-      "count": 1
-    },
-    {
-      "file": "tooling/bench/src/workload.rs",
-      "kind": "repository-path",
-      "expression": ".join(\"benchmarks/cases\")",
-      "count": 1
-    },
-    {
-      "file": "tooling/bench/src/workload.rs",
-      "kind": "repository-path",
-      "expression": ".join(\"benchmarks/common\")",
-      "count": 1
-    },
-    {
       "file": "tooling/bench/tests/count.rs",
       "kind": "manifest-directory",
       "expression": "camino::Utf8Path::new(env ! (\"CARGO_MANIFEST_DIR\"))",

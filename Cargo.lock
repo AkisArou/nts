@@ -360,17 +360,29 @@ dependencies = [
  "camino",
  "hmac-sha256",
  "nix",
+ "nts-bench-workload",
  "nts-build",
  "nts-codegen-c",
  "nts-codegen-common",
  "nts-codegen-jvm",
  "nts-codegen-llvm",
  "nts-core",
+ "nts-semantic-schema",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nts-bench-workload"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "camino",
+ "nts-core",
  "nts-diagnostics",
  "nts-frontend-ts",
  "nts-semantic-schema",
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -397,6 +409,7 @@ dependencies = [
  "anyhow",
  "camino",
  "hmac-sha256",
+ "nts-bench-workload",
  "nts-build",
  "nts-codegen-c",
  "nts-codegen-common",

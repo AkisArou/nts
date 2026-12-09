@@ -16,6 +16,7 @@ path = "src/main.rs"
 hmac-sha256.workspace = true
 
 [dependencies]
+nts-bench-workload.workspace = true
 nts-publication.workspace = true
 nts-build.workspace = true
 nts-codegen-common.workspace = true

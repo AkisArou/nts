@@ -1021,6 +1021,19 @@
     },
     {
       "target": {
+        "source": "tooling/bench-workload/src/lib.rs",
+        "name": "nts_bench_workload",
+        "kind": [
+          "lib"
+        ]
+      },
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "target": {
         "source": "tooling/suite/src/lib.rs",
         "name": "nts_suite",
         "kind": [

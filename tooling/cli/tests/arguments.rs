@@ -377,6 +377,7 @@ fn reader_groups() -> BTreeMap<&'static str, BTreeSet<String>> {
     group("shape", &["from_flags"]);
     group("listing", &["hir_preparation"]);
     group("build", &["build", "output_root"]);
+    group("bench-workload", &["bench_workload"]);
     group("check", &["check"]);
     group("bind-c", &["bind_c"]);
     group("bind-objc", &["bind_objc", "bind_objc_project"]);
@@ -443,6 +444,7 @@ fn declarations_match_the_options_the_legacy_command_readers_consume() {
     for command in command_table::COMMANDS {
         let groups: &[&str] = match command.name {
             "frontend" => &["project", "frontend"],
+            "bench-workload" => &["bench-workload"],
             "build" => &["project", "build", "roots", "provider"],
             "check" => &["project", "counting", "check"],
             "providers" => &["project", "product", "providers"],

@@ -1225,11 +1225,12 @@ full-check controller treat this line generically, separately from missing
 rows and accepted outcome changes. Refresh-only green logs start a records
 unit. The census family uses `pending` for missing/stale rows and the existing
 `refresh`/`refreshLine` hooks for current rows needing rederivation.
-A stage-0 workload record also includes joined C and LLVM measurements
+A record for a measured case also includes joined C and LLVM measurements
 produced by the native census build. Each measurement binds the backend's
-static manifest and runtime rows, and uses the benchmark's numeric seed
-and Node checksum. The writer validates every site and reconciles the
-allocator totals before publishing the observation.
+static manifest and runtime rows to the harness-selected call and its Node
+checksum. The writer validates every site and reconciles the allocator totals
+before publishing the observation. The measured population and call contract
+are specified in the [memory census](foundations/memory.md#the-memory-census).
 A row already measured with the known current clean pin, with matching source,
 recipe, compiler commit and actual binary digest, requests no redundant refresh.
 The pin must name the tree's current source revision; an old sidecar cannot
@@ -1253,7 +1254,8 @@ is introduced. The static producer inputs
 are `compiler/core/src/hir/memory.rs`, `memory/report.rs`,
 `memory/census.rs` and the CLI's `src/main.rs` and `src/arguments.rs`. The
 records recipe is the census writer, its family, the shared benchmark project
-recipe and the census workload driver. These exact inputs are declared once by
+recipe, the census workload driver and the shared benchmark workload selector
+in `tooling/bench-workload/src/lib.rs`. These exact inputs are declared once by
 the production owner and are staged through `copyModuleClosure`.
 
 The census reader has no declarative benchmark Program input reach in the owed

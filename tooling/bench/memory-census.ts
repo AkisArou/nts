@@ -8,12 +8,13 @@ import { assertCensusFrameSlots } from "./census-frames.ts";
 
 export const MEMORY_CENSUS_BENCHMARKS = [
   "array-copying-methods", "cyclic-churn", "immutable-update",
-  "release-acyclic", "sort-objects", "tree-teardown",
+  "record-word-counts", "release-acyclic", "sort-objects", "tree-teardown",
 ] as const;
 const nodeHarness = fileInput(new URL("../../benchmarks/common/bench.mjs", import.meta.url));
 export const CENSUS_DRIVER_INPUTS = [
   fileInput(new URL("./memory-census.ts", import.meta.url)),
   fileInput(new URL("./census-frames.ts", import.meta.url)),
+  fileInput(new URL("../bench-workload/src/lib.rs", import.meta.url)),
   nodeHarness,
 ];
 const COUNTERS = [
@@ -162,17 +163,23 @@ export function joinMeasuredCensus(manifest: unknown, result: unknown, seed: num
 export async function observeBenchmarkMemory(
   root: string, name: string, project: string, binary: string, scratch: string, env: NodeJS.ProcessEnv,
 ): Promise<Record<Backend, MeasuredCensus>> {
-  const caseSource = pathToFileURL(join(root, "benchmarks/cases", name, "case.ts")).href;
+  const casePath = join(root, "benchmarks/cases", name, "case.ts");
+  const caseSource = pathToFileURL(casePath).href;
   const command = async (label: string, tool: string, args: string[], owned = env, bound = COMPILE_CPU_BOUND_SECONDS) => {
     const result = await activeCommand(tool, args, { cwd: root, env: owned, ownCpuSeconds: bound });
     assert.equal(result.status, 0, `${name} ${label}: ${result.stderr || result.stdout || result.signal}`);
     return result;
   };
+  const selected = await command("workload", binary, ["bench-workload", casePath, project, "--json"]);
+  const workload = object(JSON.parse(selected.stdout), `${name} benchmark workload`);
+  const { callee, seed: input, answer } = workload;
+  assert.ok(typeof callee === "string" && callee.length > 0 && typeof input === "number" &&
+    Number.isFinite(input) && answer === "Returned", `${name}: memory census requires a synchronous numeric workload`);
   const oracle = await command("Node", process.execPath, ["--input-type=module", "--eval", `
-    import { work, seed } from ${JSON.stringify(caseSource)};
+    import { ${JSON.stringify(callee)} as run, seed } from ${JSON.stringify(caseSource)};
     import { opaqueInput } from ${JSON.stringify(nodeHarness.href)};
     if (typeof seed !== "number" || !Number.isFinite(seed)) throw Error("invalid benchmark seed");
-    const answer = work(opaqueInput(seed));
+    const answer = run(opaqueInput(seed));
     if (typeof answer !== "number" || !Number.isFinite(answer)) throw Error("invalid benchmark answer");
     const bits = Buffer.alloc(8);
     bits.writeDoubleBE(answer);
@@ -182,11 +189,12 @@ export async function observeBenchmarkMemory(
   assert.ok(typeof expected.seed === "string" && typeof expected.checksum === "string", `${name} Node answer is incomplete`);
   const seed = expected.seed;
   const checksum = expected.checksum;
+  assert.ok(Object.is(Number(seed), input), `${name}: benchmark seed differs from Node`);
   const native = async (backend: Backend): Promise<MeasuredCensus> => {
     const directory = join(scratch, `${name}-${backend}`);
     mkdirSync(directory);
     const emitted = await command(`emit ${backend}`, binary,
-      [`emit-${backend}`, project, "--out", directory, "--rc", "--entry", "work", "--main", "--memory-census", "--checkers", "1"]);
+      [`emit-${backend}`, project, "--out", directory, "--rc", "--entry", callee, "--main", "--memory-census", "--checkers", "1"]);
     assert.doesNotMatch(emitted.stderr, /declined:|\b(?:NTS|TS)\d{4,}\b/, `${name} ${backend} refused`);
     const manifest: unknown = JSON.parse(readFileSync(join(directory, "memory-census.json"), "utf8"));
     const driver = join(directory, "census-driver.c");
@@ -205,7 +213,7 @@ int main(int argc, char **argv) {
   nts_process_start();
   ${initialize}
   volatile double seed = strtod(argv[1], NULL);
-  const double answer = work(seed);
+  const double answer = ${callee}(seed);
   uint64_t bits;
   memcpy(&bits, &answer, sizeof bits);
   printf("%016llx\\n", (unsigned long long)bits);

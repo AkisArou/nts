@@ -359,6 +359,16 @@ TypeScript is named here rather than refused later. It writes
 
 ## Inspecting
 
+### `nts bench-workload <case.ts> <tsconfig.json> --json`
+
+Reads the benchmark harness's numeric call from the named case and its
+prepared TypeScript project. It typechecks the project and reports the call
+without lowering or emitting it. The JSON object contains `callee` (the
+exported function name), `seed` (its one finite numeric argument), and
+`answer` (`"Returned"` for a number or `"Promised"` for a promise of a
+number). It exits 1 if the case has no generated numeric call or its source
+fails the workload contract.
+
 Each reads the project through the same frontend a build uses. `hir`,
 `stats`, `regions`, `expect-ir`, `facts`, `refusals` and `layouts` stop with
 exit 1, `the program does not typecheck`, when the checker reports an error;

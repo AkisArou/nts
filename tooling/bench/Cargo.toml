@@ -20,6 +20,7 @@ anyhow.workspace = true
 camino.workspace = true
 hmac-sha256.workspace = true
 nix.workspace = true
+nts-bench-workload.workspace = true
 # The bundled libuv a promised workload's native columns run on (src/loop_host.rs).
 nts-build.workspace = true
 nts-codegen-c.workspace = true
@@ -27,8 +28,6 @@ nts-codegen-common.workspace = true
 nts-codegen-jvm.workspace = true
 nts-codegen-llvm.workspace = true
 nts-core.workspace = true
-nts-diagnostics.workspace = true
-nts-frontend-ts.workspace = true
 nts-semantic-schema.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -94,6 +94,11 @@ const fn command(
 pub(crate) const COMMANDS: &[Command] = &[
     command("frontend", " [project]", &[PROJECT]),
     command(
+        "bench-workload",
+        " <case.ts> <tsconfig.json>",
+        &[&[switch("--json")]],
+    ),
+    command(
         "build",
         " [project]",
         &[

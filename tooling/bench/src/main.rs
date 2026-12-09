@@ -31,8 +31,8 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
+use nts_bench_workload::{self as workload, capture_snapshot, is_launch_case};
 use nts_core::hir;
-use nts_frontend_ts::Frontend;
 use serde::{Deserialize, Serialize};
 
 mod build;
@@ -46,7 +46,9 @@ mod reference_link;
 mod references;
 mod reserved;
 mod results;
-mod workload;
+#[cfg(test)]
+#[path = "workload.rs"]
+mod workload_tests;
 
 /// One measurement.
 #[derive(Serialize, Deserialize)]
@@ -1238,11 +1240,7 @@ fn emit_row(
     let (snapshot, workload, source_capture) =
         builds.thread(build::ROW_STAGE, "capture", || {
             let snapshot = capture_snapshot(tsconfig)?;
-            let custom = ["driver.cpp", "driver.java", "driver.mjs"]
-                .iter()
-                .all(|driver| case.join(driver).exists());
-            let workload =
-                workload::Workload::from_source(&snapshot, &case.join("case.ts"), custom)?;
+            let workload = workload::Workload::from_source(&snapshot, &case.join("case.ts"))?;
             let source_capture = capture::Capture::of(&snapshot, root, case)?;
             Ok((snapshot, workload, source_capture))
         })?;
@@ -1361,18 +1359,6 @@ fn written_or_absent(path: &Utf8Path, text: Option<&str>) -> Result<()> {
             _ => Ok(()),
         },
     }
-}
-
-/// The file that makes a case a launch row: its `case.ts` is a whole program,
-/// launched by the launch timer (tooling/bench/README.md, "Launch rows" and
-/// "Peak-RSS rows").
-const LAUNCH_MARKER: &str = "launch.json";
-
-/// Whether `case` is a launch row. Only its presence routes the case here:
-/// what the marker says, and whether it is well formed, is checked by its one
-/// reader, tooling/bench/launch-marker.ts, before anything is measured.
-fn is_launch_case(case: &Utf8Path) -> bool {
-    case.join(LAUNCH_MARKER).exists()
 }
 
 /// A launch row: the source capture that identifies its workload, then every
@@ -3014,35 +3000,6 @@ fn emit_program(program: &hir::Program, llvm: bool) -> String {
     emitted.writer.text().to_owned()
 }
 
-fn capture_snapshot(tsconfig: &Utf8Path) -> Result<nts_semantic_schema::SemanticSnapshot> {
-    let cwd = Utf8PathBuf::from_path_buf(std::env::current_dir()?)
-        .map_err(|_| anyhow::anyhow!("the benchmark directory is not UTF-8"))?;
-    let snapshot = Frontend::new(cwd)
-        .with_checkers(std::num::NonZeroU16::MIN)
-        .snapshot_for_compilation(tsconfig)
-        .with_context(|| format!("capturing {tsconfig}"))?;
-    if snapshot.has_errors() {
-        // Every error where it is: a corpus captured as one program would
-        // otherwise name its configuration and never the case that failed.
-        const SHOWN: usize = 20;
-        let errors: Vec<_> = snapshot
-            .diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.severity == nts_diagnostics::Severity::Error)
-            .collect();
-        let mut lines: Vec<_> = errors
-            .iter()
-            .take(SHOWN)
-            .map(|diagnostic| nts_diagnostics::diagnostic_line(&snapshot.sources, diagnostic))
-            .collect();
-        if errors.len() > SHOWN {
-            lines.push(format!("and {} more", errors.len() - SHOWN));
-        }
-        bail!("{tsconfig} does not typecheck:\n  {}", lines.join("\n  "));
-    }
-    Ok(snapshot)
-}
-
 /// The program one backend's column measures, prepared from the row's one
 /// snapshot (`emit_row`) as that backend's driver prepares it: the provider,
 /// and whether its tables answer a key's entry (`Backend::table_entries`),
@@ -4591,6 +4548,13 @@ mod tests {
 
 #[path = "../../../compiler/test-support/scratch.rs"]
 mod scratch;
+
+#[cfg(test)]
+const REPO_INPUT_MANIFEST_DEPTH: usize = 2;
+#[cfg(test)]
+#[allow(dead_code, reason = "the benchmark harness declares file inputs only")]
+#[path = "../../../compiler/test-support/repo_input.rs"]
+mod repo_input;
 
 #[cfg(test)]
 #[path = "../../../compiler/test-support/self_test.rs"]

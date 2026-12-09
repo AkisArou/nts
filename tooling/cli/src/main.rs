@@ -715,6 +715,8 @@ BINDINGS
 
 INSPECTING
   frontend     what the frontend answered, before lowering
+  bench-workload  show the benchmark harness's numeric call as JSON
+                  takes <case.ts> <tsconfig.json> --json
   types        every type the frontend resolved, as the schema records it
   hir          the lowered program; --prepared [--backend c|llvm|jvm] shows backend preparation
                --entry-decisions lists the prepared --rc entry decisions
@@ -873,6 +875,7 @@ fn run_command() -> Result<()> {
             let tsconfig = project(&rest)?;
             frontend(&tsconfig)
         }
+        Some("bench-workload") => bench_workload(&args.collect::<Vec<_>>()),
         Some("build") => build(&args.collect::<Vec<String>>()),
         Some("providers") => providers::command(&args.collect::<Vec<String>>()),
         Some("node-deps") => node_dependencies::command(&args.collect::<Vec<String>>()),
@@ -3038,6 +3041,34 @@ fn check_expectations(tsconfig: &Utf8Path) -> Result<()> {
     if failed > 0 {
         bail!("{failed} expect-ir fact(s) do not hold");
     }
+    Ok(())
+}
+
+fn bench_workload(args: &[String]) -> Result<()> {
+    let [case, project, json] = args else {
+        bail!("usage: nts bench-workload <case.ts> <tsconfig.json> --json");
+    };
+    ensure!(
+        json == "--json",
+        "usage: nts bench-workload <case.ts> <tsconfig.json> --json"
+    );
+    let entry = Utf8Path::new(case)
+        .canonicalize_utf8()
+        .with_context(|| format!("locating benchmark case {case}"))?;
+    let directory = entry
+        .parent()
+        .context("benchmark source has no case directory")?;
+    ensure!(
+        !nts_bench_workload::is_launch_case(directory),
+        "{case}: a launch benchmark runs the whole program"
+    );
+    let snapshot = nts_bench_workload::capture_snapshot(Utf8Path::new(project))
+        .with_context(|| format!("capturing benchmark case {case}"))?;
+    let workload = nts_bench_workload::Workload::from_source(&snapshot, &entry)?;
+    let numeric = workload
+        .numeric()
+        .with_context(|| format!("benchmark case {case}"))?;
+    println!("{}", serde_json::to_string(numeric)?);
     Ok(())
 }
 
