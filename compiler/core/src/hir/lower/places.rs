@@ -3,7 +3,7 @@
 use super::{
     Absent, Callee, Declares, Diagnostic, FuncBuilder, HirType, ManagedType, MethodAccessor,
     NodeId, OpKind, Origin, PRESENCE_INDEX, PropertyKey, TypeId, ValueId, access, claimed_reads,
-    initialization, is_static_member_symbol, property_keys, syntax,
+    initialization, is_static_member_symbol, property_keys, syntax, table_methods::table_entry,
 };
 
 /// Why a name is [`Place::Unwritable`].
@@ -1446,7 +1446,10 @@ impl FuncBuilder<'_> {
                 );
             }
             Place::Entry { table, key } => {
-                let erased = self.erased_from(value, id, &origin);
+                let entry = table_entry(&self.values[table.0 as usize].ty)
+                    .cloned()
+                    .unwrap_or(HirType::Erased);
+                let erased = self.erased_into(value, &entry, id, &origin)?;
                 property_keys::apply(self, id, table, key, property_keys::Action::Set(erased));
             }
             Place::Global(global) => {

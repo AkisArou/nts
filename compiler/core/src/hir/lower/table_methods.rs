@@ -50,6 +50,16 @@ pub(super) fn walks_pairs(walk: &Walk) -> bool {
 /// (`nts_map_value_at`'s) into an array whose element is the type the table
 /// stores them as, or none where the element is any other type. A Set's
 /// values are its keys, and its walk already reads them as keys.
+/// What a table's entries are read back at: a `Map`'s or a `Record`'s
+/// values, and a `Set`'s members.
+pub(super) fn table_entry(table: &HirType) -> Option<&HirType> {
+    match table {
+        HirType::Managed(ManagedType::Map(_, value) | ManagedType::Table(_, value)) => Some(value),
+        HirType::Managed(ManagedType::Set(member)) => Some(member),
+        _ => None,
+    }
+}
+
 pub(super) fn table_fill(table: &HirType, read: &str, element: &HirType) -> Option<&'static str> {
     let (stored, fill) = match (table, read) {
         (
@@ -392,7 +402,7 @@ impl FuncBuilder<'_> {
                     "a spread after the first property of a table literal",
                 ));
             }
-            let (key, value) = self.table_property(property, &origin)?;
+            let (key, value) = self.table_property(property, &table_ty, &origin)?;
             self.keyed_call(
                 "nts_map_set",
                 &table_ty,
@@ -413,8 +423,10 @@ impl FuncBuilder<'_> {
     fn table_property(
         &mut self,
         property: NodeId,
+        table: &HirType,
         origin: &Origin,
     ) -> Result<(ValueId, ValueId), Diagnostic> {
+        let entry = table_entry(table).cloned().unwrap_or(HirType::Erased);
         let computed = (self.kind_of(property) == Some(syntax::PROPERTY_ASSIGNMENT))
             .then(|| self.children(property))
             .filter(|children| children.len() == 2)
@@ -426,7 +438,7 @@ impl FuncBuilder<'_> {
             let key = self.lower_expression(expression)?;
             let key = self.erased_from(key, expression, origin);
             let value = self.lower_expression(children[1])?;
-            let value = self.erased_from(value, children[1], origin);
+            let value = self.erased_into(value, &entry, children[1], origin)?;
             return Ok((key, value));
         }
         let (name, value) = self.property_parts(property, None)?;
@@ -446,7 +458,7 @@ impl FuncBuilder<'_> {
             _ => None,
         };
         let key = self.erased(key, Absent::Impossible, origin);
-        let value = self.erased_from(value, written.unwrap_or(property), origin);
+        let value = self.erased_into(value, &entry, written.unwrap_or(property), origin)?;
         Ok((key, value))
     }
 
@@ -891,10 +903,27 @@ impl FuncBuilder<'_> {
         }
 
         let origin = self.origin(id);
+        // What `set` and `add` store is read back at the table's own key and
+        // entry types; what the lookups pass is only compared.
+        let stored: Vec<Option<HirType>> = match (helper, table) {
+            (
+                "nts_map_set",
+                HirType::Managed(ManagedType::Map(key, value) | ManagedType::Table(key, value)),
+            ) => {
+                vec![Some((**key).clone()), Some((**value).clone())]
+            }
+            ("nts_set_add", HirType::Managed(ManagedType::Set(member))) => {
+                vec![Some((**member).clone())]
+            }
+            _ => Vec::new(),
+        };
         let mut args = vec![receiver];
-        for argument in arguments {
+        for (at, argument) in arguments.iter().enumerate() {
             let value = self.lower_expression(*argument)?;
-            args.push(self.erased_from(value, *argument, &origin));
+            args.push(match stored.get(at) {
+                Some(Some(element)) => self.erased_into(value, element, *argument, &origin)?,
+                _ => self.erased_from(value, *argument, &origin),
+            });
         }
         let call = if crate::hir::tables::kind_at(helper).is_some() {
             self.keyed_call(helper, table, args, ty, origin)

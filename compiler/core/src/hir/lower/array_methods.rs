@@ -778,7 +778,7 @@ impl FuncBuilder<'_> {
                 ));
             }
             let seed = match seed {
-                Some(seed) => Some(self.lower_expression(seed)?),
+                Some(seed) => Some(self.lower_seed(id, seed)?),
                 None => None,
             };
             return self.lower_iteration(id, receiver, element, callback, walked, seed);
@@ -1390,6 +1390,39 @@ impl FuncBuilder<'_> {
         ))
     }
 
+    /// A `reduce` seed: the accumulator's first value.
+    ///
+    /// The accumulator is a place of the call's type. Its loop parameter
+    /// takes the type of what enters it, and every value the callback
+    /// delivers converts to that ([`Self::deliver`]).
+    fn lower_seed(&mut self, id: NodeId, seed: NodeId) -> Result<ValueId, Diagnostic> {
+        let value = self.lower_expression(seed)?;
+        match self.type_of(id) {
+            Some(accumulator) => self.coerce(value, &accumulator, seed),
+            None => Ok(value),
+        }
+    }
+
+    /// `concat` appends an argument that is not an array as one element,
+    /// which its helper takes as a bare reference: the result array reads it
+    /// back at this array's `element` type ([`Self::stored_untyped`]).
+    fn concatenated_elements(
+        &self,
+        element: &HirType,
+        values: &[ValueId],
+        arguments: &[NodeId],
+    ) -> Result<(), Diagnostic> {
+        for (value, argument) in values.iter().zip(arguments) {
+            if !matches!(
+                self.values[value.0 as usize].ty,
+                HirType::Managed(ManagedType::Array(_))
+            ) {
+                self.stored_untyped(*value, element, *argument)?;
+            }
+        }
+        Ok(())
+    }
+
     /// An array method where the elements are references.
     ///
     /// The same shape as the numeric family and a different set of helpers,
@@ -1458,6 +1491,9 @@ impl FuncBuilder<'_> {
         // on the needle's type and not only on the array's.
         let mut args = vec![receiver];
         self.lower_method_arguments(id, (MethodsOf::Array, name), arguments, &mut args)?;
+        if name == "concat" {
+            self.concatenated_elements(element, &args[1..], arguments)?;
+        }
         let needle_is_erased = args
             .get(1)
             .is_some_and(|value| self.values[value.0 as usize].ty == HirType::Erased);

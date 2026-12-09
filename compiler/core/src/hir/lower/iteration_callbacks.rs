@@ -736,6 +736,21 @@ impl FuncBuilder<'_> {
         depth: usize,
         value: Option<ValueId>,
     ) -> Result<(), Diagnostic> {
+        // **A delivered value is stored, and a store converts to its place.**
+        // `map`'s result array and `Array.from`'s are places of their element
+        // type, and `reduce`'s accumulator is a loop parameter of the seed's,
+        // which is the call's ([`Self::lower_array_method`]). The value is
+        // whatever the callback's body lowered to, at its own representation:
+        // a class asserted as `RegExpConstructor` keeps its instance at the
+        // class, and stored unconverted into a `RegExp` place it reached the
+        // verifier as a mismatch the whole program died of, with no source
+        // location. Converted here, in the one place every delivery passes
+        // (the end of a concise body, and a block body's `return`), so no
+        // arm below can forget it.
+        let value = match (value, self.delivery_place(result)) {
+            (Some(value), Some(place)) => Some(self.coerce(value, &place, id)?),
+            (value, _) => value,
+        };
         match result {
             CallbackResult::Discard => Ok(()),
             CallbackResult::Accumulate(symbol) => {
@@ -848,10 +863,32 @@ impl FuncBuilder<'_> {
         else {
             return Err(self.unsupported(id, "a mapping callback whose result is not an array"));
         };
-        let value = self.coerce(value, &element, id)?;
         let append = self.collection_append(id, &element, Some(index))?;
         self.append_collection_value(append, array, value, &self.origin(id));
         Ok(())
+    }
+
+    /// The type of the place a delivery stores into, where it stores one.
+    ///
+    /// `Discard`, `Decide`, `Locate` and `Keep` store nothing of the value:
+    /// they drop it or ask whether it is truthy.
+    fn delivery_place(&self, result: &CallbackResult) -> Option<HirType> {
+        match result {
+            CallbackResult::Store { array, .. } | CallbackResult::Append { array, .. } => {
+                match &self.values[array.0 as usize].ty {
+                    HirType::Managed(ManagedType::Array(element)) => Some((**element).clone()),
+                    _ => None,
+                }
+            }
+            CallbackResult::Accumulate(symbol) => self
+                .bindings
+                .get(symbol)
+                .map(|carried| self.values[carried.0 as usize].ty.clone()),
+            CallbackResult::Discard
+            | CallbackResult::Decide { .. }
+            | CallbackResult::Locate { .. }
+            | CallbackResult::Keep { .. } => None,
+        }
     }
 
     /// What the body's value does, which is the whole difference between the
