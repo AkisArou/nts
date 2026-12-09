@@ -976,6 +976,7 @@
         "tooling/gate/project-inputs.test.ts",
         "tooling/gate/project-inputs.ts",
         "tooling/gate/psi-spinner-fixture.ts",
+        "tooling/gate/rank-slice-drop-ins.ts",
         "tooling/gate/rank-slice-writers.test.ts",
         "tooling/gate/rank-slice-writers.ts",
         "tooling/gate/rank-slices.ts",
@@ -1531,7 +1532,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:3aacb39b5f03afbad5d2e60c363f4f983862987bc4938bedd6fe938816833c95"
+      "source": "sha256:c37d86bb7032f0fca127211368ae482271d03ce838f744be2edeec15b47a9a1f"
     }
   }
 }
