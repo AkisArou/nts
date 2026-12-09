@@ -30,9 +30,12 @@
 // drop-in the user manager keeps across a reboot, whether the slice is
 // running or not; the slices are not transient, so the hourly count never
 // stops one. A service that stops mid-landing therefore leaves the landing
-// protected until a later drain finds nothing checking. A slice is written
-// only when its properties differ from what the manager holds.
+// protected until a later drain finds nothing checking. Release also zeros
+// any runtime MemoryLow left by an older admission process and verifies the
+// manager, kernel and both control layers after the writes.
 import { spawnSync } from "node:child_process";
+import { CgroupObservations, isCgroupDeparture, parseMemoryProtection } from "./host-observations.ts";
+import { rankMemoryLowDropIns, type RankMemoryLowDropIn } from "./rank-slice-drop-ins.ts";
 import { CPU_WEIGHT, PRIORITIES, RANK_SLICE, RANK_SLICES } from "./ranks.ts";
 
 export type SliceProperties = { CPUWeight?: string; MemoryLow: string; MemoryHigh: string };
@@ -84,17 +87,77 @@ const systemctl: Run = args => {
 /**
  * Sets the rank slices' properties for a landing protection of
  * `landingProtectionBytes` (rankSliceProperties). Returns the units it
- * changed. A failure is named and thrown: the caller reports it loudly, and
- * the slices still hold their last values.
+ * changed. Attempt both control layers even if one write fails.
  */
-export function ensureRankSlices(landingProtectionBytes: number, run: Run = systemctl): string[] {
+export function reconcileRankSlices(landingProtectionBytes: number, run: Run, dropIns: (unit: string) => RankMemoryLowDropIn[],
+  kernelLow: (group: string) => number): string[] {
   const wanted = rankSliceProperties(landingProtectionBytes), units = Object.keys(wanted);
-  const shown = run(["show", "--property=Id,CPUWeight,MemoryLow,MemoryHigh", ...units]);
-  if (shown.status !== 0) throw new Error(`systemctl show of the rank slices failed: ${shown.stderr.trim()}`);
-  const changes = sliceChanges(wanted, parseShown(shown.stdout, units));
-  for (const [unit, assignments] of changes) {
-    const set = run(["set-property", unit, ...assignments]);
-    if (set.status !== 0) throw new Error(`systemctl set-property ${unit} ${assignments.join(" ")} failed: ${set.stderr.trim()}`);
+  const changed = new Set<string>();
+  const readSlices = () => {
+    const reply = run(["show", "--property=Id,CPUWeight,MemoryLow,MemoryHigh,ControlGroup", ...units]);
+    if (reply.status !== 0) throw new Error(`systemctl show of the rank slices failed: ${reply.stderr.trim()}`);
+    return parseShown(reply.stdout, units);
+  };
+  const apply = (shown: ReturnType<typeof readSlices>) => {
+    const changes = sliceChanges(wanted, shown), failures: string[] = [];
+    const set = (unit: string, assignments: string[], runtime?: RankMemoryLowDropIn) => {
+      const args = ["set-property", ...(runtime ? ["--runtime"] : []), unit, ...assignments];
+      const reply = run(args);
+      if (reply.status === 0) changed.add(unit);
+      else failures.push(`systemctl ${args.join(" ")}${runtime ? ` (${runtime.path})` : ""} failed: ${reply.stderr.trim()}`);
+    };
+    for (const [unit, properties] of Object.entries(wanted)) {
+      const assignments = changes.get(unit) ?? [];
+      let layers: RankMemoryLowDropIn[] = [];
+      try { layers = dropIns(unit); }
+      catch (error) { failures.push(`${unit}: ${error instanceof Error ? error.message : String(error)}`); }
+      const persistent = layers.find(layer => layer.layer === "persistent");
+      const runtime = layers.find(layer => layer.layer === "runtime");
+      const memoryLow = `MemoryLow=${properties.MemoryLow}`;
+      if ((persistent || runtime) && persistent?.value !== properties.MemoryLow && !assignments.includes(memoryLow)) assignments.push(memoryLow);
+      if (assignments.length) set(unit, assignments);
+      if (landingProtectionBytes === 0 && runtime && runtime.value !== "0") set(unit, [memoryLow], runtime);
+    }
+    if (failures.length) throw new Error(failures.join("; "));
+  };
+  const raised = (shown: ReturnType<typeof readSlices>) => {
+    const problems: string[] = [];
+    for (const unit of units) {
+      const properties = shown.get(unit);
+      const low = properties?.get("MemoryLow");
+      if (low !== "0") problems.push(`${unit} manager MemoryLow=${low ?? "unread"}`);
+      for (const { layer, path, value } of dropIns(unit)) {
+        if (value !== "0") problems.push(`${layer} drop-in ${path} has MemoryLow=${value}`);
+      }
+      const group = properties?.get("ControlGroup");
+      if (group) {
+        const bytes = kernelLow(group);
+        if (bytes !== 0) problems.push(`${group}/memory.low=${bytes}`);
+      }
+    }
+    return problems;
+  };
+
+  apply(readSlices());
+  if (landingProtectionBytes === 0) {
+    const readback = readSlices();
+    if (raised(readback).length) {
+      // An older writer can finish during our setters. Reconcile once more
+      // from fresh state and report any protection that still survives.
+      apply(readback);
+      const problems = raised(readSlices());
+      if (problems.length) throw new Error(`rank slice release did not settle: ${problems.join("; ")}`);
+    }
   }
-  return [...changes.keys()];
+  return [...changed];
+}
+
+/** The landing service's write capability. Fixtures use reconcileRankSlices with their own effects. */
+export function ensureRankSlices(landingProtectionBytes: number): string[] {
+  const cgroups = new CgroupObservations();
+  return reconcileRankSlices(landingProtectionBytes, systemctl, rankMemoryLowDropIns, group => {
+    cgroups.listed([group]);
+    try { return parseMemoryProtection(cgroups.text(group, "memory.low")); }
+    catch (error) { if (isCgroupDeparture(error, group)) return 0; throw error; }
+  });
 }

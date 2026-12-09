@@ -16,7 +16,8 @@ import {
   readLine, readStarted, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, LOG_DIR, STARTED_VERSION, startedGrowth, rankGroup, rankParentGroup,
   appendLog, countedGrowth, publishRunGrowth, recentRustTestForecastMisses, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type JointAdmission, type StartedJob, type Waiter,
 } from "./live-admission.ts";
-import { parseShown, rankSliceProperties, sliceChanges } from "./rank-slices.ts";
+import { parseShown, rankSliceProperties, reconcileRankSlices, sliceChanges } from "./rank-slices.ts";
+import { rankMemoryLowDropIns } from "./rank-slice-drop-ins.ts";
 import { mkdirSync } from "node:fs";
 import type { HostObservationFixture, HostObservations } from "./host-observations.ts";
 import { partsToCome } from "./step-scheduling.ts";
@@ -918,6 +919,100 @@ test("the kernel's and the line's readings of the landing's protection: the larg
   assert.deepEqual([unread.landingProtectionBytes, unread.landingP90Bytes], [0, 16 * GiB]);
   assert.match(unread.landingUnread!, /memory protection is not a size: "lots"/, "an unreadable protection is named");
 });
+
+test("the machine line counts kernel protection even for an idle landing slice", t => {
+  const dir = testScratch(t, "live-admission-stale-protection"), bytes = 17989369856;
+  const landing = rankGroup({ ownCgroup: () => "/fixture-runner" }, "landing");
+  const memory = ownMemory(dir, {
+    availableKiB: 8 * 2 ** 20,
+    resident: { kind: "fixed", defaultBytes: 0, cgroups: { [landing]: 0 } },
+    protection: { default: bytes },
+  });
+  const observation = liveObservation(hostObservations(memory), memory.NTS_MEMORY_LEDGER);
+  assert.equal(observation.landingChargeBytes, null);
+  const decision = decideStart(waiter("agent", "agent", 1), [], observation);
+  assert.deepEqual([decision.start, decision.headroomBytes], [false, bytes]);
+});
+
+for (const writer of ["hidden", "late", "repeated"] as const) {
+  test(`rank slice release verifies the ${writer} runtime writer against both layers and the kernel`, t => {
+    const root = testScratch(t, "rank-slices-release"), bytes = 17989369856;
+    const env = { XDG_CONFIG_HOME: join(root, "config"), XDG_RUNTIME_DIR: join(root, "runtime") };
+    const runner = { ownCgroup: () => "/fixture-runner" };
+    const parent = rankParentGroup(runner), landing = rankGroup(runner, "landing");
+    const groups = new Map([[RANK_SLICE, parent], [RANK_SLICES.landing, landing]]);
+    const dir = join(root, "memory");
+    const memory = ownMemory(dir, { resident: { kind: "fixed", defaultBytes: 0, cgroups: { [parent]: 0, [landing]: 0 } } });
+    const host = hostObservations(memory), shown = rankSliceProperties(0), cgroups: Record<string, number> = {};
+    const setKernel = (unit: string, value: string) => {
+      shown[unit]!.MemoryLow = value;
+      cgroups[groups.get(unit)!] = Number(value);
+      ownMemory(dir, { protection: { default: 0, cgroups } });
+    };
+    const writeLayer = (unit: string, layer: string, value: string) => {
+      const dropInDir = join(layer, "systemd/user.control", `${unit}.d`);
+      mkdirSync(dropInDir, { recursive: true });
+      writeFileSync(join(dropInDir, "50-MemoryLow.conf"), `[Slice]\nMemoryLow=${value}\n`);
+    };
+    const dropIns = (unit: string) => rankMemoryLowDropIns(unit, env);
+    for (const unit of groups.keys()) {
+      const low = writer === "hidden" && unit === RANK_SLICES.landing ? "0" : String(bytes);
+      writeLayer(unit, env.XDG_CONFIG_HOME, low);
+      writeLayer(unit, env.XDG_RUNTIME_DIR, writer === "hidden" ? String(bytes) : "0");
+      setKernel(unit, low);
+    }
+
+    let reads = 0, rewrites = 0;
+    const run = ([command, ...args]: string[]) => {
+      if (command === "show") {
+        reads++;
+        const stdout = Object.entries(shown).map(([unit, props]) => [
+          `Id=${unit}`, `ControlGroup=${groups.get(unit) ?? ""}`, ...Object.entries(props).map(([name, value]) => `${name}=${value}`),
+        ].join("\n")).join("\n\n");
+        return { status: 0, stdout, stderr: "" };
+      }
+      const runtime = args[0] === "--runtime";
+      const [unit, assignment] = runtime ? args.slice(1) : args;
+      assert.ok(unit && assignment);
+      const [name, value] = assignment.split("=");
+      assert.equal(name, "MemoryLow");
+      assert.equal(value, "0");
+      writeLayer(unit, runtime ? env.XDG_RUNTIME_DIR : env.XDG_CONFIG_HOME, value);
+      setKernel(unit, value);
+      // Reproduce the historical writer after the last setter has applied and
+      // before it replies. Runtime is already zero on the initial pass.
+      if (unit === RANK_SLICES.landing && ((reads === 1 && !runtime && writer !== "hidden") ||
+          (reads === 2 && runtime && writer === "repeated"))) {
+        rewrites++;
+        for (const slice of groups.keys()) {
+          writeLayer(slice, env.XDG_RUNTIME_DIR, String(bytes));
+          setKernel(slice, String(bytes));
+        }
+      }
+      return { status: 0, stdout: "", stderr: "" };
+    };
+    const release = () => reconcileRankSlices(0, run, dropIns, host.cgroupMemoryLow);
+    if (writer === "repeated") {
+      assert.throws(release, /release did not settle: .*runtime drop-in .*50-MemoryLow.conf.*memory\.low=17989369856/);
+      assert.equal(rewrites, 2, "one retry before the service reports the surviving write");
+      return;
+    }
+
+    assert.deepEqual(release(), [...groups.keys()]);
+    assert.equal(rewrites, writer === "late" ? 1 : 0);
+    for (const [unit, group] of groups) {
+      assert.equal(host.cgroupMemoryLow(group), 0);
+      const layers = dropIns(unit);
+      assert.deepEqual(layers.map(({ layer, value }) => [layer, value]), [["persistent", "0"], ["runtime", "0"]]);
+      // Reload the manager from the control files and apply the reloaded
+      // property to the owned kernel. Persistent takes precedence by name.
+      const loaded = layers.find(layer => layer.layer === "persistent") ?? layers[0];
+      setKernel(unit, loaded!.value);
+      assert.equal(host.cgroupMemoryLow(group), 0);
+    }
+    assert.deepEqual(release(), [], "a subsequent idle reconciliation writes nothing");
+  });
+}
 
 test("a started job past its key's peak counts what it has shown it holds, and the jobs beside it wait; a landing is not held", t => {
   // admit-status.txt at 21:23:34Z: the core held 12.4 GiB after 17.4 GiB at

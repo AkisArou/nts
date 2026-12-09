@@ -308,6 +308,15 @@ test("a protection that cannot be raised is in the check's status line and in it
   assert.ok(f.logs.some(entry => entry.startsWith("LANDING UNPROTECTED")), f.logs.join("\n"));
 });
 
+test("the idle service reports an unverified protection release", async t => {
+  const f = service(t);
+  f.effects.slices = () => { throw new Error("runtime control remains raised"); };
+  await drain(f.config);
+  const failure = "the landing's protection could not be released: runtime control remains raised";
+  assert.ok(f.logs.includes(failure), f.logs.join("\n"));
+  assert.ok(statusText(f.status()).includes(failure));
+});
+
 test("the service's selection starts at the landing's rank and ends before the run it chose; a selection that stops a change ends it too", async t => {
   const open: number[] = [];
   const f=service(t);

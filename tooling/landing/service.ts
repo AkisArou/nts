@@ -166,7 +166,7 @@ function protectLanding(config: Config, queue: Queue): void {
     if (changed.length) config.log(`rank slices set: ${changed.join(" ")} (landing protected)`);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    config.log(`LANDING UNPROTECTED: the rank slices keep their last properties: ${reason}`);
+    config.log(`LANDING UNPROTECTED: could not set all rank slice properties: ${reason}`);
     if (queue.checking()) queue.update({ unprotected: reason });
   }
 }

@@ -56,6 +56,7 @@ import { hostObservations, type HostObservations } from "./host-observations.ts"
 import { admitLive, alive, appendLog, gib, JOB_ENV, jobCharge, jobGrowth, landingKernelProtection, leaveStarted, lineDir, lockLine, parseBytes, readLine, readStarted, recentOomRetries,
   recentRustTestForecastMisses, LINE_DIR, writeStarted, type JointAdmission } from "./live-admission.ts";
 import { LANDING_HOME } from "../landing/layout.ts";
+import { rankMemoryLowDropIns, type RankMemoryLowDropIn } from "./rank-slice-drop-ins.ts";
 import { keyPeak, recordJobPeak, samplePeak, startedEntry } from "./job-admission.ts";
 import { measurementAdmission, MeasurementBusy } from "./measurement-admission.ts";
 import { rankedScopeArgs, requireOwnUnit, startBoundSlice } from "./scopes/bound-slice.ts";
@@ -63,7 +64,7 @@ import { ancestorOoms, killCause, populated, waitForEmptyCgroup, type KillCause,
 import { newToolingSlice, stopToolingSlice } from "./tooling-slice.ts";
 import { ownedProcessGroup } from "./process-group.ts";
 import { describeHolderRows, memoryHolders, type HeldJob, type MemoryHolders } from "./memory-holders.ts";
-import { placeScopedOom, PRIORITIES, priorityOf, rankForOom, rankOfSlice, type Priority } from "./ranks.ts";
+import { placeScopedOom, PRIORITIES, priorityOf, RANK_SLICE, RANK_SLICES, rankForOom, rankOfSlice, type Priority } from "./ranks.ts";
 
 const RANKS = PRIORITIES.join("|");
 /** The status's rank column: as wide as the longest rank's name. */
@@ -391,7 +392,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
 // ---------------------------------------------------------------------------
 
 // Bump this version whenever a serialized field is added, removed or retyped.
-const LINE_STATUS_VERSION = 3;
+const LINE_STATUS_VERSION = 4;
 
 export type LineStatus = {
   version: typeof LINE_STATUS_VERSION; kind: "memory"; at: string; line_dir: string;
@@ -405,9 +406,11 @@ export type LineStatus = {
    * The landing slice's memory.low (null when it cannot be read, with why),
    * whether the landing service is checking a change (null for a line other
    * than the machine's, whose landing it is not), and whether the protection
-   * is raised while it checks nothing.
+   * is raised while it checks nothing. The idle inspection also names any
+   * raised control drop-in on the parent or landing slice.
    */
-  landing_protection: { bytes: number | null; checking: boolean | null; stale: boolean; unread: string | null };
+  landing_protection: { bytes: number | null; checking: boolean | null; stale: boolean; unread: string | null;
+    drop_ins?: RankMemoryLowDropIn[]; drop_in_error?: string };
   holders: MemoryHolders | { unavailable: string };
 };
 
@@ -434,14 +437,23 @@ export function parseLineStatus(input: string): LineStatus {
  * stale. `landingHome` is null for a line other than the machine's (a
  * fixture's, a measured run's), which reads no landing service's state.
  */
-export function landingProtectionStatus(host: Pick<HostObservations, "ownCgroup" | "cgroupChildren" | "cgroupMemoryLow">, landingHome: string | null): LineStatus["landing_protection"] {
+export function landingProtectionStatus(host: Pick<HostObservations, "ownCgroup" | "cgroupChildren" | "cgroupMemoryLow">,
+  landingHome: string | null, env: NodeJS.ProcessEnv): LineStatus["landing_protection"] {
   const checking = landingHome === null ? null : existsSync(join(landingHome, "checking.json"));
+  let bytes: number | null = null, unread: string | null = null;
   try {
-    const bytes = landingKernelProtection(host);
-    return { bytes, checking, stale: checking === false && bytes > 0, unread: null };
+    bytes = landingKernelProtection(host);
   } catch (error) {
-    return { bytes: null, checking, stale: false, unread: error instanceof Error ? error.message : String(error) };
+    unread = error instanceof Error ? error.message : String(error);
   }
+  const status = { bytes, checking, stale: checking === false && bytes !== null && bytes > 0, unread };
+  if (checking !== false) return status;
+  const dropIns: RankMemoryLowDropIn[] = [], failures: string[] = [];
+  for (const unit of [RANK_SLICE, RANK_SLICES.landing]) {
+    try { dropIns.push(...rankMemoryLowDropIns(unit, env).filter(dropIn => dropIn.value !== "0")); }
+    catch (error) { failures.push(`${unit}: ${error instanceof Error ? error.message : String(error)}`); }
+  }
+  return { ...status, ...(dropIns.length ? { drop_ins: dropIns } : {}), ...(failures.length ? { drop_in_error: failures.join("; ") } : {}) };
 }
 
 /** The line, its started jobs, the last day's OOM retries, the landing's protection and who holds the machine's memory. */
@@ -467,15 +479,19 @@ export function lineStatus(env: NodeJS.ProcessEnv = process.env, landingHome: st
       charge_bytes: charge, peak_bytes: job.peakBytes, sampled_peak_bytes: job.sampledPeak ?? null, to_come_bytes: jobGrowth(job, charge ?? 0) })),
     oom_retries: recentOomRetries(dir, lastDay),
     rust_test_forecast_misses: recentRustTestForecastMisses(dir, lastDay),
-    landing_protection: landingProtectionStatus(host, landingHome),
+    landing_protection: landingProtectionStatus(host, landingHome, env),
     holders };
 }
 
 export function describeProtection(protection: LineStatus["landing_protection"]): string {
-  if (protection.bytes === null) return `  landing protection: unread: ${protection.unread}`;
-  if (protection.stale) return `  landing protection: ${gib(protection.bytes)} raised with no landing running (the landing service checks nothing): the line keeps it from every lower rank`;
-  if (protection.bytes > 0) return `  landing protection: ${gib(protection.bytes)}${protection.checking ? ", a landing is checking" : ""}`;
-  return `  landing protection: none${protection.checking ? " (a landing is checking unprotected)" : ""}`;
+  const { bytes, checking, stale, unread } = protection;
+  const kernel = bytes === null ? `unread: ${unread}`
+    : stale ? `${gib(bytes)} raised with no landing running. The line keeps it from every lower rank`
+    : bytes > 0 ? `${gib(bytes)}${checking ? ", a landing is checking" : ""}`
+    : `none in the landing slice${checking ? " (a landing is checking unprotected)" : ""}`;
+  const dropIns = (protection.drop_ins ?? []).map(({ layer, path, value }) => `${layer} drop-in ${path} (MemoryLow=${value})`);
+  if (protection.drop_in_error) dropIns.push(`control drop-ins unread: ${protection.drop_in_error}`);
+  return `  landing protection: ${kernel}${dropIns.length ? `. ${dropIns.join(", ")}` : ""}`;
 }
 
 /** The status as a person reads it. */

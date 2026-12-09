@@ -22,6 +22,15 @@ test("a set-property call that names a rank slice outside the writer is refused;
   assert.deepEqual(rankSliceWriterProblems("tooling/gate/scopes/step-scope.ts", `spawn("systemctl", ["--user", "set-property", "--runtime", slice, \`MemoryMax=\${max}\`]);\n`), []);
 });
 
+test("the legacy admission writer and a runtime MemoryLow on a fixture-supplied unit are refused", () => {
+  const legacy = `import { keepRankSlices as prepare } from "./rank-slices.ts";\nprepare(landingP90Bytes, now);\n`;
+  assert.match(rankSliceWriterProblems("tooling/gate/memory-ledger.ts", legacy).join("\n"), /keepRankSlices/);
+  const dynamic = `spawn("systemctl", ["--user", "set-property", "--runtime", fixture.unit, "MemoryLow=" + fixture.bytes]);\n`;
+  for (const file of ["tooling/gate/admit.ts", "tooling/gate/memory-test-fixture.ts", "tooling/gate/memory.test.ts"]) {
+    assert.match(rankSliceWriterProblems(file, dynamic).join("\n"), /MemoryLow beside set-property/);
+  }
+});
+
 test("the tree's tooling has exactly one rank-slice writer and one caller", () => {
   const problems: string[] = [];
   const visit = (directory: string): void => {

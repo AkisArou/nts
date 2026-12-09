@@ -10,16 +10,17 @@ export const RANK_SLICE_WRITER = "tooling/gate/rank-slices.ts";
 export const RANK_SLICE_CALLER = "tooling/landing/service.ts";
 
 const RULE = "tooling/gate/rank-slice-writers.ts";
-const test = (file: string) => /\.test\.[cm]?[jt]s$|-fixture\.[cm]?[jt]s$/.test(file);
+const RULE_TEST = "tooling/gate/rank-slice-writers.test.ts";
 const slices = /\bRANK_SLICES?\b|nts-r(?:landings|culprits|agentjob|backgrnd)\.slice|\bnts\.slice\b/;
 
 /** What in `source` (at `file`, relative to the root) reaches a rank slice's properties outside their writer. */
 export function rankSliceWriterProblems(file: string, source: string): string[] {
-  if (test(file) || file === RANK_SLICE_WRITER || file === RULE) return [];
+  if (file === RANK_SLICE_WRITER || file === RULE || file === RULE_TEST) return [];
   const problems: string[] = [];
-  if (file !== RANK_SLICE_CALLER && /\bensureRankSlices\b/.test(source))
-    problems.push(`${file}: only ${RANK_SLICE_CALLER} sets the rank slices' properties (ensureRankSlices)`);
-  if (/set-property/.test(source) && slices.test(source))
-    problems.push(`${file}: names a rank slice beside set-property; only ${RANK_SLICE_WRITER} writes a rank slice's properties`);
+  const writer = (file === RANK_SLICE_CALLER ? /\bkeepRankSlices\b/ : /\b(?:ensureRankSlices|keepRankSlices)\b/).exec(source)?.[0];
+  if (writer)
+    problems.push(`${file}: only ${RANK_SLICE_CALLER} sets the rank slices' properties (${writer})`);
+  if (/set-property/.test(source) && (slices.test(source) || /\bMemoryLow\b/.test(source)))
+    problems.push(`${file}: names a rank slice or MemoryLow beside set-property; only ${RANK_SLICE_WRITER} writes a rank slice's properties`);
   return problems;
 }

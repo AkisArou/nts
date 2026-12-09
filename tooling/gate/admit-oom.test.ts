@@ -10,8 +10,8 @@
 //   node --test tooling/gate/admit-oom.test.ts
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { generatedJavaScript } from "./generated-javascript.ts";
@@ -19,7 +19,7 @@ import { killCause } from "./scopes/step-scope.ts";
 import { describeProtection, landingProtectionStatus, MACHINE_KILL_RUNS, parseLineStatus, retriesMachineKill, runKill } from "./admit.ts";
 import { lineView, LOG_DIR, rankGroup, STARTED_DIR } from "./live-admission.ts";
 import { keyPeak } from "./job-admission.ts";
-import { HostObservationError, type HostObservations } from "./host-observations.ts";
+import { hostObservations } from "./host-observations.ts";
 import { fixtureEnvironment } from "./test-environment.ts";
 import { ownMemory, withoutHanded } from "./test-memory.ts";
 import { newTestScratch, testScratch } from "./test-scratch.ts";
@@ -28,6 +28,7 @@ import { waitFor } from "./test-wait.ts";
 import { measurementQueue } from "./measurement-admission.ts";
 import { toolingSliceArgs } from "./tooling-slice.ts";
 import { observeTreeProcesses } from "../landing/tree-users.ts";
+import { RANK_SLICE, RANK_SLICES } from "./ranks.ts";
 
 const ADMIT = fileURLToPath(new URL("./admit.ts", import.meta.url));
 const events = (oomKill: number, oom = 0) => `low 0\nhigh 0\nmax 0\noom ${oom}\noom_kill ${oomKill}\noom_group_kill 0\n`;
@@ -43,34 +44,53 @@ test("the admit status reader names unsupported versions before reading the payl
     holders: { unavailable: "memory holders: own cgroup / is under no user's systemd manager" },
   };
   assert.throws(() => parseLineStatus(JSON.stringify(ledger)),
-    { message: "admit status JSON version 1 is unsupported (expected 3)" });
-  assert.throws(() => parseLineStatus(JSON.stringify({ version: 2, kind: "memory" })),
-    { message: "admit status JSON version 2 is unsupported (expected 3)" });
+    { message: "admit status JSON version 1 is unsupported (expected 4)" });
+  assert.throws(() => parseLineStatus(JSON.stringify({ version: 3, kind: "memory" })),
+    { message: "admit status JSON version 3 is unsupported (expected 4)" });
 });
 
-test("--status names a landing protection raised while the landing service checks nothing", t => {
-  const home = testScratch(t, "admit-stale-protection"), own = "/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope";
-  const state: { low: string | null } = { low: String(16 * 2 ** 30) };
-  const host = { ownCgroup: () => own, cgroupChildren: () => [rankGroup({ ownCgroup: () => own }, "landing")],
-    cgroupMemoryLow: () => {
-      if (state.low === null) throw new HostObservationError("host observation protection is missing");
-      return Number(state.low);
-    } } as unknown as HostObservations;
-  const stale = landingProtectionStatus(host, home);
-  assert.deepEqual(stale, { bytes: 16 * 2 ** 30, checking: false, stale: true, unread: null });
-  assert.match(describeProtection(stale), /16\.0 GiB raised with no landing running/);
-  writeFileSync(join(home, "checking.json"), "{}");
-  const checking = landingProtectionStatus(host, home);
-  assert.deepEqual([checking.checking, checking.stale], [true, false], "a checking landing holds its protection");
-  assert.match(describeProtection(checking), /16\.0 GiB, a landing is checking/);
-  state.low = "0";
-  assert.match(describeProtection(landingProtectionStatus(host, home)), /none \(a landing is checking unprotected\)/);
-  const other = landingProtectionStatus(host, null);
-  assert.deepEqual([other.checking, other.stale], [null, false], "a line other than the machine's reads no landing service's state");
-  state.low = null;
-  const unread = landingProtectionStatus(host, home);
+test("--status names idle drop-ins on both slices even when the landing kernel reading is zero", t => {
+  const home = testScratch(t, "admit-stale-protection"), bytes = 17989369856;
+  const landing = rankGroup({ ownCgroup: () => "/fixture-runner" }, "landing");
+  const memory = ownMemory(home, {
+    resident: { kind: "fixed", defaultBytes: 0, cgroups: { [landing]: 0 } },
+  });
+  const env = { XDG_RUNTIME_DIR: join(home, "runtime"), XDG_CONFIG_HOME: join(home, "config") };
+  const writeDropIn = (unit: string, layer: "runtime" | "persistent", value: number) => {
+    const root = layer === "runtime" ? env.XDG_RUNTIME_DIR : env.XDG_CONFIG_HOME;
+    const path = join(root, "systemd/user.control", `${unit}.d/50-MemoryLow.conf`);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `[Slice]\nMemoryLow=${value}\n`);
+    return { layer, path, value: String(value) };
+  };
+  const parentRuntime = writeDropIn(RANK_SLICE, "runtime", bytes);
+  writeDropIn(RANK_SLICE, "persistent", 0);
+  writeDropIn(RANK_SLICES.landing, "runtime", 0);
+  const host = hostObservations(memory), status = () => landingProtectionStatus(host, home, env);
+  assert.deepEqual(status(), { bytes: 0, checking: false, stale: false, unread: null, drop_ins: [parentRuntime] });
+  assert.ok(describeProtection(status()).includes(`runtime drop-in ${parentRuntime.path}`));
+
+  const childPersistent = writeDropIn(RANK_SLICES.landing, "persistent", bytes);
+  ownMemory(home, { protection: { default: bytes } });
+  const stale = status(), described = describeProtection(stale);
+  assert.deepEqual(stale.drop_ins, [parentRuntime, childPersistent]);
+  assert.deepEqual([stale.bytes, stale.stale], [bytes, true]);
+  assert.match(described, /16\.8 GiB raised with no landing running/);
+  assert.ok(described.includes(`persistent drop-in ${childPersistent.path}`));
+  assert.match(described, /The line keeps it from every lower rank/);
+  const packet = memory.NTS_HOST_OBSERVATIONS;
+  const saved = readFileSync(packet, "utf8");
+  const { protection: _protection, ...withoutProtection } = JSON.parse(readFileSync(packet, "utf8"));
+  writeFileSync(packet, JSON.stringify(withoutProtection));
+  const unread = status();
   assert.deepEqual([unread.bytes, unread.stale], [null, false]);
   assert.match(describeProtection(unread), /unread: host observation protection is missing/);
+  assert.deepEqual(unread.drop_ins, [parentRuntime, childPersistent], "control files are read independently of the kernel");
+
+  writeFileSync(packet, saved);
+  writeFileSync(join(home, "checking.json"), "{}");
+  assert.deepEqual(status(), { bytes, checking: true, stale: false, unread: null });
+  assert.match(describeProtection(status()), /16\.8 GiB, a landing is checking/);
 });
 
 test("only a kill with no limit reached is the machine's, and it runs again once", () => {
@@ -149,10 +169,10 @@ test("an injected machine OOM kill of a job's scope runs it once more, recorded,
     process.execPath, ADMIT, "--status", "--json"], { env: ran.env });
   assert.equal(status.status, 0, status.stdout + status.stderr);
   const shown = parseLineStatus(status.stdout);
-  assert.equal(shown.version, 3, "admit status JSON version");
+  assert.equal(shown.version, 4, "admit status JSON version");
   assert.deepEqual(Object.keys(shown).sort(), [
     "at", "holders", "kind", "landing_protection", "line", "line_dir", "machine", "oom_retries", "rust_test_forecast_misses", "started", "version",
-  ], "admit status JSON version 3 fields");
+  ], "admit status JSON version 4 fields");
   assert.deepEqual(shown.oom_retries.map(row => [row.key, row.retried]), [["oom-probe", true]], "the retry is visible in --status");
   assert.deepEqual([shown.started, shown.line], [[], []], "nothing of the job is left in the line or the register");
 });

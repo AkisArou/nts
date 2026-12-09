@@ -2694,7 +2694,10 @@ the tooling strict checker owns the source's type checking.
   the started jobs, it shows the landing slice's protection and whether the
   landing service is checking a change; a protection raised while nothing is
   checked is named as raised with no landing running, since the line keeps
-  it from every lower rank. It shows a census (`tooling/gate/memory-holders.ts`) of
+  it from every lower rank. While the service is idle, status names any raised
+  MemoryLow control drop-ins by path and layer on `nts.slice` and the landing
+  slice, including files hidden from the manager's effective properties.
+  It shows a census (`tooling/gate/memory-holders.ts`) of
   the user's cgroups to a bounded depth: the user manager's children, with
   each slice among them (`app.slice`, `nts.slice`) expanded one level, and
   the manager's siblings in its user slice. Each row gives its resident
@@ -2702,7 +2705,7 @@ the tooling strict checker owns the source's type checking.
   and what) and the unattributed rest. A last figure is what is not available
   outside every row. A job's measure arrives as parts, each in the cgroup
   that holds it, and each part counts once, in the deepest row that contains
-  it. `--json` prints the same in a `kind: "memory"` envelope at version 3.
+  it. `--json` prints the same in a `kind: "memory"` envelope at version 4.
   Readers check the version before reading the payload and name the received
   and expected versions when they differ. Adding, removing or retyping a
   serialized field requires a version bump. Charges and the one-level listing
@@ -2780,7 +2783,10 @@ the tooling strict checker owns the source's type checking.
     first job (on taking an entry and before recovering an interrupted one)
     and releases it whenever no landing runs: when the queue is empty, while
     a disk-held change waits for the disk, and when the drain stops with
-    nothing checking. A landing held with its check still open keeps it. A raise that fails is shown on the
+    nothing checking. Release clears both persistent and runtime MemoryLow
+    and reads back the control files, manager and live cgroups. It retries
+    once if protection is still raised and reports any surviving values.
+    A landing held with its check still open keeps its protection. A raise that fails is shown on the
     `checking:` line of `check.ts status` and appended to the landing's
     answer as `LANDING UNPROTECTED`. The source audit (`rank-slice-writers.ts`)
     refuses any other writer. The system units above carry the owner's
