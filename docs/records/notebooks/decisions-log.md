@@ -6062,3 +6062,21 @@ The counts and locked before-and-after timings for existing rows and the
 Node and Bun standing of `number-format-significant` are retained in
 `~/.cache/nts-scratch/1131/`. The timing comparison is `timing-comparison.tsv`,
 SHA-256 `0ced2910129321bda9315750edafe32a906aeb80bad0101d0fdc4a07e66987f9`.
+
+A locked JVM timing comparison alternated the base and candidate in
+base, candidate, candidate, base order for the five JSON rows flagged in
+review, with `loop` and `uniform-callback` as controls. Every paired JVM/Node
+repeat range overlapped. The raw JVM minima for `json-stringify-doc` were
+within one percent in both pairs, while Node varied enough to move its ratio.
+The three document serializers already had larger instruction rises at the
+explicit-width commit, when shortest formatting still used its original
+scratch. The repeat timings support treating those count rises as JIT phase
+variation and keeping thread-owned scratch for concurrent shortest formatting.
+The evidence is in `~/.cache/nts-scratch/1131/json-signoff/paired-reviewed/`.
+The `comparison.tsv` SHA-256 is
+`e373e16b85635a618177d3850c8824aff5f1fd419d32c80a63743694037b7963`, and
+`sittings.sha256` has SHA-256
+`66370d8e934b9e0d3732cde24ab0c385a3762ddd87b3d1ff21046f410ca0505d`.
+The earlier instruction counts by revision are in
+`~/.cache/nts-scratch/1131/json-signoff/previous-counts.tsv`, SHA-256
+`c4e3b8ada43a4b7199c13ecd9c376577c411da54a6c89aa986018fcfae60fa31`.
