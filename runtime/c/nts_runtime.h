@@ -2682,23 +2682,6 @@ _Static_assert(offsetof(NtsFrameStringLayout, inline_units) == NTS_STRING_UNITS,
  *
  * Public for the same reason `nts_str_alloc` is -- see below. */
 NtsString *nts_str_raw(uint32_t length, int wide);
-/* The spare a speculative result is requested with, past the source it is
- * converted from: a result that grows into it keeps its block. While the
- * buffer is private its length is its capacity, the units it was requested
- * for, and the converter sets the real length before publishing it. */
-#define NTS_STRING_SPARE_BYTES 16u
-#define NTS_STRING_SPARE_UNITS(wide)                                           \
-  (NTS_STRING_SPARE_BYTES / ((wide) ? 2u : 1u))
-/* Consumes a private, unpublished result buffer whose length is its
- * capacity. Only `initialized` units contain values, and every one fits the
- * requested width. Preserve those units while resizing to exactly `length`;
- * aliases and hashed/grown strings are excluded. A heap block is kept when
- * the result fits its capacity with at most `NTS_STRING_SPARE_BYTES` unused;
- * otherwise the allocator may return the same address or move the block.
- * This is runtime construction machinery, not a borrowed-string operation. */
-NtsString *nts_str_resize_owned(NtsString *buffer, uint32_t initialized,
-                                uint32_t length, int wide);
-
 /* Build a string from UTF-16 code units, choosing one-byte or two-byte storage
  * by what the units actually need.
  *

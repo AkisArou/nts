@@ -1054,16 +1054,6 @@ static void every_inline_allocator_reserves_a_terminator(void) {
     terminates_in_place(grown, "a full grown string has a unit after its text");
     nts_release(tail);
 
-    NtsString *resized = nts_str_resize_owned(filled_raw(4, 0), 4, 40, wide);
-    for (uint32_t at = 4; at < resized->length; at++) {
-      if (wide) {
-        NTS_ELEMENTS(resized, uint16_t)[at] = 0x3A9u;
-      } else {
-        NTS_ELEMENTS(resized, unsigned char)[at] = 'r';
-      }
-    }
-    terminates_in_place(resized, "a resized string has a unit after its text");
-
     NTS_FRAME_STRING(12) frame;
     NtsString *half = filled_raw(6, wide);
     NtsString *placed = nts_concat_into(&frame.header, half, half);
@@ -1076,7 +1066,6 @@ static void every_inline_allocator_reserves_a_terminator(void) {
                         "a frame substring has a unit after its text");
     nts_release(sub);
     nts_release(half);
-    nts_release(resized);
     nts_release(rest);
     nts_release(grown);
     nts_release(raw);

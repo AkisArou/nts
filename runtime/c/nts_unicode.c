@@ -25,14 +25,12 @@
  * region clone calls this only on text it made or immortal text, because the
  * retain is a count a count-free clone has no release for.
  *
- * Scan without writing until the first change. If there is one, allocate at
- * the input width and length plus a spare (`NTS_STRING_SPARE_BYTES`), copy
- * the unchanged prefix, then map forward. Only a width change or expansion
- * stops the write: count the unconsumed suffix, resize the private result
- * exactly once, and finish that suffix. A result that grows into the spare
- * keeps its block.
- * Nothing rescans the converted prefix; the original input stays available
- * for context, and an unchanged string never allocates a result buffer.
+ * Scan to the first change, then determine the result's UTF-16 length and
+ * storage width before allocating it. A short changed suffix fits in a
+ * bounded temporary and is mapped once. A longer suffix is counted and
+ * written directly. The unchanged prefix is copied at the result width. An
+ * ordinary change followed by a wide identity span already gives both size
+ * facts, so it can copy the source and replace the changed unit.
  *
  * No context but one. The default (locale-insensitive) conversion is
  * per-character except `Final_Sigma`: a capital sigma lowercases to the
@@ -58,6 +56,10 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 /* The product's own from here on (nts_runtime.h's symbol region). */
 NTS_RUNTIME_SYMBOLS_BEGIN
@@ -244,26 +246,6 @@ static uint32_t nts_code_point_before(const NtsString *s, uint32_t at,
 }
 #endif
 
-/* Write one code point as UTF-16, or count what it would take. */
-static uint32_t nts_put_code_point(NtsString *into, uint32_t at, uint32_t c) {
-  if (into && (into->flags & NTS_TWO_BYTE) == 0) {
-    NTS_ELEMENTS(into, unsigned char)[at] = (unsigned char)c;
-    return 1;
-  }
-  uint16_t *units = into ? NTS_ELEMENTS(into, uint16_t) : NULL;
-  if (c >= 0x10000u) {
-    if (into) {
-      units[at] = (uint16_t)(0xD800u + ((c - 0x10000u) >> 10));
-      units[at + 1u] = (uint16_t)(0xDC00u + ((c - 0x10000u) & 0x3FFu));
-    }
-    return 2;
-  }
-  if (into) {
-    units[at] = (uint16_t)c;
-  }
-  return 1;
-}
-
 /* The low payload is an XOR delta or a model-proved exception-record index.
  * Stop bits carry context, surrogate and identity-page authority to the hot
  * kernels. The cold lookup ignores those bits after decoding the original
@@ -272,8 +254,7 @@ static uint32_t nts_put_code_point(NtsString *into, uint32_t at, uint32_t c) {
 static int nts_case_lookup(const __nts_case_tables *tables, uint32_t c,
                            uint32_t out[3]) {
   if (c <= 0xFFFFu) {
-    uint32_t x =
-        tables->blocks[((uint32_t)tables->index[c >> 8] << 8) + (c & 0xFFu)];
+    uint32_t x = tables->blocks[tables->block_bases[c >> 8] + (c & 0xFFu)];
     if ((x & __nts_CASE_FULL_EXCEPTION) == 0) {
       out[0] = c ^ (uint16_t)x;
       return 1;
@@ -365,7 +346,6 @@ static int nts_is_final_sigma(const NtsString *s, uint32_t at, uint32_t width) {
  * Only the cold helpers decode code points or materialize an expansion. */
 typedef struct NtsCaseCount {
   uint64_t units;
-  uint32_t changed;
   uint32_t wide;
 } NtsCaseCount;
 
@@ -399,24 +379,15 @@ static NtsCaseMapping nts_case_cold(const NtsString *s, uint32_t at,
 }
 
 static uint32_t nts_case_count_cold(const NtsString *s, uint32_t at,
-                                    const __nts_case_tables *tables, int lower,
+                                    const __nts_case_tables *tables,
                                     NtsCaseCount *counted) {
-  const NtsCaseMapping mapped = nts_case_cold(s, at, tables, lower);
-  counted->changed |= mapped.count != 1 || mapped.values[0] != mapped.point;
+  /* The count table handles Final_Sigma as an ordinary entry. Both of
+   * its results have the same unit count and storage width. */
+  const NtsCaseMapping mapped = nts_case_cold(s, at, tables, 0);
   for (int each = 0; each < mapped.count; each++) {
     const uint32_t cp = mapped.values[each];
     counted->wide |= cp;
     counted->units += cp > 0xffffu ? 2u : 1u;
-  }
-  return mapped.width;
-}
-
-static uint32_t nts_case_write_cold(const NtsString *s, uint32_t at,
-                                    const __nts_case_tables *tables, int lower,
-                                    NtsString *into, uint32_t *written) {
-  const NtsCaseMapping mapped = nts_case_cold(s, at, tables, lower);
-  for (int each = 0; each < mapped.count; each++) {
-    *written += nts_put_code_point(into, *written, mapped.values[each]);
   }
   return mapped.width;
 }
@@ -465,6 +436,97 @@ static uint32_t nts_case_identity_span(const uint16_t *source, uint32_t at,
   return nts_case_identity_scalar(source, at, length, lo, hi, lower);
 }
 
+/* Visit blocks of eight BMP units with the scalar kernel's packed entries.
+ * The emitter proves that adding any low byte to a page base stays in the
+ * table. A stop leaves its entire block for scalar decoding. Identity pages
+ * have zero delta and may be handled in either kernel. */
+static inline uint32_t nts_case_blocks(const __nts_case_tables *tables,
+                                       const uint16_t *source, uint32_t length,
+                                       uint16_t *output, uint32_t *wide) {
+#if defined(__AVX2__)
+  const unsigned lanes = 8;
+  const __m256i payload = _mm256_set1_epi32(0xffff);
+  const __m256i stop = _mm256_set1_epi32((int)__nts_CASE_WRITE_STOP);
+  const __m256i tag =
+      _mm256_set1_epi32((int)(__nts_CASE_WRITE_STOP | __nts_CASE_IDENTITY));
+  /* A cold character at the start has to go through the scalar path.
+   * Check it before an otherwise wasted pair of gathers. */
+  if (output != NULL && length >= lanes) {
+    const uint32_t cp = source[0];
+    const uint32_t entry =
+        tables->blocks[tables->block_bases[cp >> 8] | (cp & 255u)];
+    if ((entry & (__nts_CASE_WRITE_STOP | __nts_CASE_IDENTITY)) ==
+        __nts_CASE_WRITE_STOP)
+      return 0;
+  }
+  __m256i facts = _mm256_setzero_si256();
+  uint32_t at = 0;
+  while (length - at >= lanes) {
+    __m128i units;
+    memcpy(&units, source + at, sizeof(units));
+    const __m256i cp = _mm256_cvtepu16_epi32(units);
+    const __m256i pages = _mm256_srli_epi32(cp, 8);
+    const __m256i low = _mm256_and_si256(cp, _mm256_set1_epi32(255));
+    const __m256i bases = _mm256_i32gather_epi32(
+        (const int *)tables->block_bases, pages, sizeof(uint32_t));
+    const __m256i entries =
+        _mm256_i32gather_epi32((const int *)tables->blocks,
+                               _mm256_or_si256(bases, low), sizeof(uint32_t));
+    const __m256i hazards =
+        _mm256_cmpeq_epi32(_mm256_and_si256(entries, tag), stop);
+    if (!_mm256_testz_si256(hazards, hazards))
+      break;
+    if (output != NULL) {
+      const __m256i mapped =
+          _mm256_and_si256(_mm256_xor_si256(cp, entries), payload);
+      const __m128i packed = _mm_packus_epi32(
+          _mm256_castsi256_si128(mapped), _mm256_extracti128_si256(mapped, 1));
+      memcpy(output + at, &packed, sizeof(packed));
+    } else if (!_mm256_testz_si256(entries, payload)) {
+      break;
+    }
+    if (wide != NULL)
+      facts = _mm256_or_si256(facts, entries);
+    at += lanes;
+  }
+  if (wide != NULL &&
+      !_mm256_testz_si256(facts, _mm256_set1_epi32(__nts_CASE_WIDE)))
+    *wide |= __nts_CASE_WIDE;
+  return at;
+#else
+  (void)tables;
+  (void)source;
+  (void)length;
+  (void)output;
+  (void)wide;
+  return 0;
+#endif
+}
+
+static inline uint32_t
+nts_case_unchanged_blocks(const __nts_case_tables *tables,
+                          const uint16_t *source, uint32_t length,
+                          uint32_t *wide) {
+#if defined(__AVX2__)
+  /* Start with two ordinary unchanged units. This leaves an early change
+   * or a wide identity span to the cheaper scalar probe. */
+  if (length < 10u || source[0] <= 255u)
+    return 0;
+  uint32_t at = 0;
+  for (; at < 2u; at++) {
+    const uint32_t cp = source[at];
+    const uint32_t entry =
+        tables->blocks[tables->block_bases[cp >> 8] | (cp & 255u)];
+    if (entry & (__nts_CASE_WRITE_STOP | 0xffffu))
+      return at;
+    *wide |= entry & __nts_CASE_WIDE;
+  }
+  return at + nts_case_blocks(tables, source + at, length - at, NULL, wide);
+#else
+  return nts_case_blocks(tables, source, length, NULL, wide);
+#endif
+}
+
 /* Every ordinary entry carries all count facts and one XOR delta. Per-unit
  * work is independent of how often code points change pages. The single stop
  * test leaves context, expansions, surrogates and whole identity-page scans
@@ -473,9 +535,9 @@ static uint32_t nts_case_identity_span(const uint16_t *source, uint32_t at,
   static NtsCaseCount NAME(const NtsString *s, uint32_t begin) {               \
     const SOURCE *restrict source = NTS_ELEMENTS(s, SOURCE);                   \
     const uint32_t length = s->length;                                         \
-    const uint8_t *restrict index = (TABLE).index;                             \
+    const uint32_t *restrict block_bases = (TABLE).block_bases;                \
     const uint32_t *restrict blocks = (TABLE).blocks;                          \
-    NtsCaseCount counted = {0, 0, 0};                                          \
+    NtsCaseCount counted = {0, 0};                                             \
     uint32_t at = begin;                                                       \
     while (at < length) {                                                      \
       const uint32_t start = at;                                               \
@@ -483,14 +545,13 @@ static uint32_t nts_case_identity_span(const uint16_t *source, uint32_t at,
       uint32_t entry = 0;                                                      \
       for (; at < length; at++) {                                              \
         const uint32_t cp = source[at];                                        \
-        entry = blocks[((uint32_t)index[cp >> 8] << 8) | (cp & 255u)];         \
+        entry = blocks[block_bases[cp >> 8] | (cp & 255u)];                    \
         if (entry & __nts_CASE_COUNT_STOP) {                                   \
           break;                                                               \
         }                                                                      \
         facts |= entry;                                                        \
       }                                                                        \
       counted.units += at - start;                                             \
-      counted.changed |= (facts & 0xffffu) != 0;                               \
       counted.wide |= facts & __nts_CASE_WIDE;                                 \
       if (at == length) {                                                      \
         break;                                                                 \
@@ -505,36 +566,63 @@ static uint32_t nts_case_identity_span(const uint16_t *source, uint32_t at,
         at = end;                                                              \
         continue;                                                              \
       }                                                                        \
-      at += nts_case_count_cold(s, at, &(TABLE), LOWER, &counted);             \
+      at += nts_case_count_cold(s, at, &(TABLE), &counted);                    \
     }                                                                          \
     return counted;                                                            \
   }
 
-#define NTS_CASE_WRITE_FROM(NAME, TABLE, LOWER, SOURCE, TWO_BYTE, OUTPUT)      \
-  static void NAME(const NtsString *s, NtsString *out, uint32_t begin,         \
-                   uint32_t prefix) {                                          \
+/* A full exception has at most three code points (checked by the emitter).
+ * Each needs at most two UTF-16 units. Stage up to 64 input units so the
+ * temporary stays below a kilobyte regardless of the mapping. */
+enum {
+  NTS_CASE_STAGE_INPUT = 64,
+  NTS_CASE_STAGE_OUTPUT = 6 * NTS_CASE_STAGE_INPUT
+};
+
+static NtsString *nts_case_allocate(uint64_t length, int wide) {
+  const size_t width = wide ? 2u : 1u;
+  const uint64_t required = NTS_STRING_UNITS + (length + 1u) * width;
+  if (length > (uint64_t)NTS_MAX_LENGTH || required > SIZE_MAX - 31u) {
+    fprintf(stderr, NTS_REFUSED "a case-converted string is too long\n");
+    abort();
+  }
+  return nts_str_raw((uint32_t)length, wide);
+}
+
+#define NTS_CASE_WRITE_FROM(NAME, TABLE, LOWER, SOURCE, TWO_BYTE, OUTPUT,      \
+                            MEASURE_WIDTH)                                     \
+  static NtsCaseCount NAME(const NtsString *s, uint32_t at, OUTPUT *output) {  \
     const SOURCE *restrict source = NTS_ELEMENTS(s, SOURCE);                   \
-    OUTPUT *output = NTS_ELEMENTS(out, OUTPUT);                                \
     const uint32_t length = s->length;                                         \
-    const uint8_t *restrict index = (TABLE).index;                             \
+    const uint32_t *restrict block_bases = (TABLE).block_bases;                \
     const uint32_t *restrict blocks = (TABLE).blocks;                          \
-    uint32_t at = begin;                                                       \
-    uint32_t written = prefix;                                                 \
+    OUTPUT *next = output;                                                     \
+    uint32_t wide = 0;                                                         \
     while (at < length) {                                                      \
-      const uint32_t start = at;                                               \
+      if ((TWO_BYTE) && sizeof(OUTPUT) == 2u) {                                \
+        const uint32_t vector_units = nts_case_blocks(                         \
+            &(TABLE), (const uint16_t *)source + at, length - at,              \
+            (uint16_t *)next, (MEASURE_WIDTH) ? &wide : NULL);                 \
+        at += vector_units;                                                    \
+        next += vector_units;                                                  \
+        if (at == length)                                                      \
+          break;                                                               \
+      }                                                                        \
+      uint32_t facts = 0;                                                      \
       uint32_t entry = 0;                                                      \
       for (; at < length; at++) {                                              \
         const uint32_t cp = source[at];                                        \
-        entry = blocks[((uint32_t)index[cp >> 8] << 8) | (cp & 255u)];         \
-        if (entry & __nts_CASE_WRITE_STOP) {                                   \
+        entry = blocks[block_bases[cp >> 8] | (cp & 255u)];                    \
+        if (entry & __nts_CASE_WRITE_STOP)                                     \
           break;                                                               \
-        }                                                                      \
-        output[written + (at - start)] = (OUTPUT)(cp ^ entry);                 \
+        *next++ = (OUTPUT)(cp ^ entry);                                        \
+        if (MEASURE_WIDTH)                                                     \
+          facts |= entry;                                                      \
       }                                                                        \
-      written += at - start;                                                   \
-      if (at == length) {                                                      \
+      if (MEASURE_WIDTH)                                                       \
+        wide |= facts & __nts_CASE_WIDE;                                       \
+      if (at == length)                                                        \
         break;                                                                 \
-      }                                                                        \
       if ((TWO_BYTE) && (entry & __nts_CASE_IDENTITY)) {                       \
         const uint32_t cp = source[at];                                        \
         const __nts_case_identity run = (TABLE).identity[cp >> 8];             \
@@ -542,63 +630,129 @@ static uint32_t nts_case_identity_span(const uint16_t *source, uint32_t at,
             (const uint16_t *)source, at, length, run.lo, run.hi, LOWER);      \
         const uint32_t span = end - at;                                        \
         if (sizeof(SOURCE) == sizeof(OUTPUT)) {                                \
-          memcpy(output + written, source + at,                                \
-                 (size_t)span * sizeof(SOURCE));                               \
+          memcpy(next, source + at, (size_t)span * sizeof(SOURCE));            \
         } else {                                                               \
-          for (uint32_t each = 0; each < span; each++) {                       \
-            output[written + each] = (OUTPUT)source[at + each];                \
-          }                                                                    \
+          for (uint32_t each = 0; each < span; each++)                         \
+            next[each] = (OUTPUT)source[at + each];                            \
         }                                                                      \
-        written += span;                                                       \
+        next += span;                                                          \
         at = end;                                                              \
+        if (MEASURE_WIDTH)                                                     \
+          wide |= __nts_CASE_WIDE;                                             \
         continue;                                                              \
       }                                                                        \
-      at += nts_case_write_cold(s, at, &(TABLE), LOWER, out, &written);        \
+      const NtsCaseMapping mapped = nts_case_cold(s, at, &(TABLE), LOWER);     \
+      for (int each = 0; each < mapped.count; each++) {                        \
+        const uint32_t cp = mapped.values[each];                               \
+        if (MEASURE_WIDTH)                                                     \
+          wide |= cp;                                                          \
+        if (sizeof(OUTPUT) == 2u && cp > 0xffffu) {                            \
+          *next++ = (OUTPUT)(0xd800u + ((cp - 0x10000u) >> 10));               \
+          *next++ = (OUTPUT)(0xdc00u + ((cp - 0x10000u) & 0x3ffu));            \
+        } else {                                                               \
+          *next++ = (OUTPUT)cp;                                                \
+        }                                                                      \
+      }                                                                        \
+      at += mapped.width;                                                      \
     }                                                                          \
+    return (NtsCaseCount){(uint64_t)(next - output), wide};                    \
   }
 
-/* Finish only the suffix that has not been written. Prefix and context are
- * always read from distinct original-source and speculative-output objects. */
-#define NTS_CASE_FINISH(NAME, TABLE, LOWER, SOURCE, TWO_BYTE, COUNT, WRITE8,   \
-                        WRITE16)                                               \
-  static NtsString *NAME(const NtsString *s, NtsString *prefix, uint32_t at,   \
-                         uint32_t facts) {                                     \
-    NtsCaseCount tail = COUNT(s, at);                                          \
-    tail.units += at;                                                          \
-    tail.changed |= (facts & 0xffffu) != 0;                                    \
-    tail.wide |= facts & __nts_CASE_WIDE;                                      \
-    if (!tail.changed) {                                                       \
-      nts_release(prefix);                                                     \
-      return nts_case_unchanged(s);                                            \
-    }                                                                          \
-    if (tail.units > (uint64_t)NTS_MAX_LENGTH) {                               \
-      fprintf(stderr, NTS_REFUSED "a case-converted string is too long\n");    \
-      abort();                                                                 \
-    }                                                                          \
-    NtsString *out = nts_str_resize_owned(prefix, at, (uint32_t)tail.units,    \
-                                          tail.wide > 255u);                   \
-    if (tail.wide > 255u) {                                                    \
-      WRITE16(s, out, at, at);                                                 \
+#define NTS_CASE_FINISH(NAME, SOURCE, COUNT, WRITE8, WRITE16, STAGE)           \
+  static NtsString *NAME(const NtsString *s, uint32_t at,                      \
+                         uint32_t wide_prefix) {                               \
+    uint16_t staged[NTS_CASE_STAGE_OUTPUT];                                    \
+    const int short_suffix = s->length - at <= NTS_CASE_STAGE_INPUT;           \
+    const NtsCaseCount tail =                                                  \
+        short_suffix ? STAGE(s, at, staged) : COUNT(s, at);                    \
+    const int wide = (wide_prefix | tail.wide) > 255u;                         \
+    NtsString *out = nts_case_allocate(at + tail.units, wide);                 \
+    const SOURCE *source = NTS_ELEMENTS(s, SOURCE);                            \
+    if (wide) {                                                                \
+      uint16_t *into = NTS_ELEMENTS(out, uint16_t);                            \
+      if (sizeof(SOURCE) == sizeof(*into)) {                                   \
+        if (at != 0)                                                           \
+          memcpy(into, source, (size_t)at * sizeof(*into));                    \
+      } else {                                                                 \
+        for (uint32_t i = 0; i < at; i++)                                      \
+          into[i] = source[i];                                                 \
+      }                                                                        \
+      if (short_suffix)                                                        \
+        memcpy(into + at, staged, (size_t)tail.units * sizeof(*staged));       \
+      else                                                                     \
+        WRITE16(s, at, into + at);                                             \
     } else {                                                                   \
-      WRITE8(s, out, at, at);                                                  \
+      uint8_t *into = NTS_ELEMENTS(out, uint8_t);                              \
+      if (sizeof(SOURCE) == sizeof(*into)) {                                   \
+        if (at != 0)                                                           \
+          memcpy(into, source, at);                                            \
+      } else {                                                                 \
+        for (uint32_t i = 0; i < at; i++)                                      \
+          into[i] = (uint8_t)source[i];                                        \
+      }                                                                        \
+      if (short_suffix) {                                                      \
+        for (uint32_t i = 0; i < tail.units; i++)                              \
+          into[at + i] = (uint8_t)staged[i];                                   \
+      } else {                                                                 \
+        WRITE8(s, at, into + at);                                              \
+      }                                                                        \
     }                                                                          \
     return out;                                                                \
   }
 
+/* When only the first changed unit maps and the rest is an identity span,
+ * the original length and the first wide unit of the span prove the allocation.
+ */
+static inline NtsString *nts_case_identity_tail(const NtsString *s,
+                                                const uint16_t *source,
+                                                uint32_t at, uint32_t mapped,
+                                                const __nts_case_tables *tables,
+                                                int lower) {
+  const uint32_t length = s->length;
+  if (at + 1u == length)
+    return NULL;
+  const uint32_t cp = source[at + 1u];
+  const uint32_t entry =
+      tables->blocks[tables->block_bases[cp >> 8] | (cp & 255u)];
+  if (!(entry & __nts_CASE_IDENTITY) || !(entry & __nts_CASE_WIDE))
+    return NULL;
+  const __nts_case_identity span = tables->identity[cp >> 8];
+  if (nts_case_identity_span(source, at + 1u, length, span.lo, span.hi,
+                             lower) != length)
+    return NULL;
+  NtsString *out = nts_case_allocate(length, 1);
+  uint16_t *into = NTS_ELEMENTS(out, uint16_t);
+  memcpy(into, source, (size_t)length * sizeof(*into));
+  into[at] = (uint16_t)mapped;
+  return out;
+}
+
 #define NTS_CASE_ROUTE(NAME, TABLE, LOWER, SOURCE, TWO_BYTE, FINISH)           \
   __attribute__((noinline)) static NtsString *NAME(const NtsString *s) {       \
     const SOURCE *restrict source = NTS_ELEMENTS(s, SOURCE);                   \
-    const uint8_t *restrict index = (TABLE).index;                             \
+    const uint32_t *restrict block_bases = (TABLE).block_bases;                \
     const uint32_t *restrict blocks = (TABLE).blocks;                          \
     const uint32_t length = s->length;                                         \
-    uint32_t at = 0, facts = 0;                                                \
+    uint32_t wide = 0;                                                         \
+    uint32_t at = (TWO_BYTE)                                                   \
+                      ? nts_case_unchanged_blocks(                             \
+                            &(TABLE), (const uint16_t *)source, length, &wide) \
+                      : 0;                                                     \
     while (at < length) {                                                      \
-      uint32_t cp = source[at];                                                \
-      uint32_t entry = blocks[((uint32_t)index[cp >> 8] << 8) | (cp & 255u)];  \
+      const uint32_t cp = source[at];                                          \
+      const uint32_t entry = blocks[block_bases[cp >> 8] | (cp & 255u)];       \
       if ((entry & __nts_CASE_WRITE_STOP) == 0) {                              \
-        if ((entry & 0xffffu) != 0)                                            \
+        if ((entry & 0xffffu) != 0) {                                          \
+          if (TWO_BYTE) {                                                      \
+            NtsString *out =                                                   \
+                nts_case_identity_tail(s, (const uint16_t *)source, at,        \
+                                       cp ^ (uint16_t)entry, &(TABLE), LOWER); \
+            if (out != NULL)                                                   \
+              return out;                                                      \
+          }                                                                    \
           break;                                                               \
-        facts |= entry;                                                        \
+        }                                                                      \
+        wide |= entry;                                                         \
         at++;                                                                  \
         continue;                                                              \
       }                                                                        \
@@ -606,89 +760,34 @@ static uint32_t nts_case_identity_span(const uint16_t *source, uint32_t at,
         const __nts_case_identity run = (TABLE).identity[cp >> 8];             \
         at = nts_case_identity_span((const uint16_t *)source, at, length,      \
                                     run.lo, run.hi, LOWER);                    \
-        facts |= __nts_CASE_WIDE;                                              \
+        wide |= __nts_CASE_WIDE;                                               \
         continue;                                                              \
       }                                                                        \
       const NtsCaseMapping mapped = nts_case_cold(s, at, &(TABLE), LOWER);     \
       if (mapped.count != 1 || mapped.values[0] != mapped.point)               \
         break;                                                                 \
-      if (mapped.point > 255u)                                                 \
-        facts |= __nts_CASE_WIDE;                                              \
+      wide |= mapped.point;                                                    \
       at += mapped.width;                                                      \
     }                                                                          \
     if (at == length)                                                          \
       return nts_case_unchanged(s);                                            \
-    /* Requested with a spare, so that a result growing into it keeps its      \
-     * block; its length is that capacity until it is published. */            \
-    const uint32_t spare = NTS_STRING_SPARE_UNITS(TWO_BYTE);                   \
-    NtsString *out = nts_str_raw(                                              \
-        length <= (uint32_t)NTS_MAX_LENGTH - spare ? length + spare : length,  \
-        TWO_BYTE);                                                             \
-    SOURCE *output = NTS_ELEMENTS(out, SOURCE);                                \
-    if (at != 0)                                                               \
-      memcpy(output, source, (size_t)at * sizeof(SOURCE));                     \
-    while (at < length) {                                                      \
-      uint32_t cp = source[at];                                                \
-      uint32_t entry = blocks[((uint32_t)index[cp >> 8] << 8) | (cp & 255u)];  \
-      if (entry & __nts_CASE_WRITE_STOP) {                                     \
-        if ((TWO_BYTE) && (entry & __nts_CASE_IDENTITY)) {                     \
-          const __nts_case_identity run = (TABLE).identity[cp >> 8];           \
-          uint32_t end = nts_case_identity_span(                               \
-              (const uint16_t *)source, at, length, run.lo, run.hi, LOWER);    \
-          memcpy(output + at, source + at,                                     \
-                 (size_t)(end - at) * sizeof(SOURCE));                         \
-          facts |= __nts_CASE_WIDE;                                            \
-          at = end;                                                            \
-          continue;                                                            \
-        }                                                                      \
-        const NtsCaseMapping mapped = nts_case_cold(s, at, &(TABLE), LOWER);   \
-        if (mapped.count != 1 ||                                               \
-            (mapped.values[0] > 0xffffu ? 2u : 1u) != mapped.width ||          \
-            (!(TWO_BYTE) && mapped.values[0] > 255u))                          \
-          return FINISH(s, out, at, facts);                                    \
-        facts |= (uint32_t)(mapped.values[0] != mapped.point);                 \
-        if (mapped.values[0] > 255u)                                           \
-          facts |= __nts_CASE_WIDE;                                            \
-        if (mapped.width == 2u) {                                              \
-          uint32_t written = at;                                               \
-          nts_case_write_cold(s, at, &(TABLE), LOWER, out, &written);          \
-        } else                                                                 \
-          output[at] = (SOURCE)mapped.values[0];                               \
-        at += mapped.width;                                                    \
-        continue;                                                              \
-      }                                                                        \
-      if (!(TWO_BYTE) && (entry & __nts_CASE_WIDE))                            \
-        return FINISH(s, out, at, facts);                                      \
-      output[at] = (SOURCE)(cp ^ entry);                                       \
-      facts |= entry;                                                          \
-      at++;                                                                    \
-    }                                                                          \
-    if ((facts & 0xffffu) == 0) {                                              \
-      nts_release(out);                                                        \
-      return nts_case_unchanged(s);                                            \
-    }                                                                          \
-    if ((TWO_BYTE) && !(facts & __nts_CASE_WIDE))                              \
-      return FINISH(s, out, length, facts);                                    \
-    out->length = length;                                                      \
-    return out;                                                                \
+    return FINISH(s, at, wide);                                                \
   }
 
 #define NTS_CASE_SHAPES(NAME, TABLE, LOWER)                                    \
-  NTS_CASE_COUNT_FROM(NAME##_tail_count8, TABLE, LOWER, uint8_t, 0)            \
-  NTS_CASE_COUNT_FROM(NAME##_tail_count16, TABLE, LOWER, uint16_t, 1)          \
-  NTS_CASE_WRITE_FROM(NAME##_tail_write8_8, TABLE, LOWER, uint8_t, 0, uint8_t) \
-  NTS_CASE_WRITE_FROM(NAME##_tail_write8_16, TABLE, LOWER, uint8_t, 0,         \
-                      uint16_t)                                                \
-  NTS_CASE_WRITE_FROM(NAME##_tail_write16_8, TABLE, LOWER, uint16_t, 1,        \
-                      uint8_t)                                                 \
-  NTS_CASE_WRITE_FROM(NAME##_tail_write16_16, TABLE, LOWER, uint16_t, 1,       \
-                      uint16_t)                                                \
-  NTS_CASE_FINISH(NAME##_finish8, TABLE, LOWER, uint8_t, 0,                    \
-                  NAME##_tail_count8, NAME##_tail_write8_8,                    \
-                  NAME##_tail_write8_16)                                       \
-  NTS_CASE_FINISH(NAME##_finish16, TABLE, LOWER, uint16_t, 1,                  \
-                  NAME##_tail_count16, NAME##_tail_write16_8,                  \
-                  NAME##_tail_write16_16)                                      \
+  NTS_CASE_COUNT_FROM(NAME##_count8, TABLE, LOWER, uint8_t, 0)                 \
+  NTS_CASE_COUNT_FROM(NAME##_count16, TABLE, LOWER, uint16_t, 1)               \
+  NTS_CASE_WRITE_FROM(NAME##_write8_8, TABLE, LOWER, uint8_t, 0, uint8_t, 0)   \
+  NTS_CASE_WRITE_FROM(NAME##_write8_16, TABLE, LOWER, uint8_t, 0, uint16_t, 0) \
+  NTS_CASE_WRITE_FROM(NAME##_write16_8, TABLE, LOWER, uint16_t, 1, uint8_t, 0) \
+  NTS_CASE_WRITE_FROM(NAME##_write16_16, TABLE, LOWER, uint16_t, 1, uint16_t,  \
+                      0)                                                       \
+  NTS_CASE_WRITE_FROM(NAME##_stage8, TABLE, LOWER, uint8_t, 0, uint16_t, 1)    \
+  NTS_CASE_WRITE_FROM(NAME##_stage16, TABLE, LOWER, uint16_t, 1, uint16_t, 1)  \
+  NTS_CASE_FINISH(NAME##_finish8, uint8_t, NAME##_count8, NAME##_write8_8,     \
+                  NAME##_write8_16, NAME##_stage8)                             \
+  NTS_CASE_FINISH(NAME##_finish16, uint16_t, NAME##_count16, NAME##_write16_8, \
+                  NAME##_write16_16, NAME##_stage16)                           \
   NTS_CASE_ROUTE(NAME##8, TABLE, LOWER, uint8_t, 0, NAME##_finish8)            \
   NTS_CASE_ROUTE(NAME##16, TABLE, LOWER, uint16_t, 1, NAME##_finish16)
 

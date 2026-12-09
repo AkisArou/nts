@@ -498,8 +498,8 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
 /// `_missing`, `_number`, `_string`) are rendered, by `ops::json_external`
 /// over `nts.rt.NtsJson`, so they do not count here.
 // This population is runtime::declared_names(): scalar-normalization records.
-// nts_str_resize_owned and nts_view_lend_bytes have no such parameter record;
-// their shared helper-catalog enrollment does not add to this measured count.
+// nts_view_lend_bytes has no such parameter record and does not add to this
+// measured count.
 // 152 for NATIVE_COLUMN_HELPERS, below: only native preparation produces them.
 const REFUSED_FLOOR: usize = 152;
 

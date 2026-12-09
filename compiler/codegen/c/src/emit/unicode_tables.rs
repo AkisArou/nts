@@ -29,7 +29,7 @@ const FULL_EXCEPTION: u32 = 1 << 27;
 
 #[derive(Debug)]
 struct PackedTables {
-    index: [u8; 256],
+    block_bases: [u32; 256],
     blocks: Vec<[u32; 256]>,
 }
 
@@ -103,7 +103,7 @@ fn generate(needs: UnicodeNeeds) -> String {
     );
     let _ = writeln!(out, "typedef struct __nts_case_tables {{");
     let _ = writeln!(out, "  const uint8_t *latin1;");
-    let _ = writeln!(out, "  const uint8_t *index;");
+    let _ = writeln!(out, "  const uint32_t *block_bases;");
     let _ = writeln!(out, "  const uint32_t *blocks;");
     let _ = writeln!(out, "  const __nts_case_identity *identity;");
     let _ = writeln!(out, "  const __nts_case_range *ranges;");
@@ -254,7 +254,7 @@ fn packed_entry(
 
 fn packed_tables(tables: &nts_unicode::CaseTables, lower: bool) -> PackedTables {
     let mut data = PackedTables {
-        index: [0; 256],
+        block_bases: [0; 256],
         blocks: Vec::new(),
     };
     let mut indices = FxHashMap::default();
@@ -266,12 +266,12 @@ fn packed_tables(tables: &nts_unicode::CaseTables, lower: bool) -> PackedTables 
             let cp = u32::try_from(page * 256 + low).expect("BMP code point");
             *entry = packed_entry(tables, cp, canonical[low], identity, lower);
         }
-        let index = *indices.entry(block).or_insert_with(|| {
-            let index = u8::try_from(data.blocks.len()).expect("at most 256 BMP pages");
+        let base = *indices.entry(block).or_insert_with(|| {
+            let base = u32::try_from(data.blocks.len() * 256).expect("at most 256 BMP pages");
             data.blocks.push(block);
-            index
+            base
         });
-        data.index[page] = index;
+        data.block_bases[page] = base;
     }
     data
 }
@@ -279,12 +279,12 @@ fn packed_tables(tables: &nts_unicode::CaseTables, lower: bool) -> PackedTables 
 fn emit_packed(out: &mut String, name: &str, data: &PackedTables) {
     let _ = writeln!(
         out,
-        "static const uint8_t __nts_case_{name}_index[256] = {{"
+        "static const uint32_t __nts_case_{name}_block_bases[256] = {{"
     );
-    for chunk in data.index.chunks(16) {
+    for chunk in data.block_bases.chunks(16) {
         let _ = write!(out, "  ");
         for value in chunk {
-            let _ = write!(out, "{value}, ");
+            let _ = write!(out, "{value}u, ");
         }
         let _ = writeln!(out);
     }
@@ -380,7 +380,7 @@ fn descriptor(out: &mut String, name: &str, tables: &nts_unicode::CaseTables) {
         "static const __nts_case_tables __nts_case_{name}_tables = {{"
     );
     let _ = writeln!(out, "  .latin1 = __nts_case_{name}_latin1,");
-    let _ = writeln!(out, "  .index = __nts_case_{name}_index,");
+    let _ = writeln!(out, "  .block_bases = __nts_case_{name}_block_bases,");
     let _ = writeln!(out, "  .blocks = __nts_case_{name}_blocks,");
     let _ = writeln!(out, "  .identity = __nts_case_{name}_identity,");
     let _ = writeln!(out, "  .ranges = __nts_case_{name}_ranges,");
@@ -497,11 +497,16 @@ mod tests {
             let tables = nts_unicode::case_tables(direction);
             let lower = matches!(direction, nts_unicode::Direction::Lower);
             let packed = super::packed_tables(&tables, lower);
+            for base in packed.block_bases {
+                assert_eq!(base & 255, 0);
+                assert!(((base as usize) | 255) < packed.blocks.len() * 256);
+            }
             for cp in 0..=u16::MAX {
                 let page = usize::from(cp >> 8);
                 let canonical = &tables.blocks[usize::from(tables.index[page])];
                 let delta = canonical[usize::from(cp & 255)];
-                let entry = packed.blocks[usize::from(packed.index[page])][usize::from(cp & 255)];
+                let base = packed.block_bases[page] as usize;
+                let entry = packed.blocks[base / 256][usize::from(cp & 255)];
                 let surrogate = (0xd800..=0xdfff).contains(&cp);
                 let identity = !surrogate && canonical.iter().all(|&v| v == 0);
                 let full = delta == nts_unicode::EXCEPTION_SENTINEL;
