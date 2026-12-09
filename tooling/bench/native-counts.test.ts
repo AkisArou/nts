@@ -13,7 +13,8 @@ import { spawnTest } from "../gate/test-wait.ts";
 import { scratchRepo } from "../landing/scratch-repo.ts";
 import { COUNT_DRIVER_ENTRY, countProbeLauncher } from "./count-probe-launcher.ts";
 import { COUNT_BACKENDS, verdictOf, writeSnapshots, type CountSnapshot } from "../records/native-counts.ts";
-import { COUNT_DRIVER_REPLAY_COMPATIBILITY, checkProbeBase, chosenBase, comparisonLines, compatibleCountDriverTree, countDriverIdentity, countReplayRequests, countRow, readBands, readBase, requireProbeDriver, rowObservations } from "./native-counts.ts";
+import { checkProbeBase, chosenBase, comparisonLines, countReplayRequests, countRow, readBands, readBase, requireProbeDriver, rowObservations } from "./native-counts.ts";
+import { COUNT_DRIVER_REPLAY_COMPATIBILITY, compatibleCountDriverTree, countDriverIdentity } from "./count-driver-identity.ts";
 
 const DIGEST = "d".repeat(64);
 const header = (digest = DIGEST) => JSON.stringify({ version: 1, status: "header", source_digest: digest });

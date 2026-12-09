@@ -440,7 +440,7 @@ export const ASKS = {
   "typescript-c": ["answers", "does every recorded TypeScript conformance case still do what it did, on C"],
   "typescript-llvm": ["answers", "does every recorded TypeScript conformance case still do what it did, on LLVM"],
   "typescript-jvm": ["answers", "does every recorded TypeScript conformance case still do what it did, on the JVM"],
-  "benchmark-identities": ["valid", "do recorded benchmark compile rows name the current sources and compile driver"],
+  "benchmark-identities": ["valid", "do recorded benchmark compile rows name the current sources and compile driver, and does a count driver change leave no count acceptance at accepted main's driver"],
   // A corpus of its own, and the only step that compiles it: `any` as Erased
   // (093733f2d) left awfy-towers emitting C that clang rejects, and nothing a
   // lowering change owed pointed at it until another lane found it red.

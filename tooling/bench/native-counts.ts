@@ -20,7 +20,6 @@
 // Exit 77 (skipped): no explicit flag and no protocol declaration from the controller.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -41,64 +40,20 @@ import { runCells } from "./run-cells.ts";
 import { COUNT_REPLAY_REQUEST, fixedRepetitions } from "./count-driver.ts";
 import { KNOWN_UNSTEADY } from "./known-unsteady.ts";
 import { sourceDigest } from "./source-identity.ts";
+import { countDriverIdentity, hostTools } from "./count-driver-identity.ts";
 import { COUNT_DRIVER_ENTRY, countProbeLauncher, requireCountCheckout } from "./count-probe-launcher.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const COUNT_DRIVER = fileURLToPath(new URL("./count-driver.ts", import.meta.url));
 export const COUNT_BANDS = fileInput(new URL("../../results/benchmarks/count-bands.json", import.meta.url));
-/**
- * What a count is measured with, apart from the compiler and runtime it
- * measures: the harness and its drivers, the comparator harness headers its
- * drivers include, and the host's clang and perf. A change to any of them
- * invalidates every row, which is then recorded fresh, never compared.
- */
-export const COUNT_DRIVER_PATHS = ["tooling/bench/src", "tooling/bench/Cargo.toml", COUNT_DRIVER_ENTRY, "tooling/bench/host-columns.ts", "benchmarks/common"] as const;
-// #1313 adds replay of the exact warmup and final brackets already recorded
-// by calibration. This equivalence applies only to these two exact blobs.
-export const COUNT_DRIVER_REPLAY_COMPATIBILITY: Readonly<{ previous: string; replay: string }> = {
-  previous: "281c2aa18f7fb56121f956324ca4529c6849d7d5",
-  replay: "0cf1a0487ce48b7899f5a59b320be71601321bf2",
-};
-// Adding the explicit driver path changes how the same instrument is reached.
-// Only these exact adapter blobs preserve that part of the driver identity.
-const COUNT_ADAPTER_TRANSPORT = [
-  ["tooling/bench/src/cli.rs", "706a2349e905ae27de40c9080e0de8bceae224bb", "8a5f493b4049cb7f2b1ca8977db21a1d4ac53c2f"],
-  ["tooling/bench/src/main.rs", "002ca8071b594445098ab78dabd23ebd3395d4cb", "6558d278b8f71d58bab1f6b6ea9c094237937f51"],
-] as const;
 /** The variable the full check names a run's base in: a snapshot directory, or `seed`. */
 export const COUNT_BASE = "NTS_COUNT_BASE";
 /** One row's whole count run, past which it is a runaway the instrument reports. */
 export const ROW_WALL_S = 40 * 60;
-const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 const hold = (reason: string): never => { throw new ToolingInstrumentError("tooling-setup", `native counts held: ${reason}`); };
-
-/** The count driver's identity at `commit`: its committed inputs, and the host tools it counts with. */
-export function countDriverIdentity(root: string, commit: string, tools: { clang: string; perf: string }, controllerBlob?: string): string {
-  const tree = execFileSync("git", gitArguments(["ls-tree", "-r", "--full-tree", commit, "--", ...COUNT_DRIVER_PATHS]), { cwd: root, encoding: "utf8", maxBuffer: 1 << 26 });
-  const entries = tree.split("\n");
-  const driver = entries.findIndex(entry => entry.endsWith("\t" + COUNT_DRIVER_ENTRY));
-  assert.ok(driver >= 0, `no count driver at ${commit}`);
-  if (controllerBlob !== undefined) entries[driver] = countDriverEntry(controllerBlob);
-  return hash(JSON.stringify({ version: 1, tree: compatibleCountDriverTree(entries.join("\n")), tools }));
-}
-
-const countDriverEntry = (blob: string) => `100644 blob ${blob}\t${COUNT_DRIVER_ENTRY}`;
-
-export function compatibleCountDriverTree(tree: string): string {
-  const { previous, replay } = COUNT_DRIVER_REPLAY_COMPATIBILITY;
-  const replacements = new Map([[countDriverEntry(replay), countDriverEntry(previous)],
-    ...COUNT_ADAPTER_TRANSPORT.map(([path, old, updated]) => [`100644 blob ${updated}\t${path}`, `100644 blob ${old}\t${path}`] as const)]);
-  return tree.split("\n").map(line => replacements.get(line) ?? line).join("\n");
-}
 
 const git = (root: string, ...args: string[]) =>
   execFileSync("git", gitArguments(args), { cwd: root, encoding: "utf8" }).trim();
-
-/** The host tools' identity: the first line each prints for its version. */
-export function hostTools(env: NodeJS.ProcessEnv = process.env): { clang: string; perf: string } {
-  const first = (command: string) => execFileSync(command, ["--version"], { env, encoding: "utf8" }).split("\n")[0]!.trim();
-  return { clang: first("clang"), perf: first("perf") };
-}
 
 /** A reason as a line: its first non-empty line, at most 300 characters; the row's log keeps the rest. */
 export const brief = (reason: string) => {

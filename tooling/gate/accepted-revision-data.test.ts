@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {beforeEach,test} from 'node:test';
 import {acceptedRevisionData,acceptedRevision,type AcceptedRevision} from './accepted-revision-data.ts';
 import {gateSteps,owed,TREE_CHECKS} from './owed.mjs';
@@ -26,6 +27,15 @@ function revisionFixture(blobs:Record<string,string>){
       const [sha,path]=operand!.split(':');
       const value=revisions.get(sha!)?.get(path!);
       return value===undefined?result('',128,'blob is missing'):result(value);
+    }
+    if(command==='ls-tree'){
+      const [flags,sha,separator,specs]=[args.slice(1,3),args[3]!,args[4],args.slice(5)];
+      assert.deepEqual(flags,['-r','--full-tree']);assert.equal(separator,'--');
+      const tree=revisions.get(sha);
+      assert.ok(tree,'ls-tree must use a captured commit');
+      const rows=[...tree].filter(([path])=>specs.some(spec=>path===spec||path.startsWith(spec+'/'))).sort(([a],[b])=>a<b?-1:a>b?1:0)
+        .map(([path,bytes])=>`100644 blob ${createHash('sha1').update(bytes).digest('hex')}\t${path}\n`);
+      return result(rows.join(''));
     }
     assert.equal(command,'grep','unexpected Git command');
     const [pattern,sha,separator,prefix]=args.slice(-4);
@@ -103,6 +113,20 @@ test('the repository root declares the whole tree of main, and a read never leav
     assert.deepEqual(rows.map(row=>row.path),['docs/records/a.md','tests/x/main.ts']);
     assert.equal(reader.within(tree,'tests/x/main.ts'),'// needle\n');
     assert.ok(typeof reader.within(tree,'../outside')!=='string');
+  });
+});
+
+test('accepted revision listing names main entries under its declared paths, never candidate edits or escapes',()=>{
+  const s=revisionFixture({'tooling/bench/src/main.rs':'fn main(){}\n','tooling/bench/Cargo.toml':'[package]\n','tooling/bench/other.ts':'x\n','docs/records/a.md':'a\n'});
+  const id=(bytes:string)=>createHash('sha1').update(bytes).digest('hex');
+  withReader(s.open(),(reader:AcceptedRevision)=>{
+    const listed=`100644 blob ${id('[package]\n')}\ttooling/bench/Cargo.toml\n100644 blob ${id('fn main(){}\n')}\ttooling/bench/src/main.rs\n`;
+    assert.equal(reader.listing(tree,['tooling/bench/src','tooling/bench/Cargo.toml']),listed);
+    s.commit({'tooling/bench/src/main.rs':'fn main(){ candidate }\n'});
+    assert.equal(reader.listing(tree,['tooling/bench/src','tooling/bench/Cargo.toml']),listed);
+    assert.equal(reader.listing(records,['a.md']),`100644 blob ${id('a\n')}\tdocs/records/a.md\n`);
+    for(const escape of [['../plan.md'],['a.md','../../tooling/bench/src'],['/etc'],['']])assert.ok(typeof reader.listing(records,escape)!=='string',escape.join(','));
+    assert.ok(typeof reader.listing(tree,[])!=='string','an empty list names nothing to list');
   });
 });
 

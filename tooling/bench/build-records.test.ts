@@ -481,7 +481,13 @@ test("identity-only CLI holds compile rows without compiler work and leaves new 
   const marker=join(root,'compiler-started'),bin=join(root,'bin');mkdirSync(bin);
   const trap=join(bin,'trap.cjs');writeFileSync(trap,`#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(marker)},'started');process.exit(97);\n`,{mode:0o755});
   for(const name of ['nts','clang','cc','clang++'])symlinkSync(trap,join(bin,name));
+  // The count acceptances' driver check reads accepted main and the candidate through Git.
+  const realGit=process.env.PATH!.split(':').map(dir=>join(dir,'git')).find(file=>existsSync(file));
+  assert.ok(realGit,'git is on the test PATH');symlinkSync(realGit,join(bin,'git'));
   const env=fixtureEnvironment(t,{NTS_BIN:undefined,PATH:bin,TMPDIR:scratch});
+  const git=(...args:string[])=>{const result=spawnSync('git',gitArguments(['-c','core.hooksPath=/dev/null','-c','commit.gpgsign=false','-c','user.name=Fixture','-c','user.email=fixture@example.invalid',...args]),{cwd:root,env:fixtureEnvironment(t),encoding:'utf8'});
+    assert.equal(result.status,0,result.stdout+result.stderr);return result.stdout.trim();};
+  git('init','--quiet','--initial-branch=main');git('add','tooling','benchmarks');git('commit','--quiet','-m','accepted main');
   const run=()=>spawnSync(process.execPath,['tooling/bench/build-records.ts','--check-identities','--output',records],{cwd:root,env,encoding:'utf8'});
   const green=(pending:number)=>{const result=run();assert.equal(result.status,0,result.stdout+result.stderr);assert.match(result.stdout,new RegExp(`6 current compile identities, ${pending} pending; compiled nothing`));assert.equal(existsSync(marker),false);};
   const red=(reason:RegExp)=>{const result=run();assert.equal(result.status,1,result.stdout+result.stderr);assert.match(result.stderr,reason);assert.equal(existsSync(marker),false);};
@@ -515,6 +521,35 @@ test("identity-only CLI holds compile rows without compiler work and leaves new 
   const failure=JSON.parse(readFileSync(packet,'utf8'));assert.equal(failure.verdict,'INSTRUMENT');assert.equal(failure.kind,'tooling-setup');
   assert.equal(failure.step,'benchmark-identities');assert.equal(failure.attempt,'programming-error');
   assert.equal(existsSync(marker),false);writeFileSync(entry,original);
+
+  // A count driver change on the candidate with an acceptance left at accepted
+  // main's driver identity is red here, before landing; re-based or retired, green.
+  const tools={clang:'clang version fixture',perf:'perf version fixture'},hostBin=join(root,'host-bin');mkdirSync(hostBin);
+  for(const [name,version] of Object.entries(tools))writeFileSync(join(hostBin,name),`#!${process.execPath}\nif(process.argv[2]!=='--version'){require('node:fs').writeFileSync(${JSON.stringify(marker)},'started');process.exit(97);}\nconsole.log(${JSON.stringify(version)});\n`,{mode:0o755});
+  for(const name of ['nts','cc','clang++','git'])symlinkSync(join(bin,name),join(hostBin,name));
+  const hostEnv=fixtureEnvironment(t,{NTS_BIN:undefined,PATH:hostBin,TMPDIR:scratch});
+  const {countDriverIdentity}=await import('./count-driver-identity.ts');
+  const mainDriver=countDriverIdentity(root,git('rev-parse','HEAD'),tools);
+  git('checkout','--quiet','-b','candidate');
+  write('tooling/bench/src/main.rs',readFileSync(join(root,'tooling/bench/src/main.rs'),'utf8')+'// a count driver change\n');
+  git('add','tooling/bench/src/main.rs');git('commit','--quiet','-m','change the count driver');
+  const candidateDriver=countDriverIdentity(root,git('rev-parse','HEAD'),tools);assert.notEqual(mainDriver,candidateDriver);
+  const acceptancesFile=join(root,'tooling/records/native-count-acceptances.json'),policy=readFileSync(acceptancesFile);
+  const row=(driver:string,path:string)=>({path,backend:'c',perOp:100,source:'a'.repeat(64),driver,commit:'b'.repeat(40),
+    evidence:'~/.cache/nts-scratch/1/count.log',sha256:'c'.repeat(64),decision:'fixture decision',issue:1});
+  const acceptances=(...rows:object[])=>writeFileSync(acceptancesFile,JSON.stringify({version:1,acceptances:rows},null,2)+'\n');
+  const check=()=>spawnSync(process.execPath,['tooling/bench/build-records.ts','--check-identities','--output',records],{cwd:root,env:hostEnv,encoding:'utf8'});
+  acceptances(row(mainDriver,'benchmarks/cases/control'),row('e'.repeat(64),'benchmarks/cases/subject'));
+  const stale=check();assert.equal(stale.status,1,stale.stdout+stale.stderr);
+  assert.match(stale.stderr,new RegExp(`count acceptance benchmarks/cases/control \\(c\\), approval #1 \\(fixture decision\\).* names the count driver ${mainDriver.slice(0,12)} this change replaces with ${candidateDriver.slice(0,12)}`));
+  assert.ok(!stale.stderr.includes('benchmarks/cases/subject (c)'),'an acceptance at another identity is the full check\'s to judge');
+  for(const rows of [[row(candidateDriver,'benchmarks/cases/control'),row('e'.repeat(64),'benchmarks/cases/subject')],[row('e'.repeat(64),'benchmarks/cases/subject')]]){
+    acceptances(...rows);const result=check();assert.equal(result.status,0,result.stdout+result.stderr);
+  }
+  writeFileSync(acceptancesFile,policy);
+  assert.equal(existsSync(marker),false,'the driver check runs only the host tools\' version queries');
+  git('checkout','--quiet','main');assert.equal(check().status,0,'accepted main against itself');
+  git('checkout','--quiet','candidate');git('branch','-D','main');const gone=check();assert.equal(gone.status,1);assert.match(gone.stderr,/count acceptances: accepted main is unavailable/);
 });
 
 

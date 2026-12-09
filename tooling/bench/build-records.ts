@@ -23,6 +23,7 @@ import { acceptedLine, pendingLine } from "../records/pending.ts";
 import { compileEnvironment, compileKey, observeCompile, projectFor } from "./compile-producer.ts";
 import { benchmarkCases, benchmarkIdentities } from "./case-inputs.ts";
 import { runCells } from "./run-cells.ts";
+import { checkCountAcceptanceDrivers } from "./count-driver-identity.ts";
 import { benchmarkInventory, benchmarkKey, compareBenchmarkOutcome, mergeBenchmarkRecord, parseBenchmarkOutcome, parseBenchmarkRecord, requireBenchmarkScopes,
   serializeBenchmarkRecord, type BenchmarkOutcome, type BenchmarkRecord, type BenchmarkRow } from "./outcomes.ts";
 
@@ -90,8 +91,17 @@ function compileInventories(backends:readonly Backend[],output:string,paths:read
 }
 
 /** Read identities only: no compiler binary, canonical compile environment,
- * admission, emit/link command or outcome observation participates. */
+ * admission, emit/link command or outcome observation participates. The
+ * native count acceptances answer the same question of the count driver
+ * (count-driver-identity.ts), which no row is counted to answer. */
 async function checkCompileIdentities(backends:readonly Backend[],output:string):Promise<number>{
+  const stale=checkCountAcceptanceDrivers(ROOT);
+  for(const problem of stale)console.error(`benchmark identities: ${problem}`);
+  const compile=await checkCompileRowIdentities(backends,output);
+  return stale.length?1:compile;
+}
+
+async function checkCompileRowIdentities(backends:readonly Backend[],output:string):Promise<number>{
   const base=process.env.TMPDIR??join(homedir(),".cache/nts/benchmark-records");mkdirSync(base,{recursive:true});
   const scratch=mkdtempSync(join(base,"identities-"));
   try{

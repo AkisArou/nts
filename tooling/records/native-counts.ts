@@ -102,6 +102,21 @@ function readAcceptanceRecord(file: string, read: () => string): CountAcceptance
   }
 }
 
+/**
+ * The acceptances a count driver change from `before` to `after` leaves
+ * behind. After the change every row is recorded fresh, so an acceptance
+ * still at `before` can never accept a rise: the change re-bases it to
+ * `after` with a fresh count, or retires it, in the same commit. One at
+ * another identity is the full check's to judge (absorbed and removable, or
+ * already dropped).
+ */
+export function staleDriverAcceptances(acceptances: readonly CountAcceptance[], before: string, after: string): string[] {
+  if (before === after) return [];
+  return acceptances.filter(entry => entry.driver === before).map(entry =>
+    `count acceptance ${entry.path} (${entry.backend}), ${acceptanceName(entry)}, names the count driver ${before.slice(0, 12)} this change replaces with ${after.slice(0, 12)}: ` +
+    `every count is recorded fresh after a driver change, so re-base it to ${after} with a fresh count of this commit, or retire it, in this change`);
+}
+
 const acceptanceDigest = (entry: CountAcceptance): string => createHash("sha256").update(JSON.stringify(entry)).digest("hex");
 const acceptanceName = (entry: CountAcceptance): string => `approval #${entry.issue} (${entry.decision}), ${entry.perOp} per op measured at ${entry.commit}`;
 const readAcceptanceEvidence = (path: string): Uint8Array => readFileSync(join(homedir(), path.slice(2)));

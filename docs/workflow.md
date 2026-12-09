@@ -296,8 +296,10 @@ if an earlier reader reached it as data or exact bytes.
 `acceptedRevisionData(new URL("path", import.meta.url))`, from
 `tooling/gate/accepted-revision-data.ts`, declares data read only
 from captured accepted-main blobs. Its opaque value can be consumed only by
-`acceptedRevision(repo).show` or `.grep`; that owner resolves `refs/heads/main`
-once, exposes its read-only revision and always passes that commit to Git.
+`acceptedRevision(repo)`'s reads: `.show`, `.grep`, `.files`, `.within`,
+`.matches`, and `.listing`, which lists the tree entries (modes, blob ids and
+paths) under the descriptor; that owner resolves `refs/heads/main` once,
+exposes its read-only revision and always passes that commit to Git.
 It returns content or a named unavailable observation.
 The source audit refuses every other use of the descriptor. These reads create
 no candidate-tree byte, membership, placement or staging obligation. Independent
@@ -949,7 +951,11 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   plus the column's band, and drops with a red row if either count exceeds
   that limit. A changed identity,
   missing evidence, or mismatched evidence drops an active approval by name
-  and is red. The verdict reports the drop before an incompatible driver can
+  and is red. After a count driver change every row is recorded fresh, so an
+  approval at the old driver can accept nothing: the change that moves the
+  driver re-bases each approval at accepted main's driver identity to the new
+  one with a fresh count, or retires it, in the same commit, and the landing's
+  `benchmark-identities` check refuses one left behind. The verdict reports the drop before an incompatible driver can
   hold the probe. A
   malformed approval file reds the count step by name and holds the search.
   A core that failed solely on approval evidence stays red and waits for
@@ -1222,6 +1228,14 @@ Missing new cells are pending; changed source or driver identities and missing
 recorded cases fail. Compiler source and binary identity are provenance, not
 row validity: a compiler-only edit keeps current rows current. Measured compile
 outcomes remain the responsibility of `benches` and the full-check recorder.
+The same check holds the native count acceptances to the count driver
+(`tooling/bench/count-driver-identity.ts`). It lists the driver's committed
+paths at the candidate and, through the accepted-revision owner, at accepted
+main. Equal listings pass without running a tool. Otherwise it computes both
+driver identities under this host's clang and perf, so only a committed driver
+change can fail it, and names every acceptance still at main's identity. An
+acceptance at any other identity is the full check's to judge. An unreadable
+accepted main fails by name.
 
 Benchmark run updates are independent by case. The recorder publishes each
 completed pending row and accepted update before reporting another case's
@@ -3935,6 +3949,11 @@ death; an absent timestamp remains explicit after forced termination.
   until the inputs validate. A verified snapshot absorbs the approval before
   its entry is removed
   ([log](records/notebooks/decisions-log.md#owner-approved-native-count-rises-12-03)).
+- **A count driver change retires its approvals.** The change that moves the
+  count driver re-bases or retires every approval at accepted main's driver
+  identity in the same commit; the landing refuses one left behind, comparing
+  both identities under one host's tools
+  ([log](records/notebooks/decisions-log.md#a-count-driver-change-retires-its-approvals-12-09)).
 - **Landing verdict reuse** (11-11): the core accepts complete landing
   verdicts for the exact checked commit and canonical environment, then
   executes its remaining obligations. The combined result keeps each

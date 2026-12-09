@@ -19,6 +19,8 @@ export type AcceptedRevision={readonly [ACCEPTED_REVISION]:true;readonly revisio
   files(descriptor:AcceptedRevisionData,pattern:string):RevisionFiles;
   /** One blob at a path relative to a declared directory; a path that leaves it is refused. */
   within(descriptor:AcceptedRevisionData,path:string):RevisionContent;
+  /** `git ls-tree -r --full-tree` of paths relative to a declared directory: modes, blob ids and paths, no bytes. */
+  listing(descriptor:AcceptedRevisionData,paths:readonly string[]):RevisionContent;
   matches(descriptor:AcceptedRevisionData,pattern:string):RevisionMatches};
 const paths=new WeakMap<AcceptedRevisionData,string>();
 const root=fileURLToPath(new URL('../..',import.meta.url));
@@ -79,14 +81,27 @@ export function acceptedRevision(repo:string,git=revisionGit(repo)):AcceptedRevi
     }
     return found.sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0);
   };
+  const inside=(path:string,inner:string)=>{
+    const parts=inner.split('/');
+    return !inner||inner.startsWith('/')||parts.some(part=>part===''||part==='.'||part==='..')?undefined:(path?path+'/':'')+inner;
+  };
   const within=(descriptor:AcceptedRevisionData,inner:string):RevisionContent=>{
     const path=paths.get(descriptor);
     if(path===undefined)throw Error('accepted revision read requires its owned descriptor');
-    const parts=inner.split('/');
-    if(!inner||inner.startsWith('/')||parts.some(part=>part===''||part==='.'||part==='..'))return {error:`${inner} is not a path inside ${path}`};
+    if(inside(path,inner)===undefined)return {error:`${inner} is not a path inside ${path}`};
     const shown=git(['show',mainSha+':'+(path?path+'/':'')+inner],1<<28);
     if(shown.error||shown.status!==0)return {error:shown.error?.message||shown.stderr.trim()||'git show exit '+shown.status};
     return shown.stdout;
+  };
+  const listing=(descriptor:AcceptedRevisionData,inner:readonly string[]):RevisionContent=>{
+    const path=paths.get(descriptor);
+    if(path===undefined)throw Error('accepted revision read requires its owned descriptor');
+    const specs=inner.map(one=>inside(path,one));
+    const outside=inner.find((_,at)=>specs[at]===undefined);
+    if(outside!==undefined||!inner.length)return {error:`${outside??'no path'} is not a path inside ${path||'the repository'}`};
+    const listed=git(['ls-tree','-r','--full-tree',mainSha,'--',...specs as string[]],1<<26);
+    if(listed.error||listed.status!==0)return {error:listed.error?.message||listed.stderr.trim()||'git ls-tree exit '+listed.status};
+    return listed.stdout;
   };
   const matches=(descriptor:AcceptedRevisionData,pattern:string):RevisionMatches=>{
     const path=paths.get(descriptor);
@@ -103,5 +118,5 @@ export function acceptedRevision(repo:string,git=revisionGit(repo)):AcceptedRevi
     return found;
   };
   return Object.freeze({revision:mainSha,show:(descriptor:AcceptedRevisionData)=>read(descriptor,'show'),
-    grep:(descriptor:AcceptedRevisionData,pattern:string)=>read(descriptor,'grep',pattern),files,within,matches}) as AcceptedRevision;
+    grep:(descriptor:AcceptedRevisionData,pattern:string)=>read(descriptor,'grep',pattern),files,within,listing,matches}) as AcceptedRevision;
 }

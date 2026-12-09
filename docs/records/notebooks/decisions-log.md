@@ -6081,3 +6081,20 @@ The `comparison.tsv` SHA-256 is
 The earlier instruction counts by revision are in
 `~/.cache/nts-scratch/1131/json-signoff/previous-counts.tsv`, SHA-256
 `c4e3b8ada43a4b7199c13ecd9c376577c411da54a6c89aa986018fcfae60fa31`.
+
+## A count driver change retires its approvals (12-09)
+
+For #1518, the coordinator approved holding native count approvals to the
+count driver before landing. #1420 (3aa670f26c) changed the count driver's
+committed inputs and left 33 approvals at the old driver identity. Every row
+was recorded fresh at the next core run, so no approval could accept a rise,
+and each was dropped red (evidence
+`~/.cache/nts-scratch/coordinator/evidence-driver-approvals/native-counts.log`,
+SHA-256 `af4d768ba71353b0fe81f92bd6b40ee59806d1604a3476069e1839256c72829e`).
+A change that moves the driver now re-bases or retires, in the same commit,
+every approval at accepted main's driver identity, and the landing's
+`benchmark-identities` tree check refuses one left behind. Both identities are
+computed under the same host tools, so a host clang or perf update never
+fails a landing. An approval at any other identity stays the full check's to
+judge. Accepted main's driver listing is read through the accepted-revision
+owner's tree listing.
