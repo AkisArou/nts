@@ -573,6 +573,14 @@ test("identity-only CLI holds compile rows without compiler work and leaves new 
   const forged=check();assert.equal(forged.status,1,forged.stdout+forged.stderr);
   assert.match(forged.stderr,new RegExp(`claims to be a full-check culprit revert of ${culprit.slice(0,12)}, but its tree is not accepted main [0-9a-f]{12} with that commit's diff reversed; it is judged as an ordinary change`));
   assert.match(forged.stderr,/count acceptance benchmarks\/cases\/control \(c\).* names the count driver/);
+  // A near miss outside the driver's paths: the reversed culprit with one
+  // extra hunk elsewhere is not the controller's revert either.
+  git('checkout','--quiet','--detach',owned);
+  write('notes.md','one extra hunk beside the reversed culprit\n');
+  git('add','notes.md');git('commit','--quiet','-m',subject,'-m',reverts,'-m',trailers);
+  const nearMiss=check();assert.equal(nearMiss.status,1,nearMiss.stdout+nearMiss.stderr);
+  assert.match(nearMiss.stderr,new RegExp(`claims to be a full-check culprit revert of ${culprit.slice(0,12)}, but its tree is not accepted main [0-9a-f]{12} with that commit's diff reversed; it is judged as an ordinary change`));
+  assert.match(nearMiss.stderr,/count acceptance benchmarks\/cases\/control \(c\).* names the count driver/);
   assert.equal(existsSync(marker),false,'the culprit route runs no tool beyond the version queries');
   git('checkout','--quiet','candidate');git('branch','-D','main');const gone=check();assert.equal(gone.status,1);assert.match(gone.stderr,/count acceptances: accepted main is unavailable/);
 });
