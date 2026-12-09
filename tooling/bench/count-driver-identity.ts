@@ -133,7 +133,7 @@ export interface CountAcceptanceDriverCheck { problems: string[]; stranded: stri
  * away from accepted main's while an acceptance still names main's? Both
  * identities use this host's tools, so only a committed driver change can
  * fail it; equal listings decide without running a tool. A verified
- * full-check culprit revert cannot re-base what it strands, so it passes and
+ * full-check culprit revert cannot retire what it strands, so it passes and
  * names each such row instead.
  */
 export function countAcceptanceDriverProblems({ candidate, accepted, acceptances, tools, revert }: {

@@ -28,7 +28,7 @@ const acceptance = (driver: string, path = "benchmarks/cases/fib"): CountAccepta
   evidence: "~/.cache/nts-scratch/1/count.log", sha256: "c".repeat(64), decision: "a decision", issue: 1,
 });
 
-test("a driver change fails each acceptance left at accepted main's identity, and passes once it is re-based or retired", () => {
+test("a driver change fails each acceptance left at accepted main's identity, and passes once it is retired", () => {
   const blob = (digit: string) => digit.repeat(40);
   const main = `100644 blob ${blob("1")}\ttooling/bench/count-driver.ts\n100644 blob ${blob("2")}\ttooling/bench/src/main.rs\n`;
   const changed = main.replace(blob("2"), blob("3"));
@@ -45,9 +45,9 @@ test("a driver change fails each acceptance left at accepted main's identity, an
 
   const stale = problems([acceptance(before), acceptance(older, "benchmarks/cases/absorbed")]);
   assert.equal(stale.length, 1);
-  assert.match(stale[0]!, /count acceptance benchmarks\/cases\/fib \(c\), approval #1 \(a decision\).* names the count driver [0-9a-f]{12} this change replaces with [0-9a-f]{12}: .*re-base it to [0-9a-f]{64} with a fresh count of this commit, or retire it/);
-  assert.ok(stale[0]!.includes(before.slice(0, 12)) && stale[0]!.includes(after));
-  assert.deepEqual(problems([acceptance(after), acceptance(older, "benchmarks/cases/absorbed")]), [], "re-based");
+  assert.match(stale[0]!, /count acceptance benchmarks\/cases\/fib \(c\), approval #1 \(a decision\).* names the count driver [0-9a-f]{12} this change replaces with [0-9a-f]{12}: .*no approval at either identity is consulted and the fresh row already holds its rise: retire it in this change/);
+  assert.ok(stale[0]!.includes(before.slice(0, 12)) && stale[0]!.includes(after.slice(0, 12)));
+  assert.deepEqual(problems([acceptance(after), acceptance(older, "benchmarks/cases/absorbed")]), [], "a later approval at the new identity is not left behind");
   assert.deepEqual(problems([acceptance(older, "benchmarks/cases/absorbed")]), [], "retired");
   assert.equal(ran, 3);
 
@@ -65,5 +65,5 @@ test("a full-check culprit revert passes and names each acceptance it strands at
     acceptances: [acceptance(before), acceptance(older, "benchmarks/cases/absorbed")], revert: { culprit, run: "/runs/core" } });
   assert.deepEqual(result.problems, []);
   assert.equal(result.stranded.length, 1);
-  assert.match(result.stranded[0]!, /count acceptance benchmarks\/cases\/fib \(c\), approval #1 \(a decision\).* stays at the count driver [0-9a-f]{12} this full-check revert of f{12} replaces with [0-9a-f]{12}: the full check's native counts judge it, and f{12}'s reopened task owns re-basing it/);
+  assert.match(result.stranded[0]!, /count acceptance benchmarks\/cases\/fib \(c\), approval #1 \(a decision\).* stays at the count driver [0-9a-f]{12} this full-check revert of f{12} replaces with [0-9a-f]{12}: the full check's native counts judge it, and f{12}'s reopened task owns retiring it/);
 });

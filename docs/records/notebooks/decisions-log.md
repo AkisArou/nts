@@ -6091,8 +6091,8 @@ was recorded fresh at the next core run, so no approval could accept a rise,
 and each was dropped red (evidence
 `~/.cache/nts-scratch/coordinator/evidence-driver-approvals/native-counts.log`,
 SHA-256 `af4d768ba71353b0fe81f92bd6b40ee59806d1604a3476069e1839256c72829e`).
-A change that moves the driver now re-bases or retires, in the same commit,
-every approval at accepted main's driver identity, and the landing's
+A change that moves the driver now retires, in the same commit, every
+approval at accepted main's driver identity, and the landing's
 `benchmark-identities` tree check refuses one left behind. Both identities are
 computed under the same host tools, so a host clang or perf update never
 fails a landing. An approval at any other identity stays the full check's to
@@ -6101,11 +6101,11 @@ owner's tree listing.
 
 Review found that this alone would refuse the full check's own revert of a
 driver change once a later approval names that change's identity, as #1402's
-did for #1420: an automatic revert cannot re-base it. The coordinator decided
+did for #1420: an automatic revert cannot retire it. The coordinator decided
 that a commit is a full-check culprit revert only when it carries the
 controller's `Full-check-run` and `Full-check-step` trailers and its tree is
 accepted main's with the named culprit's diff reversed, verified from the
 trees. Such a revert passes and names each approval it strands at the
 reverted identity; native counts in the full check judge those rows, and the
-reopened culprit's task owns re-basing them. The same diff without the
+reopened culprit's task owns retiring them. The same diff without the
 trailers, or a claim whose tree does not verify, is an ordinary change.

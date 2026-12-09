@@ -952,9 +952,10 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   that limit. A changed identity,
   missing evidence, or mismatched evidence drops an active approval by name
   and is red. After a count driver change every row is recorded fresh, so an
-  approval at the old driver can accept nothing: the change that moves the
-  driver re-bases each approval at accepted main's driver identity to the new
-  one with a fresh count, or retires it, in the same commit, and the landing's
+  approval at the old driver can accept nothing, and one moved to the new
+  driver would never be consulted: the change that moves the driver retires
+  each approval at accepted main's driver identity in the same commit, since
+  the fresh rows already hold its rise, and the landing's
   `benchmark-identities` check refuses one left behind. The verdict reports the drop before an incompatible driver can
   hold the probe. A
   malformed approval file reds the count step by name and holds the search.
@@ -1115,7 +1116,7 @@ What follows from a run:
   issue. The controller saves the culprit decision and exact revert before
   submitting or withdrawing it. Recovery uses that same queue action.
   The revert passes the landing check like any change, with one route of its
-  own. A count driver change must re-base or retire each native count
+  own. A count driver change must retire each native count
   approval at accepted main's driver identity, and an automatic revert cannot.
   A commit counts as a full-check culprit revert only when it carries the
   controller's `Full-check-run` and `Full-check-step` trailers and its tree is
@@ -1124,7 +1125,7 @@ What follows from a run:
   names each approval it strands at the reverted identity, with its decision
   and issue. The full check's native counts judge those rows as they judge
   any approval at another identity, and the reopened culprit's task owns
-  re-basing them. The same diff without the trailers, or a claim whose tree
+  retiring them. The same diff without the trailers, or a claim whose tree
   does not verify, is an ordinary change.
   Each public notification is claimed in state before sending. A controller
   interrupted during the notification leaves a task to check whether the
@@ -3963,7 +3964,7 @@ death; an absent timestamp remains explicit after forced termination.
   its entry is removed
   ([log](records/notebooks/decisions-log.md#owner-approved-native-count-rises-12-03)).
 - **A count driver change retires its approvals.** The change that moves the
-  count driver re-bases or retires every approval at accepted main's driver
+  count driver retires every approval at accepted main's driver
   identity in the same commit; the landing refuses one left behind, comparing
   both identities under one host's tools. A full-check culprit revert, verified
   by its trailers and its tree, passes and names the approvals it strands for

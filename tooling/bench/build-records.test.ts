@@ -523,7 +523,7 @@ test("identity-only CLI holds compile rows without compiler work and leaves new 
   assert.equal(existsSync(marker),false);writeFileSync(entry,original);
 
   // A count driver change on the candidate with an acceptance left at accepted
-  // main's driver identity is red here, before landing; re-based or retired, green.
+  // main's driver identity is red here, before landing; retired, green; a later approval at the new identity stays.
   const tools={clang:'clang version fixture',perf:'perf version fixture'},hostBin=join(root,'host-bin');mkdirSync(hostBin);
   for(const [name,version] of Object.entries(tools))writeFileSync(join(hostBin,name),`#!${process.execPath}\nif(process.argv[2]!=='--version'){require('node:fs').writeFileSync(${JSON.stringify(marker)},'started');process.exit(97);}\nconsole.log(${JSON.stringify(version)});\n`,{mode:0o755});
   for(const name of ['nts','cc','clang++','git'])symlinkSync(join(bin,name),join(hostBin,name));
