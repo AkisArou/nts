@@ -1885,8 +1885,8 @@ nts_each_erased_slot(NtsHeader *object,
 static inline __attribute__((always_inline)) void
 nts_release_handle_slot(NtsValue *slot, void (*unused)(NtsHeader *)) {
   (void)unused;
-  NtsValue held = *slot;
-  if (NTS_TAG_IS_HANDLE(held.tag) && held.as.native) {
+  NtsValue held = nts_value_load(slot);
+  if (NTS_TAG_IS_HANDLE(held.tag) && nts_value_native(held)) {
     slot->tag = NTS_TAG_UNDEFINED;
     nts_value_release(held);
   }
@@ -1895,8 +1895,9 @@ nts_release_handle_slot(NtsValue *slot, void (*unused)(NtsHeader *)) {
 /* A managed reference an erased slot holds, handed to `visit`. */
 static inline __attribute__((always_inline)) void
 nts_visit_managed(NtsValue *slot, void (*visit)(NtsHeader *)) {
-  if (NTS_TAG_IS_MANAGED(nts_value_tag(*slot)) && nts_value_reference(*slot)) {
-    visit(nts_value_reference(*slot));
+  NtsValue held = nts_value_load(slot);
+  if (NTS_TAG_IS_MANAGED(nts_value_tag(held)) && nts_value_reference(held)) {
+    visit(nts_value_reference(held));
   }
 }
 
@@ -1911,7 +1912,7 @@ nts_visit_managed(NtsValue *slot, void (*visit)(NtsHeader *)) {
 static void nts_call_foreign_release(void (*release)(void *), void *object) {
   NtsEnvironment *environment = nts_env;
   int raising = environment->raising;
-  NtsValue raised = environment->raised;
+  NtsValue raised = nts_value_load(&environment->raised);
   environment->raising = 0;
   environment->raised = nts_value_of_undefined();
   environment->in_callback++;
@@ -2270,12 +2271,12 @@ nts_each_traced(NtsHeader *object, void (*visit)(NtsHeader *)) {
  * scalar forms in the header; here because they call through pointers. */
 bool nts_value_eq_string(NtsValue value, const NtsString *text) {
   return value.tag == NTS_TAG_STRING &&
-         nts_string_eq((const NtsString *)value.as.reference, text);
+         nts_string_eq((const NtsString *)nts_value_reference(value), text);
 }
 
 bool nts_value_eq_reference(NtsValue value, const NtsHeader *reference) {
   return value.tag != NTS_TAG_BIGINT && NTS_TAG_IS_POINTER(value.tag) &&
-         value.as.reference == reference;
+         nts_value_reference(value) == reference;
 }
 
 /* Both sides erased. Different tags are unequal without further question --
@@ -2292,23 +2293,23 @@ bool nts_value_strict_eq(NtsValue a, NtsValue b) {
   case NTS_TAG_UNDEFINED:
     return true;
   case NTS_TAG_BOOLEAN:
-    return a.as.boolean == b.as.boolean;
+    return nts_value_boolean(a) == nts_value_boolean(b);
   case NTS_TAG_NUMBER:
-    return a.as.number == b.as.number;
+    return nts_value_number(a) == nts_value_number(b);
   case NTS_TAG_BIGINT:
-    return nts_bigint_unbox((const NtsBigIntBox *)a.as.reference) ==
-           nts_bigint_unbox((const NtsBigIntBox *)b.as.reference);
+    return nts_bigint_unbox((const NtsBigIntBox *)nts_value_reference(a)) ==
+           nts_bigint_unbox((const NtsBigIntBox *)nts_value_reference(b));
   case NTS_TAG_STRING:
-    return nts_string_eq((const NtsString *)a.as.reference,
-                         (const NtsString *)b.as.reference);
+    return nts_string_eq((const NtsString *)nts_value_reference(a),
+                         (const NtsString *)nts_value_reference(b));
   /* One C object is itself: the same tag, so the same family, and the same
    * address. */
   case NTS_TAG_HANDLE_GOBJECT:
   case NTS_TAG_HANDLE_OBJC:
   case NTS_TAG_HANDLE_COM:
-    return a.as.native == b.as.native;
+    return nts_value_native(a) == nts_value_native(b);
   default:
-    return a.as.reference == b.as.reference;
+    return nts_value_reference(a) == nts_value_reference(b);
   }
 }
 
@@ -2567,8 +2568,8 @@ void nts_value_retain(NtsValue value) {
 #ifdef NTS_PROVIDER_RC
   /* Only where references are counted: without it nothing counted a handle
    * in, so nothing may count one out. */
-  else if (NTS_TAG_IS_HANDLE(tag) && value.as.native) {
-    nts_handle_counting(tag)->retain(value.as.native);
+  else if (NTS_TAG_IS_HANDLE(tag) && nts_value_native(value)) {
+    nts_handle_counting(tag)->retain(nts_value_native(value));
   }
 #endif
 }
@@ -2591,8 +2592,8 @@ void nts_value_release(NtsValue value) {
 #ifdef NTS_PROVIDER_RC
   /* Only where references are counted: without it nothing counted a handle
    * in, so nothing may count one out. */
-  else if (NTS_TAG_IS_HANDLE(tag) && value.as.native) {
-    nts_value_release_handle(tag, value.as.native);
+  else if (NTS_TAG_IS_HANDLE(tag) && nts_value_native(value)) {
+    nts_value_release_handle(tag, nts_value_native(value));
   }
 #endif
 }
@@ -3267,7 +3268,7 @@ int nts_raising(void) { return nts_env->raising; }
  * now and leaving the flag set would make the next check fire on a raise that
  * has already been handled. */
 NtsValue nts_raise_take(void) {
-  NtsValue value = nts_env->raised;
+  NtsValue value = nts_value_load(&nts_env->raised);
   nts_env->raised = nts_value_of_undefined();
   nts_env->raising = 0;
   return value;
@@ -3806,7 +3807,7 @@ NtsValue nts_array_element(NtsValue array, double index, uint32_t null_slot) {
   case NTS_ARRAY_VALUE: {
     /* Handed out owned, a handle included: `nts_value_retain`, not a
      * managed-only retain, or the caller's release is one too many. */
-    NtsValue element = NTS_ITEMS(object, NtsValue)[at];
+    NtsValue element = nts_value_load(&NTS_ITEMS(object, NtsValue)[at]);
     nts_value_retain(element);
     return element;
   }
@@ -4300,9 +4301,8 @@ double nts_array_pop(NtsArray *a) {
  * number and NaN is not -- and NaN is what `nts_array_at` answers, so a
  * program that lied gets one wrong answer rather than two different ones. */
 static NtsValue nts_absent_number(void) {
-  NtsValue value;
+  NtsValue value = nts_value_of_number((double)NAN);
   value.tag = NTS_TAG_UNDEFINED;
-  value.as.number = (double)NAN;
   return value;
 }
 
@@ -7042,7 +7042,7 @@ void nts_array_set_length_value(NtsArray *a, double n) {
   uint32_t length = a->header.length;
   nts_array_set_length_at(a, n, sizeof(NtsValue));
   for (uint32_t at = a->header.length; at < length; at++) {
-    nts_value_release(NTS_ITEMS(a, NtsValue)[at]);
+    nts_value_release(nts_value_load(&NTS_ITEMS(a, NtsValue)[at]));
   }
 }
 
@@ -7172,7 +7172,7 @@ NtsArray *nts_array_concat_value(const NtsArray *a, const NtsArray *b) {
    * `unknown[]` for the C product (NTS1001) while the LLVM product of the same
    * program reached here. */
   for (uint32_t at = 0; at < total; at++) {
-    nts_value_retain(into[at]);
+    nts_value_retain(nts_value_load(&into[at]));
   }
   return out;
 }
@@ -7192,8 +7192,9 @@ NtsArray *nts_array_slice_value(const NtsArray *a, double from, double to) {
   const NtsValue *items = NTS_ITEMS(a, NtsValue);
   NtsValue *into = NTS_ITEMS(out, NtsValue);
   for (uint32_t at = 0; at < count; at++) {
-    into[at] = items[start + at];
-    nts_value_retain(into[at]);
+    NtsValue value = nts_value_load(&items[start + at]);
+    into[at] = value;
+    nts_value_retain(value);
   }
   return out;
 }
@@ -10378,6 +10379,38 @@ static const NtsDescriptor nts_desc_table = {
     .release_foreign = nts_release_foreign,
 };
 
+#if NTS_POISON
+static void nts_map_assert_index_bounds(const NtsMap *map) {
+  assert((map->index == NULL) == (map->slots == 0));
+  assert(map->used <= map->capacity);
+  assert(map->capacity <= map->slots / 2u);
+  assert(map->slots == 0 || map->used < map->slots);
+}
+
+static void nts_map_assert_rebuilt_index(const NtsMap *map) {
+  nts_map_assert_index_bounds(map);
+  uint32_t occupied = 0;
+  for (uint32_t slot = 0; slot < map->slots; slot++) {
+    occupied += map->index[slot] != NTS_MAP_EMPTY;
+  }
+  assert(occupied <= map->used);
+}
+
+static void nts_map_assert_fresh_slot(const NtsMap *map, uint32_t slot) {
+  nts_map_assert_index_bounds(map);
+  assert(map->used < map->capacity);
+  assert(slot < map->slots);
+  /* Insertion can add one occupied index slot and adds one position to used.
+   * Reusing a tombstone leaves the occupied count alone. */
+  assert(map->index[slot] == NTS_MAP_EMPTY ||
+         map->index[slot] == NTS_MAP_DELETED);
+}
+#else
+#define nts_map_assert_index_bounds(map) ((void)0)
+#define nts_map_assert_rebuilt_index(map) ((void)0)
+#define nts_map_assert_fresh_slot(map, slot) ((void)0)
+#endif
+
 static NtsMap *nts_map_alloc(const NtsDescriptor *descriptor, uint32_t kind,
                              uint8_t value_layout) {
   NtsMap *map = (NtsMap *)nts_alloc(sizeof(NtsMap));
@@ -10399,6 +10432,7 @@ static NtsMap *nts_map_alloc(const NtsDescriptor *descriptor, uint32_t kind,
    * a map nothing is ever put into costs one header. */
   map->values = NULL;
   map->hashes = 0;
+  nts_map_assert_rebuilt_index(map);
   return map;
 }
 
@@ -11839,7 +11873,12 @@ nts_map_find(const NtsMap *map, NtsValue key, uint32_t hash,
   uint32_t mask = map->slots - 1u;
   uint32_t slot = hash & mask;
   uint32_t reuse = map->slots; /* none seen */
-  for (uint32_t step = 0; step < map->slots; step++) {
+  /* Occupied index slots (live entries plus tombstones) <= used <= capacity
+   * <= slots / 2. used counts insertion positions, including deleted holes.
+   * Rehash and clear remove index tombstones and preserve those positions.
+   * An empty slot ends the probe. Objective-C equality can reenter and change
+   * the index while probing, so keep its step limit. */
+  for (uint32_t step = 0; kind != NTS_KEY_OBJC || step < map->slots; step++) {
     uint64_t entry = map->index[slot];
     if (entry == NTS_MAP_EMPTY) {
       if (insert_at) {
@@ -11891,6 +11930,7 @@ nts_map_find(const NtsMap *map, NtsValue key, uint32_t hash,
  * real feature rather than a tweak to this function.
  */
 static void nts_map_rehash(NtsMap *map) {
+  nts_map_assert_index_bounds(map);
   /* A table's cursor is an `int32_t` entry index, and an entry keeps its
    * index for the table's life, so a table holds at most `NTS_MAX_LENGTH`
    * entries, holes included: the bound `hir::flow` states for
@@ -11984,10 +12024,20 @@ static void nts_map_rehash(NtsMap *map) {
   nts_map_reindex(map);
 }
 
+static inline uint32_t nts_map_empty_slot(const uint64_t *index, uint32_t mask,
+                                          uint32_t hash) {
+  uint32_t slot = hash & mask;
+  while (index[slot] != NTS_MAP_EMPTY) {
+    slot = (slot + 1u) & mask;
+  }
+  return slot;
+}
+
 /* The index rebuilt from the hashes the entries kept -- no key is hashed
  * again -- and from the live entries only: a hole's hash is 0, and nothing
  * should find its way back to one. */
 static void nts_map_reindex(NtsMap *map) {
+  nts_map_assert_index_bounds(map);
   uint64_t *index = map->index;
   uint32_t mask = map->slots - 1u;
   for (uint32_t slot = 0; slot < map->slots; slot++) {
@@ -11998,14 +12048,12 @@ static void nts_map_reindex(NtsMap *map) {
     if (hash == 0) {
       continue;
     }
-    uint32_t slot = hash & mask;
-    while (index[slot] != NTS_MAP_EMPTY) {
-      slot = (slot + 1u) & mask;
-    }
+    uint32_t slot = nts_map_empty_slot(index, mask, hash);
     index[slot] = ((uint64_t)hash << 32) | (at + 1u);
   }
   /* Every slot moved, so every entry taken before is stale. */
   map->generation++;
+  nts_map_assert_rebuilt_index(map);
 }
 
 /* A raw layout's value column (`NTS_MAP_F64_VALUES`), the one place `values`
@@ -12080,8 +12128,8 @@ nts_map_get_as(const NtsMap *map, NtsValue key, uint32_t kind) {
   if (at < 0 || !map->values) {
     return nts_value_of_undefined();
   }
-  nts_value_retain(map->values[at]);
-  return map->values[at];
+  nts_value_retain(nts_value_load(&map->values[at]));
+  return nts_value_load(&map->values[at]);
 }
 
 static NTS_NOINLINE NtsValue nts_map_get_unpromised(const NtsMap *map,
@@ -12194,7 +12242,7 @@ nts_map_overwrite(NtsMap *map, int32_t at, NtsValue value) {
       map->holds |= NTS_MAP_HOLDS_VALUES;
     }
     nts_value_retain(value);
-    nts_value_release(map->values[at]);
+    nts_value_release(nts_value_load(&map->values[at]));
     map->values[at] = value;
   }
 }
@@ -12204,6 +12252,7 @@ nts_map_overwrite(NtsMap *map, int32_t at, NtsValue value) {
 static inline __attribute__((always_inline)) void
 nts_map_record_insert(NtsMap *map, NtsValue key, uint32_t slot, uint32_t hash,
                       uint8_t holds) {
+  nts_map_assert_fresh_slot(map, slot);
   map->keys[map->used] = key;
   map->holds |= holds;
   map->hashes[map->used] = NTS_MAP_TAG(hash);
@@ -12211,12 +12260,14 @@ nts_map_record_insert(NtsMap *map, NtsValue key, uint32_t slot, uint32_t hash,
   map->used++;
   map->header.length++;
   map->generation++;
+  nts_map_assert_index_bounds(map);
 }
 
 static inline __attribute__((always_inline)) void
 nts_map_insert_at(NtsMap *map, NtsValue key, NtsValue value, uint32_t slot,
                   uint32_t hash) {
   nts_map_check_tagged(map, "nts_map_set");
+  nts_map_assert_fresh_slot(map, slot);
   nts_value_retain(key);
   if (map->values) {
     nts_value_retain(value);
@@ -12233,6 +12284,7 @@ nts_map_insert_at(NtsMap *map, NtsValue key, NtsValue value, uint32_t slot,
 static inline __attribute__((always_inline)) void
 nts_map_insert_f64_at(NtsMap *map, NtsValue key, double value, uint32_t slot,
                       uint32_t hash) {
+  nts_map_assert_fresh_slot(map, slot);
   nts_value_retain(key);
   nts_map_number_values(map)[map->used] = value;
   uint8_t holds =
@@ -12248,14 +12300,21 @@ nts_map_stored(NtsValue key, uint32_t kind) {
              : key;
 }
 
+static NTS_NOINLINE __attribute__((cold)) uint32_t
+nts_map_grow_for_insert(NtsMap *map, uint32_t hash) {
+  nts_map_rehash(map);
+  /* The first lookup established absence. Rebuilding the index removed the
+   * deleted slots, so the first empty slot is where this key goes. */
+  return nts_map_empty_slot(map->index, map->slots - 1u, hash);
+}
+
 /* Find a key, growing only for a fresh insertion that needs room. The key
  * has already been normalized. A miss gives its insertion slot. */
 static inline __attribute__((always_inline)) int32_t nts_map_find_for_write(
     NtsMap *map, NtsValue key, uint32_t hash, uint32_t *slot, uint32_t kind) {
   int32_t at = nts_map_find(map, key, hash, slot, kind);
   if (at < 0 && map->used == map->capacity) {
-    nts_map_rehash(map);
-    nts_map_find(map, key, hash, slot, kind);
+    *slot = nts_map_grow_for_insert(map, hash);
   }
   return at;
 }
@@ -12368,8 +12427,8 @@ __attribute__((always_inline)) NtsValue nts_map_entry_get(const NtsMap *map,
     return nts_value_of_undefined();
   }
   uint32_t at = (uint32_t)held - 1u;
-  nts_value_retain(map->values[at]);
-  return map->values[at];
+  nts_value_retain(nts_value_load(&map->values[at]));
+  return nts_value_load(&map->values[at]);
 }
 
 /* `nts_map_set` through an entry: the value overwritten in place, or a fresh
@@ -12447,11 +12506,11 @@ bool nts_map_delete(NtsMap *map, NtsValue key, uint32_t kind) {
   if (at < 0) {
     return false;
   }
-  nts_value_release(map->keys[at]);
+  nts_value_release(nts_value_load(&map->keys[at]));
   map->keys[at].tag = NTS_TAG_HOLE;
-  map->keys[at].as.reference = 0;
+  map->keys[at].payload = 0;
   if (map->value_layout == NTS_MAP_TAGGED_VALUES) {
-    nts_value_release(map->values[at]);
+    nts_value_release(nts_value_load(&map->values[at]));
     map->values[at] = nts_value_of_undefined();
   }
   map->hashes[at] = 0;
@@ -12464,21 +12523,22 @@ bool nts_map_delete(NtsMap *map, NtsValue key, uint32_t kind) {
 }
 
 void nts_map_clear(NtsMap *map) {
+  nts_map_assert_index_bounds(map);
   NtsValue *values =
       map->value_layout == NTS_MAP_TAGGED_VALUES ? map->values : NULL;
   for (uint32_t at = 0; at < map->used; at++) {
     if (nts_map_is_hole(map->keys[at])) {
       continue;
     }
-    nts_value_release(map->keys[at]);
+    nts_value_release(nts_value_load(&map->keys[at]));
     /* Marked as a hole and *cleared*, not just released. The collector walks
      * these arrays as far as `used`, so a slot still naming a released object
      * is a reference it would follow into freed memory. */
     map->keys[at].tag = NTS_TAG_HOLE;
-    map->keys[at].as.reference = 0;
+    map->keys[at].payload = 0;
     map->hashes[at] = 0;
     if (values) {
-      nts_value_release(values[at]);
+      nts_value_release(nts_value_load(&values[at]));
       values[at] = nts_value_of_undefined();
     }
   }
@@ -12499,6 +12559,7 @@ void nts_map_clear(NtsMap *map) {
    * cursors are relative to, which is a design rather than a line. */
   map->header.length = 0;
   map->generation++;
+  nts_map_assert_rebuilt_index(map);
 }
 
 __attribute__((always_inline)) NtsMap *nts_set_add(NtsMap *map, NtsValue key,
@@ -12563,7 +12624,7 @@ int32_t nts_map_next(const NtsMap *map, int32_t from) {
  * program to enumerate keys it had built. Literal keys hid it: they are
  * immortal, and a retain of one does nothing. */
 static inline NtsValue nts_map_key_borrowed(const NtsMap *map, int32_t at) {
-  return map->keys[(uint32_t)at];
+  return nts_value_load(&map->keys[(uint32_t)at]);
 }
 
 static inline NtsValue nts_map_value_borrowed(const NtsMap *map, int32_t at) {
@@ -12571,7 +12632,7 @@ static inline NtsValue nts_map_value_borrowed(const NtsMap *map, int32_t at) {
   case NTS_MAP_F64_VALUES:
     return nts_value_of_number(nts_map_number_values(map)[(uint32_t)at]);
   case NTS_MAP_TAGGED_VALUES:
-    return map->values[(uint32_t)at];
+    return nts_value_load(&map->values[(uint32_t)at]);
   default:
     return nts_value_of_undefined();
   }
@@ -12737,16 +12798,17 @@ static void nts_map_fill(const NtsMap *map, const NtsValue *source,
   case NTS_ARRAY_VALUE:
     for (uint32_t at = 0; at < used; at++) {
       if (!nts_map_is_hole(keys[at])) {
-        nts_value_retain(source[at]);
-        NTS_ITEMS(out, NtsValue)[written++] = source[at];
+        nts_value_retain(nts_value_load(&source[at]));
+        NTS_ITEMS(out, NtsValue)[written++] = nts_value_load(&source[at]);
       }
     }
     break;
   case NTS_ARRAY_REFERENCE:
     for (uint32_t at = 0; at < used; at++) {
       if (!nts_map_is_hole(keys[at])) {
-        NtsHeader *reference = NTS_TAG_IS_MANAGED(nts_value_tag(source[at]))
-                                   ? nts_value_reference(source[at])
+        NtsValue value = nts_value_load(&source[at]);
+        NtsHeader *reference = NTS_TAG_IS_MANAGED(nts_value_tag(value))
+                                   ? nts_value_reference(value)
                                    : NULL;
         nts_retain(reference);
         NTS_ITEMS(out, NtsHeader *)[written++] = reference;
@@ -12848,8 +12910,8 @@ void nts_map_values_into(const NtsMap *map, NtsArray *out) {
 }
 
 NtsValue nts_map_key_at(const NtsMap *map, int32_t at) {
-  nts_value_retain(map->keys[(uint32_t)at]);
-  return map->keys[(uint32_t)at];
+  nts_value_retain(nts_value_load(&map->keys[(uint32_t)at]));
+  return nts_value_load(&map->keys[(uint32_t)at]);
 }
 
 NtsValue nts_map_value_at(const NtsMap *map, int32_t at) {
@@ -12857,8 +12919,8 @@ NtsValue nts_map_value_at(const NtsMap *map, int32_t at) {
   if (!map->values) {
     return nts_value_of_undefined();
   }
-  nts_value_retain(map->values[(uint32_t)at]);
-  return map->values[(uint32_t)at];
+  nts_value_retain(nts_value_load(&map->values[(uint32_t)at]));
+  return nts_value_load(&map->values[(uint32_t)at]);
 }
 
 double nts_map_value_at_f64(const NtsMap *map, int32_t at) {
@@ -14116,8 +14178,7 @@ void nts_promise_fulfill_pointer(NtsPromise *promise, void *pointer) {
   if (promise->state != NTS_PROMISE_PENDING) {
     return;
   }
-  NtsValue value = nts_value_of_undefined();
-  value.as.native = pointer;
+  NtsValue value = nts_value_of_handle(pointer, NTS_TAG_UNDEFINED);
   promise->native = true;
   nts_promise_fulfill(promise, value);
 }
@@ -14128,7 +14189,7 @@ void *nts_promise_pointer(const NtsPromise *promise) {
             "nts: read a C handle from a promise holding something else\n");
     abort();
   }
-  return promise->value.as.native;
+  return nts_value_native(promise->value);
 }
 
 NtsHeader *nts_promise_reference(const NtsPromise *promise) {
@@ -14160,7 +14221,7 @@ NtsValue nts_promise_value(const NtsPromise *promise) {
     fprintf(stderr, "nts: read a C handle from a promise as a value\n");
     abort();
   }
-  return promise->value;
+  return nts_value_load(&promise->value);
 }
 
 /* Whether an `await` has to propagate a rejection instead of reading a value.
@@ -14188,7 +14249,7 @@ NtsValue nts_promise_reason(const NtsPromise *promise) {
             "nts: read a rejection reason from a promise that has none\n");
     abort();
   }
-  return promise->value;
+  return nts_value_load(&promise->value);
 }
 
 void nts_promise_reject_with(NtsPromise *result, const NtsPromise *source) {
@@ -14197,7 +14258,7 @@ void nts_promise_reject_with(NtsPromise *result, const NtsPromise *source) {
             "nts: forwarded a rejection from a promise that has none\n");
     abort();
   }
-  nts_promise_reject_value(result, source->value);
+  nts_promise_reject_value(result, nts_value_load(&source->value));
 }
 
 /* --- Combinators: `Promise.all` and `Promise.race` --------------------------
@@ -14283,10 +14344,10 @@ static void nts_promise_forward(NtsPromise *to, const NtsPromise *from) {
    * quietly stood in for, and what made an erased payload fulfil with
    * `undefined` when its arm was missing. */
   if (from->native) {
-    nts_promise_fulfill_pointer(to, from->value.as.native);
+    nts_promise_fulfill_pointer(to, nts_value_native(from->value));
     return;
   }
-  nts_promise_fulfill_value(to, from->value);
+  nts_promise_fulfill_value(to, nts_value_load(&from->value));
 }
 
 /* One element settled. */
@@ -14299,7 +14360,7 @@ static void nts_combinator_settled(void *state) {
      * an already-settled promise, which ignores it. */
     nts_promise_forward(all->result, slot->source);
   } else if (slot->source->state == NTS_PROMISE_REJECTED) {
-    nts_promise_reject_value(all->result, slot->source->value);
+    nts_promise_reject_value(all->result, nts_value_load(&slot->source->value));
   } else {
     /* An assertion: lowering refuses `Promise.all` over promises of C
      * handles (`combinator` in `hir/lower.rs` asks, rather than relying on
@@ -14315,7 +14376,7 @@ static void nts_combinator_settled(void *state) {
      * one-byte slot and corrupted the heap past the array's end. A kind not
      * listed is refused rather than guessed at, as the descriptor asks. */
     NtsArray *values = all->values;
-    NtsValue settled = slot->source->value;
+    NtsValue settled = nts_value_load(&slot->source->value);
     const NtsDescriptor *laid = values->header.descriptor;
     if (laid->element == NTS_ARRAY_VALUE) {
       nts_value_retain(settled);

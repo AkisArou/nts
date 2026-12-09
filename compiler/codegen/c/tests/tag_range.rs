@@ -123,7 +123,7 @@ bool isObject(NtsValue input);
 bool isNotObject(NtsValue input);
 int main(void) {
   for (uint32_t tag = 0; tag <= NTS_TAG_BIGINT; tag++) {
-    NtsValue v = { .tag = tag, .as.number = 0 };
+    NtsValue v = { .tag = tag };
     bool expected = tag == NTS_TAG_OBJECT || tag == NTS_TAG_NULL || NTS_TAG_IS_HANDLE(tag);
     if (isObject(v) != expected || isNotObject(v) == expected) {
       fprintf(stderr, "tag %u has the wrong typeof-object answer\n", tag);

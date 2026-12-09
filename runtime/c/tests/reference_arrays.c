@@ -143,9 +143,7 @@ static void erased_and_foreign_children(void) {
   size_t live = nts_live_count(), bytes = nts_live_bytes();
   int before = disposed;
   NtsArray *values = array_of(&value_array, 0);
-  NtsValue handle = nts_value_of_undefined();
-  handle.tag = NTS_TAG_HANDLE_OBJC;
-  handle.as.native = &disposed;
+  NtsValue handle = nts_value_of_handle(&disposed, NTS_TAG_HANDLE_OBJC);
   nts_array_push_value(values, nts_value_of_reference(
                                    (NtsHeader *)nts_string_from_utf8("held", 4),
                                    NTS_TAG_STRING));

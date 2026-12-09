@@ -915,50 +915,57 @@ typedef enum NtsTag {
  * reaching values are all one kind -- is the work that pays rather than
  * shrinking the value.
  *
- * The accessors below stay. They cost nothing (clang inlines them away) and
- * they are what made the experiment a change to one file. */
+ * The payload has one storage type. The tag tells each accessor how to
+ * interpret its bits. Keeping the payload out of a union lets Clang keep a
+ * precise alias tag on loads across reference-count updates. */
 typedef struct NtsValue {
   uint32_t tag;
-  union {
-    double number;
-    bool boolean;
-    /* `NtsHeader *` and not `void *`: everything this member can hold that
-     * is reference-counted is one, and `nts_retain` takes one. */
-    NtsHeader *reference;
-    /* A C handle a promise settled with (`nts_promise_fulfill_pointer`), under
-     * the `UNDEFINED` tag so that no visitor reads it: it is not a value, and
-     * the promise's own `native` flag is the only thing that says it is here.
-     * Nothing else stores one. */
-    void *native;
-  } as;
+  uint64_t payload;
 } NtsValue;
+_Static_assert(sizeof(NtsValue) == 16 && _Alignof(NtsValue) == 8 &&
+                   offsetof(NtsValue, payload) == 8,
+               "NtsValue must match the native erased-value ABI");
+_Static_assert(sizeof(double) == sizeof(uint64_t) &&
+                   sizeof(uintptr_t) <= sizeof(uint64_t),
+               "An erased payload must hold a double or a pointer");
+
+/* Field loads keep their NtsValue alias path. Scalarizing an aggregate copy
+ * can give its payload the same alias type as NtsHeader.reserved. */
+static inline NtsValue nts_value_load(const NtsValue *slot) {
+  return (NtsValue){.tag = slot->tag, .payload = slot->payload};
+}
 
 /* Read a value's tag. */
 static inline uint32_t nts_value_tag(NtsValue value) { return value.tag; }
 
 /* Read a payload, at the kind the tag has already been checked to be. */
 static inline double nts_value_number(NtsValue value) {
-  return value.as.number;
+  double number;
+  memcpy(&number, &value.payload, sizeof number);
+  return number;
 }
 static inline bool nts_value_boolean(NtsValue value) {
-  return value.as.boolean;
+  return (bool)(uint8_t)value.payload;
 }
 static inline NtsHeader *nts_value_reference(NtsValue value) {
-  return value.as.reference;
+  return (NtsHeader *)(uintptr_t)value.payload;
+}
+static inline void *nts_value_native(NtsValue value) {
+  return (void *)(uintptr_t)value.payload;
 }
 
 /* Build one. */
 static inline NtsValue nts_value_of_number(double number) {
   NtsValue value;
   value.tag = NTS_TAG_NUMBER;
-  value.as.number = number;
+  memcpy(&value.payload, &number, sizeof number);
   return value;
 }
 
 static inline NtsValue nts_value_of_boolean(bool boolean) {
   NtsValue value;
   value.tag = NTS_TAG_BOOLEAN;
-  value.as.boolean = boolean;
+  value.payload = boolean;
   return value;
 }
 
@@ -967,10 +974,8 @@ static inline NtsValue nts_value_of_boolean(bool boolean) {
  * C requires a static's initializer to be a constant expression and a call is
  * not one, so `nts_value_of_undefined()` cannot be written in that position --
  * a module-scope `unknown` emitted a translation unit that did not compile.
- * The same value, spelled the way C requires where it is needed. The first
- * union member is the one an initializer reaches, so the payload is the
- * `double`. */
-#define NTS_VALUE_UNDEFINED {NTS_TAG_UNDEFINED, {0.0}}
+ * The same value, spelled the way C requires where it is needed. */
+#define NTS_VALUE_UNDEFINED {NTS_TAG_UNDEFINED, 0}
 
 /* Whether an erased value is truthy, by JavaScript's rule.
  *
@@ -988,33 +993,36 @@ static inline bool nts_value_truthy(NtsValue value) {
     return false;
   /* A function is an object as far as truth goes: present is enough. */
   case NTS_TAG_FUNCTION:
-    return value.as.reference != 0;
+    return nts_value_reference(value) != NULL;
   case NTS_TAG_BOOLEAN:
-    return value.as.boolean;
-  case NTS_TAG_NUMBER:
-    return value.as.number != 0.0 && !(value.as.number != value.as.number);
+    return nts_value_boolean(value);
+  case NTS_TAG_NUMBER: {
+    double number = nts_value_number(value);
+    return number != 0.0 && !(number != number);
+  }
   case NTS_TAG_BIGINT:
-    return ((const NtsBigIntBox *)value.as.reference)->value != 0;
-  case NTS_TAG_STRING:
-    return value.as.reference != 0 &&
-           ((NtsString *)value.as.reference)->length != 0;
+    return ((const NtsBigIntBox *)nts_value_reference(value))->value != 0;
+  case NTS_TAG_STRING: {
+    const NtsString *string = (const NtsString *)nts_value_reference(value);
+    return string && string->length != 0;
+  }
   /* A C library's object is an object: present is enough. */
   case NTS_TAG_HANDLE_GOBJECT:
   case NTS_TAG_HANDLE_OBJC:
   case NTS_TAG_HANDLE_COM:
-    return value.as.native != 0;
+    return nts_value_native(value) != NULL;
   default:
     /* An object, an array: present is enough. A reference tag with a null
      * payload is not a value this compiler produces, and testing for it
      * costs nothing. */
-    return value.as.reference != 0;
+    return nts_value_reference(value) != NULL;
   }
 }
 
 static inline NtsValue nts_value_of_undefined(void) {
   NtsValue value;
   value.tag = NTS_TAG_UNDEFINED;
-  value.as.number = 0.0;
+  value.payload = 0;
   return value;
 }
 
@@ -1025,31 +1033,31 @@ static inline NtsValue nts_value_of_undefined(void) {
 static inline NtsValue nts_value_of_null(void) {
   NtsValue value;
   value.tag = NTS_TAG_NULL;
-  value.as.reference = 0;
+  value.payload = 0;
   return value;
 }
 
 static inline NtsValue nts_value_of_reference(NtsHeader *object, uint32_t tag) {
   NtsValue value;
   value.tag = tag;
-  value.as.reference = object;
+  value.payload = (uintptr_t)object;
   return value;
 }
 
-/* A C library's object as a value: `tag` is its family's, in the handle block.
- * The value does not count it; whoever stores the value retains it, as for any
- * other payload (`nts_value_retain`). */
+/* A C library's pointer. A handle tag names the family whose retain and release
+ * apply to it. A native promise stores its pointer under NTS_TAG_UNDEFINED and
+ * tracks it with its own native flag. */
 static inline NtsValue nts_value_of_handle(void *object, uint32_t tag) {
   NtsValue value;
   value.tag = tag;
-  value.as.native = object;
+  value.payload = (uintptr_t)object;
   return value;
 }
 
 /* `value === handle`: the same family's tag and the same address. */
 static inline bool nts_value_eq_handle(NtsValue value, const void *handle,
                                        uint32_t tag) {
-  return value.tag == tag && value.as.native == handle;
+  return value.tag == tag && nts_value_native(value) == handle;
 }
 
 /* Whether a value with tag `found` may be read back as a handle of `wanted`'s
@@ -1066,7 +1074,7 @@ void nts_handle_check(uint32_t found, uint32_t wanted);
  * that would hand one object system's pointer to another's release. */
 static inline void *nts_value_handle(NtsValue value, uint32_t tag) {
   nts_handle_check(value.tag, tag);
-  return value.tag == tag ? value.as.native : NULL;
+  return value.tag == tag ? nts_value_native(value) : NULL;
 }
 
 /* `typeof` for a tag, as the interned string the language spells it with.
@@ -1246,11 +1254,11 @@ NtsString *nts_str_replace_all(const NtsString *s, const NtsString *pattern,
  * payload, which is what makes the string and reference forms safe: an
  * `undefined` compared against a string never dereferences anything. */
 static inline bool nts_value_eq_number(NtsValue value, double number) {
-  return value.tag == NTS_TAG_NUMBER && value.as.number == number;
+  return value.tag == NTS_TAG_NUMBER && nts_value_number(value) == number;
 }
 
 static inline bool nts_value_eq_boolean(NtsValue value, bool boolean) {
-  return value.tag == NTS_TAG_BOOLEAN && value.as.boolean == boolean;
+  return value.tag == NTS_TAG_BOOLEAN && nts_value_boolean(value) == boolean;
 }
 
 bool nts_value_eq_string(NtsValue value, const NtsString *text);
@@ -4762,7 +4770,7 @@ typedef struct NtsPromise {
   /* NTS_PROMISE_*. A byte, so `resolutions` fits in the padding below. */
   uint8_t state;
   /* Settled with a C handle -- `await file.query_info_async(...)`'s
-   * `GFileInfo *` -- held in `value.as.native` under the `UNDEFINED` tag. Not
+   * `GFileInfo *` -- held in the payload under the `UNDEFINED` tag. Not
    * a value tag of its own: the tag space is full by construction, and a tag
    * above `NULL` would answer `typeof === "object"`. In the padding after
    * `state`, so a promise is no larger for it. */

@@ -2962,7 +2962,10 @@ fn open_field_chain(
         );
         match stored {
             Some(value) => writer.line(&op.origin, format!("  {place} = {};", value_name(value))),
-            None => writer.line(&op.origin, format!("  {name} = {place};")),
+            None => {
+                let read = slot_load(place, slot.ty == HirType::Erased);
+                writer.line(&op.origin, format!("  {name} = {read};"));
+            }
         }
     }
     writer.line(&op.origin, "} else {");
@@ -3007,11 +3010,22 @@ fn shared_field_load(
         ));
     }
     let cast = c_type_of(context.program, &ty, &op.origin)?;
-    Ok(format!(
-        "{name} = (({cast})nts_value_reference({}))->{};",
+    let place = format!(
+        "(({cast})nts_value_reference({}))->{}",
         value_name(value),
         c_member_at(layout, field as usize)
-    ))
+    );
+    let read = slot_load(place, declared.ty == HirType::Erased);
+    Ok(format!("{name} = {read};"))
+}
+
+/// Load an erased slot through its fields so Clang keeps their alias types.
+fn slot_load(place: String, erased: bool) -> String {
+    if erased {
+        format!("nts_value_load(&{place})")
+    } else {
+        place
+    }
 }
 
 fn field_load(
@@ -3044,6 +3058,7 @@ fn field_load(
         value_name(object),
         c_member_at(layout, field as usize)
     );
+    let read = slot_load(read, declared.ty == HirType::Erased);
     if declared.ty == op.ty || !matches!(declared.ty, HirType::Erased) {
         return Ok(format!("{name} = {read};"));
     }
@@ -4420,7 +4435,7 @@ fn emit_reference_fields(
         let slot = format!("{slot_prefix}_{at}");
         writer.line(
             origin,
-            format!("    NtsValue {slot} = {receiver}->{field};"),
+            format!("    NtsValue {slot} = nts_value_load(&{receiver}->{field});"),
         );
         writer.line(origin, format!("    if (NTS_TAG_IS_MANAGED(nts_value_tag({slot})) && nts_value_reference({slot})) {{"));
         writer.line(
@@ -6679,6 +6694,7 @@ fn array_read(
     let slot = index_expression(func, array, index, checked);
     let items = items_macro(source);
     let read = format!("{items}({}, {element})[{slot}]", value_name(array));
+    let read = slot_load(read, element == "NtsValue");
     Ok(if context.read.contains(&value) {
         format!("{} = {read};", value_name(value))
     } else {
@@ -7078,7 +7094,13 @@ fn emit_op(
                 )
             }
         }
-        OpKind::GlobalGet(global) => format!("{name} = {};", global_name(context.program, *global)),
+        OpKind::GlobalGet(global) => {
+            let read = slot_load(
+                global_name(context.program, *global),
+                op.ty == HirType::Erased,
+            );
+            format!("{name} = {read};")
+        }
         // A derived object stored where a base is declared, which for a global
         // is `let drain: Drain | undefined` holding an arrow: the closure's
         // class extends the signature's, so the two agree on every field and

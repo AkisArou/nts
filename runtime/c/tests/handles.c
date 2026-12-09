@@ -56,10 +56,7 @@ static void count_release(void *object) {
 }
 
 static NtsValue handle(uint32_t tag, void *object) {
-  NtsValue value = nts_value_of_undefined();
-  value.tag = tag;
-  value.as.native = object;
-  return value;
+  return nts_value_of_handle(object, tag);
 }
 
 /* Whether `body`, run in a child, aborts and says `words` on its way out. */
@@ -201,7 +198,7 @@ int main(void) {
                              nts_tag_of_reference((NtsHeader *)both)),
       1.0, NTS_TAG_UNDEFINED);
   expect("an element read from an erased array owns a reference",
-         read.as.native == &object_a && retained == 4);
+         nts_value_native(read) == &object_a && retained == 4);
   nts_value_release(read);
   NtsMap *map = nts_map_new(0.0);
   NtsString *key = nts_string_from_utf8("k", 1);
@@ -226,14 +223,15 @@ int main(void) {
   NtsValue old = nts_map_entry_get(tagged, entry, k1, NTS_KEY_NUMBER);
   nts_map_entry_set(tagged, entry, k1, nts_value_of_number(4), NTS_KEY_NUMBER);
   expect("overwrite releases only the table's foreign value",
-         retained == 2 && released == 1 && old.as.native == &object_a);
+         retained == 2 && released == 1 && nts_value_native(old) == &object_a);
   nts_value_release(old);
   nts_map_set(tagged, k2, held, NTS_KEY_NUMBER);
   int32_t cursor = nts_map_next(tagged, 1);
   NtsValue iterated = nts_map_value_at(tagged, cursor);
   nts_map_delete(tagged, k2, NTS_KEY_NUMBER);
   expect("an iteration result owns its foreign value after deletion",
-         retained == 4 && released == 3 && iterated.as.native == &object_a);
+         retained == 4 && released == 3 &&
+             nts_value_native(iterated) == &object_a);
   nts_value_release(iterated);
   NtsValue wide_key = nts_value_of_boolean(true);
   nts_map_set(tagged, wide_key, held, NTS_KEY_ERASED);
@@ -246,9 +244,7 @@ int main(void) {
   retained = 0;
   released = 0;
   NtsMap *raw = nts_map_new_f64(NTS_KEY_NUMBER);
-  NtsValue disguise = {0};
-  disguise.tag = NTS_TAG_HANDLE_GOBJECT;
-  disguise.as.native = &object_a;
+  NtsValue disguise = nts_value_of_handle(&object_a, NTS_TAG_HANDLE_GOBJECT);
   double numbers[2];
   memcpy(numbers, &disguise, sizeof numbers);
   nts_map_set_f64(raw, k1, numbers[0], NTS_KEY_NUMBER);

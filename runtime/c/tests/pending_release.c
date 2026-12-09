@@ -104,9 +104,7 @@ static void drop(unsigned path, double n) {
     owner->handle = &answer;
     nts_release((NtsHeader *)owner);
   } else if (path == 2) {
-    NtsValue held = nts_value_of_undefined();
-    held.tag = NTS_TAG_HANDLE_OBJC;
-    held.as.native = &answer;
+    NtsValue held = nts_value_of_handle(&answer, NTS_TAG_HANDLE_OBJC);
     nts_value_release(held);
   } else {
     NtsArray *array = nts_array_new(&array_descriptor, 1);

@@ -517,7 +517,7 @@ void *nts_winrt_box(NtsValue value) {
   case NTS_TAG_NULL:
     return 0;
   case NTS_TAG_HANDLE_COM:
-    return nts_com_addref(value.as.native);
+    return nts_com_addref(nts_value_native(value));
   case NTS_TAG_STRING: {
     const NtsString *s = (const NtsString *)nts_value_reference(value);
     void *text = nts_string_to_hstring(s);
@@ -907,12 +907,12 @@ NtsValue nts_winrt_unbox(void *object) {
 }
 
 bool nts_winrt_is(NtsValue value, uint64_t iid_low, uint64_t iid_high) {
-  if (value.tag != NTS_TAG_HANDLE_COM || value.as.native == 0) {
+  if (value.tag != NTS_TAG_HANDLE_COM || nts_value_native(value) == NULL) {
     return false;
   }
   IID wanted = nts_iid(iid_low, iid_high);
   void *answer = 0;
-  void *object = value.as.native;
+  void *object = nts_value_native(value);
   if (FAILED((*(const NtsUnknownTable **)object)
                  ->query_interface(object, &wanted, &answer)) ||
       answer == 0) {

@@ -77,8 +77,8 @@ const SABOTAGES: &[Sabotage] = &[
     Sabotage {
         suite: "erased",
         function: "nts_promise_value",
-        pattern: "return promise->value;",
-        replacement: "return nts_value_of_number(nts_value_number(promise->value));",
+        pattern: "return nts_value_load(&promise->value);",
+        replacement: "return nts_value_of_number(nts_value_number(nts_value_load(&promise->value)));",
         guards: "that the reader reports the tag it was given",
     },
     Sabotage {
@@ -95,7 +95,7 @@ const SABOTAGES: &[Sabotage] = &[
     Sabotage {
         suite: "erased",
         function: "nts_promise_forward",
-        pattern: "nts_promise_fulfill_value(to, from->value);",
+        pattern: "nts_promise_fulfill_value(to, nts_value_load(&from->value));",
         replacement: "nts_promise_fulfill_void(to);",
         guards: "that `race` forwards an erased payload instead of `undefined`",
     },

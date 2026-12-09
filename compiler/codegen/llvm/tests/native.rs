@@ -703,7 +703,7 @@ fn aggregate_arguments_respect_register_exhaustion() {
                 if (wide_{count}({arguments}-18446744073709551619n, \"end\") !== -18446744073709551616n) return -1;
                 return tagged_{count}({arguments}n, \"end\");
             }}").unwrap();
-        writeln!(c, "double tagged_{count}({c_params}NtsValue v, NtsString *tail) {{ {ignore}return v.as.number + tail->length; }}
+        writeln!(c, "double tagged_{count}({c_params}NtsValue v, NtsString *tail) {{ {ignore}return nts_value_number(v) + tail->length; }}
             __int128 wide_{count}({c_params}__int128 v, NtsString *tail) {{ {ignore}return v + tail->length; }}").unwrap();
         writeln!(
             caller,

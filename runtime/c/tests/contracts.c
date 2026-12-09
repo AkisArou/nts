@@ -38,10 +38,7 @@ static void ok(const char *what, int holds) {
 }
 
 static NtsValue string_value(NtsString *s) {
-  NtsValue v;
-  v.tag = NTS_TAG_STRING;
-  v.as.reference = (NtsHeader *)s;
-  return v;
+  return nts_value_of_reference((NtsHeader *)s, NTS_TAG_STRING);
 }
 
 /* A retain must not change what a string *is*.

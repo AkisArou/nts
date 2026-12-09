@@ -162,9 +162,7 @@ static void erased_tags(void) {
                                         NTS_TAG_BIGINT);
     else {
       /* This non-null native pointer is not a managed header. */
-      a->value = nts_value_of_undefined();
-      a->value.tag = NTS_TAG_HANDLE_OBJC;
-      a->value.as.native = &native_handle;
+      a->value = nts_value_of_handle(&native_handle, NTS_TAG_HANDLE_OBJC);
     }
     nts_release(&a->header);
     nts_collect_cycles();

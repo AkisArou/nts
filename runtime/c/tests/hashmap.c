@@ -79,6 +79,126 @@ static void put(NtsMap *m, NtsValue key, NtsValue value) {
 
 static void add(NtsMap *m, NtsValue key) { nts_set_add(m, key, m->kind); }
 
+static NtsValue probe_key(uint32_t kind, unsigned number) {
+  if (kind == NTS_KEY_NUMBER) {
+    return num(number);
+  }
+  char text[24];
+  int length = snprintf(text, sizeof text, "probe%u", number);
+  return nts_value_of_reference(
+      (NtsHeader *)nts_string_from_utf8(text, (uint32_t)length),
+      NTS_TAG_STRING);
+}
+
+static void insert_probe_key(NtsMap *table, NtsValue key, unsigned value) {
+  if (table->value_layout == NTS_MAP_NO_VALUES) {
+    add(table, key);
+  } else {
+    put(table, key, num(value));
+  }
+}
+
+enum { PROBE_KEYS = 16, PROBE_FIRST_CAPACITY = 8 };
+
+static void probe_through_tombstones(NtsMap *table, const NtsValue *keys,
+                                     uint32_t bucket) {
+  uint32_t kind = table->kind;
+  for (unsigned at = 0; at < 5; at++) {
+    insert_probe_key(table, keys[at], at);
+  }
+  uint32_t slots = table->slots;
+  uint32_t mask = slots - 1u;
+  nts_map_delete(table, keys[1], kind);
+  nts_map_delete(table, keys[3], kind);
+  for (unsigned at = 5; at < 7; at++) {
+    insert_probe_key(table, keys[at], at);
+    nts_map_delete(table, keys[at], kind);
+  }
+  check("churn fills insertion positions without growing",
+        table->capacity == PROBE_FIRST_CAPACITY && table->slots == slots &&
+            table->used == table->capacity - 1u &&
+            table->index[(bucket + 1u) & mask] == UINT64_MAX);
+  check("a colliding miss crosses tombstones and finds an empty slot",
+        !nts_map_has(table, keys[7], kind) &&
+            !nts_map_has(table, keys[3], kind) &&
+            nts_map_has(table, keys[4], kind));
+
+  int32_t cursor = nts_map_next(table, 0);
+  nts_map_clear(table);
+  check("clear empties the index and preserves insertion positions",
+        cursor == 0 && table->used == 7 &&
+            nts_map_next(table, cursor + 1) < 0 &&
+            !nts_map_has(table, keys[0], kind));
+  insert_probe_key(table, keys[7], 7);
+  check("the last free insertion position is used before growth",
+        table->slots == slots && table->used == table->capacity &&
+            nts_map_next(table, cursor + 1) == 7);
+  insert_probe_key(table, keys[8], 8);
+  cursor = nts_map_next(table, cursor + 1);
+  check("growth keeps the live cursor and appends the new position",
+        table->slots == slots * 2u && cursor == 7 &&
+            nts_map_next(table, cursor + 1) == 8);
+
+  for (unsigned at = 9; at < PROBE_KEYS - 1; at++) {
+    insert_probe_key(table, keys[at], at);
+    if (at % 2u == 1u) {
+      nts_map_delete(table, keys[at], kind);
+    }
+  }
+  nts_map_delete(table, keys[PROBE_KEYS - 2], kind);
+  mask = table->slots - 1u;
+  check("a colliding miss still crosses a tombstone after growth",
+        table->used == table->capacity - 1u &&
+            table->index[(bucket + 4u) & mask] == UINT64_MAX &&
+            !nts_map_has(table, keys[PROBE_KEYS - 1], kind) &&
+            nts_map_has(table, keys[8], kind) &&
+            nts_map_next(table, cursor + 1) == 8 &&
+            nts_map_next(table, 9) == 10);
+  if (table->value_layout != NTS_MAP_NO_VALUES) {
+    NtsValue kept = nts_map_get(table, keys[7], kind);
+    check("growth preserves the value at the cursor",
+          nts_value_tag(kept) == NTS_TAG_NUMBER && nts_value_number(kept) == 7);
+    nts_value_release(kept);
+  }
+}
+
+static void colliding_absent_probes(uint32_t kind) {
+  NtsValue keys[PROBE_KEYS];
+  NtsMap *probe = nts_map_new(kind);
+  for (unsigned at = 0; at <= PROBE_FIRST_CAPACITY; at++) {
+    NtsValue key = probe_key(kind, at);
+    put(probe, key, num(at));
+    nts_value_release(key);
+  }
+  nts_map_clear(probe);
+  /* With a clean index the entry reports each key's home slot. Pick keys that
+   * collide even after rehash, near the end so their probe wraps. */
+  uint32_t bucket = probe->slots - 2u;
+  unsigned found = 0;
+  for (unsigned at = 0; at < 4096 && found < PROBE_KEYS; at++) {
+    NtsValue key = probe_key(kind, at);
+    if ((uint32_t)nts_map_entry(probe, key, kind) == bucket) {
+      keys[found++] = key;
+    } else {
+      nts_value_release(key);
+    }
+  }
+  nts_release(&probe->header);
+  check("the clean index supplies a full batch of colliding keys",
+        found == PROBE_KEYS);
+  if (found == PROBE_KEYS) {
+    NtsMap *map = nts_map_new(kind);
+    NtsMap *set = nts_set_new(kind);
+    probe_through_tombstones(map, keys, bucket);
+    probe_through_tombstones(set, keys, bucket);
+    nts_release(&map->header);
+    nts_release(&set->header);
+  }
+  while (found) {
+    nts_value_release(keys[--found]);
+  }
+}
+
 /* A `set` through a view that promises nothing about the key, as a
  * `Map<unknown, unknown>` parameter's does. */
 static void put_wide(NtsMap *m, NtsValue key, NtsValue value) {
@@ -297,6 +417,9 @@ int main(void) {
   value_columns();
   raw_number_copies();
   size_t base = nts_live_bytes();
+
+  colliding_absent_probes(NTS_KEY_NUMBER);
+  colliding_absent_probes(NTS_KEY_STRING);
 
   /* --- order survives deletion and reinsertion -------------------------
    * node: for (const k of ["a".."e"]) m.set(k, ...); delete b, d;

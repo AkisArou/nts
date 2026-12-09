@@ -136,9 +136,7 @@ static void foreign_order(const NtsDescriptor *descriptor) {
   Node *owner = make(descriptor);
   Foreign direct = {owner, false}, tagged = {owner, true};
   owner->foreign = &direct;
-  owner->value = nts_value_of_undefined();
-  owner->value.tag = NTS_TAG_HANDLE_OBJC;
-  owner->value.as.native = &tagged;
+  owner->value = nts_value_of_handle(&tagged, NTS_TAG_HANDLE_OBJC);
   nts_release(&owner->header);
   check("direct and erased foreign edges each finalize once",
         foreign_calls == finalized + 2);
