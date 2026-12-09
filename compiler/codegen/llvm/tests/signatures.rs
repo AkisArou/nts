@@ -217,73 +217,41 @@ static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::
 /// The `nts_` functions the headers in `dir` declare for the target `flags`
 /// name -- declarations, not `static inline` definitions, which have no symbol.
 fn declared_names(dir: &std::path::Path, flags: &[String]) -> Option<Vec<String>> {
-    // **The target's declarations, preprocessed**, not the headers' text: a
-    // Windows-only helper sits under `#if defined(_WIN32)`, so it is in the
-    // Win64 table and not System V's -- each table is what its target's
-    // compiler sees. Read as text, the System V probe named the Windows
-    // helpers and failed to compile, on the one box that cannot build them.
-    // Comments go too, so one mentioning `nts_foo(` is no longer a candidate.
+    // The target's AST lets clang resolve conditional declarations and separate
+    // external symbols from calls inside inline definitions. Picking out names
+    // from preprocessed source made the probe take the address of an inline
+    // accessor and compare the memcpy intrinsic from its body.
     std::fs::write(
         dir.join("names.c"),
         "#include \"nts_runtime.h\"\n#include \"nts_unicode.h\"\n",
     )
     .ok()?;
-    let preprocessed = std::process::Command::new("clang")
+    let ast = std::process::Command::new("clang")
         .args(flags)
-        .args(["-E", "-P", "-w", "-I"])
+        .args(["-Xclang", "-ast-dump", "-fsyntax-only", "-w", "-I"])
         .arg(dir)
         .arg(dir.join("names.c"))
         .output()
         .ok()?;
     assert!(
-        preprocessed.status.success(),
-        "the headers did not preprocess:\n{}",
-        String::from_utf8_lossy(&preprocessed.stderr)
+        ast.status.success(),
+        "the header's declarations did not compile:\n{}",
+        String::from_utf8_lossy(&ast.stderr)
     );
-    let text = String::from_utf8_lossy(&preprocessed.stdout).into_owned();
-    let mut names: Vec<String> = Vec::new();
-    for line in text.lines() {
-        // A declaration, not a `static inline` definition: the second has no
-        // symbol for anything to link against, which is the whole distinction
-        // this table exists to respect.
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("static") || !line.contains("nts_") || !line.contains('(') {
-            continue;
-        }
-        // The first `nts_` identifier directly followed by `(`: the function's
-        // name, which is not the first parenthesis on the line when the
-        // function returns a function pointer --
-        // `void (*nts_closure_notify(void))(void *);` read by its first `(`
-        // named a function `void`, and the helper was carried by hand.
-        let Some(open) = line.match_indices("nts_").find_map(|(at, _)| {
-            let rest = &line[at..];
-            let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_'))?;
-            rest[end..].starts_with('(').then_some(at + end)
-        }) else {
-            continue;
-        };
-        let before = &line[..open];
-        // Where the name starts. `rfind` answering nothing means the whole of
-        // `before` *is* the name -- a declaration whose return type wrapped to
-        // the previous line, which is what clang-format does once a line gets
-        // long enough. That used to `continue`, so adding an attribute to
-        // `nts_array_new_uninitialized` reflowed its declaration, dropped it
-        // from the table, and left the backend emitting a call to a helper it
-        // then neither declared nor converted the argument for.
-        let start = before
-            .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .map_or(0, |at| at + 1);
-        let name = &before[start..];
-        if !name.starts_with("nts_") || names.iter().any(|known| known == name) {
-            continue;
-        }
-        // Only a declaration ends in `);` on the same line or continues; a
-        // definition opens a brace.
-        if line.contains('{') {
-            continue;
-        }
-        names.push(name.to_owned());
-    }
+    let mut names: Vec<String> = String::from_utf8_lossy(&ast.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (_, function) = line.split_once("FunctionDecl ")?;
+            let (declaration, ty) = function.split_once(" '")?;
+            let name = declaration.split_whitespace().last()?;
+            let (_, specifiers) = ty.rsplit_once('\'')?;
+            (name.starts_with("nts_")
+                && !specifiers.split_whitespace().any(|part| part == "static"))
+            .then(|| name.to_owned())
+        })
+        .collect();
+    names.sort_unstable();
+    names.dedup();
     Some(names)
 }
 

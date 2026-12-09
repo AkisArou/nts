@@ -2792,6 +2792,8 @@ static SIGNATURES: &[Declared] = &[
         Some(HirType::Bool),
         Raising::NoRaise,
     ),
+    ("nts_value_load", None, None, Raising::NoRaise),
+    ("nts_value_native", None, None, Raising::NoRaise),
     (
         "nts_value_number",
         Some(&[None]),
