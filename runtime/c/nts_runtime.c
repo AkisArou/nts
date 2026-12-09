@@ -10153,6 +10153,276 @@ static uint32_t nts_hash_wide_units(const uint16_t *units, uint32_t length) {
   }
   return nts_hash_mix(h);
 }
+
+#define NTS_STRING_HASH_SIPHASH_13 1
+#define NTS_STRING_HASH_RAPIDHASH_V3 2
+#ifdef NTS_STRING_HASH_CANDIDATE
+_Static_assert(NTS_TAG_STRING == 3, "string hash tag differs");
+
+static inline __attribute__((always_inline)) uint64_t
+nts_hash_pack_narrow(const unsigned char *units, uint64_t at, unsigned count) {
+  uint64_t word = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    uint64_t index = at + i;
+    uint64_t unit = index == 0 ? NTS_TAG_STRING : units[index - 1];
+    word |= unit << (16 * i);
+  }
+  return word;
+}
+
+static inline __attribute__((always_inline)) uint64_t
+nts_hash_pack_wide(const uint16_t *units, uint64_t at, unsigned count) {
+  uint64_t word = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    uint64_t index = at + i;
+    uint64_t unit = index == 0 ? NTS_TAG_STRING : units[index - 1];
+    word |= unit << (16 * i);
+  }
+  return word;
+}
+
+#if NTS_STRING_HASH_CANDIDATE == NTS_STRING_HASH_SIPHASH_13
+typedef struct {
+  uint64_t k0, k1;
+} NtsStringHashKey;
+
+typedef struct {
+  uint64_t v0, v1, v2, v3;
+} NtsSipState;
+
+static inline uint64_t nts_sip_rotate(uint64_t word, unsigned bits) {
+  return (word << bits) | (word >> (64 - bits));
+}
+
+static inline void nts_sip_round(NtsSipState *s) {
+  s->v0 += s->v1;
+  s->v1 = nts_sip_rotate(s->v1, 13) ^ s->v0;
+  s->v0 = nts_sip_rotate(s->v0, 32);
+  s->v2 += s->v3;
+  s->v3 = nts_sip_rotate(s->v3, 16) ^ s->v2;
+  s->v0 += s->v3;
+  s->v3 = nts_sip_rotate(s->v3, 21) ^ s->v0;
+  s->v2 += s->v1;
+  s->v1 = nts_sip_rotate(s->v1, 17) ^ s->v2;
+  s->v2 = nts_sip_rotate(s->v2, 32);
+}
+
+static inline void nts_sip_compress(NtsSipState *s, uint64_t word) {
+  s->v3 ^= word;
+  nts_sip_round(s);
+  s->v0 ^= word;
+}
+
+static inline uint64_t nts_string_hash_narrow(const unsigned char *units,
+                                              uint32_t length,
+                                              const NtsStringHashKey *key) {
+  NtsSipState s = {
+      0x736f6d6570736575ULL ^ key->k0, 0x646f72616e646f6dULL ^ key->k1,
+      0x6c7967656e657261ULL ^ key->k0, 0x7465646279746573ULL ^ key->k1};
+  uint64_t count = (uint64_t)length + 1;
+  uint64_t at = 0;
+  for (; at + 4 <= count; at += 4) {
+    nts_sip_compress(&s, nts_hash_pack_narrow(units, at, 4));
+  }
+  uint64_t tail = (2 * count) << 56;
+  tail |= nts_hash_pack_narrow(units, at, (unsigned)(count - at));
+  nts_sip_compress(&s, tail);
+  s.v2 ^= 0xff;
+  nts_sip_round(&s);
+  nts_sip_round(&s);
+  nts_sip_round(&s);
+  return s.v0 ^ s.v1 ^ s.v2 ^ s.v3;
+}
+
+static inline uint64_t nts_string_hash_wide(const uint16_t *units,
+                                            uint32_t length,
+                                            const NtsStringHashKey *key) {
+  NtsSipState s = {
+      0x736f6d6570736575ULL ^ key->k0, 0x646f72616e646f6dULL ^ key->k1,
+      0x6c7967656e657261ULL ^ key->k0, 0x7465646279746573ULL ^ key->k1};
+  uint64_t count = (uint64_t)length + 1;
+  uint64_t at = 0;
+  for (; at + 4 <= count; at += 4) {
+    nts_sip_compress(&s, nts_hash_pack_wide(units, at, 4));
+  }
+  uint64_t tail = (2 * count) << 56;
+  tail |= nts_hash_pack_wide(units, at, (unsigned)(count - at));
+  nts_sip_compress(&s, tail);
+  s.v2 ^= 0xff;
+  nts_sip_round(&s);
+  nts_sip_round(&s);
+  nts_sip_round(&s);
+  return s.v0 ^ s.v1 ^ s.v2 ^ s.v3;
+}
+#elif NTS_STRING_HASH_CANDIDATE == NTS_STRING_HASH_RAPIDHASH_V3
+/*
+ * rapidhash v3, Copyright (C) 2025 Nicolas De Carli
+ * Based on wyhash by Wang Yi <godspeed_china@yeah.net>.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+typedef struct {
+  uint64_t seed;
+  uint64_t secret[8];
+} NtsStringHashKey;
+
+static inline uint64_t nts_rapid_mix(uint64_t a, uint64_t b) {
+  unsigned __int128 product = (unsigned __int128)a * b;
+  return (uint64_t)product ^ (uint64_t)(product >> 64);
+}
+
+static inline __attribute__((always_inline)) uint64_t nts_rapid_block_narrow(
+    const unsigned char *units, uint64_t at, uint64_t secret, uint64_t seed) {
+  return nts_rapid_mix(nts_hash_pack_narrow(units, at, 4) ^ secret,
+                       nts_hash_pack_narrow(units, at + 4, 4) ^ seed);
+}
+
+static inline uint64_t nts_string_hash_narrow(const unsigned char *units,
+                                              uint32_t length,
+                                              const NtsStringHashKey *key) {
+  const uint64_t *secret = key->secret;
+  uint64_t seed = key->seed ^ nts_rapid_mix(key->seed ^ secret[2], secret[1]);
+  uint64_t count = (uint64_t)length + 1;
+  uint64_t a, b;
+  if (count <= 8) {
+    if (count >= 2) {
+      seed ^= 2 * count;
+      if (count >= 4) {
+        a = nts_hash_pack_narrow(units, 0, 4);
+        b = nts_hash_pack_narrow(units, count - 4, 4);
+      } else {
+        a = nts_hash_pack_narrow(units, 0, 2);
+        b = nts_hash_pack_narrow(units, count - 2, 2);
+      }
+    } else {
+      // The two bytes of the tag are the entire message.
+      a = ((uint64_t)(NTS_TAG_STRING & 0xff) << 45) | (NTS_TAG_STRING >> 8);
+      b = NTS_TAG_STRING >> 8;
+    }
+  } else {
+    uint64_t at = 0;
+    if (count > 56) {
+      uint64_t lane1 = seed, lane2 = seed, lane3 = seed;
+      uint64_t lane4 = seed, lane5 = seed, lane6 = seed;
+      do {
+        seed = nts_rapid_block_narrow(units, at, secret[0], seed);
+        lane1 = nts_rapid_block_narrow(units, at + 8, secret[1], lane1);
+        lane2 = nts_rapid_block_narrow(units, at + 16, secret[2], lane2);
+        lane3 = nts_rapid_block_narrow(units, at + 24, secret[3], lane3);
+        lane4 = nts_rapid_block_narrow(units, at + 32, secret[4], lane4);
+        lane5 = nts_rapid_block_narrow(units, at + 40, secret[5], lane5);
+        lane6 = nts_rapid_block_narrow(units, at + 48, secret[6], lane6);
+        at += 56;
+        count -= 56;
+      } while (count > 56);
+      seed ^= lane1 ^ lane2 ^ lane3 ^ lane4 ^ lane5 ^ lane6;
+    }
+    if (count > 8)
+      seed = nts_rapid_block_narrow(units, at, secret[2], seed);
+    if (count > 16)
+      seed = nts_rapid_block_narrow(units, at + 8, secret[2], seed);
+    if (count > 24)
+      seed = nts_rapid_block_narrow(units, at + 16, secret[1], seed);
+    if (count > 32)
+      seed = nts_rapid_block_narrow(units, at + 24, secret[1], seed);
+    if (count > 40)
+      seed = nts_rapid_block_narrow(units, at + 32, secret[2], seed);
+    if (count > 48)
+      seed = nts_rapid_block_narrow(units, at + 40, secret[1], seed);
+    a = nts_hash_pack_narrow(units, at + count - 8, 4) ^ (2 * count);
+    b = nts_hash_pack_narrow(units, at + count - 4, 4);
+  }
+  unsigned __int128 product = (unsigned __int128)(a ^ secret[1]) * (b ^ seed);
+  return nts_rapid_mix((uint64_t)product ^ secret[7],
+                       (uint64_t)(product >> 64) ^ secret[1] ^ (2 * count));
+}
+
+static inline __attribute__((always_inline)) uint64_t nts_rapid_block_wide(
+    const uint16_t *units, uint64_t at, uint64_t secret, uint64_t seed) {
+  return nts_rapid_mix(nts_hash_pack_wide(units, at, 4) ^ secret,
+                       nts_hash_pack_wide(units, at + 4, 4) ^ seed);
+}
+
+static inline uint64_t nts_string_hash_wide(const uint16_t *units,
+                                            uint32_t length,
+                                            const NtsStringHashKey *key) {
+  const uint64_t *secret = key->secret;
+  uint64_t seed = key->seed ^ nts_rapid_mix(key->seed ^ secret[2], secret[1]);
+  uint64_t count = (uint64_t)length + 1;
+  uint64_t a, b;
+  if (count <= 8) {
+    if (count >= 2) {
+      seed ^= 2 * count;
+      if (count >= 4) {
+        a = nts_hash_pack_wide(units, 0, 4);
+        b = nts_hash_pack_wide(units, count - 4, 4);
+      } else {
+        a = nts_hash_pack_wide(units, 0, 2);
+        b = nts_hash_pack_wide(units, count - 2, 2);
+      }
+    } else {
+      // The two bytes of the tag are the entire message.
+      a = ((uint64_t)(NTS_TAG_STRING & 0xff) << 45) | (NTS_TAG_STRING >> 8);
+      b = NTS_TAG_STRING >> 8;
+    }
+  } else {
+    uint64_t at = 0;
+    if (count > 56) {
+      uint64_t lane1 = seed, lane2 = seed, lane3 = seed;
+      uint64_t lane4 = seed, lane5 = seed, lane6 = seed;
+      do {
+        seed = nts_rapid_block_wide(units, at, secret[0], seed);
+        lane1 = nts_rapid_block_wide(units, at + 8, secret[1], lane1);
+        lane2 = nts_rapid_block_wide(units, at + 16, secret[2], lane2);
+        lane3 = nts_rapid_block_wide(units, at + 24, secret[3], lane3);
+        lane4 = nts_rapid_block_wide(units, at + 32, secret[4], lane4);
+        lane5 = nts_rapid_block_wide(units, at + 40, secret[5], lane5);
+        lane6 = nts_rapid_block_wide(units, at + 48, secret[6], lane6);
+        at += 56;
+        count -= 56;
+      } while (count > 56);
+      seed ^= lane1 ^ lane2 ^ lane3 ^ lane4 ^ lane5 ^ lane6;
+    }
+    if (count > 8)
+      seed = nts_rapid_block_wide(units, at, secret[2], seed);
+    if (count > 16)
+      seed = nts_rapid_block_wide(units, at + 8, secret[2], seed);
+    if (count > 24)
+      seed = nts_rapid_block_wide(units, at + 16, secret[1], seed);
+    if (count > 32)
+      seed = nts_rapid_block_wide(units, at + 24, secret[1], seed);
+    if (count > 40)
+      seed = nts_rapid_block_wide(units, at + 32, secret[2], seed);
+    if (count > 48)
+      seed = nts_rapid_block_wide(units, at + 40, secret[1], seed);
+    a = nts_hash_pack_wide(units, at + count - 8, 4) ^ (2 * count);
+    b = nts_hash_pack_wide(units, at + count - 4, 4);
+  }
+  unsigned __int128 product = (unsigned __int128)(a ^ secret[1]) * (b ^ seed);
+  return nts_rapid_mix((uint64_t)product ^ secret[7],
+                       (uint64_t)(product >> 64) ^ secret[1] ^ (2 * count));
+}
+
+#else
+#error Unknown NTS_STRING_HASH_CANDIDATE
+#endif
+#endif
 /* END GENERATED NATIVE STRING HASH */
 
 /* Hash code units rather than storage bytes, so narrow and wide equal strings

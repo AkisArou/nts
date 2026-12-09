@@ -1,8 +1,10 @@
 //! Native string hashing, shared by literal emission and the generated C runtime.
 //!
-//! Hash UTF-16 code units, independent of the narrow/wide storage chosen by an
-//! emitter. The operation lists below also generate the runtime's C primitives;
-//! the tests reject a stale generated block and execute both C storage widths.
+//! The live digest is shared with the literal emitters. The keyed candidates
+//! hash the string domain tag followed by each UTF-16 code unit, all in
+//! little-endian order. They take an explicit key and return all 64 bits.
+//! Candidate selection is at C compile time, leaving the live digest in use
+//! until the process key and lazy literal metadata are available.
 use std::fmt::Write;
 
 /// A literal has a settled hash, even though its storage cannot be written.
@@ -10,6 +12,7 @@ use std::fmt::Write;
 pub const HASHED: u32 = 0x80;
 
 const SEED: u64 = 0xcbf2_9ce4_8422_2325;
+const WIDTHS: [(&str, &str); 2] = [("narrow", "unsigned char"), ("wide", "uint16_t")];
 
 #[derive(Clone, Copy, Debug)]
 enum Op {
@@ -83,7 +86,7 @@ pub fn runtime_source() -> String {
     );
     emit_ops(&mut out, MIX, "  ");
     out.push_str("  return (uint32_t)h;\n}\n");
-    for (name, element) in [("narrow", "unsigned char"), ("wide", "uint16_t")] {
+    for (name, element) in WIDTHS {
         let params = if name == "narrow" {
             format!("const {element} *units,\n{}uint32_t length", " ".repeat(38))
         } else {
@@ -99,14 +102,240 @@ pub fn runtime_source() -> String {
         emit_ops(&mut out, STEP, "    ");
         out.push_str("  }\n  return nts_hash_mix(h);\n}\n");
     }
+    out.push('\n');
+    out.push_str(&candidate_source());
     let _ = writeln!(out, "{END}");
     out
 }
 
+// The first logical code unit is the domain tag. Offsets in the hash kernels
+// count logical code units, so a word's low 16 bits always hold its first unit.
+const STRING_TAG: u16 = 3;
+
+fn candidate_source() -> String {
+    let mut out = format!(
+        "#define NTS_STRING_HASH_SIPHASH_13 1\n\
+         #define NTS_STRING_HASH_RAPIDHASH_V3 2\n\
+         #ifdef NTS_STRING_HASH_CANDIDATE\n\
+         _Static_assert(NTS_TAG_STRING == {STRING_TAG}, \"string hash tag differs\");\n\n"
+    );
+    for (width, element) in WIDTHS {
+        emit_width(&mut out, UNIT_READER, width, element);
+    }
+    for (condition, helpers, body) in [
+        (
+            "#if NTS_STRING_HASH_CANDIDATE == NTS_STRING_HASH_SIPHASH_13",
+            SIP_HELPERS,
+            SIP_BODY,
+        ),
+        (
+            "#elif NTS_STRING_HASH_CANDIDATE == NTS_STRING_HASH_RAPIDHASH_V3",
+            RAPID_HELPERS,
+            RAPID_BODY,
+        ),
+    ] {
+        let _ = writeln!(out, "{condition}");
+        out.push_str(helpers);
+        for (width, element) in WIDTHS {
+            emit_width(&mut out, body, width, element);
+        }
+    }
+    out.push_str("\n#else\n#error Unknown NTS_STRING_HASH_CANDIDATE\n#endif\n#endif\n");
+    out
+}
+
+fn emit_width(out: &mut String, template: &str, width: &str, element: &str) {
+    out.push_str(
+        &template
+            .replace("@width@", width)
+            .replace("@unit@", element)
+            .replace(
+                "@hash_pad@",
+                &" ".repeat("static inline uint64_t nts_string_hash_(".len() + width.len()),
+            ),
+    );
+}
+
+// A virtual prefix and a register-sized pack, specialized for the backing
+// width. Every full-word caller supplies a constant count. The only variable
+// count is the SipHash tail, which reads at most three units.
+const UNIT_READER: &str = "static inline __attribute__((always_inline)) uint64_t
+nts_hash_pack_@width@(const @unit@ *units, uint64_t at, unsigned count) {
+  uint64_t word = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    uint64_t index = at + i;
+    uint64_t unit = index == 0 ? NTS_TAG_STRING : units[index - 1];
+    word |= unit << (16 * i);
+  }
+  return word;
+}
+
+";
+
+// SipHash reference: veorq/SipHash at 32d067603b93b47828700880649198e0bfbbcffa
+// (CC0), configured with one compression round and three finalization rounds.
+const SIP_HELPERS: &str = "typedef struct {
+  uint64_t k0, k1;
+} NtsStringHashKey;
+
+typedef struct {
+  uint64_t v0, v1, v2, v3;
+} NtsSipState;
+
+static inline uint64_t nts_sip_rotate(uint64_t word, unsigned bits) {
+  return (word << bits) | (word >> (64 - bits));
+}
+
+static inline void nts_sip_round(NtsSipState *s) {
+  s->v0 += s->v1;
+  s->v1 = nts_sip_rotate(s->v1, 13) ^ s->v0;
+  s->v0 = nts_sip_rotate(s->v0, 32);
+  s->v2 += s->v3;
+  s->v3 = nts_sip_rotate(s->v3, 16) ^ s->v2;
+  s->v0 += s->v3;
+  s->v3 = nts_sip_rotate(s->v3, 21) ^ s->v0;
+  s->v2 += s->v1;
+  s->v1 = nts_sip_rotate(s->v1, 17) ^ s->v2;
+  s->v2 = nts_sip_rotate(s->v2, 32);
+}
+
+static inline void nts_sip_compress(NtsSipState *s, uint64_t word) {
+  s->v3 ^= word;
+  nts_sip_round(s);
+  s->v0 ^= word;
+}
+";
+
+const SIP_BODY: &str = "
+static inline uint64_t nts_string_hash_@width@(const @unit@ *units,
+@hash_pad@uint32_t length,
+@hash_pad@const NtsStringHashKey *key) {
+  NtsSipState s = {
+      0x736f6d6570736575ULL ^ key->k0, 0x646f72616e646f6dULL ^ key->k1,
+      0x6c7967656e657261ULL ^ key->k0, 0x7465646279746573ULL ^ key->k1};
+  uint64_t count = (uint64_t)length + 1;
+  uint64_t at = 0;
+  for (; at + 4 <= count; at += 4) {
+    nts_sip_compress(&s, nts_hash_pack_@width@(units, at, 4));
+  }
+  uint64_t tail = (2 * count) << 56;
+  tail |= nts_hash_pack_@width@(units, at, (unsigned)(count - at));
+  nts_sip_compress(&s, tail);
+  s.v2 ^= 0xff;
+  nts_sip_round(&s);
+  nts_sip_round(&s);
+  nts_sip_round(&s);
+  return s.v0 ^ s.v1 ^ s.v2 ^ s.v3;
+}
+";
+
+// rapidhash v3 (FAST and COMPACT) from Nicoshev/rapidhash at
+// bc4b4baa48a15ff52ff4725e1ccdcda62815221c. Keep its notice on the emitted C.
+const RAPID_HELPERS: &str = r#"/*
+ * rapidhash v3, Copyright (C) 2025 Nicolas De Carli
+ * Based on wyhash by Wang Yi <godspeed_china@yeah.net>.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+typedef struct {
+  uint64_t seed;
+  uint64_t secret[8];
+} NtsStringHashKey;
+
+static inline uint64_t nts_rapid_mix(uint64_t a, uint64_t b) {
+  unsigned __int128 product = (unsigned __int128)a * b;
+  return (uint64_t)product ^ (uint64_t)(product >> 64);
+}
+"#;
+
+const RAPID_BODY: &str = "
+static inline __attribute__((always_inline)) uint64_t nts_rapid_block_@width@(
+    const @unit@ *units, uint64_t at, uint64_t secret, uint64_t seed) {
+  return nts_rapid_mix(nts_hash_pack_@width@(units, at, 4) ^ secret,
+                       nts_hash_pack_@width@(units, at + 4, 4) ^ seed);
+}
+
+static inline uint64_t nts_string_hash_@width@(const @unit@ *units,
+@hash_pad@uint32_t length,
+@hash_pad@const NtsStringHashKey *key) {
+  const uint64_t *secret = key->secret;
+  uint64_t seed = key->seed ^ nts_rapid_mix(key->seed ^ secret[2], secret[1]);
+  uint64_t count = (uint64_t)length + 1;
+  uint64_t a, b;
+  if (count <= 8) {
+    if (count >= 2) {
+      seed ^= 2 * count;
+      if (count >= 4) {
+        a = nts_hash_pack_@width@(units, 0, 4);
+        b = nts_hash_pack_@width@(units, count - 4, 4);
+      } else {
+        a = nts_hash_pack_@width@(units, 0, 2);
+        b = nts_hash_pack_@width@(units, count - 2, 2);
+      }
+    } else {
+      // The two bytes of the tag are the entire message.
+      a = ((uint64_t)(NTS_TAG_STRING & 0xff) << 45) | (NTS_TAG_STRING >> 8);
+      b = NTS_TAG_STRING >> 8;
+    }
+  } else {
+    uint64_t at = 0;
+    if (count > 56) {
+      uint64_t lane1 = seed, lane2 = seed, lane3 = seed;
+      uint64_t lane4 = seed, lane5 = seed, lane6 = seed;
+      do {
+        seed = nts_rapid_block_@width@(units, at, secret[0], seed);
+        lane1 = nts_rapid_block_@width@(units, at + 8, secret[1], lane1);
+        lane2 = nts_rapid_block_@width@(units, at + 16, secret[2], lane2);
+        lane3 = nts_rapid_block_@width@(units, at + 24, secret[3], lane3);
+        lane4 = nts_rapid_block_@width@(units, at + 32, secret[4], lane4);
+        lane5 = nts_rapid_block_@width@(units, at + 40, secret[5], lane5);
+        lane6 = nts_rapid_block_@width@(units, at + 48, secret[6], lane6);
+        at += 56;
+        count -= 56;
+      } while (count > 56);
+      seed ^= lane1 ^ lane2 ^ lane3 ^ lane4 ^ lane5 ^ lane6;
+    }
+    if (count > 8)
+      seed = nts_rapid_block_@width@(units, at, secret[2], seed);
+    if (count > 16)
+      seed = nts_rapid_block_@width@(units, at + 8, secret[2], seed);
+    if (count > 24)
+      seed = nts_rapid_block_@width@(units, at + 16, secret[1], seed);
+    if (count > 32)
+      seed = nts_rapid_block_@width@(units, at + 24, secret[1], seed);
+    if (count > 40)
+      seed = nts_rapid_block_@width@(units, at + 32, secret[2], seed);
+    if (count > 48)
+      seed = nts_rapid_block_@width@(units, at + 40, secret[1], seed);
+    a = nts_hash_pack_@width@(units, at + count - 8, 4) ^ (2 * count);
+    b = nts_hash_pack_@width@(units, at + count - 4, 4);
+  }
+  unsigned __int128 product = (unsigned __int128)(a ^ secret[1]) * (b ^ seed);
+  return nts_rapid_mix((uint64_t)product ^ secret[7],
+                       (uint64_t)(product >> 64) ^ secret[1] ^ (2 * count));
+}
+";
+
 #[cfg(test)]
 mod tests {
-    use super::{BEGIN, END, hash_units, runtime_source};
-    use std::{fs, process::Command};
+    use super::{BEGIN, END, STRING_TAG, candidate_source, hash_units, runtime_source};
+    use std::{fmt::Write, fs, process::Command};
 
     #[test]
     fn runtime_source_is_current() {
@@ -121,6 +350,128 @@ mod tests {
     }
 
     struct ProbeDir(crate::scratch::StdScratchDir);
+
+    const VECTORS: &str = include_str!("string_hash_vectors.tsv");
+
+    fn known_answer_probe() -> String {
+        let mut source = format!(
+            "#include <stdint.h>\n#include <stdio.h>\n\
+             enum {{ NTS_TAG_STRING = {STRING_TAG} }};\n\
+             {}\n\
+             #if NTS_STRING_HASH_CANDIDATE == NTS_STRING_HASH_SIPHASH_13\n\
+             #define EXPECTED(sip, rapid) (sip)\n\
+             #else\n\
+             #define EXPECTED(sip, rapid) (rapid)\n\
+             #endif\n\
+             __attribute__((noinline)) uint64_t probe_narrow(\n\
+                  const unsigned char *units, uint32_t length, const NtsStringHashKey *key) {{\n\
+               return nts_string_hash_narrow(units, length, key);\n\
+             }}\n\
+             __attribute__((noinline)) uint64_t probe_wide(\n\
+                  const uint16_t *units, uint32_t length, const NtsStringHashKey *key) {{\n\
+               return nts_string_hash_wide(units, length, key);\n\
+             }}\n\
+             int main(void) {{\n",
+            candidate_source()
+        );
+        for (index, line) in VECTORS.lines().enumerate() {
+            if line.starts_with('#') {
+                continue;
+            }
+            let fields = line.split('\t').collect::<Vec<_>>();
+            match fields.as_slice() {
+                ["key", id, k0, k1, seed, secrets] => {
+                    let secrets = hex_literals(secrets, "ULL");
+                    let _ = writeln!(
+                        source,
+                        "#if NTS_STRING_HASH_CANDIDATE == NTS_STRING_HASH_SIPHASH_13\n\
+                         const NtsStringHashKey key_{id} = {{0x{k0}ULL, 0x{k1}ULL}};\n\
+                         #else\n\
+                         const NtsStringHashKey key_{id} = {{0x{seed}ULL, {{{secrets}}}}};\n\
+                         #endif"
+                    );
+                }
+                ["vector", id, key, width, sip, rapid, units] => {
+                    let (reader, element) = match *width {
+                        "8" => ("narrow", "unsigned char"),
+                        "16" => ("wide", "uint16_t"),
+                        _ => panic!("unknown vector width {width}"),
+                    };
+                    let (data, length) = if *units == "-" {
+                        ("NULL".to_owned(), 0)
+                    } else {
+                        let data = hex_literals(units, "u");
+                        (
+                            format!("(const {element}[]){{{data}}}"),
+                            units.split(',').count(),
+                        )
+                    };
+                    let _ = writeln!(
+                        source,
+                        "uint64_t got_{index} = probe_{reader}({data}, {length}, &key_{key});\n\
+                         uint64_t expected_{index} = EXPECTED(0x{sip}ULL, 0x{rapid}ULL);\n\
+                         if (got_{index} != expected_{index}) {{\n\
+                           fprintf(stderr, \"{id} (key {key}, width {width}): expected %016llx, got %016llx\\n\",\n\
+                                   (unsigned long long)expected_{index}, (unsigned long long)got_{index});\n\
+                           return 1;\n\
+                         }}"
+                    );
+                }
+                _ => panic!("invalid string hash vector line: {line}"),
+            }
+        }
+        source.push_str("return 0;\n}\n");
+        source
+    }
+
+    fn hex_literals(csv: &str, suffix: &str) -> String {
+        csv.split(',')
+            .map(|digits| format!("0x{digits}{suffix}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn run(command: &mut Command) {
+        let result = command.output().expect("run hash probe command");
+        assert!(
+            result.status.success(),
+            "{command:?}: {}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr),
+        );
+    }
+
+    fn run_known_answer_vectors(emit_llvm: bool) {
+        let dir = crate::scratch::StdScratchDir::path_in_std_target("string-hash-known-answers");
+        fs::create_dir_all(&dir).expect("create known-answer probe directory");
+        let source = dir.join("vectors.c");
+        fs::write(&source, known_answer_probe()).expect("write known-answer probe");
+        for algorithm in ["NTS_STRING_HASH_SIPHASH_13", "NTS_STRING_HASH_RAPIDHASH_V3"] {
+            let binary = dir.join(algorithm);
+            let mut cc = Command::new("clang");
+            cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
+                .arg(format!("-DNTS_STRING_HASH_CANDIDATE={algorithm}"))
+                .arg(&source);
+            if emit_llvm {
+                let ir = dir.join(format!("{algorithm}.ll"));
+                run(cc.args(["-S", "-emit-llvm", "-o"]).arg(&ir));
+                run(Command::new("clang").arg(ir).arg("-o").arg(&binary));
+            } else {
+                run(cc.arg("-o").arg(&binary));
+            }
+            run(&mut Command::new(binary));
+        }
+    }
+
+    #[test]
+    fn c_candidates_match_known_answers() {
+        run_known_answer_vectors(false);
+    }
+
+    #[test]
+    fn llvm_candidates_match_known_answers() {
+        run_known_answer_vectors(true);
+    }
 
     #[test]
     fn c_and_rust_hash_the_same_utf16_corpus_in_both_widths() {
@@ -154,7 +505,6 @@ mod tests {
             runtime_source()
         );
         for (index, units) in corpus.iter().enumerate() {
-            use std::fmt::Write;
             let data = units
                 .iter()
                 .map(u16::to_string)
