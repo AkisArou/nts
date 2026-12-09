@@ -9,17 +9,35 @@ use crate::hir::{
 
 mod refine;
 
-const MAX_VALUES: usize = 4096;
-const MAX_BLOCKS: usize = 256;
-const WORK: usize = 65_536;
+/// Work allowed per value, block and edge argument of the function. Every
+/// value is decided once, when the last of its sources is, so the analysis
+/// uses a constant share of this; the budget only stops a defect.
+const WORK_PER_ITEM: usize = 16;
 
 struct Budget {
     left: usize,
+    total: usize,
 }
 
 impl Budget {
-    fn new() -> Self {
-        Self { left: WORK }
+    fn of(func: &Func) -> Self {
+        let edges: usize = func
+            .blocks
+            .iter()
+            .map(|block| match &block.terminator {
+                Terminator::Jump { args, .. } => args.len(),
+                Terminator::Branch {
+                    then_args,
+                    else_args,
+                    ..
+                } => then_args.len() + else_args.len(),
+                _ => 0,
+            })
+            .sum();
+        let total = WORK_PER_ITEM
+            .saturating_mul(func.values.len() + func.blocks.len() + edges)
+            .max(WORK_PER_ITEM);
+        Self { left: total, total }
     }
 
     fn charge(&mut self, count: usize) -> Result<(), ()> {
@@ -32,7 +50,7 @@ impl Budget {
     }
 
     fn used(&self) -> usize {
-        WORK - self.left
+        self.total - self.left
     }
 }
 
@@ -45,12 +63,8 @@ pub(in crate::hir) struct FunctionFacts {
 
 impl FunctionFacts {
     pub(in crate::hir) fn of(func: &Func, read: impl Fn(ValueId) -> Option<ValueFact>) -> Self {
-        let mut budget = Budget::new();
-        let values = if func.values.len() <= MAX_VALUES && func.blocks.len() <= MAX_BLOCKS {
-            analyze(func, read, &mut budget)
-        } else {
-            Err(())
-        };
+        let mut budget = Budget::of(func);
+        let values = analyze(func, read, &mut budget);
         let budget_exhaustions = usize::from(values.is_err());
         Self {
             values: values.unwrap_or_default(),
@@ -116,24 +130,51 @@ fn analyze(
             read(id).or_else(|| scalar(func, op))
         })
         .collect();
-    let mut contexts = None;
-    loop {
-        let mut changed = false;
-        for block in &func.blocks {
-            for &id in block.params.iter().chain(&block.ops) {
-                budget.charge(1)?;
-                let at = id.0 as usize;
-                if values[at].is_none()
-                    && let Some(fact) =
-                        propagated(func, &incoming, &mut contexts, budget, id, &values)?
-                {
-                    values[at] = Some(fact);
-                    changed = true;
+    // A value waits for each undecided source it reads; deciding a source
+    // releases its users. Each value is decided at most once.
+    let mut waiting = vec![0_usize; values.len()];
+    let mut users = vec![Vec::new(); values.len()];
+    let mut ready = Vec::new();
+    for block in &func.blocks {
+        for &id in block.params.iter().chain(&block.ops) {
+            budget.charge(1)?;
+            let at = id.0 as usize;
+            if values[at].is_some() {
+                continue;
+            }
+            let sources = match &func.value(id).kind {
+                OpKind::Erase { value, .. }
+                | OpKind::Convert(value)
+                | OpKind::Unerase { value, .. } => std::slice::from_ref(value),
+                OpKind::BlockParam(_) => incoming[at].as_slice(),
+                _ => &[],
+            };
+            budget.charge(sources.len())?;
+            for source in sources {
+                if values[source.0 as usize].is_none() {
+                    users[source.0 as usize].push(id);
+                    waiting[at] += 1;
                 }
             }
+            if waiting[at] == 0 {
+                ready.push(id);
+            }
         }
-        if !changed {
-            break;
+    }
+    let mut contexts = None;
+    while let Some(id) = ready.pop() {
+        budget.charge(1)?;
+        let Some(fact) = propagated(func, &incoming, &mut contexts, budget, id, &values)? else {
+            continue;
+        };
+        values[id.0 as usize] = Some(fact);
+        for user in std::mem::take(&mut users[id.0 as usize]) {
+            budget.charge(1)?;
+            let at = user.0 as usize;
+            waiting[at] -= 1;
+            if waiting[at] == 0 {
+                ready.push(user);
+            }
         }
     }
     Ok(values
@@ -291,7 +332,7 @@ mod tests {
     use super::*;
     use hir::contents::CollectionSlot;
     use hir::memory::{Contents, Limits};
-    use hir::{Absent, Block, JsText, ManagedType, Op, Origin, Program, Terminator};
+    use hir::{Absent, Block, BlockId, JsText, ManagedType, Op, Origin, Program, Terminator};
     use nts_diagnostics::{Location, SourceId, Span};
     use rustc_hash::FxHashMap;
 
@@ -564,6 +605,85 @@ mod tests {
             contents.slot(1, ValueId(0), CollectionSlot::Value),
             ValueFact::Unknown(Unknown::AmbiguousIdentity),
         );
+    }
+
+    /// Blocks whose data flows against their order: block 0 sends a
+    /// constant to the last block, and each block passes it to the one before.
+    /// A round-robin walk in block order decides one block per round.
+    fn backward_chain(blocks: u32) -> Func {
+        let mut func = fixture(op(OpKind::ConstFloat(1.0), number()));
+        func.values.clear();
+        func.blocks.clear();
+        func.values.push(op(OpKind::ConstFloat(7.0), number()));
+        func.blocks.push(Block {
+            params: Vec::new(),
+            ops: vec![ValueId(0)],
+            terminator: Terminator::Jump {
+                target: BlockId(blocks - 1),
+                args: vec![ValueId(0)],
+            },
+        });
+        for block in 1..blocks {
+            let param = ValueId(u32::try_from(func.values.len()).expect("test size"));
+            func.values.push(op(OpKind::BlockParam(0), number()));
+            func.values.push(erase(param.0));
+            func.blocks.push(Block {
+                params: vec![param],
+                ops: vec![ValueId(param.0 + 1)],
+                terminator: if block == 1 {
+                    Terminator::Return(None)
+                } else {
+                    Terminator::Jump {
+                        target: BlockId(block - 1),
+                        args: vec![param],
+                    }
+                },
+            });
+        }
+        func
+    }
+
+    #[test]
+    fn work_per_value_is_flat_across_function_size() {
+        // 1x, 4x and 16x the former 256-block cap; the two larger ones are
+        // also past the former 4,096-value cap.
+        let mut per_value = Vec::new();
+        for blocks in [256_u32, 1024, 4096] {
+            let func = backward_chain(blocks);
+            let facts = FunctionFacts::of(&func, |_| None);
+            assert_eq!(facts.budget_exhaustions, 0, "{blocks} blocks");
+            let first = func.blocks[1].params[0];
+            assert_eq!(
+                facts.value(first),
+                ValueFact::number(Facts::constant(7.0)),
+                "{blocks} blocks: the constant crosses every block"
+            );
+            // Thousandths of a visit per value.
+            let work = facts.visits * 1000 / func.values.len();
+            println!(
+                "provider-cost-control\tblocks={blocks}\tvalues={}\tvisits={}\tper_value_milli={work}",
+                func.values.len(),
+                facts.visits
+            );
+            per_value.push(work);
+        }
+        let least = per_value.iter().min().expect("sizes");
+        let most = per_value.iter().max().expect("sizes");
+        assert!(
+            100 * most <= 101 * least,
+            "work per value is not flat: {per_value:?}"
+        );
+    }
+
+    #[test]
+    fn an_exhausted_budget_stops_the_analysis() {
+        // A defect that outgrew the proportional allowance stops instead of
+        // running on; `FunctionFacts::of` counts that as an exhaustion.
+        let func = backward_chain(64);
+        let mut budget = Budget::of(&func);
+        budget.left = func.values.len();
+        assert!(analyze(&func, |_| None, &mut budget).is_err());
+        assert_eq!(budget.left, 0);
     }
 
     #[test]

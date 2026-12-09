@@ -32,6 +32,9 @@ mod comparison_tests;
 #[path = "build/runtime_effect_tests.rs"]
 mod runtime_effect_tests;
 
+#[path = "build/dispatch.rs"]
+mod dispatch;
+
 #[derive(Debug, Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -2810,7 +2813,7 @@ impl Allocation {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Purpose {
     MemoryReport,
     ArrayLayout,
@@ -2926,6 +2929,8 @@ struct Builder<'p> {
     #[cfg(test)]
     outside_entries: BTreeSet<usize>,
     calls: Vec<(usize, usize, ValueId)>,
+    /// Virtual and closure calls through a slot, past the context bound.
+    dispatch: dispatch::Dispatch,
     operations: usize,
     stages: Vec<(String, usize)>,
     cycles: Vec<Result<cfg::CyclicBlocks<'p>, cfg::CfgError>>,
@@ -3447,6 +3452,9 @@ fn solve(mut build: Builder<'_>) -> Builder<'_> {
     build
         .stages
         .push(("propagation".to_owned(), build.graph.work - start));
+    if purpose == Purpose::MemoryReport {
+        build.settle_dispatch_summaries();
+    }
     build
 }
 
@@ -5027,6 +5035,7 @@ impl<'p> Builder<'p> {
             #[cfg(test)]
             outside_entries: BTreeSet::new(),
             calls: Vec::new(),
+            dispatch: dispatch::Dispatch::new(program.funcs.len()),
             operations,
             stages,
             cycles: index.cycles,
@@ -5973,90 +5982,56 @@ impl<'p> Builder<'p> {
         args: &[ValueId],
         repeated: bool,
     ) {
-        // Charge fan-out before copying it. Once facts are invalidated, body
-        // inventory still runs, but a known dispatch cannot keep expanding.
-        let targets = match callee {
-            Callee::Direct(name) => usize::from(self.by_name.contains_key(name.as_str())),
-            Callee::Virtual { slot, .. } | Callee::Closure { slot } => {
-                self.targets.get(slot).map_or(0, Vec::len)
-            }
-            Callee::External(_) | Callee::Native(_) => 0,
-        };
-        if targets != 0 {
-            if self.graph.failure.is_some() {
+        if let Callee::Virtual { slot, .. } | Callee::Closure { slot } = callee {
+            let known = self
+                .targets
+                .get(slot)
+                .is_some_and(|targets| !targets.is_empty());
+            // Once facts are invalidated, body inventory still runs, but a
+            // known dispatch cannot keep expanding.
+            if known && self.graph.failure.is_some() {
                 return;
             }
-            if targets > self.graph.work_limit.saturating_sub(self.graph.work) {
-                self.graph.failure = Some(Reason::WorkBudget);
-                return;
+            if !known || self.unsealed_targets.contains(slot) {
+                self.opaque(context, id, args, "unresolved call target");
             }
-            self.graph.work += targets;
+            if known {
+                self.dispatch_call(context, id, *slot, args);
+            }
+            return;
         }
-        let targets = match callee {
-            Callee::Direct(name) => self
-                .by_name
-                .get(name.as_str())
-                .copied()
-                .into_iter()
-                .collect(),
-            Callee::Virtual { slot, .. } | Callee::Closure { slot } => {
-                self.targets.get(slot).cloned().unwrap_or_default()
-            }
+        let target = match callee {
+            Callee::Direct(name) => self.by_name.get(name.as_str()).copied(),
             Callee::External(name) => {
                 self.helper(context, id, name, args, repeated);
                 return;
             }
-            Callee::Native(_) => Vec::new(),
+            Callee::Native(_) | Callee::Virtual { .. } | Callee::Closure { .. } => None,
         };
-        let unsealed = matches!(callee,
-            Callee::Virtual { slot, .. } | Callee::Closure { slot }
-                if self.unsealed_targets.contains(slot));
-        if targets.is_empty() || unsealed {
+        let Some(target) = target else {
             self.opaque(context, id, args, "unresolved call target");
-            if targets.is_empty() {
-                return;
-            }
+            return;
+        };
+        if self.graph.failure.is_some() || !self.graph.charge() {
+            return;
         }
-        for target in targets {
-            if self.contents_failed() {
-                return;
-            }
-            let body = &self.program.funcs[target];
-            if body.blocks.is_empty()
-                || (matches!(callee, Callee::Direct(_)) && body.abstract_declaration)
-            {
-                self.opaque(context, id, args, "call body unavailable");
-                continue;
-            }
-            if let Some(summary) = self.summaries[target].clone()
-                && summary
-                    .parameters
-                    .iter()
-                    .all(|slot| args.get(*slot as usize).is_some())
-            {
-                self.summary_used[target] = true;
-                self.apply_summary(context, id, args, &summary);
-                continue;
-            }
-            let child = self.context(target, Some(context), Some(id));
-            self.calls.push((context, child, id));
-            let parameters = self.parameters[target].clone();
-            for (parameter, slot) in parameters {
-                if let Some(arg) = args.get(slot as usize) {
-                    self.graph
-                        .copy(self.value(context, *arg), self.value(child, parameter));
-                } else {
-                    let value = self.value(child, parameter);
-                    self.outside(
-                        child,
-                        value,
-                        format!("{}:missing-parameter:{slot}", self.contexts[child].key),
-                    );
-                }
-            }
-            self.graph
-                .copy(self.contexts[child].result, self.value(context, id));
+        let body = &self.program.funcs[target];
+        if body.blocks.is_empty() || body.abstract_declaration {
+            self.opaque(context, id, args, "call body unavailable");
+            return;
         }
+        if let Some(summary) = self.summaries[target].clone()
+            && summary
+                .parameters
+                .iter()
+                .all(|slot| args.get(*slot as usize).is_some())
+        {
+            self.summary_used[target] = true;
+            self.apply_summary(context, id, args, &summary);
+            return;
+        }
+        let child = self.context(target, Some(context), Some(id));
+        self.link_call(context, id, args, child);
     }
 
     fn reaction_target(&self, ty: &HirType, slot: u32) -> Option<&str> {

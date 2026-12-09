@@ -1,0 +1,604 @@
+//! Calls through a dispatch slot, linked in work proportional to the calls and
+//! the slot's implementations.
+//!
+//! A virtual or closure call can reach every implementation of its slot. Each
+//! implementation gets its own context from its first callers, up to
+//! `Limits::contexts_per_function`, and one merged context after that. Linking
+//! every call to every implementation's merged context made the edges calls ×
+//! implementations: 770 calls × 160 closures in #1507's 32-copy reproducer,
+//! where every receiver came from outside the program, so no arriving identity
+//! could narrow the set.
+//!
+//! Past the bound, the calls of one slot and arity share one dispatch summary:
+//! each call copies its arguments into the summary's parameters and its result
+//! out of the summary's result once, and the summary reaches each saturated
+//! implementation's merged context (or applies its parametric summary) once.
+//! Below the bound nothing changes: a call still gets its own context of each
+//! implementation that has room, and recursion still links the ancestor.
+//!
+//! A call joins the summary once any implementation of its slot is saturated,
+//! so it also reaches implementations that saturate after it. That is a sound
+//! over-approximation, and only past the bound. The memory report reads the
+//! exact caller relation through [`Builder::dispatch_summary_calls`].
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::super::graph::Node;
+use super::super::summary::Summary;
+use super::{Builder, ValueId};
+
+/// A slot's calls of one arity: the arguments a call spells are its signature.
+type DispatchKey = (u32, usize);
+
+/// The builder's dispatch state.
+pub(super) struct Dispatch {
+    /// Calls past the context bound, per slot and arity.
+    slots: BTreeMap<DispatchKey, DispatchSummary>,
+    /// Per implementation: calls that applied its parametric summary
+    /// themselves, bounded as contexts are.
+    summary_calls: Vec<usize>,
+}
+
+impl Dispatch {
+    pub(super) fn new(functions: usize) -> Self {
+        Self {
+            slots: BTreeMap::new(),
+            summary_calls: vec![0; functions],
+        }
+    }
+}
+
+struct DispatchSummary {
+    /// Implementations whose own contexts (or per-call summaries) still have
+    /// room, in the slot's order. Each leaves once, when it saturates.
+    open: Vec<usize>,
+    /// Some implementation has no body to link.
+    unavailable: bool,
+    parameters: Vec<Node>,
+    result: Node,
+    /// Calls past the bound: their context and call.
+    members: Vec<(usize, ValueId)>,
+    /// Merged contexts the summary reaches, in link order.
+    fallbacks: Vec<usize>,
+    /// Some implementation's parametric summary is applied to it.
+    summarized: bool,
+    /// Field writes of the parametric summaries applied to it.
+    writes: BTreeSet<String>,
+}
+
+impl DispatchSummary {
+    /// Some implementation is past the bound and reached through the summary.
+    fn engaged(&self) -> bool {
+        !self.fallbacks.is_empty() || self.summarized
+    }
+}
+
+/// One implementation's way in from a call of a given arity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    Unavailable,
+    /// A parametric summary whose parameters the call supplies.
+    Summarized,
+    Context,
+}
+
+impl Builder<'_> {
+    fn entry(&self, target: usize, arity: usize) -> Entry {
+        if self.program.funcs[target].blocks.is_empty() {
+            return Entry::Unavailable;
+        }
+        match &self.summaries[target] {
+            Some(summary)
+                if summary
+                    .parameters
+                    .iter()
+                    .all(|slot| (*slot as usize) < arity) =>
+            {
+                Entry::Summarized
+            }
+            _ => Entry::Context,
+        }
+    }
+
+    fn summary_of(&self, target: usize) -> Summary {
+        self.summaries[target]
+            .clone()
+            .expect("a summarized implementation has its summary")
+    }
+
+    /// The caller relation the dispatch summaries stand for: every member
+    /// call reaches every merged context its summary reaches.
+    pub(super) fn dispatch_summary_calls(&self) -> Vec<(usize, usize, ValueId)> {
+        let mut calls = Vec::new();
+        for summary in self.dispatch.slots.values() {
+            for &(context, call) in &summary.members {
+                for &child in &summary.fallbacks {
+                    calls.push((context, child, call));
+                }
+            }
+        }
+        calls
+    }
+
+    /// The memory report reads callers and effects per call: give it the
+    /// relation the summaries stand for, after the graph is solved.
+    pub(super) fn settle_dispatch_summaries(&mut self) {
+        let calls = self.dispatch_summary_calls();
+        if !self.graph.charge_many(calls.len()) {
+            return;
+        }
+        self.calls.extend(calls);
+        let writes: Vec<_> = self
+            .dispatch
+            .slots
+            .values()
+            .flat_map(|summary| {
+                summary
+                    .members
+                    .iter()
+                    .map(move |&(context, _)| (context, &summary.writes))
+            })
+            .filter(|(_, writes)| !writes.is_empty())
+            .map(|(context, writes)| (context, writes.clone()))
+            .collect();
+        for (context, fields) in writes {
+            if !self.graph.charge_many(fields.len()) {
+                return;
+            }
+            self.contexts[context].effects.writes.extend(fields);
+        }
+    }
+
+    /// A virtual or closure call whose slot has known implementations.
+    pub(super) fn dispatch_call(
+        &mut self,
+        context: usize,
+        id: ValueId,
+        slot: u32,
+        args: &[ValueId],
+    ) {
+        let key = (slot, args.len());
+        if !self.dispatch.slots.contains_key(&key) {
+            self.open_dispatch_summary(key);
+        }
+        if self.contents_failed() || !self.dispatch.slots.contains_key(&key) {
+            return;
+        }
+        if self.dispatch.slots[&key].unavailable {
+            self.opaque(context, id, args, "call body unavailable");
+        }
+        self.recursive_dispatch(context, id, key, args);
+        let open = std::mem::take(&mut self.dispatch.slots.get_mut(&key).expect("opened").open);
+        let mut still_open = Vec::with_capacity(open.len());
+        let mut saturated = Vec::new();
+        for target in open {
+            if self.contents_failed() || !self.graph.charge() {
+                return;
+            }
+            match self.entry(target, args.len()) {
+                Entry::Unavailable => {}
+                Entry::Summarized => {
+                    if self.dispatch.summary_calls[target] < self.limits.contexts_per_function {
+                        self.dispatch.summary_calls[target] += 1;
+                        self.summary_used[target] = true;
+                        let summary = self.summary_of(target);
+                        self.apply_summary(context, id, args, &summary);
+                        still_open.push(target);
+                    } else {
+                        saturated.push(target);
+                    }
+                }
+                Entry::Context => {
+                    let child = self.context(target, Some(context), Some(id));
+                    if self.fallback_contexts[target] == Some(child) {
+                        saturated.push(target);
+                    } else {
+                        self.link_call(context, id, args, child);
+                        still_open.push(target);
+                    }
+                }
+            }
+        }
+        self.dispatch.slots.get_mut(&key).expect("opened").open = still_open;
+        for target in saturated {
+            self.link_saturated(key, target);
+        }
+        if self.dispatch.slots[&key].engaged() {
+            self.join_dispatch_summary(context, id, key, args);
+        }
+    }
+
+    fn open_dispatch_summary(&mut self, key: DispatchKey) {
+        let targets = self.targets.get(&key.0).cloned().unwrap_or_default();
+        if !self.graph.charge_many(targets.len().saturating_add(key.1)) {
+            return;
+        }
+        let unavailable = targets
+            .iter()
+            .any(|&target| self.program.funcs[target].blocks.is_empty());
+        let open = targets
+            .into_iter()
+            .filter(|&target| !self.program.funcs[target].blocks.is_empty())
+            .collect();
+        let parameters = (0..key.1).map(|_| self.graph.node()).collect();
+        let result = self.graph.node();
+        self.dispatch.slots.insert(
+            key,
+            DispatchSummary {
+                open,
+                unavailable,
+                parameters,
+                result,
+                members: Vec::new(),
+                fallbacks: Vec::new(),
+                summarized: false,
+                writes: BTreeSet::new(),
+            },
+        );
+    }
+
+    /// Recursion through the slot links the ancestor activation, as a direct
+    /// recursive call does, even for an implementation past the bound.
+    fn recursive_dispatch(
+        &mut self,
+        context: usize,
+        id: ValueId,
+        key: DispatchKey,
+        args: &[ValueId],
+    ) {
+        let Some(targets) = self.targets.get(&key.0) else {
+            return;
+        };
+        let callers: Vec<_> = self.contexts[context]
+            .ancestors
+            .iter()
+            .copied()
+            .chain([context])
+            .collect();
+        if !self.graph.charge_many(callers.len()) {
+            return;
+        }
+        let mut recursive = BTreeSet::new();
+        for caller in callers {
+            let function = self.contexts[caller].function;
+            if targets.binary_search(&function).is_ok()
+                && !self.dispatch.slots[&key].open.contains(&function)
+                && self.entry(function, args.len()) == Entry::Context
+            {
+                recursive.insert(function);
+            }
+        }
+        for function in recursive {
+            let child = self.context(function, Some(context), Some(id));
+            if self.fallback_contexts[function] != Some(child) {
+                self.link_call(context, id, args, child);
+            }
+        }
+    }
+
+    /// An implementation past the bound joins the summary once.
+    fn link_saturated(&mut self, key: DispatchKey, target: usize) {
+        let parameters = self.dispatch.slots[&key].parameters.clone();
+        let result = self.dispatch.slots[&key].result;
+        match self.entry(target, key.1) {
+            Entry::Unavailable => {}
+            Entry::Summarized => {
+                self.summary_used[target] = true;
+                let summary = self.summary_of(target);
+                let erased_seeds = self
+                    .outcome_index
+                    .as_mut()
+                    .map(|index| &mut index.erased_summary_seeds);
+                summary.instantiate(&mut self.graph, &parameters, result, erased_seeds);
+                let entry = self.dispatch.slots.get_mut(&key).expect("opened");
+                entry.writes.extend(summary.writes.iter().cloned());
+                entry.summarized = true;
+            }
+            Entry::Context => {
+                let Some(child) = self.fallback_contexts[target] else {
+                    unreachable!("a saturated implementation has its merged context");
+                };
+                if self.dispatch.slots[&key].fallbacks.contains(&child) {
+                    return;
+                }
+                for (parameter, slot) in self.parameters[target].clone() {
+                    let value = self.value(child, parameter);
+                    if let Some(&argument) = parameters.get(slot as usize) {
+                        self.graph.copy(argument, value);
+                    } else {
+                        self.outside(
+                            child,
+                            value,
+                            format!("{}:missing-parameter:{slot}", self.contexts[child].key),
+                        );
+                    }
+                }
+                self.graph.copy(self.contexts[child].result, result);
+                self.dispatch
+                    .slots
+                    .get_mut(&key)
+                    .expect("opened")
+                    .fallbacks
+                    .push(child);
+            }
+        }
+    }
+
+    fn join_dispatch_summary(
+        &mut self,
+        context: usize,
+        id: ValueId,
+        key: DispatchKey,
+        args: &[ValueId],
+    ) {
+        let summary = &self.dispatch.slots[&key];
+        let parameters = summary.parameters.clone();
+        let result = summary.result;
+        for (&arg, parameter) in args.iter().zip(parameters) {
+            self.graph.copy(self.value(context, arg), parameter);
+        }
+        self.graph.copy(result, self.value(context, id));
+        self.dispatch
+            .slots
+            .get_mut(&key)
+            .expect("opened")
+            .members
+            .push((context, id));
+    }
+
+    /// One call's own activation of an implementation.
+    pub(super) fn link_call(
+        &mut self,
+        context: usize,
+        id: ValueId,
+        args: &[ValueId],
+        child: usize,
+    ) {
+        self.calls.push((context, child, id));
+        let parameters = self.parameters[self.contexts[child].function].clone();
+        for (parameter, slot) in parameters {
+            if let Some(arg) = args.get(slot as usize) {
+                self.graph
+                    .copy(self.value(context, *arg), self.value(child, parameter));
+            } else {
+                let value = self.value(child, parameter);
+                self.outside(
+                    child,
+                    value,
+                    format!("{}:missing-parameter:{slot}", self.contexts[child].key),
+                );
+            }
+        }
+        self.graph
+            .copy(self.contexts[child].result, self.value(context, id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::super::tests::{function, origin};
+    use super::super::{Builder, Limits, Purpose, solved};
+    use crate::hir::facts::Facts;
+    use crate::hir::{
+        Block, BlockId, Callee, HirType, Layout, ManagedType, OpKind, Param, ParamShape, Program,
+        Terminator, TypeId, ValueId,
+    };
+
+    fn object() -> HirType {
+        HirType::Managed(ManagedType::Object(TypeId(1)))
+    }
+
+    /// `module#init` allocates one object per call and passes it through
+    /// slot 0, which every implementation returns. A leaf implementation has a
+    /// parametric summary under the memory report; the others need a context.
+    fn program(calls: usize, implementations: usize, leaf: bool, closure: bool) -> Program {
+        let callee = if closure {
+            Callee::Closure { slot: 0 }
+        } else {
+            Callee::Virtual {
+                slot: 0,
+                declared: "method".to_owned(),
+            }
+        };
+        let mut kinds = Vec::new();
+        for call in 0..calls {
+            kinds.push(OpKind::ObjectNew { frame: false });
+            kinds.push(OpKind::Call {
+                callee: callee.clone(),
+                args: vec![ValueId(u32::try_from(2 * call).expect("test value"))],
+                frame: None,
+            });
+        }
+        let mut root = function("module#init".to_owned(), kinds);
+        for value in &mut root.values {
+            value.ty = object();
+        }
+        let mut program = Program::default();
+        program.funcs.push(root);
+        for at in 0..implementations {
+            let name = format!("impl-{at}");
+            let mut body = function(name.clone(), vec![OpKind::Param(0), OpKind::BlockParam(0)]);
+            body.values[0].ty = object();
+            body.values[1].ty = object();
+            body.params.push(Param {
+                name: "receiver".to_owned(),
+                ty: object(),
+                origin: origin(),
+                shape: ParamShape::Ordinary,
+                known: Facts::TOP,
+                written: None,
+            });
+            body.return_type = object();
+            if leaf {
+                body.blocks[0].ops = vec![ValueId(0)];
+                body.blocks[0].terminator = Terminator::Return(Some(ValueId(0)));
+            } else {
+                body.blocks = vec![
+                    Block {
+                        params: Vec::new(),
+                        ops: vec![ValueId(0)],
+                        terminator: Terminator::Jump {
+                            target: BlockId(1),
+                            args: vec![ValueId(0)],
+                        },
+                    },
+                    Block {
+                        params: vec![ValueId(1)],
+                        ops: Vec::new(),
+                        terminator: Terminator::Return(Some(ValueId(1))),
+                    },
+                ];
+            }
+            program.funcs.push(body);
+            program.layouts.push(Layout {
+                types: Vec::new(),
+                name: format!("layout-{at}"),
+                interfaces: Vec::new(),
+                fields: Vec::new(),
+                methods: vec![Some(name)],
+                base: None,
+            });
+        }
+        program
+    }
+
+    fn root(build: &Builder<'_>) -> usize {
+        build
+            .contexts
+            .iter()
+            .position(|context| context.function == 0)
+            .expect("module#init has its context")
+    }
+
+    fn objects(build: &Builder<'_>, node: usize) -> BTreeSet<usize> {
+        build.graph.values[node].objects.clone()
+    }
+
+    fn allocation(call: usize) -> ValueId {
+        ValueId(u32::try_from(2 * call).expect("test value"))
+    }
+
+    fn call(call: usize) -> ValueId {
+        ValueId(u32::try_from(2 * call + 1).expect("test value"))
+    }
+
+    #[test]
+    fn dispatch_work_is_linear_in_calls_plus_implementations() {
+        for purpose in [Purpose::Contents, Purpose::MemoryReport] {
+            for leaf in [false, true] {
+                let mut per_item = Vec::new();
+                for n in [16, 64, 256] {
+                    let program = program(n, n, leaf, true);
+                    let build = solved(&program, Limits::default(), purpose);
+                    assert!(
+                        build.graph.failure.is_none(),
+                        "n={n}: {:?}",
+                        build.graph.failure
+                    );
+                    // The memory report reads the exact caller relation, one
+                    // row per call past the bound and merged context: that is
+                    // the size of its output, paid only by the census.
+                    let expanded = if purpose == Purpose::MemoryReport {
+                        build.dispatch_summary_calls().len()
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        expanded,
+                        if purpose == Purpose::MemoryReport && !leaf {
+                            (n - Limits::default().contexts_per_function) * n
+                        } else {
+                            0
+                        }
+                    );
+                    let linked = build.graph.work - expanded;
+                    // Thousandths of a unit per call and implementation.
+                    let work = linked * 1000 / (2 * n);
+                    println!(
+                        "memory-cost-control\tdispatch\tpurpose={purpose:?}\tleaf={leaf}\tn={n}\twork={}\treport-rows={expanded}\tedges={}\tcontexts={}",
+                        build.graph.work,
+                        build.graph.edges,
+                        build.contexts.len()
+                    );
+                    per_item.push(work);
+                }
+                // Pairwise links made this n²: 16 times the work per item
+                // from 16 to 256.
+                assert!(
+                    4 * per_item[2] <= 5 * per_item[0],
+                    "purpose={purpose:?} leaf={leaf}: work per call and implementation grows: {per_item:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn calls_below_the_bound_keep_their_own_activations() {
+        for purpose in [Purpose::Contents, Purpose::MemoryReport] {
+            for leaf in [false, true] {
+                for closure in [false, true] {
+                    let bound = Limits::default().contexts_per_function;
+                    let calls = 2 * bound;
+                    let program = program(calls, 2, leaf, closure);
+                    let build = solved(&program, Limits::default(), purpose);
+                    assert!(build.graph.failure.is_none(), "{:?}", build.graph.failure);
+                    let root = root(&build);
+                    let members: BTreeSet<usize> = (bound..calls)
+                        .flat_map(|at| objects(&build, build.value(root, allocation(at))))
+                        .collect();
+                    for at in 0..calls {
+                        let own = objects(&build, build.value(root, allocation(at)));
+                        let result = objects(&build, build.value(root, call(at)));
+                        assert!(!own.is_empty());
+                        if at < bound {
+                            assert_eq!(
+                                result, own,
+                                "{purpose:?} leaf={leaf} call {at} is below the bound"
+                            );
+                        } else {
+                            // Past the bound, the calls share one summary.
+                            assert!(own.is_subset(&result));
+                            assert_eq!(
+                                result, members,
+                                "{purpose:?} leaf={leaf} call {at} shares the summary"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_memory_report_expands_each_summary_call_to_every_merged_context() {
+        let bound = Limits::default().contexts_per_function;
+        let calls = 2 * bound;
+        let implementations = 3;
+        let program = program(calls, implementations, false, false);
+        let build = solved(&program, Limits::default(), Purpose::MemoryReport);
+        assert!(build.graph.failure.is_none(), "{:?}", build.graph.failure);
+        let root = root(&build);
+        let expanded = build.dispatch_summary_calls();
+        assert_eq!(expanded.len(), (calls - bound) * implementations);
+        for target in 1..=implementations {
+            let merged = build.fallback_contexts[target].expect("saturated implementation");
+            let (parameter, _) = build.parameters[target][0];
+            let received = objects(&build, build.value(merged, parameter));
+            for at in 0..calls {
+                let edge = (root, merged, call(at));
+                // The accessor and the settled call list agree: site, then
+                // summary, then each merged context.
+                assert_eq!(expanded.contains(&edge), at >= bound, "call {at}");
+                assert_eq!(build.calls.contains(&edge), at >= bound, "call {at}");
+                let argument = objects(&build, build.value(root, allocation(at)));
+                assert_eq!(
+                    argument.is_subset(&received),
+                    at >= bound,
+                    "call {at}'s argument reaches the merged context only past the bound"
+                );
+            }
+        }
+    }
+}

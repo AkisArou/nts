@@ -8677,6 +8677,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/memory/build/dispatch.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/memory/build/outcome_tests.rs",
       "declarations": {
         "imports": [],
