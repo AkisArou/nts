@@ -29,10 +29,18 @@ export function notation(seed: number): string {
     + "/" + negativeZero.toPrecision(3) + "/" + negativeZero.toExponential(3);
 }
 
+function missing(calls: number[]): undefined {
+  calls.push(1);
+  return undefined;
+}
+
 export function defaults(value: number, selector: number): string {
   const digits: number | undefined = (selector & 1) === 0 ? undefined : 2;
+  const calls: number[] = [];
   return value.toPrecision() + "/" + value.toPrecision(undefined) + "/" + value.toPrecision(digits)
-    + "/" + value.toExponential() + "/" + value.toExponential(undefined) + "/" + value.toExponential(digits);
+    + "/" + value.toPrecision(void 0) + "/" + value.toPrecision(missing(calls))
+    + "/" + value.toExponential() + "/" + value.toExponential(undefined) + "/" + value.toExponential(digits)
+    + "/" + value.toExponential(void 0) + "/" + value.toExponential(missing(calls)) + "/" + calls.join(",");
 }
 
 export function rangeOrdering(selector: number): string {
@@ -65,4 +73,30 @@ export function coercionCanThrow(selector: number): string {
   try { exponential = value.toExponential(digits); }
   catch (error) { exponential = (error as TypeError).message; }
   return precise + "/" + exponential;
+}
+
+function receiver(value: number, trace: number[]): number {
+  trace.push(3);
+  return value;
+}
+
+function width(trace: number[]): any {
+  trace.push(1);
+  return Symbol("width");
+}
+
+function extra(trace: number[]): void {
+  trace.push(2);
+}
+
+export function evaluationOrder(value: number): string {
+  const trace: number[] = [];
+  let result: string;
+  try {
+    // @ts-expect-error Surplus arguments run before the width's conversion throws.
+    result = receiver(value, trace).toPrecision(width(trace), extra(trace));
+  } catch (error) {
+    result = (error as TypeError).name;
+  }
+  return result + "/" + trace.join(",");
 }

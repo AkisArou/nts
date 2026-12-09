@@ -6040,3 +6040,25 @@ solve at the equivalent preparation boundary. Native table layout and numeric
 accumulators plan from that shared revision, apply their rewrites, and lower
 the new optional erasures before counts are inserted. The requested placement
 census keeps its earlier pre-placement revision.
+## Exact decimal digits for Number widths (12-09)
+
+For #1131, the coordinator approved the same bounded base-10⁹ coefficient
+algorithm for every built backend. Native code uses stack storage and the JVM
+reuses per-thread scratch. The instruction probe found a saving on exact
+eighth fractions at small widths. The half-up Ryu-printf adaptation used
+fewer instructions on mixed inputs and on wide results at deep exponents.
+Small-width cost and the footprint of the power tables decided the choice.
+The probe and its sources are retained under
+`~/.cache/nts-scratch/1131/ryu-comparison/`. Its `counts.log` has SHA-256
+`0cecdbd42283c2338e93cd7934cfcb3bd01a9993b08064343ba342f8319919c1`.
+
+The JVM probe compared per-thread scratch, local arrays and the previous
+BigDecimal path. It also checked the outputs at every supported `toFixed`
+width against BigDecimal, including exact ties and their binary neighbours.
+Its allocation and control log is `~/.cache/nts-scratch/1131/jvm-scratch-probe.log`,
+SHA-256 `d30a28c6d22ff5a2ddbda6ff79fe188557b24460e193efcd3a92c3651fe91c76`.
+
+The counts and locked before-and-after timings for existing rows and the
+Node and Bun standing of `number-format-significant` are retained in
+`~/.cache/nts-scratch/1131/`. The timing comparison is `timing-comparison.tsv`,
+SHA-256 `0ced2910129321bda9315750edafe32a906aeb80bad0101d0fdc4a07e66987f9`.

@@ -176,7 +176,7 @@ that replaces it is [foundations/builtins.md](../foundations/builtins.md).
 | Feature | Mark | Notes |
 |---|---|---|
 | `Math` | partly | all but `random`, `clz32`, `asinh`, `acosh`, `atanh` and `f16round`; not yet bit-identical to node |
-| `Number`, `parseInt`, `parseFloat`, the URI functions | partly | `toPrecision` and `toExponential` are refused |
+| `Number`, `parseInt`, `parseFloat`, the URI functions | partly | `toPrecision` and `toExponential` compile on primitive number receivers on C, LLVM and JVM ([numbers as text](numbers.md#numbers-as-text-and-text-as-numbers)) |
 | `String` and its methods | partly | `fromCharCode` and `fromCodePoint` take one argument |
 | `JSON.stringify` | partly | one argument, of a stated type |
 | `JSON.parse` | not yet | |

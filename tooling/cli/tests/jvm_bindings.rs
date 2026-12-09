@@ -1,4 +1,4 @@
-//! Declaration contracts survive source edits and select the actual JVM ABI.
+//! JVM declaration contracts and calls through the public Java ABI.
 use crate::scratch;
 
 use std::path::Path;
@@ -190,4 +190,84 @@ export function score(n: number): number;
             && stderr.contains("(I)"),
         "{stderr}"
     );
+}
+
+#[test]
+fn shortest_exponential_export_keeps_concurrent_calls_independent() {
+    let root = project("jvm-concurrent-shortest-exponential");
+    std::fs::write(
+        root.join("main.ts"),
+        "export function format(x: number): string { return x.toExponential(); }",
+    )
+    .expect("TS");
+    let result = emit(&root, "classes");
+    success(&result);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!stderr.contains("NTS"), "{stderr}");
+
+    std::fs::write(
+        root.join("ConcurrentFormat.java"),
+        r#"
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import nts.gen.Program;
+
+public final class ConcurrentFormat {
+    private static void check(double input, String expected) {
+        String actual = Program.format(input);
+        if (!expected.equals(actual)) {
+            throw new AssertionError(input + " yielded " + actual + ", expected " + expected);
+        }
+    }
+
+    private static FutureTask<Void> start(CyclicBarrier barrier, double input, String expected) {
+        FutureTask<Void> task = new FutureTask<>(() -> {
+            barrier.await();
+            for (int i = 0; i < 100_000; ++i) {
+                check(input, expected);
+            }
+            return null;
+        });
+        Thread thread = new Thread(task);
+        thread.setDaemon(true);
+        thread.start();
+        return task;
+    }
+
+    public static void main(String[] args) throws Exception {
+        double positive = 1.2345678901234567;
+        double negative = -9.876543210987654e-100;
+        String positiveText = "1.2345678901234567e+0";
+        String negativeText = "-9.876543210987654e-100";
+        check(positive, positiveText);
+        check(negative, negativeText);
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        FutureTask<Void> first = start(barrier, positive, positiveText);
+        FutureTask<Void> second = start(barrier, negative, negativeText);
+        first.get(30, TimeUnit.SECONDS);
+        second.get(30, TimeUnit.SECONDS);
+    }
+}
+"#,
+    )
+    .expect("Java");
+    let classes = root.join("classes");
+    let classpath = std::env::join_paths([classes.as_path(), &classes.join("nts-runtime.jar")])
+        .expect("classpath");
+    success(&output(
+        nts_codegen_jvm::toolchain::command("javac")
+            .arg("-cp")
+            .arg(&classpath)
+            .arg("-d")
+            .arg(&classes)
+            .arg(root.join("ConcurrentFormat.java")),
+    ));
+    success(&output(
+        nts_codegen_jvm::toolchain::command("java")
+            .arg("-Xverify:all")
+            .arg("-cp")
+            .arg(classpath)
+            .arg("ConcurrentFormat"),
+    ));
 }

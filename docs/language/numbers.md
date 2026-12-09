@@ -44,7 +44,12 @@ is [foundations/numbers.md](../foundations/numbers.md#number-and-text).
 | `Number(s)`, `+s`                                           | the double nearest the decimal, correctly rounded, by the whole-string grammar: `Number("12abc")` is `NaN` |
 | `parseFloat(s)`, `parseInt(s, radix)`                       | the longest prefix their grammars admit: `parseFloat("12abc")` is `12`                                     |
 | `n.toString(radix)`, `n.toFixed(d)`                         | node's digits; a radix or digit count out of range throws `RangeError`                                     |
-| `n.toPrecision(p)`, `n.toExponential(d)`                    | refused                                                                                                    |
+| `n.toPrecision(p)`, `n.toExponential(d)`                    | ECMAScript digits for primitive number receivers on C, LLVM and JVM, with shortest digits when the width is omitted or `undefined` |
+
+Explicit precision is 1–100 and exponential fraction digits are 0–100.
+Widths outside these ranges throw `RangeError` on finite numbers after the
+width is coerced. Number wrapper objects, builtin methods as function values,
+prototype reflection and object width coercion remain unsupported.
 
 ## `Math`
 

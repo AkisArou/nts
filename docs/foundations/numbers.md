@@ -206,10 +206,10 @@ behind these flags are in the
 ## The other backends
 
 The JVM computes in `int`, `long` and `double`, with BigInt to 128 bits and the
-same stop past it; its number-to-text formatter is a Grisu2 port, and a port of
-zmij is decided. Wasm, by design, computes in `i32`, `i64` and `f64` and
-holds a bigint as one
-`v128` and stops past 128 bits, and gives erased small integers `i31`.
+same stop past it. Its shortest number-to-text formatter is a Grisu2 port, and
+a port of zmij is decided. The Wasm backend is not built yet. It awaits its
+Binaryen rebuild. Its design computes in `i32`, `i64` and `f64`, holds a bigint
+as one `v128` and stops past 128 bits, and gives erased small integers `i31`.
 [The JVM and Wasm](jvm-and-wasm.md) has each backend's state and proposals,
 including `Math` on the JVM (J3).
 
@@ -217,9 +217,13 @@ including `Math` on the JVM (J3).
 
 - **Explicit decimal widths use the same exact digit algorithm on every built
   backend.** The binary64 coefficient is scaled exactly in bounded base-10⁹
-  limbs. The formatter reads through the first discarded digit and rounds once.
-  No host printf or locale participates in the digit path. Omitted exponential
-  width uses the shortest round-trip digits.
+  limbs on the native stack and in per-thread JVM scratch. Bounded scratch
+  keeps binaries small and reduces the cost of formatting ordinary values at
+  small widths. Ryu-printf uses fewer instructions at deep exponents.
+  The formatter reads through the first discarded digit and rounds once. No
+  host printf or locale participates in the digit path. Omitted exponential
+  width uses the shortest round-trip digits, with per-thread scratch on the JVM.
+  ([log](../records/notebooks/decisions-log.md#exact-decimal-digits-for-number-widths-12-09))
 
 - **x86-64 builds default to x86-64-v3,** with a clear error on an older CPU, a
   portable opt-out (`cpu: "baseline"`), run-time dispatch kept in vendored SIMD

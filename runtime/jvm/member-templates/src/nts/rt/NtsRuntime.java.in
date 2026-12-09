@@ -1206,46 +1206,10 @@ public final class NtsRuntime {
     }
 
     /**
-     * Scratch for the digit generator and the placement pass.
-     *
-     * <p>Reused rather than allocated per call, on the same confinement
-     * `NtsMap` states: this collection, like the event loop, runs on one
-     * thread. Two arrays a conversion was 25,072 bytes/op on
-     * `number-format-double`, which is 131 bytes to print one number.
-     *
-     * <p>Neither escapes: the digits are consumed by `layoutDigits`, and the
-     * placement buffer is copied by the `String` constructor before either is
-     * touched again.
-     */
-    private static final byte[] SHORTEST_DIGITS = new byte[24];
-    /** Forty covers every placement; see {@link #layoutDigits}. */
-    private static final char[] LAYOUT = new char[40];
-
-    /**
-     * {@code n.toString(radix)}, for a radix other than ten.
-     *
-     * <p>V8's {@code DoubleToRadixCString}, transliterated from the C runtime
-     * so that the three lanes answer the same thing. {@code Long.toString(long,
-     * int)} is not this function: it handles integers, and the fraction is the
-     * whole difficulty.
-     *
-     * <p>The buffer is 2200 chars because that is what V8 uses and the bound is
-     * real rather than generous -- the smallest denormal in radix 2 has about
-     * 1075 fractional digits and the largest double about 1024 integer ones. It
-     * is allocated per call rather than shared, unlike {@link #SHORTEST_DIGITS}
-     * above: this is not a hot path, and a shared 4400-byte buffer would make
-     * the method unusable from two threads for a saving nothing has asked for.
-     *
-     * <p>{@code delta} is the termination argument. It starts at half the
-     * distance to the next representable double and is scaled by the radix
-     * alongside the fraction, so the loop stops as soon as the digits remaining
-     * could not change which double this is.
-     */
-    /**
-     * Exact-width formatting follows the C runtime's base-10^9 coefficient.
-     * Each call uses only primitive arithmetic between taking the thread's
-     * scratch and copying the output into a String, so it cannot call back
-     * into user code while the scratch is live.
+     * Per-thread digit and placement buffers for decimal formatting.
+     * Exact widths use the C runtime's base-10^9 coefficient. Grisu writes
+     * shortest digits into its byte buffer. Neither path calls user code
+     * before copying the placement buffer into a String.
      */
     private static final class DecimalScratch {
         static final ThreadLocal<DecimalScratch> LOCAL = new ThreadLocal<DecimalScratch>() {
@@ -1264,6 +1228,7 @@ public final class NtsRuntime {
         // The largest requested prefix is 21 integer digits, 100 fraction
         // digits, one rounding digit and the rest of that limb.
         final char[] digits = new char[130];
+        final byte[] shortestDigits = new byte[24];
         final char[] output = new char[128];
         int point;
 
@@ -1441,6 +1406,20 @@ public final class NtsRuntime {
         return x == 0 ? "0e+0" : shortestDecimal(x, true);
     }
 
+    /**
+     * {@code n.toString(radix)}, for a radix other than ten.
+     *
+     * <p>V8's {@code DoubleToRadixCString}, transliterated from the C runtime
+     * so that the three lanes answer the same thing. The 2200-character buffer
+     * is local to the call and accommodates the 1075 fractional digits of the
+     * smallest subnormal and 1024 integer digits of the largest double in
+     * radix two.
+     *
+     * <p>{@code delta} is the termination argument. It starts at half the
+     * distance to the next representable double and is scaled by the radix
+     * alongside the fraction, so the loop stops as soon as the digits remaining
+     * could not change which double this is.
+     */
     public static String numberToStringRadix(double x, double radix) {
         // `ToIntegerOrInfinity(radix)` first, and nothing reads `radix` after
         // it: the radix is truncated toward zero, so `(15).toString(2.5)` is
@@ -1576,23 +1555,25 @@ public final class NtsRuntime {
     private static String shortestDecimal(double x, boolean exponential) {
         boolean negative = x < 0;
         double magnitude = Math.abs(x);
+        DecimalScratch scratch = DecimalScratch.LOCAL.get();
+        byte[] digits = scratch.shortestDigits;
 
         // Grisu2 first, which answers with integer arithmetic and one 128-bit
         // multiply, and declines rather than guessing when the interval does
         // not close. The exact path below is what it declines *to* -- the same
         // arrangement `runtime/c` has, so the two lanes agree by construction
         // rather than by both being careful.
-        long packed = NtsGrisu.shortest(magnitude, SHORTEST_DIGITS);
+        long packed = NtsGrisu.shortest(magnitude, digits);
         if (packed != NtsGrisu.UNPROVEN) {
             int length = (int) (packed & 0xFFFFFFFFL);
             int point = (int) (packed >> 32);
             // Grisu can leave a trailing zero where the shortest form does not
             // need it; `stripTrailingZeros` is what the exact path calls, and
             // the decimal point does not move when one goes.
-            while (length > 1 && SHORTEST_DIGITS[length - 1] == '0') {
+            while (length > 1 && digits[length - 1] == '0') {
                 length--;
             }
-            return layoutDigits(SHORTEST_DIGITS, length, point, negative, exponential);
+            return layoutDigits(digits, scratch.output, length, point, negative, exponential);
         }
 
         java.math.BigDecimal exact = new java.math.BigDecimal(magnitude);
@@ -1624,11 +1605,11 @@ public final class NtsRuntime {
         }
         shortest = shortest.stripTrailingZeros();
 
-        String digits = shortest.unscaledValue().toString();
+        String coefficient = shortest.unscaledValue().toString();
         // `n` in the specification: the position of the decimal point, so that
         // the value is `0.digits * 10^n`.
-        int n = digits.length() - shortest.scale();
-        return layout(digits, n, negative, exponential);
+        int n = coefficient.length() - shortest.scale();
+        return layout(coefficient, n, negative, exponential);
     }
 
     /**
@@ -1728,7 +1709,8 @@ public final class NtsRuntime {
         return at + count;
     }
 
-    private static String layoutDigits(byte[] digits, int k, int n, boolean negative, boolean exponential) {
+    private static String layoutDigits(byte[] digits, char[] out, int k, int n,
+                                       boolean negative, boolean exponential) {
         // A `char[]`, not the `byte[]` this used to be, and the difference is
         // one object per formatted number on ART.
         //
@@ -1744,10 +1726,6 @@ public final class NtsRuntime {
         // string plus the intermediate it was decoded through. `HotSpot` hides
         // this too -- compact strings make the ISO-8859-1 path its *preferred*
         // one, which is why the buffer was a `byte[]`.
-        //
-        // `SHORTEST_DIGITS` stays a `byte[]`: it is Grisu's output buffer and
-        // its contract is with `NtsGrisu`, which writes bytes.
-        char[] out = LAYOUT;
         int at = 0;
         if (negative) { out[at++] = '-'; }
         if (!exponential && k <= n && n <= 21) {

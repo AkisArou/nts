@@ -195,8 +195,12 @@ impl FuncBuilder<'_> {
         if format == NumberFormat::Fixed {
             return self.lower_number_format_digits(id, value, (source, digits, builtin), format);
         }
+        // A call with a void result has already run, and its JavaScript
+        // result is undefined even though it has no native payload.
+        let digits_op = &self.values[digits.0 as usize];
         if self.undefined_argument(source).is_some()
-            || matches!(self.values[digits.0 as usize].kind, OpKind::ConstUndefined)
+            || matches!(digits_op.kind, OpKind::ConstUndefined)
+            || digits_op.ty == HirType::Void
         {
             return Ok(self.number_format_default(value, format, &origin));
         }
