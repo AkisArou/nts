@@ -23,7 +23,7 @@ import {gateInterruption, launcherEnvironment} from '../landing/run.ts';
 import {GateResource} from '../gate/gate-resource.ts';
 import {retainTarget} from '../gate/incremental-retention.ts';
 import {fullOwned} from '../census/full-plan.ts';
-import {CENSUS_HELD_STATUS} from '../census/recorded-run.ts';
+import {CENSUS_HELD_STATUS,CENSUS_INCOMPLETE_STATUS} from '../census/recorded-run.ts';
 import {refusalCeilingIdentity} from "../census/profile-refusal-pairs.ts";
 import { validContract, type VerdictContract } from "../gate/verdict-contract.ts";
 import { LANDING_HOME } from "../landing/queue.ts";
@@ -209,7 +209,7 @@ export function censusFailureIdentity(text: string): string[] | undefined {
         active = false; kind = ""; rows = [];
       }
     }
-    if (pendingSection && (/^  NOT RECONCILED:/.test(line) || line === "  reconciled" || line === CENSUS_HELD_STATUS)) {
+    if (pendingSection && (/^  NOT RECONCILED:/.test(line) || line === "  reconciled" || line === CENSUS_HELD_STATUS || line === CENSUS_INCOMPLETE_STATUS)) {
       if (!categories.has("REGRESSED") || !categories.has("CHANGED")) return;
       pendingSection = false;
     }

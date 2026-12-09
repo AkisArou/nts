@@ -5,7 +5,9 @@ import {once} from "node:events";
 import {existsSync,mkdirSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {test,type TestContext} from "node:test";
-import {fixtureEnvironment} from "./test-environment.ts";
+import {assignTestValues,fixtureEnvironment} from "./test-environment.ts";
+import {gateEnvironment} from "./canonical-environment.ts";
+import {ENVIRONMENT_CONTEXT} from "../differential/oracle-seal/main.ts";
 import {copyModuleClosure} from "./module-closure-fixture.ts";
 import {completedStep,readStepInstrument} from "./step-result.ts";
 import {testScratch} from "./test-scratch.ts";
@@ -53,10 +55,16 @@ if(mode==="stream"&&under==="test/language"){
   console.log("  pass-count: 1");
 }
 `);
-  const start=(run?:string,route:"--check"|"--recorded"="--check",selection:readonly string[]=[])=>{
+  // step262.ts is a gate step: its directories run inside a canonical gate
+  // environment, which this fixture owns unless a test removes it.
+  let canonical:NodeJS.ProcessEnv|undefined;
+  const start=(run?:string,route:"--check"|"--recorded"="--check",selection:readonly string[]=[],gate=true)=>{
     rmSync(calls,{force:true});
     rmSync(receipt,{force:true});
-    const env=fixtureEnvironment(t,{NTS_GATE_RUN_DIR:run,NTS_GATE_STEP:step,NTS_GATE_STEP_ATTEMPT:attempt,NTS_GATE_STEP_RESULT:receipt});
+    canonical??=gateEnvironment(fixtureEnvironment(t),{run:join(root,"canonical"),standalone:true}).env;
+    const env={...gate?canonical:fixtureEnvironment(t)};
+    assignTestValues(env,{NTS_GATE_RUN_DIR:run,NTS_GATE_STEP:step,NTS_GATE_STEP_ATTEMPT:attempt,NTS_GATE_STEP_RESULT:receipt});
+    if(!gate)delete env[ENVIRONMENT_CONTEXT];
     const child=spawn(process.execPath,[join(root,"tooling/census/step262.ts"),route,"llvm","24",...selection],{
       cwd:root,env,stdio:["ignore","pipe","pipe"],
     });
@@ -125,6 +133,18 @@ test("the census refuses invalid and repeated record selections before running a
     assert.ok(output().includes(reason),output());
     assert.equal(existsSync(fixture.receipt),false);
   }
+});
+
+test("outside a gate the step refuses before any directory runs, naming the standalone route",async t=>{
+  const fixture=census(t,"pass");
+  const {done,output}=fixture.start(undefined,"--recorded",["staging","harness"],false);
+  assert.deepEqual(await done,[2,null],output());
+  assert.ok(output().includes(`REFUSED: step262.ts runs a gate step and needs the gate's environment (${ENVIRONMENT_CONTEXT})`),output());
+  for(const [under,slice] of [["test/staging","staging"],["test/harness","harness"]])
+    assert.ok(output().includes(`node tooling/census/conformance262.ts --backend llvm --under ${under} --recorded results/test262/llvm/${slice}.tsv`),output());
+  assert.doesNotMatch(output(),/^  reconciled$/m);
+  assert.equal(existsSync(join(fixture.root,"calls")),false,"no census directory started");
+  assert.equal(existsSync(fixture.receipt),false);
 });
 
 test("census holds alone yield NOT RUN",async t=>{

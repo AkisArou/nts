@@ -6,6 +6,7 @@ import {homedir} from "node:os";
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 import {runAsCommand} from "../differential/command-entry/main.ts";
+import {ENVIRONMENT_CONTEXT} from "../differential/oracle-seal/main.ts";
 import {assignOwnedValues} from "../gate/environment-values.ts";
 import {childTemporary} from "../gate/host-environment.ts";
 import {PhaseSequence} from "../gate/phase-sequence.ts";
@@ -41,6 +42,17 @@ runAsCommand(import.meta.url,async()=>{
     selected.add(match.slice);
   }
   const slices=selected.size?records.filter(({slice})=>selected.has(slice)):records;
+  // **A gate step, not a standalone tool.** It hands each directory its step
+  // identity, which only a gate's canonical environment may own: outside one
+  // the census's oracle preparation refuses it after selecting every case, and
+  // the directory delivers nothing (#1502). Refuse here instead, and name the
+  // route that runs a record by hand.
+  if(!process.env[ENVIRONMENT_CONTEXT]){
+    console.log(`  REFUSED: step262.ts runs a gate step and needs the gate's environment (${ENVIRONMENT_CONTEXT}); outside a gate, run each record with conformance262.ts:`);
+    for(const {under,record} of slices)
+      console.log(`    node tooling/census/conformance262.ts --backend ${backend} --under ${under} ${mode} ${record}`);
+    return 2;
+  }
   if(!existsSync("third_party/test262/.git")){
     console.log("  SKIP: no test262 checkout, so this says nothing; tooling/bootstrap/bootstrap.sh clones it");
     return 77;

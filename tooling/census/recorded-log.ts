@@ -1,12 +1,13 @@
 import {readFileSync} from 'node:fs';
 import {runAsCommand} from '../differential/command-entry/main.ts';
-import {CENSUS_HELD_STATUS} from './recorded-run.ts';
+import {CENSUS_HELD_STATUS,CENSUS_INCOMPLETE_STATUS} from './recorded-run.ts';
 
-/** Keep the recorded census's verdict details and require both counters on a green exit. */
+/** Keep the recorded census's verdict details. A green exit needs both
+ * counters and the census's positive `reconciled` claim (#1502). */
 export function recordedCensusLog(raw:string,exit:number):{lines:string[];status:0|1}{
   const source=raw.split('\n');
   const lines=source.filter(line=>
-    line.startsWith("  COMPLETED FAILURE: ") || ((line===CENSUS_HELD_STATUS
+    line.startsWith("  COMPLETED FAILURE: ") || ((line===CENSUS_HELD_STATUS||line===CENSUS_INCOMPLETE_STATUS
       ||/^  (outcome|pass|fail|refused|unsupported|no-verdict|sum|recorded cases|record age|pass-count|negatives-accepted|against |reconciled|NOT RECONCILED|INSTRUMENT (FAILURE|HOLD)|TIMEOUT DIAGNOSTIC|self-checks|compiler)/.test(line)
       ||/REGRESSED|CHANGED|MISSING|FIXED|NEW (PASS|FAIL)|^              /.test(line))
     && !/ranked by|by what|by family/.test(line)
@@ -18,6 +19,10 @@ export function recordedCensusLog(raw:string,exit:number):{lines:string[];status
   ] as const){
     if(source.some(line=>new RegExp(`^  ${prefix}: [0-9]+$`).test(line)))continue;
     lines.push(missing);
+    return {lines,status:1};
+  }
+  if(!source.includes('  reconciled')){
+    lines.push('  no reconciled line: the run compared nothing, which is not reconciled');
     return {lines,status:1};
   }
   return {lines,status:0};

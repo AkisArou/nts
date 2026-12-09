@@ -15,7 +15,7 @@ import { harnessHashOf,populationOf } from './project.ts';
 import { selectTypescript,typescriptOracleIdentity } from './suites/typescript.ts';
 import { serializeTypeScriptRecord,TYPESCRIPT_OBSERVATIONS_VERSION,type TypeScriptObservation } from './typescript-record.ts';
 import { OUTPUT_PREFIX_VERSION } from '../conformance/output-prefix.ts';
-import { CENSUS_VERDICT_POLICY } from './recorded-run.ts';
+import { CENSUS_INCOMPLETE_STATUS,CENSUS_VERDICT_POLICY } from './recorded-run.ts';
 import { serializeTest262Record } from './test262-record.ts';
 import { provenanceOf } from '../conformance/pin.ts';
 import {removeOracleSnapshot} from '../differential/oracle-snapshot.ts';
@@ -62,6 +62,7 @@ test('sampled record comparisons distinguish omitted, pending and compared cases
   await t.test('a recorded case outside the sample is not run or missing',()=>{
     const result=run('--recorded',new Map([[target,pass],[other,pass]]),{bucket:'strict-pass'});
     assert.equal(result.status,0,result.stdout+result.stderr);
+    assert.match(result.stdout,/^  reconciled$/m,'a complete recorded run still reconciles');
     assert.equal(result.json.population,1);assert.deepEqual(Object.keys(result.json.observations),[target]);
     assert.equal(result.json.comparison.MISSING?.length??0,0);assert.equal(result.json.attempted,1);
   });
@@ -164,6 +165,7 @@ test('sampled record comparisons distinguish omitted, pending and compared cases
     const result=spawnSync(process.execPath,['tooling/census/conformance262.ts','--recorded',record,'--sample','1','--jobs','1','--rows',rows,'--resume','--json',report],
       {cwd:fixture,encoding:'utf8',maxBuffer:16*1024*1024,env:ownMemoryEnv(join(scratch,'memory'),environment({NTS_BIN:binary,NTS_TEST262_PROTOCOL:protocol,NTS_CENSUS_DIR:join(scratch,'js-run'),NTS_GATE_STEP:'sampling-fixture'}))});
     assert.equal(result.status,0,result.stdout+result.stderr);
+    assert.match(result.stdout,/^  reconciled$/m,'a complete recorded run still reconciles');
     const json=JSON.parse(readFileSync(report,'utf8'));assert.equal(json.population,1);assert.deepEqual(json.comparison.MISSING,[]);
   });
 
@@ -204,6 +206,9 @@ test('sampled record comparisons distinguish omitted, pending and compared cases
     // Supply the stopped case deterministically without making the fixture
     // wait for the real inactivity guard.
     const sample=join(scratch,'timeout-sample'),auditSample=join(scratch,'audit-sample'),lostWorker=join(scratch,'lost-worker');
+    // The #1502 reproduction's stop: the oracle preparation inside the pool
+    // refused before any worker delivered a row.
+    const setupStop=join(scratch,'setup-stop');
     const holdReason='emit stopped making progress';
     const managerReason='systemd user bus unreachable during test/harness resident-slice self-checks';
     writeFileSync(join(census,'worker-pool.ts'),`
@@ -213,6 +218,7 @@ export async function runMemoryWorkers({paths,onRow}){
   const sample=${JSON.stringify(sample)},held=${JSON.stringify(held)},failed=${JSON.stringify(failed)},reason=${JSON.stringify(holdReason)};
   const backend=process.argv.includes("--backend")?process.argv[process.argv.indexOf("--backend")+1]:"c";
   const loss=${JSON.stringify(lostWorker)};
+  if(existsSync(${JSON.stringify(setupStop)}))throw Error(readFileSync(${JSON.stringify(setupStop)},"utf8"));
   for(const path of paths){
     if(path===held&&existsSync(loss))throw Error("worker 1 lost "+path+"; controller exited 1; no OOM kill recorded");
     if(path===held && existsSync(sample))onRow({path,...censusCpuTimeout("emit",readFileSync(sample,"utf8"))});
@@ -402,6 +408,28 @@ export async function runMemoryWorkers({paths,onRow}){
       }
     });
 
+    await t.test('a recorded run that stops during setup is incomplete, never reconciled',control=>{
+      const reason='unknown standalone policy override: NTS_GATE_STEP';
+      writeFileSync(setupStop,reason);
+      try{
+        rmSync(instrument,{force:true});
+        const run=invoke('step262.ts',['--recorded','c','1','language']);
+        const frame=readStepInstrument(instrument,step,attempt);
+        const verdict=completedStep(run.status,null,run.stdout,frame).verdict;
+        control.diagnostic(JSON.stringify({status:run.status,verdict,kind:frame?.kind,reason:frame?.reason}));
+        assert.equal(run.status,2,run.stdout+run.stderr);
+        assert.equal(verdict,'INSTRUMENT');
+        assert.equal(frame?.kind,'tooling-setup');
+        assert.ok(frame?.reason.includes('0 of 1 case(s) delivered: '+reason),frame?.reason);
+        assert.ok(run.stdout.includes('INSTRUMENT FAILURE: census test/language, 0 of 1 case(s) delivered: '+reason),run.stdout);
+        assert.doesNotMatch(run.stdout,/^  reconciled$/m,'a run that measured nothing never reconciles');
+        assert.ok(run.stdout.split('\n').includes(CENSUS_INCOMPLETE_STATUS),run.stdout);
+        assert.match(run.stdout,/not held to their records on c: test\/language/);
+      }finally{
+        rmSync(setupStop,{force:true});
+      }
+    });
+
     await t.test('the delivered staging regression survives another resident worker being lost',control=>{
       const original=readFileSync(record,'utf8');
       try{
@@ -416,6 +444,8 @@ export async function runMemoryWorkers({paths,onRow}){
           assert.equal(frame?.completedFailures,arm==='regression'?1:undefined);
           assert.ok(frame?.reason.includes('worker 1 lost '+held+'; controller exited 1; no OOM kill recorded'));
           assert.ok(frame?.reason.includes('unmeasured case(s) without a worker row: '+held));
+          assert.doesNotMatch(run.stdout,/^  reconciled$/m,'a run that lost a case never reconciles');
+          if(arm==='pass')assert.ok(run.stdout.split('\n').includes(CENSUS_INCOMPLETE_STATUS),run.stdout);
           assert.deepEqual(censusFailureIdentity(run.stdout),arm==='regression'?[JSON.stringify(['REGRESSED',failed+': pass -> fail (threw Test262Error)'])]:undefined);
           assert.equal(readFileSync(record,'utf8'),original);
         }

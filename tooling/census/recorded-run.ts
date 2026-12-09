@@ -11,6 +11,10 @@ import {
 
 export const CENSUS_VERDICT_POLICY = 2;
 export const CENSUS_HELD_STATUS = "  held by the command supervisor";
+/** A run an instrument stopped short: like a hold, it ends the comparison
+ * section, so a regression it did compare keeps its culprit identity. */
+export const CENSUS_INCOMPLETE_STATUS = "  not reconciled: the run is incomplete; see its INSTRUMENT lines";
+const OUTCOMES_CHANGED = "the recorded outcomes changed; see above, then re-record with --record if intended";
 
 export type CensusHold = Omit<RunHold,"path">;
 export type CensusTimeout = {path:string;reason:string;detail:string};
@@ -198,8 +202,24 @@ export function oracleCaseVerdict(why:string|undefined){
 }
 
 export function comparisonProblem(comparison:Readonly<Record<string,readonly string[]>>,failureKinds:readonly string[]):string|null{
-  return failureKinds.some(kind=>comparison[kind]!.length>0)
-    ?'the recorded outcomes changed; see above, then re-record with --record if intended':null;
+  return failureKinds.some(kind=>comparison[kind]!.length>0)?OUTCOMES_CHANGED:null;
+}
+
+/**
+ * The census's reconciliation lines, read from the evidence its exit status is
+ * reconciled from. `reconciled` is a positive claim: every selected case was
+ * measured, nothing was held, no instrument failed, and no recorded case
+ * changed. A completed audit or self-check failure leaves the comparison
+ * reconciled and still fails the run. Anything less says why it is not.
+ */
+export function censusReconciliation({failures,holds,instruments}:RunEvidence,measuredAll:boolean):string[]{
+  const lines=[
+    ...(holds.length?[CENSUS_HELD_STATUS]:[]),
+    ...(failures.some(failure=>failure.kind==="record-comparison")?[`  NOT RECONCILED: ${OUTCOMES_CHANGED}`]:[]),
+    ...failures.filter(failure=>failure.kind==="census-reconciliation").map(failure=>`  NOT RECONCILED: ${failure.reason}`),
+  ];
+  if(lines.length)return lines;
+  return [instruments.length||!measuredAll?CENSUS_INCOMPLETE_STATUS:"  reconciled"];
 }
 export function comparisonFailures(file:string,comparison:Readonly<Record<string,readonly string[]>>,failureKinds:readonly string[]):CompletedFailure[]{
   return failureKinds.flatMap(kind=>comparison[kind]!.map(reason=>({kind:"record-comparison",subject:file,reason:`${kind} ${reason}`})));

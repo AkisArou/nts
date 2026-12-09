@@ -150,9 +150,9 @@ import { fileURLToPath } from "node:url";
 import { BACKENDS, selfChecks } from "./attempt262.ts";
 import { bodyOf, collectCaseRoots, environment, harnessHashOf, pinCompiler, populationOf } from "./project.ts";
 import { mergeTypeScriptRecord, parseTypeScriptRecord, TYPESCRIPT_OBSERVATIONS_VERSION, TYPESCRIPT_RECORD_VERSION } from "./typescript-record.ts";
-import {comparisonFailures,comparisonLines,comparisonProblem,compareTest262Run,compareTypeScriptRun,fullTypeScriptRecord,observeTypeScriptCases,oracleCaseVerdict,pendingRecordedLine,pendingRecordWrite,preparedOracleIdentity,
+import {censusReconciliation,comparisonFailures,comparisonLines,comparisonProblem,compareTest262Run,compareTypeScriptRun,fullTypeScriptRecord,observeTypeScriptCases,oracleCaseVerdict,pendingRecordedLine,pendingRecordWrite,preparedOracleIdentity,
   pendingTypeScriptCases,recordingCommit,recordWriterProblem,resumeCheckpoint,typeScriptReport,
-  CENSUS_HELD_STATUS,CENSUS_VERDICT_POLICY,TypeScriptUnmeasuredCase,type CensusEvidence,type CensusHold,type CensusTimeout} from "./recorded-run.ts";
+  CENSUS_VERDICT_POLICY,TypeScriptUnmeasuredCase,type CensusEvidence,type CensusHold,type CensusTimeout} from "./recorded-run.ts";
 import { mergeTest262Record, parseTest262Record, serializeTest262Record } from "./test262-record.ts";
 import { CENSUS_OUTCOMES, CENSUS_REPORT_VERSION, writeCensusReport } from "./census-report.ts";
 import { selectTypescript, typescriptOracleIdentity } from "./suites/typescript.ts";
@@ -1213,9 +1213,6 @@ if (overrideAudit.some((a) => a.faults.length > 0)) problems.push("the evidence-
 const recordedProblem=comparison&&comparisonProblem(comparison,COMPARISON_FAILURES);
 if(recordedProblem)problems.push(recordedProblem);
 say();
-if(holds.length)say(CENSUS_HELD_STATUS);
-if(recordedProblem)say(`  NOT RECONCILED: ${recordedProblem}`);
-else if(!holds.length)say("  reconciled");
 // The full check's writer: only from a reconciled run, so an improvement a
 // red commit caused is never recorded ahead of that commit's revert.
 const pendingWrite=recordPendingFile&&pendingRecordWrite(recordPendingFile,problems,!TYPESCRIPT&&degraded,recordUpdates.size,!mayRecord);
@@ -1254,7 +1251,7 @@ if (reportFile && !poolInterrupted) {
     refused: Object.fromEntries(count(refused, family)),
   });
 }
-finishCensus(typeScriptIncomplete ? 2 : undefined);
+finishCensus(typeScriptIncomplete ? 2 : undefined,undefined,!poolInterrupted&&!typeScriptIncomplete&&undelivered.size===0);
 } catch(error) {
   if(isCommandExit(error))throw error;
   recordRunError(evidence,"census",error);
@@ -1262,10 +1259,14 @@ finishCensus(typeScriptIncomplete ? 2 : undefined);
 }
 });
 
-function finishCensus(unmeasuredStatus?:2,cause?:unknown):never {
+/** The run's reconciliation and its exit status are read here, from the
+ * one evidence: a run that stopped before it measured every selected case
+ * can never print `reconciled` (#1502). */
+function finishCensus(unmeasuredStatus?:2,cause?:unknown,measuredAll=false):never {
   // A directory hands its observations to the step owner. Standalone routes
   // own their terminal receipt themselves.
   if(stepEvidenceFile)durableRecord(stepEvidenceFile,evidence);
+  console.log(censusReconciliation(evidence,measuredAll).join("\n"));
   const terminal=stepEvidenceFile ? reconcileRun(evidence) : publishRun(evidence,environment(),cause);
   if(terminal.reason)console.log(terminal.reason);
   exitCommand(unmeasuredStatus??terminal.status);
