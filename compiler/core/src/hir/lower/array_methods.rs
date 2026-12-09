@@ -1403,21 +1403,30 @@ impl FuncBuilder<'_> {
         }
     }
 
-    /// `concat` appends an argument that is not an array as one element,
-    /// which its helper takes as a bare reference: the result array reads it
-    /// back at this array's `element` type ([`Self::stored_untyped`]).
-    fn concatenated_elements(
-        &self,
-        element: &HirType,
-        values: &[ValueId],
+    /// `concat` spreads an argument that is an array and appends any other
+    /// as one element. Its helpers take arrays only, so an element is first
+    /// made a one-element array of the result's type, whose store converts it
+    /// to the element as an array literal's does ([`Self::array_from_values`]).
+    /// An erased argument may be either, and which one is a runtime question
+    /// this lowering does not ask, so it is refused by name.
+    fn concatenated_arrays(
+        &mut self,
+        array: &HirType,
+        values: &mut [ValueId],
         arguments: &[NodeId],
     ) -> Result<(), Diagnostic> {
-        for (value, argument) in values.iter().zip(arguments) {
-            if !matches!(
-                self.values[value.0 as usize].ty,
-                HirType::Managed(ManagedType::Array(_))
-            ) {
-                self.stored_untyped(*value, element, *argument)?;
+        for (value, argument) in values.iter_mut().zip(arguments) {
+            match self.values[value.0 as usize].ty {
+                HirType::Managed(ManagedType::Array(_)) => {}
+                HirType::Erased => {
+                    return Err(self.unsupported(
+                        *argument,
+                        "a `concat` argument that may or may not be an array",
+                    ));
+                }
+                _ => {
+                    *value = self.array_from_values(*argument, vec![(*argument, *value)], array)?;
+                }
             }
         }
         Ok(())
@@ -1492,7 +1501,7 @@ impl FuncBuilder<'_> {
         let mut args = vec![receiver];
         self.lower_method_arguments(id, (MethodsOf::Array, name), arguments, &mut args)?;
         if name == "concat" {
-            self.concatenated_elements(element, &args[1..], arguments)?;
+            self.concatenated_arrays(&array, &mut args[1..], arguments)?;
         }
         let needle_is_erased = args
             .get(1)

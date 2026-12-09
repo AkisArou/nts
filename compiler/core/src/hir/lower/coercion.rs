@@ -921,7 +921,25 @@ impl FuncBuilder<'_> {
 
     /// [`Self::erased_from`] for a value stored into erased storage whose
     /// entries are read back at `element`: a `Map`'s keys and values, a
-    /// `Set`'s members, a `Record`'s entries. See [`Self::stored_untyped`].
+    /// `Set`'s members, a `Record`'s entries.
+    ///
+    /// **A store converts to the type its place is read back at, typed or
+    /// not.** A typed place takes [`Self::coerce`]. Erased storage keeps no
+    /// type of its own, and the read gives the value its static `element` type
+    /// back, so the rule is `coerce`'s, asked of `element`:
+    ///
+    /// - An `element` that is not managed (`unknown`, or a union such as
+    ///   `RegExp | string`) is read back erased, and the read that narrows it
+    ///   brand-checks the value, so it takes whatever erasure takes, a
+    ///   `RegExp` included.
+    /// - A managed `element` is read back by `unerase`, which takes the
+    ///   value's storage on trust. A value crossing `RegExp` storage
+    ///   ([`Self::crossing_regexp_storage`]) -- anything but a `RegExp` where
+    ///   one is read back, or a `RegExp` where another managed layout is --
+    ///   is refused here by name, as `coerce` refuses it for a typed place.
+    ///
+    /// Anything else is stored as erasure already stores it: a full `coerce`
+    /// to `element` would also refuse object layouts erasure accepts today.
     pub(super) fn erased_into(
         &mut self,
         value: ValueId,
@@ -929,33 +947,13 @@ impl FuncBuilder<'_> {
         source: NodeId,
         origin: &Origin,
     ) -> Result<ValueId, Diagnostic> {
-        self.stored_untyped(value, element, source)?;
-        Ok(self.erased_from(value, source, origin))
-    }
-
-    /// **A store converts to the type its place is read back at, typed or
-    /// not.**
-    ///
-    /// A typed place takes [`Self::coerce`]. A place whose storage is erased,
-    /// or that a runtime helper fills from a bare reference (the element
-    /// `concat` appends), keeps no type of its own, and the read gives it its
-    /// static `element` type back: `unerase` to `managed<regexp>` takes the
-    /// runtime's `RegExp` struct on trust. So the conversion `coerce` refuses
-    /// for a typed place, a value crossing `RegExp` storage
-    /// ([`Self::crossing_regexp_storage`]), is refused here by name as well.
-    /// Anything else is stored as erasure already stores it: a full `coerce`
-    /// to `element` would also refuse object layouts erasure accepts today.
-    pub(super) fn stored_untyped(
-        &self,
-        value: ValueId,
-        element: &HirType,
-        id: NodeId,
-    ) -> Result<(), Diagnostic> {
-        let have = &self.values[value.0 as usize].ty;
-        match self.crossing_regexp_storage(have, element) {
-            Some(why) => Err(self.unsupported(id, &why)),
-            None => Ok(()),
+        if element.is_managed() {
+            let have = &self.values[value.0 as usize].ty;
+            if let Some(why) = self.crossing_regexp_storage(have, element) {
+                return Err(self.unsupported(source, &why));
+            }
         }
+        Ok(self.erased_from(value, source, origin))
     }
 
     pub(super) fn coerce_to_slot(

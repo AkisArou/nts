@@ -9,10 +9,12 @@
 // converted. `mapped`, `mappedInABlock`, `reduced` and `reducedFromTheRight`
 // deliver a callback's value into `map`'s result array or `reduce`'s
 // accumulator, which did not: the verifier then aborted the whole program
-// with no location. `added`, `set`, `keyed`, `entered`, `literal` and
-// `concatenated` store it erased (or through a bare reference) into a
-// collection of RegExps, which compiled with nothing refused and handed the
-// instance to the runtime as a RegExp when it was read back.
+// with no location. `added`, `set`, `keyed`, `entered` and `literal` store
+// it erased into a collection of RegExps, and `concatenated` appends it as one
+// element, which compiled with nothing refused and handed the instance to the
+// runtime as a RegExp when it was read back. Their supported neighbour, a
+// genuine RegExp in storage read back erased, is
+// tests/programs/a-regexp-stored-in-erased-storage.
 class OwnPattern {
   readonly pattern: string;
   constructor(pattern: string) {

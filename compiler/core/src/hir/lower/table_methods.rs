@@ -46,10 +46,6 @@ pub(super) fn walks_pairs(walk: &Walk) -> bool {
     )
 }
 
-/// The helper that copies a table's keys (`nts_map_key_at`'s walk) or values
-/// (`nts_map_value_at`'s) into an array whose element is the type the table
-/// stores them as, or none where the element is any other type. A Set's
-/// values are its keys, and its walk already reads them as keys.
 /// What a table's entries are read back at: a `Map`'s or a `Record`'s
 /// values, and a `Set`'s members.
 pub(super) fn table_entry(table: &HirType) -> Option<&HirType> {
@@ -60,6 +56,10 @@ pub(super) fn table_entry(table: &HirType) -> Option<&HirType> {
     }
 }
 
+/// The helper that copies a table's keys (`nts_map_key_at`'s walk) or values
+/// (`nts_map_value_at`'s) into an array whose element is the type the table
+/// stores them as, or none where the element is any other type. A Set's
+/// values are its keys, and its walk already reads them as keys.
 pub(super) fn table_fill(table: &HirType, read: &str, element: &HirType) -> Option<&'static str> {
     let (stored, fill) = match (table, read) {
         (
