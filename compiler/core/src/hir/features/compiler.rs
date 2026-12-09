@@ -172,14 +172,6 @@ const ROOTS: &[Root] = &[
         limits: "Explicit numeric time only; no clock, local calendar, Date.now or Date.parse.",
     },
     Root {
-        global: "Function",
-        library: "es",
-        uses: &[],
-        statics: &[],
-        instances: &["apply", "bind", "call", "name"],
-        limits: "Calls and binding require a representable function signature; name follows the compiled function. No dynamic Function construction or prototype object.",
-    },
-    Root {
         global: "Infinity",
         library: "es",
         uses: &[Value],
@@ -432,11 +424,10 @@ const ROOTS: &[Root] = &[
     },
 ];
 
-/// Whether lowering supplies an operation on the global value itself.
 pub(in crate::hir) fn compiler_global(name: &str) -> bool {
     ROOTS
         .binary_search_by_key(&name, |root| root.global)
-        .is_ok_and(|index| !ROOTS[index].uses.is_empty() || !ROOTS[index].statics.is_empty())
+        .is_ok()
 }
 
 /// Match the checked declaration family as well as the canonical global name.
@@ -525,10 +516,7 @@ mod tests {
     fn roots_are_sorted_and_keep_the_existing_global_boundary() {
         assert!(ROOTS.windows(2).all(|pair| pair[0].global < pair[1].global));
         assert_eq!(
-            ROOTS
-                .iter()
-                .filter_map(|root| compiler_global(root.global).then_some(root.global))
-                .collect::<Vec<_>>(),
+            ROOTS.iter().map(|root| root.global).collect::<Vec<_>>(),
             [
                 "Array",
                 "ArrayBuffer",
@@ -565,7 +553,6 @@ mod tests {
             "the pre-table global boundary is unchanged"
         );
         assert!(compiler_global("JSON"));
-        assert!(!compiler_global("Function"));
         assert!(!compiler_global("RegExp"));
         assert!(!compiler_global("structuredClone"));
         assert!(!compiler_global("nts_json_quote"));
@@ -589,14 +576,7 @@ mod tests {
         );
         let providers = compiler_providers();
         for provider in &providers {
-            assert_eq!(
-                builtin::provides_global(provider.global),
-                !provider.uses.is_empty()
-                    || provider
-                        .members
-                        .iter()
-                        .any(|name| !name.starts_with("prototype."))
-            );
+            assert!(builtin::provides_global(provider.global));
             assert!(provider.members.windows(2).all(|pair| pair[0] < pair[1]));
             assert_eq!(provider.kind, ProviderKind::Compiler);
         }

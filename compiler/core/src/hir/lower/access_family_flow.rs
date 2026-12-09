@@ -400,7 +400,7 @@ impl<'p, 's> Graph<'p, 's> {
     fn identifier(&mut self, at: NodeId) {
         let probe = self.probe;
         let type_at = |at: NodeId| probe.snapshot.node_types.get(&at).copied();
-        if !super::snapshot_queries::names_a_member(probe.snapshot, at)
+        if !probe.names_a_member(at)
             && let Some(declaration) = probe
                 .node(at)
                 .symbol

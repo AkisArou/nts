@@ -1,10 +1,8 @@
 //! Decode and lower literal, constant, and enum values.
 
-use nts_semantic_schema::walk;
-
 use super::{
     BindingConstant, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType, NodeData, NodeId,
-    OpKind, SemanticSnapshot, SymbolFlags, TypeId, TypeKind, ValueId, constant_fits, syntax,
+    OpKind, SymbolFlags, TypeId, TypeKind, ValueId, constant_fits, syntax,
 };
 
 /// The integer spelling of a pointer sentinel, without a floating-point step.
@@ -165,28 +163,12 @@ pub(super) const fn spelling_of(ty: &HirType) -> Option<&'static str> {
 /// Two kinds because they need two emissions, not because they are two
 /// features: a number is an immediate and a string is the interned static a
 /// string literal gets.
-pub(super) enum EnumMember<'a> {
+#[derive(Clone)]
+enum EnumMember {
     Number(f64),
     /// The member's text, which the checker has already interned as the
     /// access's literal type -- the same one it gives the literal itself.
-    Text(&'a nts_semantic_schema::JsText),
-}
-
-/// The checker's value for an access through an enum name, including an
-/// imported enum. A computed or reverse-mapping access has no member value.
-pub(super) fn enum_member(snapshot: &SemanticSnapshot, id: NodeId) -> Option<EnumMember<'_>> {
-    let object = walk::child(snapshot, id, "expression")?;
-    let symbol = walk::denoted(snapshot, snapshot.nodes.get(object.0 as usize)?.symbol?);
-    let record = snapshot.symbols.get(symbol.0 as usize)?;
-    if record.aliased.is_some() || !record.flags.contains(SymbolFlags::ENUM) {
-        return None;
-    }
-    let ty = snapshot.node_types.get(&id)?;
-    match &snapshot.types.get(ty.0 as usize)?.kind {
-        TypeKind::Literal(LiteralValue::Number(value)) => Some(EnumMember::Number(*value)),
-        TypeKind::Literal(LiteralValue::String(text)) => Some(EnumMember::Text(text)),
-        _ => None,
-    }
+    Text(nts_semantic_schema::JsText),
 }
 
 impl FuncBuilder<'_> {
@@ -343,7 +325,7 @@ impl FuncBuilder<'_> {
     /// this is `lower_string` reading its text from the same place, and the two
     /// share an interned constant rather than each getting one.
     pub(super) fn folded_enum_member(&mut self, id: NodeId) -> Result<Option<ValueId>, Diagnostic> {
-        let Some(member) = enum_member(self.snapshot, id) else {
+        let Some(member) = self.enum_member(id) else {
             return Ok(None);
         };
         self.evaluate_selected_member_key(id)?;
@@ -353,7 +335,7 @@ impl FuncBuilder<'_> {
                 self.push(OpKind::ConstFloat(value), HirType::NUMBER, origin)
             }
             EnumMember::Text(text) => self.push(
-                OpKind::ConstString(text.clone()),
+                OpKind::ConstString(text),
                 HirType::Managed(ManagedType::String),
                 origin,
             ),
@@ -482,6 +464,33 @@ impl FuncBuilder<'_> {
     /// refusal, which is correct for now: `Colour.Red` as a string is a
     /// constant too, but it is a *managed* constant and wants the interned
     /// static a string literal gets rather than an immediate.
+    fn enum_member(&self, id: NodeId) -> Option<EnumMember> {
+        let object = *self.children(id).first()?;
+        // Through the alias, because an import names one at the use site and
+        // an alias carries no `ENUM` flag of its own. Without this an enum
+        // read across a module edge folds in the file that declares it and
+        // not in the file that imports it -- and the refusal it then reaches
+        // says the enum is `wanted as an object ... which is the reverse
+        // mapping`, because `describe_name` *does* resolve the alias and so
+        // sees a genuine enum. That sentence named the one thing that was
+        // working: the reverse mapping lowers, in the declaring module.
+        let symbol = self.denoted_symbol(self.node(object).symbol?);
+        let record = self.snapshot.symbols.get(symbol.0 as usize)?;
+        if !record.flags.contains(SymbolFlags::ENUM) {
+            return None;
+        }
+        let ty = self.snapshot.node_types.get(&id)?;
+        match &self.snapshot.types.get(ty.0 as usize)?.kind {
+            TypeKind::Literal(nts_semantic_schema::LiteralValue::Number(value)) => {
+                Some(EnumMember::Number(*value))
+            }
+            TypeKind::Literal(nts_semantic_schema::LiteralValue::String(text)) => {
+                Some(EnumMember::Text(text.clone()))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn lower_string(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         let text = self
             .snapshot

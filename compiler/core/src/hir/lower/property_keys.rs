@@ -5,86 +5,11 @@
 //! `GetValue` and `PutValue` each apply `ToPropertyKey`. This keeps a simple store's
 //! conversion after its RHS and leaves compound/update conversions separate.
 
-use nts_semantic_schema::{SymbolId, walk};
-
-use super::snapshot_queries::binding_is_immutable;
 use super::{
     Absent, BinOp, CONSTRUCTOR_KEY, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType,
-    NodeId, OpKind, PropertyKey, SemanticSnapshot, Terminator, TypeId, TypeKind, ValueId, syntax,
+    NodeId, OpKind, PropertyKey, Terminator, TypeId, TypeKind, ValueId, syntax,
 };
 use crate::hir::tags;
-
-/// The member name carried by a checked string or number literal type.
-pub(super) fn constant_member_name(snapshot: &SemanticSnapshot, node: NodeId) -> Option<String> {
-    match &snapshot
-        .types
-        .get(snapshot.node_types.get(&node)?.0 as usize)?
-        .kind
-    {
-        TypeKind::Literal(LiteralValue::String(text)) => text.as_utf8().map(str::to_owned),
-        TypeKind::Literal(LiteralValue::Number(value)) => Some(crate::number::to_js_string(*value)),
-        #[expect(
-            clippy::match_same_arms,
-            reason = "keep audited semantic type variants explicit"
-        )]
-        TypeKind::NonPrimitive | TypeKind::UniqueSymbol => None,
-        _ => None,
-    }
-}
-
-fn numeric_member_name(snapshot: &SemanticSnapshot, name: NodeId) -> Option<String> {
-    walk::text_of(snapshot, name)
-        .and_then(crate::number::parse_literal)
-        .map(crate::number::to_js_string)
-        .or_else(|| constant_member_name(snapshot, name))
-}
-
-/// The actual literal key on normal completion, following const initializers.
-/// Lowering can additionally require that skipping the read preserves effects.
-pub(super) fn proven_member_name(
-    snapshot: &SemanticSnapshot,
-    mut at: NodeId,
-    can_read: impl Fn(NodeId, SymbolId) -> bool,
-) -> Option<String> {
-    let mut visited = rustc_hash::FxHashSet::default();
-    loop {
-        at = walk::through_value_wrappers(snapshot, at)?;
-        let node = snapshot.nodes.get(at.0 as usize)?;
-        match walk::kind_of(snapshot, at)? {
-            kind @ (syntax::STRING_LITERAL | syntax::NO_SUBSTITUTION_TEMPLATE_LITERAL) => {
-                return walk::text_of(snapshot, at)
-                    .or_else(|| {
-                        let symbol = snapshot.symbols.get(node.symbol?.0 as usize)?;
-                        (kind == syntax::STRING_LITERAL)
-                            .then(|| symbol.name.public_name())
-                            .flatten()
-                    })
-                    .map(str::to_owned)
-                    .or_else(|| constant_member_name(snapshot, at));
-            }
-            syntax::NUMERIC_LITERAL => return numeric_member_name(snapshot, at),
-            syntax::IDENTIFIER => {}
-            _ => return None,
-        }
-        if snapshot.ambient_values.contains_key(&at) {
-            return None;
-        }
-        let symbol = walk::denoted(snapshot, node.symbol?);
-        let binding = snapshot.symbols.get(symbol.0 as usize)?;
-        let [declaration] = binding.declarations.as_slice() else {
-            return None;
-        };
-        if !visited.insert(symbol)
-            || binding.aliased.is_some()
-            || !can_read(at, symbol)
-            || walk::kind_of(snapshot, *declaration) != Some(syntax::VARIABLE_DECLARATION)
-            || !binding_is_immutable(snapshot, symbol)
-        {
-            return None;
-        }
-        at = walk::child(snapshot, *declaration, "initializer")?;
-    }
-}
 
 pub(super) const OBJECT_PROTOTYPE_MEMBERS: &[&str] = &[
     "constructor",
@@ -504,7 +429,7 @@ impl FuncBuilder<'_> {
         // *name*.** See [`Self::numeric_member_name`], which is the whole of the
         // reason this early return is guarded.
         if self.kind_of(name) == Some(syntax::NUMERIC_LITERAL) {
-            return numeric_member_name(self.snapshot, name);
+            return self.numeric_member_name(name);
         }
         if let Some(text) = self
             .node(name)
@@ -605,23 +530,106 @@ impl FuncBuilder<'_> {
     /// `Display` gives `0.0000001` -- so that rule would have started refusing a
     /// key that works today. The conformance lane found both against node before
     /// any of it was built.
+    fn numeric_member_name(&self, name: NodeId) -> Option<String> {
+        let value = self
+            .node(name)
+            .text
+            .as_ref()
+            .and_then(|text| text.as_utf8())
+            .and_then(crate::number::parse_literal)
+            .or_else(|| self.constant_number(name))?;
+        Some(crate::number::to_js_string(value))
+    }
+
+    /// The number a node's type says it is, where that type is a literal.
+    fn constant_number(&self, node: NodeId) -> Option<f64> {
+        match &self
+            .snapshot
+            .types
+            .get(self.snapshot.node_types.get(&node)?.0 as usize)?
+            .kind
+        {
+            TypeKind::Literal(LiteralValue::Number(value)) => Some(*value),
+            #[expect(
+                clippy::match_same_arms,
+                reason = "keep audited semantic type variants explicit"
+            )]
+            TypeKind::NonPrimitive | TypeKind::UniqueSymbol => None,
+            _ => None,
+        }
+    }
+
     pub(super) fn constant_member_name(&self, node: NodeId) -> Option<String> {
-        constant_member_name(self.snapshot, node)
+        match &self
+            .snapshot
+            .types
+            .get(self.snapshot.node_types.get(&node)?.0 as usize)?
+            .kind
+        {
+            TypeKind::Literal(LiteralValue::String(text)) => text.as_utf8().map(str::to_owned),
+            TypeKind::Literal(LiteralValue::Number(value)) => {
+                Some(crate::number::to_js_string(*value))
+            }
+            #[expect(
+                clippy::match_same_arms,
+                reason = "keep audited semantic type variants explicit"
+            )]
+            TypeKind::NonPrimitive | TypeKind::UniqueSymbol => None,
+            _ => None,
+        }
     }
 
     /// An emitted literal, possibly reached through immutable bindings. The
     /// checked singleton used for layout selection says nothing about whether
     /// evaluating its expression can run code or read an erased declaration.
-    pub(super) fn proven_member_name(&self, at: NodeId) -> Option<String> {
-        proven_member_name(self.snapshot, at, |at, symbol| {
-            !self.module.unsupported.contains_key(&symbol.0)
-                && !self.initialization.guards(at, symbol.0)
-                && !self.initialization.guards_capture(at, symbol.0)
-                && self
+    pub(super) fn proven_member_name(&self, mut at: NodeId) -> Option<String> {
+        let mut visited = rustc_hash::FxHashSet::default();
+        loop {
+            at = self.through_assertions(at);
+            match self.kind_of(at)? {
+                syntax::STRING_LITERAL | syntax::NO_SUBSTITUTION_TEMPLATE_LITERAL => {
+                    return self
+                        .literal_name(at)
+                        .or_else(|| self.constant_member_name(at));
+                }
+                syntax::NUMERIC_LITERAL => return self.numeric_member_name(at),
+                syntax::IDENTIFIER => {}
+                _ => return None,
+            }
+            if self.snapshot.ambient_values.contains_key(&at) {
+                return None;
+            }
+            let symbol = self.denoted_symbol(self.node(at).symbol?);
+            if !visited.insert(symbol)
+                || self.module.unsupported.contains_key(&symbol.0)
+                || self.initialization.guards(at, symbol.0)
+                || self.initialization.guards_capture(at, symbol.0)
+                || self
                     .initialization
                     .uninitialized_local(at, symbol.0)
-                    .is_none()
-        })
+                    .is_some()
+            {
+                return None;
+            }
+            let [declaration] = self
+                .snapshot
+                .symbols
+                .get(symbol.0 as usize)?
+                .declarations
+                .as_slice()
+            else {
+                return None;
+            };
+            if self.kind_of(*declaration)? != syntax::VARIABLE_DECLARATION
+                || self.declaration_kind(*declaration) != nts_semantic_schema::VariableKind::Const
+            {
+                return None;
+            }
+            let name = self.name_node(*declaration)?;
+            at = super::declaration_initializer(&self.children(*declaration), name, |node| {
+                self.kind_of(node)
+            })?;
+        }
     }
 
     /// Evaluate a key before using a statically selected slot. A literal proof

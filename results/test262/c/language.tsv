@@ -7908,6 +7908,8 @@ test/language/statements/generators/yield-identifier-spread-strict.js	fail	accep
 test/language/statements/generators/yield-identifier-strict.js	fail	accepted: ran and threw Test262Error
 test/language/statements/generators/yield-star-after-newline.js	pass	
 test/language/statements/generators/yield-weak-binding.js	pass	
+test/language/statements/if/S12.5_A1.2_T1.js	pass	
+test/language/statements/if/S12.5_A1.2_T2.js	pass	
 test/language/statements/if/S12.5_A10_T1.js	pass	
 test/language/statements/if/S12.5_A10_T2.js	pass	
 test/language/statements/if/S12.5_A11.js	pass	

@@ -1004,7 +1004,12 @@ impl FuncBuilder<'_> {
             // whole and the real function destructures it, which is the only
             // place that should.
             if binds == ParameterNames::Bound {
-                self.bind_pattern(name_node, value, PatternScope::Local)?;
+                let scope = if self.parameter_entry.is_some() {
+                    PatternScope::Parameters
+                } else {
+                    PatternScope::Local
+                };
+                self.bind_pattern(name_node, value, scope)?;
             }
         } else if let Some(symbol) = self.node(name_node).symbol
             && (binds == ParameterNames::Bound || self.parameter_entry.is_none())

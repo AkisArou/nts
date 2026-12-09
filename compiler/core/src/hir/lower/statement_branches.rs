@@ -2,37 +2,10 @@
 
 use super::{
     BinOp, BlockId, Breakable, Connective, Diagnostic, FuncBuilder, HirType, JumpTarget,
-    LiteralValue, ManagedType, NodeData, NodeId, ObjcProperty, OpKind, Origin, Place,
-    SemanticSnapshot, Terminator, ThisPaths, TypeId, TypeKind, ValueId, callable_fields,
-    compound_operator, logical_assignment, syntax,
+    LiteralValue, ManagedType, NodeData, NodeId, ObjcProperty, OpKind, Origin, Place, Terminator,
+    ThisPaths, TypeId, TypeKind, ValueId, callable_fields, compound_operator, logical_assignment,
+    syntax,
 };
-use nts_semantic_schema::walk;
-
-/// Whether executing a condition can assign anywhere inside it.
-pub(crate) fn assigns(snapshot: &SemanticSnapshot, node: NodeId) -> bool {
-    let record = &snapshot.nodes[node.0 as usize];
-    let writes = match walk::kind_of(snapshot, node) {
-        Some(syntax::BINARY_EXPRESSION) => walk::child(snapshot, node, "operatorToken")
-            .and_then(|operator| walk::kind_of(snapshot, operator))
-            .is_some_and(|token| {
-                token == syntax::EQUALS_TOKEN
-                    || compound_operator(token).is_some()
-                    || logical_assignment(token).is_some()
-            }),
-        Some(syntax::POSTFIX_UNARY_EXPRESSION) => true,
-        Some(syntax::PREFIX_UNARY_EXPRESSION) => matches!(
-            record.data, NodeData::Children { small, .. }
-                if matches!(small & syntax::prefix_operator::MASK,
-                    syntax::prefix_operator::PLUS_PLUS | syntax::prefix_operator::MINUS_MINUS)
-        ),
-        _ => false,
-    };
-    writes
-        || record
-            .children
-            .iter()
-            .any(|&child| assigns(snapshot, child))
-}
 
 /// The parts of a `switch` its test chain needs.
 ///
@@ -803,7 +776,25 @@ impl FuncBuilder<'_> {
     /// Whether evaluating `node` may assign: an assignment, compound or
     /// logical, or a `++`/`--`, anywhere under it.
     pub(super) fn assigns(&self, node: NodeId) -> bool {
-        assigns(self.snapshot, node)
+        let writes = match self.kind_of(node) {
+            Some(syntax::BINARY_EXPRESSION) => self.children(node).get(1).is_some_and(|operator| {
+                let token = self.kind_of(*operator).unwrap_or(0);
+                token == syntax::EQUALS_TOKEN
+                    || compound_operator(token).is_some()
+                    || logical_assignment(token).is_some()
+            }),
+            Some(syntax::POSTFIX_UNARY_EXPRESSION) => true,
+            Some(syntax::PREFIX_UNARY_EXPRESSION) => {
+                matches!(self.node(node).data, NodeData::Children { small, .. }
+                if matches!(small & syntax::prefix_operator::MASK, syntax::prefix_operator::PLUS_PLUS | syntax::prefix_operator::MINUS_MINUS))
+            }
+            _ => false,
+        };
+        writes
+            || self
+                .children(node)
+                .into_iter()
+                .any(|child| self.assigns(child))
     }
 
     /// Lower one control-flow arm from the current bindings, then restore them.

@@ -2,7 +2,6 @@
 
 #[cfg(test)]
 use super::collection_tests;
-use super::snapshot_queries::{binding_parents, names_a_member};
 use super::{
     A_GENERIC_DECLARATION_READING_THIS, ClassCopy, FuncBuilder, HirType, LoweringSnapshot, NodeId,
     NodeKind, Retyped, SemanticSnapshot, Structural, SymbolFlags, SymbolId, SymbolRecord,
@@ -993,7 +992,7 @@ fn collect_function_values(
         if node.parent.and_then(|parent| probe.kind_of(parent)) == Some(syntax::IMPORT_SPECIFIER) {
             continue;
         }
-        let used_as_value = if names_a_member(snapshot, id) {
+        let used_as_value = if probe.names_a_member(id) {
             node.parent.is_some_and(|parent| {
                 probe.kind_of(parent) == Some(syntax::PROPERTY_ACCESS_EXPRESSION)
                     && !probe.is_callee(parent)
@@ -1469,7 +1468,7 @@ impl FuncBuilder<'_> {
     /// every time round anyway.
     pub(super) fn per_iteration_loop(&self, record: &SymbolRecord) -> Option<(NodeId, NodeId)> {
         record.declarations.iter().find_map(|declaration| {
-            binding_parents(self.snapshot, *declaration).find_map(|parent| {
+            self.binding_parents(*declaration).find_map(|parent| {
                 matches!(
                     self.kind_of(parent),
                     Some(syntax::FOR_STATEMENT | syntax::FOR_OF_STATEMENT)
