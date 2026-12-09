@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { acceptedRevision, acceptedRevisionData, type AcceptedRevision } from "../gate/accepted-revision-data.ts";
 import { gitArguments } from "../gate/git-arguments/main.ts";
 import { dataDirectory, fileInput } from "../gate/reader-inputs/main.ts";
-import { readCountAcceptances, staleDriverAcceptances, type CountAcceptance } from "../records/native-counts.ts";
+import { readCountAcceptances, staleDriverAcceptances, staleDriverProblem, strandedDriverNote, type CountAcceptance } from "../records/native-counts.ts";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const path = (url: URL) => relative(ROOT, fileURLToPath(url)).replace(/\/$/, "");
@@ -91,26 +91,74 @@ export function countDriverIdentity(root: string, commit: string, tools: HostToo
   return driverIdentityOf(listing, tools, controllerBlob);
 }
 
+/** A full-check culprit revert: the commit it reverts, and the run that found it. */
+export interface CulpritRevert { culprit: string; run: string }
+
+const git = (root: string, args: string[], input?: string) =>
+  execFileSync("git", gitArguments(args), { cwd: root, encoding: "utf8", maxBuffer: 1 << 26, stdio: ["pipe", "pipe", "pipe"], ...(input === undefined ? {} : { input }) });
+
+/**
+ * Whether `head` is a full-check culprit revert of a commit on accepted
+ * `main`. Its message is only a claim: the controller's Full-check-run and
+ * Full-check-step trailers make one, and the commit counts only when its tree
+ * is `main`'s with the named culprit's diff reversed, computed here as the
+ * controller computes it (full-check/git.ts's composeReverts). Without the
+ * trailers it is an ordinary change; a claim that does not verify is refused.
+ */
+export function fullCheckCulpritRevert(root: string, head: string, main: string): { revert: CulpritRevert } | { refused: string } | undefined {
+  const message = git(root, ["log", "-1", "--format=%B", head]);
+  const trailers = git(root, ["interpret-trailers", "--parse"], message);
+  const runs = [...trailers.matchAll(/^Full-check-run: (.+)$/gm)], steps = [...trailers.matchAll(/^Full-check-step: (.+)$/gm)];
+  if (!runs.length && !steps.length) return undefined;
+  const claim = `${head.slice(0, 12)} claims to be a full-check culprit revert`;
+  if (runs.length !== 1 || steps.length !== 1) return { refused: `${claim} without exactly one Full-check-run and one Full-check-step trailer` };
+  const culprits = [...message.matchAll(/^This reverts commit ([0-9a-f]{40})\.$/gm)].map(match => match[1]!);
+  if (culprits.length !== 1) return { refused: `${claim} but names ${culprits.length} reverted commits` };
+  const culprit = culprits[0]!;
+  const attempt = (args: string[]) => { try { return git(root, args).trim(); } catch { return undefined; } };
+  if (attempt(["merge-base", "--is-ancestor", culprit, main]) === undefined) return { refused: `${claim} of ${culprit.slice(0, 12)}, which is not on accepted main ${main.slice(0, 12)}` };
+  const parent = attempt(["rev-parse", "--verify", `${culprit}^1`]);
+  const reversed = parent && attempt(["merge-tree", "--write-tree", "--no-messages", `--merge-base=${culprit}`, main, parent])?.split("\n")[0];
+  if (!reversed) return { refused: `${claim} of ${culprit.slice(0, 12)}, whose diff does not reverse cleanly on accepted main ${main.slice(0, 12)}` };
+  if (git(root, ["rev-parse", `${head}^{tree}`]).trim() !== reversed)
+    return { refused: `${claim} of ${culprit.slice(0, 12)}, but its tree is not accepted main ${main.slice(0, 12)} with that commit's diff reversed` };
+  return { revert: { culprit, run: runs[0]![1]!.trim() } };
+}
+
+/** What the landing's driver check found: failures, and stranded rows a culprit revert leaves to the full check. */
+export interface CountAcceptanceDriverCheck { problems: string[]; stranded: string[] }
+
 /**
  * The landing's question: does this change move the count driver's identity
  * away from accepted main's while an acceptance still names main's? Both
  * identities use this host's tools, so only a committed driver change can
- * fail it; equal listings decide without running a tool.
+ * fail it; equal listings decide without running a tool. A verified
+ * full-check culprit revert cannot re-base what it strands, so it passes and
+ * names each such row instead.
  */
-export function countAcceptanceDriverProblems({ candidate, accepted, acceptances, tools }: {
-  candidate: string; accepted: string; acceptances: readonly CountAcceptance[]; tools: () => HostTools;
-}): string[] {
-  if (compatibleCountDriverTree(candidate) === compatibleCountDriverTree(accepted)) return [];
-  const host = tools();
-  return staleDriverAcceptances(acceptances, driverIdentityOf(accepted, host), driverIdentityOf(candidate, host));
+export function countAcceptanceDriverProblems({ candidate, accepted, acceptances, tools, revert }: {
+  candidate: string; accepted: string; acceptances: readonly CountAcceptance[]; tools: () => HostTools; revert?: CulpritRevert;
+}): CountAcceptanceDriverCheck {
+  if (compatibleCountDriverTree(candidate) === compatibleCountDriverTree(accepted)) return { problems: [], stranded: [] };
+  const host = tools(), before = driverIdentityOf(accepted, host), after = driverIdentityOf(candidate, host);
+  const stale = staleDriverAcceptances(acceptances, before, after);
+  return revert
+    ? { problems: [], stranded: stale.map(entry => strandedDriverNote(entry, before, after, revert.culprit)) }
+    : { problems: stale.map(entry => staleDriverProblem(entry, before, after)), stranded: [] };
 }
 
 /** The candidate checkout at `root` against accepted main. */
-export function checkCountAcceptanceDrivers(root: string, env: NodeJS.ProcessEnv = process.env): string[] {
+export function checkCountAcceptanceDrivers(root: string, env: NodeJS.ProcessEnv = process.env): CountAcceptanceDriverCheck {
+  const failed = (problem: string) => ({ problems: [`count acceptances: ${problem}`], stranded: [] });
   const main = acceptedRevision(root);
-  if ("error" in main) return [`count acceptances: accepted main is unavailable: ${main.error}`];
+  if ("error" in main) return failed(`accepted main is unavailable: ${main.error}`);
   const accepted = acceptedCountDriverListing(main);
-  if (typeof accepted !== "string") return [`count acceptances: accepted main ${main.revision.slice(0, 12)}'s count driver cannot be listed: ${accepted.error}`];
-  const head = execFileSync("git", gitArguments(["rev-parse", "HEAD"]), { cwd: root, encoding: "utf8" }).trim();
-  return countAcceptanceDriverProblems({ candidate: countDriverListing(root, head), accepted, acceptances: readCountAcceptances(), tools: () => hostTools(env) });
+  if (typeof accepted !== "string") return failed(`accepted main ${main.revision.slice(0, 12)}'s count driver cannot be listed: ${accepted.error}`);
+  const head = git(root, ["rev-parse", "HEAD"]).trim(), candidate = countDriverListing(root, head);
+  const tools = () => hostTools(env), acceptances = readCountAcceptances();
+  if (compatibleCountDriverTree(candidate) === compatibleCountDriverTree(accepted)) return { problems: [], stranded: [] };
+  const claim = fullCheckCulpritRevert(root, head, main.revision);
+  const result = countAcceptanceDriverProblems({ candidate, accepted, acceptances, tools, revert: claim && "revert" in claim ? claim.revert : undefined });
+  if (claim && "refused" in claim && result.problems.length) result.problems.unshift(`count acceptances: ${claim.refused}; it is judged as an ordinary change`);
+  return result;
 }

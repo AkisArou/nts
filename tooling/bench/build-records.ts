@@ -95,10 +95,11 @@ function compileInventories(backends:readonly Backend[],output:string,paths:read
  * native count acceptances answer the same question of the count driver
  * (count-driver-identity.ts), which no row is counted to answer. */
 async function checkCompileIdentities(backends:readonly Backend[],output:string):Promise<number>{
-  const stale=checkCountAcceptanceDrivers(ROOT);
-  for(const problem of stale)console.error(`benchmark identities: ${problem}`);
+  const drivers=checkCountAcceptanceDrivers(ROOT);
+  for(const problem of drivers.problems)console.error(`benchmark identities: ${problem}`);
+  for(const note of drivers.stranded)console.log(`benchmark identities: ${note}`);
   const compile=await checkCompileRowIdentities(backends,output);
-  return stale.length?1:compile;
+  return drivers.problems.length?1:compile;
 }
 
 async function checkCompileRowIdentities(backends:readonly Backend[],output:string):Promise<number>{

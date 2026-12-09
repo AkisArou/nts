@@ -6098,3 +6098,14 @@ computed under the same host tools, so a host clang or perf update never
 fails a landing. An approval at any other identity stays the full check's to
 judge. Accepted main's driver listing is read through the accepted-revision
 owner's tree listing.
+
+Review found that this alone would refuse the full check's own revert of a
+driver change once a later approval names that change's identity, as #1402's
+did for #1420: an automatic revert cannot re-base it. The coordinator decided
+that a commit is a full-check culprit revert only when it carries the
+controller's `Full-check-run` and `Full-check-step` trailers and its tree is
+accepted main's with the named culprit's diff reversed, verified from the
+trees. Such a revert passes and names each approval it strands at the
+reverted identity; native counts in the full check judge those rows, and the
+reopened culprit's task owns re-basing them. The same diff without the
+trailers, or a claim whose tree does not verify, is an ordinary change.

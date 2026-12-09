@@ -110,11 +110,24 @@ function readAcceptanceRecord(file: string, read: () => string): CountAcceptance
  * another identity is the full check's to judge (absorbed and removable, or
  * already dropped).
  */
-export function staleDriverAcceptances(acceptances: readonly CountAcceptance[], before: string, after: string): string[] {
-  if (before === after) return [];
-  return acceptances.filter(entry => entry.driver === before).map(entry =>
-    `count acceptance ${entry.path} (${entry.backend}), ${acceptanceName(entry)}, names the count driver ${before.slice(0, 12)} this change replaces with ${after.slice(0, 12)}: ` +
-    `every count is recorded fresh after a driver change, so re-base it to ${after} with a fresh count of this commit, or retire it, in this change`);
+export function staleDriverAcceptances(acceptances: readonly CountAcceptance[], before: string, after: string): CountAcceptance[] {
+  return before === after ? [] : acceptances.filter(entry => entry.driver === before);
+}
+
+/** Why an ordinary change may not leave `entry` at the driver it replaces. */
+export function staleDriverProblem(entry: CountAcceptance, before: string, after: string): string {
+  return `count acceptance ${entry.path} (${entry.backend}), ${acceptanceName(entry)}, names the count driver ${before.slice(0, 12)} this change replaces with ${after.slice(0, 12)}: ` +
+    `every count is recorded fresh after a driver change, so re-base it to ${after} with a fresh count of this commit, or retire it, in this change`;
+}
+
+/**
+ * A full-check culprit revert cannot re-base what it strands: the row stays
+ * at the reverted identity for the full check's native counts to judge, and
+ * the reopened culprit's task owns re-basing it.
+ */
+export function strandedDriverNote(entry: CountAcceptance, before: string, after: string, culprit: string): string {
+  return `count acceptance ${entry.path} (${entry.backend}), ${acceptanceName(entry)}, stays at the count driver ${before.slice(0, 12)} this full-check revert of ${culprit.slice(0, 12)} replaces with ${after.slice(0, 12)}: ` +
+    `the full check's native counts judge it, and ${culprit.slice(0, 12)}'s reopened task owns re-basing it`;
 }
 
 const acceptanceDigest = (entry: CountAcceptance): string => createHash("sha256").update(JSON.stringify(entry)).digest("hex");

@@ -37,7 +37,11 @@ test("a driver change fails each acceptance left at accepted main's identity, an
   assert.notEqual(before, after);
   let ran = 0;
   const host = () => { ran++; return tools; };
-  const problems = (acceptances: CountAcceptance[], candidate = changed) => countAcceptanceDriverProblems({ candidate, accepted: main, acceptances, tools: host });
+  const problems = (acceptances: CountAcceptance[], candidate = changed) => {
+    const result = countAcceptanceDriverProblems({ candidate, accepted: main, acceptances, tools: host });
+    assert.deepEqual(result.stranded, [], "an ordinary change strands nothing");
+    return result.problems;
+  };
 
   const stale = problems([acceptance(before), acceptance(older, "benchmarks/cases/absorbed")]);
   assert.equal(stale.length, 1);
@@ -49,4 +53,17 @@ test("a driver change fails each acceptance left at accepted main's identity, an
 
   assert.deepEqual(problems([acceptance(before)], main), [], "an unchanged driver accepts every row");
   assert.equal(ran, 3, "equal listings decide without running a host tool");
+});
+
+test("a full-check culprit revert passes and names each acceptance it strands at the reverted identity", () => {
+  const blob = (digit: string) => digit.repeat(40);
+  const main = `100644 blob ${blob("1")}\ttooling/bench/count-driver.ts\n100644 blob ${blob("2")}\ttooling/bench/src/main.rs\n`;
+  const reverted = main.replace(blob("2"), blob("3"));
+  const tools = { clang: "clang fixture", perf: "perf fixture" };
+  const before = driverIdentityOf(main, tools), older = "e".repeat(64), culprit = "f".repeat(40);
+  const result = countAcceptanceDriverProblems({ candidate: reverted, accepted: main, tools: () => tools,
+    acceptances: [acceptance(before), acceptance(older, "benchmarks/cases/absorbed")], revert: { culprit, run: "/runs/core" } });
+  assert.deepEqual(result.problems, []);
+  assert.equal(result.stranded.length, 1);
+  assert.match(result.stranded[0]!, /count acceptance benchmarks\/cases\/fib \(c\), approval #1 \(a decision\).* stays at the count driver [0-9a-f]{12} this full-check revert of f{12} replaces with [0-9a-f]{12}: the full check's native counts judge it, and f{12}'s reopened task owns re-basing it/);
 });

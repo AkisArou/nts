@@ -549,6 +549,31 @@ test("identity-only CLI holds compile rows without compiler work and leaves new 
   writeFileSync(acceptancesFile,policy);
   assert.equal(existsSync(marker),false,'the driver check runs only the host tools\' version queries');
   git('checkout','--quiet','main');assert.equal(check().status,0,'accepted main against itself');
+
+  // The driver change lands, then a later approval names its identity. The
+  // full check's revert of it strands that row: it passes and names the row,
+  // which the full check's native counts judge. The same diff without the
+  // controller's trailers, or a forged claim whose tree is not main with the
+  // culprit reversed, is an ordinary change and is refused.
+  const culprit=git('rev-parse','candidate');git('merge','--quiet','--ff-only','candidate');
+  acceptances(row(candidateDriver,'benchmarks/cases/control'));git('add','tooling/records/native-count-acceptances.json');git('commit','--quiet','-m','approve a rise at the new driver');
+  const reversed=git('merge-tree','--write-tree','--no-messages',`--merge-base=${culprit}`,'main',`${culprit}^1`).split('\n')[0]!;
+  const revert=(tree:string,...paragraphs:string[])=>git('commit-tree',tree,'-p','main',...paragraphs.flatMap(text=>['-m',text]));
+  const subject='Revert "change the count driver"',reverts=`This reverts commit ${culprit}.`,trailers='Full-check-step: tooling\nFull-check-run: /runs/core-fixture';
+  const owned=revert(reversed,subject,reverts,trailers);
+  git('checkout','--quiet','--detach',owned);
+  const stranded=check();assert.equal(stranded.status,0,stranded.stdout+stranded.stderr);
+  assert.match(stranded.stdout,new RegExp(`count acceptance benchmarks/cases/control \\(c\\), approval #1 \\(fixture decision\\).* stays at the count driver ${candidateDriver.slice(0,12)} this full-check revert of ${culprit.slice(0,12)} replaces with ${mainDriver.slice(0,12)}`));
+  git('checkout','--quiet','--detach',revert(reversed,subject,reverts));
+  const untrailed=check();assert.equal(untrailed.status,1,untrailed.stdout+untrailed.stderr);
+  assert.match(untrailed.stderr,new RegExp(`count acceptance benchmarks/cases/control \\(c\\).* names the count driver ${candidateDriver.slice(0,12)} this change replaces`));
+  git('checkout','--quiet','--detach',owned);
+  write('tooling/bench/src/main.rs',readFileSync(join(root,'tooling/bench/src/main.rs'),'utf8')+'// not the reversed culprit\n');
+  git('add','tooling/bench/src/main.rs');git('commit','--quiet','-m',subject,'-m',reverts,'-m',trailers);
+  const forged=check();assert.equal(forged.status,1,forged.stdout+forged.stderr);
+  assert.match(forged.stderr,new RegExp(`claims to be a full-check culprit revert of ${culprit.slice(0,12)}, but its tree is not accepted main [0-9a-f]{12} with that commit's diff reversed; it is judged as an ordinary change`));
+  assert.match(forged.stderr,/count acceptance benchmarks\/cases\/control \(c\).* names the count driver/);
+  assert.equal(existsSync(marker),false,'the culprit route runs no tool beyond the version queries');
   git('checkout','--quiet','candidate');git('branch','-D','main');const gone=check();assert.equal(gone.status,1);assert.match(gone.stderr,/count acceptances: accepted main is unavailable/);
 });
 
