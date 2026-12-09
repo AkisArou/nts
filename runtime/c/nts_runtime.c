@@ -3232,7 +3232,7 @@ void nts_landing_pop(NtsLanding *landing) {
 }
 
 NtsValue nts_landing_thrown(const NtsLanding *landing) {
-  return landing ? landing->thrown : nts_value_of_undefined();
+  return landing ? nts_value_load(&landing->thrown) : nts_value_of_undefined();
 }
 
 const NtsString *nts_landing_detail(const NtsLanding *landing) {
@@ -11820,8 +11820,8 @@ static void nts_map_widen(NtsMap *map) {
   map->kind = NTS_KEY_ERASED;
   for (uint32_t at = 0; at < map->used; at++) {
     if (map->hashes[at] != 0) {
-      map->hashes[at] =
-          NTS_MAP_TAG(nts_hash_key(map->keys[at], NTS_KEY_ERASED));
+      map->hashes[at] = NTS_MAP_TAG(
+          nts_hash_key(nts_value_load(&map->keys[at]), NTS_KEY_ERASED));
     }
   }
   if (map->slots) {
@@ -11893,7 +11893,7 @@ nts_map_find(const NtsMap *map, NtsValue key, uint32_t hash,
     } else if ((uint32_t)(entry >> 32) == NTS_MAP_TAG(hash)) {
       /* Only a key of the same hash is loaded at all. */
       uint32_t at = (uint32_t)entry - 1u;
-      if (nts_key_eq(map->keys[at], key, kind)) {
+      if (nts_key_eq(nts_value_load(&map->keys[at]), key, kind)) {
         if (insert_at) {
           *insert_at = slot;
         }
@@ -12841,9 +12841,10 @@ static void nts_map_fill(const NtsMap *map, const NtsValue *source,
   case NTS_ARRAY_BIGINT:
     for (uint32_t at = 0; at < used; at++) {
       if (!nts_map_is_hole(keys[at])) {
+        NtsValue value = nts_value_load(&source[at]);
         NTS_ITEMS(out, __int128)
-        [written++] = nts_bigint_unbox(
-            (const NtsBigIntBox *)nts_value_reference(source[at]));
+        [written++] =
+            nts_bigint_unbox((const NtsBigIntBox *)nts_value_reference(value));
       }
     }
     break;
@@ -13913,8 +13914,8 @@ static void nts_reaction_trace_fields(NtsHeader *object,
 static void nts_promise_release_fields(NtsHeader *object) {
   NtsPromise *promise = (NtsPromise *)object;
   nts_release((NtsHeader *)promise->reactions);
-  if (NTS_TAG_IS_MANAGED(nts_value_tag(promise->value))) {
-    nts_release(nts_value_reference(promise->value));
+  if (NTS_TAG_IS_MANAGED(promise->value.tag)) {
+    nts_release(nts_value_reference(nts_value_load(&promise->value)));
   }
 }
 
@@ -14189,17 +14190,17 @@ void *nts_promise_pointer(const NtsPromise *promise) {
             "nts: read a C handle from a promise holding something else\n");
     abort();
   }
-  return nts_value_native(promise->value);
+  return nts_value_native(nts_value_load(&promise->value));
 }
 
 NtsHeader *nts_promise_reference(const NtsPromise *promise) {
   if (promise->state != NTS_PROMISE_FULFILLED ||
-      !NTS_TAG_IS_MANAGED(nts_value_tag(promise->value))) {
+      !NTS_TAG_IS_MANAGED(promise->value.tag)) {
     fprintf(stderr,
             "nts: read a reference from a promise holding something else\n");
     abort();
   }
-  return nts_value_reference(promise->value);
+  return nts_value_reference(nts_value_load(&promise->value));
 }
 
 /* No assertion about *how* it was settled, only that it was.
@@ -14336,7 +14337,7 @@ static const NtsDescriptor nts_desc_combinator_slot = {
  * this, and `all`'s rejection is the same thing for the rejected case. */
 static void nts_promise_forward(NtsPromise *to, const NtsPromise *from) {
   if (from->state == NTS_PROMISE_REJECTED) {
-    nts_promise_reject_value(to, from->value);
+    nts_promise_reject_value(to, nts_value_load(&from->value));
     return;
   }
   /* One arm, because there is one payload. `undefined` needs no case of its
@@ -14344,7 +14345,8 @@ static void nts_promise_forward(NtsPromise *to, const NtsPromise *from) {
    * quietly stood in for, and what made an erased payload fulfil with
    * `undefined` when its arm was missing. */
   if (from->native) {
-    nts_promise_fulfill_pointer(to, nts_value_native(from->value));
+    nts_promise_fulfill_pointer(to,
+                                nts_value_native(nts_value_load(&from->value)));
     return;
   }
   nts_promise_fulfill_value(to, nts_value_load(&from->value));
