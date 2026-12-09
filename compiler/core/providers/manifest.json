@@ -201,6 +201,17 @@
           "construct"
         ]
       },
+      "es:Function": {
+        "compiler": true,
+        "limits": "Calls and binding require a representable function signature; name follows the compiled function. No dynamic Function construction or prototype object.",
+        "members": [
+          "prototype.apply",
+          "prototype.bind",
+          "prototype.call",
+          "prototype.name"
+        ],
+        "uses": []
+      },
       "es:Infinity": {
         "compiler": true,
         "limits": "",

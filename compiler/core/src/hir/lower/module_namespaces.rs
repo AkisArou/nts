@@ -1,5 +1,8 @@
 //! Resolve namespace values and imports, materialize dynamic import jobs, and construct their namespace layouts.
 
+use nts_semantic_schema::{SymbolId, walk};
+
+use super::property_keys::{constant_member_name, proven_member_name};
 use super::{
     AsyncResult, CallSite, Callee, ClosureInfo, ClosureSource, Diagnostic, Facts, Func,
     FuncBuilder, HirType, Layout, LoweringSnapshot, ManagedType, ModuleRoles, ModuleScope, Naming,
@@ -191,6 +194,89 @@ pub(super) fn module_of_namespace(snapshot: &SemanticSnapshot, ty: TypeId) -> Op
             .and_then(|root| root.symbol)
             == Some(symbol)
     })
+}
+
+/// Whether a name denotes a module itself. A namespace import's declaration
+/// identifies it even when the checker has no source-file declaration for
+/// its terminal module symbol. A re-export can name that source file too.
+pub(super) fn denotes_a_module(snapshot: &SemanticSnapshot, id: NodeId) -> bool {
+    let Some(local) = snapshot
+        .nodes
+        .get(id.0 as usize)
+        .and_then(|node| node.symbol)
+    else {
+        return false;
+    };
+    let declared_as = |symbol: SymbolId, kind| {
+        snapshot
+            .symbols
+            .get(symbol.0 as usize)
+            .is_some_and(|record| {
+                record
+                    .declarations
+                    .iter()
+                    .any(|&node| walk::kind_of(snapshot, node) == Some(kind))
+            })
+    };
+    declared_as(local, syntax::NAMESPACE_IMPORT)
+        || declared_as(walk::denoted(snapshot, local), syntax::SOURCE_FILE)
+}
+
+fn export_named(module: &nts_semantic_schema::ModuleRecord, name: &str) -> Option<SymbolId> {
+    module
+        .exports
+        .iter()
+        .find(|(export, _)| export == name)
+        .map(|(_, symbol)| *symbol)
+}
+
+/// A checked key and a proven runtime key can select different exports.
+/// Compare their terminal bindings so re-export aliases preserve identity.
+fn indexed_exports(
+    snapshot: &SemanticSnapshot,
+    access: NodeId,
+    receiver: NodeId,
+    actual_name: &str,
+) -> Option<(SymbolId, SymbolId)> {
+    let module =
+        &snapshot.modules[module_of_namespace(snapshot, *snapshot.node_types.get(&receiver)?)?];
+    let checked = snapshot.nodes.get(access.0 as usize)?.symbol.or_else(|| {
+        let key = walk::child(snapshot, access, "argumentExpression")?;
+        // Brackets can lack an access symbol. In that case the checked
+        // singleton key is how member lowering selects the export.
+        export_named(module, &constant_member_name(snapshot, key)?)
+    })?;
+    let actual = export_named(module, actual_name)?;
+    Some((
+        walk::denoted(snapshot, checked),
+        walk::denoted(snapshot, actual),
+    ))
+}
+
+/// The export that supplied the checker's fact, when this access reads it.
+pub(super) fn module_export_symbol(
+    snapshot: &SemanticSnapshot,
+    access: NodeId,
+    receiver: NodeId,
+) -> Option<SymbolId> {
+    let name = match walk::kind_of(snapshot, access)? {
+        syntax::PROPERTY_ACCESS_EXPRESSION => {
+            if let Some(symbol) = snapshot.nodes.get(access.0 as usize)?.symbol {
+                return Some(symbol);
+            }
+            walk::text_of(snapshot, walk::child(snapshot, access, "name")?)?.to_owned()
+        }
+        syntax::ELEMENT_ACCESS_EXPRESSION => {
+            let key = walk::child(snapshot, access, "argumentExpression")?;
+            let actual_name = proven_member_name(snapshot, key, |_, _| true)?;
+            let (checked, actual) = indexed_exports(snapshot, access, receiver, &actual_name)?;
+            return (checked == actual).then_some(checked);
+        }
+        _ => return None,
+    };
+    let module =
+        &snapshot.modules[module_of_namespace(snapshot, *snapshot.node_types.get(&receiver)?)?];
+    export_named(module, &name)
 }
 
 /// The functions a *module namespace* export re-exports, if it is one.
@@ -556,36 +642,7 @@ impl FuncBuilder<'_> {
     /// allocates. There is no value for `C`, which is why lowering one asked
     /// for "a name from an enclosing scope" and named a module path.
     pub(super) fn denotes_a_module(&self, id: NodeId) -> bool {
-        let Some(local) = self.node(id).symbol else {
-            return false;
-        };
-        // Declared by `* as ns`, which binds a name to the module and to
-        // nothing in it. Asked of the *local* binding rather than of what it
-        // aliases, because the module symbol is not reliably described: with a
-        // default export in the imported file it arrives with no declarations
-        // at all, and a predicate that looked for a source file among them
-        // said no. The import is the thing that is actually written down.
-        let declared_as_a_namespace =
-            self.snapshot
-                .symbols
-                .get(local.0 as usize)
-                .is_some_and(|record| {
-                    record
-                        .declarations
-                        .iter()
-                        .any(|node| self.kind_of(*node) == Some(syntax::NAMESPACE_IMPORT))
-                });
-        declared_as_a_namespace
-            || self
-                .snapshot
-                .symbols
-                .get(self.denoted_symbol(local).0 as usize)
-                .is_some_and(|record| {
-                    record
-                        .declarations
-                        .iter()
-                        .any(|node| self.kind_of(*node) == Some(syntax::SOURCE_FILE))
-                })
+        denotes_a_module(self.snapshot, id)
     }
 
     /// `import(specifier)`: a promise of the module's namespace, settled by the

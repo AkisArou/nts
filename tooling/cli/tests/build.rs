@@ -7392,6 +7392,444 @@ fn subject_returning(body: &str) -> String {
     format!("export function subject(n: number): number {{\n  {body}\n}}\n")
 }
 
+fn prepared_c_hir(project: &Path) -> String {
+    let output = output_of(
+        Command::new(env!("CARGO_BIN_EXE_nts"))
+            .arg("hir")
+            .arg(project.join("tsconfig.json"))
+            .args(["--no-acquire", "--prepared", "--backend", "c"]),
+    )
+    .expect("running nts hir");
+    let hir = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}{hir}");
+    assert!(
+        stderr
+            .lines()
+            .all(|line| line
+                == "nts.config.ts: product `lib` publishes what `./src/main.ts` exports"),
+        "{stderr}"
+    );
+    hir.into_owned()
+}
+
+#[test]
+fn providers_follow_lowerings_checked_constant_conditions() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = demand_fixture("providers-checked-condition");
+    let source =
+        include_str!("../../../tests/programs/a-decided-condition-takes-its-arm/src/main.ts");
+    let listing = listing_of(&project, source);
+    assert!(row_of(&listing, "es:Object").is_empty(), "{listing}");
+    let hir = prepared_c_hir(&project);
+    assert!(hir.contains("nothing refused"), "{hir}");
+    for function in ["deadHalfRefuses", "deadArmRefuses"] {
+        assert!(hir.contains(&format!("func {function}(")), "{hir}");
+    }
+    assert!(!hir.contains("getOwnPropertyNames"), "{hir}");
+
+    // Each control switches one guard to the fixture's existing true binding.
+    for operator in ["&&", "?"] {
+        let live = source.replacen(
+            &format!("return no {operator} Object.getOwnPropertyNames"),
+            &format!("return yes {operator} Object.getOwnPropertyNames"),
+            1,
+        );
+        let listing = listing_of(&project, &live);
+        let object = row_of(&listing, "es:Object");
+        assert!(
+            object.contains("unavailable") && object.contains("getOwnPropertyNames"),
+            "{listing}"
+        );
+        let hir = prepared_c_hir(&project);
+        assert!(
+            hir.lines()
+                .any(|line| line.contains("NTS1001") && line.contains("getOwnPropertyNames")),
+            "{hir}"
+        );
+    }
+}
+
+#[test]
+fn providers_follow_arm_selection_in_statement_lowering() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = demand_fixture("providers-statement-guards");
+    for (branch, reached) in [
+        (
+            "if (n && no) return Object.getOwnPropertyNames({x: 1});",
+            true,
+        ),
+        (
+            "if (no && n) return Object.getOwnPropertyNames({x: 1});",
+            false,
+        ),
+        (
+            "while (no) return Object.getOwnPropertyNames({x: 1});",
+            true,
+        ),
+        ("if (no) return Object.getOwnPropertyNames({x: 1});", false),
+        ("for (; no; Object.getOwnPropertyNames({x: 1})) {}", true),
+        (
+            "if (no) { var keep = 0; return Object.getOwnPropertyNames({x: 1}); }",
+            true,
+        ),
+        (
+            "if ((no && Object.getOwnPropertyNames({x: 1}).length > 0) || n) return ['yes'];",
+            true,
+        ),
+        (
+            "if ((no && Object.getOwnPropertyNames({x: 1}).length > 0) || (n = true)) return ['yes'];",
+            false,
+        ),
+    ] {
+        let source = format!(
+            "const no = false;\nexport function subject(n: boolean): string[] {{\n  {branch}\n  return ['ok'];\n}}\n"
+        );
+        let listing = listing_of(&project, &source);
+        let object = row_of(&listing, "es:Object");
+        let hir = prepared_c_hir(&project);
+        if reached {
+            assert!(
+                object.contains("unavailable") && object.contains("getOwnPropertyNames"),
+                "{branch}\n{listing}"
+            );
+            assert!(
+                hir.lines()
+                    .any(|line| line.contains("NTS1001") && line.contains("getOwnPropertyNames")),
+                "{branch}\n{hir}"
+            );
+        } else {
+            assert!(object.is_empty(), "{branch}\n{listing}");
+            assert!(
+                hir.contains("func subject(") && hir.contains("nothing refused"),
+                "{branch}\n{hir}"
+            );
+        }
+    }
+}
+
+#[test]
+fn providers_distinguish_deep_value_chains_from_jump_tests() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = demand_fixture("providers-deep-connectives");
+    for copies in [15, 16, 24] {
+        let expression = format!(
+            "false && Object.getOwnPropertyNames({{x: 1}}).length > 0{}",
+            " && n".repeat(copies)
+        );
+        let value =
+            format!("export function subject(n: boolean): boolean {{ return {expression}; }}");
+        let listing = listing_of(&project, &value);
+        assert!(
+            row_of(&listing, "es:Object").is_empty(),
+            "{value}\n{listing}"
+        );
+        let hir = prepared_c_hir(&project);
+        assert!(
+            hir.contains("func subject(") && hir.contains("nothing refused"),
+            "{value}\n{hir}"
+        );
+
+        let test = format!(
+            "export function subject(n: boolean): boolean {{ while ({expression}) {{ break; }} return false; }}"
+        );
+        let listing = listing_of(&project, &test);
+        let object = row_of(&listing, "es:Object");
+        assert!(
+            object.contains("unavailable") && object.contains("getOwnPropertyNames"),
+            "{test}\n{listing}"
+        );
+        let hir = prepared_c_hir(&project);
+        assert!(
+            hir.lines()
+                .any(|line| line.contains("NTS1001") && line.contains("getOwnPropertyNames")),
+            "{test}\n{hir}"
+        );
+    }
+}
+
+#[test]
+fn providers_keep_parenthesized_true_loops_unconditional() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = demand_fixture("providers-unconditional-loops");
+    for template in ["while (CONDITION)", "for (; CONDITION;)"] {
+        for (condition, body, reached) in [
+            ("true", "{}", false),
+            ("(true)", "{}", false),
+            ("(true)", "{ break; }", true),
+        ] {
+            let header = template.replace("CONDITION", condition);
+            let source = format!(
+                "export function subject(): string[] {{\n  {header} {body}\n  return Object.getOwnPropertyNames({{x: 1}});\n}}\n"
+            );
+            let listing = listing_of(&project, &source);
+            let object = row_of(&listing, "es:Object");
+            let hir = prepared_c_hir(&project);
+            if reached {
+                assert!(object.contains("getOwnPropertyNames"), "{source}{listing}");
+                assert!(
+                    hir.lines().any(
+                        |line| line.contains("NTS1001") && line.contains("getOwnPropertyNames")
+                    ),
+                    "{source}{hir}"
+                );
+            } else {
+                assert!(object.is_empty(), "{source}{listing}");
+                assert!(
+                    hir.contains("func subject(") && hir.contains("nothing refused"),
+                    "{source}{hir}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn providers_follow_branches_reading_writable_pattern_bindings() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = demand_fixture("providers-writable-pattern");
+    for binding in [
+        "let flag = false",
+        "let [flag] = [false]",
+        "let { flags: [flag] } = { flags: [false] }",
+    ] {
+        let source = format!(
+            "export function subject(n: number): string[] {{
+                {binding};
+                flag = false;
+                const set = () => {{ flag = n > 0; }};
+                set();
+                return flag ? Object.getOwnPropertyNames({{x: 1}}) : ['ok'];
+            }}"
+        );
+        let listing = listing_of(&project, &source);
+        let object = row_of(&listing, "es:Object");
+        assert!(
+            object.contains("unavailable") && object.contains("getOwnPropertyNames"),
+            "{source}\n{listing}"
+        );
+        let hir = prepared_c_hir(&project);
+        assert!(
+            hir.lines()
+                .any(|line| line.contains("NTS1001") && line.contains("getOwnPropertyNames")),
+            "{source}\n{hir}"
+        );
+    }
+}
+
+#[test]
+fn providers_keep_arms_reached_through_catch_bindings_and_live_imports() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = demand_fixture("providers-catch-and-live-import");
+    let reached = |source: &str| {
+        let listing = listing_of(&project, source);
+        let object = row_of(&listing, "es:Object");
+        assert!(
+            object.contains("unavailable") && object.contains("getOwnPropertyNames"),
+            "{source}\n{listing}"
+        );
+        let hir = prepared_c_hir(&project);
+        assert!(
+            hir.lines()
+                .any(|line| line.contains("NTS1001") && line.contains("getOwnPropertyNames")),
+            "{source}\n{hir}"
+        );
+    };
+
+    for write in [
+        "const set = () => { flag = n > 0; }; set();",
+        "flag = n > 0;",
+    ] {
+        reached(&format!(
+            "export function subject(n: number): string[] {{
+                try {{ throw false; }} catch (flag) {{
+                    if (flag === false) {{
+                        {write}
+                        return flag ? Object.getOwnPropertyNames({{x: 1}}) : ['ok'];
+                    }}
+                }}
+                return ['ok'];
+            }}"
+        ));
+    }
+
+    std::fs::write(
+        project.join("src/state.ts"),
+        include_str!("../../../tests/programs/a-live-import-a-call-changes/src/state.ts"),
+    )
+    .expect("live binding module");
+    for condition in ["flag", "(flag as boolean)"] {
+        reached(&format!(
+            "import {{ flag, set }} from './state.js';
+            export function subject(n: number): string[] {{
+                if (flag === false) {{
+                    set(n);
+                    return {condition} ? Object.getOwnPropertyNames({{x: 1}}) : ['ok'];
+                }}
+                return ['skip'];
+            }}"
+        ));
+    }
+    reached(
+        "import * as C from './state.js';
+        export function subject(n: number): string[] {
+            if (C.flag === false) {
+                C.set(n);
+                return C.flag ? Object.getOwnPropertyNames({x: 1}) : ['ok'];
+            }
+            return ['skip'];
+        }",
+    );
+}
+
+#[test]
+fn providers_keep_folding_proved_immutable_bindings() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = demand_fixture("providers-immutable-bindings");
+    std::fs::write(project.join("src/state.ts"), "export const flag = false;")
+        .expect("immutable binding module");
+    std::fs::write(
+        project.join("src/forward.ts"),
+        "export { flag } from './state.js';\nexport * as C from './state.js';",
+    )
+    .expect("re-export module");
+    for (preamble, setup, condition) in [
+        ("", "const [flag] = [false] as const;", "flag"),
+        ("import { flag } from './state.js';", "", "flag"),
+        ("import { flag } from './forward.js';", "", "flag"),
+        ("import * as C from './state.js';", "", "C.flag"),
+        ("import * as C from './state.js';", "", "C['flag']"),
+        (
+            "import * as C from './state.js';",
+            "const key = 'flag';",
+            "C[key]",
+        ),
+        ("import { C } from './forward.js';", "", "C.flag"),
+        ("import * as R from './forward.js';", "", "R.C.flag"),
+        ("enum Switch { On = 1 }", "", "!Switch.On"),
+        ("const enum Switch { On = 1 }", "", "!Switch['On']"),
+    ] {
+        let source = format!(
+            "{preamble}\nexport function subject(): string[] {{
+                {setup}
+                return {condition} ? Object.getOwnPropertyNames({{x: 1}}) : ['ok'];
+            }}"
+        );
+        let listing = listing_of(&project, &source);
+        assert!(
+            row_of(&listing, "es:Object").is_empty(),
+            "{source}\n{listing}"
+        );
+        let hir = prepared_c_hir(&project);
+        assert!(
+            hir.contains("func subject(")
+                && hir.contains("nothing refused")
+                && !hir.contains("getOwnPropertyNames"),
+            "{source}\n{hir}"
+        );
+    }
+}
+
+#[test]
+fn providers_require_the_runtime_key_to_select_the_checked_namespace_export() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = demand_fixture("providers-checked-namespace-export");
+    std::fs::write(
+        project.join("src/state.ts"),
+        "export const flag = false; export const other = true; export { flag as alias };",
+    )
+    .expect("namespace module");
+    for (key, same_export) in [
+        ("'flag'", true),
+        ("'alias'", true),
+        ("'other'", false),
+        ("'missing'", false),
+        ("choose()", false),
+    ] {
+        let listing = listing_of(
+            &project,
+            &format!(
+                "import * as C from './state.js';
+                function choose(): 'flag' {{ return 'flag'; }}
+                export function subject(): string[] {{
+                    const key = {key} as 'flag';
+                    return C[key] ? Object.getOwnPropertyNames({{x: 1}}) : ['ok'];
+                }}"
+            ),
+        );
+        let hir = prepared_c_hir(&project);
+        let object = row_of(&listing, "es:Object");
+        if same_export {
+            assert!(object.is_empty(), "{listing}");
+            assert!(
+                hir.contains("func subject(") && hir.contains("nothing refused"),
+                "{hir}"
+            );
+        } else {
+            assert!(object.contains("getOwnPropertyNames"), "{listing}");
+            assert!(
+                hir.lines().any(|line| {
+                    line.contains("NTS1001") && line.contains("getOwnPropertyNames")
+                }),
+                "{key}\n{hir}"
+            );
+        }
+    }
+}
+
+#[test]
+fn providers_and_lowering_agree_on_an_aliased_property_guard() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = demand_fixture("providers-aliased-property-guard");
+    let source = "export function subject(n: number): string[] {\n\
+      const state = {flag: false};\n\
+      state.flag = false;\n\
+      const alias = state;\n\
+      alias.flag = n > 0;\n\
+      return state.flag ? Object.getOwnPropertyNames({x: 1}) : ['ok'];\n\
+      }";
+    let listing = listing_of(&project, source);
+    let hir = prepared_c_hir(&project);
+    // This guards agreement. The runtime validity of the shared property
+    // fact is a lowering concern.
+    let refused = hir
+        .lines()
+        .any(|line| line.contains("NTS1001") && line.contains("getOwnPropertyNames"));
+    assert_eq!(
+        !row_of(&listing, "es:Object").is_empty(),
+        refused,
+        "{listing}\n{hir}"
+    );
+    assert!(refused || hir.contains("func subject("), "{hir}");
+}
+
 /// A listed builtin is resolved for what the program takes of it: `Date.now`
 /// is a member the compiler's claim for `es:Date` leaves out, so no provider
 /// covers it; the control, a constructed date's `getTime`, is covered.
@@ -7500,6 +7938,83 @@ fn a_claimed_method_covers_its_calls_through_the_wrappers_lowering_sees_through(
             "{wrapped}"
         );
     }
+}
+
+#[test]
+fn providers_take_function_typed_member_reads_but_not_writes() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = demand_fixture("providers-member-write");
+    let math = |expression| {
+        let body = format!("let f = (x: number) => x; {expression}; return f(n);");
+        row_of(&listing_of(&project, &subject_returning(&body)), "es:Math")
+    };
+    for assignment in [
+        "Math.floor = f",
+        "(Math[\"floor\"]) = f",
+        "[Math.floor] = [f]",
+        "({ f: Math.floor } = { f })",
+        "for (Math.floor of [f]) {}",
+        "([{ f: Math.floor }] = [{ f }])",
+        "f = (Math as { floor: any }).floor",
+    ] {
+        let row = math(assignment);
+        assert!(row.contains("@nts/compiler by"), "{assignment}: {row}");
+    }
+    for read in [
+        "f = Math.floor",
+        "f = (Math[\"floor\"])",
+        "[f] = [Math.floor]",
+        "({ f } = { f: Math.floor })",
+        "for (f of [Math.floor]) {}",
+        "([{ f }] = [{ f: Math.floor }])",
+        "[f = Math.floor] = []",
+        "f = (Math as { floor: (x: number) => number }).floor",
+    ] {
+        let row = math(read);
+        assert!(
+            row.contains("does not cover `floor` read as a value"),
+            "{read}: {row}"
+        );
+    }
+}
+
+#[test]
+fn providers_list_only_the_function_members_lowering_supplies() {
+    if !available() {
+        skip("node, clang and nm");
+        return;
+    }
+    let project = demand_fixture("providers-function-members");
+    let listing = |member| {
+        listing_of(
+            &project,
+            &format!(
+                "export function subject(n: number) {{ const f = (x: number) => x + n; return f.{member}; }}\n"
+            ),
+        )
+    };
+    let supported = listing("name");
+    assert!(
+        row_of(&supported, "es:Function").contains("@nts/compiler by"),
+        "{supported}"
+    );
+    let hir = prepared_c_hir(&project);
+    assert!(
+        hir.contains("func subject(") && hir.contains("nothing refused"),
+        "{hir}"
+    );
+
+    let unsupported = listing("length");
+    let row = row_of(&unsupported, "es:Function");
+    assert!(
+        row.contains("unavailable") && row.contains("does not cover `prototype.length`"),
+        "{unsupported}"
+    );
+    let hir = prepared_c_hir(&project);
+    assert!(hir.contains("NTS1001") && hir.contains("`length`"), "{hir}");
 }
 
 /// The Demo library's header, for [`gir_library`].

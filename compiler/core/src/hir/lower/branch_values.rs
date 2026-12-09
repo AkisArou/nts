@@ -1,9 +1,129 @@
 //! Build value-producing joins and short-circuit branches, using static branch facts where proved.
 
+use super::literals::enum_member;
+use super::module_namespaces::{denotes_a_module, module_export_symbol};
+use super::snapshot_queries::{binding_is_immutable, names_a_member};
 use super::{
     Branch, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType, NodeId, OpKind, Origin,
-    Terminator, TypeId, TypeKind, UnOp, ValueId, an_unchosen_collection, chooses, syntax,
+    SemanticSnapshot, Terminator, TypeId, TypeKind, UnOp, ValueId, an_unchosen_collection, chooses,
+    syntax, through_parentheses,
 };
+use nts_semantic_schema::{VariableKind, walk};
+
+/// Decide a Boolean on normal completion, asking for leaves only in
+/// evaluation order. The caller supplies the facts available at its stage.
+pub(crate) fn decided_boolean(
+    snapshot: &SemanticSnapshot,
+    condition: NodeId,
+    mut leaf: impl FnMut(NodeId) -> Option<bool>,
+) -> Option<bool> {
+    decide(snapshot, condition, &mut leaf, 0)
+}
+
+fn decide(
+    snapshot: &SemanticSnapshot,
+    condition: NodeId,
+    leaf: &mut impl FnMut(NodeId) -> Option<bool>,
+    depth: u32,
+) -> Option<bool> {
+    if depth > 16 {
+        return None;
+    }
+    if walk::kind_of(snapshot, condition) == Some(syntax::BINARY_EXPRESSION)
+        && let Some(operator) = walk::child(snapshot, condition, "operatorToken")
+    {
+        let short = match walk::kind_of(snapshot, operator) {
+            Some(syntax::AMPERSAND_AMPERSAND_TOKEN) => false,
+            Some(syntax::BAR_BAR_TOKEN) => true,
+            _ => return leaf(condition),
+        };
+        let left = walk::child(snapshot, condition, "left")?;
+        let answer = decide(snapshot, left, leaf, depth + 1)?;
+        return if answer == short {
+            Some(short)
+        } else {
+            let right = walk::child(snapshot, condition, "right")?;
+            decide(snapshot, right, leaf, depth + 1)
+        };
+    }
+    leaf(condition)
+}
+
+/// A checked boolean literal whose binding reads are proved immutable.
+/// The answer holds on normal completion, even if evaluation has effects.
+pub(crate) fn checked_boolean(snapshot: &SemanticSnapshot, condition: NodeId) -> Option<bool> {
+    let ty = snapshot.node_types.get(&condition)?;
+    let TypeKind::Literal(LiteralValue::Boolean(known)) = &snapshot.types.get(ty.0 as usize)?.kind
+    else {
+        return None;
+    };
+    let mut pending = vec![condition];
+    while let Some(node) = pending.pop() {
+        let record = snapshot.nodes.get(node.0 as usize)?;
+        let kind = walk::kind_of(snapshot, node);
+        // A closure can write a binding without the checker seeing the
+        // assignment. A live import can change when another module writes it.
+        if kind == Some(syntax::IDENTIFIER)
+            && !names_a_member(snapshot, node)
+            && !record
+                .symbol
+                .is_some_and(|symbol| binding_is_immutable(snapshot, symbol))
+        {
+            return None;
+        }
+        let scope_receiver = match kind {
+            Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION) => {
+                let receiver = walk::child(snapshot, node, "expression")?;
+                let name = through_parentheses(snapshot, receiver);
+                if denotes_a_module(snapshot, name) {
+                    let export = module_export_symbol(snapshot, node, name)?;
+                    if !binding_is_immutable(snapshot, export) {
+                        return None;
+                    }
+                    // This receiver is a path of namespace names. Its bracket
+                    // keys still evaluate and need the same binding proof.
+                    namespace_keys(snapshot, name, &mut pending)?;
+                    Some(receiver)
+                } else {
+                    // An enum's literal member does not load the enum object.
+                    (walk::kind_of(snapshot, receiver) == Some(syntax::IDENTIFIER)
+                        && enum_member(snapshot, node).is_some())
+                    .then_some(receiver)
+                }
+            }
+            _ => None,
+        };
+        pending.extend(
+            record
+                .children
+                .iter()
+                .copied()
+                .filter(|&child| Some(child) != scope_receiver),
+        );
+    }
+    Some(*known)
+}
+
+fn namespace_keys(
+    snapshot: &SemanticSnapshot,
+    mut name: NodeId,
+    pending: &mut Vec<NodeId>,
+) -> Option<()> {
+    loop {
+        match walk::kind_of(snapshot, name)? {
+            syntax::IDENTIFIER => return Some(()),
+            syntax::PROPERTY_ACCESS_EXPRESSION => {}
+            syntax::ELEMENT_ACCESS_EXPRESSION => {
+                pending.push(walk::child(snapshot, name, "argumentExpression")?);
+            }
+            _ => return None,
+        }
+        name = through_parentheses(snapshot, walk::child(snapshot, name, "expression")?);
+        if !denotes_a_module(snapshot, name) {
+            return None;
+        }
+    }
+}
 
 /// A condition's own logical connective, which [`FuncBuilder::lower_jumps`]
 /// lowers as branches.
@@ -197,13 +317,13 @@ impl FuncBuilder<'_> {
     /// could disagree is a program whose author widened the type *because* they
     /// intend to change the value.
     pub(super) fn statically_decided(&self, condition: NodeId) -> Option<bool> {
-        self.decided_value(condition, false, 0)
+        self.decided_value(condition, false)
     }
 
     /// The result on normal completion, for callers that retain the
     /// condition's evaluation if it can raise.
     pub(super) fn decided_condition_value(&self, condition: NodeId) -> Option<bool> {
-        self.decided_value(condition, true, 0)
+        self.decided_value(condition, true)
     }
 
     /// The value a condition is decided to have, reading only the operands the
@@ -233,33 +353,11 @@ impl FuncBuilder<'_> {
     ///
     /// `hasLoggedError && ...` on its own still declines, which is the case the
     /// guard exists for.
-    fn decided_value(&self, condition: NodeId, keeps_effects: bool, depth: u32) -> Option<bool> {
-        if depth > 16 {
-            return None;
-        }
-        let parts = self.children(condition);
-        if self.kind_of(condition) == Some(syntax::BINARY_EXPRESSION)
-            && let [left, operator, right] = parts.as_slice()
-        {
-            let (left, operator, right) = (*left, *operator, *right);
-            let and = match self.kind_of(operator) {
-                Some(syntax::AMPERSAND_AMPERSAND_TOKEN) => true,
-                Some(syntax::BAR_BAR_TOKEN) => false,
-                _ => {
-                    return self
-                        .decided_typeof(condition)
-                        .or_else(|| self.the_checker_decided(condition, keeps_effects));
-                }
-            };
-            // `false && b` is `false` and `true || b` is `true`, and neither reads
-            // `b`. Otherwise the answer *is* `b`'s.
-            return match self.decided_value(left, keeps_effects, depth + 1) {
-                Some(known) if known != and => Some(known),
-                Some(_) => self.decided_value(right, keeps_effects, depth + 1),
-                None => None,
-            };
-        }
-        self.the_checker_decided(condition, keeps_effects)
+    fn decided_value(&self, condition: NodeId, keeps_effects: bool) -> Option<bool> {
+        decided_boolean(self.snapshot, condition, |leaf| {
+            self.decided_typeof(leaf)
+                .or_else(|| self.the_checker_decided(leaf, keeps_effects))
+        })
     }
 
     /// `typeof value === "number"`, where this copy re-typed `value` to the one
@@ -337,81 +435,7 @@ impl FuncBuilder<'_> {
         if !keeps_effects && self.initialization.can_raise_at(condition) {
             return None;
         }
-        let ty = self.snapshot.node_types.get(&condition)?;
-        match &self.snapshot.types.get(ty.0 as usize)?.kind {
-            TypeKind::Literal(LiteralValue::Boolean(known)) => {
-                (!self.reads_a_binding_that_can_change(condition)).then_some(*known)
-            }
-            _ => None,
-        }
-    }
-
-    /// Whether an expression reads a binding whose value can change after the
-    /// checker typed it.
-    ///
-    /// **The checker's narrowed literal type is not a fact about a mutable
-    /// binding.** TypeScript's control-flow analysis does not see an assignment
-    /// made inside a closure, so
-    ///
-    /// ```ts
-    /// let called = false;
-    /// const guard = (): void => { if (called) return; called = true; ... };
-    /// twice(guard);
-    /// if (called) { ... }          // the checker still says `false`
-    /// ```
-    ///
-    /// types `called` as the literal `false` at the `if`, having watched nothing
-    /// assign it in the enclosing function. Folding on that answer takes the
-    /// wrong arm, and `tests/programs/captured-by-reference` disagrees with node on 28
-    /// cases -- which it did from the day `folded_branch` landed until this guard,
-    /// silently, because a refusal census cannot see a program that compiles and
-    /// answers wrongly.
-    ///
-    /// A `const` is safe and is what every fold this is meant to keep reads:
-    /// `isDevelopment` in React's development guard, and the `w` of `!!w &&
-    /// w.writable !== false` in `Writable#get writable`. A `let`, a `var` and a
-    /// parameter are not -- a parameter because a closure can assign one too, and
-    /// refusing costs nothing since a parameter typed as a boolean *literal* is
-    /// vanishingly rare.
-    ///
-    /// The whole subtree rather than the node itself, because the condition is
-    /// usually an expression around the binding rather than the binding: `!flag`,
-    /// `flag && other`, `!!w`.
-    fn reads_a_binding_that_can_change(&self, id: NodeId) -> bool {
-        if self.kind_of(id) == Some(syntax::IDENTIFIER)
-            && let Some(symbol) = self.node(id).symbol
-            && let Some(record) = self.snapshot.symbols.get(symbol.0 as usize)
-            && record
-                .declarations
-                .iter()
-                .any(|at| self.binding_can_be_written(*at))
-        {
-            return true;
-        }
-        self.children(id)
-            .into_iter()
-            .any(|child| self.reads_a_binding_that_can_change(child))
-    }
-
-    /// Whether a declaration binds a name something can assign to.
-    ///
-    /// The `let`/`var` answer comes from the **list's** flags and not the
-    /// declaration's, which is the mistake a guard written for this one construct
-    /// over already made: a declaration's immediate parent is the list's
-    /// `NodeKind::List`, for which `kind_of` answers `None`, so every declaration
-    /// looked non-writable and the guard could not fire. A guard that cannot fire
-    /// is worse than no guard, because it reads as protection.
-    fn binding_can_be_written(&self, at: NodeId) -> bool {
-        match self.kind_of(at) {
-            Some(syntax::PARAMETER) => true,
-            Some(syntax::VARIABLE_DECLARATION) => self
-                .ancestor(at, syntax::VARIABLE_DECLARATION_LIST)
-                .is_some_and(|list| {
-                    nts_semantic_schema::VariableKind::from_flags(self.node(list).flags)
-                        != nts_semantic_schema::VariableKind::Const
-                }),
-            _ => false,
-        }
+        checked_boolean(self.snapshot, condition)
     }
 
     /// Whether skipping this statement would lose a binding that outlives it.
@@ -435,21 +459,7 @@ impl FuncBuilder<'_> {
     /// can write either, and the cost of the guard is one subtree walk per
     /// folded branch.
     pub(super) fn hoists_out_of(&self, at: NodeId) -> bool {
-        match self.kind_of(at) {
-            Some(syntax::FUNCTION_DECLARATION) => return true,
-            // From the list's own flags, which is where `const`/`let`/`var`
-            // lives -- the same read `lower_variable_statement` makes.
-            Some(syntax::VARIABLE_DECLARATION_LIST)
-                if nts_semantic_schema::VariableKind::from_flags(self.node(at).flags)
-                    == nts_semantic_schema::VariableKind::Var =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-        self.children(at)
-            .into_iter()
-            .any(|child| self.hoists_out_of(child))
+        hoists_out_of(self.snapshot, at)
     }
 
     pub(super) fn lower_branching_value(
@@ -1002,7 +1012,7 @@ impl FuncBuilder<'_> {
     /// **Read off the declared type where the expression reads a binding or a
     /// property**, never the narrowed one at the read: a `Foo | null` the checker
     /// narrowed to `Foo` is stale where a closure assigns the binding, which is
-    /// the hazard [`Self::reads_a_binding_that_can_change`] records. Any other
+    /// the hazard [`checked_boolean`] guards against. Any other
     /// expression -- a call, a `new`, a literal -- is not a narrowing of
     /// anything, and its own type is the answer.
     fn never_falsy(&self, node: NodeId) -> bool {
@@ -1143,4 +1153,21 @@ impl FuncBuilder<'_> {
             )
         )
     }
+}
+
+/// Whether skipping a statement would lose a binding that outlives it.
+pub(crate) fn hoists_out_of(snapshot: &SemanticSnapshot, at: NodeId) -> bool {
+    let node = &snapshot.nodes[at.0 as usize];
+    match walk::kind_of(snapshot, at) {
+        Some(syntax::FUNCTION_DECLARATION) => return true,
+        Some(syntax::VARIABLE_DECLARATION_LIST)
+            if VariableKind::from_flags(node.flags) == VariableKind::Var =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    node.children
+        .iter()
+        .any(|&child| hoists_out_of(snapshot, child))
 }

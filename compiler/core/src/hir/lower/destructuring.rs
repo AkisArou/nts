@@ -12,8 +12,6 @@ use super::{
 /// head lowered as local state from a top-level module declaration.
 #[derive(Clone, Copy)]
 pub(super) enum PatternScope {
-    /// A parameter environment whose closures must share these bindings.
-    Parameters,
     Local,
     Module,
 }
@@ -988,7 +986,8 @@ impl FuncBuilder<'_> {
     }
 
     /// Publish a module pattern's value at this element, before the next
-    /// default or getter can call a reader of it. Locals keep ordinary bindings.
+    /// default or getter can call a reader of it. Local patterns open the
+    /// same capture cells as ordinary declarations.
     fn bind_pattern_value(
         &mut self,
         at: NodeId,
@@ -1002,7 +1001,7 @@ impl FuncBuilder<'_> {
             self.write_place(at, &Place::Global(global), value)?;
             self.mark_initialized(at, symbol);
         } else {
-            let value = if matches!(scope, PatternScope::Parameters) {
+            let value = if matches!(scope, PatternScope::Local) {
                 self.open_cell(symbol, value, at)
             } else {
                 value
