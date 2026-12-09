@@ -7831,17 +7831,15 @@ fn providers_and_lowering_agree_on_an_aliased_property_guard() {
       }";
     let listing = listing_of(&project, source);
     let hir = prepared_c_hir(&project);
-    // This guards agreement. The runtime validity of the shared property
-    // fact is a lowering concern.
-    let refused = hir
-        .lines()
-        .any(|line| line.contains("NTS1001") && line.contains("getOwnPropertyNames"));
-    assert_eq!(
-        !row_of(&listing, "es:Object").is_empty(),
-        refused,
-        "{listing}\n{hir}"
+    assert!(
+        row_of(&listing, "es:Object").contains("getOwnPropertyNames"),
+        "{listing}"
     );
-    assert!(refused || hir.contains("func subject("), "{hir}");
+    assert!(
+        hir.lines()
+            .any(|line| line.contains("NTS1001") && line.contains("getOwnPropertyNames")),
+        "{hir}"
+    );
 }
 
 /// A listed builtin is resolved for what the program takes of it: `Date.now`

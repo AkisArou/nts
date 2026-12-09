@@ -49,7 +49,7 @@ fn decide(
     leaf(condition)
 }
 
-/// A checked boolean literal whose binding reads are proved immutable.
+/// A checked boolean literal whose reads have a snapshot-time proof.
 /// The answer holds on normal completion, even if evaluation has effects.
 pub(crate) fn checked_boolean(snapshot: &SemanticSnapshot, condition: NodeId) -> Option<bool> {
     let ty = snapshot.node_types.get(&condition)?;
@@ -84,11 +84,15 @@ pub(crate) fn checked_boolean(snapshot: &SemanticSnapshot, condition: NodeId) ->
                     // keys still evaluate and need the same binding proof.
                     namespace_keys(snapshot, name, &mut pending)?;
                     Some(receiver)
+                } else if walk::kind_of(snapshot, receiver) == Some(syntax::IDENTIFIER)
+                    && enum_member(snapshot, node).is_some()
+                {
+                    // Lowering emits the enum member as a literal.
+                    Some(receiver)
                 } else {
-                    // An enum's literal member does not load the enum object.
-                    (walk::kind_of(snapshot, receiver) == Some(syntax::IDENTIFIER)
-                        && enum_member(snapshot, node).is_some())
-                    .then_some(receiver)
+                    // An alias can write a field even through a different
+                    // static type. HIR can fold from the stores it sees.
+                    return None;
                 }
             }
             _ => None,
