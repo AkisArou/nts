@@ -6,8 +6,8 @@
 //! always follows `ToNumber(null)` to positive zero.
 
 use super::{
-    BinOp, BlockId, Diagnostic, FuncBuilder, HirType, ManagedType, MethodsOf, NodeId, OpKind,
-    Terminator, ValueId, syntax,
+    BinOp, Binds, BlockId, Diagnostic, FuncBuilder, HirType, ManagedType, MethodsOf, NodeId,
+    OpKind, Terminator, TypeId, ValueId, Walk, syntax,
 };
 use crate::hir::tags;
 use nts_semantic_schema::TupleElementKind;
@@ -29,6 +29,13 @@ pub(super) enum Builtin<'a> {
 enum Undefined {
     ToNumber,
     Constant(f64),
+}
+
+#[derive(Clone, Copy)]
+enum Width {
+    Omitted,
+    Supplied(NodeId, ValueId),
+    Conditional { value: ValueId, present: ValueId },
 }
 
 /// Whether `position` of `builtin` is one the catalog converts to a number.
@@ -133,9 +140,10 @@ impl FuncBuilder<'_> {
     /// Evaluate the supplied widths and surplus arguments before any numeric conversion.
     pub(super) fn significant_width_argument(
         &mut self,
+        call: NodeId,
         arguments: &[NodeId],
     ) -> Result<Option<(NodeId, ValueId)>, Diagnostic> {
-        let mut width = None;
+        let mut width = Width::Omitted;
         for &source in arguments {
             if let Some((operand, shape)) = self.argument_tuple_spread(source) {
                 if shape
@@ -149,7 +157,16 @@ impl FuncBuilder<'_> {
                 }
                 let position = shape.elements.first().copied();
                 let tuple = self.lower_expression(operand)?;
-                if let Some(position) = position.filter(|_| width.is_none()) {
+                if matches!(width, Width::Supplied(..)) {
+                    continue;
+                }
+                // Array-backed tuples can grow or shrink through a writable alias.
+                if matches!(
+                    self.values[tuple.0 as usize].ty,
+                    HirType::Managed(ManagedType::Array(_))
+                ) {
+                    width = self.capture_array_width(operand, tuple, position, width)?;
+                } else if let Some(position) = position {
                     let value = self.read_spread_position(tuple, 0, position, operand)?;
                     // The position type carries the meaning of a null reference.
                     let value = if self.values[value.0 as usize].ty.is_managed() {
@@ -161,14 +178,122 @@ impl FuncBuilder<'_> {
                     } else {
                         value
                     };
-                    width = Some((operand, value));
+                    width = self.supply_width(call, operand, value, width)?;
                 }
             } else {
                 let value = self.builtin_raw_argument(source, true)?;
-                width.get_or_insert((source, value));
+                width = self.supply_width(call, source, value, width)?;
             }
         }
-        Ok(width)
+        Ok(match width {
+            Width::Omitted => None,
+            Width::Supplied(source, value) => Some((source, value)),
+            Width::Conditional { value, .. } => Some((call, value)),
+        })
+    }
+
+    fn supply_width(
+        &mut self,
+        call: NodeId,
+        source: NodeId,
+        next: ValueId,
+        width: Width,
+    ) -> Result<Width, Diagnostic> {
+        let (value, present) = match width {
+            Width::Omitted => return Ok(Width::Supplied(source, next)),
+            Width::Supplied(..) => return Ok(width),
+            Width::Conditional { value, present } => (value, present),
+        };
+        let fallback = self.new_block();
+        let done = self.new_block();
+        let selected = self.push_block_param(done, HirType::Erased, self.origin(call));
+        self.terminate(Terminator::Branch {
+            cond: present,
+            then_target: done,
+            then_args: vec![value],
+            else_target: fallback,
+            else_args: Vec::new(),
+        });
+        self.switch_to(fallback);
+        let next = self.erase_uniform_argument(next, source, None)?;
+        self.terminate(Terminator::Jump {
+            target: done,
+            args: vec![next],
+        });
+        self.switch_to(done);
+        Ok(Width::Supplied(call, selected))
+    }
+
+    fn capture_array_width(
+        &mut self,
+        operand: NodeId,
+        array: ValueId,
+        position: Option<TypeId>,
+        width: Width,
+    ) -> Result<Width, Diagnostic> {
+        let Walk::Counted {
+            element,
+            binds: Binds::Element,
+        } = self.walk_of(operand, array, None, 1)?
+        else {
+            return Err(self.unsupported(
+                operand,
+                "a Number width spread without default array iteration",
+            ));
+        };
+        let origin = self.origin(operand);
+        let read = self.new_block();
+        let done = self.new_block();
+        let value = self.push_block_param(done, HirType::Erased, origin.clone());
+        let present = self.push_block_param(done, HirType::Bool, origin.clone());
+        if let Width::Conditional { value, present } = width {
+            let check_length = self.new_block();
+            self.terminate(Terminator::Branch {
+                cond: present,
+                then_target: done,
+                then_args: vec![value, present],
+                else_target: check_length,
+                else_args: Vec::new(),
+            });
+            self.switch_to(check_length);
+        }
+        let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
+        let length = self.push(OpKind::Length(array), HirType::NUMBER, origin.clone());
+        let nonempty = self.push(
+            OpKind::Binary {
+                op: BinOp::Gt,
+                lhs: length,
+                rhs: zero,
+            },
+            HirType::Bool,
+            origin.clone(),
+        );
+        let missing = self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone());
+        self.terminate(Terminator::Branch {
+            cond: nonempty,
+            then_target: read,
+            then_args: Vec::new(),
+            else_target: done,
+            else_args: vec![missing, nonempty],
+        });
+        // Capture the value in this argument's turn before later effects.
+        self.switch_to(read);
+        let first = self.push(
+            OpKind::ArrayGet {
+                array,
+                index: zero,
+                checked: true,
+            },
+            element,
+            origin,
+        );
+        let first = self.erase_uniform_argument(first, operand, Some((operand, position)))?;
+        self.terminate(Terminator::Jump {
+            target: done,
+            args: vec![first, nonempty],
+        });
+        self.switch_to(done);
+        Ok(Width::Conditional { value, present })
     }
 
     fn builtin_raw_argument(

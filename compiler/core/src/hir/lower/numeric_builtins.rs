@@ -190,7 +190,7 @@ impl FuncBuilder<'_> {
             let raw = self.builtin_raw_arguments(builtin, arguments, Some(1))?;
             arguments.first().copied().zip(raw.first().copied())
         } else {
-            self.significant_width_argument(arguments)?
+            self.significant_width_argument(id, arguments)?
         };
         let value = self.coerce(receiver, &HirType::NUMBER, receiver_node)?;
         let origin = self.origin(id);

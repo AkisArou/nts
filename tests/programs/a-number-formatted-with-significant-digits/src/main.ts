@@ -57,6 +57,40 @@ export function spreadWidths(value: number, selector: number): string {
     + "/" + value.toPrecision(...optional) + "/" + value.toExponential(...optional) + "/" + coerced;
 }
 
+export function spreadLiveLengths(value: number, selector: number): string {
+  const required: [number] = [2];
+  if ((selector & 1) !== 0) required.pop();
+  const empty: [] = [];
+  const alias: number[] = empty;
+  if ((selector & 2) !== 0) alias.push(2);
+  return required.length + "/" + value.toPrecision(...required) + "/" + value.toExponential(...required)
+    + "/" + alias.length + "/" + value.toPrecision(...empty) + "/" + value.toExponential(...empty);
+}
+
+function replaceWidth(values: number[]): number {
+  values.pop();
+  values.push(4);
+  return 3;
+}
+
+export function spreadCapture(value: number, selector: number): string {
+  const first: [] = [];
+  const alias: number[] = first;
+  if ((selector & 1) !== 0) alias.push(2);
+  const precise = value.toPrecision(...first, replaceWidth(alias));
+
+  const empty: [] = [];
+  const second: [] = [];
+  const secondAlias: number[] = second;
+  if ((selector & 2) !== 0) secondAlias.push(2);
+  const exponential = value.toExponential(...empty, ...second, replaceWidth(secondAlias));
+
+  const explicitUndefined: [undefined] = [undefined];
+  // @ts-expect-error The supplied undefined width takes the default even when more arguments run.
+  const fallback = value.toPrecision(...explicitUndefined, 2);
+  return precise + "/" + alias[0] + "/" + exponential + "/" + secondAlias[0] + "/" + fallback;
+}
+
 export function rangeOrdering(selector: number): string {
   const value = (selector & 1) === 0 ? 1.25 : Infinity;
   const digits = (selector & 2) === 0 ? 101 : NaN;
