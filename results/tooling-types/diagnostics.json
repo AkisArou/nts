@@ -1031,12 +1031,14 @@
         "tooling/gate/rust-modules.ts",
         "tooling/gate/rust-publication.test.ts",
         "tooling/gate/rust-publication.ts",
+        "tooling/gate/rust-repo-inputs.ts",
         "tooling/gate/rust-runtime-declarations.test.ts",
         "tooling/gate/rust-runtime-declarations.ts",
         "tooling/gate/rust-runtime-inputs.test.ts",
         "tooling/gate/rust-runtime-inputs.ts",
         "tooling/gate/rust-runtime-linkage-selection.test.ts",
         "tooling/gate/rust-runtime-linkage.test.ts",
+        "tooling/gate/rust-runtime-path-debt.ts",
         "tooling/gate/rust-runtime-structure.test.ts",
         "tooling/gate/rust-runtime-structure.ts",
         "tooling/gate/rust-selector-build.ts",
@@ -1529,7 +1531,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:c526e0a8114504a1b857f2b9cbcfaa039313b92dde4f5fc2f9cc0cd1c12d75b9"
+      "source": "sha256:1e272ff7992bbaada3df69145eac0d34f4010b8b8ef2ccfd675832d80ea8d2ed"
     }
   }
 }
