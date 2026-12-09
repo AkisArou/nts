@@ -414,10 +414,10 @@
       "backend": "c",
       "perOp": 31783,
       "source": "143de1788ad6a1520e7a55bb57bf220dc8d403576e72a20c9e1fbfdf673410af",
-      "driver": "04d81548deb8e344b4e646cf0da8495a5edf2a6e9cc725610cdf423c9cedaa0d",
-      "commit": "d366472ac24df492e1257084e2007509c34dd312",
-      "evidence": "~/.cache/nts-scratch/1504/1402-uniform-callback-count.tsv",
-      "sha256": "8c0eb6d952125caeb5d547114f4d1328236afe4fc6d47c8692acca0d6514ef64",
+      "driver": "031a815f4a847bf44986545ee50afc1f35c8dbc957f3ef67e99d7998de5f3cce",
+      "commit": "0d7a817c7f8250531ef743c6d75963a16a4870ed",
+      "evidence": "~/.cache/nts-scratch/1504/1402-driver-031a815f4a84-uniform-callback-count.log",
+      "sha256": "422f716a2bbbe916db77fd8dd51bc4508cbd810391bf5db5ffac37f326cd1ac9",
       "decision": "1402-accept-uniform-callback-rise",
       "issue": 1504
     }
