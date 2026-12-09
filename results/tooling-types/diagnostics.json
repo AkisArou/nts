@@ -1236,6 +1236,7 @@
         "tooling/jvm/members.ts",
         "tooling/jvm/vm-flags.ts",
         "tooling/landing/candidate-environment.ts",
+        "tooling/landing/check-command.ts",
         "tooling/landing/check.test.ts",
         "tooling/landing/check.ts",
         "tooling/landing/dry-run.ts",
@@ -1288,6 +1289,8 @@
         "tooling/landing/verdict.test.ts",
         "tooling/landing/verdict.ts",
         "tooling/landing/withdrawal-watch.ts",
+        "tooling/landing/worker-proof-archive.ts",
+        "tooling/landing/worker-proof.ts",
         "tooling/licenses/benchmark-inputs.ts",
         "tooling/licenses/licenses.ts",
         "tooling/migrate/old-paths.ts",
@@ -1532,7 +1535,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:c37d86bb7032f0fca127211368ae482271d03ce838f744be2edeec15b47a9a1f"
+      "source": "sha256:2a92a8b56f5549a338241c9b12c5643d6f2508c131afd7be9bd45f2af0752e09"
     }
   }
 }
