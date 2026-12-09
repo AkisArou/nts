@@ -13,8 +13,12 @@ pub(super) struct Exposure {
 /// Fields a native caller can supply or mutate, including nested objects and
 /// containers. Compute once per analysis, outside its numeric fixpoint.
 #[must_use]
-pub(super) fn analyze(program: &Program, outward: &FxHashSet<&str>) -> Exposure {
-    let layouts = super::fields::LayoutIndex::build(program);
+pub(super) fn analyze(
+    storage: &super::fields::StorageGroups<'_>,
+    outward: &FxHashSet<&str>,
+) -> Exposure {
+    let program = storage.program;
+    let layouts = &storage.layouts;
     let mut pending = Vec::new();
     for func in &program.funcs {
         if outward.contains(func.name.as_str()) {
@@ -37,7 +41,7 @@ pub(super) fn analyze(program: &Program, outward: &FxHashSet<&str>) -> Exposure 
             }
         }
     }
-    let mut reachable = reachable_types(program, &layouts, pending.iter().copied());
+    let mut reachable = reachable_types(program, layouts, pending.iter().copied());
     // **An erased value the outside supplies can be anything the program later
     // takes it for.** Reachability follows typed structure, so an `unknown[]`
     // parameter reached `Erased` and stopped -- and `items[0] as Payload` read a
@@ -53,24 +57,17 @@ pub(super) fn analyze(program: &Program, outward: &FxHashSet<&str>) -> Exposure 
                 .map(|op| &op.ty)
         });
         pending.extend(unerased);
-        reachable = reachable_types(program, &layouts, pending);
+        reachable = reachable_types(program, layouts, pending);
     }
     let mut exposed = Exposure::default();
+    let mut exposed_groups = FxHashSet::default();
     for ty in reachable {
         match ty {
             HirType::Managed(ManagedType::Object(_)) => {
                 let Some(at) = layouts.of(ty) else {
                     continue;
                 };
-                let layout = &program.layouts[at];
-                for index in 0..layout.fields.len() {
-                    let field = u32::try_from(index).unwrap_or(u32::MAX);
-                    for (other, candidate) in program.layouts.iter().enumerate() {
-                        if super::fields::shares_storage(layout, candidate, field) {
-                            exposed.fields.insert((other, field));
-                        }
-                    }
-                }
+                exposed_groups.extend(storage.fields(at).map(|(_, group)| group));
             }
             HirType::Managed(ManagedType::Array(element)) => {
                 exposed.elements.insert((**element).clone());
@@ -78,6 +75,10 @@ pub(super) fn analyze(program: &Program, outward: &FxHashSet<&str>) -> Exposure 
             _ => {}
         }
     }
+    exposed.fields = exposed_groups
+        .into_iter()
+        .flat_map(|group| storage.members(group).iter().copied())
+        .collect();
     exposed
 }
 

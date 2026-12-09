@@ -8609,8 +8609,9 @@ fn narrow_storage(program: &mut Program, analyses: &[flow::Analysis], roots: rea
         .into_iter()
         .chain(reachable::callback_names(program))
         .collect();
-    let exposed = exposure::analyze(program, &outward);
-    let widths = fields::representations(program, analyses, &exposed.fields);
+    let storage = fields::StorageGroups::build(program);
+    let exposed = exposure::analyze(&storage, &outward);
+    let widths = fields::representations(&storage, analyses, &exposed.fields);
     fields::narrow(program, &widths);
 
     // A global had no analysis at all until this, so every read of one was TOP

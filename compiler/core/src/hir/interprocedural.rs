@@ -148,7 +148,11 @@ pub fn analyze_assuming(
     let mut caps: Vec<FxHashMap<ValueId, Facts>> =
         program.funcs.iter().map(|_| FxHashMap::default()).collect();
     let written = flow::Written::of(program);
-    let mut analyses = settle(program, &in_slot, &outward, &written, &caps, growable);
+    let storage = super::fields::StorageGroups::build(program);
+    let exposed = super::exposure::analyze(&storage, &outward);
+    let mut analyses = settle(
+        &storage, &exposed, &in_slot, &outward, &written, &caps, growable,
+    );
 
     for _ in 0..FEEDBACK_CAP {
         let counted = program
@@ -162,7 +166,9 @@ pub fn analyze_assuming(
             break;
         }
         caps = next;
-        analyses = settle(program, &in_slot, &outward, &written, &caps, growable);
+        analyses = settle(
+            &storage, &exposed, &in_slot, &outward, &written, &caps, growable,
+        );
     }
     analyses
 }
@@ -197,13 +203,15 @@ fn narrowed(
 
 /// Run the parameter and return fixpoint to convergence, given loop bounds.
 fn settle(
-    program: &Program,
+    storage: &super::fields::StorageGroups<'_>,
+    exposed: &super::exposure::Exposure,
     in_slot: &FxHashMap<u32, Vec<usize>>,
     outward: &rustc_hash::FxHashSet<&str>,
     written: &flow::Written,
     caps: &[FxHashMap<ValueId, Facts>],
     growable: bool,
 ) -> Vec<Analysis> {
+    let program = storage.program;
     let by_name: FxHashMap<&str, usize> = program
         .funcs
         .iter()
@@ -211,7 +219,6 @@ fn settle(
         .map(|(index, func)| (func.name.as_str(), index))
         .collect();
 
-    let exposed = super::exposure::analyze(program, outward);
     let mut crossing = Crossing {
         params: seed(program, outward),
         param_lengths: no_lengths(program),
@@ -264,7 +271,7 @@ fn settle(
         let fields = widened(
             &mut changes.fields,
             &crossing.whole.field_facts,
-            super::fields::analyze(program, &analyses, &exposed.fields),
+            super::fields::analyze(storage, &analyses, &exposed.fields),
         );
         let elements = widened(
             &mut changes.elements,

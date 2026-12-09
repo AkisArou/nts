@@ -35,7 +35,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::facts::Facts;
 use super::flow::Analysis;
-use super::{HirType, ManagedType, OpKind, Program};
+use super::{Field, HirType, ManagedType, OpKind, Program, PropertyKey};
 
 /// The machine type each `(layout, field)` was narrowed to.
 ///
@@ -98,11 +98,11 @@ pub(super) fn initial(program: &Program, exposed: &FxHashSet<(usize, u32)>) -> F
 
 #[must_use]
 pub(super) fn analyze(
-    program: &Program,
+    storage: &StorageGroups<'_>,
     analyses: &[Analysis],
     exposed: &FxHashSet<(usize, u32)>,
 ) -> FieldFacts {
-    let layouts = LayoutIndex::build(program);
+    let program = storage.program;
     // By layout while collecting, because a store names one type and the
     // aliasing question is about layouts. Expanded to types at the end.
     //
@@ -120,7 +120,7 @@ pub(super) fn analyze(
 
     for analysis in analyses {
         for ((ty, field), facts) in analysis.observed() {
-            let Some(layout) = layouts.of(ty) else {
+            let Some(layout) = storage.layouts.of(ty) else {
                 continue;
             };
             // A managed field holds a pointer, and the numeric domain has
@@ -133,28 +133,23 @@ pub(super) fn analyze(
         }
     }
 
-    // A store through a base-typed pointer can land in any layout that shares
-    // the prefix, so a read has to see all of them.
+    // Every layout sharing the prefix sees the same stores and allocator zero.
+    let held = storage.fold(Facts::constant(0.0), |facts, place| {
+        #[cfg(test)]
+        tests::record_storage_member_visit();
+        facts.join(stored.get(&place).copied().unwrap_or(Facts::BOTTOM))
+    });
     let mut visible: FieldFacts = FxHashMap::default();
     for (at, layout) in program.layouts.iter().enumerate() {
-        for field in 0..u32::try_from(layout.fields.len()).unwrap_or(0) {
+        for (field, group) in storage.fields(at) {
             if !is_number(program, at, field) {
                 continue;
             }
-            // Zero, because that is what the allocator leaves.
-            let mut facts = if exposed.contains(&(at, field)) {
+            let facts = if exposed.contains(&(at, field)) {
                 Facts::TOP
             } else {
-                Facts::constant(0.0)
+                held[group]
             };
-            for (other, candidate) in program.layouts.iter().enumerate() {
-                if !shares_storage(layout, candidate, field) {
-                    continue;
-                }
-                if let Some(seen) = stored.get(&(other, field)) {
-                    facts = facts.join(*seen);
-                }
-            }
             for ty in &layout.types {
                 visible.insert((*ty, field), facts);
             }
@@ -190,11 +185,11 @@ pub(super) fn analyze(
 /// especially, because an integer slot cannot hold it and `1 / -0` can tell.
 #[must_use]
 pub(super) fn representations(
-    program: &Program,
+    storage: &StorageGroups<'_>,
     analyses: &[Analysis],
     exposed: &FxHashSet<(usize, u32)>,
 ) -> FieldWidths {
-    let layouts = LayoutIndex::build(program);
+    let program = storage.program;
     // What every store into each field, by layout, is worth.
     let mut stored: FxHashMap<(usize, u32), Facts> = FxHashMap::default();
     for (index, func) in program.funcs.iter().enumerate() {
@@ -207,7 +202,7 @@ pub(super) fn representations(
             else {
                 continue;
             };
-            let Some(layout) = layouts.of(&func.values[object.0 as usize].ty) else {
+            let Some(layout) = storage.layouts.of(&func.values[object.0 as usize].ty) else {
                 continue;
             };
             if !is_number(program, layout, *field) {
@@ -221,38 +216,26 @@ pub(super) fn representations(
     // Decided against the *original* types, then applied: narrowing one field
     // changes what `shares_storage` says about the fields after it, and a
     // decision that depended on a decision would depend on the order.
+    // Allocator zero covers every layout with no store.
+    let held = storage.fold(Facts::constant(0.0), |facts, place| {
+        facts.join(stored.get(&place).copied().unwrap_or(Facts::BOTTOM))
+    });
     let mut narrowed = FxHashMap::default();
     for (at, layout) in program.layouts.iter().enumerate() {
-        for field in 0..u32::try_from(layout.fields.len()).unwrap_or(0) {
+        for (field, group) in storage.fields(at) {
             // Only a `number`: a written field held at its kind's width
             // (`super::written_storage`) has it already, a `Float32` included.
             if exposed.contains(&(at, field)) || layout.fields[field as usize].ty != HirType::NUMBER
             {
                 continue;
             }
-            // Zero, because that is what the allocator leaves -- and a whole
-            // number in range, so it never decides the answer on its own.
-            let mut held = Facts::constant(0.0);
-            for (other, candidate) in program.layouts.iter().enumerate() {
-                if !shares_storage(layout, candidate, field) {
-                    continue;
-                }
-                // A layout in the group that nothing stores into is a field
-                // read before it is written, which is the allocator's zero.
-                held = held.join(
-                    stored
-                        .get(&(other, field))
-                        .copied()
-                        .unwrap_or(Facts::BOTTOM),
-                );
-            }
-            let Some(bits) = width_for(held) else {
+            let Some(bits) = width_for(held[group]) else {
                 continue;
             };
             narrowed.insert((at, field), HirType::Int { bits, signed: true });
         }
     }
-    keep_arms_together(program, &layouts, &mut narrowed);
+    keep_arms_together(program, &storage.layouts, &mut narrowed);
     narrowed
 }
 
@@ -533,7 +516,8 @@ pub(super) fn parameter_lengths(
 /// length.
 #[must_use]
 pub fn lengths(program: &Program, analyses: &[Analysis]) -> FieldFacts {
-    let layouts = LayoutIndex::build(program);
+    let storage = StorageGroups::build(program);
+    let layouts = &storage.layouts;
     let mut stored: FxHashMap<(usize, u32), Facts> = FxHashMap::default();
     let mut grown: rustc_hash::FxHashSet<(usize, u32)> = rustc_hash::FxHashSet::default();
 
@@ -606,27 +590,25 @@ pub fn lengths(program: &Program, analyses: &[Analysis]) -> FieldFacts {
         }
     }
 
+    // A layout with no known store, or an array that can shrink through any
+    // layout in the group, gives the shared slot no known length.
+    let lengths = storage.fold(Facts::BOTTOM, |length, place| {
+        if grown.contains(&place) {
+            Facts::TOP
+        } else {
+            length.join(stored.get(&place).copied().unwrap_or(Facts::TOP))
+        }
+    });
     let mut visible: FieldFacts = FxHashMap::default();
-    for layout in &program.layouts {
-        for field in 0..u32::try_from(layout.fields.len()).unwrap_or(0) {
+    for (at, layout) in program.layouts.iter().enumerate() {
+        for (field, group) in storage.fields(at) {
             if !matches!(
                 layout.fields[field as usize].ty,
                 HirType::Managed(ManagedType::Array(_))
             ) {
                 continue;
             }
-            // Every layout a store through a base-typed pointer could land in.
-            let mut length = Facts::BOTTOM;
-            for (other, candidate) in program.layouts.iter().enumerate() {
-                if !shares_storage(layout, candidate, field) {
-                    continue;
-                }
-                if grown.contains(&(other, field)) {
-                    length = Facts::TOP;
-                    break;
-                }
-                length = length.join(stored.get(&(other, field)).copied().unwrap_or(Facts::TOP));
-            }
+            let length = lengths[group];
             if length.is_bottom() || length == Facts::TOP {
                 continue;
             }
@@ -688,6 +670,8 @@ pub(super) const RETURNS_ITS_ARRAY: &[&str] = &[
 /// named `n` with different second fields, and then no pointer converts between
 /// them and no store aliases.
 pub(super) fn shares_storage(one: &super::Layout, other: &super::Layout, field: u32) -> bool {
+    #[cfg(test)]
+    tests::record_storage_member_visit();
     let upto = field as usize;
     if one.fields.len() <= upto || other.fields.len() <= upto {
         return false;
@@ -695,7 +679,83 @@ pub(super) fn shares_storage(one: &super::Layout, other: &super::Layout, field: 
     one.fields[..=upto]
         .iter()
         .zip(&other.fields[..=upto])
-        .all(|(mine, theirs)| mine.name == theirs.name && mine.ty == theirs.ty)
+        .all(|(mine, theirs)| storage_key(mine) == storage_key(theirs))
+}
+
+fn storage_key(field: &Field) -> (&PropertyKey, &HirType) {
+    (&field.name, &field.ty)
+}
+
+type FieldPlace = (usize, u32);
+
+/// Storage identity for one immutable revision of the layouts. Intern each
+/// field prefix by its preceding prefix and its final field. Equal prefixes
+/// then share one group, so joining stores visits each field once.
+#[derive(Debug)]
+pub(super) struct StorageGroups<'p> {
+    pub(super) program: &'p Program,
+    pub(super) layouts: LayoutIndex,
+    by_layout: Vec<Vec<usize>>,
+    members: Vec<Vec<FieldPlace>>,
+}
+
+impl<'p> StorageGroups<'p> {
+    pub(super) fn build(program: &'p Program) -> Self {
+        let mut prefixes = FxHashMap::default();
+        let mut members = Vec::new();
+        let by_layout = program
+            .layouts
+            .iter()
+            .enumerate()
+            .map(|(at, layout)| {
+                let mut parent = None;
+                (0..)
+                    .zip(&layout.fields)
+                    .map(|(index, field)| {
+                        let group =
+                            *prefixes
+                                .entry((parent, storage_key(field)))
+                                .or_insert_with(|| {
+                                    let group = members.len();
+                                    members.push(Vec::new());
+                                    group
+                                });
+                        members[group].push((at, index));
+                        parent = Some(group);
+                        group
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            program,
+            layouts: LayoutIndex::build(program),
+            by_layout,
+            members,
+        }
+    }
+
+    pub(super) fn of(&self, layout: usize, field: u32) -> Option<usize> {
+        self.by_layout[layout].get(field as usize).copied()
+    }
+
+    pub(super) fn fields(&self, layout: usize) -> impl Iterator<Item = (u32, usize)> + '_ {
+        (0..).zip(self.by_layout[layout].iter().copied())
+    }
+
+    pub(super) fn members(&self, group: usize) -> &[FieldPlace] {
+        &self.members[group]
+    }
+
+    pub(super) fn groups(&self) -> impl Iterator<Item = &[FieldPlace]> {
+        self.members.iter().map(Vec::as_slice)
+    }
+
+    fn fold<T: Clone>(&self, seed: T, mut join: impl FnMut(T, FieldPlace) -> T) -> Vec<T> {
+        self.groups()
+            .map(|members| members.iter().copied().fold(seed.clone(), &mut join))
+            .collect()
+    }
 }
 
 /// Whether a field holds a number, which is the only thing this domain models.
@@ -837,7 +897,8 @@ fn held_by(func: &super::Func, value: super::ValueId) -> Held {
 /// not plain storage (a getter, a refusal) is any closure at all.
 #[must_use]
 pub fn closures(program: &Program) -> FieldClosures {
-    let layouts = LayoutIndex::build(program);
+    let storage = StorageGroups::build(program);
+    let layouts = &storage.layouts;
     let mut stored: FxHashMap<(usize, u32), Held> = FxHashMap::default();
     for func in &program.funcs {
         for op in &func.values {
@@ -858,17 +919,13 @@ pub fn closures(program: &Program) -> FieldClosures {
         }
     }
 
-    let shared = |layout: &super::Layout, field: u32| {
-        let mut held = Held::Absent;
-        for (other, candidate) in program.layouts.iter().enumerate() {
-            if !shares_storage(layout, candidate, field) {
-                continue;
-            }
-            if let Some(seen) = stored.get(&(other, field)) {
-                held = held.join(*seen);
-            }
-        }
-        held
+    let held = storage.fold(Held::Absent, |held, place| {
+        held.join(stored.get(&place).copied().unwrap_or(Held::Absent))
+    });
+    let shared = |layout, field| {
+        storage
+            .of(layout, field)
+            .map_or(Held::Absent, |group| held[group])
     };
     let mut through: FxHashMap<(usize, u32), Held> = FxHashMap::default();
     for family in &program.interface_access.families {
@@ -891,7 +948,7 @@ pub fn closures(program: &Program) -> FieldClosures {
                 Some(name) if access.default_bodies.contains_key(name) => Held::Absent,
                 Some(name) if access.storage_bodies.contains_key(name) => layout
                     .index_of_key(&family.member)
-                    .map_or(Held::Many, |own| shared(layout, own)),
+                    .map_or(Held::Many, |own| shared(at, own)),
                 // **No row is the family's default, which reads the face's own
                 // positional field** (`Plan::default_for`): the owner whose
                 // layout *is* the face's -- an object literal typed by the
@@ -901,7 +958,7 @@ pub fn closures(program: &Program) -> FieldClosures {
                 // `h.fn?.(x)`, a field only `plusOne` is ever stored into, went
                 // from a direct call back to a boxed dispatch: 35 to 90 us on C,
                 // 10x C++.
-                None => shared(layout, field),
+                None => shared(at, field),
                 _ => Held::Many,
             });
         }
@@ -911,8 +968,8 @@ pub fn closures(program: &Program) -> FieldClosures {
 
     let mut visible: FieldClosures = FxHashMap::default();
     for (at, layout) in program.layouts.iter().enumerate() {
-        for field in 0..u32::try_from(layout.fields.len()).unwrap_or(0) {
-            let mut held = shared(layout, field);
+        for (field, group) in storage.fields(at) {
+            let mut held = held[group];
             if let Some(rows) = through.get(&(at, field)) {
                 held = held.join(*rows);
             }
@@ -1199,4 +1256,122 @@ fn field_source(func: &super::Func, value: super::ValueId) -> Option<(super::Val
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::hir::{Layout, TypeId};
+
+    thread_local! {
+        static STORAGE_MEMBER_VISITS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_storage_member_visit() {
+        STORAGE_MEMBER_VISITS.with(|visits| visits.set(visits.get() + 1));
+    }
+
+    fn layout(fields: &[(&str, HirType)]) -> Layout {
+        Layout {
+            types: Vec::new(),
+            name: String::new(),
+            fields: fields
+                .iter()
+                .map(|(name, ty)| Field {
+                    name: (*name).to_owned().into(),
+                    ty: ty.clone(),
+                    written: None,
+                    declared_by: None,
+                    readonly: false,
+                })
+                .collect(),
+            methods: Vec::new(),
+            interfaces: Vec::new(),
+            base: None,
+        }
+    }
+
+    #[test]
+    fn storage_groups_match_whole_prefix_equality() {
+        let program = Program {
+            layouts: vec![
+                layout(&[
+                    ("a", HirType::NUMBER),
+                    ("b", HirType::NUMBER),
+                    ("c", HirType::Bool),
+                ]),
+                layout(&[("a", HirType::NUMBER), ("b", HirType::NUMBER)]),
+                layout(&[
+                    ("a", HirType::NUMBER),
+                    ("x", HirType::NUMBER),
+                    ("c", HirType::Bool),
+                ]),
+                layout(&[
+                    ("a", HirType::Bool),
+                    ("b", HirType::NUMBER),
+                    ("c", HirType::Bool),
+                ]),
+                layout(&[
+                    ("a", HirType::NUMBER),
+                    ("b", HirType::Bool),
+                    ("c", HirType::Bool),
+                ]),
+                layout(&[]),
+            ],
+            ..Program::default()
+        };
+        let storage = StorageGroups::build(&program);
+        assert_eq!(storage.of(0, 1), storage.of(1, 1));
+        assert_ne!(storage.of(0, 2), storage.of(2, 2));
+        assert_ne!(storage.of(0, 0), storage.of(3, 0));
+        assert_eq!(storage.of(0, 0), storage.of(4, 0));
+        assert_ne!(storage.of(0, 2), storage.of(4, 2));
+        assert_eq!(storage.of(1, 2), None);
+        assert_eq!(storage.of(5, 0), None);
+        for (one, layout) in program.layouts.iter().enumerate() {
+            for (other, candidate) in program.layouts.iter().enumerate() {
+                for field in 0..3 {
+                    let same_group = storage
+                        .of(one, field)
+                        .zip(storage.of(other, field))
+                        .is_some_and(|(left, right)| left == right);
+                    assert_eq!(
+                        same_group,
+                        shares_storage(layout, candidate, field),
+                        "layout {one} and layout {other}, field {field}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn field_analysis_visits_storage_members_linearly() {
+        let visits = |count| {
+            let program = Program {
+                layouts: (0..count)
+                    .map(|index| {
+                        let mut layout = layout(&[("a", HirType::NUMBER), ("b", HirType::Bool)]);
+                        layout.types.push(TypeId(index));
+                        layout
+                    })
+                    .collect(),
+                ..Program::default()
+            };
+            let storage = StorageGroups::build(&program);
+            STORAGE_MEMBER_VISITS.with(|visits| visits.set(0));
+            let facts = analyze(&storage, &[], &FxHashSet::default());
+            assert_eq!(facts.len(), program.layouts.len());
+            assert!((0..count).all(|index| facts[&(TypeId(index), 0)] == Facts::constant(0.0)));
+            STORAGE_MEMBER_VISITS.with(|visits| visits.replace(0))
+        };
+        let small = visits(128);
+        let large = visits(256);
+        assert!(
+            large > small && large <= 2 * small,
+            "doubling layouts increased field visits from {small} to {large}"
+        );
+    }
 }

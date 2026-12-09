@@ -22,7 +22,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::fields::FieldWidths;
+use super::fields::{FieldWidths, StorageGroups};
 use super::globals::GlobalWidths;
 use super::simplify::{substitute, substitute_terminator};
 use super::{Func, HirType, Op, OpKind, Program, ValueId};
@@ -65,12 +65,11 @@ pub fn narrow(program: &mut Program) -> usize {
     // class can write `r: Uint8` behind an interface another implements as
     // `r: number`. Such a field keeps the `number` they share, which the
     // fact-driven narrowing then decides for them all together.
-    keep_storage_together(program, &mut fields);
-    super::fields::keep_arms_together(
-        program,
-        &super::fields::LayoutIndex::build(program),
-        &mut fields,
-    );
+    if !fields.is_empty() {
+        let storage = StorageGroups::build(program);
+        keep_storage_together(&storage, &mut fields);
+        super::fields::keep_arms_together(program, &storage.layouts, &mut fields);
+    }
     if fields.is_empty() && globals.is_empty() {
         return 0;
     }
@@ -104,34 +103,18 @@ pub fn narrow(program: &mut Program) -> usize {
         .sum()
 }
 
-/// Drop a written width from a field unless every layout sharing its storage
-/// ([`super::fields::shares_storage`]) is narrowed to the same width; to a
-/// fixpoint, since dropping one can break another's group.
-fn keep_storage_together(program: &Program, fields: &mut FieldWidths) {
-    loop {
-        let broken: Vec<(usize, u32)> = fields
-            .iter()
-            .filter(|((at, field), ty)| {
-                let layout = &program.layouts[*at];
-                program
-                    .layouts
-                    .iter()
-                    .enumerate()
-                    .any(|(other, candidate)| {
-                        other != *at
-                            && super::fields::shares_storage(layout, candidate, *field)
-                            && fields.get(&(other, *field)) != Some(*ty)
-                    })
-            })
-            .map(|(place, _)| *place)
-            .collect();
-        if broken.is_empty() {
-            return;
-        }
-        for place in broken {
-            fields.remove(&place);
-        }
-    }
+/// Keep a written width only if every member of its prefix group agrees.
+fn keep_storage_together(storage: &StorageGroups<'_>, fields: &mut FieldWidths) {
+    let keep: Vec<_> = storage
+        .groups()
+        .map(|members| {
+            let (first, rest) = members.split_first().expect("a storage group has a member");
+            fields
+                .get(first)
+                .is_some_and(|width| rest.iter().all(|place| fields.get(place) == Some(width)))
+        })
+        .collect();
+    fields.retain(|&(layout, field), _| storage.of(layout, field).is_some_and(|group| keep[group]));
 }
 
 /// A read of a field or a global, which [`super::fields::narrow`] or
