@@ -1419,6 +1419,13 @@
       }
     },
     {
+      "source": "compiler/codegen/c/src/emit/regexp.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/c/src/emit/unicode_tables.rs",
       "declarations": {
         "imports": [],
@@ -3166,6 +3173,13 @@
     },
     {
       "source": "compiler/codegen/common/src/publication.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/common/src/regexp.rs",
       "declarations": {
         "imports": [],
         "assets": []
@@ -5094,6 +5108,13 @@
     },
     {
       "source": "compiler/codegen/llvm/src/optional.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/llvm/src/regexp.rs",
       "declarations": {
         "imports": [],
         "assets": []
@@ -8331,6 +8352,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/lower/regexp_builtins.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/lower/representations.rs",
       "declarations": {
         "imports": [],
@@ -8978,6 +9006,13 @@
     },
     {
       "source": "compiler/core/src/hir/refused/entry_reuse_tests.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/src/hir/regexp.rs",
       "declarations": {
         "imports": [],
         "assets": []
