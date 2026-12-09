@@ -10,6 +10,7 @@ use super::{
     Terminator, ValueId, syntax,
 };
 use crate::hir::tags;
+use nts_semantic_schema::TupleElementKind;
 
 #[derive(Clone, Copy)]
 pub(super) enum Builtin<'a> {
@@ -127,6 +128,47 @@ impl FuncBuilder<'_> {
                 self.builtin_raw_argument(*source, raw_absence)
             })
             .collect()
+    }
+
+    /// Evaluate the supplied widths and surplus arguments before any numeric conversion.
+    pub(super) fn significant_width_argument(
+        &mut self,
+        arguments: &[NodeId],
+    ) -> Result<Option<(NodeId, ValueId)>, Diagnostic> {
+        let mut width = None;
+        for &source in arguments {
+            if let Some((operand, shape)) = self.argument_tuple_spread(source) {
+                if shape
+                    .element_flags
+                    .iter()
+                    .any(|kind| *kind != TupleElementKind::Required)
+                {
+                    return Err(
+                        self.unsupported(source, "a Number width spread without a fixed tuple")
+                    );
+                }
+                let position = shape.elements.first().copied();
+                let tuple = self.lower_expression(operand)?;
+                if let Some(position) = position.filter(|_| width.is_none()) {
+                    let value = self.read_spread_position(tuple, 0, position, operand)?;
+                    // The position type carries the meaning of a null reference.
+                    let value = if self.values[value.0 as usize].ty.is_managed() {
+                        self.erase_uniform_argument(
+                            value,
+                            operand,
+                            Some((operand, Some(position))),
+                        )?
+                    } else {
+                        value
+                    };
+                    width = Some((operand, value));
+                }
+            } else {
+                let value = self.builtin_raw_argument(source, true)?;
+                width.get_or_insert((source, value));
+            }
+        }
+        Ok(width)
     }
 
     fn builtin_raw_argument(

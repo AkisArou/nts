@@ -186,10 +186,15 @@ impl FuncBuilder<'_> {
             _ => return Err(self.unsupported(id, &format!("`{name}` on a number"))),
         };
         let builtin = NumericBuiltin::NumberMethod(&name);
-        let raw = self.builtin_raw_arguments(builtin, arguments, Some(1))?;
+        let digits = if format == NumberFormat::Fixed {
+            let raw = self.builtin_raw_arguments(builtin, arguments, Some(1))?;
+            arguments.first().copied().zip(raw.first().copied())
+        } else {
+            self.significant_width_argument(arguments)?
+        };
         let value = self.coerce(receiver, &HirType::NUMBER, receiver_node)?;
         let origin = self.origin(id);
-        let Some((&source, &digits)) = arguments.first().zip(raw.first()) else {
+        let Some((source, digits)) = digits else {
             return Ok(self.number_format_default(value, format, &origin));
         };
         if format == NumberFormat::Fixed {

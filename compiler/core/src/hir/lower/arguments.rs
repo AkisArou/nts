@@ -149,27 +149,14 @@ impl FuncBuilder<'_> {
             // visible at all: expanding the declaration turned the old invalid
             // HIR into a named refusal here, and `agreed on every case` was
             // still printed over the two functions that survived it.
-            if self.kind_of(argument.node) == Some(syntax::SPREAD_ELEMENT)
-                && let Some(operand) = self
-                    .children(argument.node)
-                    .into_iter()
-                    .find(|child| self.kind_of(*child) != Some(syntax::DOT_DOT_DOT_TOKEN))
-                && let Some(positions) = self
-                    .snapshot
-                    .node_types
-                    .get(&operand)
-                    .copied()
-                    .and_then(|ty| self.fixed_arity_positions(ty))
-            {
+            if let Some((operand, shape)) = self.argument_tuple_spread(argument.node) {
+                let positions = shape.elements.clone();
                 let array = self.lower_expression(operand)?;
                 // A position past the last parameter is dropped like any other
                 // excess argument; reading it has no effect to keep.
                 let taken = arity.map_or(positions.len(), |arity| arity.saturating_sub(args.len()));
                 for (offset, position) in positions.iter().enumerate().take(taken) {
-                    let want = self
-                        .represent(*position)
-                        .ok_or_else(|| self.unrepresentable(operand, "a spread position"))?;
-                    let value = self.read_a_position(array, offset, &want, operand)?;
+                    let value = self.read_spread_position(array, offset, *position, operand)?;
                     let value = self.coerce_to_parameter(
                         call,
                         args.len(),
@@ -263,6 +250,35 @@ impl FuncBuilder<'_> {
             needed.sources = sources;
         }
         Ok(args)
+    }
+
+    pub(super) fn argument_tuple_spread(
+        &self,
+        source: NodeId,
+    ) -> Option<(NodeId, &nts_semantic_schema::TupleType)> {
+        if self.kind_of(source) != Some(syntax::SPREAD_ELEMENT) {
+            return None;
+        }
+        let operand = self
+            .children(source)
+            .into_iter()
+            .find(|child| self.kind_of(*child) != Some(syntax::DOT_DOT_DOT_TOKEN))?;
+        let &ty = self.snapshot.node_types.get(&operand)?;
+        Some((operand, self.tuple_shape(ty)?))
+    }
+
+    pub(super) fn read_spread_position(
+        &mut self,
+        tuple: ValueId,
+        offset: usize,
+        position: TypeId,
+        operand: NodeId,
+    ) -> Result<ValueId, Diagnostic> {
+        let want = self
+            .represent(position)
+            .map(in_a_slot)
+            .ok_or_else(|| self.unrepresentable(operand, "a spread position"))?;
+        self.read_a_position(tuple, offset, &want, operand)
     }
 
     /// The trailing arguments of a call, as the array its callee declared.

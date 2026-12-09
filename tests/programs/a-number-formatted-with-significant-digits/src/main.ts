@@ -43,6 +43,20 @@ export function defaults(value: number, selector: number): string {
     + "/" + value.toExponential(void 0) + "/" + value.toExponential(missing(calls)) + "/" + calls.join(",");
 }
 
+export function spreadWidths(value: number, selector: number): string {
+  const digits: [number] = [2];
+  const empty: [] = [];
+  const missing: [undefined] = [undefined];
+  const optional: [number | undefined] = [(selector & 1) === 0 ? undefined : 2];
+  const text: [string | undefined] = [(selector & 1) === 0 ? undefined : "2"];
+  // @ts-expect-error A supplied string takes ToNumber while undefined selects the default.
+  const coerced = value.toPrecision(...text);
+  return value.toPrecision(...digits) + "/" + value.toExponential(...digits)
+    + "/" + value.toPrecision(...empty) + "/" + value.toExponential(...empty)
+    + "/" + value.toPrecision(...missing) + "/" + value.toExponential(...missing)
+    + "/" + value.toPrecision(...optional) + "/" + value.toExponential(...optional) + "/" + coerced;
+}
+
 export function rangeOrdering(selector: number): string {
   const value = (selector & 1) === 0 ? 1.25 : Infinity;
   const digits = (selector & 2) === 0 ? 101 : NaN;
@@ -95,6 +109,22 @@ export function evaluationOrder(value: number): string {
   try {
     // @ts-expect-error Surplus arguments run before the width's conversion throws.
     result = receiver(value, trace).toPrecision(width(trace), extra(trace));
+  } catch (error) {
+    result = (error as TypeError).name;
+  }
+  return result + "/" + trace.join(",");
+}
+
+function emptyExtra(trace: number[]): [] {
+  trace.push(2);
+  return [];
+}
+
+export function spreadEvaluationOrder(value: number): string {
+  const trace: number[] = [];
+  let result: string;
+  try {
+    result = value.toPrecision(width(trace), ...emptyExtra(trace));
   } catch (error) {
     result = (error as TypeError).name;
   }

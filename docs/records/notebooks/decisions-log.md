@@ -6070,8 +6070,9 @@ repeat range overlapped. The raw JVM minima for `json-stringify-doc` were
 within one percent in both pairs, while Node varied enough to move its ratio.
 The three document serializers already had larger instruction rises at the
 explicit-width commit, when shortest formatting still used its original
-scratch. The repeat timings support treating those count rises as JIT phase
-variation and keeping thread-owned scratch for concurrent shortest formatting.
+scratch. The repeat timings show no slowdown outside the observed spread.
+The measurements do not identify the cause of the count rises. The JVM uses
+thread-owned scratch for concurrent shortest formatting.
 The evidence is in `~/.cache/nts-scratch/1131/json-signoff/paired-reviewed/`.
 The `comparison.tsv` SHA-256 is
 `e373e16b85635a618177d3850c8824aff5f1fd419d32c80a63743694037b7963`, and
