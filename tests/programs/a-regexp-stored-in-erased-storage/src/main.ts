@@ -60,3 +60,14 @@ export function concatenatedToRegExps(): string {
   const joined = [/x/].concat(/b/);
   return tested(joined[1]) + String(joined.length);
 }
+
+// A tagged template's strings array is an array, so `concat` spreads it
+// rather than appending it as one element.
+function joinedWith(strings: TemplateStringsArray, ..._values: number[]): string {
+  const joined = ["x"].concat(strings);
+  return joined.join("|") + " " + String(joined.length);
+}
+
+export function concatenatedTemplateStrings(): string {
+  return joinedWith`a${1}b${2}c`;
+}

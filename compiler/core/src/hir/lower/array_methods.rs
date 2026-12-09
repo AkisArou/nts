@@ -1403,8 +1403,9 @@ impl FuncBuilder<'_> {
         }
     }
 
-    /// `concat` spreads an argument that is an array and appends any other
-    /// as one element. Its helpers take arrays only, so an element is first
+    /// `concat` spreads an argument that is an array -- a tagged template's
+    /// strings array included, which is one -- and appends any other as one
+    /// element. Its helpers take arrays only, so an element is first
     /// made a one-element array of the result's type, whose store converts it
     /// to the element as an array literal's does ([`Self::array_from_values`]).
     /// An erased argument may be either, and which one is a runtime question
@@ -1417,7 +1418,7 @@ impl FuncBuilder<'_> {
     ) -> Result<(), Diagnostic> {
         for (value, argument) in values.iter_mut().zip(arguments) {
             match self.values[value.0 as usize].ty {
-                HirType::Managed(ManagedType::Array(_)) => {}
+                HirType::Managed(ManagedType::Array(_) | ManagedType::Template) => {}
                 HirType::Erased => {
                     return Err(self.unsupported(
                         *argument,
