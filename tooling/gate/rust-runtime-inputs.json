@@ -6959,6 +6959,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/dce/blocks.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/dce/liveness.rs",
       "declarations": {
         "imports": [],
@@ -9762,6 +9769,21 @@
           {
             "kind": "project-config",
             "role": "compiled-program",
+            "path": "../../../tests/programs/a-dynamic-import/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-generic-call-materializes-its-callers-composite-types/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-node26-bigint-negative-exponent-message/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
             "path": "../../../tests/memory/borrowed-call/tsconfig.json"
           },
           {
@@ -9783,6 +9805,11 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../tests/memory/a-borrow-ends-at-its-last-read/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/memory/a-loop-latch-forwards-captured-cells/tsconfig.json"
           },
           {
             "kind": "project-config",
