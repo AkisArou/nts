@@ -35,13 +35,31 @@ import {hasLegacyAggregate,RUST_TEST_COMMON,RUST_TEST_NATIVE} from './narrowed-s
 // memory by it, and nothing is held for it. There is no declared number
 // anywhere: the step table names none.
 //
+// **Admission falls back to the machine's histories** (`admissionPeaks`). A
+// tree that has never measured a key (a new pool tree's first run, a job key
+// first used there, or a step it never runs whole: a landing narrows
+// `tooling`, and a narrowed step's observations stay out of its history)
+// still runs beside trees that have. Each history that is written names
+// itself in its line's register (`shareHistory`: `<line>/histories/`, one
+// file per history). The full check names its candidates' history in the
+// machine's line, since a candidate's own code waits in a line of its own.
+// For the line's growth still to come, a key takes the tree's own peak first.
+// When the tree has none, it takes the largest peak that any history the line
+// names has measured for that key; a tree's first run is its largest. Only
+// when no history has the key does the line count UNMEASURED_GROWTH of its
+// charge. Nothing else reads a borrowed peak. A step's runaway bound, its CPU
+// estimate and every history write read the tree's own history, so a peak
+// another tree measured never sets a MemoryMax here. Where a forecast came
+// from is said beside it: the started entry's `borrowed` and the start
+// record's `forecast`.
+//
 // **Disk is not sized here.** A step's own temporary is admitted by statfs
 // against its filesystem's floor (run.mjs, admission.ts). The disk peaks v6
 // and v7 rows once carried are read and ignored, so no old row reaches
 // scheduling and the next write drops them; so are the phase peaks older
 // runners wrote.
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { jobGrowth } from "./live-admission.ts";
 import { fileURLToPath } from "node:url";
@@ -379,6 +397,120 @@ export function rustTestAdmissionPeak(history: CostHistory, targets: readonly st
 export function unmeasuredLimit(capacityBytes: number): number {
   return Math.floor(capacityBytes / 2);
 }
+
+// ---------------------------------------------------------------------------
+// The machine's histories (see "Admission falls back to the machine's histories").
+// ---------------------------------------------------------------------------
+
+/** The line's register of the histories on its machine: one file per history, naming it. */
+export const HISTORIES_DIR = "histories";
+const HISTORY_ENTRY_VERSION = 1;
+const registerEntry = (line: string, path: string) =>
+  join(line, HISTORIES_DIR, `${createHash("sha256").update(path).digest("hex").slice(0, 32)}.json`);
+
+/**
+ * Names history `file` in `line`'s register, so admission in another tree can
+ * forecast from what it measured. Naming one history again changes nothing. An
+ * entry is renamed whole into place, so a reader sees no entry or the whole
+ * one, never a part. Returns a warning when the history could not be named;
+ * nothing else changes.
+ */
+export function shareHistory(line: string, file: string): string | undefined {
+  const path = resolve(file), entry = registerEntry(line, path);
+  const text = JSON.stringify({ version: HISTORY_ENTRY_VERSION, path }) + "\n";
+  try {
+    try { if (readFileSync(entry, "utf8") === text) return undefined; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    mkdirSync(dirname(entry), { recursive: true });
+    const pending = `${entry}.${process.pid}.${randomUUID()}.tmp`;
+    try { writeFileSync(pending, text, { flag: "wx" }); renameSync(pending, entry); }
+    finally { rmSync(pending, { force: true }); }
+    return undefined;
+  } catch (error) { return `${path} is not named in ${join(line, HISTORIES_DIR)}: ${error instanceof Error ? error.message : String(error)}`; }
+}
+
+/** A history the line's register names, as read now. */
+export type SharedHistory = { readonly file: string; readonly history: CostHistory };
+
+/**
+ * The histories `line`'s register names, other than `own`, each read now. An
+ * entry whose history's directory has gone (its tree was removed) is dropped;
+ * one that cannot be read as a history (another version's entry or history)
+ * is skipped and kept.
+ */
+export function sharedHistories(line: string, own?: string): SharedHistory[] {
+  const folder = join(line, HISTORIES_DIR);
+  let names: string[];
+  try { names = readdirSync(folder); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+  const mine = own === undefined ? undefined : resolve(own), shared: SharedHistory[] = [];
+  for (const name of names.filter(name => name.endsWith(".json")).sort(nameOrder)) {
+    const entry = join(folder, name);
+    let path: unknown;
+    try {
+      const value: unknown = JSON.parse(readFileSync(entry, "utf8"));
+      if (record(value) && value.version === HISTORY_ENTRY_VERSION) path = value.path;
+    } catch { continue; /* gone since the listing */ }
+    if (typeof path !== "string" || resolve(path) !== path || registerEntry(line, path) !== entry) continue;
+    if (!existsSync(dirname(path))) { rmSync(entry, { force: true }); continue; }
+    if (path === mine) continue;
+    const history = readCostHistory(path, () => {});
+    if (history.invalidHistory === undefined && history.unsupportedVersion === undefined) shared.push({ file: path, history });
+  }
+  return shared;
+}
+
+/** A peak admission forecasts from, with the other trees' histories it was borrowed from: none when it is the tree's own. */
+export type AdmissionPeak = { readonly peak: number; readonly borrowed: readonly string[] };
+
+/** What the line's growth still to come is forecast from: the tree's own peaks, else the machine's largest. */
+export type AdmissionPeaks = {
+  /** One unit of a step's peak (see `stepPeak`). */
+  step(name: string, unit: MemoryUnit): AdmissionPeak | undefined;
+  /** A job key's whole peak (see `jobPeak`). */
+  job(key: string): AdmissionPeak | undefined;
+  /** The tree's history with each Rust test unit it never measured taken from the machine's largest, for `rustTestForecast`. */
+  readonly rustTests: CostHistory;
+  /** The histories the Rust test units of `targets` were borrowed from. */
+  rustTestsBorrowed(targets: readonly string[]): string[];
+};
+
+/**
+ * Admission's view of `own` and the machine's `shared` histories: a key the
+ * tree has measured is its own, a key it never measured takes the largest
+ * peak any shared history holds for it, and a key no history holds has none.
+ */
+export function admissionPeaks(own: CostHistory, shared: readonly SharedHistory[]): AdmissionPeaks {
+  const either = (read: (history: CostHistory) => number | undefined): AdmissionPeak | undefined => {
+    const mine = read(own);
+    if (mine !== undefined) return { peak: mine, borrowed: [] };
+    let best: { peak: number; file: string } | undefined;
+    for (const { file, history } of shared) {
+      const peak = read(history);
+      if (peak !== undefined && (best === undefined || peak > best.peak)) best = { peak, file };
+    }
+    return best && { peak: best.peak, borrowed: [best.file] };
+  };
+  const owned = own.rustTests?.units ?? new Map<string, TestUnitCost>();
+  const units = new Map(owned), borrowedUnits = new Map<string, string>();
+  for (const { file, history } of shared) {
+    for (const [name, row] of history.rustTests?.units ?? []) {
+      if (owned.has(name)) continue;
+      const kept = units.get(name);
+      if (kept === undefined || measuredPeak(row.peaks) > measuredPeak(kept.peaks)) { units.set(name, row); borrowedUnits.set(name, file); }
+    }
+  }
+  const rustTests: CostHistory = borrowedUnits.size ? { ...own, rustTests: { units, widths: own.rustTests?.widths ?? new Map() } } : own;
+  return {
+    step: (name, unit) => either(history => stepPeak(history, name, unit)),
+    job: key => either(history => jobPeak(history, key)),
+    rustTests,
+    rustTestsBorrowed: targets => [...new Set([RUST_TEST_COMMON, ...targets, RUST_TEST_NATIVE].flatMap(name => borrowedUnits.get(name) ?? []))].sort(nameOrder),
+  };
+}
+
+/** Admission's view of the tree's history in `file` and the histories `line` names. */
+export const machinePeaks = (file: string, own: CostHistory, line: string): AdmissionPeaks => admissionPeaks(own, sharedHistories(line, file));
 
 // ---------------------------------------------------------------------------
 // The file.

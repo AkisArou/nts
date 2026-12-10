@@ -41,8 +41,11 @@
 // **The growth still to come** is, for each started job (the register below),
 // what it is still expected to take beyond what it holds: the peak its key
 // last measured (step-scheduling.ts's `measuredPeak`) less its charge now, or
-// for a job never measured UNMEASURED_GROWTH of its charge; a gate run
-// publishes its own figure from its running steps (`toCome`). A job that has
+// for a job whose key no history on the machine has measured UNMEASURED_GROWTH
+// of its charge; a gate run publishes its own figure from its running steps
+// (`toCome`). A key its own tree never measured takes the largest peak another
+// history on the machine holds for it (step-scheduling.ts's `admissionPeaks`),
+// and its entry names that history (`borrowed`). A job that has
 // held more than its key's peak (its sampler's figure, or its charge now) has
 // refuted that peak and counts as never measured, and never less than what it
 // has already shown it holds: the larger of its most held less its charge and
@@ -132,7 +135,7 @@ export const lineDir = (env: NodeJS.ProcessEnv = process.env) => env[LINE_ENV] |
 export type Waiter = { id: string; rank: Priority; arrived: number; pid: number; boot: string; start: string; what: string };
 
 /** One started job's growth still to come: what it is expected to take beyond what it holds now, at its rank. */
-export type AdmittedGrowth = { id: string; what: string; rank: Priority; bytes: number };
+export type AdmittedGrowth = { id: string; what: string; rank: Priority; bytes: number; borrowed?: StartedJob["borrowed"] };
 
 /** What a decision reads of the machine. */
 export type AdmissionObservation = {
@@ -360,6 +363,12 @@ export type StartedJob = {
    * counts it once it passes the key's peak (`jobGrowth`).
    */
   sampledPeak?: number;
+  /**
+   * The keys (a job's key, a gate run's running steps) whose peak came from
+   * another tree's history, by the histories it came from
+   * (step-scheduling.ts's `admissionPeaks`); absent when every peak is its own.
+   */
+  borrowed?: Readonly<Record<string, readonly string[]>>;
 };
 
 const startedFile = (id: string) => `${id}.json`;
@@ -375,7 +384,10 @@ function validStarted(value: unknown): value is StartedJob {
   if (typeof owner !== "object" || owner === null || !Number.isSafeInteger(owner.pid) || typeof owner.boot !== "string" || typeof owner.start !== "string") return false;
   if (typeof measure !== "object" || measure === null || !(typeof measure.cgroup === "string" || Number.isSafeInteger(measure.tree))) return false;
   const bytes = (n: unknown) => n === null || (Number.isSafeInteger(n) && (n as number) >= 0);
-  return bytes(job.peakBytes) && bytes(job.toCome) && (job.sampledPeak === undefined || bytes(job.sampledPeak));
+  const borrowed = job.borrowed as unknown;
+  const sources = borrowed === undefined || (typeof borrowed === "object" && borrowed !== null && !Array.isArray(borrowed)
+    && Object.values(borrowed).every(files => Array.isArray(files) && files.every(file => typeof file === "string")));
+  return bytes(job.peakBytes) && bytes(job.toCome) && (job.sampledPeak === undefined || bytes(job.sampledPeak)) && sources;
 }
 
 /** The started jobs in `dir` whose owners still run; a departed owner's entry is removed. */
@@ -476,7 +488,7 @@ export function startedGrowth(dir: string, host: Pick<HostObservations, "cgroupC
   return readStarted(dir, isAlive).map(job => {
     let charge: number;
     try { charge = jobCharge(job.measure, host); } catch { charge = 0; }
-    return { id: job.id, what: job.what, rank: job.rank, bytes: jobGrowth(job, charge) };
+    return { id: job.id, what: job.what, rank: job.rank, bytes: jobGrowth(job, charge), ...(job.borrowed ? { borrowed: job.borrowed } : {}) };
   });
 }
 
@@ -712,7 +724,12 @@ export type LiveAdmissionOptions = {
   id?: string;
   /** The arrival of an earlier place in line, kept by a job that waits again (admit.ts's OOM retry). */
   arrived?: number;
+  /** What the starting job is forecast to hold at most, and the other trees' histories that forecast came from: its start record says both. */
+  forecast?: StartForecast;
 };
+
+/** A start's forecast peak (null when no history has its key) and the other trees' histories it was borrowed from. */
+export type StartForecast = { peakBytes: number | null; borrowed: readonly string[] };
 
 export type LiveStart = { id: string; arrived: number; waitedMs: number; decision: StartDecision; observation: AdmissionObservation };
 
@@ -803,9 +820,10 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
       if (reportedAt !== undefined) report(`memory: ${what} starts after ${Math.round(waitedMs / 1000)} s (${rank}): ${gib(decision.roomBytes)} of room`);
       appendLog(dir, { kind: "start", id: waiter.id, rank, what, ...(options.key ? { key: options.key } : {}),
         waited_s: waitedMs / 1000, room_bytes: decision.roomBytes, headroom_bytes: decision.headroomBytes,
-        growth_bytes: decision.growthBytes, growth: countedGrowth(rank, observation.growth).map(job => ({ id: job.id, what: job.what, rank: job.rank, bytes: job.bytes })),
+        growth_bytes: decision.growthBytes, growth: countedGrowth(rank, observation.growth).map(job => ({ id: job.id, what: job.what, rank: job.rank, bytes: job.bytes, ...(job.borrowed ? { borrowed: job.borrowed } : {}) })),
         available_bytes: observation.availableBytes, memory_full_avg10: observation.memoryFullAvg10, landing_charge_bytes: observation.landingChargeBytes,
-        landing_p90_bytes: observation.landingP90Bytes, landing_protection_bytes: observation.landingProtectionBytes, ...(observation.landingUnread ? { landing_unread: observation.landingUnread } : {}) }, report);
+        landing_p90_bytes: observation.landingP90Bytes, landing_protection_bytes: observation.landingProtectionBytes, ...(observation.landingUnread ? { landing_unread: observation.landingUnread } : {}),
+        ...(options.forecast ? { forecast: { peak_bytes: options.forecast.peakBytes, borrowed: options.forecast.borrowed } } : {}) }, report);
       return { id: waiter.id, arrived: waiter.arrived, waitedMs, decision, observation };
     }
   } catch (error) {

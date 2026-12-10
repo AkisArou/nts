@@ -57,7 +57,7 @@ import { admitLive, alive, appendLog, gib, JOB_ENV, jobCharge, jobGrowth, landin
   recentRustTestForecastMisses, LINE_DIR, writeStarted, type JointAdmission } from "./live-admission.ts";
 import { LANDING_HOME } from "../landing/layout.ts";
 import { rankMemoryLowDropIns, type RankMemoryLowDropIn } from "./rank-slice-drop-ins.ts";
-import { keyPeak, recordJobPeak, samplePeak, startedEntry } from "./job-admission.ts";
+import { keyForecast, recordJobPeak, samplePeak, startedEntry } from "./job-admission.ts";
 import { measurementAdmission, MeasurementBusy } from "./measurement-admission.ts";
 import { rankedScopeArgs, requireOwnUnit, startBoundSlice } from "./scopes/bound-slice.ts";
 import { ancestorOoms, killCause, populated, waitForEmptyCgroup, type KillCause, type MemoryEvents } from "./scopes/step-scope.ts";
@@ -282,7 +282,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
   const env = process.env, host = hostObservations(env), dir = lineDir(env);
   let owner: string;
   try { owner = requireOwnUnit(); } catch (error) { throw new Refusal(`cannot place the command among the ranks' work: ${(error as Error).message}`, 125); }
-  const peakBytes = keyPeak(options.key, env);
+  const forecast = keyForecast(options.key, env);
   const caller = rankForOom(options.priority, say);
   const waiting = new AbortController();
   let child: OwnedGroup | undefined, signalled = false, slice: string | undefined, sampler: ReturnType<typeof samplePeak> | undefined;
@@ -327,7 +327,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
     try { group = startBoundSlice(name, owner, { rank: options.priority, ...(options.memoryMax === undefined ? {} : { max: options.memoryMax }) }); }
     catch (error) { throw new Refusal(`cannot start the command's slice ${name}: ${(error as Error).message}`, 125); }
     slice = name;
-    const entry = startedEntry(id, { key: options.key, what: options.what }, options.priority, { cgroup: group }, peakBytes);
+    const entry = startedEntry(id, { key: options.key, what: options.what }, options.priority, { cgroup: group }, forecast);
     const childEnv = { ...env, [JOB_ENV]: id, NTS_TOOLING_SLICE: name };
     let arrived: number | undefined, retryStatus: number | undefined;
     for (let run = 1; ; run++) {
@@ -336,7 +336,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
       let start;
       try {
         joint = measurement();
-        start = await admitLive({ rank: options.priority, what: options.what, dir, host, key: options.key, id, report: say, signal: waiting.signal,
+        start = await admitLive({ rank: options.priority, what: options.what, dir, host, key: options.key, id, report: say, signal: waiting.signal, forecast,
           commit: () => writeStarted(dir, entry), ...(joint ? { joint } : {}), ...(arrived === undefined ? {} : { arrived }) });
       } catch (error) {
         if (waiting.signal.aborted) return undefined;
@@ -392,14 +392,16 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
 // ---------------------------------------------------------------------------
 
 // Bump this version whenever a serialized field is added, removed or retyped.
-const LINE_STATUS_VERSION = 4;
+const LINE_STATUS_VERSION = 5;
 
 export type LineStatus = {
   version: typeof LINE_STATUS_VERSION; kind: "memory"; at: string; line_dir: string;
   machine: { total_bytes: number; available_bytes: number };
   line: { id: string; what: string; rank: Priority; pid: number; waited_s: number }[];
   started: { id: string; what: string; rank: Priority; key: string | null; owner_pid: number; since: string; charge_bytes: number | null; peak_bytes: number | null;
-    sampled_peak_bytes: number | null; to_come_bytes: number }[];
+    sampled_peak_bytes: number | null; to_come_bytes: number;
+    /** The keys whose peak came from another tree's history, by the histories it came from; null when every peak is its own. */
+    borrowed: Readonly<Record<string, readonly string[]>> | null }[];
   oom_retries: Record<string, unknown>[];
   rust_test_forecast_misses: number;
   /**
@@ -476,7 +478,8 @@ export function lineStatus(env: NodeJS.ProcessEnv = process.env, landingHome: st
     machine: { total_bytes: machine.totalBytes, available_bytes: machine.availableBytes },
     line: readLine(dir, alive).map(waiter => ({ id: waiter.id, what: waiter.what, rank: waiter.rank, pid: waiter.pid, waited_s: Math.max(0, (now - waiter.arrived) / 1000) })),
     started: started.map(({ job, charge }) => ({ id: job.id, what: job.what, rank: job.rank, key: job.key, owner_pid: job.owner.pid, since: job.since,
-      charge_bytes: charge, peak_bytes: job.peakBytes, sampled_peak_bytes: job.sampledPeak ?? null, to_come_bytes: jobGrowth(job, charge ?? 0) })),
+      charge_bytes: charge, peak_bytes: job.peakBytes, sampled_peak_bytes: job.sampledPeak ?? null, to_come_bytes: jobGrowth(job, charge ?? 0),
+      borrowed: job.borrowed ?? null })),
     oom_retries: recentOomRetries(dir, lastDay),
     rust_test_forecast_misses: recentRustTestForecastMisses(dir, lastDay),
     landing_protection: landingProtectionStatus(host, landingHome, env),
@@ -503,9 +506,10 @@ function describeStatus(status: LineStatus): string {
     `  waiting (${status.line.length})${status.line.length ? ":" : ": none"}`,
     ...status.line.map((waiter, at) => `    ${String(at + 1).padStart(2)}. ${waiter.rank.padEnd(RANK_WIDTH)} waited ${Math.round(waiter.waited_s)} s  pid ${waiter.pid}  ${waiter.what}`),
     `  started (${status.started.length})${status.started.length ? ":" : ": none"}`,
-    ...status.started.map(job => `    ${job.rank.padEnd(RANK_WIDTH)} holds ${job.charge_bytes === null ? "?" : gib(job.charge_bytes)}, `
+    ...status.started.flatMap(job => [`    ${job.rank.padEnd(RANK_WIDTH)} holds ${job.charge_bytes === null ? "?" : gib(job.charge_bytes)}, `
       + `${job.peak_bytes === null ? "unmeasured" : `peak ${gib(job.peak_bytes)}`}${job.sampled_peak_bytes === null ? "" : `, held ${gib(job.sampled_peak_bytes)} at most so far`}, `
-      + `${gib(job.to_come_bytes)} to come  pid ${job.owner_pid}  since ${clock(job.since)}  ${job.what}`),
+      + `${gib(job.to_come_bytes)} to come  pid ${job.owner_pid}  since ${clock(job.since)}  ${job.what}`,
+      ...Object.entries(job.borrowed ?? {}).map(([key, files]) => `      ${key}: peak from ${files.join(", ")}`)]),
     `  OOM retries in the last day (${status.oom_retries.length})${status.oom_retries.length ? ":" : ": none"}`,
     ...status.oom_retries.map(row => `    ${String(row.at).slice(0, 19)}  run ${String(row.run)}  ${row.retried ? "ran again" : "not run again"}  status ${String(row.status)}  ${String(row.what)}`),
     `  Rust test forecast misses in the last day: ${status.rust_test_forecast_misses}`,

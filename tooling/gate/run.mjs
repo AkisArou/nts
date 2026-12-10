@@ -101,7 +101,7 @@ import {acceptsLegacyNativeCountsSkip} from "./verdict-policy.ts";
 import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
 import {admitLive,appendLog,gib,JOB_ENV,leaveStarted,lineDir,processIdentity,publishRunGrowth,recordRunPeak,RunPeakSampler,STARTED_VERSION,writeStarted} from "./live-admission.ts";
 import {rustTestSelection,wholeSteps} from "./narrowed-steps.ts";
-import {partsToCome, historyFile, inheritedStepWork, orderStepStarts, readCostHistory, readPreviousStepCpu, rustTestAdmissionPeak, rustTestForecast, stepCpu, stepPeak, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
+import {partsToCome, historyFile, inheritedStepWork, machinePeaks, orderStepStarts, readCostHistory, readPreviousStepCpu, rustTestAdmissionPeak, rustTestForecast, shareHistory, stepCpu, stepPeak, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {readRustTestObservations,RUST_TEST_PEAK_MEASURE} from './rust-test-measurement.ts';
 import {cargoRuntimeTargets} from './cargo-inputs.ts';
 import {readWorkspaceTestPin, workspaceTestCompiler, workspaceTestStep} from './test-profile.ts';
@@ -935,10 +935,14 @@ let pending = [];
 // slice cgroup, which holds every step's slice, unless it runs inside
 // another (a landing's, an admit.ts job's), which counts it. It publishes its
 // growth still to come from its running steps (`publishToCome`): each
-// step's measured peak less what its slice holds now, or for a step never
-// measured here a quarter of what it holds (step-scheduling.ts's
-// `partsToCome`). A step's start is committed with that figure, the new step
-// included, under the line's lock, so the next start anywhere counts it.
+// step's measured peak less what its slice holds now, or for a step no
+// history on the machine has measured a quarter of what it holds
+// (step-scheduling.ts's `partsToCome`). A step this tree never measured takes
+// the largest peak another history the line names holds for it
+// (`admissionForecast`; step-scheduling.ts's `admissionPeaks`). The run's
+// entry names those histories by step (`borrowed`), and its history is named
+// in the line once written. A step's start is committed with that figure, the
+// new step included, under the line's lock, so the next start anywhere counts it.
 //
 // **A step's slice bounds a runaway** (`runawayBound`). The supervisor and
 // workers have separate MemoryMax limits under one accounting root, so worker
@@ -1075,13 +1079,32 @@ function forecast(step, slots = width(step.name)) {
   const peak = stepPeak(HISTORY, step.name, step.elastic ? "token" : "step");
   return peak === undefined ? undefined : step.elastic ? peak * width(step.name) : peak;
 }
-/** @type {Map<number, number | undefined>} */
+// What the line's growth still to come is forecast from: this tree's peaks,
+// else the largest any history the line names has measured (step-scheduling.ts's
+// `admissionPeaks`). Only admission reads it; the runaway bound and the CPU
+// estimate read this tree's own history.
+/** @type {import('./step-scheduling.ts').AdmissionPeaks | undefined} */
+let admissionView;
+const admissionPeaksNow = () => admissionView ??= machinePeaks(HISTORY_FILE, HISTORY, lineDir(env));
+/** @typedef {{ peak: number | undefined, borrowed: readonly string[] }} StepForecast */
+/** @type {Map<number, StepForecast>} */
 const testAdmissionPeaks = new Map();
-/** @param {typeof STEPS[number]} step @param {number} [slots] */
+// A step's whole forecast peak at `slots` for the line, with the other trees'
+// histories it was borrowed from.
+/** @param {typeof STEPS[number]} step @param {number} [slots] @returns {StepForecast} */
 function admissionForecast(step, slots = width(step.name)) {
-  if (step.name !== "tests" || !rustTests) return forecast(step, slots);
-  if (!testAdmissionPeaks.has(slots)) testAdmissionPeaks.set(slots, rustTestAdmissionPeak(HISTORY, rustTests, testForecast(slots)));
-  return testAdmissionPeaks.get(slots);
+  const view = admissionPeaksNow();
+  if (step.name === "tests" && rustTests) {
+    const tests = rustTests;
+    if (!testAdmissionPeaks.has(slots)) {
+      const units = rustTestForecast(view.rustTests, tests, slots);
+      testAdmissionPeaks.set(slots, { peak: rustTestAdmissionPeak(view.rustTests, tests, units), borrowed: units.peak === undefined ? [] : view.rustTestsBorrowed(tests) });
+    }
+    return /** @type {StepForecast} */ (testAdmissionPeaks.get(slots));
+  }
+  const found = view.step(step.name, step.elastic ? "token" : "step");
+  if (found === undefined) return { peak: undefined, borrowed: [] };
+  return { peak: step.elastic ? found.peak * width(step.name) : found.peak, borrowed: found.borrowed };
 }
 const PAGE = 4096;
 const pages = (bytes) => Math.ceil(bytes / PAGE) * PAGE;
@@ -1133,13 +1156,24 @@ function watchMemory() {
 // start (step-scheduling.ts's partsToCome).
 /** @param {typeof STEPS[number]} [starting] @param {number} [slots] */
 const stepsToCome = (starting, slots) => partsToCome([...[...running.values()].map(r => ({ peak: r.chargeForecast, charge: r.charge ?? 0 })),
-  ...(starting ? [{ peak: admissionForecast(starting, slots), charge: 0 }] : [])]);
+  ...(starting ? [{ peak: admissionForecast(starting, slots).peak, charge: 0 }] : [])]);
+// The run's entry in the register, naming the running steps (and one about to
+// start) whose forecast was borrowed from another tree's history.
+/** @param {typeof STEPS[number]} [starting] @param {number} [slots] */
+function runEntry(starting, slots) {
+  if (!runJob) throw new Error("the run is not registered in the line");
+  /** @type {Record<string, readonly string[]>} */
+  const borrowed = {};
+  for (const [name, r] of running) if (r.borrowed.length) borrowed[name] = r.borrowed;
+  if (starting) { const own = admissionForecast(starting, slots).borrowed; if (own.length) borrowed[starting.name] = own; }
+  return Object.keys(borrowed).length ? { ...runJob.entry, borrowed } : runJob.entry;
+}
 // The run batches sampled changes. A step drain updates its entry at once.
 let toComePublished = 0;
 function publishToCome(drained = false) {
   if (!runJob || stopping || summaryWritten) return;
   const toCome = stepsToCome();
-  try { if (publishRunGrowth(runJob.dir, runJob.entry, toComePublished, toCome, drained)) toComePublished = toCome; }
+  try { if (publishRunGrowth(runJob.dir, runEntry(), toComePublished, toCome, drained)) toComePublished = toCome; }
   catch (error) { if (isCommandExit(error)) throw error; process.stderr.write(`run.mjs: the line keeps the run's last growth still to come: ${error.message}\n`); }
 }
 
@@ -1169,8 +1203,10 @@ function admitStart(step, slots, rider) {
   const controller = new AbortController();
   admitting = { step, slots, rider, elastic: Boolean(step.elastic && tokenAddr), controller };
   const asked = host.now();
-  const commit = () => { if (runJob) { const toCome = stepsToCome(step, slots); writeStarted(runJob.dir, { ...runJob.entry, toCome }); toComePublished = toCome; } };
+  const commit = () => { if (runJob) { const toCome = stepsToCome(step, slots); writeStarted(runJob.dir, { ...runEntry(step, slots), toCome }); toComePublished = toCome; } };
+  const { peak, borrowed } = admissionForecast(step, slots);
   admitLive({ rank: PRIORITY, what: `${step.name} of gate run ${RUN_DIR}`, dir: runJob?.dir ?? lineDir(env), host, signal: controller.signal, commit,
+    forecast: { peakBytes: peak ?? null, borrowed },
     report: (line) => process.stdout.write(`  ${line}\n`) }).then(started => {
     admitting = null;
     if (started.waitedMs >= 1000) { memoryRecord.starts_waited++; memoryRecord.waited_s += (host.now() - asked) / 1000; }
@@ -1313,8 +1349,8 @@ function start(step, slots, rider = false) {
   });
   closeSync(fd);
   const started = Date.now();
-  const owned = { child, slots, started, rider, elastic, scope, draining: false, overBound: false, peakCharge: undefined, charge: 0,
-    chargeForecast: admissionForecast(step, slots) };
+  const { peak: chargeForecast, borrowed } = admissionForecast(step, slots);
+  const owned = { child, slots, started, rider, elastic, scope, draining: false, overBound: false, peakCharge: undefined, charge: 0, chargeForecast, borrowed };
   running.set(step.name, owned);
   lifecycle?.started(step.name);
   // **Past its bound the step is stopped through its own scope** and held: its
@@ -1840,7 +1876,8 @@ function recordRunHistory() {
     const warning = writeCostHistory(HISTORY_FILE, { steps: wholeSteps(plan, env).filter(name=>name!=='tests').map(name => {
       const r = results.get(name);
       return { name, verdict: r.verdict, cpu: r.cpu, cpu_measure:r.cpu_measure,memory: observations.get(name) };
-    }),rustTests:rustMeasured&&(rust?.verdict==='PASS'||rust?.verdict==='FAIL')?rust.test_units?.observed:undefined, rustTestCharge }, CPU_HISTORY);
+    }),rustTests:rustMeasured&&(rust?.verdict==='PASS'||rust?.verdict==='FAIL')?rust.test_units?.observed:undefined, rustTestCharge }, CPU_HISTORY)
+      ?? shareHistory(lineDir(env), HISTORY_FILE);
     if (warning) process.stderr.write(`scheduling history unavailable: ${warning}\n`);
   }
 }

@@ -44,9 +44,9 @@ test("the admit status reader names unsupported versions before reading the payl
     holders: { unavailable: "memory holders: own cgroup / is under no user's systemd manager" },
   };
   assert.throws(() => parseLineStatus(JSON.stringify(ledger)),
-    { message: "admit status JSON version 1 is unsupported (expected 4)" });
+    { message: "admit status JSON version 1 is unsupported (expected 5)" });
   assert.throws(() => parseLineStatus(JSON.stringify({ version: 3, kind: "memory" })),
-    { message: "admit status JSON version 3 is unsupported (expected 4)" });
+    { message: "admit status JSON version 3 is unsupported (expected 5)" });
 });
 
 test("--status names idle drop-ins on both slices even when the landing kernel reading is zero", t => {
@@ -169,10 +169,10 @@ test("an injected machine OOM kill of a job's scope runs it once more, recorded,
     process.execPath, ADMIT, "--status", "--json"], { env: ran.env });
   assert.equal(status.status, 0, status.stdout + status.stderr);
   const shown = parseLineStatus(status.stdout);
-  assert.equal(shown.version, 4, "admit status JSON version");
+  assert.equal(shown.version, 5, "admit status JSON version");
   assert.deepEqual(Object.keys(shown).sort(), [
     "at", "holders", "kind", "landing_protection", "line", "line_dir", "machine", "oom_retries", "rust_test_forecast_misses", "started", "version",
-  ], "admit status JSON version 4 fields");
+  ], "admit status JSON version 5 fields");
   assert.deepEqual(shown.oom_retries.map(row => [row.key, row.retried]), [["oom-probe", true]], "the retry is visible in --status");
   assert.deepEqual([shown.started, shown.line], [[], []], "nothing of the job is left in the line or the register");
 });

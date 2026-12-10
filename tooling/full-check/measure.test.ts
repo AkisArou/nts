@@ -16,7 +16,7 @@ import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effec
 import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, interopFailureIdentity, interopUnmeasuredSubjects, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, withBlockerSubjects, type Gate, type MeasurementRequest } from "./measure.ts";
 import { aimedAt, type Probe } from "./culprit.ts";
 import { MeasurementBound,measurementFailure,measuring,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runKey, runLedger, type MeasurementProgress } from "./measure-command.ts";
-import { admitLive,enterLine, readLine } from "../gate/live-admission.ts";
+import { admitLive,enterLine, LINE_ENV, readLine } from "../gate/live-admission.ts";
 import { keyPeak, recordJobPeak } from "../gate/job-admission.ts";
 import { historyFile } from "../gate/step-scheduling.ts";
 import { standalonePolicy } from "../gate/canonical-environment.ts";
@@ -567,10 +567,13 @@ test("the full check launches each measured commit with its pin, including histo
 });
 
 function supervisorHistory(args:readonly string[], launcher:NodeJS.ProcessEnv, controller:string): NodeJS.ProcessEnv {
-  const argument=args[8];
-  // The main control uses the supervisor's old module-relative history.
+  const argument=args[8], grants=args[9]?.startsWith("--observations=")?JSON.parse(args[9].slice("--observations=".length)) as NodeJS.ProcessEnv:{};
+  // The main control uses the supervisor's old module-relative history. The
+  // supervisor names it in the line it admits the run in: the fixture's own,
+  // standing for the machine's when the fixture grants none.
   return {NTS_GATE_COSTS_DIR:argument?.startsWith("--history=")
-    ? argument.slice("--history=".length) : dirname(historyFile(launcher,controller))};
+    ? argument.slice("--history=".length) : dirname(historyFile(launcher,controller)),
+    [LINE_ENV]:grants[LINE_ENV]??join(controller,"supervisor-line")};
 }
 
 test("the nightly bench build persists its peak for the next admission from controller-run",t=>{

@@ -16,8 +16,8 @@
 import { randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import { CgroupDeparted, hostObservations, hostObservationEnvironment, HostObservationError } from "./host-observations.ts";
-import { admitLive, JOB_ENV, jobCharge, leaveStarted, lineDir, processIdentity, STARTED_VERSION, writeStarted, type JobMeasure, type JointAdmission, type StartedJob } from "./live-admission.ts";
-import { historyFile, jobPeak, KEY, readCostHistory, writeCostHistory } from "./step-scheduling.ts";
+import { admitLive, JOB_ENV, jobCharge, leaveStarted, lineDir, processIdentity, STARTED_VERSION, writeStarted, type JobMeasure, type JointAdmission, type StartedJob, type StartForecast } from "./live-admission.ts";
+import { historyFile, KEY, machinePeaks, readCostHistory, shareHistory, writeCostHistory } from "./step-scheduling.ts";
 import { priorityOf, rankForOom, type Priority } from "./ranks.ts";
 import { newWorkerTerminal, workerDrainClock, workerLifecycle } from "./worker-lifecycle.ts";
 import { registerCommandCloser } from "../differential/command-entry/main.ts";
@@ -75,24 +75,35 @@ export function samplePeak(measure: JobMeasure, key: string, env: NodeJS.Process
   };
 }
 
-/** The measured peak of `key` in `env`'s history, or null when never measured. */
-export function keyPeak(key: string, env: NodeJS.ProcessEnv): number | null {
+/**
+ * What admission forecasts `key` to hold at most, from `env`'s history, else
+ * from the largest peak a history its line names holds (step-scheduling.ts's
+ * `admissionPeaks`), with the histories it was borrowed from; a null peak when
+ * no history has measured the key.
+ */
+export function keyForecast(key: string, env: NodeJS.ProcessEnv): StartForecast {
   if (!KEY.test(key)) throw new TypeError(`memory: a job's key is lower-case words joined by hyphens, not ${JSON.stringify(key)}`);
-  const history = readCostHistory(historyFile(env), () => {});
+  const file = historyFile(env), history = readCostHistory(file, () => {});
   if (history.invalidHistory) throw Error(history.invalidHistory);
-  return jobPeak(history, key) ?? null;
+  const found = machinePeaks(file, history, lineDir(env)).job(key);
+  return { peakBytes: found?.peak ?? null, borrowed: found?.borrowed ?? [] };
 }
 
-/** Adds `peak` to `key`'s history in `env`; a warning when it could not. */
+/** The peak admission forecasts for `key` in `env` (`keyForecast`), or null when no history has measured it. */
+export const keyPeak = (key: string, env: NodeJS.ProcessEnv): number | null => keyForecast(key, env).peakBytes;
+
+/** Adds `peak` to `key`'s history in `env`, and names that history in `env`'s line; a warning when either could not be done. */
 export function recordJobPeak(key: string, peak: number, env: NodeJS.ProcessEnv): string | undefined {
-  return writeCostHistory(historyFile(env), { jobs: [{ key, peak }] });
+  const file = historyFile(env);
+  return writeCostHistory(file, { jobs: [{ key, peak }] }) ?? shareHistory(lineDir(env), file);
 }
 
-/** The entry a job registers once its start is decided. */
-export function startedEntry(id: string, request: JobRequest, rank: Priority, measure: JobMeasure, peakBytes: number | null): StartedJob {
+/** The entry a job registers once its start is decided, with its forecast (`keyForecast`). */
+export function startedEntry(id: string, request: JobRequest, rank: Priority, measure: JobMeasure, forecast: StartForecast): StartedJob {
   const owner = processIdentity(process.pid);
   if (owner === null) throw new Error("this process has no identity in /proc");
-  return { version: STARTED_VERSION, id, rank, what: request.what, key: request.key, owner, measure, peakBytes, toCome: null, since: new Date().toISOString() };
+  return { version: STARTED_VERSION, id, rank, what: request.what, key: request.key, owner, measure, peakBytes: forecast.peakBytes, toCome: null,
+    since: new Date().toISOString(), ...(forecast.borrowed.length ? { borrowed: { [request.key]: forecast.borrowed } } : {}) };
 }
 
 /**
@@ -105,14 +116,14 @@ export async function admitJob(request: JobRequest,
   options: { env?: NodeJS.ProcessEnv; signal?: AbortSignal; report?: (line: string) => void; measure?: JobMeasure; joint?: JointAdmission } = {}): Promise<JobAdmission> {
   const env = options.env ?? process.env;
   const report = options.report ?? (line => process.stderr.write(`${line}\n`));
-  const peakBytes = keyPeak(request.key, env);
+  const forecast = keyForecast(request.key, env);
   const inside = env[JOB_ENV];
   if (inside) return { id: inside, inherited: true, env: {}, release: () => {}, closed: Promise.resolve() };
   const rank = priorityOf(env), dir = lineDir(env), host = hostObservations(env);
   rankForOom(rank, report);
   const measure = options.measure ?? { tree: process.pid };
-  const id = randomUUID(), entry = startedEntry(id, request, rank, measure, peakBytes);
-  await admitLive({ rank, what: request.what, dir, host, key: request.key, id, report, commit: () => writeStarted(dir, entry),
+  const id = randomUUID(), entry = startedEntry(id, request, rank, measure, forecast);
+  await admitLive({ rank, what: request.what, dir, host, key: request.key, id, report, forecast, commit: () => writeStarted(dir, entry),
     ...(options.signal ? { signal: options.signal } : {}), ...(options.joint ? { joint: options.joint } : {}) });
   let sampler: ReturnType<typeof samplePeak>;
   try { sampler = samplePeak(measure, request.key, env, report, { dir, id }); }

@@ -20,7 +20,8 @@ import { parseShown, rankSliceProperties, reconcileRankSlices, sliceChanges } fr
 import { rankMemoryLowDropIns } from "./rank-slice-drop-ins.ts";
 import { mkdirSync } from "node:fs";
 import type { HostObservationFixture, HostObservations } from "./host-observations.ts";
-import { partsToCome } from "./step-scheduling.ts";
+import { COST_HISTORY_NAME, machinePeaks, partsToCome, readCostHistory, shareHistory, writeCostHistory } from "./step-scheduling.ts";
+import { lineStatus } from "./admit.ts";
 import { observedRun } from "../landing/run-observations-fixture.ts";
 import { FAIL_FAST_STOP } from "./fail-fast.ts";
 import { killCause } from "./scopes/step-scope.ts";
@@ -1138,4 +1139,82 @@ test("a live-resident fixture's line uses its owned landing charge beside a popu
       assert.match(unread.landingUnread!, /host observation landingChargeBytes is missing or invalid/);
     }
   }
+});
+
+// The 12-05 landing of e01ce058d5eb in the machine's line
+// (~/.cache/nts-gate/admission-trial/live/2026-12-05.jsonl, lines 7427 and
+// 7428). tooling, which the landing tree never measured (a landing narrows it,
+// and a narrowed step's observations stay out of its history), started at
+// 09:30:51.363Z beside its gate run's 11,221,705,288 bytes still to come.
+// example-refusals asked 0.3 s later and counted the same figure: the new
+// step's quarter of its charge of about nothing. Its eventual peak was
+// 10.803 GiB. The full check's whole tooling runs had measured it per token;
+// these are that history's token peaks (~/.cache/nts-full-check/target/gate-costs,
+// read 2026-12-10).
+const DECEMBER_5 = {
+  runToCome: 11_221_705_288, p90: 18_250_346_496, protection: 18_250_465_280,
+  tooling: { availableBytes: 18_129_539_072, landingChargeBytes: 770_732_032, room: 6_907_833_784 },
+  next: { availableBytes: 17_810_362_368, landingChargeBytes: 936_099_840, room: 6_588_657_080 },
+  toolingPeak: Math.round(10.803 * GiB), fullCheckTooling: [799_344_348, 799_059_771, 537_276_637, 783_418_047, 703_642_400],
+};
+/** tooling's slots (step-table.mjs): an elastic step's forecast is its token peak times them. */
+const TOOLING_WIDTH = 15;
+
+async function replayDecember5(t: TestContext, history: "full-check" | "none") {
+  const root = testScratch(t, `december-5-${history}`), env = ownMemory(join(root, "memory")), dir = env.NTS_MEMORY_LEDGER;
+  const tree = (name: string, observed: Parameters<typeof writeCostHistory>[1]) => {
+    const file = join(root, name, "gate-costs", COST_HISTORY_NAME);
+    mkdirSync(join(root, name), { recursive: true });
+    assert.equal(writeCostHistory(file, observed), undefined);
+    assert.equal(shareHistory(dir, file), undefined);
+    return file;
+  };
+  // The landing tree: its whole steps measured, tooling never.
+  const landing = tree("landing", { steps: [{ name: "records", memory: { unit: "step", peak: 1_451_036_728 } }] });
+  const fullCheck = history === "full-check"
+    ? tree("full-check", { steps: DECEMBER_5.fullCheckTooling.map(peak => ({ name: "tooling", memory: { unit: "token" as const, peak } })) }) : null;
+  // What run.mjs's admissionForecast makes of tooling.
+  const found = machinePeaks(landing, readCostHistory(landing), dir).step("tooling", "token");
+  const forecast = { peakBytes: found === undefined ? null : found.peak * TOOLING_WIDTH, borrowed: found?.borrowed ?? [] };
+  // The landing's gate run, registered with its running steps' growth.
+  const run: StartedJob = { version: STARTED_VERSION, id: "gate-run", rank: "landing", what: "gate run e01ce058d5eb-1796462948491", key: null,
+    owner: me, measure: { cgroup: "/fixture/landing-run" }, peakBytes: null, toCome: DECEMBER_5.runToCome, since: "2026-12-05T09:30:42.429Z" };
+  writeStarted(dir, run);
+  const growth = () => startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0 }, () => true);
+  const observe = (at: typeof DECEMBER_5.tooling) => machine({ availableBytes: at.availableBytes, landingChargeBytes: at.landingChargeBytes,
+    landingP90Bytes: DECEMBER_5.p90, landingProtectionBytes: DECEMBER_5.protection, growth: growth() });
+  const host = hostObservations(env);
+  // tooling's start commits the run's growth with tooling in it, at a charge of nothing yet.
+  const started = await admitLive({ rank: "landing", what: "tooling of gate run e01ce058d5eb-1796462948491", dir, host, self: me, alive: () => true,
+    report: () => {}, forecast, observe: () => observe(DECEMBER_5.tooling),
+    commit: () => writeStarted(dir, { ...run, toCome: DECEMBER_5.runToCome + partsToCome([{ peak: forecast.peakBytes ?? undefined, charge: 0 }]),
+      ...(forecast.borrowed.length ? { borrowed: { tooling: forecast.borrowed } } : {}) }) });
+  const next = decideStart(waiter("example-refusals", "landing", 1), [], observe(DECEMBER_5.next));
+  const [record] = logRecords(dir).filter(row => row.kind === "start");
+  return { started, next, record, fullCheck, forecast, status: lineStatus(env, null) };
+}
+
+test("the December 5 tooling start, replayed with the full check's history: its forecast comes from that history and holds the next start", async t => {
+  const { started, next, record, fullCheck, forecast, status } = await replayDecember5(t, "full-check");
+  assert.equal(started.decision.roomBytes, DECEMBER_5.tooling.room, "tooling's own start saw what the ledger saw: its own size is never charged");
+  assert.deepEqual(forecast, { peakBytes: 799_344_348 * TOOLING_WIDTH, borrowed: [fullCheck] });
+  assert.ok(forecast.peakBytes! >= DECEMBER_5.toolingPeak, "the borrowed forecast covers the peak tooling reached");
+  assert.deepEqual(record.forecast, { peak_bytes: forecast.peakBytes, borrowed: [fullCheck] }, "the start record names where its forecast came from");
+  assert.equal(next.growthBytes, DECEMBER_5.runToCome + forecast.peakBytes!);
+  assert.equal(next.start, false, "example-refusals waits for tooling's growth");
+  assert.match(next.reason!, /still to come for 1 started job, most for gate run e01ce058d5eb-1796462948491 .* below the 4\.0 GiB start floor/);
+  assert.deepEqual(next.largestGrowth?.borrowed, { tooling: [fullCheck] }, "what holds it names the history");
+  assert.deepEqual(status.started.map(row => [row.what, row.borrowed]), [["gate run e01ce058d5eb-1796462948491", { tooling: [fullCheck] }]], "--status names it");
+});
+
+test("the December 5 tooling start, replayed with no history anywhere: the quarter rule, as the ledger recorded it", async t => {
+  const { started, next, record, forecast, status } = await replayDecember5(t, "none");
+  assert.equal(started.decision.roomBytes, DECEMBER_5.tooling.room);
+  assert.deepEqual(forecast, { peakBytes: null, borrowed: [] });
+  assert.deepEqual(record.forecast, { peak_bytes: null, borrowed: [] });
+  assert.equal(next.growthBytes, DECEMBER_5.runToCome, "a quarter of tooling's charge of nothing: the ledger's unchanged figure");
+  assert.equal(next.roomBytes, DECEMBER_5.next.room, "line 7428's room, to the byte");
+  assert.equal(next.start, true);
+  assert.equal(next.largestGrowth?.borrowed, undefined);
+  assert.deepEqual(status.started.map(row => row.borrowed), [null]);
 });

@@ -67,8 +67,8 @@ import { launcherEnvironment } from "../landing/run.ts";
 import { HostStateError } from "../gate/host-state.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
 import { admitLive, alive, leaveStarted, LINE_DIR, LINE_ENV, lineWait, processIdentity, writeStarted, type LineWait, type ProcessIdentity } from "../gate/live-admission.ts";
-import { keyPeak, recordJobPeak, samplePeak, startedEntry } from "../gate/job-admission.ts";
-import { KEY } from "../gate/step-scheduling.ts";
+import { keyForecast, recordJobPeak, samplePeak, startedEntry } from "../gate/job-admission.ts";
+import { historyFile, KEY, shareHistory } from "../gate/step-scheduling.ts";
 import { placeForOom, PRIORITIES, rankOfSlice, type Priority } from "../gate/ranks.ts";
 import { ProgressBound, progressSummary, type CpuSample, type ProgressState, type StepLifecycle } from "../gate/step-bound.ts";
 import { readRunLifecycle } from "../gate/run-lifecycle.ts";
@@ -251,18 +251,25 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   }
   const unit = `nts-full-check-measure-${randomUUID()}`;
   const env = { ...launcherEnvironment(), ...observations }, host = hostObservations(env);
-  // Keep the supervisor's grants out of the candidate's launcher environment.
-  const historyEnv = { NTS_GATE_COSTS_DIR: history };
   // The line this controller admits the run in, and the line the run's own code waits in.
   const ownedLine = env[LINE_ENV];
   if ((env[FIXTURE_ENVIRONMENT] !== undefined || env[HOST_OBSERVATIONS] !== undefined) && !ownedLine) {
     throw new Error(`fixture line capability missing: ${LINE_ENV}`);
   }
   const line = ownedLine ?? LINE_DIR, own = ownedLine ?? runLedger(run);
+  // Keep the supervisor's grants out of the candidate's launcher environment.
+  // The run's history is named in the line it is admitted in: the candidate's
+  // own code waits in a line of its own, so what its steps measured reaches
+  // the machine's admission only through this name (step-scheduling.ts's
+  // `shareHistory`).
+  const historyEnv = { NTS_GATE_COSTS_DIR: history, [LINE_ENV]: line };
+  const shared = shareHistory(line, historyFile(historyEnv));
+  if (shared) console.error(`memory: ${shared}`);
   const writer = processIdentity(process.pid)!;
   // The run as the machine's line counts it once started.
   const what = `full check run ${run}`, id = randomUUID();
-  const entry = startedEntry(id, { key, what }, rank, { tree: process.pid }, keyPeak(key, historyEnv));
+  const forecast = keyForecast(key, historyEnv);
+  const entry = startedEntry(id, { key, what }, rank, { tree: process.pid }, forecast);
   let registered = false, sampler: ReturnType<typeof samplePeak> | undefined;
   const unregister = () => {
     let peak = 0;
@@ -407,7 +414,7 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     stage = "waiting in the memory line";
     // Its start counts what the line's started jobs are still expected to
     // take, and registers the run, under the line's lock, as one of them.
-    await admitLive({ rank, what, dir: line, host, key, id, self: writer, alive, signal: cancelled.signal, report: message => console.error(message),
+    await admitLive({ rank, what, dir: line, host, key, id, self: writer, alive, signal: cancelled.signal, report: message => console.error(message), forecast,
       commit: () => { writeStarted(line, entry); registered = true; } });
     // The measurement competes for CPU at its rank, and the scope's processes,
     // this one's children, are killed in that rank's turn (ranks.ts).

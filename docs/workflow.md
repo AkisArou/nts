@@ -2776,7 +2776,7 @@ the tooling strict checker owns the source's type checking.
   and what) and the unattributed rest. A last figure is what is not available
   outside every row. A job's measure arrives as parts, each in the cgroup
   that holds it, and each part counts once, in the deepest row that contains
-  it. `--json` prints the same in a `kind: "memory"` envelope at version 4.
+  it. `--json` prints the same in a `kind: "memory"` envelope at version 5.
   Readers check the version before reading the payload and name the received
   and expected versions when they differ. Adding, removing or retyping a
   serialized field requires a version bump. Charges and the one-level listing
@@ -2815,14 +2815,20 @@ the tooling strict checker owns the source's type checking.
     nobody behind it.
   - A started job's growth still to come is its key's measured peak (the
     largest of its last few, `jobPeak` in `step-scheduling.ts`) less what it
-    holds now, and a quarter of what it holds when its key was never
-    measured. A job whose most held so far (its own sampler's figure for this
+    holds now. The peak is its tree's own; a key its tree never measured
+    takes the largest peak any history on the machine has measured for it,
+    and a key no history on the machine has measured counts a quarter of what
+    it holds. Every written history, and each full-check run's history, is
+    named in the line's `histories/` register (`shareHistory`, `admissionPeaks`).
+    A borrowed peak sizes only this growth, never a runaway bound or a CPU
+    estimate. The started entry (`borrowed`, shown by `--status`) and the
+    `start` record (`forecast`) name the history it came from. A job whose most held so far (its own sampler's figure for this
     start, or its charge now) has passed its key's peak has refuted that
     peak: it counts as never measured, and never less than its most held
     less its charge. The start floor is the one margin. A gate run is one started
     job, measured as its run slice, and publishes its own figure from its
     running steps (`partsToCome`): each step's measured peak less its charge,
-    or a quarter of its charge for a step never measured or past its peak. The starting job's
+    or a quarter of its charge for a step no history has measured or one past its peak. The starting job's
     own size is never charged. A job started inside another
     (`NTS_MACHINE_JOB`: a gate step's tools, an `admit.ts` command, what a
     landing's build starts) starts at once and registers nothing; the job it

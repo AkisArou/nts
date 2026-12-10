@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import {copyModuleClosure} from "./module-closure-fixture.ts";
 import {oracleWorkspaceFixture} from "../differential/oracle-workspace-fixture.ts";
 import {test} from "node:test";
-import {existsSync,mkdirSync,readdirSync,readFileSync,symlinkSync,writeFileSync,rmSync} from "node:fs";
+import {existsSync,mkdirSync,readdirSync,readFileSync,statSync,symlinkSync,writeFileSync,rmSync} from "node:fs";
 import {join, dirname} from "node:path";
 
 import {fileURLToPath, pathToFileURL} from "node:url";
@@ -18,12 +18,14 @@ import {spawnTestUnit, testUserManager } from "./test-unit.ts";
 import {randomUUID} from "node:crypto";
 import {stopToolingSlice} from "./tooling-slice.ts";
 import {startFixtureSlice} from "./tooling-slice-fixture.ts";
-import {COST_HISTORY_NAME,COST_HISTORY_VERSION,historyFile as schedulingHistoryFile, inheritedStepWork, jobPeak, KEPT_PEAKS, measuredPeak, orderStepStarts, readCostHistory, readPreviousStepCpu, stepCpu,
-  snapshotCostHistory, stepPeak, rustTestAdmissionPeak, rustTestChargePad, rustTestForecast, unmeasuredLimit, usableWidth, writeCostHistory, type RustTestCharge} from "./step-scheduling.ts";
+import {admissionPeaks,COST_HISTORY_NAME,COST_HISTORY_VERSION,HISTORIES_DIR,historyFile as schedulingHistoryFile, inheritedStepWork, jobPeak, KEPT_PEAKS, machinePeaks, measuredPeak, orderStepStarts, readCostHistory, readPreviousStepCpu, stepCpu,
+  shareHistory, sharedHistories, snapshotCostHistory, stepPeak, rustTestAdmissionPeak, rustTestChargePad, rustTestForecast, unmeasuredLimit, usableWidth, writeCostHistory, type RustTestCharge} from "./step-scheduling.ts";
+import {keyForecast, keyPeak, recordJobPeak, startedEntry} from "./job-admission.ts";
+import {spawn} from "node:child_process";
 import {testScratch, newTestScratch} from "./test-scratch.ts";
-import {type OwnMemory} from "./test-memory.ts";
+import {ownMemory, type OwnMemory} from "./test-memory.ts";
 import {oomRank,OOM_SCORE} from "./ranks.ts";
-import {lineView, LOG_DIR, recentRustTestForecastMisses, type LogRecord, type StartedJob, type Waiter} from "./live-admission.ts";
+import {LINE_DIR, lineDir, lineView, LOG_DIR, recentRustTestForecastMisses, type LogRecord, type StartedJob, type Waiter} from "./live-admission.ts";
 
 // Scheduling vectors are fixture-owned CPU observations of the current measure.
 const fixtureBaseline=(text:string)=>text.split('\n').map(line=>line&&!line.startsWith('#')&&line.split('\t').length===4?line+'\t'+STEP_CPU_MEASURE:line).join('\n');
@@ -674,4 +676,149 @@ test('the runner never classifies an accounting switch as a CPU regression',t=>{
     assert.equal(result.status,measure===STEP_CPU_MEASURE?1:0,output);
     assert.equal(summary.verdict,measure===STEP_CPU_MEASURE?'red':'green');
   }
+});
+
+// ---------------------------------------------------------------------------
+// The machine's histories: admission's fallback for a key its tree never measured.
+// ---------------------------------------------------------------------------
+
+/** A tree's history under `root/name`, holding `observed`, named in `line` when `line` is given. */
+function treeHistory(root: string, name: string, observed: Parameters<typeof writeCostHistory>[1], line?: string): string {
+  const file = join(root, name, "gate-costs", COST_HISTORY_NAME);
+  mkdirSync(join(root, name), { recursive: true });
+  assert.equal(writeCostHistory(file, observed), undefined);
+  if (line !== undefined) assert.equal(shareHistory(line, file), undefined);
+  return file;
+}
+
+test("admission takes a key's peak from its own tree first, else the largest any named history measured, else none", t => {
+  const root = testScratch(t, "admission-peaks"), line = join(root, "line");
+  const own = treeHistory(root, "landing", { steps: [{ name: "format", memory: { unit: "step", peak: GiB } }], jobs: [{ key: "build", peak: GiB }] }, line);
+  const small = treeHistory(root, "pool-1", { steps: [{ name: "format", memory: { unit: "step", peak: 3 * GiB } }, { name: "tooling", memory: { unit: "token", peak: 500 * MiB } }],
+    jobs: [{ key: "census", peak: 2 * GiB }] }, line);
+  const large = treeHistory(root, "full-check", { steps: [{ name: "tooling", memory: { unit: "token", peak: 700 * MiB } }, { name: "tooling", memory: { unit: "token", peak: 600 * MiB } }],
+    jobs: [{ key: "census", peak: 3 * GiB }] }, line);
+  const view = machinePeaks(own, readCostHistory(own), line);
+  assert.deepEqual(view.step("format", "step"), { peak: GiB, borrowed: [] }, "the tree's own peak, though another tree measured more");
+  assert.deepEqual(view.job("build"), { peak: GiB, borrowed: [] });
+  assert.deepEqual(view.step("tooling", "token"), { peak: 700 * MiB, borrowed: [large] }, "never measured here: the machine's largest, named");
+  assert.deepEqual(view.job("census"), { peak: 3 * GiB, borrowed: [large] });
+  assert.equal(view.step("tooling", "step"), undefined, "a peak of another unit says nothing");
+  assert.equal(view.step("records", "step"), undefined, "no history anywhere: none, and the line counts a quarter of its charge");
+  assert.equal(view.job("never-ran"), undefined);
+  assert.equal(stepPeak(readCostHistory(own), "tooling", "token"), undefined, "the tree's own history, which the runaway bound reads, is unchanged");
+  assert.deepEqual(sharedHistories(line, own).map(row => row.file).sort(), [large, small].sort(), "the tree's own history is not among the others");
+  assert.deepEqual(admissionPeaks(readCostHistory(own), []).step("tooling", "token"), undefined, "with nothing named, as before");
+  // A removed tree goes from the register; a history of another version stays named and unread.
+  rmSync(join(root, "pool-1"), { recursive: true });
+  writeFileSync(large, JSON.stringify({ version: COST_HISTORY_VERSION + 1 }) + "\n");
+  assert.deepEqual(sharedHistories(line, own), []);
+  assert.equal(readdirSync(join(line, HISTORIES_DIR)).length, 2, "the removed tree's entry went; the unreadable one is kept");
+});
+
+test("Rust test units the tree never measured take the machine's largest, and say where from", t => {
+  const root = testScratch(t, "admission-rust-units"), line = join(root, "line");
+  const unit = (name: string, peak: number) => ({ name, cpu: 1, peak });
+  const own = join(root, "pool", "gate-costs", COST_HISTORY_NAME), other = join(root, "landing", "gate-costs", COST_HISTORY_NAME);
+  for (const file of [own, other]) mkdirSync(dirname(dirname(file)), { recursive: true });
+  assert.equal(writeCostHistory(own, { rustTests: { units: [unit("workspace", GiB), unit("native", GiB)] } }), undefined);
+  assert.equal(writeCostHistory(other, { rustTests: { units: [unit("workspace", 4 * GiB), unit("core/a.rs", 2 * GiB)] } }), undefined);
+  assert.equal(shareHistory(line, other), undefined);
+  const history = readCostHistory(own), view = machinePeaks(own, history, line);
+  assert.equal(rustTestForecast(history, ["core/a.rs"], 1).peak, undefined, "the tree alone never measured core/a.rs");
+  assert.equal(rustTestForecast(view.rustTests, ["core/a.rs"], 1).peak, 2 * GiB, "its own common stages, the borrowed replay");
+  assert.deepEqual(view.rustTestsBorrowed(["core/a.rs"]), [other]);
+  assert.deepEqual(view.rustTestsBorrowed([]), [], "its own units borrow nothing");
+});
+
+test("a job key's forecast comes from its line's histories, and a fixture's own line names none of the machine's", t => {
+  const root = testScratch(t, "admission-key-forecast");
+  const memory = ownMemory(join(root, "memory"));
+  assert.notEqual(lineDir(memory), LINE_DIR, "a fixture's line is its own");
+  // Another line, standing for the machine's, names a history that measured the key.
+  const machine = join(root, "machine-line");
+  const other = treeHistory(root, "other", { jobs: [{ key: "census", peak: 3 * GiB }] }, machine);
+  assert.deepEqual(keyForecast("census", memory), { peakBytes: null, borrowed: [] }, "the fixture's line names nothing: as before");
+  assert.equal(keyPeak("census", memory), null);
+  assert.equal(shareHistory(lineDir(memory), other), undefined);
+  assert.deepEqual(keyForecast("census", memory), { peakBytes: 3 * GiB, borrowed: [other] });
+  const entry = startedEntry("id", { key: "census", what: "a census" }, "agent", { tree: process.pid }, keyForecast("census", memory));
+  assert.deepEqual([entry.peakBytes, entry.borrowed], [3 * GiB, { census: [other] }]);
+  // Its own measurement wins from then on, and names its history in its line.
+  assert.equal(recordJobPeak("census", GiB, memory), undefined);
+  assert.deepEqual(keyForecast("census", memory), { peakBytes: GiB, borrowed: [] });
+  assert.equal(startedEntry("id", { key: "census", what: "a census" }, "agent", { tree: process.pid }, keyForecast("census", memory)).borrowed, undefined);
+  assert.deepEqual(sharedHistories(lineDir(memory)).map(row => row.file).sort(), [other, schedulingHistoryFile(memory)].sort());
+});
+
+test("naming a history again changes nothing, and concurrent namings of one history and of two leave whole entries", async t => {
+  const root = testScratch(t, "shared-histories-race");
+  const files = [treeHistory(root, "a", { jobs: [{ key: "race", peak: GiB }] }), treeHistory(root, "b", { jobs: [{ key: "race", peak: 2 * GiB }] })];
+  const once = join(root, "once");
+  assert.equal(shareHistory(once, files[0]!), undefined);
+  const [entry] = readdirSync(join(once, HISTORIES_DIR)), before = statSync(join(once, HISTORIES_DIR, entry!));
+  assert.equal(shareHistory(once, files[0]!), undefined);
+  assert.equal(statSync(join(once, HISTORIES_DIR, entry!)).ino, before.ino, "named again: the entry is the same file");
+  // Four writers name one history twice over and two histories into the same
+  // fresh lines at once, while a reader lists the entries.
+  const LINES = 100, lines = Array.from({ length: LINES }, (_, at) => join(root, "lines", String(at)));
+  const script = join(root, "share.mjs");
+  writeFileSync(script, `import { shareHistory } from ${JSON.stringify(new URL("./step-scheduling.ts", import.meta.url).href)};
+const [file, ...lines] = process.argv.slice(2);
+for (const line of lines) { const warning = shareHistory(line, file); if (warning) { console.error(warning); process.exit(1); } }
+`);
+  const writers = [files[0]!, files[0]!, files[1]!, files[1]!].map(file => spawn(process.execPath, [script, file, ...lines], { stdio: ["ignore", "ignore", "pipe"] }));
+  const exits = writers.map(child => new Promise<[number | null, string]>(resolve => {
+    let stderr = "";
+    child.stderr!.on("data", chunk => { stderr += chunk; });
+    child.on("close", code => resolve([code, stderr]));
+  }));
+  let reads = 0, running = true;
+  void Promise.all(exits).then(() => { running = false; });
+  while (running) {
+    for (const line of lines) {
+      for (const row of sharedHistories(line)) assert.ok(files.includes(row.file), `a reader sees whole entries: ${row.file}`);
+      reads++;
+    }
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  for (const [code, stderr] of await Promise.all(exits)) assert.equal(code, 0, stderr);
+  assert.ok(reads > 0);
+  for (const line of lines) {
+    assert.deepEqual(readdirSync(join(line, HISTORIES_DIR)).length, 2, "one entry per history, nothing left half-written");
+    assert.deepEqual(sharedHistories(line).map(row => row.file).sort(), [...files].sort());
+  }
+});
+
+test("a step its tree never measured starts with another tree's peak in the run's growth, named, and its runaway bound stays its own", t => {
+  // records never measured format: another tree in the line measured it at 5
+  // GiB. With 8.5 GiB available, format starts beside nothing; its borrowed 5
+  // GiB still to come then holds records below the floor until it ends. Its
+  // runaway bound is still the unmeasured share: a borrowed peak sizes no MemoryMax.
+  let other = "";
+  const { own, run, result, summary, step, output, line, history, canonical } = memoryRun(t, {
+    steps: "format records", priority: "landing", availableKiB: 8.5 * 2 ** 20,
+    rows: { format: { slots: 1, bound: 60 }, records: { slots: 1, peak: 1, bound: 60 } },
+    times: "format\t100\t200\t1\nrecords\t100\t100\t1\n",
+    payload: `
+case $1 in
+  format) exec node "$(dirname "$0")/until.mjs" "$2/memory/line" "$2/records-wait.json" ;;
+esac
+`,
+    before: (fixture, memory) => { other = treeHistory(fixture, "other", { steps: [{ name: "format", memory: { unit: "step", peak: 5 * GiB } }] }, memory.NTS_MEMORY_LEDGER); },
+  });
+  assert.equal(result.status, 0, output);
+  assert.equal(summary.verdict, "green");
+  const held = JSON.parse(readFileSync(join(own, "records-wait.json"), "utf8")) as { waiter: Waiter; started: StartedJob[] };
+  assert.equal(held.waiter.what, `records of gate run ${run}`);
+  assert.ok((held.started[0]?.toCome ?? 0) > 4.5 * GiB, "format's borrowed forecast holds records");
+  assert.deepEqual(held.started[0]?.borrowed, { format: [other] }, "the run's entry names the history format's peak came from");
+  const starts = readdirSync(join(line, LOG_DIR)).sort().flatMap(name => readFileSync(join(line, LOG_DIR, name), "utf8").trim().split("\n"))
+    .map(row => JSON.parse(row) as LogRecord).filter(row => row.kind === "start");
+  assert.deepEqual(starts.map(start => [start.what, start.forecast]), [
+    [`format of gate run ${run}`, { peak_bytes: 5 * GiB, borrowed: [other] }],
+    [held.waiter.what, { peak_bytes: GiB, borrowed: [] }],
+  ], "each start's record says its forecast and where it came from");
+  assert.deepEqual([step("format").memory.measured_peak_bytes, step("format").memory.bound_bytes], [null, 15 * GiB], "the tree's own history sizes its runaway bound");
+  if (canonical) assert.ok(sharedHistories(line).some(row => row.file === history), "the run named its history in its line once written");
 });

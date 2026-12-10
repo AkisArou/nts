@@ -394,8 +394,10 @@ An oracle test's supplied canonical environment is already sealed with
   registered before the job leaves the line, so two heavy starts never pass
   on one reading. Nothing is reserved or held. A started job's growth still
   to come is its key's measured peak, from its tree's scheduling history
-  (`tooling/gate/step-scheduling.ts`), less what it holds now; a key never
-  measured counts a quarter of what it holds. Run a heavy command of your own
+  (`tooling/gate/step-scheduling.ts`), less what it holds now. A key its tree
+  never measured takes the largest peak any history on the machine has
+  measured for it, and a key no history on the machine has measured counts a
+  quarter of what it holds. Run a heavy command of your own
   (a cargo build or test, a census) through `node tooling/gate/admit.ts --key
   <name> -- <command>`. It waits its turn, runs the command in a slice of its
   own, and adds the command's peak to the key's history. `node
