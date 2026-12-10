@@ -951,12 +951,20 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   plus the column's band, and drops with a red row if either count exceeds
   that limit. A changed identity,
   missing evidence, or mismatched evidence drops an active approval by name
-  and is red. After a count driver change every row is recorded fresh, so an
-  approval at the old driver can accept nothing, and one moved to the new
-  driver would never be consulted: the change that moves the driver retires
-  each approval at accepted main's driver identity in the same commit, since
-  the fresh rows already hold its rise, and the landing's
-  `benchmark-identities` check refuses one left behind. The verdict reports the drop before an incompatible driver can
+  and is red. A row whose driver differs from its base row's is recorded
+  fresh, and an approval at a driver the count no longer has is dropped red.
+  So the change that moves the count driver settles, in the same commit, each
+  approval at accepted main's driver identity, by verified's snapshot driver,
+  the base. When verified is at another driver, every row is recorded fresh
+  and holds the approved rise, and the approval is retired: moved to the new
+  driver it would be inert only until verified reaches a snapshot there, and
+  would then accept a later comparable rise up to its count. When verified is
+  already at the new driver, as after a revert that restores the driver from
+  before a culprit verified never passed, rows are compared again, and the
+  approval is re-based to that driver with a fresh count at it. The landing's
+  `benchmark-identities` check refuses one left behind and names its remedy,
+  computing verified's driver from `refs/heads/verified` under the same host
+  tools. The verdict reports the drop before an incompatible driver can
   hold the probe. A
   malformed approval file reds the count step by name and holds the search.
   A core that failed solely on approval evidence stays red and waits for
@@ -1116,16 +1124,18 @@ What follows from a run:
   issue. The controller saves the culprit decision and exact revert before
   submitting or withdrawing it. Recovery uses that same queue action.
   The revert passes the landing check like any change, with one route of its
-  own. A count driver change must retire each native count
-  approval at accepted main's driver identity, and an automatic revert cannot.
+  own. A count driver change settles each native count approval at accepted
+  main's driver identity (native counts, above), and an automatic revert
+  cannot.
   A commit counts as a full-check culprit revert only when it carries the
   controller's `Full-check-run` and `Full-check-step` trailers and its tree is
   accepted main's with the named culprit's diff reversed, verified from the
   trees, never the message. Such a revert passes `benchmark-identities` and
-  names each approval it strands at the reverted identity, with its decision
-  and issue. The full check's native counts judge those rows as they judge
-  any approval at another identity, and the reopened culprit's task owns
-  retiring them. The same diff without the trailers, or a claim whose tree
+  names each approval it strands at the reverted identity, with its decision,
+  issue and remedy by verified's driver: usually a re-base, since verified
+  never passed the culprit. Native counts stay red on those rows until the
+  reopened culprit's task gives that remedy. The same diff without the
+  trailers, or a claim whose tree
   does not verify, is an ordinary change.
   Each public notification is claimed in state before sending. A controller
   interrupted during the notification leaves a task to check whether the
@@ -1245,11 +1255,13 @@ The same check holds the native count acceptances to the count driver
 paths at the candidate and, through the accepted-revision owner, at accepted
 main. Equal listings pass without running a tool. Otherwise it computes both
 driver identities under this host's clang and perf, so only a committed driver
-change can fail it, and names every acceptance still at main's identity. A
-verified full-check culprit revert passes instead and names each acceptance
-it strands (see the culprit search under the full check). An acceptance at
-any other identity is the full check's to judge. An unreadable accepted main
-fails by name.
+change can fail it, and names every acceptance still at main's identity
+with its remedy: retire or re-base, by the driver listed at
+`refs/heads/verified` (native counts under the full check); an unreadable
+verified names both. A verified full-check culprit revert passes instead and
+names each acceptance it strands with the same remedy (see the culprit search
+under the full check). An acceptance at any other identity is the full
+check's to judge. An unreadable accepted main fails by name.
 
 Benchmark run updates are independent by case. The recorder publishes each
 completed pending row and accepted update before reporting another case's
@@ -3963,13 +3975,14 @@ death; an absent timestamp remains explicit after forced termination.
   until the inputs validate. A verified snapshot absorbs the approval before
   its entry is removed
   ([log](records/notebooks/decisions-log.md#owner-approved-native-count-rises-12-03)).
-- **A count driver change retires its approvals.** The change that moves the
-  count driver retires every approval at accepted main's driver
-  identity in the same commit; the landing refuses one left behind, comparing
-  both identities under one host's tools. A full-check culprit revert, verified
-  by its trailers and its tree, passes and names the approvals it strands for
-  the full check and the reopened culprit's task
-  ([log](records/notebooks/decisions-log.md#a-count-driver-change-retires-its-approvals-12-09)).
+- **A count driver change settles its approvals.** The change that moves the
+  count driver retires every approval at accepted main's driver identity in
+  the same commit when verified's snapshot is at another driver, and re-bases
+  it with a fresh count when verified is at the new one; the landing refuses
+  one left behind, comparing identities under one host's tools. A full-check
+  culprit revert, verified by its trailers and its tree, passes and names the
+  approvals it strands and their remedy for the reopened culprit's task
+  ([log](records/notebooks/decisions-log.md#a-count-driver-change-settles-its-approvals-12-09)).
 - **Landing verdict reuse** (11-11): the core accepts complete landing
   verdicts for the exact checked commit and canonical environment, then
   executes its remaining obligations. The combined result keeps each

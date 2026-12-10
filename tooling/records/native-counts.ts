@@ -104,31 +104,52 @@ function readAcceptanceRecord(file: string, read: () => string): CountAcceptance
 
 /**
  * The acceptances a count driver change from `before` to `after` leaves
- * behind. After the change every row is recorded fresh, so an acceptance
- * still at `before` can never accept a rise, and one moved to `after` would
- * never be consulted either: the change retires it in the same commit, since
- * the fresh rows already hold its rise. One at
- * another identity is the full check's to judge (absorbed and removable, or
- * already dropped).
+ * behind: each names a driver the count no longer has, so the full check
+ * drops it red. One at another identity is the full check's to judge
+ * (absorbed and removable, or already dropped).
  */
 export function staleDriverAcceptances(acceptances: readonly CountAcceptance[], before: string, after: string): CountAcceptance[] {
   return before === after ? [] : acceptances.filter(entry => entry.driver === before);
 }
 
-/** Why an ordinary change may not leave `entry` at the driver it replaces. */
-export function staleDriverProblem(entry: CountAcceptance, before: string, after: string): string {
-  return `count acceptance ${entry.path} (${entry.backend}), ${acceptanceName(entry)}, names the count driver ${before.slice(0, 12)} this change replaces with ${after.slice(0, 12)}: ` +
-    `every count is recorded fresh after a driver change, so no approval at either identity is consulted and the fresh row already holds its rise: retire it in this change`;
+/** Verified's snapshot driver as the landing knows it: its identity, or why it is unknown. */
+export type VerifiedDriver = string | { error: string };
+
+/**
+ * What an acceptance left at the old driver owes once the count driver is
+ * `after`, decided by verified's snapshot driver, the base the full check
+ * compares with. A row whose driver differs from its base row's is recorded
+ * fresh. So when verified is at another driver every row is recorded fresh,
+ * the fresh row holds the approved rise, and the acceptance is retired. An
+ * approval moved to `after` would be inert only until verified reaches a
+ * snapshot at `after`, and would then accept a later comparable rise up to
+ * its count. When verified is already at `after` (a revert that restores
+ * the driver from before a culprit verified never passed), rows are compared
+ * again, and the acceptance is re-based to `after` with a fresh count there.
+ */
+function driverRemedy(after: string, verified: VerifiedDriver): string {
+  if (typeof verified !== "string")
+    return `re-base it to ${after} with a fresh count at that driver if verified's snapshot is at it, and retire it otherwise (verified's count driver is unknown: ${verified.error})`;
+  return verified === after
+    ? `re-base it to ${after} with a fresh count at that driver: verified's snapshot is at ${after.slice(0, 12)}, so its rows are compared again`
+    : `retire it: verified's snapshot is at ${verified.slice(0, 12)}, so every row is recorded fresh and the fresh row holds its rise`;
+}
+
+/** Why an ordinary change may not leave `entry` at the driver it replaces, and what it owes. */
+export function staleDriverProblem(entry: CountAcceptance, before: string, after: string, verified: VerifiedDriver): string {
+  return `count acceptance ${entry.path} (${entry.backend}), ${acceptanceName(entry)}, names the count driver ${before.slice(0, 12)} this change replaces with ${after.slice(0, 12)}; ` +
+    `in this change, ${driverRemedy(after, verified)}`;
 }
 
 /**
- * A full-check culprit revert cannot retire what it strands: the row stays
- * at the reverted identity for the full check's native counts to judge, and
- * the reopened culprit's task owns retiring it.
+ * A full-check culprit revert cannot change the acceptances it strands: the
+ * row stays at the reverted identity, the full check's native counts are red
+ * on it, and the reopened culprit's task owes the same remedy an ordinary
+ * change would.
  */
-export function strandedDriverNote(entry: CountAcceptance, before: string, after: string, culprit: string): string {
-  return `count acceptance ${entry.path} (${entry.backend}), ${acceptanceName(entry)}, stays at the count driver ${before.slice(0, 12)} this full-check revert of ${culprit.slice(0, 12)} replaces with ${after.slice(0, 12)}: ` +
-    `the full check's native counts judge it, and ${culprit.slice(0, 12)}'s reopened task owns retiring it`;
+export function strandedDriverNote(entry: CountAcceptance, before: string, after: string, culprit: string, verified: VerifiedDriver): string {
+  return `count acceptance ${entry.path} (${entry.backend}), ${acceptanceName(entry)}, stays at the count driver ${before.slice(0, 12)} this full-check revert of ${culprit.slice(0, 12)} replaces with ${after.slice(0, 12)}; ` +
+    `native counts stay red on it until ${culprit.slice(0, 12)}'s reopened task does what it owes: ${driverRemedy(after, verified)}`;
 }
 
 const acceptanceDigest = (entry: CountAcceptance): string => createHash("sha256").update(JSON.stringify(entry)).digest("hex");

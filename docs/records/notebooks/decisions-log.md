@@ -6082,7 +6082,7 @@ The earlier instruction counts by revision are in
 `~/.cache/nts-scratch/1131/json-signoff/previous-counts.tsv`, SHA-256
 `c4e3b8ada43a4b7199c13ecd9c376577c411da54a6c89aa986018fcfae60fa31`.
 
-## A count driver change retires its approvals (12-09)
+## A count driver change settles its approvals (12-09)
 
 For #1518, the coordinator approved holding native count approvals to the
 count driver before landing. #1420 (3aa670f26c) changed the count driver's
@@ -6091,7 +6091,7 @@ was recorded fresh at the next core run, so no approval could accept a rise,
 and each was dropped red (evidence
 `~/.cache/nts-scratch/coordinator/evidence-driver-approvals/native-counts.log`,
 SHA-256 `af4d768ba71353b0fe81f92bd6b40ee59806d1604a3476069e1839256c72829e`).
-A change that moves the driver now retires, in the same commit, every
+A change that moves the driver now settles, in the same commit, every
 approval at accepted main's driver identity, and the landing's
 `benchmark-identities` tree check refuses one left behind. Both identities are
 computed under the same host tools, so a host clang or perf update never
@@ -6106,6 +6106,21 @@ that a commit is a full-check culprit revert only when it carries the
 controller's `Full-check-run` and `Full-check-step` trailers and its tree is
 accepted main's with the named culprit's diff reversed, verified from the
 trees. Such a revert passes and names each approval it strands at the
-reverted identity; native counts in the full check judge those rows, and the
-reopened culprit's task owns retiring them. The same diff without the
-trailers, or a claim whose tree does not verify, is an ordinary change.
+reverted identity. The same diff without the trailers, or a claim whose tree
+does not verify, is an ordinary change.
+
+The remedy follows verified's snapshot driver, the base native counts compare
+with, since a row is recorded fresh only when its driver differs from its base
+row's. When verified is at another driver than the change's, the approval is
+retired: the fresh row holds its rise, and an approval moved to the new driver
+would be inert only until verified reached a snapshot there, then accept a
+later rise up to its count. When verified is at the change's driver, rows are
+compared again and the approval is re-based there with a fresh count. Review
+of the first version, which said "retire" for every stranded row, showed the
+usual culprit revert is the second case: verified never passes the red
+culprit, so the revert restores verified's driver. #1402's row at 031a815f
+would then be dropped red and its rise unapproved against verified's 04d81548
+row, and retiring it leaves the rise red; only a fresh count re-based to
+04d81548 is green. The coordinator decided the general rule, computed from
+`refs/heads/verified` under the landing host's tools, for the ordinary
+refusal and the stranded note alike.

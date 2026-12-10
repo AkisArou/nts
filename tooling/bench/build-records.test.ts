@@ -561,9 +561,11 @@ test("identity-only CLI holds compile rows without compiler work and leaves new 
   const revert=(tree:string,...paragraphs:string[])=>git('commit-tree',tree,'-p','main',...paragraphs.flatMap(text=>['-m',text]));
   const subject='Revert "change the count driver"',reverts=`This reverts commit ${culprit}.`,trailers='Full-check-step: tooling\nFull-check-run: /runs/core-fixture';
   const owned=revert(reversed,subject,reverts,trailers);
+  // Verified never passed the culprit: its snapshot is at the restored driver.
+  git('branch','verified',`${culprit}^1`);
   git('checkout','--quiet','--detach',owned);
   const stranded=check();assert.equal(stranded.status,0,stranded.stdout+stranded.stderr);
-  assert.match(stranded.stdout,new RegExp(`count acceptance benchmarks/cases/control \\(c\\), approval #1 \\(fixture decision\\).* stays at the count driver ${candidateDriver.slice(0,12)} this full-check revert of ${culprit.slice(0,12)} replaces with ${mainDriver.slice(0,12)}`));
+  assert.match(stranded.stdout,new RegExp(`count acceptance benchmarks/cases/control \\(c\\), approval #1 \\(fixture decision\\).* stays at the count driver ${candidateDriver.slice(0,12)} this full-check revert of ${culprit.slice(0,12)} replaces with ${mainDriver.slice(0,12)}; native counts stay red on it until ${culprit.slice(0,12)}'s reopened task does what it owes: re-base it to ${mainDriver} with a fresh count at that driver`));
   git('checkout','--quiet','--detach',revert(reversed,subject,reverts));
   const untrailed=check();assert.equal(untrailed.status,1,untrailed.stdout+untrailed.stderr);
   assert.match(untrailed.stderr,new RegExp(`count acceptance benchmarks/cases/control \\(c\\).* names the count driver ${candidateDriver.slice(0,12)} this change replaces`));
