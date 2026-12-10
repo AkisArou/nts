@@ -209,6 +209,8 @@
         "tooling/bench/compile-record-family.ts",
         "tooling/bench/count-bands.test.ts",
         "tooling/bench/count-bands.ts",
+        "tooling/bench/count-driver-identity.test.ts",
+        "tooling/bench/count-driver-identity.ts",
         "tooling/bench/count-driver.test.ts",
         "tooling/bench/count-driver.ts",
         "tooling/bench/count-probe-launcher.ts",
@@ -1538,7 +1540,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:f02920c72f1c230f52075bdcfa35a3ae2751c03388d1f9c4fb31661b411eb4f7"
+      "source": "sha256:abf3b6ce142fd917b036873a10dc5b09272be2ed00c4fe1af0c032327a0648a5"
     }
   }
 }
