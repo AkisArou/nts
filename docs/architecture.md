@@ -106,6 +106,14 @@ beside the responsibilities they exercise.
   Native fixtures may share C and LLVM HIR only while their equality control
   passes; JVM branches prepare independently
   ([log](records/notebooks/decisions-log.md#preparation-has-no-implicit-backend-11-23)).
+- Native preparation moves each function's throw-only code (blocks that
+  cannot reach a normal return) into a function of its own, which the C and
+  LLVM backends render `cold` and never inlined (`hir::cold_regions`). A hot
+  function's machine code then depends on its hot code alone, so its
+  instruction count moves only when that code does. An outlined function is
+  never a value and carries its caller's origins; storage placed in either
+  frame stays on its side of the call, which the verifier checks
+  ([log](records/notebooks/decisions-log.md#throw-only-code-leaves-its-function-12-10)).
 - The frontend is tsrs, called in process; tsgo and every transport to it are gone, with no intermediate steps ([log](records/notebooks/decisions-log.md#frontend-tsrs)).
 - A local patch to the vendored tsrs is allowed only for the two checker crashes it was made for, and goes when an upstream release fixes both.
 - Shipped native programs count references; `NoGc` is for testing only ([log](records/notebooks/decisions-log.md#memory-and-vendored-code-10-22-10-23)).

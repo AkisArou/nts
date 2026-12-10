@@ -6205,3 +6205,39 @@ run, 594afd1c15, went red the same way.
   right culprit.
 
 The contract is in [workflow](../../workflow.md#records).
+## Throw-only code leaves its function (12-10)
+
+For #1481, the coordinator approved moving each function's doomed blocks
+(blocks that cannot reach a normal return through any edge, exceptional ones
+included) into a function of their own during native preparation, rendered
+`cold` and never inlined on C and LLVM. The JVM keeps its functions whole.
+A raise its own function catches is not doomed. Storage placed in either
+frame stays on its side of the call, which the verifier checks
+(`OutlinedFrameStorage`). Outlined functions are never values, carry their
+caller's origins, and are named in `Program.outlined`.
+
+The control was `json-parse-typed` with only one thrown message in
+`TypedReader#finish` changed, measured on main without #1130. With the pass
+off, `parseTypedDocument`'s disassembly differed in 178 lines on C and 112 on
+LLVM. With it on, it was byte-identical on both. The files are in
+`~/.cache/nts-scratch/1481/asm/`: `on-base-c.ptd.asm` and `on-cold-c.ptd.asm`
+both have SHA-256
+`be17314e3ea5e758c229184cbf6b80c3edc197f52dcc8e1c320ba84aeb1dcb51`, and
+`on-base-llvm.ptd.asm` and `on-cold-llvm.ptd.asm` both have
+`7ef1636aa45d8198078d370308c16d9b488a71fbc38a82a1d0ae84f296d55548`.
+The all-row instruction comparison, pass off against on, is
+`~/.cache/nts-scratch/1481/counts/compare.txt`, SHA-256
+`61388c5312c8b26acbed8c909b0e8852f093365ca720b9069bc9310b283cbd0b`.
+Three of its rises are inlining decisions that the smaller callers now permit
+(`json-parse-typed` on C, `awfy-richards` on C and LLVM). The fourth,
+`symbol-keyed-map` on LLVM, emits an identical program in both arms. The `.text` sizes of the JSON rows,
+`jetstream-gaussian-blur` and `jetstream-stanford-crypto-aes` are
+`~/.cache/nts-scratch/1481/sizes/text.tsv`, SHA-256
+`f696856f862a6afbb5935a8e27af7a2d01e16c246c7bccfb018b608b392ea616`.
+
+Two defects surfaced in the TypeScript records. A `never` function raises by a
+bare return, so a stub now ends as its region did. `nts_dataview_byte_length`
+was `pure` while it stops by name on a fixed-length view over a shrunk buffer:
+once a closure reading it inlined, C deleted the unused call and its stop.
+It moved to `runtime::READS_OR_STOPS`, which keeps borrows across a call
+without permitting its deletion.
