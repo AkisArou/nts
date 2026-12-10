@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import {fileURLToPath} from "node:url";
 import {dataDirectory} from "./reader-inputs/main.ts";
@@ -279,31 +279,31 @@ export function withCalibrationEntries(text: string, entries: ReadonlyMap<string
 }
 
 /**
- * One module's calibration, published into its arm's record: its row
- * refreshed when the table has one, or added in its module's place when the
- * module is pending. Every other row and entry stays byte for byte, with its
- * own provenance, other pending modules stay pending, and the table's ratio
- * stays: repeats that would need a wider one are refused. Older rows are
- * already published, and each one's five-run proof must still reproduce its
- * exact row. A legacy single-compiler record acquires per-module provenance.
+ * An arm's committed record, as a publication must find it: the table has a
+ * row only for a module the tree has, the calibration has an entry for
+ * exactly the table's modules, with the table's arm and ratio, and each
+ * entry's five-run proof reproduces its exact row. A module the tree has with
+ * neither a row nor an entry is pending, which is not a problem. The recorder
+ * refuses to publish onto a record that fails this, and the landing's records
+ * check refuses to land one, so the two cannot disagree.
  */
-export function withCalibratedModule(table: string, previous: Calibration | RecordedCalibration,
-  summary: Calibration, expected: readonly string[], selected: string) {
-  const arm = summary.arm ?? "nogc";
+export function publishedBaseline(table: string, previous: Calibration | RecordedCalibration,
+  arm: CompileArm, expected: readonly string[]) {
   const baseline = readCounterTable(table, arm);
   const recorded = [...baseline.rows.keys()].sort(byModule);
   const stale = recorded.filter(module => !expected.includes(module));
-  if (stale.length) throw new Error(`the table has rows for modules the tree does not have: ${stale.join(", ")}`);
-  if (JSON.stringify(previous.modules.map(module => module.module).sort(byModule)) !== JSON.stringify(recorded)) {
-    throw new Error("baseline provenance population differs from the table");
+  if (stale.length) throw new Error(`${arm}: the table has rows for modules the tree does not have: ${stale.join(", ")}`);
+  const entries = new Set(previous.modules.map(module => module.module));
+  const unproved = recorded.filter(module => !entries.has(module));
+  const orphaned = [...entries].filter(module => !baseline.rows.has(module)).sort(byModule);
+  if (unproved.length || orphaned.length || entries.size !== previous.modules.length) {
+    throw new Error([`${arm}: baseline provenance population differs from the table`,
+      ...unproved.length ? [`table rows without calibration entries: ${unproved.join(", ")}`] : [],
+      ...orphaned.length ? [`calibration entries without table rows: ${orphaned.join(", ")}`] : [],
+      ...entries.size !== previous.modules.length ? ["the calibration lists a module twice"] : []].join("; "));
   }
   if ((previous.arm ?? "nogc") !== arm || previous.tripwire_policy?.ratio !== baseline.ratio) {
-    throw new Error("baseline provenance policy or arm differs from the table");
-  }
-  if (!expected.includes(selected)) throw new Error(`unknown compile-time module: ${selected}`);
-  const fresh = calibrationRecord(summary, [selected]);
-  if (fresh.policy.ratio > baseline.ratio) {
-    throw new Error(`selected repeats require policy ${fresh.policy.ratio.toFixed(2)}, above existing ${baseline.ratio.toFixed(2)}; not published`);
+    throw new Error(`${arm}: baseline provenance policy or arm differs from the table`);
   }
   const existing = "nts_sha256" in previous
     ? previous.modules.map(module => ({ ...module, source: calibrationSource(previous) })) : previous.modules;
@@ -312,11 +312,47 @@ export function withCalibratedModule(table: string, previous: Calibration | Reco
     const proof = calibratedTable({ ...previous, nts_sha256: source.nts_sha256, modules: [module] }, [module.module]);
     const row = proof.text.split("\n").find(line => line.startsWith(`${module.module}\t`));
     if (table.split("\n").find(line => line.startsWith(`${module.module}\t`)) !== row) {
-      throw new Error(`published table differs from its five-repeat proof: ${module.module}`);
+      throw new Error(`${arm}: published table differs from its five-repeat proof: ${module.module}`);
     }
-    if (proof.policy.ratio > baseline.ratio) throw new Error(`published proof exceeds its policy: ${module.module}`);
+    if (proof.policy.ratio > baseline.ratio) throw new Error(`${arm}: published proof exceeds its policy: ${module.module}`);
     return recordedModule(module, source);
   });
+  return { baseline, old };
+}
+
+/** The landing's records check: each arm's committed table and calibration are one a publication accepts. Returns the pending modules per arm. */
+export function checkCompileTimeRecords(root: string): Record<CompileArm, string[]> {
+  const expected = compileTimeModules(root);
+  const pending = {} as Record<CompileArm, string[]>;
+  for (const arm of ARMS) {
+    const { table, calibration } = COMPILE_ARMS[arm];
+    const { baseline } = publishedBaseline(readFileSync(join(root, table), "utf8"),
+      JSON.parse(readFileSync(join(root, calibration), "utf8")) as Calibration | RecordedCalibration, arm, expected);
+    pending[arm] = expected.filter(module => !baseline.rows.has(module));
+  }
+  return pending;
+}
+
+/**
+ * One module's calibration, published into its arm's record: its row
+ * refreshed when the table has one, or added in its module's place when the
+ * module is pending. Every other row and entry stays byte for byte, with its
+ * own provenance, other pending modules stay pending, and the table's ratio
+ * stays: repeats that would need a wider one are refused. Older rows are
+ * already published, and each one's five-run proof must still reproduce its
+ * exact row (publishedBaseline). A legacy single-compiler record acquires
+ * per-module provenance.
+ */
+export function withCalibratedModule(table: string, previous: Calibration | RecordedCalibration,
+  summary: Calibration, expected: readonly string[], selected: string) {
+  const arm = summary.arm ?? "nogc";
+  if (arm !== "nogc" && arm !== "rc") throw new Error("invalid calibration preparation arm");
+  const { baseline, old } = publishedBaseline(table, previous, arm, expected);
+  if (!expected.includes(selected)) throw new Error(`unknown compile-time module: ${selected}`);
+  const fresh = calibrationRecord(summary, [selected]);
+  if (fresh.policy.ratio > baseline.ratio) {
+    throw new Error(`selected repeats require policy ${fresh.policy.ratio.toFixed(2)}, above existing ${baseline.ratio.toFixed(2)}; not published`);
+  }
   const modules = [...old.filter(module => module.module !== selected), fresh.record.modules[0]!]
     .sort((a, b) => byModule(a.module, b.module));
   const policy = { ...fresh.policy, ratio: baseline.ratio,

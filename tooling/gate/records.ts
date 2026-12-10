@@ -11,6 +11,7 @@ import {durableRecord} from './durable-record.ts';
 import {KNOWN_DUPLICATE_RECORDS,recordNumbers} from './record-numbers.ts';
 import {checkMemoryCensuses,censusCompiler} from '../records/memory-census.ts';
 import {checkRustSelectorRecord} from './rust-selector-write.ts';
+import {checkCompileTimeRecords} from './compile-counter.ts';
 
 const SOURCE=fileURLToPath(new URL('../..',import.meta.url));
 const RECORD_DIRECTORY=relative(SOURCE,fileURLToPath(dataDirectory(new URL('../../docs/records/',import.meta.url))));
@@ -103,6 +104,8 @@ export function checkRecords(root:string,report:(message:string)=>void,env:NodeJ
   for(const fixture of pendingFixtures(root))report(pendingLine(fixture,recordPath(fixture)));
   checkRustSelectorRecord(root,report);
   checkMemoryCensuses(root,report,{compiler:censusCompiler(root,env.NTS_BIN)});
+  // A publication's precondition, held at landing: the recorder must never meet an unpaired record.
+  for(const [arm,pending] of Object.entries(checkCompileTimeRecords(root)))report(`compile-time ${arm} record: rows and calibration entries paired and proved; ${pending.length} module(s) pending, for the full check to calibrate`);
   report(`${numbers.count} records, ${KNOWN_DUPLICATE_RECORDS.length} numbers claimed twice and named; benchmark run records and table validated`);
 }
 

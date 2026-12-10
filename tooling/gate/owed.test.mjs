@@ -2252,9 +2252,11 @@ test("the retired backend has no runnable or selected gate step", () => {
 
 test("every compile-time subject owes the independent RC arm, while docs do not", () => {
   for (const path of ["compiler/core/src/hir/lower.rs", "runtime/node/path/index.ts", "tooling/conformance/integrity.ts",
-    "results/compile-times.tsv", "results/compile-times-rc.tsv", "results/compile-counter-rc-calibration.json", "tests/compile-time/literal-text-scaling/src/main.ts"]) {
+    "results/compile-times.tsv", "results/compile-times-rc.tsv", "results/compile-counter-calibration.json", "results/compile-counter-rc-calibration.json", "tests/compile-time/literal-text-scaling/src/main.ts"]) {
     const steps = stepsFor(path);
     assert.equal(steps.includes("compile-time"), steps.includes("compile-time-rc"), path);
+    // The recorder's precondition on the tables, their calibrations and the module tree is held at landing (#1388).
+    if (/^(results|runtime|tests)\//.test(path)) assert.ok(steps.includes("records"), `${path} should owe the records tree check at landing`);
   }
   owes("results/compile-times-rc.tsv", ["compile-time", "compile-time-rc"], { not: ["examples"] });
   owes("tests/compile-time/scalar-replacement-scaling/tsconfig.json", ["compile-time", "compile-time-rc"], { not: ["examples"] });

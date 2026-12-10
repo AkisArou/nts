@@ -8,7 +8,7 @@ import {fileURLToPath} from "node:url";
 import {copyModuleClosure} from "./module-closure-fixture.ts";
 import {fixtureInput} from "./reader-inputs/main.ts";
 import {test, type TestContext} from "node:test";
-import {COUNTER_SCOPE, COMPILE_WORK_PROFILE, COMPILE_WORK_SETTINGS, compileWorkSettings, compileWorkProblem, counterProblem, readCounterTable, calibratedTable, calibrationRecord, withCalibratedModule, withTableLines, withCalibrationEntries, tableLines, calibrationEntries, compileArm, compileCommand, compileTimeModules, discoverCompileTimeFixtures} from "./compile-counter.ts";
+import {COMPILE_ARMS, checkCompileTimeRecords, type CompileArm, COUNTER_SCOPE, COMPILE_WORK_PROFILE, COMPILE_WORK_SETTINGS, compileWorkSettings, compileWorkProblem, counterProblem, readCounterTable, calibratedTable, calibrationRecord, withCalibratedModule, withTableLines, withCalibrationEntries, tableLines, calibrationEntries, compileArm, compileCommand, compileTimeModules, discoverCompileTimeFixtures} from "./compile-counter.ts";
 import {testScratch} from "./test-scratch.ts";
 import {ownMemoryEnv} from "./test-memory.ts";
 import {spawnTest, waitFor, TEST_HANG_MS} from "./test-wait.ts";
@@ -112,10 +112,10 @@ test("baseline publication refuses missing runs/populations and derives its thre
   assert.throws(() => calibratedTable({ ...summary, complete: false }, ["runtime/example"]), /incomplete/);
 });
 
-function calibration(module: string, base: number, source = "a") {
-  return { arm: "nogc" as const, work_profile: COMPILE_WORK_PROFILE, work_settings: COMPILE_WORK_SETTINGS,
+function calibration(module: string, base: number, source = "a", arm: CompileArm = "nogc") {
+  return { arm, work_profile: COMPILE_WORK_PROFILE, work_settings: COMPILE_WORK_SETTINGS,
     counter_scope: COUNTER_SCOPE, complete: true, nts_sha256: source.repeat(64), commit: source.repeat(40), raw_directory: `/raw/${source}`,
-    modules: [{ module, runs: [1, 2, 3, 4, 5].map(repeat => ({ module, repeat, arm: "nogc" as const,
+    modules: [{ module, runs: [1, 2, 3, 4, 5].map(repeat => ({ module, repeat, arm,
       work_profile: COMPILE_WORK_PROFILE, work_settings: COMPILE_WORK_SETTINGS, counter_scope: COUNTER_SCOPE,
       status: 0, instructions: (base + repeat / 100) * 1e9, cpu_s: 10, listing_functions: 1, listing_definitions: 1,
       counter_file: `/raw/${source}/${module}-${repeat}.perf` })) }] };
@@ -187,6 +187,71 @@ test("a pending module's calibration adds its row in place, every other row and 
   assert.throws(() => withCalibratedModule(original.text, original.record, fresh, ["runtime/a", "runtime/c"], "runtime/b"), /unknown compile-time module/);
   const noisy = structuredClone(fresh); noisy.modules[0]!.runs[4]!.instructions *= 1.04;
   assert.throws(() => withCalibratedModule(original.text, original.record, noisy, expected, "runtime/b"), /above existing 1.10/);
+});
+
+/** A tree with modules a and b recorded in both arms, and c pending in both: no row and no entry. */
+function recordedTree(t: TestContext) {
+  const root = testScratch(t, "counter-records");
+  for (const module of ["runtime/node/a", "runtime/node/b", "tests/compile-time/c"]) {
+    mkdirSync(join(root, module), { recursive: true });
+    writeFileSync(join(root, module, "tsconfig.json"), "{}");
+  }
+  mkdirSync(join(root, "results"), { recursive: true });
+  for (const arm of ["nogc", "rc"] as const) {
+    const a = calibration("runtime/node/a", 100, "a", arm), b = calibration("runtime/node/b", 200, "a", arm);
+    const summary = { ...a, modules: [...a.modules, ...b.modules] };
+    const published = calibrationRecord(summary, ["runtime/node/a", "runtime/node/b"]);
+    writeFileSync(join(root, COMPILE_ARMS[arm].table), published.text);
+    writeFileSync(join(root, COMPILE_ARMS[arm].calibration), `${JSON.stringify(published.record, null, 2)}\n`);
+  }
+  const edit = (path: string, change: (text: string) => string) => writeFileSync(join(root, path), change(readFileSync(join(root, path), "utf8")));
+  const dropRow = (arm: CompileArm, module: string) => edit(COMPILE_ARMS[arm].table, text => text.split("\n").filter(line => !line.startsWith(`${module}\t`)).join("\n"));
+  const dropEntry = (arm: CompileArm, module: string) => edit(COMPILE_ARMS[arm].calibration, text => {
+    const record = JSON.parse(text) as { modules: { module: string }[] };
+    return `${JSON.stringify({ ...record, modules: record.modules.filter(entry => entry.module !== module) }, null, 2)}\n`;
+  });
+  return { root, dropRow, dropEntry };
+}
+
+test("the landing's records check passes a paired record and lists a module with neither row nor entry as pending", t => {
+  const { root } = recordedTree(t);
+  assert.deepEqual(checkCompileTimeRecords(root), { nogc: ["tests/compile-time/c"], rc: ["tests/compile-time/c"] });
+});
+
+test("the landing's records check refuses a row deleted without its calibration entry, naming the module", t => {
+  const { root, dropRow } = recordedTree(t);
+  dropRow("nogc", "runtime/node/b");
+  assert.throws(() => checkCompileTimeRecords(root), /^Error: nogc: baseline provenance population differs from the table; calibration entries without table rows: runtime\/node\/b$/);
+});
+
+test("the landing's records check refuses a calibration entry deleted without its row, naming the module", t => {
+  const { root, dropEntry } = recordedTree(t);
+  dropEntry("nogc", "runtime/node/b");
+  assert.throws(() => checkCompileTimeRecords(root), /^Error: nogc: baseline provenance population differs from the table; table rows without calibration entries: runtime\/node\/b$/);
+});
+
+test("the landing's records check holds each arm on its own, and passes a paired deletion as pending", t => {
+  const { root, dropRow, dropEntry } = recordedTree(t);
+  dropEntry("rc", "runtime/node/a");
+  assert.throws(() => checkCompileTimeRecords(root), /^Error: rc: .*table rows without calibration entries: runtime\/node\/a$/);
+  dropRow("rc", "runtime/node/a");
+  assert.deepEqual(checkCompileTimeRecords(root), { nogc: ["tests/compile-time/c"], rc: ["runtime/node/a", "tests/compile-time/c"] });
+  // The recorder accepts the same record: the pending module publishes into it.
+  const fresh = calibration("runtime/node/a", 150, "b", "rc");
+  const published = withCalibratedModule(readFileSync(join(root, COMPILE_ARMS.rc.table), "utf8"),
+    JSON.parse(readFileSync(join(root, COMPILE_ARMS.rc.calibration), "utf8")), fresh,
+    ["runtime/node/a", "runtime/node/b", "tests/compile-time/c"], "runtime/node/a");
+  assert.deepEqual(published.record.modules.map(module => module.module), ["runtime/node/a", "runtime/node/b"]);
+});
+
+test("the landing's records check refuses a row for a module the tree no longer has, and a row its proof does not reproduce", t => {
+  const { root } = recordedTree(t);
+  rmSync(join(root, "runtime/node/b"), { recursive: true });
+  assert.throws(() => checkCompileTimeRecords(root), /^Error: nogc: the table has rows for modules the tree does not have: runtime\/node\/b$/);
+  const second = recordedTree(t).root;
+  const table = join(second, COMPILE_ARMS.rc.table);
+  writeFileSync(table, readFileSync(table, "utf8").replace("runtime/node/a\t100.030", "runtime/node/a\t99.000"));
+  assert.throws(() => checkCompileTimeRecords(second), /^Error: rc: published table differs from its five-repeat proof: runtime\/node\/a$/);
 });
 
 test("the recorder rejects a module the tree does not have before creating a run", t => {
