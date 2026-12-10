@@ -109,6 +109,7 @@ fn real_uv_archive_is_static_reused_and_invalidated_by_flags_or_input_changes() 
             .expect("mtime"),
         modified
     );
+    held_writer_locks_do_not_delay_a_warm_hit(&request);
     let mut changed = request.clone();
     changed.flags.push("-DNTS_CACHE_CONTROL=1".into());
     let third = node_deps::ensure(&changed).expect("flag cache miss");
@@ -151,6 +152,42 @@ fn real_uv_archive_is_static_reused_and_invalidated_by_flags_or_input_changes() 
             .to_string()
             .contains("input changed")
     );
+}
+
+/// A published entry is read without its writer lock: a census once waited
+/// five silent minutes behind other processes' locked re-hashes (#1509). Every
+/// writer lock in the cache is held here while a warm request must still
+/// return, and a regression fails by name within the bound instead of hanging.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn held_writer_locks_do_not_delay_a_warm_hit(request: &Request) {
+    let mut held = Vec::new();
+    let mut pending = vec![request.cache.clone()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).expect("cache listing") {
+            let path = entry.expect("cache entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.file_name().is_some_and(|name| name == "entry.lock") {
+                let lock = std::fs::File::open(&path).expect("writer lock");
+                lock.lock().expect("hold the writer lock");
+                held.push(lock);
+            }
+        }
+    }
+    assert!(
+        held.len() >= 2,
+        "the source and archive writer locks: {held:?}"
+    );
+    let (done, finished) = std::sync::mpsc::channel();
+    let warm = request.clone();
+    std::thread::spawn(move || done.send(node_deps::ensure(&warm).map(|a| a.archives)));
+    let bound = std::time::Duration::from_secs(120);
+    let archives = finished
+        .recv_timeout(bound)
+        .unwrap_or_else(|_| panic!("a warm hit waited {bound:?} on a held writer lock"))
+        .expect("warm hit beside held writer locks");
+    assert_eq!(archives.len(), 1);
+    drop(held);
 }
 
 #[test]

@@ -2,7 +2,6 @@ use super::{PAYLOAD, SOURCE_BUNDLE, bundle, hash};
 use anyhow::{Context, Result, bail};
 use std::{
     collections::BTreeMap,
-    fs::File,
     io::{Cursor, Read},
     path::{Path, PathBuf},
 };
@@ -11,23 +10,23 @@ pub(super) fn ensure(cache: &Path) -> Result<PathBuf> {
     let identity = serde_json::to_vec(&(SOURCE_BUNDLE, &bundle().versions))?;
     let directory = cache.join("sources").join(hash(&identity));
     std::fs::create_dir_all(&directory)?;
-    let lock = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(directory.join("entry.lock"))?;
-    lock.lock()?;
     let stamp = directory.join("complete");
+    // The stamp is published after every file, and nothing changes the files
+    // after it, so a stamped bundle is checked without the writer lock.
     if !stamp.is_file() {
-        let bytes = miniz_oxide::inflate::decompress_to_vec_zlib(PAYLOAD)
-            .map_err(|e| anyhow::anyhow!("embedded Node payload: {e:?}"))?;
-        unpack(&bytes, &directory)?;
-        std::fs::write(
-            directory.join("nts_node_deps_versions.h"),
-            version_header()?,
-        )?;
-        std::fs::write(&stamp, SOURCE_BUNDLE)?;
+        let _writer = super::writer_lock(&directory)?;
+        if !stamp.is_file() {
+            let bytes = miniz_oxide::inflate::decompress_to_vec_zlib(PAYLOAD)
+                .map_err(|e| anyhow::anyhow!("embedded Node payload: {e:?}"))?;
+            unpack(&bytes, &directory)?;
+            std::fs::write(
+                directory.join("nts_node_deps_versions.h"),
+                version_header()?,
+            )?;
+            // Written in place: readers test only that it exists, and a staged
+            // rename would briefly leave a staging folder in the inventory.
+            std::fs::write(&stamp, SOURCE_BUNDLE)?;
+        }
     }
     inventory(&directory)?;
     if std::fs::read(directory.join("nts_node_deps_versions.h"))? != version_header()?.as_bytes() {
@@ -128,14 +127,9 @@ pub(super) fn notices(source: &Path, names: &[String]) -> Result<BTreeMap<String
         .context("dependency cache root")?
         .join("notices")
         .join(hash(&serde_json::to_vec(&bundle().notices)?));
+    // Each notice is replaced whole by one rename, so readers and writers of
+    // the same text need no lock.
     std::fs::create_dir_all(&directory)?;
-    let lock = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(directory.join("entry.lock"))?;
-    lock.lock()?;
     let mut result = BTreeMap::new();
     for component in names {
         let text = bundle()

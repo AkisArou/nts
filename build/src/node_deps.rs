@@ -92,6 +92,21 @@ pub(super) fn hash(bytes: &[u8]) -> String {
     result
 }
 
+/// A cache entry's writer lock, which only a writer takes. A published entry
+/// is never changed in place, so its readers check it without the lock and
+/// never wait on each other. A census once spent five silent minutes queued
+/// behind other readers' full re-hashes of the same entry (#1509).
+fn writer_lock(directory: &std::path::Path) -> Result<std::fs::File> {
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("entry.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     pub target: String,
