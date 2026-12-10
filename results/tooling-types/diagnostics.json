@@ -839,6 +839,8 @@
         "tooling/gate/cpu-load.ts",
         "tooling/gate/cputime.mjs",
         "tooling/gate/cputime.test.mjs",
+        "tooling/gate/crate-rules.test.ts",
+        "tooling/gate/crate-rules.ts",
         "tooling/gate/dex-bound.test.ts",
         "tooling/gate/dex-shadow.test.ts",
         "tooling/gate/directory-candidates.test.ts",
@@ -1511,7 +1513,7 @@
         "tooling/gate/oracle-records.test.ts": 2,
         "tooling/gate/owed-range.test.ts": 12,
         "tooling/gate/owed-range.ts": 18,
-        "tooling/gate/owed.mjs": 163,
+        "tooling/gate/owed.mjs": 162,
         "tooling/gate/owed.test.mjs": 82,
         "tooling/gate/precise-changes.test.ts": 1,
         "tooling/gate/run.mjs": 107,
@@ -1540,7 +1542,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:ddaf57fa2972a4763ac0e384558f7fde0ddbc904309863ad1f4ab6a918d404c3"
+      "source": "sha256:d2bc302cc358bd4328b9bd8d89b1f3975150ec6801ac4024a6d506b4d6ab8a73"
     }
   }
 }
