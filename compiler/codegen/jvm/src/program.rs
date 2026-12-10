@@ -1593,6 +1593,172 @@ mod member_contract_tests {
         );
     }
 
+    /// Reads the numeric array from `WRAP`'s carrier (an element, or the
+    /// `items` field of one) and binds `SNAPSHOT` as a `String[]`.
+    const CARRIER_ALIAS_DRIVER: &str = r#"
+            package nts.gen;
+            import nts.rt.NtsArrayD;
+            import nts.rt.NtsArrayL;
+            public class Driver {
+                static NtsArrayD numbers(Object carrier) throws Exception {
+                    Object element = carrier instanceof NtsArrayL a ? NtsArrayL.get(a, 0)
+                        : ((Object[]) carrier)[0];
+                    if (element instanceof NtsArrayD array) return array;
+                    for (var field : element.getClass().getDeclaredFields()) {
+                        if (field.getName().contains("items")) {
+                            field.setAccessible(true);
+                            return (NtsArrayD) field.get(element);
+                        }
+                    }
+                    throw new AssertionError("no numeric payload");
+                }
+                public static void main(String[] args) throws Exception {
+                    Program.class.getMethod("@@MODULE_INIT@@").invoke(null);
+                    NtsArrayD input = NtsArrayD.of(1);
+                    NtsArrayD.set(input, 0, 1);
+                    String[] words = SNAPSHOT;
+                    NtsArrayD numbers = numbers(WRAP);
+                    if (!words[0].equals("kept") || words.length != 1
+                        || Program.grow(numbers) != 2 || NtsArrayD.length(numbers) != 2
+                        || numbers(WRAP) != numbers || SNAPSHOT != words) {
+                        throw new AssertionError();
+                    }
+                    System.out.println("2 2 kept");
+                }
+            }
+            "#;
+
+    const CARRIER_ALIAS_MODULES: &[(&str, &str)] = &[
+        ("numbers.ts", "export let live: number[] = [1];"),
+        ("words.ts", r#"export let live: string[] = ["kept"];"#),
+    ];
+
+    const CARRIER_ALIAS_GLOBALS: &str = r#"
+        export let numbers: number[] = [1];
+        export let words: string[] = ["kept"];
+    "#;
+
+    const CARRIER_ALIAS_TAIL: &str = r"
+        export function snapshot(): string[] { return words; }
+        export function grow(xs: number[]): number { return xs.push(2); }
+    ";
+
+    /// The driver's calls for `WRAP` and `SNAPSHOT` over the globals.
+    const CARRIER_ALIAS_CALLS: (&str, &str) = ("Program.wrap()", "Program.snapshot()");
+
+    fn verify_carrier_alias(
+        name: &str,
+        source: &str,
+        modules: &[(&str, &str)],
+        (wrap, snapshot): (&str, &str),
+    ) {
+        let driver = CARRIER_ALIAS_DRIVER
+            .replace("@@MODULE_INIT@@", crate::generated_members::MODULE_INIT)
+            .replace("WRAP", wrap)
+            .replace("SNAPSHOT", snapshot);
+        verify_array_host_modules(name, source, modules, &driver);
+    }
+
+    /// A host-writable `string[]` input (an exported global, imported or
+    /// not) may hold any published array of its JVM family, here the
+    /// `number[][]` carrier. Publishing that input as `string[]` must still
+    /// read the carrier's cells by the carrier's own type, so the numeric
+    /// array in them keeps its route to `grow` while the strings stay
+    /// `String[]`. `javac` refuses the driver when `snapshot` returns
+    /// `NtsArrayL`.
+    #[test]
+    fn a_carrier_aliased_by_reexported_imports_keeps_its_own_cell_types() {
+        // The card's case: both imports re-exported, a nested carrier.
+        verify_carrier_alias(
+            "jvm-reexported-carrier-alias",
+            &format!(
+                r#"
+                import {{ live as numbers }} from "./numbers";
+                import {{ live as words }} from "./words";
+                export {{ numbers, words }};
+                export function wrap(): number[][] {{ return [numbers]; }}
+                {CARRIER_ALIAS_TAIL}"#
+            ),
+            CARRIER_ALIAS_MODULES,
+            CARRIER_ALIAS_CALLS,
+        );
+        // Control: a single import that is not re-exported, beside the
+        // exported numeric global, is String[] on the parent too.
+        verify_carrier_alias(
+            "jvm-single-import-carrier-control",
+            &format!(
+                r#"
+                import {{ live as words }} from "./words";
+                export let numbers: number[] = [1];
+                export function wrap(): number[][] {{ return [numbers]; }}
+                {CARRIER_ALIAS_TAIL}"#
+            ),
+            CARRIER_ALIAS_MODULES,
+            CARRIER_ALIAS_CALLS,
+        );
+    }
+
+    /// The same alias through every other route to a carrier's cells.
+    #[test]
+    fn a_carrier_aliased_by_another_typed_input_keeps_its_own_cell_types() {
+        let cases = [
+            // Both exported globals in one module.
+            (
+                "jvm-exported-carrier-alias",
+                "export function wrap(): number[][] { return [numbers]; }",
+            ),
+            // An object carrier: the field is read from Box, not from string.
+            (
+                "jvm-object-carrier-alias",
+                r"
+                class Box { constructor(public items: number[]) {} }
+                export function wrap(): Box[] { return [new Box(numbers)]; }
+                ",
+            ),
+            // The carrier reaches the host through a dispatch summary: the
+            // sixth call of one slot is past the bound of four contexts, and
+            // only its result is returned.
+            (
+                "jvm-dispatch-summary-carrier-alias",
+                r"
+                abstract class Maker { abstract make(): number[][]; }
+                class Left extends Maker { make(): number[][] { return [numbers]; } }
+                class Right extends Maker { make(): number[][] { return [numbers]; } }
+                function pick(left: boolean): Maker { return left ? new Left() : new Right(); }
+                export function wrap(): number[][] {
+                    const maker = pick(words.length > 0);
+                    const early = maker.make().length + maker.make().length
+                        + maker.make().length + maker.make().length + maker.make().length;
+                    const late = maker.make();
+                    return early > 4 ? late : [];
+                }
+                ",
+            ),
+        ];
+        for (name, wrap) in cases {
+            verify_carrier_alias(
+                name,
+                &format!("{CARRIER_ALIAS_GLOBALS}\n{wrap}\n{CARRIER_ALIAS_TAIL}"),
+                &[],
+                CARRIER_ALIAS_CALLS,
+            );
+        }
+        // The parameter route: echo's string[] input may hold wrap's
+        // carrier, whose element is the host's own numeric array.
+        verify_carrier_alias(
+            "jvm-parameter-carrier-alias",
+            r#"
+            let kept: string[] = ["kept"];
+            export function wrap(numbers: number[]): number[][] { return [numbers]; }
+            export function make(): string[] { return kept; }
+            export function echo(words: string[]): string[] { return words; }
+            export function grow(xs: number[]): number { return xs.push(2); }
+            "#,
+            &[],
+            ("Program.wrap(input)", "Program.echo(Program.make())"),
+        );
+    }
+
     #[test]
     fn a_host_can_resize_arrays_extracted_from_published_carriers() {
         let cases = [

@@ -284,6 +284,168 @@ mod tests {
         assert_eq!(fifo.globals, lifo.globals);
     }
 
+    /// `wrap(xs)` stores `xs` into `kinds` objects of distinct layouts, each
+    /// in a field of its own (`items0`, `items1`, ...), and those objects into
+    /// one opaque `unknown[]` carrier, whose element cell then widens them
+    /// into one class with `kinds` own types and `kinds` field slots.
+    /// `grow(ys)` resizes a host array.
+    fn many_owned_carrier(kinds: u32) -> Program {
+        let numbers = HirType::Managed(ManagedType::Array(Box::new(HirType::NUMBER)));
+        let opaque = HirType::Managed(ManagedType::Array(Box::new(HirType::Erased)));
+        let object = |id| HirType::Managed(ManagedType::Object(crate::hir::TypeId(id)));
+        let param = |name: &str, ty: HirType| crate::hir::Param {
+            name: name.to_owned(),
+            ty,
+            origin: origin(),
+            shape: crate::hir::ParamShape::Ordinary,
+            known: facts::Facts::TOP,
+            written: None,
+        };
+        // 0: xs, 1: length, 2: the carrier, then per kind an object, its
+        // store of xs, and its store into the carrier.
+        let mut kinds_ops = vec![
+            OpKind::Param(0),
+            OpKind::ConstFloat(1.0),
+            OpKind::ArrayNew {
+                length: ValueId(1),
+                fill: crate::hir::ArrayFill::Holes,
+            },
+        ];
+        for kind in 0..kinds {
+            let object = ValueId(3 + 3 * kind);
+            kinds_ops.extend([
+                OpKind::ObjectNew { frame: false },
+                OpKind::FieldSet {
+                    object,
+                    field: 0,
+                    value: ValueId(0),
+                },
+                OpKind::ArraySet {
+                    array: ValueId(2),
+                    index: ValueId(1),
+                    value: object,
+                    checked: false,
+                },
+            ]);
+        }
+        let mut wrap = function("wrap".to_owned(), kinds_ops);
+        wrap.params.push(param("xs", numbers.clone()));
+        wrap.values[0].ty = numbers.clone();
+        wrap.values[1].ty = HirType::NUMBER;
+        wrap.values[2].ty = opaque.clone();
+        for kind in 0..kinds {
+            wrap.values[3 + 3 * kind as usize].ty = object(100 + kind);
+        }
+        wrap.return_type = opaque;
+        wrap.blocks[0].terminator = Terminator::Return(Some(ValueId(2)));
+        wrap.exported = true;
+        let mut grow = function(
+            "grow".to_owned(),
+            vec![
+                OpKind::Param(0),
+                OpKind::ConstFloat(2.0),
+                OpKind::Call {
+                    callee: Callee::External("nts_array_push".to_owned()),
+                    args: vec![ValueId(0), ValueId(1)],
+                    frame: None,
+                },
+            ],
+        );
+        grow.params.push(param("ys", numbers.clone()));
+        grow.values[0].ty = numbers.clone();
+        grow.values[1].ty = HirType::NUMBER;
+        grow.exported = true;
+        Program {
+            layouts: (0..kinds)
+                .map(|kind| Layout {
+                    types: vec![crate::hir::TypeId(100 + kind)],
+                    name: format!("Kind{kind}"),
+                    fields: vec![crate::hir::Field {
+                        name: format!("items{kind}").into(),
+                        ty: numbers.clone(),
+                        written: None,
+                        declared_by: None,
+                        readonly: false,
+                    }],
+                    methods: Vec::new(),
+                    interfaces: Vec::new(),
+                    base: None,
+                })
+                .collect(),
+            funcs: vec![wrap, grow],
+            ..Program::default()
+        }
+    }
+
+    /// The JVM's storage families, by element representation.
+    fn family(element: &HirType) -> Option<&'static str> {
+        match element {
+            HirType::Float { bits: 64 } | HirType::Int { .. } => Some("D"),
+            HirType::Bool => Some("Z"),
+            HirType::Erased | HirType::BigInt | HirType::Managed(_) => Some("L"),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_class_with_many_own_types_publishes_its_cells_in_linear_work() {
+        let solve = |kinds| {
+            let program = many_owned_carrier(kinds);
+            let mut build = solved(&program, Limits::default(), Purpose::ArrayLayout);
+            build.array_element_family = Some(family);
+            let wrap = build
+                .contexts
+                .iter()
+                .position(|body| body.function == 0)
+                .expect("wrap's context");
+            let carrier = build.contexts[wrap].values[&ValueId(2)];
+            let carrier = build.graph.values[carrier]
+                .objects
+                .iter()
+                .copied()
+                .find(|&object| object != OUTSIDE)
+                .expect("the carrier allocation");
+            let element = build.graph.slots[&(build.graph.representative(carrier), Slot::Elements)];
+            let class = *build.graph.values[element]
+                .objects
+                .first()
+                .expect("an element object");
+            // Each kind's recent and older instances join the one class.
+            assert_eq!(
+                build.graph.class_members(class).len(),
+                2 * kinds as usize,
+                "the kinds must widen into one class"
+            );
+            // ... and the class holds every kind's own field, so a pass over
+            // all its slots per own type would be quadratic in the kinds.
+            let representative = build.graph.representative(class);
+            let fields = build
+                .graph
+                .slots
+                .keys()
+                .filter(|(owner, slot)| *owner == representative && matches!(slot, Slot::Field(_)))
+                .count();
+            assert_eq!(fields, kinds as usize, "each kind keeps its own field slot");
+            let answer = resized_objects(&build, Some(usize::MAX), VecDeque::pop_front)
+                .outside
+                .expect("an outside resize starts a query")
+                .unwrap_or_else(|reason| panic!("{kinds} kinds fell back with {reason:?}"));
+            let xs = build.contexts[wrap].values[&ValueId(0)];
+            assert!(
+                answer.resized_arrays.contains(&OutsideArray::Input(xs)),
+                "the items cells keep xs's numeric route to grow"
+            );
+            answer.work
+        };
+        let works: Vec<_> = [16, 32, 64].into_iter().map(solve).collect();
+        eprintln!("outside work for 16, 32 and 64 kinds: {works:?}");
+        let (small, middle, large) = (works[0], works[1], works[2]);
+        assert!(
+            large - middle <= 2 * (middle - small) + 64,
+            "own-type cells must stay linear in the kinds: {works:?}"
+        );
+    }
+
     fn context(effects: Effects) -> Context {
         Context {
             function: 0,
@@ -3885,6 +4047,10 @@ enum OutsideArray {
 
 type OutsideFact = (OutsidePlace, OutsideObject);
 
+/// The payload publications of one carrier's own cells, by slot. `None` is an
+/// opaque payload. A slot absent here has no declared payload and is opaque.
+type OwnCells = BTreeMap<Slot, BTreeSet<Option<usize>>>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutsideFallback {
     WorkBudget,
@@ -3917,6 +4083,9 @@ struct OutsideAliases<'a, 'p> {
     type_ids: rustc_hash::FxHashMap<&'p HirType, usize>,
     carriers: BTreeMap<OutsideObject, BTreeSet<Option<usize>>>,
     array_objects: BTreeSet<Object>,
+    own_types: BTreeMap<Object, Option<BTreeSet<usize>>>,
+    own_cells: BTreeMap<OutsideObject, Option<OwnCells>>,
+    own_published: BTreeSet<OutsideObject>,
     edges: BTreeMap<OutsidePlace, BTreeSet<OutsidePlace>>,
     facts: BTreeMap<OutsidePlace, BTreeSet<OutsideObject>>,
     forwarded: BTreeMap<OutsidePlace, BTreeSet<OutsideObject>>,
@@ -3947,6 +4116,9 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             type_ids: rustc_hash::FxHashMap::default(),
             carriers: BTreeMap::new(),
             array_objects: BTreeSet::new(),
+            own_types: BTreeMap::new(),
+            own_cells: BTreeMap::new(),
+            own_published: BTreeSet::new(),
             edges: BTreeMap::new(),
             facts: BTreeMap::new(),
             forwarded: BTreeMap::new(),
@@ -4142,20 +4314,42 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         for allocation in &build.allocations {
             self.charge(1)?;
             let object = graph.representative(allocation.object);
-            if allocation.backing {
-                continue;
-            }
             let func = &build.program.funcs[build.contexts[allocation.context].function];
-            let ty = &func.value(ValueId(allocation.id.value)).ty;
-            self.index_type(object, ty);
+            let ty = (!allocation.backing).then(|| &func.value(ValueId(allocation.id.value)).ty);
+            // An older instance is the same site's earlier activation.
+            for instance in std::iter::once(allocation.object).chain(allocation.older) {
+                self.own_type(instance, ty);
+            }
+            if let Some(ty) = ty {
+                self.index_type(object, ty);
+            }
         }
         for &(object, ty) in build.outside_inputs.values() {
             self.charge(1)?;
+            self.own_type(object, ty);
             if let Some(ty) = ty {
                 self.index_type(graph.representative(object), ty);
             }
         }
         Ok(())
+    }
+
+    /// Record one member object's own type: the type its allocation or
+    /// outside input declares, which fixes the payload of its cells whatever
+    /// type a publication later reaches it through. A member without one
+    /// leaves its whole class opaque.
+    fn own_type(&mut self, member: Object, ty: Option<&'p HirType>) {
+        let own = ty.and_then(|ty| self.publication_id(ty));
+        let entry = self
+            .own_types
+            .entry(member)
+            .or_insert_with(|| Some(BTreeSet::new()));
+        match (entry, own) {
+            (Some(types), Some(own)) => {
+                types.insert(own);
+            }
+            (entry, _) => *entry = None,
+        }
     }
 
     fn index_type(&mut self, object: Object, ty: &HirType) {
@@ -4198,6 +4392,8 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
     // Instance fields and declared closure capture slots use the owner's field
     // type. An unresolved capture seeds Unknown. Host results expose existing
     // origins and check their family against the result or carrier cell type.
+    // A carrier cell's type comes from the carrier's own types, not from the
+    // publication that reached it.
     fn seed(&mut self, node: Node, ty: Option<&HirType>) -> Result<(), OutsideFallback> {
         let place = OutsidePlace::Value(node);
         match ty.map(Self::payload_type) {
@@ -4243,20 +4439,27 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
     }
 
     fn publication(&mut self, ty: Option<&'p HirType>) -> OutsidePlace {
-        let ty = ty
-            .map(Self::payload_type)
-            .filter(|ty| **ty != HirType::Erased);
-        OutsidePlace::Publication(ty.map(|ty| {
+        OutsidePlace::Publication(ty.and_then(|ty| self.publication_id(ty)))
+    }
+
+    /// The interned payload type, or `None` for an opaque one.
+    fn publication_id(&mut self, ty: &'p HirType) -> Option<usize> {
+        let ty = Self::payload_type(ty);
+        (*ty != HirType::Erased).then(|| {
             *self.type_ids.entry(ty).or_insert_with(|| {
                 let id = self.publication_types.len();
                 self.publication_types.push(ty);
                 id
             })
-        }))
+        })
     }
 
     /// An outside result exposes its payload and the cells of any carrier it
-    /// holds. A carrier/type pair is visited once, even through a cycle.
+    /// holds. A carrier's cells hold what its own types declare, whichever
+    /// publication type reached it: a family-seeded input may alias a
+    /// carrier of another type. A carrier with its own types publishes its
+    /// cells once. One without them is visited once per publication type,
+    /// even through a cycle.
     fn publish(&mut self, ty: Option<usize>, object: OutsideObject) -> Result<(), OutsideFallback> {
         let shape = ty.map(|id| self.publication_types[id]);
         match object {
@@ -4276,28 +4479,140 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             OutsideObject::Unknown if shape.is_none_or(Self::can_carry_arrays) => {
                 return self.publish_unknown();
             }
-            OutsideObject::Published(object) => {
-                if shape.is_none() && self.array_objects.contains(&object) {
+            OutsideObject::Published(published) => {
+                if shape.is_none() && self.array_objects.contains(&published) {
                     self.publish_unknown()?;
-                }
-                let graph = &self.build.graph;
-                for ((_, slot), &node) in graph.slots.range(
-                    (object, Slot::Field(String::new()))..(object + 1, Slot::Field(String::new())),
-                ) {
-                    self.publish_cell(OutsidePlace::Value(node), shape, slot)?;
                 }
             }
             OutsideObject::Receiver(_) | OutsideObject::Unknown => {}
         }
         self.carriers.entry(object).or_default().insert(ty);
-        let cells = self
-            .slots
-            .range((object, Slot::Field(String::new()))..)
-            .take_while(|((owner, _), _)| *owner == object)
-            .map(|((_, slot), &cell)| (slot.clone(), cell))
-            .collect::<Vec<_>>();
+        let own = self.own_cells(object)?;
+        if own && !self.own_published.insert(object) {
+            return Ok(());
+        }
+        let mut cells = Vec::new();
+        if let OutsideObject::Published(published) = object {
+            let graph = &self.build.graph;
+            cells.extend(
+                graph
+                    .slots
+                    .range(
+                        (published, Slot::Field(String::new()))
+                            ..(published + 1, Slot::Field(String::new())),
+                    )
+                    .map(|((_, slot), &node)| (slot.clone(), OutsidePlace::Value(node))),
+            );
+        }
+        cells.extend(
+            self.slots
+                .range((object, Slot::Field(String::new()))..)
+                .take_while(|((owner, _), _)| *owner == object)
+                .map(|((_, slot), &cell)| (slot.clone(), OutsidePlace::Slot(cell))),
+        );
         for (slot, cell) in cells {
-            self.publish_cell(OutsidePlace::Slot(cell), shape, &slot)?;
+            if own {
+                self.publish_own_cell(cell, object, &slot)?;
+            } else {
+                self.publish_cell(cell, shape, &slot)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `object` has own types, deriving its cells' payloads once.
+    /// The derivation is charged per declared cell of each own type, so a
+    /// class with many own types stays linear in their declarations.
+    fn own_cells(&mut self, object: OutsideObject) -> Result<bool, OutsideFallback> {
+        let build = self.build;
+        let key = self.own_key(object);
+        if let Some(cells) = self.own_cells.get(&key) {
+            return Ok(cells.is_some());
+        }
+        let mut cells = OwnCells::new();
+        let derived = match key {
+            OutsideObject::Published(class) => 'class: {
+                let mut types = BTreeSet::<usize>::new();
+                let members = build.graph.class_members(class);
+                self.charge(members.len())?;
+                for member in members {
+                    let Some(Some(own)) = self.own_types.get(member) else {
+                        break 'class None;
+                    };
+                    types.extend(own.iter().copied());
+                }
+                for id in types {
+                    self.charge(1)?;
+                    let own: &'p HirType = self.publication_types[id];
+                    match own {
+                        HirType::Managed(ManagedType::Array(element)) => {
+                            let payload = self.publication_id(element);
+                            cells.entry(Slot::Elements).or_default().insert(payload);
+                        }
+                        HirType::Managed(ManagedType::Object(ty)) => {
+                            if let Some(&layout) = build.layouts.get(ty) {
+                                self.own_layout_cells(&mut cells, layout)?;
+                            }
+                        }
+                        // Other carriers declare no cell payloads, so their
+                        // cells stay opaque.
+                        _ => {}
+                    }
+                }
+                Some(cells)
+            }
+            // An outside receiver is an object of exactly this layout.
+            OutsideObject::Receiver(layout) => {
+                self.own_layout_cells(&mut cells, layout)?;
+                Some(cells)
+            }
+            OutsideObject::Array(_) | OutsideObject::Unknown => None,
+        };
+        let own = derived.is_some();
+        self.own_cells.insert(key, derived);
+        Ok(own)
+    }
+
+    /// A weak class is one carrier: its members share every cell.
+    fn own_key(&self, object: OutsideObject) -> OutsideObject {
+        match object {
+            OutsideObject::Published(published) => {
+                OutsideObject::Published(self.build.graph.representative(published))
+            }
+            object => object,
+        }
+    }
+
+    fn own_layout_cells(
+        &mut self,
+        cells: &mut OwnCells,
+        layout: usize,
+    ) -> Result<(), OutsideFallback> {
+        let build = self.build;
+        let fields = &build.program.layouts[layout].fields;
+        self.charge(1 + fields.len())?;
+        for (field, slot) in fields.iter().zip(&build.field_slots[layout]) {
+            let payload = self.publication_id(&field.ty);
+            cells.entry(slot.clone()).or_default().insert(payload);
+        }
+        Ok(())
+    }
+
+    fn publish_own_cell(
+        &mut self,
+        cell: OutsidePlace,
+        object: OutsideObject,
+        slot: &Slot,
+    ) -> Result<(), OutsideFallback> {
+        let payloads = self
+            .own_cells
+            .get(&self.own_key(object))
+            .and_then(Option::as_ref)
+            .and_then(|cells| cells.get(slot))
+            .cloned()
+            .unwrap_or_else(|| BTreeSet::from([None]));
+        for payload in payloads {
+            self.connect(cell, OutsidePlace::Publication(payload))?;
         }
         Ok(())
     }
@@ -4496,8 +4811,12 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             self.connect(value, place)?;
             self.connect(place, value)?;
         }
-        for ty in self.carriers.get(&receiver).cloned().unwrap_or_default() {
-            self.publish_cell(place, ty.map(|id| self.publication_types[id]), &key.1)?;
+        if self.own_published.contains(&receiver) {
+            self.publish_own_cell(place, receiver, &key.1)?;
+        } else {
+            for ty in self.carriers.get(&receiver).cloned().unwrap_or_default() {
+                self.publish_cell(place, ty.map(|id| self.publication_types[id]), &key.1)?;
+            }
         }
         Ok(place)
     }
