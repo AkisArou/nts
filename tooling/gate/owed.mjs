@@ -191,7 +191,7 @@ export const SELECTOR_POLICY_DATA = [...FULL_SELECTOR_POLICY_DATA,
   "tooling/gate/rust-runtime-inputs.json", "results/gate-inputs/rust-runtime.json"];
 
 export const TREE_CHECKS = ["rustfmt", "format", "reformat", "records", "old-paths", "primitives", "config", "licenses", "audit", "test-host", "tooling-types", "benchmark-identities"];
-const LANDING_TREE_CHECKS = [...TREE_CHECKS, "rust-runtime-structure"];
+const LANDING_TREE_CHECKS = [...TREE_CHECKS, "rust-runtime-structure", "crate-rules"];
 const benchmarkRecord = path => /^results\/benchmarks\/(?:runs\/[^/]+\.json|full\.md)$/.test(path);
 
 /**
@@ -289,6 +289,7 @@ export const LANDING = {
   config: { form: "tree" },
   licenses: { form: "tree" },
   audit: { form: "tree" },
+  "crate-rules": { form: "tree" },
   "unicode-freshness": { form: "as-is" },
   "jvm-members": { form: "as-is" },
   build: { form: "as-is" },
@@ -458,6 +459,7 @@ export const ASKS = {
   config: ["valid", "are the nts.config.ts files coherent"],
   "react-sources": ["valid", "do the vendored React sources match their manifest"],
   "licenses": ["valid", "do full compiler dependency notices match the locked closure"],
+  "crate-rules": ["hygiene", "does every crate in the Cargo graph have a rule here, so that no crate under it owes the full gate"],
   "frontend-tsrs": ["valid", "do native sources, adapter tests and every program's reachable capture graph pass"],
   primitives: ["valid", "does every name docs/primitives.md cites exist"],
   records: ["hygiene", "is every record number used once"],
@@ -593,6 +595,17 @@ export const RULES = [
     arms: [
       { kind: "answers", asks: "does the changed ICU witness still validate", run: "NTS_BIN=<pinned compiler> node runtime/ecmascript/tools/icu.ts --string-case; run other affected witness modes explicitly" },
     ],
+  },
+  {
+    // A crate the graph reaches with no rule of its own makes every crate
+    // that links it owe the full gate (crateRules). The selector's own tests
+    // and gate-inputs, which would see it, run after landing; this tree check
+    // refuses it at landing. 3aa670f26c added tooling/bench-workload with no
+    // rule and turned the full check's core red.
+    name: "the Cargo crate graph against the crate rules",
+    when: (/** @type {string} */ p) => p === "Cargo.lock" || /(^|\/)Cargo\.toml$/.test(p) || p === "tooling/gate/owed.mjs",
+    steps: ["crate-rules"],
+    arms: [],
   },
   {
     name: "compiler dependency notices",
@@ -1538,12 +1551,15 @@ export function allSteps() {
 // table, which the gate's scheduler reads too.
 export { STEP_SUCCESSORS };
 
-/** Production/build dependency reach; workspace tests cover dev dependencies. */
-function cargoCrates(execute) {
+/** Production/build dependency reach; workspace tests cover dev dependencies.
+ * Every crate of `root`'s Cargo graph (workspace members and the path
+ * dependencies Cargo compiles), by directory.
+ * @param {string} root @param {Parameters<typeof cargoMetadata>[1]} [execute] */
+export function cargoCrates(root, execute) {
   try {
-    const meta = cargoMetadata(selectorTree(),execute);
-    const runtimeTargets=cargoRustRuntimeTargets(meta,selectorTree());
-    const graph=cargoRuntimeLinkageFromMetadata(meta,selectorTree());
+    const meta = cargoMetadata(root,execute);
+    const runtimeTargets=cargoRustRuntimeTargets(meta,root);
+    const graph=cargoRuntimeLinkageFromMetadata(meta,root);
     const out = new Map();
     for (const p of graph.packages) {
       const dir = p.directory;
@@ -1562,8 +1578,20 @@ function cargoCrates(execute) {
   }
 }
 
+/**
+ * The rules that give the crate at `dir` its own reach: the rules matching its
+ * root source that owe a step or the full gate. The crate graph adds these to
+ * every crate that links it, and a crate with none makes each of those owe the
+ * full gate (`owed`), so every crate needs one (crate-rules.ts checks it).
+ * @param {string} dir
+ * @param {typeof rulesFor} rules the selector's rule lookup, or a fixture's
+ */
+export function crateRules(dir, rules) {
+  return rules(`${dir}/src/lib.rs`, false).filter(r => r.steps.length || r.full);
+}
+
 export function crates() {
-  return once("crates", () => cargoCrates());
+  return once("crates", () => cargoCrates(selectorTree()));
 }
 
 /** Portable runtime identities share the crate graph's single metadata read. */
@@ -2568,7 +2596,7 @@ export function owed(changes,options,observations=selectorObservations(options))
         if (crate.doctests) row.doctests = [...new Set([...(row.doctests ?? []), crate.name])];
         gave += compiled.length;
         if (!production?.has(dir)) continue;
-        const rules = observations.rules(`${dir}/src/lib.rs`, false).filter(r => r.steps.length || r.full);
+        const rules = crateRules(dir, observations.rules);
         if (!rules.length) {
           full.push(`${path} (${crate.name} has no rule in owed.mjs)`);
           continue;
@@ -2876,7 +2904,7 @@ export function selfTest(options) {
   const successorProblem = stepSuccessorProblem(STEP_SUCCESSORS, allSteps());
   if (successorProblem) return successorProblem;
   try {
-    cargoCrates(() => { throw Object.assign(new Error("Cargo control failure"), { stderr: "metadata control stderr" }); });
+    cargoCrates(selectorTree(), () => { throw Object.assign(new Error("Cargo control failure"), { stderr: "metadata control stderr" }); });
     return "a failed Cargo metadata command granted a crate graph";
   } catch (error) {
     if (!selectionInfrastructure(error) || !String(error).includes("cargo metadata --format-version 1 --offline") || !String(error).includes("metadata control stderr")) return "a Cargo metadata failure lost its infrastructure cause or stderr";

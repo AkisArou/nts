@@ -2212,6 +2212,10 @@ step "jvm-verifies" jvm_verifies
 step "primitives" tooling/primitives/check.py
 step "tests"   tests
 step "rust-runtime-structure" node tooling/gate/rust-runtime-structure.ts
+# Every crate in the Cargo graph has a rule in owed.mjs: one without makes
+# every crate that links it owe the full gate, which the selector's own tests
+# and gate-inputs see only after landing.
+step "crate-rules" node tooling/gate/crate-rules.ts
 # The same tests under the file observer: a change to every tracked file one
 # opens must owe the tests (tooling/gate/rust-input-coverage.ts), since the
 # landing check owes the tests only for what selection reaches.

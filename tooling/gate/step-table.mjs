@@ -132,6 +132,7 @@ export const STEPS = [
     capabilities: ["jvm"],
   },
   { name: "rust-runtime-structure", slots: 1, treeOnly: true, doc: "every structurally reached Rust source has a runtime reader declaration" },
+  { name: "crate-rules", slots: 1, treeOnly: true, doc: "every crate in the Cargo graph has a rule in owed.mjs" },
   // The same tests under the file observer: wide, so its bound is its own.
   // Its capture's first claim, before any run of it is measured: it held
   // 4.8 GiB at 1e421fac88 with its validation reports beside it (#761 record).
