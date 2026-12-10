@@ -91,7 +91,7 @@ static NtsValue probe_key(uint32_t kind, unsigned number) {
 }
 
 static void insert_probe_key(NtsMap *table, NtsValue key, unsigned value) {
-  if (table->value_layout == NTS_MAP_NO_VALUES) {
+  if (table->layout == NTS_SET_TAGGED) {
     add(table, key);
   } else {
     put(table, key, num(value));
@@ -154,7 +154,7 @@ static void probe_through_tombstones(NtsMap *table, const NtsValue *keys,
             nts_map_has(table, keys[8], kind) &&
             nts_map_next(table, cursor + 1) == 8 &&
             nts_map_next(table, 9) == 10);
-  if (table->value_layout != NTS_MAP_NO_VALUES) {
+  if (table->layout != NTS_SET_TAGGED) {
     NtsValue kept = nts_map_get(table, keys[7], kind);
     check("growth preserves the value at the cursor",
           nts_value_tag(kept) == NTS_TAG_NUMBER && nts_value_number(kept) == 7);
@@ -286,8 +286,8 @@ static void raw_numbers(void) {
  * `NtsValue`s for a Map, raw doubles for a proved number Map
  * (`nts_map_number_values`), none for a Set. Clear and growth keep it. */
 static bool keeps_layout(const NtsMap *map, uint8_t layout) {
-  return map->value_layout == layout &&
-         (map->values != NULL) == (layout != NTS_MAP_NO_VALUES);
+  return map->layout == layout &&
+         (map->values != NULL) == (layout != NTS_SET_TAGGED);
 }
 
 #if NTS_POISON
@@ -342,9 +342,8 @@ static void value_columns(void) {
         keeps_layout(raw, NTS_MAP_F64_VALUES) &&
             nts_map_get_f64(raw, str("column39"), NTS_KEY_STRING).payload ==
                 39.1);
-  check("growth keeps the tagged layout",
-        keeps_layout(tagged, NTS_MAP_TAGGED_VALUES));
-  check("a set grows no value column", keeps_layout(set, NTS_MAP_NO_VALUES));
+  check("growth keeps the tagged layout", keeps_layout(tagged, NTS_MAP_TAGGED));
+  check("a set grows no value column", keeps_layout(set, NTS_SET_TAGGED));
   nts_map_clear(raw);
   nts_map_clear(tagged);
   nts_map_clear(set);
@@ -352,10 +351,9 @@ static void value_columns(void) {
   check("clear keeps the raw layout, and it takes doubles again",
         keeps_layout(raw, NTS_MAP_F64_VALUES) &&
             nts_map_get_f64(raw, str("again"), NTS_KEY_STRING).payload == 2.5);
-  check("clear keeps the tagged layout",
-        keeps_layout(tagged, NTS_MAP_TAGGED_VALUES));
+  check("clear keeps the tagged layout", keeps_layout(tagged, NTS_MAP_TAGGED));
   check("clear keeps a set without a value column",
-        keeps_layout(set, NTS_MAP_NO_VALUES));
+        keeps_layout(set, NTS_SET_TAGGED));
 #if NTS_POISON
   check("a tagged read of a raw map stops by name",
         tagged_read_of_raw_map_stops());
@@ -365,6 +363,161 @@ static void value_columns(void) {
   nts_release(&set->header);
   drop_temporaries();
   check("column maps leave no live allocations",
+        nts_live_count() == live && nts_live_bytes() == before);
+}
+
+#if NTS_POISON
+/* Stops by name, in a child, because stopping is the answer: a raw Set handed
+ * to a tagged key helper, or a tagged Set handed to a raw one. */
+static bool stops_with(bool raw_set, const char *message) {
+  int err[2];
+  if (pipe(err) != 0) {
+    return false;
+  }
+  fflush(NULL);
+  pid_t child = fork();
+  if (child == 0) {
+    dup2(err[1], 2);
+    if (raw_set) {
+      NtsMap *set = nts_set_new_f64(NTS_KEY_NUMBER);
+      nts_set_add_f64(set, 1.0);
+      if (nts_map_has(set, num(1), NTS_KEY_NUMBER)) {
+        _exit(1);
+      }
+    } else {
+      NtsMap *set = nts_set_new(NTS_KEY_NUMBER);
+      add(set, num(1));
+      if (nts_set_has_f64(set, 1.0)) {
+        _exit(1);
+      }
+    }
+    _exit(0);
+  }
+  close(err[1]);
+  char said[256] = {0};
+  size_t length = 0;
+  ssize_t got;
+  while (length + 1 < sizeof said &&
+         (got = read(err[0], said + length, sizeof said - 1 - length)) > 0) {
+    length += (size_t)got;
+  }
+  close(err[0]);
+  int status = 0;
+  return waitpid(child, &status, 0) == child && WIFSIGNALED(status) &&
+         WTERMSIG(status) == SIGABRT && strstr(said, message) != NULL;
+}
+#endif
+
+/* A Set of raw doubles (`NTS_SET_F64`). node:
+ *
+ *     s = new Set(); s.add(-0); s.add(0); s.add(NaN); s.add(NaN); s.add(1.5)
+ *     s.size => 3   [...s] => 0,NaN,1.5   Object.is([...s][0], -0) => false
+ *     s.has(-0) && s.has(0) && s.has(NaN) => true   s.has(2) => false
+ *     s.delete(-0) => true   s.has(0) => false   s.size => 2
+ *     s.add(-0); [...s] => NaN,1.5,0
+ *
+ *     t = new Set([1, 2, 3]); out = []
+ *     for (const v of t) { out.push(v); if (v === 1) { t.delete(2);
+ *       for (let i = 10; i < 50; i++) t.add(i) } }
+ *     out.length => 42, out[1] => 3, out[2] => 10, out[41] => 49  */
+static void raw_number_set(void) {
+  size_t before = nts_live_bytes();
+  uint64_t live = nts_live_count();
+  NtsMap *s = nts_set_new_f64(NTS_KEY_NUMBER);
+  check("a fresh raw set has no columns", s->keys == NULL && s->values == NULL);
+  nts_set_add_f64(s, -0.0);
+  nts_set_add_f64(s, 0.0);
+  nts_set_add_f64(s, NAN);
+  nts_set_add_f64(s, NAN);
+  check("add answers the set", nts_set_add_f64(s, 1.5) == s);
+  check("SameValueZero makes -0 and +0 one element and NaN one element",
+        s->header.length == 3);
+  int32_t first = nts_map_next(s, 0);
+  int32_t second = nts_map_next(s, first + 1);
+  int32_t third = nts_map_next(s, second + 1);
+  check("a stored -0 iterates as +0, then NaN and 1.5",
+        nts_set_key_at_f64(s, first) == 0.0 &&
+            !signbit(nts_set_key_at_f64(s, first)) &&
+            isnan(nts_set_key_at_f64(s, second)) &&
+            nts_set_key_at_f64(s, third) == 1.5 &&
+            nts_map_next(s, third + 1) < 0);
+  check("membership by SameValueZero",
+        nts_set_has_f64(s, -0.0) && nts_set_has_f64(s, 0.0) &&
+            nts_set_has_f64(s, NAN) && !nts_set_has_f64(s, 2.0));
+  check("delete -0 removes +0",
+        nts_set_delete_f64(s, -0.0) && !nts_set_has_f64(s, 0.0) &&
+            !nts_set_delete_f64(s, 0.0) && s->header.length == 2);
+  nts_set_add_f64(s, -0.0);
+  int32_t last = nts_map_next(s, third + 1);
+  check("a re-added element goes last, as +0",
+        last > (int32_t)third && nts_set_key_at_f64(s, last) == 0.0 &&
+            !signbit(nts_set_key_at_f64(s, last)) &&
+            nts_map_next(s, first) == second);
+  nts_release(&s->header);
+
+  NtsMap *t = nts_set_new_f64(NTS_KEY_NUMBER);
+  for (int i = 1; i <= 3; i++) {
+    nts_set_add_f64(t, i);
+  }
+  double out[64];
+  uint32_t seen = 0;
+  uint32_t capacity = t->capacity;
+  for (int32_t at = nts_map_next(t, 0); at >= 0 && seen < 64;
+       at = nts_map_next(t, at + 1)) {
+    double v = nts_set_key_at_f64(t, at);
+    out[seen++] = v;
+    if (v == 1.0) {
+      nts_set_delete_f64(t, 2.0);
+      for (int i = 10; i < 50; i++) {
+        nts_set_add_f64(t, i);
+      }
+    }
+  }
+  check("a live walk skips an element deleted ahead and visits growth",
+        t->capacity > capacity && seen == 42 && out[1] == 3.0 &&
+            out[2] == 10.0 && out[41] == 49.0);
+  check("a raw key column holds doubles only, and no value column",
+        t->values == NULL &&
+            (const char *)t->index - (const char *)t->keys ==
+                (ptrdiff_t)(t->capacity * sizeof(double)) &&
+            (t->holds & NTS_MAP_HOLDS_KEYS) == 0);
+  NtsArray *numbers = nts_array_of_numbers((double)t->header.length);
+  nts_map_keys_into(t, numbers);
+  NtsArray *values = nts_array_of_numbers((double)t->header.length);
+  nts_map_values_into(t, values);
+  check("bulk copies read the live raw keys in order",
+        NTS_ITEMS(numbers, double)[0] == 1.0 &&
+            NTS_ITEMS(numbers, double)[1] == 3.0 &&
+            NTS_ITEMS(numbers, double)[41] == 49.0 &&
+            NTS_ITEMS(values, double)[41] == 49.0);
+  nts_release(&numbers->header);
+  nts_release(&values->header);
+  int32_t cursor = nts_map_next(t, 0);
+  nts_map_clear(t);
+  check("clear empties a raw set and keeps its layout",
+        t->header.length == 0 && t->layout == NTS_SET_F64 &&
+            !nts_set_has_f64(t, 1.0) && nts_map_next(t, 0) < 0);
+  nts_set_add_f64(t, 7.0);
+  int32_t rest = nts_map_next(t, cursor + 1);
+  check("a live cursor reaches an element added after clear",
+        rest >= 0 && nts_set_key_at_f64(t, rest) == 7.0 &&
+            nts_map_next(t, rest + 1) < 0 && nts_set_has_f64(t, 7.0));
+  NtsString *text = t->header.descriptor->to_string(&t->header);
+  check(
+      "a raw set is still a Set",
+      nts_is_set(nts_value_of_reference((NtsHeader *)t, NTS_TAG_OBJECT)) &&
+          !nts_is_map(nts_value_of_reference((NtsHeader *)t, NTS_TAG_OBJECT)) &&
+          text->length == 12);
+  nts_release((NtsHeader *)text);
+#if NTS_POISON
+  check("a tagged key helper handed a raw set stops by name",
+        stops_with(true, "a tagged key lookup reached a raw number set"));
+  check("a raw set helper handed a tagged set stops by name",
+        stops_with(false, "nts_set_has_f64 reached a tagged table"));
+#endif
+  nts_release(&t->header);
+  drop_temporaries();
+  check("raw sets leave no live allocations",
         nts_live_count() == live && nts_live_bytes() == before);
 }
 
@@ -388,7 +541,7 @@ static void raw_number_copies(void) {
   for (size_t i = 0; i < sizeof outputs / sizeof outputs[0]; i++) {
     NtsMap *output = outputs[i];
     check("copy and extend use a tagged column",
-          output->value_layout == NTS_MAP_TAGGED_VALUES);
+          output->layout == NTS_MAP_TAGGED);
     NtsValue a = nts_map_get(output, fraction, NTS_KEY_STRING);
     NtsValue b = nts_map_get(output, zero, NTS_KEY_STRING);
     NtsValue c = nts_map_get(output, nan, NTS_KEY_STRING);
@@ -414,6 +567,7 @@ static void raw_number_copies(void) {
 
 int main(void) {
   raw_numbers();
+  raw_number_set();
   value_columns();
   raw_number_copies();
   size_t base = nts_live_bytes();

@@ -1114,17 +1114,27 @@ NtsString *nts_tag_name(uint32_t tag);
  * pointing into it. Iteration walks the entries and skips holes; lookup hashes
  * into the index and follows a linear probe.
  *
- * Keys are tagged. A Map has either a tagged value column or a raw double
- * column chosen for its whole lifetime. A Set has no value column. What a
- * uniform key table would otherwise cost is a tag test on every probe, and
- * `kind` is what removes it: the static key type picks the hash and the
- * comparison once, at construction, so a `Map<string, V>` compares strings and
- * never looks at a tag. */
+ * Each table's columns are chosen for its whole lifetime (`NtsMapLayout`). A
+ * Map's keys are tagged, and its values are tagged or raw doubles. A Set has
+ * no value column, and its keys are tagged or raw doubles. What a uniform key
+ * table would otherwise cost is a tag test on every probe, and `kind` is what
+ * removes it: the static key type picks the hash and the comparison once, at
+ * construction, so a `Map<string, V>` compares strings and never looks at a
+ * tag. */
 typedef enum {
-  NTS_MAP_NO_VALUES,
-  NTS_MAP_TAGGED_VALUES,
+  /* A Set: tagged keys, no value column. */
+  NTS_SET_TAGGED,
+  /* A Map, or a table: tagged keys and values. */
+  NTS_MAP_TAGGED,
+  /* A Map of tagged keys and raw double values. */
   NTS_MAP_F64_VALUES,
-} NtsMapValueLayout;
+  /* A Set of raw doubles: a key column of doubles, compared by SameValueZero
+   * and stored with -0 as +0, and no value column. Its kind is
+   * `NTS_KEY_NUMBER` and never widens: the compiler selects it only where
+   * every writer and every probe of the table passes a number
+   * (`hir::tables::layout`). */
+  NTS_SET_F64,
+} NtsMapLayout;
 
 typedef struct NtsMap {
   /* `length` is the live entry count, which is `map.size` -- the same field
@@ -1138,8 +1148,8 @@ typedef struct NtsMap {
   uint32_t slots;
   /* Which hash and comparison: one of `NTS_KEY_*`. */
   uint32_t kind;
-  /* One of NtsMapValueLayout. */
-  uint8_t value_layout;
+  /* One of NtsMapLayout. */
+  uint8_t layout;
   /* Whether any key, and any value, this table was ever given is a pointer
    * -- a managed reference, a handle, a bigint's box: `NTS_MAP_HOLDS_KEYS`
    * and `NTS_MAP_HOLDS_VALUES`, set as entries are stored and never cleared.
@@ -1155,8 +1165,11 @@ typedef struct NtsMap {
    * position plus one in the low half, so a probe turns away another key
    * without loading it. 0 is empty and all ones a deleted slot. */
   uint64_t *index;
+  /* The key column, and the base of the table's block. Typed for the tagged
+   * layouts, like `values` below; a raw Set's doubles are reached only through
+   * `nts_set_number_keys` in nts_runtime.c. */
   NtsValue *keys;
-  /* The value column, in the layout `value_layout` names, inside the table's
+  /* The value column, in the layout `layout` names, inside the table's
    * block; NULL for a Set. Typed for the tagged layout, whose hot paths need
    * this load's precise alias tag: as a union member (or a second pointer
    * field beside it) clang tags it as aliasing anything, and every refcount
@@ -1165,8 +1178,9 @@ typedef struct NtsMap {
    * nts_runtime.c. */
   NtsValue *values;
   /* Each entry's hash, never 0 for a live one: growth rebuilds the index from
-   * these without hashing a key again, and a hole is a 0 here as well as a
-   * hole tag in `keys`. */
+   * these without hashing a key again, and a hole is a 0 here as well as,
+   * in a tagged key column, a hole tag in `keys`. A raw key column has no tag,
+   * so its holes are only these zeros. */
   uint32_t *hashes;
 } NtsMap;
 
@@ -2305,6 +2319,9 @@ NTS_ALLOCATES NtsMap *nts_map_new(double kind);
  * Membership, cursor stepping and key reads work with either layout. */
 NTS_ALLOCATES NtsMap *nts_map_new_f64(double kind);
 NTS_ALLOCATES NtsMap *nts_set_new(double kind);
+/* A Set of raw doubles (`NTS_SET_F64`), with the accessors below. `kind` is
+ * `NTS_KEY_NUMBER`, as for the tagged Set it replaces. */
+NTS_ALLOCATES NtsMap *nts_set_new_f64(double kind);
 /* A table, which is a map's storage under a type of its own: see
  * `nts_desc_table`. */
 NTS_ALLOCATES NtsMap *nts_table_new(double kind);
@@ -2392,6 +2409,20 @@ NTS_READS_ONLY int32_t nts_map_next(const NtsMap *map, int32_t from);
 NtsValue nts_map_key_at(const NtsMap *map, int32_t at);
 NtsValue nts_map_value_at(const NtsMap *map, int32_t at);
 NTS_READS_ONLY double nts_map_value_at_f64(const NtsMap *map, int32_t at);
+/* A raw Set's own operations, in place of `nts_set_add`, `nts_map_has`,
+ * `nts_map_delete` and the cursor's `nts_map_key_at`.
+ *
+ * Every key is a double: the compiler selects `NTS_SET_F64` only where every
+ * writer and every probe of the table passes a number (`hir::tables::layout`),
+ * so none takes a kind, reads a tag or counts anything. `add` stores -0 as +0
+ * (`Set.prototype.add` step 4), and membership is SameValueZero, so every NaN
+ * is one element. `nts_map_next`, `nts_map_clear`, the size and
+ * `nts_map_keys_into` serve either key layout; the tagged key helpers do not,
+ * and stop by name on a raw Set under `NTS_POISON`. */
+NtsMap *nts_set_add_f64(NtsMap *set, double key);
+NTS_READS_ONLY bool nts_set_has_f64(const NtsMap *set, double key);
+bool nts_set_delete_f64(NtsMap *set, double key);
+NTS_READS_ONLY double nts_set_key_at_f64(const NtsMap *set, int32_t at);
 /* A copy of a string-keyed table, in insertion order and with the source's
  * hash. `{ ...table }` and the object-literal spread. */
 NTS_ALLOCATES NtsMap *nts_map_copy(const NtsMap *map);
