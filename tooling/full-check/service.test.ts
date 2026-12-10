@@ -57,7 +57,7 @@ import {ToolingInstrumentError,DiskFullError,publishToolingFailure,readStepInstr
 import {DISK_CAPACITY,DiskCapacity} from '../gate/disk-capacity.ts';
 import {censusFailureIdentity,interopFailureIdentity,measurementResult,newMeasurement,readFailureIdentities,readMeasuredRun,runMeasurementJob,TOOLING_RAW_LOG,verdictOf} from './measure.ts';
 import type {StepResult} from './measure.ts';
-import {durableRecord} from '../gate/durable-record.ts';
+import {durableBytes, durableRecord} from '../gate/durable-record.ts';
 import { versionedRecord } from "../gate/state-file.ts";
 import { fixtureContract } from "../gate/verdict-contract-fixture.ts";
 import { failureIdentityFrame } from "../gate/failure-identity.ts";
@@ -619,7 +619,7 @@ for (const mode of ["adopt", "controller-owned", "external-stop"] as const) test
   const memory = ownMemory(join(repo.dir, "observations"));
   writeFileSync(packet, JSON.stringify({ go, ready, done, adopted, applied, log, layout, slice, code, candidate, worker, independent, mode, env, memory }));
   writeFileSync(driver, generatedJavaScript(`
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -633,7 +633,7 @@ import { lowPriority } from ${JSON.stringify(new URL("./unit.ts", import.meta.ur
 import { gateCpus, inheritedCpus } from ${JSON.stringify(new URL("../gate/affinity.ts", import.meta.url).href)};
 import { requireOwnUnit } from ${JSON.stringify(new URL("../gate/scopes/bound-slice.ts", import.meta.url).href)};
 import { newToolingSlice } from ${JSON.stringify(new URL("../gate/tooling-slice.ts", import.meta.url).href)};
-import { durableRecord } from ${JSON.stringify(new URL("../gate/durable-record.ts", import.meta.url).href)};
+import { durableBytes, durableRecord } from ${JSON.stringify(new URL("../gate/durable-record.ts", import.meta.url).href)};
 runAsCommand(import.meta.url, async () => {
   const [role, packet, requestFile] = process.argv.slice(2);
   const p = JSON.parse(readFileSync(packet, "utf8"));
@@ -663,7 +663,7 @@ runAsCommand(import.meta.url, async () => {
   if (role === "payload") {
     durableRecord(p.ready, { scope: requireOwnUnit() });
     while (!existsSync(p.go)) await waitForControllerCycle(20);
-    writeFileSync(p.done, "done");
+    durableBytes(p.done, "done");
     return;
   }
   if (role === "worker") {
@@ -693,7 +693,7 @@ runAsCommand(import.meta.url, async () => {
       console.log(statusText(fullCheckStatus(state, {
         main: p.candidate, verified: p.code, unverified: null, landedAt: () => "", controller: null, count: null, now: fx.now(),
       })));
-      writeFileSync(p.applied, did);
+      durableBytes(p.applied, did);
       return;
     }
     if (did !== "idle") throw Error("the in-flight unit must take precedence over new work: " + did);
@@ -702,7 +702,7 @@ runAsCommand(import.meta.url, async () => {
       await waitForControllerCycle(20);
       did = await cycle(fx);
     }
-    writeFileSync(p.applied, did);
+    durableBytes(p.applied, did);
   }
 });
 `));
@@ -778,7 +778,7 @@ runAsCommand(import.meta.url, async () => {
   assert.equal(repo.git(["rev-parse", "verified"]), code);
   assert.equal(readFileSync(join(layout.home, "starts"), "utf8").trim(), candidate);
 
-  writeFileSync(go, "finish the original core");
+  durableBytes(go, "finish the original core");
   await waitFor("the restarted controller to apply the original verdict", () => existsSync(applied), { timeoutMs: 30_000 });
   assert.equal(readFileSync(applied, "utf8"), "core");
   assert.equal(existsSync(done), true);
