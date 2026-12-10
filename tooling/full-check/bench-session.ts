@@ -215,7 +215,10 @@ export function recoverSession(tree: string, journal: string, termination: Sessi
     if (candidate !== record) durableBytes(record, bytes);
     return { record, unreached };
   }
-  if (unreached.length === raw.cases.length) return { unreached };
+  // A budget ends the night, so a header-only journal is an admitted prefix of
+  // length zero, sealed as every case NOT_RUN. Any other interruption with no
+  // completed row keeps no record, so the stopped run is started once more.
+  if (unreached.length === raw.cases.length && termination.budgetMs === undefined) return { unreached };
 
   const hosts = Object.fromEntries((raw.measured as { shown: string; hosts?: { cells: Record<string, Cell> } }[])
     .map(row => [row.shown, row.hosts?.cells ?? {}]));

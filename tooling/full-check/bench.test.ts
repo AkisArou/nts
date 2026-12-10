@@ -29,7 +29,7 @@ import { ownMemory } from "../gate/test-memory.ts";
 import { closeRunTemporary } from "../gate/run-temporary-lifetime.ts";
 import { fixtureToolingSlice } from "../gate/tooling-slice-fixture.ts";
 import { treeProcessFixture } from "../landing/tree-users-fixture.ts";
-import { COLUMNS, COMPARATORS, POLICY, renderFull, results, sealRun, type Cell } from "../bench/run-record.ts";
+import { COLUMNS, COMPARATORS, parseRun, POLICY, renderFull, results, sealRun, type Cell, type RunRecord } from "../bench/run-record.ts";
 import { OWN_BEST_REGRESSION } from '../bench/own-best-marker.ts';
 import { removable } from "../gate/run-temporary.ts";
 import {runSession, SESSION_JOURNAL, type SessionBudgetObservation} from './bench-session.ts';
@@ -261,11 +261,11 @@ test("why a run was not admitted is the last refusal its log gives, the lock's o
   assert.equal(admission(""), "exit 75, and the log says no more");
 });
 
-function measuredFrames(commit: string): string {
+function measuredFrames(commit: string, headerOnly = false): string {
   const cases = ["control", "not-reached"];
   const metadata = { schemaVersion: 1, id: "2026-11-10-" + commit.slice(0, 12) + "-budget", startedAt: null, finishedAt: null,
     complete: false, inventory: cases, columns: [...COLUMNS], sourceCommit: commit, compiler: { commit, sha256: "b".repeat(64) },
-    harness: { identity: "b".repeat(64), contract: null, files: [] }, machine: { identity: null, conditions: {} },
+    harness: { identity: "b".repeat(64), contract: "budget-control", files: [] }, machine: { identity: "private-budget-machine", conditions: {} },
     comparators: Object.fromEntries(COMPARATORS.map(c => [c, null])), verdictPolicy: POLICY, provenance: {} };
   const measurement = { ns_per_op: 100, checksum: "4000000000000000", spread: 1 };
   const observed = { shown: "control", workload: null, source_capture: null,
@@ -273,19 +273,80 @@ function measuredFrames(commit: string): string {
     absences: { outcomes: {}, jvm: null, cpp: null }, node: measurement, bun: measurement };
   // A durable row already belongs to this run. The active case never returns;
   // the supplied budget event must stop its unit before publishing this prefix.
-  return JSON.stringify({ version: 1, metadata, cases, requested: [], lanes: null }) + "\n" +
+  // Header only: the producer has synced its header and no case has completed.
+  const header = JSON.stringify({ version: 1, metadata, cases, requested: [], lanes: null }) + "\n";
+  if (headerOnly) return header + '{"name":"control"';
+  return header +
     JSON.stringify({ name: "control", measured: observed, failure: null, conditions: {}, spoiled: false, failed: [] }) + "\n" + '{"name":"not-reached"';
 }
 
-for (const end of ["budget", "budget with stop failure", "budget before wrapper outcomes", "signal", "OOM kill", "OOM followed by SIGTERM"] as const) test(`a session ended by ${end} publishes its durable prefix`, t => {
+/** A header-only budget night: every case NOT_RUN for the budget, none measured. */
+function assertAllNotRun(value: unknown, unreached: string[]): RunRecord {
+  const night = parseRun(value);
+  assert.equal(night.complete, false);
+  assert.deepEqual(night.rows.map(row => row.name), unreached);
+  for (const row of night.rows) for (const [column, cell] of Object.entries(row.cells)) {
+    assert.equal(cell.status, "NOT_RUN", `${row.name} ${column}`);
+    assert.match(cell.reason ?? "", /time budget/, `${row.name} ${column}`);
+  }
+  assert.deepEqual(night.provenance && typeof night.provenance === "object" && !Array.isArray(night.provenance)
+    ? (night.provenance.session as { unreached?: unknown }).unreached : undefined, unreached);
+  return night;
+}
+
+/** full.md, own-best and coverage read a budget-stopped night with no completed row as a notice, never a sitting. */
+function assertBudgetNightLeavesReadersAlone(night: RunRecord) {
+  const day = 86_400_000, at = Date.parse(night.finishedAt!);
+  const pin = "a".repeat(40), digest = "b".repeat(64);
+  const complete = (offset: number, scale: number) => {
+    const stamp = new Date(at + offset * day).toISOString();
+    return sealRun({
+      schemaVersion: 1, id: `${stamp.slice(0, 10)}-${pin.slice(0, 12)}-${offset < 0 ? "prior" : "later"}`, startedAt: stamp, finishedAt: stamp,
+      complete: true, inventory: night.inventory, columns: [...COLUMNS], sourceCommit: pin, compiler: { commit: pin, sha256: digest },
+      harness: { identity: digest, contract: night.harness.contract, files: [] }, machine: { identity: night.machine.identity, conditions: {} },
+      comparators: Object.fromEntries(COMPARATORS.map(name => [name, { version: "1", commit: pin, sha256: digest, command: [name] }])),
+      verdictPolicy: POLICY, provenance: null,
+      rows: night.inventory.map(name => ({ name, workloadIdentity: digest, eligibleForBest: true, conditions: null, verdicts: {},
+        cells: Object.fromEntries(COLUMNS.map(column => [column, { status: "OK", nanoseconds: (column === "nts C" ? 80 * scale : 100), spread: 1,
+          checksum: "4000000000000000", verified: true, reason: null, details: null } satisfies Cell])) })),
+    });
+  };
+  const prior = complete(-1, 1), later = complete(1, 1.5);
+  assert.ok(night.machine.identity && night.harness.contract, "the night is a candidate for the same own-best history");
+
+  // The night is newest: the complete table is byte-identical, followed by its notice.
+  const priorPage = renderFull([prior]), nightPage = renderFull([prior, night]);
+  assert.ok(nightPage.startsWith(priorPage), "the newest complete table is unchanged");
+  assert.match(nightPage.slice(priorPage.length),
+    /Latest partial run[\s\S]*time budget exhausted[\s\S]*after measuring 0 of 2 workloads[\s\S]*Unreached workloads: control, not-reached/);
+  assert.deepEqual(results([prior, night]), results([prior]), "the night is not the run full.md reads");
+  assert.deepEqual(slowerRows(nightPage), []);
+
+  // A later complete run: own-best still comes from the prior run, and its
+  // regression and coverage are what they are without the night.
+  const withNight = results([prior, night, later])!, without = results([prior, later])!;
+  assert.deepEqual(withNight, without);
+  assert.equal(withNight.run.id, later.id);
+  for (const row of withNight.rows) assert.equal(row.backends["nts C"].ownBest.node?.best.run, prior.id);
+  assert.deepEqual(withNight.coverage["nts C"], { established: 2, total: 2, verdict: "green" });
+  const laterPage = renderFull([prior, night, later]);
+  assert.equal(laterPage, renderFull([prior, later]));
+  assert.deepEqual(slowerRows(laterPage), ["control", "not-reached"]);
+}
+
+for (const end of ["budget", "budget with stop failure", "budget before wrapper outcomes", "budget after the journal header",
+  "budget after the journal header before wrapper outcomes", "signal", "OOM kill", "OOM followed by SIGTERM"] as const) test(`a session ended by ${end} publishes its durable prefix`, t => {
   const stopFails = end === "budget with stop failure", budget = end.startsWith("budget");
+  const headerOnly = end.includes("journal header"), lostSupervisor = end.endsWith("before wrapper outcomes");
+  // With no completed row, the budget-stopped night still seals every case as NOT_RUN.
+  const unreached = headerOnly ? ["control", "not-reached"] : ["not-reached"];
   const oom = end.startsWith("OOM"), stopBySignal = end === "signal" || end === "OOM followed by SIGTERM";
   const repo = repository(t), run = scratch(t, "full-check-budget-");
   repo.git.run(["config", "user.name", "benchmark-test"]);
   repo.git.run(["config", "user.email", "benchmark@example.invalid"]);
   const commit = repo.commit({ "a.txt": "measured source\n" }, "verified");
   const journal = join(run, SESSION_JOURNAL), frames = join(run, "frames.jsonl"), outcome = join(run, "outcome.json"), history = join(run, "history");
-  writeFileSync(frames, measuredFrames(commit));
+  writeFileSync(frames, measuredFrames(commit, headerOnly));
   const binary = join(run, "blocked-bench"), ready=join(run,"ready");
   const marker = join(run, "stop-refused"), bin = join(run, "bin"), kill = join(run, "oom-ready");
   if (stopFails) {
@@ -344,24 +405,27 @@ const unit = readdirSync(${JSON.stringify(run)}).find(name=>name.endsWith('.comm
 const stopped = testUserManager('systemctl', ['stop', unit]);
 assert.equal(stopped.status,0,stopped.stderr);
 ` : `writeFileSync(${JSON.stringify(kill)},'kill');`}
-${end === "budget before wrapper outcomes" ? `assertMeasurementDrained(${JSON.stringify(run)}); process.exit(0);` : ""}
+${lostSupervisor ? `assertMeasurementDrained(${JSON.stringify(run)}); process.exit(0);` : ""}
 const attempt=await running;assert.equal(cancelled,true);
 measureJob(${JSON.stringify(repo.dir)}, ${JSON.stringify({ commit, run, bench: binary, history, outcome })}, () => attempt);
 `);
-  if (end === "budget before wrapper outcomes") {
+  if (lostSupervisor) {
     assert.equal(existsSync(outcome), false);
     const recovered = recoverLostBenchmark(repo.dir, run);
-    assert.ok(recovered?.record);
+    assert.ok(recovered?.record, JSON.stringify(recovered));
     assert.equal(recovered.status, 143);
-    assert.deepEqual(recovered.budget, { milliseconds: 500, unreached: ["not-reached"] });
+    assert.deepEqual(recovered.budget, { milliseconds: 500, unreached });
     const record = JSON.parse(readFileSync(recovered.record, "utf8"));
-    assert.equal(record.rows[0].cells.node.nanoseconds, 100);
-    assert.equal(record.rows[1].cells.node.status, "NOT_RUN");
+    if (headerOnly) assertAllNotRun(record, unreached);
+    else {
+      assert.equal(record.rows[0].cells.node.nanoseconds, 100);
+      assert.equal(record.rows[1].cells.node.status, "NOT_RUN");
+    }
     assert.match(record.provenance.session.end, /time budget exhausted .*SIGTERM/);
     return;
   }
   const saved = readOutcome<MeasureOutcome>(outcome)!;
-  assert.deepEqual(saved.budget, budget ? { milliseconds: 500, unreached: ["not-reached"] } : undefined);
+  assert.deepEqual(saved.budget, budget ? { milliseconds: 500, unreached } : undefined);
   const status = stopFails ? 0 : budget || stopBySignal ? 143 : 137;
   assert.equal(saved.status, budget ? 124 : status);
   assert.equal(saved.payloadStatus, status);
@@ -371,12 +435,13 @@ measureJob(${JSON.stringify(repo.dir)}, ${JSON.stringify({ commit, run, bench: b
   assert.ok(saved.record, JSON.stringify(saved));
   const record = JSON.parse(readFileSync(saved.record!, "utf8"));
   assert.equal(record.complete, false);
-  assert.equal(record.rows[0].cells.node.nanoseconds, 100);
+  if (headerOnly) assertBudgetNightLeavesReadersAlone(assertAllNotRun(record, unreached));
+  else assert.equal(record.rows[0].cells.node.nanoseconds, 100);
   if (budget) {
     assert.equal(record.rows[1].cells.node.status, "NOT_RUN");
     assert.match(record.rows[1].cells.node.reason, /time budget/);
   } else assert.deepEqual(record.rows.map((row: { name: string }) => row.name), ["control"]);
-  assert.deepEqual(record.provenance.session.unreached, ["not-reached"]);
+  assert.deepEqual(record.provenance.session.unreached, unreached);
   assert.equal(record.provenance.session.status, status);
   assert.match(record.provenance.session.end, budget ? /time budget/ : stopBySignal ? /SIGTERM/ : /SIGKILL/);
   if (oom) {
