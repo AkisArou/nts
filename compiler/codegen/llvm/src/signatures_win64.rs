@@ -1141,7 +1141,7 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         name: "nts_dataview_byte_length",
         returns: "double",
         params: &["ptr"],
-        attributes: &["nounwind", "willreturn", "memory(read)"],
+        attributes: &[],
     },
     Signature {
         name: "nts_dataview_byte_offset",

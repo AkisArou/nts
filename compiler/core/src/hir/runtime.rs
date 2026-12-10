@@ -3709,10 +3709,8 @@ pub const READS_ONLY: &[&str] = &[
     "nts_buffer_is_marked_as_untransferable",
     "nts_buffer_max_byte_length",
     "nts_buffer_resizable",
-    // A view reads its buffer and does not retain it: `byteLength` on a
-    // tracking view is a subtraction, `byteOffset` a field, and `buffer` hands
-    // back a reference the view already holds.
-    "nts_dataview_byte_length",
+    // A view reads its buffer and does not retain it: `byteOffset` is a
+    // field. `byteLength` reads as well, but may stop (`READS_OR_STOPS`).
     "nts_dataview_byte_offset",
     // The bigint pair is `pure` for a reason the rest of the family does not
     // need stated: it returns `__int128` **by value**, so unlike every other
@@ -3895,6 +3893,26 @@ pub(super) fn memory_effect(name: &str) -> Option<MemoryEffect> {
     })
 }
 
+/// Helpers that read through their arguments, store nothing, run no program
+/// code, and stop by name on a case nts declines. The stop keeps them off
+/// [`READS_ONLY`], whose calls may be deleted, as it keeps `nts_refused` off
+/// it; a borrow survives them.
+///
+/// `nts_dataview_byte_length` declines a fixed-length view over a buffer
+/// shrunk below it, where node throws. While it was `pure`, a caller whose
+/// result went unused (`() => view.byteLength` under `assert.throws`) lost
+/// the call and its stop once the closure inlined, and the case answered
+/// "nothing was thrown" where it had stopped by name.
+pub const READS_OR_STOPS: &[&str] = &["nts_dataview_byte_length"];
+
+/// Whether a helper reads through its arguments and stores, allocates and
+/// calls nothing: [`READS_ONLY`], or one that may stop ([`READS_OR_STOPS`]).
+/// Ownership and regions ask this; only [`reads_only`] permits deletion.
+#[must_use]
+pub fn reads_and_stores_nothing(name: &str) -> bool {
+    reads_only(name) || READS_OR_STOPS.contains(&name)
+}
+
 /// Whether a call overwrites no program storage a borrow depends on.
 ///
 /// This is not purity: diagnostics and stopping are observable effects.
@@ -3910,6 +3928,7 @@ pub fn stores_nothing(name: &str) -> bool {
         || CONSUMES_STRING.contains(&name)
         || RETAINS_ONLY_ITS_RESULT.contains(&name)
         || READS_A_SETTLEMENT.contains(&name)
+        || READS_OR_STOPS.contains(&name)
         || REGION_CALLS.contains(&name)
         || READS_THE_STACK.contains(&name)
         || name == "nts_refused"

@@ -500,11 +500,28 @@ fn free(kind: &OpKind) -> bool {
     )
 }
 
-/// Whether the region leaves by a `Return` (raising) rather than `unreachable`.
-fn returns(func: &Func, content: &[BlockId]) -> bool {
-    content
-        .iter()
-        .any(|b| matches!(func.blocks[b.0 as usize].terminator, Terminator::Return(_)))
+/// How a region leaves its function, which is how its stub ends in the
+/// caller. A raise returns as its function's own returns do: with the
+/// function's placeholder value, or bare where the function has none (`void`,
+/// `never`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ending {
+    /// Every path ends `unreachable`.
+    Unreachable,
+    /// A raise returns with no value.
+    Bare,
+    /// A raise returns the function's placeholder value.
+    Valued,
+}
+
+fn ending<'a>(terminators: impl IntoIterator<Item = &'a Terminator>) -> Ending {
+    terminators
+        .into_iter()
+        .fold(Ending::Unreachable, |ending, terminator| match terminator {
+            Terminator::Return(Some(_)) => Ending::Valued,
+            Terminator::Return(None) if ending == Ending::Unreachable => Ending::Bare,
+            _ => ending,
+        })
 }
 
 /// The parameter a live-in or head parameter arrives as: under the caller's
@@ -610,7 +627,12 @@ fn build(
         .iter()
         .filter_map(|(value, id)| func.exact.get(value).map(|ty| (*id, ty.clone())))
         .collect();
-    let return_type = if returns(func, content) {
+    let leaves = ending(
+        content
+            .iter()
+            .map(|b| &func.blocks[b.0 as usize].terminator),
+    );
+    let return_type = if leaves == Ending::Valued {
         func.return_type.clone()
     } else {
         HirType::Void
@@ -683,25 +705,14 @@ fn stub(func: &mut Func, head: BlockId, into: &Func, live_in: &[ValueId]) {
         ty: into.return_type.clone(),
         origin,
     });
-    let terminator = if into.return_type == HirType::Void {
-        if func.return_type == HirType::Void && raising_ends(into) {
-            Terminator::Return(None)
-        } else {
-            Terminator::Unreachable
-        }
-    } else {
-        Terminator::Return(Some(call))
+    let terminator = match ending(into.blocks.iter().map(|b| &b.terminator)) {
+        Ending::Unreachable => Terminator::Unreachable,
+        Ending::Bare => Terminator::Return(None),
+        Ending::Valued => Terminator::Return(Some(call)),
     };
     let block = &mut func.blocks[head.0 as usize];
     block.ops = vec![call];
     block.terminator = terminator;
-}
-
-/// Whether an outlined function leaves by returning (a `void` caller raising).
-fn raising_ends(into: &Func) -> bool {
-    into.blocks
-        .iter()
-        .any(|b| matches!(b.terminator, Terminator::Return(_)))
 }
 
 #[cfg(test)]

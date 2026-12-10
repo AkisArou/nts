@@ -2194,8 +2194,11 @@ nts_dataview_part(NtsBuffer *buffer, double byte_offset, double byte_length);
 NtsBuffer *nts_dataview_buffer(const NtsDataView *view);
 NTS_READS_ONLY double nts_dataview_byte_offset(const NtsDataView *view);
 /* Computed, not stored: a tracking view over a buffer that has shrunk reports
- * what is left, and a detached one reports zero. */
-NTS_READS_ONLY double nts_dataview_byte_length(const NtsDataView *view);
+ * what is left, and a detached one reports zero. Not `NTS_READS_ONLY`: a
+ * fixed-length view over a buffer shrunk below it stops by name, and a `pure`
+ * call whose result is unused may be deleted with its stop
+ * (`runtime::READS_OR_STOPS`). */
+double nts_dataview_byte_length(const NtsDataView *view);
 
 /* Every accessor. The width and the signedness are in the *name* rather than in
  * the type, which is the whole of what makes a `DataView` different from a

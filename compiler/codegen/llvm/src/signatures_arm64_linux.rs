@@ -954,7 +954,7 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         name: "nts_dataview_byte_length",
         returns: "double",
         params: &["ptr"],
-        attributes: &["nounwind", "willreturn", "memory(read)"],
+        attributes: &[],
     },
     Signature {
         name: "nts_dataview_byte_offset",

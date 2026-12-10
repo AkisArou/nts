@@ -190,7 +190,7 @@ pub(super) fn helper(
         }
         _ => {}
     }
-    if super::runtime::reads_only(name) {
+    if super::runtime::reads_and_stores_nothing(name) {
         return Some(Helper::Reads);
     }
     if let Some(access) = super::tables::column_access(name) {

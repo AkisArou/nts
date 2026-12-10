@@ -40,6 +40,29 @@ export function rethrow(e: Error, x: number): number {
   return x;
 }
 
+function parts(n: number): string[] {
+  if (n > 1e9) throw new RangeError("too big");
+  return [String(n), "x"];
+}
+
+export function raise(n: number, saved: { value: string }): never {
+  const list = parts(n);
+  try {
+    throw n;
+  } finally {
+    saved.value = list[0]!;
+  }
+}
+
+export function attempt(n: number): string {
+  const saved = { value: "" };
+  try {
+    raise(n, saved);
+  } catch {
+    return saved.value;
+  }
+}
+
 export function caught(x: number): number {
   try {
     if (x < 0) throw new RangeError("negative " + x);
@@ -111,6 +134,42 @@ fn message_building_that_feeds_two_throws_leaves_its_function() {
     );
     assert!(!cold.exported);
     assert_eq!(cold.origin, finish.origin, "diagnostics name the source");
+}
+
+/// A `never` function raises by a bare return, as a `void` one does: its
+/// stub returns bare and calls a `void` function, where a returned `never`
+/// value is one no backend can emit. `raise`'s raising variant (it is called
+/// inside `attempt`'s `try`) keeps its entry: `parts` may raise first.
+#[test]
+fn a_never_function_raises_through_a_bare_return() {
+    let program = prepared("never", Backend::C).program;
+    let (outlined, from) = program
+        .outlined
+        .iter()
+        .find(|(_, from)| from.starts_with("raise"))
+        .expect("raise's finally and throw are outlined");
+    let raise = program
+        .funcs
+        .iter()
+        .find(|f| &f.name == from)
+        .expect("raise");
+    let cold = program
+        .funcs
+        .iter()
+        .find(|f| &f.name == outlined)
+        .expect("the outlined function");
+    assert_eq!(raise.return_type, hir::HirType::Never);
+    assert_eq!(cold.return_type, hir::HirType::Void);
+    let stub = raise
+        .blocks
+        .iter()
+        .find(|b| {
+            b.ops.iter().any(|v| {
+                matches!(&raise.value(*v).kind, OpKind::Call { callee: Callee::Direct(n), .. } if n == outlined)
+            })
+        })
+        .expect("the stub");
+    assert!(matches!(stub.terminator, hir::Terminator::Return(None)));
 }
 
 #[test]
