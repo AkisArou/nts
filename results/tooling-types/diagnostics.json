@@ -464,6 +464,7 @@
         "tooling/conformance/ecmascript/icu-compiled/src/time-locale-public-jvm.ts",
         "tooling/conformance/ecmascript/icu-compiled/src/time-zone-cache.ts",
         "tooling/conformance/ecmascript/icu-host.ts",
+        "tooling/conformance/ecmascript/regexp-literal-oracle.ts",
         "tooling/conformance/ecmascript/test262.ts",
         "tooling/conformance/emitted-diff.ts",
         "tooling/conformance/expect-ir.ts",
@@ -1537,7 +1538,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:4e713bf5d79e3698b4c5dcf385b0de807e2841fb13477c24541a3878c5d174ed"
+      "source": "sha256:f02920c72f1c230f52075bdcfa35a3ae2751c03388d1f9c4fb31661b411eb4f7"
     }
   }
 }
