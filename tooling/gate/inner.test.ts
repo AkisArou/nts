@@ -258,7 +258,7 @@ process.exitCode = status ?? 1;
       ...(targetDirectory ? { CARGO_TARGET_DIR: join(tree, targetDirectory) } : {}) }, standalone: true }).env;
   const setenv = Object.entries(env).filter((entry): entry is [string,string] => entry[1] !== undefined).map(([key,value]) => `--setenv=${key}=${value}`);
   const unitArgs = (args: readonly string[]) => [...toolingSliceArgs(env,"agent"), `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
-    `--property=TimeoutStopSec=${UNIT_STOP_TIMEOUT_MS}ms`, "--property=Nice=19", "--property=LimitCORE=0", "--property=CPUAffinity=0-3 6-31",
+    `--property=TimeoutStopSec=${UNIT_STOP_TIMEOUT_MS}ms`, "--property=LimitCORE=0", "--property=CPUAffinity=0-3 6-31",
     ...(killSignal ? [`--property=KillSignal=${killSignal}`] : []),
     ...setenv, ...fixedMembersUnitCommand([process.execPath, script, ...args])];
   const cargoCalls = () => existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").map(line => JSON.parse(line) as string[]) : [];
@@ -294,7 +294,11 @@ for (const [initial, fails, keepGoing] of [["stale", false, false], ["fresh", fa
  * its running phase, its summary, its run temporary's close and its exit.
  * Unloaded that takes about 0.1 s. Every fixture's phase drains at its
  * signal, so a stop that needed PHASE_STOP_GRACE_MS (45 s) to kill a phase is
- * itself a failure here: this bound is deliberately below that grace. */
+ * itself a failure here: this bound is deliberately below that grace. The
+ * fixture unit runs at this test's own priority (test-unit.ts's
+ * testUnitPriority): at Nice=19 inside a landing's tooling run, where nice is
+ * its only CPU share, its stop path alone outgrew this bound (#1522). Its
+ * build keeps the `nice -n 19` inner gives every heavy phase. */
 const STOPPED_WITHIN_MS = 20_000;
 /** The fixture unit's TimeoutStopSec, derived so systemd's kill only backs
  * up STOPPED_WITHIN_MS: a run that ignores its stop fails by the deadline

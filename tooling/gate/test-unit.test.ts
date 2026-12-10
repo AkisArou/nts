@@ -5,7 +5,7 @@ import {existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {gateCpus,inheritedCpus} from './affinity.ts';
 import {fixtureEnvironment} from './test-environment.ts';
-import {startTestUnit,spawnTestUnit,testUserManager} from './test-unit.ts';
+import {startTestUnit,spawnTestUnit,testUnitPriority,testUserManager} from './test-unit.ts';
 import {fixtureUnitObservation,TestUnitBudget,type UnitState,type UnitWork} from './test-unit-guard.ts';
 import {CgroupDeparted,CgroupObservations} from './host-observations.ts';
 import {toolingSliceArgs} from './tooling-slice.ts';
@@ -73,6 +73,14 @@ test('constructed wall-runtime properties are refused before contacting the mana
   const property=['RuntimeMax','Sec'].join('');
   const args=['--unit=unused-test-fixture','--property='+property+'=120s','true'];
   assert.throws(()=>spawnTestUnit(args),/shared CPU and inactivity guard/);
+});
+
+test('a fixture service runs at its test\'s own priority unless its options name one; a scope keeps the test\'s process',()=>{
+  assert.deepEqual(testUnitPriority(['--unit=fixture','--wait'],5),['--property=Nice=5']);
+  assert.deepEqual(testUnitPriority(['--unit=fixture'],0),['--property=Nice=0']);
+  for(const named of [['--property=Nice=19'],['-p','Nice=19'],['-p=Nice=10'],['-pNice=3']])
+    assert.deepEqual(testUnitPriority(['--unit=fixture',...named],5),[],named.join(' '));
+  assert.deepEqual(testUnitPriority(['--unit=fixture','--scope'],5),[]);
 });
 
 function showUnit(unit:string,env:NodeJS.ProcessEnv){

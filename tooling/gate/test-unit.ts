@@ -5,6 +5,7 @@
 // test's to judge.
 import {spawnSync,type SpawnOptions} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
+import {getPriority} from 'node:os';
 import {readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as poll} from 'node:timers/promises';
@@ -36,7 +37,21 @@ function rankedTestUnit(args:readonly string[],options:readonly string[]):readon
   if(options.includes('--scope'))return args;
   const slice=unitSlice(options);
   const rank=slice===undefined?undefined:rankOfSlice(slice);
-  return [`--property=${oomScoreProperty(rank??oomRank(priorityOf()))}`,...args];
+  return [`--property=${oomScoreProperty(rank??oomRank(priorityOf()))}`,...testUnitPriority(options),...args];
+}
+
+/**
+ * A fixture service runs at the priority of the test that starts it, unless
+ * its options name a `Nice` of their own. The manager would otherwise fork it
+ * at its own default, and a test that times its fixture must not starve it:
+ * inside a tooling run every slice shares one CPU group (bound-slice.ts), so
+ * nice is a fixture's only CPU share there. At Nice=19 beside the landing's
+ * nice-0 files, inner.test.ts's 0.2 s stop took past 20 s (#1522). A scope
+ * keeps the client's process, and with it the test's priority.
+ */
+export function testUnitPriority(options:readonly string[],own:number=getPriority()):readonly string[]{
+  if(options.includes('--scope')||options.some(arg=>/^(?:--property=|-p=?)?Nice=/.test(arg)))return [];
+  return [`--property=Nice=${own}`];
 }
 
 /** Capture the manager's answer, including when the test only needs its status. */
