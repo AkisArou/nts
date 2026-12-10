@@ -311,13 +311,15 @@ mod tests {
 
     #[test]
     fn our_idle_stop_is_recorded_independently() {
+        // Idle and never ending on its own, so only our stop can end it,
+        // however late a loaded or observed run notices the idleness.
         let result = run(
-            node("setTimeout(()=>{},60000)", 2),
+            node("setInterval(()=>{},2**31-1)", 2),
             Duration::from_millis(50),
         )
         .unwrap();
-        assert_eq!(result.status["stop"]["kind"], "hung");
-        assert!(!result.status["signal"].is_null());
+        assert_eq!(result.status["stop"]["kind"], "hung", "{}", result.status);
+        assert_eq!(result.status["signal"], 9, "{}", result.status);
     }
 
     #[test]

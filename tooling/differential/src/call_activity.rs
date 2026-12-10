@@ -280,6 +280,28 @@ struct OwnedChild {
     pid: u32,
     identity: Option<(u64, u32)>,
     cleanup: CleanupState,
+    /// The supervisor sent its SIGKILL to the group while the leader still
+    /// ran: a leader that had already exited was not ended by it.
+    killed: bool,
+}
+
+/// The signal `OwnedChild::finish` sends (`kill -KILL`); POSIX fixes it at 9.
+const SUPERVISOR_SIGNAL: i32 = 9;
+
+/// A stop decided from observations holds only if it happened: the
+/// supervisor sent its SIGKILL while the leader still ran, and that signal is
+/// what ended the leader. A program that ended first -- its own exit, a signal of its own,
+/// or a SIGKILL the supervisor never sent (the kernel's OOM killer, a cgroup
+/// limit) -- keeps that end as its result, never relabelled hung or runaway.
+/// When the leader ends on its own, finishing the group still kills members it
+/// left running; that is cleanup after its end, not a stop of the program.
+fn held_stop(
+    decided: Option<Incomplete>,
+    killed: bool,
+    leader: std::process::ExitStatus,
+) -> Option<Incomplete> {
+    use std::os::unix::process::ExitStatusExt as _;
+    decided.filter(|_| killed && leader.signal() == Some(SUPERVISOR_SIGNAL))
 }
 
 impl OwnedChild {
@@ -290,23 +312,28 @@ impl OwnedChild {
         let group = self.pid;
         let identity = self.identity;
         let child = &mut self.child;
+        let killed_flag = &mut self.killed;
         self.cleanup.run(group, || {
             // The waiter can already have reaped the leader. Surviving members
             // retain this PGID, preventing its number from being reused; always
             // finish that owned group even after the leader's exit event.
+            let mut leader_running = false;
             if let Some(now) = process_at(group)? {
                 ensure!(
                     now.group == group
                         && identity.is_none_or(|identity| (now.started, now.session) == identity),
                     "refusing a changed child group"
                 );
+                leader_running = now.running;
             }
             let remaining = group_remains(group)?;
             if remaining {
                 let killed = Command::new("kill")
                     .args(["-KILL", "--", &format!("-{group}")])
                     .output()?;
-                if !killed.status.success() {
+                if killed.status.success() {
+                    *killed_flag = leader_running;
+                } else {
                     // A group that exited between observation and kill needs no
                     // signal. A live group must never be silently left behind.
                     ensure!(!group_remains(group)?, "cannot stop owned compiled group");
@@ -705,9 +732,10 @@ impl Watch {
             }
             self.group_at = now;
         }
-        // The waiter may have reaped it before its exit message is dequeued.
-        // That message, rather than a timer, will finish the owned group.
-        let Some(current) = probe.leader(group)? else {
+        // The waiter may have reaped it, or not yet reaped it (a zombie),
+        // before its exit message is dequeued: either way it has exited, and
+        // that message, rather than a timer, will finish the owned group.
+        let Some(current) = probe.leader(group)?.filter(|leader| leader.running) else {
             return Ok(None);
         };
         ensure!(
@@ -778,6 +806,7 @@ impl Running {
             pid,
             identity: None,
             cleanup: CleanupState::Pending,
+            killed: false,
         };
         let identity = process_at(owned.pid)?.context("supervised program has no identity")?;
         ensure!(
@@ -947,13 +976,14 @@ impl Running {
                 .map_err(|_| anyhow::anyhow!("child reader panicked"))?;
         }
         result?;
+        let status = self.status.context("owned child has no exit event")?;
         Ok(Finished {
             output: Output {
-                status: self.status.context("owned child has no exit event")?,
+                status,
                 stdout: self.stdout,
                 stderr: self.stderr,
             },
-            incomplete: self.incomplete,
+            incomplete: held_stop(self.incomplete, self.owned.killed, status),
         })
     }
 }
@@ -985,6 +1015,8 @@ mod tests {
         descendant_cpu: std::cell::Cell<u64>,
         busy: bool,
         present: bool,
+        /// Exited but not yet reaped: a zombie leader.
+        exited: bool,
     }
     impl Scripted {
         fn new(busy: bool) -> Self {
@@ -994,6 +1026,7 @@ mod tests {
                 descendant_cpu: std::cell::Cell::new(0),
                 busy,
                 present: true,
+                exited: false,
             }
         }
         fn advance(&self, by: Duration) {
@@ -1015,11 +1048,17 @@ mod tests {
         }
         fn leader(&self, group: u32) -> Result<Option<Process>> {
             Ok(self.present.then_some(Process {
-                state: if self.busy { 'R' } else { 'S' },
+                state: if self.exited {
+                    'Z'
+                } else if self.busy {
+                    'R'
+                } else {
+                    'S'
+                },
                 group,
                 session: group,
-                running: true,
-                busy: self.busy,
+                running: !self.exited,
+                busy: self.busy && !self.exited,
                 started: 7,
                 cpu: self.cpu.get(),
             }))
@@ -1075,6 +1114,135 @@ mod tests {
             watch.sample(&probe, 42, (7, 42), None).unwrap().is_none(),
             "the exit event, not inactivity, finishes an exited child"
         );
+    }
+    #[test]
+    fn a_zombie_leader_past_the_idle_bound_has_exited_and_is_not_hung() {
+        let idle = Duration::from_millis(50);
+        // The control differs in one thing: its sleeping leader still runs.
+        for exited in [false, true] {
+            let mut probe = Scripted::new(false);
+            probe.exited = exited;
+            let mut watch = probe.watch(Limits {
+                cpu_seconds: 30.0,
+                idle,
+            });
+            probe.advance(idle * 4);
+            let verdict = watch.sample(&probe, 42, (7, 42), None).unwrap();
+            assert_eq!(
+                verdict.is_some_and(|stop| matches!(stop.kind, IncompleteKind::Hung)),
+                !exited,
+                "exited={exited}"
+            );
+        }
+    }
+    #[test]
+    fn a_decided_stop_holds_only_when_the_supervisors_kill_ended_the_leader() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let hung = || {
+            Some(Incomplete {
+                kind: IncompleteKind::Hung,
+                reason: "idle".into(),
+                case_index: None,
+            })
+        };
+        let exited = |code: i32| std::process::ExitStatus::from_raw(code << 8);
+        let signaled = std::process::ExitStatus::from_raw;
+        // (verdict, our SIGKILL sent while the leader ran, leader status, stop held)
+        for (decided, killed, status, held, case) in [
+            (hung(), true, signaled(9), true, "our SIGKILL ended it"),
+            (
+                hung(),
+                false,
+                exited(0),
+                false,
+                "it exited first; no member was left to kill",
+            ),
+            (
+                hung(),
+                true,
+                exited(0),
+                false,
+                "its exit won the race with our kill",
+            ),
+            (
+                hung(),
+                true,
+                exited(124),
+                false,
+                "its own exit 124 is not our stop",
+            ),
+            (
+                hung(),
+                true,
+                signaled(6),
+                false,
+                "it aborted itself before our kill",
+            ),
+            (
+                hung(),
+                false,
+                signaled(9),
+                false,
+                "a SIGKILL we never sent (OOM, cgroup)",
+            ),
+            (None, true, signaled(9), false, "no verdict, no stop"),
+        ] {
+            assert_eq!(held_stop(decided, killed, status).is_some(), held, "{case}");
+        }
+    }
+    #[test]
+    fn a_leader_that_exits_on_its_own_reports_its_exit_and_its_leftovers_are_killed() {
+        // The leader exits 3 and leaves a member running, holding stdout
+        // open. A stop decided as it ended (a verdict from earlier
+        // observations) is not what ended it: finishing the group kills the
+        // member, and the record is the leader's own exit with no stop.
+        // The control differs in one thing: no verdict.
+        for decided in [false, true] {
+            let mut command = Command::new("sh");
+            command.args(["-c", "sleep 600 & echo $!; exit 3"]);
+            let mut running = Running::spawn(
+                command,
+                Limits {
+                    cpu_seconds: 30.0,
+                    idle: Duration::from_mins(10),
+                },
+                None,
+            )
+            .unwrap();
+            let leader = running.owned.pid;
+            // The waiter reaps the leader; no wall bound, the event decides.
+            while process_at(leader)
+                .unwrap()
+                .is_some_and(|process| process.running)
+            {
+                LiveCleanup.pause();
+            }
+            if decided {
+                running.incomplete = Some(Incomplete {
+                    kind: IncompleteKind::Hung,
+                    reason: "decided before the leader's own exit".into(),
+                    case_index: None,
+                });
+            }
+            let finished = running.run().unwrap();
+            assert_eq!(finished.output.status.code(), Some(3), "decided={decided}");
+            assert!(
+                finished.incomplete.is_none(),
+                "decided={decided}: {:?}",
+                finished.incomplete
+            );
+            let member: u32 = std::str::from_utf8(&finished.output.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(
+                process_at(member)
+                    .unwrap()
+                    .is_none_or(|process| !process.running),
+                "decided={decided}: the leader's leftover still runs"
+            );
+        }
     }
     #[test]
     fn running_waiting_and_kernel_held_threads_are_busy_and_sleeping_ones_are_not() {
@@ -1282,6 +1450,7 @@ else:
             child: Some(child),
             identity: None,
             cleanup: CleanupState::Pending,
+            killed: false,
         };
         let output = owned.child.as_mut().unwrap().stdout.take().unwrap();
         let mut ready = String::new();
