@@ -32,7 +32,7 @@ const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(opti
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
 import type { Applier, Recorder } from "./records.ts";
 import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, admitHourlyCount, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_SILENCE_MS, RECORDS_UNIT_LOG, recordsUnit, recordsWallGuard, runHourlyCount, statusText, TEST262_NEW_FAILS, upkeepOnce, waitForControllerCycle, type CountEffects, type Effects, type UpkeepEffects} from "./service.ts";
-import {aimedAt,countInstrumentAt,countInstrumentKey,countProbeKey,reachesAny,searchAsync} from "./culprit.ts";
+import {aimedAt,countInstrumentAt,countInstrumentKey,countProbeKey,reachesAny,searchAsync,type Reach} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
 import { expireMeasurementBudget, readMeasurementUnit, recoverSession, SESSION_JOURNAL, SESSION_UNIT } from "./bench-session.ts";
 import {CommandLifetime} from "../differential/command-entry/main.ts";
@@ -328,6 +328,139 @@ test("a restarted culprit search adopts its exact fresh probe without measuring 
   assert.equal(units.specs.length, 1);
   assert.equal(gate.measured.length, 1);
   void abandoned;
+});
+
+/**
+ * The 12-04 sequence (#1366): a wide search opens at main1 and probes it in
+ * its unit; controller code lands as main2 and the controller restarts while
+ * the probe runs; the probe then finishes. `main2` is what that landing
+ * writes, `owed` what the owed rules say it reaches ("throw": they cannot
+ * say), and `recheckHangs` leaves the recheck at main2 running for a second
+ * restart. Two red wide steps, as two of 12-04's seven.
+ */
+const MOVED_STEPS = ["integrity", "rust-inputs"];
+async function restartedWideSearch(t: TestContext, options: { heldAtStart?: boolean; main2?: Record<string, string | null>; owed?: Reach | "throw"; live?: boolean; recheckHangs?: boolean } = {}) {
+  const repo = repository(t), units = stubUnits(), now = new Date("2026-11-06T12:00:00Z");
+  const gate = fakeGate(repo, { wide: MOVED_STEPS, all: ["build", "tests", ...MOVED_STEPS] });
+  const first = repo.commit({ "a.txt": "first" }, "first");
+  assert.equal(await cycle(measuredInline(harness(repo, gate), first)), "core");
+  const parent = repo.commit({ "a.txt": "one" }, "one");
+  const culprit = repo.commit({ "RED/integrity": "", "RED/rust-inputs": "" }, "breaks two wide steps\n\nFixes #101");
+  repo.commit({ "a.txt": "three" }, "three");
+  const red = repo.commit({ "a.txt": "four" }, "four");
+  const main1 = repo.commit({ "b.txt": "main1", ...options.heldAtStart ? { "HELD/rust-inputs": "" } : {} }, "main1");
+  let main2 = "";
+  const reachEach: Effects["reachEach"] = (_base, _tip, commits) => {
+    if (options.owed === "throw" && commits.includes(main2)) throw Error("fixture: no owed rule for c.txt");
+    return commits.map(commit => commit === main2 && options.owed !== "throw" ? options.owed ?? { catalogue: MOVED_STEPS, reached: [] } : null);
+  };
+  const state = readState(repo.layout.state), redRun = join(repo.root, "red wide run");
+  state.nightly = now.toISOString();
+  state.wide.last_green = { commit: first, at: now.toISOString(), verdict: "green", failed: [], run: join(repo.root, "green wide run") };
+  state.wide.last_run = { commit: red, at: now.toISOString(), verdict: "red", failed: MOVED_STEPS, run: redRun };
+  state.searching = { part: "wide", commit: red, run: redRun, start: main1, probes: {} };
+  writeState(repo.layout.state, state);
+  const land = () => main2 = repo.commit({ "c.txt": "controller", ...options.main2 }, "controller code");
+  const opening = detached(harness(repo, gate, { units, now, reachEach }), first);
+  if (options.live) {
+    // The control: the same controller sees its probe finish.
+    opening.measurement!.wait = async () => {
+      const active = readState(repo.layout.state).measurement!;
+      if (!main2) { land(); units.finish(TEST_MEASUREMENT, () => runMeasurementJob(active, first, gate)); }
+    };
+    await cycle(opening);
+    return { repo, gate, fx: opening, culprit, parent, main1, main2, probes: wideProbes(gate) };
+  }
+  void cycle(opening);
+  await waitFor("the starting wide probe", () => units.running(TEST_MEASUREMENT));
+  const active = readState(repo.layout.state).measurement!;
+  assert.equal(active.request.commit, main1);
+  land();
+  const restarted = detached(harness(repo, gate, { units, now, reachEach }), main2);
+  assert.equal(await cycle(restarted), "idle", "the restarted controller adopts the running probe");
+  units.finish(TEST_MEASUREMENT, () => runMeasurementJob(active, first, gate));
+  if (options.recheckHangs) {
+    // Every probe finishes at once but the recheck at main2, which is running when the controller restarts again.
+    const hanging = detached(harness(repo, gate, { units, now, reachEach }), main2), start = units.start.bind(units);
+    units.start = spec => {
+      const error = start(spec), probe = readState(repo.layout.state).measurement!;
+      if (!error && probe.request.commit !== main2) units.finish(spec.name, () => runMeasurementJob(probe, main2, gate));
+      return error;
+    };
+    void cycle(hanging);
+    await waitFor("the recheck at main2", () => units.running(TEST_MEASUREMENT) && readState(repo.layout.state).measurement?.request.commit === main2);
+    units.start = start;
+    const recheck = readState(repo.layout.state).measurement!;
+    assert.equal(await cycle(detached(harness(repo, gate, { units, now, reachEach }), main2)), "idle");
+    units.finish(TEST_MEASUREMENT, () => runMeasurementJob(recheck, main2, gate));
+  }
+  const fx = measuredInline(harness(repo, gate, { units, now, reachEach }), main2);
+  for (let i = 0; i < 8 && readState(repo.layout.state).searching; i++) await cycle(fx);
+  return { repo, gate, fx, culprit, parent, main1, main2, probes: wideProbes(gate) };
+}
+const wideProbes = (gate: FakeGate) => gate.measured.filter(row => row.label === "wide-probe").map(row => ({ commit: row.commit, steps: row.steps }));
+
+/** The submitted revert's message and the culprit issue's comment: both carry the same audit. */
+function movedAudit(f: Awaited<ReturnType<typeof restartedWideSearch>>) {
+  assert.equal(f.fx.submitted.length, 1, f.fx.lines.join("\n"));
+  const revert = f.fx.submitted[0]!.commit;
+  assert.equal(f.repo.git.commit(`${revert}^`), f.main2, "the revert is composed on main as it is");
+  const message = f.repo.git.run(["log", "-1", "--format=%B", revert]), comment = f.fx.told.map(row => row.comment).join("\n");
+  assert.deepEqual(f.fx.told.map(row => row.n), [101]);
+  const pair = new RegExp(`Main moved past the pin ${f.main1.slice(0, 12)} to ${f.main2.slice(0, 12)} during the search\\. The proof stands: ` +
+    `red at ${f.culprit.slice(0, 12)} \\(probe \`?\\S+wide-probe-${f.culprit.slice(0, 12)}-\\d+\`?\\), green at its parent ${f.parent.slice(0, 12)} \\(probe \`?\\S+wide-probe-${f.parent.slice(0, 12)}-\\d+\`?\\)\\.`);
+  assert.match(message, pair);
+  assert.match(comment, pair);
+  return { message, comment };
+}
+
+test("a wide probe running across a controller restart is adopted, and its culprit reverted on the moved main", async t => {
+  const f = await restartedWideSearch(t);
+  assert.deepEqual(f.probes.filter(row => row.commit === f.main2), [], "main2 reaches no failed step: nothing is measured there");
+  assert.deepEqual(f.probes.filter(row => row.commit === f.main1).length, 1, "the adopted probe is the search's start");
+  const saved = readState(f.repo.layout.state);
+  assert.equal(saved.wide.last_run?.search?.result, `culprit ${f.culprit.slice(0, 12)}`);
+  assert.deepEqual(saved.culprits.map(row => [row.commit, row.steps]), [[f.culprit, MOVED_STEPS]]);
+  const { message, comment } = movedAudit(f);
+  const none = `${f.main2.slice(0, 12)} reaches none of integrity, rust-inputs: the owed rules reach no step.`;
+  assert.ok(message.includes(none), message);
+  assert.ok(comment.includes(`- ${none}`), comment);
+  assert.doesNotMatch(message, /checked again/);
+});
+
+test("an adopted starting probe with a step unmeasured decides the search as the live controller would", async t => {
+  const live = await restartedWideSearch(t, { heldAtStart: true, live: true });
+  const restarted = await restartedWideSearch(t, { heldAtStart: true });
+  const result = (f: typeof live) => readState(f.repo.layout.state).wide.last_run?.search?.result;
+  assert.match(result(live) ?? "", new RegExp(`^held: newest main ${live.main1.slice(0, 12)} could not be measured: no verdict for rust-inputs`));
+  assert.equal(result(restarted), result(live)?.replace(live.main1.slice(0, 12), restarted.main1.slice(0, 12)));
+  assert.deepEqual(restarted.probes.map(row => row.commit), [restarted.main1], "no second probe at main2");
+  assert.deepEqual(live.probes.map(row => row.commit), [live.main1]);
+});
+
+for (const arm of ["red", "green", "unknown reach", "restart during the recheck"] as const) test(`a landing past the pin rechecks only the failed steps it reaches: ${arm}`, async t => {
+  const f = await restartedWideSearch(t, {
+    owed: arm === "unknown reach" ? "throw" : { catalogue: MOVED_STEPS, reached: ["integrity"] },
+    ...arm === "green" ? { main2: { "RED/integrity": null } } : {},
+    recheckHangs: arm === "restart during the recheck",
+  });
+  const rechecked = arm === "unknown reach" ? MOVED_STEPS : ["integrity"];
+  assert.deepEqual(f.probes.filter(row => row.commit === f.main2), [{ commit: f.main2, steps: rechecked }], "one recheck, of the reached steps only");
+  const saved = readState(f.repo.layout.state);
+  const standing = arm === "green" ? ["rust-inputs"] : MOVED_STEPS;
+  assert.deepEqual(saved.culprits.map(row => [row.commit, row.steps]), [[f.culprit, standing]]);
+  const { message, comment } = movedAudit(f);
+  const recheck = /The failed steps those landings may reach, ([^,]+(?:, [^,]+)?), were checked again at \w+ \(probe `?(\S+?)`?\): (.*)\./.exec(message);
+  assert.ok(recheck, message);
+  assert.equal(recheck[1], rechecked.join(", "));
+  assert.equal(recheck[3], rechecked.map(step => `${step} ${arm === "green" ? "green" : "red"}`).join(", "));
+  assert.ok(comment.includes(`checked again at ${f.main2.slice(0, 12)} (probe \`${recheck[2]}\`)`), comment);
+  const decided = `${f.main2.slice(0, 12)} ${arm === "unknown reach" ? "has an unknown reach, so it may reach" : "reaches"} ${rechecked.join(", ")}: decided by the recheck (probe ${recheck[2]}).`;
+  assert.ok(message.includes(decided), message);
+  if (arm === "green") {
+    assert.ok(f.fx.lines.includes(`integrity fixed forward at ${f.main2.slice(0, 12)} (probe ${recheck[2]}). The next core checks main again`), f.fx.lines.join("\n"));
+    assert.deepEqual(saved.wide.green_boundaries?.map(row => [row.commit, row.coverage]), [[f.main2, { integrity: null }]]);
+  } else assert.equal(saved.wide.green_boundaries, undefined);
 });
 
 for (const mode of ["ordinary", "fresh", "held parent"] as const) test(`an interrupted probe is remeasured and retained through ${mode}`, async t => {
@@ -8077,7 +8210,7 @@ function seedRedCountSearch(f: CountFixture, tip: string) {
   writeState(f.repo.layout.state, f.state);
 }
 
-test("a handoff probes current main when tooling repeats red but native counts were held", async t => {
+test("a handoff replays a pinned start whose native counts were held, and holds as the live search would", async t => {
   const steps = ["tooling", "native-counts"];
   const f = countReuseFixture(t, approvalPolicy(), ["build", ...steps]);
   const { repo, gate } = f;
@@ -8110,11 +8243,12 @@ test("a handoff probes current main when tooling repeats red but native counts w
   assert.deepEqual(saved?.unmeasured, ["native-counts"]);
 
   assert.equal(await cycle(measuredInline(harness(repo, gate, { units }), main)), "core");
-  assert.deepEqual(f.measured.map(m => [m.label, m.commit, m.steps]), [
-    ["core-probe", pinned, steps], ["core-probe", main, steps],
-  ]);
-  assert.match(readState(repo.layout.state).core.last_run?.search?.result ?? "", new RegExp(`tooling, native-counts fixed forward at ${main.slice(0, 12)}`));
-  assert.equal(verified(repo), f.good);
+  assert.deepEqual(f.measured.map(m => [m.label, m.commit, m.steps]), [["core-probe", pinned, steps]], "the adopted start decides; main is not probed again");
+  assert.equal(readState(repo.layout.state).core.last_run?.search?.result, `held: newest main ${pinned.slice(0, 12)} could not be measured: no verdict for native-counts`);
+  // As after a live hold, the full core on current main owns the newer tip, where the fix landed.
+  assert.equal(await cycle(measuredInline(harness(repo, gate, { units, now: new Date(Date.parse(at) + 31 * 60_000) }), main)), "core");
+  assert.deepEqual(f.measured.map(m => [m.label, m.commit]), [["core-probe", pinned], ["core", main]]);
+  assert.equal(verified(repo), main);
   void pending;
 });
 

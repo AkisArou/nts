@@ -321,7 +321,7 @@ function aimedAtMain(p: Probe, failures: Probe["failures"], targets: SearchInput
 }
 
 /** Judge the first probe against the red run's targets and original tip. */
-export function judgeInitialProbe(p: Probe, originalTip: string, failures: Probe["failures"], targets: SearchInput["targets"]): Probe {
+function judgeInitialProbe(p: Probe, originalTip: string, failures: Probe["failures"], targets: SearchInput["targets"]): Probe {
   return p.base === originalTip ? aimedAt(p, targets) : aimedAtMain(p, failures, targets);
 }
 

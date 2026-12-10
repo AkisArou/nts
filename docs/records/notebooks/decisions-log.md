@@ -6124,3 +6124,35 @@ row, and retiring it leaves the rise red; only a fresh count re-based to
 04d81548 is green. The coordinator decided the general rule, computed from
 `refs/heads/verified` under the landing host's tools, for the ordinary
 refusal and the stranded note alike.
+
+## A proved wide culprit survives an advance of main (12-10)
+
+For #1366, the coordinator approved two rules. This supersedes the wide part
+of [Green culprit probes end the search at the pin (12-03)](#green-culprit-probes-end-the-search-at-the-pin-12-03):
+"A red proof can establish a revert only while its starting pin is current"
+no longer holds for wide searches. It extends
+[A proved core culprit survives an advance of main (12-07)](#a-proved-core-culprit-survives-an-advance-of-main-12-07)
+to wide culprits.
+
+On 12-04 a controller restart for new controller code fell inside a wide
+culprit search. The restarted controller adopted the running probe at
+4ca4a918be1f (its six red rows in `state-v2.json` are stamped
+01:58:41.801Z), then refused it as the search's start because rust-inputs
+was INSTRUMENT, and probed the newer main 01e93688b392 again. Had the start
+been complete, the replayed bisection would have found its culprit and then
+dropped it: a wide culprit was deferred whenever main had moved past the
+pin, which a restart for controller code always means. Evidence:
+`~/.cache/nts-scratch/coordinator/wide-probe-restart-20261204/controller-journal.txt`
+(SHA-256 10c4df7fc704a026c49ed7eaea209ca46946ae45bce933c9dc3dd357ea530f6d).
+
+- An adopted probe decides the search as its live finish would. A finished
+  starting receipt is replayed at its pin, with or without unmeasured steps;
+  only a start that measured nothing is measured again at current main.
+  Holding the search on one unmeasured step is #1380's question.
+- A proved wide culprit survives an advance of main. Landings since the pin
+  are judged per failed step by the owed rules, and an unknown reach counts
+  as reaching. The reached steps alone are checked once at the captured tip;
+  a green one is fixed forward with a wide green boundary, and the rest keep
+  the historical proof. The revert's message and the culprit issue's comment
+  name the pin, the red and green pair, each commit's reach and the deciding
+  recheck run.

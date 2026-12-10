@@ -1011,11 +1011,12 @@ supervisor code after joining the child. A verified revision without the
 supervisor entry leaves the installed supervisor in place. A controller
 handoff leaves the independent units running. The next controller adopts any
 finished probe and retains the saved range observations and probe receipts.
-It keeps the saved pin when the exact starting request has complete,
-usable evidence for the aimed steps, including the current count instrument,
+An adopted probe decides the search as its live finish would: the search
+keeps the saved pin when the exact starting request finished red or green,
+even with a step unmeasured, including the current count instrument,
 snapshot and approval policy when the request includes native counts. If
-the evidence cannot be replayed and main has advanced, the search starts
-at current main. An interrupted probe leaves a receipt without a verdict.
+the start measured nothing (interrupted or wholly held) and main has
+advanced, the search starts at current main. An interrupted probe leaves a receipt without a verdict.
 A repeated request measures again and retains the interrupted receipt
 when it saves the replacement. Stop the active measurement with
 `systemctl --user stop nts-full-check-gate`.
@@ -1100,14 +1101,20 @@ What follows from a run:
   clean lines. Historical observations retain their original run provenance
   and are keyed by base commit, sorted revert composition and step. Ordinary
   probes can reuse those observations in a later cycle. Fresh confirmations
-  still execute. The historical proof stays valid when main advances. For a
-  core culprit still on main, the controller checks what landed after the
-  pin. If any landing reaches the proved failures, it probes those steps
-  once at the captured newer tip, narrowing tooling to the named test files.
-  A green probe for those failures records a fix forward and keeps its run
-  as a green boundary for the measured subjects in later searches. The
-  boundary remains until a full green core reaches it. A red or
-  inconclusive probe leaves the historical proof in force. Further landings
+  still execute. The historical proof stays valid when main advances, for a
+  core or a wide culprit still on main. The controller judges what landed
+  after the pin per failed step, by the owed rules: a commit whose reach is
+  unknown reaches every step. If any landing reaches a proved failure's
+  step, it probes the reached steps alone, once, at the captured newer tip,
+  narrowing tooling to the named test files. A step green there is fixed
+  forward and keeps that run as a green boundary for the measured subjects
+  in later searches, until a full green run of its part reaches it. The
+  other steps keep the historical proof: a red, unmeasured or unreached step
+  is reverted on it. The revert's message and the culprit issue's comment
+  name the pin, the red and green pair, each commit since the pin with the
+  steps it reaches by the owed rules, and the recheck run that decided the
+  reached ones. A recheck interrupted by a controller restart resumes from
+  its saved tip and receipt. Further landings
   during that probe do not start a new probe or a new bisection. The controller
   composes the inverse at current main and records that base alongside the
   original run evidence. The landing publication lock keeps main current
@@ -1115,8 +1122,7 @@ What follows from a run:
   publication, the controller retries applicability on the new base. A
   published conflict leaves the culprit standing for a fix forward. The next
   full core owns the new tip's verdict, and any ensuing search takes out
-  pending reverts before attributing the remaining red. A wide search still
-  acts at its pin and leaves a moved tip for the next cycle.
+  pending reverts before attributing the remaining red.
   The full check reverts a still-red culprit, and re-landing it with a fix is
   a task again: the issue the commit names is reopened, with a comment
   that gives the red steps, their logs, the search and the revert. A commit
@@ -3449,9 +3455,17 @@ death; an absent timestamp remains explicit after forced termination.
   the proved failures, one targeted probe can establish a fix forward and
   give later searches a green boundary for the covered subjects. Otherwise
   the controller acts on the historical proof, composing the inverse on current
-  main or publishing a conflict under the landing publication lock. A wide
-  search still acts at its pinned main
+  main or publishing a conflict under the landing publication lock
   ([log](records/notebooks/decisions-log.md#a-proved-core-culprit-survives-an-advance-of-main-12-07)).
+
+- **A proved wide culprit survives an advance of main, and an adopted probe
+  decides as a live one** (12-10). The core rule above holds for wide
+  culprits too. Reach is judged per failed step, never per part, and an
+  unknown reach counts as reaching. The revert and the issue comment name
+  the pin, the proof's pair, each later commit's reach and the deciding
+  recheck. A restarted controller replays a finished starting probe at its
+  pin
+  ([log](records/notebooks/decisions-log.md#a-proved-wide-culprit-survives-an-advance-of-main-12-10)).
 
 - **A search aims at the red tip's subjects** (12-05). On a step whose
   identity rows are stable subjects, a probe counts as red only when it

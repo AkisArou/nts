@@ -253,6 +253,12 @@ export type HeldCulpritAction = {
 
 const STATE_VERSION = 3;
 
+/**
+ * An open search: `start` pins its starting probe, whose adopted receipt
+ * decides the search as a live finish would; `decision` is the tip at which
+ * a proved culprit's reached steps are checked again after main moved past
+ * the pin (either part), so a restart resumes that one recheck.
+ */
 type SearchProgress = { commit: string; run: string; probes: Record<string, Probe>;
   start?: string; decision?: string; reach?: Record<string, Reach[]> };
 

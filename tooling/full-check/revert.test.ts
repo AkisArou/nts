@@ -57,3 +57,24 @@ test("a queued revert that stops applying on main is withdrawn, and its culprit 
   assert.match(standDownComment(d), /Until a commit naming this issue lands after main-commit, the full check awaits that fix on tests/);
   assert.match(standDownLine(d), /^- Fix bad-commit \("breaks tests"\) forward: .*its revert rev-commit no longer applies on main main-commit/);
 });
+
+test("a revert on a main that moved past the pin names the proof, each landing's reach and the deciding recheck", () => {
+  const moved: Finding = {...finding, steps: ["tests", "integrity"], moved: {
+    pin: "main-commit", check: "check-commit", steps: ["tests", "integrity"],
+    pair: {red: {commit: "bad-commit", run: "/runs/red-proof"}, green: {commit: "parent-sha", run: ""}},
+    recheck: {steps: ["tests"], run: "/runs/recheck", outcome: "tests red"},
+    commits: [{commit: "docs-commit", reached: [], owed: ["docs"]}, {commit: "check-commit", reached: ["tests"], owed: null}],
+  }};
+  const message = revertMessage(moved, "later-commit");
+  assert.ok(message.includes([
+    "Main moved past the pin main-commit to check-commit during the search. The proof stands: red at bad-commit (probe /runs/red-proof), green at its parent parent-sha (this search's earlier probes).",
+    "The failed steps those landings may reach, tests, were checked again at check-commit (probe /runs/recheck): tests red.",
+    "docs-commit reaches none of tests, integrity: the owed rules reach docs.",
+    "check-commit has an unknown reach, so it may reach tests: decided by the recheck (probe /runs/recheck).",
+    "Main moved on to later-commit after check-commit: the next full check run judges those commits.",
+    "Revert composed on main at later-commit.",
+  ].join("\n")), message);
+  assert.ok(issueComment(moved, "rev-commit", undefined, "later-commit").includes("- docs-commit reaches none of tests, integrity: the owed rules reach docs.\n- check-commit has an unknown reach, so it may reach tests: decided by the recheck (probe `/runs/recheck`)."));
+  const { commits: _, ...unrelated } = moved.moved!;
+  assert.match(revertMessage({...moved, moved: unrelated}, "check-commit"), /\ncheck-commit does not descend from the pin, so every failed step was checked again\.\n/);
+});
