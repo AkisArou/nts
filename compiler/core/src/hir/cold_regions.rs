@@ -54,8 +54,9 @@
 //! - A region holding a suspension (`await`, `yield`): a resumption re-enters
 //!   its function, not a callee.
 //! - Frame storage the caller placed. A region that reads a value that is or
-//!   holds storage in the caller's frame stays: the callee would reach storage
-//!   its caller owns. Storage the region places itself (a message's number
+//!   holds storage in the caller's frame stays, whether it reads it as a
+//!   live-in or receives it into its head's parameter along an edge: the
+//!   callee would reach storage its caller owns. Storage the region places itself (a message's number
 //!   text, an error object that never leaves) moves with it and is placed in
 //!   the new function's frame. Its lifetime is unchanged: escape analysis
 //!   proved it ends with the caller's activation, and the caller's activation
@@ -65,8 +66,11 @@
 //!   their own lifetime checks, written for the function that declared them.
 //! - A live-in array allocated by the caller: a call taking it would end the
 //!   caller's proof that the array keeps its allocated length
-//!   ([`super::allocated_length_is_exact`]), which the hot code reads.
-//! - A live-in that may be `undefined`: its definedness proof is the caller's.
+//!   ([`super::allocated_length_is_exact`]), which the hot code reads. An
+//!   array an edge carries into the head's parameter has no such proof to
+//!   lose: carrying it already ends it.
+//! - A live-in or head parameter that may be `undefined`: its definedness
+//!   proof is the caller's.
 //!
 //! # Where
 //!
@@ -428,7 +432,9 @@ fn reached(func: &Func, head: BlockId) -> Vec<BlockId> {
 }
 
 /// The live-ins of a region it may move, in value order; `None` where a rule in
-/// the module's list keeps it.
+/// the module's list keeps it. The stub passes the live-ins and then the
+/// head's parameters, so every value that crosses into the new function is
+/// held to the same rules, whichever of the two ways it arrives.
 fn eligible(func: &Func, content: &[BlockId], frame: &FxHashSet<ValueId>) -> Option<Vec<ValueId>> {
     let mut defined: FxHashSet<ValueId> = FxHashSet::default();
     let mut used: Vec<ValueId> = Vec::new();
@@ -455,16 +461,25 @@ fn eligible(func: &Func, content: &[BlockId], frame: &FxHashSet<ValueId>) -> Opt
     let mut live_in: Vec<ValueId> = used.into_iter().filter(|v| !defined.contains(v)).collect();
     live_in.sort_unstable_by_key(|v| v.0);
     live_in.dedup();
-    for &value in &live_in {
-        let op = func.value(value);
-        if frame.contains(&value)
-            || matches!(op.kind, OpKind::ArrayNew { .. })
-            || matches!(op.ty, HirType::PossiblyUndefined(_) | HirType::Void)
-        {
-            return None;
-        }
+    let head = &func.blocks[content[0].0 as usize];
+    if live_in
+        .iter()
+        .chain(&head.params)
+        .any(|value| stays_in_the_caller(func, *value, frame))
+    {
+        return None;
     }
     Some(live_in)
+}
+
+/// A value the new function may not receive as an argument: storage in the
+/// caller's frame (directly, or through an edge into a block parameter), an
+/// array the caller still builds, or a type no argument can carry.
+fn stays_in_the_caller(func: &Func, value: ValueId, frame: &FxHashSet<ValueId>) -> bool {
+    let op = func.value(value);
+    frame.contains(&value)
+        || matches!(op.kind, OpKind::ArrayNew { .. })
+        || matches!(op.ty, HirType::PossiblyUndefined(_) | HirType::Void)
 }
 
 /// An operation a region holding it cannot leave its function with.

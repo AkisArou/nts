@@ -249,13 +249,128 @@ fn a_region_placing_its_own_frame_storage_moves() {
     assert_eq!(frame_leaks(into), Vec::<ValueId>::new());
 }
 
+/// Whether `two_throws` with `kind` placed in its message building keeps its
+/// region; the unchanged function moves it (`a_region_feeding_two_throws_moves_whole`).
+fn stays_with(kind: OpKind, ty: HirType) -> bool {
+    let mut func = two_throws();
+    let op = value(&mut func, kind, ty);
+    func.blocks[3].ops.insert(0, op);
+    let mut taken = FxHashSet::default();
+    outline_func(&mut func, &mut taken).is_empty()
+}
+
+#[test]
+fn a_region_holding_a_suspension_stays() {
+    let input = ValueId(0);
+    assert!(stays_with(
+        OpKind::Await {
+            promise: input,
+            rejects_to: None,
+        },
+        HirType::NUMBER,
+    ));
+    assert!(stays_with(OpKind::Yield { value: input }, HirType::Void));
+    assert!(stays_with(
+        OpKind::Suspend {
+            promise: Some(input),
+            frame: input,
+            resume: "finish#resume".to_owned(),
+        },
+        HirType::Void,
+    ));
+    assert!(stays_with(
+        OpKind::PromiseSubscribe {
+            promise: input,
+            reaction: input,
+            slot: 0,
+        },
+        HirType::Void,
+    ));
+}
+
 #[test]
 fn a_region_holding_an_operation_bound_to_its_frame_stays() {
+    assert!(stays_with(
+        OpKind::NativeLocal { count: 1 },
+        HirType::Erased
+    ));
+    let signature =
+        crate::hir::native::FnPointer::spell(Vec::new(), crate::hir::native::Type::Void);
+    assert!(stays_with(
+        OpKind::NativeBlock {
+            invoke: ValueId(0),
+            context: ValueId(0),
+            signature: std::sync::Arc::new(signature),
+        },
+        HirType::Erased,
+    ));
+}
+
+#[test]
+fn a_region_holding_a_return_or_a_parameter_stays() {
+    assert!(stays_with(OpKind::Return(None), HirType::Void));
+    assert!(stays_with(OpKind::Param(0), HirType::NUMBER));
+}
+
+/// `if (a < 0) bad = sa; ... throw ... bad`: the head of the throw region
+/// receives the caller's frame-placed number text along the edge into it, as
+/// a block parameter rather than a live-in. It crosses the same boundary, so
+/// the region stays; the same edge carrying the caller's parameter moves.
+fn head_parameter_fed(frame: Option<u32>) -> Func {
+    // 0: text = number_to_string(input) [frame]; branch bad -> 2(text), 1.
+    // 1: return input. 2(p): build(p), build_more(p), throw.
     let mut func = two_throws();
-    let bound = value(&mut func, OpKind::Return(None), HirType::Void);
-    func.blocks[3].ops.insert(0, bound);
+    func.blocks.truncate(2);
+    let input = ValueId(0);
+    let text = value(
+        &mut func,
+        OpKind::Call {
+            callee: Callee::External("nts_number_to_string".to_owned()),
+            args: vec![input],
+            frame,
+        },
+        HirType::Managed(crate::hir::ManagedType::String),
+    );
+    func.blocks[0].ops.push(text);
+    let param = value(
+        &mut func,
+        OpKind::BlockParam(0),
+        HirType::Managed(crate::hir::ManagedType::String),
+    );
+    let bad = ValueId(1);
+    func.blocks[0].terminator = Terminator::Branch {
+        cond: bad,
+        then_target: BlockId(2),
+        then_args: vec![text],
+        else_target: BlockId(1),
+        else_args: Vec::new(),
+    };
+    let first = call(&mut func, "build_message", vec![param]);
+    let second = call(&mut func, "build_more", vec![param]);
+    let throw = call(&mut func, "nts_uncaught", vec![param]);
+    func.blocks.push(Block {
+        params: vec![param],
+        ops: vec![first, second, throw],
+        terminator: Terminator::Unreachable,
+    });
+    func
+}
+
+#[test]
+fn a_head_parameter_fed_frame_storage_stays() {
+    let mut func = head_parameter_fed(Some(40));
     let mut taken = FxHashSet::default();
     assert!(outline_func(&mut func, &mut taken).is_empty());
+    assert_eq!(func.blocks.len(), 3);
+}
+
+#[test]
+fn a_head_parameter_fed_heap_storage_moves() {
+    let mut func = head_parameter_fed(None);
+    let mut taken = FxHashSet::default();
+    let made = outline_func(&mut func, &mut taken);
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].0.params.len(), 1, "the head's parameter arrives");
 }
 
 #[test]

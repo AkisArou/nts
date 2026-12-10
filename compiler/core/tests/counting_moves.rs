@@ -69,10 +69,8 @@ fn a_rename_preserves_the_reference_its_consumer_needs() {
     }
 }
 
-/// The retains and releases left in the function named `name`, none if it is
-/// gone.
-/// Counting operations the function `name` runs, its throw-only regions
-/// moved to functions of their own included.
+/// The retains and releases the function named `name` runs, its throw-only
+/// regions moved to functions of their own included; none if it is gone.
 fn counting_in(prepared: &hir::Prepared, name: &str) -> usize {
     prepared
         .program
