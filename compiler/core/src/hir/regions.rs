@@ -152,7 +152,11 @@ fn column_helper(access: super::tables::ColumnAccess) -> Helper {
     match access {
         super::tables::ColumnAccess::Allocation => Helper::Makes,
         super::tables::ColumnAccess::Write { .. } => Helper::Fills { into: 0 },
-        super::tables::ColumnAccess::Read { .. } => Helper::Reads,
+        super::tables::ColumnAccess::Read { .. }
+        | super::tables::ColumnAccess::Probe { removes: false, .. } => Helper::Reads,
+        // A delete shrinks the table it is handed, as an array's length
+        // write does.
+        super::tables::ColumnAccess::Probe { removes: true, .. } => Helper::Grows { into: 0 },
     }
 }
 
@@ -223,7 +227,6 @@ fn helper_by_name(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Optio
         | "nts_array_at"
         | "nts_array_at_ref"
         | "nts_array_at_value"
-        | "nts_map_key_at"
         | "nts_value_of_number"
         | "nts_value_of_boolean"
         | "nts_raising"
@@ -254,14 +257,13 @@ fn helper_by_name(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Optio
         | "nts_number_to_exponential"
         | "nts_number_to_fixed"
         | "nts_number_to_precision"
-        | "nts_set_new"
         | "nts_array_new"
         | "nts_array_new_uninitialized"
         | "nts_array_join_str" => Helper::Makes,
         // The reference slice allocates even for an empty or full range.
         // It retains the selected elements in the new array.
         "nts_array_slice" | "nts_array_slice_ref" => Helper::Copies { from: 0 },
-        "nts_array_push_ref" | "nts_array_push_value" | "nts_array_unshift_ref" | "nts_set_add" => {
+        "nts_array_push_ref" | "nts_array_push_value" | "nts_array_unshift_ref" => {
             Helper::Fills { into: 0 }
         }
         "nts_array_push"
@@ -272,7 +274,6 @@ fn helper_by_name(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Optio
         | "nts_array_fill"
         | "nts_array_fill_bool"
         | "nts_array_sort_str"
-        | "nts_map_delete"
         // The C appends consume string 0 and return it or its grown copy.
         // Plain append and charAt copy code units from string 1. The other
         // appends produce code units from a scalar. Recheck this copy-only

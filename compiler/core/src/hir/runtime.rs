@@ -2062,7 +2062,43 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_set_add_f64",
+        Some(&[None, Some(HirType::NUMBER)]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_set_delete_f64",
+        Some(&[None, Some(HirType::NUMBER)]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_set_has_f64",
+        Some(&[None, Some(HirType::NUMBER)]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_set_key_at_f64",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 32,
+                signed: true,
+            }),
+        ]),
+        Some(HirType::NUMBER),
+        Raising::NoRaise,
+    ),
+    (
         "nts_set_new",
+        Some(&[Some(HirType::Float { bits: 64 })]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_set_new_f64",
         Some(&[Some(HirType::Float { bits: 64 })]),
         None,
         Raising::NoRaise,
@@ -3308,6 +3344,7 @@ pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
         | "nts_map_new_f64"
         | "nts_map_copy"
         | "nts_set_new"
+        | "nts_set_new_f64"
         | "nts_table_new"
         | "nts_promise_all"
         | "nts_promise_new"
@@ -3725,6 +3762,8 @@ pub const READS_ONLY: &[&str] = &[
     "nts_view_length",
     "nts_map_next",
     "nts_map_value_at_f64",
+    "nts_set_has_f64",
+    "nts_set_key_at_f64",
     "nts_regexp_find",
     "nts_regexp_last_index",
     "nts_str_char_code_at_fn",
@@ -3923,7 +3962,9 @@ pub const CONSUMES_STRING: &[&str] = &[
 ///
 /// Checked against `runtime/c/nts_runtime.c`: `nts_map_set` (through
 /// `nts_map_set_as` and `nts_map_set_unpromised`), `nts_map_entry_set`,
-/// `nts_set_add`, `nts_map_delete` and `nts_map_clear`. Between them they
+/// `nts_set_add`, `nts_map_delete` and `nts_map_clear`, and a raw Set's
+/// `nts_set_add_f64` and `nts_set_delete_f64`, which store and remove doubles
+/// and release nothing. Between them they
 /// insert a key (`nts_map_insert_at`, which retains it), overwrite a value
 /// (`nts_map_overwrite`, which retains the new one before releasing the old),
 /// delete or clear entries (releasing the key and value each held), and grow
@@ -3958,6 +3999,8 @@ pub const WRITES_ONLY_ITS_TABLE: &[&str] = &[
     "nts_map_set",
     "nts_map_set_f64",
     "nts_set_add",
+    "nts_set_add_f64",
+    "nts_set_delete_f64",
 ];
 
 /// Whether a helper's own slot writes affect only its first argument
@@ -4015,8 +4058,11 @@ mod tests {
                 super::declared(name).is_some(),
                 "`{name}` is in WRITES_ONLY_ITS_TABLE but the runtime declares no such helper"
             );
+            // A raw Set's writers take a number and no kind.
             assert!(
-                super::super::tables::kind_at(name).is_some() || *name == "nts_map_clear",
+                super::super::tables::kind_at(name).is_some()
+                    || super::super::tables::column_use(name).is_some()
+                    || *name == "nts_map_clear",
                 "`{name}` is not a keyed table helper"
             );
             assert!(

@@ -1,0 +1,16 @@
+ideal 2
+allocated 6
+because Two operations: the Set is released once where `work` returns, and the
+because copy `[...marks]` once beside it. Its elements are doubles in a raw
+because column (`NTS_SET_F64`): no add, has, delete, element read or bulk copy
+because retains or releases anything, and the Set's death walks no column,
+because since a raw column never marks the table as holding a pointer.
+because
+because Six allocations: the Set's header, the one block each of its four
+because growths allocates (capacities 8, 16, 32 and 64, for the thirty-seven
+because entries it is given, the deleted one's hole included, which growth
+because keeps), and the copy. Clearing gives no block back and adding after it
+because takes none, as in `map-and-set`.
+because
+because The leak check is the half of this case that is about the raw column:
+because every block a raw Set grows is given back when it dies.

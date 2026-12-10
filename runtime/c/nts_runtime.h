@@ -2319,8 +2319,10 @@ NTS_ALLOCATES NtsMap *nts_map_new(double kind);
  * Membership, cursor stepping and key reads work with either layout. */
 NTS_ALLOCATES NtsMap *nts_map_new_f64(double kind);
 NTS_ALLOCATES NtsMap *nts_set_new(double kind);
-/* A Set of raw doubles (`NTS_SET_F64`), with the accessors below. `kind` is
- * `NTS_KEY_NUMBER`, as for the tagged Set it replaces. */
+/* A Set of raw doubles (`NTS_SET_F64`), with the accessors below. It takes
+ * the kind the tagged Set it replaces was given, and keeps `NTS_KEY_NUMBER`
+ * whatever that was: a `Set<unknown>` whose every writer adds a number is a
+ * Set of numbers. */
 NTS_ALLOCATES NtsMap *nts_set_new_f64(double kind);
 /* A table, which is a map's storage under a type of its own: see
  * `nts_desc_table`. */

@@ -515,18 +515,25 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
 // 158 includes four literal RegExp constructor/test/index helpers and its
 // two wide backtracking helpers. C and LLVM compile their matchers.
 // 160 for NATIVE_CONCAT_ABI_HELPERS, below: only native emitters call them.
-const REFUSED_FLOOR: usize = 160;
+// 165 adds a raw Set's five forms to NATIVE_COLUMN_HELPERS.
+const REFUSED_FLOOR: usize = 165;
 
 const NATIVE_CONCAT_ABI_HELPERS: [&str; 2] = ["nts_str_bigint_fragment", "nts_str_concat_alloc"];
 
-/// The raw f64 column forms of a `Map`'s helpers (`hir::tables::layout`). Only
-/// the C and LLVM preparation selects them; this lane keeps its own tables and
-/// never receives one, so each is refused by name and counted in the floor.
-const NATIVE_COLUMN_HELPERS: [&str; 6] = [
+/// The raw f64 column forms of a `Map`'s and a `Set`'s helpers
+/// (`hir::tables::layout`). Only the C and LLVM preparation selects them; this
+/// lane keeps its own tables and never receives one, so each is refused by
+/// name and counted in the floor.
+const NATIVE_COLUMN_HELPERS: [&str; 11] = [
     "nts_map_new_f64",
     "nts_map_get_f64",
     "nts_map_set_f64",
     "nts_map_entry_get_f64",
     "nts_map_entry_set_f64",
     "nts_map_value_at_f64",
+    "nts_set_new_f64",
+    "nts_set_add_f64",
+    "nts_set_has_f64",
+    "nts_set_delete_f64",
+    "nts_set_key_at_f64",
 ];

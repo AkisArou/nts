@@ -6383,7 +6383,7 @@ impl<'p> Builder<'p> {
         if let Some(source) = super::super::carried_source(&op.kind) {
             let source_type = &function.value(source).ty;
             if source_type != &op.ty
-                && matches!(source_type, HirType::Managed(ManagedType::Map(..)))
+                && tables::Collection::of(source_type).is_some()
                 && self.graph.charge()
             {
                 self.raw_escapes.insert(self.value(context, source));
@@ -6391,18 +6391,30 @@ impl<'p> Builder<'p> {
             return;
         }
         // A key cache write does not affect the column ABI. The erased
-        // receiver of nts_table_membership has no collection slot role.
+        // receiver of nts_table_membership has no collection slot role. A
+        // bulk copy of the raw column needs a destination that takes doubles,
+        // and a probe of a raw key column a key that is a number.
         let receiver = match &op.kind {
             OpKind::Call {
                 callee: Callee::External(name),
                 args,
                 ..
-            } if tables::slot_role(name).is_some_and(|role| match role {
-                tables::SlotRole::Allocate | tables::SlotRole::Copy => false,
-                tables::SlotRole::IntoArray(CollectionSlot::Value) => {
-                    tables::accepts_raw_column(function, args)
+            } if tables::slot_role(name).is_some_and(|role| {
+                let collection = args
+                    .first()
+                    .and_then(|&table| tables::Collection::of(&function.value(table).ty));
+                match role {
+                    tables::SlotRole::Allocate | tables::SlotRole::Copy => false,
+                    tables::SlotRole::IntoArray(slot)
+                        if collection.is_some_and(|table| table.copies_raw_column(slot)) =>
+                    {
+                        tables::accepts_raw_column(function, args)
+                    }
+                    tables::SlotRole::Observe if collection == Some(tables::Collection::Set) => {
+                        tables::accepts_raw_probe(function, name, args)
+                    }
+                    _ => true,
                 }
-                _ => true,
             }) =>
             {
                 args.first().copied()
@@ -6729,15 +6741,10 @@ impl<'p> Builder<'p> {
                         );
                     }
                 } else {
-                    let contents = if name == "nts_set_add" {
-                        Slot::Keys
-                    } else {
-                        Slot::Elements
-                    };
                     for (_, arg) in args.iter().enumerate().filter(|(slot, _)| *slot != owner) {
                         self.graph.store(
                             self.value(context, base),
-                            contents.clone(),
+                            Slot::Elements,
                             self.value(context, *arg),
                         );
                     }

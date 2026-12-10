@@ -560,7 +560,10 @@ mod tests {
             for writers in [&row.key_writers, &row.value_writers] {
                 assert!(matches!(writers.as_slice(), [writer] if writer.operation == ValueId(8)));
             }
-            assert_eq!(contents.raw_number_column(0, ValueId(1)), raw);
+            assert_eq!(
+                contents.raw_number_column(0, ValueId(1), CollectionSlot::Value),
+                raw
+            );
         }
     }
 
@@ -738,7 +741,7 @@ mod tests {
         for slot in [CollectionSlot::Key, CollectionSlot::Value] {
             assert!(contents.slot(0, ValueId(1), slot).has_only(Tags::STRING));
         }
-        assert!(!contents.raw_number_column(0, ValueId(1)));
+        assert!(!contents.raw_number_column(0, ValueId(1), CollectionSlot::Value));
     }
 
     #[test]

@@ -117,7 +117,9 @@ pub struct Contents<'p> {
 
 #[derive(Clone, Copy)]
 enum ContentsConsumer {
-    MapAllocation,
+    /// A `Map` or `Set`: native layout selection and counting consume its
+    /// writer set.
+    ColumnAllocation,
     CleanupAllocation,
     Read {
         receiver: ValueId,
@@ -140,8 +142,7 @@ impl ContentsConsumer {
         };
         match tables::slot_role(helper)? {
             SlotRole::Allocate if helper == "nts_table_new" => None,
-            SlotRole::Allocate if helper == "nts_set_new" => Some(Self::CleanupAllocation),
-            SlotRole::Allocate => Some(Self::MapAllocation),
+            SlotRole::Allocate => Some(Self::ColumnAllocation),
             SlotRole::Copy => Some(Self::CleanupAllocation),
             SlotRole::Read { slot, optional } => {
                 let receiver = *args.first()?;
@@ -177,7 +178,9 @@ impl<'p> Contents<'p> {
             let mut any_read = false;
             for &id in function.blocks.iter().flat_map(|block| &block.ops) {
                 match ContentsConsumer::of(function, id) {
-                    Some(ContentsConsumer::MapAllocation) => required |= counting || native_layouts,
+                    Some(ContentsConsumer::ColumnAllocation) => {
+                        required |= counting || native_layouts;
+                    }
                     Some(ContentsConsumer::CleanupAllocation) => required |= counting,
                     Some(ContentsConsumer::Read { global_record, .. }) => {
                         local_read |= !global_record;
@@ -314,12 +317,17 @@ impl<'p> Contents<'p> {
         self.projection.failed
     }
 
-    pub(super) fn raw_number_column(&self, function: usize, value: ValueId) -> bool {
+    /// Whether `value`'s collection may hold `column` as raw doubles: its
+    /// identity is one closed allocation every alias views at its own type,
+    /// and every writer of the column stores a number.
+    pub(super) fn raw_number_column(
+        &self,
+        function: usize,
+        value: ValueId,
+        column: CollectionSlot,
+    ) -> bool {
         self.projection.raw.contains(&(function, value))
-            && self
-                .slot(function, value, CollectionSlot::Value)
-                .numeric()
-                .is_some()
+            && self.slot(function, value, column).numeric().is_some()
     }
 
     #[must_use]

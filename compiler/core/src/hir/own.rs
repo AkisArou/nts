@@ -4279,6 +4279,7 @@ const RUNTIME_HANDS_BACK: &[&str] = &[
     "nts_map_entry_set",
     super::tables::ENTRY_SET_F64,
     "nts_set_add",
+    super::tables::SET_ADD_F64,
 ];
 
 /// Whether a runtime helper answers its first argument itself, the contract of

@@ -12462,7 +12462,9 @@ NtsMap *nts_set_new(double kind) {
   return nts_map_alloc(&nts_desc_map, (uint32_t)kind, NTS_SET_TAGGED);
 }
 NtsMap *nts_set_new_f64(double kind) {
-  return nts_map_alloc(&nts_desc_map, (uint32_t)kind, NTS_SET_F64);
+  /* Whatever the static element type's kind, a raw Set's keys are numbers. */
+  (void)kind;
+  return nts_map_alloc(&nts_desc_map, NTS_KEY_NUMBER, NTS_SET_F64);
 }
 NtsMap *nts_table_new(double kind) {
   return nts_map_alloc(&nts_desc_table, (uint32_t)kind, NTS_MAP_TAGGED);
@@ -13728,23 +13730,31 @@ static void nts_map_fill(const NtsMap *map, const NtsValue *source,
 static void nts_map_fill_numbers(const NtsMap *map, const double *column,
                                  NtsArray *out) {
   const NtsDescriptor *descriptor = out->header.descriptor;
+  const uint32_t *hashes = map->hashes;
+  const uint32_t used = map->used;
   uint32_t written = 0;
   if (descriptor->element == NTS_ARRAY_FLOAT &&
       descriptor->size == sizeof(double)) {
-    for (int32_t at = nts_map_next(map, 0); at >= 0;
-         at = nts_map_next(map, at + 1)) {
-      NTS_ITEMS(out, double)[written++] = column[at];
+    double *items = NTS_ITEMS(out, double);
+    for (uint32_t at = 0; at < used; at++) {
+      if (hashes[at] != 0) {
+        items[written++] = column[at];
+      }
     }
   } else if (descriptor->element == NTS_ARRAY_FLOAT &&
              descriptor->size == sizeof(float)) {
-    for (int32_t at = nts_map_next(map, 0); at >= 0;
-         at = nts_map_next(map, at + 1)) {
-      NTS_ITEMS(out, float)[written++] = (float)column[at];
+    float *items = NTS_ITEMS(out, float);
+    for (uint32_t at = 0; at < used; at++) {
+      if (hashes[at] != 0) {
+        items[written++] = (float)column[at];
+      }
     }
   } else if (descriptor->element == NTS_ARRAY_VALUE) {
-    for (int32_t at = nts_map_next(map, 0); at >= 0;
-         at = nts_map_next(map, at + 1)) {
-      NTS_ITEMS(out, NtsValue)[written++] = nts_value_of_number(column[at]);
+    NtsValue *items = NTS_ITEMS(out, NtsValue);
+    for (uint32_t at = 0; at < used; at++) {
+      if (hashes[at] != 0) {
+        items[written++] = nts_value_of_number(column[at]);
+      }
     }
   } else {
     fprintf(stderr, "nts: a raw number column copied into the wrong array "

@@ -2401,7 +2401,37 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_set_add_f64",
+        returns: "ptr",
+        params: &["ptr", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_set_delete_f64",
+        returns: "zeroext i1",
+        params: &["ptr", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_set_has_f64",
+        returns: "zeroext i1",
+        params: &["ptr", "double"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_set_key_at_f64",
+        returns: "double",
+        params: &["ptr", "i32"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
         name: "nts_set_new",
+        returns: "noalias nonnull ptr",
+        params: &["double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_set_new_f64",
         returns: "noalias nonnull ptr",
         params: &["double"],
         attributes: &[],

@@ -86,7 +86,13 @@ fn allocation(program: &hir::Program, row: &ContentsAllocation) -> Value {
     let (key, key_reason) = eligibility(row.key);
     json!({
         "function": func.name, "function_index": row.function, "value": row.value.0,
-        "constructor": if constructor == "nts_map_new_f64" { "nts_map_new" } else { constructor },
+        // A raw layout's constructor is the census's tagged one: the census
+        // reads the proof, which the layout consumed, not the layout.
+        "constructor": match constructor.as_str() {
+            "nts_map_new_f64" => "nts_map_new",
+            "nts_set_new_f64" => "nts_set_new",
+            other => other,
+        },
         "origin": format!("{:?}", op.origin),
         "value_eligibility": value, "reason": reason, "fact": fact_json(row.value_slot),
         "key_eligibility": key, "key_reason": key_reason, "key_fact": fact_json(row.key),

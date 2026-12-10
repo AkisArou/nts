@@ -10,10 +10,13 @@
 //! a read retains nothing. Anything the proof cannot see keeps the tagged
 //! column. Only native backends have the raw forms; the JVM keeps its tables.
 //!
-//! The pass is keyed by collection and column, not by `Map`: each row of
-//! [`COLUMN_HELPERS`] names one helper's tagged and raw forms, the column it
-//! touches and how. A collection gains a raw column by adding its rows and the
-//! contents proof for that column.
+//! The pass is keyed by collection and column: each row of [`COLUMN_HELPERS`]
+//! names one helper's tagged and raw forms, the collection whose raw column it
+//! touches, and how. A `Map`'s raw column is its values and a `Set`'s its keys
+//! ([`Collection::raw_column`]). A raw key column also changes the operations
+//! that only probe it: `has` and `delete` pass their key as a number, which
+//! the proof admits only where each probe's key is statically one
+//! ([`accepts_raw_probe`]).
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -28,6 +31,43 @@ pub(in crate::hir) const SET_F64: &str = "nts_map_set_f64";
 pub(in crate::hir) const ENTRY_GET_F64: &str = "nts_map_entry_get_f64";
 pub(in crate::hir) const ENTRY_SET_F64: &str = "nts_map_entry_set_f64";
 pub(in crate::hir) const VALUE_AT_F64: &str = "nts_map_value_at_f64";
+pub(in crate::hir) const SET_NEW_F64: &str = "nts_set_new_f64";
+pub(in crate::hir) const SET_ADD_F64: &str = "nts_set_add_f64";
+pub(in crate::hir) const SET_HAS_F64: &str = "nts_set_has_f64";
+pub(in crate::hir) const SET_DELETE_F64: &str = "nts_set_delete_f64";
+pub(in crate::hir) const SET_KEY_AT_F64: &str = "nts_set_key_at_f64";
+
+/// A collection that can hold one raw column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::hir) enum Collection {
+    Map,
+    Set,
+}
+
+impl Collection {
+    /// The collection a table type is, if it is one with a raw layout.
+    pub(in crate::hir) fn of(ty: &HirType) -> Option<Self> {
+        match ty {
+            HirType::Managed(ManagedType::Map(..)) => Some(Self::Map),
+            HirType::Managed(ManagedType::Set(_)) => Some(Self::Set),
+            _ => None,
+        }
+    }
+
+    /// The column a raw layout of this collection holds as doubles.
+    pub(in crate::hir) const fn raw_column(self) -> CollectionSlot {
+        match self {
+            Self::Map => CollectionSlot::Value,
+            Self::Set => CollectionSlot::Key,
+        }
+    }
+
+    /// Whether a bulk copy of `slot` reads this collection's raw column. A
+    /// `Set`'s values are its keys.
+    pub(in crate::hir) fn copies_raw_column(self, slot: CollectionSlot) -> bool {
+        self == Self::Set || slot == self.raw_column()
+    }
+}
 
 /// What a column helper does to its table. Its tagged and raw runtime forms
 /// share operands even where the column's ABI differs.
@@ -44,6 +84,9 @@ pub(in crate::hir) enum ColumnAccess {
     /// Reads one entry of the column; `optional` when a miss answers
     /// `undefined`.
     Read { optional: bool },
+    /// Looks up the key at `key_at` without storing or reading a payload:
+    /// `has`, or `delete` when it `removes` the entry found.
+    Probe { key_at: usize, removes: bool },
 }
 
 /// One helper's effect on one column of a table.
@@ -62,9 +105,19 @@ impl ColumnUse {
             _ => None,
         }
     }
+
+    /// The operand a raw form takes as a number: what a write stores into
+    /// this use's column, or the key a probe of a raw key column looks up.
+    pub(in crate::hir) fn number_at(self) -> Option<usize> {
+        match self.access {
+            ColumnAccess::Probe { key_at, .. } => Some(key_at),
+            _ => self.stored_at(),
+        }
+    }
 }
 
 struct ColumnHelper {
+    collection: Collection,
     tagged: &'static str,
     raw: &'static str,
     use_: ColumnUse,
@@ -72,6 +125,7 @@ struct ColumnHelper {
 
 const fn value(tagged: &'static str, raw: &'static str, access: ColumnAccess) -> ColumnHelper {
     ColumnHelper {
+        collection: Collection::Map,
         tagged,
         raw,
         use_: ColumnUse {
@@ -81,8 +135,21 @@ const fn value(tagged: &'static str, raw: &'static str, access: ColumnAccess) ->
     }
 }
 
-/// Every helper with a raw column form. A `Map`'s value column; a `Set`'s
-/// key column joins with its own rows and proof.
+const fn element(tagged: &'static str, raw: &'static str, access: ColumnAccess) -> ColumnHelper {
+    ColumnHelper {
+        collection: Collection::Set,
+        tagged,
+        raw,
+        use_: ColumnUse {
+            column: CollectionSlot::Key,
+            access,
+        },
+    }
+}
+
+/// Every helper with a raw column form: a `Map`'s value column, and a `Set`'s
+/// key column. A `Map` passes its tagged keys to `has`, `delete` and
+/// `nts_map_key_at` whatever its value layout, so those rows are the `Set`'s.
 const COLUMN_HELPERS: &[ColumnHelper] = &[
     value("nts_map_new", NEW_F64, ColumnAccess::Allocation),
     value(
@@ -116,6 +183,36 @@ const COLUMN_HELPERS: &[ColumnHelper] = &[
             value_at: Some(3),
         },
     ),
+    element("nts_set_new", SET_NEW_F64, ColumnAccess::Allocation),
+    element(
+        "nts_set_add",
+        SET_ADD_F64,
+        ColumnAccess::Write {
+            key_at: 1,
+            value_at: None,
+        },
+    ),
+    element(
+        "nts_map_has",
+        SET_HAS_F64,
+        ColumnAccess::Probe {
+            key_at: 1,
+            removes: false,
+        },
+    ),
+    element(
+        "nts_map_delete",
+        SET_DELETE_F64,
+        ColumnAccess::Probe {
+            key_at: 1,
+            removes: true,
+        },
+    ),
+    element(
+        "nts_map_key_at",
+        SET_KEY_AT_F64,
+        ColumnAccess::Read { optional: false },
+    ),
 ];
 
 fn column_helper(name: &str) -> Option<&'static ColumnHelper> {
@@ -147,13 +244,35 @@ pub(in crate::hir) fn accepts_raw_column(func: &Func, args: &[ValueId]) -> bool 
     })
 }
 
+/// Whether a probe of a raw key column (`has`, `delete`) can pass its key as a
+/// number: the key is one by its static type, or an erasure of one. A key of
+/// any other type may be a string or an object, which no raw key equals, and
+/// converting it would answer for the number it converts to; such a probe
+/// widens the table's identity instead.
+pub(in crate::hir) fn accepts_raw_probe(func: &Func, name: &str, args: &[ValueId]) -> bool {
+    let Some(ColumnUse {
+        access: ColumnAccess::Probe { key_at, .. },
+        ..
+    }) = column_use(name)
+    else {
+        return true;
+    };
+    args.get(key_at).is_some_and(|&key| {
+        let number = |ty: &HirType| matches!(ty, HirType::Float { .. } | HirType::Int { .. });
+        let key = func.value(key);
+        number(&key.ty)
+            || matches!(key.kind, OpKind::Erase { value, .. } if number(&func.value(value).ty))
+    })
+}
+
 /// Raw layout choices planned against one immutable HIR revision.
 #[derive(Default)]
 pub(in crate::hir) struct NativeLayouts {
     functions: Vec<(usize, RawCalls)>,
 }
 
-type RawCalls = FxHashMap<ValueId, (&'static str, ColumnUse)>;
+/// Each selected call's tagged form, raw form and column use.
+type RawCalls = FxHashMap<ValueId, (&'static str, &'static str, ColumnUse)>;
 
 /// A raw read's replacement operation and the original operation whose
 /// contents proof it consumes.
@@ -190,12 +309,10 @@ pub(in crate::hir) fn plan_native_layouts(
             } else {
                 args[0]
             };
-            if matches!(
-                func.value(receiver).ty,
-                HirType::Managed(ManagedType::Map(..))
-            ) && facts.raw_number_column(function, receiver)
+            if Collection::of(&func.value(receiver).ty) == Some(helper.collection)
+                && facts.raw_number_column(function, receiver, helper.collection.raw_column())
             {
-                calls.insert(id, (helper.raw, helper.use_));
+                calls.insert(id, (helper.tagged, helper.raw, helper.use_));
             }
         }
         if !calls.is_empty() {
@@ -219,8 +336,8 @@ impl NativeLayouts {
                 let ops = std::mem::take(&mut func.blocks[at].ops);
                 let mut rewritten = Vec::with_capacity(ops.len());
                 for id in ops {
-                    if let Some(&(name, column)) = calls.get(&id) {
-                        rewrite_access(func, id, name, column, &mut rewritten, &mut reads);
+                    if let Some(&(tagged, raw, column)) = calls.get(&id) {
+                        rewrite_access(func, id, (tagged, raw), column, &mut rewritten, &mut reads);
                     }
                     rewritten.push(id);
                 }
@@ -265,7 +382,7 @@ fn push(func: &mut Func, origin: &super::super::Origin, ty: HirType, kind: OpKin
 fn rewrite_access(
     func: &mut Func,
     id: ValueId,
-    name: &str,
+    (tagged, name): (&str, &str),
     column: ColumnUse,
     ops: &mut Vec<ValueId>,
     reads: &mut FxHashMap<ValueId, Read>,
@@ -277,7 +394,14 @@ fn rewrite_access(
     else {
         unreachable!("only table calls are selected");
     };
-    if let Some(stored_at) = column.stored_at() {
+    // A raw key column hashes and compares doubles, so its forms take no
+    // kind: every key they are handed is a number.
+    if let Some(kind_at) = super::kind_at(tagged)
+        && super::kind_at(name).is_none()
+    {
+        args.truncate(kind_at);
+    }
+    if let Some(stored_at) = column.number_at() {
         let value = args[stored_at];
         args[stored_at] = match func.value(value).kind {
             _ if func.value(value).ty == HirType::NUMBER => value,

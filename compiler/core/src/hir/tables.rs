@@ -33,8 +33,9 @@ use super::{HirType, ManagedType, ValueId, contents::CollectionSlot};
 
 mod layout;
 pub(super) use layout::{
-    ColumnAccess, ColumnUse, ENTRY_GET_F64, ENTRY_SET_F64, GET_F64, NativeLayouts, RewrittenRead,
-    SET_F64, accepts_raw_column, column_access, column_use, plan_native_layouts,
+    Collection, ColumnAccess, ColumnUse, ENTRY_GET_F64, ENTRY_SET_F64, GET_F64, NativeLayouts,
+    RewrittenRead, SET_ADD_F64, SET_F64, accepts_raw_column, accepts_raw_probe, column_access,
+    column_use, plan_native_layouts,
 };
 
 /// A key that may be anything: each one's tag is read.
@@ -90,19 +91,12 @@ pub(super) enum SlotRole {
     Observe,
 }
 
+/// The roles of the helpers with no raw column form. The others' roles come
+/// from their [`ColumnUse`], in either form.
 const SLOT_ROLES: &[(&str, SlotRole)] = &[
     ("nts_map_clear", SlotRole::Observe),
     ("nts_map_copy", SlotRole::Copy),
-    ("nts_map_delete", SlotRole::Observe),
     ("nts_map_entry", SlotRole::Observe),
-    ("nts_map_has", SlotRole::Observe),
-    (
-        "nts_map_key_at",
-        SlotRole::Read {
-            slot: CollectionSlot::Key,
-            optional: false,
-        },
-    ),
     (
         "nts_map_keys_into",
         SlotRole::IntoArray(CollectionSlot::Key),
@@ -113,14 +107,6 @@ const SLOT_ROLES: &[(&str, SlotRole)] = &[
         "nts_map_values_into",
         SlotRole::IntoArray(CollectionSlot::Value),
     ),
-    (
-        "nts_set_add",
-        SlotRole::Write {
-            key: 1,
-            value: None,
-        },
-    ),
-    ("nts_set_new", SlotRole::Allocate),
     ("nts_table_new", SlotRole::Allocate),
 ];
 
@@ -136,6 +122,7 @@ pub(super) fn slot_role(helper: &str) -> Option<SlotRole> {
                 key: key_at,
                 value: value_at,
             },
+            ColumnAccess::Probe { .. } => SlotRole::Observe,
         });
     }
     if !helper.starts_with("nts_map_")
@@ -230,6 +217,7 @@ mod tests {
             .collect();
         assert_eq!(slot_allocators, declared_allocators);
         assert!(slot_allocators.contains("nts_map_new_f64"));
+        assert!(slot_allocators.contains(layout::SET_NEW_F64));
         for name in slot_allocators {
             assert_eq!(
                 runtime::allocation_descriptor(name),
