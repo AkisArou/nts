@@ -1152,8 +1152,10 @@ export const RULES = [
     arms: [],
   },
   {
+    // The workload selector is the bench driver's source contract, in a crate
+    // of its own so that the CLI can answer `nts bench-workload` with it.
     name: "the bench driver",
-    when: (p) => /^tooling\/bench\//.test(p),
+    when: (p) => /^tooling\/bench(?:-workload)?\//.test(p),
     steps: ["benches", "bench-agree", "on-device", "native-counts"],
     arms: [],
   },
