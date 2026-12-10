@@ -1016,7 +1016,9 @@ keeps the saved pin when the exact starting request finished red or green,
 even with a step unmeasured, including the current count instrument,
 snapshot and approval policy when the request includes native counts. If
 the start measured nothing (interrupted or wholly held) and main has
-advanced, the search starts at current main. An interrupted probe leaves a receipt without a verdict.
+advanced, the search starts at current main. A step the start left
+unmeasured is named and waits for the next run, neither cleared nor green;
+the measured red steps are searched. An interrupted probe leaves a receipt without a verdict.
 A repeated request measures again and retains the interrupted receipt
 when it saves the replacement. Stop the active measurement with
 `systemctl --user stop nts-full-check-gate`.
@@ -3466,6 +3468,9 @@ death; an absent timestamp remains explicit after forced termination.
   recheck. A restarted controller replays a finished starting probe at its
   pin
   ([log](records/notebooks/decisions-log.md#a-proved-wide-culprit-survives-an-advance-of-main-12-10)).
+  A step that starting probe left unmeasured waits for the next run; it does
+  not hold the search of the measured red steps
+  ([log](records/notebooks/decisions-log.md#an-unmeasured-step-waits-and-the-measured-reds-are-searched-12-10)).
 
 - **A search aims at the red tip's subjects** (12-05). On a step whose
   identity rows are stable subjects, a probe counts as red only when it

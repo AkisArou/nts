@@ -480,9 +480,8 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
   if (current.verdict === "held") return held(current.reason ?? "the probe is held");
   if (current.verdict === "skip") return held(`newest main ${start.slice(0, 12)} could not be measured: ${current.reason ?? "no verdict"}`);
   const initialChange = start === originalTip ? undefined : compareFailures(input.steps, input.failures, current);
-  if (current.unmeasured?.length && initialChange?.kind !== "changed") {
-    return held(`newest main ${start.slice(0, 12)} could not be measured: ${current.reason ?? `no verdict for ${current.unmeasured.join(", ")}`}`);
-  }
+  // The measured red steps are searched; one newest main left unmeasured waits (a changed identity confirms all).
+  const unmeasured = initialChange?.kind === "changed" ? [] : current.unmeasured ?? [];
   const evidence = (p: Probe): MainProbe => ({ commit: p.base, through: p.base, run: p.run });
   if (current.verdict === "green") {
     // The full core checks the current main after this search ends.
@@ -490,8 +489,9 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
       : { kind: "fixed-forward", commit: start, through: start, probes, main: evidence(current) };
   }
 
-  const steps = input.steps.filter(step => current.failed.includes(step));
-  if (!steps.length) return held(`newest main ${start.slice(0, 12)} was red without naming a failed step`);
+  const steps = input.steps.filter(step => current.failed.includes(step) && !unmeasured.includes(step));
+  const unmeasuredReason = `newest main ${start.slice(0, 12)} could not be measured: ${current.reason ?? `no verdict for ${unmeasured.join(", ")}`}`;
+  if (!steps.length) return held(unmeasured.length ? unmeasuredReason : `newest main ${start.slice(0, 12)} was red without naming a failed step`);
   const cleared = input.steps.filter(step => !steps.includes(step) && !current.unmeasured?.includes(step));
   let range = input;
   if (start !== originalTip && !initialChange) {
@@ -510,7 +510,7 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
   const fixed = start === originalTip ? [] : cleared;
   if (initialChange?.kind === "changed" && result.kind === "held") return { ...result, probes, ...(fixed.length ? { main: evidence(current), fixed } : {}) };
   if (result.kind === "culprit" && start === originalTip) result.flaky = [...new Set([...result.flaky, ...cleared])];
-  const note = initialChange?.kind === "missing" ? initialChange.reason : undefined;
+  const note = [initialChange?.kind === "missing" && initialChange.reason, unmeasured.length && `${unmeasuredReason}; ${unmeasured.join(", ")} waits for the next run`].filter(Boolean).join("; ");
   return { ...result, probes, main: evidence(current),
     range: { tip: range.candidates.at(-1)!, candidates: range.candidates.length }, ...(note ? { note } : {}), ...(fixed.length ? { fixed } : {}) };
 }

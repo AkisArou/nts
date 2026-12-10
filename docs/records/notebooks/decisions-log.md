@@ -6156,3 +6156,21 @@ pin, which a restart for controller code always means. Evidence:
   the historical proof. The revert's message and the culprit issue's comment
   name the pin, the red and green pair, each commit's reach and the deciding
   recheck run.
+
+## An unmeasured step waits, and the measured reds are searched (12-10)
+
+For #1380, the coordinator approved this refinement of
+[A proved wide culprit survives an advance of main (12-10)](#a-proved-wide-culprit-survives-an-advance-of-main-12-10).
+On 12-04 the wide run `~/.cache/nts-full-check/runs/wide-93bdc5ecd4bd-20261204T000758Z`
+was red on seven steps. At newest main 01e93688b392 rust-inputs had no
+verdict (INSTRUMENT), and the search held for all seven: "could not be
+measured: no verdict for rust-inputs". The six measured red steps went
+unattributed for about a day.
+
+- The search takes up the red steps newest main measured red, with their
+  usual identity checks and fresh red and parent proofs. A step without a
+  verdict, or without the failure identity the search is aimed at, is named
+  in the result's note and waits for the next run: it is neither cleared,
+  fixed forward nor flaky.
+- The search still holds when no measured red step remains. A changed
+  initial identity still confirms the original tip on every step.

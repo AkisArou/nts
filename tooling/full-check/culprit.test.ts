@@ -272,9 +272,35 @@ test("a failed step without its targeted identity cannot look fixed alongside an
   const result = search(input, (base, reverts, steps, fresh) => base === latest
     ? { base, reverts, steps, verdict: "red", failed: steps, run: "missing tests identity" }
     : m.measure(base, reverts, steps, fresh), { commit: () => latest, reaches: () => false });
-  assert.equal(result.kind, "held");
-  assert.match(result.reason, /no failure identity for tests/);
-  assert.deepEqual(result.probes.map(p => p.base), [latest]);
+  assert.equal(result.kind === "culprit" && result.commit, m.candidates[2], "the measured clippy red is still attributed");
+  assert.deepEqual(result.kind === "culprit" && result.failed, ["clippy"]);
+  assert.match(result.kind === "culprit" ? result.note ?? "" : "", /no failure identity for tests.*tests waits for the next run/);
+  assert.ok(result.kind === "culprit" && !result.fixed?.includes("tests") && !result.flaky.includes("tests"), "tests is neither fixed nor flaky");
+});
+
+// The 12-04 wide run: rust-inputs had no verdict (INSTRUMENT) at newest main
+// beside measured reds, and held the search for all of them (#1380).
+for (const moved of [false, true]) test(`a step newest main left unmeasured waits while the measured red step is attributed${moved ? " on a newer main" : ""}`, () => {
+  const m = model(10, { 3: ["rust-inputs"], 5: ["interop"] }), steps = ["rust-inputs", "interop"];
+  const input = { ...m.input(steps), candidates: m.candidates.slice(0, moved ? 8 : 10), targets: { interop: ["interop: case-a"] } };
+  const start = m.candidates[9]!;
+  const result = search(input, (base, reverts, requested, fresh) => {
+    const p = m.measure(base, reverts, requested, fresh);
+    if (base !== start || !requested.includes("rust-inputs")) return p;
+    return { ...p, failed: ["interop"], unmeasured: ["rust-inputs"], failures: { interop: p.failures!.interop! } };
+  }, { commit: () => start, reaches: () => true });
+  assert.equal(result.kind, "culprit", result.kind === "held" ? result.reason : result.kind);
+  if (result.kind !== "culprit") return;
+  assert.equal(result.commit, m.candidates[5]);
+  assert.deepEqual(result.failed, ["interop"]);
+  assert.deepEqual(result.failures, { interop: ["interop: case-a"] }, "the proof carries the identity the search is aimed at");
+  assert.deepEqual(result.probes.slice(-2).map(p => [p.base, p.steps, p.verdict]), [[m.candidates[5], ["interop"], "red"], [m.candidates[4], ["interop"], "green"]]);
+  assert.deepEqual(m.calls.slice(-2).map(call => call.fresh), [true, true], "red at the culprit and green at its parent, both fresh");
+  assert.match(result.note ?? "", /newest main c9f+ could not be measured: no verdict for rust-inputs; rust-inputs waits for the next run/);
+  // Waiting means measured again: it is neither cleared nor recorded green, so the next run still targets it.
+  assert.ok(!result.fixed?.includes("rust-inputs") && !result.flaky.includes("rust-inputs"));
+  assert.ok(result.probes.every(p => !p.steps.includes("rust-inputs") || p.base === start && p.verdict === "red" && !p.failed.includes("rust-inputs")));
+  assert.equal(result.range?.tip, start);
 });
 
 for (const repeats of [true, false]) test(`a changed identity outranks missing aimed detail when the original red ${repeats ? "repeats" : "clears"}`, () => {
