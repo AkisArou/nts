@@ -1,6 +1,6 @@
 import {programDisagreements, type ProgramDisagreement} from "../gate/verdict-policy.ts";
 import {pendingLine} from "../records/pending.ts";
-import {Outcome} from "./check-report.ts";
+import {Outcome, pendingRun} from "./check-report.ts";
 import type {DecodedCheck} from "./check-report-types.ts";
 import type {FailureRow} from "../gate/failure-identity.ts";
 import {comparisonFailureRows, incompleteComparison, withinScopedFailures} from "./comparison-failures.ts";
@@ -15,7 +15,34 @@ const UNAVAILABLE_ALLOWED = new Set(["array-from-unsupported", "calls", "dates-u
 type ExampleVerdict = {
   kind: "ok" | "bare" | "no" | "partial" | "unavailable" | "pending" | "unmeasured";
   detail?: string;
+  /** Decided by a pending fixture's compiled run alone, before its record. */
+  beforeRecord?: true;
 };
+
+// A pending fixture is not compared with node until the full check records
+// it, but what its compiled run decided alone no record can change: a decline
+// or an unbound call means it cannot agree on every case, an abort fails, and
+// a stop is not measured. Judging those here puts the verdict on the landing
+// that adds the fixture, not on the records commit after it.
+function pendingVerdict(name: string, record: DecodedCheck): ExampleVerdict {
+  const fixture = `tests/programs/${name}`;
+  const pending: ExampleVerdict = {kind: "pending", detail: pendingLine(fixture, recordPath(fixture))};
+  const judged = pendingRun(record.report);
+  if (!judged || judged.verdict === "clean") return pending;
+  const {run} = judged, unrecorded = "not compared with node until recorded";
+  const of = `of ${run.expected} compiled cases; ${unrecorded}`;
+  switch (judged.verdict) {
+    case "aborted": return {kind: "no", beforeRecord: true, detail: `the compiled program aborted before its record: ${record.report!.aborts[0]!.slice(0, 90)}`};
+    case "not_measured": return {kind: "unmeasured", beforeRecord: true,
+      detail: `the compiled run stopped before its record: ${run.timeouts} timed out ${of}`};
+    case "all_declined": return {kind: "unmeasured", beforeRecord: true, detail: `no case can be checked: every case declined, ${of}`};
+    case "all_unavailable": return {kind: "unavailable", beforeRecord: true, detail: `${run.unavailable} calls without compiled bindings, ${of}`};
+    case "partial": return {kind: "partial", beforeRecord: true, detail: [
+      ...(run.runtime_declined > 0 ? [`${run.runtime_declined} runtime declines`] : []),
+      ...(run.unavailable > 0 ? [`${run.unavailable} without compiled bindings`] : []),
+    ].join(" / ") + ` ${of}`};
+  }
+}
 
 // The text projection and the gate share the classifier. The old shell
 // classifier matched it on LLVM, LLVM+RC, and JVM at 81ca51a21, including a
@@ -42,10 +69,7 @@ export function exampleVerdict(name: string, record: DecodedCheck): ExampleVerdi
     // Classes and type-only exports can leave nothing for this comparison to
     // drive. A scalar export with unavailable lowering still has a Node population.
     case Outcome.NOTHING: return {kind: "bare"};
-    case Outcome.PENDING: {
-      const fixture = `tests/programs/${name}`;
-      return {kind: "pending", detail: pendingLine(fixture, recordPath(fixture))};
-    }
+    case Outcome.PENDING: return pendingVerdict(name, record);
     case Outcome.UNAVAILABLE:
       return {kind: "unavailable", detail: `${record.unavailable} calls without compiled bindings; ${record.expected} Node calls measured`};
     case Outcome.DISAGREES:
@@ -64,7 +88,9 @@ export function exampleVerdict(name: string, record: DecodedCheck): ExampleVerdi
   }
 }
 
-const passes = (kind: ExampleVerdict["kind"]) => kind === "ok" || kind === "partial";
+// A fixture judged before its record compared nothing with node: it counts
+// toward the partial ceiling, never toward the agreement floor.
+const passes = ({kind, beforeRecord}: ExampleVerdict) => (kind === "ok" || kind === "partial") && !beforeRecord;
 
 /**
  * Whether a failing row fails only as its allowance says. A name-only entry
@@ -84,8 +110,9 @@ export function backendExamples(
   const withKind = (kind: ExampleVerdict["kind"]) => rows.filter(row => row.kind === kind);
   const partial = withKind("partial"), unavailable = withKind("unavailable"), unmeasured = withKind("unmeasured");
   // Bare and pending fixtures contribute to neither count. Partial
-  // comparisons count toward the floor and also have their own ceiling.
-  const bare = withKind("bare").length, passed = rows.filter(row => passes(row.kind)).length, behind = withKind("no");
+  // comparisons count toward the floor and also have their own ceiling; a
+  // pending fixture whose compiled run declined counts toward the ceiling.
+  const bare = withKind("bare").length, passed = rows.filter(passes).length, behind = withKind("no");
   const printDetail = (details: typeof rows, heading: string) => {
     if (details.length) log(`  ${details.length} ${heading}:`);
     for (const row of details) log(`    ${row.name}  ${row.detail ?? ""}`);
@@ -130,6 +157,8 @@ export function backendExamples(
   if (aboveCeiling) {
     error(`  ^ ${partial.length} example(s) compared only part of their cases, ceiling is ${policy.ceiling}`);
     error("    An example that loses cases can still print `agreed on every case`. The ceiling catches lost coverage.");
+    const unrecorded = partial.filter(row => row.beforeRecord);
+    if (unrecorded.length) error(`    judged from the compiled run before its oracle record: ${names(unrecorded)}`);
   }
   // The aggregate guards lack a per-fixture baseline. An aimed search needs
   // the whole failure identity, including any breach alongside a named failure.

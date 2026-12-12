@@ -5,9 +5,9 @@ import {isDeepStrictEqual} from 'node:util';
 import {UserManagerError} from './command-entry/host-state.ts';
 import {publishUserManagerFault} from './command-entry/host-state-receipt.ts';
 
-import {CHECK_STATUSES, FAILURE_KINDS, COUNT_NAMES} from "./check-report-types.ts";
+import {CHECK_STATUSES, COMPILED_RUN_NAMES, FAILURE_KINDS, COUNT_NAMES} from "./check-report-types.ts";
 import type { CheckConsumer, CheckCounts, CheckFormat, CheckObservation, CheckRefusal, CheckReport,
-  DecodedCheck, LegacyIdentity } from "./check-report-types.ts";
+  CompiledRun, DecodedCheck, LegacyIdentity } from "./check-report-types.ts";
 import {normalizeGeneratedNumbers, stableCheckText, stableRuntimeAbortOutput} from "../conformance/observation-text.ts";
 import {CommandNotMeasuredError} from "../gate/active-command.ts";
 import type {OracleBudget} from "./oracle-runtime.ts";
@@ -71,12 +71,17 @@ export function parseCheckStops(value: unknown) {
 /** Validate the full versioned shape and the independently derivable disposition. */
 export function parseJsonReport(input: string, exitStatus: number | null): CheckReport {
   const value = object(JSON.parse(input), 'check JSON must be an object');
-  // 3 is a typed oracle budget error; 4 counts whole programs.
-  assert.ok(value.version === 1 || value.version === 2 || value.version === 3 || value.version === 4, 'unsupported check report version');
+  // 3 is a typed oracle budget error; 4 counts whole programs; 5 reports a
+  // pending source's compiled run.
+  assert.ok(value.version === 1 || value.version === 2 || value.version === 3 || value.version === 4 || value.version === 5, 'unsupported check report version');
   const version = value.version;
-  exactKeys(value, ['version', 'status', 'counts', 'oracle', 'refusals', 'disagreements', 'aborts', 'error', ...(version >= 2 ? ['incomplete'] : [])], 'check report fields');
+  exactKeys(value, ['version', 'status', 'counts', 'oracle', 'refusals', 'disagreements', 'aborts', 'error',
+    ...(version >= 2 ? ['incomplete'] : []), ...(version >= 5 ? ['compiled'] : [])], 'check report fields');
   const incomplete = version >= 2 ? parseCheckStops(value.incomplete) : [];
   const status = member(value.status, CHECK_STATUSES, 'unknown check status');
+  if (version >= 5 && status !== 'pending') assert.equal(value.compiled, null, 'only a pending check reports a compiled run alone');
+  // Every other status at version 5 carries `compiled: null`.
+  const v5 = version >= 5 ? {compiled: null} : {};
   const refusals = array(value.refusals, 'check refusals must be an array').map(raw => {
     const refusal = object(raw, 'invalid check refusal');
     exactKeys(refusal, ['stage', 'code', 'message'], 'check refusal fields');
@@ -110,20 +115,25 @@ export function parseJsonReport(input: string, exitStatus: number | null): Check
       // A planner past its bound answers a shared reference with a plan budget (oracle-results.ts).
       budget={recorded:envelope.recorded as boolean,value:{phase:member(value.phase,['plan','prepare','execute'] as const,'invalid budget phase'),outcome:member(value.outcome,['timeout','memory-cap'] as const,'invalid budget outcome'),bound:value.bound,signal:value.signal as string|null,reason:text(value.reason,'missing budget reason')}};
     }else assert.notEqual(error.kind,'oracle_budget','an oracle budget needs check revision 3');
-    return { version, ...(version >= 2 ? {incomplete} : {}), status, counts: null, oracle: null, refusals, disagreements, aborts, error: {
+    return { version, ...(version >= 2 ? {incomplete} : {}), ...v5, status, counts: null, oracle: null, refusals, disagreements, aborts, error: {
       kind: member(error.kind, FAILURE_KINDS, 'unknown check failure kind'),...(budget?{budget}:{}),
       source: error.source === null ? null : text(error.source, 'invalid check source identity'),
       message: text(error.message, 'missing check error message'),
     } };
   }
   assert.equal(value.error, null, 'measured check cannot carry a stage error');
-  // A source with no oracle record yet compared nothing: no counts, no oracle,
-  // no findings. The full check records it after landing.
+  // A source with no oracle record yet compared nothing with node: no counts,
+  // no oracle, no disagreement. The full check records it after landing. From
+  // version 5, one with cases reports what its compiled run decided alone,
+  // with its aborts and liveness stops; without that run it has no findings.
   if (status === 'pending') {
     assert.equal(value.counts, null, 'a pending check cannot claim measured counts');
     assert.equal(value.oracle, null, 'a pending check cannot claim an oracle population');
-    assert.equal(disagreements.length + aborts.length + incomplete.length, 0, 'a pending check cannot carry findings');
-    return { version, ...(version >= 2 ? {incomplete} : {}), status, counts: null, oracle: null, refusals, disagreements, aborts, error: null };
+    assert.equal(disagreements.length, 0, 'a pending check compared nothing with node');
+    const compiled = version >= 5 && value.compiled !== null ? compiledRun(value.compiled) : null;
+    if (!compiled) assert.equal(aborts.length + incomplete.length, 0, 'a pending check that ran nothing cannot carry findings');
+    return { version, ...(version >= 2 ? {incomplete} : {}), ...(version >= 5 ? {compiled} : {}), status, counts: null, oracle: null,
+      refusals, disagreements, aborts, error: null };
   }
   const rawCounts = object(value.counts, 'missing check counts');
   exactKeys(rawCounts, version >= 4 ? [...COUNT_NAMES, 'programs'] : COUNT_NAMES, 'check count fields');
@@ -166,7 +176,36 @@ export function parseJsonReport(input: string, exitStatus: number | null): Check
   if (counts.functions === 0) assert.equal(counts.expected, programs, 'an empty export inventory has cases');
   if (counts.functions > 0) assert.ok(counts.expected > 0, 'a declared export has an empty population');
   assert.equal(status, derived, 'check disposition contradicts its structured fields');
-  return { version, ...(version >= 2 ? {incomplete} : {}), status, counts, oracle: { expected, received, complete }, refusals, disagreements, aborts, error: null };
+  return { version, ...(version >= 2 ? {incomplete} : {}), ...v5, status, counts, oracle: { expected, received, complete }, refusals, disagreements, aborts, error: null };
+}
+
+function compiledRun(value: unknown): CompiledRun {
+  const raw = object(value, 'invalid compiled run');
+  exactKeys(raw, COMPILED_RUN_NAMES, 'compiled run fields');
+  const run = Object.fromEntries(COMPILED_RUN_NAMES.map(name => [name, integer(raw[name], `invalid compiled run count: ${name}`)])) as CompiledRun;
+  assert.ok(run.functions > 0 && run.expected > 0, 'a compiled run belongs to a source with cases to call');
+  assert.ok(run.unavailable + run.runtime_declined + run.timeouts <= run.expected, 'compiled run populations overlap or exceed the source plan');
+  return run;
+}
+
+/**
+ * What a pending source's compiled run decided alone, on the ladder a recorded
+ * report's status uses, less what only node can say. `null`: it ran nothing
+ * (a whole program, or a compiler before report version 5). `partial`: some
+ * cases declined or have no compiled binding, so the source cannot agree on
+ * every case once recorded; `clean`: nothing the compiled side decided keeps
+ * it from agreeing.
+ */
+export function pendingRun(report: CheckReport | undefined):
+  {verdict: 'aborted' | 'not_measured' | 'all_unavailable' | 'all_declined' | 'partial' | 'clean'; run: CompiledRun} | null {
+  const run = report?.status === 'pending' ? report.compiled : null;
+  if (!report || !run) return null;
+  const verdict = report.aborts.length > 0 ? 'aborted'
+    : (report.incomplete?.length ?? 0) > 0 || run.timeouts > 0 ? 'not_measured'
+    : run.unavailable === run.expected ? 'all_unavailable'
+    : run.unavailable + run.runtime_declined === run.expected ? 'all_declined'
+    : run.unavailable + run.runtime_declined > 0 ? 'partial' : 'clean';
+  return {verdict, run};
 }
 
 /** A common record for agreement, gate and outcome consumers. */
@@ -224,9 +263,15 @@ export function consumerExit(record: DecodedCheck, consumer: CheckConsumer): num
   // A case past its bound is a defect it reported loudly, for every consumer.
   if (record.outcome === Outcome.TIMEOUT) return 1;
   if(record.outcome===Outcome.ORACLE_BUDGET)return record.budget?.recorded?5:1;
-  // Not measured at landing, and not a failure: the full check records it. A
-  // refusal fixture still has to refuse.
-  if (consumer !== 'refusal' && record.outcome === Outcome.PENDING) return 4;
+  // Not compared at landing, and not a failure by itself: the full check
+  // records it. What its compiled run decided alone is judged as a recorded
+  // run's would be: an abort or an all-declined run fails, and a timeout or a
+  // stop is not measured. A refusal fixture still has to refuse.
+  if (consumer !== 'refusal' && record.outcome === Outcome.PENDING) {
+    const pending = pendingRun(record.report)?.verdict;
+    if (pending === 'not_measured') throw new ToolingInstrumentError('tooling-setup', `check not measured: the compiled run of a pending source stopped before every case`);
+    return pending === 'aborted' || pending === 'all_declined' ? 1 : 4;
+  }
   if (record.outcome === Outcome.NOT_MEASURED) throw new ToolingInstrumentError('tooling-setup', `check not measured: ${record.first}`);
   if (consumer === 'refusal') {
     return record.refused > 0 || record.outcome === Outcome.NO_TYPECHECK ||
@@ -284,12 +329,14 @@ function stableReport(report: CheckReport): CheckReport {
   const stable = (text: string) => stableCheckText(text).replace(/uniform slot \d+/g, 'uniform slot N');
   // A report is stored at the lowest version that expresses it exactly, so a
   // transport revision alone never rewrites evidence, and the stored reader
-  // decodes it at that version: 4 counts a whole program, 3 carries a typed
-  // budget, 2 a liveness observation, and 1 everything else.
-  const {incomplete, ...v1} = report;
-  const version = report.counts?.programs !== undefined ? 4 as const : report.error?.budget !== undefined ? 3 as const
-    : incomplete?.length ? 2 as const : 1 as const;
-  const compatible = version === 1 ? {...v1, version} : {...report, version, incomplete: incomplete ?? []};
+  // decodes it at that version: 5 carries a pending source's compiled run, 4
+  // counts a whole program, 3 carries a typed budget, 2 a liveness
+  // observation, and 1 everything else.
+  const {incomplete, compiled, ...v1} = report;
+  const version = compiled ? 5 as const : report.counts?.programs !== undefined ? 4 as const
+    : report.error?.budget !== undefined ? 3 as const : incomplete?.length ? 2 as const : 1 as const;
+  const compatible = version === 1 ? {...v1, version}
+    : {...v1, version, incomplete: incomplete ?? [], ...(version === 5 ? {compiled} : {})};
   return {
     ...compatible,
     refusals: report.refusals.map(one => ({...one, message: normalizeGeneratedNumbers(stable(one.message))})),

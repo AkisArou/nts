@@ -72,9 +72,11 @@ impl Refusal {
 
 /// A source the checked-in oracle records have no row for yet.
 ///
-/// Not measured at landing and not a failure: the full check records it after
-/// landing (`tooling/records/record-pending.ts`). A recorded population that no
-/// longer matches is a [`FailureKind::OracleCoverage`] error instead.
+/// Not compared with node at landing and not a failure by itself: the full
+/// check records it after landing (`tooling/records/record-pending.ts`). What
+/// its compiled run decides alone is still reported (the `compiled` field). A
+/// recorded population that no longer matches is a
+/// [`FailureKind::OracleCoverage`] error instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pending {
     /// The source, relative to the repository.
@@ -90,7 +92,8 @@ pub struct Pending {
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     /// The source has no recorded oracle population yet, so nothing was
-    /// compared; the full check records it after landing.
+    /// compared with node; the full check records it after landing. A source
+    /// with cases still reports what its compiled run decided alone.
     Pending,
     /// The source declares no export the differential harness can drive,
     /// and is not compared as a whole program either: its `no-oracle` row
@@ -224,8 +227,9 @@ impl std::fmt::Display for Failure {
 }
 
 /// Serialized report schema. A new incompatible shape increments this version.
-/// Version 3 is a typed oracle budget error; version 4 counts whole programs.
-pub const VERSION: u32 = 4;
+/// Version 3 is a typed oracle budget error; version 4 counts whole programs;
+/// version 5 reports what a pending source's compiled run decided alone.
+pub const VERSION: u32 = 5;
 
 impl Report {
     /// The disposition of this measured source population.
@@ -264,17 +268,30 @@ impl Report {
     /// Machine-readable check result. All counts describe the shared source plan.
     #[must_use]
     pub fn json(&self) -> serde_json::Value {
-        // A pending source compared nothing, so it claims no counts and no oracle.
+        // A pending source compared nothing, so it claims no counts and no
+        // oracle. One with cases to call ran its compiled side: what that
+        // decided alone is `compiled`, with its aborts and liveness stops. A
+        // pending whole program ran nothing, so its `compiled` is null.
         if self.pending.is_some() {
+            let compiled = (self.functions > 0).then(|| {
+                serde_json::json!({
+                    "functions": self.functions,
+                    "expected": self.expected,
+                    "unavailable": self.unavailable,
+                    "runtime_declined": self.refused.saturating_sub(self.unavailable),
+                    "timeouts": self.timeouts,
+                })
+            });
             return serde_json::json!({
                 "version": VERSION,
                 "status": Status::Pending,
                 "counts": null,
                 "oracle": null,
+                "compiled": compiled,
                 "refusals": self.refusals,
                 "disagreements": [],
-                "aborts": [],
-                "incomplete": [],
+                "aborts": self.aborts,
+                "incomplete": self.incomplete,
                 "error": null,
             });
         }
@@ -293,6 +310,7 @@ impl Report {
                 "disagreements": self.disagreements.len(),
                 "aborts": self.aborts.len(),
             },
+            "compiled": null,
             "oracle": {
                 "expected": self.expected,
                 "received": self.node_received,
@@ -329,6 +347,9 @@ pub fn error_json(error: &anyhow::Error) -> serde_json::Value {
             "message": failure.map_or_else(|| format!("{error:#}"), |failure| failure.message.clone()),
         },
     });
+    if budget.is_none() {
+        value["compiled"] = serde_json::Value::Null;
+    }
     if let Some(budget) = budget {
         value["error"]["budget"] =
             serde_json::json!({"recorded":budget.recorded,"value":budget.budget});
@@ -364,6 +385,33 @@ mod tests {
         let json = report.json();
         assert_eq!(json["status"], "pending");
         assert!(json["counts"].is_null() && json["oracle"].is_null() && json["error"].is_null());
+        // A pending whole program ran nothing.
+        assert!(json["compiled"].is_null());
+    }
+
+    /// A pending source's compiled run reports what it decided alone, with no
+    /// oracle population; the same report with no decline differs only there.
+    #[test]
+    fn a_pending_source_reports_its_compiled_declines_without_an_oracle() {
+        let mut report = Report {
+            functions: 2,
+            expected: 58,
+            refused: 7,
+            unavailable: 0,
+            pending: Some(Pending {
+                source: "tests/programs/new/src/main.ts".into(),
+                record: "results/oracle-counts/tests/programs/new.json".into(),
+                command: "node tooling/differential/record-oracles.ts tests/programs/new".into(),
+            }),
+            ..Report::default()
+        };
+        assert_eq!(report.status(), Status::Pending);
+        let json = report.json();
+        assert!(json["counts"].is_null() && json["oracle"].is_null());
+        assert_eq!(json["compiled"]["expected"], 58);
+        assert_eq!(json["compiled"]["runtime_declined"], 7);
+        report.refused = 0;
+        assert_eq!(report.json()["compiled"]["runtime_declined"], 0);
     }
 
     #[test]

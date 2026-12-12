@@ -18,11 +18,20 @@ export const COUNT_NAMES = ["functions", "expected", "compared", "unavailable", 
 export type CheckCounts = Record<typeof COUNT_NAMES[number], number> & { programs?: 1 };
 export interface CheckRefusal { stage: "lowering" | "backend" | "typecheck"; code: string; message: string; }
 export interface CheckFailure { kind: FailureKind; source: string | null; message: string; budget?:{recorded:boolean;value:OracleBudget}; }
+export const COMPILED_RUN_NAMES = ["functions", "expected", "unavailable", "runtime_declined", "timeouts"] as const;
+/**
+ * What a pending source's compiled run decided alone, from report version 5:
+ * no case was compared with node, so these are not comparison counts. A
+ * pending whole program ran nothing and has none.
+ */
+export type CompiledRun = Record<typeof COMPILED_RUN_NAMES[number], number>;
 export interface CheckReport {
-  version: 1 | 2 | 3 | 4;
+  version: 1 | 2 | 3 | 4 | 5;
   status: CheckStatus;
   counts: CheckCounts | null;
   oracle: { expected: number; received: number; complete: boolean } | null;
+  /** Version 5: a pending source's compiled run, else null. */
+  compiled?: CompiledRun | null;
   refusals: CheckRefusal[];
   disagreements: { compiled: string; node: string }[];
   aborts: string[];

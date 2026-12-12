@@ -13,7 +13,7 @@ import {openProgramOracleResults} from './oracle-results.ts';
 import {oracleRecipeIdentity} from './oracle-runtime.ts';
 import {withToken} from "../gate/tokens.mjs";
 import {ToolingInstrumentError} from "../gate/step-result.ts";
-import {checkFailurePolicy,reportCheckFailure} from "./check-report.ts";
+import {checkFailurePolicy,pendingRun,reportCheckFailure} from "./check-report.ts";
 import {comparisonFailureFrame, incompleteComparison, withinScopedFailures} from "./comparison-failures.ts";
 import {runConsumer} from "./check-command.ts";
 import type {CheckConsumer, DecodedCheck} from "./check-report-types.ts";
@@ -115,7 +115,12 @@ function summary(mode: Mode, backend: string, completed: Completed[], incomplete
       : `${agreed} of ${agreed + failed.length} agree with node`);
   }
   if (bare) log(`  ${bare} compared nothing (no drivable source exports)`);
-  for (const row of pending) log(`  ${pendingLine(row.entry.fixture!, recordPath(row.entry.fixture!))}`);
+  for (const row of pending) {
+    // What its compiled run decided alone, which no record can change.
+    const run = pendingRun(row.record.report)?.run, declined = run ? run.runtime_declined + run.unavailable : 0;
+    log(`  ${pendingLine(row.entry.fixture!, recordPath(row.entry.fixture!))}` +
+      (declined ? `; its compiled run declined ${declined} of ${run!.expected} cases` : ""));
+  }
   if (declined) log(`  ${declined} source populations measured, but no compiled bindings were available`);
   return failed.filter(row => !namedDisagreement(row, mode, backend, disagreements));
 }

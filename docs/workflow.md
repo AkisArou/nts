@@ -1250,6 +1250,22 @@ refusal and owning task (a launch row in `LAUNCH_DECLINES`,
 `tooling/gate/verdict-policy.ts`). Otherwise the first red would be the records
 commit after it, and the culprit search would blame that commit.
 
+A source with cases to call that no row names yet is pending as well, but its
+compiled program still runs (`compiled_alone` in
+`tooling/differential/src/lib.rs`); only node and the count promise wait for
+the records run. A runtime decline, a call with no compiled binding, an abort
+and a timeout are decided by the compiled program alone, whatever node
+answers, so the pending report carries them as its `compiled` run (check
+report version 5). The examples steps judge them as they judge a recorded
+run's (`exampleVerdict` in `tooling/differential/backend-examples.ts`): a
+fixture whose compiled run declined a case counts toward the partial ceiling,
+an abort fails unless it is allowed by name, and a stop is not measured. A
+pending fixture with no such fact stays pending, and none counts toward the
+agreement floor before its record. So a fixture that compares only part of its
+cases is red at the landing that adds it, or at the full check's core on its
+own commit when the landing's cost estimate defers the step, never first at
+the records commit after it.
+
 The landing tree check `benchmark-identities` uses the compile recorder's
 `--check-identities` mode. It computes each benchmark's resolved options,
 roots, sources and local data, plus the existing compile-driver key, and holds
@@ -3057,6 +3073,12 @@ the first node task.
   so a cut program is red, or listed, at the landing that adds it, not first
   at the records commit
   ([log](records/notebooks/decisions-log.md#a-pending-whole-program-declines-at-its-own-landing-11-23)).
+
+- **A pending fixture's compiled run is judged at its own landing.** A calls
+  fixture with no oracle row still runs its compiled side, and its declines,
+  unbound calls, aborts and stops are held to the examples steps' ceiling and
+  allowances; only the comparison with node waits for its record
+  ([log](records/notebooks/decisions-log.md#a-pending-fixtures-compiled-run-is-judged-at-its-own-landing-12-12)).
 
 - **Run temporary cleanup owns normal and forced exits.** The run's explicit
   lifetime and identity-bound systemd backstop share one guarded remover.

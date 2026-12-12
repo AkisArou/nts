@@ -10,7 +10,8 @@ function diagnostic(text: string): string {
 }
 
 export function incompleteComparison(record: DecodedCheck): boolean {
-  if (record.report?.counts?.timeouts && record.timeout?.stage !== "run") return true;
+  const timeouts = record.report?.counts?.timeouts ?? record.report?.compiled?.timeouts;
+  if (timeouts && record.timeout?.stage !== "run") return true;
   return (record.report?.incomplete ?? []).some(stop =>
     record.timeout?.stage !== "run" || stop.kind !== "runaway" || stop.case_index === null);
 }
@@ -22,7 +23,10 @@ function failureRows({fixture, record}: FailedCheck, backend: string): FailureRo
   if (record.timeout?.stage === "compile") return [row("timeout", "compile")];
   if (!report || incompleteComparison(record)) return;
   if (record.timeout?.stage === "run") return report.incomplete?.map(stop => row("timeout", "run", String(stop.case_index)));
-  if (report.status === "pending" || report.status === "not_measured") return;
+  // A pending source has an identity only for what its compiled run found
+  // alone: an abort (below). A decline before its record is a ceiling breach,
+  // which has no per-fixture identity.
+  if (report.status === "not_measured" || (report.status === "pending" && !report.aborts.length)) return;
   if (report.error) {
     const {kind, message, budget} = report.error;
     if (budget) {

@@ -6174,3 +6174,30 @@ unattributed for about a day.
   fixed forward nor flaky.
 - The search still holds when no measured red step remains. A changed
   initial identity still confirms the original tip on every step.
+
+## A pending fixture's compiled run is judged at its own landing (12-12)
+
+Approved by the coordinator for #1480. #1128 added `tests/programs/normalize-forms`
+and `normalize-canonical` without oracle rows, as the records policy allows.
+A calls fixture with no row went straight to a pending report: its compiled
+program never ran, so its 7 runtime declines each (#1479) were seen by no
+step. The full check's records commit 5900b4fecd recorded both, which took
+the "compared only part of their cases" count to 24 against a ceiling of 23 on
+llvm, llvm-rc and jvm (`~/.cache/nts-full-check/runs/core-5900b4fecd94-20261207T214226Z/llvm.log`).
+The culprit search reverted all 590 rows (3f12aa3858), and the next records
+run, 594afd1c15, went red the same way.
+
+- A pending calls fixture now runs its compiled side. The report (version 5)
+  carries what that run decided alone, with no count and no oracle; node is
+  not run.
+- The examples steps hold such a fixture to the partial ceiling, and its
+  aborts and stops to the same rules as a recorded run's. It counts toward
+  the ceiling but not toward the agreement floor.
+- The records policy is unchanged: a missing row is pending, and nothing
+  lands red for lacking one. Whole programs already worked this way
+  ([11-23](#a-pending-whole-program-declines-at-its-own-landing-11-23)).
+- The landing's cost estimate may still defer llvm, llvm-rc and jvm to the
+  full check; its core then judges the fixture's own commit, which is the
+  right culprit.
+
+The contract is in [workflow](../../workflow.md#records).

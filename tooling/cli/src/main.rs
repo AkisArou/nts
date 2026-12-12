@@ -241,15 +241,39 @@ fn check(rest: &[String]) -> Result<()> {
     print_check_text(&measured?)
 }
 
+/// A pending source: nothing was compared with node, and what its compiled
+/// run decided alone, which no record can change.
+fn print_pending(
+    report: &nts_differential::Report,
+    pending: &nts_differential::check_report::Pending,
+) {
+    // Not a failure: the full check records the population after landing.
+    println!(
+        "pending: {} is not recorded in {} yet, so nothing was compared; \
+         to compare it now, record it: {}",
+        pending.source, pending.record, pending.command
+    );
+    // What the compiled run decided alone, which no record can change.
+    if report.functions > 0 {
+        println!(
+            "compiled run before its record: {} runtime declines, {} calls without \
+             compiled bindings, {} timed out, {} aborted, of {} cases",
+            report.refused.saturating_sub(report.unavailable),
+            report.unavailable,
+            report.timeouts,
+            report.aborts.len(),
+            report.expected
+        );
+    }
+    for abort in report.aborts.iter().take(5) {
+        println!("  the compiled program aborted: {abort}");
+    }
+}
+
 /// The report a person reads: what was compared, and what was not.
 fn print_check_text(report: &nts_differential::Report) -> Result<()> {
     if let Some(pending) = &report.pending {
-        // Not a failure: the full check records the population after landing.
-        println!(
-            "pending: {} is not recorded in {} yet, so nothing was compared; \
-             to compare it now, record it: {}",
-            pending.source, pending.record, pending.command
-        );
+        print_pending(report, pending);
         return Ok(());
     }
     if report.programs == 1 {

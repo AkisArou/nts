@@ -134,6 +134,34 @@ test("a source with no oracle record is pending: compared nothing, failed nothin
   }
 });
 
+test("a pending source's compiled run is decoded at version 5 and judged without node", () => {
+  const compiled = {functions: 2, expected: 58, unavailable: 0, runtime_declined: 7, timeouts: 0};
+  const pending = {version: 5, status: "pending", counts: null, oracle: null, compiled,
+    refusals: [], disagreements: [], aborts: [] as string[], incomplete: [], error: null};
+  const decoded = decodeCheck("json-v1", 0, JSON.stringify(pending));
+  assert.equal(decoded.outcome, Outcome.PENDING);
+  assert.equal(decoded.checked + decoded.expected + decoded.declined, 0, "a pending run claims no comparison counts");
+  assert.deepEqual(decoded.report?.compiled, compiled);
+  assert.equal(consumerExit(decoded, "program"), 4, "declines alone leave a pending program pending");
+  assert.equal(consumerExit(decodeCheck("json-v1", 0, JSON.stringify({...pending, aborts: ["nts: abort"]})), "program"), 1);
+  assert.equal(consumerExit(decodeCheck("json-v1", 0, JSON.stringify({...pending,
+    compiled: {...compiled, runtime_declined: 58}})), "program"), 1, "every case declined");
+  assert.throws(() => consumerExit(decodeCheck("json-v1", 0, JSON.stringify({...pending,
+    compiled: {...compiled, timeouts: 1}})), "program"), /not measured/);
+  // A pending whole program ran nothing, so it has no compiled run and no findings.
+  assert.equal(decodeCheck("json-v1", 0, JSON.stringify({...pending, compiled: null})).report?.compiled, null);
+  assert.throws(() => decodeCheck("json-v1", 0, JSON.stringify({...pending, compiled: null, aborts: ["x"]})), /ran nothing/);
+  assert.throws(() => decodeCheck("json-v1", 0, JSON.stringify({...pending, compiled: {...compiled, runtime_declined: 59}})), /exceed/);
+  assert.throws(() => decodeCheck("json-v1", 0, JSON.stringify({...pending, disagreements: [{compiled: "a", node: "b"}]})), /compared nothing/);
+  // Only a pending report carries a compiled run, and a version 5 report always names the field.
+  const v1 = report();
+  const measured = {...v1, version: 5, incomplete: [], compiled: null, counts: {...v1.counts, programs: 0}};
+  assert.equal(decodeCheck("json-v1", 0, JSON.stringify(measured)).outcome, Outcome.AGREES);
+  assert.throws(() => decodeCheck("json-v1", 0, JSON.stringify({...measured, compiled})), /only a pending check/);
+  const {compiled: _, ...unnamed} = measured;
+  assert.throws(() => decodeCheck("json-v1", 0, JSON.stringify(unnamed)), /fields/);
+});
+
 test("only an old compiler capability chooses legacy text decoding", () => {
   const legacy = "  check        compile, run, and compare against node\n";
   const modern = "  check        compile, run, and compare against node (--json)\n";

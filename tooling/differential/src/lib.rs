@@ -530,17 +530,22 @@ fn c_type(ty: &HirType) -> String {
 enum Population {
     /// The recorded per-call population.
     Calls(oracle_coverage::Coverage),
+    /// A population of cases no oracle row names yet: the compiled program
+    /// runs and reports what it decides alone, and nothing is compared with
+    /// node until the full check records it ([`compiled_alone`]).
+    Pending(check_report::Pending),
     /// No case to call: the source is compared as a whole program.
     Program(oracle_coverage::ProgramCoverage),
 }
 
 /// The recorded oracle population a check measures, or the report of one that
-/// measures nothing: a source whose `no-oracle` row is its exception, or one
-/// with cases whose fixture has no oracle record yet. That one is pending, not
-/// measured at landing; the full check records its population, and checks it
-/// from then on. A pending whole program is a [`Population::Program`]:
-/// `whole_program::check` applies its compile-time declines before it
-/// answers pending.
+/// measures nothing: a source whose `no-oracle` row is its exception. A source
+/// with cases whose fixture has no oracle record yet is pending: it is not
+/// compared with node at landing, but its compiled run still reports what the
+/// program decides alone ([`Population::Pending`]); the full check records its
+/// population, and compares it from then on. A pending whole program is a
+/// [`Population::Program`]: `whole_program::check` applies its compile-time
+/// declines before it answers pending.
 fn population(
     entry: &Utf8Path,
     backend: Backend,
@@ -555,15 +560,16 @@ fn population(
             oracle_coverage::root_and_source(entry).map(|(_, source)| source),
         )
     })?;
-    let nothing = |pending| Report {
+    let nothing = Report {
         refusals: refusals.to_vec(),
-        pending,
         ..Report::default()
     };
     Ok(match resolution {
-        oracle_coverage::Resolution::Pending(pending) => ControlFlow::Break(nothing(Some(pending))),
+        oracle_coverage::Resolution::Pending(pending) => {
+            ControlFlow::Continue(Population::Pending(pending))
+        }
         oracle_coverage::Resolution::Recorded(_) if testable.is_empty() => {
-            ControlFlow::Break(nothing(None))
+            ControlFlow::Break(nothing)
         }
         oracle_coverage::Resolution::Recorded(coverage) => {
             ControlFlow::Continue(Population::Calls(coverage))
@@ -606,6 +612,16 @@ pub fn check_with_oracle(
         check.prepared.diagnostics.iter().map(Into::into).collect();
     let coverage = match population(&check.entry, backend, testable, &refusals)? {
         ControlFlow::Continue(Population::Calls(coverage)) => coverage,
+        ControlFlow::Continue(Population::Pending(pending)) => {
+            return compiled_alone(
+                &check,
+                backend,
+                pending,
+                oracle_manifest,
+                tsconfig,
+                refusals,
+            );
+        }
         ControlFlow::Continue(Population::Program(program)) => {
             return whole_program::check(
                 &check,
@@ -625,17 +641,6 @@ pub fn check_with_oracle(
     let dir = &dir.path;
 
     let compiled = source_contracts::compiled(testable, &check.prepared.program);
-    let (execution_indices, mut refused) = source_contracts::alignment(testable, &compiled)?;
-    let unavailable = refused.len();
-    let mut runtime_refused = Vec::new();
-    let mut aborts = Vec::new();
-    // Cases the program did not finish in time. Counted rather than filed as
-    // declines, because those are different facts; see `stopped_with`.
-    let mut timeouts = 0usize;
-    // Which lane runs. The JVM is a sibling rather than a third arm of
-    // `render`, because a JVM program is a directory of classes driven by
-    // `java` -- a different artifact *and* a different runner, where C and
-    // LLVM differ only in what they hand the same linker.
     let supplied_oracle = oracle_manifest
         .map(|manifest| oracle_emit::read_prepared(manifest, &check.entry, tsconfig))
         .transpose()
@@ -644,38 +649,13 @@ pub fn check_with_oracle(
         output::Oracle::prepare(&check, dir, tsconfig, &compiled, &coverage, supplied_oracle)
             .map_err(|error| annotate(error, FailureKind::OracleExecution))?;
     let provisional = (|| -> Result<Report> {
-        let mut native = if compiled.is_empty() {
-            Run {
-                results: Vec::new(),
-                output: output::Printed::default(),
-                segments: Vec::new(),
-                thrown: Vec::new(),
-                incomplete: Vec::new(),
-            }
-        } else {
-            let execute = match backend {
-                Backend::Jvm => run_jvm,
-                Backend::C | Backend::Llvm => run_native,
-            };
-            execute(
-                dir,
-                check.program(),
-                &compiled,
-                &mut runtime_refused,
-                &mut aborts,
-                &mut timeouts,
-            )
-            .map_err(|error| annotate(error, FailureKind::Execution))?
-        };
-        refused.extend(
-            runtime_refused
-                .into_iter()
-                .map(|index| execution_indices[index]),
-        );
-        for (index, _) in &mut native.thrown {
-            *index = execution_indices[*index];
-        }
-        refused.sort_unstable();
+        let Compiled {
+            native,
+            refused,
+            unavailable,
+            aborts,
+            timeouts,
+        } = run_compiled(dir, &check, backend, &compiled)?;
         let engine = case_costs::measure("oracle.total", || oracle.run(testable))
             .map_err(|error| annotate(error, FailureKind::OracleExecution))?;
         let approximate = nts_core::hir::builtin::approximating(&check.prepared.program);
@@ -711,6 +691,120 @@ pub fn check_with_oracle(
         serde_json::json!({"event":"report", "functions":report.functions, "checked":report.checked, "expected":report.expected, "refused":report.refused, "timeouts":report.timeouts, "aborts":report.aborts.len(), "disagreements":report.disagreements.len()}),
     );
     Ok(report)
+}
+
+/// What the compiled side of a check decided alone, before any comparison:
+/// the cases with no compiled binding, those the program declined at run time,
+/// aborted on or did not finish, and what it answered. None of it depends on
+/// node or on an oracle record, so a pending source reports it too.
+struct Compiled {
+    native: Run,
+    /// Source-plan indices of the cases the compiled side did not answer: no
+    /// binding, a runtime decline, or a timeout, which stays here for
+    /// alignment and is counted on its own in `timeouts`.
+    refused: Vec<usize>,
+    /// Cases with no compiled binding, included in `refused`.
+    unavailable: usize,
+    aborts: Vec<String>,
+    /// Cases the program did not finish in time. Counted rather than filed as
+    /// declines, because those are different facts; see `stopped_with`.
+    timeouts: usize,
+}
+
+/// Build and run the compiled cases, and place what they declined on the
+/// source plan's indices.
+fn run_compiled(
+    dir: &Utf8Path,
+    check: &PreparedCheck,
+    backend: Backend,
+    compiled: &[Testable],
+) -> Result<Compiled> {
+    let (execution_indices, mut refused) = source_contracts::alignment(&check.testable, compiled)?;
+    let unavailable = refused.len();
+    let mut runtime_refused = Vec::new();
+    let mut aborts = Vec::new();
+    let mut timeouts = 0usize;
+    // Which lane runs. The JVM is a sibling rather than a third arm of
+    // `render`, because a JVM program is a directory of classes driven by
+    // `java` -- a different artifact *and* a different runner, where C and
+    // LLVM differ only in what they hand the same linker.
+    let mut native = if compiled.is_empty() {
+        Run {
+            results: Vec::new(),
+            output: output::Printed::default(),
+            segments: Vec::new(),
+            thrown: Vec::new(),
+            incomplete: Vec::new(),
+        }
+    } else {
+        let execute = match backend {
+            Backend::Jvm => run_jvm,
+            Backend::C | Backend::Llvm => run_native,
+        };
+        execute(
+            dir,
+            check.program(),
+            compiled,
+            &mut runtime_refused,
+            &mut aborts,
+            &mut timeouts,
+        )
+        .map_err(|error| annotate(error, FailureKind::Execution))?
+    };
+    refused.extend(
+        runtime_refused
+            .into_iter()
+            .map(|index| execution_indices[index]),
+    );
+    for (index, _) in &mut native.thrown {
+        *index = execution_indices[*index];
+    }
+    refused.sort_unstable();
+    Ok(Compiled {
+        native,
+        refused,
+        unavailable,
+        aborts,
+        timeouts,
+    })
+}
+
+/// A source with cases to call that no oracle row names yet.
+///
+/// Node does not run and nothing is compared until the full check records the
+/// population, so the report promises no count. But a runtime decline, a call
+/// with no compiled binding, an abort and a timeout are decided by the
+/// compiled program alone, whatever node answers: the report carries them, so
+/// the landing that adds the source judges them, as it will once recorded,
+/// rather than the records commit after it. A compiled throw node answers
+/// becomes a disagreement once recorded; either way that case cannot agree.
+fn compiled_alone(
+    check: &PreparedCheck,
+    backend: Backend,
+    pending: check_report::Pending,
+    oracle_manifest: Option<&Utf8Path>,
+    tsconfig: &Utf8Path,
+    refusals: Vec<check_report::Refusal>,
+) -> Result<Report> {
+    let report = Report {
+        refusals,
+        pending: Some(pending),
+        ..Report::default()
+    };
+    let report = compared_nothing(report, oracle_manifest, &check.entry, tsconfig)?;
+    let scratch = Scratch::for_check()?;
+    let compiled = source_contracts::compiled(&check.testable, &check.prepared.program);
+    let run = run_compiled(&scratch.path, check, backend, &compiled)?;
+    Ok(Report {
+        functions: check.testable.len(),
+        expected: results(&check.testable).len(),
+        refused: run.refused.len().saturating_sub(run.timeouts),
+        unavailable: run.unavailable,
+        aborts: run.aborts,
+        timeouts: run.timeouts,
+        incomplete: run.native.incomplete,
+        ..report
+    })
 }
 
 /// A report that compared nothing, once a supplied oracle image's original
@@ -3567,8 +3661,12 @@ pub struct Report {
     pub timeouts: usize,
     /// The supervisor's liveness observations, retained even after every answer.
     pub incomplete: Vec<check_report::Incomplete>,
-    /// A source the oracle records have no row for yet: nothing was compared,
-    /// and the full check records it after landing.
+    /// A source the oracle records have no row for yet: nothing was compared
+    /// with node, and the full check records it after landing. A pending
+    /// source with cases still ran its compiled side, so `functions`,
+    /// `expected`, `refused`, `unavailable`, `aborts`, `timeouts` and
+    /// `incomplete` say what that run decided alone; `checked` and
+    /// `node_received` stay zero.
     pub pending: Option<check_report::Pending>,
 }
 

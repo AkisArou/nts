@@ -85,3 +85,38 @@ test("a newly compared wrong answer cannot account for a separate floor breach",
 function partialsForBreach(): [string, DecodedCheck][] {
   return Array.from({length: 24}, (_, at) => [`p${at}`, partial]);
 }
+
+// A pending fixture (no oracle record yet) reports what its compiled run
+// decided alone, at report version 5.
+function pendingFixture(runtime_declined: number, extra: {aborts?: string[]; timeouts?: number} = {}): DecodedCheck {
+  return decodeCheck("json-v1", 0, JSON.stringify({
+    version: 5, status: "pending", counts: null, oracle: null,
+    compiled: {functions: 2, expected: 58, unavailable: 0, runtime_declined, timeouts: extra.timeouts ?? 0},
+    refusals: [], disagreements: [], aborts: extra.aborts ?? [], incomplete: [], error: null,
+  }));
+}
+
+test("a pending fixture's runtime declines count toward the partial ceiling at the landing that adds it", () => {
+  const partials = (count: number): [string, DecodedCheck][] => Array.from({length: count}, (_, at) => [`p${at}`, partial]);
+  const refused = run([...partials(23), ["normalize-forms", pendingFixture(7)]], 23);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /24 example\(s\).*ceiling is 23/);
+  assert.match(refused.stderr, /before its oracle record: normalize-forms/);
+  assert.match(refused.stdout, /normalize-forms {2}7 runtime declines of 58 compiled cases; not compared with node until recorded/);
+  // The control differs only in its declines: still pending, and green.
+  const control = run([...partials(23), ["normalize-forms", pendingFixture(0)]], 23);
+  assert.equal(control.status, 0, control.stderr);
+  assert.match(control.stdout, /1 not compared until the full check records them/);
+  // Judged before its record, it never counts toward the agreement floor.
+  assert.match(run([["control", agrees], ["new", pendingFixture(7)]]).stdout, /1 of 1 examples agree/);
+});
+
+test("a pending fixture's compiled abort or stop fails as a recorded one would", () => {
+  const aborted = run([["control", agrees], ["new", pendingFixture(0, {aborts: ["nts: abort: invariant"]})]]);
+  assert.equal(aborted.status, 1);
+  assert.match(aborted.stderr, /not allowed by name: new/);
+  assert.deepEqual(aborted.failures, [["aborted", "tests/programs/new", "llvm", JSON.stringify("nts: abort: invariant")]]);
+  const stopped = run([["control", agrees], ["new", pendingFixture(0, {timeouts: 1})]]);
+  assert.equal(stopped.status, 1);
+  assert.match(stopped.stdout, /could not be measured/);
+});
