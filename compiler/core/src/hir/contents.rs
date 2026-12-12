@@ -437,6 +437,13 @@ impl ValueFact {
         matches!(self, Self::Known { tags, .. } if tags.is_inert())
     }
 
+    /// The double a value of this fact reads as: its numbers when it can
+    /// only be one, and any number otherwise.
+    #[must_use]
+    pub fn as_number(self) -> Self {
+        Self::number(self.numeric().unwrap_or(Facts::TOP))
+    }
+
     /// Every alternative must be numeric. A Map's absent result or an array
     /// hole cannot disappear merely because the numeric subset is bounded.
     #[must_use]

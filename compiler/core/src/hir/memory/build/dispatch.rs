@@ -193,7 +193,7 @@ impl Builder<'_> {
                     if self.fallback_contexts[target] == Some(child) {
                         saturated.push(target);
                     } else {
-                        self.link_call(context, id, args, child);
+                        self.link_call(context, id, args, child, true);
                         still_open.push(target);
                     }
                 }
@@ -271,7 +271,7 @@ impl Builder<'_> {
         for function in recursive {
             let child = self.context(function, Some(context), Some(id));
             if self.fallback_contexts[function] != Some(child) {
-                self.link_call(context, id, args, child);
+                self.link_call(context, id, args, child, true);
             }
         }
     }
@@ -303,7 +303,9 @@ impl Builder<'_> {
                 }
                 for (parameter, slot) in self.parameters[target].clone() {
                     let value = self.value(child, parameter);
-                    if let Some(&argument) = parameters.get(slot as usize) {
+                    if let Some(receiver) = self.dispatched_receiver(target, slot) {
+                        self.graph.copy(receiver, value);
+                    } else if let Some(&argument) = parameters.get(slot as usize) {
                         self.graph.copy(argument, value);
                     } else {
                         self.outside(
@@ -346,18 +348,26 @@ impl Builder<'_> {
             .push((context, id));
     }
 
-    /// One call's own activation of an implementation.
+    /// One call's own activation of an implementation; a `dispatched` one
+    /// reached it through its slot.
     pub(super) fn link_call(
         &mut self,
         context: usize,
         id: ValueId,
         args: &[ValueId],
         child: usize,
+        dispatched: bool,
     ) {
         self.calls.push((context, child, id));
-        let parameters = self.parameters[self.contexts[child].function].clone();
+        let target = self.contexts[child].function;
+        let parameters = self.parameters[target].clone();
         for (parameter, slot) in parameters {
-            if let Some(arg) = args.get(slot as usize) {
+            if let Some(receiver) = dispatched
+                .then(|| self.dispatched_receiver(target, slot))
+                .flatten()
+            {
+                self.graph.copy(receiver, self.value(child, parameter));
+            } else if let Some(arg) = args.get(slot as usize) {
                 self.graph
                     .copy(self.value(context, *arg), self.value(child, parameter));
             } else {

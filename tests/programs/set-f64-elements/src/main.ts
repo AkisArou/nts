@@ -36,6 +36,12 @@
 // expect-ir: c llvm: count call.extern(nts_set_new_f64) in inMapValue == 0
 // expect-ir: c llvm: count call.extern(nts_set_new_f64) in closureWriter == 0
 // expect-ir: c llvm: count call.extern(nts_set_new_f64) in capturedWriter == 0
+// expect-ir: c llvm: count call.extern(nts_set_new_f64) in closureNumbers >= 1
+// expect-ir: c llvm: count call.extern(nts_set_key_at_f64) in closureNumbers >= 1
+// expect-ir: c llvm: count call.extern(nts_set_new_f64) in dispatchedWriters >= 1
+// expect-ir: c llvm: count call.extern(nts_set_has_f64) in dispatchedWriters >= 1
+// expect-ir: c llvm: count call.extern(nts_map_new_f64) in closureMapTotals >= 1
+// expect-ir: c llvm: count call.extern(nts_map_value_at_f64) in closureMapTotals >= 1
 // expect-ir: c llvm: count call.extern(nts_set_new_f64) in generated__resume == 0
 // expect-ir: c llvm: count call.extern(nts_set_new_f64) in awaited__resume == 0
 //
@@ -61,7 +67,10 @@
 //     callers widening theirs              -> (none) | sharedWriter
 //   returned from a function               -> (none) | returnedSet
 //   stored in a field, array, Map value    -> (none) | inField, inArray, inMapValue
-//   closure writer, captured writer        -> (none) | closureWriter, capturedWriter
+//   closure writer the proof sees, a
+//     dispatched closure, a Map's closure  -> closureNumbers, dispatchedWriters,
+//                                             closureMapTotals | closureWriter
+//   writer captured from a parameter       -> (none) | capturedWriter
 //   generator and async frames             -> (none) | generatorSet, asyncSet
 //   growth, delete and re-add in a walk    -> growthDuringWalk, clearDuringWalk
 //   forEach                                -> forEachMutating
@@ -290,7 +299,7 @@ export function genericArgument(seed: number): string {
 }
 
 function fill(s: Set<number>, from: number): void {
-  for (let i = from; i < from + 3; i++) s.add(i);
+  for (let offset = 0; offset < 3; offset++) s.add(from + offset);
 }
 
 export function sharedWriter(seed: number): string {
@@ -386,6 +395,53 @@ export function capturedWriter(seed: number): string {
   update("v");
   update(seed + 1);
   return reader(s)() + s.size;
+}
+
+export function closureNumbers(seed: number): string {
+  const s = new Set<number>();
+  const add = (value: number) => {
+    s.add(value);
+  };
+  const has = (value: number) => s.has(value);
+  add(seed);
+  add(-0);
+  add(0);
+  add(NaN);
+  add(seed);
+  add(seed / 2);
+  let text = "";
+  for (const v of s) text += String(v) + ",";
+  return text + s.size + has(0) + has(NaN) + has(seed + 0.5);
+}
+
+export function dispatchedWriters(seed: number): string {
+  const s = new Set<number>();
+  const writers: Array<(value: number) => void> = [
+    value => {
+      s.add(value);
+    },
+    value => {
+      s.add(-value);
+    },
+  ];
+  for (const write of writers) write(seed);
+  let text = "";
+  for (const v of s) text += String(v) + ",";
+  return text + s.size + s.has(-seed);
+}
+
+export function closureMapTotals(seed: number): string {
+  const totals = new Map<string, number>();
+  const put = (key: string, amount: number) => {
+    totals.set(key, (totals.get(key) ?? 0) + amount);
+  };
+  put("a", seed);
+  put("b", -0);
+  put("a", 3);
+  put("c", NaN);
+  let text = "";
+  for (const [key, total] of totals) text += key + "=" + String(total) + ";";
+  return text + totals.size;
 }
 
 function* generated(seed: number): Generator<string> {

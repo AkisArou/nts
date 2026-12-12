@@ -177,6 +177,9 @@ impl<'p> Contents<'p> {
             let mut local_read = false;
             let mut any_read = false;
             for &id in function.blocks.iter().flat_map(|block| &block.ops) {
+                // Native layout selection reads the proof at every access a
+                // raw column can rewrite, wherever its receiver came from.
+                required |= native_layouts && tables::needs_native_column_proof(function, id);
                 match ContentsConsumer::of(function, id) {
                     Some(ContentsConsumer::ColumnAllocation) => {
                         required |= counting || native_layouts;
@@ -317,9 +320,8 @@ impl<'p> Contents<'p> {
         self.projection.failed
     }
 
-    /// Whether `value`'s collection may hold `column` as raw doubles: its
-    /// identity is one closed allocation every alias views at its own type,
-    /// and every writer of the column stores a number.
+    /// Whether every allocation `value` can name has a closed writer set,
+    /// is used through compatible views and holds only numbers in `column`.
     pub(super) fn raw_number_column(
         &self,
         function: usize,

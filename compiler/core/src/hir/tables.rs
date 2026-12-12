@@ -35,7 +35,7 @@ mod layout;
 pub(super) use layout::{
     Collection, ColumnAccess, ColumnUse, ENTRY_GET_F64, ENTRY_SET_F64, GET_F64, NativeLayouts,
     RewrittenRead, SET_ADD_F64, SET_F64, accepts_raw_column, accepts_raw_probe, column_access,
-    column_use, plan_native_layouts,
+    column_use, needs_native_column_proof, plan_native_layouts,
 };
 
 /// A key that may be anything: each one's tag is read.

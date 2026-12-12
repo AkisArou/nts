@@ -3114,6 +3114,9 @@ struct Builder<'p> {
     contents_open: BTreeMap<ContentsOpen, BTreeSet<Node>>,
     raw_escapes: BTreeSet<Node>,
     raw_receivers: BTreeSet<ValueSite>,
+    /// Creations and outside arrivals of each closure class. An outside
+    /// entry or an entry reached through its slot runs on one of them.
+    closure_instances: BTreeMap<super::super::TypeId, Node>,
 }
 
 pub(super) fn analyze(
@@ -3197,19 +3200,74 @@ struct CollectionAliases {
     unknown: bool,
 }
 
-impl CollectionAliases {
-    fn raw_site(&self) -> Option<ValueSite> {
-        if self.unknown || self.sites.len() != 1 {
-            return None;
+/// Allocation sites joined by the raw receivers they share.
+#[derive(Default)]
+struct RawGroups {
+    parents: BTreeMap<ValueSite, ValueSite>,
+}
+
+impl RawGroups {
+    fn len(&self) -> usize {
+        self.parents.len()
+    }
+
+    fn root(&mut self, mut site: ValueSite) -> ValueSite {
+        while let Some(&parent) = self.parents.get(&site) {
+            if parent == site {
+                break;
+            }
+            let grandparent = self.parents.get(&parent).copied().unwrap_or(parent);
+            self.parents.insert(site, grandparent);
+            site = grandparent;
         }
-        self.sites.first().copied()
+        site
+    }
+
+    fn join(&mut self, sites: &BTreeSet<ValueSite>) {
+        let mut sites = sites.iter().copied();
+        let Some(first) = sites.next() else {
+            return;
+        };
+        self.parents.entry(first).or_insert(first);
+        let root = self.root(first);
+        for site in sites {
+            self.parents.entry(site).or_insert(site);
+            let other = self.root(site);
+            if other != root {
+                self.parents.insert(other, root);
+            }
+        }
+    }
+
+    /// Every site of a group with a blocked site.
+    fn close(mut self, mut blocked: BTreeSet<ValueSite>) -> BTreeSet<ValueSite> {
+        let blocked_roots: BTreeSet<_> = blocked
+            .iter()
+            .copied()
+            .map(|site| self.root(site))
+            .collect();
+        let sites: Vec<_> = self.parents.keys().copied().collect();
+        for site in sites {
+            if blocked_roots.contains(&self.root(site)) {
+                blocked.insert(site);
+            }
+        }
+        blocked
     }
 }
 
 type CollectionSlotSite = (ValueSite, CollectionSlot);
 type OpenCollections = BTreeMap<ValueSite, &'static str>;
 type CollectionValues = BTreeMap<CollectionSlotSite, ValueFact>;
-type CollectionMembers = BTreeMap<Object, BTreeSet<ValueSite>>;
+type CollectionMembers = BTreeMap<Object, WeakCollections>;
+
+/// The collection sites a weak alias class absorbed, and whether it also
+/// absorbed an object that is not one of them.
+#[derive(Default)]
+struct WeakCollections {
+    sites: BTreeSet<ValueSite>,
+    mixed: bool,
+}
 
 type WriterFacts = BTreeMap<CollectionSlotSite, BTreeMap<ValueSite, ValueFact>>;
 
@@ -3243,14 +3301,20 @@ impl Builder<'_> {
         let objects: Vec<_> = self.graph.values[node].objects.iter().copied().collect();
         for object in objects {
             if self.graph.is_widened(object) {
-                // A weak class can mix another representation into a
-                // receiver. Its members still veto selection of a raw ABI.
-                into.unknown = true;
-                if let Some(sites) = members.get(&self.graph.representative(object)) {
-                    if !self.graph.charge_many(sites.len()) {
-                        return None;
+                // A weak class stands for each of its members. Collection
+                // members name their sites; any other member leaves the
+                // identity unknown. The sites one receiver holds form one raw
+                // group, so a class that mixes another representation vetoes
+                // the raw ABI for all of them.
+                match members.get(&self.graph.representative(object)) {
+                    Some(class) => {
+                        if !self.graph.charge_many(class.sites.len()) {
+                            return None;
+                        }
+                        into.unknown |= class.mixed;
+                        into.sites.extend(class.sites.iter().copied());
                     }
-                    into.sites.extend(sites.iter().copied());
+                    None => into.unknown = true,
                 }
             } else if let Some(site) = self.collection_site(object) {
                 into.sites.insert(site);
@@ -3312,10 +3376,31 @@ impl Builder<'_> {
                 unreachable!("collection instance must name its allocation site");
             };
             let representative = self.graph.representative(object);
-            let info = &self.graph.objects[representative];
             if self.graph.is_widened(representative) {
-                members.entry(representative).or_default().insert(site);
+                use std::collections::btree_map::Entry;
+
+                let class = match members.entry(representative) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let count = self.graph.class_members(representative).len();
+                        if !self.graph.charge_many(count) {
+                            return None;
+                        }
+                        let mixed = self
+                            .graph
+                            .class_members(representative)
+                            .iter()
+                            .copied()
+                            .any(|member| self.collection_site(member).is_none());
+                        entry.insert(WeakCollections {
+                            sites: BTreeSet::new(),
+                            mixed,
+                        })
+                    }
+                };
+                class.sites.insert(site);
             }
+            let info = &self.graph.objects[representative];
             if info.open {
                 open_labels.entry(info.label.clone()).or_insert(None);
                 open_instances.push((site, representative));
@@ -3363,17 +3448,28 @@ impl Builder<'_> {
         Some((open, slots, members))
     }
 
-    fn incompatible_raw_receivers(
+    /// The allocation sites that keep their tagged layout.
+    ///
+    /// A raw column is chosen per receiver group: the sites any one raw
+    /// receiver can hold share that receiver's code, so they take the raw
+    /// column together or not at all. A site is blocked when it escapes to a
+    /// view of another type; when a receiver that holds it has an unknown
+    /// identity, or a site allocated at another type; and when a site it
+    /// shares a receiver with is blocked, or holds a raw column that is not
+    /// all numbers.
+    fn raw_blocked_sites(
         &mut self,
         aliases: &BTreeMap<ValueSite, CollectionAliases>,
         members: &CollectionMembers,
+        numeric: &BTreeSet<ValueSite>,
     ) -> Option<BTreeSet<ValueSite>> {
-        let mut raw_blocked = BTreeSet::new();
+        let mut blocked = BTreeSet::new();
         for node in std::mem::take(&mut self.raw_escapes) {
             let mut escaped = CollectionAliases::default();
             self.collection_aliases(node, members, &mut escaped)?;
-            raw_blocked.extend(escaped.sites);
+            blocked.extend(escaped.sites);
         }
+        let mut groups = RawGroups::default();
         for &(function, id) in &self.raw_receivers {
             let Some(alias) = aliases.get(&(function, id)) else {
                 continue;
@@ -3381,13 +3477,25 @@ impl Builder<'_> {
             if !self.graph.charge_many(alias.sites.len().saturating_add(1)) {
                 return None;
             }
-            if alias.raw_site().is_none_or(|site| {
-                self.collection_allocations[&site] != &self.program.funcs[function].value(id).ty
-            }) {
-                raw_blocked.extend(alias.sites.iter().copied());
+            let ty = &self.program.funcs[function].value(id).ty;
+            if alias.unknown
+                || alias
+                    .sites
+                    .iter()
+                    .any(|site| self.collection_allocations[site] != ty)
+            {
+                blocked.extend(alias.sites.iter().copied());
+            } else if alias.sites.len() > 1 {
+                if alias.sites.iter().any(|site| !numeric.contains(site)) {
+                    blocked.extend(alias.sites.iter().copied());
+                }
+                groups.join(&alias.sites);
             }
         }
-        Some(raw_blocked)
+        if !self.graph.charge_many(groups.len().saturating_mul(2)) {
+            return None;
+        }
+        Some(groups.close(blocked))
     }
 
     fn aliases_by_value(
@@ -3442,7 +3550,6 @@ impl Builder<'_> {
 
         let mut output = ContentsProjection::default();
         let aliases = self.aliases_by_value(&members)?;
-        let raw_blocked = self.incompatible_raw_receivers(&aliases, &members)?;
         let fact_at = |site, slot| {
             if open.contains_key(&site) {
                 ValueFact::Unknown(Unknown::OpenWriterSet)
@@ -3457,6 +3564,18 @@ impl Builder<'_> {
                 }
             }
         };
+        let mut numeric = BTreeSet::new();
+        for (&site, ty) in &self.collection_allocations {
+            if !self.graph.charge() {
+                return None;
+            }
+            if let Some(collection) = tables::Collection::of(ty)
+                && fact_at(site, collection.raw_column()).numeric().is_some()
+            {
+                numeric.insert(site);
+            }
+        }
+        let raw_blocked = self.raw_blocked_sites(&aliases, &members, &numeric)?;
         for ((function, value), alias) in aliases {
             if !self
                 .graph
@@ -3474,10 +3593,7 @@ impl Builder<'_> {
                 };
                 output.slots.insert((function, value, slot), fact);
             }
-            if alias
-                .raw_site()
-                .is_some_and(|site| !raw_blocked.contains(&site))
-            {
+            if !alias.unknown && alias.sites.iter().all(|site| !raw_blocked.contains(site)) {
                 output.raw.insert((function, value));
             }
         }
@@ -3555,7 +3671,7 @@ fn solve(mut build: Builder<'_>) -> Builder<'_> {
         let outside_entry = outside.contains(function.name.as_str());
         if outside_entry || function.name.ends_with("#init") {
             let context = build.context(at, None, None);
-            build.seed_parameters(context);
+            build.seed_entry_parameters(context);
             #[cfg(test)]
             if outside_entry {
                 build.outside_entries.insert(context);
@@ -3601,7 +3717,7 @@ fn solve(mut build: Builder<'_>) -> Builder<'_> {
             break;
         }
         let context = build.context(unseen, None, None);
-        build.seed_parameters(context);
+        build.seed_entry_parameters(context);
     }
     build
         .stages
@@ -5373,20 +5489,25 @@ impl<'p> Builder<'p> {
             contents_open: BTreeMap::new(),
             raw_escapes: BTreeSet::new(),
             raw_receivers: BTreeSet::new(),
+            closure_instances: BTreeMap::new(),
         };
-        build.summaries = program
+        build.summaries = build.parametric_summaries();
+        build
+    }
+
+    fn parametric_summaries(&self) -> Vec<Option<Summary>> {
+        self.program
             .funcs
             .iter()
             .enumerate()
             .map(|(at, function)| {
-                if build.cycles[at].is_err() || build.unsupported_phase || build.invalid_input {
+                if self.cycles[at].is_err() || self.unsupported_phase || self.invalid_input {
                     None
                 } else {
-                    Summary::of(function, |ty, index| build.field(ty, index))
+                    Summary::of(function, |ty, index| self.field(ty, index))
                 }
             })
-            .collect();
-        build
+            .collect()
     }
 
     fn context_values(&mut self, function: usize) -> BTreeMap<ValueId, Node> {
@@ -5553,34 +5674,120 @@ impl<'p> Builder<'p> {
         }
     }
 
-    fn seed_parameters(&mut self, context: usize) {
+    /// The class node a closure instance flows into at creation or entry.
+    fn closure_instances(&mut self, ty: super::super::TypeId) -> Node {
+        if let Some(&node) = self.closure_instances.get(&ty) {
+            return node;
+        }
+        let node = self.graph.node();
+        self.closure_instances.insert(ty, node);
+        node
+    }
+
+    fn record_closure_instance(&mut self, ty: &HirType, value: Node) {
+        if self.purpose == Purpose::Contents
+            && let HirType::Managed(ManagedType::Object(ty)) = ty
+            && super::super::has_a_closure_body(*ty)
+        {
+            let instances = self.closure_instances(*ty);
+            self.graph.copy(value, instances);
+        }
+    }
+
+    /// Seed a body that no modelled call reaches: an outside entry, or one
+    /// entered only through an opaque protocol or host route. Its parameters
+    /// come from outside, except a closure entry's receiver in the contents
+    /// proof. A closure's entries run only on an environment of their own
+    /// class, and every creation or outside arrival flows into its class
+    /// node, so the receiver is one of those. What the
+    /// entry then does to the environment's captures is modelled like any
+    /// other body; an environment the graph received from outside keeps its
+    /// captures unknown.
+    fn seed_entry_parameters(&mut self, context: usize) {
         let index = self.contexts[context].function;
         let function = &self.program.funcs[index];
+        // A signature has no invocation of its own. Its receiver may have
+        // been narrowed to one closure class, but it supplies no environment
+        // to that class. Calls with no body are handled as opaque at the call.
+        if self.purpose == Purpose::Contents
+            && (function.abstract_declaration || function.blocks.is_empty())
+        {
+            return;
+        }
+        let receiver = self.closure_receiver(index);
         for (id, slot) in self.parameters[index].clone() {
-            let value = self.value(context, id);
-            if function.value(id).ty.may_hold_a_reference() {
-                self.outside(
-                    context,
-                    value,
-                    format!("{}:parameter:{slot}", self.contexts[context].key),
-                );
-                if self.purpose == Purpose::ArrayLayout {
-                    self.outside_inputs
-                        .get_mut(&value)
-                        .expect("outside parameter")
-                        .1 = Some(&function.value(id).ty);
-                }
-            } else {
-                let fact = if self.purpose == Purpose::Contents {
-                    super::super::contents::scalar(function, function.value(id))
-                } else {
-                    None
-                };
-                self.graph.payload(
-                    value,
-                    fact.unwrap_or(ValueFact::Unknown(Unknown::ExternalValue)),
-                );
+            if let Some(ty) = receiver
+                && slot == 0
+            {
+                let instances = self.closure_instances(ty);
+                let value = self.value(context, id);
+                self.graph.copy(instances, value);
+                continue;
             }
+            self.seed_parameter(context, function, id, slot);
+        }
+    }
+
+    /// The node a dispatched entry's parameter `slot` reads in place of the
+    /// call's argument. A dispatched call reaches every closure entry in its
+    /// slot, and an entry runs only on a receiver of its own class, so that
+    /// receiver is one of the class's instances, not every receiver the
+    /// slot's calls carry.
+    pub(super) fn dispatched_receiver(&mut self, target: usize, slot: u32) -> Option<Node> {
+        if slot != 0 {
+            return None;
+        }
+        let ty = self.closure_receiver(target)?;
+        Some(self.closure_instances(ty))
+    }
+
+    /// The closure class whose entry `function` is, for the contents proof.
+    fn closure_receiver(&self, function: usize) -> Option<super::super::TypeId> {
+        if self.purpose != Purpose::Contents {
+            return None;
+        }
+        let body = &self.program.funcs[function];
+        let receiver = body.params.first()?;
+        let HirType::Managed(ManagedType::Object(ty)) = receiver.ty else {
+            return None;
+        };
+        if !super::super::has_a_closure_body(ty) {
+            return None;
+        }
+        let layout = &self.program.layouts[*self.layouts.get(&ty)?];
+        layout
+            .methods
+            .iter()
+            .flatten()
+            .any(|method| *method == body.name)
+            .then_some(ty)
+    }
+
+    fn seed_parameter(&mut self, context: usize, function: &'p Func, id: ValueId, slot: u32) {
+        let value = self.value(context, id);
+        if function.value(id).ty.may_hold_a_reference() {
+            self.outside(
+                context,
+                value,
+                format!("{}:parameter:{slot}", self.contexts[context].key),
+            );
+            self.record_closure_instance(&function.value(id).ty, value);
+            if self.purpose == Purpose::ArrayLayout {
+                self.outside_inputs
+                    .get_mut(&value)
+                    .expect("outside parameter")
+                    .1 = Some(&function.value(id).ty);
+            }
+        } else {
+            let fact = if self.purpose == Purpose::Contents {
+                super::super::contents::scalar(function, function.value(id))
+            } else {
+                None
+            };
+            self.graph.payload(
+                value,
+                fact.unwrap_or(ValueFact::Unknown(Unknown::ExternalValue)),
+            );
         }
     }
 
@@ -5779,6 +5986,7 @@ impl<'p> Builder<'p> {
                 value,
                 format!("{}:%{}:outside", self.contexts[context].key, id.0),
             );
+            self.record_closure_instance(&op.ty, value);
         } else {
             self.graph
                 .payload(value, ValueFact::Unknown(Unknown::ExternalValue));
@@ -5937,6 +6145,11 @@ impl<'p> Builder<'p> {
             }
         }
         if self.purpose == Purpose::Contents {
+            // A view can acquire an unknown alias from a weak slot or a
+            // dispatch summary. It creates no instance of its class.
+            if matches!(op.kind, OpKind::ObjectNew { .. } | OpKind::ClosureStatic) {
+                self.record_closure_instance(&op.ty, into);
+            }
             self.record_raw_uses(context, id);
             if self.contents_failed() {
                 return;
@@ -6065,6 +6278,21 @@ impl<'p> Builder<'p> {
                     _ => Tags::STRING,
                 };
                 self.graph.payload(into, known(tags));
+            }
+            // An unerasure to a double yields a number whatever the erased
+            // value held: a checked one refuses the rest, an unchecked one
+            // follows a tag test. Erasing a double also fixes the tag even
+            // when the graph has lost precision about the operand.
+            OpKind::Unerase { value, .. }
+                if self.purpose == Purpose::Contents && op.ty == HirType::NUMBER =>
+            {
+                self.graph.number_view(self.value(context, *value), into);
+            }
+            OpKind::Erase { value, .. }
+                if self.purpose == Purpose::Contents
+                    && function.value(*value).ty == HirType::NUMBER =>
+            {
+                self.graph.number_view(self.value(context, *value), into);
             }
             OpKind::Erase { value, .. }
             | OpKind::Unerase { value, .. }
@@ -6353,7 +6581,7 @@ impl<'p> Builder<'p> {
             return;
         }
         let child = self.context(target, Some(context), Some(id));
-        self.link_call(context, id, args, child);
+        self.link_call(context, id, args, child, false);
     }
 
     fn reaction_target(&self, ty: &HirType, slot: u32) -> Option<&str> {
@@ -6388,6 +6616,20 @@ impl<'p> Builder<'p> {
             {
                 self.raw_escapes.insert(self.value(context, source));
             }
+            return;
+        }
+        // A capture into a closure's environment is a modelled store: only
+        // the closure's own body reads the field back, through a field load
+        // whose aliases the graph resolves and whose uses are checked here
+        // like any other. An environment that reaches code the graph cannot
+        // see is opened, and opening walks its fields, so the collection's
+        // contents become an open writer set and keep it tagged.
+        if let OpKind::FieldSet { object, .. } = op.kind
+            && matches!(
+                &function.value(object).ty,
+                HirType::Managed(ManagedType::Object(ty)) if super::super::has_a_closure_body(*ty)
+            )
+        {
             return;
         }
         // A key cache write does not affect the column ABI. The erased

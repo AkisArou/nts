@@ -224,6 +224,33 @@ fn column_helper(name: &str) -> Option<&'static ColumnHelper> {
         .find(|helper| helper.tagged == name || helper.raw == name)
 }
 
+fn native_column_call(func: &Func, id: ValueId) -> Option<(&'static ColumnHelper, ValueId)> {
+    let OpKind::Call {
+        callee: Callee::External(name),
+        args,
+        ..
+    } = &func.value(id).kind
+    else {
+        return None;
+    };
+    let helper = column_helper(name)?;
+    if name != helper.tagged {
+        return None;
+    }
+    let receiver = if helper.use_.access == ColumnAccess::Allocation {
+        id
+    } else {
+        *args.first()?
+    };
+    (Collection::of(&func.value(receiver).ty) == Some(helper.collection))
+        .then_some((helper, receiver))
+}
+
+/// Whether this call can consume a native column proof for its receiver.
+pub(in crate::hir) fn needs_native_column_proof(func: &Func, id: ValueId) -> bool {
+    native_column_call(func, id).is_some()
+}
+
 /// What `name`, in either its tagged or raw form, does to which column.
 pub(in crate::hir) fn column_use(name: &str) -> Option<ColumnUse> {
     column_helper(name).map(|helper| helper.use_)
@@ -290,28 +317,10 @@ pub(in crate::hir) fn plan_native_layouts(
     for (function, func) in program.funcs.iter().enumerate() {
         let mut calls = FxHashMap::default();
         for id in func.blocks.iter().flat_map(|block| &block.ops).copied() {
-            let OpKind::Call {
-                callee: Callee::External(name),
-                args,
-                ..
-            } = &func.value(id).kind
-            else {
+            let Some((helper, receiver)) = native_column_call(func, id) else {
                 continue;
             };
-            let Some(helper) = column_helper(name) else {
-                continue;
-            };
-            if name != helper.tagged {
-                continue;
-            }
-            let receiver = if helper.use_.access == ColumnAccess::Allocation {
-                id
-            } else {
-                args[0]
-            };
-            if Collection::of(&func.value(receiver).ty) == Some(helper.collection)
-                && facts.raw_number_column(function, receiver, helper.collection.raw_column())
-            {
+            if facts.raw_number_column(function, receiver, helper.collection.raw_column()) {
                 calls.insert(id, (helper.tagged, helper.raw, helper.use_));
             }
         }

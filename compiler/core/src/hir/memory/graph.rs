@@ -548,6 +548,10 @@ pub(super) struct Graph {
     pub escapes: Vec<Node>,
     escaped: BTreeSet<Node>,
     copies: Vec<BTreeSet<Node>>,
+    /// Payload-only edges that keep the number a value can be: an unerasure
+    /// to a double reads its source's numeric facts, whatever else the
+    /// source could hold.
+    number_views: BTreeMap<Node, BTreeSet<Node>>,
     watches: Vec<Vec<Watch>>,
     opened: Vec<bool>,
     payload_queued: Vec<bool>,
@@ -594,6 +598,7 @@ impl Graph {
             escapes: Vec::new(),
             escaped: BTreeSet::new(),
             copies: Vec::new(),
+            number_views: BTreeMap::new(),
             watches: Vec::new(),
             opened: Vec::new(),
             payload_queued: Vec::new(),
@@ -1016,6 +1021,22 @@ impl Graph {
         }
     }
 
+    /// `into` holds the number `from` holds, as a double.
+    pub(super) fn number_view(&mut self, from: Node, into: Node) {
+        if self
+            .number_views
+            .get(&from)
+            .is_some_and(|views| views.contains(&into))
+            || !self.edge()
+        {
+            return;
+        }
+        self.number_views.entry(from).or_default().insert(into);
+        if let Some(payload) = self.values[from].payload {
+            self.payload(into, payload.as_number());
+        }
+    }
+
     pub(super) fn load(&mut self, base: Node, slot: Slot, into: Node) {
         self.watch(base, &Watch::Load { slot, into });
     }
@@ -1172,6 +1193,16 @@ impl Graph {
                         let copies: Vec<_> = self.copies[value].iter().copied().collect();
                         for into in copies {
                             self.payload(into, payload);
+                        }
+                        let views: Vec<_> = self
+                            .number_views
+                            .get(&value)
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .collect();
+                        for into in views {
+                            self.payload(into, payload.as_number());
                         }
                     }
                 }
