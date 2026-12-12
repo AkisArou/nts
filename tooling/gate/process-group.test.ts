@@ -321,7 +321,7 @@ test('an owned group whose leader is the manager by observation is refused befor
   t.after(async()=>{if(child.exitCode===null&&child.signalCode===null)real.signal('SIGKILL');await closed;});
   assert.throws(()=>fake.signal('SIGKILL'),new RegExp(`refusing to signal PID ${child.pid}: it is the systemd user manager \\(/fake/init\\.scope\\)`));
   assert.equal(child.exitCode,null);assert.equal(child.signalCode,null,'the refused group received nothing');
-  real.signal('SIGTERM');
+  assert.equal(real.signal('SIGTERM'),true,'the signal was sent while its leader was live');
   assert.deepEqual(await closed,[null,'SIGTERM']);
 });
 
@@ -370,7 +370,7 @@ const liveGroupObservations:ProcessGroupObservations={boot:bootIdentity,pids:()=
   // The stale listing contains only the departed PID. The successor still
   // holds both the PGID and the pipe after the leader exits.
   assert.throws(()=>liveGroup.assertEmpty(),/has not drained: live member/);
-  group.signal('SIGTERM');
+  assert.equal(group.signal('SIGTERM'),false,'a send to the leftover member is no send to the leader');
   if(staleDirectory)assert.equal(staleDirectory.reads,0,'a process scan cannot suppress an owned group send');
   else assert.deepEqual(reads,['stat','cgroup','stat']);
   assert.deepEqual(await closed,[0,null]);

@@ -8,7 +8,7 @@ import {readProcessStat,type StatReader} from "../differential/process-stat/main
 import {randomUUID} from "node:crypto";
 import {join} from "node:path";
 import {test} from "node:test";
-import {activeCommand,processActivity,CommandActivitySampler,threadsBusy,liveCommandObservations} from "./active-command.ts";
+import {activeCommand,processActivity,CommandActivitySampler,threadsBusy,liveCommandObservations,heldCommandStop} from "./active-command.ts";
 import {readStepInstrument} from "./step-result.ts";
 import {waitFor} from "./test-wait.ts";
 import {testScratch} from "./test-scratch.ts";
@@ -102,6 +102,22 @@ test("structured stdout stays separate while command diagnostics are retained",a
   const {root,env}=fixture(t);
   const result=await activeCommand(process.execPath,["-e","process.stderr.write('diagnostic\\n');process.stdout.write(JSON.stringify({value:7}));"],{cwd:root,env});
   assert.equal(result.status,0);assert.deepEqual(JSON.parse(result.stdout),{value:7});assert.equal(result.stderr,"diagnostic\n");assert.ok(result.out.includes("diagnostic\n"));assert.ok(result.out.includes(result.stdout));
+});
+
+const idleStop={kind:'hung',reason:'idle bound'} as const;
+const cpuStop={kind:'timeout',reason:'CPU bound',sampledAtBound:{pid:71,cpu_s:0.31}} as const;
+for(const [description,decided,sent,status,signal,held] of [
+  ['our SIGKILL',idleStop,['SIGKILL'],null,'SIGKILL',true],
+  ['our SIGTERM',idleStop,['SIGTERM'],null,'SIGTERM',true],
+  ['our CPU timeout',cpuStop,['SIGKILL'],null,'SIGKILL',true],
+  ['an exit 0 that won the race',idleStop,['SIGKILL'],0,null,false],
+  ['an exit 124 that won the race',cpuStop,['SIGKILL'],124,null,false],
+  ['the program’s SIGABRT',idleStop,['SIGKILL'],null,'SIGABRT',false],
+  ['a SIGKILL we did not send',idleStop,[],null,'SIGKILL',false],
+  ['a SIGKILL after we sent only SIGTERM',cpuStop,['SIGTERM'],null,'SIGKILL',false],
+  ['no verdict',undefined,['SIGKILL'],null,'SIGKILL',false],
+] as const)test(`stop attribution preserves the waited status for ${description}`,()=>{
+  assert.equal(heldCommandStop(decided,new Set<NodeJS.Signals>(sent),{status,signal}),held?decided:undefined);
 });
 
 test('bound CPU samples retain their process and sampled basis through command drain',async t=>{
@@ -242,14 +258,15 @@ process.stdout.write(JSON.stringify({result})+'\\n');process.exitCode=result.hun
   }
 });
 
-test("an escaped helper retaining pipes still holds instead of disabling supervision",async t=>{
+test("an escaped helper retaining pipes holds cleanup after the leader's own exit",async t=>{
   const {root,env}=fixture(t),helper=join(root,'escaped.cjs'),ready=join(root,'escaped-ready'),control=commandObservationFixture();
   writeFileSync(helper,"require('node:fs').writeFileSync(process.argv[2],'ready');process.send('ready');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0);\n");
   const parent="require('node:child_process').fork(process.argv[1],[process.argv[2]],{detached:true,stdio:['ignore','inherit','inherit','ipc']}).once('message',()=>process.exit(0));";
   const running=activeCommand(process.execPath,['-e',parent,helper,ready],{cwd:root,env,idleMs:500,observations:control.observations});
+  const failed=assert.rejects(running,/exited but its output pipes did not drain/);
   await control.attached;
-  await waitFor('escaped helper readiness and the recorded leader exit',()=>existsSync(ready)&&processHasExited(control.group()!));
-  control.sample(500);const result=await running;
-  assert.ok(result.hung);assert.equal(readStepInstrument(env.NTS_GATE_STEP_RESULT,'c-compiles','active-control')?.verdict,'NOT RUN');
+  await waitFor('escaped helper readiness and a reaped leader',()=>existsSync(ready)&&!readProcessStat(control.group()!));
+  control.sample(500);await failed;
+  assert.equal(readStepInstrument(env.NTS_GATE_STEP_RESULT,'c-compiles','active-control')?.kind,'tooling-cleanup');
   // The suite's named unit removes the helper that deliberately escaped its group.
 });

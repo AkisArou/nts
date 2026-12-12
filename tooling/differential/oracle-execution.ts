@@ -17,7 +17,7 @@ import {readFileSync} from 'node:fs';
 import {basename,isAbsolute,resolve} from 'node:path';
 
 import {activeCommand,COMMAND_ACTIVITY_POLL_MS,COMMAND_IDLE_GUARD_MS,COMPILE_CPU_BOUND_SECONDS,type ActiveResult} from '../gate/active-command.ts';
-import {CaseBudgetError,PressureError,ToolingInstrumentError,publishPressure} from '../gate/step-result.ts';
+import {CaseBudgetError,PressureError,ToolingInstrumentError,publishPressure,publishToolingFailure} from '../gate/step-result.ts';
 import {memoryRun,memoryCause,memoryDisposition,closeMemoryRun,compileActive} from '../census/worker-memory.ts';
 
 import {ORACLE_EXECUTION_POLICY as policy} from './oracle-execution-policy.ts';
@@ -93,21 +93,42 @@ export async function runOracleCommand(command:string,args:string[],options:{sou
       captureBytes:true,eachProcessCpuSeconds:limits.cpuSeconds,idleMs:options.idleMs??300_000,maxBuffer:64*2**20});
     assert.ok(stdoutRaw&&stderrRaw,'oracle execution raw output was not captured');
     if(!resident.ready(scope))throw new ToolingInstrumentError('tooling-setup','oracle execution scope failed before bounded entry: '+result.stderr);
+    const beforeCleanup=resident.counters(),aggregateBeforeCleanup=memory.aggregateOoms();
     resident.stop(scope);
-    const cause=memoryCause(before,resident.counters(),aggregateBefore,memory.aggregateOoms());
-    const disposition=memoryDisposition(cause,'exclusive');
-    if(disposition==='pressure'||disposition==='budget'&&resident.bytes<limits.residentBytes)throw new PressureError('oracle execution not measured: resident '+cause);
+    const after=resident.counters(),killed=after.kills>before.kills;
     // systemd-run can return an encoded child exit. Do not invent a signal
     // from that number: only the supervisor's observed signal is provenance.
     const signal=result.signal;
-    let budget:OracleBudget|undefined=disposition==='budget'
-      ?{phase:'execute',outcome:'memory-cap',bound:limits.residentBytes,signal,reason:`oracle memory-cap: ${options.source} exceeded its ${limits.residentBytes} byte resident budget`}
-      :result.timeout?{phase:'execute',outcome:'timeout',bound:limits.cpuSeconds,signal,reason:'oracle timed out: '+result.timeout}:undefined;
+    let budget:OracleBudget|undefined;
+    if(result.timeout){
+      if(killed)result.timeout+='; the resident scope also recorded an OOM kill';
+      budget={phase:'execute',outcome:'timeout',bound:limits.cpuSeconds,signal,reason:'oracle timed out: '+result.timeout};
+    }else if(!result.hung&&!result.runaway){
+      const cause=memoryCause(before,after,aggregateBefore,memory.aggregateOoms());
+      const disposition=memoryDisposition(cause,'exclusive');
+      if(disposition==='pressure')throw new PressureError('oracle execution not measured: resident '+cause);
+      if(disposition==='budget'&&killed){
+        if(resident.bytes<limits.residentBytes)throw new PressureError('oracle execution not measured: resident '+cause);
+        // The counters include descendants. Only evidence already present
+        // before scope cleanup can support a memory stop of the leader.
+        const leaderMemoryStop=result.status===null&&signal==='SIGKILL'&&beforeCleanup.kills>before.kills&&
+          memoryDisposition(memoryCause(before,beforeCleanup,aggregateBefore,aggregateBeforeCleanup),'exclusive')==='budget';
+        if(!leaderMemoryStop){
+          const failure=new ToolingInstrumentError('tooling-cleanup',
+            `${options.source}: a scope member was killed by the resident cap while the leader exited on its own; the oracle answer cannot be attributed`);
+          publishToolingFailure(failure,options.env);
+          throw failure;
+        }
+        budget={phase:'execute',outcome:'memory-cap',bound:limits.residentBytes,signal,
+          reason:`oracle memory-cap: ${options.source} exceeded its ${limits.residentBytes} byte resident budget`};
+      }
+    }
     // V8's stop at its heap limit, the policy's, which is the bound the row names: the scope was not full.
     const stop=!budget&&signal==='SIGABRT'?v8HeapStop(stderrRaw.toString('utf8')):null;
     if(stop)budget={phase:'execute',outcome:'memory-cap',bound:policy.heapBytes,signal,
       reason:`oracle memory-cap: ${options.source} stopped at V8's ${policy.heapBytes} byte JavaScript heap limit, the oracle execution policy's: ${stop}`};
-    return {stdoutHex:stdoutRaw.toString('hex'),stderrHex:stderrRaw.toString('hex'),run:{...result,error:result.error?.message},limits,residentPeakBytes:Number(readFileSync('/sys/fs/cgroup'+resident.group+'/memory.peak','utf8')),...(budget?{budget}:{})};
+    return {stdoutHex:stdoutRaw.toString('hex'),stderrHex:stderrRaw.toString('hex'),run:{...result,error:result.error?.message},limits,residentPeakBytes:Number(readFileSync('/sys/fs/cgroup'+resident.group+'/memory.peak','utf8')),
+      ...(budget?{budget}:{})};
   }finally{resident.stop(scope);resident.close();}
 }
 
@@ -168,6 +189,13 @@ runAsCommand(import.meta.url,async()=>{
       const result=await runOracleCommand(request.command,request.args,{source:request.source,cwd:request.cwd,env});
       process.stdout.write(JSON.stringify(result)+'\n');
     }
-  }catch(error){if(error instanceof CaseBudgetError&&'budget' in error)process.stdout.write(JSON.stringify({budget:error.budget})+'\n');else {if(error instanceof PressureError)publishPressure(error);process.stdout.write(JSON.stringify({instrument:{kind:error instanceof PressureError?'memory-pressure':'tooling-setup',reason:String(error)}})+'\n');}}
+  }catch(error){
+    if(error instanceof CaseBudgetError&&'budget' in error)process.stdout.write(JSON.stringify({budget:error.budget})+'\n');
+    else {
+      if(error instanceof PressureError)publishPressure(error);
+      const kind=error instanceof PressureError?'memory-pressure':error instanceof ToolingInstrumentError?error.kind:'tooling-setup';
+      process.stdout.write(JSON.stringify({instrument:{kind,reason:String(error)}})+'\n');
+    }
+  }
   finally{await closeMemoryRun();}
 });

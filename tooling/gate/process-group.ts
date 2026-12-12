@@ -141,21 +141,27 @@ export function ownedProcessGroup(child:ChildProcess,targets:SignalTargetObserva
     throw error;
   }
   const identity=birth;
-  return {pid,started:identity.started,observation,assertEmpty():void{assertObservedGroupEmpty(observation);},signal(signal:NodeJS.Signals):void{
+  return {pid,started:identity.started,observation,assertEmpty():void{assertObservedGroupEmpty(observation);},signal(signal:NodeJS.Signals):boolean{
     const manager=assertSignalExclusions(pid,targets);
-    const leader=signalStat(pid,targets.stat);
+    let leader=signalStat(pid,targets.stat);
     assertProcessGroupIdentity(pid,identity,leader);
     if(leader?.live){
       const scope=signalCgroup(pid,targets.cgroup);
-      const current=signalStat(pid,targets.stat);
-      assertProcessGroupIdentity(pid,identity,current);
+      leader=signalStat(pid,targets.stat);
+      assertProcessGroupIdentity(pid,identity,leader);
       if(scope!==undefined)assertOutsideManagerScope(pid,scope,manager);
-      else if(current?.live)throw Error(`refusing to signal PID ${pid}: its cgroup entry disappeared while the leader is live`);
+      else if(leader?.live)throw Error(`refusing to signal PID ${pid}: its cgroup entry disappeared while the leader is live`);
     }
     // The kernel retains the PGID while any member survives, even if a
     // member exits and a successor takes its place during a /proc scan.
-    try{process.kill(-pid,signal);}
-    catch(error){if((error as NodeJS.ErrnoException).code!=='ESRCH')throw error;}
+    // A successful send can reach only leftovers or a zombie. The return
+    // value records a live leader at the final fence and a successful send.
+    // Linux wait status and procfs record the fatal signal without its sender.
+    // If the leader self-SIGKILLs between the final stat read and kill(), the
+    // syscall can succeed on its zombie and the waited SIGKILL is identical.
+    // The Rust supervisor uses the same evidence and has the same limit.
+    try{process.kill(-pid,signal);return leader?.live===true;}
+    catch(error){if((error as NodeJS.ErrnoException).code!=='ESRCH')throw error;return false;}
   }};
 }
 

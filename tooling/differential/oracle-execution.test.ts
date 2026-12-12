@@ -1,22 +1,24 @@
 import {scriptedCommand,commandSample} from '../gate/command-observations-fixture.ts';
 import {publishHung} from '../gate/step-result.ts';
 import type {compileActive} from '../census/worker-memory.ts';
-import {testEnvironment,fixtureEnvironment} from "../gate/test-environment.ts";
+import {testEnvironment,fixtureEnvironment,testEnvironmentHandoff} from "../gate/test-environment.ts";
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {existsSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {after,test} from 'node:test';
-import {closeMemoryRun} from '../census/worker-memory.ts';
+import {closeMemoryRun,MemoryWorker,type MemoryScope} from '../census/worker-memory.ts';
 import {COMMAND_IDLE_GUARD_MS,COMPILE_CPU_BOUND_SECONDS,CommandNotMeasuredError} from '../gate/active-command.ts';
-import {ToolingInstrumentError} from '../gate/step-result.ts';
+import {ToolingInstrumentError,readStepInstrument} from '../gate/step-result.ts';
 import {testScratch} from '../gate/test-scratch.ts';
 import {ownMemory} from '../gate/test-memory.ts';
 import {spawnTest} from '../gate/test-wait.ts';
 import {ORACLE_HEAP_FLAGS,ORACLE_PLANNER_LIMITS,oracleChildProblem,oracleExecutionLimits,oracleNode,runOracleCommand,runOraclePlanner,v8HeapStop} from './oracle-execution.ts';
 import {ORACLE_EXECUTION_POLICY as policy} from './oracle-execution-policy.ts';
+import {OracleRunFailure,runOracleArm} from './record-oracles.ts';
 
 after(closeMemoryRun);
+const unAttributedAnswer=/a scope member was killed by the resident cap while the leader exited on its own; the oracle answer cannot be attributed/;
 test('the recorder and native launcher share the stated population policy',()=>{
   assert.deepEqual(oracleExecutionLimits('benchmarks/cases/subject/case.ts'),{cpuSeconds:60,residentBytes:2*2**30});
   assert.deepEqual(oracleExecutionLimits('tests/programs/subject/main.ts'),{cpuSeconds:15,residentBytes:2*2**30});
@@ -35,25 +37,245 @@ import {mock} from 'node:test';
 import {writeFileSync} from 'node:fs';
 import {scriptedCommand,commandSample} from ${JSON.stringify(new URL('../gate/command-observations-fixture.ts',import.meta.url).href)};
 const activeURL=${JSON.stringify(new URL('../gate/active-command.ts',import.meta.url).href)},real=await import(activeURL);
+let arm;
 mock.module(activeURL,{namedExports:{...real,activeCommand:async(command,args,options)=>{
   const entry=args.indexOf('nts-resident-worker');if(entry<0)throw Error('no supplied scope entry');
   writeFileSync(args[entry+1],'supplied bounded entry');
-  return scriptedCommand(command,options,[commandSample(300,{cpu:10,processOwn:{pid:71,cpu:10}})],{stdoutRaw:Buffer.alloc(0),stderrRaw:Buffer.alloc(0)});
+  const samples=arm.cpu?[commandSample(300,{cpu:10,processOwn:{pid:71,cpu:10}})]:[];
+  return scriptedCommand(command,options,samples,{status:arm.status,signal:arm.signal,stdoutRaw:Buffer.alloc(0),stderrRaw:Buffer.alloc(0)});
 }}});
 const {runOracleCommand,ORACLE_HEAP_FLAGS}=await import(${JSON.stringify(new URL('./oracle-execution.ts',import.meta.url).href)});
-const {closeMemoryRun}=await import(${JSON.stringify(new URL('../census/worker-memory.ts',import.meta.url).href)});
+const {closeMemoryRun,MemoryWorker}=await import(${JSON.stringify(new URL('../census/worker-memory.ts',import.meta.url).href)});
 const {testEnvironment}=await import(${JSON.stringify(new URL('../gate/test-environment.ts',import.meta.url).href)});
-try{console.log(JSON.stringify(await runOracleCommand(process.execPath,[...ORACLE_HEAP_FLAGS,'-e','process.exit(127)'],{source:'private',env:testEnvironment(),limits:{cpuSeconds:0.1,residentBytes:2*2**30}})));}
-finally{closeMemoryRun();}
+const resident={status:null,signal:'SIGKILL',oom:1,kills:1};
+const descendant={...resident,status:0,signal:null};
+const controls={
+  cpu:{status:null,signal:'SIGKILL',cpu:true,oom:0,kills:0},
+  resident,
+  allocationFailure:{...resident,kills:0},
+  encodedExit:{...resident,status:137,signal:null},
+  cpuWithResidentEvents:{...resident,cpu:true},
+  otherSignal:{...resident,signal:'SIGABRT'},
+  descendant,
+  completed:{...descendant,oom:0,kills:0},
+};
+try{
+  const outcomes={};
+  for(const [name,value] of Object.entries(controls)){
+    arm=value;
+    let reads=0;
+    const counters=mock.method(MemoryWorker.prototype,'counters',()=>reads++===0?{oom:0,kills:0}:{oom:arm.oom,kills:arm.kills});
+    try{
+      outcomes[name]=await runOracleCommand(process.execPath,[...ORACLE_HEAP_FLAGS,'-e','process.exit(127)'],
+        {source:'private',env:testEnvironment(),limits:{cpuSeconds:0.1,residentBytes:2*2**30}});
+    }catch(error){
+      outcomes[name]={error:{kind:error.kind,reason:error.message}};
+    }finally{counters.mock.restore();}
+  }
+  process.stdout.write(JSON.stringify(outcomes));
+}finally{await closeMemoryRun();}
 `);
   const control=spawnTest(process.execPath,['--experimental-test-module-mocks',script],{encoding:'utf8',env:fixtureEnvironment(t)},'supplied oracle CPU boundary');
   assert.equal(control.status,0,control.stdout+control.stderr);
-  const timed=JSON.parse(control.stdout);
-  assert.equal(timed.budget?.outcome,'timeout');assert.equal(timed.budget?.bound,0.1);
+  const {cpu,resident,allocationFailure,encodedExit,cpuWithResidentEvents,otherSignal,descendant,completed}=JSON.parse(control.stdout);
+  assert.equal(cpu.budget?.outcome,'timeout');assert.equal(cpu.budget?.bound,0.1);
+  assert.equal(resident.budget?.outcome,'memory-cap');
+  assert.equal(allocationFailure.budget,undefined,'an OOM event with no kill is insufficient');
+  assert.equal(cpuWithResidentEvents.budget?.outcome,'timeout','a confirmed supervisor stop has its own cause');
+  assert.match(cpuWithResidentEvents.budget?.reason,/the resident scope also recorded an OOM kill/);
+  for(const outcome of [encodedExit,otherSignal,descendant]){
+    assert.equal(outcome.error?.kind,'tooling-cleanup');
+    assert.match(outcome.error?.reason,unAttributedAnswer);
+  }
+  assert.equal(completed.run.status,0);assert.equal(completed.budget,undefined,'the same exit with unchanged counters is the program’s answer');
   const capped=await runOracleCommand(process.execPath,[...ORACLE_HEAP_FLAGS,'-e','const held=[];for(;;)held.push(Buffer.alloc(16*1024*1024,1));'],{source:'private',env:fixtureEnvironment(t,ownMemory(join(root,'resident'),{resident:{kind:'live'}})),limits:{cpuSeconds:15,residentBytes:128*2**20}});
   assert.equal(capped.budget?.outcome,'memory-cap');assert.equal(capped.budget?.bound,128*2**20);
-  const stopped=await runOracleCommand(process.execPath,[...ORACLE_HEAP_FLAGS,'-e',"process.kill(process.pid,'SIGABRT')"],{source:'private',env:testEnvironment()});
+  const stopped=await runOracleCommand(process.execPath,[...ORACLE_HEAP_FLAGS,'-e',"process.kill(process.pid,'SIGKILL')"],{source:'private',env:testEnvironment()});
+  assert.equal(stopped.run.signal,'SIGKILL');
   assert.equal(stopped.budget,undefined,'an unproven signal is never a resident hit');
+});
+
+const residentAllocation='const held=[];for(let i=0;i<32;i++)held.push(Buffer.alloc(16*2**20,1));';
+const residentHelper=`
+const {existsSync,watch,writeFileSync}=require('node:fs');
+const [root,ready,release,allocates]=process.argv.slice(1);
+const observer=watch(root,()=>{
+  if(!existsSync(release))return;
+  observer.close();
+  if(allocates==='yes'){${residentAllocation}}
+});
+writeFileSync(ready,String(process.pid));
+process.send('ready');`;
+const residentOracle=`
+const {existsSync,watch,writeSync}=require('node:fs');
+const [root,ready,release,allocates,leaderRelease,leaderSignal]=process.argv.slice(1);
+const child=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(residentHelper)},root,ready,release,allocates],
+  {detached:true,stdio:['ignore','ignore','ignore','ipc']});
+child.once('message',()=>{
+  child.disconnect();
+  if(leaderRelease){
+    watch(root,()=>{if(existsSync(leaderRelease))process.exit(0);});
+  }
+  writeSync(1,'oracle answer');
+  if(leaderSignal)process.kill(process.pid,leaderSignal);
+  if(!leaderRelease)process.exit(0);
+});`;
+const releaseResidentHelper=`
+import {writeFileSync} from 'node:fs';
+import {waitFor} from ${JSON.stringify(new URL('../gate/test-wait.ts',import.meta.url).href)};
+import {readProcessStat} from ${JSON.stringify(new URL('./process-stat/main.ts',import.meta.url).href)};
+const [file,pid,leaderRelease,leader]=process.argv.slice(1);
+if(leaderRelease){
+  if(!readProcessStat(Number(leader))?.live)throw Error('oracle leader exited before its release');
+  writeFileSync(leaderRelease,'release');
+  await waitFor('the leader to become a kernel zombie',()=>readProcessStat(Number(leader))?.state==='Z');
+}
+if(!readProcessStat(Number(pid))?.live)throw Error('oracle helper exited before its cleanup release');
+writeFileSync(file,'release');
+await waitFor('the detached oracle helper to exit',()=>!readProcessStat(Number(pid))?.live);`;
+
+for(const leaderSignal of ['', 'SIGKILL'])test(
+  `a resident kill during scope cleanup holds the oracle after the leader's own ${leaderSignal||'exit code'}`,async t=>{
+  const originalStop=MemoryWorker.prototype.stop;
+  for(const allocates of ['yes','no']){
+    const root=testScratch(t,'oracle-cleanup'),ready=join(root,'ready'),release=join(root,'release'),frame=join(root,'frame.json');
+    const env=fixtureEnvironment(t,{...ownMemory(join(root,'memory'),{resident:{kind:'live'}}),
+      NTS_GATE_STEP:'oracle-cleanup',NTS_GATE_STEP_ATTEMPT:allocates,NTS_GATE_STEP_RESULT:frame});
+    const stop=t.mock.method(MemoryWorker.prototype,'stop',function(this:MemoryWorker,scope:MemoryScope){
+      try{
+        if(!existsSync(release)&&existsSync(ready)){
+          assert.equal(this.counters().kills,0,'the helper has reached cleanup without a kill');
+          const pid=readFileSync(ready,'utf8');
+          const result=spawnTest(process.execPath,['--input-type=module','-e',releaseResidentHelper,release,pid],
+            {cwd:root,env,encoding:'utf8'},'release the helper during oracle scope cleanup');
+          assert.equal(result.status,0,result.stderr);
+          assert.equal(this.counters().kills>0,allocates==='yes','only the allocating helper is killed');
+        }
+      }finally{originalStop.call(this,scope);}
+    });
+    try{
+      const answer=runOracleArm(root,0,process.execPath,[...ORACLE_HEAP_FLAGS,'-e',residentOracle,root,ready,release,allocates,'',leaderSignal],
+        {source:'private',env,limits:{cpuSeconds:15,residentBytes:128*2**20}});
+      if(allocates==='yes'){
+        await assert.rejects(answer,error=>error instanceof OracleRunFailure&&error.failure instanceof ToolingInstrumentError&&
+          error.failure.kind==='tooling-cleanup'&&unAttributedAnswer.test(error.failure.message));
+        assert.equal(existsSync(join(root,'0.execution.json')),false);
+        assert.equal(existsSync(join(root,'0.stdout')),false);
+        const instrument=readStepInstrument(frame,'oracle-cleanup',allocates);
+        assert.equal(instrument?.kind,'tooling-cleanup');
+        assert.match(instrument.reason,unAttributedAnswer);
+      }else{
+        if(leaderSignal)await assert.rejects(answer,error=>error instanceof OracleRunFailure&&error.failure instanceof ToolingInstrumentError&&
+          error.failure.kind==='tooling-setup'&&error.failure.message.endsWith(leaderSignal));
+        else assert.equal(await answer,0);
+        assert.equal(readFileSync(join(root,'0.stdout'),'utf8'),'oracle answer');
+        const report=JSON.parse(readFileSync(join(root,'0.execution.json'),'utf8'));
+        assert.equal(report.run.signal,leaderSignal||null);
+        assert.equal(report.budget,undefined);
+        assert.equal(readStepInstrument(frame,'oracle-cleanup',allocates),undefined);
+      }
+      assert.ok(existsSync(release),'scope cleanup released the helper');
+    }finally{stop.mock.restore();}
+  }
+});
+
+test('resident helper kills before leader exit or while its leader is a zombie prevent an answer',t=>{
+  const scratch=testScratch(t,'oracle-exit-window'),script=join(scratch,'window.mjs');
+  const waitingOracle=`
+const {existsSync,watch,writeSync}=require('node:fs');
+const [root,leaderRelease]=process.argv.slice(1);
+watch(root,()=>{if(existsSync(leaderRelease))process.exit(0);});
+writeSync(1,'oracle answer');`;
+  writeFileSync(script,`
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {mock} from 'node:test';
+import {readFileSync,writeFileSync} from 'node:fs';
+import {basename} from 'node:path';
+import {spawnTest} from ${JSON.stringify(new URL('../gate/test-wait.ts',import.meta.url).href)};
+import {spawnTestUnit} from ${JSON.stringify(new URL('../gate/test-unit.ts',import.meta.url).href)};
+import {readLimits} from ${JSON.stringify(new URL('../gate/scopes/memory-limits.ts',import.meta.url).href)};
+import {closeMemoryRun,memoryEvents} from ${JSON.stringify(new URL('../census/worker-memory.ts',import.meta.url).href)};
+import {readProcessStat} from ${JSON.stringify(new URL('./process-stat/main.ts',import.meta.url).href)};
+const [root,ready,release,allocates,leaderRelease,ordering]=process.argv.slice(2);
+const env=${testEnvironmentHandoff(['NTS_GATE_STEP','NTS_GATE_STEP_ATTEMPT','NTS_GATE_STEP_RESULT','NTS_GATE_STEP_MEMORY_BYTES','NTS_GATE_SCOPE_EXPECTED','NTS_MACHINE_JOB','NTS_MEMORY_PRIORITY'])};
+const activeURL=${JSON.stringify(new URL('../gate/active-command.ts',import.meta.url).href)},real=await import(activeURL);
+let released=false;
+mock.module(activeURL,{namedExports:{...real,activeCommand(command,args,options){
+  return real.activeCommand(command,args,{...options,
+    observations:{...real.liveCommandObservations(options.env,options.boundedEntry),watch:()=>()=>{}},
+    onActivity({pid}){
+      if(released)return;
+      released=true;
+      const group=options.env.NTS_CENSUS_WORKER_GROUP;
+      assert.ok(group);
+      assert.equal(readLimits(group).max,128*2**20);
+      assert.equal(memoryEvents(group).kills,0);
+      if(ordering==='pre-exit'){
+        // A lower cap on the helper's service lets the resident worker see
+        // the kill while the oracle leader is still alive in its own scope.
+        const source=allocates==='yes'?${JSON.stringify(residentAllocation)}:'';
+        const helper=spawnTestUnit(['--wait','--pipe','--quiet','--collect','--unit=nts-test-oracle-helper-'+randomUUID(),
+          '--slice='+basename(group),'-p','MemoryMax=64M','-p','MemorySwapMax=0','-p','OOMPolicy=kill','--',process.execPath,'-e',source],
+          {cwd:root,env},'run a helper in the oracle worker while its leader waits');
+        assert.equal(helper.status===0,allocates==='no',helper.stderr);
+        assert.ok(readProcessStat(pid)?.live,'the leader has not exited when the helper ends');
+        writeFileSync(leaderRelease,'release');
+      }else{
+        // The helper exits in the same supervisor turn that observes the
+        // leader become a zombie, before Node can dispatch the exit event.
+        const helper=readFileSync(ready,'utf8');
+        const result=spawnTest(process.execPath,['--input-type=module','-e',${JSON.stringify(releaseResidentHelper)},release,helper,leaderRelease,String(pid)],
+          {cwd:root,env,encoding:'utf8'},'release the helper while the exited leader is still a zombie');
+        assert.equal(result.status,0,result.stderr);
+      }
+      assert.equal(memoryEvents(group).kills>0,allocates==='yes');
+    }
+  });
+}}});
+const {runOracleArm,OracleRunFailure}=await import(${JSON.stringify(new URL('./record-oracles.ts',import.meta.url).href)});
+const {ORACLE_HEAP_FLAGS}=await import(${JSON.stringify(new URL('./oracle-execution.ts',import.meta.url).href)});
+try{
+  const child=ordering==='pre-exit'?[${JSON.stringify(waitingOracle)},root,leaderRelease]
+    :[${JSON.stringify(residentOracle)},root,ready,release,allocates,leaderRelease];
+  const status=await runOracleArm(root,0,process.execPath,[...ORACLE_HEAP_FLAGS,'-e',...child],
+    {source:'private',env,limits:{cpuSeconds:15,residentBytes:(ordering==='reduced-grant'?256:128)*2**20}});
+  process.stdout.write(JSON.stringify({status,released}));
+}catch(error){
+  const cause=error instanceof OracleRunFailure?error.failure:error;
+  process.stdout.write(JSON.stringify({kind:cause.kind,name:cause.name,reason:cause.message,released}));
+}finally{await closeMemoryRun();}
+`);
+  for(const ordering of ['pre-exit','zombie','reduced-grant'])for(const allocates of ['yes','no']){
+    const root=testScratch(t,'oracle-helper'),release=join(root,'release'),frame=join(root,'frame.json');
+    const env=fixtureEnvironment(t,{...ownMemory(join(root,'memory'),{resident:{kind:'live'}}),
+      ...(ordering==='reduced-grant'?{NTS_GATE_STEP_MEMORY_BYTES:String(128*2**20)}:{}),
+      NTS_GATE_STEP:'oracle-zombie',NTS_GATE_STEP_ATTEMPT:allocates,NTS_GATE_STEP_RESULT:frame});
+    const control=spawnTest(process.execPath,['--experimental-test-module-mocks',script,root,join(root,'ready'),release,allocates,join(root,'leader'),ordering],
+      {encoding:'utf8',env},'run the oracle and its post-exit helper in a real resident scope');
+    assert.equal(control.status,0,control.stdout+control.stderr);
+    const outcome=JSON.parse(control.stdout);
+    assert.equal(outcome.released,true);
+    if(allocates==='yes'){
+      const instrument=readStepInstrument(frame,'oracle-zombie',allocates);
+      if(ordering==='reduced-grant'){
+        assert.equal(outcome.name,'PressureError',outcome.reason);
+        assert.match(outcome.reason,/oracle execution not measured: resident (own-limit|aggregate-pressure)/);
+        assert.equal(instrument,undefined);
+      }else{
+        assert.equal(outcome.kind,'tooling-cleanup',outcome.reason);
+        assert.match(outcome.reason,unAttributedAnswer);
+        assert.equal(instrument?.kind,'tooling-cleanup');
+      }
+      assert.equal(existsSync(join(root,'0.execution.json')),false);
+      assert.equal(existsSync(join(root,'0.stdout')),false);
+    }else{
+      assert.equal(outcome.status,0,outcome.reason);
+      assert.equal(readFileSync(join(root,'0.stdout'),'utf8'),'oracle answer');
+      assert.equal(JSON.parse(readFileSync(join(root,'0.execution.json'),'utf8')).budget,undefined);
+      assert.equal(readStepInstrument(frame,'oracle-zombie',allocates),undefined);
+    }
+  }
 });
 
 test("V8's own line names a stop at the heap limit, and a size limit is no heap limit",()=>{

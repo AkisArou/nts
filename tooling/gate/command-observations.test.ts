@@ -40,32 +40,59 @@ for(const kind of ['hung','runaway','timeout'] as const)test('the bridge publish
   const running=activeCommand(process.execPath,['--input-type=module','-e',f.body,f.ready,f.release],{cwd:f.root,env:f.env,idleMs:300,cpuBudgetSeconds:1,...(kind==='timeout'?{ownCpuSeconds:0.3}:{}),observations:control.observations});
   await control.attached;await ready(f,running);
   control.sample(300,{cpu:kind==='runaway'?100:0,own:kind==='timeout'?30:0});
+  assert.equal(f.frame(),undefined,'no frame before the leader exits');
   const result=await running;assert.equal(result.signal,'SIGKILL');assert.ok(result[kind]);
   assert.equal(f.frame()?.kind,kind==='timeout'?undefined:kind);
   assert.equal(f.frame()?.verdict,kind==='timeout'?undefined:'NOT RUN');
 });
 
-const sleepingProcess=`const {openSync,renameSync,watch,writeFileSync}=require('node:fs');
-const [ready,held,count]=process.argv.slice(1);
+const sleepingProcess=`const {existsSync,openSync,renameSync,watch,writeFileSync,writeSync}=require('node:fs');
+const [ready,held,count,release,end]=process.argv.slice(1);
 for(let fd=0;fd<Number(count);fd++)openSync(held,'r');
 watch(held,()=>{});
+if(release)watch(require('node:path').dirname(ready),()=>{
+  if(existsSync(release)){
+    writeSync(1,'final output');
+    if(end==='kill')process.kill(process.pid,'SIGKILL');
+    else process.exit(0);
+  }
+});
 writeFileSync(ready+'.pending',String(process.pid));
 renameSync(ready+'.pending',ready);`;
 
-for(const mode of ['standalone','grandchild','exited leader'] as const)test(`an inactivity stop captures its processes (${mode})`,async t=>{
+for(const mode of ['standalone','grandchild','exited leader','self-killed leader'] as const)test(`an inactivity observation and its owned group (${mode})`,async t=>{
   const f=fixture(t),control=commandObservationFixture();
-  const descendants=mode!=='standalone',leaderExits=mode==='exited leader';
+  const descendants=mode!=='standalone',selfKilled=mode==='self-killed leader',leaderExits=mode==='exited leader'||selfKilled;
   const held=join(f.root,'held'),childHeld=join(f.root,'child-held'),childReady=join(f.root,'child-ready');
   writeFileSync(held,'parent resource');writeFileSync(childHeld,'child resource');
   const spawn=descendants?`require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(sleepingProcess)},${JSON.stringify(childReady)},${JSON.stringify(childHeld)},'1'],{stdio:'ignore'});`:'';
-  const parent=leaderExits?`const {existsSync,watch,writeFileSync}=require('node:fs');
-const [ready,release]=process.argv.slice(1);
-watch(${JSON.stringify(f.root)},()=>{if(existsSync(release))process.exit(0);});
-writeFileSync(ready,'ready');`:sleepingProcess;
-  const args=leaderExits?[f.ready,f.release]:[f.ready,held,descendants?'1':'80'];
+  const args=[f.ready,held,descendants?'1':'80',f.release,selfKilled?'kill':'exit'];
   const abort=new AbortController();
-  const running=activeCommand(process.execPath,['-e',spawn+parent,...args],{
-    cwd:f.root,env:f.env,idleMs:300,observations:control.observations,signal:abort.signal});
+  let readingBound=false,readSampleClock=false;
+  const observations={...control.observations,now:()=>{
+    const now=control.observations.now();
+    if(!readingBound)return now;
+    if(!readSampleClock){readSampleClock=true;return now;}
+    readingBound=false;
+    // The sample has decided on inactivity and is starting its diagnostic
+    // capture. Release the child and observe its exit before the signal fence.
+    const pid=control.group()!;
+    assert.ok(readProcessStat(pid)?.live);
+    const releaseSource=`import {writeFileSync} from 'node:fs';
+import {waitFor} from ${JSON.stringify(new URL('./test-wait.ts',import.meta.url).href)};
+import {readProcessStat} from ${JSON.stringify(new URL('../differential/process-stat/main.ts',import.meta.url).href)};
+const [release,pid]=process.argv.slice(1);
+writeFileSync(release,'release');
+await waitFor('the leader to exit in the kernel',()=>!readProcessStat(Number(pid))?.live);`;
+    const released=spawnTest(process.execPath,['--input-type=module','-e',releaseSource,f.release,String(pid)],{
+      cwd:f.root,encoding:'utf8',env:f.env},'release the command leader during its inactivity snapshot');
+    assert.equal(released.status,0,released.stderr);
+    assert.equal(readProcessStat(pid)?.state,'Z','the supervisor has not reaped its exited leader yet');
+    assert.ok(readProcessStat(Number(readFileSync(childReady,'utf8')))?.live,'the grandchild outlives its leader');
+    return now;
+  }};
+  const running=activeCommand(process.execPath,['-e',spawn+sleepingProcess,...args],{
+    cwd:f.root,env:f.env,idleMs:300,observations,signal:abort.signal});
   t.after(async()=>{abort.abort();await running;});
   await control.attached;
   await ready(f,running);
@@ -78,24 +105,19 @@ writeFileSync(ready,'ready');`:sleepingProcess;
     child=Number(readFileSync(childReady,'utf8'));
     await waitFor('the grandchild to wait for file events',()=>isSleeping(child!));
   }
-  if(leaderExits){
-    // Keep this supervisor in the same event-loop turn from release to sample.
-    // The kernel must have seen the exit before the command's exit handler runs.
-    const releaseSource=`import {writeFileSync} from 'node:fs';
-import {waitFor} from ${JSON.stringify(new URL('./test-wait.ts',import.meta.url).href)};
-import {readProcessStat} from ${JSON.stringify(new URL('../differential/process-stat/main.ts',import.meta.url).href)};
-const [release,pid]=process.argv.slice(1);
-writeFileSync(release,'release');
-await waitFor('the leader to exit in the kernel',()=>!readProcessStat(Number(pid))?.live);`;
-    const released=spawnTest(process.execPath,['--input-type=module','-e',releaseSource,f.release,String(pid)],{
-      cwd:f.root,encoding:'utf8',env:f.env},'release the command leader before its inactivity sample');
-    assert.equal(released.status,0,released.stderr);
-    assert.ok(readProcessStat(child!)?.live,'the grandchild outlives its leader');
-  }
+  readingBound=leaderExits;
   control.sample(300);
   const result=await running;
-  assert.equal(result.signal,leaderExits?null:'SIGKILL');
-  if(leaderExits)assert.equal(result.status,0);
+  assert.equal(result.signal,mode==='exited leader'?null:'SIGKILL');
+  if(leaderExits){
+    assert.equal(readingBound,false,'the leader ended during the diagnostic capture');
+    assert.equal(result.status,selfKilled?null:0);
+    assert.equal(result.stdout,'final output');
+    assert.equal(result.hung,undefined);
+    assert.equal(f.frame(),undefined);
+    assert.ok(!readProcessStat(child!)?.live,'cleanup stopped the leftover grandchild');
+    return;
+  }
   assert.equal(f.frame()?.verdict,'NOT RUN');
   const hung=result.hung;
   assert.ok(hung,'the command reports its inactivity stop');
@@ -116,15 +138,8 @@ await waitFor('the leader to exit in the kernel',()=>!readProcessStat(Number(pid
     assert.ok(captured.fds.entries.some(entry=>entry.target===target),hung);
     return captured.fds;
   };
-  if(leaderExits){
-    const leader=snapshot.processes.find(record=>record.pid===pid);
-    assert.ok(leader,hung);
-    assert.match(leader.disposition??'',/^(?:exited|departed) before capture$/);
-    if(leader.disposition==='exited before capture')assert.match(leader.state,/^[ZXx]$/);
-  }else{
-    const fds=check(pid,held);
-    if(!descendants){assert.equal(fds.entries.length,64);assert.ok(fds.omitted>=16);}
-  }
+  const fds=check(pid,held);
+  if(!descendants){assert.equal(fds.entries.length,64);assert.ok(fds.omitted>=16);}
   if(child)check(child,childHeld);
 });
 
@@ -143,6 +158,7 @@ test('the bridge takes its initial CPU counter from the supplied capability',asy
   try{
     await control.attached;await ready(f,running);
     control.sample(300,{cpu:12});
+    await running;
     assert.equal(f.frame()?.kind,'hung','an unchanged initial counter supplies no progress');
   }finally{writeFileSync(f.release,'release');await running;}
 });

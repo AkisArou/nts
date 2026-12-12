@@ -228,6 +228,15 @@ export function liveCommandObservations(env:NodeJS.ProcessEnv,boundedEntry?:Boun
 }
 
 export type ActiveResult={stdoutRaw?:Buffer;stderrRaw?:Buffer;status:number|null;signal:NodeJS.Signals|null;out:string;stdout:string;stderr:string;error?:Error;hung?:string;runaway?:string;timeout?:string;elapsedMs:number;sampledAtBound?:{pid:number;cpu_s:number}};
+type CommandStop={kind:'hung'|'runaway'|'timeout';reason:string;sampledAtBound?:ActiveResult['sampledAtBound']};
+
+/** A bound holds when its signal was sent while the leader still lived and
+ * the leader exited from that signal. A send that only cleans up the group
+ * supplies no evidence about the leader's exit. */
+export function heldCommandStop(decided:CommandStop|undefined,sent:ReadonlySet<NodeJS.Signals>,{status,signal}:Pick<ActiveResult,'status'|'signal'>):CommandStop|undefined{
+  return status===null&&signal!==null&&sent.has(signal)?decided:undefined;
+}
+
 // `ownCpuSeconds` bounds the command's own CPU, its threads and not its
 // children: a case's compile. `eachProcessCpuSeconds` applies the same kind of
 // bound independently to every process in a build session (a driver can wait
@@ -259,11 +268,15 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
     }catch(error){const failure=new ToolingInstrumentError("tooling-setup",`cannot observe command CPU time: ${String(error)}`);publishToolingFailure(failure,options.env);reject(failure);return;}
     const child=spawn(command,args,{cwd:options.cwd,env:options.env,detached:true,stdio:[options.input===undefined?"ignore":"pipe","pipe","pipe"]});
     const stdoutPipe=child.stdout!,stderrPipe=child.stderr!;
-    let out="",stdout="",stderr="",started:number|undefined,error:Error|undefined,hung:string|undefined,runaway:string|undefined,timeout:string|undefined,instrument:ToolingInstrumentError|undefined;
-    let cancelActivity=()=>{},sampledAtBound:ActiveResult['sampledAtBound'],group:ReturnType<typeof ownedProcessGroup>;
+    let out="",stdout="",stderr="",error:Error|undefined,instrument:ToolingInstrumentError|undefined;
+    let cancelActivity=()=>{},group:ReturnType<typeof ownedProcessGroup>;
+    let decided:CommandStop|undefined,held:CommandStop|undefined,leaderDrainAt:number|undefined;
+    const sentToLiveLeader=new Set<NodeJS.Signals>();
     let drainTimer:ReturnType<typeof setTimeout>|undefined;
-    const stop=()=>{
-      group?.signal('SIGKILL');
+    const sendStop=(signal:NodeJS.Signals)=>{
+      if(!group?.signal(signal))return false;
+      sentToLiveLeader.add(signal);
+      return true;
     };
     const closePipes=()=>{
       child.stdin?.destroy();stdoutPipe.destroy();stderrPipe.destroy();
@@ -273,7 +286,7 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
       instrument=cause instanceof ToolingInstrumentError?cause:new ToolingInstrumentError("tooling-setup",`cannot observe activity for ${command}: ${String(cause)}`);
       publishToolingFailure(instrument,options.env);
       cancelActivity();
-      try{stop();}catch(error){instrument=new ToolingInstrumentError("tooling-cleanup",`${instrument.message}; ${String(error)}`);publishToolingFailure(instrument,options.env);}
+      try{group?.signal('SIGKILL');}catch(error){instrument=new ToolingInstrumentError("tooling-cleanup",`${instrument.message}; ${String(error)}`);publishToolingFailure(instrument,options.env);}
       closePipes();
     };
     const raw:{out:Buffer[];err:Buffer[]}|undefined=options.captureBytes?{out:[],err:[]}:undefined;
@@ -282,6 +295,7 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
     const output=(part:Buffer,standard:boolean)=>{
       try{
         const now=observations.now();liveness.output(now);
+        if(leaderDrainAt!==undefined)leaderDrainAt=now;
         const retained=standard?(stdoutBytes+=part.length):(stderrBytes+=part.length);
         if(options.maxBuffer!==undefined&&retained>options.maxBuffer)throw new Error(`command ${standard?"stdout":"stderr"} exceeded its ${options.maxBuffer} byte capture budget`);
         if(options.maxCombinedBuffer!==undefined&&stdoutBytes+stderrBytes>options.maxCombinedBuffer)throw new Error(`command output exceeded its ${options.maxCombinedBuffer} byte capture budget`);
@@ -301,7 +315,7 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
     child.on("error",caught=>{error=caught;});
     const finishGroup=()=>{
       clearTimeout(drainTimer);
-      try{stop();}catch(cause){
+      try{group?.signal('SIGKILL');}catch(cause){
         instrument=new ToolingInstrumentError("tooling-cleanup",`cannot finish command group for ${command}: ${String(cause)}`);
         publishToolingFailure(instrument,options.env);
       }
@@ -311,7 +325,17 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
     };
     // Inherited pipes can keep close pending after the leader exits. Finish
     // its owned group on exit, then retain close for draining captured output.
-    child.on("exit",finishGroup);
+    child.on("exit",(status,signal)=>{
+      finishGroup();
+      if(instrument)return;
+      try{
+        leaderDrainAt=observations.now();
+        held=heldCommandStop(decided,sentToLiveLeader,{status,signal});
+        if(held?.kind==='hung'&&options.reportLiveness!==false)publishHung(held.reason,options.env);
+        if(held?.kind==='runaway'&&options.reportLiveness!==false)publishRunaway(held.reason,options.env);
+        if(held&&signal==='SIGKILL')closePipes();
+      }catch(cause){broken(cause);}
+    });
     child.on("close",(status,signal)=>{
       options.signal?.removeEventListener('abort',abort);
       cancelActivity();
@@ -330,7 +354,9 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
         publishToolingFailure(instrument,options.env);
       }
       if(instrument)reject(instrument);
-      else resolve({status,signal,out,stdout,stderr,error,hung,runaway,timeout,elapsedMs,...(sampledAtBound?{sampledAtBound}:{}),
+      else resolve({status,signal,out,stdout,stderr,error,
+        hung:held?.kind==='hung'?held.reason:undefined,runaway:held?.kind==='runaway'?held.reason:undefined,
+        timeout:held?.kind==='timeout'?held.reason:undefined,elapsedMs,...(held?.sampledAtBound?{sampledAtBound:held.sampledAtBound}:{}),
         ...(raw?{stdoutRaw:Buffer.concat(raw.out),stderrRaw:Buffer.concat(raw.err)}:{})});
     };
     if(!child.pid)return; // spawn's error/close events retain their ordinary meaning.
@@ -339,10 +365,18 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
       // fast child. Descendants can retain this group after its leader exits.
       group=ownedProcessGroup(child);
       if(!group)throw new Error("spawned command has no owned process group");
-      started=group.started;liveness.baseline(observations.initialCpu(child.pid));
-      cancelActivity=observations.watch({group:child.pid,started,pollMs:options.pollMs??COMMAND_ACTIVITY_POLL_MS,broken,sample:(measured,own,busy,processOwn)=>{
+      liveness.baseline(observations.initialCpu(child.pid));
+      cancelActivity=observations.watch({group:child.pid,started:group.started,pollMs:options.pollMs??COMMAND_ACTIVITY_POLL_MS,broken,sample:(measured,own,busy,processOwn)=>{
         try{
           const now=observations.now(),previous=liveness.cpu;
+          if(leaderDrainAt!==undefined){
+            // An escaped helper can retain the capture pipes after the owned
+            // group has been finished. This bounds the output drain.
+            if(now-leaderDrainAt>=liveness.idle)
+              broken(new ToolingInstrumentError('tooling-cleanup',`command ${command} exited but its output pipes did not drain within ${liveness.idle} ms of inactivity`));
+            return;
+          }
+          if(decided)return;
           const decision=liveness.sample({now,cpu:measured,own,busy,processOwn,entered:observations.entryReady()});
           if(decision){
             if(decision.kind==='startup'){broken(new ToolingInstrumentError('tooling-setup',decision.reason));return;}
@@ -350,24 +384,21 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
               process.stderr.write(`${decision.reason}: ${stepStartup?.()??command}\n`);
               return;
             }
-            if(decision.kind==='timeout'){
-              timeout=decision.reason;
-              sampledAtBound=options.eachProcessCpuSeconds===undefined
+            const sampledAtBound=decision.kind==='timeout'
+              ?(options.eachProcessCpuSeconds===undefined
                 ?{pid:child.pid!,cpu_s:own/observations.frequency}
-                :{pid:processOwn.pid,cpu_s:processOwn.cpu/observations.frequency};
-            }
-            else if(decision.kind==='runaway'){runaway=decision.reason;if(options.reportLiveness!==false)publishRunaway(runaway,options.env);}
-            else{
-              hung=decision.reason+'; command inactivity snapshot: '+inactivitySnapshot(group!.observation,command,args,observations.now);
-              if(options.reportLiveness!==false)publishHung(hung,options.env);
-            }
-            cancelActivity();
+                :{pid:processOwn.pid,cpu_s:processOwn.cpu/observations.frequency})
+              :undefined;
+            const reason=decision.kind==='hung'
+              ?decision.reason+'; command inactivity snapshot: '+inactivitySnapshot(group!.observation,command,args,observations.now)
+              :decision.reason;
+            decided={kind:decision.kind,reason,sampledAtBound};
             if(options.drainOnBound){
               // The waited-child recorder handles TERM and publishes before
               // exiting. Keep the existing group kill as a drain fallback.
-              group!.signal('SIGTERM');
-              drainTimer=setTimeout(()=>{finishGroup();closePipes();},PHASE_STOP_GRACE_MS);
-            }else{stop();closePipes();}
+              if(!sendStop('SIGTERM'))return;
+              drainTimer=setTimeout(()=>{try{sendStop('SIGKILL');}catch(cause){broken(cause);}},PHASE_STOP_GRACE_MS);
+            }else sendStop('SIGKILL');
             return;
           }
           if(previous!==liveness.cpu)options.onActivity?.({cpu:liveness.cpu,elapsedMs:liveness.elapsed(now),pid:child.pid!});
