@@ -494,7 +494,7 @@ function runGateFixtureUnit(unit:string,args:string[],env:NodeJS.ProcessEnv){
     const before=ancestorOoms(host,group);
     const actual=spawnTestUnit(['--quiet','--pipe','--wait','--collect','--unit='+unit,
       ...toolingSliceArgs({...env,NTS_TOOLING_SLICE:slice},rank),
-      '-p','LimitCORE=0','-p','Nice=19','-p','CPUWeight=20',...args],{env});
+      '-p','LimitCORE=0','-p','CPUWeight=20',...args],{env});
     const output=fixtureUnitOutput(unit,actual,()=>killCause(memoryEvents(group),before,ancestorOoms(host,group)));
     return {status:actual.status,output,rank,slice};
   }finally{stopToolingSlice(slice);}

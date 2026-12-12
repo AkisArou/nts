@@ -75,11 +75,19 @@ test('constructed wall-runtime properties are refused before contacting the mana
   assert.throws(()=>spawnTestUnit(args),/shared CPU and inactivity guard/);
 });
 
-test('a fixture service runs at its test\'s own priority unless its options name one; a scope keeps the test\'s process',()=>{
+test('fixture services inherit the test priority and require a reason for overrides',()=>{
   assert.deepEqual(testUnitPriority(['--unit=fixture','--wait'],5),['--property=Nice=5']);
   assert.deepEqual(testUnitPriority(['--unit=fixture'],0),['--property=Nice=0']);
-  for(const named of [['--property=Nice=19'],['-p','Nice=19'],['-p=Nice=10'],['-pNice=3']])
-    assert.deepEqual(testUnitPriority(['--unit=fixture',...named],5),[],named.join(' '));
+  // These options exercise the accepted override spellings without launching a unit.
+  for(const named of [['--property=Nice=19'],['-p','Nice=19'],['--property','Nice=10'],['-p=Nice=10'],['-pNice=3']]){
+    const options=['--unit=fixture',...named];
+    assert.throws(()=>testUnitPriority(options,5),/explicit Nice property requires a niceReason/);
+    assert.throws(()=>testUnitPriority(options,5,' '),/explicit Nice property requires a niceReason/);
+    assert.deepEqual(testUnitPriority(options,5,'exercises explicit priority parsing'),[],named.join(' '));
+  }
+  const args=['--unit=unused-test-fixture','--property=Nice=10','true'];
+  assert.throws(()=>spawnTestUnit(args),/explicit Nice property requires a niceReason/);
+  assert.throws(()=>startTestUnit(args),/explicit Nice property requires a niceReason/);
   assert.deepEqual(testUnitPriority(['--unit=fixture','--scope'],5),[]);
 });
 
@@ -101,7 +109,7 @@ for(const [kind,ranked] of [['start-only',true],['start-only',false],['waited se
   const member=`nts-test-unit-member-${randomUUID()}.${kind==='scope'?'scope':'service'}`;
   const sliceArgs=ranked?toolingSliceArgs({},'agent'):[];
   const prefix=ranked?['taskset','-c',gateCpus(inheritedCpus())]:['taskset','-c','0-3,6-31'];
-  const serviceArgs=kind==='waited service'?['--wait','--pipe','-p','Nice=19','-p','CPUAffinity=0-3 6-31','-p','LimitCORE=0','-p','TimeoutStopSec=45s']:
+  const serviceArgs=kind==='waited service'?['--wait','--pipe','-p','CPUAffinity=0-3 6-31','-p','LimitCORE=0','-p','TimeoutStopSec=45s']:
     kind==='scope'?['--scope']:['-p','LimitCORE=0'];
   const payload=`import {watch,writeFileSync} from 'node:fs';
 const [root,ready]=process.argv.slice(1);

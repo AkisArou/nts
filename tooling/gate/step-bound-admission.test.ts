@@ -210,7 +210,7 @@ ${mode==="active"
   // Setup and payload readiness use named event waits. The service follows
   // its owner if the test process is stopped before it can run teardown.
   const {child,ended,stopped}=startTestUnit([`--unit=${unit}`,`--slice=${slice}`,"--collect","--quiet","--wait","--pipe",
-    "-p","LimitCORE=0","-p","Nice=19","-p","CPUAffinity=0-3 6-31","-p",`BindsTo=${owner}`,"-p",`After=${owner}`,
+    "-p","LimitCORE=0","-p","CPUAffinity=0-3 6-31","-p",`BindsTo=${owner}`,"-p",`After=${owner}`,
     `--working-directory=${root}`,...Object.entries(planned.env).filter((pair):pair is [string,string]=>pair[1]!==undefined).map(([key,value])=>`--setenv=${key}=${value}`),
     ...fixedMembersUnitCommand([process.execPath,'--import',join(gate,"entry.mjs"),join(gate,'run.mjs')])],{env:launcherEnv});
   let output="";child.stdout.on("data",b=>{output+=b;});child.stderr.on("data",b=>{output+=b;});

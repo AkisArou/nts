@@ -75,7 +75,7 @@ runAsCommand(import.meta.url,async()=>{
   const unit='nts-test-controller-active-'+randomUUID();let output='';
   const {child,ended,stopped:unitStopped}=startTestUnit(['--wait','--pipe','--collect','--unit='+unit,
     '-p','KillMode=control-group','-p','TimeoutStopSec=120s',
-    '-p','LimitCORE=0','-p','Nice=19','-p','CPUWeight=20',
+    '-p','LimitCORE=0','-p','CPUWeight=20',
     '--','taskset','-c','0-3,6-31',process.execPath,file],{env:repo.env});
   child.stdout.on('data',bytes=>output+=bytes);child.stderr.on('data',bytes=>output+=bytes);
   let slice:string|undefined;

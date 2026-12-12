@@ -31,27 +31,32 @@ function unitSlice(options:readonly string[]):string|undefined{
   return slice===undefined||slice.endsWith('.slice')?slice:slice+'.slice';
 }
 
-function rankedTestUnit(args:readonly string[],options:readonly string[]):readonly string[]{
+function rankedTestUnit(args:readonly string[],options:readonly string[],niceReason?:string):readonly string[]{
+  const priority=testUnitPriority(options,undefined,niceReason);
   // A scope keeps the client's process. The manager forks a service and
   // needs the destination rank, or the launcher's rank when none was named.
   if(options.includes('--scope'))return args;
   const slice=unitSlice(options);
   const rank=slice===undefined?undefined:rankOfSlice(slice);
-  return [`--property=${oomScoreProperty(rank??oomRank(priorityOf()))}`,...testUnitPriority(options),...args];
+  return [`--property=${oomScoreProperty(rank??oomRank(priorityOf()))}`,...priority,...args];
 }
 
 /**
  * A fixture service runs at the priority of the test that starts it, unless
- * its options name a `Nice` of their own. The manager would otherwise fork it
- * at its own default, and a test that times its fixture must not starve it:
- * inside a tooling run every slice shares one CPU group (bound-slice.ts), so
- * nice is a fixture's only CPU share there. At Nice=19 beside the landing's
- * nice-0 files, inner.test.ts's 0.2 s stop took past 20 s (#1522). A scope
- * keeps the client's process, and with it the test's priority.
+ * its options name a `Nice` of their own and the caller supplies a reason.
+ * The manager would otherwise fork it at its own default. Nice governs
+ * competition within a CPU group. An explicit nested CPUWeight can also
+ * activate cgroup scheduling below the run slice (#1552). In the shared
+ * group observed in #1522, Nice=19 beside the landing's nice-0 files made
+ * inner.test.ts's 0.2 s stop take past 20 s. A scope keeps the client's
+ * process and its priority.
  */
-export function testUnitPriority(options:readonly string[],own:number=getPriority()):readonly string[]{
-  if(options.includes('--scope')||options.some(arg=>/^(?:--property=|-p=?)?Nice=/.test(arg)))return [];
-  return [`--property=Nice=${own}`];
+export function testUnitPriority(options:readonly string[],own?:number,niceReason?:string):readonly string[]{
+  const explicit=options.some((arg,at)=>/^(?:--property=|-p=?)Nice=/.test(arg)
+    || (arg.startsWith('Nice=')&&(options[at-1]==='-p'||options[at-1]==='--property')));
+  if(explicit&&!niceReason?.trim())throw Error('fixture unit with an explicit Nice property requires a niceReason');
+  if(explicit||options.includes('--scope'))return [];
+  return [`--property=Nice=${own??getPriority()}`];
 }
 
 /** Capture the manager's answer, including when the test only needs its status. */
@@ -63,9 +68,9 @@ export function testUserManager(command:UserManagerCommand,args:readonly string[
 }
 
 type UnitAllowance={seconds:number;reason:string};
-type UnitOptions={cpuAllowance?:UnitAllowance;maxBuffer?:number};
+type UnitOptions={cpuAllowance?:UnitAllowance;maxBuffer?:number;niceReason?:string};
 type UnitLaunch={unit:string;owner:string;callingUnit:string;holder:string;waits:boolean;noBlock:boolean;args:readonly string[];cpuSeconds:number};
-function unitLaunch(args:readonly string[],allowance:UnitAllowance|undefined):UnitLaunch{
+function unitLaunch(args:readonly string[],allowance:UnitAllowance|undefined,niceReason?:string):UnitLaunch{
   const options=unitOptions(args),scope=options.includes('--scope');
   if(options.some(arg=>/^(?:--property=|-p=?)?RuntimeMax(?:Sec|USec)=/.test(arg)))
     throw Error('test units use the shared CPU and inactivity guard instead of a RuntimeMaxSec property');
@@ -77,6 +82,7 @@ function unitLaunch(args:readonly string[],allowance:UnitAllowance|undefined):Un
   if(!Number.isFinite(cpuSeconds)||cpuSeconds<=0)throw Error(`fixture unit ${name} needs a positive CPU allowance`);
   const suffix=scope?'.scope':'.service';
   const unit=name.endsWith(suffix)?name:name+suffix;
+  const rankedArgs=rankedTestUnit(args,options,niceReason);
   const owner='nts test fixture '+randomUUID();
   const callingUnit=requireOwnUnit(),slice=unitSlice(options);
   // A missing slice the unit names would be created implicitly and outlive the test.
@@ -87,7 +93,7 @@ function unitLaunch(args:readonly string[],allowance:UnitAllowance|undefined):Un
   // The manager stops the fixture even if the caller and its client die.
   const ownership=[`--property=BindsTo=${callingUnit}`,`--property=After=${callingUnit}`];
   return {unit,owner,callingUnit,holder,waits,noBlock:options.includes('--no-block'),
-    args:[`--description=${owner}`,...ownership,...rankedTestUnit(args,options)],cpuSeconds};
+    args:[`--description=${owner}`,...ownership,...rankedArgs],cpuSeconds};
 }
 
 type TerminalCpu={kind:'accounted';cpuUsec:number}|{kind:'CPUUsageNSec-unavailable'};
@@ -239,8 +245,8 @@ const COMMAND=fileURLToPath(import.meta.url);
 /** Synchronous fixtures use a private supervisor. A successful --no-block
  * launch also exposes completion after its terminal observation and cleanup. */
 export function spawnTestUnit(args:readonly string[],options:SyncOptions={},what?:string):SpawnedUnit{
-  const {env=testEnvironment(),cwd,maxBuffer=2**20,cpuAllowance,now=fixtureUnitNow}=options;
-  const launch=unitLaunch(args,cpuAllowance);
+  const {env=testEnvironment(),cwd,maxBuffer=2**20,cpuAllowance,niceReason,now=fixtureUnitNow}=options;
+  const launch=unitLaunch(args,cpuAllowance,niceReason);
   const release=retainAccounting(launch,env);
   let handedOff=false,primary:unknown;
   try{
@@ -288,11 +294,11 @@ type StartedUnit=Omit<ReturnType<typeof startTransientUnit>,'ended'>&{ended:Prom
 /** `systemd-run --user args` as a child whose output the test reads as it
  * comes; `ended` rejects with the manager's fault, or settles with the result. */
 export function startTestUnit(args:readonly string[],options:StartOptions={},now=fixtureUnitNow):StartedUnit{
-  const {cpuAllowance,...spawnOptions}=options;
-  return startGuardedUnit(unitLaunch(args,cpuAllowance),spawnOptions,now);
+  const {cpuAllowance,niceReason,...spawnOptions}=options;
+  return startGuardedUnit(unitLaunch(args,cpuAllowance,niceReason),spawnOptions,now);
 }
 
-function startGuardedUnit(launch:UnitLaunch,options:Omit<StartOptions,'cpuAllowance'>,now:()=>number,outerAccounting=false):StartedUnit{
+function startGuardedUnit(launch:UnitLaunch,options:Omit<StartOptions,'cpuAllowance'|'niceReason'>,now:()=>number,outerAccounting=false):StartedUnit{
   const {maxBuffer,env=testEnvironment(),...spawnOptions}=options;
   const release=outerAccounting?()=>{}:retainAccounting(launch,env);
   let client:ReturnType<typeof startTransientUnit>;

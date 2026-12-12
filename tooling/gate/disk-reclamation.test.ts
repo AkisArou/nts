@@ -860,12 +860,12 @@ function startPreFixture(t:TestContext){
   };
   const launch=(unit:string,executable:string,properties:string[]=[],now?:()=>number,launchEnv=env)=>
     spawnTestUnit(['--collect','--quiet','--no-block','--unit='+unit,'--working-directory='+outside,
-      '-p','LimitCORE=0','-p','Nice=19','-p','ExecStartPre='+process.execPath+' '+prelude,...properties,'--',executable],
+      '-p','LimitCORE=0','-p','ExecStartPre='+process.execPath+' '+prelude,...properties,'--',executable],
     {env:launchEnv,...(now?{now}:{})});
   const holdStart=()=>{
     const unit='nts-agent-1368-start-order-'+randomUUID()+'.service';
     const run=startTestUnit(['--collect','--quiet','--wait','--pipe','--unit='+unit,'--service-type=oneshot',
-      '--working-directory='+outside,'-p','LimitCORE=0','-p','Nice=19','--',
+      '--working-directory='+outside,'-p','LimitCORE=0','--',
       process.execPath,'-e','require("node:fs").watch(".",()=>{});'],{env});
     return {...observeStartPreUnit(run.ended,()=>ctl('stop',unit)),unit,ready:()=>waitFor('the ordering dependency to activate',()=>
       /^ActiveState=activating$/m.test(ctl('show',unit,'-p','ActiveState')),{stopped:run.stopped}),

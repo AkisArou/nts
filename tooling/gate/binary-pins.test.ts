@@ -562,7 +562,7 @@ for(const point of ['created','copied'] as const)test('a publisher killed after 
   writeFileSync(file,"import {readSync as __pauseRead} from 'node:fs';\n"+source.replace(anchor,anchor+'\n'+barrier));
   const env=fixtureEnvironment(t),unit='nts-907-pin-killed-'+randomUUID();
   const {child,ended,stopped}=startTestUnit(['--wait','--pipe','--collect','--unit='+unit,...toolingSliceArgs(env,'agent'),
-    '-p','Nice=19','-p','CPUWeight=20','-p','LimitCORE=0','-p','KillSignal=SIGKILL',
+    '-p','CPUWeight=20','-p','LimitCORE=0','-p','KillSignal=SIGKILL',
     ...Object.entries(env).filter((pair):pair is [string,string]=>typeof pair[1]==='string').map(([name,value])=>'--setenv='+name+'='+value),
     '--','taskset','-c','0-3,6-31',process.execPath,'--input-type=module','-e',PAUSED_PIN_CHILD,
     pathToFileURL(file).href,f.root,f.hash,join(f.cache,'run'),f.source],{env,stdin:'pipe'});

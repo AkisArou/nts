@@ -231,7 +231,7 @@ function oomUnit(t: TestContext, caller: Priority) {
     assignTestValues(child, extra);
     const setenv = Object.entries(child).flatMap(([key, value]) => value === undefined ? [] : [`--setenv=${key}=${value}`]);
     return [`--slice=${sliceFor(rank)}`, `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet", "--expand-environment=no",
-      "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31",
+      "--property=LimitCORE=0", "--property=CPUAffinity=0-3 6-31",
       ...setenv, "--", ...command];
   };
   const launch = async (code: string, extra?: NodeJS.ProcessEnv) =>
@@ -372,7 +372,7 @@ import {spawnTestUnit} from ${JSON.stringify(TEST_UNIT)};
 import assert from "node:assert/strict";
 const service = spawnTestUnit(${JSON.stringify([
   `--slice=${slice}`, `--unit=${service}`, "--collect", "--wait", "--pipe", "--quiet", "--expand-environment=no",
-  "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31",
+  "--property=LimitCORE=0", "--property=CPUAffinity=0-3 6-31",
   ...setenv(privateEnv),
   "--", process.execPath, "--input-type=module", "-e", direct,
 ])});
@@ -380,7 +380,7 @@ assert.equal(service.status, 0, service.stderr);
 process.stdout.write(JSON.stringify({parent: score(), service: JSON.parse(service.stdout)}));`);
   const { ended } = startTestUnit([
     `--slice=${slice}`, `--unit=${parent}`, "--collect", "--wait", "--pipe", "--quiet", "--expand-environment=no",
-    "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31",
+    "--property=LimitCORE=0", "--property=CPUAffinity=0-3 6-31",
     `--property=${oomScoreProperty(rank)}`, ...setenv(env), "--", process.execPath, "--input-type=module", "-e", launch,
   ], { env });
   const result = await ended;

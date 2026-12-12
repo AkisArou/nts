@@ -48,7 +48,7 @@ for(const kind of ['root','target','alias-root','alias-target','outside','siblin
     let result;
     try{
       result=spawnTestUnit(['--unit='+unit,'--collect','--wait','--quiet','--pipe',
-        '-p','Nice=19','-p','LimitCORE=0','-p','CPUAffinity=0-3 6-31',
+        '-p','LimitCORE=0','-p','CPUAffinity=0-3 6-31',
         '--working-directory='+f.tree,...Object.entries(env).filter((row):row is [string,string]=>row[1]!==undefined).map(([key,value])=>'--setenv='+key+'='+value),
         process.execPath,join(f.tree,'tooling/gate/run.mjs'),'731-unknown-step'], { env:manager }, 'owned gate run directory control');
     }finally{stop();}

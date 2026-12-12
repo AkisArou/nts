@@ -28,7 +28,7 @@ function startDepartureUnit(name:string,command:string[],options:{cwd:string;env
   const parent=ownUnit();assert.ok(parent);
   const args=[
     `--unit=${unit}`,'--collect','--quiet','--wait','--pipe',`--slice=${RANK_SLICES.agent}`,
-    '--property=LimitCORE=0','--property=Nice=19',`--property=PartOf=${parent}`,
+    '--property=LimitCORE=0',`--property=PartOf=${parent}`,
     `--property=CPUWeight=${CPU_WEIGHT.agent}`,`--property=OOMScoreAdjust=${OOM_SCORE.agent}`,
     `--property=CPUAffinity=${gateCpus('0-31').replaceAll(',',' ')}`,
     `--working-directory=${options.cwd}`,...systemdEnvironment(options.env),'--',...command,

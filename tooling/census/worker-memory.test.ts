@@ -1290,7 +1290,7 @@ try {
   const result = spawnTestUnit(["--collect", "--wait", "--pipe", "--quiet", `--unit=${unit}`,
     ...toolingSliceArgs(env, "agent"), ...systemdEnvironment(env),
     ...Object.entries(env).filter(([, value]) => value !== undefined).map(([key, value]) => `--setenv=${key}=${value}`),
-    "-p", "Nice=19", "-p", "CPUWeight=20", "-p", "LimitCORE=0",
+    "-p", "CPUWeight=20", "-p", "LimitCORE=0",
     "taskset", "-c", "0-3,6-31", process.execPath, script], { env });
   assert.equal(result.status, 0, result.stderr);
   const actual = JSON.parse(result.stdout);

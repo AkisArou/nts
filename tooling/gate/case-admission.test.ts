@@ -61,7 +61,7 @@ ${payload}
   let result:ReturnType<typeof spawnTestUnit>;
   try {
     result=spawnTestUnit(['--unit='+unit,'--slice='+slice,'--collect','--wait','--pipe','--quiet',
-        '--working-directory='+f.tree,'-p','Nice=19','-p','LimitCORE=0','-p','CPUAffinity=0-3 6-31',
+        '--working-directory='+f.tree,'-p','LimitCORE=0','-p','CPUAffinity=0-3 6-31',
         ...Object.entries(env).filter(([,value])=>value!==undefined).map(([name,value])=>'--setenv='+name+'='+value),...fixedMembersUnitCommand([process.execPath,join(gate,'run.mjs')])], { maxBuffer:16*MiB });
   } finally {testUserManager('systemctl',['stop',unit]);}
   const output=result.stdout+result.stderr;
