@@ -1259,6 +1259,7 @@
         "tooling/landing/observed-files-fixture.ts",
         "tooling/landing/observed-git-fixture.ts",
         "tooling/landing/own-tree.ts",
+        "tooling/landing/pool-command.test.ts",
         "tooling/landing/pool-observations-fixture.ts",
         "tooling/landing/pool-presence-0cd07c4-fixture.ts",
         "tooling/landing/pool-presence.test.ts",
@@ -1542,7 +1543,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:ce54af210c0f4358103baa7063d47185379c32d4a65f5d9c00d3fe7ed109a369"
+      "source": "sha256:5ec47c662f414082217151a4b46c777ada9fa854e8666ef3f752fbd7a8eb3147"
     }
   }
 }
