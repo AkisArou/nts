@@ -1496,13 +1496,13 @@
         "tooling/gate/check-report-outcomes.test.ts": 3,
         "tooling/gate/comment-changes.test.ts": 1,
         "tooling/gate/comment-changes.ts": 1,
-        "tooling/gate/compile-counter-calibrate.ts": 6,
-        "tooling/gate/compile-counter.test.ts": 8,
+        "tooling/gate/compile-counter-calibrate.ts": 4,
+        "tooling/gate/compile-counter.test.ts": 2,
         "tooling/gate/compile-time.mjs": 10,
         "tooling/gate/corpus.ts": 6,
         "tooling/gate/costs.mjs": 12,
-        "tooling/gate/cputime.mjs": 41,
-        "tooling/gate/cputime.test.mjs": 19,
+        "tooling/gate/cputime.mjs": 23,
+        "tooling/gate/cputime.test.mjs": 15,
         "tooling/gate/environment.test.ts": 1,
         "tooling/gate/integrity.test.mjs": 7,
         "tooling/gate/jvm-launcher-audit.test.ts": 2,
@@ -1542,7 +1542,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:2dd5e1073541def8216a10e9fa20280683aa0c1e25ce5a18df89dce79b214490"
+      "source": "sha256:97a0b21a007d6b5504812c306c1b9cedf5246029790ea650122b704102d53ab0"
     }
   }
 }
