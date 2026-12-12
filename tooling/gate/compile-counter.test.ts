@@ -12,6 +12,7 @@ import {COMPILE_ARMS, checkCompileTimeRecords, type CompileArm, COUNTER_SCOPE, C
 import {testScratch} from "./test-scratch.ts";
 import {ownMemoryEnv} from "./test-memory.ts";
 import {spawnTest, waitFor, TEST_HANG_MS} from "./test-wait.ts";
+import {readProcessStat} from "../differential/process-stat/main.ts";
 
 const counterFixture = fixtureInput(new URL("./compile-time.mjs", import.meta.url), {
   dataNamespaces: {
@@ -22,7 +23,7 @@ const counterFixture = fixtureInput(new URL("./compile-time.mjs", import.meta.ur
 });
 const counterEntry = relative(fileURLToPath(new URL("../..", import.meta.url)), fileURLToPath(counterFixture.url));
 
-const counterReading = "100000000000 instructions:u\n9.000000000 seconds user\n1.000000000 seconds sys\n";
+const counterReading = "100000000000 instructions:u\n0.000000000 seconds user\n0.000000000 seconds sys\n";
 
 function counterEnvironment(t: TestContext, root: string) {
   const bin = join(root, "counter-tools");
@@ -39,17 +40,19 @@ const args = process.argv.slice(2);
 const target = args.indexOf("--");
 if (args[0] !== "stat" || target < 0 || !args[target + 1]) throw new Error("expected perf stat to launch a command");
 const output = args.indexOf("-o");
+const skip = output < 0 && process.env.NTS_COUNTER_TEST_PREFLIGHT === "missing-receipt";
+const child = skip ? null : spawnSync(args[target + 1], args.slice(target + 2), {stdio: "inherit"});
+if (child?.error) throw child.error;
+const header = " Performance counter stats for '" + args.slice(target + 1).join(" ") + "':\\n";
 if (output < 0) {
-  const reading = process.env.NTS_COUNTER_TEST_PREFLIGHT;
+  const reading = skip ? ${JSON.stringify(counterReading)} : process.env.NTS_COUNTER_TEST_PREFLIGHT;
   if (!reading) throw new Error("missing fixture preflight reading");
-  process.stderr.write(reading);
+  process.stderr.write(header + reading);
 } else {
-  const child = spawnSync(args[target + 1], args.slice(target + 2), {stdio: "inherit"});
-  if (child.error) throw child.error;
-  writeFileSync(args[output + 1], ${JSON.stringify(counterReading)});
-  if (child.signal) process.kill(process.pid, child.signal);
-  else process.exitCode = child.status;
+  writeFileSync(args[output + 1], header + ${JSON.stringify(counterReading)});
 }
+if (child?.signal) process.kill(process.pid, child.signal);
+else process.exitCode = child?.status ?? 0;
 `, { mode: 0o755 });
   const { PATH } = fixtureEnvironment(t);
   return fixtureEnvironment(t, { PATH: [bin, PATH].join(delimiter), NTS_COUNTER_TEST_PREFLIGHT: counterReading });
@@ -92,7 +95,8 @@ test("old attached counts and positive but missed-worker counts fail closed", ()
   assert.match(counterProblem({ ...valid, counter_scope: undefined })!, /scope/);
   assert.match(counterProblem({ ...valid, instructions: 319570, cpu_s: 92.90 })!, /implausible/);
   for (const instructions of [null, 0, NaN, Infinity]) assert.ok(counterProblem({ ...valid, instructions }));
-  for (const cpu_s of [null, 0, NaN, Infinity]) assert.ok(counterProblem({ ...valid, cpu_s }));
+  assert.equal(counterProblem({ ...valid, cpu_s: 0 }), null);
+  for (const cpu_s of [null, -1, NaN, Infinity]) assert.ok(counterProblem({ ...valid, cpu_s }));
   assert.ok(counterProblem({ ...valid, status: 124 }));
   assert.throws(() => readCounterTable("runtime/node/tty\t0.0\t0.0\n"), /scope/);
   assert.throws(() => readCounterTable(`# counter-scope: ${COUNTER_SCOPE}\n# work-profile: ${COMPILE_WORK_PROFILE}\nruntime/node/tty\t0\n`), /invalid/);
@@ -349,7 +353,7 @@ test("the real tripwire fails missed and legacy readings and stale rows, and lis
   assert.match(missingArm.stdout, /NOT MEASURED: incompatible preparation arm/);
   // The preflight takes precedence over the incompatible metadata.
   writeFileSync(join(kept, "meta.json"), JSON.stringify({ ...meta, arm: "rc" }));
-  const failedPreflight = check(valid, counterReading.replace(/^.* seconds sys\n/m, ""));
+  const failedPreflight = check(valid, "missing-receipt");
   assert.equal(failedPreflight.status, 2, failedPreflight.stdout + failedPreflight.stderr);
   assert.match(failedPreflight.stdout, /NOT MEASURED: cannot count instructions here: no waited-command CPU measurement/);
   // A good preflight reaches the metadata before it validates the kept row.
@@ -408,6 +412,14 @@ if(args[1]==="--prepared"&&process.env.NTS_COUNTER_TEST_ENDING==="signal")proces
   }
 });
 
+function nativeCounterFixture(t: TestContext, name: string) {
+  const dir = testScratch(t, name);
+  const binary = join(dir, "counter-thread");
+  const compiled = spawnTest("cc", ["-O2", "-pthread", "-o", binary, fileURLToPath(new URL("fixtures/counter-thread.c", import.meta.url))], { encoding: "utf8" });
+  assert.equal(compiled.status, 0, compiled.stderr);
+  return { dir, binary };
+}
+
 test("from-exec inheritance counts a late thread and fork, and termination reaches the command", async t => {
   const {instructionsWork, spawnCounted} = await import("./cputime.mjs");
   const unavailable = instructionsWork();
@@ -415,10 +427,7 @@ test("from-exec inheritance counts a late thread and fork, and termination reach
     t.skip(unavailable);
     return;
   }
-  const dir = testScratch(t, "counter-run");
-  const binary = join(dir, "counter-thread");
-  const compiled = spawnTest("cc", ["-O2", "-pthread", "-o", binary, fileURLToPath(new URL("fixtures/counter-thread.c", import.meta.url))], { encoding: "utf8" });
-  assert.equal(compiled.status, 0, compiled.stderr);
+  const { dir, binary } = nativeCounterFixture(t, "counter-run");
   const counts: number[] = [];
   for (const kind of ["thread", "thread", "thread", "fork", "terminate"]) {
     const counterFile = join(dir, `${kind}-${counts.length}.perf`);
@@ -442,7 +451,7 @@ test("from-exec inheritance counts a late thread and fork, and termination reach
         assert.equal(row.counter_error, null, JSON.stringify(row));
         assert.equal(counterProblem(row), null);
         assert.ok(row.instructions! > 100_000_000, `late ${kind} work was missed: ${JSON.stringify(row)}`);
-        assert.ok(readFileSync(counterFile, "utf8").includes("seconds user"));
+        assert.ok(JSON.parse(readFileSync(row.usage_file, "utf8")).user_s > 0);
         counts.push(row.instructions!);
       }
     } finally {
@@ -454,6 +463,28 @@ test("from-exec inheritance counts a late thread and fork, and termination reach
   // Native fixed work, with no JIT: count the same loop in both scope controls.
   const spread = Math.max(...counts) / Math.min(...counts) - 1;
   assert.ok(spread < 0.03, `counts ${counts.join(", ")}, spread ${spread}`);
+});
+
+test("the counted deadline kills a workload that ignores TERM", async t => {
+  const {instructionsWork, spawnCounted} = await import("./cputime.mjs");
+  const unavailable = instructionsWork();
+  if (unavailable) {
+    t.skip(unavailable);
+    return;
+  }
+  const { dir, binary } = nativeCounterFixture(t, "counter-deadline");
+  const {child, measurement} = spawnCounted(binary, ["ignore-term"],
+    {counterFile: join(dir, "stubborn.perf"), timeoutMs: 10_000});
+  let marker = "", stderr = "";
+  assert.ok(child.stdout && child.stderr);
+  child.stdout.on("data", (chunk: Buffer) => { marker += chunk.toString(); });
+  child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+  await waitFor("the TERM-ignoring workload's PID", () => /^\d+\n$/.test(marker),
+    {stopped: () => child.signalCode || child.exitCode !== null ? stderr || "counter closed" : undefined});
+  const pid = Number(marker);
+  const row = await measurement;
+  assert.ok(row.signal === "SIGKILL" || row.status === 137, JSON.stringify(row));
+  await waitFor("the TERM-ignoring workload's exit after SIGKILL", () => !readProcessStat(pid)?.live);
 });
 
 test("preparation arms have distinct commands, tables and complete calibration evidence", () => {

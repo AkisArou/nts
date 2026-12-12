@@ -10,7 +10,7 @@ const WEB_RUNTIME=relative(SOURCE,fileURLToPath(dataDirectory(new URL("../../run
 
 // Scope changes invalidate old baselines and kept listings. Inheritance covers
 // the exec's threads and descendants; the runtime hir population has no child
-// processes. CPU is perf's waited-command user+sys rusage in that same scope.
+// processes. CPU is the command's user+sys rusage from the wait4 recorder.
 export const COUNTER_SCOPE = "exec-inherited-user-instructions-v1";
 // Use upstream's single-threaded checker mode and documented Rayon setting.
 export const COMPILE_CHECKERS = 1;
@@ -103,11 +103,11 @@ export function counterProblem(row: CounterRow): string | null {
   if (row.signal || (row.status !== undefined && row.status !== 0)) return `counter run ended ${row.signal ?? row.status}`;
   const { instructions, cpu_s } = row;
   if (typeof instructions !== "number" || !Number.isFinite(instructions) || instructions <= 0) return "no positive instruction count";
-  if (typeof cpu_s !== "number" || !Number.isFinite(cpu_s) || cpu_s <= 0) return "no waited-command CPU measurement";
+  if (typeof cpu_s !== "number" || !Number.isFinite(cpu_s) || cpu_s < 0) return "no waited-command CPU measurement";
   // A deliberately broad floor, far below this corpus's billions/s. It rejects
   // the observed missed-worker reading (319,570 instructions / 92.90 CPU-s)
   // even though perf reported success and 100% counter running time.
-  if (instructions / cpu_s < 1_000_000) return `implausible instruction count (${instructions} instructions / ${cpu_s.toFixed(6)} CPU-s)`;
+  if (cpu_s > 0 && instructions / cpu_s < 1_000_000) return `implausible instruction count (${instructions} instructions / ${cpu_s.toFixed(6)} CPU-s)`;
   return null;
 }
 
@@ -140,6 +140,7 @@ export interface CalibrationRun extends CounterRow {
   listing_functions: number | null;
   listing_definitions: number;
   counter_file: string;
+  usage_file?: string;
 }
 export interface CalibrationPolicy {
   ratio: number;

@@ -23,6 +23,15 @@ static void terminated(int sig) {
   _exit(42);
 }
 int main(int argc, char **argv) {
+  if (argc > 1 && strcmp(argv[1], "ignore-term") == 0) {
+    if (signal(SIGTERM, SIG_IGN) == SIG_ERR) return 8;
+    printf("%d\n", (int)getpid());
+    fflush(stdout);
+    // Let the test observe the counter's exit even if the workload escapes.
+    close(STDOUT_FILENO);
+    close(STDERR_FILENO);
+    for (;;) pause();
+  }
   signal(SIGTERM, terminated);
   puts("READY");
   fflush(stdout);

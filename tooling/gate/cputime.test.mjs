@@ -3,7 +3,10 @@
 //   node --test tooling/gate/cputime.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PERF_ARGS, countedLaunch, cpuOf, parsePerf, parseMeasurement, parseUserEvents } from "./cputime.mjs";
+import { PERF_ARGS, countedLaunch, counterProblem, cpuOf, parsePerf, joinCountedMeasurement, parseUserEvents, readCountedMeasurement } from "./cputime.mjs";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { testScratch } from "./test-scratch.ts";
 
 // `nts hir --prepared runtime/node/events`, twice, each counted by two perfs
 // attached to the same process: one with PERF_ARGS (raw), one as the first
@@ -57,24 +60,74 @@ test("counts are taken raw: the scaled ones cannot be undone", () => {
   assert.ok(undo(RUN1_SCALED) / parsePerf(RUN1_RAW) > 1.4);
 });
 
-test("launch output sums hybrid counts and uses waited-command user plus sys CPU", () => {
-  const text = `
-     123456789 cpu_atom/instructions/u (42.37%)
-     987654321 cpu_core/instructions/u (57.63%)
-     1.500000000 seconds time elapsed
-     0.239235000 seconds user
-     0.002937000 seconds sys
-  `;
-  const row = parseMeasurement(text);
-  assert.equal(row.instructions, 1111111110);
-  assert.equal(row.cpu_s, 0.239235 + 0.002937);
-  assert.equal(parseMeasurement("123 instructions:u").cpu_s, null);
+const RECEIPT_ID = "cbdff758-1f24-4186-983d-8fe52c28c611";
+/** @param {string} id */
+const perfHeader = id => ` Performance counter stats for '/run/phase-child --counted ${id} /run/count.wait4-${id}.json -- sh':\n\n`;
+// Instructions and footers from #1448's delayed and normal perf traces. The
+// wait4 receipt is a separate observation of the workload.
+const DELAYED = perfHeader(RECEIPT_ID) + `23207576 cpu_atom/instructions/u (10.93%)
+217936408 cpu_core/instructions/u (89.07%)
+0.000000000 seconds user
+0.000000000 seconds sys
+`;
+const NORMAL = perfHeader(RECEIPT_ID) + `241143705 cpu_atom/instructions/u
+<not counted> cpu_core/instructions/u (0.00%)
+0.028208000 seconds user
+0.002916000 seconds sys
+`;
+const WAITED = {version: 1, cpu_measure: "wait4-rusage-v1", receipt: RECEIPT_ID,
+  pid: 3057457, waited_pid: 3057457, wall_s: 0.036873807,
+  user_s: 0.028208, sys_s: 0.002916, exit: 0, signal: 0, exec_errno: 0};
+
+test("the preflight's joined row uses wait4 even when perf loses its CPU footer", () => {
+  for (const [raw, instructions] of [[DELAYED, 241143984], [NORMAL, 241143705]]) {
+    const row = joinCountedMeasurement(String(raw), WAITED, RECEIPT_ID, 0);
+    assert.equal(row.instructions, instructions);
+    assert.equal(row.cpu_s, WAITED.user_s + WAITED.sys_s);
+    assert.equal(counterProblem(row), null);
+  }
+});
+
+test("a measured zero passes while a missing or mismatched wait stays unmeasured", () => {
+  const zero = joinCountedMeasurement(NORMAL, { ...WAITED, user_s: 0, sys_s: 0 }, RECEIPT_ID, 0);
+  assert.equal(zero.cpu_s, 0);
+  assert.equal(counterProblem(zero), null);
+  assert.match(counterProblem(joinCountedMeasurement(NORMAL, undefined, RECEIPT_ID, 0)) ?? "", /no waited-command CPU measurement/);
+  for (const receipt of [{ ...WAITED, pid: WAITED.pid + 1 }, { ...WAITED, receipt: "previous-launch" }]) {
+    assert.match(counterProblem(joinCountedMeasurement(NORMAL, receipt, RECEIPT_ID, 0)) ?? "", /receipt identity mismatch/);
+  }
+  for (const receipt of [{ ...WAITED, exit: 42 }, { ...WAITED, exit: -1, signal: 15 }]) {
+    assert.match(counterProblem(joinCountedMeasurement(DELAYED, receipt, RECEIPT_ID, 0)) ?? "", /receipt status mismatch/);
+  }
+  const failedExec = { ...WAITED, pid: 0, waited_pid: 0, exit: -1, exec_errno: 2 };
+  assert.match(counterProblem(joinCountedMeasurement(DELAYED, failedExec, RECEIPT_ID, 0)) ?? "", /failed to exec/);
+});
+
+test("retained calibration rejects counter bytes from a different launch", t => {
+  const counter = join(testScratch(t, "count-receipt"), "count.perf");
+  const usage = `${counter}.wait4-${RECEIPT_ID}.json`;
+  writeFileSync(counter, DELAYED);
+  assert.match(counterProblem(readCountedMeasurement(counter, usage, 0)) ?? "", /no waited-command CPU measurement/);
+  writeFileSync(usage, JSON.stringify(WAITED));
+  assert.deepEqual(readCountedMeasurement(counter, usage, 0), joinCountedMeasurement(DELAYED, WAITED, RECEIPT_ID, 0));
+  assert.throws(() => readCountedMeasurement(counter, `${counter}.wrong.json`, 0), /does not belong/);
+
+  const secondId = "839ea66d-8dd1-4de5-8e21-42c246d39923";
+  const secondUsage = `${counter}.wait4-${secondId}.json`;
+  const secondRaw = perfHeader(secondId) + "58345785 instructions:u\n";
+  writeFileSync(secondUsage, JSON.stringify({ ...WAITED, receipt: secondId }));
+  writeFileSync(counter, secondRaw);
+  assert.equal(counterProblem(readCountedMeasurement(counter, secondUsage, 0)), null);
+  for (const raw of [secondRaw, "58345785 instructions:u\n", DELAYED + secondRaw]) {
+    writeFileSync(counter, raw);
+    assert.match(counterProblem(readCountedMeasurement(counter, usage, 0)) ?? "", /perf counter launch identity mismatch/);
+  }
 });
 
 test("extra user counters keep inheritance and pin before counting starts", () => {
   const legacy = countedLaunch("nts",["hir"]);
   assert.equal(legacy.command,"timeout");
-  assert.deepEqual(legacy.args.slice(4),PERF_ARGS);
+  assert.deepEqual(legacy.args.slice(-PERF_ARGS.length),PERF_ARGS);
   const extra = countedLaunch("nts",["hir"],{cpu:4,events:["cycles","branch-misses"]});
   assert.equal(extra.command,"taskset"); assert.deepEqual(extra.args.slice(0,3),["-c","4","timeout"]);
   assert.ok(extra.args.includes("instructions:u,cycles:u,branch-misses:u"));
@@ -94,12 +147,7 @@ test("pinned metrics reject empty, duplicate, unsupported and multiplexed values
   assert.throws(()=>parseUserEvents("<not counted>,,cpu_atom/cycles/u,0,0.00,,",["cycles"]));
 });
 
-test("CSV counter CPU keeps the waited-command measurement", () => {
-  const row=parseMeasurement("123,,cpu_core/instructions/u,999,100.00,,\n0.125,seconds user\n0.025,seconds sys\n");
-  assert.equal(row.instructions,123); assert.equal(row.cpu_s,0.15);
-});
-
-test("human extra events retain real perf rusage and implicit full running time", () => {
+test("human extra events retain implicit full running time", () => {
   const raw = ` <not counted> cpu_atom/instructions/u (0.00%)
  50914920 cpu_core/instructions/u
  <not counted> cpu_atom/cycles/u (0.00%)
@@ -110,7 +158,6 @@ test("human extra events retain real perf rusage and implicit full running time"
  `;
   const events = parseUserEvents(raw,["instructions","cycles"]);
   assert.equal(events.cycles.value,74890938); assert.equal(events.cycles.running_percent,100);
-  assert.equal(parseMeasurement(raw).cpu_s,0.014926);
   assert.throws(()=>parseUserEvents(raw.replace("74890938 cpu_core/cycles/u","74890938 cpu_core/cycles/u (98.00%)"),["cycles"]));
   for(const suffix of ["(n/a%)","(98.00%) trailing","(99.00%"])
     assert.throws(()=>parseUserEvents(raw.replace("74890938 cpu_core/cycles/u","74890938 cpu_core/cycles/u "+suffix),["cycles"]));

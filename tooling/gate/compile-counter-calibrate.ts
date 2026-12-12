@@ -14,7 +14,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { admitJob } from "./job-admission.ts";
 import { COMPILE_ARMS, COMPILE_WORK_PROFILE, compileWorkSettings, COUNTER_SCOPE, compileArm, compileCommand, compileTimeModules, counterProblem, calibrationRecord, withCalibratedModule, readCounterTable, type Calibration, type CalibrationRun } from "./compile-counter.ts";
-import { instructionsWork, parseMeasurement, spawnCounted } from "./cputime.mjs";
+import { instructionsWork, readCountedMeasurement, spawnCounted } from "./cputime.mjs";
 
 export async function calibrate():Promise<void>{
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -58,7 +58,8 @@ const publish = (summary: Calibration) => {
   if (summary.nts_sha256 !== sha256) throw new Error("calibration binary differs from NTS_BIN");
   if ((summary.arm ?? "nogc") !== arm) throw new Error("calibration preparation arm differs from --arm");
   for (const module of summary.modules) for (const run of module.runs) {
-    const raw = parseMeasurement(readFileSync(run.counter_file, "utf8"));
+    if (!run.usage_file || run.status !== 0) throw new Error(`missing successful waited-command evidence: ${run.counter_file}`);
+    const raw = readCountedMeasurement(run.counter_file, run.usage_file, run.status);
     if (counterProblem(raw) || raw.instructions !== run.instructions || raw.cpu_s !== run.cpu_s) throw new Error(`raw counter evidence differs: ${run.counter_file}`);
   }
   if (selected && summary.commit !== commit) throw new Error("selected calibration source commit differs from this tree");
@@ -86,7 +87,7 @@ let failed = false;
 writeFileSync(join(out, "provenance.json"), JSON.stringify({ arm, work_profile: COMPILE_WORK_PROFILE, work_settings, counter_scope: COUNTER_SCOPE, root, commit, nts, sha256,
   started: new Date().toISOString(), jobs, repetitions: 5, modules, command: compileCommand(arm, "<module>"),
   environment: { ...FIXED_AMBIENT, RAYON_NUM_THREADS:measuredEnvironment.RAYON_NUM_THREADS },
-  scope_note: "all threads and descendants from exec; these module commands have no process descendants; sum raw cpu_core and cpu_atom" }, null, 2) + "\n");
+  scope_note: "raw cpu_core plus cpu_atom from recorder exec, with inherited workload counts; CPU from the recorder's wait4 on the command" }, null, 2) + "\n");
 await Promise.all(Array.from({ length: jobs }, async () => {
   while (!failed && next < tasks.length) {
     const task = tasks[next++];

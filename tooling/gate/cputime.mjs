@@ -1,4 +1,4 @@
-import {FIXED_AMBIENT} from './host-environment.ts';
+import {childTemporary, FIXED_AMBIENT} from './host-environment.ts';
 import { commandWorker } from "../census/worker-memory.ts";
 // The CPU time a child process spends itself, sampled from /proc while it
 // runs: `utime + stime` of the process (every thread of it), not of the
@@ -10,9 +10,12 @@ import { commandWorker } from "../census/worker-memory.ts";
 // status and a timeout's SIGTERM would kill the wrapper and leave the compiler
 // running. The last sample is at most one interval before the process ends,
 // so a measurement is short by at most that much per busy thread.
-import { readFileSync, mkdirSync } from "node:fs";
+import { readFileSync, mkdirSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { dirname } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { prepareChildObserver, readChildUsage } from "./child-rusage.ts";
 import { COUNTER_SCOPE, counterProblem } from "./compile-counter.ts";
 import { COMMAND_STARTUP_BOUND_MS, stepStartupDelay } from "./command-liveness.ts";
 import { hostObservations } from "./host-observations.ts";
@@ -51,10 +54,10 @@ export function followCpu(child) {
   });
 }
 
-// Count from exec: inheritance includes every compiler thread, including threads
-// created after launch, and forked descendants. The measured hir commands have
-// no descendants (no adjacent nts.config.ts, GIR imports, toolchain or oracle).
-// A different command must inventory its children before using this scope.
+// Inheritance includes the launcher and every compiler thread, including
+// threads created after launch, and forked descendants. The measured hir
+// commands have no descendants (no adjacent nts.config.ts, GIR imports,
+// toolchain or oracle). A different command must inventory its children.
 // Raw hybrid-PMU counts are summed: scaled counts double-count migration.
 export const PERF_ARGS = ["stat", "--no-scale", "--no-big-num", "-e", "instructions:u"];
 export { COUNTER_SCOPE, counterProblem } from "./compile-counter.ts";
@@ -75,17 +78,58 @@ export function parsePerf(text) {
   return seen ? total : null;
 }
 
-/** perf's waited-command rusage, not PMU enabled/running time or a /proc sample. */
-export function parseMeasurement(text) {
-  const seconds = (kind) => {
-    const match = new RegExp(`^\\s*([0-9]+(?:\\.[0-9]+)?) seconds ${kind}\\s*$`, "m").exec(text);
-    const csv = new RegExp(`^\\s*([0-9]+(?:\\.[0-9]+)?),seconds ${kind}(?:,.*)?$`, "m").exec(text);
-    return match ? Number(match[1]) : csv ? Number(csv[1]) : null;
-  };
-  const user_s = seconds("user");
-  const sys_s = seconds("sys");
-  return { counter_scope: COUNTER_SCOPE, instructions: parsePerf(text), user_s, sys_s,
-    cpu_s: user_s === null || sys_s === null ? null : user_s + sys_s };
+/**
+ * @param {string} perf
+ * @param {unknown} receipt
+ * @param {string} id
+ * @param {number | null} status
+ */
+export function joinCountedMeasurement(perf, receipt, id, status) {
+  const row = { counter_scope: COUNTER_SCOPE, instructions: parsePerf(perf), status };
+  try {
+    const usage = readChildUsage(receipt);
+    const identity = /** @type {{receipt?: string, waited_pid?: number}} */ (receipt);
+    if (identity.receipt !== id || identity.waited_pid !== usage.pid)
+      throw new Error("waited-command CPU receipt identity mismatch");
+    // Perf prints the recorder's launch ID in its command header. Validate
+    // the counter bytes as well as the receipt before joining either reading.
+    const headers = [...perf.matchAll(/^[ \t]*Performance counter stats for (.+)$/gm)];
+    const counterId = /^'[^\r\n]*?\/phase-child --counted ([a-f0-9-]{36}) /.exec(headers[0]?.[1] ?? "")?.[1];
+    if (headers.length !== 1 || counterId !== id)
+      throw new Error("perf counter launch identity mismatch");
+    if (usage.exec_errno)
+      throw new Error(`waited command failed to exec (errno ${usage.exec_errno})`);
+    // A missed perf wait can also hide the workload's unsuccessful exit.
+    if (usage.pid <= 0 || usage.exit !== status || usage.signal !== 0)
+      throw new Error(`waited-command CPU receipt status mismatch (perf ${status}, command ${usage.exit}, signal ${usage.signal})`);
+    return { ...row, user_s: usage.user_s, sys_s: usage.sys_s, cpu_s: usage.user_s + usage.sys_s, counter_error: null };
+  } catch (error) {
+    return { ...row, user_s: null, sys_s: null, cpu_s: null,
+      counter_error: receipt === undefined ? "no waited-command CPU measurement" : String(error) };
+  }
+}
+
+/** @param {string} path */
+function readUsageReceipt(path) {
+  try { return JSON.parse(readFileSync(path, "utf8")); }
+  catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code !== "ENOENT")
+      throw new Error(`cannot read waited-command CPU receipt ${path}: ${String(error)}`);
+    return undefined;
+  }
+}
+
+/** Rejoin both retained observations before publishing a calibration.
+ * @param {string} counterFile
+ * @param {string} usageFile
+ * @param {number | null} status
+ */
+export function readCountedMeasurement(counterFile, usageFile, status) {
+  const prefix = resolve(counterFile) + ".wait4-";
+  const path = resolve(usageFile);
+  const id = /^([a-f0-9-]{36})\.json$/.exec(path.slice(prefix.length))?.[1];
+  if (!path.startsWith(prefix) || !id) throw new Error(`CPU receipt does not belong to ${counterFile}`);
+  return joinCountedMeasurement(readFileSync(counterFile, "utf8"), readUsageReceipt(path), id, status);
 }
 
 const EXTRA_EVENTS = ["cycles", "branches", "branch-misses", "cache-references", "cache-misses"];
@@ -127,26 +171,65 @@ export function parseUserEvents(text, events) {
   return result;
 }
 
+/**
+ * @param {string} command
+ * @param {readonly string[]} args
+ * @param {{timeoutMs?: number, events?: string[], cpu?: number}} [options]
+ */
 export function countedLaunch(command, args, {timeoutMs = 900_000, events = [], cpu} = {}) {
   if (!Array.isArray(events) || new Set(events).size !== events.length || events.some(e => !EXTRA_EVENTS.includes(e))) throw Error("invalid extra counter events");
   if (cpu !== undefined && (!Number.isSafeInteger(cpu) || cpu < 0 || cpu > 1023)) throw Error("invalid pinned CPU");
   if (events.length && cpu === undefined) throw Error("extra counters require an explicit pinned CPU");
-  // CSV mode suppresses perf's waited-command user/sys footer. Retain the
-  // human format so extra events share the default counter's exact CPU scope.
   const perf = events.length ? ["stat", "--no-scale", "--no-big-num", "-e", ["instructions", ...events].map(e => e + ":u").join(",")] : PERF_ARGS;
-  const argv = ["timeout", "--signal=TERM", "--kill-after=5s", `${timeoutMs / 1000}s`, "perf", ...perf];
-  return {command: cpu === undefined ? argv.shift() : "taskset", args: cpu === undefined ? argv : ["-c", String(cpu), ...argv],
+  // Keep perf waiting through the TERM grace period so timeout can escalate
+  // for a stubborn workload. The recorder restores TERM for the command.
+  const argv = ["--signal=TERM", "--kill-after=5s", `${timeoutMs / 1000}s`,
+    "env", "--ignore-signal=TERM", "perf", ...perf];
+  return {command: cpu === undefined ? "timeout" : "taskset", args: cpu === undefined ? argv : ["-c", String(cpu), "timeout", ...argv],
     target: [command,...args], events: events.length ? ["instructions",...events] : []};
 }
 
+/** @type {import("./child-rusage.ts").ChildObserver | undefined} */
+let countedObserver;
+/** @param {NodeJS.ProcessEnv} env */
+function observerFor(env) {
+  if (countedObserver) return countedObserver;
+  const own = childTemporary(env, join(homedir(), ".cache/nts-compile-counters"), "wait4-");
+  const prepared = prepareChildObserver(own.dir, own.env);
+  if (!prepared.observer) {
+    rmSync(own.dir, { recursive: true, force: true });
+    throw new Error(prepared.error);
+  }
+  process.once("exit", () => rmSync(own.dir, { recursive: true, force: true }));
+  return countedObserver = prepared.observer;
+}
+
+/**
+ * @param {import("./child-rusage.ts").ChildObserver} observer
+ * @param {string} counterFile
+ * @param {readonly string[]} target
+ */
+function countedTarget(observer, counterFile, target) {
+  const id = randomUUID();
+  const usageFile = `${resolve(counterFile)}.wait4-${id}.json`;
+  return { id, usageFile, args: [observer.binary, "--counted", id, usageFile, "--", ...target] };
+}
+
+/** @type {string | null | undefined} */
 let probed;
 /** A bounded launch probe; attachment to an already-running process is forbidden. */
 export function instructionsWork() {
   if (probed !== undefined) return probed;
-  const r = spawnSync("perf", [...PERF_ARGS, "--", "sh", "-c", "i=0; while [ $i -lt 10000 ]; do i=$((i+1)); done"],
-    { encoding: "utf8", env: { ...process.env, ...FIXED_AMBIENT }, timeout: 120_000 });
-  const measurement = parseMeasurement(r.stderr ?? "");
-  probed = r.error ? `no perf (${r.error.message})` : r.status !== 0 ? `perf exited ${r.status}: ${r.stderr.trim()}` : counterProblem(measurement);
+  try {
+    const env = { ...process.env, ...FIXED_AMBIENT };
+    const observer = observerFor(env);
+    const launch = countedLaunch("sh", ["-c", "i=0; while [ $i -lt 10000 ]; do i=$((i+1)); done"], { timeoutMs: 120_000 });
+    const target = countedTarget(observer, join(observer.directory, "preflight"), launch.target);
+    const r = spawnSync(launch.command, [...launch.args, "--", ...target.args], { encoding: "utf8", env });
+    probed = r.error ? `cannot launch perf (${r.error.message})`
+      : r.status !== 0 ? `count preflight ended by ${r.signal ?? r.status}: ${r.stderr?.trim() ?? ""}`
+      : counterProblem(joinCountedMeasurement(r.stderr ?? "", readUsageReceipt(target.usageFile), target.id, r.status));
+  } catch (error) { probed = String(error); }
   return probed;
 }
 
@@ -191,11 +274,13 @@ function prepareCountedStartup(worker) {
  */
 export function spawnCounted(command, args, { counterFile, timeoutMs = 900_000, events = [], cpu, ...options }) {
   if (!counterFile) throw new Error("a retained counterFile is required");
-  mkdirSync(dirname(counterFile), { recursive: true });
+  const output = resolve(counterFile);
+  mkdirSync(dirname(output), { recursive: true });
   const launch = countedLaunch(command,args,{timeoutMs,events,cpu});
-  const argsWithCounter = [...launch.args, "-o", counterFile, "--", ...launch.target];
-  // Resource ownership wraps perf, so the retained count still begins at the
-  // measured command's exec and excludes cgroup setup.
+  const target = countedTarget(observerFor(options.env ?? process.env), output, launch.target);
+  const argsWithCounter = [...launch.args, "-o", output, "--", ...target.args];
+  // Resource ownership wraps perf. Counting starts at the recorder's exec,
+  // after cgroup setup, and includes the command through inheritance.
   const worker = commandWorker(launch.command, argsWithCounter, options.env);
   const watchStartup = prepareCountedStartup(worker);
   let child;
@@ -210,8 +295,12 @@ export function spawnCounted(command, args, { counterFile, timeoutMs = 900_000, 
     child.on("error", (error) => { launchError = error.message; });
     child.on("close", (status, signal) => {
       let raw = "";
-      try { raw = readFileSync(counterFile, "utf8"); } catch {}
-      const row = { ...parseMeasurement(raw), counter_file: counterFile, status, signal };
+      try { raw = readFileSync(output, "utf8"); } catch {}
+      let usage, receiptError;
+      try { usage = readUsageReceipt(target.usageFile); }
+      catch (error) { receiptError = String(error); }
+      const row = { ...joinCountedMeasurement(raw, usage, target.id, status),
+        counter_file: output, usage_file: target.usageFile, signal };
       let metricError;
       if (launch.events.length) {
         try { row.metrics = parseUserEvents(raw,launch.events); row.counter_cpu = cpu; }
@@ -224,7 +313,8 @@ export function spawnCounted(command, args, { counterFile, timeoutMs = 900_000, 
           if (memory) row.memory = memory;
         } finally { worker?.close(); }
       } catch (error) { boundaryError = `counter worker boundary: ${String(error)}`; }
-      row.counter_error = launchError ?? boundaryError ?? metricError ?? (signal ? `counter run ended by ${signal}` : status !== 0 ? `counter run exited ${status}` : counterProblem(row));
+      row.counter_error = launchError ?? boundaryError ?? metricError ?? (signal ? `counter run ended by ${signal}`
+        : status !== 0 ? `counter run exited ${status}` : receiptError ?? counterProblem(row));
       resolve(row);
     });
   });

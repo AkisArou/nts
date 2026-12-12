@@ -35,7 +35,8 @@ if(start<0 || argv.includes("-p") || argv.includes("--no-inherit")) throw new Er
 const child=spawn(argv[start+1],argv.slice(start+2),{stdio:"inherit"});
 appendFileSync(process.env.CONTROL_COUNTERS,JSON.stringify({pid:child.pid,argv})+"\\n");
 child.on("close",status=>{
-  writeFileSync(argv[argv.indexOf("-o")+1],"123000 cpu_core/instructions/u\\n456 cpu_atom/instructions/u\\n0.010000000 seconds user\\n0.002000000 seconds sys\\n");
+  const header = " Performance counter stats for '" + argv.slice(start + 1).join(" ") + "':\\n";
+  writeFileSync(argv[argv.indexOf("-o")+1],header + "123000 cpu_core/instructions/u\\n456 cpu_atom/instructions/u\\n0.010000000 seconds user\\n0.002000000 seconds sys\\n");
   process.exitCode=status??1;
 });
 `);
@@ -58,11 +59,15 @@ child.on("close",status=>{
       assert.deepEqual(calls.map(c => c.argv.slice(0, -1)), [["hir", "--prepared", ...(keep ? ["--checkers", "1"] : [])], ["hir"], ["layouts"], ["refusals"]]);
       for (const [index,call] of calls.entries()) assert.deepEqual(call.ambient, index===0 && keep ? {...FIXED_AMBIENT,RAYON_NUM_THREADS:"1"} : FIXED_AMBIENT);
       const counted = existsSync(counters) ? readFileSync(counters, "utf8").trim().split("\n").map(JSON.parse) : [];
-      assert.deepEqual(counted.map(c => c.pid), keep ? [calls[0].pid] : []);
+      assert.equal(counted.length, keep ? 1 : 0);
       if (keep) {
         const measured = JSON.parse(readFileSync(join(arm, "listings/runtime_node_integrity-control.json"), "utf8"));
         assert.equal(measured.status, 0);
-        assert.equal(measured.cpu_s, 0.012);
+        const usage = JSON.parse(readFileSync(measured.usage_file, "utf8"));
+        assert.equal(usage.pid, calls[0].pid);
+        assert.equal(usage.waited_pid, calls[0].pid);
+        assert.equal(measured.cpu_s, usage.user_s + usage.sys_s);
+        assert.ok(measured.cpu_s > 0);
         assert.equal(measured.counter_scope, COUNTER_SCOPE);
         assert.equal(measured.arm, "nogc");
         assert.equal(measured.work_profile, COMPILE_WORK_PROFILE);

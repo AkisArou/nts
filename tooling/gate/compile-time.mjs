@@ -15,8 +15,9 @@ import {measuredCompileEnvironment} from './host-environment.ts';
 //
 // Compare launch-time user-space instructions for `nts hir --prepared` with
 // the arm's table. Inheritance includes every compiler thread from exec and
-// any descendants; these compiler inputs spawn no child processes. See cputime.mjs.
-// CPU seconds come from perf's waited-command rusage and validate the count;
+// any descendants; these compiler inputs spawn no child processes. Counts
+// include the small launch recorder. See cputime.mjs.
+// CPU seconds come from the recorder's wait4 on the command and validate the count;
 // missing or implausible readings fail closed, including for small modules.
 // A changed counter scope requires a fresh five-repeat baseline.
 //

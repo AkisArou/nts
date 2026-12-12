@@ -1387,7 +1387,7 @@ function keep(project, done) {
   if (!KEEP || !ADDON.test(project)) return;
   const name = project.replaceAll("/", "_");
   writeFileSync(join(KEEP, `${name}.txt`), `${done.stdout}${done.stderr}`);
-  writeFileSync(join(KEEP, `${name}.json`), JSON.stringify({ arm: "nogc", work_profile: done.work_profile, work_settings:done.work_settings, status: done.status ?? null, signal: done.signal ?? null, error: done.error?.message ?? null, cpu_s: done.cpu_s ?? null, instructions: done.instructions ?? null, counter_scope: done.counter_scope ?? null, counter_file: done.counter_file ?? null, counter_error: done.counter_error ?? null, user_s: done.user_s ?? null, sys_s: done.sys_s ?? null }));
+  writeFileSync(join(KEEP, `${name}.json`), JSON.stringify({ arm: "nogc", work_profile: done.work_profile, work_settings:done.work_settings, status: done.status ?? null, signal: done.signal ?? null, error: done.error?.message ?? null, cpu_s: done.cpu_s ?? null, instructions: done.instructions ?? null, counter_scope: done.counter_scope ?? null, counter_file: done.counter_file ?? null, usage_file: done.usage_file ?? null, counter_error: done.counter_error ?? null, user_s: done.user_s ?? null, sys_s: done.sys_s ?? null }));
 }
 
 const cost = {};
