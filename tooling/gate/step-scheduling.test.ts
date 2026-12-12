@@ -5,7 +5,10 @@ import {fixtureEnvironment} from "./test-environment.ts";
 import assert from "node:assert/strict";
 import {copyModuleClosure} from "./module-closure-fixture.ts";
 import {oracleWorkspaceFixture} from "../differential/oracle-workspace-fixture.ts";
-import {test} from "node:test";
+import {mock, test} from "node:test";
+import fs from "node:fs";
+import {syncBuiltinESMExports} from "node:module";
+import {fileLockDeadline, lockFileSync} from "../differential/file-lock.ts";
 import {existsSync,mkdirSync,readdirSync,readFileSync,statSync,symlinkSync,writeFileSync,rmSync} from "node:fs";
 import {join, dirname} from "node:path";
 
@@ -18,14 +21,14 @@ import {spawnTestUnit, testUserManager } from "./test-unit.ts";
 import {randomUUID} from "node:crypto";
 import {stopToolingSlice} from "./tooling-slice.ts";
 import {startFixtureSlice} from "./tooling-slice-fixture.ts";
-import {admissionPeaks,COST_HISTORY_NAME,COST_HISTORY_VERSION,HISTORIES_DIR,historyFile as schedulingHistoryFile, inheritedStepWork, jobPeak, KEPT_PEAKS, machinePeaks, measuredPeak, orderStepStarts, readCostHistory, readPreviousStepCpu, stepCpu,
+import {admissionPeaks,COST_HISTORY_NAME,COST_HISTORY_VERSION,HISTORIES_DIR,historyFile as schedulingHistoryFile, inheritedStepWork, jobPeak, KEPT_PEAKS, machinePeaks, measuredPeak, orderStepStarts, readCostHistory, readPreviousStepCpu, registerLock, stepCpu,
   shareHistory, sharedHistories, snapshotCostHistory, stepPeak, rustTestAdmissionPeak, rustTestChargePad, rustTestForecast, unmeasuredLimit, usableWidth, writeCostHistory, type RustTestCharge} from "./step-scheduling.ts";
-import {keyForecast, keyPeak, recordJobPeak, startedEntry} from "./job-admission.ts";
+import {admitJob, keyForecast, keyPeak, recordJobPeak, startedEntry} from "./job-admission.ts";
 import {spawn} from "node:child_process";
 import {testScratch, newTestScratch} from "./test-scratch.ts";
 import {ownMemory, type OwnMemory} from "./test-memory.ts";
 import {oomRank,OOM_SCORE} from "./ranks.ts";
-import {LINE_DIR, lineDir, lineView, LOG_DIR, recentRustTestForecastMisses, type LogRecord, type StartedJob, type Waiter} from "./live-admission.ts";
+import {JOB_ENV, LINE_DIR, lineDir, lineView, LOG_DIR, recentRustTestForecastMisses, type LogRecord, type StartedJob, type Waiter} from "./live-admission.ts";
 
 // Scheduling vectors are fixture-owned CPU observations of the current measure.
 const fixtureBaseline=(text:string)=>text.split('\n').map(line=>line&&!line.startsWith('#')&&line.split('\t').length===4?line+'\t'+STEP_CPU_MEASURE:line).join('\n');
@@ -788,6 +791,96 @@ for (const line of lines) { const warning = shareHistory(line, file); if (warnin
     assert.deepEqual(readdirSync(join(line, HISTORIES_DIR)).length, 2, "one entry per history, nothing left half-written");
     assert.deepEqual(sharedHistories(line).map(row => row.file).sort(), [...files].sort());
   }
+});
+
+/** Runs `body` with `name` of node:fs replaced by `replacement` for this module's imports too, restored after. */
+function withFs<K extends "existsSync" | "readFileSync" | "openSync">(name: K, replacement: (original: typeof fs[K]) => typeof fs[K], body: () => void | Promise<void>): Promise<void> {
+  const original = fs[name];
+  const replaced = mock.method(fs, name, replacement(original) as never);
+  syncBuiltinESMExports();
+  return Promise.resolve().then(body).finally(() => { replaced.mock.restore(); syncBuiltinESMExports(); });
+}
+
+test("a job started inside another reads no history: nothing waits, nothing is forecast", async t => {
+  const root = testScratch(t, "nested-admission-reads");
+  const memory = ownMemory(join(root, "memory"));
+  treeHistory(root, "other", { jobs: [{ key: "census", peak: 3 * GiB }] }, lineDir(memory));
+  assert.equal(recordJobPeak("census", GiB, memory), undefined);
+  const env: NodeJS.ProcessEnv = { ...memory, [JOB_ENV]: "outer-job" };
+  const reads: string[] = [];
+  await withFs("readFileSync", original => ((file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (typeof file === "string" && file.startsWith(root)) reads.push(file);
+    return (original as (...args: unknown[]) => unknown)(file, ...rest);
+  }) as typeof fs.readFileSync, async () => {
+    const nested = await admitJob({ key: "census", what: "a nested census" }, { env });
+    assert.deepEqual([nested.id, nested.inherited], ["outer-job", true]);
+    assert.deepEqual(reads, [], "a nested job reads neither its history nor the register");
+    await assert.rejects(admitJob({ key: "Not A Key", what: "a nested census" }, { env }), TypeError, "a bad key still fails nested");
+    assert.equal(keyForecast("census", env).peakBytes, GiB, "control: a forecast reads the histories");
+    assert.ok(reads.length >= 2, `control: the forecast's reads are counted (${reads.length})`);
+  });
+});
+
+test("a reader that sees a tree's history directory gone keeps the entry the tree names again before its removal", async t => {
+  const root = testScratch(t, "shared-histories-first-write");
+  const line = join(root, "line");
+  // The tree named its history, then went (its pool tree was removed); its path comes back.
+  const file = treeHistory(root, "pool-7", { jobs: [{ key: "census", peak: GiB }] }, line);
+  rmSync(join(root, "pool-7"), { recursive: true });
+  const [entry] = readdirSync(join(line, HISTORIES_DIR));
+  let wrote = false, writing = false;
+  await withFs("existsSync", original => (path: fs.PathLike) => {
+    if (!wrote && !writing && path === dirname(file)) {
+      // The reader has looked and seen no directory. Now, before it removes
+      // anything, the tree's first write lands and names its history.
+      const seen = original(path);
+      writing = true;
+      try {
+        mkdirSync(join(root, "pool-7"), { recursive: true });
+        assert.equal(writeCostHistory(file, { jobs: [{ key: "census", peak: 2 * GiB }] }), undefined);
+        assert.equal(shareHistory(line, file), undefined);
+      } finally { writing = false; wrote = true; }
+      return seen;
+    }
+    return original(path);
+  }, () => { assert.deepEqual(sharedHistories(line), [], "the reader saw the directory gone"); });
+  assert.ok(wrote, "the first write ran between the reader's look and its removal");
+  assert.ok(existsSync(join(line, HISTORIES_DIR, entry!)), "the entry the tree named is kept");
+  assert.deepEqual(sharedHistories(line).map(row => row.file), [file], "and the next reader borrows from it");
+});
+
+test("only a written history is named, and removal tries its own line's lock once", async t => {
+  const root = testScratch(t, "shared-histories-lock");
+  const memory = ownMemory(join(root, "memory")), line = lineDir(memory);
+  const unwritten = join(root, "fresh", "gate-costs", COST_HISTORY_NAME);
+  assert.equal(shareHistory(line, unwritten), undefined, "not yet written: nothing to name, and no warning");
+  assert.deepEqual(readdirSync(join(line, HISTORIES_DIR)), [], "an unwritten history is not in the register");
+  // Two lines, each with a removed tree's entry. Line A's register lock is held.
+  const other = join(root, "other-line");
+  const gone = treeHistory(root, "gone", { jobs: [{ key: "census", peak: GiB }] }, line);
+  assert.equal(shareHistory(other, gone), undefined);
+  rmSync(join(root, "gone"), { recursive: true });
+  const locks: string[] = [];
+  await withFs("openSync", original => ((path: fs.PathLike, ...rest: unknown[]) => {
+    if (typeof path === "string" && path.endsWith(".lock")) locks.push(path);
+    return (original as (...args: unknown[]) => number)(path, ...rest);
+  }) as typeof fs.openSync, () => {
+    const held = lockFileSync(registerLock(line), "the test's hold", fileLockDeadline(), false);
+    assert.ok(held, "the test holds line A's register lock");
+    try {
+      const started = performance.now();
+      assert.deepEqual(sharedHistories(line), []);
+      assert.ok(performance.now() - started < 5_000, "a reader never waits for the lock");
+      assert.equal(readdirSync(join(line, HISTORIES_DIR)).length, 1, "lock held elsewhere: the entry is kept for a later reader");
+      assert.deepEqual(sharedHistories(other), []);
+      assert.deepEqual(readdirSync(join(other, HISTORIES_DIR)), [], "another line's lock is its own: its removed tree's entry went");
+    } finally { held.release(); }
+    assert.deepEqual(sharedHistories(line), []);
+    assert.deepEqual(readdirSync(join(line, HISTORIES_DIR)), [], "the lock released: the removed tree's entry goes");
+  });
+  assert.ok(locks.length > 0);
+  for (const lock of locks) assert.ok(lock === registerLock(line) || lock === registerLock(other), `only the fixture's lines are locked: ${lock}`);
+  assert.ok(!locks.includes(registerLock(LINE_DIR)), "the machine's register lock is never taken");
 });
 
 test("a step its tree never measured starts with another tree's peak in the run's growth, named, and its runaway bound stays its own", t => {

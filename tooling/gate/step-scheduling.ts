@@ -1,5 +1,6 @@
 import {assertWritableState,futureStateVersion,type FutureStateVersionError} from './state-version.ts';
 import {lockStateFile as lockHistory,STATE_LOCK_WAIT_SECONDS as LOCK_WAIT_SECONDS} from './state-file.ts';
+import {fileLockDeadline,lockFileSync} from '../differential/file-lock.ts';
 import {STEP_CPU_MEASURE,currentStepCpu} from './step-time.ts';
 import {hasLegacyAggregate,RUST_TEST_COMMON,RUST_TEST_NATIVE} from './narrowed-steps.ts';
 // Scheduling history is an optimization. Missing or corrupt history uses the
@@ -43,6 +44,11 @@ import {hasLegacyAggregate,RUST_TEST_COMMON,RUST_TEST_NATIVE} from './narrowed-s
 // itself in its line's register (`shareHistory`: `<line>/histories/`, one
 // file per history). The full check names its candidates' history in the
 // machine's line, since a candidate's own code waits in a line of its own.
+// Naming and removal are ordered by the register's lock
+// (`<line>/histories.lock`): an entry is written only while its history file
+// exists, and a reader removes one only when, under that lock, its history's
+// directory is still gone. A tree that writes its history again at a path a
+// reader saw missing keeps its entry.
 // For the line's growth still to come, a key takes the tree's own peak first.
 // When the tree has none, it takes the largest peak that any history the line
 // names has measured for that key; a tree's first run is its largest. Only
@@ -407,26 +413,51 @@ export const HISTORIES_DIR = "histories";
 const HISTORY_ENTRY_VERSION = 1;
 const registerEntry = (line: string, path: string) =>
   join(line, HISTORIES_DIR, `${createHash("sha256").update(path).digest("hex").slice(0, 32)}.json`);
+/** The lock that orders naming and removal in `line`'s register: `<line>/histories.lock`. */
+export const registerLock = (line: string): string => `${join(line, HISTORIES_DIR)}.lock`;
 
 /**
  * Names history `file` in `line`'s register, so admission in another tree can
- * forecast from what it measured. Naming one history again changes nothing. An
+ * forecast from what it measured. A history not yet written is not named: the
+ * write that makes it names it. Naming one history again changes nothing. An
  * entry is renamed whole into place, so a reader sees no entry or the whole
- * one, never a part. Returns a warning when the history could not be named;
- * nothing else changes.
+ * one, never a part. It is named under the register's lock, which waits a
+ * bounded time. Returns a warning when the history could not be named;
+ * nothing else changes, and nothing is thrown into the caller's job.
  */
 export function shareHistory(line: string, file: string): string | undefined {
   const path = resolve(file), entry = registerEntry(line, path);
   const text = JSON.stringify({ version: HISTORY_ENTRY_VERSION, path }) + "\n";
   try {
-    try { if (readFileSync(entry, "utf8") === text) return undefined; }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     mkdirSync(dirname(entry), { recursive: true });
-    const pending = `${entry}.${process.pid}.${randomUUID()}.tmp`;
-    try { writeFileSync(pending, text, { flag: "wx" }); renameSync(pending, entry); }
-    finally { rmSync(pending, { force: true }); }
-    return undefined;
+    const lock = lockFileSync(registerLock(line), registerLock(line), fileLockDeadline(), true);
+    if (!lock) return `${registerLock(line)} stayed locked for ${LOCK_WAIT_SECONDS} s`;
+    try {
+      // Only a written history is named, so an entry's directory existed when it was written.
+      if (!existsSync(path)) return undefined;
+      try { if (readFileSync(entry, "utf8") === text) return undefined; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      const pending = `${entry}.${process.pid}.${randomUUID()}.tmp`;
+      try { writeFileSync(pending, text, { flag: "wx" }); renameSync(pending, entry); }
+      finally { rmSync(pending, { force: true }); }
+      return undefined;
+    } finally { lock.release(); }
   } catch (error) { return `${path} is not named in ${join(line, HISTORIES_DIR)}: ${error instanceof Error ? error.message : String(error)}`; }
+}
+
+/**
+ * Removes `entry`, which names `path`, when its history's directory is still
+ * gone under the register's lock. The lock is tried once, never waited for:
+ * held, or not to be had, the entry is kept for a later reader.
+ */
+function dropRemoved(line: string, entry: string, path: string): void {
+  let lock: { release(): void } | null;
+  try { lock = lockFileSync(registerLock(line), registerLock(line), fileLockDeadline(), false); }
+  catch { return; }
+  if (!lock) return;
+  try { if (!existsSync(dirname(path))) rmSync(entry, { force: true }); }
+  catch { /* kept: a later reader tries again */ }
+  finally { lock.release(); }
 }
 
 /** A history the line's register names, as read now. */
@@ -434,9 +465,10 @@ export type SharedHistory = { readonly file: string; readonly history: CostHisto
 
 /**
  * The histories `line`'s register names, other than `own`, each read now. An
- * entry whose history's directory has gone (its tree was removed) is dropped;
- * one that cannot be read as a history (another version's entry or history)
- * is skipped and kept.
+ * entry whose history's directory has gone (its tree was removed) is dropped
+ * when it is still gone under the register's lock (`dropRemoved`); one that
+ * cannot be read as a history (another version's entry or history) is
+ * skipped and kept.
  */
 export function sharedHistories(line: string, own?: string): SharedHistory[] {
   const folder = join(line, HISTORIES_DIR);
@@ -452,7 +484,7 @@ export function sharedHistories(line: string, own?: string): SharedHistory[] {
       if (record(value) && value.version === HISTORY_ENTRY_VERSION) path = value.path;
     } catch { continue; /* gone since the listing */ }
     if (typeof path !== "string" || resolve(path) !== path || registerEntry(line, path) !== entry) continue;
-    if (!existsSync(dirname(path))) { rmSync(entry, { force: true }); continue; }
+    if (!existsSync(dirname(path))) { dropRemoved(line, entry, path); continue; }
     if (path === mine) continue;
     const history = readCostHistory(path, () => {});
     if (history.invalidHistory === undefined && history.unsupportedVersion === undefined) shared.push({ file: path, history });

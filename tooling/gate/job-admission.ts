@@ -75,6 +75,10 @@ export function samplePeak(measure: JobMeasure, key: string, env: NodeJS.Process
   };
 }
 
+const checkKey = (key: string): void => {
+  if (!KEY.test(key)) throw new TypeError(`memory: a job's key is lower-case words joined by hyphens, not ${JSON.stringify(key)}`);
+};
+
 /**
  * What admission forecasts `key` to hold at most, from `env`'s history, else
  * from the largest peak a history its line names holds (step-scheduling.ts's
@@ -82,7 +86,7 @@ export function samplePeak(measure: JobMeasure, key: string, env: NodeJS.Process
  * no history has measured the key.
  */
 export function keyForecast(key: string, env: NodeJS.ProcessEnv): StartForecast {
-  if (!KEY.test(key)) throw new TypeError(`memory: a job's key is lower-case words joined by hyphens, not ${JSON.stringify(key)}`);
+  checkKey(key);
   const file = historyFile(env), history = readCostHistory(file, () => {});
   if (history.invalidHistory) throw Error(history.invalidHistory);
   const found = machinePeaks(file, history, lineDir(env)).job(key);
@@ -116,9 +120,11 @@ export async function admitJob(request: JobRequest,
   options: { env?: NodeJS.ProcessEnv; signal?: AbortSignal; report?: (line: string) => void; measure?: JobMeasure; joint?: JointAdmission } = {}): Promise<JobAdmission> {
   const env = options.env ?? process.env;
   const report = options.report ?? (line => process.stderr.write(`${line}\n`));
-  const forecast = keyForecast(request.key, env);
+  // A nested job reads nothing: the job it runs in counts its memory.
+  checkKey(request.key);
   const inside = env[JOB_ENV];
   if (inside) return { id: inside, inherited: true, env: {}, release: () => {}, closed: Promise.resolve() };
+  const forecast = keyForecast(request.key, env);
   const rank = priorityOf(env), dir = lineDir(env), host = hostObservations(env);
   rankForOom(rank, report);
   const measure = options.measure ?? { tree: process.pid };
