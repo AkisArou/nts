@@ -172,17 +172,25 @@ fn process(text: &str) -> Result<Option<Process>> {
 
 /// Whether any thread of `pid` is busy: a process's own state is only its
 /// main thread's. A thread that ends as it is read is not busy.
-fn threads_busy(pid: u32) -> bool {
+fn threads_busy(pid: u32, observed: &Process) -> Result<bool> {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
-        return false;
+        return Ok(false);
     };
-    tasks.flatten().any(|task| {
+    let busy = tasks.flatten().any(|task| {
         std::fs::read_to_string(task.path().join("stat")).is_ok_and(|text| {
             text.rfind(')')
                 .and_then(|end| text.get(end + 2..end + 3))
                 .is_some_and(busy_state)
         })
-    })
+    });
+    // The PID can be reused between the process sample and the task reads.
+    // Accept activity only if those reads still belong to the same member.
+    Ok(busy
+        && process_at(pid)?.is_some_and(|now| {
+            now.running
+                && (now.group, now.session, now.started)
+                    == (observed.group, observed.session, observed.started)
+        }))
 }
 
 fn process_at(pid: u32) -> Result<Option<Process>> {
@@ -193,7 +201,7 @@ fn process_at(pid: u32) -> Result<Option<Process>> {
         {
             Ok(None)
         }
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error).with_context(|| format!("reading /proc/{pid}/stat")),
     }
 }
 
@@ -348,50 +356,44 @@ impl OwnedChild {
     }
 }
 
-fn group_cpu(group: u32) -> Result<u64> {
-    let mut cpu = 0_u64;
-    for entry in std::fs::read_dir("/proc")? {
-        let entry = entry?;
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse().ok())
-        else {
-            continue;
-        };
-        let record = match process_at(pid) {
-            Ok(value) => value,
-            Err(error) if pid == group => return Err(error),
-            Err(_) => continue,
-        };
-        if let Some(record) = record.filter(|record| record.group == group) {
-            cpu = cpu
-                .checked_add(record.cpu)
-                .context("owned group CPU overflow")?;
-        }
-    }
-    Ok(cpu)
-}
+/// The supervisor owns a process group. Its enclosing cgroup can contain
+/// unrelated commands, and a member can live outside the leader's tree.
+/// Filter PID names with getpgid before opening any member's stat. A member
+/// that joins after this scan reaches its PID is seen on the next sample.
+fn group_processes(
+    group: u32,
+    skip_leader: bool,
+    mut read_process: impl FnMut(u32) -> Result<Option<Process>>,
+) -> Result<Vec<(u32, Process)>> {
+    use nix::errno::Errno;
+    use nix::unistd::{Pid, getpgid};
 
-/// Whether a thread of any process in `group` is busy (`busy_state`).
-fn group_busy(group: u32) -> Result<bool> {
+    let target_group = Pid::from_raw(i32::try_from(group)?);
+    let mut processes = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
         let entry = entry?;
         let Some(pid) = entry
             .file_name()
             .to_str()
-            .and_then(|name| name.parse().ok())
+            .and_then(|name| name.parse::<i32>().ok())
         else {
             continue;
         };
-        let Ok(Some(record)) = process_at(pid) else {
+        if skip_leader && pid == target_group.as_raw() {
             continue;
-        };
-        if record.group == group && record.running && (record.busy || threads_busy(pid)) {
-            return Ok(true);
+        }
+        match getpgid(Some(Pid::from_raw(pid))) {
+            Ok(member_group) if member_group == target_group => {}
+            Ok(_) | Err(Errno::ESRCH) => continue,
+            Err(error) => return Err(error).with_context(|| format!("getpgid({pid})")),
+        }
+        let pid = pid.cast_unsigned();
+        // The process may have exited or changed groups since getpgid.
+        if let Some(record) = read_process(pid)?.filter(|record| record.group == group) {
+            processes.push((pid, record));
         }
     }
-    Ok(false)
+    Ok(processes)
 }
 
 #[derive(Debug, Clone)]
@@ -402,24 +404,15 @@ struct RemainingProcess {
 }
 
 fn group_members(group: u32) -> Result<Vec<RemainingProcess>> {
-    let mut members = Vec::new();
-    for entry in std::fs::read_dir("/proc")? {
-        let entry = entry?;
-        if let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse().ok())
-            && let Some(process) =
-                process_at(pid)?.filter(|process| process.group == group && process.running)
-        {
-            members.push(RemainingProcess {
-                pid,
-                state: process.state,
-                started: process.started,
-            });
-        }
-    }
-    Ok(members)
+    Ok(group_processes(group, false, process_at)?
+        .into_iter()
+        .filter(|(_, process)| process.running)
+        .map(|(pid, process)| RemainingProcess {
+            pid,
+            state: process.state,
+            started: process.started,
+        })
+        .collect())
 }
 fn group_remains(group: u32) -> Result<bool> {
     Ok(!group_members(group)?.is_empty())
@@ -648,9 +641,8 @@ fn event_reader(
 trait Probe {
     fn now(&self) -> Instant;
     fn leader(&self, group: u32) -> Result<Option<Process>>;
-    fn group_cpu(&self, group: u32) -> Result<u64>;
-    /// Whether a thread of the group is busy; asked only when no CPU moved.
-    fn busy(&self, group: u32, leader: &Process) -> Result<bool>;
+    fn peers(&self, group: u32) -> Result<Vec<(u32, Process)>>;
+    fn busy_threads(&self, pid: u32, process: &Process) -> Result<bool>;
 }
 
 struct Live;
@@ -661,11 +653,11 @@ impl Probe for Live {
     fn leader(&self, group: u32) -> Result<Option<Process>> {
         process_at(group)
     }
-    fn group_cpu(&self, group: u32) -> Result<u64> {
-        group_cpu(group)
+    fn peers(&self, group: u32) -> Result<Vec<(u32, Process)>> {
+        group_processes(group, true, process_at)
     }
-    fn busy(&self, group: u32, leader: &Process) -> Result<bool> {
-        Ok(leader.busy || threads_busy(group) || group_busy(group)?)
+    fn busy_threads(&self, pid: u32, process: &Process) -> Result<bool> {
+        threads_busy(pid, process)
     }
 }
 
@@ -713,12 +705,35 @@ impl Watch {
         channel: Option<&Channel>,
     ) -> Result<Option<Incomplete>> {
         let now = probe.now();
-        if now.duration_since(self.group_at) >= self.group_period {
-            let cpu = probe.group_cpu(group)?;
-            if cpu != self.group_cpu {
-                self.last = now;
-                self.group_cpu = cpu;
-            }
+        // The waiter may have reaped it, or not yet reaped it (a zombie),
+        // before its exit message is dequeued: either way it has exited, and
+        // that message, rather than a timer, will finish the owned group.
+        let Some(current) = probe.leader(group)?.filter(|leader| leader.running) else {
+            return Ok(None);
+        };
+        ensure!(
+            (current.started, current.session) == identity && current.group == group,
+            "supervised child identity changed"
+        );
+        let mut active = current.cpu != self.cpu || current.busy;
+        let group_due = now.duration_since(self.group_at) >= self.group_period;
+        // CPU and busy-state decisions share one scan. Reuse the leader's
+        // validated record alongside the peer records.
+        let peers = if group_due || !active {
+            probe.peers(group)?
+        } else {
+            Vec::new()
+        };
+        if group_due {
+            let cpu = peers.iter().try_fold(current.cpu, |total, (_, member)| {
+                total
+                    .checked_add(member.cpu)
+                    .context("owned group CPU overflow")
+            })?;
+            // Exiting and joining members can move the group sum either way.
+            active |= cpu != self.group_cpu;
+            self.group_cpu = cpu;
+            self.group_at = now;
             if seconds(cpu, self.hz) >= self.group_budget {
                 return Ok(Some(Incomplete {
                     kind: IncompleteKind::Runaway,
@@ -730,22 +745,19 @@ impl Watch {
                     case_index: None,
                 }));
             }
-            self.group_at = now;
         }
-        // The waiter may have reaped it, or not yet reaped it (a zombie),
-        // before its exit message is dequeued: either way it has exited, and
-        // that message, rather than a timer, will finish the owned group.
-        let Some(current) = probe.leader(group)?.filter(|leader| leader.running) else {
-            return Ok(None);
-        };
-        ensure!(
-            (current.started, current.session) == identity && current.group == group,
-            "supervised child identity changed"
-        );
-        if current.cpu != self.cpu {
-            self.last = now;
-            self.cpu = current.cpu;
-        } else if probe.busy(group, &current)? {
+        if !active {
+            let members =
+                std::iter::once((group, &current)).chain(peers.iter().map(|(pid, p)| (*pid, p)));
+            for (pid, process) in members.filter(|(_, process)| process.running) {
+                if process.busy || probe.busy_threads(pid, process)? {
+                    active = true;
+                    break;
+                }
+            }
+        }
+        self.cpu = current.cpu;
+        if active {
             // Running, waiting for a core or held in the kernel, however long
             // a loaded machine or a memory cap keeps it there: hung means
             // every thread sleeps with no output and no CPU progress.
@@ -1012,7 +1024,7 @@ mod tests {
     struct Scripted {
         at: std::cell::Cell<Instant>,
         cpu: std::cell::Cell<u64>,
-        descendant_cpu: std::cell::Cell<u64>,
+        peer: std::cell::Cell<Option<(u64, u64)>>,
         busy: bool,
         present: bool,
         /// Exited but not yet reaped: a zombie leader.
@@ -1023,7 +1035,7 @@ mod tests {
             Self {
                 at: std::cell::Cell::new(Instant::now()),
                 cpu: std::cell::Cell::new(0),
-                descendant_cpu: std::cell::Cell::new(0),
+                peer: std::cell::Cell::new(None),
                 busy,
                 present: true,
                 exited: false,
@@ -1063,11 +1075,25 @@ mod tests {
                 cpu: self.cpu.get(),
             }))
         }
-        fn group_cpu(&self, _: u32) -> Result<u64> {
-            Ok(self.cpu.get() + self.descendant_cpu.get())
+        fn peers(&self, group: u32) -> Result<Vec<(u32, Process)>> {
+            let Some((started, cpu)) = self.peer.get() else {
+                return Ok(Vec::new());
+            };
+            Ok(vec![(
+                group + 1,
+                Process {
+                    state: 'S',
+                    group,
+                    session: group,
+                    running: true,
+                    busy: false,
+                    started,
+                    cpu,
+                },
+            )])
         }
-        fn busy(&self, _: u32, leader: &Process) -> Result<bool> {
-            Ok(leader.busy)
+        fn busy_threads(&self, _: u32, _: &Process) -> Result<bool> {
+            Ok(false)
         }
     }
     #[test]
@@ -1300,10 +1326,36 @@ mod tests {
             idle,
         });
         probe.advance(Duration::from_secs(5));
-        probe.descendant_cpu.set(101);
+        probe.peer.set(Some((8, 101)));
         let result = watch.sample(&probe, 42, (7, 42), None).unwrap().unwrap();
         assert!(matches!(result.kind, IncompleteKind::Runaway));
         assert!(result.reason.contains("owned command group"));
+    }
+
+    #[test]
+    fn a_replaced_member_can_lower_the_group_cpu_total_and_still_show_activity() {
+        let probe = Scripted::new(false);
+        let idle = Duration::from_millis(50);
+        let mut watch = probe.watch(Limits {
+            cpu_seconds: 1.0,
+            idle,
+        });
+        probe.peer.set(Some((8, 80)));
+        probe.advance(idle);
+        assert!(watch.sample(&probe, 42, (7, 42), None).unwrap().is_none());
+        assert_eq!(watch.group_cpu, 80);
+
+        // The old member exited and a new process joined with the same PID.
+        // The leader's CPU stays fixed, and the new group sum is smaller.
+        probe.peer.set(Some((9, 5)));
+        probe.advance(idle);
+        assert!(watch.sample(&probe, 42, (7, 42), None).unwrap().is_none());
+        assert_eq!(watch.group_cpu, 5);
+        assert_eq!(watch.last, probe.now());
+
+        probe.advance(idle);
+        let stop = watch.sample(&probe, 42, (7, 42), None).unwrap().unwrap();
+        assert!(matches!(stop.kind, IncompleteKind::Hung));
     }
     #[test]
     fn cleanup_success_and_failure_are_terminal_without_observing_again() {
@@ -1486,6 +1538,98 @@ else:
                 .unwrap()
                 .is_none_or(|process| !process.running)
         );
+    }
+
+    #[test]
+    fn a_sibling_in_the_owned_group_counts_for_activity_and_cleanup() {
+        use std::io::BufRead as _;
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+        let leader = Command::new("cat")
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let group = leader.id();
+        let mut owned = OwnedChild {
+            child: Some(leader),
+            pid: group,
+            identity: None,
+            cleanup: CleanupState::Pending,
+            killed: false,
+        };
+        let identity = process_at(group).unwrap().unwrap();
+        owned.identity = Some((identity.started, identity.session));
+
+        // Both children have this test as parent. The sibling joins the
+        // group before exec and holds it until the supervisor kills it.
+        let mut sibling = Command::new("python3")
+            .args([
+                "-u",
+                "-c",
+                "import sys, time\nstart = time.process_time()\nwhile time.process_time() - start < 0.1: pass\nprint('ready')\nsys.stdin.read()",
+            ])
+            .process_group(i32::try_from(group).unwrap())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        std::io::BufReader::new(sibling.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+
+        let mut other_child = Command::new("cat")
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let unrelated_pid = other_child.id();
+        let mut sibling_read = false;
+        let mut unrelated_read = false;
+        let sampled = group_processes(group, true, |candidate| {
+            sibling_read |= candidate == sibling.id();
+            unrelated_read |= candidate == unrelated_pid;
+            process_at(candidate)
+        });
+        assert!(other_child.wait().unwrap().success());
+        sampled.unwrap();
+        assert!(sibling_read);
+        assert!(
+            !unrelated_read,
+            "attempted a stat read for unrelated PID {unrelated_pid}"
+        );
+
+        let hz = ticks().unwrap();
+        let mut watch = Watch::new(
+            &identity,
+            hz,
+            Limits {
+                cpu_seconds: 0.05,
+                idle: CLEANUP_WEDGE_BOUND,
+            },
+            None,
+            Instant::now(),
+        );
+        watch.group_period = Duration::ZERO;
+        let stop = watch
+            .sample(&Live, group, owned.identity.unwrap(), None)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(stop.kind, IncompleteKind::Runaway));
+        assert!(stop.reason.contains("owned command group"));
+
+        assert!(
+            group_members(group)
+                .unwrap()
+                .iter()
+                .any(|member| member.pid == sibling.id())
+        );
+        owned.finish().unwrap();
+        assert_eq!(sibling.wait().unwrap().signal(), Some(SUPERVISOR_SIGNAL));
     }
 
     #[test]
