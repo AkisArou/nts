@@ -64,11 +64,9 @@ b0:
 }
 
 #[test]
-fn real_writers_prove_scalar_values_and_keep_wider_managed_writes_dynamic() {
-    let output = run(
-        "tests/programs/container-content-facts",
-        &["--rc", "--backend", "c"],
-    );
+fn real_writers_prove_payloads_through_wider_aliases() {
+    let project = "tests/programs/container-content-facts";
+    let output = run(project, &["--rc", "--backend", "c"]);
     assert!(
         output.status.success(),
         "{}",
@@ -98,12 +96,45 @@ fn real_writers_prove_scalar_values_and_keep_wider_managed_writes_dynamic() {
         !wider.is_empty(),
         "the wider-alias control must be measured"
     );
-    assert!(wider.iter().all(|r| r["value_eligibility"] == "Dynamic"));
-    assert!(wider.iter().any(|r| {
-        r["value_writers"]
+    // ConcatParts proves a closed string for the wider alias's write. The
+    // map's declared number type cannot license a numeric value column.
+    for row in wider {
+        assert_ne!(row["value_eligibility"], "F64", "{row}");
+        assert_eq!(row["value_eligibility"], "String", "{row}");
+        assert_eq!(row["fact"]["tags"], serde_json::json!(["string"]), "{row}");
+        let writers = row["value_writers"]
             .as_array()
-            .is_some_and(|writers| !writers.is_empty())
+            .expect("wider-alias writers");
+        assert!(!writers.is_empty(), "{row}");
+        assert!(
+            writers.iter().all(|writer| writer["fact"] == row["fact"]),
+            "{row}"
+        );
+    }
+    assert!(rows.iter().any(|row| {
+        row["function"] == "mergedScalar"
+            && row["value_eligibility"] == "Dynamic"
+            && row["fact"]["tags"] == serde_json::json!(["number", "boolean"])
     }));
+
+    let listing = run_command("hir", project, &["--prepared", "--rc", "--backend", "c"]);
+    assert!(
+        listing.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listing.stderr)
+    );
+    let hir = std::str::from_utf8(&listing.stdout).expect("prepared HIR");
+    let managed = hir
+        .split_once("export func managedThroughWide(")
+        .and_then(|(_, rest)| rest.split_once("\n}\n"))
+        .map(|(body, _)| body)
+        .expect("prepared wider-alias control");
+    assert!(managed.contains("call.extern nts_map_new("), "{managed}");
+    assert!(
+        !managed.contains("call.extern nts_map_new_f64("),
+        "{managed}"
+    );
+
     assert_eq!(value["schema"], 2);
     assert_eq!(value["memory_solves"].as_array().map(Vec::len), Some(1));
     assert_eq!(value["memory_solves"][0]["revision"], "before counting");
