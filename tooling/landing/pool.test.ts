@@ -11,6 +11,7 @@ import { workerPresence as readPresence, workerPresenceFile } from "./pool-prese
 import { TreePin } from "./tree-pin.ts";
 import { treeUsers, describeUsers, TreeOwnershipUnavailable, type TreeProcessOptions, type TreeUser } from "./tree-users.ts";
 import { missingCall } from "./run-observations-fixture.ts";
+import { issueOfBranch } from "../tasks/branch.ts";
 
 // Every case owns the same observation for the pool and the test's setup/assertions.
 const caseScope = new AsyncLocalStorage<{pool?:ObservedPool}>();
@@ -142,11 +143,11 @@ test("a free tree with a warm target is taken before a cold one", t => {
   assert.equal(p.take("fix/b").name, "1");
 });
 
-test('take --issue leaves an attached task with a detached HEAD in its own tree',t=>{
+test('take --issue leaves an attached task with a detached HEAD in its own tree',async t=>{
   const f=pool(t,2),{p,s}=f,tree=p.take('1129');
   const file=workerPresenceFile(tree.path),presence=readFileSync(file,'utf8');
   s.git(['switch','-q','--detach',tree.head],tree.path);
-  const taken=poolCli(f,'take','--issue','1379');
+  const taken=await poolCli(f,'take','--issue','1379');
   assert.equal(taken.status,0,taken.stderr);
   assert.equal(taken.stdout.split('\n')[0],join(p.dir,'2'));
   assert.equal(s.git(['branch','--show-current'],tree.path),'');
@@ -155,25 +156,25 @@ test('take --issue leaves an attached task with a detached HEAD in its own tree'
   const row=p.statusTrees().find(row=>row.path===tree.path)!;
   assert.equal(row.state,'held-detached');
   assert.match(describePool([row],NOW),/held-detached.*1129/);
-  assert.deepEqual(JSON.parse(poolCli(f,'status','--json').stdout).trees.map((row:{state:string;task:string})=>[row.state,row.task]),
+  assert.deepEqual(JSON.parse((await poolCli(f,'status','--json')).stdout).trees.map((row:{state:string;task:string})=>[row.state,row.task]),
     [['held-detached','1129'],['held','1379']]);
   assert.equal(p.release('1129',tree.head).state,'kept');
   assert.throws(()=>p.give(tree.path),/attached worker holds its detached checkout/);
   assert.equal(readFileSync(file,'utf8'),presence);
 });
 
-test('take --issue retries while its own attached task has a detached HEAD',t=>{
+test('take --issue retries while its own attached task has a detached HEAD',async t=>{
   const f=pool(t,1),{p,s}=f,tree=p.take('1129');
   const file=workerPresenceFile(tree.path),presence=readFileSync(file,'utf8');
   s.git(['switch','-q','--detach',tree.head],tree.path);
-  const refused=poolCli(f,'take','--issue','1129');
+  const refused=await poolCli(f,'take','--issue','1129');
   assert.equal(refused.status,75,refused.stdout+refused.stderr);
   assert.match(refused.stderr,/1129.*HEAD is detached/);
   assert.equal(refused.stdout,'');
   assert.equal(s.git(['branch','--show-current'],tree.path),'');
   assert.equal(readFileSync(file,'utf8'),presence);
   s.git(['switch','-q','1129'],tree.path);
-  assert.equal(poolCli(f,'take','--issue','1129').status,0);
+  assert.equal((await poolCli(f,'take','--issue','1129')).status,0);
   assert.equal(s.git(['branch','--show-current'],tree.path),'1129');
 });
 
@@ -186,7 +187,7 @@ test('take reuses a detached checkout once its worker detaches and it has no use
   assert.equal(workerPresence(tree.path,'1379').state,'attached');
 });
 
-test('take --issue keeps a task branch checked out during the idle process observation',t=>{
+test('take --issue keeps a task branch checked out during the idle process observation',async t=>{
   let switchDuringObservation:(path:string)=>void=()=>{};
   const f=pool(t,2,{users:path=>{switchDuringObservation(path);return [];}}),{p,s}=f,tree=p.take('1129');
   p.detach('1129');
@@ -197,7 +198,7 @@ test('take --issue keeps a task branch checked out during the idle process obser
     switchDuringObservation=()=>{};
     s.git(['switch','-q','-c','1378'],tree.path);
   };
-  const taken=poolCli(f,'take','--issue','1379');
+  const taken=await poolCli(f,'take','--issue','1379');
   assert.equal(taken.status,0,taken.stderr);
   assert.equal(taken.stdout.split('\n')[0],join(p.dir,'2'));
   assert.equal(s.git(['branch','--show-current'],tree.path),'1378');
@@ -205,7 +206,7 @@ test('take --issue keeps a task branch checked out during the idle process obser
   assert.match(p.statusTrees()[0]!.presence!.diagnostic!,/record names 1129, tree holds 1378/);
 });
 
-test('take skips an occupied detached slot before trying its held resource lock',t=>{
+test('take skips an occupied detached slot before trying its held resource lock',async t=>{
   let busy:string|undefined;
   const f=pool(t,2,{users:path=>path===busy?[{pid:42,command:'worker',where:'its working directory'}]:[]});
   const {p,s}=f,tree=p.take('1129');
@@ -216,7 +217,7 @@ test('take skips an occupied detached slot before trying its held resource lock'
   const lock=f.held(tree.path+'.lock');assert.ok(lock);
   try{
     assert.deepEqual(p.statusTrees().map(row=>row.state),['held-detached','free']);
-    const taken=poolCli(f,'take','--issue','1379');
+    const taken=await poolCli(f,'take','--issue','1379');
     assert.equal(taken.status,0,taken.stderr);
     assert.equal(taken.stdout.split('\n')[0],join(p.dir,'2'));
     assert.equal(s.git(['branch','--show-current'],tree.path),'');
@@ -270,18 +271,18 @@ test('attach, detach and take own worker presence while status stays read-only',
   assert.throws(()=>p.attach('884'),/unsupported future state version/);
 });
 
-test('the CLI attach/detach verbs and take --issue preserve the branch and status v2 bytes',t=>{
+test('the CLI attach/detach verbs and take --issue preserve the branch and status v2 bytes',async t=>{
   const f=pool(t,1),{p,s}=f,tree=p.take('884');
-  const cli=(...args:string[])=>{
-    const result=poolCli(f,...args);
+  const cli=async (...args:string[])=>{
+    const result=await poolCli(f,...args);
     assert.equal(result.status,0,result.stdout+result.stderr);return result.stdout;
   };
-  assert.match(cli('detach','884'),/task 884: detached/);
+  assert.match(await cli('detach','884'),/task 884: detached/);
   const before=readFileSync(workerPresenceFile(tree.path),'utf8');
-  const status=JSON.parse(cli('status','--json'));assert.equal(status.version,2);assert.equal(status.trees[0].worker_presence,'detached');
+  const status=JSON.parse(await cli('status','--json','--details'));assert.equal(status.version,2);assert.equal(status.trees[0].worker_presence,'detached');
   assert.equal(readFileSync(workerPresenceFile(tree.path),'utf8'),before);
-  assert.match(cli('attach','884'),/task 884: attached/);
-  cli('detach','884');cli('take','--issue','884');
+  assert.match(await cli('attach','884'),/task 884: attached/);
+  await cli('detach','884');await cli('take','--issue','884');
   assert.equal(workerPresence(tree.path,'884').state,'attached');assert.equal(s.git(['branch','--show-current'],tree.path),'884');
   for(const command of ['systemctl','busctl'])
     assert.throws(()=>missingCall('unsupplied '+command+' request: unsupplied-observation'),new RegExp('unsupplied '+command+' request.*unsupplied-observation'));
@@ -324,10 +325,110 @@ test('a landed hold still needs admission when taken again',t=>{
 
 /** The CLI's command parser, status output and exit mapping. */
 const poolCli=(f:ObservedPool,...args:string[])=>f.cli(...args);
+
+test("fast JSON measures dirtiness only on unassigned checkouts and leaves target sizes to details", async t => {
+  const measured:string[] = [];
+  const f = pool(t, 4, { targetBytes: tree => { measured.push(tree); return tree.endsWith("/1") ? 24 * GB : null; } });
+  const {p,s,effects} = f;
+  const held = p.take("1523-fast-status");
+  p.detach("1523-fast-status");
+  const detached = p.take("1524-detached-head");
+  s.git(["switch","-q","--detach",detached.head],detached.path);
+  writeFileSync(join(held.path,"pending.ts"),"export {};");
+  writeFileSync(join(p.dir,"3","untracked.ts"),"export {};");
+  mkdirSync(join(p.dir,"5"));
+  const read = effects.runStatusGit;
+  const checkoutReads:string[] = [];
+  t.mock.method(effects,"runStatusGit", (...args:Parameters<typeof read>) => {
+    if (args[1][0] === "status") checkoutReads.push(args[2]);
+    return read(...args);
+  });
+
+  const fast = await poolCli(f,"status","--json");
+  assert.equal(fast.status,0,fast.stderr);
+  assert.deepEqual(checkoutReads,[join(p.dir,"3"),join(p.dir,"4")]);
+  assert.deepEqual(measured,[]);
+  const summary = JSON.parse(fast.stdout) as ReturnType<typeof statusJson>;
+  assert.equal(summary.version,3);
+  assert.deepEqual(summary.trees.map(row => [row.name,row.path,row.state,row.task,row.uncommitted,row.target_bytes]), [
+    ["1",held.path,"held","1523-fast-status",null,null],
+    ["2",detached.path,"held-detached","1524-detached-head",null,null],
+    ["3",join(p.dir,"3"),"dirty",null,1,null],
+    ["4",join(p.dir,"4"),"free",null,0,null],
+    ["5",join(p.dir,"5"),"missing",null,null,null],
+  ]);
+
+  const detail = await poolCli(f,"status","--json","--details");
+  assert.equal(detail.status,0,detail.stderr);
+  assert.deepEqual(measured,["1","2","3","4","5"].map(name => join(p.dir,name)));
+  const full = JSON.parse(detail.stdout) as ReturnType<typeof statusJson>;
+  assert.equal(full.version,2);
+  assert.equal(full.trees[0]!.uncommitted,1);
+  assert.equal(full.trees[0]!.target_bytes,24 * GB);
+  for (const payload of [summary,full]) {
+    const lookup = (issue:number) => payload.trees.find(row => row.task !== null && issueOfBranch(row.task) === issue);
+    assert.equal(lookup(1523)?.path,held.path);
+    assert.equal(lookup(1524)?.path,detached.path);
+    assert.equal(lookup(152)?.path,undefined);
+  }
+  assert.deepEqual(summary,{
+    ...full, version:3,
+    trees:full.trees.map(row => ({
+      ...row, uncommitted:row.task !== null || row.state === "missing" ? null : row.uncommitted, target_bytes:null,
+    })),
+  });
+  assert.equal(detail.stdout,JSON.stringify(statusJson(p.dir,p.measured(p.statusTrees()),p.room(),NOW,p.trash()),null,2));
+  const text = await poolCli(f,"status");
+  assert.equal(text.status,0,text.stderr);
+  assert.match(text.stdout,/task 1523-fast-status.*1 uncommitted.*target 24\.0 GB/);
+});
+
+for (const failing of [false,true]) test(`fast status bounds and drains its out-of-order Git observations (failure=${failing})`, async t => {
+  const f = pool(t, 6);
+  for (let issue = 1; issue <= 6; issue++) f.p.take(`fix/${issue}`);
+  const read = f.effects.runStatusGit, releaseFirst = Promise.withResolvers<void>();
+  const started:string[] = [], finished:string[] = [];
+  let active = 0, peak = 0;
+  t.mock.method(f.effects,"runStatusGit", async (...args:Parameters<typeof read>) => {
+    const name = args[2].slice(f.p.dir.length + 1);
+    if (args[1][0] !== "rev-list") return read(...args);
+    started.push(name);
+    peak = Math.max(peak,++active);
+    try {
+      if (name === "1") await releaseFirst.promise;
+      const observed = await read(...args);
+      if (failing && (name === "1" || name === "2"))
+        return {...observed,status:1,stderr:`cannot read tree ${name}`};
+      return observed;
+    } finally {
+      active--;
+      finished.push(name);
+      if (name === "3") releaseFirst.resolve();
+    }
+  });
+  const report = poolCli(f,"status","--json");
+  try { assert.deepEqual(started,["1","2","3","4"]); }
+  finally { if (started.length !== 4) releaseFirst.resolve(); }
+  const result = await report;
+  assert.equal(peak,4);
+  assert.equal(active,0);
+  assert.equal(finished.length,6);
+  assert.ok(finished.indexOf("3") < finished.indexOf("1"));
+  if (failing) {
+    assert.equal(result.status,1);
+    assert.equal(result.stdout,"");
+    assert.ok(result.stderr.includes(`in ${join(f.p.dir,"1")}: cannot read tree 1`),result.stderr);
+  } else {
+    assert.equal(result.status,0,result.stderr);
+    const rows = (JSON.parse(result.stdout) as ReturnType<typeof statusJson>).trees;
+    assert.deepEqual(rows.map(row => row.name),["1","2","3","4","5","6"]);
+  }
+});
+
 const inUse=(tree:string)=>(error:unknown)=>error instanceof TreeInUse&&error instanceof PoolRetry&&poolExit(error)===75&&error.tree===tree
   &&error.message.includes('tree resource lock is held for '+tree);
 
-for(const action of ['take','attach'] as const)test('a landed tree whose resource lock is held refuses for retry, unchanged, and resumes once released: '+action,t=>{
+for(const action of ['take','attach'] as const)test('a landed tree whose resource lock is held refuses for retry, unchanged, and resumes once released: '+action,async t=>{
   let busy=false;
   const f=pool(t,1,{users:()=>busy?[{pid:42,command:'worker',where:'its working directory'}]:[]}),{p,s}=f;
   const tree=p.take('884');busy=true;assert.equal(p.release('884',tree.head).state,'kept');busy=false;
@@ -341,14 +442,14 @@ for(const action of ['take','attach'] as const)test('a landed tree whose resourc
   const lock=fixture().held(tree.path+'.lock');assert.ok(lock);
   try{
     assert.throws(()=>p[action]('884'),inUse(tree.path));unchanged();
-    const cli=poolCli(f,action,'884');
+    const cli=await poolCli(f,action,'884');
     assert.equal(cli.status,75,cli.stdout+cli.stderr);assert.ok(cli.stderr.includes('tree resource lock is held for '+tree.path),cli.stderr);unchanged();
   }finally{lock.close();}
   const resumed=p[action]('884');
   assert.deepEqual([resumed.state,resumed.presence!.state,p.landed().size],['held','attached',0]);
 });
 
-test('a fresh take of a free tree whose resource lock is held refuses for retry with the tree untouched',t=>{
+test('a fresh take of a free tree whose resource lock is held refuses for retry with the tree untouched',async t=>{
   const f=pool(t,1),{p,s}=f,path=join(p.dir,'1');
   const observed=()=>({head:s.git(['rev-parse','HEAD'],path),branch:s.git(['branch','--show-current'],path),
     status:s.git(['status','--porcelain','--untracked-files=all','--ignored'],path),worktrees:s.git(['worktree','list','--porcelain'],s.root),
@@ -357,7 +458,7 @@ test('a fresh take of a free tree whose resource lock is held refuses for retry 
   const lock=fixture().held(path+'.lock');assert.ok(lock);
   try{
     assert.throws(()=>p.take('914'),inUse(path));assert.deepEqual(observed(),before);
-    const cli=poolCli(f,'take','--issue','914');
+    const cli=await poolCli(f,'take','--issue','914');
     assert.equal(cli.status,75,cli.stdout+cli.stderr);assert.ok(cli.stderr.includes('tree resource lock is held for '+path),cli.stderr);
     assert.deepEqual(observed(),before);
   }finally{lock.close();}
@@ -402,14 +503,14 @@ test('ending a hold refuses a future presence version before changing Git',t=>{
   assert.equal(s.git(['branch','--show-current'],tree.path),'884');assert.equal(readFileSync(file,'utf8'),future);
 });
 
-for(const action of ['attach','take'] as const)test('completed detached resume waits for the resource lock without changing presence: '+action,t=>{
+for(const action of ['attach','take'] as const)test('completed detached resume waits for the resource lock without changing presence: '+action,async t=>{
   const f=pool(t,1),{p}=f,tree=p.take('1031');
   assert.equal(p.detach('1031').presence!.state,'detached');
   const file=workerPresenceFile(tree.path),detached=readFileSync(file,'utf8');
   const lock=fixture().held(tree.path+'.lock');assert.ok(lock);
   try{
     assert.throws(()=>p[action]('1031'),inUse(tree.path));
-    const cli=poolCli(f,action,'1031');assert.equal(cli.status,75,cli.stdout+cli.stderr);
+    const cli=await poolCli(f,action,'1031');assert.equal(cli.status,75,cli.stdout+cli.stderr);
     assert.match(cli.stderr,/tree resource lock is held/);
     assert.equal(readFileSync(file,'utf8'),detached);
   }finally{lock.close();}
@@ -445,23 +546,23 @@ test('v1 presence is what detach writes; corrupt, future and malformed records f
   }
 });
 
-test('detach CLI exits zero once the detach is recorded, also while the tree is in use, and nonzero only for an unrecorded request',t=>{
+test('detach CLI exits zero once the detach is recorded, also while the tree is in use, and nonzero only for an unrecorded request',async t=>{
   const f=pool(t,1),tree=f.p.take('1031'),file=workerPresenceFile(tree.path);
-  const detached=poolCli(f,'detach','1031');assert.equal(detached.status,0,detached.stderr);assert.match(detached.stdout,/task 1031: detached/);
+  const detached=await poolCli(f,'detach','1031');assert.equal(detached.status,0,detached.stderr);assert.match(detached.stdout,/task 1031: detached/);
   f.p.attach('1031');const resource=fixture().held(tree.path+'.lock');assert.ok(resource);
   try{
-    const busy=poolCli(f,'detach','1031');assert.equal(busy.status,0,busy.stderr);assert.match(busy.stdout,/task 1031: detached/);
+    const busy=await poolCli(f,'detach','1031');assert.equal(busy.status,0,busy.stderr);assert.match(busy.stdout,/task 1031: detached/);
     assert.equal(workerPresence(tree.path,'1031').state,'detached');
   }finally{resource.close();}
   for(const body of ['{broken',JSON.stringify({version:99}),JSON.stringify({...JSON.parse(readFileSync(file,'utf8')),branch:'1031-old'})]){
-    writeFileSync(file,body);const refused=poolCli(f,'detach','1031');assert.equal(refused.status,1);assert.match(refused.stderr,/pool: .*worker.json/);
+    writeFileSync(file,body);const refused=await poolCli(f,'detach','1031');assert.equal(refused.status,1);assert.match(refused.stderr,/pool: .*worker.json/);
     assert.equal(readFileSync(file,'utf8'),body);
   }
   rmSync(file);chmodSync(f.p.dir,0o500);
   try{
-    const unwritable=poolCli(f,'detach','1031');assert.equal(unwritable.status,1);assert.match(unwritable.stderr,/pool:.*EACCES/);assert.equal(existsSync(file),false);
+    const unwritable=await poolCli(f,'detach','1031');assert.equal(unwritable.status,1);assert.match(unwritable.stderr,/pool:.*EACCES/);assert.equal(existsSync(file),false);
   }finally{chmodSync(f.p.dir,0o755);}
-  const missing=poolCli(f,'detach','absent');assert.equal(missing.status,1);assert.match(missing.stderr,/pool: no pool tree holds branch absent/);
+  const missing=await poolCli(f,'detach','absent');assert.equal(missing.status,1);assert.match(missing.stderr,/pool: no pool tree holds branch absent/);
 });
 
 test('a reclaimed task reattaches, rebuilds Cargo output and runs its committed branch test',t=>{
@@ -649,7 +750,7 @@ test("a tree a process still uses stays on its landed branch, says what uses it,
   assert.equal(p.landed().size, 0);
 });
 
-test('read-only pool status names a failed ownership observation while reset still refuses',t=>{
+test('read-only pool status names a failed ownership observation while reset still refuses',async t=>{
   let owned:string|undefined,unreadable=false;
   const failure=new TreeOwnershipUnavailable([Error('EACCES: supplied unreadable tool process')]);
   const {s,p}=pool(t,2,{users:path=>{
@@ -669,6 +770,11 @@ test('read-only pool status names a failed ownership observation while reset sti
   assert.equal(reportPoolStatus(p,true,console,NOW),0);
   const model=JSON.parse(output.pop()!) as {trees:{path:string;ownership_error?:string}[]};
   assert.equal(model.trees[0]!.path,a.path);assert.equal(model.trees[0]!.ownership_error,failure.message);
+  const fast=await poolCli(fixture(),'status','--json');
+  assert.equal(fast.status,0,fast.stderr);
+  const [landed]=(JSON.parse(fast.stdout) as ReturnType<typeof statusJson>).trees;
+  assert.equal(landed!.state,'landed');
+  assert.equal(landed!.ownership_error,failure.message);
   assert.equal(s.git(['rev-parse','HEAD'],a.path),tip,'read-only reporting never resets the tree');
 });
 

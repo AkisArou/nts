@@ -68,6 +68,7 @@ export function observedPool(size = 2, options: PoolOptions = {}, dir = "/observ
 
   const effects: PoolEffects = {
     run: (_git, args, cwd) => { const reply = s.command(args, cwd); return { ...reply, stdout: reply.stdout.trim(), stderr: reply.stderr.trim() }; },
+    runStatusGit: async (git, args, cwd) => effects.run(git, args, cwd),
     worktrees, revParse, deleteBranch,
     list: files.readdirSync, exists: files.existsSync, mtime: path => files.statSync(path).mtimeMs, clock: () => now,
     pin: (path, create) => TreePin.open(path, create, pinEffects),
@@ -201,9 +202,9 @@ export function observedPool(size = 2, options: PoolOptions = {}, dir = "/observ
     observe: (disk: { freeBytes: number; freeInodes: number }, paths: Record<string, number> = {}) => {
       freeBytes = disk.freeBytes; freeInodes = disk.freeInodes; allocated = paths;
     },
-    cli(...args: string[]) {
+    async cli(...args: string[]) {
       const stdout: string[] = [], stderr: string[] = [];
-      const status = runPoolCommand([...args, "--pool", poolDir], dir => { assert.equal(dir, poolDir); return p; },
+      const status = await runPoolCommand([...args, "--pool", poolDir], dir => { assert.equal(dir, poolDir); return p; },
         { log: line => stdout.push(line), error: line => stderr.push(line) }, () => now);
       return { status, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
     },

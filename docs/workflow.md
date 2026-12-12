@@ -1827,6 +1827,13 @@ the tooling strict checker owns the source's type checking.
   targets; an unbuilt idle checkout is removed through Git.
   Agents do not make worktrees of their own. The shared checkout
   `~/Projects/nts` stays on `main`.
+  The pool's `status --json` emits version 3. It skips target size scans and
+  Git status reads where the branch or worker record already determines the
+  tree's state, or the checkout is missing. In the report, null
+  `target_bytes` and `uncommitted` values indicate skipped measurements.
+  A measured clean checkout reports zero uncommitted changes.
+  Text status reports the full measurements, as does
+  `status --json --details` in version 2 JSON.
   A held task's worker presence says only who holds the tree: `pool.ts detach
   <branch>` records that the worker has gone without giving back the checkout;
   `pool.ts attach <branch>` and taking an already-held branch attach it again.
@@ -1849,8 +1856,8 @@ the tooling strict checker owns the source's type checking.
   with no diagnostic. Corrupt, mismatched or unknown-version state protects it as
   attached with a named diagnostic. A branch changed by plain checkout without
   presence publication remains protected, with that cause named by the hourly
-  count; no reader repairs it. `status --json` version 2 reports attached,
-  detached or unknown presence without changing it. Resuming a detached or
+  count; no reader repairs it. Both JSON forms report worker presence as
+  attached, detached or unknown. Resuming a detached or
   landed hold admits like a take and requires the tree resource lock: while a
   gate run or disk reclamation holds it, resume refuses with exit 75 naming the
   tree, before any change to its branch, checkout or presence. Taking or
