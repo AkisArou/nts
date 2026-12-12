@@ -14,15 +14,18 @@
 //!
 //! Stage 2 adds the RegExp property escapes ([`property_escape`]):
 //! General_Category, Script, Script_Extensions and ECMA-262's binary
-//! properties, under exactly the names ECMA-262 accepts.
+//! properties, under exactly the names ECMA-262 accepts. Case-insensitive
+//! patterns read [`case_closure`], under either [`Canonicalization`].
 //!
 //! Stage 3 adds normalization ([`normalization`]): the canonical and
 //! compatibility tries, their pools, and a reference `normalize` over the
 //! same tables that the run-time algorithm mirrors.
 
+mod folding;
 pub mod normalization;
 mod properties;
 
+pub use folding::{Canonicalization, canonicalize, case_closure, case_orbit};
 pub use properties::property_escape;
 
 #[cfg(test)]

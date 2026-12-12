@@ -21,6 +21,7 @@ carry it as a notice.
 | `DerivedNormalizationProps.txt` | `Changes_When_NFKC_Casefolded` |
 | `emoji-data.txt` (the UCD's `emoji/emoji-data.txt`) | the emoji binary properties |
 | `Scripts.txt`, `ScriptExtensions.txt` | Script and Script_Extensions |
+| `CaseFolding.txt` | simple case folding (`C` and `S`), RegExp's `Canonicalize` under `u` and `v` |
 
 `NormalizationTest.txt` is read by no generator: the crate's tests run the
 normalization reference over every line of it, and the C runtime's probe

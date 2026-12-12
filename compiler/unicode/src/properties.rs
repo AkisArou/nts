@@ -3,7 +3,7 @@
 //! matching), generated from the vendored UCD by `build.rs`.
 
 #[allow(unreachable_pub, dead_code)]
-mod generated {
+pub(crate) mod generated {
     include!(concat!(env!("OUT_DIR"), "/property_tables.rs"));
 }
 
