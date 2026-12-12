@@ -2901,34 +2901,9 @@ impl Reads<'_> {
     }
 }
 
-/// The values an operation reads: the one definition of them, which
-/// [`operands`] and every pass asking of an op's operands read.
-pub(crate) fn reads(kind: &OpKind) -> Reads<'_> {
+fn reads_call_or_continuation(kind: &OpKind) -> Reads<'_> {
     match kind {
-        OpKind::Validation(witness) => Reads::Check(&witness.check),
-        OpKind::Optional { defined, payload } => Reads::Two(*defined, *payload),
-        OpKind::Erase { value, .. }
-        | OpKind::TagOf { value }
-        | OpKind::Unerase { value, .. }
-        | OpKind::InstanceOf { value, .. }
-        | OpKind::ViewOfClass { view: value, .. }
-        | OpKind::SharedFieldGet { value, .. }
-        | OpKind::OpenFieldGet { object: value, .. }
-        | OpKind::OptionalDefined(value)
-        | OpKind::OptionalPayload(value)
-        | OpKind::Yield { value }
-        | OpKind::GlobalSet { value, .. } => Reads::One(*value),
-        // A receiver and a stored value, or a copy's two ends: two operands and
-        // nothing else, whatever the fields are called.
-        OpKind::OpenFieldSet {
-            object: first,
-            value: second,
-            ..
-        }
-        | OpKind::NativeCopy {
-            destination: first,
-            source: second,
-        } => Reads::Two(*first, *second),
+        OpKind::Call { args, .. } => Reads::List(args),
         // Every argument the rejection edge owes its handler is read here,
         // which is what keeps them live to this point. Without it the values
         // were dead at the `await` and `rc` released them before the handler
@@ -2942,13 +2917,50 @@ pub(crate) fn reads(kind: &OpKind) -> Reads<'_> {
                 .as_ref()
                 .map_or(&[][..], |rejection| rejection.args.as_slice()),
         ),
-        OpKind::CellReady { cell, .. } => Reads::One(*cell),
+        OpKind::Yield { value } => Reads::One(*value),
         OpKind::Suspend { promise, frame, .. } => {
             promise.map_or(Reads::One(*frame), |promise| Reads::Two(promise, *frame))
         }
         OpKind::PromiseSubscribe {
             promise, reaction, ..
         } => Reads::Two(*promise, *reaction),
+        _ => unreachable!("reads_call_or_continuation requires a call or continuation operation"),
+    }
+}
+
+/// The values an operation reads: the one definition of them, which
+/// [`operands`] and every pass asking of an op's operands read.
+pub(crate) fn reads(kind: &OpKind) -> Reads<'_> {
+    match kind {
+        OpKind::Call { .. }
+        | OpKind::Await { .. }
+        | OpKind::Yield { .. }
+        | OpKind::Suspend { .. }
+        | OpKind::PromiseSubscribe { .. } => reads_call_or_continuation(kind),
+        OpKind::Validation(witness) => Reads::Check(&witness.check),
+        OpKind::Optional { defined, payload } => Reads::Two(*defined, *payload),
+        OpKind::Erase { value, .. }
+        | OpKind::TagOf { value }
+        | OpKind::Unerase { value, .. }
+        | OpKind::InstanceOf { value, .. }
+        | OpKind::ViewOfClass { view: value, .. }
+        | OpKind::SharedFieldGet { value, .. }
+        | OpKind::OpenFieldGet { object: value, .. }
+        | OpKind::OptionalDefined(value)
+        | OpKind::OptionalPayload(value)
+        | OpKind::GlobalSet { value, .. } => Reads::One(*value),
+        // A receiver and a stored value, or a copy's two ends: two operands and
+        // nothing else, whatever the fields are called.
+        OpKind::OpenFieldSet {
+            object: first,
+            value: second,
+            ..
+        }
+        | OpKind::NativeCopy {
+            destination: first,
+            source: second,
+        } => Reads::Two(*first, *second),
+        OpKind::CellReady { cell, .. } => Reads::One(*cell),
         OpKind::Param(_)
         | OpKind::BlockParam(_)
         | OpKind::ConstInt(_)
@@ -2980,7 +2992,7 @@ pub(crate) fn reads(kind: &OpKind) -> Reads<'_> {
         | OpKind::NativeStringView { string: operand }
         | OpKind::FieldView { value: operand, .. } => Reads::One(*operand),
         OpKind::StringFragment { input, .. } => Reads::One(*input),
-        OpKind::Call { args, .. } | OpKind::ConcatParts(args) => Reads::List(args),
+        OpKind::ConcatParts(parts) => Reads::List(parts),
         OpKind::ArrayNew { length, .. } => Reads::One(*length),
         OpKind::Length(array) | OpKind::Retain(array) | OpKind::Release(array) => {
             Reads::One(*array)
