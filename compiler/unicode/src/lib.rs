@@ -26,7 +26,7 @@ pub mod normalization;
 mod properties;
 
 pub use folding::{Canonicalization, canonicalize, case_closure, case_orbit};
-pub use properties::property_escape;
+pub use properties::{property_escape, string_property};
 
 #[cfg(test)]
 mod build_guards;

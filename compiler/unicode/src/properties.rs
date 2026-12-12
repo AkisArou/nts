@@ -28,6 +28,15 @@ pub fn property_escape(name: &str, value: Option<&str>) -> Option<&'static [(u32
     }
 }
 
+/// The set a `v`-mode property of strings names (`\p{RGI_Emoji}` and the
+/// six it unites): its one-code-point members as sorted, merged inclusive
+/// ranges, and its longer members as code-point sequences, sorted. `None`
+/// for any other name; these names are valid only under `v`.
+#[must_use]
+pub fn string_property(name: &str) -> Option<(&'static [(u32, u32)], &'static [&'static [u32]])> {
+    generated::string_property(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{generated, property_escape};
@@ -117,6 +126,20 @@ mod tests {
         assert!(property_escape("sc", Some("Qaai")).is_some());
         assert!(property_escape("Lu", Some("Lu")).is_none());
         assert!(property_escape("gc", Some("Alphabetic")).is_none());
+    }
+
+    #[test]
+    fn properties_of_strings() {
+        let (keycap_points, keycaps) =
+            super::string_property("Emoji_Keycap_Sequence").expect("keycaps");
+        assert!(keycap_points.is_empty());
+        assert!(keycaps.contains(&&[0x23, 0xFE0F, 0x20E3][..]));
+        let (points, strings) = super::string_property("RGI_Emoji").expect("RGI_Emoji");
+        assert!(points.iter().any(|&(lo, hi)| (lo..=hi).contains(&0x231A)));
+        assert!(strings.contains(&&[0x1F1EC, 0x1F1EB][..])); // flag: French Guiana
+        assert!(strings.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(super::string_property("Emoji").is_none());
+        assert!(property_escape("RGI_Emoji", None).is_none());
     }
 
     #[test]

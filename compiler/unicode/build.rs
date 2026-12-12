@@ -1,5 +1,5 @@
 //! Generates the case-mapping, normalization and RegExp tables (property
-//! escapes and case closure) from the vendored UCD.
+//! escapes, properties of strings and case closure) from the vendored UCD.
 //!
 //! The output is plain Rust data in `$OUT_DIR/case_tables.rs`,
 //! `$OUT_DIR/normalization_tables.rs` and `$OUT_DIR/property_tables.rs`,
@@ -20,6 +20,8 @@ mod folding;
 mod normalization;
 #[path = "build/properties.rs"]
 mod properties;
+#[path = "build/strings.rs"]
+mod strings;
 #[path = "build/ucd_text.rs"]
 mod ucd_text;
 
@@ -549,6 +551,11 @@ fn main() {
     let legacy =
         folding::legacy_canonicalization(&upper.single, |cp| upper.exceptions.contains_key(&cp));
     folding::emit(&mut out, "LEGACY", &folding::orbits(&legacy));
+    let strings = strings::build(&[
+        ("emoji-sequences", &read_ucd("emoji-sequences.txt")),
+        ("emoji-zwj-sequences", &read_ucd("emoji-zwj-sequences.txt")),
+    ]);
+    strings::emit(&mut out, &strings);
     let dest = out_dir.join("property_tables.rs");
     std::fs::write(&dest, out).unwrap_or_else(|e| panic!("cannot write {}: {e}", dest.display()));
 }
