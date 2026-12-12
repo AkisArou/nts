@@ -114,6 +114,8 @@ export type Probe = {
   verdict: ProbeVerdict;
   failed: string[];
   run: string;
+  /** Source runs when this verdict was assembled from individual step observations. */
+  stepRuns?: Record<string, string>;
   reason?: string;
   blockedBy?: string;
   /** The step-owned canonical regression detail; absence is unknown. */
@@ -130,6 +132,10 @@ export type Probe = {
    * A narrowed tooling run lists the measured files under their names in the red run. */
   greenCoverage?: { steps: string[]; tooling?: string[] };
 };
+
+export function probeStepRun(probe: Pick<Probe, "run" | "stepRuns">, step: string): string {
+  return probe.stepRuns?.[step] ?? probe.run;
+}
 
 type StepProbeRequest = [base: string, reverts: string[], steps: string[], fresh: boolean];
 type ProbeRequest = [...StepProbeRequest, tooling?: readonly string[], blockers?: readonly string[]];
@@ -190,6 +196,8 @@ export function reachesAny(reach: Reach, steps: readonly string[], toolingFiles?
 }
 type HistoryResult =
   | { kind: "culprit"; commit: string; index: number; failed: string[]; flaky: string[]; probes: Probe[];
+      /** The actual red and parent-green observations that proved this culprit. */
+      proof: { red: Probe; green: Probe };
       /** The proof's red failures, aimed at the search's targets. */
       failures?: Record<string, string[]>;
       /** The culprit, when the owed rules said its change reaches none of the red steps: a selection defect. */
@@ -435,7 +443,7 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
   };
   const probes: Probe[] = [];
   if (!input.candidates.length) return { kind: "held", reason: "no commit since the last green run: the red is not a commit's", probes };
-  const observations = new Map<string, Map<string, { verdict: "red" | "green"; fresh: boolean; failure?: string[]; unmeasured?: string[] }>>();
+  const observations = new Map<string, Map<string, { verdict: "red" | "green"; fresh: boolean; run: string; failure?: string[]; unmeasured?: string[] }>>();
   const observationKey = (base: string, reverts: string[]) => JSON.stringify([base, [...reverts].sort()]);
   const stepKey = (step: string, tooling?: readonly string[]) => step === "tooling" && tooling ? JSON.stringify(tooling) : step;
   const remember = (p: Probe, fresh: boolean, tooling?: readonly string[]) => {
@@ -445,8 +453,9 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
       // A red union may also contain held steps. Only an explicitly failed
       // step, or a wholly green probe, establishes an individual verdict.
       const unmeasured = p.unmeasuredSubjects?.[step];
-      if (p.failed.includes(step)) entries.set(stepKey(step, tooling), { verdict: "red", fresh, failure: p.failures?.[step], unmeasured });
-      else if (p.verdict === "green") entries.set(stepKey(step, tooling), { verdict: "green", fresh, unmeasured });
+      const run = probeStepRun(p, step);
+      if (p.failed.includes(step)) entries.set(stepKey(step, tooling), { verdict: "red", fresh, run, failure: p.failures?.[step], unmeasured });
+      else if (p.verdict === "green") entries.set(stepKey(step, tooling), { verdict: "green", fresh, run, unmeasured });
     }
     observations.set(key, entries);
   };
@@ -456,9 +465,9 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
     const known = steps.map(step => observations.get(observationKey(base, reverts))?.get(stepKey(step, tooling)));
     if (known.every(p => p && (!fresh || p.fresh))) {
       const failed = steps.filter((_, index) => known[index]!.verdict === "red");
-      // The original measured probes below retain all provenance. This is an
-      // in-process decision assembled from them, never a new run receipt.
+      // This is an in-process decision. Each step retains its own source receipt.
       return aimedAt({ base, reverts, steps, verdict: failed.length ? "red" : "green", failed, run: "",
+        stepRuns: Object.fromEntries(steps.map((step, index) => [step, known[index]!.run])),
         failures: Object.fromEntries(steps.flatMap((step, index) => known[index]?.failure ? [[step, known[index]!.failure!]] : [])),
         unmeasuredSubjects: Object.fromEntries(steps.flatMap((step, index) => known[index]?.unmeasured ? [[step, known[index]!.unmeasured!]] : [])),
       }, targets);
@@ -635,6 +644,7 @@ function* searchHistory(input: SearchInput, measure: (...args: [...StepProbeRequ
     const parent = yield* at(index - 1, failed, true, parentTargets);
     if (parent.verdict === "skip") return { kind: "held", result: { kind: "held", reason: `${sha(index - 1).slice(0, 12)}, the parent of ${commit.slice(0, 12)}, could not be measured: ${parent.reason ?? "no verdict"}`, probes } };
     if (parent.verdict === "red") return { kind: "parent-red", failed };
-    return { kind: "proved", result: { kind: "culprit", commit, index, failed, flaky: [], probes, ...(Object.keys(failures).length ? { failures } : {}) } };
+    return { kind: "proved", result: { kind: "culprit", commit, index, failed, flaky: [], probes, proof: { red, green: parent },
+      ...(Object.keys(failures).length ? { failures } : {}) } };
   }
 }

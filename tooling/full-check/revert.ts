@@ -4,14 +4,16 @@
 // no issue, the task line the coordinator makes an issue of. A culprit whose
 // revert does not apply on main is fixed forward instead: the comment says
 // so, once, and the full check awaits that fix on the steps it broke. The revert is
-// `git revert` of the culprit computed in the object store (git.ts), with
+// inverse of the culprit computed in the object store (git.ts), with
 // git's own first line, so the next search and the landing check read it as a
 // revert of that commit.
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { recordPath, RECORDS } from "../differential/oracle-record-paths.ts";
 import { composeReverts, type Git } from "./git.ts";
 import type { Part } from "./state.ts";
-import type { MainProbe } from "./culprit.ts";
+import { probeStepRun, type MainProbe, type Probe } from "./culprit.ts";
 
 export type Finding = {
   part: Part;
@@ -36,7 +38,100 @@ export type Finding = {
   failures?: Record<string, string[]>;
   /** Main moved past the pin: the proof, and why each landing since leaves it standing. */
   moved?: Moved;
+  records?: RecordRevert;
 };
+
+type RecordRevert = { rows: Map<string, string[]> } | { fallback: string };
+type RevertProof = { red: Probe; green: Probe };
+const PROGRAM_STEPS = new Set(["examples", "rc", "llvm", "llvm-rc", "jvm"]);
+const PROGRAM_RECORDS = `${RECORDS}/tests/programs/`;
+const SCOPED_RECORD = "Full-check-record: ";
+
+function programRecord(fixture: unknown): string | undefined {
+  if (typeof fixture !== "string" || !fixture.startsWith("tests/programs/")) return;
+  try { return recordPath(fixture); } catch { return undefined; }
+}
+
+function stepLog(run: string, step: string): string {
+  try { return run ? readFileSync(join(run, `${step}.log`), "utf8") : ""; } catch { return ""; }
+}
+
+/** The examples runner prints a counted, contiguous section of partial fixtures. */
+function partialExamples(text: string): Set<string> | undefined {
+  const headings = [...text.matchAll(/^  (\d+) compared only part of their cases:\n((?:    [^\n]*\n)*)/gm)];
+  if (!headings.length && /^  \^ lower the partial ceiling in tooling\/gate\/all\.sh to 0$/m.test(text)) return new Set();
+  if (headings.length !== 1) return;
+  const [, count, body] = headings[0]!;
+  const rows = body!.trimEnd().split("\n").map(line => /^    (\S(?:.*?\S)?) {2}\S/.exec(line)?.[1]);
+  if (!rows.every(name => name !== undefined) || new Set(rows).size !== Number(count) || rows.length !== Number(count)) return;
+  return new Set(rows);
+}
+
+function stepRecords(step: string, proof: RevertProof, failures: readonly string[] | undefined): string[] | { reason: string } {
+  if (!PROGRAM_STEPS.has(step)) return { reason: "no fixture oracle mapping for this step" };
+  // Named rows were already narrowed by the culprit proof. A ceiling failure
+  // has no frame, so its fixture identities come from the two step logs.
+  if (failures?.length) return failures.map(row => (JSON.parse(row) as string[])[1] ?? "");
+  const red = stepLog(probeStepRun(proof.red, step), step);
+  if (!red) return { reason: "culprit proof log unavailable" };
+  const ceiling = /^  \^ (\d+) example\(s\) compared only part of their cases, ceiling is (\d+)$/m;
+  if (/^  \^ .*example\(s\) compared only part of their cases, ceiling is/m.test(red)) {
+    const green = stepLog(probeStepRun(proof.green, step), step);
+    const excess = ceiling.exec(red), after = partialExamples(red), before = partialExamples(green);
+    if (!excess || !after || after.size !== Number(excess[1]) || after.size <= Number(excess[2]))
+      return { reason: "culprit partial ceiling report unreadable" };
+    if (!before || ceiling.test(green) || before.size > Number(excess[2]))
+      return { reason: "parent partial report unreadable or above the ceiling" };
+    if (/^  \^ (?:fell from|not agreeing, and not allowed by name:|unrecorded unavailable source bindings:)/m.test(red))
+      return { reason: "the partial ceiling is accompanied by another failure" };
+    return [...after].filter(name => !before.has(name)).map(name => `tests/programs/${name}`);
+  }
+  return { reason: "no complete fixture failure report" };
+}
+
+/** Resolve every failed step at the proof pair before using any part of the scope. */
+export function selectRecordRevert(git: Git, finding: Pick<Finding, "part" | "culprit" | "steps" | "failures">,
+  proof: RevertProof): RecordRevert | undefined {
+  const { part, culprit, steps } = finding;
+  if (part !== "core" || !/^Records-measured-at: [0-9a-f]{40,64}$/m.test(git.run(["log", "-1", "--format=%B", culprit]))) return;
+  const rows = new Map<string, string[]>(), unmapped: string[] = [];
+  for (const step of steps) {
+    const fixtures = stepRecords(step, proof, finding.failures?.[step]);
+    if ("reason" in fixtures) {
+      unmapped.push(`${step}: ${fixtures.reason}`);
+      continue;
+    }
+    if (!fixtures.length) unmapped.push(`${step}: no newly failing fixtures`);
+    for (const fixture of new Set(fixtures)) {
+      const path = programRecord(fixture);
+      if (!path) unmapped.push(`${step}: ${fixture || "unnamed fixture"} has no program oracle shard`);
+      else rows.set(path, [...rows.get(path) ?? [], step]);
+    }
+  }
+  if (unmapped.length || !rows.size) return { fallback: unmapped.join("; ") || "no failed fixture rows" };
+  const changed = new Set(git.output(["diff", "--name-only", "--no-renames", "-z", "--diff-filter=AM", `${culprit}^1`, culprit]).split("\0"));
+  const missing = [...rows].filter(([path]) => !changed.has(path)).map(([path, owners]) =>
+    `${owners.join(", ")}: the culprit did not add or modify ${path}`);
+  return missing.length ? { fallback: missing.join("; ") } : { rows };
+}
+
+/** The original scope is also the scope of every retry and clean-line replay. */
+export function scopedRevertPaths(message: string): string[] | undefined {
+  const paths = message.split("\n").filter(line => line.startsWith(SCOPED_RECORD)).map(line => line.slice(SCOPED_RECORD.length));
+  if (paths.length && paths.every(path => path.startsWith(PROGRAM_RECORDS) && path.endsWith(".json") &&
+    programRecord(path.slice(RECORDS.length + 1, -".json".length)) === path)) return [...new Set(paths)].sort();
+  return undefined;
+}
+
+function recordRevertLines(records: RecordRevert | undefined): string[] {
+  if (!records) return [];
+  if ("fallback" in records) return [`Records revert uses the whole inverse because these failures could not be mapped: ${records.fallback}.`];
+  return [
+    "Records revert applies the parent versions of these program oracle shards:",
+    ...[...records.rows.keys()].sort().map(path => `  ${path} (${records.rows.get(path)!.join(", ")})`),
+    "Shards returned to pending can be recorded again until #1480 slice 2 lands.",
+  ];
+}
 
 /** A receipt: the commit measured, and the run that measured it ("" when the search assembled it from earlier runs). */
 type Receipt = { commit: string; run: string };
@@ -92,9 +187,11 @@ export function revertMessage(finding: Finding, base = finding.main.through): st
     ...(finding.checked ? [`The culprit's failures repeated at ${short(finding.checked.commit)} (probe ${finding.checked.run}).`] : []),
     ...(finding.moved ? movedLines(finding.moved, base) : []),
     ...(base !== finding.main.through ? [`Revert composed on main at ${short(base)}.`] : []),
+    ...recordRevertLines(finding.records),
     "",
     `Full-check-step: ${finding.steps.join(" ")}`,
     `Full-check-run: ${finding.run}`,
+    ...(finding.records && "rows" in finding.records ? [...finding.records.rows.keys()].sort().map(path => SCOPED_RECORD + path) : []),
     "",
   ].join("\n");
 }
@@ -175,5 +272,7 @@ export type Reverted = { commit: string } | { conflict: string };
 
 /** The revert of the culprit on top of `main`, or why it cannot be made there. */
 export function makeRevert(git: Git, main: string, finding: Finding): Reverted {
-  return composeReverts(git, main, [finding.culprit], () => revertMessage(finding, main));
+  const records = finding.records;
+  const paths = records && "rows" in records ? [...records.rows.keys()] : undefined;
+  return composeReverts(git, main, [finding.culprit], () => revertMessage(finding, main), () => paths);
 }

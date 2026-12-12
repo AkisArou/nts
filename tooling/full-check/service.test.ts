@@ -43,7 +43,7 @@ import {RECORDS_CHECKPOINT_ENV} from "../records/recorder-command.ts";
 import {createRecorder, RECORDING_SUPERSEDED} from "../records/recorder-core.ts";
 import {RECORD_FAMILIES, recordsCheckpoint} from "../records/record-pending.ts";
 import {refreshLine} from "../records/pending.ts";
-import {reopenIssue, type Gh} from "./revert.ts";
+import {reopenIssue, scopedRevertPaths, type Gh} from "./revert.ts";
 import {emptyState, probeKey, readCount, readState, writeState, newTask, type CountRecord, type Part, type State} from "./state.ts";
 import {BENCH_UNIT, lowPriority, recordsUnitName} from "./unit.ts";
 import {GateResource} from "../gate/gate-resource.ts";
@@ -52,7 +52,7 @@ import {CENSUS_RETIREMENTS_TRAILER} from "../landing/git.ts";
 import {Pool, pruneLines} from "../landing/pool.ts";
 import {assertNoObservedProcessUsers} from "../landing/tree-users.ts";
 import {treeProcessFixture} from "../landing/tree-users-fixture.ts";
-import {Git} from "./git.ts";
+import {composeReverts, Git, revertsIn} from "./git.ts";
 import {ToolingInstrumentError,DiskFullError,publishToolingFailure,readStepInstrument} from '../gate/step-result.ts';
 import {DISK_CAPACITY,DiskCapacity} from '../gate/disk-capacity.ts';
 import {censusFailureIdentity,interopFailureIdentity,measurementResult,newMeasurement,readFailureIdentities,readMeasuredRun,runMeasurementJob,TOOLING_RAW_LOG,verdictOf} from './measure.ts';
@@ -1595,6 +1595,124 @@ test("the core runs on the newest main, and verified moves and is pushed on gree
 /** After a green commit: a -> b (breaks typescript-c) -> c -> d. */
 const redHistoryParent = (repo: Repository, commit: string) => repo.git.run(["rev-parse", `${commit}^`]);
 
+for (const mode of ["partial ceiling", "partial ceiling at tip", "named failures", "aimed named failures",
+  "unreadable parent", "parent over ceiling", "unmapped step"] as const) {
+  test(`a core records culprit uses its proof rows for ${mode}`, async t => {
+    const repo = diskRepository(t);
+    const aimed = mode === "aimed named failures";
+    const named = aimed || mode === "named failures";
+    const branches = aimed ? ["llvm"] : ["llvm", "llvm-rc", "jvm"];
+    const gate = fakeGate(repo, { all: branches, wide: [] });
+    const [canonical, forms, other] = ["normalize-canonical", "normalize-forms", "a-namespace-ambient"].map(
+      name => `results/oracle-counts/tests/programs/${name}.json`) as [string, string, string];
+    const memory = "results/memory-census/array-copying-methods.json";
+    const arrays = "results/oracle-counts/tests/programs/arrays.json";
+    const standingRow = ["disagrees", "tests/programs/arrays", "llvm"] as const;
+    const shown = (commit: string, path: string) => repo.git.try(["show", `${commit}:${path}`]);
+    const run = gate.run.bind(gate);
+    gate.run = (...args) => {
+      const observed = run(...args);
+      assert(observed.verdict !== "interrupted");
+      const [commit, steps] = args;
+      const newlyPartial = [
+        ...(shown(commit, canonical).status === 0 ? ["normalize-canonical"] : []),
+        ...(!aimed && shown(commit, forms).stdout === "updated\n" ? ["normalize-forms"] : []),
+      ];
+      const partial = ["existing-partial", ...newlyPartial];
+      for (const step of steps) {
+        const failures = newlyPartial.map(name => ["disagrees", `tests/programs/${name}`, step] as const);
+        if (aimed && shown(commit, arrays).status === 0) failures.push(standingRow);
+        const red = named ? failures.length > 0 : partial.length > 2;
+        const detail = `  ${partial.length} compared only part of their cases:\n` +
+          partial.map(name => `    ${name}  7 runtime declines, 51 of 58 compared\n`).join("");
+        const log = step === "jvm" && mode === "unmapped step" ? "no fixture evidence\n"
+          : red && named ? failureIdentityFrame(step, failures)
+          : red ? detail + `  ^ ${partial.length} example(s) compared only part of their cases, ceiling is 2\n`
+          : mode === "unreadable parent" ? "  2 compared only part of their cases:\n"
+          : mode === "parent over ceiling" ? "  3 compared only part of their cases:\n    a  partial\n    b  partial\n    c  partial\n"
+          : detail;
+        writeFileSync(join(observed.run, `${step}.log`), log);
+        observed.steps[step] = red ? "FAIL" : "PASS";
+        if (red) observed.reasons[step] = "exit 1";
+      }
+      return { ...observed, verdict: verdictOf(observed.steps), failures: readFailureIdentities(observed.run, steps) };
+    };
+    const { queue, landing, submitted } = culpritQueueFixture(repo, () => new Date("2026-11-06T12:00:00Z"));
+    const controller = () => ({ ...harness(repo, gate), queue: landing });
+    const good = repo.commit({ [forms]: "previous\n", [memory]: "stale\n" }, "green");
+    const fx = controller();
+    assert.equal(await cycle(fx), "core");
+    if (aimed) {
+      const standing = repo.commit({ [arrays]: "standing\n" }, "existing array regression");
+      const state = readState(repo.layout.state);
+      state.culprits.push({ commit: standing, part: "core", steps: ["llvm"], run: "standing red",
+        found_at: fx.now().toISOString(), revert: null, failures: { llvm: [JSON.stringify(standingRow)] } });
+      writeState(repo.layout.state, state);
+    }
+    const culprit = repo.commit({ [canonical]: "added\n", [forms]: "updated\n", [other]: "unrelated\n", [memory]: "current\n" },
+      `records: pending and accepted rows\n\nRecords-measured-at: ${good}`);
+    const tip = aimed || mode === "partial ceiling at tip" ? culprit : repo.commit({ "later.txt": "more main\n" }, "main advances");
+    assert.equal(await cycle(fx), "core");
+    const first = queue.waiting()[0]!;
+    assert.equal(submitted.length, 1, fx.lines.join("\n"));
+    const message = (commit: string) => repo.git.run(["log", "-1", "--format=%B", commit]);
+    const paths = (base: string, commit: string) => repo.git.run(["diff", "--name-only", base, commit]).split("\n");
+    const expected = aimed ? [canonical] : [canonical, forms];
+    const whole = [memory, other, canonical, forms];
+    if (mode === "unreadable parent" || mode === "parent over ceiling" || mode === "unmapped step") {
+      assert.deepEqual(paths(tip, first.sha), whole);
+      const fallback = mode === "unmapped step" ? /jvm: no complete fixture failure report/ : /llvm: parent partial report unreadable or above the ceiling/;
+      assert.match(message(first.sha), fallback);
+      assert.match(fx.lines.join("\n"), fallback);
+      return;
+    }
+
+    const assertScope = (base: string, revert: string) => {
+      assert.deepEqual(paths(base, revert), expected);
+      assert.notEqual(shown(revert, canonical).status, 0, "an added shard returns to pending");
+      assert.equal(shown(revert, forms).stdout, aimed ? "updated\n" : "previous\n");
+      assert.equal(shown(revert, other).stdout, "unrelated\n");
+      assert.equal(shown(revert, memory).stdout, "current\n");
+    };
+    assertScope(tip, first.sha);
+    assert.deepEqual(scopedRevertPaths(message(first.sha)), expected);
+    assert.ok(message(first.sha).includes(`${canonical} (${branches.join(", ")})`));
+    assert.match(message(first.sha), /#1480 slice 2/);
+    if (aimed) {
+      assert.equal(shown(first.sha, arrays).stdout, "standing\n");
+      assert.deepEqual(readState(repo.layout.state).culprits.find(c => c.commit === culprit)?.failures,
+        { llvm: [JSON.stringify(["disagrees", "tests/programs/normalize-canonical", "llvm"])] });
+    }
+    const control = composeReverts(repo.git, tip, [culprit], () => "whole inverse");
+    assert("commit" in control);
+    assert.deepEqual(paths(tip, control.commit), whole);
+    assert.equal(shown(control.commit, memory).stdout, "stale\n");
+
+    if (mode !== "partial ceiling") return;
+    queue.answer(queue.take()!, { state: "held", message: "retry required" });
+    const advanced = repo.commit({ "later.txt": "still more main\n" }, "advance after hold");
+    const restarted = controller();
+    await cycle(restarted);
+    const replacement = queue.waiting()[0]!;
+    assert.notEqual(replacement.sha, first.sha);
+    assertScope(advanced, replacement.sha);
+    assert.deepEqual(scopedRevertPaths(message(replacement.sha)), expected);
+
+    const observed = await probe(restarted, readState(repo.layout.state), "core").measure(tip, [culprit], branches, true);
+    assert.equal(observed.verdict, "green");
+    assertScope(tip, gate.measured.at(-1)!.commit);
+    const landed = revertsIn(repo.git, [culprit, replacement.sha]);
+    const replay = await probe(controller(), emptyState(), "core", false, landed).measure(tip, [culprit], branches, true);
+    assert.equal(replay.verdict, "green");
+    assertScope(tip, gate.measured.at(-1)!.commit);
+
+    const conflict = repo.commit({ [forms]: "newer update\n" }, "main updated a selected shard");
+    const blocked = await probe(controller(), emptyState(), "core", false, landed).measure(conflict, [culprit], branches, true);
+    assert.equal(blocked.verdict, "blocked");
+    assert.equal(blocked.blockedBy, culprit);
+  });
+}
+
 function redHistory(repo: Repository) {
   const a = repo.commit({ "a.txt": "a\n" }, "a: harmless");
   const b = repo.commit({ "RED/typescript-c": "", "b.txt": "b\n" }, "b: breaks typescript-c");
@@ -2198,12 +2316,10 @@ test("a controller interrupted after withdrawing a culprit's revert finishes sta
   assert.equal(final.culpritAction, undefined);
 });
 
-async function culpritLandingFixture(t: TestContext, effects: Partial<Pick<QueueEffects, "remove" | "record">> = {}, stopAfterSubmit?: Error, repo: Repository = repository(t)) {
-  const gate = fakeGate(repo);
-  let now = new Date("2026-11-06T12:00:00Z");
+function culpritQueueFixture(repo: Repository, now: () => Date, effects: Partial<Pick<QueueEffects, "remove" | "record">> = {}) {
   let sequence = 0;
   const queue = new Queue(join(repo.root, "culprit-landings"), {
-    ...liveQueueEffects, ...effects, exists: path => existsSync(path), now: () => now.toISOString(),
+    ...liveQueueEffects, ...effects, exists: path => existsSync(path), now: () => now().toISOString(),
     uuid: () => (++sequence).toString(16).padStart(8, "0"),
   });
   const submitted: string[] = [];
@@ -2217,6 +2333,13 @@ async function culpritLandingFixture(t: TestContext, effects: Partial<Pick<Queue
     withPublicationLock: write => queue.withPublicationLock(write),
     busy: () => queue.waiting().length ? "a fixture landing is queued" : null,
   };
+  return { queue, submitted, landing };
+}
+
+async function culpritLandingFixture(t: TestContext, effects: Partial<Pick<QueueEffects, "remove" | "record">> = {}, stopAfterSubmit?: Error, repo: Repository = repository(t)) {
+  const gate = fakeGate(repo);
+  let now = new Date("2026-11-06T12:00:00Z");
+  const { queue, submitted, landing } = culpritQueueFixture(repo, () => now, effects);
   const good = repo.commit({ "x.txt": "original\n" }, "good");
   const fx = { ...measuredInline(harness(repo, gate), good), queue: landing, now: () => now };
   await cycle(fx);
