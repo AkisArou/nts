@@ -142,6 +142,9 @@ mod refusals;
 #[path = "refused_names.rs"]
 mod refused_names;
 
+#[path = "regexp_storage.rs"]
+mod regexp_storage;
+
 #[path = "runtime_agrees_with_hir.rs"]
 mod runtime_agrees_with_hir;
 

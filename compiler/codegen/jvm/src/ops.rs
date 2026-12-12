@@ -8970,11 +8970,22 @@ impl Emitter<'_> {
     }
 }
 
+/// An operation this backend declines whatever its result would be stored
+/// as. Slot assignment asks first: a `RegExpMatcher`'s result is a native
+/// descriptor pointer, and refusing that as "a value of unrepresentable type"
+/// would hide which operation the JVM lacks.
+pub(crate) fn declined_before_storage(kind: &OpKind) -> Option<String> {
+    matches!(kind, OpKind::RegExpMatcher(_)).then(|| unsupported(kind))
+}
+
 /// What a refusal calls an operation this slice does not implement.
 fn unsupported(kind: &OpKind) -> String {
     match kind {
         OpKind::ConstNull | OpKind::ConstUndefined => "an absent value".to_owned(),
-        OpKind::RegExpMatcher(_) => "a compiled RegExp literal, available on C and LLVM".to_owned(),
+        OpKind::RegExpMatcher(_) => {
+            "a compiled RegExp literal's matcher (`RegExpMatcher`), which only C and LLVM generate"
+                .to_owned()
+        }
         OpKind::ClosureStatic => "a function used as a value".to_owned(),
         OpKind::CellReady { .. } => "a captured binding".to_owned(),
         OpKind::Retain(_) | OpKind::Release(_) => {

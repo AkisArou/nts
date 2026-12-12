@@ -744,6 +744,12 @@ pub const SET: &str = "nts/rt/NtsSet";
 pub const JSON: &str = "nts/rt/NtsJson";
 /// A `Date`: a `double` and an identity, and the two operations that reach it.
 pub const DATE: &str = "nts/rt/NtsDate";
+/// A `RegExp`'s storage. No JVM operation builds or matches one yet: a
+/// compiled literal is C's and LLVM's (`OpKind::RegExpMatcher`), so a body that
+/// makes or tests one declines by name. The class is what lets a field, a
+/// parameter or a return hold one, so the class around it is written and a
+/// declined body's stub has a descriptor to be called through.
+pub const REGEXP: &str = "nts/rt/NtsRegExp";
 /// A symbol: a description and an identity, and five operations.
 pub const SYMBOL: &str = "nts/rt/NtsSymbol";
 
@@ -996,7 +1002,7 @@ pub fn descriptor(shape: Shape<'_>, ty: &HirType) -> Option<String> {
         // different objects and a `Date | null` needs an absence a `double`
         // has no room for.
         HirType::Managed(ManagedType::Date) => nts_jvm_emitter::descriptor::object(DATE),
-        HirType::Managed(ManagedType::RegExp) => return None,
+        HirType::Managed(ManagedType::RegExp) => nts_jvm_emitter::descriptor::object(REGEXP),
         HirType::Managed(ManagedType::Region) => return None, // native counting only
         // A description and an identity. The identity is the whole of it --
         // two symbols with the same description are different values -- so it
@@ -1052,7 +1058,6 @@ pub fn kind(ty: &HirType) -> Option<Kind> {
             };
         }
         HirType::Managed(ManagedType::Region) => return None,
-        HirType::Managed(ManagedType::RegExp) => return None,
         HirType::Erased
         | HirType::BigInt
         | HirType::Managed(
@@ -1062,6 +1067,7 @@ pub fn kind(ty: &HirType) -> Option<Kind> {
             | ManagedType::BoxedBigInt
             | ManagedType::Symbol
             | ManagedType::Date
+            | ManagedType::RegExp
             | ManagedType::Buffer
             | ManagedType::View(_)
             | ManagedType::DataView
@@ -1144,7 +1150,7 @@ pub fn vtype(shape: Shape<'_>, ty: &HirType) -> Option<VType> {
                 VType::Object(object_reference(shape.package, program, *id))
             }
             HirType::Managed(ManagedType::Date) => VType::Object(DATE.to_owned()),
-            HirType::Managed(ManagedType::RegExp) => return None,
+            HirType::Managed(ManagedType::RegExp) => VType::Object(REGEXP.to_owned()),
             HirType::Managed(ManagedType::Symbol) => VType::Object(SYMBOL.to_owned()),
             HirType::Managed(ManagedType::Buffer) => VType::Object(BUFFER.to_owned()),
             HirType::Managed(ManagedType::DataView) => VType::Object(VIEW.to_owned()),
@@ -1314,6 +1320,7 @@ mod tests {
             HirType::Managed(ManagedType::String),
             HirType::Managed(ManagedType::Symbol),
             HirType::Managed(ManagedType::Date),
+            HirType::Managed(ManagedType::RegExp),
             HirType::Managed(ManagedType::Buffer),
             HirType::Managed(ManagedType::DataView),
             HirType::Managed(ManagedType::Map(

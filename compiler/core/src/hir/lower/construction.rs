@@ -1210,6 +1210,14 @@ impl FuncBuilder<'_> {
             let callee = self.invocation(id).map_or(id, |site| site.callee);
             return Err(self.unsupported(callee, super::SHARED_BUFFER_REFUSAL));
         }
+        // Named here, ahead of the general refusal below: a literal pattern
+        // compiles to a generated matcher, and a constructed one is the later
+        // part that reaches the TypeScript interpreter (builtins.md,
+        // decision 5), so "a builtin this compiler does not construct" would
+        // say the wrong thing.
+        if global.name == "RegExp" {
+            return Err(self.unsupported(id, "dynamic `new RegExp` construction"));
+        }
         if global.name == "Array" {
             let ty = self.allocated_array_type(id)?;
             return self.lower_array_construction(id, &ty);

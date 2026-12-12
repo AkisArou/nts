@@ -1,6 +1,7 @@
 import {normalizeGeneratedNumbers, stableRuntimeAbortOutput, stableSourceLocations} from "../conformance/observation-text.ts";
 import {failureIdentityFrame, type FailureRow} from "../gate/failure-identity.ts";
 import type {DecodedCheck} from "./check-report-types.ts";
+import type {AllowedFailure} from "../gate/verdict-policy.ts";
 
 type FailedCheck = {fixture: string; record: DecodedCheck};
 
@@ -51,6 +52,20 @@ export function comparisonFailureRows(backend: string, failed: readonly FailedCh
     rows.push(...findings);
   }
   return rows;
+}
+
+/**
+ * Whether a completed check of a program fixture fails only as a scoped
+ * allowance lists: it has failure identities, and each is one of `failures`
+ * (kind and details, without the fixture and backend every row carries). A
+ * timeout, invalid HIR, a wrong answer or another refusal is outside it. Every
+ * consumer of `PROGRAM_DISAGREEMENTS` asks this, so one allowance means the
+ * same thing in the examples step and in `gate.sh <fixture>`.
+ */
+export function withinScopedFailures(backend: string, name: string, record: DecodedCheck, failures: readonly AllowedFailure[]): boolean {
+  const found = comparisonFailureRows(backend, [{fixture: `tests/programs/${name}`, record}]);
+  const allowed = new Set(failures.map(failure => JSON.stringify(failure)));
+  return !!found?.length && found.every(([kind, , , ...details]) => allowed.has(JSON.stringify([kind, ...details])));
 }
 
 export function comparisonFailureFrame(step: string, backend: string, failed: readonly FailedCheck[]): string | undefined {

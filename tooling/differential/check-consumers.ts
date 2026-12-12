@@ -14,13 +14,13 @@ import {oracleRecipeIdentity} from './oracle-runtime.ts';
 import {withToken} from "../gate/tokens.mjs";
 import {ToolingInstrumentError} from "../gate/step-result.ts";
 import {checkFailurePolicy,reportCheckFailure} from "./check-report.ts";
-import {comparisonFailureFrame, incompleteComparison} from "./comparison-failures.ts";
+import {comparisonFailureFrame, incompleteComparison, withinScopedFailures} from "./comparison-failures.ts";
 import {runConsumer} from "./check-command.ts";
 import type {CheckConsumer, DecodedCheck} from "./check-report-types.ts";
 import {pendingContradiction, recordPath} from "./oracle-records.ts";
 import {pendingLine} from "../records/pending.ts";
 import {readFileSync} from "node:fs";
-import {LAUNCH_DECLINES,programDisagreements} from "../gate/verdict-policy.ts";
+import {LAUNCH_DECLINES,disagreementReason,programDisagreements,type ProgramDisagreement} from "../gate/verdict-policy.ts";
 import {launchMarkerOf} from "../bench/launch-marker.ts";
 import {declineText,launchColumns,launchesAccounted,launchFailure} from "./launch-agree.ts";
 import {parseRunRecord,pendingRuns,runsRecord,type RunBackend} from "../bench/run-outcomes.ts";
@@ -71,12 +71,22 @@ function completedFailure(row: Completed, mode: Mode): boolean {
   return row.disposition === 1 || (mode === "compiled-web" && row.disposition !== 0);
 }
 
-function namedDisagreement(row: Completed, mode: Mode, disagreements: Readonly<Record<string, string>>): string | undefined {
-  return (mode === "programs" || mode === "rc") && row.disposition === 1 && row.record.first === "disagrees" && !row.record.timeout
-    ? disagreements[row.entry.name] : undefined;
+/**
+ * The reason a completed failure is allowed, if its fixture's entry allows it.
+ * A name-only entry allows a completed wrong answer; a scoped one allows only
+ * the failure identities it lists, as the examples step reads it
+ * (`withinScopedFailures`), so its refusals pass and a wrong answer does not.
+ */
+function namedDisagreement(row: Completed, mode: Mode, backend: string, disagreements: Readonly<Record<string, ProgramDisagreement>>): string | undefined {
+  if ((mode !== "programs" && mode !== "rc") || row.disposition !== 1 || !Object.hasOwn(disagreements, row.entry.name)) return undefined;
+  const entry = disagreements[row.entry.name]!;
+  const allowed = typeof entry === "string"
+    ? row.record.first === "disagrees" && !row.record.timeout
+    : withinScopedFailures(backend, row.entry.name, row.record, entry.failures);
+  return allowed ? disagreementReason(entry) : undefined;
 }
 
-function summary(mode: Mode, completed: Completed[], incomplete: Incomplete[], disagreements: Readonly<Record<string, string>>,log:(line:string)=>void): Completed[] {
+function summary(mode: Mode, backend: string, completed: Completed[], incomplete: Incomplete[], disagreements: Readonly<Record<string, ProgramDisagreement>>,log:(line:string)=>void): Completed[] {
   const agreed = completed.filter(row => row.disposition === 0 && row.entry.consumer !== "refusal").length;
   const bare = completed.filter(row => row.disposition === 2).length;
   const declined = completed.filter(row => row.disposition === 3).length;
@@ -89,7 +99,7 @@ function summary(mode: Mode, completed: Completed[], incomplete: Incomplete[], d
     if (mode === "launches") { log(`DIS  ${row.entry.name} [${row.entry.backend}]: ${launchFailure(row)}`); for (const answer of row.record.answers) log(answer); continue; }
     log(`DIS  ${row.entry.name}: ${row.record.first}`);
     for (const answer of row.record.answers) log(answer);
-    const reason = namedDisagreement(row, mode, disagreements);
+    const reason = namedDisagreement(row, mode, backend, disagreements);
     if (reason) log(`  allowed disagreement ${row.entry.name}: ${reason}`);
   }
   for(const row of completed.filter(row=>row.disposition===5))log(`ORACLE BUDGET ${row.entry.name}: ${row.record.first}`);
@@ -107,7 +117,7 @@ function summary(mode: Mode, completed: Completed[], incomplete: Incomplete[], d
   if (bare) log(`  ${bare} compared nothing (no drivable source exports)`);
   for (const row of pending) log(`  ${pendingLine(row.entry.fixture!, recordPath(row.entry.fixture!))}`);
   if (declined) log(`  ${declined} source populations measured, but no compiled bindings were available`);
-  return failed.filter(row => !namedDisagreement(row, mode, disagreements));
+  return failed.filter(row => !namedDisagreement(row, mode, backend, disagreements));
 }
 
 /** bench-agree's record for one backend (tooling/bench/run-outcomes.ts): which benchmarks it holds, and which it has no row for. */
@@ -125,7 +135,8 @@ type BatchOperations={
   read:(path:string)=>string|undefined;
   exists:typeof existsSync;
   width:()=>number;
-  observe:(binary:string,entry:Entry,env:NodeJS.ProcessEnv)=>ReturnType<typeof runConsumer>;
+  /** One fixture's completed check: the batch reads its decoded record and the consumer's exit. */
+  observe:(binary:string,entry:Entry,env:NodeJS.ProcessEnv)=>Promise<{record:DecodedCheck;exitCode:number}>;
   createScratch:()=>string;
   removeScratch:(scratch:string)=>void;
   log:(line:string)=>void;
@@ -173,7 +184,7 @@ async function runPreparedBatch(mode: Mode, only: string | undefined, scratch: s
   if (plan) return {status: await finishBenchmarks(plan, all, completed, incomplete, {binary,parentEnv:io.env,log:io.log,...(io.write?{write:rows=>io.write!(plan,rows)}:{})})};
   const backend = env.NTS_BACKEND ?? "c";
   const disagreements = programDisagreements(backend);
-  const failures = summary(mode, completed, incomplete, disagreements,io.log);
+  const failures = summary(mode, backend, completed, incomplete, disagreements,io.log);
   if (incomplete.length) {
     // Setup/pressure evidence retains its shared hold policy. With only
     // liveness failures, completed definite failures make the batch red.
@@ -187,7 +198,7 @@ async function runPreparedBatch(mode: Mode, only: string | undefined, scratch: s
       : undefined;
     return {status: 1, frame};
   }
-  const compared = completed.filter(row => (row.disposition === 0 && row.entry.consumer !== "refusal") || namedDisagreement(row, mode, disagreements)).length;
+  const compared = completed.filter(row => (row.disposition === 0 && row.entry.consumer !== "refusal") || namedDisagreement(row, mode, backend, disagreements)).length;
   // A launch row with no record yet is compared once the full check records
   // it; a listed one is refused by name. Neither is a run that compared nothing.
   const accounted = mode === "launches" && launchesAccounted(completed);

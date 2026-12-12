@@ -12,15 +12,59 @@ export function acceptsLegacyNativeCountsSkip(step: string, reason: string, env:
   return step === "native-counts" && reason === LEGACY_NATIVE_COUNTS_SKIP && env.NTS_COUNT_PROTOCOL === undefined;
 }
 
+/**
+ * One failure as the gate's failure identity names it
+ * (`tooling/differential/comparison-failures.ts`), less its fixture and
+ * backend: its kind, then its details.
+ */
+export type AllowedFailure = readonly [kind: string, ...details: string[]];
+
+/**
+ * A disagreement allowed only as the failures it was observed with. A row
+ * whose identity holds any other failure (a timeout, invalid HIR, another
+ * refusal) is red; failing in fewer of them is progress and passes.
+ */
+export type ScopedDisagreement = { readonly reason: string; readonly failures: readonly AllowedFailure[] };
+
+/** Allowed by name alone (the older entries), or only as its observed failures. */
+export type ProgramDisagreement = string | ScopedDisagreement;
+
+export function disagreementReason(entry: ProgramDisagreement): string {
+  return typeof entry === "string" ? entry : entry.reason;
+}
+
 /** Exact program disagreements, kept visible until their outcome task is fixed. */
-const PROGRAM_DISAGREEMENTS: Readonly<Record<string, string>> = Object.freeze({
+const PROGRAM_DISAGREEMENTS: Readonly<Record<string, ProgramDisagreement>> = Object.freeze({
   "typed-array-aliasing": "node 26 answers 302 for a resizable ArrayBuffer with maxByteLength 2^31-1 or 2^32-1; nts throws RangeError. The old 2 GiB address-space oracle bound made node fail too",
 });
+
+const backendDeclined = (code: string, message: string): AllowedFailure =>
+  ["backend_declined", JSON.stringify(["backend", code, message])];
+
+/**
+ * The JVM's RegExp declines until #1541: `tested` calls `nts_regexp_test`,
+ * and each of `literals` compiles a literal's matcher.
+ */
+const jvmRegExpDeclines = (tested: string, literals: readonly string[]): AllowedFailure[] => [
+  backendDeclined("NTS4001", `a call to \`nts_regexp_test\`, which this backend has no name for -- the helper may exist in \`runtime/jvm\` already and be missing from the tables \`external\` consults, which is how the coercions were refused and how the networking intrinsics were (in \`${tested}\`)`),
+  ...literals.map(name => backendDeclined("NTS4001",
+    `a compiled RegExp literal's matcher (\`RegExpMatcher\`), which only C and LLVM generate (in \`${name}\`)`)),
+];
 
 const JVM_PROGRAM_DISAGREEMENTS: typeof PROGRAM_DISAGREEMENTS = Object.freeze({
   ...PROGRAM_DISAGREEMENTS,
   "a-quiet-getter-beside-a-raising-one-in-an-access-family-control": "NTS4001: interface field accessor dispatch through getters requires JVM stateful interfaces; owned by #1196",
   "an-async-source-returned-through-an-empty-interface": "NTS4001: the nominal cast into the empty AsyncIterable target would fail JVM verification; owned by #995",
+  "a-regexp-stored-in-erased-storage": Object.freeze({
+    reason: "NTS4001: RegExp operations are declined on the JVM until its generated matchers land (`nts_regexp_test` and each literal's `RegExpMatcher`), owned by #1541; once they run, its template-strings concat fails JVM verification (an NtsTemplate where concat's helper takes Object[]), owned by #1542",
+    failures: jvmRegExpDeclines("tested", ["inAMapOfUnknown", "inARecordOfUnknown", "inAMapOfAUnion",
+      "inASetOfAUnion", "inASetOfAnOptional", "concatenatedToAnOptional", "concatenatedToRegExps"]),
+  }),
+  "regexp-literal-test": Object.freeze({
+    reason: "NTS4001: RegExp operations are declined on the JVM until its generated matchers land (`nts_regexp_test` and each literal's `RegExpMatcher`); owned by #1541",
+    failures: jvmRegExpDeclines("matches", ["subject", "finiteRepeats", "priorityAndProgress", "identity",
+      "utf16", "nestedRepeat", "erasedMatcher"]),
+  }),
 });
 
 export function programDisagreements(backend: string): typeof PROGRAM_DISAGREEMENTS {

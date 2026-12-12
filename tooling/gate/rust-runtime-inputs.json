@@ -4664,6 +4664,13 @@
       }
     },
     {
+      "source": "compiler/codegen/jvm/tests/regexp_storage.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/jvm/tests/runtime_agrees_with_hir.rs",
       "declarations": {
         "imports": [],

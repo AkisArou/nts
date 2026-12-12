@@ -597,6 +597,9 @@ impl<'a> Emitter<'a> {
         }
         for value in wanted {
             let at = value.0 as usize;
+            if let Some(what) = crate::ops::declined_before_storage(&func.values[at].kind) {
+                return Err(refuse(func, &what));
+            }
             if slots.get(at).copied().flatten().is_some() {
                 continue;
             }

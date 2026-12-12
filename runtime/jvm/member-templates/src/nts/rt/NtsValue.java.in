@@ -843,7 +843,8 @@ public final class NtsValue {
     }
 
     public static boolean isRegExp(NtsValue value) {
-        return false; // The JVM backend has no RegExp values.
+        Object ref = value == null ? null : value.ref;
+        return ref instanceof NtsRegExp;
     }
 
     /**

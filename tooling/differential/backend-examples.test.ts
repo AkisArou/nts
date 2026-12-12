@@ -1,0 +1,108 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {backendExamples} from "./backend-examples.ts";
+import {runBatch} from "./check-consumers.ts";
+import {consumerExit, decodeCheck, Outcome} from "./check-report.ts";
+import {COUNT_NAMES, type CheckRefusal, type DecodedCheck} from "./check-report-types.ts";
+import {programDisagreements, type ScopedDisagreement} from "../gate/verdict-policy.ts";
+
+const agrees = decodeCheck("legacy", 0, "checked 29 cases across 1 function(s)\nagreed on every case");
+const run = (rows: [string, DecodedCheck][]) => {
+  const stdout: string[] = [], stderr: string[] = [];
+  const result = backendExamples([["control", agrees], ...rows], {backend: "jvm", floor: 1, ceiling: 0, label: "control"},
+    line => stdout.push(line), line => stderr.push(line));
+  return {...result, stdout: stdout.join("\n"), stderr: stderr.join("\n")};
+};
+
+/** A compile the check stopped at its CPU bound: a recorded `timeout` outcome, which no scoped allowance names. */
+const timedOut: DecodedCheck = {...agrees, outcome: Outcome.TIMEOUT, timeout: {stage: "compile", reason: "compile past its CPU bound"}};
+
+/** A whole program the backend declined, function by function, as `nts check` reports it. */
+const declined = (refusals: CheckRefusal[]): DecodedCheck => ({
+  ...agrees, outcome: Outcome.BACKEND_DECLINED, checked: 0, refusals,
+  report: {version: 4, status: "error", counts: null, oracle: null, refusals, disagreements: [], aborts: [],
+    error: {kind: "backend_declined", source: null, message: `the backend declined ${refusals.length} function(s)`}},
+});
+
+/** The refusals a scoped allowance names, as the check that made them reported them. */
+const observed = (entry: ScopedDisagreement): CheckRefusal[] => entry.failures.map(([, detail]) => {
+  const [stage, code, message] = JSON.parse(detail!) as [CheckRefusal["stage"], string, string];
+  return {stage, code, message};
+});
+
+const scoped = Object.entries(programDisagreements("jvm"))
+  .filter((entry): entry is [string, ScopedDisagreement] => typeof entry[1] !== "string");
+
+test("a scoped JVM allowance accepts exactly its observed failures, and fewer of them", () => {
+  assert.deepEqual(scoped.map(([name]) => name).sort(), ["a-regexp-stored-in-erased-storage", "regexp-literal-test"]);
+  for (const [name, entry] of scoped) {
+    const refusals = observed(entry);
+    const accepted = run([[name, declined(refusals)]]);
+    assert.equal(accepted.status, 0, accepted.stderr);
+    assert.match(accepted.stdout, new RegExp(`allowed not to agree, and named here: ${name}`));
+    const fewer = run([[name, declined(refusals.slice(1))]]);
+    assert.equal(fewer.status, 0, fewer.stderr);
+  }
+});
+
+test("a scoped JVM allowance keeps a timeout, invalid HIR or another refusal red", () => {
+  for (const [name, entry] of scoped) {
+    const refusals = observed(entry);
+    const invalid: DecodedCheck = {...agrees, outcome: Outcome.INVALID_HIR, report: {version: 4, status: "error", counts: null,
+      oracle: null, refusals: [], disagreements: [], aborts: [], error: {kind: "preparation", source: null, message: "invalid HIR"}}};
+    // The literal path's refusal before its matcher was named (#1474's review).
+    const unnamed = declined([...refusals.slice(1),
+      {stage: "backend", code: "NTS4001", message: "a value of unrepresentable type: a native pointer to void (in `subject`)"}]);
+    for (const record of [timedOut, invalid, unnamed]) {
+      const refused = run([[name, record]]);
+      assert.equal(refused.status, 1, `${name} ${record.outcome} passed:\n${refused.stdout}`);
+      assert.match(refused.stderr, new RegExp(`not allowed by name: ${name}`));
+      assert.match(refused.stdout, new RegExp(`${name} fails outside the failures its allowance names`));
+    }
+  }
+});
+
+test("a name-only allowance still accepts any completed failure", () => {
+  const accepted = run([["typed-array-aliasing", timedOut]]);
+  assert.equal(accepted.status, 0, accepted.stderr);
+});
+
+/** A completed wrong answer, decoded from `nts check`'s report: `subject()` as a mislowered matcher would answer it. */
+const wrongAnswer = decodeCheck("json-v1", 1, JSON.stringify({version: 4, status: "disagrees",
+  counts: {...Object.fromEntries(COUNT_NAMES.map(count => [count, 0])), programs: 0, functions: 1, expected: 1, compared: 1, disagreements: 1},
+  oracle: {expected: 1, received: 1, complete: true}, refusals: [],
+  disagreements: [{compiled: "falsefalsefalsefalsefalse", node: "truetruefalsefalsefalse"}], aborts: [], incomplete: [], error: null}));
+
+/** `NTS_BACKEND=jvm gate.sh <fixture>`'s consumer over one fixture's completed check. */
+async function programsBatch(name: string, record: DecodedCheck) {
+  let stdout = "", stderr = "";
+  const status = await runBatch("programs", name, false, {
+    env: {NTS_BACKEND: "jvm", NTS_BIN: "/virtual/nts"},
+    entries: () => [{name, project: `/virtual/${name}/tsconfig.json`, fixture: `tests/programs/${name}`, consumer: "program"}],
+    read: () => undefined, exists: () => false, width: () => 1,
+    observe: async () => ({record, exitCode: consumerExit(record, "program")}),
+    createScratch: () => "/virtual/scratch", removeScratch: () => {},
+    log: line => { stdout += line + "\n"; }, error: line => { stderr += line + "\n"; },
+  });
+  return {status, stdout, stderr};
+}
+
+test("the examples step and gate.sh read a scoped allowance alike: its declines pass, a wrong answer or a timeout fails", async () => {
+  assert.equal(wrongAnswer.outcome, Outcome.DISAGREES);
+  for (const [name, entry] of scoped) {
+    const declines = declined(observed(entry));
+    assert.equal(run([[name, declines]]).status, 0);
+    const accepted = await programsBatch(name, declines);
+    assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+    assert.match(accepted.stdout, new RegExp(`allowed disagreement ${name}: `));
+    for (const record of [wrongAnswer, timedOut]) {
+      assert.equal(run([[name, record]]).status, 1, `${name} ${record.outcome} passed the examples step`);
+      const refused = await programsBatch(name, record);
+      assert.equal(refused.status, 1, `${name} ${record.outcome} passed gate.sh:\n${refused.stdout}`);
+      assert.doesNotMatch(refused.stdout, /allowed disagreement/);
+    }
+  }
+  // A name-only entry keeps gate.sh's reading: a completed wrong answer, and not a timeout.
+  assert.equal((await programsBatch("typed-array-aliasing", wrongAnswer)).status, 0);
+  assert.equal((await programsBatch("typed-array-aliasing", timedOut)).status, 1);
+});

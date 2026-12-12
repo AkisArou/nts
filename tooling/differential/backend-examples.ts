@@ -1,9 +1,9 @@
-import {programDisagreements} from "../gate/verdict-policy.ts";
+import {programDisagreements, type ProgramDisagreement} from "../gate/verdict-policy.ts";
 import {pendingLine} from "../records/pending.ts";
 import {Outcome} from "./check-report.ts";
 import type {DecodedCheck} from "./check-report-types.ts";
 import type {FailureRow} from "../gate/failure-identity.ts";
-import {comparisonFailureRows, incompleteComparison} from "./comparison-failures.ts";
+import {comparisonFailureRows, incompleteComparison, withinScopedFailures} from "./comparison-failures.ts";
 import {recordPath} from "./oracle-records.ts";
 
 // Source plans preserve these deliberate lowering boundaries as measured Node
@@ -66,6 +66,15 @@ export function exampleVerdict(name: string, record: DecodedCheck): ExampleVerdi
 
 const passes = (kind: ExampleVerdict["kind"]) => kind === "ok" || kind === "partial";
 
+/**
+ * Whether a failing row fails only as its allowance says. A name-only entry
+ * allows any completed failure; a scoped one allows only the failure
+ * identities it lists, so a timeout or another refusal stays red.
+ */
+export function withinAllowance(backend: string, name: string, record: DecodedCheck, entry: ProgramDisagreement): boolean {
+  return typeof entry === "string" || withinScopedFailures(backend, name, record, entry.failures);
+}
+
 export function backendExamples(
   examples: readonly (readonly [string, DecodedCheck])[],
   policy: {backend: string; floor: number; ceiling: number; label: string},
@@ -92,7 +101,9 @@ export function backendExamples(
   // floor of 327 hid a hypot sabotage on 2026-09-27. Exact agreement permits
   // only named allowances, and clearing one is progress.
   const allowed = programDisagreements(policy.backend);
-  const unexpected = behind.filter(row => !Object.hasOwn(allowed, row.name));
+  const named = (row: typeof rows[number]) => Object.hasOwn(allowed, row.name);
+  const outside = behind.filter(row => named(row) && !withinAllowance(policy.backend, row.name, row.record, allowed[row.name]!));
+  const unexpected = behind.filter(row => !named(row) || outside.includes(row));
   const exposed = unavailable.filter(row => !UNAVAILABLE_ALLOWED.has(row.name));
   const failed = [...unexpected, ...exposed];
   const completedFailures = failed.length;
@@ -107,9 +118,10 @@ export function backendExamples(
   if (behind.length) log(`  not agreeing: ${names(behind)}`);
   const belowFloor = passed < policy.floor, aboveCeiling = partial.length > policy.ceiling;
   if (belowFloor) error(`  ^ fell from ${policy.floor} to ${passed}`);
-  const behindNames = new Set(behind.map(row => row.name));
+  const behindNames = new Set(behind.map(row => row.name)), outsideNames = new Set(outside.map(row => row.name));
   for (const name of Object.keys(allowed))
-    log(behindNames.has(name) ? `  allowed not to agree, and named here: ${name}`
+    log(outsideNames.has(name) ? `  ^ ${name} fails outside the failures its allowance names in tooling/gate/verdict-policy.ts`
+      : behindNames.has(name) ? `  allowed not to agree, and named here: ${name}`
       : `  ^ ${name} agrees now (or is gone): remove its allowance in tooling/gate/verdict-policy.ts`);
   if (unexpected.length) {
     error(`  ^ not agreeing, and not allowed by name: ${names(unexpected)} --`);
