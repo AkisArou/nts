@@ -15,6 +15,12 @@ carry it as a notice.
 | `DerivedCoreProperties.txt` | `Cased` and `Case_Ignorable` (the `Final_Sigma` context) |
 | `UnicodeData.txt`, again | canonical combining classes and decomposition mappings (fields 3 and 5) |
 | `CompositionExclusions.txt` | the composites NFC must not recompose (with the singletons and non-starter decompositions it derives) |
+| `UnicodeData.txt`, again | General_Category (field 2) and Bidi_Mirrored (field 9), for RegExp property escapes |
+| `PropertyAliases.txt`, `PropertyValueAliases.txt` | the names a property escape may spell: binary property aliases, and General_Category and Script value aliases |
+| `PropList.txt`, `DerivedCoreProperties.txt`, again | the binary properties ECMA-262 lists that these files define |
+| `DerivedNormalizationProps.txt` | `Changes_When_NFKC_Casefolded` |
+| `emoji-data.txt` (the UCD's `emoji/emoji-data.txt`) | the emoji binary properties |
+| `Scripts.txt`, `ScriptExtensions.txt` | Script and Script_Extensions |
 
 `NormalizationTest.txt` is read by no generator: the crate's tests run the
 normalization reference over every line of it, and the C runtime's probe
@@ -29,13 +35,14 @@ compiled program's answers stop matching that node, and
 
 ## Updating, in the same landing as the node pin
 
-1. Download the five files for the new release from
+1. Download the files above for the new release from
    `https://www.unicode.org/Public/<version>/ucd/` into a new directory
-   `ucd-<version>/`.
+   `ucd-<version>/` (`emoji-data.txt` from that directory's `emoji/`).
 2. Refresh `../LICENSE` from unicode.org's `license.txt`, then
    `sha256sum *.txt ../LICENSE > SHA256SUMS` inside the new directory, and
    check the sums against a second download (or the release's published
-   hashes) before trusting them. Update the input's name in
+   hashes) before trusting them. `build.rs` checks every file the sums
+   list, and refuses to read a file they do not list. Update the input's name in
    `tooling/licenses/licenses.ts` and re-run it with `--update`.
 3. Update `UCD_DIR` and `UNICODE_VERSION` in the crate
    ([../build.rs](../build.rs), [../src/lib.rs](../src/lib.rs)).

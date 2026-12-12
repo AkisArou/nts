@@ -1,13 +1,14 @@
-//! Generates the case-mapping and normalization tables from the vendored
-//! UCD.
+//! Generates the case-mapping, normalization and RegExp property tables
+//! from the vendored UCD.
 //!
-//! The output is plain Rust data in `$OUT_DIR/case_tables.rs` and
-//! `$OUT_DIR/normalization_tables.rs`, included by `src/lib.rs`. Everything an emitter prints (C arrays now, JVM constant
-//! arrays next) derives from this one model, so there is exactly one Unicode
-//! version in the compiler.
+//! The output is plain Rust data in `$OUT_DIR/case_tables.rs`,
+//! `$OUT_DIR/normalization_tables.rs` and `$OUT_DIR/property_tables.rs`,
+//! included by `src/lib.rs`. Everything an emitter prints derives from this
+//! one model, so there is exactly one Unicode version in the compiler.
 //!
-//! A parse failure or a broken invariant is a build failure, never a
-//! silently smaller table: the data is the specification.
+//! Every vendored file is checked against `SHA256SUMS` first. A checksum
+//! mismatch, a parse failure or a broken invariant is a build failure, never
+//! a silently different table: the data is the specification.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -15,6 +16,8 @@ use std::path::PathBuf;
 
 #[path = "build/normalization.rs"]
 mod normalization;
+#[path = "build/properties.rs"]
+mod properties;
 #[path = "build/ucd_text.rs"]
 mod ucd_text;
 
@@ -28,7 +31,52 @@ const UNICODE_VERSION: (u32, u32, u32) = (17, 0, 0);
 const SURROGATE_LO: u32 = 0xD800;
 const SURROGATE_HI: u32 = 0xDFFF;
 
-fn read_ucd(root: &std::path::Path, name: &str) -> String {
+/// `SHA256SUMS` in the release directory: each vendored file's expected
+/// digest, by its name relative to that directory.
+fn checksums(root: &std::path::Path) -> BTreeMap<String, String> {
+    let path = root.join(UCD_DIR).join("SHA256SUMS");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    text.lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let (digest, name) = line
+                .split_once("  ")
+                .unwrap_or_else(|| panic!("SHA256SUMS: malformed line {line:?}"));
+            (name.to_owned(), digest.to_owned())
+        })
+        .collect()
+}
+
+fn hex(digest: &[u8]) -> String {
+    digest.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
+}
+
+/// Every file `SHA256SUMS` lists must exist and match, read by a generator
+/// or not: a vendored file that changed or went missing fails the build.
+fn verify_checksums(root: &std::path::Path, sums: &BTreeMap<String, String>) {
+    for (name, expected) in sums {
+        let path = root.join(UCD_DIR).join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes =
+            std::fs::read(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        let actual = hex(&hmac_sha256::Hash::hash(&bytes));
+        assert_eq!(
+            &actual, expected,
+            "{name} does not match its SHA256SUMS digest: the vendored UCD changed"
+        );
+    }
+}
+
+fn read_ucd(root: &std::path::Path, sums: &BTreeMap<String, String>, name: &str) -> String {
+    assert!(
+        sums.contains_key(name),
+        "{name} is read by the generator but SHA256SUMS does not list it"
+    );
     let path = root.join(UCD_DIR).join(name);
     println!("cargo:rerun-if-changed={}", path.display());
     let text = std::fs::read_to_string(&path)
@@ -48,6 +96,24 @@ fn assert_version(text: &str, name: &str) {
         return;
     }
     let stem = name.strip_suffix(".txt").expect("UCD file name");
+    if first.strip_prefix('#').map(str::trim) == Some(name) {
+        // The emoji files name their release on a `# Version: 17.0` line.
+        let version = text
+            .lines()
+            .take_while(|line| line.starts_with('#'))
+            .find_map(|line| line.strip_prefix("# Version:"))
+            .unwrap_or_else(|| panic!("{name}: no `# Version:` line"))
+            .trim();
+        let (major, minor) = version
+            .split_once('.')
+            .unwrap_or_else(|| panic!("{name}: version {version:?} is not major.minor"));
+        assert_eq!(
+            (parse_u32(major, 10, name), parse_u32(minor, 10, name), 0),
+            UNICODE_VERSION,
+            "{name} is Unicode {version} but the compiler is pinned to {UNICODE_VERSION:?} (D2)"
+        );
+        return;
+    }
     let tail = first
         .strip_prefix('#')
         .and_then(|s| s.trim().strip_prefix(stem))
@@ -425,16 +491,15 @@ fn emit_ranges(out: &mut String, name: &str, ranges: &[(u32, u32)]) {
 
 fn main() {
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("crate root"));
+    let sums = checksums(&root);
+    verify_checksums(&root, &sums);
+    let read_ucd = |name: &str| read_ucd(&root, &sums, name);
     let mut upper = DirectionModel::default();
     let mut lower = DirectionModel::default();
-    let unicode_data = read_ucd(&root, "UnicodeData.txt");
+    let unicode_data = read_ucd("UnicodeData.txt");
     parse_unicode_data(&unicode_data, &mut upper, &mut lower);
-    parse_special_casing(
-        &read_ucd(&root, "SpecialCasing.txt"),
-        &mut upper,
-        &mut lower,
-    );
-    let derived = read_ucd(&root, "DerivedCoreProperties.txt");
+    parse_special_casing(&read_ucd("SpecialCasing.txt"), &mut upper, &mut lower);
+    let derived = read_ucd("DerivedCoreProperties.txt");
     let cased = parse_property_ranges(&derived, "Cased");
     let ignorable = parse_property_ranges(&derived, "Case_Ignorable");
     assert_invariants(&lower, &upper);
@@ -455,11 +520,28 @@ fn main() {
     std::fs::write(&dest, out).unwrap_or_else(|e| panic!("cannot write {}: {e}", dest.display()));
 
     let ucd = normalization::Ucd::parse(&unicode_data);
-    let exclusions = normalization::parse_exclusions(&read_ucd(&root, "CompositionExclusions.txt"));
+    let exclusions = normalization::parse_exclusions(&read_ucd("CompositionExclusions.txt"));
     let shaped = normalization::build(&ucd, &exclusions);
     let mut out = String::new();
     let _ = writeln!(out, "// Generated by build.rs from {UCD_DIR}; do not edit.");
     normalization::emit(&mut out, &shaped);
     let dest = out_dir.join("normalization_tables.rs");
+    std::fs::write(&dest, out).unwrap_or_else(|e| panic!("cannot write {}: {e}", dest.display()));
+
+    let model = properties::build(&properties::Files {
+        unicode_data: &unicode_data,
+        prop_list: &read_ucd("PropList.txt"),
+        derived_core: &derived,
+        derived_normalization: &read_ucd("DerivedNormalizationProps.txt"),
+        emoji_data: &read_ucd("emoji-data.txt"),
+        scripts: &read_ucd("Scripts.txt"),
+        script_extensions: &read_ucd("ScriptExtensions.txt"),
+        property_aliases: &read_ucd("PropertyAliases.txt"),
+        property_value_aliases: &read_ucd("PropertyValueAliases.txt"),
+    });
+    let mut out = String::new();
+    let _ = writeln!(out, "// Generated by build.rs from {UCD_DIR}; do not edit.");
+    properties::emit(&mut out, &model);
+    let dest = out_dir.join("property_tables.rs");
     std::fs::write(&dest, out).unwrap_or_else(|e| panic!("cannot write {}: {e}", dest.display()));
 }

@@ -12,11 +12,18 @@
 //! whole-string conversion over UTF-16 units ([`convert_case`]) that the
 //! run-time algorithms mirror.
 //!
+//! Stage 2 adds the RegExp property escapes ([`property_escape`]):
+//! General_Category, Script, Script_Extensions and ECMA-262's binary
+//! properties, under exactly the names ECMA-262 accepts.
+//!
 //! Stage 3 adds normalization ([`normalization`]): the canonical and
 //! compatibility tries, their pools, and a reference `normalize` over the
 //! same tables that the run-time algorithm mirrors.
 
 pub mod normalization;
+mod properties;
+
+pub use properties::property_escape;
 
 #[cfg(test)]
 mod build_guards;

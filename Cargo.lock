@@ -685,6 +685,9 @@ dependencies = [
 [[package]]
 name = "nts-unicode"
 version = "0.0.0"
+dependencies = [
+ "hmac-sha256",
+]
 
 [[package]]
 name = "num-bigint"

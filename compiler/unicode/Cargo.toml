@@ -7,5 +7,9 @@ license.workspace = true
 publish.workspace = true
 description = "The compiler's Unicode model: case mappings and properties parsed from the vendored UCD, one version, read by every emitter."
 
+[build-dependencies]
+# Checks the vendored UCD against its SHA256SUMS before generating from it.
+hmac-sha256.workspace = true
+
 [lints]
 workspace = true
