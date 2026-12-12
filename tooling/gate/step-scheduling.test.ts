@@ -7,6 +7,7 @@ import {copyModuleClosure} from "./module-closure-fixture.ts";
 import {oracleWorkspaceFixture} from "../differential/oracle-workspace-fixture.ts";
 import {mock, test} from "node:test";
 import fs from "node:fs";
+import childProcess from "node:child_process";
 import {syncBuiltinESMExports} from "node:module";
 import {fileLockDeadline, lockFileSync} from "../differential/file-lock.ts";
 import {existsSync,mkdirSync,readdirSync,readFileSync,statSync,symlinkSync,writeFileSync,rmSync} from "node:fs";
@@ -793,13 +794,14 @@ for (const line of lines) { const warning = shareHistory(line, file); if (warnin
   }
 });
 
-/** Runs `body` with `name` of node:fs replaced by `replacement` for this module's imports too, restored after. */
-function withFs<K extends "existsSync" | "readFileSync" | "openSync">(name: K, replacement: (original: typeof fs[K]) => typeof fs[K], body: () => void | Promise<void>): Promise<void> {
-  const original = fs[name];
-  const replaced = mock.method(fs, name, replacement(original) as never);
+/** Runs `body` with `name` of a builtin module (`target`) replaced by `replacement` for every module's imports too, restored after. */
+function withBuiltin<T extends object, K extends keyof T & string>(target: T, name: K, replacement: (original: T[K]) => T[K], body: () => void | Promise<void>): Promise<void> {
+  const replaced = mock.method(target, name, replacement(target[name]) as never);
   syncBuiltinESMExports();
   return Promise.resolve().then(body).finally(() => { replaced.mock.restore(); syncBuiltinESMExports(); });
 }
+const withFs = <K extends "existsSync" | "readFileSync" | "openSync">(name: K, replacement: (original: typeof fs[K]) => typeof fs[K], body: () => void | Promise<void>) =>
+  withBuiltin(fs, name, replacement, body);
 
 test("a job started inside another reads no history: nothing waits, nothing is forecast", async t => {
   const root = testScratch(t, "nested-admission-reads");
@@ -864,13 +866,17 @@ test("only a written history is named, and removal tries its own line's lock onc
   await withFs("openSync", original => ((path: fs.PathLike, ...rest: unknown[]) => {
     if (typeof path === "string" && path.endsWith(".lock")) locks.push(path);
     return (original as (...args: unknown[]) => number)(path, ...rest);
-  }) as typeof fs.openSync, () => {
+  }) as typeof fs.openSync, async () => {
     const held = lockFileSync(registerLock(line), "the test's hold", fileLockDeadline(), false);
     assert.ok(held, "the test holds line A's register lock");
     try {
-      const started = performance.now();
-      assert.deepEqual(sharedHistories(line), []);
-      assert.ok(performance.now() - started < 5_000, "a reader never waits for the lock");
+      const tries: string[][] = [];
+      await withBuiltin(childProcess, "spawnSync", original => ((command: string, args: readonly string[], ...rest: unknown[]) => {
+        tries.push([...args]);
+        return (original as (...values: unknown[]) => unknown)(command, args, ...rest);
+      }) as typeof childProcess.spawnSync, () => { assert.deepEqual(sharedHistories(line), []); });
+      assert.equal(tries.length, 1, "the reader tries the lock once");
+      assert.ok(tries[0]!.includes("-n") && !tries[0]!.includes("-w"), `and never waits for it: ${tries[0]!.join(" ")}`);
       assert.equal(readdirSync(join(line, HISTORIES_DIR)).length, 1, "lock held elsewhere: the entry is kept for a later reader");
       assert.deepEqual(sharedHistories(other), []);
       assert.deepEqual(readdirSync(join(other, HISTORIES_DIR)), [], "another line's lock is its own: its removed tree's entry went");
