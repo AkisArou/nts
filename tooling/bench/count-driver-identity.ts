@@ -10,10 +10,12 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { snapshotOf } from "../full-check/counts.ts";
+import { layout } from "../full-check/layout.ts";
 import { acceptedRevision, acceptedRevisionData, type AcceptedRevision } from "../gate/accepted-revision-data.ts";
 import { gitArguments } from "../gate/git-arguments/main.ts";
 import { dataDirectory, fileInput } from "../gate/reader-inputs/main.ts";
-import { readCountAcceptances, staleDriverAcceptances, staleDriverProblem, strandedDriverNote, type CountAcceptance, type VerifiedDriver } from "../records/native-counts.ts";
+import { readCountAcceptances, readSnapshots, staleDriverAcceptances, staleDriverProblem, strandedDriverNote, type CountAcceptance, type VerifiedDriver } from "../records/native-counts.ts";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const path = (url: URL) => relative(ROOT, fileURLToPath(url)).replace(/\/$/, "");
@@ -133,30 +135,43 @@ export interface CountAcceptanceDriverCheck { problems: string[]; stranded: stri
  * away from accepted main's while an acceptance still names main's? Both
  * identities use this host's tools, so only a committed driver change can
  * fail it; equal listings decide without running a tool. What a row left
- * behind owes depends on verified's driver (`verified`, its listing), under
- * the same tools. A verified full-check culprit revert cannot change what it
+ * behind owes depends on the driver recorded in verified's base rows. A
+ * verified full-check culprit revert cannot change what it
  * strands, so it passes and names each such row and its remedy instead.
  */
 export function countAcceptanceDriverProblems({ candidate, accepted, verified, acceptances, tools, revert }: {
-  candidate: string; accepted: string; verified: string | { error: string }; acceptances: readonly CountAcceptance[]; tools: () => HostTools; revert?: CulpritRevert;
+  candidate: string; accepted: string; verified: (host: HostTools) => VerifiedDriver;
+  acceptances: readonly CountAcceptance[]; tools: () => HostTools; revert?: CulpritRevert;
 }): CountAcceptanceDriverCheck {
   if (compatibleCountDriverTree(candidate) === compatibleCountDriverTree(accepted)) return { problems: [], stranded: [] };
   const host = tools(), before = driverIdentityOf(accepted, host), after = driverIdentityOf(candidate, host);
   const stale = staleDriverAcceptances(acceptances, before, after);
   if (!stale.length) return { problems: [], stranded: [] };
-  const base: VerifiedDriver = typeof verified === "string" ? driverIdentityOf(verified, host) : verified;
+  const base = verified(host);
   return revert
     ? { problems: [], stranded: stale.map(entry => strandedDriverNote(entry, before, after, revert.culprit, base)) }
     : { problems: stale.map(entry => staleDriverProblem(entry, before, after, base)), stranded: [] };
 }
 
-/**
- * The verified revision's driver listing: the full check accepts native count
- * snapshots only at verified commits, so this is the base it compares with.
- */
-export function verifiedCountDriverListing(root: string): string | { error: string } {
-  try { return countDriverListing(root, git(root, ["rev-parse", "--verify", "refs/heads/verified^{commit}"]).trim()); }
-  catch (error) { return { error: `refs/heads/verified cannot be listed: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}` }; }
+/** The driver of the accepted base rows the full check compares with. */
+function verifiedCountDriver(root: string, host: HostTools): VerifiedDriver {
+  let revision: string | undefined;
+  try {
+    revision = git(root, ["rev-parse", "--verify", "refs/heads/verified^{commit}"]).trim();
+    const { snapshots } = readSnapshots(snapshotOf(layout(), revision));
+    const drivers = new Set<string>();
+    for (const snapshot of snapshots.values()) {
+      for (const row of snapshot.rows) drivers.add(row.value.driver);
+    }
+    if (drivers.size > 1) return { error: `verified ${revision}'s snapshot rows record multiple drivers: ${[...drivers].sort().join(", ")}` };
+    const [driver] = drivers;
+    return driver === undefined
+      ? { revision, driver: countDriverIdentity(root, revision, host), fallback: true }
+      : { revision, driver };
+  } catch (error) {
+    const what = revision === undefined ? "refs/heads/verified" : `verified ${revision}'s count base`;
+    return { error: `${what} cannot be read: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}` };
+  }
 }
 
 /** The candidate checkout at `root` against accepted main. */
@@ -170,7 +185,7 @@ export function checkCountAcceptanceDrivers(root: string, env: NodeJS.ProcessEnv
   const tools = () => hostTools(env), acceptances = readCountAcceptances();
   if (compatibleCountDriverTree(candidate) === compatibleCountDriverTree(accepted)) return { problems: [], stranded: [] };
   const claim = fullCheckCulpritRevert(root, head, main.revision);
-  const result = countAcceptanceDriverProblems({ candidate, accepted, verified: verifiedCountDriverListing(root), acceptances, tools,
+  const result = countAcceptanceDriverProblems({ candidate, accepted, verified: host => verifiedCountDriver(root, host), acceptances, tools,
     revert: claim && "revert" in claim ? claim.revert : undefined });
   if (claim && "refused" in claim && result.problems.length) result.problems.unshift(`count acceptances: ${claim.refused}; it is judged as an ordinary change`);
   return result;

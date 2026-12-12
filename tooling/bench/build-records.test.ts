@@ -561,11 +561,50 @@ test("identity-only CLI holds compile rows without compiler work and leaves new 
   const revert=(tree:string,...paragraphs:string[])=>git('commit-tree',tree,'-p','main',...paragraphs.flatMap(text=>['-m',text]));
   const subject='Revert "change the count driver"',reverts=`This reverts commit ${culprit}.`,trailers='Full-check-step: tooling\nFull-check-run: /runs/core-fixture';
   const owned=revert(reversed,subject,reverts,trailers);
-  // Verified never passed the culprit: its snapshot is at the restored driver.
   git('branch','verified',`${culprit}^1`);
   git('checkout','--quiet','--detach',owned);
-  const stranded=check();assert.equal(stranded.status,0,stranded.stdout+stranded.stderr);
-  assert.match(stranded.stdout,new RegExp(`count acceptance benchmarks/cases/control \\(c\\), approval #1 \\(fixture decision\\).* stays at the count driver ${candidateDriver.slice(0,12)} this full-check revert of ${culprit.slice(0,12)} replaces with ${mainDriver.slice(0,12)}; native counts stay red on it until ${culprit.slice(0,12)}'s reopened task does what it owes: re-base it to ${mainDriver} with a fresh count at that driver`));
+  const verified=git('rev-parse','verified');
+  const {layout}=await import('../full-check/layout.ts');
+  const {COUNT_BACKENDS,compareCounts,writeSnapshots}=await import('../records/native-counts.ts');
+  const {counts}=layout(join(hostEnv.HOME!,'.cache'));
+  const seed=(drivers:readonly string[])=>{
+    const path='benchmarks/cases/control';
+    const comparisons=COUNT_BACKENDS.map((backend,index)=>{
+      const driver=drivers[index];
+      return compareCounts({backend,base:null,revision:verified,band:1,
+        identities:new Map(driver === undefined ? [] : [[path,{source:'a'.repeat(64),driver}]]),
+        observations:new Map([[path,{kind:'counted',instructions:1000,reps:10}]])});
+    });
+    return writeSnapshots(counts,comparisons.map(one=>one.snapshot),{version:1,revision:verified,base:null,verdict:'pass',
+      backends:comparisons.map(({snapshot,...comparison})=>comparison),walls:{}});
+  };
+  const stranded=()=>{
+    const result=check();assert.equal(result.status,0,result.stdout+result.stderr);
+    assert.match(result.stdout,new RegExp(`count acceptance benchmarks/cases/control \\(c\\), approval #1 \\(fixture decision\\).* stays at the count driver ${candidateDriver.slice(0,12)} this full-check revert of ${culprit.slice(0,12)} replaces with ${mainDriver.slice(0,12)}; native counts stay red on it until ${culprit.slice(0,12)}'s reopened task does what it owes: `));
+    return result.stdout;
+  };
+  // The same listing and revert have different remedies depending on the recorded tools.
+  const olderDriver=countDriverIdentity(root,verified,{...tools,clang:'clang version older fixture'});
+  seed([mainDriver,mainDriver]);
+  assert.match(stranded(),new RegExp(`re-base it to ${mainDriver} with a fresh count at that driver`));
+  seed([olderDriver,olderDriver]);
+  assert.match(stranded(),new RegExp(`retire it: verified ${verified}'s snapshot records driver ${olderDriver.slice(0,12)}, so every row is recorded fresh`));
+  const mixed=seed([mainDriver,olderDriver]);
+  const conditional=`re-base it to ${mainDriver} with a fresh count at that driver if verified's snapshot is at it, and retire it otherwise`;
+  const reportsMixed=stranded();
+  assert.ok(reportsMixed.includes(conditional));
+  assert.ok(reportsMixed.includes(`verified ${verified}'s snapshot rows record multiple drivers: ${[mainDriver,olderDriver].sort().join(', ')}`));
+  const malformed=join(mixed,'c.tsv');
+  writeFileSync(malformed,readFileSync(malformed,'utf8').replace(`"driver":"${mainDriver}",`,''));
+  const reportsMalformed=stranded();
+  assert.ok(reportsMalformed.includes(conditional));
+  assert.ok(reportsMalformed.includes(`verified ${verified}'s count base cannot be read: native counts: benchmarks/cases/control has fields`));
+  const empty=seed([]);
+  assert.ok(stranded().includes(`re-base it to ${mainDriver} with a fresh count at that driver (listing fallback: verified ${verified} has no snapshot rows`));
+  rmSync(join(empty,'c.tsv'));
+  const reportsMissing=stranded();
+  assert.ok(reportsMissing.includes(conditional));
+  assert.ok(reportsMissing.includes(`verified ${verified}'s count base cannot be read:`));
   git('checkout','--quiet','--detach',revert(reversed,subject,reverts));
   const untrailed=check();assert.equal(untrailed.status,1,untrailed.stdout+untrailed.stderr);
   assert.match(untrailed.stderr,new RegExp(`count acceptance benchmarks/cases/control \\(c\\).* names the count driver ${candidateDriver.slice(0,12)} this change replaces`));

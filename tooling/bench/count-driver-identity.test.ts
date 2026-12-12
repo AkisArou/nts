@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { COUNT_DRIVER_ENTRY as PROBE_DRIVER_ENTRY } from "./count-probe-launcher.ts";
 import { COUNT_DRIVER_ENTRY, COUNT_DRIVER_PATHS, countAcceptanceDriverProblems, countDriverIdentity, countDriverListing, driverIdentityOf } from "./count-driver-identity.ts";
-import { compareCounts, verdictOf, type CountAcceptance } from "../records/native-counts.ts";
+import { compareCounts, verdictOf, type CountAcceptance, type VerifiedDriver } from "../records/native-counts.ts";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 // The host tools under which the full check measured these identities.
@@ -28,6 +28,7 @@ const acceptance = (driver: string, path = "benchmarks/cases/fib"): CountAccepta
   path, backend: "c", perOp: 100, source: "a".repeat(64), driver, commit: "b".repeat(40),
   evidence: "~/.cache/nts-scratch/1/count.log", sha256: "c".repeat(64), decision: "a decision", issue: 1,
 });
+const revision = "d".repeat(40);
 
 test("a driver change fails each acceptance left at accepted main's identity, and passes once it does what verified's driver asks", () => {
   const blob = (digit: string) => digit.repeat(40);
@@ -36,39 +37,41 @@ test("a driver change fails each acceptance left at accepted main's identity, an
   const tools = { clang: "clang fixture", perf: "perf fixture" };
   const before = driverIdentityOf(main, tools), after = driverIdentityOf(changed, tools), older = "e".repeat(64);
   assert.notEqual(before, after);
-  let ran = 0;
+  let ran = 0, read = 0;
   const host = () => { ran++; return tools; };
   const problems = (acceptances: CountAcceptance[], candidate = changed) => {
-    const result = countAcceptanceDriverProblems({ candidate, accepted: main, verified: main, acceptances, tools: host });
+    const result = countAcceptanceDriverProblems({ candidate, accepted: main, verified: () => { read++; return { revision, driver: before }; }, acceptances, tools: host });
     assert.deepEqual(result.stranded, [], "an ordinary change strands nothing");
     return result.problems;
   };
 
   const stale = problems([acceptance(before), acceptance(older, "benchmarks/cases/absorbed")]);
   assert.equal(stale.length, 1);
-  assert.match(stale[0]!, /count acceptance benchmarks\/cases\/fib \(c\), approval #1 \(a decision\).* names the count driver [0-9a-f]{12} this change replaces with [0-9a-f]{12}; in this change, retire it: verified's snapshot is at [0-9a-f]{12}, so every row is recorded fresh/);
+  assert.match(stale[0]!, /count acceptance benchmarks\/cases\/fib \(c\), approval #1 \(a decision\).* names the count driver [0-9a-f]{12} this change replaces with [0-9a-f]{12}; in this change, retire it: verified d{40}'s snapshot records driver [0-9a-f]{12}, so every row is recorded fresh/);
   assert.ok(stale[0]!.includes(before.slice(0, 12)) && stale[0]!.includes(after.slice(0, 12)));
   assert.deepEqual(problems([acceptance(after), acceptance(older, "benchmarks/cases/absorbed")]), [], "a later approval at the new identity is not left behind");
   assert.deepEqual(problems([acceptance(older, "benchmarks/cases/absorbed")]), [], "retired");
   assert.equal(ran, 3);
   // A change back to verified's driver: rows are compared again, so the row is re-based.
-  const back = countAcceptanceDriverProblems({ candidate: changed, accepted: main, verified: changed, acceptances: [acceptance(before)], tools: () => tools });
-  assert.match(back.problems[0]!, new RegExp(`; in this change, re-base it to ${after} with a fresh count at that driver: verified's snapshot is at ${after.slice(0, 12)}, so its rows are compared again$`));
+  const back = countAcceptanceDriverProblems({ candidate: changed, accepted: main, verified: () => ({ revision, driver: after }), acceptances: [acceptance(before)], tools: () => tools });
+  assert.match(back.problems[0]!, new RegExp(`; in this change, re-base it to ${after} with a fresh count at that driver: verified ${revision}'s snapshot records driver ${after.slice(0, 12)}, so its rows are compared again$`));
 
   assert.deepEqual(problems([acceptance(before)], main), [], "an unchanged driver accepts every row");
   assert.equal(ran, 3, "equal listings decide without running a host tool");
+  assert.equal(read, 1, "only a stranded approval requires the verified snapshot");
 });
 
 test("a full-check culprit revert passes and names, for each acceptance it strands, the remedy verified's driver asks", () => {
   const blob = (digit: string) => digit.repeat(40);
   // Accepted main carries the culprit's driver B; the revert restores A.
   const main = `100644 blob ${blob("1")}\ttooling/bench/count-driver.ts\n100644 blob ${blob("2")}\ttooling/bench/src/main.rs\n`;
-  const reverted = main.replace(blob("2"), blob("3")), third = main.replace(blob("2"), blob("4"));
+  const reverted = main.replace(blob("2"), blob("3"));
   const tools = { clang: "clang fixture", perf: "perf fixture" };
-  const b = driverIdentityOf(main, tools), a = driverIdentityOf(reverted, tools), c = driverIdentityOf(third, tools);
+  const b = driverIdentityOf(main, tools), a = driverIdentityOf(reverted, tools);
+  const recorded = driverIdentityOf(reverted, { ...tools, clang: "older clang fixture" });
   const older = "e".repeat(64), culprit = "f".repeat(40);
-  const stranded = (verified: string | { error: string }) => {
-    const result = countAcceptanceDriverProblems({ candidate: reverted, accepted: main, verified, tools: () => tools,
+  const stranded = (verified: VerifiedDriver) => {
+    const result = countAcceptanceDriverProblems({ candidate: reverted, accepted: main, verified: () => verified, tools: () => tools,
       acceptances: [acceptance(b), acceptance(older, "benchmarks/cases/absorbed")], revert: { culprit, run: "/runs/core" } });
     assert.deepEqual(result.problems, []);
     assert.equal(result.stranded.length, 1);
@@ -76,8 +79,8 @@ test("a full-check culprit revert passes and names, for each acceptance it stran
     return result.stranded[0]!;
   };
   // The usual revert: verified never passed the culprit, so its snapshot is at A.
-  assert.match(stranded(reverted), new RegExp(`re-base it to ${a} with a fresh count at that driver: verified's snapshot is at ${a.slice(0, 12)}, so its rows are compared again$`));
-  assert.match(stranded(third), new RegExp(`retire it: verified's snapshot is at ${c.slice(0, 12)}, so every row is recorded fresh`));
+  assert.match(stranded({ revision, driver: a }), new RegExp(`re-base it to ${a} with a fresh count at that driver: verified ${revision}'s snapshot records driver ${a.slice(0, 12)}, so its rows are compared again$`));
+  assert.match(stranded({ revision, driver: recorded }), new RegExp(`retire it: verified ${revision}'s snapshot records driver ${recorded.slice(0, 12)}, so every row is recorded fresh`));
   assert.match(stranded({ error: "no verified" }), new RegExp(`re-base it to ${a} with a fresh count at that driver if verified's snapshot is at it, and retire it otherwise \\(verified's count driver is unknown: no verified\\)$`));
 });
 

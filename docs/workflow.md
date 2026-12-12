@@ -963,10 +963,11 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   before a culprit verified never passed, rows are compared again, and the
   approval is re-based to that driver with a fresh count at it. The landing's
   `benchmark-identities` check refuses one left behind and names its remedy,
-  computing verified's driver from `refs/heads/verified` under the same host
-  tools. The verdict reports the drop before an incompatible driver can
-  hold the probe. A
-  malformed approval file reds the count step by name and holds the search.
+  using the driver recorded in the accepted snapshot rows for `refs/heads/verified`.
+  An empty snapshot uses the verified listing under current host tools and
+  labels that fallback. The verdict reports the drop before an incompatible
+  driver can hold the probe. A malformed approval file reds the count step by
+  name and holds the search.
   A core that failed solely on approval evidence stays red and waits for
   the evidence to validate. It then retries the full core at the same tip.
   A rise within the approval's count cap adds no second failure when evidence
@@ -1264,9 +1265,11 @@ paths at the candidate and, through the accepted-revision owner, at accepted
 main. Equal listings pass without running a tool. Otherwise it computes both
 driver identities under this host's clang and perf, so only a committed driver
 change can fail it, and names every acceptance still at main's identity
-with its remedy: retire or re-base, by the driver listed at
-`refs/heads/verified` (native counts under the full check); an unreadable
-verified names both. A verified full-check culprit revert passes instead and
+with its remedy: retire or re-base, by the driver recorded in verified's
+accepted snapshot rows (native counts under the full check). An empty snapshot
+uses the verified listing under current host tools and names that fallback.
+An unavailable or inconsistent snapshot names both remedies and the reason.
+A verified full-check culprit revert passes instead and
 names each acceptance it strands with the same remedy (see the culprit search
 under the full check). An acceptance at any other identity is the full
 check's to judge. An unreadable accepted main fails by name.

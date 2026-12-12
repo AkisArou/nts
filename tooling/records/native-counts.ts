@@ -112,8 +112,8 @@ export function staleDriverAcceptances(acceptances: readonly CountAcceptance[], 
   return before === after ? [] : acceptances.filter(entry => entry.driver === before);
 }
 
-/** Verified's snapshot driver as the landing knows it: its identity, or why it is unknown. */
-export type VerifiedDriver = string | { error: string };
+/** Verified's recorded driver, the estimate for an empty snapshot, or why it is unknown. */
+export type VerifiedDriver = { revision: string; driver: string; fallback?: true } | { error: string };
 
 /**
  * What an acceptance left at the old driver owes once the count driver is
@@ -128,11 +128,15 @@ export type VerifiedDriver = string | { error: string };
  * again, and the acceptance is re-based to `after` with a fresh count there.
  */
 function driverRemedy(after: string, verified: VerifiedDriver): string {
-  if (typeof verified !== "string")
+  if ("error" in verified)
     return `re-base it to ${after} with a fresh count at that driver if verified's snapshot is at it, and retire it otherwise (verified's count driver is unknown: ${verified.error})`;
-  return verified === after
-    ? `re-base it to ${after} with a fresh count at that driver: verified's snapshot is at ${after.slice(0, 12)}, so its rows are compared again`
-    : `retire it: verified's snapshot is at ${verified.slice(0, 12)}, so every row is recorded fresh and the fresh row holds its rise`;
+  const { revision, driver, fallback } = verified;
+  const remedy = driver === after ? `re-base it to ${after} with a fresh count at that driver` : "retire it";
+  if (fallback) return `${remedy} (listing fallback: verified ${revision} has no snapshot rows; its driver listing under current host tools gives ${driver.slice(0, 12)})`;
+  const base = `verified ${revision}'s snapshot records driver ${driver.slice(0, 12)}`;
+  return driver === after
+    ? `${remedy}: ${base}, so its rows are compared again`
+    : `${remedy}: ${base}, so every row is recorded fresh and the fresh row holds its rise`;
 }
 
 /** Why an ordinary change may not leave `entry` at the driver it replaces, and what it owes. */
