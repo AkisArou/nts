@@ -19986,6 +19986,22 @@
         "imports": [],
         "assets": [
           {
+            "kind": "file",
+            "path": "../../../../../../../tsconfig.fixtures.json"
+          },
+          {
+            "kind": "file",
+            "path": "../../../../../../../runtime/native/libc.d.ts"
+          },
+          {
+            "kind": "file",
+            "path": "../../../../../../../tests/memory/field-overwrite-in-loop/src/main.ts"
+          },
+          {
+            "kind": "file",
+            "path": "../../../../../../../tests/memory/field-overwrite-in-loop-control/src/main.ts"
+          },
+          {
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../../../../../tests/memory/field-overwrite-in-loop/tsconfig.json"

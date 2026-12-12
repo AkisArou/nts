@@ -38,5 +38,11 @@ pub use nts_semantic_schema::reachability::Reachability;
 pub const COMPILER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 #[cfg(test)]
+const REPO_INPUT_MANIFEST_DEPTH: usize = 2;
+#[cfg(test)]
+#[path = "../../test-support/repo_input.rs"]
+mod repo_input;
+
+#[cfg(test)]
 #[path = "../../test-support/scratch.rs"]
 mod scratch;

@@ -481,13 +481,11 @@ fn actual_overwrite_entries_and_first_arrival_calls_keep_memory_source_lineage()
 
 #[test]
 fn a_counted_foreign_handle_does_not_make_string_fragments_foreign() {
-    use camino::Utf8Path;
+    use crate::repo_input;
     use nts_frontend_ts::Frontend;
 
-    let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize_utf8()
-        .expect("repository root");
+    let fixture_config = repo_input::file("tsconfig.fixtures.json");
+    let libc = repo_input::file("runtime/native/libc.d.ts");
     let scratch = crate::scratch::ScratchDir::in_target("overwrite-with-foreign-counts");
     std::fs::write(
         scratch.join("handle.ts"),
@@ -500,16 +498,27 @@ export function holdForeign(value: Handle): Handle {
 "#,
     )
     .expect("write the counted foreign boundary");
-    for fixture in ["field-overwrite-in-loop", "field-overwrite-in-loop-control"] {
+    for (fixture, source) in [
+        (
+            "field-overwrite-in-loop",
+            repo_input::file("tests/memory/field-overwrite-in-loop/src/main.ts"),
+        ),
+        (
+            "field-overwrite-in-loop-control",
+            repo_input::file("tests/memory/field-overwrite-in-loop-control/src/main.ts"),
+        ),
+    ] {
         let config = scratch.join("tsconfig.json");
         std::fs::write(
             &config,
-            format!(
-                r#"{{"extends":"{root}/tsconfig.fixtures.json","files":["{root}/tests/memory/{fixture}/src/main.ts","handle.ts","{root}/runtime/native/libc.d.ts"]}}"#
-            ),
+            serde_json::json!({
+                "extends": fixture_config,
+                "files": [source, "handle.ts", libc],
+            })
+            .to_string(),
         )
         .expect("write the overwrite control config");
-        let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
+        let snapshot = Frontend::new(scratch.as_path())
             .with_checkers(std::num::NonZeroU16::MIN)
             .snapshot(&config)
             .expect("the fixture with a counted foreign handle captures");
