@@ -7613,7 +7613,11 @@ static char *nts_decimal_exponential(char *out, const char *digits, int length,
   *out++ = 'e';
   const int exponent = point - 1;
   *out++ = exponent < 0 ? '-' : '+';
-  return out + nts_u32toa(out, (uint32_t)(exponent < 0 ? -exponent : exponent));
+  /* A finite binary64 decimal exponent needs at most three digits. */
+  const uint32_t magnitude = (uint32_t)(exponent < 0 ? -exponent : exponent);
+  const uint32_t digits_count = 1u + (magnitude >= 10u) + (magnitude >= 100u);
+  nts_write_u32_digits(out, magnitude, digits_count, false);
+  return out + digits_count;
 }
 
 /* ECMAScript's Number::toString(x) in radix 10, written into `out`, its length
