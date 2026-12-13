@@ -594,6 +594,42 @@ fn received(func: &Func, value: ValueId, position: usize) -> Param {
     }
 }
 
+/// The outlined function's blocks: a new entry holding `entry_ops` that jumps
+/// to the head with `entry_args`, then each region block renumbered by `of`.
+/// The entry is block 0; region block `content[i]` is `i + 1`.
+fn region_blocks(
+    func: &Func,
+    content: &[BlockId],
+    entry_ops: Vec<ValueId>,
+    entry_args: Vec<ValueId>,
+    of: impl Fn(ValueId) -> ValueId + Copy,
+) -> Vec<Block> {
+    let position: FxHashMap<BlockId, BlockId> = content
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (*b, BlockId(u32::try_from(i + 1).unwrap_or(u32::MAX))))
+        .collect();
+    let mut blocks = vec![Block {
+        params: Vec::new(),
+        ops: entry_ops,
+        terminator: Terminator::Jump {
+            target: BlockId(1),
+            args: entry_args,
+        },
+    }];
+    for &at in content {
+        let block = &func.blocks[at.0 as usize];
+        let mut terminator = retarget(&block.terminator, &position);
+        super::simplify::substitute_terminator(&mut terminator, of);
+        blocks.push(Block {
+            params: block.params.iter().map(|v| of(*v)).collect(),
+            ops: block.ops.iter().map(|v| of(*v)).collect(),
+            terminator,
+        });
+    }
+    blocks
+}
+
 /// The outlined function: a new entry receiving the live-ins and the head's
 /// parameters, then the region's blocks, each value renumbered.
 fn build(
@@ -654,30 +690,7 @@ fn build(
         super::simplify::substitute(&mut values[id.0 as usize].kind, of);
     }
 
-    // The new entry is block 0; region block `content[i]` is `i + 1`.
-    let position: FxHashMap<BlockId, BlockId> = content
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (*b, BlockId(u32::try_from(i + 1).unwrap_or(u32::MAX))))
-        .collect();
-    let mut blocks = vec![Block {
-        params: Vec::new(),
-        ops: entry_ops,
-        terminator: Terminator::Jump {
-            target: BlockId(1),
-            args: entry_args,
-        },
-    }];
-    for &at in content {
-        let block = &func.blocks[at.0 as usize];
-        let mut terminator = retarget(&block.terminator, &position);
-        super::simplify::substitute_terminator(&mut terminator, of);
-        blocks.push(Block {
-            params: block.params.iter().map(|v| of(*v)).collect(),
-            ops: block.ops.iter().map(|v| of(*v)).collect(),
-            terminator,
-        });
-    }
+    let blocks = region_blocks(func, content, entry_ops, entry_args, of);
 
     // Exactness belongs to the operation that was proved; a live-in arrives
     // as a parameter, which carries none.
