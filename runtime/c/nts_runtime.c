@@ -10191,6 +10191,17 @@ static inline const void *nts_string_operand_data(const NtsString *s,
   return inline_storage ? nts_inline_string_data(s) : NTS_STRING_DATA(s);
 }
 
+/* Mixed-width equality can read both operands directly. */
+static inline bool nts_string_eq_mixed(const unsigned char *narrow,
+                                       const uint16_t *wide, uint32_t length) {
+  for (uint32_t i = 0; i < length; i++) {
+    if ((uint16_t)narrow[i] != wide[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /* Equality is by value, not by identity: `"a" + "b" === "ab"` is true in
  * JavaScript, and the two are different allocations. */
 __attribute__((always_inline)) bool
@@ -10220,22 +10231,22 @@ nts_string_eq_storage(const NtsString *a, const NtsString *b,
   }
   int a_wide = (a->flags & NTS_TWO_BYTE) != 0;
   int b_wide = (b->flags & NTS_TWO_BYTE) != 0;
-  const void *a_units = nts_string_operand_data(a, inline_operands & 1u);
-  const void *b_units = nts_string_operand_data(b, inline_operands & 2u);
   if (a_wide == b_wide) {
     size_t width = a_wide ? 2u : 1u;
-    return memcmp(a_units, b_units, (size_t)a->length * width) == 0;
+    return memcmp(nts_string_operand_data(a, inline_operands & 1u),
+                  nts_string_operand_data(b, inline_operands & 2u),
+                  (size_t)a->length * width) == 0;
   }
-  /* One of each: compare code unit by code unit rather than widening, so
-   * equality never allocates. */
-  const unsigned char *narrow_units = a_wide ? b_units : a_units;
-  const uint16_t *wide_units = a_wide ? a_units : b_units;
-  for (uint32_t i = 0; i < a->length; i++) {
-    if ((uint16_t)narrow_units[i] != wide_units[i]) {
-      return false;
-    }
+  if (inline_operands == 0u) {
+    const NtsString *narrow = a_wide ? b : a;
+    const NtsString *wide = a_wide ? a : b;
+    return nts_string_eq_mixed(NTS_ELEMENTS(narrow, unsigned char),
+                               NTS_ELEMENTS(wide, uint16_t), a->length);
   }
-  return true;
+  const void *a_units = nts_string_operand_data(a, inline_operands & 1u);
+  const void *b_units = nts_string_operand_data(b, inline_operands & 2u);
+  return nts_string_eq_mixed(a_wide ? b_units : a_units,
+                             a_wide ? a_units : b_units, a->length);
 }
 
 bool nts_string_eq(const NtsString *a, const NtsString *b) {
@@ -10248,12 +10259,10 @@ static inline int nts_length_order(uint32_t a, uint32_t b) {
   return a == b ? 0 : a < b ? -1 : 1;
 }
 
-/* `nts_string_cmp` where either side is two-byte. Code unit by code unit,
- * and never on the storage: the two sides may be different widths, and a
- * byte is not a `uint16_t`. Widening one side to compare would allocate, and
- * a comparison must not. Out of line, so the one-byte comparison a sort
- * inlines stays small. */
-static NTS_NOINLINE int nts_string_cmp_wide(NtsUnits left, NtsUnits right) {
+/* The two sides can have different widths. Compare their units directly
+ * so a comparison never needs to allocate a widened operand. */
+static inline __attribute__((always_inline)) int
+nts_string_cmp_units(NtsUnits left, NtsUnits right) {
   const uint32_t shared =
       left.length < right.length ? left.length : right.length;
   for (uint32_t i = 0; i < shared; i++) {
@@ -10266,26 +10275,28 @@ static NTS_NOINLINE int nts_string_cmp_wide(NtsUnits left, NtsUnits right) {
   return nts_length_order(left.length, right.length);
 }
 
-__attribute__((always_inline)) int
-nts_string_cmp_storage(const NtsString *a, const NtsString *b,
-                       uint32_t inline_operands) {
-  if (a == b) {
-    return 0;
-  }
-  const void *a_units = nts_string_operand_data(a, inline_operands & 1u);
-  const void *b_units = nts_string_operand_data(b, inline_operands & 2u);
-  const bool a_wide = (a->flags & NTS_TWO_BYTE) != 0;
-  const bool b_wide = (b->flags & NTS_TWO_BYTE) != 0;
-  if (a_wide || b_wide) {
-    return nts_string_cmp_wide((NtsUnits){a_units, a->length, a_wide},
-                               (NtsUnits){b_units, b->length, b_wide});
-  }
+/* Keep the wide paths out of the one-byte comparator a sort inlines. */
+static NTS_NOINLINE int nts_string_cmp_wide(const NtsString *a,
+                                            const NtsString *b) {
+  const NtsUnits left = nts_units(a);
+  const NtsUnits right = nts_units(b);
+  return nts_string_cmp_units(left, right);
+}
+
+static NTS_NOINLINE int nts_string_cmp_wide_storage(NtsUnits left,
+                                                    NtsUnits right) {
+  return nts_string_cmp_units(left, right);
+}
+
+static inline __attribute__((always_inline)) int
+nts_string_cmp_narrow(const NtsString *a, const NtsString *b,
+                      uint32_t inline_operands) {
   /* Both one-byte, the common case: a word of each at a time, then the
    * first differing byte. Every load stays inside the shared units, and each
    * side's data pointer is read once. */
   const uint32_t shared = a->length < b->length ? a->length : b->length;
-  const unsigned char *left = a_units;
-  const unsigned char *right = b_units;
+  const unsigned char *left = nts_string_operand_data(a, inline_operands & 1u);
+  const unsigned char *right = nts_string_operand_data(b, inline_operands & 2u);
   uint32_t i = 0;
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
   for (; i + 8u <= shared; i += 8u) {
@@ -10308,7 +10319,29 @@ nts_string_cmp_storage(const NtsString *a, const NtsString *b,
 }
 
 int nts_string_cmp(const NtsString *a, const NtsString *b) {
-  return nts_string_cmp_storage(a, b, 0u);
+  if (a == b) {
+    return 0;
+  }
+  if (((a->flags | b->flags) & NTS_TWO_BYTE) != 0) {
+    return nts_string_cmp_wide(a, b);
+  }
+  return nts_string_cmp_narrow(a, b, 0u);
+}
+
+__attribute__((always_inline)) int
+nts_string_cmp_storage(const NtsString *a, const NtsString *b,
+                       uint32_t inline_operands) {
+  if (a == b) {
+    return 0;
+  }
+  if (((a->flags | b->flags) & NTS_TWO_BYTE) != 0) {
+    const NtsUnits left = {nts_string_operand_data(a, inline_operands & 1u),
+                           a->length, (a->flags & NTS_TWO_BYTE) != 0};
+    const NtsUnits right = {nts_string_operand_data(b, inline_operands & 2u),
+                            b->length, (b->flags & NTS_TWO_BYTE) != 0};
+    return nts_string_cmp_wide_storage(left, right);
+  }
+  return nts_string_cmp_narrow(a, b, inline_operands);
 }
 
 /* --- Map and Set (one table) ----------------------------------------------

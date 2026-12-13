@@ -518,15 +518,18 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
 // 160 for NATIVE_CONCAT_ABI_HELPERS, below: only native emitters call them.
 // 165 adds a raw Set's five forms to NATIVE_COLUMN_HELPERS.
 // 171 for native inline string reads, comparisons and release.
-const REFUSED_FLOOR: usize = 171;
+// 173 includes both changed-only native case conversion entries.
+const REFUSED_FLOOR: usize = 173;
 
 const NATIVE_CONCAT_ABI_HELPERS: [&str; 2] = ["nts_str_bigint_fragment", "nts_str_concat_alloc"];
 
-const NATIVE_INLINE_STRING_HELPERS: [&str; 6] = [
+const NATIVE_INLINE_STRING_HELPERS: [&str; 8] = [
     "nts_inline_char_code_at_fn",
     "nts_inline_char_code_at_int_fn",
     "nts_inline_unit_fn",
     "nts_release_inline_string",
+    "nts_str_to_lower_case_changed",
+    "nts_str_to_upper_case_changed",
     "nts_string_cmp_storage",
     "nts_string_eq_storage",
 ];

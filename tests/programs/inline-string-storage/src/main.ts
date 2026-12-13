@@ -64,5 +64,9 @@ export function caseFromSlice(n: number): number {
   const slice = makeSlice(n, false);
   const lower = slice.toLowerCase();
   const upper = slice.toUpperCase();
-  return lower.length + lower.charCodeAt(1) + upper.length + upper.charCodeAt(1);
+  return lower.length + lower.charCodeAt(1) + upper.length + upper.charCodeAt(upper.length - 1);
+}
+
+export function caseEscapes(text: string): string {
+  return text.toUpperCase();
 }

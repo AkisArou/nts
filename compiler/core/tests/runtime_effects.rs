@@ -70,6 +70,8 @@ fn process_ending_helpers_are_distinct_from_language_raises() {
         "nts_str_append_char_at",
         "nts_str_append_number",
         "nts_str_concat_grown",
+        "nts_str_to_lower_case_changed",
+        "nts_str_to_upper_case_changed",
         "nts_map_set",
         "nts_region_end_call",
     ] {

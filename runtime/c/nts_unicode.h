@@ -33,6 +33,11 @@ NTS_RUNTIME_SYMBOLS_BEGIN
 NtsString *nts_str_to_lower_case(const NtsString *s);
 NtsString *nts_str_to_upper_case(const NtsString *s);
 
+/* Borrow the input. Return a new owned inline string when a unit changes,
+ * or NULL when the caller can keep using its input. */
+NtsString *nts_str_to_lower_case_changed(const NtsString *s);
+NtsString *nts_str_to_upper_case_changed(const NtsString *s);
+
 NtsString *nts_str_normalize_nfc(const NtsString *s);
 NtsString *nts_str_normalize_nfd(const NtsString *s);
 NtsString *nts_str_normalize_nfkc(const NtsString *s);

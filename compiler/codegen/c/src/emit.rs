@@ -822,7 +822,7 @@ impl UnicodeNeeds {
     }
 
     /// Every helper that reaches the tables, with what it needs of them.
-    const HELPERS: [(&'static str, Self); 8] = {
+    const HELPERS: [(&'static str, Self); 10] = {
         let lower = Self {
             lower: true,
             ..Self::NONE
@@ -841,7 +841,9 @@ impl UnicodeNeeds {
         };
         [
             ("nts_str_to_lower_case", lower),
+            ("nts_str_to_lower_case_changed", lower),
             ("nts_str_to_upper_case", upper),
+            ("nts_str_to_upper_case_changed", upper),
             ("nts_str_normalize_nfc", canonical),
             ("nts_str_normalize_nfd", canonical),
             ("nts_str_normalization_form", canonical),
@@ -8254,6 +8256,26 @@ mod tests {
                 ..UnicodeNeeds::NONE
             }
         );
+    }
+
+    #[test]
+    fn changed_only_case_entries_select_their_unicode_tables() {
+        for (helper, lower, upper) in [
+            ("nts_str_to_lower_case_changed", true, false),
+            ("nts_str_to_upper_case_changed", false, true),
+        ] {
+            let mut needs = UnicodeNeeds::NONE;
+            needs.record(helper);
+            assert_eq!(
+                needs,
+                UnicodeNeeds {
+                    lower,
+                    upper,
+                    ..UnicodeNeeds::NONE
+                }
+            );
+            assert!(super::UNICODE_HEADER.contains(&format!("{helper}(const NtsString *s)")));
+        }
     }
 
     #[test]

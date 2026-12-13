@@ -23,7 +23,9 @@
  * and if not, the input comes back retained, no allocation. The result is
  * owned (+1) either way; the compiler models that as `MakesOrRetains`, and a
  * region clone calls this only on text it made or immortal text, because the
- * retain is a count a count-free clone has no release for.
+ * retain is a count a count-free clone has no release for. The
+ * changed-only entry lets a local native continuation borrow its input
+ * when there was no change.
  *
  * Scan to the first change, then determine the result's UTF-16 length and
  * storage width before allocating it. A short changed suffix fits in a
@@ -68,9 +70,10 @@ NTS_RUNTIME_SYMBOLS_BEGIN
  * Uppercase excludes the three inputs whose result leaves one byte before
  * reading this table. No runtime initialization or mutable table is needed. */
 
-/* The answer when nothing would change: the input, retained. Owned (+1)
- * exactly as a fresh answer is -- see the file comment. */
-static NtsString *nts_case_unchanged(const NtsString *s) {
+static NtsString *nts_case_unchanged(const NtsString *s, bool changed_only) {
+  if (changed_only) {
+    return NULL;
+  }
   nts_retain((NtsHeader *)s);
   return (NtsString *)s;
 }
@@ -728,7 +731,8 @@ static inline NtsString *nts_case_identity_tail(const NtsString *s,
 }
 
 #define NTS_CASE_ROUTE(NAME, TABLE, LOWER, SOURCE, TWO_BYTE, FINISH)           \
-  __attribute__((noinline)) static NtsString *NAME(const NtsString *s) {       \
+  __attribute__((noinline)) static NtsString *NAME(const NtsString *s,         \
+                                                   bool changed_only) {        \
     const SOURCE *restrict source = NTS_ELEMENTS(s, SOURCE);                   \
     const uint32_t *restrict block_bases = (TABLE).block_bases;                \
     const uint32_t *restrict blocks = (TABLE).blocks;                          \
@@ -770,7 +774,7 @@ static inline NtsString *nts_case_identity_tail(const NtsString *s,
       at += mapped.width;                                                      \
     }                                                                          \
     if (at == length)                                                          \
-      return nts_case_unchanged(s);                                            \
+      return nts_case_unchanged(s, changed_only);                              \
     return FINISH(s, at, wide);                                                \
   }
 
@@ -812,14 +816,14 @@ NTS_CASE_SHAPES(nts_case_upper, __nts_case_upper_tables, 0)
  * Only this one: the same attribute on `nts_release` measured nothing. */
 __attribute__((aligned(64))) static NtsString *
 nts_str_case_convert(const NtsString *s, const __nts_case_tables *tables,
-                     int lower) {
+                     int lower, bool changed_only) {
   const uint32_t length = s->length;
   if ((s->flags & NTS_TWO_BYTE) == 0) {
     const unsigned char *restrict bytes = NTS_ELEMENTS(s, unsigned char);
     const unsigned char state = nts_ascii_state(bytes, length, lower);
     if ((state & 0x80u) == 0) {
       if ((state & 1u) == 0) {
-        return nts_case_unchanged(s);
+        return nts_case_unchanged(s, changed_only);
       }
       NtsString *out = nts_str_raw(length, 0);
       unsigned char *restrict into = NTS_ELEMENTS(out, unsigned char);
@@ -830,7 +834,7 @@ nts_str_case_convert(const NtsString *s, const __nts_case_tables *tables,
       const unsigned char *table = tables->latin1;
       const uint32_t first = nts_latin1_first_change(bytes, length, table);
       if (first == length) {
-        return nts_case_unchanged(s);
+        return nts_case_unchanged(s, changed_only);
       }
       NtsString *out = nts_str_raw(length, 0);
       unsigned char *restrict into = NTS_ELEMENTS(out, unsigned char);
@@ -847,7 +851,7 @@ nts_str_case_convert(const NtsString *s, const __nts_case_tables *tables,
     int needed = 0;
     if (nts_two_byte_ascii(s, lower, &needed)) {
       if (!needed) {
-        return nts_case_unchanged(s);
+        return nts_case_unchanged(s, changed_only);
       }
       /* A two-byte string holding only ASCII, whose result is one byte. */
       const uint16_t *restrict units = NTS_ELEMENTS(s, uint16_t);
@@ -862,25 +866,37 @@ nts_str_case_convert(const NtsString *s, const __nts_case_tables *tables,
 
 #if defined(__nts_UNICODE_LOWER) && defined(__nts_UNICODE_UPPER)
   if (lower) {
-    return (s->flags & NTS_TWO_BYTE) ? nts_case_lower16(s) : nts_case_lower8(s);
+    return (s->flags & NTS_TWO_BYTE) ? nts_case_lower16(s, changed_only)
+                                     : nts_case_lower8(s, changed_only);
   }
-  return (s->flags & NTS_TWO_BYTE) ? nts_case_upper16(s) : nts_case_upper8(s);
+  return (s->flags & NTS_TWO_BYTE) ? nts_case_upper16(s, changed_only)
+                                   : nts_case_upper8(s, changed_only);
 #elif defined(__nts_UNICODE_LOWER)
-  return (s->flags & NTS_TWO_BYTE) ? nts_case_lower16(s) : nts_case_lower8(s);
+  return (s->flags & NTS_TWO_BYTE) ? nts_case_lower16(s, changed_only)
+                                   : nts_case_lower8(s, changed_only);
 #else
-  return (s->flags & NTS_TWO_BYTE) ? nts_case_upper16(s) : nts_case_upper8(s);
+  return (s->flags & NTS_TWO_BYTE) ? nts_case_upper16(s, changed_only)
+                                   : nts_case_upper8(s, changed_only);
 #endif
 }
 
 #ifdef __nts_UNICODE_LOWER
 NtsString *nts_str_to_lower_case(const NtsString *s) {
-  return nts_str_case_convert(s, &__nts_case_lower_tables, 1);
+  return nts_str_case_convert(s, &__nts_case_lower_tables, 1, false);
+}
+
+NtsString *nts_str_to_lower_case_changed(const NtsString *s) {
+  return nts_str_case_convert(s, &__nts_case_lower_tables, 1, true);
 }
 #endif
 
 #ifdef __nts_UNICODE_UPPER
 NtsString *nts_str_to_upper_case(const NtsString *s) {
-  return nts_str_case_convert(s, &__nts_case_upper_tables, 0);
+  return nts_str_case_convert(s, &__nts_case_upper_tables, 0, false);
+}
+
+NtsString *nts_str_to_upper_case_changed(const NtsString *s) {
+  return nts_str_case_convert(s, &__nts_case_upper_tables, 0, true);
 }
 #endif
 

@@ -4047,24 +4047,23 @@ NtsArray *nts_array_slice(const NtsArray *a, double from, double to);
  * loop of every string-heavy program, and as an opaque call it was fifty times
  * slower than the same loop in C++ -- the work is a load and a compare, and the
  * call around it was the whole cost. */
+static inline uint16_t nts_unit(const NtsString *s, uint32_t at) {
+  if ((s->flags & NTS_TWO_BYTE) != 0) {
+    return NTS_ELEMENTS(s, uint16_t)[at];
+  }
+  return NTS_ELEMENTS(s, unsigned char)[at];
+}
+
 static inline const void *nts_inline_string_data(const NtsString *s) {
   return (const unsigned char *)s + NTS_STRING_UNITS;
 }
 
-static inline uint16_t nts_unit_from_data(const NtsString *s, uint32_t at,
-                                          const void *data) {
+static inline uint16_t nts_inline_unit(const NtsString *s, uint32_t at) {
+  const void *data = nts_inline_string_data(s);
   if ((s->flags & NTS_TWO_BYTE) != 0) {
     return ((const uint16_t *)data)[at];
   }
   return ((const unsigned char *)data)[at];
-}
-
-static inline uint16_t nts_unit(const NtsString *s, uint32_t at) {
-  return nts_unit_from_data(s, at, NTS_STRING_DATA(s));
-}
-
-static inline uint16_t nts_inline_unit(const NtsString *s, uint32_t at) {
-  return nts_unit_from_data(s, at, nts_inline_string_data(s));
 }
 
 /* A string's units as one operation reads them: its data pointer, length and
@@ -4188,42 +4187,36 @@ static inline double nts_to_integer(double value) {
  * One unsigned comparison catches a negative index too: it wraps to something
  * enormous, which is not less than the length. Out of range is NaN, not an
  * error and not zero, exactly as above. */
-static inline double nts_char_code_at_int_storage(const NtsString *s,
-                                                  int64_t at,
-                                                  bool inline_storage) {
+static inline double nts_str_char_code_at_int(const NtsString *s, int64_t at) {
   if ((uint64_t)at >= (uint64_t)s->length) {
     return (double)NAN;
   }
-  return inline_storage ? (double)nts_inline_unit(s, (uint32_t)at)
-                        : (double)nts_unit(s, (uint32_t)at);
+  return (double)nts_unit(s, (uint32_t)at);
 }
 
-static inline double nts_char_code_at_storage(const NtsString *s, double at,
-                                              bool inline_storage) {
+static inline double nts_str_char_code_at(const NtsString *s, double at) {
   at = nts_to_integer(at);
   if (at < 0 || at >= (double)s->length) {
     /* Out of range is NaN, not an error and not zero. */
     return (double)NAN;
   }
-  return inline_storage ? (double)nts_inline_unit(s, (uint32_t)at)
-                        : (double)nts_unit(s, (uint32_t)at);
-}
-
-static inline double nts_str_char_code_at_int(const NtsString *s, int64_t at) {
-  return nts_char_code_at_int_storage(s, at, false);
-}
-
-static inline double nts_str_char_code_at(const NtsString *s, double at) {
-  return nts_char_code_at_storage(s, at, false);
+  return (double)nts_unit(s, (uint32_t)at);
 }
 
 static inline double nts_inline_char_code_at_int(const NtsString *s,
                                                  int64_t at) {
-  return nts_char_code_at_int_storage(s, at, true);
+  if ((uint64_t)at >= (uint64_t)s->length) {
+    return (double)NAN;
+  }
+  return (double)nts_inline_unit(s, (uint32_t)at);
 }
 
 static inline double nts_inline_char_code_at(const NtsString *s, double at) {
-  return nts_char_code_at_storage(s, at, true);
+  at = nts_to_integer(at);
+  if (at < 0 || at >= (double)s->length) {
+    return (double)NAN;
+  }
+  return (double)nts_inline_unit(s, (uint32_t)at);
 }
 
 /* One unsigned comparison catches a negative index too: it wraps to something

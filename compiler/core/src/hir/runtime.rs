@@ -2590,6 +2590,12 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_str_to_lower_case_changed",
+        Some(&[None]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_str_to_number",
         Some(&[None]),
         Some(HirType::Float { bits: 64 }),
@@ -2597,6 +2603,12 @@ static SIGNATURES: &[Declared] = &[
     ),
     (
         "nts_str_to_upper_case",
+        Some(&[None]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_str_to_upper_case_changed",
         Some(&[None]),
         None,
         Raising::NoRaise,
@@ -3428,7 +3440,9 @@ pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
         | "nts_str_pad_end"
         | "nts_str_to_well_formed"
         | "nts_str_to_lower_case"
+        | "nts_str_to_lower_case_changed"
         | "nts_str_to_upper_case"
+        | "nts_str_to_upper_case_changed"
         | "nts_str_normalize"
         | "nts_str_normalize_nfc"
         | "nts_str_normalize_nfd"

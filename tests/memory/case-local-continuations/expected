@@ -1,0 +1,8 @@
+ideal 18
+allocated 10
+because Each of the four calls makes an owner and its retained slice.
+because Each slice retains the owner, the maker releases its own reference,
+because and the consumer releases the slice and its backing reference.
+because Two conversions change a string and each makes and releases one
+because additional inline allocation. The unchanged continuation uses the
+because input without a retain of the conversion result.

@@ -266,6 +266,93 @@ fn branch(cond: ValueId, then_target: BlockId, else_target: BlockId) -> Terminat
     }
 }
 
+struct CaseUses {
+    region: Vec<ValueId>,
+    input_release: Option<ValueId>,
+}
+
+fn case_uses(
+    func: &Func,
+    block: usize,
+    at: usize,
+    result: ValueId,
+    input: ValueId,
+) -> Option<CaseUses> {
+    let tail = &func.blocks[block].ops[at + 1..];
+    let mut reads_and_release = Vec::new();
+    let mut indices = Vec::new();
+    for (use_block, body) in func.blocks.iter().enumerate() {
+        if verify::terminator_operands(&body.terminator).contains(&result) {
+            return None;
+        }
+        for &id in &body.ops {
+            let kind = &func.value(id).kind;
+            if !verify::reads(kind).contains(result) {
+                continue;
+            }
+            if use_block != block
+                || !tail.contains(&id)
+                || reads_and_release.len() == MAX_COPIED_OPS
+            {
+                return None;
+            }
+            match *kind {
+                OpKind::Length(string) | OpKind::Release(string) if string == result => {}
+                OpKind::StringUnitAt { string, index, .. } if string == result => {
+                    indices.push(index)
+                }
+                _ => return None,
+            }
+            reads_and_release.push(id);
+        }
+    }
+    let (&release, reads) = reads_and_release.split_last()?;
+    if func.value(release).kind != OpKind::Release(result)
+        || reads
+            .iter()
+            .any(|&id| func.value(id).kind == OpKind::Release(result))
+        || indices.is_empty()
+    {
+        return None;
+    }
+
+    // An index can read the selected string's length, as in length - 1.
+    // Move only scalar arithmetic and its operands into the bounded region.
+    let mut selected: FxHashSet<_> = reads_and_release.into_iter().collect();
+    while let Some(index) = indices.pop() {
+        if !tail.contains(&index) || !selected.insert(index) {
+            continue;
+        }
+        let op = func.value(index);
+        let arithmetic = match op.kind {
+            OpKind::ConstInt(_) | OpKind::ConstFloat(_) => true,
+            OpKind::Convert(value) => func.value(value).ty.is_scalar(),
+            OpKind::Binary {
+                op: BinOp::Add | BinOp::Sub,
+                lhs,
+                rhs,
+            } => func.value(lhs).ty.is_scalar() && func.value(rhs).ty.is_scalar(),
+            _ => false,
+        };
+        if !arithmetic || !op.ty.is_scalar() || selected.len() > MAX_COPIED_OPS {
+            return None;
+        }
+        verify::reads(&op.kind).each(|operand| indices.push(operand));
+    }
+    let input_release = tail
+        .first()
+        .copied()
+        .filter(|&id| func.value(id).kind == OpKind::Release(input));
+    Some(CaseUses {
+        region: tail
+            .iter()
+            .copied()
+            .filter(|id| selected.contains(id))
+            .collect(),
+        input_release,
+    })
+}
+
 fn version_case(
     func: &mut Func,
     block: usize,
@@ -273,14 +360,21 @@ fn version_case(
     result: ValueId,
     input: ValueId,
 ) -> Option<ValueId> {
-    let use_block = func.blocks.iter().position(|body| {
-        body.ops.iter().any(|&id| {
-            matches!(func.value(id).kind, OpKind::StringUnitAt { string, .. } if string == result)
-        })
-    })?;
-    let start = if use_block == block { at + 1 } else { 0 };
-    let region = local_region(func, use_block, start, result, false)?;
+    let CaseUses {
+        region,
+        input_release,
+    } = case_uses(func, block, at, result, input)?;
+    let OpKind::Call {
+        callee: Callee::External(name),
+        ..
+    } = &mut func.values[result.0 as usize].kind
+    else {
+        unreachable!("case producer was matched")
+    };
+    name.push_str("_changed");
+
     let origin = func.value(result).origin.clone();
+    let pointer = native::Encoding::View.c_type().representation();
     let mut new_value = |kind, ty| {
         push(
             func,
@@ -291,26 +385,50 @@ fn version_case(
             },
         )
     };
-    let pointer = native::Encoding::View.c_type().representation();
     let answer = new_value(OpKind::NativeStringView { string: result }, pointer.clone());
-    let source = new_value(OpKind::NativeStringView { string: input }, pointer);
+    let absent = new_value(OpKind::ConstNull, pointer);
     let changed = new_value(
         OpKind::Binary {
             op: BinOp::Ne,
             lhs: answer,
-            rhs: source,
+            rhs: absent,
         },
         HirType::Bool,
     );
     let inline = new_value(OpKind::Convert(result), STRING);
 
-    // Test only the result identity, before RC can release the input. The
-    // producer returns inline storage whenever it does not retain its input.
-    let arms = split_region(func, use_block, region, result, inline, vec![inline]);
-    func.blocks[block]
-        .ops
-        .splice(at + 1..at + 1, [answer, source, changed]);
-    func.blocks[use_block].terminator = branch(changed, arms.inline, arms.general);
+    // All result users are local and observe only this immutable string.
+    // Read it at the production site, so the two arms join with scalars.
+    let condition = [answer, absent, changed];
+    let region_start = at + 1 + condition.len();
+    let region_end = region_start + region.len();
+    let ops = &mut func.blocks[block].ops;
+    ops.retain(|id| Some(*id) != input_release && !region.contains(id));
+    ops.splice(at + 1..at + 1, condition.into_iter().chain(region));
+
+    let mut inline_prefix = vec![inline];
+    if let Some(release) = input_release {
+        inline_prefix.push(push(func, func.value(release).clone()));
+    }
+    let arms = split_region(
+        func,
+        block,
+        region_start..region_end,
+        result,
+        inline,
+        inline_prefix,
+    );
+    let general = &mut func.blocks[arms.general.0 as usize].ops;
+    // The unchanged entry returned no owner. Either give back the original
+    // adjacent input reference here, or read the still-live input as a borrow.
+    general.pop().expect("case continuation ends in a release");
+    general.extend(input_release);
+    for &read in general.iter() {
+        simplify::substitute(&mut func.values[read.0 as usize].kind, |value| {
+            if value == result { input } else { value }
+        });
+    }
+    func.blocks[block].terminator = branch(changed, arms.inline, arms.general);
     Some(inline)
 }
 
