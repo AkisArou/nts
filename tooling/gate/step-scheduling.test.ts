@@ -891,12 +891,22 @@ test("naming and removal recheck the entry under the lock: a later version's ent
   assert.ok(!existsSync(entry), "this version's entry for a gone directory is removed");
 });
 
-test("a history is named while its directory exists, and removal tries its own line's lock once", async t => {
+test("a history is named while it exists, and removal tries its own line's lock once", async t => {
   const root = testScratch(t, "shared-histories-lock");
   const memory = ownMemory(join(root, "memory")), line = lineDir(memory);
   const unwritten = join(root, "fresh", "gate-costs", COST_HISTORY_NAME);
   assert.equal(shareHistory(line, unwritten), undefined, "no directory yet: nothing to name, and no warning");
   assert.deepEqual(readdirSync(join(line, HISTORIES_DIR)), [], "a history without its directory is not in the register");
+  // A cold full-check target: its launcher makes the history's directory before the run writes anything.
+  mkdirSync(dirname(unwritten), { recursive: true });
+  assert.equal(shareHistory(line, unwritten), undefined, "an empty directory: nothing to name, and no warning");
+  assert.deepEqual(readdirSync(join(line, HISTORIES_DIR)), [], "a directory holding no history is not in the register");
+  // Control: the run's first write names it.
+  assert.equal(writeCostHistory(unwritten, { jobs: [{ key: "census", peak: GiB }] }), undefined);
+  assert.equal(shareHistory(line, unwritten), undefined);
+  assert.deepEqual(sharedHistories(line).map(row => row.file), [unwritten], "the written history is named");
+  rmSync(join(root, "fresh"), { recursive: true });
+  assert.deepEqual(sharedHistories(line), [], "and dropped once its tree has gone");
   // Two lines, each with a removed tree's entry. Line A's register lock is held.
   const other = join(root, "other-line");
   const gone = treeHistory(root, "gone", { jobs: [{ key: "census", peak: GiB }] }, line);
@@ -941,9 +951,12 @@ test("a directory holding only a predecessor history is named at once, and its p
   assert.equal(existsSync(file), false);
   assert.equal(shareHistory(line, file), undefined, "the early naming, before the run writes its current file");
   assert.deepEqual(machinePeaks(own, readCostHistory(own), line).job("bench-host-columns"), { peak: 790_728_704, borrowed: [file] });
-  // Control: the same naming with the directory absent names nothing.
+  // Controls: the same naming with the directory absent, or present and empty, names nothing.
   const absent = join(root, "slot-16", "gate-costs", COST_HISTORY_NAME);
   assert.equal(shareHistory(line, absent), undefined);
+  const cold = join(root, "slot-17", "gate-costs", COST_HISTORY_NAME);
+  mkdirSync(dirname(cold), { recursive: true });
+  assert.equal(shareHistory(line, cold), undefined);
   assert.deepEqual(sharedHistories(line).map(row => row.file), [file]);
   assert.equal(readdirSync(join(line, HISTORIES_DIR)).length, 1);
 });

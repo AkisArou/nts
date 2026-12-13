@@ -45,8 +45,9 @@ import {hasLegacyAggregate,RUST_TEST_COMMON,RUST_TEST_NATIVE} from './narrowed-s
 // file per history). The full check names its candidates' history in the
 // machine's line, since a candidate's own code waits in a line of its own.
 // Naming and removal are ordered by the register's lock
-// (`<line>/histories-v2.lock`): an entry is written only while its history's
-// directory exists; a reader removes it only while that directory is still
+// (`<line>/histories-v2.lock`): an entry is written only while its history
+// exists (the current file or a predecessor it is read through), so its
+// directory exists too; a reader removes it only while that directory is
 // gone, both under the lock. Under the lock each first reads the entry as it
 // stands: naming never rewrites a newer version's entry, and removal takes only
 // this version's entry for the path it read, so an entry named again or by a
@@ -429,10 +430,11 @@ export const registerLock = (line: string): string => `${join(line, HISTORIES_DI
 
 /**
  * Names history `file` in `line`'s register, so admission in another tree can
- * forecast from what it measured. It is named while its directory exists, so
- * a directory holding only a predecessor (`steps-v8.json`) is named and read
- * through it; a history whose directory does not exist yet is not named, and
- * the write that makes it names it. Naming one history again changes nothing. An
+ * forecast from what it measured. It is named while it exists: the current
+ * file, or a predecessor (`steps-v8.json`) it is read through. A history not
+ * written yet is not named, even when its directory exists (a cold full-check
+ * target's launcher makes it first), and the write that makes it names it.
+ * Naming one history again changes nothing. An
  * entry is renamed whole into place, so a reader sees no entry or the whole
  * one, never a part. It is named under the register's lock, which waits a
  * bounded time. Returns a warning when the history could not be named;
@@ -446,8 +448,8 @@ export function shareHistory(line: string, file: string): string | undefined {
     const lock = lockFileSync(registerLock(line), registerLock(line), fileLockDeadline(), true);
     if (!lock) return `${registerLock(line)} stayed locked for ${LOCK_WAIT_SECONDS} s`;
     try {
-      // An entry is written only while its directory exists: a reader removes it only while that directory is gone.
-      if (!existsSync(dirname(path))) return undefined;
+      // An entry is written only while its history exists, so its directory does: a reader removes it only while that directory is gone.
+      if (!existsSync(predecessor(path))) return undefined;
       const present = entryOnDisk(entry);
       // Equal: named already. Newer: a later revision's entry, which this one never rewrites.
       if (present?.text === text || (present?.version ?? 0) > HISTORY_ENTRY_VERSION) return undefined;
