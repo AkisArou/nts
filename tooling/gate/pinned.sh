@@ -139,6 +139,7 @@ if [ -e "$tree/.git" ]; then
   # commit while it is gated, nobody edits it, and anything in it that is not
   # the commit is something a previous gate left behind.
   git --no-optional-locks -C "$tree" checkout --detach -q --force "$sha"
+  node "$pinned_launcher/tooling/gate/worktree-index.ts" "$tree" "$sha"
   # And what an earlier run left untracked is not part of this commit either:
   # an untracked example directory is one more program to every step that
   # globs tests/programs/. The inputs linked below are re-made after this.

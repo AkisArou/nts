@@ -149,6 +149,9 @@ export function observedGit(dir: string, files: Files, clock: () => number) {
         checkout(cwd, must(ref, cwd), branch, flags.includes("--force"));
         return success();
       }
+      case "read-tree":
+        if (flags.length === 3 && flags[0] === "--reset" && flags[1] === "-u" && must(last, cwd) === checkouts.get(cwd)?.head) return success();
+        return missingCall("Git " + args.join(" "));
       case "clean":
         for (const row of dirty(cwd)) if (row.startsWith("?? ")) files.rmSync(join(cwd, row.slice(3)), { force: true });
         return success();

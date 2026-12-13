@@ -172,7 +172,7 @@ exec node tooling/bench/native-counts.ts
   old.git(['init','-q','-b','main'],controller);
   copyModuleClosure(['tooling/gate/run.mjs',fixtureInput(new URL('../bench/native-counts.ts',import.meta.url),{
     dataNamespaces:{'benchmarks/cases':'historical count probe fixture'},
-  }),'tooling/gate/admit.ts','tooling/gate/affinity/main.ts','tooling/inputs/linker.ts',
+  }),'tooling/gate/admit.ts','tooling/gate/affinity/main.ts','tooling/gate/worktree-index.ts','tooling/inputs/linker.ts',
     {kind:'file',url:fileInput(new URL('./pinned.sh',import.meta.url))}],controller);
   // The fixture links its own declared inputs and inherits the unit's affinity.
   for(const path of ['tooling/gate/affinity/main.ts','tooling/inputs/linker.ts'])

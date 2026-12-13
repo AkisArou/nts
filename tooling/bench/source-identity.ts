@@ -5,7 +5,7 @@
 // roots (tooling/cli/source-roots.txt), whatever HEAD said at build time.
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { dirname, normalize, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gitArguments } from "../gate/git-arguments/main.ts";
@@ -26,8 +26,8 @@ export function sourceRoots(binary: SourceBinary | "pinned", text = readFileSync
   return binarySourceRoots(binary,text,read);
 }
 
-function committedRecipe(root:string,commit:string){
-  const read=(path:string)=>execFileSync("git",gitArguments(["show",commit+":"+path]),{cwd:root,encoding:"utf8"});
+function committedRecipe(root:string,commit:string,env=process.env){
+  const read=(path:string)=>execFileSync("git",gitArguments(["show",commit+":"+path]),{cwd:root,env,encoding:"utf8"});
   return {text:read(ROOTS_PATH),read};
 }
 
@@ -41,17 +41,36 @@ export function digestOf(files: readonly { path: string; content: Uint8Array }[]
   return digest.digest("hex");
 }
 
-/** `binary`'s source digest at `commit`, from the commit's blobs under its roots. */
-export function sourceDigest(root: string, commit: string, binary: SourceBinary): string {
-  const {text,read}=committedRecipe(root,commit);
+function committedSources(root: string, commit: string, binary: SourceBinary, env = process.env) {
+  const {text,read}=committedRecipe(root,commit,env);
   const roots = sourceRoots(binary,text,read);
-  const listing = execFileSync("git", gitArguments(["ls-tree", "-r", "-z", "--full-tree", commit, "--", ...roots]), { cwd: root, maxBuffer: 1 << 28 }).toString("utf8");
+  const listing = execFileSync("git", gitArguments(["ls-tree", "-r", "-z", "--full-tree", commit, "--", ...roots]), { cwd: root, env, maxBuffer: 1 << 28 }).toString("utf8");
   const entries = listing.split("\0").filter(Boolean).map((line) => {
     const match = /^(\d+) (\w+) ([0-9a-f]+)\t(.*)$/s.exec(line);
     if (!match) throw new ToolingInstrumentError("tooling-setup", `unreadable tree entry at ${commit}: ${line}`);
     return { type: match[2]!, oid: match[3]!, path: match[4]! };
   }).filter((entry) => entry.type === "blob");
   if (!entries.length) throw new ToolingInstrumentError("tooling-setup", `no sources under ${binary}'s roots at ${commit}`);
+  return entries;
+}
+
+/** Path membership evidence from the current checkout and the nominated commit. */
+export function sourcePathDifferences(root: string, commit: string, binary: SourceBinary, env = process.env) {
+  const read = (path: string) => readFileSync(resolve(root, path), "utf8");
+  const roots = sourceRoots(binary, read(ROOTS_PATH), read);
+  const listing = execFileSync("git", gitArguments(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...roots]),
+    { cwd: root, env, encoding: "utf8", maxBuffer: 1 << 28 });
+  const checkout = new Set(listing.split("\0").filter(path => path && lstatSync(resolve(root, path), { throwIfNoEntry: false })));
+  const committed = new Set(committedSources(root, commit, binary, env).map(entry => entry.path));
+  return {
+    checkoutOnly: [...checkout].filter(path => !committed.has(path)).sort(),
+    commitOnly: [...committed].filter(path => !checkout.has(path)).sort(),
+  };
+}
+
+/** `binary`'s source digest at `commit`, from the commit's blobs under its roots. */
+export function sourceDigest(root: string, commit: string, binary: SourceBinary): string {
+  const entries = committedSources(root, commit, binary);
   const batch = execFileSync("git", gitArguments(["cat-file", "--batch"]), { cwd: root, input: entries.map((entry) => entry.oid).join("\n") + "\n", maxBuffer: 1 << 30 });
   const files: { path: string; content: Uint8Array }[] = [];
   let at = 0;

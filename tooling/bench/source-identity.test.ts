@@ -9,7 +9,7 @@ import { cargoSync } from "../gate/cargo.ts";
 import { gitArguments } from "../gate/git-arguments/main.ts";
 import { fixtureEnvironment } from "../gate/test-environment.ts";
 import { testScratch } from "../gate/test-scratch.ts";
-import { digestOf, requireCoveredDepInfo, sourceDigest, sourceRoots, uncoveredDepInfo, type SourceBinary } from "./source-identity.ts";
+import { digestOf, requireCoveredDepInfo, sourceDigest, sourcePathDifferences, sourceRoots, uncoveredDepInfo, type SourceBinary } from "./source-identity.ts";
 import { acceptedRevision, acceptedRevisionData } from "../gate/accepted-revision-data.ts";
 import { scratchRepo } from "../landing/scratch-repo.ts";
 
@@ -82,7 +82,9 @@ for (const { binary } of BINARIES) test(`${binary}: source identity uses file pa
     return digestOf(files);
   };
   const atHead = sourceDigest(repository, head, binary);
+  const differences = () => sourcePathDifferences(repository, head, binary, env);
   assert.equal(onDisk(), atHead, "a clean checkout is its commit");
+  assert.deepEqual(differences(), { checkoutOnly: [], commitOnly: [] });
 
   writeFileSync(source, original + " ");
   assert.notEqual(onDisk(), atHead, "one edited byte changes the digest");
@@ -92,11 +94,13 @@ for (const { binary } of BINARIES) test(`${binary}: source identity uses file pa
   const untracked = join(repository, "compiler/untracked.rs");
   writeFileSync(untracked, original);
   assert.notEqual(onDisk(), atHead, "an untracked file changes the digest even with identical bytes");
+  assert.deepEqual(differences(), { checkoutOnly: ["compiler/untracked.rs"], commitOnly: [] });
   unlinkSync(untracked);
   assert.equal(onDisk(), atHead, "removing the untracked file restores the clean digest");
 
   unlinkSync(sibling);
   assert.notEqual(onDisk(), atHead, "a deleted tracked file changes the digest");
+  assert.deepEqual(differences(), { checkoutOnly: [], commitOnly: ["compiler/sibling.rs"] });
   writeFileSync(sibling, siblingBytes);
   assert.equal(onDisk(), atHead, "restoring the deleted file restores the clean digest");
 

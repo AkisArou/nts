@@ -1,5 +1,6 @@
 import {TreePin} from './tree-pin.ts';
 import {gitArguments} from "../gate/git-arguments/main.ts";
+import {rebuildIndexArguments} from "../gate/worktree-index.ts";
 // The worktree pool, elastic (docs/workflow.md, "The machine"). A task takes a
 // free tree, warm with the cargo target the task before it built; when every
 // tree is held, the pool grows by one, while the disk is above its floor. The full check's hourly upkeep removes free trees idle for
@@ -496,6 +497,7 @@ export class Pool {
             // publication can be recovered as an unpublished hold on retry.
             if(current.presence?.state==='detached')this.effects.removePresence(path);
             this.checked(exists?['switch','-q',branch]:['switch','-q','-c',branch,'refs/heads/main'],path);
+            this.checked(rebuildIndexArguments("HEAD"), path);
             const switched=this.requireTaskCheckout(this.inventory([name])[0]!,branch);
             this.publishPresence(path,branch,'attached');
             if(switched.state==='landed')this.forgetLanded(branch,switched.head);
@@ -731,14 +733,12 @@ export class Pool {
     if(current.presence?.diagnostic)throw new TreeCheckoutChanged(current.presence.diagnostic);
     if(current.state==='held-detached')throw new TreeCheckoutChanged('cannot reset '+path+': attached worker holds its detached checkout');
     if(current.branch!==tree.branch||current.head!==tree.head||current.state==='missing')throw new TreeCheckoutChanged('cannot reset '+path+': checkout changed during ownership observation');
-    if (discard) {
-      this.checked(["checkout", "-q", "--detach", "--force", "refs/heads/main"], path);
-      this.effects.removePresence(path);
-      this.checked(["clean", "-fdq", "-e", "third_party", "-e", "node_modules", "-e", "**/node_modules"], path);
-    } else {
-      this.checked(["switch", "-q", "--detach", "refs/heads/main"], path);
-      this.effects.removePresence(path);
-    }
+    if (!discard && current.changes.length) throw new TreeCheckoutChanged('cannot reset '+path+': checkout has uncommitted changes');
+    this.checked(discard ? ["checkout", "-q", "--detach", "--force", "refs/heads/main"]
+      : ["switch", "-q", "--detach", "refs/heads/main"], path);
+    this.checked(rebuildIndexArguments("HEAD"), path);
+    this.effects.removePresence(path);
+    if (discard) this.checked(["clean", "-fdq", "-e", "third_party", "-e", "node_modules", "-e", "**/node_modules"], path);
     return {users:[]};
     });
     }finally{resource.close();}

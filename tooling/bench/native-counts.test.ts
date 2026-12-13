@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
@@ -15,6 +15,7 @@ import { COUNT_DRIVER_ENTRY, countProbeLauncher } from "./count-probe-launcher.t
 import { COUNT_BACKENDS, verdictOf, writeSnapshots, type CountSnapshot } from "../records/native-counts.ts";
 import { checkProbeBase, chosenBase, comparisonLines, countReplayRequests, countRow, readBands, readBase, requireProbeDriver, rowObservations } from "./native-counts.ts";
 import { COUNT_DRIVER_REPLAY_COMPATIBILITY, compatibleCountDriverTree, countDriverIdentity } from "./count-driver-identity.ts";
+import { digestOf, sourceDigest } from "./source-identity.ts";
 
 const DIGEST = "d".repeat(64);
 const header = (digest = DIGEST) => JSON.stringify({ version: 1, status: "header", source_digest: digest });
@@ -76,7 +77,7 @@ test("a probe reports the dropped LLVM approval before an incompatible C base dr
 test("the historical adapter redirects only its exact executable entry and keeps the candidate's root and imports", async t => {
   const repo = scratchRepo(t, "native-counts-launcher");
   const env = { ...repo.env, PATH: dirname(process.execPath) + ":" + repo.env.PATH };
-  repo.commit({
+  const commit = repo.commit({
     [COUNT_DRIVER_ENTRY]: 'export const countDriver = "candidate";\n',
     "tooling/bench/host-columns.ts": `import { countDriver } from "./count-driver.ts";
 process.stdout.write(JSON.stringify({ countDriver, cwd: process.cwd(), path: process.env.PATH }) + "\\n");
@@ -96,7 +97,7 @@ ${command}
 printf '%s\\n' '${header()}' '{"row":"event-state","status":"counted","cells":{"nts C":{"instructions":12,"reps":1},"nts LLVM":{"absent":"test arm"}}}' > "$7"
 `, { mode: 0o700 });
   try {
-    const count = (arm: string) => countRow(bench, path, join(repo.dir, arm), DIGEST, env, () => 0, undefined, "", { root: repo.root, launcher });
+    const count = (arm: string) => countRow(bench, path, join(repo.dir, arm), DIGEST, env, () => 0, undefined, "", { root: repo.root, commit, launcher });
     makeBench('node "$PWD/tooling/bench/count-driver.ts" 0 "$5/count/native" -- "$5/event-state.nts"');
     assert.equal((await count("direct")).observations.get("c")?.kind, "counted");
     const row = JSON.parse(readFileSync(join(repo.dir, "direct/rows/event-state.log"), "utf8"));
@@ -123,6 +124,32 @@ printf '%s\\n' '${header()}' '{"row":"event-state","status":"counted","cells":{"
     assert.deepEqual(redirect.redirected(), []);
   } finally { launcher.close(); }
   assert.ok(readdirSync(repo.dir).every(name => !name.startsWith("nts-count-probe-")));
+});
+
+test("a native count digest hold names paths present only in the checkout or commit", async t => {
+  const repo = scratchRepo(t, "native-counts-source-paths");
+  const source = "runtime/opening-handshake/003.html", renamed = "runtime/opening-hafdshake/003.html";
+  const content = "source bytes\n";
+  const commit = repo.commit({ [source]: content, "tooling/cli/source-roots.txt": "nts-bench: runtime\n" }, "count sources");
+  const expected = sourceDigest(repo.root, commit, "nts-bench");
+  const embedded = digestOf([{ path: renamed, content: Buffer.from(content) }]);
+  const bench = join(repo.dir, "nts-bench");
+  writeFileSync(bench, `#!/bin/sh
+printf '%s\\n' '${header(embedded)}' > "$7"
+`, { mode: 0o700 });
+  const count = () => countRow(bench, "benchmarks/cases/fib", join(repo.dir, "out"), expected, repo.env,
+    () => 0, undefined, "", { root: repo.root, commit });
+  const at = (path: string) => join(repo.root, path);
+  mkdirSync(dirname(at(renamed)));
+  renameSync(at(source), at(renamed));
+  await assert.rejects(count(), (error: unknown) => error instanceof ToolingInstrumentError && error.kind === "tooling-setup"
+    && error.message.includes(`digest ${embedded.slice(0, 12)}, expected ${expected.slice(0, 12)}`)
+    && error.message.includes(`only in the current checkout: ["${renamed}"]`)
+    && error.message.includes(`only in the commit: ["${source}"]`));
+
+  renameSync(at(renamed), at(source));
+  await assert.rejects(count(), (error: unknown) => error instanceof ToolingInstrumentError && error.kind === "tooling-setup"
+    && error.message.includes("only in the current checkout: []. Source paths only in the commit: []."));
 });
 
 test("a probe's driver identity uses the actual controller blob and the candidate harness", t => {

@@ -39,7 +39,7 @@ import { benchmarkCases, benchmarkIdentities } from "./case-inputs.ts";
 import { runCells } from "./run-cells.ts";
 import { COUNT_REPLAY_REQUEST, fixedRepetitions } from "./count-driver.ts";
 import { KNOWN_UNSTEADY } from "./known-unsteady.ts";
-import { sourceDigest } from "./source-identity.ts";
+import { sourceDigest, sourcePathDifferences } from "./source-identity.ts";
 import { countDriverIdentity, hostTools } from "./count-driver-identity.ts";
 import { COUNT_DRIVER_ENTRY, countProbeLauncher, requireCountCheckout } from "./count-probe-launcher.ts";
 
@@ -62,11 +62,11 @@ export const brief = (reason: string) => {
 };
 
 /** One row's structured count lines (nts-bench --counts) as an observation per backend. */
-export function rowObservations(text: string, row: string, digest: string): Map<CountBackend, CountObservation> {
+export function rowObservations(text: string, row: string, digest: string, explainMismatch?: () => string): Map<CountBackend, CountObservation> {
   const lines = text.split("\n").filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>);
   const header = lines.find(line => line.status === "header");
   assert.ok(header, `${row}: the count run wrote no header`);
-  if (header.source_digest !== digest) hold(`${row}: nts-bench was built from sources other than this commit's (digest ${String(header.source_digest).slice(0, 12)}, expected ${digest.slice(0, 12)}); build it at the measured commit`);
+  if (header.source_digest !== digest) hold(`${row}: nts-bench was built from sources other than this commit's (digest ${String(header.source_digest).slice(0, 12)}, expected ${digest.slice(0, 12)}). Build it at the measured commit.${explainMismatch ? " " + explainMismatch() : ""}`);
   const result = lines.find(line => line.row === row && line.status !== "header");
   const all = (observation: CountObservation) => new Map(COUNT_BACKENDS.map(backend => [backend, observation]));
   if (!result) return all({ kind: "missing", reason: "the count run ended without this row's result" });
@@ -116,7 +116,7 @@ export function readBase(directory: string, root: string, expected?: string) {
 }
 
 type Measured = { path: string; observations: Map<CountBackend, CountObservation>; wall_s: number };
-type BenchInputs = { root: string; driver?: string; launcher?: ReturnType<typeof countProbeLauncher> };
+type BenchInputs = { root: string; commit: string; driver?: string; launcher?: ReturnType<typeof countProbeLauncher> };
 const NATIVE_SUFFIX = { c: "nts", llvm: "ntsllvm" } as const;
 
 /** Only comparable base cells request replay. Case directories are immediate
@@ -146,7 +146,7 @@ export function requireProbeDriver(snapshots: ReadonlyMap<CountBackend, CountSna
 
 /** Count one row in a build directory of its own, so rows run at once. */
 export async function countRow(bench: string, path: string, output: string, digest: string, env: NodeJS.ProcessEnv, clock: () => number,
-  replay: string | undefined, pass = "", inputs: BenchInputs = { root: ROOT }): Promise<Measured> {
+  replay: string | undefined, pass: string, inputs: BenchInputs): Promise<Measured> {
   const name = basename(path), build = join(output, "build", name), rows = join(output, "rows");
   mkdirSync(rows, { recursive: true });
   const counts = join(rows, `${name}${pass}.jsonl`), log = join(rows, `${name}${pass}.log`), started = clock();
@@ -168,7 +168,14 @@ export async function countRow(bench: string, path: string, output: string, dige
     const why = status.signal ? `stopped by ${status.signal}` : `exited ${status.code} before writing a result`;
     return { path, wall_s, observations: new Map(COUNT_BACKENDS.map(backend => [backend, { kind: "missing", reason: `nts-bench ${why}; see ${log}` }])) };
   }
-  const observations = rowObservations(readFileSync(counts, "utf8"), name, digest);
+  const observations = rowObservations(readFileSync(counts, "utf8"), name, digest, () => {
+    try {
+      const { checkoutOnly, commitOnly } = sourcePathDifferences(inputs.root, inputs.commit, "nts-bench", env);
+      return `Source paths only in the current checkout: ${JSON.stringify(checkoutOnly)}. Source paths only in the commit: ${JSON.stringify(commitOnly)}.`;
+    } catch (error) {
+      return `Could not compare current checkout and commit source paths: ${String(error)}`;
+    }
+  });
   if (redirect) {
     const binaries = redirect.redirected();
     for (const [backend, observation] of observations)
@@ -285,7 +292,7 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
     const approvalScope = { cases, ownerCases: probe && acceptances.length ? new Set(benchmarkCases(ROOT, { allowEmpty: true })) : cases };
     const sources = await benchmarkIdentities(root, paths, scratch);
     const identities = new Map(paths.map(path => [path, { source: sources.get(path)!, driver }]));
-    let inputs: BenchInputs = { root };
+    let inputs: BenchInputs = { root, commit };
     if (probe && base) {
       const preflight = checkProbeBase(commit, base, identities, driver, acceptances, approvalScope);
       if (preflight.length) {
@@ -294,11 +301,11 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
       }
       const candidateBlob = git(root, "rev-parse", `${commit}:${COUNT_DRIVER_ENTRY}`);
       if (execFileSync(bench, ["--help"], { cwd: root, env, encoding: "utf8" }).includes("--count-driver <file>"))
-        inputs = { root, driver: COUNT_DRIVER };
+        inputs = { root, commit, driver: COUNT_DRIVER };
       else {
         // The gate's run temporary also reclaims the launcher if the step is killed.
         launcher = countProbeLauncher(root, candidateBlob, COUNT_DRIVER, env, scratch);
-        inputs = { root, launcher };
+        inputs = { root, commit, launcher };
       }
       recordProvenance = () => durableRecord(join(output!, "provenance.json"), {
         version: 1, commit, controller, base: base.revision, snapshot: base.fingerprint, digest,

@@ -1,4 +1,5 @@
 import {gitArguments} from "../gate/git-arguments/main.ts";
+import {rebuildIndexArguments} from "../gate/worktree-index.ts";
 import {withStateWrite} from '../gate/state-file.ts';
 // The landing service: the queue drained one change at a time, against the
 // newest main (docs/workflow.md, "Landing: the landing check").
@@ -675,6 +676,7 @@ export function prepareTree(root: string, tree: string, tip: string, env?: NodeJ
   else {
     // Nobody edits this tree: anything in it that is not the commit is a previous check's.
     run(["checkout", "-q", "--detach", "--force", tip], tree);
+    run(rebuildIndexArguments(tip), tree);
     run(["clean", "-fdq", "-e", "third_party", "-e", "node_modules", "-e", "**/node_modules"], tree);
   }
   linkTree(tree, "gate", root, { env: env ?? process.env });

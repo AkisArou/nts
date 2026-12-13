@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gitArguments } from "../gate/git-arguments/main.ts";
+import { rebuildIndexArguments } from "../gate/worktree-index.ts";
 import { reportAbsent } from "../gate/candidate-workspace.ts";
 import type { ProofMode } from "./dry-run.ts";
 import { runWorkerProof } from "./worker-proof-archive.ts";
@@ -234,7 +235,7 @@ async function prove({ root, common, tree, sha, main, mode, args }: Submission, 
       // fresh replay object is protected by Git's ordinary prune grace period.
       writeFileSync(join(privateGit, "HEAD"), `${tip}\n`);
       writeFileSync(join(privateGit, "commondir"), `${common}\n`);
-      gitOutput(candidate, ["read-tree", "--reset", "-u", tip]);
+      gitOutput(candidate, rebuildIndexArguments(tip));
       if (gitOutput(candidate, ["ls-files", "--", "pnpm-lock.yaml"])) {
         receipts = [dependencies.installationIdentityPath(root, candidate), dependencies.installationCatalogPath(root, candidate)];
       }

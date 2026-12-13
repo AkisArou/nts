@@ -1,5 +1,6 @@
 import {cargoSync} from '../gate/cargo.ts';
 import {gitArguments} from "../gate/git-arguments/main.ts";
+import {rebuildIndexArguments} from "../gate/worktree-index.ts";
 // A compiler binary that says where it came from.
 //
 //   node tooling/conformance/pin.ts <rev>                      build <rev> as committed
@@ -197,7 +198,10 @@ export function pin(rev, opts = {}) {
 
 /** The build itself, run only under the lock. */
 function build(sha, diff, applied, dir) {
-  if (existsSync(join(TREE, ".git"))) git(["checkout", "--detach", "-q", "--force", sha], TREE);
+  if (existsSync(join(TREE, ".git"))) {
+    git(["checkout", "--detach", "-q", "--force", sha], TREE);
+    git(rebuildIndexArguments(sha), TREE);
+  }
   else git(["worktree", "add", "--detach", "-q", TREE, sha]);
   // A previous pin's patch or build output must not survive into this one.
   git(["clean", "-fdq", "-e", "third_party"], TREE);
@@ -222,7 +226,7 @@ function build(sha, diff, applied, dir) {
   const after = state();
   if (after !== before) throw new Error(`the pin tree changed during the build of ${keyOf(sha, applied)} (${before} -> ${after}); nothing was pinned`);
   // Undo the applied diff so the next pin starts from a commit.
-  if (diff) git(["checkout", "--force", "-q", sha], TREE);
+  if (diff) git(rebuildIndexArguments(sha), TREE);
 
   const record = {
     sha,
