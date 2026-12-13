@@ -362,12 +362,15 @@ fn pic_interposition_policy_follows_the_wrapped_compiler() {
         }
     }
     // A failed probe is an explicit build failure, not a guessed compiler.
-    std::fs::write(&wrapper, "#!/bin/sh\nfor arg; do if [ \"$arg\" = -dM ]; then echo probe-refused >&2; exit 42; fi; done\nexec \"$@\"\n").expect("failing probe");
+    // A fresh executable: rewriting the wrapper in place would hold a write
+    // descriptor to the file this build then runs.
+    let failing = project.join("failing-cc-wrapper");
+    scratch::write_executable(&failing, "#!/bin/sh\nfor arg; do if [ \"$arg\" = -dM ]; then echo probe-refused >&2; exit 42; fi; done\nexec \"$@\"\n").expect("failing probe");
     let built = output_of(
         Command::new(env!("CARGO_BIN_EXE_nts"))
             .arg("build")
             .arg(project.join("tsconfig.json"))
-            .env("CC", format!("{} gcc", wrapper.display())),
+            .env("CC", format!("{} gcc", failing.display())),
     )
     .expect("build");
     assert!(!built.status.success(), "{built:?}");

@@ -17,6 +17,11 @@ test('a test giving a file execute bits in-process is refused',()=>{
     '#[test] fn second(){let nts=env!("CARGO_BIN_EXE_nts");fs::copy(nts,dir.join("nts")).unwrap();}',
     '#[test] fn second(){let me=std::env::current_exe().unwrap();if ok {std::fs::copy(&me,&other).unwrap();}}',
     '#[test] fn second(){std::fs::copy(&script,&copy).unwrap();std::fs::set_permissions(&copy,Permissions::from_mode(0o755)).unwrap();}',
+    // An owner-made executable rewritten in place (#1555 review: build.rs's PIC test).
+    '#[test] fn rewrite(){let wrapper=project.join("cc-wrapper");scratch::write_executable(&wrapper,"a").unwrap();for c in ["gcc"] {run(&wrapper);} std::fs::write(&wrapper,"b").expect("failing probe");}',
+    '#[test] fn rewrite(){scratch::write_executable(dir.join("cc"),"a").unwrap();if fail {std::fs::File::create(dir.join("cc")).unwrap();}}',
+    '#[test] fn rewrite(){scratch::copy_executable(env!("CARGO_BIN_EXE_nts"),&other).unwrap();std::fs::OpenOptions::new().append(true).open(&other).unwrap();}',
+    '#[test] fn rewrite(){scratch::write_executable(&tool,"a").unwrap();std::fs::copy(&replacement,&tool).unwrap();}',
   ])assert.equal(inspectRustExecutableWrites('crate/src/lib.rs',source).length,1,source);
   assert.equal(inspectRustExecutableWrites('crate/tests/case.rs','fn helper(){Permissions::from_mode(0o755);}',true).length,1);
 });
@@ -38,6 +43,9 @@ test('directories, modes without execute bits, masks and production code pass',(
     '#[test] fn data(){std::fs::copy(root.join("runtime/jvm/build.sh"),runtime.join("build.sh")).unwrap();Command::new("sh").arg(runtime.join("build.sh"));}',
     '#[test] fn into_it(){std::fs::copy(&fixture,dir.join(env!("CARGO_BIN_EXE_nts"))).unwrap();}',
     'fn production(){std::fs::copy(executable,bundle.join(name)).unwrap();std::fs::copy(std::env::current_exe()?,&to)?;}',
+    // A fresh owner path for the second executable, and reads of the first.
+    '#[test] fn fresh(){scratch::write_executable(&wrapper,"a").unwrap();scratch::write_executable(project.join("failing-cc-wrapper"),"b").unwrap();std::fs::read(&wrapper).unwrap();std::fs::File::open(&wrapper).unwrap();std::fs::write(project.join("trace"),"").unwrap();}',
+    '#[test] fn one(){scratch::write_executable(&wrapper,"a").unwrap();} #[test] fn other(){std::fs::write(&wrapper,"b").unwrap();}',
   ])assert.deepEqual(inspectRustExecutableWrites('crate/src/lib.rs',source),[],source);
 });
 
