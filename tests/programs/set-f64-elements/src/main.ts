@@ -37,6 +37,7 @@
 // expect-ir: c llvm: count call.extern(nts_set_new_f64) in closureWriter == 0
 // expect-ir: c llvm: count call.extern(nts_set_new_f64) in capturedWriter == 0
 // expect-ir: c llvm: count call.extern(nts_set_new_f64) in closureNumbers >= 1
+// expect-ir: c llvm: count call.extern(nts_set_add_f64) in Closure5#call >= 1
 // expect-ir: c llvm: count call.extern(nts_set_key_at_f64) in closureNumbers >= 1
 // expect-ir: c llvm: count call.extern(nts_set_new_f64) in dispatchedWriters >= 1
 // expect-ir: c llvm: count call.extern(nts_set_has_f64) in dispatchedWriters >= 1
