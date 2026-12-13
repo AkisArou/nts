@@ -63,31 +63,57 @@ function descriptorSnapshot(directory:string,expired:()=>boolean){
   }finally{descriptors.closeSync();}
 }
 
-export const PROCESS_WAIT_ATTEMPTS=3;
-export type ProcessWaitRead={state:string;wchan:string;stateAgain:string};
+const PROCESS_WAIT_ATTEMPTS=3;
+/** One status read: the main thread's State and its context-switch counts. */
+export type ProcessWaitMark={state:string;voluntary:number;nonvoluntary:number};
+export type ProcessWaitRead={before:ProcessWaitMark;wchan:string;after:ProcessWaitMark};
 export type ProcessWait={state:string;wchan:string}|{unavailable:string;reads:ProcessWaitRead[]};
 
-function processState(status:string,file:string):string{
-  const state=/^State:[ \t]*(.+)$/m.exec(status)?.[1];
-  if(!state)throw Error('missing State in '+file);
-  return state;
+function waitMark(status:string):ProcessWaitMark{
+  const field=(name:string)=>{
+    const value=new RegExp(`^${name}:[ \t]*(.+)$`,'m').exec(status)?.[1];
+    if(!value)throw Error(`missing ${name} in status`);
+    return value;
+  };
+  const count=(name:string)=>{
+    const value=Number(field(name));
+    if(!Number.isSafeInteger(value)||value<0)throw Error(`invalid ${name} in status`);
+    return value;
+  };
+  return {state:field('State'),voluntary:count('voluntary_ctxt_switches'),nonvoluntary:count('nonvoluntary_ctxt_switches')};
 }
+const sameMark=(a:ProcessWaitMark,b:ProcessWaitMark)=>
+  a.state===b.state&&a.voluntary===b.voluntary&&a.nonvoluntary===b.nonvoluntary;
 
 /** A process's state and wait channel at one instant. procfs gives them in
- * separate files, and the kernel's wchan is '0' while the task runs, so a
- * process woken between the reads pairs a sleep with no wait channel. Accept
- * a read only when State agrees before and after it and the wchan agrees with
- * that state: running ⇔ '0', any other state ⇔ a kernel symbol. */
+ * separate files, so the process can move between the reads: woken, it pairs
+ * a sleep with wchan '0' (the kernel's answer while a task runs); stopped and
+ * resumed, it pairs a sleep with do_signal_stop. The status read's context-
+ * switch counts order the reads: a task cannot sleep, stop, wake or run
+ * without one. Accept a read only when State and both counts are unchanged
+ * across it and the wchan agrees with the state: running ⇔ '0', any other
+ * state ⇔ a kernel symbol.
+ * Known limit: inside __schedule, from deactivate_task to the context switch
+ * (under the run-queue lock, with interrupts off), the task is off its queue
+ * but its switch is not yet counted, so a wchan read there unwinds the
+ * previous switch-out's stack. It can pair a non-running state with that
+ * earlier symbol: a well-formed pair, never a sleep with '0'. That is
+ * tolerated because wchan is diagnostic text that no caller parses. */
 export function processWait(read:(file:'status'|'wchan')=>string,expired:()=>boolean):ProcessWait{
   const reads:ProcessWaitRead[]=[];
   for(let attempt=0;attempt<PROCESS_WAIT_ATTEMPTS&&!(attempt>0&&expired());attempt++){
-    const state=processState(read('status'),'status');
+    const before=waitMark(read('status'));
     const wchan=read('wchan').trim();
-    const stateAgain=processState(read('status'),'status');
-    if(state===stateAgain&&state.startsWith('R')===(wchan==='0'))return {state,wchan};
-    reads.push({state,wchan,stateAgain});
+    const after=waitMark(read('status'));
+    if(sameMark(before,after)&&before.state.startsWith('R')===(wchan==='0'))return {state:before.state,wchan};
+    reads.push({before,wchan,after});
   }
   return {unavailable:`no paired read settled (${reads.length} attempted)`,reads};
+}
+
+/** The procfs reader processWait takes for a live process. */
+export function processWaitReader(pid:number):(file:'status'|'wchan')=>string{
+  return file=>readFileSync(`/proc/${pid}/${file}`,'utf8');
 }
 
 function processCgroup(pid:number):string|undefined{
@@ -142,7 +168,7 @@ function inactivitySnapshot(birth:ProcessGroupBirth,command:string,args:readonly
       const observed=pid===birth.pid?leader:readProcessStat(pid,undefined,unreadableIsAbsent);
       if(!observed?.live||!belongs(pid,observed))continue;
       const root=`/proc/${pid}`;
-      const wait=diagnosticRead(()=>processWait(file=>readFileSync(`${root}/${file}`,'utf8'),expired));
+      const wait=diagnosticRead(()=>processWait(processWaitReader(pid),expired));
       const fds=diagnosticRead(()=>descriptorSnapshot(`${root}/fd`,expired));
       const current=diagnosticRead(()=>readProcessStat(pid));
       if(!current)processes.push({pid,disposition:'departed during capture'});

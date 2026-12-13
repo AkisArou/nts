@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import {existsSync,readFileSync,writeFileSync} from 'node:fs';
+import {spawn} from 'node:child_process';
+import {existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {test} from 'node:test';
-import {activeCommand,processWait,PROCESS_WAIT_ATTEMPTS,type CommandObservations,type BoundedEntry,type ProcessWaitRead} from './active-command.ts';
+import {activeCommand,processWait,processWaitReader,type CommandObservations,type BoundedEntry,type ProcessWaitRead} from './active-command.ts';
 import {commandObservationFixture} from './command-observations-fixture.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {testScratch} from './test-scratch.ts';
@@ -53,8 +54,8 @@ for(const kind of ['hung','runaway','timeout'] as const)test('the bridge publish
 function assertWaitGuarantee(captured:{state?:string;wchan?:string;wait?:{unavailable:string;reads:ProcessWaitRead[]}}){
   if(captured.wait){
     assert.equal(captured.state,undefined);assert.equal(captured.wchan,undefined);
-    assert.match(captured.wait.unavailable,/^no paired read settled \([1-9]\d* attempted\)$/);
-    assert.ok(captured.wait.reads.length>=1&&captured.wait.reads.length<=PROCESS_WAIT_ATTEMPTS);
+    assert.match(captured.wait.unavailable,/^no paired read settled \([123] attempted\)$/);
+    assert.ok(captured.wait.reads.length>=1&&captured.wait.reads.length<=3);
     return;
   }
   assert.match(captured.state!,/^[SR]\b/);
@@ -62,49 +63,114 @@ function assertWaitGuarantee(captured:{state?:string;wchan?:string;wait?:{unavai
   else assert.equal(captured.wchan,'0');
 }
 
+type Mark=readonly [state:string,voluntary:number,nonvoluntary:number];
 /** A scripted /proc: each read answers the next line of its file's script. */
-function scriptedProc(script:readonly (readonly [state:string,wchan:string,stateAgain:string])[]){
+function scriptedProc(script:readonly (readonly [before:Mark,wchan:string,after:Mark])[]){
   const reads:string[]=[];
-  const lines=script.flatMap(([state,wchan,stateAgain])=>[['status',state],['wchan',wchan],['status',stateAgain]] as const);
+  const status=([state,voluntary,nonvoluntary]:Mark)=>
+    `Name:\tnode\nState:\t${state}\nTgid:\t51\nvoluntary_ctxt_switches:\t${voluntary}\nnonvoluntary_ctxt_switches:\t${nonvoluntary}\n`;
+  const lines=script.flatMap(([before,wchan,after])=>[['status',status(before)],['wchan',wchan+'\n'],['status',status(after)]] as const);
   return {reads,read(file:'status'|'wchan'){
     const next=lines[reads.length];
     assert.ok(next,'read past the script');assert.equal(file,next[0]);
     reads.push(file);
-    return file==='status'?`Name:\tnode\nState:\t${next[1]}\nTgid:\t51\n`:next[1]+'\n';
+    return next[1];
   }};
 }
 const asleep='S (sleeping)',running='R (running)';
+const mark=([state,voluntary,nonvoluntary]:Mark)=>({state,voluntary,nonvoluntary});
 const never=()=>false;
 
 test('a process that stays asleep is recorded with its wait channel',()=>{
-  const proc=scriptedProc([[asleep,'do_epoll_wait',asleep]]);
+  const proc=scriptedProc([[[asleep,10,2],'do_epoll_wait',[asleep,10,2]]]);
   assert.deepEqual(processWait(proc.read,never),{state:asleep,wchan:'do_epoll_wait'});
 });
 
 test('a process woken between its state and wchan reads is recorded running',()=>{
-  const proc=scriptedProc([[asleep,'0',running],[running,'0',running]]);
+  const proc=scriptedProc([[[asleep,10,2],'0',[running,10,2]],[[running,10,2],'0',[running,10,2]]]);
   assert.deepEqual(processWait(proc.read,never),{state:running,wchan:'0'});
   assert.deepEqual(proc.reads,['status','wchan','status','status','wchan','status']);
 });
 
 test('a process woken between its reads and asleep again is recorded with its wait channel',()=>{
-  const proc=scriptedProc([[asleep,'0',asleep],[asleep,'do_epoll_wait',asleep]]);
+  const proc=scriptedProc([[[asleep,10,2],'0',[asleep,11,2]],[[asleep,11,2],'do_epoll_wait',[asleep,11,2]]]);
   assert.deepEqual(processWait(proc.read,never),{state:asleep,wchan:'do_epoll_wait'});
 });
 
-test('a wait that never settles is recorded unavailable with its bounded reads',()=>{
-  const flapping=[asleep,'0',running] as const;
-  const proc=scriptedProc(Array.from({length:PROCESS_WAIT_ATTEMPTS},()=>flapping));
-  assert.deepEqual(processWait(proc.read,never),{
-    unavailable:`no paired read settled (${PROCESS_WAIT_ATTEMPTS} attempted)`,
-    reads:Array.from({length:PROCESS_WAIT_ATTEMPTS},()=>({state:asleep,wchan:'0',stateAgain:running}))});
-  assert.equal(proc.reads.length,3*PROCESS_WAIT_ATTEMPTS);
+test('a process stopped and resumed between its reads is read again, though its state reads the same',()=>{
+  const proc=scriptedProc([[[asleep,10,2],'do_signal_stop',[asleep,12,2]],[[asleep,12,2],'do_epoll_wait',[asleep,12,2]]]);
+  assert.deepEqual(processWait(proc.read,never),{state:asleep,wchan:'do_epoll_wait'});
+  assert.equal(proc.reads.length,6);
+});
+
+test('a process preempted between its reads is read again',()=>{
+  const proc=scriptedProc([[[running,10,2],'0',[running,10,3]],[[running,10,3],'0',[running,10,3]]]);
+  assert.deepEqual(processWait(proc.read,never),{state:running,wchan:'0'});
+  assert.equal(proc.reads.length,6);
+});
+
+test('an asleep state whose wait channel reads 0 with unchanged marks is never published',()=>{
+  // A non-dumpable process blocked in a pipe read: its marks never move, but
+  // the kernel withholds its wait channel. Only the state check rejects it.
+  const hidden=[[asleep,18,23],'0',[asleep,18,23]] as const;
+  const proc=scriptedProc([hidden,hidden,hidden]);
+  const read={before:mark([asleep,18,23]),wchan:'0',after:mark([asleep,18,23])};
+  assert.deepEqual(processWait(proc.read,never),{unavailable:'no paired read settled (3 attempted)',reads:[read,read,read]});
+  assert.equal(proc.reads.length,9);
+});
+
+test('a wait that never settles is recorded unavailable after three paired reads',()=>{
+  const flapping=[[asleep,10,2],'0',[running,10,2]] as const;
+  const proc=scriptedProc([flapping,flapping,flapping]);
+  const read={before:mark([asleep,10,2]),wchan:'0',after:mark([running,10,2])};
+  assert.deepEqual(processWait(proc.read,never),{unavailable:'no paired read settled (3 attempted)',reads:[read,read,read]});
+  assert.equal(proc.reads.length,9);
 });
 
 test('an expired snapshot deadline stops re-reading an unsettled wait',()=>{
-  const proc=scriptedProc([[running,'do_epoll_wait',asleep]]);
-  assert.deepEqual(processWait(proc.read,()=>true),{
-    unavailable:'no paired read settled (1 attempted)',reads:[{state:running,wchan:'do_epoll_wait',stateAgain:asleep}]});
+  const proc=scriptedProc([[[running,10,2],'do_epoll_wait',[asleep,11,2]]]);
+  assert.deepEqual(processWait(proc.read,()=>true),{unavailable:'no paired read settled (1 attempted)',
+    reads:[{before:mark([running,10,2]),wchan:'do_epoll_wait',after:mark([asleep,11,2])}]});
+});
+
+test('a live process that stops itself between its reads is never published asleep in its stop',async t=>{
+  const root=testScratch(t,'process-wait'),trigger=join(root,'trigger'),ready=join(root,'ready');
+  mkdirSync(trigger);
+  const env=fixtureEnvironment(t,{});
+  // Waits in epoll; the trigger makes it stop itself once, as a selector
+  // endpoint does, so SIGCONT returns it to the same wait.
+  const child=spawn(process.execPath,['-e',`const {watch,writeFileSync}=require('node:fs');
+const [trigger,ready]=process.argv.slice(1);let stopped=false;
+watch(trigger,()=>{if(!stopped){stopped=true;process.kill(process.pid,'SIGSTOP');}});
+writeFileSync(ready,'ready');`,trigger,ready],{env,stdio:'ignore'});
+  t.after(()=>{child.kill('SIGKILL');});
+  const pid=child.pid!,read=processWaitReader(pid);
+  await waitFor('the child to install its trigger',()=>existsSync(ready));
+  // Back in its own wait means switched out there: the wchan no longer
+  // unwinds the stop's stack, and that switch is counted.
+  const inOwnWait=()=>{const wait=processWait(read,never);return 'state' in wait&&wait.state.startsWith('S')&&wait.wchan!=='do_signal_stop';};
+  await waitFor('the child to wait in its own epoll',inOwnWait);
+  // The paired read is synchronous, so a child process waits for each move.
+  const awaitChild=(want:'stopped'|'in its own wait')=>{
+    const source=`import {processWait,processWaitReader} from ${JSON.stringify(new URL('./active-process.ts',import.meta.url).href)};
+import {waitFor} from ${JSON.stringify(new URL('./test-wait.ts',import.meta.url).href)};
+const [pid,want]=process.argv.slice(1),read=processWaitReader(Number(pid));
+const at=wait=>'state' in wait&&(want==='stopped'?wait.state.startsWith('T')&&wait.wchan==='do_signal_stop':wait.state.startsWith('S')&&wait.wchan!=='do_signal_stop');
+await waitFor('the child to be '+want,()=>at(processWait(read,()=>false)));`;
+    const moved=spawnTest(process.execPath,['--input-type=module','-e',source,String(pid),want],{cwd:root,encoding:'utf8',env},`wait for the child to be ${want}`);
+    assert.equal(moved.status,0,moved.stderr);
+  };
+  let reads=0,stoppedWchan:string|undefined;
+  const result=processWait(file=>{
+    reads++;
+    if(reads===2){writeFileSync(join(trigger,'stop'),'stop');awaitChild('stopped');return stoppedWchan=read(file);}
+    if(reads===3){child.kill('SIGCONT');awaitChild('in its own wait');}
+    return read(file);
+  },never);
+  assert.equal(stoppedWchan?.trim(),'do_signal_stop','the first paired read saw the stop');
+  assert.notDeepEqual(result,{state:asleep,wchan:'do_signal_stop'},'published asleep in its stop');
+  assert.ok(reads>3,'the stopped read was rejected and read again');
+  assertWaitGuarantee('unavailable' in result?{wait:result}:result);
 });
 
 const sleepingProcess=`const {existsSync,openSync,renameSync,watch,writeFileSync,writeSync}=require('node:fs');
