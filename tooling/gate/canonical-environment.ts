@@ -17,7 +17,7 @@ import {assertSealedOracleRun,refuseDeclinedOracle} from '../differential/oracle
 import {exitCommand,isCommandExit,registerCommandCloser,runAsCommand} from '../differential/command-entry/main.ts';
 import type {NodeResolutionSession} from '../differential/oracle-runtime.ts';
 import type {JobRequest} from './job-admission.ts';
-import {JOB_ENV} from './live-admission.ts';
+import {JOB_ENV,lineDir,startedJobCoversProcess} from './live-admission.ts';
 import {HOST_CAPABILITIES,FIXED_AMBIENT,UNSET_AMBIENT,ownedCacheEnvironment,hostEnvironment,declaredOracleToolchain} from './host-environment.ts';
 import type {Context,EnvironmentReport,GateEnvironment} from './environment-types.ts';
 import {CONTENT_CACHE_ENVIRONMENT,FIXTURE_ENVIRONMENT} from './cache-environment.ts';
@@ -214,6 +214,7 @@ export function gateEnvironment(
   }
   const env: NodeJS.ProcessEnv = legacy ? { ...launcher } : { ...host };
   for (const name of CODE_OWNED) delete env[name];
+  for (const name of PARENT) delete env[name];
   for (const [name, value] of Object.entries(ambient)) {
     if (value === null) delete env[name]; else env[name] = value;
   }
@@ -353,6 +354,9 @@ export async function withPreparedOracle(
   if(!entry||pathToFileURL(resolve(entry)).href!==options.entry)throw new ToolingInstrumentError('tooling-setup','oracle preparation must run at its command entry: '+options.entry);
   const source=realpathSync(resolve(dirname(fileURLToPath(import.meta.url)),'../..'));
   const values=strings(options.owned??{}),{base,inherited}=oracleEntryInputs(process.env,values);
+  const parentJob=base[JOB_ENV];
+  if(parentJob!==undefined&&!startedJobCoversProcess(lineDir(base),parentJob,process.pid))
+    throw new ToolingInstrumentError('tooling-setup','oracle entry '+JOB_ENV+' does not name a live job covering this process: '+parentJob);
   if(inherited?.seal){
     assertSealedOracleRun(base);
     if(reuseOracleEntry(inherited,source))return main(base);
@@ -369,9 +373,7 @@ export async function withPreparedOracle(
     const {admitJob}=await import('./job-admission.ts');
     const key='oracle-entry-'+relative(source,fileURLToPath(options.entry)).replace(/\.[^.]+$/,'').replace(/[^a-z0-9]+/g,'-');
     const setupOnly=options.admissionScope==='setup';
-    const admission=await admitJob(options.admission??{key,what:'standalone oracle entry '+options.entry},{
-      signal:abort.signal,...(setupOnly?{env:{...base}}:{}),
-    });
+    const admission=await admitJob(options.admission??{key,what:'standalone oracle entry '+options.entry},{env:{...base},signal:abort.signal});
     const closeAdmission=async()=>{try{admission.release();}finally{await admission.closed;}};
     let planned:GateEnvironment|undefined,session:NodeResolutionSession|undefined,sessionClosed:Promise<void>|undefined,childClosed:Promise<void>|undefined;
     let run:{path:string;dev:number;ino:number;uid:number}|undefined;
@@ -395,12 +397,10 @@ export async function withPreparedOracle(
     const path=mkdtempSync(join(parent,'entry-')),identity=lstatSync(path);
     run={path,dev:identity.dev,ino:identity.ino,uid:identity.uid};
     planned=gateEnvironment(base,{run:path,standalone:!base[ENVIRONMENT_CONTEXT],oracleRoot:source,owned:values});
-    if(setupOnly){
-      planned.env[JOB_ENV]=admission.id;
-      // Canonical planning drops the launcher's runtime handoff. A borrowed
-      // job keeps its admission and slice for the recorder and its children.
-      if(admission.inherited&&base.NTS_TOOLING_SLICE!==undefined)planned.env.NTS_TOOLING_SLICE=base.NTS_TOOLING_SLICE;
-    }
+    // The entry's sampler already counts the capture and the work it starts.
+    // A borrowed job also keeps its enclosing slice through canonical planning.
+    planned.env[JOB_ENV]=admission.id;
+    if(admission.inherited&&base.NTS_TOOLING_SLICE!==undefined)planned.env.NTS_TOOLING_SLICE=base.NTS_TOOLING_SLICE;
     planned=await sealOracleRun(planned,abort.signal,(acquired,closed)=>{session=acquired;sessionClosed=closed;});
     if(setupOnly){
       // The session stays available, but the entry's work acquires its own

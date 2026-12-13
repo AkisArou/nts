@@ -2884,7 +2884,12 @@ the tooling strict checker owns the source's type checking.
     own size is never charged. A job started inside another
     (`NTS_MACHINE_JOB`: a gate step's tools, an `admit.ts` command, what a
     landing's build starts) starts at once and registers nothing; the job it
-    runs in counts it. A landing's build is a started job of its own
+    runs in counts it. An oracle entry checks that an inherited job is still
+    registered and measures the entry process. After canonical planning the
+    entry hands its admitted job to dependency capture and to the command
+    it covers. The job's peak includes the capture's processes. A setup-only
+    entry releases its own job and withdraws its handoff before the command
+    starts. A landing's build is a started job of its own
     (`landing-build`, `tooling/landing/run.ts`), released before the
     landing's gate run starts, and that run registers as a job of its own.
   - A job's peak is sampled on a thread of its own process every second

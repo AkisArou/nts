@@ -408,6 +408,16 @@ export function readStarted(dir: string, isAlive: (owner: ProcessIdentity) => bo
   return jobs.sort((a, b) => a.since.localeCompare(b.since) || a.id.localeCompare(b.id));
 }
 
+/** A handoff is live only while its started job still measures this process. */
+export function startedJobCoversProcess(dir: string, id: string, pid: number): boolean {
+  const job = readStarted(dir).find(job => job.id === id);
+  if (!job) return false;
+  const { measure } = job;
+  if ("tree" in measure) return processTree(measure.tree).has(pid);
+  const group = processCgroup(pid);
+  return group !== null && (group === measure.cgroup || group.startsWith(`${measure.cgroup}/`));
+}
+
 /** The line's live waiters and started jobs in `dir`, as a reader sees them now. */
 export function lineView(dir: string): { waiting: Waiter[]; started: StartedJob[] } {
   return { waiting: readLine(dir, alive), started: readStarted(dir) };
@@ -883,10 +893,12 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
  * gone names nothing.
  */
 export type LineWait = { id: string; what: string; rank: Priority; since: string };
-export function lineWait(dir: string, group: string, cgroupOf: (pid: number) => string | null = pid => {
+function processCgroup(pid: number): string | null {
   try { return readFileSync(`/proc/${pid}/cgroup`, "utf8").split("\n").find(line => line.startsWith("0::"))?.slice(3) ?? null; }
   catch { return null; }
-}): LineWait | null {
+}
+
+export function lineWait(dir: string, group: string, cgroupOf = processCgroup): LineWait | null {
   for (const waiter of readLine(dir, alive)) {
     const where = cgroupOf(waiter.pid);
     if (where !== null && (where === group || where.startsWith(`${group}/`))) return { id: waiter.id, what: waiter.what, rank: waiter.rank, since: new Date(waiter.arrived).toISOString() };

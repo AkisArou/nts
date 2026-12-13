@@ -300,12 +300,15 @@ test("a run's memory: a step's started job is a parent handoff, a shell's rank i
   // Neither is verdict policy a landing refuses: the one is a run's handoff to
   // the tools in its steps, the other a launcher's code gives.
   assert.doesNotThrow(()=>assertLandingEnvironment({NTS_MACHINE_JOB:job,NTS_MEMORY_PRIORITY:"landing"}));
-  const shell=plan({...base,NTS_MEMORY_PRIORITY:"landing",NTS_MACHINE_JOB:job},{run,standalone:true});
-  assert.deepEqual([shell.env.NTS_MEMORY_PRIORITY,shell.env.NTS_MACHINE_JOB],[undefined,undefined],"a shell's own never reaches the run");
+  const launcher={...base,NTS_MEMORY_PRIORITY:"landing",NTS_MACHINE_JOB:job,NTS_TOOLING_SLICE:"unowned.slice"};
+  const shell=plan(launcher,{run,standalone:true});
+  assert.deepEqual([shell.env.NTS_MEMORY_PRIORITY,shell.env.NTS_MACHINE_JOB,shell.env.NTS_TOOLING_SLICE],
+    [undefined,undefined,undefined],"a shell's own never reaches the run");
   assert.ok(shell.report.dropped.includes("NTS_MEMORY_PRIORITY"),"and its priority is named as discarded");
   assert.equal(shell.report.canonical,true);
-  const old=plan({...base,[ENVIRONMENT_EXPERIMENT]:"today",NTS_MEMORY_PRIORITY:"landing"},{run,standalone:true});
-  assert.equal(old.env.NTS_MEMORY_PRIORITY,undefined,"not even in the old environment, which keeps everything else");
+  const old=plan({...launcher,[ENVIRONMENT_EXPERIMENT]:"today"},{run,standalone:true});
+  assert.deepEqual([old.env.NTS_MEMORY_PRIORITY,old.env.NTS_MACHINE_JOB,old.env.NTS_TOOLING_SLICE],
+    [undefined,undefined,undefined],"the earlier environment experiment also drops the handoffs");
   // The launcher's code gives it, and the run's children keep it.
   const landing=plan(base,{run,owned:{NTS_MEMORY_PRIORITY:"landing"}});
   assert.equal(landing.report.canonical,true);

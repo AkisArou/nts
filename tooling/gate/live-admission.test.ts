@@ -9,18 +9,19 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
 import {
   admitLive, alive, decideStart, enterLine, jobGrowth, landingHeadroom, landingP90, landingPeaks, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
-  readLine, readStarted, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, LOG_DIR, STARTED_VERSION, startedGrowth, rankGroup, rankParentGroup,
+  readLine, readStarted, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, JOB_ENV, LOG_DIR, STARTED_VERSION, startedGrowth, startedJobCoversProcess, rankGroup, rankParentGroup,
   appendLog, countedGrowth, publishRunGrowth, recentRustTestForecastMisses, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type JointAdmission, type StartedJob, type Waiter,
 } from "./live-admission.ts";
 import { parseShown, rankSliceProperties, reconcileRankSlices, sliceChanges } from "./rank-slices.ts";
 import { rankMemoryLowDropIns } from "./rank-slice-drop-ins.ts";
 import { mkdirSync } from "node:fs";
 import type { HostObservationFixture, HostObservations } from "./host-observations.ts";
-import { COST_HISTORY_NAME, machinePeaks, partsToCome, readCostHistory, shareHistory, writeCostHistory } from "./step-scheduling.ts";
+import { COST_HISTORY_NAME, historyFile, machinePeaks, partsToCome, readCostHistory, shareHistory, writeCostHistory } from "./step-scheduling.ts";
 import { lineStatus } from "./admit.ts";
 import { observedRun } from "../landing/run-observations-fixture.ts";
 import { FAIL_FAST_STOP } from "./fail-fast.ts";
@@ -28,11 +29,23 @@ import { releaseWaker } from "../landing/release-wake.ts";
 import { killCause } from "./scopes/step-scope.ts";
 import { CgroupObservations, hostObservations, parseMemoryProtection, parseUnreclaimed } from "./host-observations.ts";
 import { MeasurementBusy, measurementAdmission, measurementQueue } from "./measurement-admission.ts";
-import { assignTestValues } from "./test-environment.ts";
+import { assignTestValues, fixtureEnvironment } from "./test-environment.ts";
 import { ownMemory } from "./test-memory.ts";
 import { testScratch } from "./test-scratch.ts";
-import { waitFor } from "./test-wait.ts";
+import { spawnTest, waitFor } from "./test-wait.ts";
 import { RANK_SLICE, RANK_SLICES } from "./ranks.ts";
+import { gateEnvironment } from "./canonical-environment.ts";
+import { FIXTURE_ENVIRONMENT } from "./cache-environment.ts";
+import { DiskCapacity } from "./disk-capacity.ts";
+import { generatedJavaScript } from "./generated-javascript.ts";
+import { hostEnvironment } from "./host-environment.ts";
+import { copyModuleClosure } from "./module-closure-fixture.ts";
+import { fixtureInput } from "./reader-inputs/main.ts";
+import { removable } from "./run-temporary.ts";
+import { startTestUnit, testUserManager } from "./test-unit.ts";
+import { toolingSliceArgs } from "./tooling-slice.ts";
+import { fixtureToolingSlice } from "./tooling-slice-fixture.ts";
+import { oracleWorkspaceFixture } from "../differential/oracle-workspace-fixture.ts";
 
 const GiB = 2 ** 30;
 const me = processIdentity(process.pid)!;
@@ -624,6 +637,131 @@ async function waitsOrStarts(l: ReturnType<typeof line>, job: Job) {
 }
 
 const logRecords = (dir: string) => readdirSync(join(dir, LOG_DIR)).flatMap(day => readFileSync(join(dir, LOG_DIR, day), "utf8").trim().split("\n").map(line => JSON.parse(line)));
+
+test("an oracle entry's cold capture uses its holder while unrelated jobs wait in FIFO order", async t => {
+  if (process.platform !== "linux") { t.skip("Linux machine line and capture scope"); return; }
+  const root = testScratch(t, "oracle-holder"), tree = join(root, "tree");
+  const { slice } = fixtureToolingSlice(t);
+  const launcher = fixtureEnvironment(t);
+  const entry = join(tree, "tooling/gate/canonical-environment.ts");
+  mkdirSync(tree);
+  copyModuleClosure([fixtureInput(new URL("./canonical-environment.ts", import.meta.url), { dataNamespaces: {} })], tree);
+  const { cache } = oracleWorkspaceFixture(t, tree, { mode: "private", coldInstall: true });
+
+  const memoryDir = join(root, "memory"), available = 8 * GiB;
+  const diskHeld = { freeBytes: 0, freeInodes: 2 ** 30 };
+  const diskFree = { freeBytes: 2 ** 40, freeInodes: 2 ** 30 };
+  const memory = ownMemory(memoryDir, { ...reading(available), disk: diskHeld });
+  const dir = memory.NTS_MEMORY_LEDGER, host = hostObservations(memory);
+  const capacity = new DiskCapacity({ env: memory, host });
+  const key = "oracle-entry-tooling-gate-canonical-environment", history = historyFile(memory);
+  assert.equal(writeCostHistory(history, { jobs: [{ key, peak: 7 * GiB }] }), undefined);
+  const capture = join(root, "capture.json"), build = join(root, "build"), ready = join(root, "ready.json"), finish = join(root, "finish");
+  const payload = join(root, "payload.mjs"), preload = join(root, "capture.mjs");
+  const wait = JSON.stringify(new URL("./test-wait.ts", import.meta.url).href);
+  const record = JSON.stringify(new URL("./durable-record.ts", import.meta.url).href);
+  writeFileSync(preload, generatedJavaScript(`
+import { existsSync } from "node:fs";
+import { waitFor } from ${wait};
+import { durableRecord } from ${record};
+if (process.argv[2] === "--build" && process.argv[1]?.endsWith("/oracle-dependencies.ts")) {
+  durableRecord(${JSON.stringify(capture)}, { pid: process.pid, job: process.env.NTS_MACHINE_JOB });
+  await waitFor("capture charge sampled", () => existsSync(${JSON.stringify(build)}));
+}
+`));
+  writeFileSync(payload, generatedJavaScript(`
+import { existsSync } from "node:fs";
+import { waitFor } from ${wait};
+import { durableRecord } from ${record};
+const capability = JSON.parse(process.env.NTS_ORACLE_DEPENDENCIES);
+durableRecord(${JSON.stringify(ready)}, { job: process.env.NTS_MACHINE_JOB, sealed: Boolean(capability.seal) });
+await waitFor("oracle payload release", () => existsSync(${JSON.stringify(finish)}));
+`));
+  const planned = gateEnvironment(hostEnvironment(launcher), { run: join(root, "run"), oracleRoot: tree, owned: {
+    ...memory, ...cache.owned, [FIXTURE_ENVIRONMENT]: "1", NTS_TOOLING_SLICE: slice,
+    NODE_OPTIONS: "--import=" + pathToFileURL(preload).href,
+  } });
+  const unit = "nts-oracle-holder-" + randomUUID();
+  const command = [process.execPath, entry, "--oracle", payload];
+  const running = startTestUnit([`--unit=${unit}`, "--collect", "--wait", "--pipe", "-p", "LimitCORE=0",
+    ...toolingSliceArgs({ NTS_TOOLING_SLICE: slice }, "agent"),
+    `--working-directory=${tree}`,
+    ...Object.entries(planned.env).flatMap(([name, value]) => value === undefined ? [] : [`--setenv=${name}=${value}`]),
+    "--", ...command], { env: launcher });
+  const abort = new AbortController();
+  const contenders: Promise<unknown>[] = [], order: string[] = [];
+  const waiting = () => readLine(dir, alive);
+  const options = { stopped: running.stopped };
+  const queue = async (what: string, peakBytes: number) => {
+    const pending = admitLive({ dir, host, rank: "agent", what, arrived: contenders.length, signal: abort.signal, everyMs: 5, report: () => {},
+      forecast: { peakBytes, borrowed: [] },
+      commit: () => { order.push(what); } });
+    contenders.push(pending.catch(() => {}));
+    await waitFor(what + " in line", () => waiting().some(job => job.what === what), options);
+  };
+  try {
+    await waitFor("oracle capture's disk barrier", () => capacity.diskWaits().some(wait => wait.what === "oracle dependency capture"), options);
+    const [holder] = readStarted(dir);
+    assert.ok(holder);
+    assert.equal(holder.key, key);
+    assert.deepEqual(holder.measure, { tree: holder.owner.pid });
+    assert.equal(startedJobCoversProcess(dir, holder.id, process.pid), false, "an unrelated process cannot borrow a live token");
+    const parentBytes = 192 * 2 ** 20, captureBytes = 768 * 2 ** 20;
+    ownMemory(memoryDir, { availableKiB: available / 1024, resident: {
+      kind: "fixed", defaultBytes: 0, processes: { [holder.owner.pid]: parentBytes },
+    } });
+    await queue("earlier unrelated request", 4 * GiB);
+    await queue("later unrelated request", GiB);
+    const [head] = waiting();
+    assert.ok(head);
+    const held = decideStart(head, waiting(), liveObservation(host, dir));
+    assert.equal(held.roomBytes, available - (7 * GiB - parentBytes));
+    assert.equal(held.start, false);
+
+    ownMemory(memoryDir, { availableKiB: available / 1024, disk: diskFree, wallClock: { kind: "fixed", now: contenders.length } });
+    const captureWaiter = () => waiting().find(job => job.what === "oracle dependency capture");
+    await waitFor("capture starts or re-enters the machine line", () => existsSync(capture) || captureWaiter() !== undefined, options);
+    assert.equal(captureWaiter()?.pid, undefined,
+      `capture re-entered the line behind ${waiting()[0]?.what} while holder pid ${holder.owner.pid} still blocked it`);
+    const child = JSON.parse(readFileSync(capture, "utf8"));
+    assert.equal(child.job, holder.id);
+    assert.notEqual(child.pid, holder.owner.pid);
+    assert.deepEqual(readStarted(dir).map(job => job.id), [holder.id]);
+    ownMemory(memoryDir, { availableKiB: available / 1024, resident: {
+      kind: "fixed", defaultBytes: 0, processes: { [holder.owner.pid]: parentBytes, [child.pid]: captureBytes },
+    } });
+    const wholePeak = parentBytes + captureBytes;
+    await waitFor("holder's sampler includes capture charge", () => readStarted(dir)[0]?.sampledPeak === wholePeak, options);
+    assert.deepEqual(order, []);
+    writeFileSync(build, "");
+    await waitFor("sealed oracle payload", () => existsSync(ready), options);
+    assert.deepEqual(JSON.parse(readFileSync(ready, "utf8")), { job: holder.id, sealed: true });
+    assert.deepEqual(waiting().map(job => job.what), ["earlier unrelated request", "later unrelated request"]);
+    writeFileSync(finish, "");
+    const result = await running.ended;
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    await Promise.all(contenders);
+    assert.deepEqual(order, ["earlier unrelated request", "later unrelated request"]);
+    assert.deepEqual(readStarted(dir), []);
+    const costs = readCostHistory(history);
+    assert.equal(costs.jobs.get(key)?.observations.at(-1)?.peak, wholePeak);
+    assert.equal(costs.jobs.has("oracle-dependency-capture"), false);
+    assert.deepEqual(logRecords(dir).filter(event => event.kind === "start").map(event => event.key ?? event.what),
+      [key, "earlier unrelated request", "later unrelated request"]);
+
+    const stale = spawnTest(command[0]!, command.slice(1), { cwd: tree, encoding: "utf8",
+      env: { ...planned.env, [JOB_ENV]: holder.id } });
+    assert.notEqual(stale.status, 0, stale.stdout + stale.stderr);
+    assert.match(stale.stderr, /NTS_MACHINE_JOB does not name a live job covering this process/);
+    assert.deepEqual(readStarted(dir), []);
+  } finally {
+    abort.abort();
+    await Promise.all(contenders);
+    testUserManager("systemctl", ["stop", unit], { env: launcher });
+    await running.ended;
+    removable(root);
+  }
+});
 
 // The admitted jobs of the trial's counterfactual at 2026-11-29T07:14:20.299Z
 // (~/.cache/nts-scratch/1144/trial-report/ledger.jsonl.gz, request 0a60dc74):
