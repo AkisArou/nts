@@ -1011,12 +1011,7 @@
       },
       "declarations": {
         "imports": [],
-        "assets": [
-          {
-            "kind": "membership",
-            "path": "../../../"
-          }
-        ]
+        "assets": []
       }
     },
     {

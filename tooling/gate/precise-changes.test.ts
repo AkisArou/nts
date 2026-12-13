@@ -21,8 +21,11 @@ test("documentation and notebook records owe only declared tree checks", () => {
     for (const name of got) assert.ok(listed.stdout.split(/\s+/).includes(name), name);
   }
   // A new top-level entry changes the repository root's listing, which the
-  // bench tests' comparators read: it owes them whatever it holds.
-  assert.ok(owed([{ path: "NOTICE.md", added: true }]).some(row => row.name === "directory membership read by tooling/bench/tests/integration.rs" && (row.steps as readonly string[]).includes("tests")));
+  // build crate's tests read: it owes them whatever it holds. The bench
+  // tests' comparators run from a workspace of their own and never list it.
+  const topLevel = owed([{ path: "NOTICE.md", added: true }]);
+  assert.ok(topLevel.some(row => row.name === "directory membership read by build/tests/integration.rs" && (row.steps as readonly string[]).includes("tests")));
+  assert.ok(!topLevel.some(row => row.name === "directory membership read by tooling/bench/tests/integration.rs"));
 });
 
 test("classification prose owes audit without record replay, class/match edits owe records", () => {
