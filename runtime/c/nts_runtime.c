@@ -28,8 +28,7 @@
 #define _XOPEN_SOURCE 700
 #endif
 
-#define NTS_RUNTIME_STORAGE
-#include "nts_runtime.h"
+#include "nts_runtime_storage.h"
 
 #if !defined(_WIN32)
 #include <pthread.h>

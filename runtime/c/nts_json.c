@@ -61,8 +61,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 
-#define NTS_RUNTIME_STORAGE
-#include "nts_runtime.h"
+#include "nts_runtime_storage.h"
 
 #include <stdio.h>
 #include <stdlib.h>

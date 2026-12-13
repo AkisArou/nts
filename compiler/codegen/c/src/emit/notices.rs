@@ -54,13 +54,19 @@ const fn file(
 }
 
 /// In output order: each component's sources, then its notices.
-static CATALOG: [Catalogued; 13] = [
+static CATALOG: [Catalogued; 14] = [
     // The runtime. Apache-2.0 WITH LLVM-exception exempts embedded nts
     // runtime code from program notice files; third-party groups keep their
     // terms.
     file(
         super::RUNTIME_HEADER_NAME,
         |_| super::RUNTIME_HEADER,
+        false,
+        Reach::Always,
+    ),
+    file(
+        "nts_runtime_storage.h",
+        |_| include_str!("../../../../../runtime/c/nts_runtime_storage.h"),
         false,
         Reach::Always,
     ),

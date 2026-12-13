@@ -5205,24 +5205,6 @@ double nts_node_timer_now(void);
  * default library, so no program this compiler accepts today can call it. It
  * belongs with the profile that declares it. */
 
-/* Private heap storage interface for runtime translation units that need the
- * census owner in nts_runtime.c. Ordinary builds call the host allocator
- * directly. These are not generated-code entry points. */
-#ifdef NTS_RUNTIME_STORAGE
-#ifdef NTS_MEMORY_CENSUS
-void *nts_census_backing_alloc(size_t bytes);
-void *nts_census_backing_resize(void *storage, size_t bytes);
-#define nts_storage_alloc(bytes) nts_census_backing_alloc(bytes)
-#define nts_storage_resize(storage, bytes)                                     \
-  nts_census_backing_resize(storage, bytes)
-#define nts_storage_free(storage) nts_census_native_free(storage)
-#else
-#define nts_storage_alloc(bytes) malloc(bytes)
-#define nts_storage_resize(storage, bytes) realloc(storage, bytes)
-#define nts_storage_free(storage) free(storage)
-#endif
-#endif
-
 NTS_RUNTIME_SYMBOLS_END
 
 #endif /* NTS_RUNTIME_H */

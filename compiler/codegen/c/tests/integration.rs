@@ -94,6 +94,9 @@ mod runtime_effects;
 #[path = "runtime_sabotage.rs"]
 mod runtime_sabotage;
 
+#[path = "runtime_storage.rs"]
+mod runtime_storage;
+
 #[path = "runtime_visibility.rs"]
 mod runtime_visibility;
 

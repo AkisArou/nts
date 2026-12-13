@@ -46,8 +46,8 @@
 #define _DARWIN_C_SOURCE
 #endif
 
-#define NTS_RUNTIME_STORAGE
 #include "nts_normalize_tables.h"
+#include "nts_runtime_storage.h"
 #include "nts_unicode.h"
 
 #include <stdio.h>
