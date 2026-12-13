@@ -8621,7 +8621,7 @@ fn a_gir_import_is_bound_by_the_build_and_rebound_when_its_gir_changes() {
     // (`gir_surface::GENERATOR`), not by the executable that ran it, so a
     // rebuild that changes nothing it is made from keeps the packages.
     let other = project.join("other-nts");
-    std::fs::copy(env!("CARGO_BIN_EXE_nts"), &other).expect("a second nts");
+    scratch::copy_executable(env!("CARGO_BIN_EXE_nts"), &other).expect("a second nts");
     build_with(&other);
     assert_eq!(entries(), third, "a copy of the same nts bound again");
 }

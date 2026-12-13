@@ -7,8 +7,12 @@
 //
 // What this refuses in test code: a file mode literal with an execute bit given
 // to `Permissions::from_mode`, `PermissionsExt::set_mode` or
-// `OpenOptionsExt::mode`. A directory's search bits are made with
-// `DirBuilderExt::mode` on a `DirBuilder` chain, which stays allowed.
+// `OpenOptionsExt::mode`; and `fs::copy` of a built executable
+// (`CARGO_BIN_EXE_*`, `current_exe`), whose copy keeps the source's execute
+// bits (the owner's form is `copy_executable`). A directory's search bits are
+// made with `DirBuilderExt::mode` on a `DirBuilder` chain, which stays allowed.
+// A copy whose destination is given execute bits afterwards is refused by the
+// mode rule.
 import {rustTestOnlyAttribute,rustTokens,type RustToken} from './rust-test-paths.ts';
 
 const EXECUTE=0o111;
@@ -38,17 +42,28 @@ export function executeModeLiterals(source:string):number[]{
   return found;
 }
 
+/** Whether tokens name a built executable: `env!("CARGO_BIN_EXE_*")`,
+ * `current_exe()` or a binding to one. */
+function builtExecutable(tokens:readonly RustToken[],executables:ReadonlySet<string>):boolean{
+  return tokens.some(token=>token.literal&&/^"CARGO_BIN_EXE_/.test(token.text)
+    ||!token.literal&&(token.text==='current_exe'||executables.has(token.text))
+    ||!!token.children&&builtExecutable(token.children,executables));
+}
+
 export function inspectRustExecutableWrites(file:string,source:string,testFile=false):string[]{
   const problems=new Map<number,string>();
   const report=(at:number)=>problems.set(at,`${file}:${source.slice(0,at).split('\n').length}: a test writing an executable in-process can be busy (ETXTBSY) when a sibling test spawns; use scratch::write_executable`);
-  function walk(tokens:readonly RustToken[],inTest:boolean):void{
+  function walk(tokens:readonly RustToken[],inTest:boolean,inherited:ReadonlySet<string>=new Set()):void{
     let pendingTest=false,statement=0;
-    // A `let` bound to a DirBuilder chain names a directory builder.
+    const executables=new Set(inherited);
+    // A `let` bound to a DirBuilder chain names a directory builder; one
+    // bound to a built executable's path names that executable.
     const builders=new Set<string>();
     for(let i=0;i<tokens.length;i++)if(tokens[i]!.text==='let'){
       let end=i+1;while(end<tokens.length&&tokens[end]!.text!==';')end++;
       const binding=tokens.slice(i+1,end),name=binding.find(part=>part.text!=='mut');
       if(name&&binding.some(part=>part.text==='DirBuilder'))builders.add(name.text);
+      if(name&&builtExecutable(binding,executables))executables.add(name.text);
     }
     for(let i=0;i<tokens.length;i++){
       const token=tokens[i]!;
@@ -65,7 +80,10 @@ export function inspectRustExecutableWrites(file:string,source:string,testFile=f
         &&executeModeLiterals(text(args.children)).length
         &&!(token.text==='mode'&&(builders.has(tokens[i-2]?.text??'')||tokens.slice(statement,i).some(part=>part.text==='DirBuilder'))))
         report(token.start);
-      if(token.children&&!token.literal)walk(token.children,inTest||pendingTest);
+      if((inTest||pendingTest)&&token.text==='copy'&&tokens[i-1]?.text==='::'&&tokens[i-2]?.text==='fs'
+        &&args?.text==='('&&args.children&&builtExecutable(args.children.slice(0,Math.max(0,args.children.findIndex(part=>part.text===','))),executables))
+        report(token.start);
+      if(token.children&&!token.literal)walk(token.children,inTest||pendingTest,executables);
       if(token.text===';'||token.text==='{'){pendingTest=false;statement=i+1;}
     }
   }

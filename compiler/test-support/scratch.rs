@@ -253,40 +253,82 @@ pub(crate) fn write_executable(
     path: impl AsRef<std::path::Path>,
     contents: impl AsRef<[u8]>,
 ) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::process::{Command, Stdio};
     let path = path.as_ref();
-    // The path is an argument (`$1`), never part of the script's text.
-    let mut writer = Command::new("/bin/sh")
-        .args([
-            "-c",
-            r#"set -Ceu; umask 077; cat >"$1"; chmod 755 "$1""#,
-            "write_executable",
-        ])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stdin = writer.stdin.take().expect("a piped stdin");
-    let written = stdin.write_all(contents.as_ref());
-    // Closing stdin ends `cat`'s input before the wait.
-    drop(stdin);
-    let output = writer.wait_with_output()?;
-    if !output.status.success() {
-        return Err(std::io::Error::other(format!(
-            "writing executable {}: /bin/sh {}: {}",
-            path.display(),
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    written.map_err(|error| {
+    executable_writer(
+        "write_executable",
+        r#"set -Ceu; umask 077; cat >"$1"; chmod 755 "$1""#,
+        &[path],
+        contents.as_ref(),
+    )
+    .map_err(|error| {
         std::io::Error::new(
             error.kind(),
             format!("writing executable {}: {error}", path.display()),
         )
     })
+}
+
+/// Copy an executable, such as `CARGO_BIN_EXE_*`, to a new path a test then
+/// runs. `std::fs::copy` keeps the source's mode, so its copy is an executable
+/// written through a descriptor in this process: the same race as
+/// [`write_executable`], and the same owner closes it.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn copy_executable(
+    from: impl AsRef<std::path::Path>,
+    to: impl AsRef<std::path::Path>,
+) -> std::io::Result<()> {
+    let (from, to) = (from.as_ref(), to.as_ref());
+    executable_writer(
+        "copy_executable",
+        r#"set -Ceu; umask 077; cat <"$1" >"$2"; chmod 755 "$2""#,
+        &[from, to],
+        &[],
+    )
+    .map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "copying executable {} to {}: {error}",
+                from.display(),
+                to.display()
+            ),
+        )
+    })
+}
+
+/// Run `script` in a `/bin/sh` child, its paths as `$1`.., never in its text,
+/// with `input` on its stdin. Waits for the child and names its failure.
+#[cfg(unix)]
+#[allow(dead_code)]
+fn executable_writer(
+    name: &str,
+    script: &str,
+    paths: &[&std::path::Path],
+    input: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", script, name])
+        .args(paths)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = writer.stdin.take().expect("a piped stdin");
+    let written = stdin.write_all(input);
+    // Closing stdin ends `cat`'s input before the wait.
+    drop(stdin);
+    let output = writer.wait_with_output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "/bin/sh {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    written
 }
 
 /// Cache only while a fixture is held. The last owned value removes its

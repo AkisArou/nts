@@ -13,6 +13,10 @@ test('a test giving a file execute bits in-process is refused',()=>{
     '#[test] fn tool(){std::fs::OpenOptions::new().write(true).create(true).mode(0o744).open(&p).unwrap();}',
     '#[cfg(all(test,unix))] fn helper(){std::fs::set_permissions(&p,Permissions::from_mode(0o711)).unwrap();}',
     '#[cfg(test)] mod tests { fn helper(){Permissions::from_mode(0o755);} }',
+    '#[test] fn second(){std::fs::copy(env!("CARGO_BIN_EXE_nts"),&other).expect("copy");}',
+    '#[test] fn second(){let nts=env!("CARGO_BIN_EXE_nts");fs::copy(nts,dir.join("nts")).unwrap();}',
+    '#[test] fn second(){let me=std::env::current_exe().unwrap();if ok {std::fs::copy(&me,&other).unwrap();}}',
+    '#[test] fn second(){std::fs::copy(&script,&copy).unwrap();std::fs::set_permissions(&copy,Permissions::from_mode(0o755)).unwrap();}',
   ])assert.equal(inspectRustExecutableWrites('crate/src/lib.rs',source).length,1,source);
   assert.equal(inspectRustExecutableWrites('crate/tests/case.rs','fn helper(){Permissions::from_mode(0o755);}',true).length,1);
 });
@@ -30,6 +34,10 @@ test('directories, modes without execute bits, masks and production code pass',(
     '#[test] fn observed(){assert_eq!(meta.mode()&0o777,0o755);}',
     '#[test] fn quoted(){let text=r#"Permissions::from_mode(0o755)"#;} // from_mode(0o755)',
     '#[test] fn owner(){scratch::write_executable(&p,"#!/bin/sh\\n").unwrap();}',
+    '#[test] fn owner(){scratch::copy_executable(env!("CARGO_BIN_EXE_nts"),&other).unwrap();}',
+    '#[test] fn data(){std::fs::copy(root.join("runtime/jvm/build.sh"),runtime.join("build.sh")).unwrap();Command::new("sh").arg(runtime.join("build.sh"));}',
+    '#[test] fn into_it(){std::fs::copy(&fixture,dir.join(env!("CARGO_BIN_EXE_nts"))).unwrap();}',
+    'fn production(){std::fs::copy(executable,bundle.join(name)).unwrap();std::fs::copy(std::env::current_exe()?,&to)?;}',
   ])assert.deepEqual(inspectRustExecutableWrites('crate/src/lib.rs',source),[],source);
 });
 

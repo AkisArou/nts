@@ -7283,6 +7283,19 @@ exec clang "$@"
     Ok(())
 }
 
+/// Raises its flag when dropped: on return, and on a panic, which a thread
+/// scope would otherwise wait out forever while its spawners loop. The gate's
+/// supervision of the test process is the outer bound.
+#[cfg(all(test, unix))]
+struct StopOnDrop<'flag>(&'flag std::sync::atomic::AtomicBool);
+
+#[cfg(all(test, unix))]
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// How many of `runs` fresh executables, each written by `write` and then run
 /// at once, fail with `ETXTBSY` while `spawners` threads keep spawning
 /// children. A child holds a copy of every descriptor open in this process
@@ -7300,6 +7313,7 @@ fn busy_executables(
     let directory = crate::scratch::StdScratchDir::in_std_target("busy-executables");
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
+        let guard = StopOnDrop(&stop);
         let spawning: Vec<_> = (0..spawners)
             .map(|_| {
                 scope.spawn(|| -> std::io::Result<()> {
@@ -7326,7 +7340,7 @@ fn busy_executables(
                 }
             }
         });
-        stop.store(true, Ordering::Relaxed);
+        drop(guard);
         for spawner in spawning {
             spawner
                 .join()
