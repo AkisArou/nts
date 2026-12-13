@@ -7,6 +7,9 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { revertedBy } from "../tasks/links.ts";
+
+export { revertedBy } from "../tasks/links.ts";
 
 export type GitResult = { status: number; stdout: string; stderr: string };
 
@@ -53,13 +56,6 @@ export class Git {
 export function firstParents(git: Git, from: string, to: string): string[] {
   const out = git.run(["rev-list", "--first-parent", "--reverse", `${from}..${to}`]);
   return out ? out.split("\n") : [];
-}
-
-const REVERTS = /^This reverts commit ([0-9a-f]{40})\b/gm;
-
-/** The commits each commit's message says it reverts (`git revert`'s own line). */
-export function revertedBy(message: string): string[] {
-  return [...message.matchAll(REVERTS)].map(m => m[1]!);
 }
 
 /**
@@ -112,6 +108,10 @@ export function composeReverts(git: Git, base: string, culprits: readonly string
     const parent = git.commit(`${culprit}^1`);
     if (!parent) return { conflict: `${culprit.slice(0, 12)} has no parent to revert to`, culprit };
     const paths = scopedPaths?.(culprit);
+    if (paths?.length) {
+      const changed = git.output(["--literal-pathspecs", "diff", "--name-only", "--no-renames", "-z", culprit, current, "--", ...paths]).split("\0").filter(Boolean);
+      if (changed.length) return { conflict: `records revert held: main changed ${changed.join(", ")} since ${culprit.slice(0, 12)}`, culprit };
+    }
     const inverse = paths?.length ? scopedParent(git, culprit, parent, paths) : parent;
     const merged = git.try(["merge-tree", "--write-tree", "--no-messages", `--merge-base=${culprit}`, current, inverse]);
     if (merged.status !== 0) return { conflict: `the revert of ${culprit.slice(0, 12)} does not apply to ${current.slice(0, 12)}`, culprit };

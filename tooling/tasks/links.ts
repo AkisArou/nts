@@ -16,6 +16,11 @@ export function issuesNamed(message: string): number[] {
   return [...new Set([...message.matchAll(NAMED)].map(match => Number(match[1])))];
 }
 
+/** The full or abbreviated object names on a commit's Git revert lines. */
+export function revertedBy(message: string): string[] {
+  return [...message.matchAll(/^This reverts commit ([0-9a-f]{4,64})\b/gm)].map(match => match[1]!);
+}
+
 /** `message` with "Fixes #n" as a paragraph of its own, ahead of its trailers when it ends in a block of them. */
 export function withFixes(message: string, n: number): string {
   if (!Number.isSafeInteger(n) || n < 1) throw new RangeError(`an issue number is a positive integer, not ${n}`);

@@ -19,6 +19,7 @@ import { nodeToolchain } from "../gate/toolchain.ts";
 import { candidateCommand } from "../landing/candidate-environment.ts";
 import { launcherEnvironment } from "../landing/run.ts";
 import { appliedIn, countsText } from "../records/delta.ts";
+import { oracleOwnerFixTrailer, type OracleOwnerFix } from "../records/oracle-owner-fix.ts";
 import type { Git } from "./git.ts";
 import type { Part } from "./state.ts";
 import {hostObservations,type HostObservations} from "../gate/host-observations.ts";
@@ -100,7 +101,7 @@ export type Applied =
  * main. What it wrote elsewhere is not committed and is named; an apply that
  * fails commits nothing.
  */
-export function applyAt(git: Git, main: string, checkout: (commit: string) => void, apply: (tree: string) => { status: number; output: string }, message: (output: string) => string): Applied {
+export function applyAt(git: Git, main: string, checkout: (commit: string) => void, apply: (tree: string) => { status: number; output: string }, message: (output: string, files: readonly string[]) => string): Applied {
   checkout(main);
   const head = git.run(["rev-parse", "HEAD"]);
   if (head !== main) throw new Error(`the full check's tree is at ${head.slice(0, 12)}, not main's ${main.slice(0, 12)}`);
@@ -110,7 +111,7 @@ export function applyAt(git: Git, main: string, checkout: (commit: string) => vo
   if (status !== 0) return { kind: "failed", refused, output, status };
   if (!files.length) return { kind: "none", refused, output, status };
   git.run(["add", "--", ...files]);
-  git.run(["commit", "-q", "--no-verify", "-F", "-"], message(output));
+  git.run(["commit", "-q", "--no-verify", "-F", "-"], message(output, files));
   return { kind: "committed", commit: git.run(["rev-parse", "HEAD"]), files, refused, output, status };
 }
 
@@ -140,7 +141,7 @@ export function applyRecords(tree: string, delta: string, log: string, options: 
  * one run's rows: a landed records commit is known by its subject on main
  * (service.ts's dropLandedRefs).
  */
-export function recordsMessage(records: { commit: string; part: Part; run: string; pin?: string; main: string; attempt: number; output: string }): string {
+export function recordsMessage(records: { commit: string; part: Part; run: string; pin?: string; main: string; attempt: number; output: string; ownerFixes?: readonly OracleOwnerFix[] }): string {
   const counts = appliedIn(records.output);
   return [
     `records: the pending and accepted rows at ${records.commit.slice(0, 12)}`,
@@ -152,6 +153,7 @@ export function recordsMessage(records: { commit: string; part: Part; run: strin
     "",
     `Full-check-run: ${records.run}`,
     `Records-measured-at: ${records.commit}`,
+    ...(records.ownerFixes ?? []).map(oracleOwnerFixTrailer),
     "",
   ].join("\n");
 }

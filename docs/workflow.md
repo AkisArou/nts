@@ -1198,6 +1198,36 @@ in two ways:
   the new base. A changed fixture's shard edit is dropped and named as left
   pending; other records still land. If no edits remain, the submission is
   withdrawn. Ordinary task commits retain their fixture and record edits.
+- **A proved core regression in a records commit is repaired by shard.**
+  For program oracle shards, the full check uses the culprit and green
+  parent's observations to identify the rows responsible. For a partial
+  ceiling, new partials take the remaining room in fixture-path order and
+  must fit every affected backend's ceiling. The full check restores the
+  parent versions of the shards that fail and leaves the other records
+  applied. If the observations cannot attribute every failed step, or a
+  selected shard has changed on main, it holds the revert and names the
+  reason and proof logs in status. Landing replay checks the shard again
+  against the newest main before applying an owned scoped revert.
+- **Withheld oracle shards stay pending.** The controller remembers them
+  across restarts and filters the recorder's immutable delta until a row
+  qualifies as a replacement. The controller writes a full-check task line
+  for each withheld shard with its fixture, exact shard path, owner, failed
+  backends, any breached ceiling and proof logs. Status also lists the hold's
+  age. The latest source change's sole named issue owns the row. When that
+  change has no unique issue, the coordinator assigns one by answering the
+  full-check task line with `--issue`. The controller comments once on the owner issue and
+  reopens it using the culprit notification route. Acknowledgment by itself
+  leaves the row withheld. A new measurement can submit a replacement when
+  its fixture or generator identity has changed and matches main, or when a
+  newer fix naming its owner issue is active on both the measured and accepted
+  lines. Inverses suppress their targets, including targets named by an
+  abbreviated commit ID. An inverse contributes only through its effect
+  on the target. When a submitted
+  shard depends on an owner fix, its records commit carries that
+  requirement. Replay leaves the shard pending if the fix has
+  been undone at the landing base and applies the other edits. The hold
+  clears when the landing receipt and main show that the qualifying shard
+  landed. A skipped, dropped or withdrawn shard keeps its hold.
 - **One records run is one transaction over its families.** Families record
   in the table's order in one tree. The run keeps its own write ledger: each
   record path it changed from its committed bytes, with the bytes it left.
@@ -1266,10 +1296,10 @@ llvm, llvm-rc and jvm examples steps judge the rest as they judge a recorded
 run's (`exampleVerdict` in `tooling/differential/backend-examples.ts`): a
 fixture whose compiled run declined a case counts toward the step's partial
 ceiling, and an abort fails unless it is allowed by name. The C examples and
-rc steps, besides those stops, fail a pending fixture only when its compiled
-run measured nothing it can be held to: every case declined, or an abort came
-beside a timed-out case. Its declines and other completed aborts stay pending
-there. A pending fixture with no such fact stays pending, and
+rc steps, besides those stops, fail a pending fixture when every case declined
+or its compiled run aborted, including an abort after every answer. A completed
+abort has the same failure identity as the same abort with a record. A pending
+fixture with no such fact stays pending, and
 none counts toward the agreement floor before its record. So a fixture whose
 declines take a step's partial count past its ceiling is red at the landing
 that adds it, or at the full check's core on its own commit when the landing's
@@ -3097,6 +3127,21 @@ the first node task.
   timeout verdict, and any other stop is an instrument hold; only the
   comparison with node waits for its record
   ([log](records/notebooks/decisions-log.md#a-pending-fixtures-compiled-run-is-judged-at-its-own-landing-12-12)).
+
+- **A core records regression withholds the proved oracle shards.** New
+  partials take available room in fixture-path order. The controller keeps
+  the owner and evidence, applies unrelated rows, and holds when attribution
+  or replay is unsafe. Each withheld shard has a full-check task line with
+  its owner and proof. A current fixture or generator identity change, or a
+  newer owner fix active on both the measured and accepted lines, allows a
+  replacement. Inverse messages can suppress fixes through full or
+  abbreviated commit IDs. Landing replay checks the owner fix again
+  against its base.
+  The hold clears when that shard lands
+  ([log](records/notebooks/decisions-log.md#withhold-program-oracle-shards-that-red-the-core-12-14),
+  [replay](records/notebooks/decisions-log.md#revalidate-oracle-owner-fixes-at-landing-replay-12-14),
+  [abbreviated inverses](records/notebooks/decisions-log.md#resolve-abbreviated-owner-fix-inverses-12-14),
+  [task lines](records/notebooks/decisions-log.md#report-a-task-line-for-every-withheld-shard-12-14)).
 
 - **Run temporary cleanup owns normal and forced exits.** The run's explicit
   lifetime and identity-bound systemd backstop share one guarded remover.

@@ -41,6 +41,7 @@ export function controllerRunReferences(state: State, runs: string): Map<string,
     }
   }
   for(const culprit of state.culprits)keep(culprit.run,'controller\'s standing culprit');
+  for(const row of state.withheld_records??[])for(const failure of row.failures)keep(failure.evidence,"controller's withheld oracle row");
   for(const probe of state.probes)keep(probe.run,'controller\'s cached culprit probe');
   for(const part of PARTS)for(const boundary of state[part].green_boundaries??[])keep(boundary.run,`controller's ${part} fix-forward boundary`);
   for(let search=state.searching;search;search=search.displaced){

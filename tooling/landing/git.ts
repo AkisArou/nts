@@ -9,7 +9,8 @@ import { dirname, join } from "node:path";
 import {mkdirSync,mkdtempSync,rmSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {oracleSourceDigests} from '../differential/oracle-source-digests.ts';
-import {RECORDS,recordPath} from '../differential/oracle-record-paths.ts';
+import {RECORDS,recordPath,scopedProgramRecordRevert} from '../differential/oracle-record-paths.ts';
+import { oracleOwnerFixActive, oracleOwnerFixes } from "../records/oracle-owner-fix.ts";
 import { issuesNamed, withFixes } from "../tasks/links.ts";
 import { issueOfBranch } from '../tasks/branch.ts';
 import { FULL_GATE_RECORD, retireFullGatePaths } from "../gate/full-gate-census.ts";
@@ -134,11 +135,10 @@ export function inventorySourceKey(git: Git, commit: string): string {
 
 export const CENSUS_RETIREMENTS_TRAILER = "Full-gate-retirements-only: yes";
 export type Rebased = { tip: string; replayed: number; skipped: number; leftPending?:string[]; allOracleEditsDropped?:true; inventoriesDropped?:true;
-  pendingTypeNomination?:true; censusNotes?:string[] } | { conflict: string; files: string[]; reason?: string };
+  pendingTypeNomination?:true; censusNotes?:string[]; missingOwnerFixes?: Record<string,number> } | { conflict: string; files: string[]; reason?: string };
 
 /** Read the measured revision from the full-check records trailer. */
-function recordsMeasuredAt(git:Git,commit:string,message:string):string|null{
-  const trailers=checked(git,['interpret-trailers','--parse'],git.root,undefined,message);
+function recordsMeasuredAt(git:Git,commit:string,trailers:string):string|null{
   const measured=[...trailers.matchAll(/^Records-measured-at: (.*)$/gm)];
   if(!measured.length)return null;
   if(measured.length!==1||! /^[0-9a-f]{40,64}$/.test(measured[0]![1]!))throw new GitError(`${commit}: invalid Records-measured-at trailer`);
@@ -147,9 +147,9 @@ function recordsMeasuredAt(git:Git,commit:string,message:string):string|null{
 
 /** Remove generated inventories and stale oracle edits before replay.
  * The private index never becomes a checkout's index or changes its files. */
-function filterSubmission(git:Git,commit:string,base:string):{commit:string|null;leftPending:string[];inventoriesDropped?:true;pendingTypeNomination?:true;censusNote?:string}{
-  const message=commitMessage(git,commit).trimEnd();
-  const measured=recordsMeasuredAt(git,commit,message);
+function filterSubmission(git:Git,commit:string,base:string,message:string):{commit:string|null;leftPending:string[];inventoriesDropped?:true;pendingTypeNomination?:true;censusNote?:string;missingOwnerFixes?:Record<string,number>}{
+  const trailers=checked(git,['interpret-trailers','--parse'],git.root,undefined,message);
+  const measured=recordsMeasuredAt(git,commit,trailers);
   const parent=revParse(git,`${commit}^`);
   const changed=changedPaths(git,parent,commit),generated=changed.filter(path=>inventories.includes(path));
   const owned=measured!==null&&fullCheckOwns(git,"records",measured,commit);
@@ -160,7 +160,7 @@ function filterSubmission(git:Git,commit:string,base:string):{commit:string|null
     const fixture=path.startsWith(`${RECORDS}/`)?path.slice(RECORDS.length+1,-'.json'.length):'';
     try{return recordPath(fixture)===path?[{path,fixture}]:[];}catch{return [];}
   });
-  const stale=measured!==null&&shards.length?staleOracleEdits(git,shards,measured,base):[];
+  const stale=measured!==null&&shards.length?staleOracleEdits(git,shards,measured,base,trailers):[];
   if(!stale.length&&!discard.length&&census?.replacement===undefined)return {commit,leftPending:[]};
   return privateIndex(git,'landing-replay-',env=>{
     checked(git,['read-tree',commit],git.root,env);
@@ -169,15 +169,20 @@ function filterSubmission(git:Git,commit:string,base:string):{commit:string|null
     if(census?.replacement!==undefined)stageInventory(git,env,FULL_GATE_RECORD,census.replacement);
     const tree=checked(git,['write-tree'],git.root,env);
     const leftPending=stale.map(one=>one.fixture);
+    const fixes=stale.flatMap(({fixture,issue})=>issue===undefined?[]:[[fixture,issue] as const]);
+    const pending={leftPending,...(fixes.length?{missingOwnerFixes:Object.fromEntries(fixes)}:{})};
     if(tree===treeOf(git,parent)){
       if(owned&&discard.includes(TOOLING_DIAGNOSTICS))
-        return {commit:null,leftPending,pendingTypeNomination:true,censusNote:census?.note};
-      return {commit:null,leftPending,censusNote:census?.note,...(discard.length||census?.replacement!==undefined?{inventoriesDropped:true}:{})};
+        return {commit:null,...pending,pendingTypeNomination:true,censusNote:census?.note};
+      return {commit:null,...pending,censusNote:census?.note,...(discard.length||census?.replacement!==undefined?{inventoriesDropped:true}:{})};
     }
-    const notes=leftPending.map(fixture=>`Oracle-left-pending: ${fixture} (sources changed since ${measured!.slice(0,12)} at landing base ${base.slice(0,12)})`);
+    const notes=stale.map(({fixture,issue})=>{
+      const reason=issue===undefined?`sources changed since ${measured!.slice(0,12)}`:`owner fix for #${issue} no longer qualifies`;
+      return `Oracle-left-pending: ${fixture} (${reason} at landing base ${base.slice(0,12)})`;
+    });
     if(census?.replacement!==undefined)notes.push(CENSUS_RETIREMENTS_TRAILER);
-    const filtered=copyCommit(git,commit,tree,parent,notes.length?`${message}\n\n${notes.join('\n')}\n`:message+'\n',env);
-    return {commit:filtered,leftPending,censusNote:census?.note};
+    const filtered=copyCommit(git,commit,tree,parent,notes.length?`${message}\n${notes.join('\n')}\n`:message+'\n',env);
+    return {commit:filtered,...pending,censusNote:census?.note};
   });
 }
 
@@ -196,12 +201,20 @@ function censusReplay(git: Git, measured: string, base: string, commit: string, 
     : `${label}: carrying fallback retirements; policy refresh left pending` };
 }
 
-function staleOracleEdits(git:Git,shards:{path:string;fixture:string}[],measured:string,base:string) {
+function staleOracleEdits(git:Git,shards:{path:string;fixture:string}[],measured:string,base:string,trailers:string) {
   const names=shards.map(one=>one.fixture);
   const sourceOptions={blobDigests:new Map<string,string>(),...(git.env?{env:git.env}:{})};
   const was=oracleSourceDigests(git.root,names,{...sourceOptions,commit:measured});
   const now=oracleSourceDigests(git.root,names,{...sourceOptions,commit:base});
-  return shards.filter(one=>was.get(one.fixture)!==now.get(one.fixture));
+  const fixes=oracleOwnerFixes(trailers);
+  const fixActive=oracleOwnerFixActive({isAncestor:(from,to)=>isAncestor(git,from,to),output:args=>checkedOutput(git,args)},measured,base);
+  const stale: {path:string;fixture:string;issue?:number}[]=[];
+  for (const shard of shards) {
+    const fix=fixes.get(shard.path);
+    if (fix && !fixActive(fix)) stale.push({...shard,issue:fix.issue});
+    else if (was.get(shard.fixture)!==now.get(shard.fixture)) stale.push(shard);
+  }
+  return stale;
 }
 
 /**
@@ -221,11 +234,19 @@ export function rebaseOnto(git: Git, onto: string, sha: string): Rebased {
   const pending = marks.filter(line => line.startsWith("+ ")).map(line => line.slice(2));
   let tip = onto;
   const leftPending:string[]=[];
+  const missingOwnerFixes:Record<string,number>={};
   const censusNotes:string[]=[];
   let dropped=0,inventoriesDropped=false,pendingTypeNomination=false;
   for (const commit of pending) {
-    const filtered=filterSubmission(git,commit,tip);
+    const message = commitMessage(git, commit).trimEnd();
+    const scoped = scopedProgramRecordRevert(message);
+    if (scoped && fullCheckOwns(git, "reverts", scoped.culprit, commit)) {
+      const files = checkedOutput(git, ["--literal-pathspecs", "diff", "--name-only", "--no-renames", "-z", `${commit}^`, tip, "--", ...scoped.paths]).split("\0").filter(Boolean);
+      if (files.length) return {conflict: commit, files, reason: `holds its records revert because main changed ${files.join(", ")}`};
+    }
+    const filtered=filterSubmission(git,commit,tip,message);
     leftPending.push(...filtered.leftPending);
+    Object.assign(missingOwnerFixes,filtered.missingOwnerFixes);
     if(filtered.censusNote)censusNotes.push(filtered.censusNote);
     if(filtered.pendingTypeNomination)pendingTypeNomination=true;
     if(filtered.commit===null){dropped++;inventoriesDropped||=filtered.inventoriesDropped===true;continue;}
@@ -238,6 +259,7 @@ export function rebaseOnto(git: Git, onto: string, sha: string): Rebased {
   return {
     tip, replayed: onLine?0:pending.length, skipped: marks.length - pending.length,
     ...(leftPending.length?{leftPending:[...new Set(leftPending)]}:{}),
+    ...(Object.keys(missingOwnerFixes).length?{missingOwnerFixes}:{}),
     ...(leftPending.length&&dropped===marks.length&&!inventoriesDropped?{allOracleEditsDropped:true}:{}),
     ...(inventoriesDropped?{inventoriesDropped:true}:{}),
     ...(pendingTypeNomination?{pendingTypeNomination:true}:{}),
@@ -275,7 +297,11 @@ export function landingReplay(git: Git, base: string, sha: string, branch: strin
       : `${short(sha)} conflicts with main ${short(base)} in ${rebased.files.join(', ') || 'files git did not name'} (at ${short(rebased.conflict)}): rebase it onto main and submit it again`;
     return { state: 'refused', message };
   }
-  for (const fixture of rebased.leftPending ?? []) report(`left pending: ${fixture}: oracle sources changed at landing base ${short(base)}; its recorded rows were dropped`);
+  for (const fixture of rebased.leftPending ?? []) {
+    const issue = rebased.missingOwnerFixes?.[fixture];
+    const reason = issue === undefined ? "oracle sources changed" : `owner fix for #${issue} no longer qualifies`;
+    report(`left pending: ${fixture}: ${reason} at landing base ${short(base)}; its recorded rows were dropped`);
+  }
   for (const note of rebased.censusNotes ?? []) report(note);
   if (rebased.pendingTypeNomination && treeOf(git, rebased.tip) === treeOf(git, base)) return { state: 'check', tip: base };
   if (rebased.leftPending?.length && (rebased.tip === base || treeOf(git, rebased.tip) === treeOf(git, base))) {

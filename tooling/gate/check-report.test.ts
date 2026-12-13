@@ -179,9 +179,9 @@ test("a pending source's compiled run is decoded at version 5 and judged without
   assert.equal(decoded.checked + decoded.expected + decoded.declined, 0, "a pending run claims no comparison counts");
   assert.deepEqual(decoded.report?.compiled, compiled);
   assert.equal(consumerExit(decoded, "program"), 4, "declines alone leave a pending program pending");
-  // A completed abort (one after every answer, say) stays pending for the
-  // C examples and rc steps; only an unmeasured compiled run fails there.
-  assert.equal(consumerExit(decodeCheck("json-v1", 0, JSON.stringify({...pending, aborts: ["nts: abort"]})), "program"), 4);
+  const aborted = decodeCheck("json-v1", 0, JSON.stringify({...pending, aborts: ["nts: abort"]}));
+  assert.equal(consumerExit(aborted, "program"), 1, "C examples and rc judge a completed compiled abort");
+  assert.equal(consumerExit(aborted, "benchmark"), 4, "benchmark recording keeps its pending disposition");
   assert.equal(consumerExit(decodeCheck("json-v1", 0, JSON.stringify({...pending, aborts: ["nts: abort"],
     compiled: {...compiled, timeouts: 1}})), "program"), 1, "an abort beside a timed-out case");
   assert.equal(consumerExit(decodeCheck("json-v1", 0, JSON.stringify({...pending,

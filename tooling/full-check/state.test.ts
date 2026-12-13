@@ -145,6 +145,20 @@ test('only answered history expires by supplied time, without stale resurrection
   assert.deepEqual(readState(file).tasks.map(task=>task.id),[open.id,recent.id],'a progress writer cannot silently delete open or retained answered rows');
 });
 
+test('answering a withheld oracle row assigns its owner without releasing the row', t => {
+  const file = join(testScratch(t, 'withheld-owner'), 'state-v2.json'), state = emptyState();
+  const task = newTask(state, AT, '- assign an owner to a withheld row');
+  state.tasks.push(task);
+  const fixture = 'tests/programs/withheld', commit = 'a'.repeat(40);
+  state.withheld_records = [{fixture, shard: `results/oracle-counts/${fixture}.json`, sources: 'b'.repeat(64),
+    culprit: commit, found_on: commit, at: AT, failures: [], task: task.id}];
+  writeState(file, state);
+  const stale = readState(file);
+  answerTask(file, task.id, {issue: 592}, new Date(AT));
+  writeState(file, stale);
+  assert.deepEqual(readState(file).withheld_records, [{...state.withheld_records[0], issue: 592}]);
+});
+
 test('a pre-answer snapshot cannot reopen a retired report but keeps its new report',t=>{
   const file=join(testScratch(t,'task-before-answer'),'state-v2.json'),state=emptyState();
   const original=newTask(state,AT,'- the original report');state.tasks.push(original);writeState(file,state);

@@ -73,6 +73,22 @@ export type Culprit = {
   found_on?: string;
 };
 
+export type RecordFailure = { step: string; backend: string; evidence: string; ceiling?: { observed: number; limit: number } };
+
+/** A program oracle shard withheld after a proved records regression. */
+export type WithheldRecord = {
+  fixture: string;
+  shard: string;
+  sources: string;
+  culprit: string;
+  found_on: string;
+  at: string;
+  failures: RecordFailure[];
+  issue?: number;
+  task?: string;
+  notice?: "claimed" | "sent" | "failed";
+};
+
 /** One step's verdict at one composition, kept so a later search does not measure it again. */
 export type ProbeRecord = {
   key: string;
@@ -294,6 +310,7 @@ export type State = {
     postponed_by_confirmation?: true;
   };
   culprits: Culprit[];
+  withheld_records?: WithheldRecord[];
   probes: ProbeRecord[];
   measurement?: ActiveMeasurement;
   /** An interrupted search can replay its exact probes, including fresh proof runs. */
@@ -423,6 +440,10 @@ export function writeState(file: string, state: State): void {
     if (state.version !== STATE_VERSION) throw Error(`${file}: refusing controller publication with state version ${state.version}`);
     validateTasks(state.tasks,state.task_sequence,file);
     const current = existsSync(file) ? readState(file) : emptyState();
+    for (const row of state.withheld_records ?? []) {
+      const owner = current.withheld_records?.find(prior => prior.culprit === row.culprit && prior.shard === row.shard)?.issue;
+      if (row.issue === undefined && owner !== undefined) row.issue = owner;
+    }
     const persisted = new Map(current.tasks.map(task => [task.id, task]));
     const proposed = new Map(state.tasks.map(task => [task.id, task]));
     // Progress publication cannot delete reports. Only the supplied retention
@@ -463,6 +484,9 @@ export function answerTask(file: string, id: string, answer: TaskAnswer, now: Da
       return task;
     }
     task.answer = {...answer, at: now.toISOString()};
+    if (answer.issue !== undefined) for (const row of state.withheld_records ?? []) {
+      if (row.task === id && row.issue === undefined) row.issue = answer.issue;
+    }
     retainTaskHistory(state,now);
     writeState(file,state);
     return task;

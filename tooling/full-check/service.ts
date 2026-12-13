@@ -50,11 +50,12 @@ import { RECORDER_IDLE_SECONDS, RECORDS_CHECKPOINT_ENV } from "../records/record
 import { RECORDING_SUPERSEDED } from "../records/recorder-core.ts";
 import { newTest262Fails, newTest262FailsTask, writeNewFails } from "../records/test262-fails.ts";
 import { ghIn, issueComment, makeRevert, reopenIssue, scopedRevertPaths, selectRecordRevert, standDownComment, standDownLine, taskLine, type Finding, type StandDown } from "./revert.ts";
+import { filterWithheldRecords, landedWithheldRecords, withheldRecordProof, withholdRecords } from "./withheld-records.ts";
 import { issuesNamed } from "../tasks/links.ts";
 import { benchmarkVerdict, benchWithLock, measureJob, publishAt, publishRecord, recoverLostBenchmark, type BenchmarkResult, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
 import { BENCH_SESSION_STOP_MS, expireMeasurementBudget, legacyMeasurementUnits, readMeasurementUnit, stopBenchmarkMeasurement } from "./bench-session.ts";
 import { DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, type Schedule } from "./schedule.ts";
-import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type Searching, type State, type WidePassEvidence } from "./state.ts";
+import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type Searching, type State, type WidePassEvidence, type WithheldRecord } from "./state.ts";
 import { BENCH_UNIT, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
 import { acceptCounts, countApprovalFault, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
 import { COUNT_BACKENDS, absorbedCountApprovals, checkCountAcceptances, countApprovalKey, readCountAcceptancesAt, readSnapshots } from "../records/native-counts.ts";
@@ -134,6 +135,7 @@ export async function cycle(fx: Effects): Promise<Part | "records" | "benchmarks
   writeState(fx.layout.state,state);
   try {
     await followCulpritAction(fx, state);
+    tellWithheldRecords(fx, state);
     await followHeldCulpritAction(fx, state);
     if (state.measurement) {
       const active = state.measurement;
@@ -701,9 +703,11 @@ function doing<T>(fx: Effects, state: State, what: Doing["doing"], commit: strin
   }
 }
 
-function task(fx: Effects, state: State, line: string): void {
-  state.tasks.push(newTask(state,fx.now().toISOString(),line));
+function task(fx: Effects, state: State, line: string): string {
+  const report = newTask(state,fx.now().toISOString(),line);
+  state.tasks.push(report);
   fx.log(`TASK for an issue: ${line}`);
+  return report.id;
 }
 
 /** The red's culprit, its revert submitted first, and the task line. */
@@ -721,6 +725,7 @@ async function findCulprit(fx: Effects, state: State, part: Part, red: RunRecord
   }
   recordCulpritSearch(fx, state, search, red, outcome.result, outcome.heldRuns);
   await followCulpritAction(fx, state);
+  tellWithheldRecords(fx, state);
 }
 
 function recordCulpritSearch(fx: Effects, state: State, search: Searching | undefined, red: RunRecord, result: string, runs: string[] = []): void {
@@ -1050,10 +1055,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
         };
       }
       const records = selectRecordRevert(fx.git, finding, result.proof);
-      if (records) {
-        finding.records = records;
-        if ("fallback" in records) fx.log(`records culprit ${short(finding.culprit)}: using the whole inverse (${records.fallback})`);
-      }
+      if (records) finding.records = records;
       const deferred = prepareRevert(fx, state, finding);
       if (deferred) {
         const result = `${deferred.kind}: ${deferred.reason}`;
@@ -1096,13 +1098,23 @@ function prepareRevert(fx: Effects, state: State, finding: Finding): { kind: "he
     if (!base) return { kind: "held", reason: "current main is unavailable" };
     const onMain = culpritOnMain(fx.git, finding.culprit, base);
     if (onMain !== "present") return { kind: "settled", reason: `${short(finding.culprit)} is ${onMain === "reverted" ? "already reverted" : "absent"} on main ${short(base)}` };
-    const made = makeRevert(fx.git, base, finding);
+    let made = makeRevert(fx.git, base, finding);
+    let withheld: WithheldRecord[] = [];
+    if ("commit" in made && finding.records && "rows" in finding.records) {
+      try { withheld = withholdRecords(fx.git, finding.culprit, base, fx.now().toISOString(), finding.records.rows); }
+      catch (error) { made = {conflict: `records revert held: ${message(error)} (proof ${finding.run})`}; }
+    }
     const revert = "commit" in made ? made.commit : null, why = "conflict" in made ? made.conflict : undefined;
     const culprit: Culprit = { commit: finding.culprit, part: finding.part, steps: finding.steps, run: finding.run,
       found_at: fx.now().toISOString(), revert: null, ...(why === undefined ? {} : { reason: why, found_on: base }),
       ...(finding.failures ? { failures: finding.failures } : {}) };
     const notice = culpritNotice(fx, finding.culprit, issueComment(finding, revert, why, base), taskLine(finding, revert, why));
     if (revert) {
+      if (withheld.length) {
+        rememberWithheldRecords(fx, state, withheld);
+        notice.issues = [];
+        notice.needsTask = false;
+      }
       reserveCulpritRevert(culprit, revert, notice);
       state.culprits.push(culprit);
       return undefined;
@@ -1114,6 +1126,38 @@ function prepareRevert(fx: Effects, state: State, finding: Finding): { kind: "he
       writeState(fx.layout.state, state);
     }));
     if (published) return undefined;
+  }
+}
+
+function rememberWithheldRecords(fx: Effects, state: State, rows: WithheldRecord[]): void {
+  const held = state.withheld_records ??= [];
+  for (const row of rows) {
+    const previous = held.findIndex(one => one.shard === row.shard);
+    if (previous >= 0 && held[previous]!.sources === row.sources) continue;
+    const shard = `withheld oracle row for ${row.fixture} (${row.shard})`;
+    const line = row.issue === undefined ? `Assign an owner to the ${shard}` : `Track the ${shard} under owner issue #${row.issue}`;
+    row.task = task(fx, state, `- ${line}. ${withheldRecordProof(row)}.`);
+    if (previous >= 0) held[previous] = row;
+    else held.push(row);
+  }
+}
+
+/** Use the culprit notice's at-most-once rule when a controller dies in GitHub. */
+function tellWithheldRecords(fx: Effects, state: State): void {
+  for (const row of state.withheld_records ?? []) {
+    if (row.issue === undefined || row.notice === "sent" || row.notice === "failed") continue;
+    if (row.notice === "claimed") {
+      taskOnce(fx, state, `- Check whether issue #${row.issue} was told and reopened for the withheld ${row.shard}. Its notification was interrupted. ${withheldRecordProof(row)}.`);
+      row.notice = "failed";
+    } else {
+      row.notice = "claimed";
+      writeState(fx.layout.state, state);
+      const outcome = fx.issue(row.issue, `The full check withheld ${row.shard}, owned by ${row.fixture}.\n\n${withheldRecordProof(row)}.\n\nA newer accepted fix naming this issue allows another recording.`);
+      row.notice = outcome.ok ? "sent" : "failed";
+      fx.log(outcome.line);
+      if (!outcome.ok) taskOnce(fx, state, `- Tell and reopen issue #${row.issue} for the withheld ${row.shard}. ${outcome.line}. ${withheldRecordProof(row)}.`);
+    }
+    writeState(fx.layout.state, state);
   }
 }
 
@@ -1137,9 +1181,11 @@ function previousRevertMessage(fx: Effects, culprit: Culprit, revert: string): s
 }
 
 function composeReplacement(fx: Effects, main: string, culprit: Culprit, revert: string, prior: string) {
-  return composeReverts(fx.git, main, [culprit.commit],
+  const paths = scopedRevertPaths(prior);
+  const result = composeReverts(fx.git, main, [culprit.commit],
     () => `${prior.replace(REPLACES_REVERT, "").trimEnd()}\nFull-check-replaces-revert: ${revert}\n`,
-    () => scopedRevertPaths(prior));
+    () => paths);
+  return paths && "conflict" in result ? {conflict: `${result.conflict} (proof ${culprit.run})`} : result;
 }
 
 function priorRevertScope(git: Git, revert: string | null | undefined): string[] | undefined {
@@ -1278,6 +1324,7 @@ async function standDown(fx: Effects, state: State, culprit: Culprit, main: stri
     if (completed && await recoverWideCulprit(fx, state, culprit, completed)) return true;
   }
   const entry = culprit.revert!, revert = culprit.revertCommit ?? entry;
+  if (priorRevertScope(fx.git, culprit.revertCommit) && !why.includes(culprit.run)) why += ` (proof ${culprit.run})`;
   const told: StandDown = { part: culprit.part, culprit: culprit.commit, subject: fx.git.subject(culprit.commit), steps: culprit.steps, revert, main, why };
   const forward = `Fix ${culprit.commit} forward because its ${why}. The full check awaits a fix for ${culprit.steps.join(", ")}.`;
   const notice = culpritNotice(fx, culprit.commit, disposition === "terminal" ? forward : standDownComment(told),
@@ -2202,10 +2249,28 @@ async function applyAndSubmit(fx: Effects, state: State, part: Part, records: Re
   delete records.answer;
   try {
     const dir = fx.layout.records[part], tree = new Git(dir, fx.git.env);
-    const applied = doing(fx, state, "records", records.commit, () => applyAt(tree, main, commit => fx.checkout(dir, commit), at => fx.applier(at, records.delta, log),
-      output => recordsMessage({ commit: records.commit, part, run, pin: records.pin, main, attempt, output })));
+    const filter = part === "core" && state.withheld_records?.length
+      ? filterWithheldRecords(fx.git, main, records.commit, parseDelta(readFileSync(records.delta, "utf8")), state.withheld_records)
+      : undefined;
+    let delta = records.delta;
+    const withheld = filter?.withheld.map(row => `Withheld ${row.fixture} (${row.shard}), ${recordOwner(row)}. ${withheldRecordProof(row)}.`) ?? [];
+    if (withheld.length) {
+      delta = join(run, `record-pending.apply-${attempt}.delta.json`);
+      durableRecord(delta, filter!.delta);
+    }
+    const applied = doing(fx, state, "records", records.commit, () => applyAt(tree, main, commit => fx.checkout(dir, commit), at => {
+      const result = fx.applier(at, delta, log);
+      if (!withheld.length) return result;
+      const report = `\n${withheld.join("\n")}\n`;
+      appendFileSync(log, report);
+      return {...result, output: result.output + report};
+    }, (output, files) => {
+      const ownerFixes = filter?.eligible.flatMap(({hold, ownerFix}) => ownerFix && files.includes(hold.shard) ? [ownerFix] : []);
+      return recordsMessage({ commit: records.commit, part, run, pin: records.pin, main, attempt, output, ownerFixes });
+    }));
     if (applied.refused.length) task(fx, state, `- record-pending.ts --apply on main ${short(main)} wrote outside the records (${applied.refused.join(", ")}); see ${log}.`);
-    const counts = appliedIn(applied.output), said = counts ? countsText(counts) : `see ${log}`;
+    const counts = appliedIn(applied.output), said = (counts ? countsText(counts) : `see ${log}`) +
+      (withheld.length ? `, ${withheld.length} withheld (see ${log})` : "");
     if (applied.kind === "failed") {
       records.result = `record-pending.ts --apply exited ${applied.status} on main ${short(main)} (attempt ${attempt}); see ${log}`;
       records.outcome = "failed";
@@ -2246,6 +2311,7 @@ type Follow = {
   gone: string;
   given: (result: string) => string;
   remake: (main: string) => Promise<void>;
+  landed?: (answer: LandingAnswer) => void;
   /** Benchmark retries journal the withdrawal before replacing a held entry. */
   bench?: BenchPublication;
 };
@@ -2280,6 +2346,7 @@ async function followLanding(fx: Effects, state: State, landing: Landing, follow
   if (answer === "waiting") return false;
   if (answer?.state === "landed" || answer?.state === "withdrawn") {
     if (bench) delete bench.replacement;
+    if (answer.state === "landed") follow.landed?.(answer);
     landing.answer = answer;
     landing.settled = fx.now().toISOString();
     landing.result = answer.state === "landed" ? `landed as ${short(answer.tip ?? landing.submitted!)}` : `withdrawn: ${answer.message}`;
@@ -2353,7 +2420,24 @@ function followRecordsLanding(fx: Effects, state: State, part: Part, records: Re
     gone: `its delta ${records.delta} is gone`,
     given: result => `- The full check's ${part} records of ${short(records.commit)} did not land: ${result}. Their rows stay pending for the next records run; see ${dirname(records.delta)}.`,
     remake: main => applyAndSubmit(fx, state, part, records, main),
+    ...(part === "core" && {landed: answer => settleWithheldRecords(fx, state, records, answer)}),
   });
+}
+
+function settleWithheldRecords(fx: Effects, state: State, records: RecordsRun & {delta: string}, answer: LandingAnswer): void {
+  const held = state.withheld_records, {tip, commits} = answer;
+  if (!held?.length || !records.submitted || !tip || !commits?.length) return;
+  try {
+    const main = fx.git.commit("refs/heads/main");
+    if (!main) return;
+    const delta = parseDelta(readFileSync(records.delta, "utf8"));
+    const landed = landedWithheldRecords(fx.git, main, records.commit, delta, held, records.submitted, tip, commits);
+    if (!landed.length) return;
+    state.withheld_records = held.filter(row => !landed.includes(row));
+    for (const row of landed) fx.log(`records: released ${row.shard} at landing ${short(tip)}`);
+  } catch (error) {
+    fx.log(`records: could not settle withheld shards for ${short(tip)} (${message(error)}); their holds stand`);
+  }
 }
 
 /**
@@ -3429,6 +3513,7 @@ export type FullCheckStatus = {
   core: PartStatus & { confirmation: CoreConfirmation | null };
   wide: PartStatus & { waiting: string | null };
   culprits: Culprit[];
+  withheld_records: (WithheldRecord & { age_s: number })[];
   /** The last attempt or night and how it ended, its slower rows, the night still due and what holds it, and when the nightly slot was last answered. */
   benchmarks: { last: State["bench"] | null; slower: string[]; coverage: OwnBestCoverage | null; due: State["benchmarks_due"] | null; slot: string | null; publication: BenchPublication | null };
   /** What the hourly count last found, from the count's own file. */
@@ -3480,6 +3565,7 @@ export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckSt
     core: { ...part(state.core), confirmation: state.core.confirmation ?? null },
     wide: { ...part(state.wide), waiting: state.wide.waiting ?? null },
     culprits: state.culprits,
+    withheld_records: (state.withheld_records ?? []).map(row => ({...row, age_s: Math.max(0, Math.floor((now - Date.parse(row.at)) / 1000))})),
     benchmarks: { last: lastBench ?? null, slower: lastBench?.slower ?? [], coverage: lastBench?.coverage ?? null,
       due: state.benchmarks_due ?? null, slot: state.nightly ?? null, publication: publication ?? null },
     count: inputs.count,
@@ -3489,6 +3575,8 @@ export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckSt
 }
 
 const minutes = (seconds: number) => `${Math.round(seconds / 60)} min`;
+
+const recordOwner = (row: WithheldRecord) => row.issue === undefined ? `owner issue awaiting assignment (task ${row.task})` : `owner issue #${row.issue}`;
 
 /** The live measurement in a line: its progress against its bounds, and what of it waits in its own line. */
 export function measurementText(m: NonNullable<FullCheckStatus["measurement"]>): string {
@@ -3559,6 +3647,7 @@ export function statusText(s: FullCheckStatus): string {
     `culprits: ${s.culprits.map(c => `${short(c.commit)} (${c.steps.join(", ")}) revert ${c.revertCommit || c.revert ? short(c.revertCommit ?? c.revert!) : "none"}${c.reason ? ` -- ${c.reason}` : ""}`).join("; ") || "none"}`,
     `records: core ${records(s.core.records)}`,
     `         wide ${records(s.wide.records)}`,
+    ...s.withheld_records.map(row => `         withheld ${row.fixture} (${row.shard}), ${recordOwner(row)}, ${minutes(row.age_s)} ago. ${withheldRecordProof(row)}`),
     `benchmarks: ${s.benchmarks.last ? `${short(s.benchmarks.last.commit)} at ${s.benchmarks.last.at}: ${s.benchmarks.last.outcome ? `${s.benchmarks.last.outcome}: ` : ""}${s.benchmarks.last.result}${benchmarkEndStatus(s.benchmarks.last)}${budgetText(s.benchmarks.last.budget)}; ${s.benchmarks.last.run}` : "none"}`
       + `${s.benchmarks.slower.length ? `; ${s.benchmarks.slower.length} row(s) slower than their own best` : ""}${s.benchmarks.due ? `; due until ${s.benchmarks.due.until}${
         s.benchmarks.due.measuring ? `, measuring from ${s.benchmarks.due.measuring.at}${s.benchmarks.due.measuring.job ? ` in ${s.benchmarks.due.measuring.job.unit}` : ""}` : ""}${

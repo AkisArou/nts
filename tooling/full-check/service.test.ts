@@ -38,7 +38,8 @@ import { expireMeasurementBudget, readMeasurementUnit, recoverSession, SESSION_J
 import {CommandLifetime} from "../differential/command-entry/main.ts";
 import { fileLockDeadline, lockFileSync } from "../differential/file-lock.ts";
 import type {CandidateCommand} from "../landing/candidate-environment.ts";
-import {DELTA_FILE, serializeDelta} from "../records/delta.ts";
+import {DELTA_FILE, parseDelta, serializeDelta} from "../records/delta.ts";
+import {oracleSourceDigests} from "../differential/oracle-source-digests.ts";
 import {RECORDS_CHECKPOINT_ENV} from "../records/recorder-command.ts";
 import {createRecorder, RECORDING_SUPERSEDED} from "../records/recorder-core.ts";
 import {RECORD_FAMILIES, recordsCheckpoint} from "../records/record-pending.ts";
@@ -48,7 +49,7 @@ import {emptyState, probeKey, readCount, readState, writeState, newTask, type Co
 import {BENCH_UNIT, lowPriority, recordsUnitName} from "./unit.ts";
 import {GateResource} from "../gate/gate-resource.ts";
 import {collectFullGateCensus, FULL_GATE_RECORD, fullGateProblems, parseFullGateRecord} from "../gate/full-gate-census.ts";
-import {CENSUS_RETIREMENTS_TRAILER} from "../landing/git.ts";
+import {CENSUS_RETIREMENTS_TRAILER, rebaseOnto} from "../landing/git.ts";
 import {Pool, pruneLines} from "../landing/pool.ts";
 import {assertNoObservedProcessUsers} from "../landing/tree-users.ts";
 import {treeProcessFixture} from "../landing/tree-users-fixture.ts";
@@ -1595,15 +1596,18 @@ test("the core runs on the newest main, and verified moves and is pushed on gree
 /** After a green commit: a -> b (breaks typescript-c) -> c -> d. */
 const redHistoryParent = (repo: Repository, commit: string) => repo.git.run(["rev-parse", `${commit}^`]);
 
-for (const mode of ["partial ceiling", "partial ceiling at tip", "named failures", "aimed named failures",
-  "unreadable parent", "parent over ceiling", "unmapped step"] as const) {
+for (const mode of ["partial ceiling", "partial ceiling at tip", "fixture-path prefix order", "named failures", "aimed named failures",
+  "unreadable parent", "parent over ceiling", "unmapped step", "changed shard at tip"] as const) {
   test(`a core records culprit uses its proof rows for ${mode}`, async t => {
     const repo = diskRepository(t);
     const aimed = mode === "aimed named failures";
     const named = aimed || mode === "named failures";
     const branches = aimed ? ["llvm"] : ["llvm", "llvm-rc", "jvm"];
     const gate = fakeGate(repo, { all: branches, wide: [] });
-    const [canonical, forms, other] = ["normalize-canonical", "normalize-forms", "a-namespace-ambient"].map(
+    const [firstFixture, secondFixture] = mode === "fixture-path prefix order"
+      ? ["a-bound-function", "a-bound-function-evaluates-its-declared-argument"]
+      : ["normalize-canonical", "normalize-forms"];
+    const [canonical, forms, other] = [firstFixture, secondFixture, "a-namespace-ambient"].map(
       name => `results/oracle-counts/tests/programs/${name}.json`) as [string, string, string];
     const memory = "results/memory-census/array-copying-methods.json";
     const arrays = "results/oracle-counts/tests/programs/arrays.json";
@@ -1615,8 +1619,8 @@ for (const mode of ["partial ceiling", "partial ceiling at tip", "named failures
       assert(observed.verdict !== "interrupted");
       const [commit, steps] = args;
       const newlyPartial = [
-        ...(shown(commit, canonical).status === 0 ? ["normalize-canonical"] : []),
-        ...(!aimed && shown(commit, forms).stdout === "updated\n" ? ["normalize-forms"] : []),
+        ...(shown(commit, canonical).status === 0 ? [firstFixture] : []),
+        ...(!aimed && /^updated\n/.test(shown(commit, forms).stdout) ? [secondFixture] : []),
       ];
       const partial = ["existing-partial", ...newlyPartial];
       for (const step of steps) {
@@ -1639,7 +1643,9 @@ for (const mode of ["partial ceiling", "partial ceiling at tip", "named failures
     };
     const { queue, landing, submitted } = culpritQueueFixture(repo, () => new Date("2026-11-06T12:00:00Z"));
     const controller = () => ({ ...harness(repo, gate), queue: landing });
-    const good = repo.commit({ [forms]: "previous\n", [memory]: "stale\n" }, "green");
+    const good = repo.commit({ [forms]: "previous\n", [memory]: "stale\n",
+      [`tests/programs/${secondFixture}/src/main.ts`]: "export const forms = 1;\n",
+      [`tests/programs/${firstFixture}/src/main.ts`]: "export const canonical = 1;\n" }, "green\n\nFixes #490");
     const fx = controller();
     assert.equal(await cycle(fx), "core");
     if (aimed) {
@@ -1651,33 +1657,69 @@ for (const mode of ["partial ceiling", "partial ceiling at tip", "named failures
     }
     const culprit = repo.commit({ [canonical]: "added\n", [forms]: "updated\n", [other]: "unrelated\n", [memory]: "current\n" },
       `records: pending and accepted rows\n\nRecords-measured-at: ${good}`);
-    const tip = aimed || mode === "partial ceiling at tip" ? culprit : repo.commit({ "later.txt": "more main\n" }, "main advances");
+    const tip = aimed || mode === "partial ceiling at tip" ? culprit : repo.commit({ "later.txt": "more main\n",
+      ...(mode === "changed shard at tip" ? {[forms]: "updated\nnewer content\n"} : {}) }, "main advances");
     assert.equal(await cycle(fx), "core");
-    const first = queue.waiting()[0]!;
-    assert.equal(submitted.length, 1, fx.lines.join("\n"));
     const message = (commit: string) => repo.git.run(["log", "-1", "--format=%B", commit]);
     const paths = (base: string, commit: string) => repo.git.run(["diff", "--name-only", base, commit]).split("\n");
-    const expected = aimed ? [canonical] : [canonical, forms];
-    const whole = [memory, other, canonical, forms];
-    if (mode === "unreadable parent" || mode === "parent over ceiling" || mode === "unmapped step") {
-      assert.deepEqual(paths(tip, first.sha), whole);
-      const fallback = mode === "unmapped step" ? /jvm: no complete fixture failure report/ : /llvm: parent partial report unreadable or above the ceiling/;
-      assert.match(message(first.sha), fallback);
-      assert.match(fx.lines.join("\n"), fallback);
+    const expected = aimed ? [canonical] : named ? [canonical, forms] : [forms];
+    const whole = [memory, other, canonical, forms].sort();
+    if (mode === "unreadable parent" || mode === "parent over ceiling" || mode === "unmapped step" || mode === "changed shard at tip") {
+      assert.deepEqual(queue.waiting(), []);
+      assert.equal(submitted.length, 0);
+      const state = readState(repo.layout.state);
+      const reason = state.culprits.find(row => row.commit === culprit)?.reason ?? "";
+      assert.match(reason, /records revert held:/);
+      assert.match(reason, mode === "unmapped step" ? /jvm: no complete fixture failure report.*jvm\.log/
+        : mode === "changed shard at tip" ? /main changed.*normalize-forms\.json.*proof/
+        : /llvm: parent partial report unreadable or above the ceiling.*llvm\.log/);
+      assert.equal(state.withheld_records, undefined);
       return;
     }
+    const first = queue.waiting()[0]!;
+    assert.equal(submitted.length, 1, fx.lines.join("\n"));
 
     const assertScope = (base: string, revert: string) => {
       assert.deepEqual(paths(base, revert), expected);
-      assert.notEqual(shown(revert, canonical).status, 0, "an added shard returns to pending");
+      if (named) assert.notEqual(shown(revert, canonical).status, 0, "an added shard returns to pending");
+      else assert.equal(shown(revert, canonical).stdout, "added\n", "the earlier fixture takes the available room");
       assert.equal(shown(revert, forms).stdout, aimed ? "updated\n" : "previous\n");
       assert.equal(shown(revert, other).stdout, "unrelated\n");
       assert.equal(shown(revert, memory).stdout, "current\n");
     };
     assertScope(tip, first.sha);
     assert.deepEqual(scopedRevertPaths(message(first.sha)), expected);
-    assert.ok(message(first.sha).includes(`${canonical} (${branches.join(", ")})`));
-    assert.match(message(first.sha), /#1480 slice 2/);
+    assert.ok(message(first.sha).includes(`${expected[0]} (${branches.join(", ")})`));
+    assert.equal(fx.told.length, expected.length);
+    assert.deepEqual(fx.told.map(({n}) => n), expected.map(() => 490));
+    const state = readState(repo.layout.state);
+    const reports = state.tasks.filter(({line}) => line.includes("withheld oracle row"));
+    assert.equal(reports.length, expected.length, "each withheld shard has its own coordinator task");
+    for (const [index, path] of expected.entries()) {
+      assert.ok(fx.told[index]?.comment.includes(path));
+      assert.match(fx.told[index]!.comment, /\.log/);
+      const hold = state.withheld_records?.find(row => row.shard === path);
+      assert.ok(hold, `the hold is recorded for ${path}`);
+      assert.equal(hold.notice, "sent");
+      const report = reports.find(one => one.id === hold.task);
+      assert.ok(report, `the task ID is recorded for ${path}`);
+      assert.ok(report.line.includes(`withheld oracle row for ${hold.fixture} (${path}) under owner issue #490`), report.line);
+      assert.ok(fx.lines.includes(`TASK for an issue: ${report.line}`));
+      const bound = named ? "named fixture failure" : "3 partials, ceiling 2";
+      for (const step of branches) {
+        const target = step === "llvm-rc" ? "llvm-rc on llvm" : step;
+        const proof: string | undefined = hold.failures.find(one => one.step === step)?.evidence;
+        assert.ok(proof?.endsWith(`/${step}.log`));
+        assert.ok(report.line.includes(`${target} (${bound}), ${proof}`), report.line);
+      }
+    }
+    if (mode === "named failures") {
+      const restarted = controller();
+      await cycle(restarted);
+      assert.deepEqual(restarted.told, []);
+      assert.ok(!restarted.lines.some(line => line.includes("TASK for an issue:") && line.includes("withheld oracle row")));
+      assert.deepEqual(readState(repo.layout.state).tasks.filter(({line}) => line.includes("withheld oracle row")), reports);
+    }
     if (aimed) {
       assert.equal(shown(first.sha, arrays).stdout, "standing\n");
       assert.deepEqual(readState(repo.layout.state).culprits.find(c => c.commit === culprit)?.failures,
@@ -1693,6 +1735,7 @@ for (const mode of ["partial ceiling", "partial ceiling at tip", "named failures
     const advanced = repo.commit({ "later.txt": "still more main\n" }, "advance after hold");
     const restarted = controller();
     await cycle(restarted);
+    assert.deepEqual(restarted.told, [], "the same withheld row is never notified again after a restart");
     const replacement = queue.waiting()[0]!;
     assert.notEqual(replacement.sha, first.sha);
     assertScope(advanced, replacement.sha);
@@ -1770,7 +1813,7 @@ for (const raced of [true, false]) test(raced
   }
 });
 
-test("a test262 records regression is reverted even when its commit carries census retirements", async t => {
+test("an unmapped test262 records regression holds without restoring unrelated census retirements", async t => {
   const repo = repository(t);
   const step = "test262-cases", record = "results/test262/c/language.tsv";
   const gate = fakeGate(repo, { all: [step, "gate-inputs"], wide: [] });
@@ -1795,9 +1838,9 @@ test("a test262 records regression is reverted even when its commit carries cens
   const state = readState(repo.layout.state);
   assert.deepEqual(state.core.last_run?.failed, [step]);
   assert.deepEqual(state.culprits.map(culprit => culprit.commit), [records]);
-  const revert = state.culprits[0]!.revertCommit!;
-  assert.deepEqual(fx.submitted, [{ commit: revert, first: true }]);
-  assert.equal(repo.git.output(["show", `${revert}:${record}`]), "passing\n");
+  assert.match(state.culprits[0]!.reason!, /records revert held: test262-cases: no fixture oracle mapping for this step.*test262-cases\.log/);
+  assert.deepEqual(fx.submitted, []);
+  assert.equal(repo.git.output(["show", `refs/heads/main:${FULL_GATE_RECORD}`]), JSON.stringify({ version: 2, files: [], policy: [] }) + "\n");
 });
 
 test("a red core is searched, and the first red commit's revert is made on main and submitted first", async t => {
@@ -4199,6 +4242,122 @@ test("a green run that listed pending cases records them, commits exactly the re
 const NEW_CASE = { "LOG/typescript-c": "  pending: tests/programs/new-case is not recorded in results/oracle-counts/tests/programs/new-case.json yet\n" };
 const newCase = () => recording({ "results/oracle-counts/tests/programs/new-case.json": "{\"cases\": 3}\n" });
 const answer = (state: "landed" | "refused" | "held" | "withdrawn", message: string, tip?: string) => ({ state, at: "2026-11-06T12:00:00.000Z", message, ...(tip ? { tip } : {}) });
+
+for (const mode of ["same source", "only withheld", "source changed", "generator changed", "owner fix", "fix after measurement",
+  "owner fix reverted before measurement", "owner fix reverted after measurement", "owner fix restored", "owner inverse names its issue",
+  "source reverted during landing", "owner fix reverted during landing", "owner fix abbreviated inverse during landing", "eligible shard skipped at apply"] as const) {
+  test(`records apply after restart with an oracle hold: ${mode}`, async t => {
+    const repo = diskRepository(t), gate = fakeGate(repo), units = stubUnits();
+    const fixture = "tests/programs/withheld", source = `${fixture}/src/main.ts`;
+    const shard = `results/oracle-counts/${fixture}.json`, generator = "results/oracle-counts/_generator.json";
+    const good = "results/memory-census/independent.json", at = "2026-11-06T12:00:00.000Z";
+    const original = "export const value = 1;\n";
+    const culprit = repo.commit({[source]: original, [generator]: "first\n"}, "original source");
+    const digest = (commit: string) => oracleSourceDigests(repo.git.cwd, [fixture], {commit, env: repo.git.env}).get(fixture)!;
+    const recorder: Recorder = (_tree, _pin, run, _part, commit) => {
+      const rows = [{kind: "oracle-counts", record: shard, case: fixture, key: fixture, before: null, after: "{\"new provenance\":true}\n", sources: digest(commit)}];
+      if (mode !== "only withheld") rows.push({kind: "memory-census", record: good, case: "independent", key: "independent", before: null, after: "{}\n", sources: "0".repeat(64)});
+      writeFileSync(join(run, DELTA_FILE), serializeDelta({version: 1, commit, rows, headers: {}}));
+      return {status: 0, output: ""};
+    };
+    const now = new Date("2026-11-06T12:02:00.000Z");
+    const fix = () => repo.commit({"compiler-source.txt": "repair\n"}, "fix compiled comparison\n\nFixes #490");
+    const onlyInverse = mode === "owner inverse names its issue";
+    const abbreviatedReplay = mode === "owner fix abbreviated inverse during landing";
+    const ownerFix = mode === "owner fix" || mode.startsWith("owner fix reverted") || mode === "owner fix restored" ||
+      onlyInverse || abbreviatedReplay ? fix() : null;
+    const abbreviatedInverse = (target: string) => repo.commit({"compiler-source.txt": null},
+      `Revert compiled comparison\n\nThis reverts commit ${target.slice(0, 10)} to restore compiler outcomes.\n\nPart of #490`);
+    const state = readState(repo.layout.state);
+    const evidence = join(repo.layout.runs, "proof", "llvm.log");
+    const foundOn = onlyInverse ? ownerFix! : culprit;
+    state.withheld_records = [{fixture, shard, sources: digest(culprit), culprit, found_on: foundOn, at, issue: 490, notice: "sent",
+      failures: [{step: "llvm", backend: "llvm", evidence, ceiling: {observed: 24, limit: 23}}]}];
+    writeState(repo.layout.state, state);
+    if (onlyInverse) abbreviatedInverse(ownerFix!);
+    if (mode === "owner fix reverted before measurement") repo.git.run(["revert", "--no-edit", ownerFix!]);
+    if (mode === "owner fix restored") {
+      abbreviatedInverse(ownerFix!);
+      repo.git.run(["revert", "--no-edit", "HEAD"]);
+    }
+    const changedSource = mode === "source changed" || mode === "source reverted during landing" || mode === "eligible shard skipped at apply";
+    const measured = repo.commit({...NEW_CASE,
+      ...(changedSource ? {[source]: "export const value = 2;\n"} : {}),
+      ...(mode === "generator changed" ? {[generator]: "second\n"} : {}),
+    }, "later source");
+    const fx = harness(repo, gate, {recorder, units, now});
+    assert.equal(await cycle(fx), "core");
+    if (mode === "fix after measurement") fix();
+    if (mode === "owner fix reverted after measurement") repo.git.run(["revert", "--no-edit", ownerFix!]);
+    const applier: Applier | undefined = mode === "eligible shard skipped at apply" ? (tree, input, log) => {
+      const delta = parseDelta(readFileSync(input, "utf8"));
+      const remaining = join(dirname(log), "skip-shard.json");
+      writeFileSync(remaining, serializeDelta({...delta, rows: delta.rows.filter(row => row.record !== shard)}));
+      return applyEveryRow(tree, remaining, log);
+    } : undefined;
+    const restarted = harness(repo, gate, {recorder, units, now, applier});
+    await recordAndApply(restarted);
+    assert.deepEqual(restarted.told, [], "a sent notice is not repeated");
+    const after = readState(repo.layout.state), records = after.core.records!;
+    const ownerFixEligible = mode === "owner fix" || mode === "owner fix restored" || mode === "owner fix reverted during landing" || abbreviatedReplay;
+    const eligible = changedSource || mode === "generator changed" || ownerFixEligible;
+    assert.equal(records.commit, measured);
+    assert.equal(after.withheld_records?.length, 1, "local apply leaves the original hold in state");
+    assert.match(readFileSync(records.delta!, "utf8"), /new provenance/, "the recorder's original delta still contains the row");
+    if (!eligible) {
+      const log = readFileSync(join(dirname(records.delta!), "record-pending.apply-1.log"), "utf8");
+      assert.ok(log.includes(`Withheld ${fixture} (${shard}), owner issue #490`), log);
+      assert.ok(log.includes(evidence), log);
+      const status = fullCheckStatus(after, {main: measured, verified: measured, unverified: [], landedAt: () => at, controller: null, count: null, now});
+      assert.deepEqual(status.withheld_records, [{...state.withheld_records[0], age_s: 120}]);
+      assert.match(statusText(status), /withheld tests\/programs\/withheld .*owner issue #490, 2 min ago.*llvm \(24 partials, ceiling 23\)/);
+    }
+    if (mode === "only withheld") {
+      assert.equal(records.outcome, "nothing");
+      assert.equal(records.submitted, null);
+    } else {
+      assert.ok(records.submitted, records.result);
+      const wroteShard = eligible && mode !== "eligible shard skipped at apply";
+      assert.equal(repo.git.try(["show", `${records.submitted}:${shard}`]).status === 0, wroteShard);
+      assert.equal(repo.git.run(["show", `${records.submitted}:${good}`]), "{}");
+      const git = {root: repo.dir, env: repo.git.env};
+      const sourceReverted = mode === "source reverted during landing";
+      const fixReverted = mode === "owner fix reverted during landing" || abbreviatedReplay;
+      if (sourceReverted) repo.commit({[source]: original}, `Revert fixture edit\n\nThis reverts commit ${measured}.`);
+      if (fixReverted) {
+        const beforeInverse = rebaseOnto(git, measured, records.submitted);
+        assert.ok("tip" in beforeInverse);
+        assert.equal(beforeInverse.tip, records.submitted, "the owner fix still qualifies when submitted");
+        if (abbreviatedReplay) abbreviatedInverse(ownerFix!);
+        else repo.git.run(["revert", "--no-edit", ownerFix!]);
+        assert.equal(digest("HEAD"), digest(measured), "the compiler-only inverse leaves the oracle identity unchanged");
+      }
+      const base = repo.git.run(["rev-parse", "refs/heads/main"]);
+      const replay = rebaseOnto(git, base, records.submitted);
+      assert.ok("tip" in replay, JSON.stringify(replay));
+      if (sourceReverted || fixReverted) assert.deepEqual(replay.leftPending, [fixture]);
+      if (fixReverted) {
+        assert.deepEqual(replay.missingOwnerFixes, {[fixture]: 490});
+        assert.match(repo.git.run(["log", "-1", "--format=%B", replay.tip]), /Oracle-left-pending: tests\/programs\/withheld \(owner fix for #490 no longer qualifies/);
+      }
+      repo.git.run(["merge", "--ff-only", "-q", replay.tip]);
+      restarted.queue.answers.set(records.submitted, {...answer("landed", "LANDED", replay.tip), commits: [replay.tip]});
+      const settled = harness(repo, gate, {recorder, units, now, queue: restarted.queue});
+      await cycle(settled);
+      const landedShard = wroteShard && !sourceReverted && !fixReverted;
+      assert.equal(repo.git.try(["show", `refs/heads/main:${shard}`]).status === 0, landedShard);
+      assert.equal(repo.git.run(["show", `refs/heads/main:${good}`]), "{}");
+      assert.equal(readState(repo.layout.state).withheld_records?.length, landedShard ? 0 : 1);
+      if (sourceReverted || fixReverted) {
+        assert.ok(units.running(recordsUnitName("core")), "the next green core records the original identity again");
+        await recordAndApply(settled);
+        const again = readState(repo.layout.state).core.records!;
+        assert.equal(again.submitted, null, "the old shard cannot be submitted again");
+        assert.match(again.result, /1 withheld/);
+      }
+    }
+  });
+}
 
 for (const outcome of ["landed", "withdrawn", "waiting"] as const) {
   test(`a green core refreshes its previous records landing after the run: ${outcome}`, async t => {

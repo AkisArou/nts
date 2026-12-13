@@ -291,15 +291,13 @@ export function consumerExit(record: DecodedCheck, consumer: CheckConsumer): num
   // A case past its bound is a defect it reported loudly, for every consumer.
   if (record.outcome === Outcome.TIMEOUT) return 1;
   if(record.outcome===Outcome.ORACLE_BUDGET)return record.budget?.recorded?5:1;
-  // Not compared at landing, and not a failure by itself: the full check
-  // records it. Here only an unmeasured compiled run fails: one whose every
-  // case declined, or one with a timed-out case beside an abort (a stop alone
-  // decodes as not measured, above). A completed abort or a decline stays
-  // pending: the llvm and jvm examples steps judge those (backend-examples.ts).
-  // A refusal fixture still has to refuse.
+  // The missing oracle defers comparison. The program batch can already
+  // judge a compiled abort, even one after the last answer. A pending
+  // benchmark keeps its own recording disposition.
   if (consumer !== 'refusal' && record.outcome === Outcome.PENDING) {
     const pending = pendingRun(record.report);
-    return pending && (pending.verdict === 'all_declined' || pending.run.timeouts > 0) ? 1 : 4;
+    return pending && (pending.verdict === 'all_declined' || pending.run.timeouts > 0 ||
+      (consumer === 'program' && pending.verdict === 'aborted')) ? 1 : 4;
   }
   if (record.outcome === Outcome.NOT_MEASURED) throw new ToolingInstrumentError('tooling-setup', `check not measured: ${record.first}`);
   if (consumer === 'refusal') {

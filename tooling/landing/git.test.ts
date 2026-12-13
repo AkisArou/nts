@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { advanceMain, changedPaths, deleteBranch, landingReplay, namingIssue, openPullBases, pushedMain, pushMain, rebaseOnto, worktrees, type Git } from "./git.ts";
 import { scratchRepo } from "./scratch-repo.ts";
 import {recordsMessage} from '../full-check/records.ts';
-import {GENERATOR,recordPath} from '../differential/oracle-record-paths.ts';
+import {GENERATOR,recordPath,SCOPED_RECORD} from '../differential/oracle-record-paths.ts';
 
 const DECISIONS_LOG = "docs/records/notebooks/decisions-log.md";
 const ATTRIBUTES = readFileSync(new URL("../../.gitattributes", import.meta.url), "utf8");
@@ -64,6 +64,25 @@ test('a records replay is withdrawn when its surviving edit is already on main',
     message: `withdrawn: nothing left after replay; left pending: ${fixture}`,
   });
   assert.equal(s.git(['rev-parse', 'main']), base);
+});
+
+test("landing holds an owned scoped revert when main changed its shard while it waited", t => {
+  const s = scratchRepo(t, "scoped-records-replay"), git = {root: s.root, env: s.env};
+  const shard = recordPath("tests/programs/changed");
+  const before = "old row\nshared 1\nshared 2\nshared 3\nshared 4\nlast row\n";
+  const after = before.replace("old row", "breaching row");
+  s.commit({[shard]: before}, "before records");
+  const culprit = s.commit({[shard]: after}, "records");
+  s.git(["switch", "-qc", "inverse"]);
+  const inverse = s.commit({[shard]: before}, `Scoped inverse\n\nThis reverts commit ${culprit}.\n\n${SCOPED_RECORD}${shard}`);
+  s.git(["switch", "-q", "main"]);
+  const moved = s.commit({"independent.txt": "another landing\n"}, "main advances");
+  const updated = s.commit({[shard]: after.replace("last row", "newer edit")}, "main updates the same shard");
+  assert.ok("tip" in rebaseOnto(git, updated, inverse), "a normal Git replay accepts the disjoint edit");
+  s.git(["update-ref", `refs/full-check/reverts/${culprit.slice(0, 12)}`, inverse]);
+  assert.ok("tip" in rebaseOnto(git, moved, inverse), "other paths can advance while the inverse waits");
+  assert.deepEqual(rebaseOnto(git, updated, inverse), {conflict: inverse, files: [shard],
+    reason: `holds its records revert because main changed ${shard}`});
 });
 
 test('only Records-measured-at enables oracle filtering; ordinary fixture and shard edits replay as written',t=>{

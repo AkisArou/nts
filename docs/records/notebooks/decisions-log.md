@@ -6241,3 +6241,57 @@ was `pure` while it stops by name on a fixed-length view over a shrunk buffer:
 once a closure reading it inlined, C deleted the unused call and its stop.
 It moved to `runtime::READS_OR_STOPS`, which keeps borrows across a call
 without permitting its deletion.
+
+## Withhold program oracle shards that red the core (12-14)
+
+The coordinator approved this completion of #1480. A native abort after
+the last answer reaches the C examples and rc verdict before the fixture
+has an oracle row. Its failure identity is the same with a row.
+
+The green parent probe for 5900b4fecd had 22 partial fixtures against a
+ceiling of 23 on llvm, llvm-rc and jvm. That records commit added two
+partials. Stable fixture-path order would keep `normalize-canonical` as
+partial 23 and withhold `normalize-forms`. The other 589 rows would stay
+applied, including `array-copying-methods.json`, whose stale parent version
+made the whole inverse 3f12aa3858dc fail landing.
+
+The controller withholds the proved shards by fixture and generator identity,
+keeps their owner and evidence, and filters later delta applications. A
+changed fixture or generator identity that matches main, or a newer accepted
+fix naming the owner issue and present in the measured revision, permits a
+new row. Acknowledging the issue alone leaves the shard withheld. The
+contract is in [workflow](../../workflow.md#records).
+
+## Settle withheld oracle shards from the landing receipt (12-14)
+
+The #1480 review reproduced an unchanged shard becoming eligible after its
+owner fix was reverted. The fix must be active on both the measured and
+accepted lines. A new identity or active fix allows submission, and the
+hold clears when the replacement shard lands. If landing replay drops a
+stale shard while applying other rows, its original hold still applies.
+The partial ceiling gives room in fixture-path order, including when one
+fixture name prefixes another.
+
+## Revalidate oracle owner fixes at landing replay (12-14)
+
+A records commit carries the owner-fix requirement of each submitted shard
+that relies on one. Replay checks that the same fix is active on both the
+measured and landing lines. If an inverse landed while the records commit
+waited, replay leaves that shard pending and applies independent rows. The
+hold remains until a qualifying shard lands.
+
+## Resolve abbreviated owner-fix inverses (12-14)
+
+The review reproduced both false release decisions in the accepted #479
+history. The inverse 501c6bc1a7 names the same issue as its target and uses
+the abbreviated target 65ae32852f. Full-check apply and landing replay
+both resolve abbreviated inverse targets. An inverse's issue mention
+supplies no positive fix evidence.
+
+## Report a task line for every withheld shard (12-14)
+
+The #1480 review showed that a successful owner-issue notification left
+the coordinator without a task line. The reservation now keeps one task per
+withheld shard with its owner and proof. When the source change has no
+unique owner, the coordinator can assign one by answering that task.
+

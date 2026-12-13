@@ -5,6 +5,7 @@ import {runBatch} from "./check-consumers.ts";
 import {consumerExit, decodeCheck, Outcome} from "./check-report.ts";
 import {COUNT_NAMES, type CheckRefusal, type DecodedCheck} from "./check-report-types.ts";
 import {programDisagreements, type ScopedDisagreement} from "../gate/verdict-policy.ts";
+import {framedFailureIdentity} from "../gate/failure-identity.ts";
 
 const agrees = decodeCheck("legacy", 0, "checked 29 cases across 1 function(s)\nagreed on every case");
 const run = (rows: [string, DecodedCheck][]) => {
@@ -112,7 +113,7 @@ async function cBatch(mode: "programs" | "rc", rows: [string, DecodedCheck][]) {
   let stdout = "", stderr = "";
   const records = new Map(rows);
   const status = await runBatch(mode, undefined, false, {
-    env: {NTS_BACKEND: "c", NTS_BIN: "/virtual/nts"},
+    env: {NTS_BACKEND: "c", NTS_BIN: "/virtual/nts", NTS_GATE_STEP: mode === "programs" ? "examples" : "rc"},
     entries: () => rows.map(([name]) => ({name, project: `/virtual/${name}/tsconfig.json`, fixture: `tests/programs/${name}`, consumer: "program" as const})),
     read: () => undefined, exists: () => false, width: () => 1,
     observe: async (_binary, entry) => { const record = records.get(entry.name)!; return {record, exitCode: consumerExit(record, "program")}; },
@@ -127,13 +128,26 @@ const pendingAbort = (timeouts: number) => decodeCheck("json-v1", 0, JSON.string
   compiled: {functions: 1, expected: 29, unavailable: 0, runtime_declined: 0, timeouts},
   refusals: [], disagreements: [], aborts: ["the program exited 134 after answering every case: nts: abort"], incomplete: [], error: null}));
 
-test("the C examples and rc steps keep a pending fixture's completed abort pending; only an unmeasured run fails", async () => {
+test("the C examples and rc steps refuse a pending fixture that aborts after every answer", async () => {
+  const pending = pendingAbort(0);
+  const clean = decodeCheck("json-v1", 0, JSON.stringify({...pending.report!, aborts: []}));
+  const recorded = decodeCheck("json-v1", 1, JSON.stringify({...pending.report!, status: "aborted", compiled: null,
+    counts: {...Object.fromEntries(COUNT_NAMES.map(count => [count, 0])), programs: 0, functions: 1, expected: 29, compared: 29, aborts: 1},
+    oracle: {expected: 29, received: 29, complete: true}}));
   for (const mode of ["programs", "rc"] as const) {
-    const kept = await cBatch(mode, [["clean", agrees], ["new", pendingAbort(0)]]);
+    const kept = await cBatch(mode, [["control", agrees], ["new", clean]]);
     assert.equal(kept.status, 0, `${mode}: ${kept.stdout}${kept.stderr}`);
     assert.match(kept.stdout, /pending: tests\/programs\/new is not recorded/);
-    // The control differs in one timed-out case beside the abort: unmeasured, so red.
-    const timed = await cBatch(mode, [["clean", agrees], ["new", pendingAbort(1)]]);
+    const aborted = await cBatch(mode, [["control", agrees], ["new", pending]]);
+    assert.equal(aborted.status, 1, `${mode}: ${aborted.stdout}${aborted.stderr}`);
+    assert.match(aborted.stdout, /DIS {2}new: the compiled program aborted before its record: the program exited 134 after answering every case/);
+    const compared = await cBatch(mode, [["control", agrees], ["new", recorded]]);
+    assert.equal(compared.status, 1);
+    const step = mode === "programs" ? "examples" : "rc";
+    const identity = framedFailureIdentity(step, aborted.stdout);
+    assert.equal(identity?.length, 1);
+    assert.deepEqual(identity, framedFailureIdentity(step, compared.stdout));
+    const timed = await cBatch(mode, [["control", agrees], ["new", pendingAbort(1)]]);
     assert.equal(timed.status, 1, `${mode}: ${timed.stdout}${timed.stderr}`);
     assert.match(timed.stdout, /DIS {2}new: the compiled program aborted before its record, beside 1 timed-out case\(s\): the program exited 134/);
     // A run whose every case declined is red there, and its log says so, not that its record is missing.
