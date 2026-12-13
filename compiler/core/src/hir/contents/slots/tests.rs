@@ -627,7 +627,7 @@ fn only_closed_roots_prune_a_new_borrowed_adapter_before_counting() {
     // exercising the pre-count root boundary directly. The native string
     // storage proofs are the same kind of later cache.
     base.native_dispatch = None;
-    base.inline_strings = Default::default();
+    base.inline_strings = hir::string_storage::Proofs::default();
     let entries = vec!["direct".to_owned(), "module#init".to_owned()];
     for (label, roots) in [
         ("unknown", None),
