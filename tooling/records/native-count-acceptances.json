@@ -1,4 +1,41 @@
 {
   "version": 1,
-  "acceptances": []
+  "acceptances": [
+    {
+      "path": "benchmarks/cases/awfy-richards",
+      "backend": "c",
+      "perOp": 23890492,
+      "source": "9ec9f225474be38bfad9786ab3dc9850b67d0ea0430af4cc6c44c2cfb12e0c27",
+      "driver": "73773f455c72f3cc231774d12abc56a6823deb343413897322493ab6fd2a6e86",
+      "commit": "e45c2c37e389381ad851f89cefa795c4d2d0347b",
+      "evidence": "~/.cache/nts-scratch/1481/evidence/count-rises-e45.md",
+      "sha256": "799159e90b781036432b950439fe2146cac91d8064d56f8baae02105ca63f84e",
+      "decision": "1481-count-rises on #1481 (2026-12-12). Owner accepted all three rises.",
+      "issue": 1481
+    },
+    {
+      "path": "benchmarks/cases/awfy-richards",
+      "backend": "llvm",
+      "perOp": 23573224,
+      "source": "9ec9f225474be38bfad9786ab3dc9850b67d0ea0430af4cc6c44c2cfb12e0c27",
+      "driver": "73773f455c72f3cc231774d12abc56a6823deb343413897322493ab6fd2a6e86",
+      "commit": "e45c2c37e389381ad851f89cefa795c4d2d0347b",
+      "evidence": "~/.cache/nts-scratch/1481/evidence/count-rises-e45.md",
+      "sha256": "799159e90b781036432b950439fe2146cac91d8064d56f8baae02105ca63f84e",
+      "decision": "1481-count-rises on #1481 (2026-12-12). Owner accepted all three rises.",
+      "issue": 1481
+    },
+    {
+      "path": "benchmarks/cases/json-parse-typed",
+      "backend": "c",
+      "perOp": 87023954,
+      "source": "f651b007f4e024c4ea9280b41452b260121a3dd62d8b131233387aebffca818d",
+      "driver": "73773f455c72f3cc231774d12abc56a6823deb343413897322493ab6fd2a6e86",
+      "commit": "e45c2c37e389381ad851f89cefa795c4d2d0347b",
+      "evidence": "~/.cache/nts-scratch/1481/evidence/count-rises-e45.md",
+      "sha256": "799159e90b781036432b950439fe2146cac91d8064d56f8baae02105ca63f84e",
+      "decision": "1481-count-rises on #1481 (2026-12-12). Owner accepted all three rises.",
+      "issue": 1481
+    }
+  ]
 }
