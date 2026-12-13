@@ -20,7 +20,7 @@ import { EXECUTABLE_SIZE_KIND } from "./executable-size-cell.ts";
 import { readLaunchMarker } from "./launch-marker.ts";
 import { PEAK_RSS_KIND, peakRssCell, type Sized } from "./peak-rss-cell.ts";
 import { admitJob } from "../gate/job-admission.ts";
-import { comparatorWorkspace, readComparatorSources, type ComparatorWorkspace } from "./comparator-workspace.ts";
+import { comparatorWorkspace, readComparatorSources, workspacePath, type ComparatorWorkspace } from "./comparator-workspace.ts";
 type Receipt = {
   command: string[];
   cwd: string;
@@ -421,7 +421,7 @@ export async function hostColumns(
   const pins = pinnedComparators(root),
     directory = join(out, name + ".hosts");
   mkdirSync(directory, { recursive: true });
-  const workspace = comparatorWorkspace(root, sources, name);
+  const workspace = comparatorWorkspace(root, sources, workspacePath(out, name));
   try {
     return await workspaceColumns(root, name, sourceHarness, input, pins, directory, workspace);
   } finally {
@@ -569,7 +569,7 @@ export async function launchColumns(root: string, name: string, out: string, nts
   rmSync(directory, { recursive: true, force: true });
   mkdirSync(directory, { recursive: true });
   const nts = ntsIdentity(ntsBinary, root, commit);
-  const workspace = comparatorWorkspace(root, sources, name);
+  const workspace = comparatorWorkspace(root, sources, workspacePath(out, name));
   try {
     return await launchWorkspace(root, name, commit, marker, tools, pins, nts, directory, workspace);
   } finally {

@@ -11,10 +11,16 @@
 // row's captured sources at their repository-relative paths, its generated
 // entry, and a fixed `package.json`, `tsconfig.json` and empty `bunfig.toml`.
 // Bun's discovery is also pinned by flags, so it reads only those.
+//
+// The directory's path is a function of the row and its build directory, not
+// fresh per run: ScriptC mangles its symbols with hashes of its sources'
+// absolute paths, and with a random directory two counts of one unchanged
+// row differed by 5 basis points on a native column whose band is 1.
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { sha256 } from "./comparator-pins.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
@@ -48,16 +54,27 @@ function inside(parent: string, path: string): boolean {
 }
 
 /**
- * A fresh workspace for one row, under the caller's temporary directory,
- * holding copies of `sources` (repository-relative paths below `root`).
+ * The workspace of row `name` built in `out`, under `parent` (the caller's
+ * temporary directory): one path for one row and build directory, so the
+ * comparators see the same absolute paths on every run. Two runs of one row
+ * in one build directory already share that directory's files.
  */
-export function comparatorWorkspace(root: string, sources: readonly string[], label: string, parent = tmpdir()): ComparatorWorkspace {
-  const repository = realpathSync(root);
-  const directory = realpathSync(mkdtempSync(join(realpathSync(parent), `nts-bench-${label}-`)));
-  if (inside(repository, directory)) {
-    rmSync(directory, { recursive: true, force: true });
+export function workspacePath(out: string, name: string, parent = tmpdir()): string {
+  const key = createHash("sha256").update(realpathSync(out)).digest("hex").slice(0, 16);
+  return join(realpathSync(parent), `nts-bench-${key}-${name}`);
+}
+
+/**
+ * A fresh workspace at `path` (which must lie outside the repository, and is
+ * replaced if it exists), holding copies of `sources`: repository-relative
+ * paths below `root`.
+ */
+export function comparatorWorkspace(root: string, sources: readonly string[], path: string): ComparatorWorkspace {
+  const repository = realpathSync(root), directory = join(realpathSync(dirname(path)), basename(path));
+  if (inside(repository, directory))
     throw new ToolingInstrumentError("tooling-setup", `a comparator workspace must lie outside the repository: ${directory} is under ${repository}`);
-  }
+  rmSync(directory, { recursive: true, force: true });
+  mkdirSync(directory);
   const files = new Set<string>(), listed = new Map<string, string>();
   const place = (name: string): string => {
     const path = resolve(directory, name);

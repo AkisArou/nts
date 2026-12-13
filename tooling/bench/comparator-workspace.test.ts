@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 
-import { COMPILE_OPTIONS, PACKAGE_JSON, comparatorWorkspace, readComparatorSources } from "./comparator-workspace.ts";
+import { COMPILE_OPTIONS, PACKAGE_JSON, comparatorWorkspace, readComparatorSources, workspacePath } from "./comparator-workspace.ts";
 import { testScratch } from "../gate/test-scratch.ts";
 
 /** A repository with a case that imports a shared module two levels up, and stray files at its root. */
@@ -29,9 +29,16 @@ const SOURCES = ["benchmarks/cases/a/case.ts", "benchmarks/common/shared.ts"];
 test("a comparator workspace holds exactly the row's sources and its fixed configuration, outside the repository", t => {
   const base = testScratch(t, "comparator-workspace"), root = repository(base), parent = join(base, "temporary");
   mkdirSync(parent);
-  const workspace = comparatorWorkspace(root, SOURCES, "a", parent);
+  const path = workspacePath(base, "a", parent);
+  assert.equal(path, workspacePath(base, "a", parent), "one row and build directory have one workspace path");
+  assert.notEqual(path, workspacePath(root, "a", parent));
+  assert.notEqual(path, workspacePath(base, "b", parent));
+  mkdirSync(path);
+  writeFileSync(join(path, "stale"), "");
+  const workspace = comparatorWorkspace(root, SOURCES, path);
   t.after(() => workspace.remove());
-  assert.equal(relative(realpathSync(parent), workspace.directory).startsWith(".."), false);
+  assert.equal(workspace.directory, path);
+  assert.equal(existsSync(join(path, "stale")), false, "a workspace starts fresh");
   assert.equal(relative(realpathSync(root), workspace.directory).startsWith(".."), true);
   for (const source of SOURCES)
     assert.equal(readFileSync(join(workspace.directory, source), "utf8"), readFileSync(join(root, source), "utf8"));
@@ -52,7 +59,7 @@ test("a comparator workspace holds exactly the row's sources and its fixed confi
 
 test("Bun's discovery is pinned: no .env, the workspace's config and tsconfig, and an executable that loads nothing from its cwd", t => {
   const base = testScratch(t, "comparator-workspace-bun"), root = repository(base);
-  const workspace = comparatorWorkspace(root, SOURCES, "a", base);
+  const workspace = comparatorWorkspace(root, SOURCES, workspacePath(base, "a", base));
   t.after(() => workspace.remove());
   assert.deepEqual(workspace.bunRun, ["--no-env-file", `--config=${workspace.directory}/bunfig.toml`, `--tsconfig-override=${workspace.directory}/tsconfig.json`]);
   assert.deepEqual(workspace.bunBuild, [...workspace.bunRun, "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig",
@@ -67,7 +74,7 @@ test("node runs the staged case as the benchmark declares it, where the reposito
   const inPlace = run(root, join(root, "benchmarks/cases/a/case.ts"));
   assert.notEqual(inPlace.status, 0, "control: the stray CommonJS root changes what node does with the case in place");
   assert.match(inPlace.stderr, /Cannot use import statement outside a module/);
-  const workspace = comparatorWorkspace(root, SOURCES, "a", base);
+  const workspace = comparatorWorkspace(root, SOURCES, workspacePath(base, "a", base));
   t.after(() => workspace.remove());
   const staged = run(workspace.directory, workspace.staged(join(root, "benchmarks/cases/a/case.ts")));
   assert.equal(staged.status, 0, staged.stderr);
@@ -76,10 +83,14 @@ test("node runs the staged case as the benchmark declares it, where the reposito
 
 test("a workspace refuses a source outside the repository and a parent inside it", t => {
   const base = testScratch(t, "comparator-workspace-refusals"), root = repository(base);
-  assert.throws(() => comparatorWorkspace(root, ["../outside.ts"], "a", base), /not a path below the repository/);
-  assert.throws(() => comparatorWorkspace(root, ["/etc/hostname"], "a", base), /not a path below the repository/);
+  const path = workspacePath(base, "a", base);
+  assert.throws(() => comparatorWorkspace(root, ["../outside.ts"], path), /not a path below the repository/);
+  assert.throws(() => comparatorWorkspace(root, ["/etc/hostname"], path), /not a path below the repository/);
+  assert.equal(existsSync(path), false, "a refused workspace is removed");
   mkdirSync(join(root, "target"));
-  assert.throws(() => comparatorWorkspace(root, SOURCES, "a", join(root, "target")), /must lie outside the repository/);
+  writeFileSync(join(root, "target/kept"), "");
+  assert.throws(() => comparatorWorkspace(root, SOURCES, join(root, "target")), /must lie outside the repository/);
+  assert.equal(existsSync(join(root, "target/kept")), true, "a refused path inside the repository is left as it was");
   assert.deepEqual(readFileSync(join(root, "package.json"), "utf8"), JSON.stringify({ type: "commonjs" }));
   writeFileSync(join(base, "sources.json"), JSON.stringify(SOURCES));
   assert.deepEqual(readComparatorSources(join(base, "sources.json")), SOURCES);
