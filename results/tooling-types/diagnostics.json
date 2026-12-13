@@ -926,6 +926,8 @@
         "tooling/gate/jvm-flags.test.ts",
         "tooling/gate/jvm-launcher-audit.test.ts",
         "tooling/gate/landing-inventory-output.ts",
+        "tooling/gate/landing-protection.test.ts",
+        "tooling/gate/landing-protection.ts",
         "tooling/gate/live-admission.test.ts",
         "tooling/gate/live-admission.ts",
         "tooling/gate/measurement-admission.ts",
@@ -1248,6 +1250,8 @@
         "tooling/jvm/members.ts",
         "tooling/jvm/vm-flags.ts",
         "tooling/landing/candidate-environment.ts",
+        "tooling/landing/check-arguments.test.ts",
+        "tooling/landing/check-arguments.ts",
         "tooling/landing/check-command.ts",
         "tooling/landing/check.test.ts",
         "tooling/landing/check.ts",
@@ -1273,6 +1277,8 @@
         "tooling/landing/pool.ts",
         "tooling/landing/queue.test.ts",
         "tooling/landing/queue.ts",
+        "tooling/landing/release-wake.test.ts",
+        "tooling/landing/release-wake.ts",
         "tooling/landing/rerun.ts",
         "tooling/landing/rules.ts",
         "tooling/landing/run-candidate.test.ts",
@@ -1548,7 +1554,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:d8c90ef9f2733d2e5476b4e1261518554d41ccf2ee97123306914cb7ad3a0532"
+      "source": "sha256:491dd4ceef2101a09e0d87212ac56abc998cd58231f9e268680405ebe1c96d88"
     }
   }
 }
