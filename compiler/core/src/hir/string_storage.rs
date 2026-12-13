@@ -37,14 +37,16 @@ impl Proofs {
     }
 }
 
-pub(super) fn prepare(program: &mut Program) -> Proofs {
+pub(super) fn prepare(program: &mut Program, eliding: bool) -> Proofs {
     Proofs(
         program
             .funcs
             .iter_mut()
             .filter_map(|func| {
                 let mut inline = inline_values(func);
-                continuations::specialize(func, &mut inline);
+                if eliding {
+                    continuations::specialize(func, &mut inline);
+                }
                 (!inline.is_empty()).then(|| (func.name.clone(), inline))
             })
             .collect(),
@@ -195,4 +197,93 @@ fn inline_values(func: &Func) -> FxHashSet<ValueId> {
         }
     }
     candidates
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hir::{Absent, Block, Op, Param, ParamShape, facts::Facts};
+
+    #[test]
+    fn case_continuations_only_split_when_eliding_ownership() {
+        let origin = nts_semantic_schema::Origin::source(nts_diagnostics::Location {
+            file: nts_diagnostics::SourceId(0),
+            span: nts_diagnostics::Span::new(0, 1),
+        });
+        let op = |kind, ty| Op {
+            kind,
+            ty,
+            origin: origin.clone(),
+        };
+        let input = ValueId(0);
+        let result = ValueId(1);
+        let index = ValueId(2);
+        let unit = ValueId(3);
+        let case = OpKind::Call {
+            callee: Callee::External("nts_str_to_lower_case".to_owned()),
+            args: vec![input],
+            frame: None,
+        };
+        let func = Func {
+            name: "read_case".to_owned(),
+            params: vec![Param {
+                name: "input".to_owned(),
+                ty: STRING,
+                origin: origin.clone(),
+                known: Facts::TOP,
+                written: None,
+                shape: ParamShape::Ordinary,
+            }],
+            return_type: HirType::NUMBER,
+            values: vec![
+                op(OpKind::Param(0), STRING),
+                op(case.clone(), STRING),
+                op(OpKind::ConstFloat(0.0), HirType::NUMBER),
+                op(
+                    OpKind::StringUnitAt {
+                        string: result,
+                        index,
+                        checked: true,
+                    },
+                    HirType::NUMBER,
+                ),
+                op(OpKind::Release(result), HirType::Void),
+            ],
+            blocks: vec![Block {
+                params: Vec::new(),
+                ops: vec![input, result, index, unit, ValueId(4)],
+                terminator: Terminator::Return(Some(unit)),
+            }],
+            origin: origin.clone(),
+            exported: true,
+            raises: false,
+            initializes_receiver: false,
+            async_result: None,
+            frame: None,
+            abstract_declaration: false,
+            obligations: Vec::new(),
+            exact: crate::hir::ExactArithmetic::default(),
+            validation: None,
+            written_return: None,
+            result_absent: Absent::Impossible,
+            written_return_elements: Vec::new(),
+        };
+        let mut naive = Program {
+            funcs: vec![func],
+            ..Program::default()
+        };
+        let mut elided = naive.clone();
+
+        assert!(prepare(&mut naive, false).is_empty());
+        assert_eq!(naive.funcs[0].blocks.len(), 1);
+        assert_eq!(naive.funcs[0].value(result).kind, case);
+
+        assert!(!prepare(&mut elided, true).is_empty());
+        assert_eq!(elided.funcs[0].blocks.len(), 4);
+        assert!(matches!(
+            &elided.funcs[0].value(result).kind,
+            OpKind::Call { callee: Callee::External(name), .. }
+                if name == "nts_str_to_lower_case_changed"
+        ));
+    }
 }

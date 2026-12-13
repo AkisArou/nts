@@ -9272,7 +9272,7 @@ fn prepare_lowered(
         options.backend,
         backend::Backend::C | backend::Backend::Llvm
     ) {
-        program.inline_strings = string_storage::prepare(&mut program);
+        program.inline_strings = string_storage::prepare(&mut program, own::eliding());
     }
     if specialize_numbers {
         // After the final native continuation copies, so each arithmetic
