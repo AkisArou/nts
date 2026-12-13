@@ -1,14 +1,16 @@
 ideal 8
-allocated 12
+allocated 8
 because Eight iterations, four for each name (`j` alternates with `i`).
 because
 because 8 operations: each iteration's `text` is released where it dies, after
-because its last read (8). The first link is never counted apart from its
-because chain: each append after it takes it over, and the one that outgrows
-because its room gives it back inside the runtime.
+because its last read (8). The copy borrows its operands, so no link of the
+because chain is counted apart from it.
 because
-because 12 allocations: "abcde:" is made with room for eight units and its digit
-because and comma fill it, so that chain is one allocation (4); "cdefghijk:" is
-because made with room for sixteen and its tag outgrows it, so that chain is two
-because (8). Made to fit, as `nts_concat` made it, the first chain was two
-because allocations and the second three: 20.
+because 8 allocations: one per iteration. The template is one native chain,
+because so it is built in one exact-size string (`str.concat.parts`): its
+because operands are measured, one string of their total length is allocated,
+because and each is copied in. Nothing is made with room and nothing grows.
+because Made with room, as `nts_str_concat_grown` made it, "abcde:" was one
+because allocation and "cdefghijk:" two, whose tag outgrew its room: 12. Made to
+because fit, as `nts_concat` made it, the first chain was two allocations and the
+because second three: 20.

@@ -714,6 +714,7 @@ fn classify(
             mutating_slots: &summaries.mutating_slots,
             foreign_counts: summaries.foreign_counts,
             exit: summaries.exit,
+            settled_globals: &summaries.settled_globals,
         };
         // Read once, by the first value in the block that asks.
         let windows = std::cell::OnceCell::new();
@@ -2947,6 +2948,8 @@ struct Surroundings<'a> {
     /// Whether a release can run foreign code ([`Summaries::foreign_counts`]).
     foreign_counts: bool,
     exit: Exit,
+    /// The globals whose one write ends no borrow ([`settled_globals`]).
+    settled_globals: &'a rustc_hash::FxHashSet<u32>,
 }
 
 fn mutating(
@@ -4606,7 +4609,9 @@ impl Ends {
                 HelperEffect::Elements => Self::UnlessAParameterField,
                 HelperEffect::Every => Self::Every,
             },
-            OpKind::Call { .. } => Self::Every,
+            // A call nothing names, and a release: giving up a reference can
+            // free what a borrow rests on.
+            OpKind::Call { .. } | OpKind::Release(_) => Self::Every,
             OpKind::FieldSet {
                 object: into,
                 value: stored,
@@ -4616,10 +4621,28 @@ impl Ends {
                 array: into,
                 value: stored,
                 ..
+            }
+            | OpKind::OpenFieldSet {
+                object: into,
+                value: stored,
+                ..
             } => Self::Store {
                 into: *into,
                 stored: *stored,
             },
+            // A global's store overwrites its slot and gives up what the slot
+            // held: a load of that global, or the container of a value read
+            // out of it, is freed under the borrow. With no alias facts here
+            // that ends every borrow, as a callee's store does (`mutating`).
+            // A settled global's one write replaces the null it held before
+            // anything ran ([`settled_globals`]), and releasing a null frees
+            // nothing.
+            OpKind::GlobalSet { global, .. } => every(!around.settled_globals.contains(global)),
+            // Nothing else overwrites a counted slot or gives up a reference:
+            // reads, conversions, allocations (which free nothing a live slot
+            // holds), checks, and native memory, which holds no counted
+            // reference of ours. `Await` and `Yield` never reach ownership:
+            // `suspend` splits the block there.
             _ => Self::Nothing,
         }
     }
@@ -5333,6 +5356,108 @@ mod tests {
             !super::settled_globals(&constant).contains(&0),
             "a `let` is not"
         );
+    }
+
+    /// A load of a global read after a store to it holds a reference of its
+    /// own: the store gives up what the global held, which is what the load
+    /// read. `evaluated = ""` between `order = evaluated` and the read of
+    /// `order` freed the string it read (`a-module-string-read-after-its-reset`).
+    /// A settled global's one write replaces a null and ends nothing.
+    #[test]
+    fn a_store_to_a_global_ends_a_borrow_read_out_of_it() {
+        use crate::hir::{Block, HirType, Op, OpKind, Terminator, ValueId};
+        let reading = |constant: bool| {
+            let block = Block {
+                params: Vec::new(),
+                ops: [2, 0, 1, 3, 4].map(ValueId).to_vec(),
+                terminator: Terminator::Return(None),
+            };
+            let mut program = writing_program(&[(crate::hir::lower::MODULE_INIT, vec![block])]);
+            program.globals[0].constant = constant;
+            let func = &mut program.funcs[0];
+            let origin = func.origin.clone();
+            let string = func.value(ValueId(0)).ty.clone();
+            func.values.extend([
+                Op {
+                    kind: OpKind::GlobalGet(0),
+                    ty: string,
+                    origin: origin.clone(),
+                },
+                Op {
+                    kind: OpKind::ConstInt(0),
+                    ty: HirType::Int {
+                        bits: 32,
+                        signed: true,
+                    },
+                    origin: origin.clone(),
+                },
+                Op {
+                    kind: OpKind::StringUnitAt {
+                        string: ValueId(2),
+                        index: ValueId(3),
+                        checked: false,
+                    },
+                    ty: HirType::Float { bits: 64 },
+                    origin,
+                },
+            ]);
+            ownership_at(&program, ValueId(2))
+        };
+        assert_eq!(
+            reading(false),
+            super::Ownership::Copied,
+            "the store frees what the load read"
+        );
+        assert_eq!(
+            reading(true),
+            super::Ownership::Borrowed,
+            "a settled global's one write releases a null"
+        );
+    }
+
+    /// Every op that gives up a reference or overwrites a counted slot ends a
+    /// block-local borrow; the ones that do neither end none.
+    #[test]
+    fn releases_and_slot_writes_end_a_block_local_borrow() {
+        use crate::hir::{Block, OpKind, Terminator, ValueId};
+        let empty = Block {
+            params: Vec::new(),
+            ops: Vec::new(),
+            terminator: Terminator::Return(None),
+        };
+        let program = writing_program(&[("f", vec![empty])]);
+        let summaries = super::summarize(&program, &program.layouts);
+        let live = super::liveness::analyze(&program.funcs[0]).expect("liveness");
+        let settled: rustc_hash::FxHashSet<u32> = [1].into_iter().collect();
+        let around = super::Surroundings {
+            live: &live,
+            mutates: &summaries.mutates,
+            mutating_slots: &summaries.mutating_slots,
+            foreign_counts: summaries.foreign_counts,
+            exit: summaries.exit,
+            settled_globals: &settled,
+        };
+        let ends = |kind: OpKind| super::Ends::of(&kind, &around);
+        let (object, value) = (ValueId(0), ValueId(1));
+        assert!(matches!(
+            ends(OpKind::GlobalSet { global: 0, value }),
+            super::Ends::Every
+        ));
+        assert!(matches!(
+            ends(OpKind::GlobalSet { global: 1, value }),
+            super::Ends::Nothing
+        ));
+        assert!(matches!(ends(OpKind::Release(object)), super::Ends::Every));
+        assert!(matches!(
+            ends(OpKind::OpenFieldSet {
+                object,
+                arms: Vec::new(),
+                value,
+            }),
+            super::Ends::Store { into, stored } if into == object && stored == value
+        ));
+        assert!(matches!(ends(OpKind::Retain(object)), super::Ends::Nothing));
+        assert!(matches!(ends(OpKind::GlobalGet(0)), super::Ends::Nothing));
     }
 
     #[test]
