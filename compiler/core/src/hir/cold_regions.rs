@@ -42,6 +42,9 @@
 //! nothing otherwise. In the caller, the head keeps its parameters and becomes
 //! that call, then the same ending. A doomed region has no live-outs: nothing
 //! after it runs.
+//! A string fragment lives with the concat that consumes it. When its
+//! producer is outside the region, pass its primitive input and format it
+//! in the outlined function.
 //!
 //! # What stays
 //!
@@ -366,15 +369,17 @@ fn outline_func(func: &mut Func, taken: &mut FxHashSet<String>) -> Vec<(Func, Ou
     }
     let frame = frame_storage(func);
     let mut made = Vec::new();
+    let mut rematerialized = FxHashSet::default();
     for head in heads {
         let content = reached(func, head);
-        let Some(live_in) = eligible(func, &content, &frame) else {
+        let Some(inputs) = eligible(func, &content, &frame) else {
             continue;
         };
         let name = super::unclaimed_name(taken, format!("{PREFIX}{}", func.name));
         taken.insert(name.clone());
-        let (into, values) = build(func, head, &content, &live_in, name);
-        stub(func, head, &into, &live_in);
+        let (into, values) = build(func, head, &content, &inputs, name);
+        stub(func, head, &into, &inputs.live);
+        rematerialized.extend(inputs.fragments);
         made.push((
             Outlining {
                 from: func.name.clone(),
@@ -386,6 +391,20 @@ fn outline_func(func: &mut Func, taken: &mut FxHashSet<String>) -> Vec<(Func, Ou
     }
     if !made.is_empty() {
         super::dce::prune_unreachable(func);
+    }
+    if !rematerialized.is_empty() {
+        // A shared block can still consume its fragment in the caller.
+        // Keep that producer until its last concat leaves the caller.
+        for &id in func.blocks.iter().flat_map(|block| &block.ops) {
+            if let OpKind::ConcatParts(parts) = &func.value(id).kind {
+                for part in parts {
+                    rematerialized.remove(part);
+                }
+            }
+        }
+        for block in &mut func.blocks {
+            block.ops.retain(|id| !rematerialized.contains(id));
+        }
     }
     made.into_iter()
         .map(|(outlining, into)| (into, outlining))
@@ -431,11 +450,15 @@ fn reached(func: &Func, head: BlockId) -> Vec<BlockId> {
     blocks
 }
 
-/// The live-ins of a region it may move, in value order; `None` where a rule in
-/// the module's list keeps it. The stub passes the live-ins and then the
-/// head's parameters, so every value that crosses into the new function is
-/// held to the same rules, whichever of the two ways it arrives.
-fn eligible(func: &Func, content: &[BlockId], frame: &FxHashSet<ValueId>) -> Option<Vec<ValueId>> {
+#[derive(Default)]
+struct Inputs {
+    live: Vec<ValueId>,
+    fragments: Vec<ValueId>,
+}
+
+/// What a region needs from its caller, in value order. The stub passes the
+/// live-ins and then the head's parameters. Both obey the same boundary rules.
+fn eligible(func: &Func, content: &[BlockId], frame: &FxHashSet<ValueId>) -> Option<Inputs> {
     let mut defined: FxHashSet<ValueId> = FxHashSet::default();
     let mut used: Vec<ValueId> = Vec::new();
     let mut work = 0usize;
@@ -458,18 +481,29 @@ fn eligible(func: &Func, content: &[BlockId], frame: &FxHashSet<ValueId>) -> Opt
     if work < 2 {
         return None;
     }
-    let mut live_in: Vec<ValueId> = used.into_iter().filter(|v| !defined.contains(v)).collect();
-    live_in.sort_unstable_by_key(|v| v.0);
-    live_in.dedup();
+    let mut inputs = Inputs::default();
+    for value in used.into_iter().filter(|v| !defined.contains(v)) {
+        if let OpKind::StringFragment { input, .. } = func.value(value).kind {
+            inputs.fragments.push(value);
+            inputs.live.push(input);
+        } else {
+            inputs.live.push(value);
+        }
+    }
+    inputs.live.sort_unstable_by_key(|v| v.0);
+    inputs.live.dedup();
+    inputs.fragments.sort_unstable_by_key(|v| v.0);
+    inputs.fragments.dedup();
     let head = &func.blocks[content[0].0 as usize];
-    if live_in
+    if inputs
+        .live
         .iter()
         .chain(&head.params)
         .any(|value| stays_in_the_caller(func, *value, frame))
     {
         return None;
     }
-    Some(live_in)
+    Some(inputs)
 }
 
 /// A value the new function may not receive as an argument: storage in the
@@ -566,7 +600,7 @@ fn build(
     func: &Func,
     head: BlockId,
     content: &[BlockId],
-    live_in: &[ValueId],
+    inputs: &Inputs,
     name: String,
 ) -> (Func, Vec<(ValueId, ValueId)>) {
     let mut values: Vec<Op> = Vec::new();
@@ -575,6 +609,7 @@ fn build(
     let mut order: Vec<(ValueId, ValueId)> = Vec::new();
     let next = |values: &Vec<Op>| ValueId(u32::try_from(values.len()).unwrap_or(u32::MAX));
 
+    let live_in = &inputs.live;
     let head_params = &func.blocks[head.0 as usize].params;
     let mut entry_ops = Vec::new();
     let mut entry_args = Vec::new();
@@ -594,6 +629,14 @@ fn build(
         } else {
             entry_args.push(id);
         }
+    }
+
+    for &fragment in &inputs.fragments {
+        let id = next(&values);
+        values.push(func.value(fragment).clone());
+        map.insert(fragment, id);
+        order.push((fragment, id));
+        entry_ops.push(id);
     }
 
     // Every value the region defines gets its id before any operand is read.

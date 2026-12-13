@@ -1,7 +1,10 @@
 //! The doomed-block fact and the structural rules, on hand-built functions.
 
 use super::{doomed_blocks, frame_leaks, outline_func};
-use crate::hir::{Absent, Block, BlockId, Callee, Func, HirType, Op, OpKind, Terminator, ValueId};
+use crate::hir::{
+    Absent, Block, BlockId, Callee, Func, HirType, ManagedType, Op, OpKind, Program, StringFormat,
+    Terminator, ValueId,
+};
 use nts_diagnostics::{Location, SourceId, Span};
 use nts_semantic_schema::Origin;
 use rustc_hash::FxHashSet;
@@ -177,6 +180,67 @@ fn a_bare_throw_stays() {
     let mut taken = FxHashSet::default();
     assert!(outline_func(&mut func, &mut taken).is_empty());
     assert_eq!(func.blocks.len(), 3);
+}
+
+#[test]
+fn a_fragment_is_formatted_in_the_function_that_copies_it() {
+    let mut func = function("check");
+    let number = value(&mut func, OpKind::ConstFloat(2.0), HirType::NUMBER);
+    let fragment = value(
+        &mut func,
+        OpKind::StringFragment {
+            input: number,
+            format: StringFormat::Number,
+        },
+        crate::hir::concat::FRAGMENT,
+    );
+    let bad = value(&mut func, OpKind::ConstBool(true), HirType::Bool);
+    let string = HirType::Managed(ManagedType::String);
+    let prefix = value(
+        &mut func,
+        OpKind::ConstString("index ".into()),
+        string.clone(),
+    );
+    let concat = value(
+        &mut func,
+        OpKind::ConcatParts(vec![prefix, fragment]),
+        string.clone(),
+    );
+    let message = value(&mut func, OpKind::ConcatParts(vec![concat, prefix]), string);
+    func.blocks
+        .push(block(vec![number, fragment, bad], branch(bad, 2, 1)));
+    func.blocks
+        .push(block(Vec::new(), Terminator::Return(Some(number))));
+    func.blocks.push(block(
+        vec![prefix, concat, message],
+        Terminator::Unreachable,
+    ));
+
+    let mut program = Program {
+        funcs: vec![func],
+        ..Program::default()
+    };
+    crate::hir::verify::verify(&program).expect("fragment in caller");
+    assert_eq!(super::outline(&mut program).len(), 1);
+    crate::hir::verify::verify(&program).expect("fragment rematerialized in outlined function");
+
+    let [caller, cold] = program.funcs.as_slice() else {
+        panic!("one caller and one outlined function");
+    };
+    assert_eq!(caller.blocks[0].ops, vec![number, bad]);
+    assert!(matches!(
+        &caller.value(caller.blocks[2].ops[0]).kind,
+        OpKind::Call { args, .. } if args == &[number]
+    ));
+    assert_eq!(cold.params.len(), 1);
+    assert_eq!(cold.params[0].ty, HirType::NUMBER);
+    let [input, fragment] = cold.blocks[0].ops.as_slice() else {
+        panic!("the outlined entry receives the number and formats it");
+    };
+    assert!(matches!(
+        cold.value(*fragment).kind,
+        OpKind::StringFragment { input: value, format: StringFormat::Number } if value == *input
+    ));
 }
 
 #[test]
