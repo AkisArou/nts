@@ -13,7 +13,8 @@ The follow-up standing comes from the 12-10 table at `f8cbf2f39f64`.
 The November comparison found 54 comparator changes, one timing-noise flag
 and three C cells with the same instruction regression. `json-serialize`
 gained 136 instructions per call from its own best. That extra work
-first appeared at `13a64688c471`. The C/ScriptC wall-time gap remains open.
+first appeared at `13a64688c471`. The C wall-time gap remains open for the
+Bun AOT and ScriptC comparisons.
 [#1560](https://github.com/AkisArou/nts/issues/1560),
 [#1556](https://github.com/AkisArou/nts/issues/1556)
 
@@ -51,9 +52,10 @@ The comparator tool pin identifies the engine or compiler. The timer and
 entry SHA-256s identify the inputs to each timed comparator, and the Bun AOT
 and ScriptC executable SHA-256s also identify the generated products.
 Fifty-seven 11-27 pairs used different comparator artifacts and 28 of those
-also changed the tool pin. In 50 of the 57, backend time stayed within its
-allowance and the faster comparator accounted for the ratio flag. The
-remaining comparisons used the original best endpoints and `0cd07c4baf18`.
+also changed the tool pin. In 50 of the 57, the faster comparator and the
+backend's movement within its allowance together account for the ratio
+flag. The remaining comparisons used the original best endpoints and
+`0cd07c4baf18`.
 
 For `record-word-counts` on JVM against Bun AOT, the historical Bun pin
 moved from `3a9ea0043` to `89452d2ac`, and the AOT executable moved
@@ -113,7 +115,7 @@ two backend spreads. The ratio allowance is the one in the original
 | `json-parse` | JVM / Bun AOT | `653fb5235a07` | 0.658623 / 0.522278 | 1.26106 / 1.14440 | 0.84642 / 1.10313 | 0.67120 | artifact | Comparator change |
 | `json-quote` | LLVM / Bun JIT | `d9941ea0f4e8` | 0.331136 / 0.288003 | 1.14976 / 1.14167 | 0.88903 / 1.05000 | 0.77323 | same | Noise (same comparator bytes, flat LLVM count) |
 | `json-serialize` | C / Bun JIT | `fded76fbd420` | 1.06245 / 0.707235 | 1.50226 / 1.34567 | 1.07815 / 1.05000 | 0.71768 | artifact | Regression (+136 instructions/op, `13a64688c471`, [#1560](https://github.com/AkisArou/nts/issues/1560), faster comparator) |
-| `json-serialize` | C / Bun AOT | `fded76fbd420` | 0.563895 / 0.400717 | 1.40721 / 1.36932 | 1.07815 / 1.05000 | 0.76616 | artifact | Regression (+136 instructions/op, `13a64688c471`, [#1560](https://github.com/AkisArou/nts/issues/1560), faster comparator) |
+| `json-serialize` | C / Bun AOT | `fded76fbd420` | 0.563895 / 0.400717 | 1.40721 / 1.36932 | 1.07815 / 1.05000 | 0.76616 | artifact | Regression (+136 instructions/op, `13a64688c471`, [#1560](https://github.com/AkisArou/nts/issues/1560), wall time unresolved, [#1556](https://github.com/AkisArou/nts/issues/1556)) |
 | `json-serialize` | C / ScriptC | `fded76fbd420` | 0.294605 / 0.247178 | 1.19187 / 1.11836 | 1.07815 / 1.05000 | 0.90458 | artifact | Regression (+136 instructions/op, `13a64688c471`, [#1560](https://github.com/AkisArou/nts/issues/1560), wall time unresolved, [#1556](https://github.com/AkisArou/nts/issues/1556)) |
 | `json-serialize` | LLVM / Bun JIT | `fded76fbd420` | 1.00294 / 0.720730 | 1.39156 / 1.33917 | 0.99870 / 1.05000 | 0.71768 | artifact | Comparator change |
 | `json-stringify-builtin` | C / Bun JIT | `312ea438435f` | 1.39175 / 1.19467 | 1.16497 / 1.15647 | 0.98349 / 1.05000 | 0.84422 | artifact | Comparator change |
@@ -206,7 +208,10 @@ With Clang 23.1.5, the three `json-serialize` C pairs each added about 136
 instructions per call on 11-27 (+0.0970%). Repeating both arms with Clang
 23.1.3 reproduced the same increase. The published C times were
 6.612 µs on 11-27 and 6.133 µs at the best, a 7.81% gap. Those sittings used
-different Clang releases, and the historical best control remains open in
+different Clang releases. At the best C time, the faster Bun JIT alone would
+have crossed its ratio allowance. Bun AOT and ScriptC would have stayed
+within theirs even if C time had risen in proportion to the instruction
+count. Both flags depend on the unresolved C wall-time gap.
 [#1556](https://github.com/AkisArou/nts/issues/1556).
 
 ### `json-serialize` C instruction regression
@@ -241,7 +246,7 @@ builds, including the prepare-only fidelity build and four bisect pins.
 The compiler binaries, patch diffs, workload and wrapper fingerprints,
 count brackets, admission observations and issue receipts are indexed in
 `~/.cache/nts-scratch/1105/historical-proof.sha256` (SHA-256
-`445d5afa457481c5961ae2684bdcf322e818a4aca527cbffd940686a99eda966`).
+`6ad2fdc9261ef610d977837d59358a0f1aaf32854ae1b48544167e412682ca63`).
 
 ## December 10 follow-up timing
 
