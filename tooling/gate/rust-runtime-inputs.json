@@ -2983,6 +2983,13 @@
       }
     },
     {
+      "source": "compiler/codegen/c/tests/runtime_storage.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/c/tests/runtime_visibility.rs",
       "declarations": {
         "imports": [],
@@ -11155,6 +11162,10 @@
           {
             "kind": "file",
             "path": "../../../runtime/c/nts_runtime.h"
+          },
+          {
+            "kind": "file",
+            "path": "../../../runtime/c/nts_runtime_storage.h"
           },
           {
             "kind": "file",
