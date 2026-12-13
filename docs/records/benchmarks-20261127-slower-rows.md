@@ -87,6 +87,22 @@ counted on CPU 0. The comparison receipts are indexed in
 | `json-stringify-inline` | C | `653fb5235a07` | 8,487,634.75 | 7,068,939.27 | -16.71% | `cdde504db471654a268527913d35ac0736b0c7696cdb96f43d50fa636db79e95` |
 | `json-stringify-inline` | LLVM | `653fb5235a07` | 8,487,629.08 | 7,076,934.20 | -16.62% | `cdde504db471654a268527913d35ac0736b0c7696cdb96f43d50fa636db79e95` |
 
+The JVM controls used the same Java driver and Corretto 21.0.5 for both
+arms. Three fresh pairs alternated the order and used equal warmup and
+work sizes. Each count subtracts a separate warmed empty bracket. The
+repeat spreads are the largest count divided by the smallest in each arm.
+The median fell in all four cases. For the ratio verdicts, the JVM times
+stayed within their allowances while the comparators took less time.
+The samples are in `~/.cache/nts-scratch/1105/counts/jvm-repeat.log`
+(SHA-256 `2b47f8661f3833d63fc16c9be43c20539d44fea776accd83216bcdd5d06f6110`).
+
+| Case | Best JVM compiler | Repetitions | Best median instructions/op | Verified median instructions/op | Best / verified repeat spread | Workload SHA-256 |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `json-stringify-doc` | `653fb5235a07` | 512 | 28,528,990 | 28,025,545 | 1.0037× / 1.0648× | `b46f1061b2d0b80e084614c73b36ff1799936cea6f35f2b90c306f147bfda78e` |
+| `json-stringify-fused` | `653fb5235a07` | 512 | 13,802,029 | 13,679,977 | 1.0065× / 1.0180× | `80e73541ff5eedf949d407ea294fadef10c13108ee56ad744942ff06b3921f0f` |
+| `record-word-counts` | `6a981d6c7bfd` | 8,192 | 195,522 | 194,601 | 1.0008× / 1.0053× | `e4be718ed780a80da2bfb47daf4afff15df6dae60d8ce4b2d57e9e71688f4d55` |
+| `symbol-keyed-map` | `6a981d6c7bfd` | 4,096 | 544,007 | 543,882 | 1.0065× / 1.0322× | `842f2d75323e53305be57ee71c499645dce096016bf3fa3a8654971972960a01` |
+
 ## Cell verdicts
 
 Each current/best pair is the backend time divided by the comparator time.
