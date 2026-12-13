@@ -10,6 +10,7 @@ import fs from "node:fs";
 import childProcess from "node:child_process";
 import {syncBuiltinESMExports} from "node:module";
 import {fileLockDeadline, lockFileSync} from "../differential/file-lock.ts";
+import {readProcessStat, unreadableIsAbsent} from "../differential/process-stat/main.ts";
 import {existsSync,mkdirSync,readdirSync,readFileSync,statSync,symlinkSync,writeFileSync,rmSync} from "node:fs";
 import {join, dirname} from "node:path";
 
@@ -939,8 +940,7 @@ function flockWaits(lock: string): boolean {
 }
 /** True when process `pid` has ended (a zombie not yet reaped counts) or is gone. */
 function ended(pid: number): boolean {
-  try { return readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /s, "").startsWith("Z"); }
-  catch { return true; }
+  return !readProcessStat(pid, undefined, unreadableIsAbsent)?.live;
 }
 
 test("a writer that names a history while a reader removes its entry under the lock waits for the lock, and its entry stands", async t => {
