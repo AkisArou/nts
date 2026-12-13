@@ -47,6 +47,46 @@ the mean of the controls, within the row's 5% backend allowance.
 That sitting ran at a machine load near 81. Its old arm ran slower than
 the historical 6.133 µs, which used Clang 23.1.3.
 
+## Instruction counts
+
+The release benchmark binaries embed their own compiler revisions. The
+replayed counts used cases, drivers and Node tooling from a private checkout
+of accepted main at `9321106683f7`. All 54 source and input comparisons
+matched byte-for-byte, including the JSON imports listed by the captured
+workloads. Each workload hash covers its sorted list of paths and file
+SHA-256s. The individual hashes are in
+`~/.cache/nts-scratch/1105/workload-files.tsv` (SHA-256
+`da07c866c2587598e6fefc3d71893c0090dfe45d566e55129598807f23e0d056`).
+
+Older benchmark binaries expect the Node checksum in the measured cell.
+Accepted tooling returns it separately for a filtered count. Where the old
+CLI rejected that response, the replay ran the accepted uncounted Node
+oracle against the same generated entry and checked its checksum against
+the native receipt or the fixed-work Java run.
+
+The original historical launcher reached an old host-column admission
+helper that re-raised landing memory protection. The corrected replays
+used accepted tooling. Both rank slices had byte-identical before and after
+property and drop-in fingerprints across the first corrected count.
+[#1553](https://github.com/AkisArou/nts/issues/1553)
+
+The native column band is one basis point (0.01%). One pair stayed within
+it and seven fell by more than it. All pairs used matching checksums and
+counted on CPU 0. The comparison receipts are indexed in
+`~/.cache/nts-scratch/1105/accepted-native-pairs.jsonl` (SHA-256
+`68890349b79aacce9e8c919a512eb687d8b55054bc638d3a5e57b38e3fcb3ffc`).
+
+| Case | Backend | Best compiler | Best instructions/op | Verified instructions/op | Change | Workload SHA-256 |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| `map-and-set` | C | `6a97a77d3542` | 120,302.72 | 120,302.73 | <0.01% | `608ded259503a79dcebe84d3d3b1534abd52f19eb2d570c5038162d225d6de7d` |
+| `json-serialize` | C | `927c10eec4d8` | 140,349.02 | 133,811.59 | -4.66% | `21e2fb871005cb79bdada58ca265146358cd2e01cdc2958f3770201c536bb288` |
+| `json-serialize` | C | `fded76fbd420` | 140,213.01 | 133,811.59 | -4.57% | `21e2fb871005cb79bdada58ca265146358cd2e01cdc2958f3770201c536bb288` |
+| `json-serialize` | LLVM | `5b2864d6b990` | 140,350.01 | 133,791.05 | -4.67% | `21e2fb871005cb79bdada58ca265146358cd2e01cdc2958f3770201c536bb288` |
+| `json-stringify-fused` | C | `653fb5235a07` | 8,029,513.23 | 6,774,466.20 | -15.63% | `80e73541ff5eedf949d407ea294fadef10c13108ee56ad744942ff06b3921f0f` |
+| `json-stringify-fused` | LLVM | `653fb5235a07` | 8,025,506.85 | 6,784,461.47 | -15.46% | `80e73541ff5eedf949d407ea294fadef10c13108ee56ad744942ff06b3921f0f` |
+| `json-stringify-inline` | C | `653fb5235a07` | 8,487,634.75 | 7,068,939.27 | -16.71% | `cdde504db471654a268527913d35ac0736b0c7696cdb96f43d50fa636db79e95` |
+| `json-stringify-inline` | LLVM | `653fb5235a07` | 8,487,629.08 | 7,076,934.20 | -16.62% | `cdde504db471654a268527913d35ac0736b0c7696cdb96f43d50fa636db79e95` |
+
 ## Cell verdicts
 
 Each current/best pair is the backend time divided by the comparator time.
