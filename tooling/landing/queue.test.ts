@@ -11,6 +11,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquire, holder, withLock } from "./lock.ts";
 import { liveQueueEffects, Queue, serviceRunning, submit } from "./queue.ts";
+import { lastReleaseWake } from "./release-wake.ts";
+import { fileLockDeadline, lockFileSync } from "../differential/file-lock.ts";
 import {WithdrawalRequested,WithdrawalWatch} from './withdrawal-watch.ts';
 import { scratchRepo } from "./scratch-repo.ts";
 import { landingQueue, submitTo } from "../full-check/queue.ts";
@@ -385,6 +387,42 @@ for (const collision of ["already exists", "already loaded"]) test(`a legacy lau
   assert.deepEqual(queue.reconcileService(dir), { state: "ready", message: "starting" });
   assert.equal(attempts, 1);
   assert.equal(queue.waiting()[0]?.id, entry.id);
+});
+
+// 2026-12-13: tooling from a historical commit raised the landing's runtime
+// MemoryLow with no landing running; nothing released it until the next landing.
+test("a wake to release starts the idle service on an empty queue, and concurrent wakes make one start", t => {
+  const dir = home(t), queue = new Queue(dir), by = { pid: 1, what: "an agent's build" };
+  let state = "inactive", launches = 0;
+  observeManager(t, () => ({ stdout: state }), () => { launches++; state = "activating"; return { status: 0 }; });
+  assert.equal(queue.reconcileService(dir), null, "an empty queue needs no service of its own");
+
+  // Another launcher holds the attempt: this wake leaves it to that one.
+  const launcher = lockFileSync(join(dir, "service-launch.lock"), "a concurrent wake", fileLockDeadline())!;
+  assert.equal(new Queue(dir).wakeToRelease(by, dir), null);
+  assert.equal(lastReleaseWake(dir)?.outcome, "another launcher holds the attempt");
+  launcher.release();
+
+  assert.deepEqual(new Queue(dir).wakeToRelease(by, dir), { state: "ready", message: "started nts-landing-check" });
+  assert.deepEqual(new Queue(dir).wakeToRelease(by, dir), { state: "ready", message: "starting" }, "the unit is activating");
+  assert.equal(launches, 1, "one start for every wake");
+  const wake = lastReleaseWake(dir)!;
+  assert.deepEqual([wake.by, wake.outcome], [by, "ready: starting"]);
+  assert.ok(Date.parse(wake.at) > 0);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "service-start.json"), "utf8")).failure, null);
+});
+
+test("a wake while the service runs starts nothing; the same wake with the service gone starts it", t => {
+  const dir = home(t), by = { pid: 1, what: "an agent's build" };
+  let launches = 0;
+  observeManager(t, () => ({ stdout: "inactive" }), () => { launches++; return { status: 0 }; });
+  // The service holds the queue (it may raise before its checking entry exists).
+  const serving = acquire(join(dir, "serve.lock"))!;
+  assert.deepEqual(new Queue(dir).wakeToRelease(by, dir), { state: "ready", message: "running" });
+  assert.equal(launches, 0);
+  serving.release();
+  assert.deepEqual(new Queue(dir).wakeToRelease(by, dir), { state: "ready", message: "started nts-landing-check" });
+  assert.equal(launches, 1);
 });
 
 test("a lost ActiveState reply retries the read before making one start", t => {

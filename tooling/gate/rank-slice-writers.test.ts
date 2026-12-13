@@ -31,6 +31,34 @@ test("the legacy admission writer and a runtime MemoryLow on a fixture-supplied 
   }
 });
 
+// 2026-12-13: 927c10eec4d8's tooling, run by a historical benchmark count,
+// raised the landing's runtime MemoryLow with no landing running. These are its
+// writer's lines, verbatim.
+test("the historical runtime raise is refused even in the writer's own module; its release to zero is not", () => {
+  const historicalWriter = `export function ensureRankSlices(landingP90Bytes: number, run: Run = systemctl): string[] {
+  const wanted = rankSliceProperties(landingP90Bytes), units = Object.keys(wanted);
+  const changes = sliceChanges(wanted, parseShown(shown.stdout, units));
+  for (const [unit, assignments] of changes) {
+    const set = run(["set-property", "--runtime", unit, ...assignments]);
+  }
+}\n`;
+  assert.match(rankSliceWriterProblems(RANK_SLICE_WRITER, historicalWriter).join("\n"), /writes the runtime control layer other than as \["set-property", "--runtime", <unit>, "MemoryLow=0"\]/);
+  const historicalPrepare = `    try { keepRankSlices(observation.landingP90Bytes, host.now()); }\n`;
+  assert.match(rankSliceWriterProblems("tooling/gate/memory-ledger.ts", historicalPrepare).join("\n"), /only tooling\/landing\/service\.ts sets the rank slices' properties \(keepRankSlices\)/);
+  const raisedRuntime = `if (runtime) set(unit, ["set-property", "--runtime", unit, \`MemoryLow=\${properties.MemoryLow}\`], runtime);\n`;
+  const flagged = `const args = ["set-property", ...(runtime ? ["--runtime"] : []), unit, ...assignments];\n`;
+  for (const source of [raisedRuntime, flagged]) assert.equal(rankSliceWriterProblems(RANK_SLICE_WRITER, source).length, 1, source);
+  const release = `set(unit, ["set-property", unit, ...assignments]);\nif (runtime) set(unit, ["set-property", "--runtime", unit, "MemoryLow=0"], runtime);\n`;
+  assert.deepEqual(rankSliceWriterProblems(RANK_SLICE_WRITER, release), [], "the release and the persistent layer's writes");
+});
+
+test("the bus form of set-property is refused outside the writer; a transient unit's start is not", () => {
+  const bus = `userManager("busctl", ["call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "SetUnitProperties", "sba(sv)", unit, "true", "1", "MemoryLow", "t", bytes]);\n`;
+  assert.match(rankSliceWriterProblems("tooling/gate/admit.ts", bus).join("\n"), /SetUnitProperties, the bus form of set-property/);
+  const transient = `checked("busctl", ["call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", "1", "MemoryMax", "t", max]);\n`;
+  assert.deepEqual(rankSliceWriterProblems("tooling/gate/scopes/bound-slice.ts", transient), []);
+});
+
 test("the tree's tooling has exactly one rank-slice writer and one caller", () => {
   const problems: string[] = [];
   const visit = (directory: string): void => {

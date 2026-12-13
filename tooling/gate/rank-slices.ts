@@ -31,8 +31,12 @@
 // running or not; the slices are not transient, so the hourly count never
 // stops one. A service that stops mid-landing therefore leaves the landing
 // protected until a later drain finds nothing checking. Release also zeros
-// any runtime MemoryLow left by an older admission process and verifies the
-// manager, kernel and both control layers after the writes.
+// any runtime MemoryLow left by an older admission process (tooling from
+// before 2026-12-03, such as a historical benchmark count, raised it there)
+// and verifies the manager, kernel and both control layers after the writes.
+// A protection raised with no landing checking does not wait for the next
+// landing: the machine's line wakes the service to release it
+// (release-wake.ts).
 import { spawnSync } from "node:child_process";
 import { CgroupObservations, isCgroupDeparture, parseMemoryProtection } from "./host-observations.ts";
 import { rankMemoryLowDropIns, type RankMemoryLowDropIn } from "./rank-slice-drop-ins.ts";
@@ -100,8 +104,7 @@ export function reconcileRankSlices(landingProtectionBytes: number, run: Run, dr
   };
   const apply = (shown: ReturnType<typeof readSlices>) => {
     const changes = sliceChanges(wanted, shown), failures: string[] = [];
-    const set = (unit: string, assignments: string[], runtime?: RankMemoryLowDropIn) => {
-      const args = ["set-property", ...(runtime ? ["--runtime"] : []), unit, ...assignments];
+    const set = (unit: string, args: string[], runtime?: RankMemoryLowDropIn) => {
       const reply = run(args);
       if (reply.status === 0) changed.add(unit);
       else failures.push(`systemctl ${args.join(" ")}${runtime ? ` (${runtime.path})` : ""} failed: ${reply.stderr.trim()}`);
@@ -115,8 +118,10 @@ export function reconcileRankSlices(landingProtectionBytes: number, run: Run, dr
       const runtime = layers.find(layer => layer.layer === "runtime");
       const memoryLow = `MemoryLow=${properties.MemoryLow}`;
       if ((persistent || runtime) && persistent?.value !== properties.MemoryLow && !assignments.includes(memoryLow)) assignments.push(memoryLow);
-      if (assignments.length) set(unit, assignments);
-      if (landingProtectionBytes === 0 && runtime && runtime.value !== "0") set(unit, [memoryLow], runtime);
+      if (assignments.length) set(unit, ["set-property", unit, ...assignments]);
+      // The runtime layer is only ever released, to a literal zero: a raise
+      // there is tooling's from before 2026-12-03 (rank-slice-writers.ts).
+      if (landingProtectionBytes === 0 && runtime && runtime.value !== "0") set(unit, ["set-property", "--runtime", unit, "MemoryLow=0"], runtime);
     }
     if (failures.length) throw new Error(failures.join("; "));
   };

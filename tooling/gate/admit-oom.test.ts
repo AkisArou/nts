@@ -77,7 +77,12 @@ test("--status names idle drop-ins on both slices even when the landing kernel r
   assert.deepEqual([stale.bytes, stale.stale], [bytes, true]);
   assert.match(described, /16\.8 GiB raised with no landing running/);
   assert.ok(described.includes(`persistent drop-in ${childPersistent.path}`));
-  assert.match(described, /The line keeps it from every lower rank/);
+  assert.match(described, /The line keeps it from every lower rank until the landing service, which the line wakes, releases it/);
+  const wake = { version: 1, at: "2026-12-13T01:20:02.000Z", by: { pid: 4577, what: "an agent's build" }, outcome: "ready: started nts-landing-check" };
+  writeFileSync(join(home, "release-wake.json"), JSON.stringify(wake));
+  assert.deepEqual(status().last_wake, wake);
+  assert.match(describeProtection(status()), /Last release wake 2026-12-13T01:20:02\.000Z by pid 4577 \(an agent's build\): ready: started nts-landing-check$/);
+  rmSync(join(home, "release-wake.json"));
   const packet = memory.NTS_HOST_OBSERVATIONS;
   const saved = readFileSync(packet, "utf8");
   const { protection: _protection, ...withoutProtection } = JSON.parse(readFileSync(packet, "utf8"));

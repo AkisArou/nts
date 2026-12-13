@@ -56,6 +56,7 @@ import { hostObservations, type HostObservations } from "./host-observations.ts"
 import { admitLive, alive, appendLog, gib, JOB_ENV, jobCharge, jobGrowth, landingKernelProtection, leaveStarted, lineDir, lockLine, parseBytes, readLine, readStarted, recentOomRetries,
   recentRustTestForecastMisses, LINE_DIR, writeStarted, type JointAdmission } from "./live-admission.ts";
 import { LANDING_HOME } from "../landing/layout.ts";
+import { lastReleaseWake, type ReleaseWake } from "../landing/release-wake.ts";
 import { rankMemoryLowDropIns, type RankMemoryLowDropIn } from "./rank-slice-drop-ins.ts";
 import { keyForecast, recordJobPeak, samplePeak, startedEntry } from "./job-admission.ts";
 import { measurementAdmission, MeasurementBusy } from "./measurement-admission.ts";
@@ -409,10 +410,12 @@ export type LineStatus = {
    * whether the landing service is checking a change (null for a line other
    * than the machine's, whose landing it is not), and whether the protection
    * is raised while it checks nothing. The idle inspection also names any
-   * raised control drop-in on the parent or landing slice.
+   * raised control drop-in on the parent or landing slice. On the machine's
+   * line, `last_wake` is the line's last wake of the landing service to
+   * release a stale protection (queue.ts's wakeToRelease).
    */
   landing_protection: { bytes: number | null; checking: boolean | null; stale: boolean; unread: string | null;
-    drop_ins?: RankMemoryLowDropIn[]; drop_in_error?: string };
+    drop_ins?: RankMemoryLowDropIn[]; drop_in_error?: string; last_wake?: ReleaseWake };
   holders: MemoryHolders | { unavailable: string };
 };
 
@@ -448,7 +451,8 @@ export function landingProtectionStatus(host: Pick<HostObservations, "ownCgroup"
   } catch (error) {
     unread = error instanceof Error ? error.message : String(error);
   }
-  const status = { bytes, checking, stale: checking === false && bytes !== null && bytes > 0, unread };
+  const wake = landingHome === null ? null : lastReleaseWake(landingHome);
+  const status = { bytes, checking, stale: checking === false && bytes !== null && bytes > 0, unread, ...(wake ? { last_wake: wake } : {}) };
   if (checking !== false) return status;
   const dropIns: RankMemoryLowDropIn[] = [], failures: string[] = [];
   for (const unit of [RANK_SLICE, RANK_SLICES.landing]) {
@@ -487,14 +491,15 @@ export function lineStatus(env: NodeJS.ProcessEnv = process.env, landingHome: st
 }
 
 export function describeProtection(protection: LineStatus["landing_protection"]): string {
-  const { bytes, checking, stale, unread } = protection;
+  const { bytes, checking, stale, unread, last_wake: wake } = protection;
   const kernel = bytes === null ? `unread: ${unread}`
-    : stale ? `${gib(bytes)} raised with no landing running. The line keeps it from every lower rank`
+    : stale ? `${gib(bytes)} raised with no landing running. The line keeps it from every lower rank until the landing service, which the line wakes, releases it`
     : bytes > 0 ? `${gib(bytes)}${checking ? ", a landing is checking" : ""}`
     : `none in the landing slice${checking ? " (a landing is checking unprotected)" : ""}`;
   const dropIns = (protection.drop_ins ?? []).map(({ layer, path, value }) => `${layer} drop-in ${path} (MemoryLow=${value})`);
   if (protection.drop_in_error) dropIns.push(`control drop-ins unread: ${protection.drop_in_error}`);
-  return `  landing protection: ${kernel}${dropIns.length ? `. ${dropIns.join(", ")}` : ""}`;
+  const woken = wake ? `. Last release wake ${wake.at} by pid ${wake.by.pid} (${wake.by.what}): ${wake.outcome}` : "";
+  return `  landing protection: ${kernel}${dropIns.length ? `. ${dropIns.join(", ")}` : ""}${woken}`;
 }
 
 /** The status as a person reads it. */

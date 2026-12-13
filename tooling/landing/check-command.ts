@@ -120,7 +120,7 @@ async function serve(root: string): Promise<number> {
 }
 
 export async function main(argv: string[]): Promise<number> {
-  const [first, second] = argv.filter((arg, i) => !arg.startsWith("--") && !["--branch", "--note", "--costs", "--step"].includes(argv[i - 1] ?? ""));
+  const [first, second] = argv.filter((arg, i) => !arg.startsWith("--") && !["--branch", "--note", "--costs", "--step", "--pid", "--what"].includes(argv[i - 1] ?? ""));
   if(argv.includes('--trace-rust-inputs')&&first!=='rerun'){
     say('--trace-rust-inputs is an observation of rerun, never a queued verdict policy');return 2;
   }
@@ -128,6 +128,12 @@ export async function main(argv: string[]): Promise<number> {
   try { root = sharedCheckout(); } catch (error) { say((error as Error).message); return 2; }
   if (first === "status") return reportLandingStatus(landingStatus(root,LANDING_HOME,hostObservations().wallNow()),argv.includes("--json")?{json:true}:{pool:new Pool(POOL_HOME,{root})});
   if (first === "serve") return serve(root);
+  if (first === "wake-release") {
+    // The machine's line saw the landing protected with no landing checking (release-wake.ts).
+    const wake = new Queue(LANDING_HOME).wakeToRelease({ pid: Number(option(argv, "--pid") ?? process.pid), what: option(argv, "--what") ?? "a line" }, root);
+    if (wake?.state === "failed") { say(wake.message); return 3; }
+    return 0;
+  }
   if (first === "withdraw" && second) return withdrawChange(new Queue(LANDING_HOME), second, say);
   if (first === "retry" && second) {
     const queue = new Queue(LANDING_HOME), entry = queue.retry(second), service = queue.reconcileService(root);

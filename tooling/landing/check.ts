@@ -12,6 +12,9 @@
 //   node tooling/landing/check.ts withdraw <id|commit> it never lands
 //   node tooling/landing/check.ts retry <id>           check a held change again, first
 //   node tooling/landing/check.ts serve                drain the queue (the service's unit runs this)
+//   node tooling/landing/check.ts wake-release --pid <pid> --what <job>
+//                                                      start the service to release a protection no
+//                                                      landing holds (the machine line runs this)
 //
 // A queued change is rebased onto the newest main, checked with the landing
 // steps its paths owe, and, green, lands: main fast-forwards and is pushed,

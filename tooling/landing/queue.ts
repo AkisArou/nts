@@ -22,6 +22,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import {LANDING_HOME} from './layout.ts';
+import { RELEASE_WAKE_FILE, type ReleaseWake } from "./release-wake.ts";
 export {LANDING_HOME} from './layout.ts';
 import { join } from "node:path";
 import { systemdEnvironment } from "../gate/environment.ts";
@@ -500,12 +501,36 @@ export class Queue {
    * serializes launchers without holding the queue's mutation lock across a
    * user-manager call. A contending poll leaves the attempt to its owner. */
   reconcileService(root?: string): ServiceWake | null {
+    return this.launch(root, () => this.needsService());
+  }
+
+  /**
+   * Wake the service, the rank slices' one writer, to release a landing
+   * protection its caller saw raised with no landing checking (the machine
+   * line, live-admission.ts). The service decides: a drain that finds work
+   * lands it, raised; one that finds none releases at its idle point
+   * (service.ts). Whether to start is decided on the service's own state
+   * under the launch lock, like any start: while it runs, or another launcher
+   * holds the attempt, this starts nothing, and it never writes a slice.
+   * Each wake is recorded (release-wake.ts's `lastReleaseWake`).
+   */
+  wakeToRelease(by: ReleaseWake["by"], root?: string): ServiceWake | null {
+    const wake = this.launch(root, () => true);
+    const outcome = wake === null ? "another launcher holds the attempt" : `${wake.state}: ${wake.message}`;
+    try {
+      const path = this.path(RELEASE_WAKE_FILE);
+      this.effects.record(path, { version: 1, at: this.effects.now(), by, outcome } satisfies ReleaseWake, path);
+    } catch { /* the wake stands; only its record is missing */ }
+    return wake;
+  }
+
+  private launch(root: string | undefined, needed: () => boolean): ServiceWake | null {
     const receiptPath = this.path("service-start.json"), lockPath = this.path("service-launch.lock");
     const running: ServiceWake = { state: "ready", message: "running" };
     try {
       if (serviceRunning(this.home)) {
         if (!this.startReceipt()?.failure) return running;
-      } else if (!this.needsService()) return null;
+      } else if (!needed()) return null;
       const lock = lockFileSync(lockPath, receiptPath, fileLockDeadline());
       if (!lock) return null;
       try {
@@ -514,7 +539,7 @@ export class Queue {
           if (failure) this.effects.record(receiptPath, { version: 1, failure: null } satisfies StartReceipt, receiptPath);
           return running;
         }
-        if (!this.needsService()) return null;
+        if (!needed()) return null;
         const observedAt = this.effects.now();
         if (failure && observedAt >= failure.at && observedAt < failure.retryAt)
           return { state: "failed", message: describeStartFailure(failure) };

@@ -153,6 +153,31 @@ test("a withdrawn waiter leaves the line", async t => {
   assert.equal(readLine(dir, alive).length, 0);
 });
 
+// 2026-12-13: a historical benchmark count's tooling (927c10eec4d8) raised the
+// landing slice's runtime MemoryLow to 16775118848 with no landing running,
+// and the line kept that room from every lower rank until the next landing.
+test("a line that reads the landing's slice protected tells the protection's writer, outside its lock; one that reads none does not", async t => {
+  const stale = 16775118848;
+  for (const protection of [stale, 0]) {
+    const dir = testScratch(t, `live-admission-protection-${protection}`);
+    const host = hostObservations(ownMemory(join(dir, "memory")));
+    const told: { what: string; lockFree: boolean }[] = [];
+    let decisions = 0;
+    const start = await admitLive({ rank: "agent", what: "an agent's build", dir, host, self: me, alive, everyMs: 5, report: () => {},
+      observe: () => machine({ availableBytes: ++decisions < 3 ? GiB : 30 * GiB, landingProtectionBytes: protection }),
+      protectionSeen: what => {
+        const lock = lockLine(dir);
+        lock?.release();
+        told.push({ what, lockFree: lock !== null });
+      } });
+    assert.ok(start.decision.start);
+    if (protection === 0) { assert.deepEqual(told, [], "no protection, nothing to tell"); continue; }
+    assert.ok(told.length >= 2, `told on each decision it read the protection: ${told.length}`);
+    assert.deepEqual(new Set(told.map(({ what, lockFree }) => `${what} ${lockFree}`)), new Set(["an agent's build true"]),
+      "with the waiting job's name, and never while the line's lock is held");
+  }
+});
+
 test("the landing headroom reads the newest twenty landing peaks however many days back they lie", t => {
   const dir = testScratch(t, "live-admission-old-peaks"), log = join(dir, LOG_DIR);
   mkdirSync(log, { recursive: true });

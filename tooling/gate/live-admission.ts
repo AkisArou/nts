@@ -21,22 +21,25 @@
 //
 // **The landing headroom** is what a landing is expected to take that it does
 // not hold yet: the landing's protection less what the landing's slice holds
-// now. The protection is the larger of two readings of one figure, never
-// their sum. The kernel's is the landing slice's memory.low, which only the
-// landing service writes (rank-slices.ts): the landing p90 while a landing is
-// checking, zero otherwise. Every line reads it, whatever its nesting: a
-// full-check candidate admits its steps in a line of its own, whose log holds
-// no landing peak and whose waiters are never a landing's (the global OOMs of
-// 21:19Z 12-03). The line's own is the p90 of the whole landings' measured
-// peaks in its log (`run-peak` records written by the landing owner), counted
-// while the line sees a landing (its slice holds a process, or a landing
-// waits), so a failed raise never takes the headroom away. With fewer than
-// LANDING_MIN_SAMPLES peaks the p90 is the largest so far, and zero before
-// the first. The peak and what is held are one basis
-// (RUN_PEAK_BASIS): memory.stat's anon + kernel + shmem, page cache left out,
-// which the kernel can drop for anyone. A peak recorded on any other basis is
-// not a landing peak and is never counted. Until there are enough whole
-// samples for a p90, the unmarked history supplies a transition floor.
+// now. The protection is the larger of two readings of one figure, never their
+// sum. The kernel's is the landing slice's memory.low, which only the landing
+// service writes (rank-slices.ts): the landing p90 while a landing is checking,
+// zero otherwise. One read with no landing checking is stale (tooling from
+// before that rule raised it, on 2026-12-13 a historical benchmark count): the
+// machine's line wakes the service to release it (release-wake.ts) and counts
+// it until then. Every line reads it, whatever its nesting: a full-check
+// candidate admits its steps in a line of its own, whose log holds no landing
+// peak and whose waiters are never a landing's (the global OOMs of 21:19Z
+// 12-03). The line's own is the p90 of the whole landings' measured peaks in
+// its log (`run-peak` records written by the landing owner), counted while the
+// line sees a landing (its slice holds a process, or a landing waits), so a
+// failed raise never takes the headroom away. With fewer than
+// LANDING_MIN_SAMPLES peaks the p90 is the largest so far, and zero before the
+// first. The peak and what is held are one basis (RUN_PEAK_BASIS):
+// memory.stat's anon + kernel + shmem, page cache left out, which the kernel
+// can drop for anyone. A peak recorded on any other basis is not a landing peak
+// and is never counted. Until there are enough whole samples for a p90, the
+// unmarked history supplies a transition floor.
 //
 // **The growth still to come** is, for each started job (the register below),
 // what it is still expected to take beyond what it holds: the peak its key
@@ -95,6 +98,7 @@ import { HostObservationError, parseUnreclaimed, type HostObservations, type Pre
 import { PRIORITIES, RANK_SLICE, RANK_SLICES, type Priority } from "./ranks.ts";
 import { readProcessStat, readProcessStats } from "../differential/process-stat/main.ts";
 import { fileLockDeadline, lockFileSync, type FileLock } from "../differential/file-lock.ts";
+import { releaseWaker } from "../landing/release-wake.ts";
 
 /** Room every job needs to start: the 2 GiB the system keeps, and 2 GiB to begin in. */
 export const START_FLOOR_BYTES = 4 * 2 ** 30;
@@ -726,7 +730,18 @@ export type LiveAdmissionOptions = {
   arrived?: number;
   /** What the starting job is forecast to hold at most, and the other trees' histories that forecast came from: its start record says both. */
   forecast?: StartForecast;
+  /**
+   * Called, outside the line's lock, with this job and the monotonic clock
+   * whenever an observation reads the landing's slice protected. The
+   * machine's line wakes the protection's one writer, the landing service,
+   * when no landing is checking (release-wake.ts's releaseWaker); another
+   * line has none of its own.
+   */
+  protectionSeen?: (what: string, now: number) => void;
 };
+
+/** The machine line's wake for a stale landing protection, one per process. */
+const machineProtectionSeen = releaseWaker();
 
 /** A start's forecast peak (null when no history has its key) and the other trees' histories it was borrowed from. */
 export type StartForecast = { peakBytes: number | null; borrowed: readonly string[] };
@@ -747,7 +762,21 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
   if (self === null) throw new Error("this process has no identity in /proc");
   const isAlive = options.alive ?? alive;
   const waiter: Waiter = { id: options.id ?? randomUUID(), rank, arrived: options.arrived ?? host.wallNow(), pid: self.pid, boot: self.boot, start: self.start, what };
-  const observe = options.observe ?? (() => liveObservation(host, dir));
+  const protectionSeen = options.protectionSeen ?? (dir === LINE_DIR ? machineProtectionSeen : undefined);
+  let protectedSeen = false;
+  const observed = options.observe ?? (() => liveObservation(host, dir));
+  const observe = () => {
+    const observation = observed();
+    if (observation.landingProtectionBytes > 0) protectedSeen = true;
+    return observation;
+  };
+  // The landing's protection has one writer; a line only tells it what it saw.
+  const tellProtection = () => {
+    if (!protectedSeen || !protectionSeen) return;
+    protectedSeen = false;
+    try { protectionSeen(what, host.now()); }
+    catch (error) { report(`memory: could not wake the landing service to release a stale protection: ${error instanceof Error ? error.message : String(error)}`); }
+  };
   const wait = options.wait ?? (() => pause(options.everyMs ?? ADMISSION_POLL_MS, undefined, { signal: options.signal }));
   const retryLock = options.wait ?? (() => pause(LOCK_RETRY_MS, undefined, { signal: options.signal }));
   const from = host.now();
@@ -784,6 +813,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
       if (!joint) {
         file ??= enterLine(dir, waiter);
         const first = decide();
+        tellProtection();
         if (typeof first === "string" || !first.decision.start) {
           reportWait(first);
           await wait();
@@ -811,6 +841,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
           }
         }
       } finally { lock.release(); }
+      tellProtection();
       if (started === undefined) {
         if (joint && attempt !== undefined) reportWait(attempt);
         await wait();
