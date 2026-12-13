@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import {programDisagreements, type ProgramDisagreement} from "../gate/verdict-policy.ts";
 import {pendingLine} from "../records/pending.ts";
 import {Outcome, pendingRun} from "./check-report.ts";
@@ -21,9 +22,10 @@ type ExampleVerdict = {
 
 // A pending fixture is not compared with node until the full check records
 // it, but what its compiled run decided alone no record can change: a decline
-// or an unbound call means it cannot agree on every case, an abort fails, and
-// a stop is not measured. Judging those here puts the verdict on the landing
-// that adds the fixture, not on the records commit after it.
+// or an unbound call means it cannot agree on every case, and an abort fails.
+// A stop never reaches here: it decodes as not measured (decodeCheck), and is
+// held as a recorded run's stop is. Judging the rest here puts the verdict on
+// the landing that adds the fixture, not on the records commit after it.
 function pendingVerdict(name: string, record: DecodedCheck): ExampleVerdict {
   const fixture = `tests/programs/${name}`;
   const pending: ExampleVerdict = {kind: "pending", detail: pendingLine(fixture, recordPath(fixture))};
@@ -33,8 +35,7 @@ function pendingVerdict(name: string, record: DecodedCheck): ExampleVerdict {
   const of = `of ${run.expected} compiled cases; ${unrecorded}`;
   switch (judged.verdict) {
     case "aborted": return {kind: "no", beforeRecord: true, detail: `the compiled program aborted before its record: ${record.report!.aborts[0]!.slice(0, 90)}`};
-    case "not_measured": return {kind: "unmeasured", beforeRecord: true,
-      detail: `the compiled run stopped before its record: ${run.timeouts} timed out ${of}`};
+    case "not_measured": return assert.fail(`${fixture}: a stopped pending run decodes as not measured, never as pending`);
     case "all_declined": return {kind: "unmeasured", beforeRecord: true, detail: `no case can be checked: every case declined, ${of}`};
     case "all_unavailable": return {kind: "unavailable", beforeRecord: true, detail: `${run.unavailable} calls without compiled bindings, ${of}`};
     case "partial": return {kind: "partial", beforeRecord: true, detail: [

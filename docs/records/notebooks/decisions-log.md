@@ -6190,9 +6190,12 @@ run, 594afd1c15, went red the same way.
 - A pending calls fixture now runs its compiled side. The report (version 5)
   carries what that run decided alone, with no count and no oracle; node is
   not run.
-- The examples steps hold such a fixture to the partial ceiling, and its
-  aborts and stops to the same rules as a recorded run's. It counts toward
-  the ceiling but not toward the agreement floor.
+- The llvm, llvm-rc and jvm examples steps count such a fixture's declines
+  toward the partial ceiling (the step is red when the count passes it), and
+  hold its aborts to a recorded run's rule. A stopped compiled run is not
+  measured and held, as a recorded stop is. The C examples and rc steps fail
+  it only when its compiled run is not measured. It never counts toward the
+  agreement floor.
 - The records policy is unchanged: a missing row is pending, and nothing
   lands red for lacking one. Whole programs already worked this way
   ([11-23](#a-pending-whole-program-declines-at-its-own-landing-11-23)).

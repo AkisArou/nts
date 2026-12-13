@@ -221,7 +221,12 @@ export function decodeCheck(format: unknown, status: number | null, stdout: stri
     disagrees: Outcome.DISAGREES, aborted: Outcome.ABORTED, not_measured: Outcome.NOT_MEASURED,
   };
   const unresolved = error?.kind === 'typecheck' && report.refusals.some(one => ['TS2307', 'TS6059'].includes(one.code));
-  const outcome = report.status !== 'error' ? byStatus[report.status]
+  // A pending source whose compiled run stopped before every case measured
+  // nothing, as a recorded run that stopped did not: it takes that run's
+  // outcome, so every consumer holds it as not measured rather than judging it.
+  const stopped = pendingRun(report)?.verdict === 'not_measured';
+  const outcome = stopped ? Outcome.NOT_MEASURED
+    : report.status !== 'error' ? byStatus[report.status]
     : error?.kind === 'typecheck' && !unresolved ? Outcome.NO_TYPECHECK
     : error?.kind === 'preparation' ? Outcome.INVALID_HIR
     : error?.kind === 'backend_declined' ? Outcome.BACKEND_DECLINED
@@ -231,7 +236,7 @@ export function decodeCheck(format: unknown, status: number | null, stdout: stri
     format, outcome, status,...(error?.budget?{budget:error.budget}:{}), checked: counts?.compared ?? 0, expected: counts?.expected ?? 0,
     unavailable: counts?.unavailable ?? 0,
     declined: (counts?.unavailable ?? 0) + (counts?.runtime_declined ?? 0),
-    timeouts: counts?.timeouts ?? 0,
+    timeouts: counts?.timeouts ?? report.compiled?.timeouts ?? 0,
     refused: report.refusals.filter(one => one.stage === 'lowering').length,
     refusedRoots: report.refusals.filter(one => one.stage === 'lowering' && !['NTS1003', 'NTS1005'].includes(one.code)).length,
     answers: [
@@ -243,6 +248,7 @@ export function decodeCheck(format: unknown, status: number | null, stdout: stri
     oracleStopped: error?.kind === 'oracle_execution' ? 1 : 0,
     missingPopulation: error?.kind === 'oracle_coverage' ? error.source : null,
     first: unresolved ? 'needs an installed workspace; cannot resolve here'
+      : stopped ? 'the compiled run of a pending source stopped before every case'
       : report.status === 'pending' ? 'no oracle record yet; the full check records it after landing' : error?.message ?? outcome,
     report,
   };
@@ -264,13 +270,14 @@ export function consumerExit(record: DecodedCheck, consumer: CheckConsumer): num
   if (record.outcome === Outcome.TIMEOUT) return 1;
   if(record.outcome===Outcome.ORACLE_BUDGET)return record.budget?.recorded?5:1;
   // Not compared at landing, and not a failure by itself: the full check
-  // records it. What its compiled run decided alone is judged as a recorded
-  // run's would be: an abort or an all-declined run fails, and a timeout or a
-  // stop is not measured. A refusal fixture still has to refuse.
+  // records it. Here only an unmeasured compiled run fails: one whose every
+  // case declined, or one with a timed-out case beside an abort (a stop alone
+  // decodes as not measured, above). A completed abort or a decline stays
+  // pending: the llvm and jvm examples steps judge those (backend-examples.ts).
+  // A refusal fixture still has to refuse.
   if (consumer !== 'refusal' && record.outcome === Outcome.PENDING) {
-    const pending = pendingRun(record.report)?.verdict;
-    if (pending === 'not_measured') throw new ToolingInstrumentError('tooling-setup', `check not measured: the compiled run of a pending source stopped before every case`);
-    return pending === 'aborted' || pending === 'all_declined' ? 1 : 4;
+    const pending = pendingRun(record.report);
+    return pending && (pending.verdict === 'all_declined' || pending.run.timeouts > 0) ? 1 : 4;
   }
   if (record.outcome === Outcome.NOT_MEASURED) throw new ToolingInstrumentError('tooling-setup', `check not measured: ${record.first}`);
   if (consumer === 'refusal') {

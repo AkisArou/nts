@@ -31,9 +31,14 @@ impl Project {
     }
 
     fn check(&self) -> (bool, serde_json::Value) {
+        self.check_with_path(&std::env::var_os("PATH").unwrap())
+    }
+
+    fn check_with_path(&self, path: &std::ffi::OsStr) -> (bool, serde_json::Value) {
         let output = Command::new(env!("CARGO_BIN_EXE_nts"))
             .args(["check", "--json", "--no-acquire"])
             .arg(self.0.join("tsconfig.json"))
+            .env("PATH", path)
             .env("NTS_BACKEND", "c")
             .env("NTS_CHECKERS", "1")
             .env_remove("NTS_RC")
@@ -119,11 +124,55 @@ fn a_checker_failure_has_a_structured_stage_and_nonzero_exit() {
     );
 }
 
+/// A `node` first on `PATH` that logs each invocation and then runs the real
+/// one, so a test can say whether the check started node at all: the oracle
+/// is the check's only node process.
+struct ObservedNode {
+    bin: PathBuf,
+    log: PathBuf,
+}
+
+impl ObservedNode {
+    fn new(dir: &std::path::Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("node"))
+            .find(|node| node.is_file())
+            .expect("node on PATH");
+        let bin = dir.join("observed-node");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = dir.join("node-calls.log");
+        let shim = bin.join("node");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\necho invoked >> '{}'\nexec '{}' \"$@\"\n",
+                log.display(),
+                real.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self { bin, log }
+    }
+
+    fn path(&self) -> std::ffi::OsString {
+        let rest = std::env::var_os("PATH").unwrap();
+        std::env::join_paths(std::iter::once(self.bin.clone()).chain(std::env::split_paths(&rest)))
+            .unwrap()
+    }
+
+    fn calls(&self) -> usize {
+        std::fs::read_to_string(&self.log).map_or(0, |log| log.lines().count())
+    }
+}
+
 /// A stand-in repository with the two marker files that make a source an
 /// oracle subject, a record store, and no record for `tests/programs/new`.
 struct PendingRepository {
     _root: crate::scratch::StdScratchDir,
     config: PathBuf,
+    node: ObservedNode,
 }
 
 impl PendingRepository {
@@ -151,10 +200,20 @@ impl PendingRepository {
         let path = fixture.join("tsconfig.json");
         std::fs::write(&path, config.to_string()).unwrap();
         std::fs::write(fixture.join("src/main.ts"), source).unwrap();
+        let node = ObservedNode::new(&root);
         Self {
             _root: root,
             config: path,
+            node,
         }
+    }
+
+    /// The same, with a workload domain beside the source narrowing its calls.
+    fn with_domains(name: &str, source: &str, domains: &serde_json::Value) -> Self {
+        let repository = Self::new(name, source);
+        let entry = repository.config.with_file_name("src/main.domains.json");
+        std::fs::write(entry, domains.to_string()).unwrap();
+        repository
     }
 
     fn run(&self, json: bool) -> std::process::Output {
@@ -164,6 +223,7 @@ impl PendingRepository {
             .arg(&self.config)
             .env("NTS_BACKEND", "c")
             .env("NTS_CHECKERS", "1")
+            .env("PATH", self.node.path())
             .env_remove("NTS_RC")
             .env_remove("NTS_KEEP_TEMP")
             .output()
@@ -180,6 +240,8 @@ impl PendingRepository {
             report["counts"].is_null() && report["oracle"].is_null() && report["error"].is_null()
         );
         assert_eq!(report["disagreements"], serde_json::json!([]));
+        // Not even started and discarded: a pending check runs no node.
+        assert_eq!(self.node.calls(), 0, "a pending check started node");
         report
     }
 }
@@ -210,19 +272,50 @@ fn a_fixture_with_no_oracle_record_is_pending_and_succeeds() {
     );
 }
 
-/// The control's one difference: a `!` that does not hold for most of the
-/// pool. The compiled program declines those cases whatever node answers, so
-/// the pending report says so before any record exists, and the landing that
-/// adds the fixture can hold it to the partial ceiling.
+/// One function, `xs.at(i)!` over a two-element array, in both arms; they
+/// differ only in the workload domain of `i`. Within `0..=1` every index
+/// holds (the control); `0..=2` adds exactly one case, `i = 2`, whose `!`
+/// fails. The compiled program declines that case whatever node answers, so
+/// the pending report counts it before any record exists, and the landing
+/// that adds the fixture can hold it to the partial ceiling.
+const PICK: &str =
+    "export function pick(i: number): number { const xs: number[] = [10, 20]; return xs.at(i)!; }";
+
+fn pick_domain(max: u32) -> serde_json::Value {
+    serde_json::json!({"version": 1, "functions": {"pick": {"i": {"min": 0, "max": max,
+        "integer": true, "reason": "an index into a two-element array"}}}})
+}
+
 #[test]
 fn a_pending_fixture_reports_its_runtime_declines_before_its_record() {
-    let repository = PendingRepository::new(
-        "nts-check-pending-declines",
-        "export function declines(n: number): number { const xs: number[] = [n]; return xs.at(n)!; }",
-    );
-    let report = repository.report();
-    assert_eq!(report["compiled"]["expected"], 29);
-    let declined = report["compiled"]["runtime_declined"].as_u64().unwrap();
-    assert!(declined > 0 && declined < 29, "{report}");
-    assert_eq!(report["compiled"]["unavailable"], 0);
+    let control =
+        PendingRepository::with_domains("nts-check-pending-in-bounds", PICK, &pick_domain(1))
+            .report();
+    let expected = control["compiled"]["expected"].as_u64().unwrap();
+    assert!(expected > 0, "{control}");
+    assert_eq!(control["compiled"]["runtime_declined"], 0, "{control}");
+    let declines = PendingRepository::with_domains(
+        "nts-check-pending-one-past-the-end",
+        PICK,
+        &pick_domain(2),
+    )
+    .report();
+    assert_eq!(declines["compiled"]["expected"], expected + 1, "{declines}");
+    assert_eq!(declines["compiled"]["runtime_declined"], 1, "{declines}");
+    for report in [&control, &declines] {
+        assert_eq!(report["compiled"]["unavailable"], 0, "{report}");
+        assert_eq!(report["compiled"]["timeouts"], 0, "{report}");
+    }
+}
+
+/// What makes the pending checks' zero node calls mean something: the same
+/// observed `node` sees a check that does compare with node start it.
+#[test]
+fn the_observed_node_sees_a_compared_check_start_node() {
+    let project = Project::new(CONTROL);
+    let node = ObservedNode::new(&project.0);
+    let (success, report) = project.check_with_path(&node.path());
+    assert!(success, "{report}");
+    assert_eq!(report["status"], "agrees");
+    assert!(node.calls() > 0, "the oracle ran without the observed node");
 }

@@ -87,6 +87,32 @@ test("version two liveness is explicit and complete results retain their record 
   }
 });
 
+test("a pending source's supervisor stop is held as a recorded one's is, not judged", async () => {
+  const {runCheck,runConsumer}=await import('../differential/check-command.ts');
+  const stop = {kind: 'hung', reason: 'no activity for 300000 ms', case_index: 1};
+  const pending = {version: 5, status: 'pending', counts: null, oracle: null,
+    compiled: {functions: 1, expected: 29, unavailable: 0, runtime_declined: 0, timeouts: 1},
+    refusals: [], disagreements: [], aborts: [] as string[], incomplete: [stop], error: null};
+  // The control: the same stop on a recorded run.
+  const recorded = {...report('not_measured', {compared: 1, timeouts: 1}), version: 2, incomplete: [stop]};
+  for (const value of [recorded, pending]) {
+    const run = async (_binary: string, args: readonly string[]) => ({status: args[0] === '--help' || value.status === 'pending' ? 0 : 1, signal: null,
+      out: '', stdout: args[0] === '--help' ? '  check        compile, run, and compare against node (--json)\n' : JSON.stringify(value), stderr: '', elapsedMs: 0});
+    const held = await runCheck('v5-fixture', 'project', {run, env: {}});
+    assert.equal(held.record.outcome, Outcome.NOT_MEASURED, value.status);
+    assert.equal(held.incomplete?.kind, 'hung', value.status);
+    await assert.rejects(runConsumer('v5-fixture', 'project', 'program', {run, env: {}}), (error: Error & {kind?: string}) => error.kind === 'hung');
+  }
+  // An abort completed beside the stop is the compiled run's verdict, as on a recorded run.
+  const aborted = {...pending, aborts: ['nts: abort: invariant']};
+  // A pending report exits 0: its status is pending, whatever the compiled run decided.
+  const run = async (_binary: string, args: readonly string[]) => ({status: 0, signal: null,
+    out: '', stdout: args[0] === '--help' ? '  check        compile, run, and compare against node (--json)\n' : JSON.stringify(aborted), stderr: '', elapsedMs: 0});
+  const judged = await runCheck('v5-fixture', 'project', {run, env: {}});
+  assert.equal(judged.record.outcome, Outcome.PENDING);
+  assert.equal(judged.incomplete, undefined);
+});
+
 test("timeouts and unaccounted calls never become partial agreement", () => {
   const value = report("partial", { compared: 1, runtime_declined: 1 });
   assert.equal(decodeCheck("json-v1", 0, JSON.stringify(value)).outcome, Outcome.PARTIAL);
@@ -143,11 +169,18 @@ test("a pending source's compiled run is decoded at version 5 and judged without
   assert.equal(decoded.checked + decoded.expected + decoded.declined, 0, "a pending run claims no comparison counts");
   assert.deepEqual(decoded.report?.compiled, compiled);
   assert.equal(consumerExit(decoded, "program"), 4, "declines alone leave a pending program pending");
-  assert.equal(consumerExit(decodeCheck("json-v1", 0, JSON.stringify({...pending, aborts: ["nts: abort"]})), "program"), 1);
+  // A completed abort (one after every answer, say) stays pending for the
+  // C examples and rc steps; only an unmeasured compiled run fails there.
+  assert.equal(consumerExit(decodeCheck("json-v1", 0, JSON.stringify({...pending, aborts: ["nts: abort"]})), "program"), 4);
+  assert.equal(consumerExit(decodeCheck("json-v1", 0, JSON.stringify({...pending, aborts: ["nts: abort"],
+    compiled: {...compiled, timeouts: 1}})), "program"), 1, "an abort beside a timed-out case");
   assert.equal(consumerExit(decodeCheck("json-v1", 0, JSON.stringify({...pending,
     compiled: {...compiled, runtime_declined: 58}})), "program"), 1, "every case declined");
-  assert.throws(() => consumerExit(decodeCheck("json-v1", 0, JSON.stringify({...pending,
-    compiled: {...compiled, timeouts: 1}})), "program"), /not measured/);
+  // A stop alone decodes as a recorded stop does: not measured.
+  const stopped = decodeCheck("json-v1", 0, JSON.stringify({...pending, compiled: {...compiled, timeouts: 1}}));
+  assert.equal(stopped.outcome, Outcome.NOT_MEASURED);
+  assert.equal(stopped.timeouts, 1);
+  assert.throws(() => consumerExit(stopped, "program"), /not measured/);
   // A pending whole program ran nothing, so it has no compiled run and no findings.
   assert.equal(decodeCheck("json-v1", 0, JSON.stringify({...pending, compiled: null})).report?.compiled, null);
   assert.throws(() => decodeCheck("json-v1", 0, JSON.stringify({...pending, compiled: null, aborts: ["x"]})), /ran nothing/);

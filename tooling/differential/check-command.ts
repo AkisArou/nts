@@ -40,7 +40,9 @@ export async function runCheck(binary: string, project: string, options: CheckRu
     const record = decodeCheck(format, result.status, result.stdout, result.stderr);
     const stops = record.report?.incomplete ?? [];
     if (stops.length) {
-      const failures = ['disagrees', 'aborted'].includes(record.report!.status) ? record.report!.disagreements.length + record.report!.aborts.length : 0;
+      // A pending source's completed aborts are its compiled run's verdict, as
+      // a recorded run's are; a pending stop without one decodes as not measured.
+      const failures = ['disagrees', 'aborted', 'pending'].includes(record.report!.status) ? record.report!.disagreements.length + record.report!.aborts.length : 0;
       const chosen = stops.find(stop => stop.kind === 'tooling-setup') ?? stops.find(stop => stop.kind === 'runaway') ?? stops[0]!;
       const policy = instrumentPolicy(chosen.kind, failures);
       assert.ok(policy, 'invalid completed check failures');

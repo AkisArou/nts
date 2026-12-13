@@ -106,3 +106,34 @@ test("the examples step and gate.sh read a scoped allowance alike: its declines 
   assert.equal((await programsBatch("typed-array-aliasing", wrongAnswer)).status, 0);
   assert.equal((await programsBatch("typed-array-aliasing", timedOut)).status, 1);
 });
+
+/** The C examples or rc step's consumer over fixtures' completed checks. */
+async function cBatch(mode: "programs" | "rc", rows: [string, DecodedCheck][]) {
+  let stdout = "", stderr = "";
+  const records = new Map(rows);
+  const status = await runBatch(mode, undefined, false, {
+    env: {NTS_BACKEND: "c", NTS_BIN: "/virtual/nts"},
+    entries: () => rows.map(([name]) => ({name, project: `/virtual/${name}/tsconfig.json`, fixture: `tests/programs/${name}`, consumer: "program" as const})),
+    read: () => undefined, exists: () => false, width: () => 1,
+    observe: async (_binary, entry) => { const record = records.get(entry.name)!; return {record, exitCode: consumerExit(record, "program")}; },
+    createScratch: () => "/virtual/scratch", removeScratch: () => {},
+    log: line => { stdout += line + "\n"; }, error: line => { stderr += line + "\n"; },
+  });
+  return {status, stdout, stderr};
+}
+
+/** A pending fixture's v5 report: every case answered, then the program aborted. */
+const pendingAbort = (timeouts: number) => decodeCheck("json-v1", 0, JSON.stringify({version: 5, status: "pending", counts: null, oracle: null,
+  compiled: {functions: 1, expected: 29, unavailable: 0, runtime_declined: 0, timeouts},
+  refusals: [], disagreements: [], aborts: ["the program exited 134 after answering every case: nts: abort"], incomplete: [], error: null}));
+
+test("the C examples and rc steps keep a pending fixture's completed abort pending; only an unmeasured run fails", async () => {
+  for (const mode of ["programs", "rc"] as const) {
+    const kept = await cBatch(mode, [["clean", agrees], ["new", pendingAbort(0)]]);
+    assert.equal(kept.status, 0, `${mode}: ${kept.stdout}${kept.stderr}`);
+    assert.match(kept.stdout, /pending: tests\/programs\/new is not recorded/);
+    // The control differs in one timed-out case beside the abort: unmeasured, so red.
+    const timed = await cBatch(mode, [["clean", agrees], ["new", pendingAbort(1)]]);
+    assert.equal(timed.status, 1, `${mode}: ${timed.stdout}${timed.stderr}`);
+  }
+});

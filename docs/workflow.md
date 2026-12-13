@@ -1256,15 +1256,22 @@ compiled program still runs (`compiled_alone` in
 the records run. A runtime decline, a call with no compiled binding, an abort
 and a timeout are decided by the compiled program alone, whatever node
 answers, so the pending report carries them as its `compiled` run (check
-report version 5). The examples steps judge them as they judge a recorded
+report version 5). A compiled run that stopped before every case decodes as
+not measured, as a recorded run's stop does (`decodeCheck` in
+`tooling/differential/check-report.ts`), so it is held, never judged. The
+llvm, llvm-rc and jvm examples steps judge the rest as they judge a recorded
 run's (`exampleVerdict` in `tooling/differential/backend-examples.ts`): a
-fixture whose compiled run declined a case counts toward the partial ceiling,
-an abort fails unless it is allowed by name, and a stop is not measured. A
-pending fixture with no such fact stays pending, and none counts toward the
-agreement floor before its record. So a fixture that compares only part of its
-cases is red at the landing that adds it, or at the full check's core on its
-own commit when the landing's cost estimate defers the step, never first at
-the records commit after it.
+fixture whose compiled run declined a case counts toward the step's partial
+ceiling, and an abort fails unless it is allowed by name. The C examples and
+rc steps fail a pending fixture only when its compiled run is not measured
+(every case declined, or a timed-out case); its declines and completed aborts
+stay pending there. A pending fixture with no such fact stays pending, and
+none counts toward the agreement floor before its record. So a fixture whose
+declines take a step's partial count past its ceiling is red at the landing
+that adds it, or at the full check's core on its own commit when the landing's
+cost estimate defers the step, never first at the records commit after it. A
+fixture that declines within the ceiling's room lands, and is listed with the
+other partial fixtures.
 
 The landing tree check `benchmark-identities` uses the compile recorder's
 `--check-identities` mode. It computes each benchmark's resolved options,
@@ -3075,9 +3082,10 @@ the first node task.
   ([log](records/notebooks/decisions-log.md#a-pending-whole-program-declines-at-its-own-landing-11-23)).
 
 - **A pending fixture's compiled run is judged at its own landing.** A calls
-  fixture with no oracle row still runs its compiled side, and its declines,
-  unbound calls, aborts and stops are held to the examples steps' ceiling and
-  allowances; only the comparison with node waits for its record
+  fixture with no oracle row still runs its compiled side. Its declines and
+  unbound calls count toward the llvm, llvm-rc and jvm partial ceilings, its
+  aborts are held to their allowances, and a stopped run is not measured;
+  only the comparison with node waits for its record
   ([log](records/notebooks/decisions-log.md#a-pending-fixtures-compiled-run-is-judged-at-its-own-landing-12-12)).
 
 - **Run temporary cleanup owns normal and forced exits.** The run's explicit
