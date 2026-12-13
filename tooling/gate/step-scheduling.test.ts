@@ -19,7 +19,7 @@ import {hostEnvironment} from './host-environment.ts';
 import {removable} from "./run-temporary.ts";
 import {spawnTest} from "./test-wait.ts";
 import {spawnTestUnit, testUserManager } from "./test-unit.ts";
-import {randomUUID} from "node:crypto";
+import {createHash, randomUUID} from "node:crypto";
 import {stopToolingSlice} from "./tooling-slice.ts";
 import {startFixtureSlice} from "./tooling-slice-fixture.ts";
 import {admissionPeaks,COST_HISTORY_NAME,COST_HISTORY_VERSION,HISTORIES_DIR,historyFile as schedulingHistoryFile, inheritedStepWork, jobPeak, KEPT_PEAKS, machinePeaks, measuredPeak, orderStepStarts, readCostHistory, readPreviousStepCpu, registerLock, stepCpu,
@@ -851,12 +851,12 @@ test("a reader that sees a tree's history directory gone keeps the entry the tre
   assert.deepEqual(sharedHistories(line).map(row => row.file), [file], "and the next reader borrows from it");
 });
 
-test("only a written history is named, and removal tries its own line's lock once", async t => {
+test("a history is named while its directory exists, and removal tries its own line's lock once", async t => {
   const root = testScratch(t, "shared-histories-lock");
   const memory = ownMemory(join(root, "memory")), line = lineDir(memory);
   const unwritten = join(root, "fresh", "gate-costs", COST_HISTORY_NAME);
-  assert.equal(shareHistory(line, unwritten), undefined, "not yet written: nothing to name, and no warning");
-  assert.deepEqual(readdirSync(join(line, HISTORIES_DIR)), [], "an unwritten history is not in the register");
+  assert.equal(shareHistory(line, unwritten), undefined, "no directory yet: nothing to name, and no warning");
+  assert.deepEqual(readdirSync(join(line, HISTORIES_DIR)), [], "a history without its directory is not in the register");
   // Two lines, each with a removed tree's entry. Line A's register lock is held.
   const other = join(root, "other-line");
   const gone = treeHistory(root, "gone", { jobs: [{ key: "census", peak: GiB }] }, line);
@@ -887,6 +887,96 @@ test("only a written history is named, and removal tries its own line's lock onc
   assert.ok(locks.length > 0);
   for (const lock of locks) assert.ok(lock === registerLock(line) || lock === registerLock(other), `only the fixture's lines are locked: ${lock}`);
   assert.ok(!locks.includes(registerLock(LINE_DIR)), "the machine's register lock is never taken");
+});
+
+test("a directory holding only a predecessor history is named at once, and its peaks are borrowed through it", t => {
+  const root = testScratch(t, "shared-histories-predecessor");
+  const line = join(root, "line");
+  const own = treeHistory(root, "landing", { jobs: [{ key: "build", peak: GiB }] });
+  // A full-check run's --history directory with an older runner's steps-v8.json and no current file.
+  const dir = join(root, "slot-15", "gate-costs"), file = join(dir, COST_HISTORY_NAME);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "steps-v8.json"), JSON.stringify({ version: 8, cpu_measure: STEP_CPU_MEASURE, steps: {},
+    jobs: { "bench-host-columns": { basis: "job", observations: [{ peak: 790_728_704, width: 1 }] } } }));
+  assert.equal(existsSync(file), false);
+  assert.equal(shareHistory(line, file), undefined, "the early naming, before the run writes its current file");
+  assert.deepEqual(machinePeaks(own, readCostHistory(own), line).job("bench-host-columns"), { peak: 790_728_704, borrowed: [file] });
+  // Control: the same naming with the directory absent names nothing.
+  const absent = join(root, "slot-16", "gate-costs", COST_HISTORY_NAME);
+  assert.equal(shareHistory(line, absent), undefined);
+  assert.deepEqual(sharedHistories(line).map(row => row.file), [file]);
+  assert.equal(readdirSync(join(line, HISTORIES_DIR)).length, 1);
+});
+
+test("an entry of the unlocked protocol (version 1) is never borrowed, and goes under the lock once its directory has", t => {
+  const root = testScratch(t, "shared-histories-v1");
+  const line = join(root, "line");
+  mkdirSync(join(line, HISTORIES_DIR), { recursive: true });
+  const v1 = (file: string) => {
+    const entry = join(line, HISTORIES_DIR, `${createHash("sha256").update(file).digest("hex").slice(0, 32)}.json`);
+    writeFileSync(entry, JSON.stringify({ version: 1, path: file }) + "\n");
+    return entry;
+  };
+  const live = treeHistory(root, "live", { jobs: [{ key: "census", peak: 3 * GiB }] });
+  const gone = treeHistory(root, "gone", { jobs: [{ key: "census", peak: 4 * GiB }] });
+  const liveEntry = v1(live), goneEntry = v1(gone);
+  rmSync(join(root, "gone"), { recursive: true });
+  assert.deepEqual(sharedHistories(line), [], "a version 1 entry is not read from");
+  assert.ok(existsSync(liveEntry), "its directory stands: kept");
+  assert.equal(existsSync(goneEntry), false, "its directory has gone: removed");
+  assert.equal(shareHistory(line, live), undefined);
+  assert.deepEqual(JSON.parse(readFileSync(liveEntry, "utf8")), { version: 2, path: live }, "named again, under this protocol's version");
+  assert.deepEqual(sharedHistories(line).map(row => row.file), [live]);
+});
+
+/** True when a flock request on `lock` waits in the kernel (/proc/locks marks a blocked request with "->"). */
+function flockWaits(lock: string): boolean {
+  const inode = String(statSync(lock).ino);
+  return readFileSync("/proc/locks", "utf8").split("\n").some(row => {
+    const fields = row.trim().split(/\s+/);
+    return fields[1] === "->" && fields[2] === "FLOCK" && fields[6]?.split(":")[2] === inode;
+  });
+}
+/** True when process `pid` has ended (a zombie not yet reaped counts) or is gone. */
+function ended(pid: number): boolean {
+  try { return readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /s, "").startsWith("Z"); }
+  catch { return true; }
+}
+
+test("a writer that names a history while a reader removes its entry under the lock waits for the lock, and its entry stands", async t => {
+  const root = testScratch(t, "shared-histories-writer-lock");
+  const line = join(root, "line");
+  // A reclaimed pool slot: its entry stands, its directory has gone.
+  const file = treeHistory(root, "pool-9", { jobs: [{ key: "census", peak: GiB }] }, line);
+  rmSync(join(root, "pool-9"), { recursive: true });
+  const [entry] = readdirSync(join(line, HISTORIES_DIR));
+  const script = join(root, "share.mjs");
+  writeFileSync(script, `import { shareHistory } from ${JSON.stringify(new URL("./step-scheduling.ts", import.meta.url).href)};
+const warning = shareHistory(process.argv[2], process.argv[3]);
+if (warning) { console.error(warning); process.exit(1); }
+`);
+  let looks = 0, waited = false, stderr = "", exit: Promise<number | null> | undefined;
+  await withFs("existsSync", original => (path: fs.PathLike) => {
+    if (path !== dirname(file) || ++looks !== 2) return original(path);
+    // The reader's second look, under the register's lock: the directory is
+    // gone. The slot is then recreated, and its writer names the history in a
+    // process of its own while the reader still holds the lock.
+    const seen = original(path);
+    mkdirSync(join(root, "pool-9"), { recursive: true });
+    assert.equal(writeCostHistory(file, { jobs: [{ key: "census", peak: 2 * GiB }] }), undefined);
+    const writer = spawn(process.execPath, [script, line, file], { stdio: ["ignore", "ignore", "pipe"] });
+    writer.stderr!.on("data", chunk => { stderr += chunk; });
+    exit = new Promise(resolve => writer.on("close", resolve));
+    const pid = writer.pid!;
+    // The reader holds the lock until the writer waits on it, or has ended without waiting.
+    while (!(waited = flockWaits(registerLock(line))) && !ended(pid));
+    return seen;
+  }, () => { assert.deepEqual(sharedHistories(line), [], "the reader saw the directory gone twice, and removed the entry"); });
+  assert.equal(looks, 2, "the reader looked again under the lock");
+  assert.equal(await exit, 0, stderr);
+  assert.ok(existsSync(join(line, HISTORIES_DIR, entry!)), "the writer named the history after the reader's removal");
+  assert.deepEqual(sharedHistories(line).map(row => row.file), [file]);
+  assert.ok(waited, "the writer waited for the reader's lock");
 });
 
 test("a step its tree never measured starts with another tree's peak in the run's growth, named, and its runaway bound stays its own", t => {
