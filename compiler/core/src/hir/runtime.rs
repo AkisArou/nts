@@ -1115,8 +1115,26 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_inline_char_code_at",
+        Some(&[None, Some(HirType::Float { bits: 64 })]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
         "nts_inline_char_code_at_fn",
         Some(&[None, Some(HirType::Float { bits: 64 })]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_inline_char_code_at_int",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 64,
+                signed: true,
+            }),
+        ]),
         Some(HirType::Float { bits: 64 }),
         Raising::NoRaise,
     ),
@@ -1130,6 +1148,22 @@ static SIGNATURES: &[Declared] = &[
             }),
         ]),
         Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    ("nts_inline_string_data", None, None, Raising::NoRaise),
+    (
+        "nts_inline_unit",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+        ]),
+        Some(HirType::Int {
+            bits: 16,
+            signed: false,
+        }),
         Raising::NoRaise,
     ),
     (
@@ -2073,8 +2107,8 @@ static SIGNATURES: &[Declared] = &[
     ("nts_region_suspend", None, None, Raising::NoRaise),
     ("nts_register_holders", None, None, Raising::NoRaise),
     ("nts_release", None, None, Raising::NoRaise),
-    ("nts_release_inline_string", None, None, Raising::NoRaise),
     ("nts_release_foreign", None, None, Raising::NoRaise),
+    ("nts_release_inline_string", None, None, Raising::NoRaise),
     ("nts_rem_i32", None, None, Raising::NoRaise),
     ("nts_retain", None, None, Raising::NoRaise),
     (

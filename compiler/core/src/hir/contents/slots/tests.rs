@@ -624,8 +624,10 @@ fn only_closed_roots_prune_a_new_borrowed_adapter_before_counting() {
     .program;
     // Entry materialization runs before native dispatch planning. The NoGC
     // preparation supplies its producer graph; discard that later cache before
-    // exercising the pre-count root boundary directly.
+    // exercising the pre-count root boundary directly. The native string
+    // storage proofs are the same kind of later cache.
     base.native_dispatch = None;
+    base.inline_strings = Default::default();
     let entries = vec!["direct".to_owned(), "module#init".to_owned()];
     for (label, roots) in [
         ("unknown", None),
