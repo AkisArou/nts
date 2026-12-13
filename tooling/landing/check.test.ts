@@ -189,6 +189,11 @@ test("withdraw answers a waiting change; retry queues a held one first", t => {
   const c = cli(t);
   const sha = c.s.git(["rev-parse", "HEAD"]);
   const a = c.queue.submit(sha), b = c.queue.submit(sha);
+  // A mode the subcommand does not take refuses with usage before it acts.
+  const moded = c.run(["withdraw", a.id, "--dry-run"]);
+  assert.equal(moded.status, 2, moded.out);
+  assert.match(moded.out, /withdraw does not take --dry-run[\s\S]*usage: check\.ts/);
+  assert.deepEqual(c.queue.waiting().map(e => e.id), [a.id, b.id], "the waiting change was not withdrawn");
   const out = c.run(["withdraw", a.id]);
   assert.equal(out.status, 0, out.out);
   assert.equal(c.queue.result(a.id)?.state, "withdrawn");
@@ -196,6 +201,10 @@ test("withdraw answers a waiting change; retry queues a held one first", t => {
   c.queue.answer(c.queue.take()!, { state: "held", message: "held" });
   const lock = acquire(join(c.landing, "serve.lock"))!; // a service "is draining"
   t.after(() => lock.release());
+  const moded2 = c.run(["retry", b.id, "--owed-tests"]);
+  assert.equal(moded2.status, 2, moded2.out);
+  assert.match(moded2.out, /retry does not take --owed-tests[\s\S]*usage: check\.ts/);
+  assert.deepEqual([c.queue.waiting(), c.queue.result(b.id)?.state], [[], "held"], "the held change was not queued again");
   const retried = c.run(["retry", b.id]);
   assert.equal(retried.status, 0, retried.out);
   assert.match(retried.out, /queued again, first; running/);
@@ -804,8 +813,13 @@ export async function startWorkerProof(...args: Parameters<typeof acceptedWorker
   await acceptedWorkerProof(...args);
 }
 `,
-    [scope]: originalScope.replace("export function rankedScopeArgs(", "function unusedScope(") +
-      '\nexport function rankedScopeArgs(){ return null; }\n',
+    // A ranked proof only where the test asks for one (FIXTURE_RANKED); the
+    // fixture's systemd-run (ranked below) runs the command after its `--`
+    // with FIXTURE_IN_SCOPE set, as a scope under the rank slice would.
+    [scope]: originalScope.replace("export function rankedScopeArgs(", "function unusedScope(")
+      .replace("export function underRankSlice(", "function unusedUnderRankSlice(") +
+      '\nexport function rankedScopeArgs(){ return process.env.FIXTURE_RANKED && !process.env.FIXTURE_IN_SCOPE ? ["--user", "--scope", "--"] : null; }\n' +
+      'export function underRankSlice(){ return process.env.FIXTURE_IN_SCOPE === "1"; }\n',
     [memory]: originalMemory.replace("export function holdSelection(", "function unusedHold(") +
       `\nimport { advanceProofMain } from "./advance-proof-fixture.ts";
 export async function holdSelection() {
@@ -905,6 +919,25 @@ if (readFileSync(${JSON.stringify(subject)},"utf8").includes("missing declaratio
     return ran.out;
   };
   assert.match(verify(green, "--dry-run", 0), /PASS\s+rust-runtime-structure/);
+  // The ranked handoff keeps a `--` separator: the scoped child gets its
+  // result marker ahead of the caller's arguments, so it still reads one
+  // commit and reports its verdict on the scope's pipe.
+  const ranked = join(s.dir, "ranked"), launches = join(s.dir, "ranked-launches");
+  mkdirSync(ranked);
+  writeFileSync(join(ranked, "systemd-run"), `#!/bin/sh
+printf '%s\\n' "$*" >> ${JSON.stringify(launches)}
+while [ "$1" != "--" ]; do shift; done; shift
+FIXTURE_IN_SCOPE=1 exec "$@"
+`, { mode: 0o755 });
+  for (const mode of ["--dry-run", "--owed-tests"]) {
+    rmSync(launches, { force: true });
+    const separated = c.run([mode, "--", green], tree, { PATH: `${ranked}:${process.env.PATH!}`, FIXTURE_RANKED: "1" }, join(tree, launch));
+    assert.equal(separated.status, 0, separated.out);
+    assert.match(separated.out, mode === "--dry-run" ? /PASS\s+rust-runtime-structure/ : /PASS\s+tooling/);
+    const [launched, ...again] = readFileSync(launches, "utf8").trim().split("\n");
+    assert.deepEqual(again, [], "one ranked launch, and the child ran in it");
+    assert.ok(launched!.endsWith(` ${join(tree, launch)} --report-scoped-proof-result ${mode} -- ${green}`), launched!);
+  }
   const goTo = (commit: string) => s.git(["reset", "--hard", commit], tree);
   goTo(red);
   assert.match(verify(red, "--dry-run", 1), /FAIL\s+rust-runtime-structure[\s\S]*missing reader declaration/);

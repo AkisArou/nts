@@ -44,12 +44,12 @@ test("the admit status reader names unsupported versions before reading the payl
     holders: { unavailable: "memory holders: own cgroup / is under no user's systemd manager" },
   };
   assert.throws(() => parseLineStatus(JSON.stringify(ledger)),
-    { message: "admit status JSON version 1 is unsupported (expected 5)" });
+    { message: "admit status JSON version 1 is unsupported (expected 6)" });
   assert.throws(() => parseLineStatus(JSON.stringify({ version: 3, kind: "memory" })),
-    { message: "admit status JSON version 3 is unsupported (expected 5)" });
+    { message: "admit status JSON version 3 is unsupported (expected 6)" });
 });
 
-test("--status names idle drop-ins on both slices even when the landing kernel reading is zero", t => {
+test("--status names every raised layer on both slices even when the landing kernel reading is zero", t => {
   const home = testScratch(t, "admit-stale-protection"), bytes = 17989369856;
   const landing = rankGroup({ ownCgroup: () => "/fixture-runner" }, "landing");
   const memory = ownMemory(home, {
@@ -61,23 +61,32 @@ test("--status names idle drop-ins on both slices even when the landing kernel r
     const path = join(root, "systemd/user.control", `${unit}.d/50-MemoryLow.conf`);
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, `[Slice]\nMemoryLow=${value}\n`);
-    return { layer, path, value: String(value) };
+    return { unit, layer, where: path, value: String(value) };
   };
+  // Neither slice is active in the manager this status reads.
+  const managerLow: Record<string, string> = { [RANK_SLICE]: "0", [RANK_SLICES.landing]: "0" };
+  const show = (units: readonly string[]) => new Map(units.map(unit => [unit, new Map([["Id", unit], ["MemoryLow", managerLow[unit]!], ["ActiveState", "inactive"], ["ControlGroup", ""]])]));
   const parentRuntime = writeDropIn(RANK_SLICE, "runtime", bytes);
   writeDropIn(RANK_SLICE, "persistent", 0);
   writeDropIn(RANK_SLICES.landing, "runtime", 0);
-  const host = hostObservations(memory), status = () => landingProtectionStatus(host, home, env);
-  assert.deepEqual(status(), { bytes: 0, checking: false, stale: false, unread: null, drop_ins: [parentRuntime] });
-  assert.ok(describeProtection(status()).includes(`runtime drop-in ${parentRuntime.path}`));
+  const host = hostObservations(memory), status = () => landingProtectionStatus(host, home, env, show);
+  assert.deepEqual(status(), { bytes: 0, checking: false, stale: true, unread: null, raised: [parentRuntime] },
+    "a raised drop-in with no landing running is stale whatever the landing's kernel reading");
+  assert.ok(describeProtection(status()).includes(`runtime drop-in ${parentRuntime.where} (MemoryLow=${bytes})`));
+  assert.match(describeProtection(status()), /^  landing protection: raised with no landing running/);
 
   const childPersistent = writeDropIn(RANK_SLICES.landing, "persistent", bytes);
+  managerLow[RANK_SLICE] = String(bytes);
   ownMemory(home, { protection: { default: bytes } });
   const stale = status(), described = describeProtection(stale);
-  assert.deepEqual(stale.drop_ins, [parentRuntime, childPersistent]);
+  const kernel = (unit: string, group: string) => ({ unit, layer: "kernel", where: group, value: String(bytes) });
+  assert.deepEqual(stale.raised, [{ unit: RANK_SLICE, layer: "manager", where: RANK_SLICE, value: String(bytes) }, parentRuntime,
+    kernel(RANK_SLICE, dirname(landing)), childPersistent, kernel(RANK_SLICES.landing, landing)]);
   assert.deepEqual([stale.bytes, stale.stale], [bytes, true]);
   assert.match(described, /16\.8 GiB raised with no landing running/);
-  assert.ok(described.includes(`persistent drop-in ${childPersistent.path}`));
-  assert.match(described, /The line keeps it from every lower rank until the landing service, which the line wakes, releases it/);
+  assert.ok(described.includes(`persistent drop-in ${childPersistent.where}`));
+  assert.ok(described.includes(`manager ${RANK_SLICE} MemoryLow=${bytes}`));
+  assert.match(described, /The line keeps what the kernel protects from every lower rank until the landing service, which the line wakes, releases it/);
   const wake = { version: 1, at: "2026-12-13T01:20:02.000Z", by: { pid: 4577, what: "an agent's build" }, outcome: "ready: started nts-landing-check" };
   writeFileSync(join(home, "release-wake.json"), JSON.stringify(wake));
   assert.deepEqual(status().last_wake, wake);
@@ -88,9 +97,11 @@ test("--status names idle drop-ins on both slices even when the landing kernel r
   const { protection: _protection, ...withoutProtection } = JSON.parse(readFileSync(packet, "utf8"));
   writeFileSync(packet, JSON.stringify(withoutProtection));
   const unread = status();
-  assert.deepEqual([unread.bytes, unread.stale], [null, false]);
-  assert.match(describeProtection(unread), /unread: host observation protection is missing/);
-  assert.deepEqual(unread.drop_ins, [parentRuntime, childPersistent], "control files are read independently of the kernel");
+  assert.deepEqual([unread.bytes, unread.stale], [null, true], "the layers still name the raise");
+  assert.match(describeProtection(unread),
+    /^  landing protection: raised with no landing running\. The line keeps .* releases it\. Kernel unread: host observation protection is missing/,
+    "a stale raise is named as such beside the kernel's read error");
+  assert.deepEqual(unread.raised?.slice(1), [parentRuntime, childPersistent], "control files are read independently of the kernel");
 
   writeFileSync(packet, saved);
   writeFileSync(join(home, "checking.json"), "{}");
@@ -174,10 +185,10 @@ test("an injected machine OOM kill of a job's scope runs it once more, recorded,
     process.execPath, ADMIT, "--status", "--json"], { env: ran.env });
   assert.equal(status.status, 0, status.stdout + status.stderr);
   const shown = parseLineStatus(status.stdout);
-  assert.equal(shown.version, 5, "admit status JSON version");
+  assert.equal(shown.version, 6, "admit status JSON version");
   assert.deepEqual(Object.keys(shown).sort(), [
     "at", "holders", "kind", "landing_protection", "line", "line_dir", "machine", "oom_retries", "rust_test_forecast_misses", "started", "version",
-  ], "admit status JSON version 5 fields");
+  ], "admit status JSON version 6 fields");
   assert.deepEqual(shown.oom_retries.map(row => [row.key, row.retried]), [["oom-probe", true]], "the retry is visible in --status");
   assert.deepEqual([shown.started, shown.line], [[], []], "nothing of the job is left in the line or the register");
 });

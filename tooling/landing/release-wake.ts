@@ -7,15 +7,16 @@
 // machine (on 2026-12-13 a historical benchmark count raised 15.6 GiB with no
 // landing running). Nothing released such a raise until the next landing.
 //
-// The machine's line reads the protection at every decision
-// (live-admission.ts). On reading it raised, it calls `releaseWaker`'s wake:
-// with a landing checking, the protection is the landing's own and is left
-// alone; with none, the wake asks the service to run (`check.ts wake-release`,
+// The machine's line calls `releaseWaker`'s check at its decisions
+// (live-admission.ts), at most once a minute from one process. With a landing
+// checking, the protection is the landing's own and is left alone; with none,
+// the check reads every layer of the protection (landing-protection.ts) and,
+// finding one raised, asks the service to run (`check.ts wake-release`,
 // queue.ts's `Queue.wakeToRelease`), whose drain lands what is queued or
 // releases at its idle point. The wake writes no slice. This module stays
 // small: every admission imports it, and the service's launcher runs in the
 // child it starts.
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -49,36 +50,42 @@ export function lastReleaseWake(home = LANDING_HOME): ReleaseWake | null {
 /** How often one process wakes the service for the same stale protection. */
 export const RELEASE_WAKE_EVERY_MS = 60_000;
 
-/**
- * Starts `check.ts wake-release` from the shared checkout, which runs main's
- * code as the service does, detached: the waiting job does not wait on the
- * user manager.
- */
-function wakeService(what: string): void {
+/** The shared checkout this module's repository belongs to: the service runs main's code from it. */
+export function sharedRoot(): string {
   const here = dirname(fileURLToPath(import.meta.url));
   const common = spawnSync("git", gitArguments(["rev-parse", "--path-format=absolute", "--git-common-dir"]), { cwd: here, encoding: "utf8" });
   if (common.status !== 0) throw new Error(`the shared checkout is unknown: ${common.stderr.trim() || `git exit ${common.status}`}`);
-  const root = dirname(common.stdout.trim());
-  const child = spawn(process.execPath, [join(root, "tooling/landing/check.ts"), "wake-release", "--pid", String(process.pid), "--what", what],
-    { cwd: root, detached: true, stdio: "ignore" });
-  child.once("error", () => { /* the next wake, a minute later, tries again */ });
-  child.unref();
+  return dirname(common.stdout.trim());
 }
 
 /**
- * What the machine's line calls on reading the landing's slice protected:
- * `what` is the waiting job, `now` its monotonic clock in ms. It wakes the
- * service when no landing is checking in `home`, at most once every `everyMs`
- * from this process; the service's launch lock collapses concurrent wakes
- * from many processes into one start.
+ * Starts `check.ts wake-release` from `root` (the shared checkout), detached:
+ * the waiting job does not wait on the user manager. The job's name is the
+ * value of `--what`, whatever it looks like (check-arguments.ts).
+ */
+export function wakeService(what: string, root = sharedRoot(), env: NodeJS.ProcessEnv = process.env): ChildProcess {
+  const child = spawn(process.execPath, [join(root, "tooling/landing/check.ts"), "wake-release", "--pid", String(process.pid), "--what", what],
+    { cwd: root, env, detached: true, stdio: "ignore" });
+  child.once("error", () => { /* the next check, a minute later, tries again */ });
+  child.unref();
+  return child;
+}
+
+/**
+ * What the machine's line calls at a decision: `what` is the waiting job,
+ * `now` its monotonic clock in ms, `raised` whether any layer of the landing's
+ * protection is raised (landing-protection.ts). At most once every `everyMs`
+ * from this process, and only while no landing is checking in `home`, it reads
+ * `raised` and, true, wakes the service. The service's launch lock collapses
+ * concurrent wakes from many processes into one start.
  */
 export function releaseWaker(home = LANDING_HOME, everyMs = RELEASE_WAKE_EVERY_MS,
-  wake: (what: string) => void = wakeService): (what: string, now: number) => void {
+  wake: (what: string) => void = what => { wakeService(what); }): (what: string, now: number, raised: () => boolean) => void {
   let last: number | undefined;
-  return (what, now) => {
+  return (what, now, raised) => {
     if (last !== undefined && now - last < everyMs) return;
-    if (existsSync(join(home, "checking.json"))) return;
     last = now;
-    wake(what);
+    if (existsSync(join(home, "checking.json"))) return;
+    if (raised()) wake(what);
   };
 }

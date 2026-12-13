@@ -36,7 +36,10 @@ export function rankSliceWriterProblems(file: string, source: string): string[] 
     problems.push(`${file}: only ${RANK_SLICE_CALLER} sets the rank slices' properties (${writer})`);
   if (/set-property/.test(source) && (slices.test(source) || /\bMemoryLow\b/.test(source)))
     problems.push(`${file}: names a rank slice or MemoryLow beside set-property; only ${RANK_SLICE_WRITER} writes a rank slice's properties`);
-  if (/\bSetUnitProperties\b/.test(source))
-    problems.push(`${file}: calls the manager's SetUnitProperties, the bus form of set-property; only ${RANK_SLICE_WRITER} writes a rank slice's properties`);
+  // The bus has two setters: the manager's, which names the unit, and the
+  // unit object's own (org.freedesktop.systemd1.Unit, at the unit's path).
+  const bus = /\b(SetUnitProperties|SetProperties)\b/.exec(source)?.[1];
+  if (bus)
+    problems.push(`${file}: calls ${bus === "SetUnitProperties" ? "the manager's SetUnitProperties" : "a unit's SetProperties"}, the bus form of set-property; only ${RANK_SLICE_WRITER} writes a rank slice's properties`);
   return problems;
 }

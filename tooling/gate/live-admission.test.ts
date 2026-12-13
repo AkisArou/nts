@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
@@ -24,6 +24,7 @@ import { COST_HISTORY_NAME, machinePeaks, partsToCome, readCostHistory, shareHis
 import { lineStatus } from "./admit.ts";
 import { observedRun } from "../landing/run-observations-fixture.ts";
 import { FAIL_FAST_STOP } from "./fail-fast.ts";
+import { releaseWaker } from "../landing/release-wake.ts";
 import { killCause } from "./scopes/step-scope.ts";
 import { CgroupObservations, hostObservations, parseMemoryProtection, parseUnreclaimed } from "./host-observations.ts";
 import { MeasurementBusy, measurementAdmission, measurementQueue } from "./measurement-admission.ts";
@@ -154,28 +155,91 @@ test("a withdrawn waiter leaves the line", async t => {
 });
 
 // 2026-12-13: a historical benchmark count's tooling (927c10eec4d8) raised the
-// landing slice's runtime MemoryLow to 16775118848 with no landing running,
-// and the line kept that room from every lower rank until the next landing.
-test("a line that reads the landing's slice protected tells the protection's writer, outside its lock; one that reads none does not", async t => {
-  const stale = 16775118848;
-  for (const protection of [stale, 0]) {
-    const dir = testScratch(t, `live-admission-protection-${protection}`);
-    const host = hostObservations(ownMemory(join(dir, "memory")));
-    const told: { what: string; lockFree: boolean }[] = [];
+// landing's MemoryLow to 16775118848 with no landing running, and the line kept
+// that room from every lower rank until the next landing. The line reads the
+// raise from files as a job goes to wait and once its start is recorded; a
+// manager that takes its bound to answer must hold no job, and no reading is
+// made under the line's lock.
+test("a line reads the landing's protection from files as a job waits and starts, never from the manager and never under its lock", async t => {
+  const dir = testScratch(t, "live-admission-protection"), stale = 16775118848;
+  const host = hostObservations(ownMemory(join(dir, "memory")));
+  const controlEnv = { XDG_RUNTIME_DIR: join(dir, "runtime"), XDG_CONFIG_HOME: join(dir, "config") };
+  const dropIn = join(controlEnv.XDG_RUNTIME_DIR, "systemd/user.control", `${RANK_SLICES.landing}.d`);
+  mkdirSync(dropIn, { recursive: true });
+  writeFileSync(join(dropIn, "50-MemoryLow.conf"), `[Slice]\nMemoryLow=${stale}\n`);
+  // A manager that would hold its caller far past the test's bound, and says so.
+  const bin = join(dir, "bin"), asked = join(dir, "manager-asked");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "systemctl"), `#!/bin/sh\necho "$*" >> ${JSON.stringify(asked)}\nsleep 30\n`, { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  t.after(() => { process.env.PATH = path; });
+  const checks: { job: string; raised: boolean; lockFree: boolean }[] = [];
+  const job = (what: string, waits: number) => {
     let decisions = 0;
-    const start = await admitLive({ rank: "agent", what: "an agent's build", dir, host, self: me, alive, everyMs: 5, report: () => {},
-      observe: () => machine({ availableBytes: ++decisions < 3 ? GiB : 30 * GiB, landingProtectionBytes: protection }),
-      protectionSeen: what => {
+    return admitLive({ rank: "agent", what, dir, host, self: me, alive, everyMs: 5, report: () => {}, controlEnv,
+      observe: () => machine({ availableBytes: ++decisions <= waits ? GiB : 30 * GiB }),
+      protectionCheck: (name, _now, raised) => {
         const lock = lockLine(dir);
         lock?.release();
-        told.push({ what, lockFree: lock !== null });
+        checks.push({ job: name, raised: raised(), lockFree: lock !== null });
       } });
-    assert.ok(start.decision.start);
-    if (protection === 0) { assert.deepEqual(told, [], "no protection, nothing to tell"); continue; }
-    assert.ok(told.length >= 2, `told on each decision it read the protection: ${told.length}`);
-    assert.deepEqual(new Set(told.map(({ what, lockFree }) => `${what} ${lockFree}`)), new Set(["an agent's build true"]),
-      "with the waiting job's name, and never while the line's lock is held");
-  }
+  };
+  const [first, second] = await Promise.all([job("an agent's build", 2), job("an agent's test", 0)]);
+  assert.ok(first.decision.start && second.decision.start);
+  assert.equal(existsSync(asked), false, "the line never asked the manager, so no job waited on it");
+  const raisedAt = { job: "an agent's build", raised: true, lockFree: true };
+  assert.deepEqual(checks.filter(({ job }) => job === "an agent's build"), [raisedAt, raisedAt, raisedAt],
+    "the raise read from the inactive landing slice's drop-in at each wait and at the start, outside the line's lock");
+  assert.ok(checks.some(({ job }) => job === "an agent's test"), "the job behind it read the raise too");
+  assert.ok(checks.every(({ raised, lockFree }) => raised && lockFree), JSON.stringify(checks));
+
+  // Control: with the drop-in released, the same wait and start read nothing raised.
+  writeFileSync(join(dropIn, "50-MemoryLow.conf"), "[Slice]\nMemoryLow=0\n");
+  checks.length = 0;
+  await job("an agent's build", 1);
+  const released = { job: "an agent's build", raised: false, lockFree: true };
+  assert.deepEqual(checks, [released, released]);
+});
+
+// The machine ledger's row at 2026-12-13T02:02:00.851Z: an agent job started at
+// once with 8654522032 bytes of room beside the stale 16775118848-byte raise and
+// no landing checking. A line with room starts every job like it, so the start
+// itself wakes the landing service, once its start is recorded and the job has
+// left the line.
+test("a job that starts at once beside a stale raise wakes the landing service after its start is recorded", async t => {
+  const dir = testScratch(t, "live-admission-immediate-wake"), stale = 16775118848;
+  const host = hostObservations(ownMemory(join(dir, "memory")));
+  const controlEnv = { XDG_RUNTIME_DIR: join(dir, "runtime"), XDG_CONFIG_HOME: join(dir, "config") };
+  const dropIn = join(controlEnv.XDG_RUNTIME_DIR, "systemd/user.control", `${RANK_SLICES.landing}.d`);
+  mkdirSync(dropIn, { recursive: true });
+  writeFileSync(join(dropIn, "50-MemoryLow.conf"), `[Slice]\nMemoryLow=${stale}\n`);
+  const home = join(dir, "landing");
+  mkdirSync(home);
+  const row = machine({ availableBytes: 25722900480, memoryFullAvg10: 0.76, landingP90Bytes: 17532084224, landingProtectionBytes: stale,
+    growth: [{ id: "41585f85-73f9-4df5-a060-42e798d6c6f5", what: "1105 replay remaining arms with accepted host tooling", rank: "agent", bytes: 293259600 }] });
+  const wakes: { what: string; recorded: boolean; inLine: number }[] = [];
+  const job = (what: string) => {
+    const waker = releaseWaker(home, 60_000, name => {
+      const logs = existsSync(join(dir, LOG_DIR)) ? readdirSync(join(dir, LOG_DIR)) : [];
+      const recorded = logs.some(file => readFileSync(join(dir, LOG_DIR, file), "utf8").includes(`"what":${JSON.stringify(name)}`));
+      wakes.push({ what: name, recorded, inLine: readLine(dir, alive).length });
+    });
+    return admitLive({ rank: "agent", what, dir, host, self: me, alive, everyMs: 5, report: () => {}, controlEnv, observe: () => row, protectionCheck: waker });
+  };
+  const start = await job("landing selection of f95c4c010138 (--owed-tests)");
+  assert.ok(start.decision.start && start.waitedMs >= 0);
+  assert.equal(start.decision.roomBytes, 8654522032, "the ledger row's room, so the job never waits");
+  assert.deepEqual(wakes, [{ what: "landing selection of f95c4c010138 (--owed-tests)", recorded: true, inLine: 0 }],
+    "the immediate start woke the service once, after recording its start and leaving the line");
+
+  // Control: a landing checking holds its own protection, and a released one wakes nothing.
+  writeFileSync(join(home, "checking.json"), "{}");
+  await job("a second start while a landing checks");
+  rmSync(join(home, "checking.json"));
+  writeFileSync(join(dropIn, "50-MemoryLow.conf"), "[Slice]\nMemoryLow=0\n");
+  await job("a third start after the release");
+  assert.equal(wakes.length, 1, JSON.stringify(wakes));
 });
 
 test("the landing headroom reads the newest twenty landing peaks however many days back they lie", t => {

@@ -24,22 +24,22 @@
 // now. The protection is the larger of two readings of one figure, never their
 // sum. The kernel's is the landing slice's memory.low, which only the landing
 // service writes (rank-slices.ts): the landing p90 while a landing is checking,
-// zero otherwise. One read with no landing checking is stale (tooling from
-// before that rule raised it, on 2026-12-13 a historical benchmark count): the
-// machine's line wakes the service to release it (release-wake.ts) and counts
-// it until then. Every line reads it, whatever its nesting: a full-check
-// candidate admits its steps in a line of its own, whose log holds no landing
-// peak and whose waiters are never a landing's (the global OOMs of 21:19Z
-// 12-03). The line's own is the p90 of the whole landings' measured peaks in
-// its log (`run-peak` records written by the landing owner), counted while the
-// line sees a landing (its slice holds a process, or a landing waits), so a
-// failed raise never takes the headroom away. With fewer than
-// LANDING_MIN_SAMPLES peaks the p90 is the largest so far, and zero before the
-// first. The peak and what is held are one basis (RUN_PEAK_BASIS):
-// memory.stat's anon + kernel + shmem, page cache left out, which the kernel
-// can drop for anyone. A peak recorded on any other basis is not a landing peak
-// and is never counted. Until there are enough whole samples for a p90, the
-// unmarked history supplies a transition floor.
+// zero otherwise. A raise in any of its layers with no landing checking is
+// stale (tooling from before that rule raised it, on 2026-12-13 a historical
+// benchmark count): the machine's line wakes the service to release it
+// (release-wake.ts, landing-protection.ts) and counts the kernel's until then.
+// Every line reads it, whatever its nesting: a full-check candidate admits its
+// steps in a line of its own, whose log holds no landing peak and whose waiters
+// are never a landing's (the global OOMs of 21:19Z 12-03). The line's own is
+// the p90 of the whole landings' measured peaks in its log (`run-peak` records
+// written by the landing owner), counted while the line sees a landing (its
+// slice holds a process, or a landing waits), so a failed raise never takes the
+// headroom away. With fewer than LANDING_MIN_SAMPLES peaks the p90 is the
+// largest so far, and zero before the first. The peak and what is held are one
+// basis (RUN_PEAK_BASIS): memory.stat's anon + kernel + shmem, page cache left
+// out, which the kernel can drop for anyone. A peak recorded on any other basis
+// is not a landing peak and is never counted. Until there are enough whole
+// samples for a p90, the unmarked history supplies a transition floor.
 //
 // **The growth still to come** is, for each started job (the register below),
 // what it is still expected to take beyond what it holds: the peak its key
@@ -99,6 +99,7 @@ import { PRIORITIES, RANK_SLICE, RANK_SLICES, type Priority } from "./ranks.ts";
 import { readProcessStat, readProcessStats } from "../differential/process-stat/main.ts";
 import { fileLockDeadline, lockFileSync, type FileLock } from "../differential/file-lock.ts";
 import { releaseWaker } from "../landing/release-wake.ts";
+import { landingProtectionLayers, type ProtectedGroups } from "./landing-protection.ts";
 
 /** Room every job needs to start: the 2 GiB the system keeps, and 2 GiB to begin in. */
 export const START_FLOOR_BYTES = 4 * 2 ** 30;
@@ -663,6 +664,10 @@ export function rankParentGroup(host: Pick<HostObservations, "ownCgroup">): stri
 /** The cgroup of a rank's slice. */
 export const rankGroup = (host: Pick<HostObservations, "ownCgroup">, rank: Priority) => `${rankParentGroup(host)}/${RANK_SLICES[rank]}`;
 
+/** The cgroups of the slices whose protection is the landing's (landing-protection.ts). */
+export const protectedGroups = (host: Pick<HostObservations, "ownCgroup">): ProtectedGroups =>
+  ({ [RANK_SLICE]: rankParentGroup(host), [RANK_SLICES.landing]: rankGroup(host, "landing") });
+
 /** The landing slice's memory.low through `host`; zero without the slice. */
 export function landingKernelProtection(host: Pick<HostObservations, "ownCgroup" | "cgroupChildren" | "cgroupMemoryLow">): number {
   const landing = rankGroup(host, "landing");
@@ -731,17 +736,22 @@ export type LiveAdmissionOptions = {
   /** What the starting job is forecast to hold at most, and the other trees' histories that forecast came from: its start record says both. */
   forecast?: StartForecast;
   /**
-   * Called, outside the line's lock, with this job and the monotonic clock
-   * whenever an observation reads the landing's slice protected. The
-   * machine's line wakes the protection's one writer, the landing service,
-   * when no landing is checking (release-wake.ts's releaseWaker); another
-   * line has none of its own.
+   * Called outside the line's lock after each decision, with this job, the
+   * monotonic clock and a reading of whether any layer of the landing's
+   * protection is raised (landing-protection.ts). The machine's line wakes
+   * the protection's one writer, the landing service, when one is raised
+   * with no landing checking (release-wake.ts's releaseWaker); another line
+   * has none of its own. It runs as the job goes to wait and once its start
+   * is recorded, never under the line's lock, and the reading is files
+   * alone: the drop-ins and the cgroups' memory.low, never a manager call.
    */
-  protectionSeen?: (what: string, now: number) => void;
+  protectionCheck?: (what: string, now: number, raised: () => boolean) => void;
+  /** The environment naming the control drop-ins' directories; process.env by default. */
+  controlEnv?: NodeJS.ProcessEnv;
 };
 
 /** The machine line's wake for a stale landing protection, one per process. */
-const machineProtectionSeen = releaseWaker();
+const machineProtectionCheck = releaseWaker();
 
 /** A start's forecast peak (null when no history has its key) and the other trees' histories it was borrowed from. */
 export type StartForecast = { peakBytes: number | null; borrowed: readonly string[] };
@@ -762,19 +772,17 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
   if (self === null) throw new Error("this process has no identity in /proc");
   const isAlive = options.alive ?? alive;
   const waiter: Waiter = { id: options.id ?? randomUUID(), rank, arrived: options.arrived ?? host.wallNow(), pid: self.pid, boot: self.boot, start: self.start, what };
-  const protectionSeen = options.protectionSeen ?? (dir === LINE_DIR ? machineProtectionSeen : undefined);
-  let protectedSeen = false;
-  const observed = options.observe ?? (() => liveObservation(host, dir));
-  const observe = () => {
-    const observation = observed();
-    if (observation.landingProtectionBytes > 0) protectedSeen = true;
-    return observation;
-  };
-  // The landing's protection has one writer; a line only tells it what it saw.
+  const observe = options.observe ?? (() => liveObservation(host, dir));
+  const protectionCheck = options.protectionCheck ?? (dir === LINE_DIR ? machineProtectionCheck : undefined);
+  // The landing's protection has one writer; a line only tells it what it read.
   const tellProtection = () => {
-    if (!protectedSeen || !protectionSeen) return;
-    protectedSeen = false;
-    try { protectionSeen(what, host.now()); }
+    if (!protectionCheck) return;
+    const raised = () => {
+      const layers = landingProtectionLayers(host, options.controlEnv ?? process.env, protectedGroups(host));
+      if (layers.unread.length) report(`memory: landing protection layers unread: ${layers.unread.join("; ")}`);
+      return layers.raised.length > 0;
+    };
+    try { protectionCheck(what, host.now(), raised); }
     catch (error) { report(`memory: could not wake the landing service to release a stale protection: ${error instanceof Error ? error.message : String(error)}`); }
   };
   const wait = options.wait ?? (() => pause(options.everyMs ?? ADMISSION_POLL_MS, undefined, { signal: options.signal }));
@@ -813,9 +821,9 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
       if (!joint) {
         file ??= enterLine(dir, waiter);
         const first = decide();
-        tellProtection();
         if (typeof first === "string" || !first.decision.start) {
           reportWait(first);
+          tellProtection();
           await wait();
           continue;
         }
@@ -841,9 +849,9 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
           }
         }
       } finally { lock.release(); }
-      tellProtection();
       if (started === undefined) {
         if (joint && attempt !== undefined) reportWait(attempt);
+        tellProtection();
         await wait();
         continue;
       }
@@ -855,6 +863,9 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
         available_bytes: observation.availableBytes, memory_full_avg10: observation.memoryFullAvg10, landing_charge_bytes: observation.landingChargeBytes,
         landing_p90_bytes: observation.landingP90Bytes, landing_protection_bytes: observation.landingProtectionBytes, ...(observation.landingUnread ? { landing_unread: observation.landingUnread } : {}),
         ...(options.forecast ? { forecast: { peak_bytes: options.forecast.peakBytes, borrowed: options.forecast.borrowed } } : {}) }, report);
+      // A line with room starts every job at once, so a stale raise is read at
+      // starts too: once recorded, outside the lock, from files alone.
+      tellProtection();
       return { id: waiter.id, arrived: waiter.arrived, waitedMs, decision, observation };
     }
   } catch (error) {

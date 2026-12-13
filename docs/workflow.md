@@ -2775,9 +2775,18 @@ the tooling strict checker owns the source's type checking.
   the started jobs, it shows the landing slice's protection and whether the
   landing service is checking a change; a protection raised while nothing is
   checked is named as raised with no landing running, since the line keeps
-  it from every lower rank. While the service is idle, status names any raised
-  MemoryLow control drop-ins by path and layer on `nts.slice` and the landing
-  slice, including files hidden from the manager's effective properties.
+  what the kernel protects from every lower rank. While the service is idle,
+  status names every layer that raises MemoryLow on `nts.slice` or the
+  landing slice (`tooling/gate/landing-protection.ts`): the manager's
+  property, the persistent and runtime control drop-ins by path, including
+  files hidden from the manager's effective properties, and the kernel's
+  `memory.low` of either slice whose cgroup exists. The machine line reads
+  the same files, never the manager and never under its lock, as a job goes
+  to wait and once its start is recorded, at most once a minute per process,
+  and wakes the landing service (`check.ts
+  wake-release`) when any is raised with no landing checking; the service,
+  the slices' one writer, releases them as an idle drain does. Status shows
+  the time, waker and outcome of the last wake.
   It shows a census (`tooling/gate/memory-holders.ts`) of
   the user's cgroups to a bounded depth: the user manager's children, with
   each slice among them (`app.slice`, `nts.slice`) expanded one level, and
@@ -2786,7 +2795,7 @@ the tooling strict checker owns the source's type checking.
   and what) and the unattributed rest. A last figure is what is not available
   outside every row. A job's measure arrives as parts, each in the cgroup
   that holds it, and each part counts once, in the deepest row that contains
-  it. `--json` prints the same in a `kind: "memory"` envelope at version 5.
+  it. `--json` prints the same in a `kind: "memory"` envelope at version 6.
   Readers check the version before reading the payload and name the received
   and expected versions when they differ. Adding, removing or retyping a
   serialized field requires a version bump. Charges and the one-level listing

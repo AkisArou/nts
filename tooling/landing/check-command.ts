@@ -16,6 +16,7 @@ import { landingLayout } from "./layout.ts";
 import { registerCommandCloser } from "../differential/command-entry/main.ts";
 import { GateResource } from '../gate/gate-resource.ts';
 import { rerunIn } from './rerun.ts';
+import { foreignArguments, parseCheckArguments } from "./check-arguments.ts";
 
 /** The landing tree's per-target tests record, which estimates a narrowed tests step. */
 const TEST_COSTS = join(landingLayout().target, "gate-costs", "tests.json");
@@ -24,7 +25,6 @@ const TEST_COSTS = join(landingLayout().target, "gate-costs", "tests.json");
 const BUDGET = landingBudget();
 
 const say = (line: string) => console.log(`landing: ${line}`);
-const option = (argv: string[], name: string) => { const at = argv.indexOf(name); return at >= 0 ? argv[at + 1] : undefined; };
 const toplevel = (cwd = process.cwd()) => spawnSync("git",gitArguments( ["rev-parse", "--show-toplevel"]), { cwd, encoding: "utf8" }).stdout.trim();
 const currentBranch = (tree: string) => spawnSync("git",gitArguments( ["branch", "--show-current"]), { cwd: tree, encoding: "utf8" }).stdout.trim() || null;
 const exitFor = (state: Result["state"]) => state === "landed" ? 0 : state === "held" ? 3 : 1;
@@ -119,18 +119,25 @@ async function serve(root: string): Promise<number> {
   return 0;
 }
 
+const USAGE = "usage: check.ts <commit> [--dry-run | --owed-tests | --no-wait] [--branch <name>] | rerun <id> --step <name> [--trace-rust-inputs] | status [--json] | withdraw <id|commit> | retry <id> | serve | wake-release --pid <pid> --what <job>";
+
 export async function main(argv: string[]): Promise<number> {
-  const [first, second] = argv.filter((arg, i) => !arg.startsWith("--") && !["--branch", "--note", "--costs", "--step", "--pid", "--what"].includes(argv[i - 1] ?? ""));
-  if(argv.includes('--trace-rust-inputs')&&first!=='rerun'){
+  const parsed = parseCheckArguments(argv), [first, second] = parsed.positionals;
+  const flag = (name: string) => parsed.flags.has(name), option = (name: string) => parsed.options.get(name);
+  if (parsed.missing.length) { say(`${parsed.missing.join(", ")} needs a value`); return 2; }
+  if(flag('--trace-rust-inputs')&&first!=='rerun'){
     say('--trace-rust-inputs is an observation of rerun, never a queued verdict policy');return 2;
   }
+  // Before the subcommand acts: a mode or option it does not take is a mistake, never ignored.
+  const foreign = foreignArguments(parsed);
+  if (foreign.length) { say(`${parsed.subcommand} does not take ${foreign.join(", ")}`); console.error(USAGE); return 2; }
   let root: string;
   try { root = sharedCheckout(); } catch (error) { say((error as Error).message); return 2; }
-  if (first === "status") return reportLandingStatus(landingStatus(root,LANDING_HOME,hostObservations().wallNow()),argv.includes("--json")?{json:true}:{pool:new Pool(POOL_HOME,{root})});
+  if (first === "status") return reportLandingStatus(landingStatus(root,LANDING_HOME,hostObservations().wallNow()),flag("--json")?{json:true}:{pool:new Pool(POOL_HOME,{root})});
   if (first === "serve") return serve(root);
   if (first === "wake-release") {
     // The machine's line saw the landing protected with no landing checking (release-wake.ts).
-    const wake = new Queue(LANDING_HOME).wakeToRelease({ pid: Number(option(argv, "--pid") ?? process.pid), what: option(argv, "--what") ?? "a line" }, root);
+    const wake = new Queue(LANDING_HOME).wakeToRelease({ pid: Number(option("--pid") ?? process.pid), what: option("--what") ?? "a line" }, root);
     if (wake?.state === "failed") { say(wake.message); return 3; }
     return 0;
   }
@@ -140,12 +147,12 @@ export async function main(argv: string[]): Promise<number> {
     say(`${entry.id} queued again, first${service ? `; ${service.message}` : ""}`);
     return 0;
   }
-  if (first === "rerun" && second && option(argv, "--step")) {
+  if (first === "rerun" && second && option("--step")) {
     try { assertLandingEnvironment(); } catch (error) { say((error as Error).message); return 2; }
-    return rerun(root, second, option(argv, "--step")!, argv.includes("--trace-rust-inputs"));
+    return rerun(root, second, option("--step")!, flag("--trace-rust-inputs"));
   }
-  if (argv.includes("--here")) { say("--here is gone: queue the change (`check.ts <commit>`), and diagnose a refused one with `check.ts rerun <id> --step <name>`"); return 2; }
-  if (!first || ["withdraw", "retry", "rerun"].includes(first)) { console.error("usage: check.ts <commit> [--dry-run | --owed-tests | --no-wait] [--branch <name>] | rerun <id> --step <name> [--trace-rust-inputs] | status [--json] | withdraw <id|commit> | retry <id> | serve"); return 2; }
+  if (flag("--here")) { say("--here is gone: queue the change (`check.ts <commit>`), and diagnose a refused one with `check.ts rerun <id> --step <name>`"); return 2; }
+  if (!first || parsed.subcommand !== null) { console.error(USAGE); return 2; }
   try { assertLandingEnvironment(); } catch (error) { say((error as Error).message); return 2; }
   const tree = toplevel() || null;
   let sha: string;
@@ -155,9 +162,9 @@ export async function main(argv: string[]): Promise<number> {
   // The steps every change with Rust in reach owes need the JVM and the SDK: say so before queueing.
   const missing = gateEnvironmentError(root, ["tests", "tooling"], null);
   if (missing) { say(missing); return 2; }
-  const branch = option(argv, "--branch") ?? (tree && revParse({ root: tree }, "HEAD") === sha ? currentBranch(tree) : null);
-  const { entry, service } = submit(sha, { branch, tree, by: "agent", note: option(argv, "--note"), root });
+  const branch = option("--branch") ?? (tree && revParse({ root: tree }, "HEAD") === sha ? currentBranch(tree) : null);
+  const { entry, service } = submit(sha, { branch, tree, by: "agent", note: option("--note"), root });
   say(`queued ${entry.id}${branch ? ` (task ${branch})` : ""}: \`check.ts status\` shows the queue; \`check.ts withdraw ${entry.id}\` takes it out`);
   if (service?.state === "failed") say(service.message);
-  return argv.includes("--no-wait") ? 0 : wait(root, entry.id);
+  return flag("--no-wait") ? 0 : wait(root, entry.id);
 }

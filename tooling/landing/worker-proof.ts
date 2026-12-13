@@ -10,10 +10,11 @@ import { rebuildIndexArguments } from "../gate/worktree-index.ts";
 import { reportAbsent } from "../gate/candidate-workspace.ts";
 import type { ProofMode } from "./dry-run.ts";
 import { runWorkerProof } from "./worker-proof-archive.ts";
+import { parseCheckArguments } from "./check-arguments.ts";
 
 const say = (line: string) => console.log(`landing: ${line}`);
 const short = (sha: string) => sha.slice(0, 12);
-const option = (args: string[], name: string) => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1]; };
+const option = (args: string[], name: string) => parseCheckArguments(args).options.get(name);
 const proofCaller = { "--dry-run": "dry-run", "--owed-tests": "owed-tests" } as const;
 const notRun = (mode: ProofMode, reason: string) => {
   say(`${mode === "--dry-run" ? "tree checks" : "owed tooling tests"} NOT RUN: ${reason}`);
@@ -64,20 +65,20 @@ type ProofRepository = { root: string; common: string; main: string };
 type Submission = ProofRepository & { tree: string; sha: string; mode: ProofMode; args: string[] };
 
 export async function startWorkerProof(entry: string, args: string[], { root, common, main }: ProofRepository): Promise<void> {
-  const [first, second] = args.filter((arg, i) => !arg.startsWith("--") && !["--branch", "--note", "--costs", "--step"].includes(args[i - 1] ?? ""));
-  const mode = args.includes("--owed-tests") ? "--owed-tests" : "--dry-run";
-  if (!first || second || ["status", "serve", "withdraw", "retry", "rerun"].includes(first) ||
-    (mode === "--owed-tests" && (args.includes("--dry-run") || args.includes("--no-wait")))) {
+  const parsed = parseCheckArguments(args), [first, second] = parsed.positionals, flag = (name: string) => parsed.flags.has(name);
+  const mode = flag("--owed-tests") ? "--owed-tests" : "--dry-run";
+  if (!first || second || parsed.subcommand !== null || parsed.missing.length ||
+    (mode === "--owed-tests" && (flag("--dry-run") || flag("--no-wait")))) {
     say(`usage: check.ts <commit> ${mode}`);
     process.exitCode = 2;
     return;
   }
-  if (args.includes("--trace-rust-inputs")) {
+  if (flag("--trace-rust-inputs")) {
     say("--trace-rust-inputs is an observation of rerun, never a queued verdict policy");
     process.exitCode = 2;
     return;
   }
-  if (args.includes("--here")) {
+  if (flag("--here")) {
     say("--here is gone: queue the change (`check.ts <commit>`), and diagnose a refused one with `check.ts rerun <id> --step <name>`");
     process.exitCode = 2;
     return;
@@ -100,7 +101,7 @@ export async function startWorkerProof(entry: string, args: string[], { root, co
   }
   const { command, proof, scopes } = accepted;
   command.runAsCommand(entry, async () => {
-    const scoped = args.at(-1) === proof.SCOPED_PROOF_RESULT;
+    const scoped = parsed.flags.has(proof.SCOPED_PROOF_RESULT);
     if (scoped && !scopes.underRankSlice()) { say("the scope result pipe belongs to a ranked worker proof"); return 2; }
     let status: number;
     try { status = await prove(submission, accepted); }
@@ -125,7 +126,10 @@ async function prove({ root, common, tree, sha, main, mode, args }: Submission, 
   try { scope = scopes.rankedScopeArgs(selectionMemory.SELECTION_RANK[caller]); }
   catch (error) { return notRun(mode, (error as Error).message); }
   if (scope !== null) {
-    return proof.runScopedProof(mode, [...scope.slice(1), process.execPath, ...process.execArgv, ...process.argv.slice(1), proof.SCOPED_PROOF_RESULT]);
+    // The marker goes right after the entry, ahead of the caller's arguments:
+    // after a `--` separator it would be one more commit.
+    const [script, ...given] = process.argv.slice(1);
+    return proof.runScopedProof(mode, [...scope.slice(1), process.execPath, ...process.execArgv, script!, proof.SCOPED_PROOF_RESULT, ...given]);
   }
   const repo = { root };
   const mainChange = () => {

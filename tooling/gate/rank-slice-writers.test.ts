@@ -52,9 +52,14 @@ test("the historical runtime raise is refused even in the writer's own module; i
   assert.deepEqual(rankSliceWriterProblems(RANK_SLICE_WRITER, release), [], "the release and the persistent layer's writes");
 });
 
-test("the bus form of set-property is refused outside the writer; a transient unit's start is not", () => {
+test("both bus forms of set-property, the manager's and the unit object's, are refused outside the writer; a transient unit's start is not", () => {
   const bus = `userManager("busctl", ["call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "SetUnitProperties", "sba(sv)", unit, "true", "1", "MemoryLow", "t", bytes]);\n`;
   assert.match(rankSliceWriterProblems("tooling/gate/admit.ts", bus).join("\n"), /SetUnitProperties, the bus form of set-property/);
+  // The unit object's own setter, at the protected slice's path (`ba(sv)`, as the live user manager exposes it).
+  const unit = `userManager("busctl", ["call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1/unit/nts_2eslice", "org.freedesktop.systemd1.Unit", "SetProperties", "ba(sv)", "true", "1", "MemoryLow", "t", "16775118848"]);\n`;
+  assert.match(rankSliceWriterProblems("tooling/gate/admit.ts", unit).join("\n"), /a unit's SetProperties, the bus form of set-property/);
+  const gdbus = `run("gdbus", ["call", "--session", "--dest", "org.freedesktop.systemd1", "--object-path", path, "--method", "org.freedesktop.systemd1.Unit.SetProperties", "true", "[('MemoryLow', <uint64 16775118848>)]"]);\n`;
+  assert.match(rankSliceWriterProblems("tooling/gate/admit.ts", gdbus).join("\n"), /a unit's SetProperties/);
   const transient = `checked("busctl", ["call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", "1", "MemoryMax", "t", max]);\n`;
   assert.deepEqual(rankSliceWriterProblems("tooling/gate/scopes/bound-slice.ts", transient), []);
 });

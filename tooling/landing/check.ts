@@ -26,6 +26,7 @@ import { execFileSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gitArguments } from "../gate/git-arguments/main.ts";
+import { parseCheckArguments, proofMode } from "./check-arguments.ts";
 
 function proofRepository() {
   const git = (cwd: string, args: string[]) =>
@@ -38,7 +39,7 @@ function proofRepository() {
   return { root, common, main, worker };
 }
 
-async function workerProof(args: string[]): Promise<void> {
+async function workerProof(args: string[], mode: "--dry-run" | "--owed-tests"): Promise<void> {
   try {
     const repository = proofRepository();
     // The local module bootstraps the introducing change against a main that
@@ -48,16 +49,16 @@ async function workerProof(args: string[]): Promise<void> {
       : await import("./worker-proof.ts");
     await startWorkerProof(import.meta.url, args, repository);
   } catch (error) {
-    const label = args.includes("--owed-tests") ? "owed tooling tests" : "tree checks";
+    const label = mode === "--owed-tests" ? "owed tooling tests" : "tree checks";
     console.log(`landing: ${label} NOT RUN: could not load main's worker proof: ${(error as Error).message}`);
     process.exitCode = 3;
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const args = process.argv.slice(2);
-  if (args.includes("--dry-run") || args.includes("--owed-tests")) {
-    await workerProof(args);
+  const args = process.argv.slice(2), mode = proofMode(parseCheckArguments(args));
+  if (mode !== null) {
+    await workerProof(args, mode);
   } else {
     const { main } = await import("./check-command.ts");
     process.exitCode = await main(args);
