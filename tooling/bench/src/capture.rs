@@ -1,6 +1,6 @@
 //! The identities of the files actually checked, owned before the snapshot is dropped.
-use anyhow::{Context, Result};
-use camino::Utf8Path;
+use anyhow::{Context, Result, bail, ensure};
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use nts_semantic_schema::SemanticSnapshot;
 use serde::{Deserialize, Serialize};
 
@@ -58,6 +58,52 @@ impl Capture {
             drivers,
         })
     }
+
+    /// The repository files a comparator executes: every captured source but
+    /// the declarations, as a path below `root`. `project` is the directory of
+    /// the config the snapshot was captured from, which its workspace URIs are
+    /// relative to. A source outside `root` is not one the benchmark declares,
+    /// and refuses the row by name.
+    pub(super) fn executed_sources(
+        &self,
+        project: &Utf8Path,
+        root: &Utf8Path,
+    ) -> Result<Vec<Utf8PathBuf>> {
+        let project = project
+            .canonicalize_utf8()
+            .with_context(|| format!("resolving {project}"))?;
+        let root = root
+            .canonicalize_utf8()
+            .with_context(|| format!("resolving {root}"))?;
+        let mut sources = Vec::new();
+        for file in &self.workload {
+            if file.path.ends_with(".d.ts") {
+                continue;
+            }
+            let relative = file
+                .path
+                .strip_prefix("nts-workspace:///")
+                .with_context(|| format!("{} is not a workspace URI", file.path))?;
+            let mut path = project.clone();
+            for component in Utf8Path::new(relative).components() {
+                match component {
+                    Utf8Component::ParentDir => {
+                        ensure!(path.pop(), "{} leaves the filesystem root", file.path);
+                    }
+                    Utf8Component::Normal(part) => path.push(part),
+                    Utf8Component::CurDir => {}
+                    _ => bail!("{} is not a relative workspace URI", file.path),
+                }
+            }
+            let Ok(below) = path.strip_prefix(&root) else {
+                bail!("{path} is a source the comparators would run from outside {root}");
+            };
+            sources.push(below.to_owned());
+        }
+        sources.sort();
+        sources.dedup();
+        Ok(sources)
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -109,6 +155,43 @@ mod tests {
             "the one changed declaration must change the workload inventory"
         );
         std::fs::remove_dir_all(case)?;
+        Ok(())
+    }
+
+    #[test]
+    fn executed_sources_are_the_repository_files_below_root_and_refuse_any_outside() -> Result<()> {
+        let scratch = crate::scratch::ScratchDir::in_target("benchmark-executed-sources");
+        let root = scratch.join("repository");
+        let project = root.join("target/bench");
+        std::fs::create_dir_all(&project)?;
+        let file = |path: &str| File {
+            path: path.to_owned(),
+            digest: String::new(),
+            rewritten_by: None,
+        };
+        let capture = |workload: Vec<File>| Capture {
+            algorithm: String::new(),
+            workload,
+            declarations: Vec::new(),
+            drivers: Vec::new(),
+        };
+        let inside = capture(vec![
+            file("nts-workspace:///../../benchmarks/cases/a/case.ts"),
+            file("nts-workspace:///../../benchmarks/common/shared.ts"),
+            file("nts-workspace:///../../benchmarks/cases/a/case.ts"),
+            file("nts-workspace:///../../node_modules/@types/node/index.d.ts"),
+            file("nts-workspace:///lib.es5.d.ts"),
+        ]);
+        assert_eq!(
+            inside.executed_sources(&project, &root)?,
+            ["benchmarks/cases/a/case.ts", "benchmarks/common/shared.ts"]
+        );
+        let outside = capture(vec![file("nts-workspace:///../../../stray.ts")]);
+        let refused = outside
+            .executed_sources(&project, &root)
+            .err()
+            .context("a source outside the repository must refuse the row")?;
+        assert!(refused.to_string().contains("stray.ts"), "{refused}");
         Ok(())
     }
 }

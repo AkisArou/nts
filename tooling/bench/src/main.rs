@@ -1145,7 +1145,8 @@ fn run_workload_case(
         selection.as_ref(),
         builds,
     )?;
-    let hosts = measure_hosts(root, case, out, name, &workload, counting, builds)?;
+    let sources = comparator_sources(&emitted.source_capture, &tsconfig, root, out, name)?;
+    let hosts = measure_hosts(root, case, out, name, &workload, &sources, counting, builds)?;
     let node = results::host_measured(&hosts, "node")?;
     let bun = results::host_measured(&hosts, "Bun JIT")?;
     Ok(Measurements {
@@ -1377,6 +1378,7 @@ fn run_launch_case(
         let snapshot = capture_snapshot(&tsconfig)?;
         capture::Capture::of(&snapshot, root, case)
     })?;
+    let sources = comparator_sources(&source_capture, &tsconfig, root, out, name)?;
     let nts = std::env::current_exe()
         .context("benchmark executable path")?
         .with_file_name("nts");
@@ -1389,6 +1391,7 @@ fn run_launch_case(
             session_commit
                 .context("a launch row is measured in a session, which names its commit")?,
         )
+        .arg(&sources)
         .current_dir(root)
         .output()
         .context("running the launch row")?;
@@ -2012,21 +2015,45 @@ fn render(root: &Utf8Path, path: &Utf8Path) -> Result<()> {
 }
 
 /// The host columns, timed for a counted row's phase record.
+#[allow(clippy::too_many_arguments)]
 fn measure_hosts(
     root: &Utf8Path,
     case: &Utf8Path,
     out: &Utf8Path,
     name: &str,
     workload: &workload::Workload,
+    sources: &Utf8Path,
     counting: Option<&Counting>,
     builds: &mut build::Recorder<'_>,
 ) -> Result<serde_json::Value> {
     match counting {
         Some(_) => builds.observe("hosts", "count", || {
-            host_columns(root, case, out, name, workload, counting)
+            host_columns(root, case, out, name, workload, sources, counting)
         }),
-        None => host_columns(root, case, out, name, workload, counting),
+        None => host_columns(root, case, out, name, workload, sources, counting),
     }
+}
+
+/// The row's comparator sources, for `host-columns.ts` to stage: the captured
+/// program's executed files as paths below `root`, written beside the row's
+/// other build files. The comparators run copies of exactly these, in a
+/// directory of their own outside the repository, so nothing else in the
+/// checkout (a stray `.env`, `bunfig.toml` or `package.json`) can reach them.
+fn comparator_sources(
+    capture: &capture::Capture,
+    tsconfig: &Utf8Path,
+    root: &Utf8Path,
+    out: &Utf8Path,
+    name: &str,
+) -> Result<Utf8PathBuf> {
+    let project = tsconfig
+        .parent()
+        .context("a row's config sits in a directory")?;
+    let sources = capture.executed_sources(project, root)?;
+    let path = out.join(format!("{name}.sources.json"));
+    std::fs::write(&path, serde_json::to_string(&sources)?)
+        .with_context(|| format!("writing {path}"))?;
+    Ok(path)
 }
 
 /// The standing engines use one typed loop, verified pins and one input protocol.
@@ -2036,6 +2063,7 @@ fn host_columns(
     out: &Utf8Path,
     name: &str,
     workload: &workload::Workload,
+    sources: &Utf8Path,
     counting: Option<&Counting>,
 ) -> Result<serde_json::Value> {
     let harness = node_harness(case, out, name, workload)?;
@@ -2048,7 +2076,13 @@ fn host_columns(
     let mut command = std::process::Command::new("node");
     command
         .arg(root.join("tooling/bench/host-columns.ts"))
-        .args([root.as_str(), name, harness.as_str(), out.as_str()])
+        .args([
+            root.as_str(),
+            name,
+            harness.as_str(),
+            out.as_str(),
+            sources.as_str(),
+        ])
         .args(input)
         .current_dir(root);
     if let Some(counting) = counting {

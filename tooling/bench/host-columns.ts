@@ -6,7 +6,6 @@ import {activeCommand, COMPILE_CPU_BOUND_SECONDS} from "../gate/active-command.t
 import {ToolingInstrumentError, publishToolingFailure} from "../gate/step-result.ts";
 import { readFileSync, readdirSync, writeFileSync, mkdirSync, existsSync, rmSync } from "node:fs";
 import { join, dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 
 import { pinnedComparators, sha256, type Pins } from "./comparator-pins.ts";
 import { typedTimer } from "./typed-timer.ts";
@@ -21,9 +20,7 @@ import { EXECUTABLE_SIZE_KIND } from "./executable-size-cell.ts";
 import { readLaunchMarker } from "./launch-marker.ts";
 import { PEAK_RSS_KIND, peakRssCell, type Sized } from "./peak-rss-cell.ts";
 import { admitJob } from "../gate/job-admission.ts";
-import { optionalFile } from "../gate/reader-inputs/main.ts";
-// Bun consults this configuration in the repository cwd used below.
-export const BUN_CONFIGURATION = optionalFile(new URL("../../bunfig.toml", import.meta.url));
+import { comparatorWorkspace, readComparatorSources, type ComparatorWorkspace } from "./comparator-workspace.ts";
 type Receipt = {
   command: string[];
   cwd: string;
@@ -362,24 +359,19 @@ export function buildFailure(receipt: Receipt): Cell {
     receipt,
   );
 }
-/** Bun runs from the directory that owns its declared configuration, which is the repository. */
-function bunCwd(root: string): string {
-  const bunRoot = dirname(fileURLToPath(BUN_CONFIGURATION));
-  assert.equal(resolve(root), bunRoot, "Bun's launch cwd must own its declared configuration");
-  return bunRoot;
-}
-/** `bun build --compile --aot` of one entry: the executable, or the cell its failure is. */
-async function buildBunAot(root: string, bun: string, entry: string, directory: string): Promise<{ binary: string; build: Receipt } | Cell> {
+/** `bun build --compile --aot` of one staged entry, from its workspace: the executable, or the cell its failure is. */
+async function buildBunAot(workspace: ComparatorWorkspace, bun: string, entry: string, directory: string): Promise<{ binary: string; build: Receipt } | Cell> {
   const binary = join(directory, "bun-aot"),
-    build = await execute(bun, ["build", "--compile", "--aot", entry, "--outfile", binary], bunCwd(root), false);
+    build = await execute(bun, ["build", ...workspace.bunBuild, "--compile", "--aot", entry, "--outfile", binary], workspace.directory, false);
   return build.status === 0 && !build.timeout ? { binary, build } : buildFailure(build);
 }
-/** ScriptC's native build of one entry, Node islands off: the executable, or its refusal or failure. */
-async function buildScriptC(root: string, scriptc: NonNullable<Pins["scriptc"]>, entry: string, directory: string): Promise<{ binary: string; build: Receipt } | Cell> {
-  const wrapper = join(directory, "scriptc-entry.mjs");
-  writeFileSync(wrapper, "import " + JSON.stringify(entry) + ";\n");
-  writeFileSync(
-    join(directory, "tsconfig.json"),
+/** ScriptC's native build of one staged entry, Node islands off: the executable, or its refusal or failure. */
+async function buildScriptC(root: string, scriptc: NonNullable<Pins["scriptc"]>, entry: string, workspace: ComparatorWorkspace, directory: string): Promise<{ binary: string; build: Receipt } | Cell> {
+  // The wrapper and the one project config ScriptC reads beside it, in a
+  // directory of their own so Bun's workspace config stays apart.
+  const wrapper = workspace.write("scriptc/entry.mjs", "import " + JSON.stringify(entry) + ";\n");
+  workspace.write(
+    "scriptc/tsconfig.json",
     JSON.stringify({
       compilerOptions: {
         strict: true,
@@ -395,7 +387,7 @@ async function buildScriptC(root: string, scriptc: NonNullable<Pins["scriptc"]>,
         allowImportingTsExtensions: true,
         noEmit: true,
       },
-      files: ["scriptc-entry.mjs"],
+      files: ["entry.mjs"],
     }),
   );
   const binary = join(directory, "scriptc-native"),
@@ -421,6 +413,7 @@ export async function hostColumns(
   sourceHarness: string,
   input: string[],
   out: string,
+  sources: readonly string[],
 ): Promise<Hosts> {
   // Building and running a case's host columns: inside a reservation (a
   // benchmark session's), that one; alone, what this job held before.
@@ -428,17 +421,24 @@ export async function hostColumns(
   const pins = pinnedComparators(root),
     directory = join(out, name + ".hosts");
   mkdirSync(directory, { recursive: true });
-  const canonical = join(root, "benchmarks/common/bench.mjs"),
-    timer = join(directory, "timer.ts");
-  const projected = projectedTimer(readFileSync(canonical, "utf8"));
-  writeFileSync(timer, projected);
+  const workspace = comparatorWorkspace(root, sources, name);
+  try {
+    return await workspaceColumns(root, name, sourceHarness, input, pins, directory, workspace);
+  } finally {
+    workspace.remove();
+  }
+}
+async function workspaceColumns(root: string, name: string, sourceHarness: string, input: string[], pins: Pins,
+  directory: string, workspace: ComparatorWorkspace): Promise<Hosts> {
+  const canonical = join(root, "benchmarks/common/bench.mjs");
+  const timer = workspace.write("timer.ts", projectedTimer(readFileSync(canonical, "utf8")));
   let source = readFileSync(sourceHarness, "utf8");
   const imports = [...source.matchAll(/from\s+["']([^"']+)["']/g)];
   for (const match of imports) {
     const target = resolve(dirname(sourceHarness), match[1]);
     source = source.replace(
       match[0],
-      "from " + JSON.stringify(target === canonical ? timer : target),
+      "from " + JSON.stringify(target === canonical ? timer : workspace.staged(target)),
     );
   }
   if (name === "elementwise")
@@ -448,8 +448,7 @@ export async function hostColumns(
     );
   assert.ok(source.includes(timer), "host driver does not use the shared timer");
   assert.ok(!source.includes("@scriptc/node"), "explicit ScriptC Node bridges are forbidden");
-  const entry = join(directory, "entry.ts");
-  writeFileSync(entry, source);
+  const entry = workspace.write("entry.ts", source), cwd = workspace.directory;
   const cells = Object.fromEntries(
     COMPARATORS.map((c) => [
       c,
@@ -459,29 +458,29 @@ export async function hostColumns(
   if (process.env.NTS_BENCH_LANES)
     for (const column of ["Bun JIT", "Bun AOT", "ScriptC"] as const)
       cells[column] = absent("NOT_RUN", "Filtered native run requests the node oracle only");
-  const cold: Cold = { launcher: buildLauncher(join(directory, "launcher"), affinity(false)), directory: join(directory, "cold"), cwd: root };
+  const cold: Cold = { launcher: buildLauncher(join(directory, "launcher"), affinity(false)), directory: join(directory, "cold"), cwd };
   // Count mode: the oracle first, uncounted, so no count decides the answer.
-  const oracle = COUNTING ? await oracleRun(process.execPath, [entry, ...input], root) : undefined;
+  const oracle = COUNTING ? await oracleRun(process.execPath, [entry, ...input], cwd) : undefined;
   if (oracle && oracle.status !== "OK") {
     for (const column of COMPARATORS)
       cells[column] = absent("NOT_RUN", "No node oracle: " + (oracle.reason ?? oracle.status));
   } else {
     cells.node = oracle && process.env.NTS_BENCH_LANES
       ? absent("NOT_RUN", "Filtered count: node ran only as the uncounted checksum oracle")
-      : await measure(process.execPath, [entry, ...input], root, oracle?.checksum ?? null, null, `${name}-node`, cold);
+      : await measure(process.execPath, [entry, ...input], cwd, oracle?.checksum ?? null, null, `${name}-node`, cold);
     const expected = oracle ? oracle.checksum : cells.node.status === "OK" ? cells.node.checksum : null;
     if (pins.bun && !process.env.NTS_BENCH_LANES) {
-      cells["Bun JIT"] = await measure(pins.bun, [entry, ...input], root, expected, null, `${name}-bun-jit`, cold);
-      const aot = await buildBunAot(root, pins.bun, entry, directory);
-      cells["Bun AOT"] = "status" in aot ? aot : await measure(aot.binary, input, root, expected, aot.build, `${name}-bun-aot`, cold);
+      cells["Bun JIT"] = await measure(pins.bun, [...workspace.bunRun, entry, ...input], cwd, expected, null, `${name}-bun-jit`, cold);
+      const aot = await buildBunAot(workspace, pins.bun, entry, directory);
+      cells["Bun AOT"] = "status" in aot ? aot : await measure(aot.binary, input, cwd, expected, aot.build, `${name}-bun-aot`, cold);
     }
     if (pins.scriptc && !process.env.NTS_BENCH_LANES) {
-      const scriptc = await buildScriptC(root, pins.scriptc, entry, directory);
+      const scriptc = await buildScriptC(root, pins.scriptc, entry, workspace, directory);
       cells.ScriptC = "status" in scriptc ? scriptc
-        : await measure(scriptc.binary, pins.scriptc.argvPrefix ? [entry, ...input] : input, root, expected, scriptc.build, `${name}-scriptc`, cold);
+        : await measure(scriptc.binary, pins.scriptc.argvPrefix ? [entry, ...input] : input, cwd, expected, scriptc.build, `${name}-scriptc`, cold);
     }
   }
-  const artifacts = [timer, entry, join(directory, "bun-aot"), join(directory, "scriptc-native")]
+  const artifacts = [join(directory, "bun-aot"), join(directory, "scriptc-native")]
     .filter(existsSync)
     .map((path) => ({ path, sha256: sha256(path) }));
   return {
@@ -490,6 +489,7 @@ export async function hostColumns(
     provenance: {
       pins: pins.declaration,
       artifacts,
+      workspace: { directory: cwd, files: workspace.manifest() },
       builds: pins.builds as unknown as Json,
       input,
       sourceHarness,
@@ -558,18 +558,31 @@ export function ntsIdentity(binary: string, root: string, commit: string): { bin
  * Columns that cannot run keep their reason; nothing here is a verdict
  * (run-producers.ts and run-record.ts decide those).
  */
-export async function launchColumns(root: string, name: string, out: string, ntsBinary: string, commit: string): Promise<LaunchRow> {
+export async function launchColumns(root: string, name: string, out: string, ntsBinary: string, commit: string, sources: readonly string[]): Promise<LaunchRow> {
   // The session's commit, as begin recorded it; the checkout must still be it, clean.
   const head = spawnSync("git", gitArguments(["rev-parse", "HEAD"]), { cwd: root, encoding: "utf8" }).stdout.trim();
   if (head !== commit) throw new ToolingInstrumentError("tooling-setup", `the checkout moved to ${head.slice(0, 12)} during a session measuring ${commit.slice(0, 12)}`);
-  const marker = readLaunchMarker(root, name), peak = marker.metric === "peak-rss", size = marker.metric === "executable-size";
+  const marker = readLaunchMarker(root, name), size = marker.metric === "executable-size";
   const tools = size ? sizeToolchain() : undefined;
   await admitJob({ key: "bench-host-columns", what: `benchmark launch row for ${name}` });
   const pins = pinnedComparators(root), directory = join(out, name + ".launch");
   rmSync(directory, { recursive: true, force: true });
   mkdirSync(directory, { recursive: true });
-  const entry = join(root, "benchmarks/cases", name, "case.ts");
   const nts = ntsIdentity(ntsBinary, root, commit);
+  const workspace = comparatorWorkspace(root, sources, name);
+  try {
+    return await launchWorkspace(root, name, commit, marker, tools, pins, nts, directory, workspace);
+  } finally {
+    workspace.remove();
+  }
+}
+async function launchWorkspace(root: string, name: string, commit: string, marker: ReturnType<typeof readLaunchMarker>,
+  tools: ReturnType<typeof sizeToolchain> | undefined, pins: Pins, nts: ReturnType<typeof ntsIdentity>, directory: string,
+  workspace: ComparatorWorkspace): Promise<LaunchRow> {
+  const peak = marker.metric === "peak-rss", size = marker.metric === "executable-size";
+  // nts builds the case where it sits, as a user would; the comparators run
+  // its staged copy, from the workspace, as every column's cwd.
+  const entry = join(root, "benchmarks/cases", name, "case.ts"), staged = workspace.staged(entry), cwd = workspace.directory;
   const cells: Record<string, Cell> = Object.fromEntries(SESSION_COLUMNS.map((column) => [column,
     column === "nts JVM" ? absent("NOT_RUN", peak ? "Peak-RSS rows measure native executables and the engines; the JVM's footprint is not in this group"
       : "Startup rows measure native executables and the engines; the JVM's launch is not in this group")
@@ -583,18 +596,17 @@ export async function launchColumns(root: string, name: string, out: string, nts
     if ("status" in built) cells[column] = built;
     else columns.push({ column, argv: [built.binary], extra: { recipe: built.recipe } });
   }
-  columns.push({ column: "node", argv: [process.execPath, entry], extra: { flags: [] } });
+  columns.push({ column: "node", argv: [process.execPath, staged], extra: { flags: [] } });
   if (pins.bun) {
-    bunCwd(root);
-    columns.push({ column: "Bun JIT", argv: [pins.bun, entry], extra: { flags: [] } });
-    const aot = await buildBunAot(root, pins.bun, entry, directory);
+    columns.push({ column: "Bun JIT", argv: [pins.bun, ...workspace.bunRun, staged], extra: { flags: [...workspace.bunRun] } });
+    const aot = await buildBunAot(workspace, pins.bun, staged, directory);
     if ("status" in aot) cells["Bun AOT"] = aot;
     else columns.push({ column: "Bun AOT", argv: [aot.binary], extra: { build: aot.build as unknown as Json, artifactSha256: sha256(aot.binary) } });
   }
   if (pins.scriptc) {
-    const scriptc = await buildScriptC(root, pins.scriptc, entry, directory);
+    const scriptc = await buildScriptC(root, pins.scriptc, staged, workspace, directory);
     if ("status" in scriptc) cells.ScriptC = scriptc;
-    else columns.push({ column: "ScriptC", argv: pins.scriptc.argvPrefix ? [scriptc.binary, entry] : [scriptc.binary],
+    else columns.push({ column: "ScriptC", argv: pins.scriptc.argvPrefix ? [scriptc.binary, staged] : [scriptc.binary],
       extra: { build: scriptc.build as unknown as Json, artifactSha256: sha256(scriptc.binary) } });
   }
   const sizes = new Map<string, SizeObservation>();
@@ -610,18 +622,18 @@ export async function launchColumns(root: string, name: string, out: string, nts
   const floor = { column: "floor", argv: ["/bin/true"], extra: {} };
   const launcher = buildLauncher(join(directory, "launcher"), affinity(false));
   const environment = launchEnvironment(join(directory, "environment"));
-  const sitting = await launchSitting({ launcher, ...launchCpu(), cwd: root, environment, warmups: LAUNCH_WARMUPS, launches: LAUNCH_COUNT,
+  const sitting = await launchSitting({ launcher, ...launchCpu(), cwd, environment, warmups: LAUNCH_WARMUPS, launches: LAUNCH_COUNT,
     columns: [...columns, floor].map(({ column, argv }) => ({ label: column, argv })), out: join(directory, "sitting") });
   for (const [index, { column, argv, extra }] of columns.entries()) {
     const observed = sitting.columns[index]!;
-    cells[column] = launchCell(observed.details, { ...extra, argv, cwd: root, stdout: observed.stdout }, observed.stderr);
+    cells[column] = launchCell(observed.details, { ...extra, argv, cwd, stdout: observed.stdout }, observed.stderr);
   }
   const oracle = size ? cells.node! : undefined;
   if (size) {
     // Output verification still uses node. It is an oracle, not a standalone
     // executable-size comparator: the engines ship no product for this source.
     const checksum = oracle?.status === "OK" ? oracle.checksum : null;
-    const stripped = sizes.size ? await launchSitting({ launcher, ...launchCpu(), cwd: root, environment, warmups: 0, launches: 1,
+    const stripped = sizes.size ? await launchSitting({ launcher, ...launchCpu(), cwd, environment, warmups: 0, launches: 1,
       columns: [...sizes].map(([label, observation]) => ({ label, argv: [observation.stripped.path, ...columns.find(column => column.column === label)!.argv.slice(1)] })), out: join(directory, "stripped-sitting") }) : null;
     for (const [index, [column, observation]] of [...sizes].entries()) {
       verifySizeArtifacts(observation);
@@ -646,27 +658,27 @@ export async function launchColumns(root: string, name: string, out: string, nts
     cells,
     floor: { argv: floor.argv, ...launchSummary(measuredFloor.details.launches.map((launch) => launch.wallNanoseconds)),
       launch: measuredFloor.details as unknown as Json },
-    provenance: { protocol: sitting.protocol, cwd: root, environment: sitting.environment, environmentSha256: sitting.environmentSha256,
+    provenance: { protocol: sitting.protocol, cwd, workspace: workspace.manifest(), environment: sitting.environment, environmentSha256: sitting.environmentSha256,
       launcherSha256: sitting.launcherSha256, cpu: sitting.cpu, sibling: sitting.sibling, pins: pins.declaration, builds: pins.builds as unknown as Json, nts: { sha256: nts.sha256, version: nts.version, sourceDigest: nts.sourceDigest }, commit },
   };
 }
 runAsCommand(import.meta.url,async()=>{
   if (process.argv[2] === "--launch") {
-    const [root, name, out, nts, commit] = process.argv.slice(3);
-    assert.ok(root && name && out && nts && commit, "host-columns.ts --launch <root> <case> <output> <nts> <session commit>");
-    try { console.log(JSON.stringify(await launchColumns(root, name, out, nts, commit))); }
+    const [root, name, out, nts, commit, sources] = process.argv.slice(3);
+    assert.ok(root && name && out && nts && commit && sources, "host-columns.ts --launch <root> <case> <output> <nts> <session commit> <sources>");
+    try { console.log(JSON.stringify(await launchColumns(root, name, out, nts, commit, readComparatorSources(sources)))); }
     catch(error) {
       if(!(error instanceof ToolingInstrumentError))throw error;
       console.error(error.message);process.exitCode=2;
     }
     return;
   }
-  const [root, name, harness, out, ...input] = process.argv.slice(2);
+  const [root, name, harness, out, sources, ...input] = process.argv.slice(2);
   assert.ok(
-    root && name && harness && out,
-    "host-columns.ts <root> <case> <harness> <output> [input]",
+    root && name && harness && out && sources,
+    "host-columns.ts <root> <case> <harness> <output> <sources> [input]",
   );
-  try { console.log(JSON.stringify(await hostColumns(root, name, harness, input, out))); }
+  try { console.log(JSON.stringify(await hostColumns(root, name, harness, input, out, readComparatorSources(sources)))); }
   catch(error) {
     if(!(error instanceof ToolingInstrumentError))throw error;
     console.error(error.message);process.exitCode=2;
