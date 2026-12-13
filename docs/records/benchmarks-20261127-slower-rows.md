@@ -31,6 +31,36 @@ The joined raw times, comparator identities and ratios for both sittings
 are in `~/.cache/nts-scratch/1105/cell-history.json` (SHA-256
 `d87b725feae880a345c3b297804d3401e812cbf311f065bfe6dc1d83f7502349`).
 
+## Historical artifact and machine observations
+
+The 11-27 compiler is `0cd07c4baf18`. Its nightly ran on CPU 4 with
+CPU 5 as the reserved sibling and started at a load of 21.45. CPU 5's
+user counter rose from 5,753 to 5,888 ticks over the whole run. The row
+and trial observations establish the conditions of each comparison. For
+example, `json-quote` began at 5.17 on 11-27 and 43.55 in its own-best
+run. Its five 11-27 Bun JIT trials had zero sibling user ticks. One of the
+five best-run Bun JIT trials had one sibling user tick.
+
+The comparator tool pin identifies the engine or compiler. The timer and
+entry SHA-256s identify the inputs to each timed comparator, and the Bun AOT
+and ScriptC executable SHA-256s also identify the generated products.
+Fifty-seven 11-27 pairs used different comparator artifacts and 28 of those
+also changed the tool pin. A changed artifact establishes different bytes.
+The time factors show how much of the ratio moved with the comparator.
+
+For `record-word-counts` on JVM against Bun AOT, the historical Bun pin
+moved from `3a9ea0043` to `89452d2ac`, and the AOT executable moved
+from `077c5f61f0bd` to `f6d2c9f5127f`. The 12-10 comparison has a
+matching Bun pin. Its best and current AOT executables are
+`5b0f87d61d8e` and `f6d2c9f5127f`, and the timer hashes start with
+`250e5c0b2d18` and `db75523d88d6`. The comparator clock in each
+comparison therefore includes a change in measured bytes.
+
+The complete tool and artifact identities, row and trial machine
+observations and individual times for each pair are in
+`~/.cache/nts-scratch/1105/cell-artifacts.json` (SHA-256
+`b6aa304cbde9e9abbb1f99f565c38c04ce7ad960f6e38191be8e384229a69a28`).
+
 ## Timing evidence
 
 In the 13 ratio-loss cells, 12-10 backend times range from 0.816× to 1.040×
@@ -55,14 +85,13 @@ medians.
 
 All three changes fall within the 5% backend allowance. The historical
 6.133 µs control did not reproduce. With the original Clang, the count
-also fell from 140,211.36 to 133,810.01 instructions per operation. The
-matched measurements support a conditions verdict. The source of the
-historical absolute timing difference remains unresolved.
+also fell from 140,211.36 to 133,810.01 instructions per operation in
+this December comparison. The wall-time attribution is unresolved.
+Resolving it requires a reproduced best-arm control and a seeded code
+and heap layout interval for this row. [#1556](https://github.com/AkisArou/nts/issues/1556)
 
-The counts and the timing controls confirmed zero compiler regressions
-among the 14 cells that still crossed their ratio allowance. The raw
-counts, oracle receipts, timing samples and admission checks are indexed
-by `~/.cache/nts-scratch/1105/evidence.sha256` (SHA-256
+The 12-10 counts, oracle receipts, timing samples and admission checks are
+indexed by `~/.cache/nts-scratch/1105/evidence.sha256` (SHA-256
 `e0f22f22ba489ea4a4b3c1cb3c5a0eda9c4fc2c59d38f3d5674ba03f6b378bcd`).
 
 ## Instruction counts
@@ -167,7 +196,7 @@ times. Recovered means the 12-10 comparison falls within its ratio allowance.
 | `json-quote` | LLVM / Bun JIT | 0.331136 / 0.288003 | 1.14976 / 1.14167 | 0.291191 / 0.273011 | 1.06659 / 1.20843 | recovered |
 | `json-serialize` | C / Bun JIT | 1.06245 / 0.707235 | 1.50226 / 1.34567 | 0.913799 / 0.690500 | 1.32339 / 1.29805 | Comparator timing |
 | `json-serialize` | C / Bun AOT | 0.563895 / 0.400717 | 1.40721 / 1.36932 | 0.466189 / 0.400717 | 1.16339 / 1.18720 | recovered |
-| `json-serialize` | C / ScriptC | 0.294605 / 0.247178 | 1.19187 / 1.11836 | 0.277953 / 0.247178 | 1.12450 / 1.05641 | Conditions |
+| `json-serialize` | C / ScriptC | 0.294605 / 0.247178 | 1.19187 / 1.11836 | 0.277953 / 0.247178 | 1.12450 / 1.05641 | Unresolved wall time (#1556) |
 | `json-serialize` | LLVM / Bun JIT | 1.00294 / 0.720730 | 1.39156 / 1.33917 | 0.902065 / 0.694583 | 1.29871 / 1.26707 | Comparator timing |
 | `json-stringify-builtin` | C / Bun JIT | 1.39175 / 1.19467 | 1.16497 / 1.15647 | 1.20000 / 1.19467 | 1.00446 / 1.05000 | recovered |
 | `json-stringify-builtin` | C / Bun AOT | 2.13675 / 1.80357 | 1.18474 / 1.16578 | 1.82465 / 1.80357 | 1.01169 / 1.05000 | recovered |
