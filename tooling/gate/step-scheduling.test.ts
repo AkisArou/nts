@@ -852,6 +852,45 @@ test("a reader that sees a tree's history directory gone keeps the entry the tre
   assert.deepEqual(sharedHistories(line).map(row => row.file), [file], "and the next reader borrows from it");
 });
 
+test("naming and removal recheck the entry under the lock: a later version's entry is neither rewritten nor removed", async t => {
+  const root = testScratch(t, "shared-histories-versions");
+  const line = join(root, "line");
+  const file = treeHistory(root, "pool-5", { jobs: [{ key: "census", peak: GiB }] }, line);
+  const [name] = readdirSync(join(line, HISTORIES_DIR));
+  const entry = join(line, HISTORIES_DIR, name!), later = JSON.stringify({ version: 2, path: file }) + "\n";
+  // Naming: a later revision has named this history at its own version.
+  writeFileSync(entry, later);
+  assert.equal(shareHistory(line, file), undefined);
+  assert.equal(readFileSync(entry, "utf8"), later, "naming keeps a later version's entry");
+  assert.deepEqual(sharedHistories(line), [], "this revision cannot read it");
+  assert.equal(readFileSync(entry, "utf8"), later, "and its reader keeps it");
+  // Control: a malformed entry is named again by its history's writer.
+  writeFileSync(entry, "{");
+  assert.equal(shareHistory(line, file), undefined);
+  assert.deepEqual(sharedHistories(line).map(row => row.file), [file], "a malformed entry is replaced");
+  // Removal: the reader reads this version's entry and sees the directory gone.
+  // Before it takes the lock, a later revision's tree comes back at the path,
+  // names its history at version 2, and goes again.
+  rmSync(join(root, "pool-5"), { recursive: true });
+  let raced = false;
+  await withFs("existsSync", original => (path: fs.PathLike) => {
+    const seen = original(path);
+    if (!raced && path === dirname(file)) {
+      raced = true;
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(entry, later);
+      rmSync(join(root, "pool-5"), { recursive: true });
+    }
+    return seen;
+  }, () => { assert.deepEqual(sharedHistories(line), []); });
+  assert.ok(raced, "the later revision named the history between the reader's read and its removal");
+  assert.equal(existsSync(entry) && readFileSync(entry, "utf8"), later, "removal keeps the entry a later version wrote since the read");
+  // Control: this version's entry, its directory still gone, is removed.
+  writeFileSync(entry, JSON.stringify({ version: 1, path: file }) + "\n");
+  assert.deepEqual(sharedHistories(line), []);
+  assert.ok(!existsSync(entry), "this version's entry for a gone directory is removed");
+});
+
 test("a history is named while its directory exists, and removal tries its own line's lock once", async t => {
   const root = testScratch(t, "shared-histories-lock");
   const memory = ownMemory(join(root, "memory")), line = lineDir(memory);

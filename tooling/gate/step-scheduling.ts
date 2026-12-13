@@ -47,8 +47,11 @@ import {hasLegacyAggregate,RUST_TEST_COMMON,RUST_TEST_NATIVE} from './narrowed-s
 // Naming and removal are ordered by the register's lock
 // (`<line>/histories-v2.lock`): an entry is written only while its history's
 // directory exists; a reader removes it only while that directory is still
-// gone, both under the lock. A tree that writes its history again at a path a
-// reader saw missing keeps its entry. Revisions before this protocol name and
+// gone, both under the lock. Under the lock each first reads the entry as it
+// stands: naming never rewrites a newer version's entry, and removal takes only
+// this version's entry for the path it read, so an entry named again or by a
+// later revision since the reader read it stays. A tree that writes its history
+// again at a path a reader saw missing keeps its entry. Revisions before this protocol name and
 // remove entries in `<line>/histories/` without a lock, and never touch
 // `histories-v2/`, so no entry here races an older revision. Until no such
 // revision runs, a reader also borrows from that legacy register, strictly
@@ -445,8 +448,9 @@ export function shareHistory(line: string, file: string): string | undefined {
     try {
       // An entry is written only while its directory exists: a reader removes it only while that directory is gone.
       if (!existsSync(dirname(path))) return undefined;
-      try { if (readFileSync(entry, "utf8") === text) return undefined; }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      const present = entryOnDisk(entry);
+      // Equal: named already. Newer: a later revision's entry, which this one never rewrites.
+      if (present?.text === text || (present?.version ?? 0) > HISTORY_ENTRY_VERSION) return undefined;
       const pending = `${entry}.${process.pid}.${randomUUID()}.tmp`;
       try { writeFileSync(pending, text, { flag: "wx" }); renameSync(pending, entry); }
       finally { rmSync(pending, { force: true }); }
@@ -456,16 +460,37 @@ export function shareHistory(line: string, file: string): string | undefined {
 }
 
 /**
- * Removes `entry`, which names `path`, when its history's directory is still
- * gone under the register's lock. The lock is tried once, never waited for:
- * held, or not to be had, the entry is kept for a later reader.
+ * Entry file `entry` as it stands now: its text, and its version and path
+ * when it parses as an entry of some version; undefined when there is none.
+ * Read under the register's lock, it is what naming and removal may change.
+ */
+function entryOnDisk(entry: string): { text: string; version?: number; path?: unknown } | undefined {
+  let text: string;
+  try { text = readFileSync(entry, "utf8"); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+  try {
+    const value: unknown = JSON.parse(text);
+    if (record(value) && typeof value.version === "number") return { text, version: value.version, path: value.path };
+  } catch { /* malformed: its history's writer replaces it */ }
+  return { text };
+}
+
+/**
+ * Removes `entry`, which named `path`, when under the register's lock it
+ * still is this version's entry naming `path` and that history's directory is
+ * still gone. Another version's entry, or one named again since the reader
+ * read it, is kept. The lock is tried once, never waited for: held, or not to
+ * be had, the entry is kept for a later reader.
  */
 function dropRemoved(line: string, entry: string, path: string): void {
   let lock: { release(): void } | null;
   try { lock = lockFileSync(registerLock(line), registerLock(line), fileLockDeadline(), false); }
   catch { return; }
   if (!lock) return;
-  try { if (!existsSync(dirname(path))) rmSync(entry, { force: true }); }
+  try {
+    const present = entryOnDisk(entry);
+    if (present?.version === HISTORY_ENTRY_VERSION && present.path === path && !existsSync(dirname(path))) rmSync(entry, { force: true });
+  }
   catch { /* kept: a later reader tries again */ }
   finally { lock.release(); }
 }

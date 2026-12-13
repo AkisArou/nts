@@ -2830,7 +2830,9 @@ the tooling strict checker owns the source's type checking.
     and a key no history on the machine has measured counts a quarter of what
     it holds. Every written history, and each full-check run's history, is
     named in the line's `histories-v2/` register (`shareHistory`, `admissionPeaks`),
-    where naming and removal take the register's lock (`histories-v2.lock`).
+    where naming and removal take the register's lock (`histories-v2.lock`)
+    and recheck the entry's version under it, so neither rewrites nor removes
+    another version's entry.
     Until no revision before that lock runs, admission also reads the legacy
     `histories/` register, which those revisions write and clean; it never
     writes or removes anything there.
