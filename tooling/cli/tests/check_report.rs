@@ -134,7 +134,6 @@ struct ObservedNode {
 
 impl ObservedNode {
     fn new(dir: &std::path::Path) -> Self {
-        use std::os::unix::fs::PermissionsExt;
         let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .map(|dir| dir.join("node"))
             .find(|node| node.is_file())
@@ -143,7 +142,7 @@ impl ObservedNode {
         std::fs::create_dir_all(&bin).unwrap();
         let log = dir.join("node-calls.log");
         let shim = bin.join("node");
-        std::fs::write(
+        crate::scratch::write_executable(
             &shim,
             format!(
                 "#!/bin/sh\necho invoked >> '{}'\nexec '{}' \"$@\"\n",
@@ -152,7 +151,6 @@ impl ObservedNode {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
         Self { bin, log }
     }
 
