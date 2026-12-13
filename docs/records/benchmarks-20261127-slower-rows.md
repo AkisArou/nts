@@ -1,13 +1,13 @@
 # Map and JSON benchmark comparisons from 2026-11-27
 
-[#1105](https://github.com/AkisArou/nts/issues/1105) follows 58 benchmark
-cells in 16 cases. The original population is
+Issue #1105 follows 58 benchmark cells in 16 cases. The original population is
 `~/.cache/nts-scratch/coordinator/nightly-20261127/slower.tsv` (SHA-256
 `ede9b78ecee45ac6a7d0dd5e2dc45e481ad56b5181204770086763fced5d65c9`).
-The table at `90f0e2f624` identifies the best run for each cell in the
-[2026-11-27 run](../../results/benchmarks/runs/2026-11-27-0cd07c4baf18-fd2c4e9c08e84cdb8985aee8fc3a0141.json).
-The current standing comes from the table at `f8cbf2f39f64`, rendered from
-the [2026-12-10 run](../../results/benchmarks/runs/2026-12-10-797b0cffee08-84d2a960ce6846898217490d56e4dfe3.json).
+The table at `90f0e2f624` identifies the best run for each 11-27 cell.
+The current standing comes from the table at `f8cbf2f39f64`.
+[#1105](https://github.com/AkisArou/nts/issues/1105),
+[2026-11-27 run](../../results/benchmarks/runs/2026-11-27-0cd07c4baf18-fd2c4e9c08e84cdb8985aee8fc3a0141.json),
+[2026-12-10 run](../../results/benchmarks/runs/2026-12-10-797b0cffee08-84d2a960ce6846898217490d56e4dfe3.json)
 
 The current report puts 44 cells inside their ratio allowance. Thirteen
 show a ratio loss with backend time inside its allowance. One, `json-serialize`
@@ -30,3 +30,87 @@ in common with this list. [#805](https://github.com/AkisArou/nts/issues/805),
 The joined raw times, comparator identities and ratios for both sittings
 are in `~/.cache/nts-scratch/1105/cell-history.json` (SHA-256
 `d87b725feae880a345c3b297804d3401e812cbf311f065bfe6dc1d83f7502349`).
+
+## Timing evidence
+
+In the 13 ratio-loss cells, 12-10 backend times range from 0.816× to 1.040×
+their best-run times, all within their backend allowances. Comparator times
+range from 0.548× to 0.858×. All 13 comparator version, digest and commit
+checks match. The quotient of the two timing factors accounts for each ratio
+loss.
+
+On C against ScriptC, `json-serialize` took 6.767 µs on 12-10, above the
+6.133 µs best at `fded76fbd420`. ScriptC went from 24.812 to 24.345 µs.
+The locked A/B/A with both compilers' products rebuilt using Clang 23.1.5
+gave medians of 6.844, 6.895 and 6.830 µs. The middle arm was 0.85% above
+the mean of the controls, within the row's 5% backend allowance.
+That sitting ran at a machine load near 81. Its old arm ran slower than
+the historical 6.133 µs, which used Clang 23.1.3.
+
+## Cell verdicts
+
+Each current/best pair is the backend time divided by the comparator time.
+The change is the current ratio divided by the best ratio. The full joined
+evidence gives the historical compiler and comparator builds and individual
+times. Recovered means the 12-10 comparison falls within its ratio allowance.
+
+| Case | Backend / comparator | 11-27 current / best | 11-27 change / allowance | 12-10 current / best | 12-10 change / allowance | Verdict |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `map-and-set` | C / node | 0.647806 / 0.486414 | 1.33180 / 1.22539 | 0.568537 / 0.519152 | 1.09513 / 1.12432 | recovered |
+| `map-and-set` | C / Bun JIT | 0.734739 / 0.573281 | 1.28164 / 1.26261 | 0.636382 / 0.572234 | 1.11210 / 1.10387 | Comparator timing |
+| `map-and-set` | LLVM / node | 0.654149 / 0.483229 | 1.35370 / 1.13514 | 0.553347 / 0.519282 | 1.06560 / 1.13962 | recovered |
+| `map-and-set` | LLVM / Bun JIT | 0.741933 / 0.569528 | 1.30272 / 1.16961 | 0.619379 / 0.572378 | 1.08212 / 1.11889 | recovered |
+| `map-and-set` | LLVM / Bun AOT | 0.599499 / 0.469651 | 1.27648 / 1.22659 | 0.447259 / 0.424087 | 1.05464 / 1.15539 | recovered |
+| `map-and-set` | LLVM / ScriptC | 1.11531 / 0.993593 | 1.12250 / 1.08637 | 0.945543 / 0.955888 | 0.989179 / 1.14781 | recovered |
+| `map-and-set` | JVM / node | 0.875531 / 0.660206 | 1.32615 / 1.17542 | 1.02565 / 0.862752 | 1.18882 / 1.53562 | recovered |
+| `map-and-set` | JVM / Bun JIT | 0.993023 / 0.778111 | 1.27620 / 1.21112 | 1.14805 / 0.967901 | 1.18612 / 1.21729 | recovered |
+| `map-literal-keys` | C / Bun AOT | 1.09283 / 0.606208 | 1.80273 / 1.12853 | 0.894261 / 0.892800 | 1.00164 / 1.05000 | recovered |
+| `map-literal-keys` | LLVM / Bun AOT | 1.14824 / 0.637674 | 1.80067 / 1.21142 | 0.900309 / 0.895109 | 1.00581 / 1.05000 | recovered |
+| `map-literal-keys` | JVM / Bun AOT | 2.58958 / 1.38188 | 1.87395 / 1.19927 | 2.49159 / 2.40179 | 1.03739 / 1.20078 | recovered |
+| `map-word-counts` | C / node | 0.853204 / 0.528456 | 1.61452 / 1.40865 | 0.679077 / 0.702450 | 0.966727 / 1.21167 | recovered |
+| `map-word-counts` | C / Bun AOT | 0.925231 / 0.776003 | 1.19230 / 1.18392 | 0.761496 / 0.794054 | 0.958998 / 1.12515 | recovered |
+| `map-word-counts` | LLVM / node | 0.859889 / 0.537050 | 1.60113 / 1.39098 | 0.669870 / 0.672653 | 0.995863 / 1.13088 | recovered |
+| `map-word-counts` | LLVM / Bun AOT | 0.932480 / 0.786188 | 1.18608 / 1.16482 | 0.751172 / 0.760371 | 0.987901 / 1.05013 | recovered |
+| `map-word-counts` | JVM / node | 1.19917 / 0.745682 | 1.60815 / 1.41373 | 1.18777 / 1.04596 | 1.13558 / 1.67355 | recovered |
+| `map-word-counts` | JVM / Bun AOT | 1.30040 / 1.02072 | 1.27400 / 1.16226 | 1.33193 / 1.30040 | 1.02425 / 1.13324 | recovered |
+| `record-word-counts` | C / Bun AOT | 1.46922 / 0.814702 | 1.80339 / 1.10019 | 1.45615 / 1.33985 | 1.08680 / 1.13492 | recovered |
+| `record-word-counts` | LLVM / Bun AOT | 1.50869 / 0.777689 | 1.93997 / 1.09429 | 1.45468 / 1.37315 | 1.05938 / 1.32254 | recovered |
+| `record-word-counts` | JVM / Bun AOT | 2.10133 / 1.02372 | 2.05265 / 1.06358 | 2.11229 / 1.74390 | 1.21125 / 1.07153 | Comparator timing |
+| `str-map-keys` | C / node | 1.05565 / 0.699207 | 1.50978 / 1.23933 | 0.849885 / 0.946101 | 0.898303 / 1.13880 | recovered |
+| `str-map-keys` | LLVM / node | 1.03893 / 0.689103 | 1.50765 / 1.16934 | 0.891454 / 0.950574 | 0.937806 / 1.17011 | recovered |
+| `str-map-keys` | JVM / node | 1.39627 / 0.829135 | 1.68400 / 1.21019 | 1.31551 / 1.35909 | 0.967936 / 1.24658 | recovered |
+| `symbol-keyed-map` | C / Bun AOT | 1.63648 / 0.754860 | 2.16793 / 1.36139 | 1.26363 / 1.20018 | 1.05287 / 1.38960 | recovered |
+| `symbol-keyed-map` | LLVM / Bun AOT | 1.86717 / 0.841836 | 2.21797 / 1.64591 | 1.26039 / 1.18518 | 1.06346 / 1.23901 | recovered |
+| `symbol-keyed-map` | JVM / Bun AOT | 1.57854 / 0.743580 | 2.12289 / 1.12279 | 1.62217 / 1.25855 | 1.28892 / 1.05000 | Comparator timing |
+| `json-build-append` | C / ScriptC | 0.405331 / 0.353515 | 1.14657 / 1.05975 | 0.351131 / 0.332488 | 1.05607 / 1.24337 | recovered |
+| `json-build-append` | LLVM / Bun AOT | 0.541411 / 0.369662 | 1.46461 / 1.14518 | 0.376998 / 0.369662 | 1.01984 / 1.11145 | recovered |
+| `json-build-join` | C / Bun AOT | 0.742602 / 0.604981 | 1.22748 / 1.10954 | 0.642093 / 0.604981 | 1.06134 / 1.11630 | recovered |
+| `json-build-join` | LLVM / Bun AOT | 0.711788 / 0.607123 | 1.17239 / 1.11238 | 0.650102 / 0.603931 | 1.07645 / 1.15197 | recovered |
+| `json-parse` | C / Bun JIT | 1.41100 / 1.12418 | 1.25513 / 1.21518 | 1.16637 / 1.13086 | 1.03140 / 1.28262 | recovered |
+| `json-parse` | C / Bun AOT | 1.19054 / 1.00697 | 1.18231 / 1.06753 | 1.12338 / 1.00697 | 1.11561 / 1.11598 | recovered |
+| `json-parse` | JVM / Bun JIT | 0.780579 / 0.586539 | 1.33082 / 1.31098 | 0.620833 / 0.586539 | 1.05847 / 1.35993 | recovered |
+| `json-parse` | JVM / Bun AOT | 0.658623 / 0.522278 | 1.26106 / 1.14440 | 0.597954 / 0.522278 | 1.14489 / 1.18325 | recovered |
+| `json-quote` | LLVM / Bun JIT | 0.331136 / 0.288003 | 1.14976 / 1.14167 | 0.291191 / 0.273011 | 1.06659 / 1.20843 | recovered |
+| `json-serialize` | C / Bun JIT | 1.06245 / 0.707235 | 1.50226 / 1.34567 | 0.913799 / 0.690500 | 1.32339 / 1.29805 | Comparator timing |
+| `json-serialize` | C / Bun AOT | 0.563895 / 0.400717 | 1.40721 / 1.36932 | 0.466189 / 0.400717 | 1.16339 / 1.18720 | recovered |
+| `json-serialize` | C / ScriptC | 0.294605 / 0.247178 | 1.19187 / 1.11836 | 0.277953 / 0.247178 | 1.12450 / 1.05641 | Conditions |
+| `json-serialize` | LLVM / Bun JIT | 1.00294 / 0.720730 | 1.39156 / 1.33917 | 0.902065 / 0.694583 | 1.29871 / 1.26707 | Comparator timing |
+| `json-stringify-builtin` | C / Bun JIT | 1.39175 / 1.19467 | 1.16497 / 1.15647 | 1.20000 / 1.19467 | 1.00446 / 1.05000 | recovered |
+| `json-stringify-builtin` | C / Bun AOT | 2.13675 / 1.80357 | 1.18474 / 1.16578 | 1.82465 / 1.80357 | 1.01169 / 1.05000 | recovered |
+| `json-stringify-doc` | C / Bun JIT | 0.455665 / 0.323212 | 1.40980 / 1.39340 | 0.445205 / 0.378209 | 1.17714 / 1.60660 | recovered |
+| `json-stringify-doc` | JVM / node | 0.656726 / 0.445495 | 1.47415 / 1.32449 | 0.598312 / 0.445495 | 1.34303 / 1.30019 | Comparator timing |
+| `json-stringify-doc` | JVM / Bun JIT | 0.510742 / 0.334760 | 1.52569 / 1.51992 | 0.523054 / 0.356377 | 1.46770 / 1.83990 | recovered |
+| `json-stringify-fused` | C / node | 0.552051 / 0.375061 | 1.47190 / 1.27487 | 0.482809 / 0.375061 | 1.28728 / 1.26743 | Comparator timing |
+| `json-stringify-fused` | C / Bun JIT | 0.361322 / 0.246204 | 1.46757 / 1.23252 | 0.444979 / 0.246204 | 1.80736 / 2.00888 | recovered |
+| `json-stringify-fused` | C / Bun AOT | 0.925691 / 0.792468 | 1.16811 / 1.14671 | 0.773239 / 0.755114 | 1.02400 / 1.39708 | recovered |
+| `json-stringify-fused` | LLVM / node | 0.548799 / 0.387174 | 1.41745 / 1.28240 | 0.488393 / 0.387174 | 1.26143 / 1.24904 | Comparator timing |
+| `json-stringify-fused` | LLVM / Bun JIT | 0.359194 / 0.254156 | 1.41328 / 1.23979 | 0.450125 / 0.254156 | 1.77106 / 1.97974 | recovered |
+| `json-stringify-fused` | JVM / node | 1.11093 / 0.707869 | 1.56940 / 1.35844 | 1.04133 / 0.707869 | 1.47108 / 1.41164 | Comparator timing |
+| `json-stringify-fused` | JVM / Bun JIT | 0.727113 / 0.464672 | 1.56479 / 1.31331 | 0.959740 / 0.464672 | 2.06541 / 2.23746 | recovered |
+| `json-stringify-fused` | JVM / Bun AOT | 1.86283 / 1.51147 | 1.23246 / 1.19862 | 1.66774 / 1.51147 | 1.10339 / 1.21711 | recovered |
+| `json-stringify-inline` | C / node | 0.451727 / 0.278980 | 1.61921 / 1.16912 | 0.434359 / 0.278980 | 1.55696 / 1.19365 | Comparator timing |
+| `json-stringify-inline` | C / Bun JIT | 0.439859 / 0.238765 | 1.84223 / 1.31273 | 0.361914 / 0.238765 | 1.51578 / 1.26267 | Comparator timing |
+| `json-stringify-inline` | LLVM / node | 0.440285 / 0.281280 | 1.56529 / 1.23805 | 0.418686 / 0.281280 | 1.48850 / 1.25301 | Comparator timing |
+| `json-stringify-inline` | LLVM / Bun JIT | 0.428718 / 0.240734 | 1.78088 / 1.39013 | 0.348855 / 0.240734 | 1.44913 / 1.32546 | Comparator timing |
+| `json-stringify-typed` | C / Bun JIT | 0.441227 / 0.227134 | 1.94259 / 1.34303 | 0.330309 / 0.227134 | 1.45425 / 1.47534 | recovered |
+| `json-stringify-typed` | LLVM / Bun JIT | 0.439053 / 0.234601 | 1.87149 / 1.31557 | 0.340095 / 0.234601 | 1.44967 / 1.45168 | recovered |
