@@ -13,6 +13,7 @@ import{fileURLToPath,pathToFileURL}from'node:url';
 import{inspectRustPidPaths}from'./rust-test-paths.ts';
 import {inspectRustCargoCalls} from './rust-cargo.ts';
 import {inspectRustPublication,publicationTestFiles} from './rust-publication.ts';
+import {inspectRustExecutableWrites} from './rust-executable-writes.ts';
 
 export const CORE_TEST_TOPICS=['scalars','numbers','strings','arrays','collections','erasure','interfaces','classes',
   'signatures','dispatch','control','memory','ranges','providers','lowering','modules'] as const;
@@ -151,6 +152,7 @@ export function assertTestLayout(root:string,packages:readonly CargoPackage[]=ca
     if(['compiler/test-support/scratch.rs','compiler/test-support/self_test.rs'].includes(file)||(!file.includes('/test-support/')&&!owned.some(directory=>file.startsWith(directory))))continue;
     const source=readFileSync(join(root,file),'utf8');
     layout.problems.push(...inspectRustPublication(file,source,tests.has(file)));
+    layout.problems.push(...inspectRustExecutableWrites(file,source,tests.has(file)));
     const pkg=packages.filter(pkg=>file.startsWith(normalize(relative(root,dirname(pkg.manifest_path)))+'/')).sort((a,b)=>b.manifest_path.length-a.manifest_path.length)[0];
     if(pkg)layout.problems.push(...inspectRustCargoCalls(file,source,dirname(pkg.manifest_path),root));
     if(!/process\s*::\s*id|getpid|\{pid|current_exe|--exact/.test(source))continue;

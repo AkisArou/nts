@@ -7,9 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 fn executable(path: &Path, text: &str) {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::write(path, text).expect("fixture script");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    scratch::write_executable(path, text).expect("fixture script");
 }
 
 #[test]

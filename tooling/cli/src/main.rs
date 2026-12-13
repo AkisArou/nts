@@ -7224,7 +7224,7 @@ impl Toolchain {
 #[test]
 fn compiler_family_probe_keeps_relative_wrapper_inputs() -> Result<()> {
     use std::fs;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
     use std::process::Command;
 
     let caller = crate::scratch::StdScratchDir::in_std_target("compiler-family-relative-inputs");
@@ -7236,9 +7236,8 @@ fn compiler_family_probe_keeps_relative_wrapper_inputs() -> Result<()> {
     )?;
     fs::write(caller.join("sysroot/marker"), [])?;
     symlink("include/probe.h", caller.join("<stdin>"))?;
-    let wrapper = caller.join("cc");
-    fs::write(
-        &wrapper,
+    crate::scratch::write_executable(
+        caller.join("cc"),
         r#"#!/bin/sh
 set -eu
 test "$1" = --sysroot=sysroot
@@ -7250,7 +7249,6 @@ if test -f fail; then exit 23; fi
 exec clang "$@"
 "#,
     )?;
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))?;
 
     for status in [0, 23] {
         if status != 0 {
@@ -7282,6 +7280,74 @@ exec clang "$@"
         assert!(input.is_absolute());
         assert!(!directory.exists());
     }
+    Ok(())
+}
+
+/// How many of `runs` fresh executables, each written by `write` and then run
+/// at once, fail with `ETXTBSY` while `spawners` threads keep spawning
+/// children. A child holds a copy of every descriptor open in this process
+/// until its `exec`, so an executable written with an in-process descriptor
+/// can be busy when it is run. With `spawners` at zero the same loop is the
+/// control: nothing else forks, so any writer passes.
+#[cfg(all(test, unix))]
+fn busy_executables(
+    write: fn(&std::path::Path, &[u8]) -> std::io::Result<()>,
+    spawners: usize,
+    runs: usize,
+) -> Result<usize> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let directory = crate::scratch::StdScratchDir::in_std_target("busy-executables");
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let spawning: Vec<_> = (0..spawners)
+            .map(|_| {
+                scope.spawn(|| -> std::io::Result<()> {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::process::Command::new("true").status()?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        let busy = (0..runs).try_fold(0, |busy, run| -> Result<usize> {
+            let path = directory.join(format!("run-{run}"));
+            write(&path, b"#!/bin/sh\nexit 7\n")?;
+            match std::process::Command::new(&path).status() {
+                Err(error) if error.raw_os_error() == Some(26) => Ok(busy + 1),
+                Err(error) => Err(error.into()),
+                Ok(status) => {
+                    ensure!(
+                        status.code() == Some(7),
+                        "{} ran as {status}",
+                        path.display()
+                    );
+                    Ok(busy)
+                }
+            }
+        });
+        stop.store(true, Ordering::Relaxed);
+        for spawner in spawning {
+            spawner
+                .join()
+                .map_err(|_| anyhow::anyhow!("a spawning thread panicked"))??;
+        }
+        busy
+    })
+}
+
+/// Executables a test writes and runs stay runnable while other threads of
+/// the harness spawn children (#1555): `scratch::write_executable` never holds
+/// a write descriptor in this process.
+#[cfg(all(test, unix))]
+#[test]
+fn written_executables_are_never_busy_while_threads_spawn() -> Result<()> {
+    let busy = busy_executables(
+        |path, contents| crate::scratch::write_executable(path, contents),
+        8,
+        200,
+    )?;
+    assert_eq!(busy, 0, "runs refused with ETXTBSY");
     Ok(())
 }
 

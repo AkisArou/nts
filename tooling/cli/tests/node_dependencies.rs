@@ -3,7 +3,7 @@ use crate::scratch;
 
 use nts_build::node_deps::{Artifacts, Request};
 use std::{
-    os::unix::{fs::PermissionsExt as _, process::ExitStatusExt as _},
+    os::unix::process::ExitStatusExt as _,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -334,8 +334,7 @@ export default defineConfig({products:{
     )
     .expect("header poison");
     let poison = dir.join("poison/bin/pkg-config");
-    std::fs::write(&poison, "#!/bin/sh\nexit 73\n").expect("tool poison");
-    std::fs::set_permissions(&poison, std::fs::Permissions::from_mode(0o755)).expect("tool mode");
+    crate::scratch::write_executable(&poison, "#!/bin/sh\nexit 73\n").expect("tool poison");
     let path = std::env::join_paths(std::iter::once(dir.join("poison/bin")).chain(
         std::env::split_paths(&std::env::var_os("PATH").expect("PATH")),
     ))

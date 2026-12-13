@@ -235,6 +235,60 @@ where
     }
 }
 
+/// Create a new executable file that a test then runs.
+///
+/// A harness runs its cases as threads of one process, and any of them may
+/// spawn a child at any moment. A child holds a copy of every descriptor this
+/// process has open until it reaches `exec` (close-on-exec acts only then), and
+/// the kernel refuses to run a file while any descriptor holds it open for
+/// writing (`ETXTBSY`). It counts per inode, so writing elsewhere and renaming
+/// does not help. The file is therefore written by a short-lived `/bin/sh`
+/// child, so this process never has a write descriptor to it. Once this
+/// returns, that writer has exited and nothing still holds the file open
+/// for writing. The path must not exist yet (`set -C`): an existing file may
+/// be running, and truncating it would race the same way.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn write_executable(
+    path: impl AsRef<std::path::Path>,
+    contents: impl AsRef<[u8]>,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let path = path.as_ref();
+    // The path is an argument (`$1`), never part of the script's text.
+    let mut writer = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"set -Ceu; umask 077; cat >"$1"; chmod 755 "$1""#,
+            "write_executable",
+        ])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = writer.stdin.take().expect("a piped stdin");
+    let written = stdin.write_all(contents.as_ref());
+    // Closing stdin ends `cat`'s input before the wait.
+    drop(stdin);
+    let output = writer.wait_with_output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "writing executable {}: /bin/sh {}: {}",
+            path.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    written.map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("writing executable {}: {error}", path.display()),
+        )
+    })
+}
+
 /// Cache only while a fixture is held. The last owned value removes its
 /// scratch; a static cache never retains a directory after the binary exits.
 #[derive(Debug)]

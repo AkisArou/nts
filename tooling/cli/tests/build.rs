@@ -290,7 +290,6 @@ fn clang_builds_every_native_product_shape() {
 
 #[test]
 fn pic_interposition_policy_follows_the_wrapped_compiler() {
-    use std::os::unix::fs::PermissionsExt;
     if !available()
         || !Command::new("gcc")
             .arg("--version")
@@ -316,9 +315,7 @@ fn pic_interposition_policy_follows_the_wrapped_compiler() {
     )
     .expect("foreign source");
     let wrapper = project.join("cc-wrapper");
-    std::fs::write(&wrapper, "#!/bin/sh\nprintf '%s\\t' \"$@\" >> \"$NTS_CC_TRACE\"\nprintf '\\n' >> \"$NTS_CC_TRACE\"\nexec \"$@\"\n").expect("wrapper");
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
-        .expect("executable wrapper");
+    scratch::write_executable(&wrapper, "#!/bin/sh\nprintf '%s\\t' \"$@\" >> \"$NTS_CC_TRACE\"\nprintf '\\n' >> \"$NTS_CC_TRACE\"\nexec \"$@\"\n").expect("executable wrapper");
     for compiler in ["gcc", "clang"] {
         let trace = project.join(format!("{compiler}.trace"));
         let built = output_of(
@@ -1060,8 +1057,6 @@ fn a_library_keeps_its_own_and_libcs_error(
 /// Identify the driver before bindings or generated output, including wrappers.
 #[test]
 fn llvm_build_refuses_gcc_before_any_compilation() {
-    use std::os::unix::fs::PermissionsExt;
-
     if !available()
         || !Command::new("gcc")
             .arg("--version")
@@ -1102,9 +1097,7 @@ fn llvm_build_refuses_gcc_before_any_compilation() {
         let compiler = if wrapped {
             let wrapper = project.join("clang-wrapper");
             // Its name deliberately says clang: identity comes from the command.
-            std::fs::write(&wrapper, "#!/bin/sh\nprintf '%s\\t' \"$@\" >> \"$NTS_CC_TRACE\"\nprintf '\\n' >> \"$NTS_CC_TRACE\"\nexec \"$@\"\n").expect("wrapper");
-            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
-                .expect("executable wrapper");
+            scratch::write_executable(&wrapper, "#!/bin/sh\nprintf '%s\\t' \"$@\" >> \"$NTS_CC_TRACE\"\nprintf '\\n' >> \"$NTS_CC_TRACE\"\nexec \"$@\"\n").expect("executable wrapper");
             format!("{} gcc", wrapper.display())
         } else {
             "gcc".to_owned()
@@ -1168,8 +1161,6 @@ export default defineConfig({products:{program:app.cli({entry:'./src/main.ts',ba
 /// wrapper. PIC consumes identification again without starting a second probe.
 #[test]
 fn llvm_build_keeps_clang_and_reuses_its_identification_for_pic() {
-    use std::os::unix::fs::PermissionsExt;
-
     if !available() {
         skip("node, clang and nm");
         return;
@@ -1188,9 +1179,7 @@ fn llvm_build_keeps_clang_and_reuses_its_identification_for_pic() {
         let trace = project.join("compiler.trace");
         let compiler = if wrapped {
             let wrapper = project.join("gcc-wrapper");
-            std::fs::write(&wrapper, "#!/bin/sh\nprintf '%s\\t' \"$@\" >> \"$NTS_CC_TRACE\"\nprintf '\\n' >> \"$NTS_CC_TRACE\"\nexec \"$@\"\n").expect("wrapper");
-            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
-                .expect("executable wrapper");
+            scratch::write_executable(&wrapper, "#!/bin/sh\nprintf '%s\\t' \"$@\" >> \"$NTS_CC_TRACE\"\nprintf '\\n' >> \"$NTS_CC_TRACE\"\nexec \"$@\"\n").expect("executable wrapper");
             format!("{} clang", wrapper.display())
         } else {
             "clang".to_owned()
@@ -1731,7 +1720,6 @@ export default defineConfig({ products: {
     reason = "captured CLI link and reduced GNU ld control"
 )]
 fn elf_dependency_archives_resolve_math_at_the_end_of_the_link() {
-    use std::os::unix::fs::PermissionsExt as _;
     if !cfg!(target_os = "linux")
         || !available()
         || !["gcc", "ar", "pkg-config", "readelf"].iter().all(|tool| {
@@ -1799,7 +1787,7 @@ __attribute__((constructor)) static void check_archive(void) {
         .expect("archive link fixture operation");
     assert!(archived.status.success(), "{archived:?}");
     let driver = project.join("gcc");
-    std::fs::write(
+    scratch::write_executable(
         &driver,
         r#"#!/bin/sh
 for arg; do
@@ -1809,8 +1797,6 @@ exec gcc "$@"
 "#,
     )
     .expect("archive link fixture operation");
-    std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755))
-        .expect("archive link fixture operation");
     let captured = project.join("link-args");
     let built = output_of(
         Command::new(env!("CARGO_BIN_EXE_nts"))
@@ -6761,14 +6747,11 @@ fn the_config_is_evaluated_once_however_often_it_is_asked() {
     drop(std::fs::remove_file(&counts));
     let shim = project.join("node-shim");
     let real = std::env::var("NTS_NODE").unwrap_or_else(|_| "node".to_owned());
-    std::fs::write(
+    scratch::write_executable(
         &shim,
         format!("#!/bin/sh\necho call >> \"$NTS_TEST_NODE_CALLS\"\nexec {real} \"$@\"\n"),
     )
-    .expect("writing the shim");
-    let mut mode = std::fs::metadata(&shim).expect("the shim").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
-    std::fs::set_permissions(&shim, mode).expect("making the shim executable");
+    .expect("writing the executable shim");
 
     let run = Command::new(env!("CARGO_BIN_EXE_nts"))
         .arg("build")

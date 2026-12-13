@@ -678,21 +678,18 @@ mod tests {
     /// A manifest is evaluated once for its text, place and toolchain, its
     /// answer kept on disk, and evaluated again when its text changes. A cache
     /// that never hits passes every other test, so this counts evaluations.
+    /// The tool is a shell script, so the test runs where `/bin/sh` does.
+    #[cfg(unix)]
     #[test]
     fn a_manifest_is_evaluated_once_for_its_text() {
         let dir = scratch("manifest-cache");
         let tool = dir.join("swift-package");
         let count = dir.join("count");
-        std::fs::write(
+        crate::scratch::write_executable(
             &tool,
             format!("#!/bin/sh\necho x >> {count}\necho '{{\"name\": \"Probe\"}}'\n"),
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         let package = dir.join("Probe");
         std::fs::create_dir_all(&package).unwrap();
         std::fs::write(
