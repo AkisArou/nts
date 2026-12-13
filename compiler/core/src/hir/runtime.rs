@@ -1115,6 +1115,39 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_inline_char_code_at_fn",
+        Some(&[None, Some(HirType::Float { bits: 64 })]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_inline_char_code_at_int_fn",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 64,
+                signed: true,
+            }),
+        ]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_inline_unit_fn",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+        ]),
+        Some(HirType::Int {
+            bits: 16,
+            signed: false,
+        }),
+        Raising::NoRaise,
+    ),
+    (
         "nts_is_array",
         Some(&[None]),
         Some(HirType::Bool),
@@ -2040,6 +2073,7 @@ static SIGNATURES: &[Declared] = &[
     ("nts_region_suspend", None, None, Raising::NoRaise),
     ("nts_register_holders", None, None, Raising::NoRaise),
     ("nts_release", None, None, Raising::NoRaise),
+    ("nts_release_inline_string", None, None, Raising::NoRaise),
     ("nts_release_foreign", None, None, Raising::NoRaise),
     ("nts_rem_i32", None, None, Raising::NoRaise),
     ("nts_retain", None, None, Raising::NoRaise),
@@ -2577,10 +2611,24 @@ static SIGNATURES: &[Declared] = &[
     ("nts_str_trim_end", None, None, Raising::NoRaise),
     ("nts_str_trim_start", None, None, Raising::NoRaise),
     ("nts_string_cmp", None, None, Raising::NoRaise),
+    ("nts_string_cmp_storage", None, None, Raising::NoRaise),
     ("nts_string_copy_hstring", None, None, Raising::NoRaise),
     (
         "nts_string_eq",
         Some(&[None, None]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_string_eq_storage",
+        Some(&[
+            None,
+            None,
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+        ]),
         Some(HirType::Bool),
         Raising::NoRaise,
     ),
@@ -3764,7 +3812,9 @@ pub const READS_ONLY: &[&str] = &[
     "nts_set_key_at_f64",
     "nts_regexp_find",
     "nts_regexp_last_index",
+    "nts_inline_char_code_at_fn",
     "nts_str_char_code_at_fn",
+    "nts_inline_char_code_at_int_fn",
     "nts_str_char_code_at_int_fn",
     "nts_str_code_point_at",
     "nts_str_ends_with",
@@ -3780,6 +3830,7 @@ pub const READS_ONLY: &[&str] = &[
     "nts_str_starts_with",
     "nts_str_starts_with_at",
     "nts_string_truthy",
+    "nts_inline_unit_fn",
     "nts_unit_fn",
     "nts_value_eq_boolean_fn",
     "nts_value_eq_number_fn",

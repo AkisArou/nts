@@ -2177,6 +2177,7 @@ const ERASES_CLASS: &[(&str, usize)] = &[
     ("nts_region_keep", 0),
     ("nts_region_keep", 1),
     ("nts_release", 0),
+    ("nts_release_inline_string", 0),
     ("nts_release_foreign", 0),
     ("nts_retain", 0),
     ("nts_set_timeout", 0),
@@ -2637,6 +2638,7 @@ fn string_comparison(
     bin: BinOp,
     lhs: ValueId,
     rhs: ValueId,
+    inline_operands: u32,
 ) -> Option<String> {
     if !matches!(
         func.values[lhs.0 as usize].ty,
@@ -2646,13 +2648,18 @@ fn string_comparison(
     }
     // `===` stops at the first difference and never has to order anything, so
     // it stays its own call.
+    let compare = |helper: &str| {
+        let lhs = value_name(lhs);
+        let rhs = value_name(rhs);
+        if inline_operands == 0 {
+            format!("{helper}({lhs}, {rhs})")
+        } else {
+            format!("{helper}_storage({lhs}, {rhs}, {inline_operands}u)")
+        }
+    };
     if matches!(bin, BinOp::Eq | BinOp::Ne) {
         let negate = if matches!(bin, BinOp::Ne) { "!" } else { "" };
-        return Some(format!(
-            "{name} = {negate}nts_string_eq({}, {});",
-            value_name(lhs),
-            value_name(rhs)
-        ));
+        return Some(format!("{name} = {negate}{};", compare("nts_string_eq")));
     }
     // The four relational operators are one code-unit comparison against zero.
     //
@@ -2670,9 +2677,8 @@ fn string_comparison(
         _ => return None,
     };
     Some(format!(
-        "{name} = nts_string_cmp({}, {}) {operator} 0;",
-        value_name(lhs),
-        value_name(rhs)
+        "{name} = {} {operator} 0;",
+        compare("nts_string_cmp")
     ))
 }
 
@@ -6113,7 +6119,7 @@ fn binary_text(
     bin: BinOp,
     lhs: ValueId,
     rhs: ValueId,
-    exact: bool,
+    (exact, inline_operands): (bool, u32),
 ) -> String {
     // A bitwise operator's operands are always coercion results — the lowering
     // guarantees it — so they hold int32 values whatever their representation
@@ -6210,7 +6216,7 @@ fn binary_text(
     if let Some(text) = erased_comparison(func, name, bin, lhs, rhs) {
         return text;
     }
-    if let Some(text) = string_comparison(func, name, bin, lhs, rhs) {
+    if let Some(text) = string_comparison(func, name, bin, lhs, rhs, inline_operands) {
         return text;
     }
 
@@ -7105,6 +7111,7 @@ fn emit_op(
             index,
             checked,
         } => {
+            let inline = context.program.inline_strings.contains(func, *string);
             // Proven inside the string, so there is no NaN to produce and no
             // range to test: a load, and the index is already an integer.
             if *checked {
@@ -7113,12 +7120,13 @@ fn emit_op(
                 // has to -- `s.charCodeAt(0.5)` is index 0 -- and paying that
                 // per character is what the unchecked path exists to avoid,
                 // which the checked path was quietly undoing.
-                let helper = if func.value(*index).ty.is_scalar()
-                    && !matches!(func.value(*index).ty, HirType::Float { .. })
-                {
-                    "nts_str_char_code_at_int"
-                } else {
-                    "nts_str_char_code_at"
+                let integral = func.value(*index).ty.is_scalar()
+                    && !matches!(func.value(*index).ty, HirType::Float { .. });
+                let helper = match (inline, integral) {
+                    (true, true) => "nts_inline_char_code_at_int",
+                    (true, false) => "nts_inline_char_code_at",
+                    (false, true) => "nts_str_char_code_at_int",
+                    (false, false) => "nts_str_char_code_at",
                 };
                 format!(
                     "{name} = {helper}({}, {});",
@@ -7126,8 +7134,13 @@ fn emit_op(
                     value_name(*index)
                 )
             } else {
+                let helper = if inline {
+                    "nts_inline_unit"
+                } else {
+                    "nts_unit"
+                };
                 format!(
-                    "{name} = nts_unit({}, (uint32_t){});",
+                    "{name} = {helper}({}, (uint32_t){});",
                     value_name(*string),
                     value_name(*index)
                 )
@@ -7206,7 +7219,13 @@ fn emit_op(
             *bin,
             *lhs,
             *rhs,
-            func.exact.contains_key(&value),
+            (
+                func.exact.contains_key(&value),
+                context
+                    .program
+                    .inline_strings
+                    .comparison_mask(func, *lhs, *rhs),
+            ),
         ),
         OpKind::Call { callee, args, .. } => {
             call_text(func, &name, value, callee, args, context, &op.origin)?
@@ -7279,6 +7298,9 @@ fn emit_op(
                 .map_err(|why| Diagnostic::error("NTS2007", why, op.origin.location))?
             {
                 Counter::Runtime if retain => format!("nts_retain((NtsHeader *){operand});"),
+                Counter::Runtime if context.program.inline_strings.contains(func, *object) => {
+                    format!("nts_release_inline_string((NtsHeader *){operand});")
+                }
                 Counter::Runtime => format!(
                     "{}((NtsHeader *){operand});",
                     release_for(context.program, context.typed, &func.value(*object).ty)

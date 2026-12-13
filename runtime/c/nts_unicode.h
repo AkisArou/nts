@@ -27,6 +27,9 @@
 
 NTS_RUNTIME_SYMBOLS_BEGIN
 
+/* An unchanged case conversion retains and returns s. A changed answer
+ * owns its units inline. Native HIR specializes consumers on that distinction.
+ */
 NtsString *nts_str_to_lower_case(const NtsString *s);
 NtsString *nts_str_to_upper_case(const NtsString *s);
 

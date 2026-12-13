@@ -769,9 +769,10 @@ fn bigint_string_ordering_uses_the_integer_grammar_without_rounding() {
 
 /// Each refusal aborts its process. The bigint endpoint triggered undefined
 /// conversion before its guard. The C boundary must refuse an embedded zero
-/// inside the text even when the backing units extend past the slice.
+/// inside the text even when the backing units extend past the slice. An
+/// inline release's debug check also rejects an actual slice.
 #[test]
-fn invalid_bigint_and_c_string_conversions_are_refused() {
+fn invalid_runtime_contracts_abort() {
     let root = repository();
     let runtime = root.join("runtime/c");
     let out = crate::scratch::StdScratchDir::path_in_std_target("nts-contracts-abort");
@@ -780,6 +781,7 @@ fn invalid_bigint_and_c_string_conversions_are_refused() {
     let compile = std::process::Command::new("clang")
         .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-O1"])
         .arg("-DNTS_PROVIDER_RC")
+        .arg("-DNTS_POISON=1")
         .arg("-I")
         .arg(&runtime)
         .arg("-o")
@@ -801,6 +803,7 @@ fn invalid_bigint_and_c_string_conversions_are_refused() {
         ("nul-slice", "U+0000 at index 1"),
         ("nul-utf16-inline", "U+0000 at index 1"),
         ("nul-utf16-slice", "U+0000 at index 1"),
+        ("inline-release-slice", "NTS_STRING_SLICE"),
     ] {
         let run = std::process::Command::new("timeout")
             .args(["120"])

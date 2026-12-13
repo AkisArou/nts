@@ -148,7 +148,7 @@ pub(in crate::hir) fn materialize(program: &mut Program) -> Vec<EntryDecision> {
 /// | `function_names, member_origins, uncompiled` | Keep observable source identities and refusal causes. |
 /// | `outlined` | Empty here: throw-only regions leave their functions after materialization, at the end of native preparation. |
 /// | `NativeBridge/NativeCallback targets in ops` | Keep borrowed targets; only Direct calls are rewritten. |
-/// | `native_dispatch; ownership/bounds/backend name indexes` | Not built yet; rebuilt from final functions. |
+/// | `native_dispatch; inline_strings; ownership/bounds/backend name indexes` | Not built yet; rebuilt from final functions. |
 /// | `can_overflow` | Lowering's verdict on the whole program's cycles; an entry adds none. |
 /// | `remaining Program type/layout/global/module tables` | Not keyed by executable function identity; unchanged. |
 /// | `detached memory::Report (outside Program)` | Keep source sites/contexts; `compare_legacy` uses our decisions to resolve moved bodies. |
@@ -162,6 +162,7 @@ fn move_metadata(program: &mut Program, entries: &FxHashMap<String, String>) {
         funcs,
         interface_access,
         native_dispatch,
+        inline_strings,
         guarded_dispatch,
         constructed_as,
         generators,
@@ -213,6 +214,7 @@ fn move_metadata(program: &mut Program, entries: &FxHashMap<String, String>) {
         module_evaluation_cuts: _,
     } = program;
     debug_assert!(native_dispatch.is_none(), "native tables are planned later");
+    debug_assert!(inline_strings.is_empty(), "string storage is proved later");
     for (entry, body) in entries {
         if let Some(owner) = interface_access.storage_bodies.remove(entry) {
             let previous = interface_access.storage_bodies.insert(body.clone(), owner);

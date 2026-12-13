@@ -1855,6 +1855,8 @@ void nts_region_hold(const NtsHeader *box);
  * reaches (`nts_region_detach`, beside `nts_stack_exhausted`). */
 NtsHeader *nts_region_detach(NtsHeader *object);
 void nts_release(NtsHeader *object);
+/* Give back a reference whose string units are proved to be inline. */
+void nts_release_inline_string(NtsHeader *string);
 /* # A release specialized by type
  *
  * Where a release's static type is a fixed layout the cycle graph proves
@@ -2257,6 +2259,11 @@ void nts_dataview_set_biguint64(NtsDataView *view, double at, __int128 value,
 
 NTS_ALLOCATES NtsString *nts_concat(const NtsString *a, const NtsString *b);
 bool nts_string_eq(const NtsString *a, const NtsString *b);
+/* Storage bits 0 and 1 prove inline units for a and b respectively. */
+bool nts_string_eq_storage(const NtsString *a, const NtsString *b,
+                           uint32_t inline_operands);
+int nts_string_cmp_storage(const NtsString *a, const NtsString *b,
+                           uint32_t inline_operands);
 
 /* Relational comparison, as `memcmp` reports it: negative, zero or positive.
  *
@@ -3273,9 +3280,11 @@ NTS_ALLOCATES_OR_NULL NtsString *nts_string_from_cstring(const char *c);
 NTS_ALLOCATES NtsString *nts_string_from_required_cstring(const char *c);
 /* A string a foreign function returned as a view of its own storage -- a
  * `StringView` result, `const NtsStringView *`: the view is the callee's and
- * holds only until it is called again, so it is copied here, exactly, at the
- * narrowest width that holds it. NUL and lone surrogates are units like any
- * other. NULL is `null`, for a binding declared `StringView | null`. */
+ * normally holds only until it is called again. That span is copied exactly
+ * at the narrowest width that holds it. A nonempty immortal view supplies
+ * process-lifetime storage, so a new string header adopts its span at the
+ * supplied width. NUL and lone surrogates are units like any other. NULL is
+ * `null`, for a binding declared `StringView | null`. */
 NTS_ALLOCATES_OR_NULL NtsString *
 nts_string_from_view(const NtsStringView *view);
 /* The same for a binding declared plain `StringView`, which promised one: a
@@ -3366,6 +3375,10 @@ NTS_READS_ONLY uint16_t nts_unit_fn(const NtsString *s, uint32_t at);
 NTS_READS_ONLY double nts_str_char_code_at_fn(const NtsString *s, double at);
 NTS_READS_ONLY double nts_str_char_code_at_int_fn(const NtsString *s,
                                                   int64_t at);
+NTS_READS_ONLY uint16_t nts_inline_unit_fn(const NtsString *s, uint32_t at);
+NTS_READS_ONLY double nts_inline_char_code_at_fn(const NtsString *s, double at);
+NTS_READS_ONLY double nts_inline_char_code_at_int_fn(const NtsString *s,
+                                                     int64_t at);
 /* A string is falsy when it is absent *or* empty -- a null test and a length
  * test with a short circuit between them, which is why this is a function
  * rather than something a backend inlines. */
@@ -4034,11 +4047,24 @@ NtsArray *nts_array_slice(const NtsArray *a, double from, double to);
  * loop of every string-heavy program, and as an opaque call it was fifty times
  * slower than the same loop in C++ -- the work is a load and a compare, and the
  * call around it was the whole cost. */
-static inline uint16_t nts_unit(const NtsString *s, uint32_t at) {
+static inline const void *nts_inline_string_data(const NtsString *s) {
+  return (const unsigned char *)s + NTS_STRING_UNITS;
+}
+
+static inline uint16_t nts_unit_from_data(const NtsString *s, uint32_t at,
+                                          const void *data) {
   if ((s->flags & NTS_TWO_BYTE) != 0) {
-    return NTS_ELEMENTS(s, uint16_t)[at];
+    return ((const uint16_t *)data)[at];
   }
-  return NTS_ELEMENTS(s, unsigned char)[at];
+  return ((const unsigned char *)data)[at];
+}
+
+static inline uint16_t nts_unit(const NtsString *s, uint32_t at) {
+  return nts_unit_from_data(s, at, NTS_STRING_DATA(s));
+}
+
+static inline uint16_t nts_inline_unit(const NtsString *s, uint32_t at) {
+  return nts_unit_from_data(s, at, nts_inline_string_data(s));
 }
 
 /* A string's units as one operation reads them: its data pointer, length and
@@ -4162,20 +4188,42 @@ static inline double nts_to_integer(double value) {
  * One unsigned comparison catches a negative index too: it wraps to something
  * enormous, which is not less than the length. Out of range is NaN, not an
  * error and not zero, exactly as above. */
-static inline double nts_str_char_code_at_int(const NtsString *s, int64_t at) {
+static inline double nts_char_code_at_int_storage(const NtsString *s,
+                                                  int64_t at,
+                                                  bool inline_storage) {
   if ((uint64_t)at >= (uint64_t)s->length) {
     return (double)NAN;
   }
-  return (double)nts_unit(s, (uint32_t)at);
+  return inline_storage ? (double)nts_inline_unit(s, (uint32_t)at)
+                        : (double)nts_unit(s, (uint32_t)at);
 }
 
-static inline double nts_str_char_code_at(const NtsString *s, double at) {
+static inline double nts_char_code_at_storage(const NtsString *s, double at,
+                                              bool inline_storage) {
   at = nts_to_integer(at);
   if (at < 0 || at >= (double)s->length) {
     /* Out of range is NaN, not an error and not zero. */
     return (double)NAN;
   }
-  return (double)nts_unit(s, (uint32_t)at);
+  return inline_storage ? (double)nts_inline_unit(s, (uint32_t)at)
+                        : (double)nts_unit(s, (uint32_t)at);
+}
+
+static inline double nts_str_char_code_at_int(const NtsString *s, int64_t at) {
+  return nts_char_code_at_int_storage(s, at, false);
+}
+
+static inline double nts_str_char_code_at(const NtsString *s, double at) {
+  return nts_char_code_at_storage(s, at, false);
+}
+
+static inline double nts_inline_char_code_at_int(const NtsString *s,
+                                                 int64_t at) {
+  return nts_char_code_at_int_storage(s, at, true);
+}
+
+static inline double nts_inline_char_code_at(const NtsString *s, double at) {
+  return nts_char_code_at_storage(s, at, true);
 }
 
 /* One unsigned comparison catches a negative index too: it wraps to something

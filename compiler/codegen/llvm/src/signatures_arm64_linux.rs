@@ -1317,6 +1317,24 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_inline_char_code_at_fn",
+        returns: "double",
+        params: &["ptr", "double"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_inline_char_code_at_int_fn",
+        returns: "double",
+        params: &["ptr", "i64"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_inline_unit_fn",
+        returns: "i16",
+        params: &["ptr", "i32"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
         name: "nts_is_array",
         returns: "i1",
         params: &["[2 x i64]"],
@@ -2331,6 +2349,12 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_release_inline_string",
+        returns: "void",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_retain",
         returns: "void",
         params: &["ptr"],
@@ -2823,9 +2847,21 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_string_cmp_storage",
+        returns: "i32",
+        params: &["ptr", "ptr", "i32"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_string_eq",
         returns: "i1",
         params: &["ptr", "ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_string_eq_storage",
+        returns: "i1",
+        params: &["ptr", "ptr", "i32"],
         attributes: &[],
     },
     Signature {

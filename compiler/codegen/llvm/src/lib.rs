@@ -3959,12 +3959,18 @@ pub const ALWAYS_DECLARED: &[&str] = &[
     "nts_max_fn",
     "nts_min_fn",
     "nts_release",
+    "nts_release_inline_string",
     "nts_retain",
     "nts_round_fn",
     "nts_str_char_code_at_fn",
     "nts_str_char_code_at_int_fn",
+    "nts_inline_char_code_at_fn",
+    "nts_inline_char_code_at_int_fn",
+    "nts_inline_unit_fn",
     "nts_string_cmp",
+    "nts_string_cmp_storage",
     "nts_string_eq",
+    "nts_string_eq_storage",
     // A string a callback's bridge copies from C (`bridges`), in raw IR.
     "nts_string_from_cstring",
     // A template read at run time, lent to GTK by `class_init`
@@ -3998,19 +4004,12 @@ fn string_equality(
     lhs: ValueId,
     rhs: ValueId,
     platform: Platform,
+    inline_operands: u32,
 ) -> Result<String, Diagnostic> {
     let same = format!("{out}.eq");
     let call = format!(
         "{same} = {runtime_0}",
-        runtime_0 = runtime_call::call(
-            Site::function(func),
-            platform,
-            "nts_string_eq",
-            &[
-                Operand::new("ptr", name(lhs)),
-                Operand::new("ptr", name(rhs))
-            ]
-        )?
+        runtime_0 = string_compare_call(func, platform, (lhs, rhs), inline_operands, false,)?
     );
     let answer = if matches!(bin, BinOp::Ne) {
         format!("{out} = xor i1 {same}, true")
@@ -4033,6 +4032,7 @@ fn string_binary(
     lhs: ValueId,
     rhs: ValueId,
     platform: Platform,
+    inline_operands: u32,
 ) -> Result<Option<String>, Diagnostic> {
     if func.values[lhs.0 as usize].ty != HirType::Managed(nts_core::hir::ManagedType::String)
         || absent(func, lhs)
@@ -4041,10 +4041,24 @@ fn string_binary(
         return Ok(None);
     }
     Ok(match bin {
-        BinOp::Eq | BinOp::Ne => Some(string_equality(func, out, bin, lhs, rhs, platform)?),
-        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-            Some(string_ordering(platform, func, out, bin, lhs, rhs)?)
-        }
+        BinOp::Eq | BinOp::Ne => Some(string_equality(
+            func,
+            out,
+            bin,
+            lhs,
+            rhs,
+            platform,
+            inline_operands,
+        )?),
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Some(string_ordering(
+            platform,
+            func,
+            out,
+            bin,
+            lhs,
+            rhs,
+            inline_operands,
+        )?),
         _ => None,
     })
 }
@@ -4063,19 +4077,12 @@ fn string_ordering(
     bin: BinOp,
     lhs: ValueId,
     rhs: ValueId,
+    inline_operands: u32,
 ) -> Result<String, Diagnostic> {
     let order = format!("{out}.cmp");
     let call = format!(
         "{order} = {runtime_0}",
-        runtime_0 = runtime_call::call(
-            Site::function(func),
-            platform,
-            "nts_string_cmp",
-            &[
-                Operand::new("ptr", name(lhs)),
-                Operand::new("ptr", name(rhs))
-            ]
-        )?
+        runtime_0 = string_compare_call(func, platform, (lhs, rhs), inline_operands, true,)?
     );
     // Signed, because the runtime answers like `memcmp`: negative, zero or
     // positive rather than a three-valued enumeration.
@@ -4086,6 +4093,27 @@ fn string_ordering(
         _ => "sge",
     };
     Ok(format!("{call}\n  {out} = icmp {predicate} i32 {order}, 0"))
+}
+
+fn string_compare_call(
+    func: &Func,
+    platform: Platform,
+    (lhs, rhs): (ValueId, ValueId),
+    inline_operands: u32,
+    order: bool,
+) -> Result<String, Diagnostic> {
+    let args = [
+        Operand::new("ptr", name(lhs)),
+        Operand::new("ptr", name(rhs)),
+        Operand::new("i32", inline_operands.to_string()),
+    ];
+    let (helper, args) = match (order, inline_operands == 0) {
+        (true, true) => ("nts_string_cmp", &args[..2]),
+        (true, false) => ("nts_string_cmp_storage", args.as_slice()),
+        (false, true) => ("nts_string_eq", &args[..2]),
+        (false, false) => ("nts_string_eq_storage", args.as_slice()),
+    };
+    runtime_call::call(Site::function(func), platform, helper, args)
 }
 /// Whether a value is the absent reference, written as a constant.
 ///
@@ -5203,7 +5231,15 @@ fn operation(
         OpKind::Binary { op: bin, lhs, rhs } => {
             let fast = match integral_remainder(func, op, &out) {
                 Some(code) => Some(code),
-                None => string_binary(func, &out, *bin, *lhs, *rhs, platform)?,
+                None => string_binary(
+                    func,
+                    &out,
+                    *bin,
+                    *lhs,
+                    *rhs,
+                    platform,
+                    program.inline_strings.comparison_mask(func, *lhs, *rhs),
+                )?,
             };
             fast.map_or_else(|| arithmetic(func, &out, *bin, *lhs, *rhs, platform), Ok)?
         }
@@ -5771,6 +5807,12 @@ fn counting_or_global(
                     "nts_retain",
                     &[Operand::new("ptr", operand.as_str())],
                 )?,
+                _ if program.inline_strings.contains(func, *object) => runtime_call::call(
+                    Site::function(func),
+                    platform,
+                    "nts_release_inline_string",
+                    &[Operand::new("ptr", operand.as_str())],
+                )?,
                 _ => match program.typed.for_type(&func.values[object.0 as usize].ty) {
                     Some(at) => runtime_call::direct(
                         "void",
@@ -5826,6 +5868,7 @@ fn counting_or_global(
     reason = "one dispatch for string and array reads with declared runtime calls"
 )]
 fn text_operation(
+    program: &Emission<'_>,
     func: &Func,
     value: ValueId,
     out: &str,
@@ -5853,19 +5896,16 @@ fn text_operation(
             // with -- one bad type propagating to every use of it. `Length`
             // next door had it right all along.
             let returns = ty_of(&op.ty, func)?;
-            let helper = if *checked {
-                // See the C backend: an index that is already an integer is
-                // range-tested as one, rather than converted to a double and
-                // back once per character.
-                if func.value(*index).ty.is_scalar()
-                    && !matches!(func.value(*index).ty, HirType::Float { .. })
-                {
-                    "nts_str_char_code_at_int_fn"
-                } else {
-                    "nts_str_char_code_at_fn"
-                }
-            } else {
-                "nts_unit_fn"
+            let inline = program.inline_strings.contains(func, *string);
+            let integral = func.value(*index).ty.is_scalar()
+                && !matches!(func.value(*index).ty, HirType::Float { .. });
+            let helper = match (*checked, inline, integral) {
+                (true, true, true) => "nts_inline_char_code_at_int_fn",
+                (true, true, false) => "nts_inline_char_code_at_fn",
+                (true, false, true) => "nts_str_char_code_at_int_fn",
+                (true, false, false) => "nts_str_char_code_at_fn",
+                (false, true, _) => "nts_inline_unit_fn",
+                (false, false, _) => "nts_unit_fn",
             };
             // What the helper hands back, from the platform's table rather
             // than from memory: one is a `double` and the other a `uint16_t`,
@@ -6852,7 +6892,7 @@ fn memory_operation(
             return native_memory::operation(func, &op.kind, &op.ty, &out, platform, program.census.is_some());
         }
         OpKind::Length(_) | OpKind::StringUnitAt { .. } => {
-            return text_operation(func, value, &out, platform);
+            return text_operation(program, func, value, &out, platform);
         }
         OpKind::Retain(_)
         | OpKind::Release(_)

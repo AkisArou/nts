@@ -70,6 +70,7 @@ pub mod possibly_undefined;
 pub mod presence;
 mod settled;
 mod small_dispatch;
+mod string_storage;
 pub mod suspend;
 pub mod tables;
 pub mod tags;
@@ -3382,6 +3383,8 @@ pub struct Program {
     /// Planned after preparation; logical tables and the JVM keep their IDs.
     /// Absent on raw lowering and hand-built HIR, which use identity columns.
     pub native_dispatch: Option<native_dispatch::NativeDispatch>,
+    /// Inline unit storage proved on the last native HIR revision.
+    pub inline_strings: string_storage::Proofs,
     /// Where a closure's written `call` sits in every dispatch table, and where
     /// its uniform entry sits.
     ///
@@ -9251,9 +9254,6 @@ fn prepare_lowered(
         // the specialize loop, after `narrow_widths`, after `reconcile`, after
         // `dce` or after `place_allocations` --- and one did after this.
         conversions += reconcile(&mut program);
-        // Last, once no pass will change an operation's type or operands
-        // again: which integer arithmetic provably fits its type (`exact`).
-        mark_exact(&mut program, options.roots);
     }
     let checks_kept = program
         .funcs
@@ -9268,6 +9268,17 @@ fn prepare_lowered(
         .count();
 
     native_dispatch::plan(&mut program);
+    if matches!(
+        options.backend,
+        backend::Backend::C | backend::Backend::Llvm
+    ) {
+        program.inline_strings = string_storage::prepare(&mut program);
+    }
+    if specialize_numbers {
+        // After the final native continuation copies, so each arithmetic
+        // operation has the proof for its own identity.
+        mark_exact(&mut program, options.roots);
+    }
 
     if let Some(memory) = &mut memory {
         memory.compare_legacy(

@@ -85,6 +85,43 @@ static void nested_slices_own_the_backing_storage(void) {
      nts_live_count() == count);
 }
 
+static void inline_string_release_keeps_other_credits(void) {
+  const size_t count = nts_live_count();
+  const uint16_t text[] = {0x3a9, 'a', 'b', 'c', 'd', 'e', 'f',
+                           'g',   'h', 'i', 'j', 'k', 'l', 'm'};
+  NTS_FRAME_STRING(14) frame;
+  NtsString *placed = nts_string_from_char_code_into(&frame.header, 0x3a9);
+  nts_release_inline_string(NULL);
+  nts_release_inline_string(placed);
+  ok("an inline frame string remains readable after release",
+     nts_inline_unit_fn(placed, 0) == 0x3a9 && nts_live_count() == count);
+
+  NtsString *owner = nts_str_alloc(text, 14);
+  NtsString *slice = nts_str_slice(owner, 0, 12);
+  NtsString *copy = nts_str_alloc(text, 12);
+  ok("inline reads preserve bounds and fractional index conversion",
+     nts_inline_char_code_at_fn(copy, -0.5) == 0x3a9 &&
+         nts_inline_char_code_at_int_fn(copy, 1) == 'a' &&
+         isnan(nts_inline_char_code_at_fn(copy, 12)) &&
+         isnan(nts_inline_char_code_at_int_fn(copy, -1)));
+  ok("comparison can read each operand according to its own storage",
+     (slice->flags & NTS_STRING_SLICE) != 0 &&
+         nts_string_eq_storage(copy, slice, 1u) &&
+         nts_string_cmp_storage(slice, copy, 2u) == 0);
+
+  nts_retain(copy);
+  nts_release_inline_string(copy);
+  ok("a shared inline string gives back only one credit",
+     copy->reserved == 1 && nts_inline_unit(copy, 0) == 0x3a9);
+  nts_release_inline_string(copy);
+  nts_release_inline_string(owner);
+  ok("a live slice still owns its inline backing after the caller releases it",
+     nts_live_count() == count + 2 && nts_unit(slice, 0) == 0x3a9);
+  nts_release(slice);
+  ok("the final inline and slice releases reclaim their allocations",
+     nts_live_count() == count);
+}
+
 static void slice_owners_and_destinations_are_safe(void) {
   NtsString *prefix = nts_string_from_utf8("abcdefghijkl", 12);
   NtsString *suffix = nts_string_from_utf8("de", 2);
@@ -244,6 +281,16 @@ static void foreign_views_keep_only_stable_data(void) {
   ok("a static foreign span still needs termination",
      converted != (const char *)stable && strcmp(converted, "span") == 0);
   nts_cstring_release(adopted, converted);
+  nts_release(adopted);
+
+  static const uint16_t stable_wide[] = {'s', 'p', 'a', 'n'};
+  const NtsStringView wide_view = {
+      stable_wide, 4, NTS_STRING_VIEW_IMMORTAL | NTS_STRING_VIEW_WIDE};
+  adopted = nts_string_from_required_view(&wide_view);
+  ok("an immortal view preserves even an unnecessarily wide span",
+     (adopted->flags & NTS_TWO_BYTE) != 0 &&
+         NTS_ELEMENTS(adopted, const uint16_t) == stable_wide &&
+         nts_unit(adopted, 3) == 'n');
   nts_release(adopted);
 
   unsigned char temporary[] = {'s', 'p', 'a', 'n'};
@@ -1102,9 +1149,21 @@ int main(int argc, char **argv) {
     fputs("FAIL embedded zero was passed across the C boundary\n", stderr);
     return 1;
   }
+  if (argc == 2 && strcmp(argv[1], "inline-release-slice") == 0) {
+    NtsString *owner = nts_string_from_utf8("a sorted set of slices", 22);
+    NtsString *slice = nts_str_slice(owner, 2, 20);
+    if ((slice->flags & NTS_STRING_SLICE) == 0) {
+      fputs("FAIL the release control did not make a retained slice\n", stderr);
+      return 1;
+    }
+    nts_release_inline_string(slice);
+    fputs("FAIL an inline release accepted a retained slice\n", stderr);
+    return 1;
+  }
 
   representation_survives_a_retain();
   nested_slices_own_the_backing_storage();
+  inline_string_release_keeps_other_credits();
   slice_owners_and_destinations_are_safe();
   slice_retention_rule();
   c_conversions_bound_the_slice();

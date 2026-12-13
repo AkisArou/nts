@@ -328,6 +328,7 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
     let uncounted: Vec<&&str> = NATIVE_COLUMN_HELPERS
         .iter()
         .chain(&NATIVE_CONCAT_ABI_HELPERS)
+        .chain(&NATIVE_INLINE_STRING_HELPERS)
         .filter(|name| !refused_names.contains(**name))
         .collect();
     assert!(
@@ -516,9 +517,19 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
 // two wide backtracking helpers. C and LLVM compile their matchers.
 // 160 for NATIVE_CONCAT_ABI_HELPERS, below: only native emitters call them.
 // 165 adds a raw Set's five forms to NATIVE_COLUMN_HELPERS.
-const REFUSED_FLOOR: usize = 165;
+// 171 for native inline string reads, comparisons and release.
+const REFUSED_FLOOR: usize = 171;
 
 const NATIVE_CONCAT_ABI_HELPERS: [&str; 2] = ["nts_str_bigint_fragment", "nts_str_concat_alloc"];
+
+const NATIVE_INLINE_STRING_HELPERS: [&str; 6] = [
+    "nts_inline_char_code_at_fn",
+    "nts_inline_char_code_at_int_fn",
+    "nts_inline_unit_fn",
+    "nts_release_inline_string",
+    "nts_string_cmp_storage",
+    "nts_string_eq_storage",
+];
 
 /// The raw f64 column forms of a `Map`'s and a `Set`'s helpers
 /// (`hir::tables::layout`). Only the C and LLVM preparation selects them; this
