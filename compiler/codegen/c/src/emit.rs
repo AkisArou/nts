@@ -8032,7 +8032,7 @@ mod tests {
         };
         let op = value(i32_ty);
         for (bin, operator) in [(BinOp::Add, "+"), (BinOp::Sub, "-"), (BinOp::Mul, "*")] {
-            let text = binary_text(&func, &op, "out", bin, ValueId(0), ValueId(1), false);
+            let text = binary_text(&func, &op, "out", bin, ValueId(0), ValueId(1), (false, 0));
             assert_eq!(
                 text,
                 format!(
