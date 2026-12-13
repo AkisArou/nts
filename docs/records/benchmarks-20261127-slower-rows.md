@@ -4,17 +4,13 @@ Issue #1105 follows 58 benchmark cells in 16 cases. The original population is
 `~/.cache/nts-scratch/coordinator/nightly-20261127/slower.tsv` (SHA-256
 `ede9b78ecee45ac6a7d0dd5e2dc45e481ad56b5181204770086763fced5d65c9`).
 The table at `90f0e2f624` identifies the best run for each 11-27 cell.
-The current standing comes from the table at `f8cbf2f39f64`.
+The follow-up standing comes from the 12-10 table at `f8cbf2f39f64`.
 [#1105](https://github.com/AkisArou/nts/issues/1105),
 [2026-11-27 run](../../results/benchmarks/runs/2026-11-27-0cd07c4baf18-fd2c4e9c08e84cdb8985aee8fc3a0141.json),
 [2026-12-10 run](../../results/benchmarks/runs/2026-12-10-797b0cffee08-84d2a960ce6846898217490d56e4dfe3.json)
 
-The current report puts 44 cells inside their ratio allowance. Thirteen
-show a ratio loss with backend time inside its allowance. One, `json-serialize`
-on C against ScriptC, also exceeds its backend time allowance. The older
-report allowed comparisons across different comparator builds. Of the 58
-original cells, 28 used a different node or Bun build at their own best.
-Every comparator in the original list had a lower measured time on 11-27
+The 11-27 report allowed comparisons across different comparator builds.
+Every denominator in the original list had a lower measured time on 11-27
 than at the cell's own best. For example, on `map-and-set`, C took
 4,609.87 ns at its best and 4,606.47 ns on 11-27. Node went from 9,477.27 ns
 on v24.20.0 to 7,110.88 ns on v26.13.0. On `json-stringify-typed`, Bun JIT
@@ -27,13 +23,13 @@ their ratio allowances on 12-10. The 11-24 investigation has no case
 in common with this list. [#805](https://github.com/AkisArou/nts/issues/805),
 [#1059](https://github.com/AkisArou/nts/issues/1059)
 
-The joined raw times, comparator identities and ratios for both sittings
+The joined raw times, comparator identities and ratios for both views
 are in `~/.cache/nts-scratch/1105/cell-history.json` (SHA-256
 `d87b725feae880a345c3b297804d3401e812cbf311f065bfe6dc1d83f7502349`).
 
 ## Historical artifact and machine observations
 
-The 11-27 compiler is `0cd07c4baf18`. Its nightly ran on CPU 4 with
+The 11-27 compiler is `0cd07c4baf18`. That nightly ran on CPU 4 with
 CPU 5 as the reserved sibling and started at a load of 21.45. CPU 5's
 user counter rose from 5,753 to 5,888 ticks over the whole run. The row
 and trial observations establish the conditions of each comparison. For
@@ -45,8 +41,10 @@ The comparator tool pin identifies the engine or compiler. The timer and
 entry SHA-256s identify the inputs to each timed comparator, and the Bun AOT
 and ScriptC executable SHA-256s also identify the generated products.
 Fifty-seven 11-27 pairs used different comparator artifacts and 28 of those
-also changed the tool pin. A changed artifact establishes different bytes.
-The time factors show how much of the ratio moved with the comparator.
+also changed the tool pin. In 50 of the 57, backend time stayed within its
+allowance and the faster comparator accounted for the ratio flag. This
+removed seven of the 11 best-run revisions from the build list. The
+remaining comparisons used the original best endpoints and `0cd07c4baf18`.
 
 For `record-word-counts` on JVM against Bun AOT, the historical Bun pin
 moved from `3a9ea0043` to `89452d2ac`, and the AOT executable moved
@@ -61,13 +59,16 @@ observations and individual times for each pair are in
 `~/.cache/nts-scratch/1105/cell-artifacts.json` (SHA-256
 `b6aa304cbde9e9abbb1f99f565c38c04ce7ad960f6e38191be8e384229a69a28`).
 
-## Timing evidence
+## December 10 follow-up timing
+
+The 12-10 report puts 44 cells inside their ratio allowance. Thirteen show a
+ratio loss with backend time inside its allowance. One, `json-serialize` on C
+against ScriptC, also exceeds its backend time allowance.
 
 In the 13 ratio-loss cells, 12-10 backend times range from 0.816× to 1.040×
 their best-run times, all within their backend allowances. Comparator times
-range from 0.548× to 0.858×. All 13 comparator version, digest and commit
-checks match. The quotient of the two timing factors accounts for each ratio
-loss.
+range from 0.548× to 0.858×. All 13 tool pins match. Ten use different timed
+artifacts. The quotient of the two timing factors accounts for each ratio loss.
 
 On C against ScriptC, `json-serialize` took 6.767 µs on 12-10, above the
 6.133 µs best at `fded76fbd420`. ScriptC went from 24.812 to 24.345 µs.
@@ -94,7 +95,7 @@ The 12-10 counts, oracle receipts, timing samples and admission checks are
 indexed by `~/.cache/nts-scratch/1105/evidence.sha256` (SHA-256
 `e0f22f22ba489ea4a4b3c1cb3c5a0eda9c4fc2c59d38f3d5674ba03f6b378bcd`).
 
-## Instruction counts
+## December 10 follow-up counts
 
 The release benchmark binaries embed their own compiler revisions. The
 replayed counts used cases, drivers and Node tooling from a private checkout
@@ -150,7 +151,7 @@ The samples are in `~/.cache/nts-scratch/1105/counts/jvm-repeat.log`
 | `record-word-counts` | `6a981d6c7bfd` | 8,192 | 195,522 | 194,601 | 1.0008× / 1.0053× | `e4be718ed780a80da2bfb47daf4afff15df6dae60d8ce4b2d57e9e71688f4d55` |
 | `symbol-keyed-map` | `6a981d6c7bfd` | 4,096 | 544,007 | 543,882 | 1.0065× / 1.0322× | `842f2d75323e53305be57ee71c499645dce096016bf3fa3a8654971972960a01` |
 
-## Cell verdicts
+## December 10 follow-up standing
 
 Each current/best pair is the backend time divided by the comparator time.
 The change is the current ratio divided by the best ratio. The full joined
