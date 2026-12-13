@@ -18,7 +18,7 @@
 // expect-ir: c llvm: count call.extern(nts_map_new_f64) in fromWideEntries == 0
 // expect-ir: c llvm: count call.extern(nts_map_new_f64) in made == 0
 // expect-ir: c llvm: count call.extern(nts_map_set_f64) in returnedMap == 0
-// expect-ir: c llvm: count call.extern(nts_map_new_f64) in inlineClosureWriter == 0
+// expect-ir: c llvm: count call.extern(nts_map_new_f64) in inlineClosureWriter >= 1
 // expect-ir: c llvm: count call.extern(nts_map_new_f64) in forEachNumeric >= 1
 // expect-ir: c llvm: count call.extern(nts_map_value_at_f64) in forEachNumeric >= 1
 // expect-ir: c llvm: count call.extern(nts_map_new_f64) in forEachMutating >= 1
@@ -34,7 +34,7 @@
 // expect-ir: c llvm: count call.extern(nts_map_get_f64) in numberKeys >= 1
 // expect-ir: c llvm: count call.extern(nts_map_new) in fromWideEntries >= 1
 // expect-ir: c llvm: count call.extern(nts_map_new) in made >= 1
-// expect-ir: c llvm: count call.extern(nts_map_new) in inlineClosureWriter >= 1
+// expect-ir: c llvm: count call.extern(nts_map_new) in inlineClosureWriter == 0
 // expect-ir: c llvm: count call.extern(nts_map_new) in inArray >= 1
 // expect-ir: c llvm: count call.extern(nts_map_new) in inMapValue >= 1
 // expect-ir: c llvm: count call.extern(nts_map_new) in generated__resume >= 1
