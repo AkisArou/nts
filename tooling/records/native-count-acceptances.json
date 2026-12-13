@@ -36,6 +36,102 @@
       "sha256": "799159e90b781036432b950439fe2146cac91d8064d56f8baae02105ca63f84e",
       "decision": "1481-count-rises on #1481 (2026-12-12). Owner accepted all three rises.",
       "issue": 1481
+    },
+    {
+      "path": "benchmarks/cases/clbg-fasta",
+      "backend": "c",
+      "perOp": 24278264,
+      "source": "3158efa5f014f47de6744bdc7038b4a4b30485000f3da8b2be8915214e2e0e64",
+      "driver": "73773f455c72f3cc231774d12abc56a6823deb343413897322493ab6fd2a6e86",
+      "commit": "87aff0fa36ea96228dd890b19232f7afb9e91e11",
+      "evidence": "~/.cache/nts-scratch/1468/final/count-rises-87aff0fa36ea.md",
+      "sha256": "0e6c1b3346ef5bb318f247c53b7f559f28deeeadf64261a5abe231b5f17eb026",
+      "decision": "1468-count-rises on #1468 (comment 7669617324, 2026-12-13). Owner accepted all four rises.",
+      "issue": 1468
+    },
+    {
+      "path": "benchmarks/cases/clbg-fasta",
+      "backend": "llvm",
+      "perOp": 24163895,
+      "source": "3158efa5f014f47de6744bdc7038b4a4b30485000f3da8b2be8915214e2e0e64",
+      "driver": "73773f455c72f3cc231774d12abc56a6823deb343413897322493ab6fd2a6e86",
+      "commit": "87aff0fa36ea96228dd890b19232f7afb9e91e11",
+      "evidence": "~/.cache/nts-scratch/1468/final/count-rises-87aff0fa36ea.md",
+      "sha256": "0e6c1b3346ef5bb318f247c53b7f559f28deeeadf64261a5abe231b5f17eb026",
+      "decision": "1468-count-rises on #1468 (comment 7669617324, 2026-12-13). Owner accepted all four rises.",
+      "issue": 1468
+    },
+    {
+      "path": "benchmarks/cases/clbg-k-nucleotide",
+      "backend": "c",
+      "perOp": 17283792,
+      "source": "9feff02a5d8977b9d8ef0aa11279fc5e20f73c635ce50dc6e27b95fe23bd05dd",
+      "driver": "73773f455c72f3cc231774d12abc56a6823deb343413897322493ab6fd2a6e86",
+      "commit": "87aff0fa36ea96228dd890b19232f7afb9e91e11",
+      "evidence": "~/.cache/nts-scratch/1468/final/count-rises-87aff0fa36ea.md",
+      "sha256": "0e6c1b3346ef5bb318f247c53b7f559f28deeeadf64261a5abe231b5f17eb026",
+      "decision": "1468-count-rises on #1468 (comment 7669617324, 2026-12-13). Owner accepted all four rises.",
+      "issue": 1468
+    },
+    {
+      "path": "benchmarks/cases/clbg-k-nucleotide",
+      "backend": "llvm",
+      "perOp": 17272394,
+      "source": "9feff02a5d8977b9d8ef0aa11279fc5e20f73c635ce50dc6e27b95fe23bd05dd",
+      "driver": "73773f455c72f3cc231774d12abc56a6823deb343413897322493ab6fd2a6e86",
+      "commit": "87aff0fa36ea96228dd890b19232f7afb9e91e11",
+      "evidence": "~/.cache/nts-scratch/1468/final/count-rises-87aff0fa36ea.md",
+      "sha256": "0e6c1b3346ef5bb318f247c53b7f559f28deeeadf64261a5abe231b5f17eb026",
+      "decision": "1468-count-rises on #1468 (comment 7669617324, 2026-12-13). Owner accepted all four rises.",
+      "issue": 1468
+    },
+    {
+      "path": "benchmarks/cases/number-format-double",
+      "backend": "c",
+      "perOp": 101729,
+      "source": "602c0502ca823449d3e1759c32ce72e6cb08834ed304c9ac4a51ebf68c8ae36d",
+      "driver": "73773f455c72f3cc231774d12abc56a6823deb343413897322493ab6fd2a6e86",
+      "commit": "87aff0fa36ea96228dd890b19232f7afb9e91e11",
+      "evidence": "~/.cache/nts-scratch/1468/final/count-rises-87aff0fa36ea.md",
+      "sha256": "0e6c1b3346ef5bb318f247c53b7f559f28deeeadf64261a5abe231b5f17eb026",
+      "decision": "1468-count-rises on #1468 (comment 7669617324, 2026-12-13). Owner accepted all four rises.",
+      "issue": 1468
+    },
+    {
+      "path": "benchmarks/cases/number-format-double",
+      "backend": "llvm",
+      "perOp": 101724,
+      "source": "602c0502ca823449d3e1759c32ce72e6cb08834ed304c9ac4a51ebf68c8ae36d",
+      "driver": "73773f455c72f3cc231774d12abc56a6823deb343413897322493ab6fd2a6e86",
+      "commit": "87aff0fa36ea96228dd890b19232f7afb9e91e11",
+      "evidence": "~/.cache/nts-scratch/1468/final/count-rises-87aff0fa36ea.md",
+      "sha256": "0e6c1b3346ef5bb318f247c53b7f559f28deeeadf64261a5abe231b5f17eb026",
+      "decision": "1468-count-rises on #1468 (comment 7669617324, 2026-12-13). Owner accepted all four rises.",
+      "issue": 1468
+    },
+    {
+      "path": "benchmarks/cases/str-append-loop",
+      "backend": "c",
+      "perOp": 326449,
+      "source": "458baac935ae0e1619d4dc62f3126bbf4f1617941e10f082bf6b9e621c0665ec",
+      "driver": "73773f455c72f3cc231774d12abc56a6823deb343413897322493ab6fd2a6e86",
+      "commit": "87aff0fa36ea96228dd890b19232f7afb9e91e11",
+      "evidence": "~/.cache/nts-scratch/1468/final/count-rises-87aff0fa36ea.md",
+      "sha256": "0e6c1b3346ef5bb318f247c53b7f559f28deeeadf64261a5abe231b5f17eb026",
+      "decision": "1468-count-rises on #1468 (comment 7669617324, 2026-12-13). Owner accepted all four rises.",
+      "issue": 1468
+    },
+    {
+      "path": "benchmarks/cases/str-append-loop",
+      "backend": "llvm",
+      "perOp": 326448,
+      "source": "458baac935ae0e1619d4dc62f3126bbf4f1617941e10f082bf6b9e621c0665ec",
+      "driver": "73773f455c72f3cc231774d12abc56a6823deb343413897322493ab6fd2a6e86",
+      "commit": "87aff0fa36ea96228dd890b19232f7afb9e91e11",
+      "evidence": "~/.cache/nts-scratch/1468/final/count-rises-87aff0fa36ea.md",
+      "sha256": "0e6c1b3346ef5bb318f247c53b7f559f28deeeadf64261a5abe231b5f17eb026",
+      "decision": "1468-count-rises on #1468 (comment 7669617324, 2026-12-13). Owner accepted all four rises.",
+      "issue": 1468
     }
   ]
 }
