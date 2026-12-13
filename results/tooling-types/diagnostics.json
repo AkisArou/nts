@@ -203,6 +203,8 @@
         "tooling/bench/census-frames.ts",
         "tooling/bench/comparator-pins.test.ts",
         "tooling/bench/comparator-pins.ts",
+        "tooling/bench/comparator-workspace.test.ts",
+        "tooling/bench/comparator-workspace.ts",
         "tooling/bench/compile-outcome.ts",
         "tooling/bench/compile-producer.test.ts",
         "tooling/bench/compile-producer.ts",
@@ -1544,7 +1546,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:ce3329387d6967c18f4ca132f95ce3fcf131dd226f1e91ef20b5bd7a3cfaaf83"
+      "source": "sha256:1a581fc26e24a0d402048bf134cdcafeebc5130429a29b96411a2ee97e2229d8"
     }
   }
 }
