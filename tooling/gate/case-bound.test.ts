@@ -1,4 +1,4 @@
-import {scriptedCommand,commandSample} from './command-observations-fixture.ts';
+import {scriptedCommand,commandSample,commandObservationFixture} from './command-observations-fixture.ts';
 import type {CommandSample} from './command-liveness.ts';
 import type {ActiveResult} from './active-command.ts';
 import {fixtureEnvironment} from "./test-environment.ts";
@@ -13,8 +13,8 @@ import {spawnSync} from "node:child_process";
 import { existsSync, readFileSync,writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { type activeCommand, COMMAND_CPU_BUDGET_SECONDS, COMPILE_CPU_BOUND_SECONDS } from "./active-command.ts";
-import { CASE_TIMEOUT_EXIT, CASE_UNMEASURED_EXIT, parseCaseBound, runCaseBound } from "./case-bound.ts";
+import { activeCommand, COMMAND_CPU_BUDGET_SECONDS, COMPILE_CPU_BOUND_SECONDS } from "./active-command.ts";
+import { CASE_TIMEOUT_EXIT, CASE_UNMEASURED_EXIT, parseCaseBound, runCaseBound, type CaseBoundArguments } from "./case-bound.ts";
 import { testScratch } from "./test-scratch.ts";
 import {prepareChildObserver} from './child-rusage.ts';
 import {readBuildUsage} from './build-usage.ts';
@@ -24,7 +24,6 @@ const observed=(samples:readonly CommandSample[],output:Partial<ActiveResult>={}
   return scriptedCommand(command,options,samples,output);
 };
 const bound=(values={})=>({cpuSeconds:60,idleMs:300,command:'compiler',args:[],...values});
-const quiet={out:(_text:string)=>{},err:(_text:string)=>{}};
 
 function frame(t: { after: (fn: () => void) => void }) {
   const dir = testScratch(t, "case-bound");
@@ -33,43 +32,57 @@ function frame(t: { after: (fn: () => void) => void }) {
     read: () => existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) as { kind: string; verdict: string } : null };
 }
 
+function assertExit(actual:number|null,expected:number,diagnostic:string,f:ReturnType<typeof frame>){
+  if(actual!==expected){
+    const receipt=f.read();
+    assert.equal(actual,expected,`exit ${actual}, expected ${expected}\nstep receipt: ${JSON.stringify(receipt)}\n${diagnostic||'(no diagnostic output)'}`);
+  }
+}
+
+async function expectCaseExit(f:ReturnType<typeof frame>,expected:number,options:CaseBoundArguments,run:typeof activeCommand){
+  let stdout='',stderr='';
+  const actual=await runCaseBound(options,f.env,{out:text=>{stdout+=text;},err:text=>{stderr+=text;}},run);
+  assertExit(actual,expected,stderr,f);
+  return {stdout,stderr};
+}
+
 test("a compile past its own-CPU bound timed out: stopped, and nothing published for the step", async t => {
-  const f=frame(t),err:string[]=[];
-  const code=await runCaseBound(bound({ownCpuSeconds:0.3}),f.env,{...quiet,err:text=>err.push(text)},observed([commandSample(300,{own:30,busy:true})]));
-  assert.equal(code,CASE_TIMEOUT_EXIT);assert.match(err.join(''),/used its 0\.3 s CPU bound: its own CPU reached/);
+  const f=frame(t);
+  const {stderr}=await expectCaseExit(f,CASE_TIMEOUT_EXIT,bound({ownCpuSeconds:0.3}),observed([commandSample(300,{own:30,busy:true})]));
+  assert.match(stderr,/used its 0\.3 s CPU bound: its own CPU reached/);
   assert.equal(f.read(),null,'a timeout is the case outcome, not a hold');
   assert.ok(COMPILE_CPU_BOUND_SECONDS===600&&COMPILE_CPU_BOUND_SECONDS<COMMAND_CPU_BUDGET_SECONDS);
 });
 
 test("the bound is the command's own CPU: a child's CPU reaches only the group's budget, which is unmeasured", async t => {
   const f=frame(t);
-  const code=await runCaseBound(bound({ownCpuSeconds:0.3,cpuSeconds:1}),f.env,quiet,observed([commandSample(300,{cpu:100,own:0,busy:true,processOwn:{pid:71,cpu:100}})]));
-  assert.equal(code,CASE_UNMEASURED_EXIT);assert.equal(f.read()?.kind,'runaway');
+  await expectCaseExit(f,CASE_UNMEASURED_EXIT,bound({ownCpuSeconds:0.3,cpuSeconds:1}),observed([commandSample(300,{cpu:100,own:0,busy:true,processOwn:{pid:71,cpu:100}})]));
+  assert.equal(f.read()?.kind,'runaway');
 });
 
 test("a build bounds each process's own CPU, so a waiting driver cannot hide a spinning linker", async t => {
-  const f=frame(t),err:string[]=[];
-  const code=await runCaseBound(bound({eachProcessCpuSeconds:0.3}),f.env,{...quiet,err:text=>err.push(text)},observed([commandSample(300,{cpu:30,own:0,busy:true,processOwn:{pid:71,cpu:30}})]));
-  assert.equal(code,CASE_TIMEOUT_EXIT);assert.match(err.join(''),/used its 0\.3 s CPU bound: process 71 own CPU reached/);
+  const f=frame(t);
+  const {stderr}=await expectCaseExit(f,CASE_TIMEOUT_EXIT,bound({eachProcessCpuSeconds:0.3}),observed([commandSample(300,{cpu:30,own:0,busy:true,processOwn:{pid:71,cpu:30}})]));
+  assert.match(stderr,/used its 0\.3 s CPU bound: process 71 own CPU reached/);
   assert.equal(f.read(),null,'a build timeout is a recorded case failure, never a step hold');
 });
 
 test("the build bound does not add together different processes' own CPU", async t => {
   const f=frame(t);
-  const code=await runCaseBound(bound({eachProcessCpuSeconds:0.3}),f.env,quiet,observed([commandSample(300,{cpu:60,own:0,busy:true,processOwn:{pid:71,cpu:20}})]));
-  assert.equal(code,0);assert.equal(f.read(),null);
+  await expectCaseExit(f,0,bound({eachProcessCpuSeconds:0.3}),observed([commandSample(300,{cpu:60,own:0,busy:true,processOwn:{pid:71,cpu:20}})]));
+  assert.equal(f.read(),null);
 });
 
 test("the helper's exits: the command's own, 125 for a timeout, 124 for what it could not measure", async t => {
-  const out:string[]=[],err:string[]=[],write={out:(text:string)=>out.push(text),err:(text:string)=>err.push(text)},f=frame(t);
-  assert.equal(await runCaseBound(bound(),f.env,write,observed([],{status:3,stdout:'said\n'})),3);
-  assert.deepEqual(out,['said\n']);
-  assert.equal(await runCaseBound(bound(),f.env,write,observed([],{status:null,signal:'SIGTERM'})),128+15);
-  assert.equal(await runCaseBound(bound({ownCpuSeconds:0.3}),f.env,write,observed([commandSample(300,{own:30})])),CASE_TIMEOUT_EXIT);
-  assert.match(err.at(-1)!,/^timed out: .*used its 0\.3 s CPU bound/);assert.equal(f.read(),null);
-  assert.equal(await runCaseBound(bound(),f.env,write,observed([commandSample(300)])),CASE_UNMEASURED_EXIT);
+  const f=frame(t);
+  const {stdout}=await expectCaseExit(f,3,bound(),observed([],{status:3,stdout:'said\n'}));
+  assert.equal(stdout,'said\n');
+  await expectCaseExit(f,128+15,bound(),observed([],{status:null,signal:'SIGTERM'}));
+  const {stderr}=await expectCaseExit(f,CASE_TIMEOUT_EXIT,bound({ownCpuSeconds:0.3}),observed([commandSample(300,{own:30})]));
+  assert.match(stderr,/^timed out: .*used its 0\.3 s CPU bound/);assert.equal(f.read(),null);
+  await expectCaseExit(f,CASE_UNMEASURED_EXIT,bound(),observed([commandSample(300)]));
   assert.deepEqual([f.read()?.kind,f.read()?.verdict],['hung','NOT RUN']);
-  assert.equal(await runCaseBound(bound(),f.env,write,observed([],{error:new Error('missing executable')})),CASE_UNMEASURED_EXIT);
+  await expectCaseExit(f,CASE_UNMEASURED_EXIT,bound(),observed([],{error:new Error('missing executable')}));
   assert.deepEqual([f.read()?.kind,f.read()?.verdict],['tooling-setup','INSTRUMENT']);
 });
 
@@ -88,11 +101,9 @@ test("the helper's arguments", () => {
 test("supervisor receipts start on their own line after unterminated tool stderr",async t=>{
   const f=frame(t);
   for(const mode of ['spin','idle']){
-    const err:string[]=[];
     const run=observed([commandSample(300,{own:mode==='spin'?30:0})],{stderr:'partial diagnostic'});
-    const code=await runCaseBound(bound({ownCpuSeconds:0.3}),f.env,{...quiet,err:text=>err.push(text)},run);
-    assert.equal(code,mode==='spin'?CASE_TIMEOUT_EXIT:CASE_UNMEASURED_EXIT);
-    assert.match(err.join(''),mode==='spin'?/partial diagnostic\ntimed out: /:/partial diagnostic\nnot measured: /);
+    const {stderr}=await expectCaseExit(f,mode==='spin'?CASE_TIMEOUT_EXIT:CASE_UNMEASURED_EXIT,bound({ownCpuSeconds:0.3}),run);
+    assert.match(stderr,mode==='spin'?/partial diagnostic\ntimed out: /:/partial diagnostic\nnot measured: /);
   }
 });
 
@@ -107,7 +118,7 @@ import {scriptedCommand,commandSample} from ${JSON.stringify(fixtureModule)};
 const run=async(command,args,options)=>scriptedCommand(command,options,[commandSample(300,{own:${mode==='spin'?30:0}})],{stdout:'partial stdout'});
 process.exitCode=await runCaseBound(${JSON.stringify(options)},process.env,undefined,run);`;
     const result=spawnSync("sh",["-c",'exec "$@" 2>&1',"merged-bound",process.execPath,"--input-type=module","-e",script],{env,encoding:"utf8"});
-    assert.equal(result.status,mode==="spin"?CASE_TIMEOUT_EXIT:CASE_UNMEASURED_EXIT,result.stdout+result.stderr);
+    assertExit(result.status,mode==="spin"?CASE_TIMEOUT_EXIT:CASE_UNMEASURED_EXIT,result.stdout+result.stderr,f);
     assert.equal(result.stderr,"");
     assert.match(result.stdout,mode==="spin"?/partial stdout\ntimed out: /:/partial stdout\nnot measured: /);
   }
@@ -117,14 +128,18 @@ test('build usage retains exact completed CPU and original streams and exits',as
   const f=frame(t),directory=join(f.path,'..'),prepared=prepareChildObserver(directory,f.env);
   assert.ok(prepared.observer,prepared.error??'the owned waited-child observer was prepared');
   for(const status of [0,7]){
-    const report=join(directory,'usage-'+status+'.json'),out:string[]=[],err:string[]=[];
+    const report=join(directory,'usage-'+status+'.json');
     const args=['-e',"let x=0;for(let i=0;i<5e6;i++)x^=i;process.stdout.write('answer:'+x);process.stderr.write('diagnostic');process.exitCode="+status];
-    const code=await runCaseBound(bound({command:process.execPath,args,eachProcessCpuSeconds:600,
-      usage:{observer:prepared.observer,report}}),f.env,{out:text=>out.push(text),err:text=>err.push(text)});
-    assert.equal(code,status);assert.equal(out.join(''),'answer:0');assert.equal(err.join(''),'diagnostic');
+    // The real child and waited observer complete without any liveness samples.
+    const {observations}=commandObservationFixture();
+    const {stdout,stderr}=await expectCaseExit(f,status,bound({command:process.execPath,args,eachProcessCpuSeconds:600,
+      usage:{observer:prepared.observer,report}}),(command,args,options)=>activeCommand(command,args,{...options,observations}));
+    assert.equal(stdout,'answer:0');assert.equal(stderr,'diagnostic');
     const usage=readBuildUsage(JSON.parse(readFileSync(report,'utf8')));
-    assert.equal(usage.status,status);assert.equal(usage.waited?.exit,status);assert.equal(usage.waited?.signal,0);
-    assert.ok(usage.waited&&usage.waited.user_s+usage.waited.sys_s>0,'a command shorter than the polling window still has waited CPU');
+    assertExit(usage.status,status,JSON.stringify(usage),f);
+    assertExit(usage.waited?.exit??null,status,JSON.stringify(usage),f);
+    assert.equal(usage.waited?.signal,0,JSON.stringify(usage));
+    assert.ok(usage.waited&&usage.waited.user_s+usage.waited.sys_s>0,'completed child CPU is retained without liveness samples');
     assert.deepEqual(usage.args,args);assert.equal(usage.unavailable,null);assert.equal(usage.sampledAtBound,null);
     assert.equal(f.read(),null);
   }
@@ -133,8 +148,8 @@ test('build usage retains exact completed CPU and original streams and exits',as
 test('a killed build keeps its sampled bound CPU separate from unavailable final rusage',async t=>{
   const f=frame(t),directory=join(f.path,'..'),report=join(directory,'killed.json');
   const run=observed([],{status:null,signal:'SIGKILL',timeout:'linker own CPU reached 604.130 s',sampledAtBound:{pid:71,cpu_s:604.13}});
-  const code=await runCaseBound(bound({eachProcessCpuSeconds:600,usage:{observer:{directory,binary:'private-observer'},report}}),f.env,quiet,run);
-  assert.equal(code,CASE_TIMEOUT_EXIT);assert.equal(f.read(),null);
+  await expectCaseExit(f,CASE_TIMEOUT_EXIT,bound({eachProcessCpuSeconds:600,usage:{observer:{directory,binary:'private-observer'},report}}),run);
+  assert.equal(f.read(),null);
   const usage=readBuildUsage(JSON.parse(readFileSync(report,'utf8')));
   assert.equal(usage.waited,null);assert.match(usage.unavailable!,/before final waited rusage/);
   assert.deepEqual(usage.sampledAtBound,{pid:71,cpu_s:604.13});assert.match(usage.reason!,/604\.130/);
@@ -144,7 +159,7 @@ test('successful builds refuse missing or malformed waited accounting instead of
   const f=frame(t),directory=join(f.path,'..'),report=join(directory,'invalid.json');
   for(const body of [undefined,'{}']){
     if(body!==undefined)writeFileSync(report+'.child',body);
-    const code=await runCaseBound(bound({eachProcessCpuSeconds:600,usage:{observer:{directory,binary:'private-observer'},report}}),f.env,quiet,observed([]));
-    assert.equal(code,CASE_UNMEASURED_EXIT);assert.equal(f.read()?.kind,'tooling-setup');assert.equal(existsSync(report),false);
+    await expectCaseExit(f,CASE_UNMEASURED_EXIT,bound({eachProcessCpuSeconds:600,usage:{observer:{directory,binary:'private-observer'},report}}),observed([]));
+    assert.equal(f.read()?.kind,'tooling-setup');assert.equal(existsSync(report),false);
   }
 });
