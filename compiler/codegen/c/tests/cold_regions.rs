@@ -44,7 +44,7 @@ fn an_outlined_throw_region_is_cold_and_never_inlined() {
     )
     .unwrap();
     std::fs::write(dir.join("main.ts"), SOURCE).unwrap();
-    let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
+    let snapshot = Frontend::new(dir.to_path_buf())
         .with_checkers(std::num::NonZeroU16::MIN)
         .snapshot(&dir.join("tsconfig.json"))
         .unwrap();

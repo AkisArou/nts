@@ -83,7 +83,7 @@ fn prepared(name: &str, backend: Backend) -> hir::Prepared {
         r#"{"compilerOptions":{"target":"ESNext","module":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
     )
     .expect("tsconfig");
-    let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
+    let snapshot = Frontend::new(root.to_path_buf())
         .with_checkers(std::num::NonZeroU16::MIN)
         .snapshot(&config)
         .expect("capture");

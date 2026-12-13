@@ -1515,6 +1515,13 @@
       }
     },
     {
+      "source": "compiler/codegen/c/tests/cold_regions.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/c/tests/com.rs",
       "declarations": {
         "imports": [],
@@ -3231,6 +3238,13 @@
     },
     {
       "source": "compiler/codegen/common/src/writer.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/common/test-support/c_cold_regions.rs",
       "declarations": {
         "imports": [],
         "assets": []
@@ -6967,6 +6981,20 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/cold_regions.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/src/hir/cold_regions/tests.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/concat.rs",
       "declarations": {
         "imports": [],
@@ -9780,6 +9808,13 @@
             "path": "programs/closure-results/tsconfig.json"
           }
         ]
+      }
+    },
+    {
+      "source": "compiler/core/tests/cold_regions.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
       }
     },
     {
