@@ -21,10 +21,12 @@ import {
   sittingDirectory,
   writeSitting,
   type Json,
+  type Comparator,
   type RunRecord,
 } from "./run-record.ts";
 import { fromNts, type Metadata } from "./run-producers.ts";
 import { pinnedComparators, sha256 } from "./comparator-pins.ts";
+import { comparatorRecipes } from "./comparator-workspace.ts";
 import { groupRows, readBenchmarkGroups } from "./groups.ts";
 import { readJournal } from "./run-journal.ts";
 import { requireCoveredDepInfo, requireSourceDigest } from "./source-identity.ts";
@@ -57,6 +59,7 @@ function cleanSources(root: string): void {
 export function begin(root: string, binary: string, sourceDigest: string): Metadata {
   cleanSources(root);
   const pins = pinnedComparators(root),
+    recipes = comparatorRecipes(),
     commit = command("git", gitArguments(["rev-parse", "HEAD"]), root),
     startedAt = new Date().toISOString();
   assert.match(sourceDigest, /^[a-f0-9]{64}$/, "nts-bench names no source digest; rebuild it");
@@ -76,6 +79,7 @@ export function begin(root: string, binary: string, sourceDigest: string): Metad
     new URL("../../benchmarks/common/BenchPromise.java",import.meta.url),
     new URL("./src/main.rs",import.meta.url),
     new URL("./host-columns.ts",import.meta.url),
+    new URL("./comparator-workspace.ts",import.meta.url),
     new URL("./typed-timer.ts",import.meta.url),
     new URL("./launch.c",import.meta.url),
     new URL("./launcher.ts",import.meta.url),
@@ -119,7 +123,9 @@ export function begin(root: string, binary: string, sourceDigest: string): Metad
         coreDumps: "all comparator children disable core dumps",
       },
     },
-    comparators: pins.builds,
+    // Each pinned build with the recipe host-columns.ts runs it under.
+    comparators: Object.fromEntries(Object.entries(pins.builds).map(([comparator, build]) =>
+      [comparator, build && { ...build, recipe: recipes[comparator as Comparator] }])) as RunRecord["comparators"],
     verdictPolicy: POLICY,
     provenance: {
       kind: "official nts-bench",

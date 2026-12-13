@@ -7,8 +7,8 @@ under `results/benchmarks/runs/`. Each native backend faces every comparator
 independently. The rendered `full.md` uses the newest complete run; partial runs
 remain records of their own. Each backend/comparator pair compares its within-run
 ratio with its best prior ratio on the same machine, source/input inventory and
-harness contract. Timed pairs also require matching comparator digests, versions
-and commits. A ratio loss exceeds max(1.05, the product of the current and
+harness contract. Timed pairs also require matching comparator digests, versions,
+commits and recipes. A ratio loss exceeds max(1.05, the product of the current and
 prior backend and comparator spreads). A timed loss is marked SLOWER only if
 the current backend time divided by its prior time also exceeds max(1.05, the
 product of those two backend spreads). The report retains ratio losses, both
@@ -28,7 +28,22 @@ never downloads or builds an engine. A missing artifact is an absent cell with a
 reason; an installed artifact with the wrong checksum is an instrument error.
 Bun JIT and AOT use the same verified binary; AOT runs an executable made by
 `bun build --compile --aot`. ScriptC always receives `--node-islands=off`, with no
-explicit Node bridges. Refusals, aborts, build failures, CPU-budget exhaustion and
+explicit Node bridges.
+
+Every engine runs, and Bun AOT and ScriptC build, from the row's comparator
+workspace (`comparator-workspace.ts`): a directory outside the repository
+holding copies of the row's captured sources at their repository-relative
+paths, a `package.json` giving them the module type `benchmarks/package.json`
+does, the corpus's compile options (`tsconfig.fixtures.json`) as
+`tsconfig.json`, and an empty `bunfig.toml`. Bun is pinned to those files
+(`--no-env-file`, `--config`, `--tsconfig-override`, and for a compiled
+executable the `--no-compile-autoload-*` flags), so no file at the
+repository root or in an ancestor directory changes what an engine runs. The
+workspace's path is a function of the row and its build directory, since
+ScriptC's symbols hash its sources' absolute paths. Each engine's recipe, a
+digest of the files and flags it runs under, is recorded beside its pinned
+build in the run (`comparators`); the files themselves, with their digests,
+are in the row's provenance. Refusals, aborts, build failures, CPU-budget exhaustion and
 hangs retain their status and command receipts rather than a timing.
 
 All four engines execute one typed projection of the canonical JS timer. The
@@ -88,7 +103,7 @@ marker is an error. The `startup` group's rows are launch-to-exit rows.
 - **One sitting per row.** Every column, and `/bin/true` as the timer's own
   floor, launch in rotating rounds (round r starts at column r): three warm-up
   rounds, which only warm the page cache, then 21 timed rounds. All columns
-  share one cwd (the repository) and one environment: `HOME` and `TMPDIR`
+  share one cwd (the row's comparator workspace) and one environment: `HOME` and `TMPDIR`
   empty directories of the sitting, `PATH=/usr/bin:/bin`, `LANG=C.UTF-8`,
   `TZ=UTC`, and nothing inherited, so no comparator cache is switched on by
   ours. The environment's digest is in every cell.

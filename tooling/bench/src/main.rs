@@ -381,6 +381,12 @@ fn run() -> Result<()> {
         .as_deref()
         .map_or_else(|| root.join("target/bench"), Utf8PathBuf::from);
     std::fs::create_dir_all(&out).context("creating the build directory")?;
+    // Canonical from here on: every consumer (the host columns, the count
+    // FIFOs, the comparators' outputs) runs some of its children from a
+    // workspace of their own, where a relative path names something else.
+    let out = out
+        .canonicalize_utf8()
+        .with_context(|| format!("locating the build directory {out}"))?;
     // Written once; every case compiles against them.
     //
     // Every support file rather than the runtime alone, and unconditionally:

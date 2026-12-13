@@ -98,6 +98,10 @@ export type Build = {
   commit: string | null;
   sha256: string | null;
   command: string[];
+  /** SHA-256 of the configuration and flags the comparator runs under
+   * (comparator-workspace.ts); absent in a run made before comparators ran
+   * from a workspace of their own. */
+  recipe?: string;
 };
 export type RunRecord = {
   schemaVersion: 1;
@@ -359,7 +363,8 @@ function decode(value: unknown, derive: boolean): RunRecord {
   const comparators = Object.fromEntries(
     COMPARATORS.map((c) => {
       if (builds[c] === null) return [c, null];
-      const b = obj(builds[c], ["version", "commit", "sha256", "command"], "comparator " + c);
+      const recipe = builds[c] !== null && typeof builds[c] === "object" && Object.hasOwn(builds[c], "recipe");
+      const b = obj(builds[c], ["version", "commit", "sha256", "command", ...(recipe ? ["recipe"] : [])], "comparator " + c);
       return [
         c,
         {
@@ -367,6 +372,7 @@ function decode(value: unknown, derive: boolean): RunRecord {
           commit: nullableText(b.commit, c + ".commit"),
           sha256: nullableDigest(b.sha256, c + ".sha256"),
           command: list(b.command, c + ".command").map((x) => text(x, c + ".command")),
+          ...(recipe ? { recipe: digest(b.recipe, c + ".recipe") } : {}),
         },
       ];
     }),
@@ -605,9 +611,11 @@ function verifiedMeasure(row: Row, column: string): { value: number; spread: num
   const cell = row.cells[column], measured = cell && cell.verified ? measure(row, cell) : null;
   return measured && measured.spread !== null && ranked(row, column) ? { value: measured.value, spread: measured.spread } : null;
 }
+/** One pinned comparator, run under one recipe: a run without a recipe matches only another without. */
 function sameComparatorBuild(current: Build | null, prior: Build | null): boolean {
   return current?.sha256 != null && current.version != null && prior != null &&
-    current.sha256 === prior.sha256 && current.version === prior.version && current.commit === prior.commit;
+    current.sha256 === prior.sha256 && current.version === prior.version && current.commit === prior.commit &&
+    current.recipe === prior.recipe;
 }
 
 function bestRatio(currentRun: RunRecord, current: Row, backend: Backend, comparator: Comparator, rows: PriorRow[]): OwnBest | null {

@@ -1460,8 +1460,8 @@ locked session on CPU 4 and keep the wall-time floor below.
   most, and then a task. One night's run is in flight at a time: a night
   measures once the last run has landed or been given up.
 
-Timed own-best history requires matching comparator digests, versions and
-commits. A timed pair is SLOWER when the ratio loss crosses its allowance and
+Timed own-best history requires matching comparator digests, versions,
+commits and recipes (the files and flags a comparator runs under). A timed pair is SLOWER when the ratio loss crosses its allowance and
 the backend's time increase crosses its own allowance. Other ratio losses
 remain visible. An across-comparators timing verdict calls for counts and
 paired timings at the relevant revisions.

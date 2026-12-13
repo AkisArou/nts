@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 
-import { COMPILE_OPTIONS, PACKAGE_JSON, comparatorWorkspace, readComparatorSources, workspacePath } from "./comparator-workspace.ts";
+import { COMPILE_OPTIONS, PACKAGE_JSON, comparatorRecipes, comparatorWorkspace, readComparatorSources, workspacePath } from "./comparator-workspace.ts";
 import { testScratch } from "../gate/test-scratch.ts";
 
 /** A repository with a case that imports a shared module two levels up, and stray files at its root. */
@@ -96,4 +96,12 @@ test("a workspace refuses a source outside the repository and a parent inside it
   assert.deepEqual(readComparatorSources(join(base, "sources.json")), SOURCES);
   writeFileSync(join(base, "empty.json"), JSON.stringify([""]));
   assert.throws(() => readComparatorSources(join(base, "empty.json")), /lists no comparator sources/);
+});
+
+test("each comparator's recipe names its configuration, never where one row's workspace sat", () => {
+  const recipes = comparatorRecipes();
+  assert.deepEqual(Object.keys(recipes), ["node", "Bun JIT", "Bun AOT", "ScriptC"]);
+  for (const recipe of Object.values(recipes)) assert.match(recipe, /^[a-f0-9]{64}$/);
+  assert.equal(new Set(Object.values(recipes)).size, 4, "the engines run under different flags and files");
+  assert.deepEqual(comparatorRecipes(), recipes, "a pure function of the configuration");
 });

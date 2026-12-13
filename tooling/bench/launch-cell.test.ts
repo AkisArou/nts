@@ -23,7 +23,7 @@ function details(base: number, change: (launches: Launch[]) => void = () => {}):
 const absent = (status: Cell["status"], reason: string): Cell =>
   ({ status, nanoseconds: null, spread: null, checksum: null, verified: false, reason, details: null });
 
-function launchRun(cells: Record<string, Cell>, id = "launch", at = "2026-11-19T00:00:00.000Z", kind: string | null = "launch"): RunRecord {
+function launchRun(cells: Record<string, Cell>, id = "launch", at = "2026-11-19T00:00:00.000Z", kind: string | null = "launch", recipe?: unknown): RunRecord {
   const row = {
     name: "startup-hello", ...(kind === null ? {} : { kind }), workloadIdentity: digest, eligibleForBest: true, conditions: null,
     cells: Object.fromEntries(COLUMNS.map((column) => [column, cells[column] ?? absent("NOT_PROVIDED", "No hand-written reference for a launch case")])),
@@ -33,7 +33,7 @@ function launchRun(cells: Record<string, Cell>, id = "launch", at = "2026-11-19T
     schemaVersion: 1, id: `2026-11-19-${pin}-${id}`, startedAt: at, finishedAt: at, complete: true, inventory: ["startup-hello"],
     columns: [...COLUMNS], sourceCommit: pin, compiler: { commit: pin, sha256: digest },
     harness: { identity: digest, contract: "opaque-bit-input-v1", files: [] }, machine: { identity: "host-core-4", conditions: null },
-    comparators: Object.fromEntries(COMPARATORS.map(c => [c, { version: "fixture", commit: null, sha256: digest, command: [c] }])),
+    comparators: Object.fromEntries(COMPARATORS.map(c => [c, { version: "fixture", commit: null, sha256: digest, command: [c], ...(recipe === undefined ? {} : { recipe }) }])),
     verdictPolicy: POLICY, provenance: null, rows: [row],
   });
 }
@@ -133,6 +133,21 @@ test("a launch row's own best never comes from a throughput row of the same name
   assert.equal(best.run, earlierLaunch.id);
   assert.equal(ownBest(current, current.rows[0]!, "nts C", "node", [throughput, current]), null);
   assert.equal(ownBest(current, current.rows[0]!, "nts C", "node", [differentPin, current]), null);
+});
+
+test("a timed own best needs the comparator's recipe as well as its build: one run without a recipe matches only another", () => {
+  const recipe = "e".repeat(64), timedCell = (base: number) => cellOf(base);
+  const before = launchRun({ "nts C": timedCell(400), node: timedCell(40_000) }, "before", "2026-11-18T06:00:00.000Z");
+  const staged = launchRun({ "nts C": timedCell(450), node: timedCell(40_000) }, "staged", "2026-11-18T12:00:00.000Z", "launch", recipe);
+  const current = launchRun({ "nts C": timedCell(500), node: timedCell(40_000) }, "current", "2026-11-19T00:00:00.000Z", "launch", recipe);
+  assert.equal(current.comparators.node!.recipe, recipe, "the recipe survives sealing");
+  // The pre-workspace run has the better ratio, but its comparator ran under no recorded recipe.
+  assert.equal(ownBest(current, current.rows[0]!, "nts C", "node", [before, staged, current])?.run, staged.id);
+  assert.equal(ownBest(current, current.rows[0]!, "nts C", "node", [before, current]), null);
+  // Two runs without one still compare, as every committed record does.
+  const legacy = launchRun({ "nts C": timedCell(500), node: timedCell(40_000) }, "legacy", "2026-11-19T00:00:00.000Z");
+  assert.equal(ownBest(legacy, legacy.rows[0]!, "nts C", "node", [before, legacy])?.run, before.id);
+  assert.throws(() => launchRun({ "nts C": timedCell(500), node: timedCell(40_000) }, "bad", undefined, "launch", "not a digest"), /node\.recipe: expected SHA256/);
 });
 
 test("cold-startup details compare only under one named protocol; legacy details have none", () => {

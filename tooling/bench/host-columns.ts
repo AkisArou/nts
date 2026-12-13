@@ -5,7 +5,7 @@ import { countDriver } from "./count-driver.ts";
 import {activeCommand, COMPILE_CPU_BOUND_SECONDS} from "../gate/active-command.ts";
 import {ToolingInstrumentError, publishToolingFailure} from "../gate/step-result.ts";
 import { readFileSync, readdirSync, writeFileSync, mkdirSync, existsSync, rmSync } from "node:fs";
-import { join, dirname, resolve } from "node:path";
+import { join, dirname, resolve, isAbsolute } from "node:path";
 
 import { pinnedComparators, sha256, type Pins } from "./comparator-pins.ts";
 import { typedTimer } from "./typed-timer.ts";
@@ -20,7 +20,7 @@ import { EXECUTABLE_SIZE_KIND } from "./executable-size-cell.ts";
 import { readLaunchMarker } from "./launch-marker.ts";
 import { PEAK_RSS_KIND, peakRssCell, type Sized } from "./peak-rss-cell.ts";
 import { admitJob } from "../gate/job-admission.ts";
-import { comparatorWorkspace, readComparatorSources, workspacePath, type ComparatorWorkspace } from "./comparator-workspace.ts";
+import { comparatorWorkspace, readComparatorSources, scriptcProject, workspacePath, type ComparatorWorkspace } from "./comparator-workspace.ts";
 type Receipt = {
   command: string[];
   cwd: string;
@@ -238,9 +238,14 @@ export function projectedTimer(canonical: string): string {
 const COUNTING = process.env.NTS_BENCH_COUNT === "1";
 const COUNT_CPU = process.env.NTS_BENCH_COUNT_CPU ?? "";
 const COUNT_OUT = process.env.NTS_BENCH_COUNT_OUT ?? "";
+/** A path handed to a child that runs from the row's workspace must not depend on this process's cwd. */
+function outsideWorkspace(path: string, what: string): void {
+  assert.ok(isAbsolute(path), `${what} must be absolute, since comparators run from their workspace: ${path}`);
+}
 async function executeCounted(program:string,args:string[],cwd:string,label:string){
   assert.match(COUNT_CPU,/^\d+$/,"counted runs name their CPU");
   assert.ok(COUNT_OUT,"counted runs name their output directory");
+  outsideWorkspace(COUNT_OUT,"the count output directory");
   return countDriver({program,args,cwd,folder:join(COUNT_OUT,"count",label),cpu:Number(COUNT_CPU),env:process.env});
 }
 async function measure(
@@ -365,36 +370,18 @@ async function buildBunAot(workspace: ComparatorWorkspace, bun: string, entry: s
     build = await execute(bun, ["build", ...workspace.bunBuild, "--compile", "--aot", entry, "--outfile", binary], workspace.directory, false);
   return build.status === 0 && !build.timeout ? { binary, build } : buildFailure(build);
 }
-/** ScriptC's native build of one staged entry, Node islands off: the executable, or its refusal or failure. */
+/** ScriptC's native build of one staged entry, Node islands off, from the workspace like every other comparator
+ * build (its linker resolves a relative library name against the cwd): the executable, or its refusal or failure. */
 async function buildScriptC(root: string, scriptc: NonNullable<Pins["scriptc"]>, entry: string, workspace: ComparatorWorkspace, directory: string): Promise<{ binary: string; build: Receipt } | Cell> {
   // The wrapper and the one project config ScriptC reads beside it, in a
   // directory of their own so Bun's workspace config stays apart.
   const wrapper = workspace.write("scriptc/entry.mjs", "import " + JSON.stringify(entry) + ";\n");
-  workspace.write(
-    "scriptc/tsconfig.json",
-    JSON.stringify({
-      compilerOptions: {
-        strict: true,
-        strictNullChecks: true,
-        allowJs: true,
-        checkJs: false,
-        skipLibCheck: true,
-        target: "ES2024",
-        module: "NodeNext",
-        moduleResolution: "NodeNext",
-        types: ["node"],
-        typeRoots: [join(root, "node_modules/@types")],
-        allowImportingTsExtensions: true,
-        noEmit: true,
-      },
-      files: ["entry.mjs"],
-    }),
-  );
+  workspace.write("scriptc/tsconfig.json", scriptcProject(root));
   const binary = join(directory, "scriptc-native"),
     build = await execute(
       process.execPath,
       [scriptc.command, "build", wrapper, "--node-islands=off", "--optimization=release", "--target-cpu=native", "--print=diagnostics", "-o", binary],
-      scriptc.root,
+      workspace.directory,
       false,
     );
   let report: { success?: boolean; diagnostics?: { category: string; code: string; message: string }[] } | null = null;
@@ -417,6 +404,8 @@ export async function hostColumns(
 ): Promise<Hosts> {
   // Building and running a case's host columns: inside a reservation (a
   // benchmark session's), that one; alone, what this job held before.
+  outsideWorkspace(root, "the repository root");
+  outsideWorkspace(out, "the output directory");
   await admitJob({ key: "bench-host-columns", what: `benchmark host columns for ${name}` });
   const pins = pinnedComparators(root),
     directory = join(out, name + ".hosts");
@@ -559,6 +548,8 @@ export function ntsIdentity(binary: string, root: string, commit: string): { bin
  * (run-producers.ts and run-record.ts decide those).
  */
 export async function launchColumns(root: string, name: string, out: string, ntsBinary: string, commit: string, sources: readonly string[]): Promise<LaunchRow> {
+  outsideWorkspace(root, "the repository root");
+  outsideWorkspace(out, "the output directory");
   // The session's commit, as begin recorded it; the checkout must still be it, clean.
   const head = spawnSync("git", gitArguments(["rev-parse", "HEAD"]), { cwd: root, encoding: "utf8" }).stdout.trim();
   if (head !== commit) throw new ToolingInstrumentError("tooling-setup", `the checkout moved to ${head.slice(0, 12)} during a session measuring ${commit.slice(0, 12)}`);
@@ -576,6 +567,31 @@ export async function launchColumns(root: string, name: string, out: string, nts
     workspace.remove();
   }
 }
+/** A launch column: what the sitting launches from the workspace, and what its cell records beside the timing. */
+export type LaunchColumnPlan = { column: string; argv: string[]; extra: Record<string, Json> };
+/**
+ * A launch row's comparator columns for the staged entry: node and Bun run
+ * it, and Bun AOT and ScriptC are built from the workspace. Every argv is
+ * launched with the workspace as its cwd; a build that fails is its cell.
+ */
+export async function launchComparators(root: string, pins: Pins, workspace: ComparatorWorkspace, staged: string, directory: string)
+  : Promise<{ columns: LaunchColumnPlan[]; cells: Record<string, Cell> }> {
+  const columns: LaunchColumnPlan[] = [], cells: Record<string, Cell> = {};
+  columns.push({ column: "node", argv: [process.execPath, staged], extra: { flags: [] } });
+  if (pins.bun) {
+    columns.push({ column: "Bun JIT", argv: [pins.bun, ...workspace.bunRun, staged], extra: { flags: [...workspace.bunRun] } });
+    const aot = await buildBunAot(workspace, pins.bun, staged, directory);
+    if ("status" in aot) cells["Bun AOT"] = aot;
+    else columns.push({ column: "Bun AOT", argv: [aot.binary], extra: { build: aot.build as unknown as Json, artifactSha256: sha256(aot.binary) } });
+  }
+  if (pins.scriptc) {
+    const scriptc = await buildScriptC(root, pins.scriptc, staged, workspace, directory);
+    if ("status" in scriptc) cells.ScriptC = scriptc;
+    else columns.push({ column: "ScriptC", argv: pins.scriptc.argvPrefix ? [scriptc.binary, staged] : [scriptc.binary],
+      extra: { build: scriptc.build as unknown as Json, artifactSha256: sha256(scriptc.binary) } });
+  }
+  return { columns, cells };
+}
 async function launchWorkspace(root: string, name: string, commit: string, marker: ReturnType<typeof readLaunchMarker>,
   tools: ReturnType<typeof sizeToolchain> | undefined, pins: Pins, nts: ReturnType<typeof ntsIdentity>, directory: string,
   workspace: ComparatorWorkspace): Promise<LaunchRow> {
@@ -590,25 +606,15 @@ async function launchWorkspace(root: string, name: string, commit: string, marke
       : column === "C++" || column === "Java" ? absent("NOT_PROVIDED", peak ? "A peak-RSS row launches a whole program; the hand-written references are linked to the throughput driver only"
         : "No hand-written reference for a launch case")
         : absent("NOT_PROVIDED", "Pinned comparator artifact is not installed")]));
-  const columns: { column: string; argv: string[]; extra: Record<string, Json> }[] = [];
+  const columns: LaunchColumnPlan[] = [];
   for (const { column, backend } of NTS_TARGETS) {
     const built = await buildNts(root, nts, entry, directory, backend, tools);
     if ("status" in built) cells[column] = built;
     else columns.push({ column, argv: [built.binary], extra: { recipe: built.recipe } });
   }
-  columns.push({ column: "node", argv: [process.execPath, staged], extra: { flags: [] } });
-  if (pins.bun) {
-    columns.push({ column: "Bun JIT", argv: [pins.bun, ...workspace.bunRun, staged], extra: { flags: [...workspace.bunRun] } });
-    const aot = await buildBunAot(workspace, pins.bun, staged, directory);
-    if ("status" in aot) cells["Bun AOT"] = aot;
-    else columns.push({ column: "Bun AOT", argv: [aot.binary], extra: { build: aot.build as unknown as Json, artifactSha256: sha256(aot.binary) } });
-  }
-  if (pins.scriptc) {
-    const scriptc = await buildScriptC(root, pins.scriptc, staged, workspace, directory);
-    if ("status" in scriptc) cells.ScriptC = scriptc;
-    else columns.push({ column: "ScriptC", argv: pins.scriptc.argvPrefix ? [scriptc.binary, staged] : [scriptc.binary],
-      extra: { build: scriptc.build as unknown as Json, artifactSha256: sha256(scriptc.binary) } });
-  }
+  const comparators = await launchComparators(root, pins, workspace, staged, directory);
+  columns.push(...comparators.columns);
+  Object.assign(cells, comparators.cells);
   const sizes = new Map<string, SizeObservation>();
   if (tools) for (const { column, argv } of columns) {
     if (column === "node" || column === "Bun JIT") continue;

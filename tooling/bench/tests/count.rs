@@ -9,6 +9,8 @@ struct Row {
     bands: std::collections::BTreeMap<String, u64>,
     native: Vec<String>,
     phases: serde_json::Value,
+    /// The build directory the run reported its phase records under.
+    out: camino::Utf8PathBuf,
 }
 
 /// A measured JIT spread describes the sample; it cannot refuse an unrelated
@@ -67,8 +69,8 @@ fn perf_counts() -> bool {
     counts
 }
 
-fn counted_row() -> Result<Row> {
-    let output = count(&["--count", "fib"])?;
+fn counted_row(args: &[&str]) -> Result<Row> {
+    let output = count(args)?;
     ensure!(
         output.status.success(),
         "nts-bench --count fib failed: {}",
@@ -106,11 +108,15 @@ fn counted_row() -> Result<Row> {
         .split(", ")
         .map(str::to_owned)
         .collect();
-    let phases = text
+    let records = text
         .lines()
         .find_map(|line| line.strip_prefix("phase records: "))
-        .context("no phase record location")?
-        .replace("<row>", "fib");
+        .context("no phase record location")?;
+    let out = records
+        .strip_suffix("/phases/<row>.phases.json")
+        .context("phase records outside a build directory")?
+        .into();
+    let phases = records.replace("<row>", "fib");
     let phases = serde_json::from_slice(
         &std::fs::read(&phases).with_context(|| format!("reading {phases}"))?,
     )?;
@@ -120,6 +126,7 @@ fn counted_row() -> Result<Row> {
         bands,
         native,
         phases,
+        out,
     })
 }
 
@@ -156,8 +163,17 @@ fn real_count_wiring_checks_every_column_and_only_native_repeatability() -> Resu
         return Ok(());
     }
     let _tree = bench_tree();
-    let first = counted_row()?;
-    let second = counted_row()?;
+    let first = counted_row(&["--count", "fib"])?;
+    // The same build directory, named relative to the cwd (the root): the host
+    // columns run from a workspace of their own, where a relative path handed
+    // to a child (perf's FIFOs, Bun's executable) would name another place.
+    let relative = first
+        .out
+        .strip_prefix(root()?)
+        .context("the default build directory lies below the root")?
+        .to_owned();
+    let second = counted_row(&["--count", "--out", relative.as_str(), "fib"])?;
+    assert_eq!(second.out, first.out, "one build directory, however named");
     assert_eq!(
         first.counts.len(),
         9,

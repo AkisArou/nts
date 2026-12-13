@@ -4,9 +4,9 @@
 // sources sit: Bun reads `bunfig.toml` and `.env` from its cwd, and walks every
 // ancestor of an imported file for `package.json` and `tsconfig.json`; node
 // takes a module's type from its nearest `package.json`; a Bun AOT executable
-// loads `.env` and `bunfig.toml` from its cwd; ScriptC's executable looks for
-// `libgcc_s.so.1` there. Run from the repository, a stray file at its root
-// would change what a comparator runs. So each row gets a fresh directory
+// loads `.env` and `bunfig.toml` from its cwd; ScriptC's linker resolves a
+// relative `libgcc_s.so.1` against its cwd. Run from the repository, a stray
+// file at its root would change what a comparator runs. So each row gets a fresh directory
 // outside the repository holding exactly what the benchmark declares: the
 // row's captured sources at their repository-relative paths, its generated
 // entry, and a fixed `package.json`, `tsconfig.json` and empty `bunfig.toml`.
@@ -16,6 +16,10 @@
 // fresh per run: ScriptC mangles its symbols with hashes of its sources'
 // absolute paths, and with a random directory two counts of one unchanged
 // row differed by 5 basis points on a native column whose band is 1.
+//
+// What a comparator runs under (these files and flags) is its recipe, recorded
+// beside its pinned build: a timing taken under one recipe is no baseline for
+// a timing under another (run-record.ts, own best).
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -25,11 +29,56 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { sha256 } from "./comparator-pins.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
 import { fileInput } from "../gate/reader-inputs/main.ts";
+import type { Comparator } from "./run-record.ts";
 
 /** The benchmark corpus's compile options: what nts compiles every case under, and what Bun transpiles them with. */
 export const COMPILE_OPTIONS = fileInput(new URL("../../tsconfig.fixtures.json", import.meta.url));
 /** The module type `benchmarks/package.json` gives the cases. */
 export const PACKAGE_JSON = JSON.stringify({ private: true, type: "module" }) + "\n";
+
+/** Bun's flags in a workspace at `directory`: no `.env`, and that workspace's config and tsconfig only; a compiled executable loads nothing from its cwd. */
+function bunFlags(directory: string): { run: string[]; build: string[] } {
+  const run = ["--no-env-file", `--config=${join(directory, "bunfig.toml")}`, `--tsconfig-override=${join(directory, "tsconfig.json")}`];
+  return { run, build: [...run, "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig", "--no-compile-autoload-tsconfig", "--no-compile-autoload-package-json"] };
+}
+
+/** The project config ScriptC reads beside its wrapper (`scriptc/entry.mjs`): the corpus's strictness, NodeNext, node's types from the checkout. */
+export function scriptcProject(root: string): string {
+  return JSON.stringify({
+    compilerOptions: {
+      strict: true,
+      strictNullChecks: true,
+      allowJs: true,
+      checkJs: false,
+      skipLibCheck: true,
+      target: "ES2024",
+      module: "NodeNext",
+      moduleResolution: "NodeNext",
+      types: ["node"],
+      typeRoots: [join(root, "node_modules/@types")],
+      allowImportingTsExtensions: true,
+      noEmit: true,
+    },
+    files: ["entry.mjs"],
+  });
+}
+
+/**
+ * Each comparator's recipe: a SHA-256 of the workspace files and flags it
+ * runs under, with the workspace and checkout paths abstracted, so it names
+ * the configuration rather than where one row's copy of it sat.
+ */
+export function comparatorRecipes(): Record<Comparator, string> {
+  const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const cwd = "<workspace>", flags = bunFlags(cwd), packageJson = PACKAGE_JSON;
+  const bun = { cwd, packageJson, tsconfig: createHash("sha256").update(readFileSync(COMPILE_OPTIONS)).digest("hex"), bunfig: "" };
+  return {
+    node: digest({ cwd, packageJson }),
+    "Bun JIT": digest({ ...bun, flags: flags.run }),
+    "Bun AOT": digest({ ...bun, flags: flags.build }),
+    ScriptC: digest({ cwd, packageJson, project: scriptcProject("<root>") }),
+  };
+}
 
 export type ComparatorWorkspace = {
   /** The directory, resolved: every comparator's cwd. */
@@ -99,7 +148,7 @@ export function comparatorWorkspace(root: string, sources: readonly string[], pa
     rmSync(directory, { recursive: true, force: true });
     throw error;
   }
-  const pinned = ["--no-env-file", `--config=${join(directory, "bunfig.toml")}`, `--tsconfig-override=${join(directory, "tsconfig.json")}`];
+  const flags = bunFlags(directory);
   return {
     directory,
     staged(path) {
@@ -113,8 +162,8 @@ export function comparatorWorkspace(root: string, sources: readonly string[], pa
       writeFileSync(path, text);
       return path;
     },
-    bunRun: pinned,
-    bunBuild: [...pinned, "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig", "--no-compile-autoload-tsconfig", "--no-compile-autoload-package-json"],
+    bunRun: flags.run,
+    bunBuild: flags.build,
     manifest: () => [...files].sort().map((path) => ({ path, sha256: sha256(join(directory, path)) })),
     remove: () => rmSync(directory, { recursive: true, force: true }),
   };

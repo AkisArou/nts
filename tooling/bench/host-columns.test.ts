@@ -5,17 +5,19 @@ import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { parse } from "acorn";
 import { typedTimer } from "./typed-timer.ts";
-import { parseMeasurement, buildCommand, buildFailure, coldStartup, countedCell, launchCpu, ntsIdentity, oracleRun, projectedTimer } from "./host-columns.ts";
+import { parseMeasurement, buildCommand, buildFailure, coldStartup, countedCell, hostColumns, launchColumns, launchComparators, launchCpu, ntsIdentity, oracleRun, projectedTimer } from "./host-columns.ts";
+import { comparatorWorkspace, workspacePath } from "./comparator-workspace.ts";
+import { pinnedComparators } from "./comparator-pins.ts";
 import { netCount } from "./count-driver.ts";
 import { chmodSync, rmSync, utimesSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { gitArguments } from "../gate/git-arguments/main.ts";
 import { sourceDigest } from "./source-identity.ts";
-import { buildLauncher } from "./launcher.ts";
+import { buildLauncher, launchEnvironment } from "./launcher.ts";
 import { LAUNCH_PROTOCOL } from "./launch-cell.ts";
-import { join } from "node:path";
-import { writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import {type activeCommand, COMPILE_CPU_BOUND_SECONDS} from "../gate/active-command.ts";
 import {testScratch} from "../gate/test-scratch.ts";
 function receipt() {
@@ -216,4 +218,45 @@ test("the node oracle is the uncounted first call of the same entry and input", 
   const crashed = await oracleRun(process.execPath, [entry, "3"], dir);
   assert.equal(crashed.status, "ABORTED");
   assert.equal(crashed.checksum, null);
+});
+
+test("host columns refuse a relative output directory, which a comparator's workspace cwd would resolve elsewhere", async () => {
+  const root = fileURLToPath(new URL("../..", import.meta.url));
+  await assert.rejects(hostColumns(root, "fib", "bench.mjs", [], "target/bench", []), /the output directory must be absolute/);
+  await assert.rejects(launchColumns(root, "startup-hello", "target/bench", "nts", "HEAD", []), /the output directory must be absolute/);
+});
+
+test("a launch row's comparators run the staged entry from the workspace and read nothing planted beside the case", async t => {
+  const pins = pinnedComparators(fileURLToPath(new URL("../..", import.meta.url)));
+  if (!pins.bun) { t.skip("the pinned Bun is not installed"); return; }
+  const dir = testScratch(t, "launch-comparators"), repository = join(dir, "repository"), marker = join(dir, "marker.log");
+  const entry = join(repository, "benchmarks/cases/launch/case.ts");
+  mkdirSync(dirname(entry), { recursive: true });
+  writeFileSync(entry, 'const greeting: string = "hello, " + (process.env.FOO ?? "world");\nconsole.log(greeting);\n');
+  // A stray root: a .env, and a Bun config whose preload marks every run that reads it.
+  writeFileSync(join(repository, ".env"), "FOO=planted\n");
+  writeFileSync(join(repository, "planted.ts"), `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(marker)}, "ran\\n");\n`);
+  writeFileSync(join(repository, "bunfig.toml"), 'preload = ["./planted.ts"]\n');
+  const environment = launchEnvironment(join(dir, "environment"));
+  const run = (argv: string[], cwd: string) => spawnSync(argv[0]!, argv.slice(1), { cwd, env: environment, encoding: "utf8" });
+  const workspace = comparatorWorkspace(repository, ["benchmarks/cases/launch/case.ts"], workspacePath(dir, "launch"));
+  try {
+    // ScriptC's build from the workspace is the workload rows' (tests/count.rs); here only the engines.
+    const plan = await launchComparators(repository, { ...pins, scriptc: null }, workspace, workspace.staged(entry), join(dir, "build"));
+    assert.deepEqual(plan.cells, {}, "every comparator built");
+    assert.deepEqual(plan.columns.map(({ column }) => column), ["node", "Bun JIT", "Bun AOT"]);
+    for (const { column, argv } of plan.columns) {
+      assert.ok(argv.every((part) => !part.startsWith(repository)), `${column} names nothing in the repository: ${argv}`);
+      const ran = run(argv, workspace.directory);
+      assert.equal(ran.status, 0, `${column}: ${ran.stderr}`);
+      assert.equal(ran.stdout, "hello, world\n", column);
+    }
+    assert.ok(!existsSync(marker), "no comparator ran the planted preload");
+    // The control: the same Bun, run where the case sits, reads both planted files.
+    const control = run([pins.bun, entry], repository);
+    assert.equal(control.stdout, "hello, planted\n", control.stderr);
+    assert.equal(readFileSync(marker, "utf8"), "ran\n");
+  } finally {
+    workspace.remove();
+  }
 });
