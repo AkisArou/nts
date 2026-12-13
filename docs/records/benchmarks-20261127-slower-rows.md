@@ -41,11 +41,29 @@ loss.
 
 On C against ScriptC, `json-serialize` took 6.767 µs on 12-10, above the
 6.133 µs best at `fded76fbd420`. ScriptC went from 24.812 to 24.345 µs.
-The locked A/B/A with both compilers' products rebuilt using Clang 23.1.5
-gave medians of 6.844, 6.895 and 6.830 µs. The middle arm was 0.85% above
-the mean of the controls, within the row's 5% backend allowance.
-That sitting ran at a machine load near 81. Its old arm ran slower than
-the historical 6.133 µs, which used Clang 23.1.3.
+The first locked A/B/A rebuilt both compilers' products with Clang 23.1.5
+and ran at load near 81. A second sitting at load 15.78–18.42 also tested
+the original Clang 23.1.3. Each arm used three fresh processes on CPU 4.
+The change compares the middle median with the mean of the two control
+medians.
+
+| Clang | Before median | Verified median | Before repeat median | Change |
+| --- | ---: | ---: | ---: | ---: |
+| 23.1.5, first sitting | 6.844 µs | 6.895 µs | 6.830 µs | +0.85% |
+| 23.1.3, second sitting | 6.777 µs | 6.816 µs | 6.767 µs | +0.66% |
+| 23.1.5, second sitting | 6.780 µs | 6.818 µs | 6.781 µs | +0.55% |
+
+All three changes fall within the 5% backend allowance. The historical
+6.133 µs control did not reproduce. With the original Clang, the count
+also fell from 140,211.36 to 133,810.01 instructions per operation. The
+matched measurements support a conditions verdict. The source of the
+historical absolute timing difference remains unresolved.
+
+The counts and the timing controls confirmed zero compiler regressions
+among the 14 cells that still crossed their ratio allowance. The raw
+counts, oracle receipts, timing samples and admission checks are indexed
+by `~/.cache/nts-scratch/1105/evidence.sha256` (SHA-256
+`e0f22f22ba489ea4a4b3c1cb3c5a0eda9c4fc2c59d38f3d5674ba03f6b378bcd`).
 
 ## Instruction counts
 
