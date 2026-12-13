@@ -213,7 +213,7 @@ fn escaping_definitions(
 ) -> FxHashSet<ValueId> {
     let defined: FxHashSet<_> = region.iter().copied().collect();
     let mut escaping = FxHashSet::default();
-    for block in func.blocks.iter() {
+    for block in &func.blocks {
         escaping.extend(
             verify::terminator_operands(&block.terminator)
                 .into_iter()
@@ -299,7 +299,7 @@ fn case_uses(
             match *kind {
                 OpKind::Length(string) | OpKind::Release(string) if string == result => {}
                 OpKind::StringUnitAt { string, index, .. } if string == result => {
-                    indices.push(index)
+                    indices.push(index);
                 }
                 _ => return None,
             }
@@ -404,7 +404,8 @@ fn version_case(
     let region_end = region_start + region.len();
     let ops = &mut func.blocks[block].ops;
     ops.retain(|id| Some(*id) != input_release && !region.contains(id));
-    ops.splice(at + 1..at + 1, condition.into_iter().chain(region));
+    let after = at + 1;
+    ops.splice(after..after, condition.into_iter().chain(region));
 
     let mut inline_prefix = vec![inline];
     if let Some(release) = input_release {
