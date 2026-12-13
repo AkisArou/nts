@@ -2829,7 +2829,11 @@ the tooling strict checker owns the source's type checking.
     takes the largest peak any history on the machine has measured for it,
     and a key no history on the machine has measured counts a quarter of what
     it holds. Every written history, and each full-check run's history, is
-    named in the line's `histories/` register (`shareHistory`, `admissionPeaks`).
+    named in the line's `histories-v2/` register (`shareHistory`, `admissionPeaks`),
+    where naming and removal take the register's lock (`histories-v2.lock`).
+    Until no revision before that lock runs, admission also reads the legacy
+    `histories/` register, which those revisions write and clean; it never
+    writes or removes anything there.
     A borrowed peak sizes only this growth, never a runaway bound or a CPU
     estimate. The started entry (`borrowed`, shown by `--status`) and the
     `start` record (`forecast`) name the history it came from. A job whose most held so far (its own sampler's figure for this

@@ -23,7 +23,7 @@ import {spawnTestUnit, testUserManager } from "./test-unit.ts";
 import {createHash, randomUUID} from "node:crypto";
 import {stopToolingSlice} from "./tooling-slice.ts";
 import {startFixtureSlice} from "./tooling-slice-fixture.ts";
-import {admissionPeaks,COST_HISTORY_NAME,COST_HISTORY_VERSION,HISTORIES_DIR,historyFile as schedulingHistoryFile, inheritedStepWork, jobPeak, KEPT_PEAKS, machinePeaks, measuredPeak, orderStepStarts, readCostHistory, readPreviousStepCpu, registerLock, stepCpu,
+import {admissionPeaks,COST_HISTORY_NAME,COST_HISTORY_VERSION,HISTORIES_DIR,LEGACY_HISTORIES_DIR,historyFile as schedulingHistoryFile, inheritedStepWork, jobPeak, KEPT_PEAKS, machinePeaks, measuredPeak, orderStepStarts, readCostHistory, readPreviousStepCpu, registerLock, stepCpu,
   shareHistory, sharedHistories, snapshotCostHistory, stepPeak, rustTestAdmissionPeak, rustTestChargePad, rustTestForecast, unmeasuredLimit, usableWidth, writeCostHistory, type RustTestCharge} from "./step-scheduling.ts";
 import {admitJob, keyForecast, keyPeak, recordJobPeak, startedEntry} from "./job-admission.ts";
 import {spawn} from "node:child_process";
@@ -909,25 +909,30 @@ test("a directory holding only a predecessor history is named at once, and its p
   assert.equal(readdirSync(join(line, HISTORIES_DIR)).length, 1);
 });
 
-test("an entry of the unlocked protocol (version 1) is never borrowed, and goes under the lock once its directory has", t => {
-  const root = testScratch(t, "shared-histories-v1");
-  const line = join(root, "line");
-  mkdirSync(join(line, HISTORIES_DIR), { recursive: true });
+test("the legacy register is borrowed from read-only: a gone history and one the locked register names are skipped, nothing there is written", t => {
+  const root = testScratch(t, "shared-histories-legacy");
+  const line = join(root, "line"), legacy = join(line, LEGACY_HISTORIES_DIR);
+  mkdirSync(legacy, { recursive: true });
+  // An entry as revisions before the lock wrote it.
   const v1 = (file: string) => {
-    const entry = join(line, HISTORIES_DIR, `${createHash("sha256").update(file).digest("hex").slice(0, 32)}.json`);
+    const entry = join(legacy, `${createHash("sha256").update(file).digest("hex").slice(0, 32)}.json`);
     writeFileSync(entry, JSON.stringify({ version: 1, path: file }) + "\n");
     return entry;
   };
-  const live = treeHistory(root, "live", { jobs: [{ key: "census", peak: 3 * GiB }] });
-  const gone = treeHistory(root, "gone", { jobs: [{ key: "census", peak: 4 * GiB }] });
-  const liveEntry = v1(live), goneEntry = v1(gone);
-  rmSync(join(root, "gone"), { recursive: true });
-  assert.deepEqual(sharedHistories(line), [], "a version 1 entry is not read from");
-  assert.ok(existsSync(liveEntry), "its directory stands: kept");
-  assert.equal(existsSync(goneEntry), false, "its directory has gone: removed");
-  assert.equal(shareHistory(line, live), undefined);
-  assert.deepEqual(JSON.parse(readFileSync(liveEntry, "utf8")), { version: 2, path: live }, "named again, under this protocol's version");
-  assert.deepEqual(sharedHistories(line).map(row => row.file), [live]);
+  const own = treeHistory(root, "landing", { jobs: [{ key: "build", peak: GiB }] });
+  const live = treeHistory(root, "full-check", { steps: [{ name: "tooling", memory: { unit: "token", peak: 872_880_573 } }] });
+  const twice = treeHistory(root, "pool-2", { jobs: [{ key: "census", peak: 3 * GiB }] });
+  const gone = treeHistory(root, "pool-3", { jobs: [{ key: "census", peak: 4 * GiB }] });
+  for (const file of [own, live, twice, gone]) v1(file);
+  rmSync(join(root, "pool-3"), { recursive: true });
+  assert.equal(shareHistory(line, twice), undefined, "a tree on this revision names its history in the locked register only");
+  const snapshot = () => readdirSync(legacy).sort().map(name => [name, readFileSync(join(legacy, name), "utf8"), statSync(join(legacy, name)).mtimeMs]);
+  const before = snapshot();
+  const shared = sharedHistories(line, own);
+  assert.deepEqual(shared.map(row => row.file), [twice, live], "the locked register first, then the legacy one; each history once, the tree's own and a gone one left out");
+  assert.deepEqual(machinePeaks(own, readCostHistory(own), line).step("tooling", "token"), { peak: 872_880_573, borrowed: [live] }, "a legacy history still lends its peak");
+  assert.deepEqual(snapshot(), before, "the legacy register is untouched: the gone tree's entry is left for older revisions to clean");
+  assert.deepEqual(readdirSync(join(line, HISTORIES_DIR)).length, 1);
 });
 
 /** True when a flock request on `lock` waits in the kernel (/proc/locks marks a blocked request with "->"). */

@@ -41,18 +41,19 @@ import {hasLegacyAggregate,RUST_TEST_COMMON,RUST_TEST_NATIVE} from './narrowed-s
 // first used there, or a step it never runs whole: a landing narrows
 // `tooling`, and a narrowed step's observations stay out of its history)
 // still runs beside trees that have. Each history that is written names
-// itself in its line's register (`shareHistory`: `<line>/histories/`, one
+// itself in its line's register (`shareHistory`: `<line>/histories-v2/`, one
 // file per history). The full check names its candidates' history in the
 // machine's line, since a candidate's own code waits in a line of its own.
 // Naming and removal are ordered by the register's lock
-// (`<line>/histories.lock`): an entry is written only while its history's
+// (`<line>/histories-v2.lock`): an entry is written only while its history's
 // directory exists; a reader removes it only while that directory is still
 // gone, both under the lock. A tree that writes its history again at a path a
-// reader saw missing keeps its entry. That protocol is the entry's version 2:
-// a reader of version 1's protocol removed entries without the lock, and it
-// skips and keeps an entry of any other version, so it never removes one of
-// these. A version 1 entry is never borrowed from; it is removed under the
-// lock once its directory has gone, like any other.
+// reader saw missing keeps its entry. Revisions before this protocol name and
+// remove entries in `<line>/histories/` without a lock, and never touch
+// `histories-v2/`, so no entry here races an older revision. Until no such
+// revision runs, a reader also borrows from that legacy register, strictly
+// read-only: an entry whose directory has gone, or whose history the locked
+// register already names, is skipped; the older revisions keep cleaning it.
 // For the line's growth still to come, a key takes the tree's own peak first.
 // When the tree has none, it takes the largest peak that any history the line
 // names has measured for that key; a tree's first run is its largest. Only
@@ -412,14 +413,15 @@ export function unmeasuredLimit(capacityBytes: number): number {
 // The machine's histories (see "Admission falls back to the machine's histories").
 // ---------------------------------------------------------------------------
 
-/** The line's register of the histories on its machine: one file per history, naming it. */
-export const HISTORIES_DIR = "histories";
-const HISTORY_ENTRY_VERSION = 2;
-/** The entries of the unlocked protocol: never borrowed from, removed under the lock once their directory has gone. */
-const UNLOCKED_ENTRY_VERSION = 1;
-const registerEntry = (line: string, path: string) =>
-  join(line, HISTORIES_DIR, `${createHash("sha256").update(path).digest("hex").slice(0, 32)}.json`);
-/** The lock that orders naming and removal in `line`'s register: `<line>/histories.lock`. */
+/** The line's register of the histories on its machine: one file per history, naming it, under the register's lock. */
+export const HISTORIES_DIR = "histories-v2";
+/** The register of revisions before the lock: read, never written or removed here (see the header). */
+export const LEGACY_HISTORIES_DIR = "histories";
+const HISTORY_ENTRY_VERSION = 1;
+const entryIn = (folder: string, path: string) =>
+  join(folder, `${createHash("sha256").update(path).digest("hex").slice(0, 32)}.json`);
+const registerEntry = (line: string, path: string) => entryIn(join(line, HISTORIES_DIR), path);
+/** The lock that orders naming and removal in `line`'s register: `<line>/histories-v2.lock`. */
 export const registerLock = (line: string): string => `${join(line, HISTORIES_DIR)}.lock`;
 
 /**
@@ -472,33 +474,49 @@ function dropRemoved(line: string, entry: string, path: string): void {
 export type SharedHistory = { readonly file: string; readonly history: CostHistory };
 
 /**
- * The histories `line`'s register names, other than `own`, each read now. An
- * entry whose history's directory has gone (its tree was removed) is dropped
- * when it is still gone under the register's lock (`dropRemoved`), a version
- * 1 entry included; a version 1 entry is never read from. One that cannot be
- * read as a history (another version's entry or history) is skipped and kept.
+ * The histories `line`'s registers name, other than `own`, each read now. An
+ * entry of the locked register whose history's directory has gone (its tree
+ * was removed) is dropped when it is still gone under the register's lock
+ * (`dropRemoved`). The legacy register is only read: an entry of it whose
+ * directory has gone, or whose history the locked register names, is skipped.
+ * One that cannot be read as a history (another version's entry or history)
+ * is skipped and kept.
  */
 export function sharedHistories(line: string, own?: string): SharedHistory[] {
-  const folder = join(line, HISTORIES_DIR);
+  const mine = own === undefined ? undefined : resolve(own), shared: SharedHistory[] = [], named = new Set<string>();
+  const read = (path: string) => {
+    if (path === mine) return;
+    const history = readCostHistory(path, () => {});
+    if (history.invalidHistory === undefined && history.unsupportedVersion === undefined) shared.push({ file: path, history });
+  };
+  for (const { entry, path } of registerEntries(join(line, HISTORIES_DIR))) {
+    if (!existsSync(dirname(path))) { dropRemoved(line, entry, path); continue; }
+    named.add(path);
+    read(path);
+  }
+  for (const { path } of registerEntries(join(line, LEGACY_HISTORIES_DIR))) {
+    if (named.has(path) || !existsSync(dirname(path))) continue;
+    read(path);
+  }
+  return shared;
+}
+
+/** The entries in register `folder` that name a history, in name order. */
+function registerEntries(folder: string): { entry: string; path: string }[] {
   let names: string[];
   try { names = readdirSync(folder); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
-  const mine = own === undefined ? undefined : resolve(own), shared: SharedHistory[] = [];
+  const entries: { entry: string; path: string }[] = [];
   for (const name of names.filter(name => name.endsWith(".json")).sort(nameOrder)) {
     const entry = join(folder, name);
-    let path: unknown, version: unknown;
+    let path: unknown;
     try {
       const value: unknown = JSON.parse(readFileSync(entry, "utf8"));
-      if (record(value) && (value.version === HISTORY_ENTRY_VERSION || value.version === UNLOCKED_ENTRY_VERSION)) { path = value.path; version = value.version; }
+      if (record(value) && value.version === HISTORY_ENTRY_VERSION) path = value.path;
     } catch { continue; /* gone since the listing */ }
-    if (typeof path !== "string" || resolve(path) !== path || registerEntry(line, path) !== entry) continue;
-    if (!existsSync(dirname(path))) { dropRemoved(line, entry, path); continue; }
-    if (version !== HISTORY_ENTRY_VERSION) continue;
-    if (path === mine) continue;
-    const history = readCostHistory(path, () => {});
-    if (history.invalidHistory === undefined && history.unsupportedVersion === undefined) shared.push({ file: path, history });
+    if (typeof path === "string" && resolve(path) === path && entryIn(folder, path) === entry) entries.push({ entry, path });
   }
-  return shared;
+  return entries;
 }
 
 /** A peak admission forecasts from, with the other trees' histories it was borrowed from: none when it is the tree's own. */
