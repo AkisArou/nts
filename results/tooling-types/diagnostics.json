@@ -1024,6 +1024,8 @@
         "tooling/gate/rust-cargo.ts",
         "tooling/gate/rust-child-loader.ts",
         "tooling/gate/rust-compile-inputs.ts",
+        "tooling/gate/rust-executable-writes.test.ts",
+        "tooling/gate/rust-executable-writes.ts",
         "tooling/gate/rust-input-abi.ts",
         "tooling/gate/rust-input-authentication.test.ts",
         "tooling/gate/rust-input-authentication.ts",
@@ -1554,7 +1556,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:4aa9576cb7fc600a5d86a1082ac6b1651905b8fed36e2e14e93b67588fc9b933"
+      "source": "sha256:e8ca4bde39354d873ab96c07deb0ee218b2e820ada8f71b9eb839c155894cc9c"
     }
   }
 }
