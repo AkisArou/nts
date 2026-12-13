@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {existsSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {test} from 'node:test';
-import {activeCommand,type CommandObservations,type BoundedEntry} from './active-command.ts';
+import {activeCommand,processWait,PROCESS_WAIT_ATTEMPTS,type CommandObservations,type BoundedEntry,type ProcessWaitRead} from './active-command.ts';
 import {commandObservationFixture} from './command-observations-fixture.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {testScratch} from './test-scratch.ts';
@@ -44,6 +44,67 @@ for(const kind of ['hung','runaway','timeout'] as const)test('the bridge publish
   const result=await running;assert.equal(result.signal,'SIGKILL');assert.ok(result[kind]);
   assert.equal(f.frame()?.kind,kind==='timeout'?undefined:kind);
   assert.equal(f.frame()?.verdict,kind==='timeout'?undefined:'NOT RUN');
+});
+
+/** What the snapshot promises of an idle process: its state and wait channel
+ * from one instant, asleep in a kernel function or running, or the recorded
+ * reads that never settled. Whether it is asleep at that instant is the
+ * process's own business: node wakes for its own watchers and tasks. */
+function assertWaitGuarantee(captured:{state?:string;wchan?:string;wait?:{unavailable:string;reads:ProcessWaitRead[]}}){
+  if(captured.wait){
+    assert.equal(captured.state,undefined);assert.equal(captured.wchan,undefined);
+    assert.match(captured.wait.unavailable,/^no paired read settled \([1-9]\d* attempted\)$/);
+    assert.ok(captured.wait.reads.length>=1&&captured.wait.reads.length<=PROCESS_WAIT_ATTEMPTS);
+    return;
+  }
+  assert.match(captured.state!,/^[SR]\b/);
+  if(captured.state!.startsWith('S'))assert.match(captured.wchan!,/^[A-Za-z_]\w*$/);
+  else assert.equal(captured.wchan,'0');
+}
+
+/** A scripted /proc: each read answers the next line of its file's script. */
+function scriptedProc(script:readonly (readonly [state:string,wchan:string,stateAgain:string])[]){
+  const reads:string[]=[];
+  const lines=script.flatMap(([state,wchan,stateAgain])=>[['status',state],['wchan',wchan],['status',stateAgain]] as const);
+  return {reads,read(file:'status'|'wchan'){
+    const next=lines[reads.length];
+    assert.ok(next,'read past the script');assert.equal(file,next[0]);
+    reads.push(file);
+    return file==='status'?`Name:\tnode\nState:\t${next[1]}\nTgid:\t51\n`:next[1]+'\n';
+  }};
+}
+const asleep='S (sleeping)',running='R (running)';
+const never=()=>false;
+
+test('a process that stays asleep is recorded with its wait channel',()=>{
+  const proc=scriptedProc([[asleep,'do_epoll_wait',asleep]]);
+  assert.deepEqual(processWait(proc.read,never),{state:asleep,wchan:'do_epoll_wait'});
+});
+
+test('a process woken between its state and wchan reads is recorded running',()=>{
+  const proc=scriptedProc([[asleep,'0',running],[running,'0',running]]);
+  assert.deepEqual(processWait(proc.read,never),{state:running,wchan:'0'});
+  assert.deepEqual(proc.reads,['status','wchan','status','status','wchan','status']);
+});
+
+test('a process woken between its reads and asleep again is recorded with its wait channel',()=>{
+  const proc=scriptedProc([[asleep,'0',asleep],[asleep,'do_epoll_wait',asleep]]);
+  assert.deepEqual(processWait(proc.read,never),{state:asleep,wchan:'do_epoll_wait'});
+});
+
+test('a wait that never settles is recorded unavailable with its bounded reads',()=>{
+  const flapping=[asleep,'0',running] as const;
+  const proc=scriptedProc(Array.from({length:PROCESS_WAIT_ATTEMPTS},()=>flapping));
+  assert.deepEqual(processWait(proc.read,never),{
+    unavailable:`no paired read settled (${PROCESS_WAIT_ATTEMPTS} attempted)`,
+    reads:Array.from({length:PROCESS_WAIT_ATTEMPTS},()=>({state:asleep,wchan:'0',stateAgain:running}))});
+  assert.equal(proc.reads.length,3*PROCESS_WAIT_ATTEMPTS);
+});
+
+test('an expired snapshot deadline stops re-reading an unsettled wait',()=>{
+  const proc=scriptedProc([[running,'do_epoll_wait',asleep]]);
+  assert.deepEqual(processWait(proc.read,()=>true),{
+    unavailable:'no paired read settled (1 attempted)',reads:[{state:running,wchan:'do_epoll_wait',stateAgain:asleep}]});
 });
 
 const sleepingProcess=`const {existsSync,openSync,renameSync,watch,writeFileSync,writeSync}=require('node:fs');
@@ -125,16 +186,15 @@ await waitFor('the leader to exit in the kernel',()=>!readProcessStat(Number(pid
   assert.doesNotMatch(hung,/[\r\n]/);
   assert.ok(hung.includes('; command inactivity snapshot: '),hung);
   const snapshot=JSON.parse(hung.split('; command inactivity snapshot: ')[1]!) as {
-    leader:number;processes:{pid:number;comm:string;state:string;wchan:string;disposition?:string;
-      fds:{entries:{fd:string;target:string}[];omitted:number}}[]
+    leader:number;processes:{pid:number;comm:string;state?:string;wchan?:string;wait?:{unavailable:string;reads:ProcessWaitRead[]};
+      disposition?:string;fds:{entries:{fd:string;target:string}[];omitted:number}}[]
   };
   assert.equal(snapshot.leader,pid);
   const check=(member:number,target:string)=>{
     const captured=snapshot.processes.find(record=>record.pid===member);
     assert.ok(captured,hung);
     assert.match(captured.comm,/node/i);
-    assert.match(captured.state,/^S\b/);
-    assert.match(captured.wchan,/^[A-Za-z_]\w*$/);
+    assertWaitGuarantee(captured);
     assert.ok(captured.fds.entries.some(entry=>entry.target===target),hung);
     return captured.fds;
   };

@@ -63,6 +63,33 @@ function descriptorSnapshot(directory:string,expired:()=>boolean){
   }finally{descriptors.closeSync();}
 }
 
+export const PROCESS_WAIT_ATTEMPTS=3;
+export type ProcessWaitRead={state:string;wchan:string;stateAgain:string};
+export type ProcessWait={state:string;wchan:string}|{unavailable:string;reads:ProcessWaitRead[]};
+
+function processState(status:string,file:string):string{
+  const state=/^State:[ \t]*(.+)$/m.exec(status)?.[1];
+  if(!state)throw Error('missing State in '+file);
+  return state;
+}
+
+/** A process's state and wait channel at one instant. procfs gives them in
+ * separate files, and the kernel's wchan is '0' while the task runs, so a
+ * process woken between the reads pairs a sleep with no wait channel. Accept
+ * a read only when State agrees before and after it and the wchan agrees with
+ * that state: running ⇔ '0', any other state ⇔ a kernel symbol. */
+export function processWait(read:(file:'status'|'wchan')=>string,expired:()=>boolean):ProcessWait{
+  const reads:ProcessWaitRead[]=[];
+  for(let attempt=0;attempt<PROCESS_WAIT_ATTEMPTS&&!(attempt>0&&expired());attempt++){
+    const state=processState(read('status'),'status');
+    const wchan=read('wchan').trim();
+    const stateAgain=processState(read('status'),'status');
+    if(state===stateAgain&&state.startsWith('R')===(wchan==='0'))return {state,wchan};
+    reads.push({state,wchan,stateAgain});
+  }
+  return {unavailable:`no paired read settled (${reads.length} attempted)`,reads};
+}
+
 function processCgroup(pid:number):string|undefined{
   return /^0::(\/.*)$/m.exec(readFileSync(`/proc/${pid}/cgroup`,'utf8'))?.[1];
 }
@@ -115,12 +142,7 @@ function inactivitySnapshot(birth:ProcessGroupBirth,command:string,args:readonly
       const observed=pid===birth.pid?leader:readProcessStat(pid,undefined,unreadableIsAbsent);
       if(!observed?.live||!belongs(pid,observed))continue;
       const root=`/proc/${pid}`;
-      const state=diagnosticRead(()=>{
-        const state=/^State:[ \t]*(.+)$/m.exec(readFileSync(`${root}/status`,'utf8'))?.[1];
-        if(!state)throw Error('missing State in '+root+'/status');
-        return state;
-      });
-      const wchan=diagnosticRead(()=>readFileSync(`${root}/wchan`,'utf8').trim());
+      const wait=diagnosticRead(()=>processWait(file=>readFileSync(`${root}/${file}`,'utf8'),expired));
       const fds=diagnosticRead(()=>descriptorSnapshot(`${root}/fd`,expired));
       const current=diagnosticRead(()=>readProcessStat(pid));
       if(!current)processes.push({pid,disposition:'departed during capture'});
@@ -128,7 +150,7 @@ function inactivitySnapshot(birth:ProcessGroupBirth,command:string,args:readonly
       else if(current.started!==observed.started)processes.push({pid,disposition:'birth changed during capture'});
       else if(!current.live)processes.push({pid,comm:current.comm,state:current.state,disposition:'exited during capture'});
       else if(!belongs(pid,current))processes.push({pid,disposition:'ownership changed during capture'});
-      else processes.push({pid,comm:observed.comm,state,wchan,fds});
+      else processes.push({pid,comm:observed.comm,...('unavailable' in wait?{wait}:wait),fds});
     }
     assertProcessGroupIdentity(birth.pid,expected,readProcessStat(birth.pid));
     return {scope,processes,...(expired()?{scanIncomplete:true}:{}),
