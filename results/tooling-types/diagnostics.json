@@ -580,6 +580,7 @@
         "tooling/conformance/wpt-url.mjs",
         "tooling/conformance/zip-codec-bindings.test.ts",
         "tooling/differential/agree.mjs",
+        "tooling/differential/backend-examples.test.ts",
         "tooling/differential/backend-examples.ts",
         "tooling/differential/case-cost-records.ts",
         "tooling/differential/check-command.ts",
@@ -1543,7 +1544,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:f825881a8039efa932fe60c9efe95078404dcdaa9f351fb83c1041aa924e414e"
+      "source": "sha256:ce3329387d6967c18f4ca132f95ce3fcf131dd226f1e91ef20b5bd7a3cfaaf83"
     }
   }
 }
