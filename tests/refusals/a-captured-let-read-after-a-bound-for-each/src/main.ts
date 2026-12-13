@@ -1,4 +1,4 @@
-// expect: emit-c --rc -> emits-c nts_concat(
+// expect: emit-c --rc -> emits-c nts_str_concat_alloc(
 //
 // **FIXED 2026-10-07, kept as a guard** (MainClaude; reported and reduced by
 // the Chromium lane): under reference counting, `visited + " left "` read a
@@ -15,7 +15,14 @@
 // of another literal.
 //
 // The emitted text cannot say "after" with temporaries' names in it, so the
-// expectation only says the program still compiles; the order is checked by
+// expectation only says the program still compiles under rc and emits the
+// native exact-size concatenation. It searches all of program.c, where the
+// generated `Error` printer also allocates one, so it shows the marker is
+// present, not what `go` emits. In `go`, `visited + " left " +
+// root.childElementCount` is one exact-size copy: it collects each part's
+// descriptor (`nts_concat_part` for the two strings, the number fragment's own
+// `part`) before the single `nts_str_concat_alloc`, so it reads the cell's
+// string before the exit releases the cell's value. The order is checked by
 // the Chromium lane's live-list vector against V8. Control, one difference:
 // without `const root`, an owned handle local across the function, the read
 // came first and the release at the return.
