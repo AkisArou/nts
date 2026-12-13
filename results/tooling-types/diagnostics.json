@@ -1214,6 +1214,8 @@
         "tooling/gate/with-lock.test.ts",
         "tooling/gate/worker-lifecycle.test.ts",
         "tooling/gate/worker-lifecycle.ts",
+        "tooling/gate/worktree-index.test.ts",
+        "tooling/gate/worktree-index.ts",
         "tooling/inputs/corpora.test.ts",
         "tooling/inputs/corpora.ts",
         "tooling/inputs/corpus-command.ts",
@@ -1546,7 +1548,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:59d7a868670c55017b9dbe3329c184f0789e46fae6af545133e0272e1a53e7fe"
+      "source": "sha256:d8c90ef9f2733d2e5476b4e1261518554d41ccf2ee97123306914cb7ad3a0532"
     }
   }
 }
