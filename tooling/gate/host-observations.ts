@@ -102,7 +102,19 @@ export class CgroupObservations {
     return {pids:[...pids],unnamed};
   }
   /** A PID-dependent operation requires a complete, named membership. */
-  members(group:string,retained?:string):number[]{return namedMembers(group,this.population(group,retained));}
+  members(group:string,retained?:string):number[]{
+    const inode=retained??this.inode(group);
+    let population=this.population(group,inode);
+    // The kernel can print 0 when a task loses its PID between selection and
+    // formatting. Two fresh reads give that transient row a chance to clear
+    // even if the first recheck races another exit. Keep the sample bounded
+    // and fail by name if all three listings still contain an unnamed member.
+    for(let recheck=0;population.unnamed&&recheck<2;recheck++){
+      population=this.population(group,inode);
+      this.inode(group,inode);
+    }
+    return namedMembers(group,population);
+  }
 }
 /** Physical run-root identity for read-only tree attribution, never resource policy. */
 export const cgroupOwnershipIdentity=(group:string):{device:string;inode:string}=>new CgroupObservations().observe(group,'ownership identity',()=>{

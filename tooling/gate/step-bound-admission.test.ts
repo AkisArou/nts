@@ -10,6 +10,7 @@ import {existsSync,mkdirSync,readFileSync,renameSync,rmSync,writeFileSync} from 
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 import {test,type TestContext} from "node:test";
+import {CgroupDeparted,CgroupObservations,HostObservationError,hostObservations} from './host-observations.ts';
 import {observeWorkerStartups} from "../census/worker-memory.ts";
 import {oracleWorkspaceFixture} from "../differential/oracle-workspace-fixture.ts";
 import {gateEnvironment} from './canonical-environment.ts';
@@ -23,6 +24,7 @@ import {readCgroupIdentity} from "./scopes/memory-limits.ts";
 import {ProgressBound,type BoundWait} from "./step-bound.ts";
 import {historyFile,writeCostHistory} from './step-scheduling.ts';
 import {newTestScratch} from "./test-scratch.ts";
+import {fixtureUnitObservation,fixtureUnitThreadActivity} from './test-unit-guard.ts';
 import {spawnTest,waitFor} from "./test-wait.ts";
 import {stopToolingSlice} from "./tooling-slice.ts";
 import {startFixtureSlice} from "./tooling-slice-fixture.ts";
@@ -32,6 +34,60 @@ const CENSUS="test262-census-c", GiB=2**30;
 type Observation={now:number;sample:number;waiting:BoundWait|null;starting:boolean;used_s:number;startup_s:number;waited_s:Partial<Record<BoundWait,number>>;expired:string|null};
 type EntryReceipt={scope:string;lease:string};
 type EntryMode="release-entry"|"wedge-entry"|"mixed-entry"|"interrupt-entry"|"interrupt-runtime-entry";
+
+const MEMBER_UNIT='members.service',MEMBER_GROUP='/owned/'+MEMBER_UNIT;
+function memberReader(list:()=>string,inode=()=>'28'){
+  return new CgroupObservations({inode,children:()=>[],text:(group,file)=>{
+    assert.equal(group,MEMBER_GROUP);
+    assert.equal(file,'cgroup.procs');
+    return list();
+  }});
+}
+
+for(const [code,outcome] of [['ENOENT','accepts a process exit'],['EACCES','names an unreadable process']] as const)
+  test(`fixture membership ${outcome} after a transient zero`,()=>{
+    let listings=0;
+    // The kernel first emits 0 while formatting an exiting task. A second
+    // process is still named in the fresh listing, then exits before /proc.
+    const host=hostObservations({},undefined,memberReader(()=>++listings===1?'0\n41\n42\n':'41\n42\n'));
+    const acquired={group:MEMBER_GROUP,device:'17',inode:'28'};
+    const reads:number[]=[];
+    const failure=Object.assign(Error(code),{code});
+    const observation=fixtureUnitObservation(MEMBER_UNIT,MEMBER_GROUP,()=>({group:MEMBER_GROUP,loadState:'loaded',activeState:'active'}),{
+      identity:()=>acquired,populated:()=>1,work:({group,inode})=>({
+        cpuUsec:7,pressureUsec:0,...fixtureUnitThreadActivity(host.cgroupMembers(group,inode),{
+          tasks:pid=>{reads.push(pid);if(pid===41)throw failure;return [pid];},
+          states:(pid,tids)=>{assert.equal(pid,42);assert.deepEqual(tids,[pid]);return [[pid,{state:'R'}]];},
+          waitChannel:()=>assert.fail('runnable thread has no wait channel to read'),
+        }),
+      }),
+    });
+    assert.ok(observation);
+    if(code==='ENOENT'){
+      assert.deepEqual(observation.sample(),{cpuUsec:7,pressureUsec:0,runnable:true,blocked:[]});
+      assert.deepEqual(reads,[41,42]);
+    }else{
+      assert.throws(()=>observation.sample(),{message:/cannot list \/proc\/41\/task: .*EACCES/,cause:failure});
+      assert.deepEqual(reads,[41]);
+    }
+    assert.equal(listings,2);
+  });
+
+test('fixture membership names a persistently unnamed member after three listings',()=>{
+  let listings=0;
+  const cgroups=memberReader(()=>{listings++;return '0\n42\n';});
+  assert.throws(()=>cgroups.members(MEMBER_GROUP,'28'),{
+    name:HostObservationError.name,message:/\/owned\/members\.service complete PIDs unavailable: 1 unnamed member/,
+  });
+  assert.equal(listings,3);
+});
+
+test('fixture membership never re-reads a replacement cgroup',()=>{
+  let inode='28',listings=0;
+  const cgroups=memberReader(()=>{listings++;inode='29';return '0\n';},()=>inode);
+  assert.throws(()=>cgroups.members(MEMBER_GROUP,'28'),error=>error instanceof CgroupDeparted&&error.group===MEMBER_GROUP);
+  assert.equal(listings,1);
+});
 
 function fixture(t:TestContext,mode:"active"|EntryMode) {
   const owner=requireOwnUnit();

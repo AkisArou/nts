@@ -61,18 +61,32 @@ export type UnitState={loadState:string;activeState:string;group:string;subState
 const observedHost=()=>hostObservations({});
 export const fixtureUnitNow=()=>observedHost().now();
 
-function threadActivity(pids:readonly number[]):Pick<UnitWork,'runnable'|'blocked'>{
+type UnitProcessReaders={
+  tasks:(pid:number)=>number[];
+  states:(pid:number,tids:readonly number[])=>Iterable<readonly [number,{state:string}]>;
+  waitChannel:(pid:number,tid:number)=>string;
+};
+const liveUnitProcesses:UnitProcessReaders={
+  tasks:pid=>readdirSync(`/proc/${pid}/task`).map(Number),
+  states:readTaskStats,
+  waitChannel:(pid,tid)=>readFileSync(`/proc/${pid}/task/${tid}/wchan`,'utf8').trim(),
+};
+
+export function fixtureUnitThreadActivity(pids:readonly number[],readers=liveUnitProcesses):Pick<UnitWork,'runnable'|'blocked'>{
   let runnable=false;
   const blocked:string[]=[];
   for(const pid of pids){
     let tids:number[];
-    try {tids=readdirSync(`/proc/${pid}/task`).map(Number);}
-    catch(error){if(processEntryGone(error))continue;throw error;}
-    for(const [tid,{state}] of readTaskStats(pid,tids)){
+    try {tids=readers.tasks(pid);}
+    catch(error){
+      if(processEntryGone(error))continue;
+      throw Error(`cannot list /proc/${pid}/task: ${String(error)}`,{cause:error});
+    }
+    for(const [tid,{state}] of readers.states(pid,tids)){
       if(state==='R')runnable=true;
       if(state!=='D')continue;
       let wchan='';
-      try {wchan=readFileSync(`/proc/${pid}/task/${tid}/wchan`,'utf8').trim();}
+      try {wchan=readers.waitChannel(pid,tid);}
       catch { /* wchan is optional diagnostic evidence */ }
       blocked.push(`PID ${pid}${tid===pid?'':` thread ${tid}`}${wchan&&wchan!=='0'?` wchan ${wchan}`:''}`);
     }
@@ -95,7 +109,7 @@ function liveUnitEffects(group:string):UnitObservationEffects{
     populated:()=>populated(group),
     work:acquired=>{
       const {cpu,pressure}=host.cgroupCpuSample(group,acquired.inode);
-      const activity=threadActivity(host.cgroupMembers(group,acquired.inode));
+      const activity=fixtureUnitThreadActivity(host.cgroupMembers(group,acquired.inode));
       return {cpuUsec:cpu.usageUsec,pressureUsec:pressure.resources.cpu.full.totalUsec,...activity};
     },
   };
