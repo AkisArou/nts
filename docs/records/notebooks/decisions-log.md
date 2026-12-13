@@ -6192,10 +6192,11 @@ run, 594afd1c15, went red the same way.
   not run.
 - The llvm, llvm-rc and jvm examples steps count such a fixture's declines
   toward the partial ceiling (the step is red when the count passes it), and
-  hold its aborts to a recorded run's rule. A stopped compiled run is not
-  measured and held, as a recorded stop is. The C examples and rc steps fail
-  it only when its compiled run is not measured. It never counts toward the
-  agreement floor.
+  hold its aborts to a recorded run's rule. A stopped compiled run is sorted
+  as a recorded stop is: a case past its CPU allowance is a red timeout
+  verdict, any other supervisor stop an instrument hold. The C examples and
+  rc steps fail it only when its compiled run is not measured. It never
+  counts toward the agreement floor.
 - The records policy is unchanged: a missing row is pending, and nothing
   lands red for lacking one. Whole programs already worked this way
   ([11-23](#a-pending-whole-program-declines-at-its-own-landing-11-23)).

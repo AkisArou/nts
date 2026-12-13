@@ -1256,16 +1256,20 @@ compiled program still runs (`compiled_alone` in
 the records run. A runtime decline, a call with no compiled binding, an abort
 and a timeout are decided by the compiled program alone, whatever node
 answers, so the pending report carries them as its `compiled` run (check
-report version 5). A compiled run that stopped before every case decodes as
-not measured, as a recorded run's stop does (`decodeCheck` in
-`tooling/differential/check-report.ts`), so it is held, never judged. The
+report version 5). A compiled run that stopped before every case is sorted
+as a recorded run's stop is (`decodeCheck` in
+`tooling/differential/check-report.ts`, then `runCheck` in
+`check-command.ts`): a case past its CPU allowance (a `runaway` stop) is a
+`TIMEOUT` verdict, red as a recorded timeout is, and any other supervisor stop
+(`hung`, `tooling-setup`) is an instrument hold, not run rather than judged. The
 llvm, llvm-rc and jvm examples steps judge the rest as they judge a recorded
 run's (`exampleVerdict` in `tooling/differential/backend-examples.ts`): a
 fixture whose compiled run declined a case counts toward the step's partial
 ceiling, and an abort fails unless it is allowed by name. The C examples and
-rc steps fail a pending fixture only when its compiled run is not measured
-(every case declined, or a timed-out case); its declines and completed aborts
-stay pending there. A pending fixture with no such fact stays pending, and
+rc steps, besides those stops, fail a pending fixture only when its compiled
+run measured nothing it can be held to: every case declined, or an abort came
+beside a timed-out case. Its declines and other completed aborts stay pending
+there. A pending fixture with no such fact stays pending, and
 none counts toward the agreement floor before its record. So a fixture whose
 declines take a step's partial count past its ceiling is red at the landing
 that adds it, or at the full check's core on its own commit when the landing's
@@ -3084,8 +3088,9 @@ the first node task.
 - **A pending fixture's compiled run is judged at its own landing.** A calls
   fixture with no oracle row still runs its compiled side. Its declines and
   unbound calls count toward the llvm, llvm-rc and jvm partial ceilings, its
-  aborts are held to their allowances, and a stopped run is not measured;
-  only the comparison with node waits for its record
+  aborts are held to their allowances, a case past its CPU allowance is a
+  timeout verdict, and any other stop is an instrument hold; only the
+  comparison with node waits for its record
   ([log](records/notebooks/decisions-log.md#a-pending-fixtures-compiled-run-is-judged-at-its-own-landing-12-12)).
 
 - **Run temporary cleanup owns normal and forced exits.** The run's explicit

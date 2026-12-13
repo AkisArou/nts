@@ -135,5 +135,13 @@ test("the C examples and rc steps keep a pending fixture's completed abort pendi
     // The control differs in one timed-out case beside the abort: unmeasured, so red.
     const timed = await cBatch(mode, [["clean", agrees], ["new", pendingAbort(1)]]);
     assert.equal(timed.status, 1, `${mode}: ${timed.stdout}${timed.stderr}`);
+    assert.match(timed.stdout, /DIS {2}new: the compiled program aborted before its record, beside 1 timed-out case\(s\): the program exited 134/);
+    // A run whose every case declined is red there, and its log says so, not that its record is missing.
+    const declinedAll = await cBatch(mode, [["clean", agrees], ["new", decodeCheck("json-v1", 0, JSON.stringify({version: 5, status: "pending",
+      counts: null, oracle: null, compiled: {functions: 1, expected: 29, unavailable: 0, runtime_declined: 29, timeouts: 0},
+      refusals: [], disagreements: [], aborts: [], incomplete: [], error: null}))]]);
+    assert.equal(declinedAll.status, 1);
+    assert.match(declinedAll.stdout, /DIS {2}new: every one of 29 compiled cases declined before its record \(29 runtime declines, 0 without compiled bindings\)/);
+    assert.doesNotMatch(declinedAll.stdout, /DIS {2}new: no oracle record yet/);
   }
 });

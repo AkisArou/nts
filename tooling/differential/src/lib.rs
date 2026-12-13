@@ -734,6 +734,7 @@ fn run_compiled(
             output: output::Printed::default(),
             segments: Vec::new(),
             thrown: Vec::new(),
+            declined: 0,
             incomplete: Vec::new(),
         }
     } else {
@@ -798,7 +799,9 @@ fn compiled_alone(
     Ok(Report {
         functions: check.testable.len(),
         expected: results(&check.testable).len(),
-        refused: run.refused.len().saturating_sub(run.timeouts),
+        // The declines alone: `run.refused` also holds the alignment gaps
+        // after an abort or a timeout, which are not declines.
+        refused: run.unavailable + run.native.declined,
         unavailable: run.unavailable,
         aborts: run.aborts,
         timeouts: run.timeouts,
@@ -2709,6 +2712,11 @@ struct Run {
     /// refusal is two languages answering differently, but a throw where node
     /// answered is one answer, and the compiled program got it wrong.
     thrown: Vec<(usize, String)>,
+    /// The cases the compiled program declined: a run that stopped on its
+    /// case without a supervisor stop and without a defect recorded for that
+    /// run. `refused` also holds the case after a defect or a timeout, so the
+    /// two sides stay aligned; this counts only the declines.
+    declined: usize,
     incomplete: Vec<check_report::Incomplete>,
 }
 
@@ -2744,6 +2752,67 @@ fn replies(path: &Utf8Path) -> Replies {
     }
 }
 
+/// What one run of a case set left, for [`run_defects`].
+struct RunEvidence<'a> {
+    path: &'a Utf8Path,
+    held: Option<usize>,
+    /// Result lines read, and how many of them answered the cases asked.
+    read: usize,
+    reached: usize,
+    asked: usize,
+    finished: bool,
+    status: std::process::ExitStatus,
+    supervised: bool,
+    complaint: &'a str,
+}
+
+/// The defects one run recorded about itself, whatever case it stopped on: a
+/// leak, a `done` marker that disagrees with the lines read, a results file
+/// truncated by a clean exit, a supervised stop whose complaint names one, or
+/// an unsupervised run that answered every case and then failed or ended
+/// without its `done` line.
+fn run_defects(run: &RunEvidence<'_>) -> Vec<String> {
+    let mut defects = Vec::new();
+    if let Some(leak) = leak(run.held) {
+        defects.push(leak);
+    }
+    // The marker agreeing with the reader: `done <n>` is the cases this run
+    // answered, and the collector counts the lines it read. A harness that
+    // miscounts is reported rather than trusted.
+    if let Some(said) = run_done(run.path).filter(|said| *said != run.read) {
+        defects.push(format!(
+            "the harness wrote `done {said}` after {} result line(s)",
+            run.read
+        ));
+    }
+    if !run.finished && run.status.success() && run.reached < run.asked {
+        defects.push(format!(
+            "exited 0 after {} of {} case(s) without its `done` line: the results file is truncated",
+            run.reached, run.asked
+        ));
+    }
+    if run.supervised
+        && let Stopped::Defect(what) = stopped_with(None, None, run.complaint)
+    {
+        defects.push(what);
+    }
+    if run.reached == run.asked && !run.supervised {
+        if !run.status.success() {
+            defects.push(format!(
+                "the program exited {} after answering every case: {}",
+                run.status, run.complaint
+            ));
+        }
+        if !run.finished {
+            defects.push(format!(
+                "answered every case and ended without its `done` line: {}",
+                run.complaint.lines().next().unwrap_or("no message")
+            ));
+        }
+    }
+    defects
+}
+
 /// Run a case set, restarting past whatever ends it.
 ///
 /// A case can end the process -- an out-of-range index is the program keeping
@@ -2769,6 +2838,7 @@ fn collect_restarting<T: Into<call_activity::Finished>>(
     let mut output = output::Printed::default();
     let mut segments = Vec::new();
     let mut thrown: Vec<(usize, String)> = Vec::new();
+    let mut declined = 0;
     let mut incomplete = Vec::new();
     let (mut from, mut restarts) = (0, 0);
     // Every restart advances `from` by at least one. The finite case list
@@ -2825,42 +2895,21 @@ fn collect_restarting<T: Into<call_activity::Finished>>(
             &run,
             stopped_normally,
         );
-        if let Some(leak) = leak(held) {
-            aborts.push(leak);
-        }
-        // The marker agreeing with the reader: `done <n>` is the cases this run
-        // answered, and the collector counts the lines it read. A harness that
-        // miscounts is reported rather than trusted.
-        if let Some(said) = run_done(&path).filter(|said| *said != read) {
-            aborts.push(format!(
-                "the harness wrote `done {said}` after {read} result line(s)"
-            ));
-        }
-        if !finished && run.status.success() && reached < total - from {
-            aborts.push(format!(
-                "exited 0 after {reached} of {} case(s) without its `done` line: the results file is truncated",
-                total - from
-            ));
-        }
-        if supervised && let Stopped::Defect(what) = stopped_with(None, None, &complaint) {
-            aborts.push(what);
-        }
+        let defects = run_defects(&RunEvidence {
+            path: &path,
+            held,
+            read,
+            reached,
+            asked: total - from,
+            finished,
+            status: run.status,
+            supervised,
+            complaint: &complaint,
+        });
+        // A run that recorded a defect did not decline the case it stopped on.
+        let defected = !defects.is_empty();
+        aborts.extend(defects);
         if reached == total - from {
-            if !run.status.success() && !supervised {
-                aborts.push(format!(
-                    "the program exited {} after answering every case: {complaint}",
-                    run.status
-                ));
-            }
-            if !finished && !supervised {
-                aborts.push(format!(
-                    "answered every case and ended without its `done` line: {}",
-                    String::from_utf8_lossy(&run.stderr)
-                        .lines()
-                        .next()
-                        .unwrap_or("no message")
-                ));
-            }
             break;
         }
         if supervised {
@@ -2870,6 +2919,9 @@ fn collect_restarting<T: Into<call_activity::Finished>>(
                 Stopped::Declined => {
                     if let Some(line) = source_throw {
                         thrown.push((from + reached, line));
+                    }
+                    if !defected {
+                        declined += 1;
                     }
                 }
                 Stopped::Defect(what) => aborts.push(what),
@@ -2886,6 +2938,7 @@ fn collect_restarting<T: Into<call_activity::Finished>>(
         output,
         segments,
         thrown,
+        declined,
         incomplete,
     })
 }
@@ -3502,6 +3555,7 @@ fn execute_node_driver(
             output: output::Printed { stdout: output.stdout, stderr: output.stderr },
             segments: Vec::new(),
             thrown: Vec::new(),
+            declined: 0,
             incomplete: Vec::new(),
         })
     });
@@ -4395,6 +4449,49 @@ mod result_channel {
         );
     }
 
+    /// A case ended by a defect leaves an alignment gap, never a decline: the
+    /// first run answers one of three cases and exits 0 without `done`, and
+    /// the restarted run answers the third. The control's one difference is
+    /// that the first run stops by refusing, which is a decline.
+    #[test]
+    fn a_case_ended_by_a_defect_is_a_gap_but_not_a_decline() {
+        let three = ["f 0 ", "f 1 ", "f 2 "].map(str::to_owned);
+        for refuses in [false, true] {
+            let dir = scratch(if refuses {
+                "gap-declined"
+            } else {
+                "gap-defect"
+            });
+            let (mut refused, mut aborts, mut timeouts) = (Vec::new(), Vec::new(), 0);
+            let run = collect_restarting(
+                &dir,
+                &three,
+                &mut refused,
+                &mut aborts,
+                &mut timeouts,
+                |from, path| {
+                    let mut output = exited("");
+                    if from == 0 {
+                        std::fs::write(path, "f 0 1\n").expect("first answer");
+                        if refuses {
+                            output.status = std::process::ExitStatus::from_raw(6);
+                            output.stderr = b"nts: refused: control assertion\n".to_vec();
+                        }
+                    } else {
+                        std::fs::write(path, format!("f {from} 3\ndone 1\n"))
+                            .expect("restarted answer");
+                    }
+                    Ok(output)
+                },
+            )
+            .expect("collect");
+            assert_eq!(refused, [1], "the case after the first answer is a gap");
+            assert_eq!(aborts.len(), usize::from(!refuses), "{aborts:?}");
+            assert_eq!(run.declined, usize::from(refuses));
+            assert_eq!(timeouts, 0);
+        }
+    }
+
     /// The marker must agree with the reader: `done 3` after two lines is a
     /// harness that miscounts, and it is reported.
     #[test]
@@ -4499,6 +4596,7 @@ mod pairing {
                 .iter()
                 .map(|(at, line)| (*at, (*line).to_owned()))
                 .collect(),
+            declined: 0,
             incomplete: Vec::new(),
         }
     }

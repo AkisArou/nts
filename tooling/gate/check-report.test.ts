@@ -103,6 +103,16 @@ test("a pending source's supervisor stop is held as a recorded one's is, not jud
     assert.equal(held.incomplete?.kind, 'hung', value.status);
     await assert.rejects(runConsumer('v5-fixture', 'project', 'program', {run, env: {}}), (error: Error & {kind?: string}) => error.kind === 'hung');
   }
+  // A case past its CPU allowance (`runaway`) is a timeout verdict on the
+  // gate's route, for a pending run as for its recorded control.
+  for (const value of [{...recorded, incomplete: [{...stop, kind: 'runaway'}]}, {...pending, incomplete: [{...stop, kind: 'runaway'}]}]) {
+    const run = async (_binary: string, args: readonly string[]) => ({status: args[0] === '--help' || value.status === 'pending' ? 0 : 1, signal: null,
+      out: '', stdout: args[0] === '--help' ? '  check        compile, run, and compare against node (--json)\n' : JSON.stringify(value), stderr: '', elapsedMs: 0});
+    const timed = await runCheck('v5-fixture', 'project', {run, env: {}, timeoutOutcome: true});
+    assert.equal(timed.record.outcome, Outcome.TIMEOUT, value.status);
+    assert.equal(timed.incomplete, undefined, value.status);
+    assert.equal(consumerExit(timed.record, 'program'), 1, value.status);
+  }
   // An abort completed beside the stop is the compiled run's verdict, as on a recorded run.
   const aborted = {...pending, aborts: ['nts: abort: invariant']};
   // A pending report exits 0: its status is pending, whatever the compiled run decided.

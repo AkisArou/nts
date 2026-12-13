@@ -23,9 +23,10 @@ type ExampleVerdict = {
 // A pending fixture is not compared with node until the full check records
 // it, but what its compiled run decided alone no record can change: a decline
 // or an unbound call means it cannot agree on every case, and an abort fails.
-// A stop never reaches here: it decodes as not measured (decodeCheck), and is
-// held as a recorded run's stop is. Judging the rest here puts the verdict on
-// the landing that adds the fixture, not on the records commit after it.
+// A stop never reaches here: it decodes as a recorded run's stop does
+// (decodeCheck), a case timeout as a TIMEOUT verdict and any other stop as an
+// instrument hold. Judging the rest here puts the verdict on the landing that
+// adds the fixture, not on the records commit after it.
 function pendingVerdict(name: string, record: DecodedCheck): ExampleVerdict {
   const fixture = `tests/programs/${name}`;
   const pending: ExampleVerdict = {kind: "pending", detail: pendingLine(fixture, recordPath(fixture))};

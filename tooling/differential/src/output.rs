@@ -114,6 +114,7 @@ impl<'a> Oracle<'a> {
                 },
                 segments: Vec::new(),
                 thrown: Vec::new(),
+                declined: 0,
                 incomplete: Vec::new(),
             };
             *self.reference.borrow_mut() = Some(reference);
@@ -348,6 +349,7 @@ mod tests {
             },
             segments,
             thrown: Vec::new(),
+            declined: 0,
             incomplete: Vec::new(),
         }
     }

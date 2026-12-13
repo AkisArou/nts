@@ -208,6 +208,27 @@ export function pendingRun(report: CheckReport | undefined):
   return {verdict, run};
 }
 
+/**
+ * A pending report's display text: what its compiled run decided alone when
+ * that decides anything, so a log names the compiled failure rather than the
+ * missing record.
+ */
+function pendingText(report: CheckReport): string {
+  const judged = pendingRun(report), unrecorded = 'no oracle record yet; the full check records it after landing';
+  if (!judged || judged.verdict === 'clean') return unrecorded;
+  const {verdict, run} = judged;
+  switch (verdict) {
+    case 'aborted': return `the compiled program aborted before its record` +
+      (run.timeouts ? `, beside ${run.timeouts} timed-out case(s)` : '') + `: ${report.aborts[0]}`;
+    case 'not_measured': return `the compiled run stopped before its record: ${run.timeouts} of ${run.expected} compiled cases timed out`;
+    case 'all_declined': return `every one of ${run.expected} compiled cases declined before its record ` +
+      `(${run.runtime_declined} runtime declines, ${run.unavailable} without compiled bindings)`;
+    case 'all_unavailable': return `none of ${run.expected} calls has a compiled binding, before its record`;
+    case 'partial': return `${run.runtime_declined} runtime declines and ${run.unavailable} calls without compiled bindings ` +
+      `of ${run.expected} compiled cases, before its record; ${unrecorded}`;
+  }
+}
+
 /** A common record for agreement, gate and outcome consumers. */
 export function decodeCheck(format: unknown, status: number | null, stdout: string, stderr = ''): DecodedCheck {
   if (format === 'legacy') return { ...legacyCheck(status, stdout + stderr), format };
@@ -221,9 +242,11 @@ export function decodeCheck(format: unknown, status: number | null, stdout: stri
     disagrees: Outcome.DISAGREES, aborted: Outcome.ABORTED, not_measured: Outcome.NOT_MEASURED,
   };
   const unresolved = error?.kind === 'typecheck' && report.refusals.some(one => ['TS2307', 'TS6059'].includes(one.code));
-  // A pending source whose compiled run stopped before every case measured
-  // nothing, as a recorded run that stopped did not: it takes that run's
-  // outcome, so every consumer holds it as not measured rather than judging it.
+  // A pending source whose compiled run stopped before every case takes the
+  // outcome a recorded run's stop has, NOT_MEASURED, and runCheck then sorts
+  // its stop as it sorts a recorded one's: a case past its CPU allowance
+  // (`runaway`) is a TIMEOUT verdict on the gate's route, any other stop an
+  // instrument hold.
   const stopped = pendingRun(report)?.verdict === 'not_measured';
   const outcome = stopped ? Outcome.NOT_MEASURED
     : report.status !== 'error' ? byStatus[report.status]
@@ -248,8 +271,7 @@ export function decodeCheck(format: unknown, status: number | null, stdout: stri
     oracleStopped: error?.kind === 'oracle_execution' ? 1 : 0,
     missingPopulation: error?.kind === 'oracle_coverage' ? error.source : null,
     first: unresolved ? 'needs an installed workspace; cannot resolve here'
-      : stopped ? 'the compiled run of a pending source stopped before every case'
-      : report.status === 'pending' ? 'no oracle record yet; the full check records it after landing' : error?.message ?? outcome,
+      : report.status === 'pending' ? pendingText(report) : error?.message ?? outcome,
     report,
   };
 }
