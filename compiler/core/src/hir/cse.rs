@@ -32,6 +32,8 @@
 //! operations are left in place with no reader, as [`super::simplify`] leaves
 //! an identity, for the passes that remove what nothing reads.
 
+use std::cell::OnceCell;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::reachable::Roots;
@@ -285,12 +287,23 @@ fn parameter(func: &Func, index: u32) -> Option<ValueId> {
 ///
 /// Before ownership, so the counts are placed on the program this leaves.
 pub(super) fn settled_reads_once(program: &mut Program, roots: Roots<'_>) -> usize {
-    let settled = Settled::of(program, roots);
-    let plans: Vec<Vec<Plan>> = program
-        .funcs
-        .iter()
-        .map(|func| plan(func, &settled))
-        .collect();
+    // Which slots are settled is a question about the whole program, asked
+    // only once some function reads a string field: a program that reads
+    // none does not pay for the answer.
+    let plans: Vec<Vec<Plan>> = {
+        let settled = OnceCell::new();
+        program
+            .funcs
+            .iter()
+            .map(|func| {
+                if reads_a_string_field(func) {
+                    plan(func, settled.get_or_init(|| Settled::of(program, roots)))
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect()
+    };
     plans
         .into_iter()
         .zip(&mut program.funcs)
@@ -350,6 +363,21 @@ fn dereferences(kind: &OpKind) -> Option<ValueId> {
         OpKind::SharedFieldGet { value, .. } => Some(*value),
         _ => None,
     }
+}
+
+/// Whether `func` reads a string field off an object other than the receiver
+/// it initializes: the shape of every read [`Planner::candidate`] can accept,
+/// asked before the slots are.
+fn reads_a_string_field(func: &Func) -> bool {
+    let receiver = func
+        .initializes_receiver
+        .then(|| parameter(func, 0))
+        .flatten();
+    placed(func).any(|op| {
+        let value = &func.values[op.0 as usize];
+        matches!(value.kind, OpKind::FieldGet { object, .. } if Some(object) != receiver)
+            && value.ty == HirType::Managed(ManagedType::String)
+    })
 }
 
 /// A settled read's identity: its object, its field and the type it reads.

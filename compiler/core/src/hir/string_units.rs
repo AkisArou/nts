@@ -49,9 +49,12 @@
 //! A function that suspends is left alone: a view would have to survive the
 //! suspension in the function's frame.
 
+use std::cell::OnceCell;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::reference_presence::{Guards, Presence};
+use super::reachable::Roots;
+use super::reference_presence::Guards;
 use super::{BlockId, Func, HirType, ManagedType, OpKind, Program, ValueId};
 
 const STRING: HirType = HirType::Managed(ManagedType::String);
@@ -127,14 +130,23 @@ impl Views {
 }
 
 /// Plan the views of a prepared program.
+///
+/// Presence is a question about the whole program, asked only once a loop
+/// has a string to view: a program with none does not pay for the answer.
 #[must_use]
-pub fn plan(program: &Program, presence: &Presence) -> Views {
+pub fn plan(program: &Program, roots: Roots<'_>) -> Views {
+    let presence = OnceCell::new();
+    let present = |func: &Func, string: ValueId| {
+        presence
+            .get_or_init(|| super::reference_presence::analyze(program, roots))
+            .holds(func, string)
+    };
     Views(
         program
             .funcs
             .iter()
             .filter_map(|func| {
-                let views = plan_func(func, presence);
+                let views = plan_func(func, &present);
                 (!views.views.is_empty()).then(|| (func.name.clone(), views))
             })
             .collect(),
@@ -153,7 +165,7 @@ fn read_of(func: &Func, op: ValueId) -> Option<ValueId> {
     }
 }
 
-fn plan_func(func: &Func, presence: &Presence) -> FuncViews {
+fn plan_func(func: &Func, present: &impl Fn(&Func, ValueId) -> bool) -> FuncViews {
     let mut views = FuncViews::default();
     let placed = || func.blocks.iter().flat_map(|block| &block.ops).copied();
     let suspends = placed().any(|op| {
@@ -184,7 +196,7 @@ fn plan_func(func: &Func, presence: &Presence) -> FuncViews {
             defined.insert(value, id);
         }
     }
-    let guards = Guards::of(func);
+    let guards = OnceCell::new();
     let mut served: FxHashSet<ValueId> = FxHashSet::default();
     for found in super::loops::natural_loops(func) {
         if !reachable.contains(&found.header) {
@@ -224,10 +236,15 @@ fn plan_func(func: &Func, presence: &Presence) -> FuncViews {
             let made_before = defined
                 .get(&string)
                 .is_some_and(|&block| dominates(block, found.entry));
-            let present = presence.holds(func, string) || guards.at_end(func, string, found.entry);
             let reads = reads.remove(&string).unwrap_or_default();
             let hoisted_anyway = !writes && !reads.iter().any(|&read| checked(func, read));
-            if !made_before || !present || hoisted_anyway {
+            if !made_before || hoisted_anyway {
+                continue;
+            }
+            let guarded = guards
+                .get_or_init(|| Guards::of(func))
+                .at_end(func, string, found.entry);
+            if !guarded && !present(func, string) {
                 continue;
             }
             served.extend(reads.iter().copied());

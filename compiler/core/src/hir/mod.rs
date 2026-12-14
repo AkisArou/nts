@@ -9339,8 +9339,7 @@ fn prepare_lowered(
         options.backend,
         backend::Backend::C | backend::Backend::Llvm
     ) {
-        let presence = reference_presence::analyze(&program, options.roots);
-        program.string_views = string_units::plan(&program, &presence);
+        program.string_views = string_units::plan(&program, options.roots);
     }
 
     // Report against final value/function identities. This inventory only
