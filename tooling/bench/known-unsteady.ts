@@ -8,6 +8,4 @@
 // so adding or removing one leaves every row's record comparable.
 import type { KnownUnsteady } from "../records/native-counts.ts";
 
-export const KNOWN_UNSTEADY: ReadonlyMap<string, KnownUnsteady> = new Map([
-  ["benchmarks/cases/symbol-keyed-map", { issue: 1178, why: "its map hashes symbol keys by address, so its work depends on where the allocator places them" }],
-]);
+export const KNOWN_UNSTEADY: ReadonlyMap<string, KnownUnsteady> = new Map();

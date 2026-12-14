@@ -924,9 +924,8 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   by streak; the issue's fix removes the entry. An undeclared row's streak
   counts only disagreeing repeats, and its agreeing pair still decides, so
   one stray disagreement never stops a real change from moving its base.
-  The declared row is
-  symbol-keyed-map, whose symbol keys hash by address (#1178). A reproduced
-  rise past the band is red unless it matches an owner approval. A comparable
+  A reproduced rise past the band is red unless it matches an owner approval.
+  A comparable
   count that disappears is red when the row ran and produced none (refused,
   failed to build, aborted, disagreed), and holds when the count instrument
   failed or the row named no result. A counted run's failure is the
