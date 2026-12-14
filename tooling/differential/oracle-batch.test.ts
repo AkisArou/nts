@@ -176,16 +176,22 @@ try{
     assert.deepEqual(lineView(memory.NTS_MEMORY_LEDGER).started.map(entry=>entry.id),[held.id],'the preparation ran in the step\'s job and registered none');
     // Alone: it waits its turn in the line before any compiler starts.
     const alone=spawn(process.execPath,['--experimental-test-module-mocks',script,'alone'],{cwd:tree,env,stdio:['ignore','pipe','pipe']});
-    let output='';alone.stdout.on('data',bytes=>{output+=bytes;});alone.stderr.on('data',bytes=>{output+=bytes;});
+    let output='',stderr='';
+    alone.stdout.on('data',bytes=>{output+=bytes;});alone.stderr.on('data',bytes=>{stderr+=bytes;output+=bytes;});
     const closed=new Promise<number|null>((resolve,reject)=>{alone.once('error',reject);alone.once('close',resolve);});
     try{
-      await waitFor('the preparation to wait in the line',()=>lineView(memory.NTS_MEMORY_LEDGER).waiting.some(entry=>entry.what==='oracle preparation of 2 program(s)'));
+      // Every blocked decision is reported. Registering a ticket only records arrival order.
+      const waitReport=/^memory: oracle preparation of 2 program\(s\) waits \(agent\): .*\n/m;
+      await waitFor('the preparation to report its wait',()=>waitReport.test(stderr),{
+        stopped:()=>alone.exitCode!==null||alone.signalCode!==null?'the preparation process exited':undefined,
+      }).catch(error=>{
+        throw new Error(`${String(error)}\nChild exit code: ${alone.exitCode}, signal: ${alone.signalCode}\n${output}`,{cause:error});
+      });
       assert.equal(lineView(memory.NTS_MEMORY_LEDGER).waiting.find(entry=>entry.what==='oracle preparation of 2 program(s)')?.rank,'agent');
       assert.equal(existsSync(join(root,'alone','preparation','request-0')),false,'no compiler starts before its start');
       ownMemory(memoryDirectory,ample);
       assert.equal(await closed,0,output);
     }finally{if(alone.exitCode===null)alone.kill();await closed;}
-    assert.match(output,/memory: oracle preparation of 2 program\(s\) waits \(agent\)/);
     assert.deepEqual(lineView(memory.NTS_MEMORY_LEDGER).started.map(entry=>entry.id),[held.id],'its own start ended with it');
   }finally{if(held){held.release();await held.closed;}removable(root);}
 });
