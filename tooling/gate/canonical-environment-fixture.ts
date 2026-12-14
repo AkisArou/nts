@@ -32,11 +32,11 @@ export function environmentFixture(){
   function put(path:string,kind:Entry['kind'],bytes?:string,mode=0o700){
     files.set(path,{kind,ino:id++,mode,bytes});
   }
-  function mkdir(path:string,recursive=true):void{
+  function mkdir(path:string,recursive=true,mode=0o700):void{
     if(files.has(path))return;
     const parent=dirname(path);
-    if(parent!==path&&!files.has(parent)){assert.ok(recursive,path);mkdir(parent);}
-    put(path,'directory');
+    if(parent!==path&&!files.has(parent)){assert.ok(recursive,path);mkdir(parent,true,mode);}
+    put(path,'directory',undefined,mode);
   }
   const write=(path:string,bytes:string)=>{mkdir(dirname(path));put(path,'file',bytes,0o644);};
   mkdir(run);

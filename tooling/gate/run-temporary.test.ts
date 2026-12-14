@@ -40,6 +40,11 @@ function legacyEntry(home:string,name:string,owned:ReturnType<typeof captureRunT
  const directory=join(home,".cache/nts-gate/closed-temporaries");mkdirSync(directory,{recursive:true});
  const file=join(directory,name+".json");writeFileSync(file,JSON.stringify({owned,closed,...(bytes===undefined?{}:{bytes})}));return file;
 }
+test('new run scratch and its parent are created owner-only',t=>{
+ const f=fixture(t),owned=captureRunTemporary(f.run('private'),undefined,f.home);
+ assert.equal(lstatSync(owned.parent).mode&0o777,0o700);
+ assert.equal(lstatSync(owned.path).mode&0o777,0o700);
+});
 test("closing a failure measures once and later prunes use its stored size without du",t=>{
  const f=fixture(t),du=duRecorder(t,f.home),owned=captureRunTemporary(f.run("stored"));writeFileSync(join(owned.path,"evidence"),"retained");
  const closed=finishRunTemporary(owned,f.home,false,{...roomy,host:f.host});

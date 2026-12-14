@@ -38,7 +38,7 @@ function writeClosed(file:string,entry:ClosedTemporary):void {
 
 const temporaryStorage={
   exists:existsSync,read:(path:string)=>readFileSync(path,'utf8'),
-  mkdir:(path:string,recursive:boolean)=>{mkdirSync(path,{recursive});},
+  mkdir:(path:string,recursive:boolean,mode?:number)=>{mkdirSync(path,{recursive,mode});},
   stat:(path:string):Pick<import('node:fs').Stats,'isDirectory'|'isSymbolicLink'|'dev'|'ino'|'uid'>=>lstatSync(path),
   realpath:(path:string)=>realpathSync(path),
   uid:()=>process.getuid?.(),home:()=>userInfo().homedir,token:():string=>randomUUID(),
@@ -61,10 +61,10 @@ export function assertRunTemporaryOpen(run:string,home:string,io=temporaryStorag
 
 export function captureRunTemporary(run:string,previous?:RunTemporary,home=userInfo().homedir,io=temporaryStorage):RunTemporary {
   assertRunTemporaryOpen(run,home,io);
-  io.mkdir(run,true);
+  io.mkdir(run,true,0o700);
   const path=join(resolve(run),"tmp");
   const created=!io.exists(path);
-  if (created) io.mkdir(path,false);
+  if (created) io.mkdir(path,false,0o700);
   const stat=io.stat(path),parent=io.realpath(run);
   if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid!==io.uid()) throw new Error(`run temporary root is not an owned real directory: ${path}`);
   const parentStat=io.stat(parent);
