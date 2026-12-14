@@ -1,0 +1,8 @@
+ideal 9
+allocated 5
+because Each of the two calls makes an owner and its retained slice.
+because Each slice retains the owner, the maker releases its own reference,
+because and the consumer releases the slice and its backing reference.
+because The conversion that changes the text makes one inline string, reads
+because its length and releases it. The unchanged conversion reads the
+because input's length with no retain or release of the conversion result.
