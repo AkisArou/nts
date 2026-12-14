@@ -12,10 +12,10 @@ function pick(a: number, b: number): number {
   throw new TypeError("negative " + sa.length + " and more " + a * b);
 }
 
-/** The sum over pairs that never throw. */
+/** The sum over at most 100 pairs that never throw. */
 export function total(n: number): number {
   let sum = 0;
-  for (let i = 0; i < n; i++) sum += pick(i, i + 1);
+  for (let i = 0; i < n && i < 100; i++) sum += pick(i, i + 1);
   return sum;
 }
 
