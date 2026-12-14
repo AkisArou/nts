@@ -654,12 +654,8 @@ fn a_symbol_is_the_address_of_its_own_cell() {
     // the specification's own rule, which is the whole difference between
     // `Symbol.for("a")` and `Symbol("a")`.
     //
-    // The map cases are the point. `Map<string | symbol, V>` is what
-    // `EventEmitter._events` is and what 318 refusal sites in `runtime/node`
-    // are waiting on, and it passes with **no symbol-specific code in the map**
-    // -- `nts_hash_key` already hashes an unrecognised reference by its pointer
-    // and `nts_key_eq` already compares one by its pointer. Two fallbacks
-    // written to be general, now load-bearing for a type they predate.
+    // The table cases cover cell identity, a reproducible creation hash,
+    // and lookup before and after the table widens to erased keys.
     let report = run_suite("symbols", &["-DNTS_PROVIDER_RC"]);
     assert!(
         checks(&report) >= 20,

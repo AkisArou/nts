@@ -1,16 +1,5 @@
-/* A symbol is an interned cell whose address is its identity.
- *
- * That is the whole representation, and this suite is the argument that it is
- * enough. Every property JavaScript asks of symbols is checked here against
- * pointer comparison and nothing else -- no description is consulted, no table
- * is searched, and the map cases pass with no symbol-specific code in the map
- * at all, because `nts_hash_key` already hashes an unrecognised reference by
- * its pointer and `nts_key_eq` already compares one by its pointer.
- *
- * The reason to write it down: those two fallbacks were general on purpose and
- * are now load-bearing for a type they were not written for. A change that made
- * either of them stricter would break symbols as map keys and nothing else.
- */
+/* Symbol identity follows the cell and table placement follows the hash
+ * assigned at creation. Both typed and erased tables use that hash. */
 #include <stdio.h>
 #include <string.h>
 
@@ -69,8 +58,10 @@ static void a_fresh_symbol_is_its_own_identity(void) {
 /* The registry hands back what it already made. */
 static void a_registered_symbol_is_one_symbol(void) {
   NtsSymbol *first = nts_symbol_for(text("shared"));
+  uint32_t first_hash = first->hash;
   NtsSymbol *again = nts_symbol_for(text("shared"));
   ok("Symbol.for gives one symbol per key", first == again);
+  ok("a registry hit preserves the cached hash", again->hash == first_hash);
 
   NtsSymbol *other = nts_symbol_for(text("elsewhere"));
   ok("and different symbols for different keys", first != other);
@@ -99,35 +90,30 @@ static void the_description_is_not_the_identity(void) {
      says(nts_symbol_to_string(bare), "Symbol()"));
 }
 
-/* A map keyed by symbols, with no symbol-specific code in the map.
- *
- * `NTS_KEY_REFERENCE` is the homogeneous case and `NTS_KEY_ERASED` the mixed
- * one; both are exercised, because `Map<string | symbol, V>` -- which is what
- * `EventEmitter._events` is and what 318 refusal sites in `runtime/node` are
- * waiting on -- takes the second. */
+/* Map<symbol, V> has a typed key kind. Map<string | symbol, V> uses
+ * the erased key kind, as in EventEmitter._events. */
 static void a_symbol_keyed_map(void) {
   NtsSymbol *one = nts_symbol_new(text("one"));
   NtsSymbol *two = nts_symbol_new(text("two"));
 
-  NtsMap *by_reference = nts_map_new(3.0 /* NTS_KEY_REFERENCE */);
-  nts_map_set(by_reference, symbol_value(one), nts_value_of_number(1),
-              by_reference->kind);
-  nts_map_set(by_reference, symbol_value(two), nts_value_of_number(2),
-              by_reference->kind);
-  ok("two symbols are two keys", by_reference->header.length == 2);
+  NtsMap *by_symbol = nts_map_new(NTS_KEY_SYMBOL);
+  nts_map_set(by_symbol, symbol_value(one), nts_value_of_number(1),
+              by_symbol->kind);
+  nts_map_set(by_symbol, symbol_value(two), nts_value_of_number(2),
+              by_symbol->kind);
+  ok("two symbols are two keys", by_symbol->header.length == 2);
   ok("and each finds its own value",
-     nts_value_number(nts_map_get(by_reference, symbol_value(one),
-                                  by_reference->kind)) == 1);
-  nts_map_set(by_reference, symbol_value(one), nts_value_of_number(9),
-              by_reference->kind);
+     nts_value_number(
+         nts_map_get(by_symbol, symbol_value(one), by_symbol->kind)) == 1);
+  nts_map_set(by_symbol, symbol_value(one), nts_value_of_number(9),
+              by_symbol->kind);
   ok("and storing again replaces rather than adds",
-     by_reference->header.length == 2 &&
-         nts_value_number(nts_map_get(by_reference, symbol_value(one),
-                                      by_reference->kind)) == 9);
+     by_symbol->header.length == 2 &&
+         nts_value_number(
+             nts_map_get(by_symbol, symbol_value(one), by_symbol->kind)) == 9);
 
-  /* The mixed key, which is the one the profile is waiting on. A string and a
-   * symbol in one map must not collide and must not be confused. */
-  NtsMap *mixed = nts_map_new(0.0 /* NTS_KEY_ERASED */);
+  /* A symbol and a string of the same spelling can coexist in a table. */
+  NtsMap *mixed = nts_map_new(NTS_KEY_ERASED);
   NtsValue as_text =
       nts_value_of_reference((NtsHeader *)text("one"), NTS_TAG_STRING);
   nts_map_set(mixed, symbol_value(one), nts_value_of_number(10), mixed->kind);
@@ -142,23 +128,23 @@ static void a_symbol_keyed_map(void) {
   ok("a symbol nothing stored is absent",
      !nts_map_has(mixed, symbol_value(two), mixed->kind));
 
-  /* **Two symbols with the same description are two keys.**
-   *
-   * Every other case here uses distinct descriptions, so a map that compared
-   * descriptions would pass all of them. This one is here because mutating
-   * `nts_key_eq` to compare descriptions passed all of them too.
-   *
-   * And what it catches is narrower than it looks, which is worth writing down
-   * rather than leaving for the next person to rediscover. Breaking equality
-   * **alone** is still invisible: `nts_hash_key` hashes a symbol by its
-   * pointer, so two symbols land in different buckets and their equality is
-   * never consulted. What this catches is the *coherent* wrong design --
-   * hashing and comparing by description together -- which is the one a person
-   * would actually write. An incoherent pair is a map that is already broken
-   * for reasons no symbol test should be responsible for finding. */
+  ok("an erased caller finds a symbol in a typed table",
+     nts_value_number(
+         nts_map_get(by_symbol, symbol_value(one), NTS_KEY_ERASED)) == 9);
+  ok("a string is absent from a typed symbol table",
+     !nts_map_has(by_symbol, as_text, NTS_KEY_ERASED));
+  nts_map_set(by_symbol, as_text, nts_value_of_number(20), NTS_KEY_ERASED);
+  ok("a string write widens the symbol table and keeps both keys",
+     by_symbol->kind == NTS_KEY_ERASED && by_symbol->header.length == 3 &&
+         nts_value_number(
+             nts_map_get(by_symbol, symbol_value(one), NTS_KEY_SYMBOL)) == 9 &&
+         nts_value_number(nts_map_get(by_symbol, as_text, NTS_KEY_ERASED)) ==
+             20);
+
+  /* A hash and equality based on the description would merge these keys. */
   NtsSymbol *twin_a = nts_symbol_new(text("twin"));
   NtsSymbol *twin_b = nts_symbol_new(text("twin"));
-  NtsMap *twins = nts_map_new(0.0 /* NTS_KEY_ERASED */);
+  NtsMap *twins = nts_map_new(NTS_KEY_ERASED);
   nts_map_set(twins, symbol_value(twin_a), nts_value_of_number(1), twins->kind);
   nts_map_set(twins, symbol_value(twin_b), nts_value_of_number(2), twins->kind);
   ok("two symbols of one description are two map keys",
@@ -171,13 +157,57 @@ static void a_symbol_keyed_map(void) {
 
   /* The same through the homogeneous key kind, which takes a different branch
    * of `nts_key_eq` entirely. */
-  NtsMap *twins_by_reference = nts_map_new(3.0 /* NTS_KEY_REFERENCE */);
-  nts_map_set(twins_by_reference, symbol_value(twin_a), nts_value_of_number(1),
-              twins_by_reference->kind);
-  nts_map_set(twins_by_reference, symbol_value(twin_b), nts_value_of_number(2),
-              twins_by_reference->kind);
-  ok("and by the reference key kind too",
-     twins_by_reference->header.length == 2);
+  NtsMap *twins_by_symbol = nts_map_new(NTS_KEY_SYMBOL);
+  nts_map_set(twins_by_symbol, symbol_value(twin_a), nts_value_of_number(1),
+              twins_by_symbol->kind);
+  nts_map_set(twins_by_symbol, symbol_value(twin_b), nts_value_of_number(2),
+              twins_by_symbol->kind);
+  ok("and by the symbol key kind too", twins_by_symbol->header.length == 2);
+}
+
+static void same_creation_sequence_has_the_same_table_hashes(void) {
+  enum { count = 8 };
+  NtsEnvironment *environments[2];
+  NtsMap *maps[2];
+  uint32_t typed_hashes[2][count];
+
+  for (size_t run = 0; run < 2; run++) {
+    environments[run] = nts_environment_create();
+    NtsEnvironmentScope scope = nts_environment_enter(environments[run]);
+    NtsString *padding =
+        run ? text("allocation before the first symbol") : NULL;
+    maps[run] = nts_map_new(NTS_KEY_SYMBOL);
+    for (size_t i = 0; i < count; i++) {
+      NtsSymbol *symbol = nts_symbol_new(NULL);
+      nts_map_set(maps[run], symbol_value(symbol), nts_value_of_number(i),
+                  NTS_KEY_SYMBOL);
+      nts_release(&symbol->header);
+    }
+    memcpy(typed_hashes[run], maps[run]->hashes, sizeof typed_hashes[run]);
+    nts_map_set(maps[run], nts_value_of_boolean(true), nts_value_of_number(0),
+                NTS_KEY_ERASED);
+    if (padding) {
+      nts_release(padding);
+    }
+    nts_environment_leave(&scope);
+  }
+
+  ok("the two sequences use distinct cells",
+     nts_value_reference(maps[0]->keys[0]) !=
+         nts_value_reference(maps[1]->keys[0]));
+  ok("the same creation sequence yields the same typed table hashes",
+     memcmp(typed_hashes[0], typed_hashes[1], sizeof typed_hashes[0]) == 0);
+  ok("the same creation sequence yields the same erased table hashes",
+     memcmp(maps[0]->hashes, maps[1]->hashes, sizeof typed_hashes[0]) == 0);
+  ok("fresh symbols have different hashes within a sequence",
+     typed_hashes[0][0] != typed_hashes[0][1]);
+
+  for (size_t run = 0; run < 2; run++) {
+    NtsEnvironmentScope scope = nts_environment_enter(environments[run]);
+    nts_release(&maps[run]->header);
+    nts_environment_leave(&scope);
+    nts_environment_destroy(environments[run]);
+  }
 }
 
 /* A reference handed out is a reference the caller owns.
@@ -244,6 +274,7 @@ int main(void) {
   a_registered_symbol_is_one_symbol();
   the_description_is_not_the_identity();
   a_symbol_keyed_map();
+  same_creation_sequence_has_the_same_table_hashes();
   a_handed_out_reference_is_owned();
   printf("%d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;

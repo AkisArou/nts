@@ -44,11 +44,12 @@ pub const ERASED: u32 = 0;
 pub const STRING: u32 = 1;
 /// A number, compared by `SameValueZero`.
 pub const NUMBER: u32 = 2;
-/// Every other managed value: a pointer, compared by identity, which is what
-/// JavaScript compares objects and symbols by.
+/// A managed object, hashed and compared by its address.
 pub const REFERENCE: u32 = 3;
 /// An Objective-C object, in its box: `-hash` and `-isEqual:`.
 pub const OBJC: u32 = 4;
+/// A symbol, hashed by its cached creation hash and compared by identity.
+pub const SYMBOL: u32 = 5;
 
 /// The type a call's kind argument has: the runtime's `uint32_t`.
 pub const KIND_TYPE: HirType = HirType::Int {
@@ -150,10 +151,10 @@ pub(super) fn slot_role(helper: &str) -> Option<SlotRole> {
 pub fn key_kind(key: &HirType) -> u32 {
     match key {
         HirType::Managed(ManagedType::String) => STRING,
+        HirType::Managed(ManagedType::Symbol) => SYMBOL,
         HirType::NativePointer(pointee) if is_objc_object(pointee) => OBJC,
         HirType::Float { .. } | HirType::Int { .. } => NUMBER,
-        // Every other managed value is a pointer, and identity is what
-        // JavaScript compares objects by, so one entry serves them all.
+        // The remaining managed types compare by object identity.
         HirType::Managed(_) => REFERENCE,
         // A boolean key is rare enough not to be worth a hash of its own, and
         // an erased one has to read its tag by definition.

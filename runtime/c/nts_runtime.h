@@ -592,19 +592,6 @@ typedef struct NtsBigIntBox {
   __int128 value;
 } NtsBigIntBox;
 
-/* A symbol: an interned cell whose **address is its identity**.
- *
- * That is the whole representation, and it is what makes the two things
- * JavaScript asks of symbols fall out of pointer comparison alone:
- * `Symbol("a") !== Symbol("a")` because each call allocates a cell, and
- * `Symbol.for("a") === Symbol.for("a")` because the registry hands back the
- * one it already made. Nothing compares descriptions, and nothing needs to --
- * the description is for `toString` and is not part of identity.
- *
- * So a `Map` keyed by symbols needs no code at all: `nts_hash_key` already
- * hashes an unrecognised reference by its pointer and `nts_key_eq` already
- * compares one by its pointer, which for a symbol is exactly right rather
- * than merely adequate. */
 /* A date: a millisecond offset from the epoch, and nothing else.
  *
  * That is what a JavaScript `Date` *is* -- the specification calls it a
@@ -753,12 +740,16 @@ typedef struct NtsDataView {
   bool tracks;
 } NtsDataView;
 
+/* A symbol compares by cell identity. Symbol() allocates a fresh cell and
+ * Symbol.for() reuses the cell held by its registry. Tables use the hash
+ * assigned at creation, which depends on the symbol creation sequence. */
 typedef struct NtsSymbol {
   NtsHeader header;
   /* `Symbol()` with no argument has none, which is a different value from
    * `Symbol("")` -- `String(Symbol())` is "Symbol()" and `String(Symbol(""))`
    * is "Symbol()" too, but `.description` is `undefined` against `""`. */
   NtsString *description;
+  uint32_t hash;
 } NtsSymbol;
 
 /* An array is a header, a capacity, and a pointer to its elements.
@@ -1198,6 +1189,7 @@ typedef struct NtsMap {
  * Swift's `Set` compare one: `-hash` and `-isEqual:`, not identity. The CF
  * host installs the two, and nothing else makes a table of this kind. */
 #define NTS_KEY_OBJC 4u
+#define NTS_KEY_SYMBOL 5u
 extern uint64_t (*nts_objc_key_hash)(const void *object);
 extern bool (*nts_objc_key_equal)(const void *a, const void *b);
 

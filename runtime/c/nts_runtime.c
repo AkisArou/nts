@@ -339,6 +339,9 @@ struct NtsEnvironment {
      of a cycle, so this is a root rather than an edge. */
   NtsHeader *platform;
 
+  /* Symbols cache the hash of their ordinal in this environment. */
+  uint64_t next_symbol_identity;
+
   /* Every live environment, so a process-wide diagnostic can sum them. Read
    * only at a safe point by a lane that has coordinated with the owners; it is
    * not a synchronization mechanism and nothing on the hot path touches it. */
@@ -10804,6 +10807,10 @@ static inline const void *nts_objc_key_object(NtsValue key) {
   return nts_value_handle(key, NTS_TAG_HANDLE_OBJC);
 }
 
+static inline uint32_t nts_hash_symbol(NtsValue key) {
+  return ((const NtsSymbol *)nts_value_reference(key))->hash;
+}
+
 static inline __attribute__((always_inline)) uint32_t
 nts_hash_key(NtsValue key, uint32_t kind) {
   switch (kind) {
@@ -10813,6 +10820,8 @@ nts_hash_key(NtsValue key, uint32_t kind) {
     return nts_hash_number(nts_value_number(key));
   case NTS_KEY_REFERENCE:
     return nts_hash_mix((uint64_t)(uintptr_t)nts_value_reference(key));
+  case NTS_KEY_SYMBOL:
+    return nts_hash_symbol(key);
   case NTS_KEY_OBJC:
     nts_objc_keys_required();
     return nts_hash_mix(nts_objc_key_hash(nts_objc_key_object(key)));
@@ -10837,6 +10846,8 @@ nts_hash_key(NtsValue key, uint32_t kind) {
     return nts_hash_mix(nts_value_boolean(key) ? 1u : 0u) ^ 1u;
   case NTS_TAG_UNDEFINED:
     return nts_hash_mix(0x9e3779b97f4a7c15ULL);
+  case NTS_TAG_SYMBOL:
+    return nts_hash_symbol(key);
   /* A different constant from `undefined`'s, because they are different keys:
    * `new Map([[null, 1], [undefined, 2]])` has size 2. */
   case NTS_TAG_NULL:
@@ -10862,6 +10873,7 @@ nts_key_eq(NtsValue a, NtsValue b, uint32_t kind) {
   case NTS_KEY_NUMBER:
     return nts_same_value_zero(nts_value_number(a), nts_value_number(b));
   case NTS_KEY_REFERENCE:
+  case NTS_KEY_SYMBOL:
     return nts_value_reference(a) == nts_value_reference(b);
   case NTS_KEY_OBJC: {
     const void *left = nts_objc_key_object(a);
@@ -12347,9 +12359,8 @@ void nts_view_set(NtsView *view, const NtsView *source, double offset) {
 
 /* Symbols.
  *
- * A symbol is a header and a description pointer, and its identity is its
- * address. Everything JavaScript asks of symbols follows from that without
- * comparing anything else:
+ * A symbol's identity is its cell. An optional description supplies its text
+ * and a cached hash supplies its table placement.
  *
  *   Symbol("a") === Symbol("a")          false -- two allocations
  *   Symbol.for("a") === Symbol.for("a")  true  -- one registry entry
@@ -12385,6 +12396,7 @@ NtsSymbol *nts_symbol_new(NtsString *description) {
   symbol->header.flags = 0;
   symbol->header.length = 0;
   symbol->description = description;
+  symbol->hash = nts_hash_mix(nts_env->next_symbol_identity++) ^ NTS_TAG_SYMBOL;
   if (description) {
     nts_retain((NtsHeader *)description);
   }
@@ -12580,7 +12592,9 @@ nts_map_fits(const NtsMap *map, NtsValue key) {
   case NTS_KEY_NUMBER:
     return tag == NTS_TAG_NUMBER;
   case NTS_KEY_REFERENCE:
-    return tag >= NTS_TAG_FUNCTION && tag <= NTS_TAG_OBJECT;
+    return tag == NTS_TAG_FUNCTION || tag == NTS_TAG_OBJECT;
+  case NTS_KEY_SYMBOL:
+    return tag == NTS_TAG_SYMBOL;
   case NTS_KEY_OBJC:
     return tag == NTS_TAG_HANDLE_OBJC;
   default:

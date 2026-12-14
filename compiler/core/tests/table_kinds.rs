@@ -136,3 +136,16 @@ fn the_wide_view_promises_nothing_and_the_typed_one_its_kind() {
     assert!(number_keys_erased, "{calls:#?}");
     assert!(string_keys_typed, "{calls:#?}");
 }
+
+#[test]
+fn symbol_tables_use_the_symbol_key_kind() {
+    let symbol = HirType::Managed(hir::ManagedType::Symbol);
+    let map = HirType::Managed(hir::ManagedType::Map(
+        Box::new(symbol.clone()),
+        Box::new(HirType::NUMBER),
+    ));
+    let set = HirType::Managed(hir::ManagedType::Set(Box::new(symbol.clone())));
+    assert_eq!(hir::tables::key_kind(&symbol), hir::tables::SYMBOL);
+    assert_eq!(hir::tables::key_kind_of_table(&map), hir::tables::SYMBOL);
+    assert_eq!(hir::tables::key_kind_of_table(&set), hir::tables::SYMBOL);
+}
