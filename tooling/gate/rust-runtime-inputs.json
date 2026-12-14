@@ -258,7 +258,12 @@
       },
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "optional-file",
+            "path": "../libgcc_s.so.1"
+          }
+        ]
       }
     },
     {
@@ -11205,36 +11210,8 @@
         "imports": [],
         "assets": [
           {
-            "kind": "file",
-            "path": "../../../runtime/c/nts_runtime.c"
-          },
-          {
-            "kind": "file",
-            "path": "../../../runtime/c/nts_runtime.h"
-          },
-          {
-            "kind": "file",
-            "path": "../../../runtime/c/nts_runtime_storage.h"
-          },
-          {
-            "kind": "file",
-            "path": "../../../runtime/c/nts_string_view.h"
-          },
-          {
-            "kind": "file",
-            "path": "../../../runtime/c/nts_json.c"
-          },
-          {
-            "kind": "file",
-            "path": "../../../runtime/c/zmij/zmij-c.h"
-          },
-          {
-            "kind": "file",
-            "path": "../../../runtime/c/zmij/zmij.c"
-          },
-          {
-            "kind": "file",
-            "path": "../../../runtime/c/ffc/ffc.h"
+            "kind": "conservative",
+            "path": "../../../runtime/c/"
           },
           {
             "kind": "project-members",
