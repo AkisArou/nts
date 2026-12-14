@@ -134,7 +134,7 @@ import {STEPS, stepTableProblem} from "./step-table.mjs";
 import {plannedGateSteps,programOracleConsumers} from "./program-oracle-consumers.ts";
 import {adoptPreparedRunTemporary,ownRunTemporary} from "./run-temporary-lifetime.ts";
 import {closeNodeResolutionSession} from "../differential/oracle-resolution.ts";
-import {gateEnvironment,sealOracleRun,oracleStepEnvironment,reportEnvironment} from './canonical-environment.ts';
+import {gateEnvironment,runParentHandoff,sealOracleRun,oracleStepEnvironment,reportEnvironment} from './canonical-environment.ts';
 import {assignOwnedValues} from './environment-values.ts';
 import {standaloneAcceptedBase} from './accepted-revision-data.ts';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
@@ -172,9 +172,9 @@ const PROGRAM_ORACLE_CONSUMERS = programOracleConsumers(STEPS);
 // Environment and budgets.
 // ---------------------------------------------------------------------------
 let env = process.env;
-// The started job the run runs inside (a landing's, an admit.ts job's, an
-// outer gate step's), as it was handed: the canonical environment below does
-// not pass a launcher's on.
+// The started job the run runs inside (an admit.ts job's, an outer gate
+// step's), handed with the slice that job measures: the run keeps both as
+// owned values (runParentHandoff), so its step slices nest in that job.
 const LAUNCHER_JOB = process.env[JOB_ENV] || undefined;
 const color = (code, text) => `\x1b[${code}m${text}\x1b[0m`;
 
@@ -241,15 +241,14 @@ const RUN_DIR = resolve(env.NTS_GATE_RUN_DIR ?? join(homedir(), ".cache/nts-gate
 try {outsideSource(ROOT,RUN_DIR,"NTS_GATE_RUN_DIR");}
 catch(error){if(isCommandExit(error))throw error;usage(error instanceof Error?error.message:String(error));}
 const standalone = !env[ENVIRONMENT_CONTEXT];
-let normalized = gateEnvironment(argSteps.length && standalone ? {...env,NTS_GATE_STEPS:argSteps.join(" ")} : env, { run: RUN_DIR, standalone, oracleAdmissionContext: "gate", oracleRoot: ROOT });
+// The launcher's job and its slice are owned values of the run. A job
+// without its slice is refused before anything runs, as a tooling-setup
+// instrument the command entry publishes (runParentHandoff).
+let normalized = gateEnvironment(argSteps.length && standalone ? {...env,NTS_GATE_STEPS:argSteps.join(" ")} : env, { run: RUN_DIR, standalone, oracleAdmissionContext: "gate", oracleRoot: ROOT, owned: runParentHandoff(env) });
 env = normalized.env;
 // In-process provisioning resolves tools through the run's canonical PATH too.
 if (env.PATH === undefined) delete process.env.PATH;
 else process.env.PATH = env.PATH;
-// What the run's own process admits before its steps -- the oracle
-// dependency capture -- runs inside the job the run was started inside, and
-// each step runs inside the run's.
-if (LAUNCHER_JOB) env[JOB_ENV] = LAUNCHER_JOB;
 reportEnvironment(normalized.report);
 /** @type {string} */
 let ntsBin;

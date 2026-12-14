@@ -17,10 +17,13 @@ import {spawnTest} from './test-wait.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {generatedJavaScript} from './generated-javascript.ts';
 import {LEGACY_NATIVE_COUNTS_SKIP,STANDING_GATE_POLICY} from './verdict-policy.ts';
+import {JOB_ENV} from './live-admission.ts';
+import {RANK_SLICES} from './ranks.ts';
+import {fixtureToolingSlice} from './tooling-slice-fixture.ts';
 
 // The runner seals oracle dependencies through this stand-in, which records
 // that it was called; the step script below is each step's whole command.
-function runnerFixture(t:TestContext,name:string,steps:string,stepScript:string,workspaceCompiler=false,standaloneArgs?:readonly string[]){
+function runnerFixture(t:TestContext,name:string,steps:string,stepScript:string,workspaceCompiler=false,standaloneArgs?:readonly string[],launcher:Record<string,string>={}){
   const {dir:run,root,git}=scratchRepo(t,name),gate=join(root,'tooling/gate');
   const memory=gateFixtureMemory(join(run,'memory'),root);
   const acceptedBase=git(['rev-parse','refs/heads/main']);
@@ -68,20 +71,22 @@ fi
     handoff.report.host.NTS_ORACLE_DEPENDENCIES=cap;
     return {planned,env:{...planned.env,[ENVIRONMENT_CONTEXT]:JSON.stringify(handoff),NTS_ORACLE_DEPENDENCIES:cap}};
   };
-  const {env,planned}=foreign?{env:{...hostEnvironment(base),NTS_GATE_RUN_DIR:directory,GIT_DIR:join(foreign.root,'.git')},planned:undefined}:prepared();
+  const {env,planned}=foreign?{env:{...hostEnvironment(base),NTS_GATE_RUN_DIR:directory,GIT_DIR:join(foreign.root,'.git'),...launcher},planned:undefined}:prepared();
   const unit='nts-1152-canonical-canary-'+run.split('/').pop()!+'.service';
   t.after(()=>{testUserManager('systemctl', ['stop',unit]);});
   const actual=spawnTestUnit(['--quiet','--pipe','--wait','--collect','--unit='+unit,
     '-p','LimitCORE=0','-p','CPUWeight=20','--working-directory='+root,
+    // A launcher's slice holds the run, as admit.ts's slice holds its command.
+    ...(launcher.NTS_TOOLING_SLICE?['--slice='+launcher.NTS_TOOLING_SLICE]:[]),
     ...Object.entries(env).flatMap(([key,value])=>value===undefined?[]:['--setenv='+key+'='+value]),
     'taskset','-c','0-3,6-31',process.execPath,join(gate,'run.mjs'),...(standaloneArgs??[])], { env:fixtureEnvironment(t) });
   const summary=JSON.parse(readFileSync(join(directory,"summary.json"),"utf8"));
   const step=(name:string)=>summary.steps.find((row:{name:string})=>row.name===name);
-  return {acceptedBase,actual,directory,planned,summary,step,sealed:existsSync(join(directory,'sealed'))};
+  return {acceptedBase,actual,directory,planned,summary,step,memory,sealed:existsSync(join(directory,'sealed'))};
 }
 
 for(const args of [['records','test-host'],['records test-host']])test(`standalone gate captures its own main for ${args.length} step argument(s)`,t=>{
-  const {acceptedBase,actual,directory,summary}=runnerFixture(t,`accepted-base-${args.length}`,'records test-host',`
+  const {acceptedBase,actual,directory,summary,memory}=runnerFixture(t,`accepted-base-${args.length}`,'records test-host',`
 import {writeFileSync} from 'node:fs';
 const env=process.env, key=${JSON.stringify(ACCEPTED_BASE)};
 writeFileSync(env.NTS_GATE_RUN_DIR+'/accepted-'+env.NTS_GATE_STEP+'.json',JSON.stringify({
@@ -89,9 +94,37 @@ writeFileSync(env.NTS_GATE_RUN_DIR+'/accepted-'+env.NTS_GATE_STEP+'.json',JSON.s
 }));
 `,false,args);
   assert.equal(actual.status,0,actual.stdout+actual.stderr);
+  // The run's own process plans through the gateEnvironment this fixture
+  // overrides, so it reads the fixture's observations and never the host's
+  // (#1573: a bypassed seam passed until a foreign process was on the host).
+  const settings=(actual.stdout+actual.stderr).split('\n').map(line=>line.trim());
+  assert.ok(settings.includes('NTS_HOST_OBSERVATIONS='+memory.NTS_HOST_OBSERVATIONS),actual.stdout+actual.stderr);
   assert.deepEqual(summary.steps.map((row:{name:string})=>row.name).sort(),['records','test-host']);
   for(const name of ['records','test-host'])assert.deepEqual(JSON.parse(readFileSync(join(directory,`accepted-${name}.json`),'utf8')),
     {base:acceptedBase,owned:acceptedBase,foreign:null});
+  // Control for the admitted run below: started in no job, its steps root in
+  // their rank's slice.
+  const rank=RANK_SLICES[summary.memory.priority as keyof typeof RANK_SLICES].slice(0,-6)+'-';
+  for(const row of summary.steps)assert.ok(row.scope.slice.startsWith(rank),row.scope.slice);
+});
+
+// #1573: started the way admit.ts starts it (its job and the slice that job
+// measures), the run roots every step's slice in that slice, so the job that
+// names the steps measures them. A run that kept the job and lost the slice put
+// its steps in a sibling rank slice, outside the job, and every oracle step was
+// refused.
+test('an admitted standalone gate roots its steps in the slice its job measures',t=>{
+  // A started slice bound to this test, as admit.ts starts its command's.
+  const job='0b8d6a2c-3f4e-4a5b-9c6d-7e8f9a0b1c2d',{slice}=fixtureToolingSlice(t);
+  const {actual,summary}=runnerFixture(t,'admitted-run','records test-host','',false,['records','test-host'],
+    {[JOB_ENV]:job,NTS_TOOLING_SLICE:slice});
+  assert.equal(actual.status,0,actual.stdout+actual.stderr);
+  assert.equal(summary.memory.job,job);
+  assert.deepEqual(summary.steps.map((row:{name:string})=>row.name).sort(),['records','test-host']);
+  for(const row of summary.steps){
+    assert.ok(row.scope.slice.startsWith(slice.slice(0,-6)+'-'),`${row.name} runs in ${row.scope.slice}, outside ${slice}`);
+    assert.ok(row.scope.group.includes(`/${slice}/`),row.scope.group);
+  }
 });
 
 // What a step's command sees of the oracle, and an oracle entry it may start.

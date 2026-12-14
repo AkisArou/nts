@@ -2914,7 +2914,11 @@ the tooling strict checker owns the source's type checking.
     own size is never charged. A job started inside another
     (`NTS_MACHINE_JOB`: a gate step's tools, an `admit.ts` command, what a
     landing's build starts) starts at once and registers nothing; the job it
-    runs in counts it. An oracle entry checks that an inherited job is still
+    runs in counts it. A gate run started inside a job keeps that job and
+    the slice the job measures (`NTS_TOOLING_SLICE`, handed with it by
+    `admit.ts` and by a step's environment) and roots its step slices in
+    that slice, so the job measures every step; a job handed without its
+    slice is refused by name before anything runs. An oracle entry checks that an inherited job is still
     registered and measures the entry process. After canonical planning the
     entry hands its admitted job to dependency capture and to the command
     it covers. The job's peak includes the capture's processes. A setup-only

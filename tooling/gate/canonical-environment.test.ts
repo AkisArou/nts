@@ -8,10 +8,13 @@ import {ENVIRONMENT_CONTEXT,assertSealedOracleRun} from '../differential/oracle-
 import {assertNoObservedProcessUsers} from '../landing/tree-users.ts';
 import * as hostEnvironmentAuthority from './host-environment.ts';
 import {FIXED_AMBIENT,measuredCompileEnvironment,nodeCompileCacheRoot} from './host-environment.ts';
-import {assertLandingEnvironment,ENVIRONMENT_EXPERIMENT,oracleEntryInputs,oracleStepEnvironment,reportEnvironment,runPinnedEnvironment,sealOracleRun} from './canonical-environment.ts';
+import {assertLandingEnvironment,ENVIRONMENT_EXPERIMENT,oracleEntryInputs,runParentHandoff,oracleStepEnvironment,reportEnvironment,runPinnedEnvironment,sealOracleRun} from './canonical-environment.ts';
 import {ACCEPTED_BASE} from './accepted-revision-data.ts';
 import {CaseBudgetError,ToolingInstrumentError,completedStep,failedParentCapture,instrumentPolicy,nodeHeapOomReason,readStepInstrument} from './step-result.ts';
 import {environmentFixture,home,oracle,source} from './canonical-environment-fixture.ts';
+import {JOB_ENV} from './live-admission.ts';
+import {RANK_SLICES} from './ranks.ts';
+import {newToolingSlice} from './tooling-slice.ts';
 import {rejectLiveTestEffects} from './reject-live-test-effects.ts';
 
 beforeEach(t=>rejectLiveTestEffects(t));
@@ -320,6 +323,33 @@ test("a run's memory: a step's started job is a parent handoff, a shell's rank i
   assert.equal(ledger.report.canonical,false);
   assert.deepEqual(ledger.report.experiments.map(e=>e.name),["NTS_MEMORY_LEDGER"]);
   assert.equal(plan(base,{run,owned:{NTS_MEMORY_LEDGER:join(run,"ledger")}}).report.canonical,true);
+});
+
+// #1573: under admit.ts, run.mjs kept its launcher's job but not that job's
+// slice, so its step slices sat outside the job that named them, and an
+// oracle entry under them refused the handoff. Keep this guard.
+test("a gate run keeps its launcher's job with the slice that job measures, so its step slices nest inside the job",()=>{
+  const {run,base,plan}=environmentFixture(),job="0b8d6a2c-3f4e-4a5b-9c6d-7e8f9a0b1c2d",slice="nts-r0a1b2c3d.slice";
+  // As run.mjs plans its run: the handoff is owned, through gateEnvironment,
+  // the seam a runner fixture overrides to give the run its own observations.
+  const planRun=(launcher:NodeJS.ProcessEnv)=>plan(launcher,{run,standalone:true,owned:runParentHandoff(launcher)}).env;
+  // admit.ts's handoff: the job and the slice it measures reach the run, and
+  // the run's root slice (GateScopes, newToolingSlice) is a child of that slice.
+  const admitted=planRun({...base,[JOB_ENV]:job,NTS_TOOLING_SLICE:slice});
+  assert.deepEqual([admitted[JOB_ENV],admitted.NTS_TOOLING_SLICE],[job,slice]);
+  assert.match(newToolingSlice(false,admitted,"agent"),/^nts-r0a1b2c3d-r[a-z0-9]{8}\.slice$/);
+  // Control, unadmitted: no job, and the run roots in its rank's slice as before.
+  const plain=planRun(base);
+  assert.deepEqual([plain[JOB_ENV],plain.NTS_TOOLING_SLICE],[undefined,undefined]);
+  assert.ok(newToolingSlice(false,plain,"agent").startsWith(RANK_SLICES.agent.slice(0,-6)+"-r"));
+  // A slice without a job is no handoff.
+  assert.equal(planRun({...base,NTS_TOOLING_SLICE:slice}).NTS_TOOLING_SLICE,undefined);
+  // A job without its slice, or with an invalid one, is refused by name
+  // (run-parent-handoff.test.ts proves the runner publishes it).
+  assert.throws(()=>runParentHandoff({...base,[JOB_ENV]:job}),
+    (error:unknown)=>error instanceof ToolingInstrumentError&&error.message.includes(`${JOB_ENV}=${job} comes without NTS_TOOLING_SLICE`));
+  assert.throws(()=>runParentHandoff({[JOB_ENV]:job,NTS_TOOLING_SLICE:"unowned.slice"}),
+    (error:unknown)=>error instanceof ToolingInstrumentError&&error.message.includes("names its slice wrongly"));
 });
 
 test("a fixture that names a memory priority names the slice its runs nest in",()=>{

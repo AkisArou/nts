@@ -18,6 +18,7 @@ import {exitCommand,isCommandExit,registerCommandCloser,runAsCommand} from '../d
 import type {NodeResolutionSession} from '../differential/oracle-runtime.ts';
 import type {JobRequest} from './job-admission.ts';
 import {JOB_ENV,lineDir,startedJobCoversProcess} from './live-admission.ts';
+import {toolingSlice} from './tooling-slice.ts';
 import {HOST_CAPABILITIES,FIXED_AMBIENT,UNSET_AMBIENT,ownedCacheEnvironment,hostEnvironment,declaredOracleToolchain} from './host-environment.ts';
 import type {Context,EnvironmentReport,GateEnvironment} from './environment-types.ts';
 import {CONTENT_CACHE_ENVIRONMENT,FIXTURE_ENVIRONMENT} from './cache-environment.ts';
@@ -33,6 +34,28 @@ const SYSTEM_TOOL_DIRECTORIES = ["/usr/local/bin", "/usr/bin", "/bin", "/usr/loc
 // (live-admission.ts), whose admissions a tool in the step joins instead of
 // waiting in the line again.
 const PARENT = new Set(["NTS_TOOLING_SLICE", JOB_ENV]);
+
+/**
+ * What a gate run keeps of its launcher's handoff (`admit.ts`, a step's
+ * tools): the started job it runs inside and the slice that job measures,
+ * as owned values of the run. The run's step slices are units of their own,
+ * outside every process tree, so they lie inside the job only when the run
+ * roots them in that slice: a job handed without its slice is refused by
+ * name. A slice without a job is no handoff, and planning drops it.
+ */
+export function runParentHandoff(launcher: NodeJS.ProcessEnv): Record<string, string> {
+  const job = launcher[JOB_ENV] || undefined;
+  if (job === undefined) return {};
+  let slice: string | undefined;
+  try { slice = toolingSlice(launcher); }
+  catch (error) {
+    if (isCommandExit(error)) throw error;
+    throw new ToolingInstrumentError("tooling-setup", `${JOB_ENV}=${job} names its slice wrongly: ${(error as Error).message}`);
+  }
+  if (slice === undefined) throw new ToolingInstrumentError("tooling-setup", `${JOB_ENV}=${job} comes without NTS_TOOLING_SLICE, the slice its job measures: the run's steps would run outside the job that names them`);
+  return { [JOB_ENV]: job, NTS_TOOLING_SLICE: slice };
+}
+
 // Owned values a launcher's code supplies, never copied from the launcher:
 // the run's place in the machine's line (a rank of ranks.ts's), which a
 // shell's own value would otherwise let it jump. A shell's is discarded, and
