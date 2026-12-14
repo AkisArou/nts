@@ -685,7 +685,14 @@ impl FuncBuilder<'_> {
             return Err(self.unsupported(id, &self.called_without_a_function(callee_node, &name)));
         } else {
             let signature = &self.snapshot.signatures[target.signature.0 as usize];
-            self.native_callee(id, declaration, name, signature)?
+            match self.native_callee(id, declaration, name, signature) {
+                Ok(callee) => callee,
+                Err(diagnostic) => {
+                    return self
+                        .probe_host_call_without_abi(id, declaration, &arguments)
+                        .unwrap_or(Err(diagnostic));
+                }
+            }
         };
 
         // A runtime class's static is called on its factory.

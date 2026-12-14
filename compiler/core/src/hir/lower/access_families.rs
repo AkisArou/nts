@@ -991,6 +991,10 @@ impl Families {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs the family plans and their transport and site indexes together"
+    )]
     pub(super) fn collect(probe: &mut FuncBuilder<'_>, hierarchy: &Hierarchy) -> Self {
         let sites = super::access_family_sites::collect(probe, hierarchy);
         let mut used = used_members(&sites);

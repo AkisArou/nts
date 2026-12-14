@@ -1244,6 +1244,44 @@ const BUILTIN_CUT_CASES: &[(&str, bool)] = &[
 ];
 
 #[test]
+fn a_host_call_cut_keeps_only_the_writes_visible_to_module_evaluation() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-host-call");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("main.ts"),
+        "declare function host(message: unknown): boolean;
+         let written = 0;
+         let escaped = 0;
+         function callback() { escaped = 1; }
+         (host(callback), written = 1);
+         export function readWritten() { return written; }
+         export function readEscaped() { return escaped; }",
+    )
+    .unwrap();
+
+    for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+        let prepared = prepare_config_for(&config, backend);
+        let cuts = &prepared.program.module_evaluation_cuts;
+        assert_eq!(cuts.len(), 1, "{backend:?}: {:?}", prepared.diagnostics);
+        assert!(
+            prepared.diagnostics.iter().any(|d| {
+                d.code == "NTS1005" && d.primary == cuts[0] && d.message.contains("`written`")
+            }),
+            "{backend:?}: {:?}",
+            prepared.diagnostics
+        );
+        assert!(!has(&prepared, "readWritten"), "{backend:?}");
+        // #1590 owns the write through the callback passed to the host.
+        assert!(has(&prepared, "readEscaped"), "{backend:?}: {cuts:?}");
+    }
+}
+
+#[test]
 fn a_cut_builtin_only_narrows_resolved_ordinary_operations() {
     let root = crate::scratch::ScratchDir::in_target("module-cut-builtin-effects");
     let config = root.join("tsconfig.json");
@@ -1424,7 +1462,7 @@ fn a_cut_keeps_constructor_identity_separate_from_constructor_escape() {
         .unwrap();
         for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
             let prepared = prepare_config_for(&config, backend);
-            assert!(!prepared.program.module_evaluation_cuts.is_empty());
+            assert_ne!(prepared.program.module_evaluation_cuts, Vec::new());
             assert_eq!(
                 has(&prepared, "read"),
                 !stale,
@@ -1470,7 +1508,7 @@ fn a_cut_keeps_namespace_publication_on_its_resolved_module() {
         .unwrap();
         for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
             let prepared = prepare_config_for(&config, backend);
-            assert!(!prepared.program.module_evaluation_cuts.is_empty());
+            assert_ne!(prepared.program.module_evaluation_cuts, Vec::new());
             assert_eq!(
                 has(&prepared, "read"),
                 !stale,
@@ -1512,7 +1550,7 @@ fn a_cut_finalizer_reads_the_data_its_registry_delivers() {
         .unwrap();
         for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
             let prepared = prepare_config_for(&config, backend);
-            assert!(!prepared.program.module_evaluation_cuts.is_empty());
+            assert_ne!(prepared.program.module_evaluation_cuts, Vec::new());
             assert_eq!(
                 has(&prepared, "read"),
                 !stale,
@@ -1532,13 +1570,26 @@ fn a_cut_follows_the_branch_selected_by_a_resolved_call() {
         r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
     )
     .unwrap();
-    for (argument, stale) in [("", false), ("{ run: true }", true)] {
+    for (body, argument, stale) in [
+        ("apply(options?.run);", "", false),
+        ("apply(options?.run);", "{ run: true }", true),
+        (
+            r#"if (typeof options !== "object") return; count = 7;"#,
+            "",
+            false,
+        ),
+        (
+            r#"if (typeof options !== "object") return; count = 7;"#,
+            "{ run: true }",
+            true,
+        ),
+    ] {
         std::fs::write(
             root.join("main.ts"),
             format!(
                 "let count = 0;
                  function apply(run: boolean | undefined) {{ if (run) count = 7; }}
-                 function init(options?: {{ run: boolean }}) {{ apply(options?.run); }}
+                 function init(options?: {{ run: boolean }}) {{ {body} }}
                  (init({argument}), new Boolean(true));
                  export function read() {{ return count; }}"
             ),
@@ -1546,11 +1597,11 @@ fn a_cut_follows_the_branch_selected_by_a_resolved_call() {
         .unwrap();
         for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
             let prepared = prepare_config_for(&config, backend);
-            assert!(!prepared.program.module_evaluation_cuts.is_empty());
+            assert_ne!(prepared.program.module_evaluation_cuts, Vec::new());
             assert_eq!(
                 has(&prepared, "read"),
                 !stale,
-                "{backend:?}: {argument}: {:?}",
+                "{backend:?}: {body}: {argument}: {:?}",
                 prepared.diagnostics
             );
         }
@@ -1589,7 +1640,7 @@ fn a_cut_uses_the_field_supplier_before_requesting_the_record_layout() {
         .unwrap();
         for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
             let prepared = prepare_config_for(&config, backend);
-            assert!(!prepared.program.module_evaluation_cuts.is_empty());
+            assert_ne!(prepared.program.module_evaluation_cuts, Vec::new());
             assert_eq!(
                 has(&prepared, "read"),
                 !stale,
@@ -1628,7 +1679,7 @@ fn a_cut_calls_the_body_of_a_method_without_instance_storage() {
         .unwrap();
         for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
             let prepared = prepare_config_for(&config, backend);
-            assert!(!prepared.program.module_evaluation_cuts.is_empty());
+            assert_ne!(prepared.program.module_evaluation_cuts, Vec::new());
             assert_eq!(
                 has(&prepared, "read"),
                 !stale,

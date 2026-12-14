@@ -4073,6 +4073,7 @@ pub(super) fn memory_effect(name: &str) -> Option<MemoryEffect> {
         // The lowering has already converted these operands to doubles.
         // Narrowing the scalar cannot dispatch a user conversion.
         "nts_math_pow"
+        | "nts_str_to_number"
         | "nts_value_to_number"
         | "nts_to_index"
         | "nts_to_integer"

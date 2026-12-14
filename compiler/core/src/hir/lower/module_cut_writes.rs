@@ -3,9 +3,11 @@
 use nts_semantic_schema::{Library, PropertyKey, SymbolId, VariableKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+mod host_reach;
 mod reachable;
 use reachable::{Literal, Reachable};
 
+use super::capture_discovery::ClosureSource;
 use super::closure_bodies::{closure_aliases, closure_body_name, closure_copy};
 use super::{
     Callee, Copy, Diagnostic, Func, FuncBuilder, HirType, Lowered, ManagedType, NodeId, OpKind,
@@ -125,6 +127,9 @@ impl Effects<'_> {
             }
             _ => None,
         };
+        if host_reach::unresolved_dispatch(callee, closure) {
+            return Some(());
+        }
         match callee {
             Callee::Direct(name) => {
                 if let Some(func) = self
@@ -332,7 +337,7 @@ impl FuncBuilder<'_> {
         {
             return None;
         }
-        let index = self.capture_index(assignment, |source| source.has_authored_captures())?;
+        let index = self.capture_index(assignment, ClosureSource::has_authored_captures)?;
         let arguments = site.arguments(self);
         let parameters = super::parameters_of(self, assignment);
         if arguments.len() != parameters.len()
@@ -402,8 +407,7 @@ impl FuncBuilder<'_> {
         if matches!(
             self.kind_of(literal),
             Some(syntax::ARROW_FUNCTION | syntax::FUNCTION_EXPRESSION)
-        ) && let Some(index) =
-            self.capture_index(literal, |source| source.has_authored_captures())
+        ) && let Some(index) = self.capture_index(literal, ClosureSource::has_authored_captures)
         {
             self.probed_registered_callbacks
                 .insert(RegisteredCallback { index, registry });

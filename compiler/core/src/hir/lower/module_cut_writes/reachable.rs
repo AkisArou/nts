@@ -1,17 +1,18 @@
 //! Reachability from literal arguments of a resolved HIR call.
 
-use crate::hir::{BinOp, Block, BlockId, HirType, Op, OpKind, Terminator, UnOp, ValueId};
+use crate::hir::{BinOp, Block, BlockId, HirType, Op, OpKind, Terminator, UnOp, ValueId, tags};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Literal {
     Null,
     Undefined,
     Boolean(bool),
+    TypeofName(tags::TagTest),
 }
 
 impl Literal {
     fn truthy(self) -> bool {
-        matches!(self, Self::Boolean(true))
+        matches!(self, Self::Boolean(true) | Self::TypeofName(_))
     }
 }
 
@@ -79,6 +80,12 @@ impl Reachable {
                         OpKind::ConstNull => Fact::Exact(Literal::Null),
                         OpKind::ConstUndefined => Fact::Exact(Literal::Undefined),
                         OpKind::ConstBool(value) => Fact::Exact(Literal::Boolean(value)),
+                        // A nullable reference's typeof arms place their
+                        // spellings as string constants and join them in SSA.
+                        OpKind::ConstString(ref value) => value
+                            .as_utf8()
+                            .and_then(tags::of_spelling)
+                            .map_or(Fact::Unknown, |name| Fact::Exact(Literal::TypeofName(name))),
                         OpKind::Unary {
                             op: UnOp::Truthy | UnOp::Not,
                             operand,

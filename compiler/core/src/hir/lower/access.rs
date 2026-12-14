@@ -475,6 +475,10 @@ impl FuncBuilder<'_> {
         )))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps property access dispatch in evaluation order"
+    )]
     pub(super) fn lower_property_access(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         self.check_ambient_value_root(id)?;
         self.check_class_binding(id)?;
@@ -670,6 +674,9 @@ impl FuncBuilder<'_> {
             return Ok(self.push(OpKind::ConstFloat(constant), HirType::NUMBER, origin));
         }
 
+        if let Some(read) = self.probe_host_global_read(id, *object) {
+            return read;
+        }
         let (value, guard) = access::receiver(self, *object)?;
         let key = access::named_key(self, id, *member, member_name.clone(), guard.is_some())?;
         if let Some(guard) = guard {
