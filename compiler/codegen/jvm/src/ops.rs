@@ -772,6 +772,7 @@ fn core_external(name: &str) -> Option<(&'static str, &'static str, &'static str
         ),
         "nts_dataview_byte_offset" => (types::VIEW, "byteOffset", "(Lnts/rt/NtsDataView;)D"),
         "nts_dataview_byte_length" => (types::VIEW, "byteLength", "(Lnts/rt/NtsDataView;)D"),
+        "nts_dataview_out_of_bounds" => (types::VIEW, "outOfBounds", "(Lnts/rt/NtsDataView;)Z"),
         "nts_dataview_get_int8" => (types::VIEW, "getInt8", "(Lnts/rt/NtsDataView;D)D"),
         "nts_dataview_get_uint8" => (types::VIEW, "getUint8", "(Lnts/rt/NtsDataView;D)D"),
         "nts_dataview_get_int16" => (types::VIEW, "getInt16", "(Lnts/rt/NtsDataView;DZ)D"),

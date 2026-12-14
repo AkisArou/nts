@@ -988,7 +988,7 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
         name: "nts_dataview_byte_length",
         returns: "double",
         params: &["ptr"],
-        attributes: &[],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {
         name: "nts_dataview_byte_offset",
@@ -1054,6 +1054,12 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
         name: "nts_dataview_get_uint8",
         returns: "double",
         params: &["ptr", "double"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_dataview_out_of_bounds",
+        returns: "zeroext i1",
+        params: &["ptr"],
         attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {

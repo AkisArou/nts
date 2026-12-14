@@ -340,7 +340,11 @@ impl FuncBuilder<'_> {
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(id);
         if let Some(helper) = data_view_extent_property(member_name) {
-            self.guard_data_view_attached(id, value)?;
+            self.guard_data_view_in_bounds(
+                id,
+                value,
+                &format!("get DataView.prototype.{member_name}"),
+            )?;
             return Ok(self.call_runtime(helper, vec![value], HirType::NUMBER, &origin));
         }
         if member_name == "buffer" {
@@ -438,7 +442,7 @@ impl FuncBuilder<'_> {
             let little =
                 self.endianness(id, arguments.get(if reading { 1 } else { 2 }), &origin)?;
             if reading {
-                self.guard_view_access(id, receiver, at, width)?;
+                self.guard_view_access(id, receiver, at, width, &name)?;
                 return Ok(self.call_runtime(
                     &format!("nts_dataview_get_{helper}"),
                     vec![receiver, at, little],
@@ -456,7 +460,7 @@ impl FuncBuilder<'_> {
                     &format!("a `DataView.{name}` of something other than a bigint"),
                 ));
             }
-            self.guard_view_access(id, receiver, at, width)?;
+            self.guard_view_access(id, receiver, at, width, &name)?;
             return Ok(self.call_runtime(
                 &format!("nts_dataview_set_{helper}"),
                 vec![receiver, at, value, little],
@@ -470,7 +474,7 @@ impl FuncBuilder<'_> {
             if wide {
                 args.push(self.endianness(id, arguments.get(1), &origin)?);
             }
-            self.guard_view_access(id, receiver, at, width)?;
+            self.guard_view_access(id, receiver, at, width, &name)?;
             return Ok(self.call_runtime(&format!("nts_dataview_get_{helper}"), args, ty, &origin));
         }
 
@@ -483,7 +487,7 @@ impl FuncBuilder<'_> {
         if wide {
             args.push(self.endianness(id, arguments.get(2), &origin)?);
         }
-        self.guard_view_access(id, receiver, at, width)?;
+        self.guard_view_access(id, receiver, at, width, &name)?;
         Ok(self.call_runtime(
             &format!("nts_dataview_set_{helper}"),
             args,
@@ -740,30 +744,44 @@ impl FuncBuilder<'_> {
         self.refuse_when(id, overruns, "RangeError", "Invalid DataView length")
     }
 
-    fn guard_data_view_attached(&mut self, id: NodeId, view: ValueId) -> Result<(), Diagnostic> {
+    /// The specification's `IsViewOutOfBounds` check, which every `DataView`
+    /// property and accessor makes before it reads a length: a detached
+    /// buffer, a fixed view past the end of a shrunk one, or a tracking view
+    /// starting past it. Node gives all three one message, naming the
+    /// operation (`what`), and so does this.
+    ///
+    /// Raised here, in HIR, so the helpers after it are total on every
+    /// backend: a runtime has no throw that reaches a handler, and the JVM's
+    /// length helper requires an attached buffer.
+    fn guard_data_view_in_bounds(
+        &mut self,
+        id: NodeId,
+        view: ValueId,
+        what: &str,
+    ) -> Result<(), Diagnostic> {
         let origin = self.origin(id);
-        // The JVM's length helper requires an attached buffer. Select the
-        // catchable TypeError in HIR before any backend asks for the length.
-        let buffer = self.call_runtime(
-            "nts_dataview_buffer",
+        let out = self.call_runtime(
+            "nts_dataview_out_of_bounds",
             vec![view],
-            HirType::Managed(ManagedType::Buffer),
+            HirType::Bool,
             &origin,
         );
-        let detached =
-            self.call_runtime("nts_buffer_detached", vec![buffer], HirType::Bool, &origin);
-        self.refuse_when(id, detached, "TypeError", "DataView buffer is detached")
+        let message = format!("Cannot perform {what} on a detached or out-of-bounds ArrayBuffer");
+        self.refuse_when(id, out, "TypeError", &message)
     }
 
-    /// One access, checked against the view's length as it is now.
+    /// One access, checked against the view's length as it is now: out of
+    /// bounds is a `TypeError`, then an access past the end a `RangeError`,
+    /// in the specification's order (`GetViewValue`, `SetViewValue`).
     fn guard_view_access(
         &mut self,
         id: NodeId,
         view: ValueId,
         at: ValueId,
         width: f64,
+        method: &str,
     ) -> Result<(), Diagnostic> {
-        self.guard_data_view_attached(id, view)?;
+        self.guard_data_view_in_bounds(id, view, &format!("DataView.prototype.{method}"))?;
         let origin = self.origin(id);
         let size = self.call_runtime(
             "nts_dataview_byte_length",

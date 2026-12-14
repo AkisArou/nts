@@ -2194,13 +2194,21 @@ nts_dataview_part(NtsBuffer *buffer, double byte_offset, double byte_length);
  * ownership of, and the second view read freed memory. Only the
  * reference-counting lane could see it. */
 NtsBuffer *nts_dataview_buffer(const NtsDataView *view);
+/* The specification's `IsViewOutOfBounds`: the buffer is detached, a
+ * fixed-length view's extent runs past the buffer as it is now, or a tracking
+ * view starts past its end. Every `DataView` property and accessor throws a
+ * `TypeError` where this holds, and the lowering raises it before it asks any
+ * helper below, so those are total and stop for nothing.
+ *
+ * A test, not a latch: the buffer can grow back. `pure` is sound because the
+ * only writers of the answer, `nts_buffer_resize` and `nts_buffer_transfer`,
+ * are not, so no optimiser carries a result across either. */
+NTS_READS_ONLY bool nts_dataview_out_of_bounds(const NtsDataView *view);
 NTS_READS_ONLY double nts_dataview_byte_offset(const NtsDataView *view);
 /* Computed, not stored: a tracking view over a buffer that has shrunk reports
- * what is left, and a detached one reports zero. Not `NTS_READS_ONLY`: a
- * fixed-length view over a buffer shrunk below it stops by name, and a `pure`
- * call whose result is unused may be deleted with its stop
- * (`runtime::READS_OR_STOPS`). */
-double nts_dataview_byte_length(const NtsDataView *view);
+ * what is left. Zero for a view `nts_dataview_out_of_bounds` answers true for,
+ * which the lowering never asks. */
+NTS_READS_ONLY double nts_dataview_byte_length(const NtsDataView *view);
 
 /* Every accessor. The width and the signedness are in the *name* rather than in
  * the type, which is the whole of what makes a `DataView` different from a

@@ -11511,43 +11511,33 @@ double nts_dataview_byte_offset(const NtsDataView *view) {
   return (double)view->offset;
 }
 
-/* Computed rather than stored.
- *
- * A tracking view over a buffer that has shrunk is shorter than it was, and a
- * view over a detached one is empty -- a stored length would be right until the
- * first `resize` and wrong afterwards, which a program without resizable
- * buffers never reaches. */
-double nts_dataview_byte_length(const NtsDataView *view) {
+bool nts_dataview_out_of_bounds(const NtsDataView *view) {
   const NtsBuffer *buffer = view->buffer;
   if (!buffer->bytes) {
+    return true;
+  }
+  /* A fixed view needs its whole extent; a tracking one only its start. The
+     two differ at offset 2 of a 3-byte buffer with length 2, which is out of
+     bounds fixed and one byte long tracking. */
+  size_t needed = view->offset + (view->tracks ? 0u : view->length);
+  return needed > buffer->length;
+}
+
+/* Computed rather than stored.
+ *
+ * A tracking view over a buffer that has shrunk is shorter than it was -- a
+ * stored length would be right until the first `resize` and wrong afterwards,
+ * which a program without resizable buffers never reaches. A view out of
+ * bounds is a `TypeError` the lowering raised before asking, so its answer
+ * here is only defined, never observed: zero. */
+double nts_dataview_byte_length(const NtsDataView *view) {
+  if (nts_dataview_out_of_bounds(view)) {
     return 0.0;
   }
   if (!view->tracks) {
-    /* **A fixed-length `DataView` can go out of bounds too, and node does not
-       answer 0 for one -- it throws.** Measured rather than assumed: over a
-       buffer shrunk below the view's extent, `dv.byteLength` is a `TypeError`
-       where the typed-array equivalent is `0`. The two rules differ and the
-       stored length was wrong for both.
-
-       This runtime has no throw that reaches a handler in the compiled program
-       -- a `throw` lowers to a jump inside one function -- so the honest answer
-       is to decline rather than to invent a number. Returning 0 would still
-       disagree with node and would do it silently; this shows up as a declined
-       case, which is what "we do not implement this" looks like. */
-    if (view->offset + view->length > buffer->length) {
-      fprintf(stderr,
-              NTS_REFUSED "byteLength of a fixed-length DataView whose buffer "
-                          "has shrunk below it -- node throws a TypeError "
-                          "here, and this runtime has no throw that reaches a "
-                          "handler\n");
-      abort();
-    }
     return (double)view->length;
   }
-  if (view->offset >= buffer->length) {
-    return 0.0;
-  }
-  return (double)(buffer->length - view->offset);
+  return (double)(view->buffer->length - view->offset);
 }
 
 /* One access, at an offset the lowering has already bounds-checked.

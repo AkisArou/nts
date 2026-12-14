@@ -438,27 +438,6 @@ fn the_read_only_helpers_are_the_ones_the_header_marks() {
     }
 }
 
-/// A reader that declines a case by stopping is not `NTS_READS_ONLY` -- a
-/// `pure` call whose result is unused may be deleted with its stop -- and it
-/// stores nothing, so a borrow survives it.
-#[test]
-fn a_reader_that_stops_stores_nothing_without_becoming_pure() {
-    let header = include_str!("../../../runtime/c/nts_runtime.h");
-    for name in runtime::READS_OR_STOPS {
-        let declaration = header
-            .lines()
-            .map(str::trim_start)
-            .find(|line| line.contains(&format!(" {name}(")))
-            .unwrap_or_else(|| panic!("the runtime must still declare `{name}`"));
-        assert!(
-            !declaration.starts_with("NTS_READS_ONLY"),
-            "`{name}` may stop"
-        );
-        assert!(!runtime::reads_only(name), "`{name}` may stop");
-        assert!(runtime::stores_nothing(name));
-    }
-}
-
 /// The payload readers an `await` resumes through stop by name on a promise in
 /// the wrong state, so none is `NTS_READS_ONLY` -- a `pure` call may be
 /// deleted -- and each stores nothing, so a borrow of the awaited promise

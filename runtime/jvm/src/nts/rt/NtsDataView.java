@@ -64,6 +64,18 @@ public final class NtsDataView extends NtsAnyView {
     /** {@link NtsAnyView#byteLength()}, delegating to the static below. */
     @Override public double byteLength() { return byteLength(this); }
 
+    /**
+     * The specification's `IsViewOutOfBounds`: detached, a fixed view's extent
+     * past the buffer as it is now, or a tracking view starting past its end.
+     * The lowering throws the `TypeError` where this holds before it asks
+     * {@link #byteLength} or any accessor, so those never see such a view.
+     */
+    public static boolean outOfBounds(NtsDataView view) {
+        if (view.buffer.bytes == null) { return true; }
+        long needed = (long) view.offset + (view.declared >= 0 ? view.declared : 0);
+        return needed > view.buffer.length;
+    }
+
     public static double byteLength(NtsDataView view) {
         NtsBuffer.alive(view.buffer);
         return length(view);
@@ -71,25 +83,9 @@ public final class NtsDataView extends NtsAnyView {
 
     private static int length(NtsDataView view) {
         if (view.declared >= 0) {
-            // **The same staleness as `NtsView.count`, and node answers it
-            // differently -- which is the half that symmetry would get wrong.**
-            //
-            // An out-of-bounds *typed array* has length 0. An out-of-bounds
-            // fixed `DataView` **throws a `TypeError`**; checked in node rather
-            // than assumed, on one buffer with both views over it:
-            //
-            //     shrunk: typedArray.length 0, dataView threw TypeError
-            //
-            // No throw here reaches a handler, so this declines by name.
-            // Answering 0 would disagree with node just as surely as the stale
-            // length did, and silently.
-            long end = (long) view.offset + (long) view.declared;
-            if (end > view.buffer.length) {
-                throw new NtsRefusal(
-                    "a TypeError: this DataView covers bytes " + view.offset + " to " + end
-                    + " and its buffer was resized to " + view.buffer.length
-                    + " -- an out-of-bounds DataView throws on every access");
-            }
+            // A fixed view out of bounds throws a `TypeError` where a typed
+            // array's length is 0; the lowering raises it first
+            // (`outOfBounds`), so the stored length is the answer here.
             return view.declared;
         }
         int rest = view.buffer.length - view.offset;
