@@ -3320,6 +3320,24 @@ pub const SIGNATURES_ARM64_WINDOWS: &[Signature] = &[
         attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {
+        name: "nts_units_at_fn",
+        returns: "i16",
+        params: &["ptr", "i32", "i32"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_units_char_code_at_fn",
+        returns: "double",
+        params: &["ptr", "i32", "i32", "double"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_units_char_code_at_int_fn",
+        returns: "double",
+        params: &["ptr", "i32", "i32", "i64"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
         name: "nts_utf16_release",
         returns: "void",
         params: &["ptr", "ptr"],

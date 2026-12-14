@@ -3397,6 +3397,19 @@ NTS_READS_ONLY double nts_str_char_code_at_fn(const NtsString *s, double at);
 NTS_READS_ONLY double nts_str_char_code_at_int_fn(const NtsString *s,
                                                   int64_t at);
 NTS_READS_ONLY uint16_t nts_inline_unit_fn(const NtsString *s, uint32_t at);
+/* The view forms with names to call, a view passed as its three loads: the
+ * LLVM backend loads a string's header once and keeps them in registers.
+ * The header's flags word, not a width bit: each helper tests
+ * `NTS_TWO_BYTE` itself, which LLVM lays out as well as a read through the
+ * string, where an `i1` width did not. */
+NTS_READS_ONLY uint16_t nts_units_at_fn(const void *data, uint32_t flags,
+                                        uint32_t at);
+NTS_READS_ONLY double nts_units_char_code_at_fn(const void *data,
+                                                uint32_t length, uint32_t flags,
+                                                double at);
+NTS_READS_ONLY double nts_units_char_code_at_int_fn(const void *data,
+                                                    uint32_t length,
+                                                    uint32_t flags, int64_t at);
 NTS_READS_ONLY double nts_inline_char_code_at_fn(const NtsString *s, double at);
 NTS_READS_ONLY double nts_inline_char_code_at_int_fn(const NtsString *s,
                                                      int64_t at);
@@ -4165,6 +4178,16 @@ static inline uint16_t nts_units_at(NtsUnits units, uint32_t at) {
                     : ((const unsigned char *)units.data)[at];
 }
 
+/* The view of a string stored inline: its units follow its header, so the
+ * data pointer is an address rather than a load. */
+static inline NtsUnits nts_inline_units(const NtsString *s) {
+  NtsUnits units;
+  units.data = nts_inline_string_data(s);
+  units.length = s->length;
+  units.wide = (s->flags & NTS_TWO_BYTE) != 0;
+  return units;
+}
+
 /* `ToIntegerOrInfinity`: truncate toward zero, and NaN becomes zero.
  *
  * An index is not required to be a whole number. `s.charCodeAt(0.5)` is the
@@ -4238,6 +4261,24 @@ static inline double nts_inline_char_code_at(const NtsString *s, double at) {
     return (double)NAN;
   }
   return (double)nts_inline_unit(s, (uint32_t)at);
+}
+
+/* `charCodeAt` through a view (`hir::string_units`): the compiled program
+ * loads a string's header once for every read that shares it, and these read
+ * through what it loaded. Out of range is NaN, as for the string forms. */
+static inline double nts_units_char_code_at_int(NtsUnits units, int64_t at) {
+  if ((uint64_t)at >= (uint64_t)units.length) {
+    return (double)NAN;
+  }
+  return (double)nts_units_at(units, (uint32_t)at);
+}
+
+static inline double nts_units_char_code_at(NtsUnits units, double at) {
+  at = nts_to_integer(at);
+  if (at < 0 || at >= (double)units.length) {
+    return (double)NAN;
+  }
+  return (double)nts_units_at(units, (uint32_t)at);
 }
 
 /* One unsigned comparison catches a negative index too: it wraps to something

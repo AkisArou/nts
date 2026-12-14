@@ -1182,6 +1182,7 @@ static SIGNATURES: &[Declared] = &[
         }),
         Raising::NoRaise,
     ),
+    ("nts_inline_units", None, None, Raising::NoRaise),
     (
         "nts_is_array",
         Some(&[None]),
@@ -2958,6 +2959,80 @@ static SIGNATURES: &[Declared] = &[
     ("nts_units", None, None, Raising::NoRaise),
     ("nts_units_at", None, None, Raising::NoRaise),
     (
+        "nts_units_at_fn",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+        ]),
+        Some(HirType::Int {
+            bits: 16,
+            signed: false,
+        }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_units_char_code_at",
+        Some(&[None, Some(HirType::Float { bits: 64 })]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_units_char_code_at_fn",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+            Some(HirType::Float { bits: 64 }),
+        ]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_units_char_code_at_int",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 64,
+                signed: true,
+            }),
+        ]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_units_char_code_at_int_fn",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 64,
+                signed: true,
+            }),
+        ]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
         "nts_ushr",
         Some(&[
             Some(HirType::Int {
@@ -3892,6 +3967,9 @@ pub const READS_ONLY: &[&str] = &[
     "nts_string_truthy",
     "nts_inline_unit_fn",
     "nts_unit_fn",
+    "nts_units_at_fn",
+    "nts_units_char_code_at_fn",
+    "nts_units_char_code_at_int_fn",
     "nts_value_eq_boolean_fn",
     "nts_value_eq_number_fn",
     "nts_value_truthy_fn",

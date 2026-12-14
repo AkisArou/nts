@@ -132,6 +132,18 @@
       "sha256": "0e6c1b3346ef5bb318f247c53b7f559f28deeeadf64261a5abe231b5f17eb026",
       "decision": "1468-count-rises on #1468 (comment 7669617324, 2026-12-13). Owner accepted all four rises.",
       "issue": 1468
+    },
+    {
+      "path": "benchmarks/cases/json-parse",
+      "backend": "llvm",
+      "perOp": 21618244,
+      "source": "570271ae761131ee909d1711523f6a4d17f059875a849e18717dc63c9fb05cc9",
+      "driver": "73773f455c72f3cc231774d12abc56a6823deb343413897322493ab6fd2a6e86",
+      "commit": "721dc12ffda3e138e1614ff08ae7c5566854512a",
+      "evidence": "~/.cache/nts-scratch/1467/logs/counts-s2d.log",
+      "sha256": "974ce66d30b25c34d941c2535419f8995e3b7fea3ff59897d1efe2fd648d1294",
+      "decision": "1467-llvm-json-parse-acceptance on #1467 (2026-12-14). Owner accepted the rise: expectWord's pre-link inline cost 210 -> 235 against a threshold of 225, because the runtime string readers are opaque before the link; #1589 retires it.",
+      "issue": 1467
     }
   ]
 }

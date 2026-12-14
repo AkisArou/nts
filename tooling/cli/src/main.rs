@@ -2845,6 +2845,19 @@ fn print_program(program: &hir::Program, locations: &mut SourceLocations<'_>) {
             locations.where_it_spans(&func.origin.location),
         );
         print!("{}", render_function_body(func));
+        // A view of a string's header (`hir::string_units`): where its loads
+        // go and how many reads share them. Comments, so every reader that
+        // parses operations skips them.
+        if let Some(views) = program.string_views.of(func) {
+            for (at, view) in views.views.iter().enumerate() {
+                println!(
+                    "  // units %{} at end of b{}: {} read(s)",
+                    view.string.0,
+                    view.at.0,
+                    views.served_by(at)
+                );
+            }
+        }
         println!("}}");
     }
 }

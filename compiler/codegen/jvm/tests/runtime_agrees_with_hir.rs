@@ -329,6 +329,7 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
         .iter()
         .chain(&NATIVE_CONCAT_ABI_HELPERS)
         .chain(&NATIVE_INLINE_STRING_HELPERS)
+        .chain(&NATIVE_STRING_VIEW_HELPERS)
         .filter(|name| !refused_names.contains(**name))
         .collect();
     assert!(
@@ -518,7 +519,8 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
 // 160 for NATIVE_CONCAT_ABI_HELPERS, below: only native emitters call them.
 // 165 adds a raw Set's five forms to NATIVE_COLUMN_HELPERS.
 // 173 for NATIVE_INLINE_STRING_HELPERS, below: the nine with parameter records.
-const REFUSED_FLOOR: usize = 173;
+// 178 for NATIVE_STRING_VIEW_HELPERS, below: the five with parameter records.
+const REFUSED_FLOOR: usize = 178;
 
 const NATIVE_CONCAT_ABI_HELPERS: [&str; 2] = ["nts_str_bigint_fragment", "nts_str_concat_alloc"];
 
@@ -535,6 +537,17 @@ const NATIVE_INLINE_STRING_HELPERS: [&str; 9] = [
     "nts_str_to_lower_case_changed",
     "nts_str_to_upper_case_changed",
     "nts_string_eq_storage",
+];
+
+/// The reads through a string's view (`hir::string_units`), with names to
+/// call. Only C and LLVM preparation plans views, so this lane never receives
+/// one.
+const NATIVE_STRING_VIEW_HELPERS: [&str; 5] = [
+    "nts_units_at_fn",
+    "nts_units_char_code_at",
+    "nts_units_char_code_at_fn",
+    "nts_units_char_code_at_int",
+    "nts_units_char_code_at_int_fn",
 ];
 
 /// The raw f64 column forms of a `Map`'s and a `Set`'s helpers

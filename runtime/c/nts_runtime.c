@@ -6478,6 +6478,31 @@ double nts_inline_char_code_at_int_fn(const NtsString *s, int64_t at) {
   return nts_inline_char_code_at_int(s, at);
 }
 
+static NtsUnits nts_units_of(const void *data, uint32_t length,
+                             uint32_t flags) {
+  NtsUnits units;
+  units.data = data;
+  units.length = length;
+  units.wide = (flags & NTS_TWO_BYTE) != 0;
+  return units;
+}
+
+__attribute__((always_inline)) uint16_t nts_units_at_fn(const void *data,
+                                                        uint32_t flags,
+                                                        uint32_t at) {
+  return nts_units_at(nts_units_of(data, 0, flags), at);
+}
+
+double nts_units_char_code_at_fn(const void *data, uint32_t length,
+                                 uint32_t flags, double at) {
+  return nts_units_char_code_at(nts_units_of(data, length, flags), at);
+}
+
+double nts_units_char_code_at_int_fn(const void *data, uint32_t length,
+                                     uint32_t flags, int64_t at) {
+  return nts_units_char_code_at_int(nts_units_of(data, length, flags), at);
+}
+
 bool nts_string_truthy(const NtsString *s) { return s != 0 && s->length != 0; }
 
 /* The linkable companion to `nts_value_truthy`, which is a `static inline`.

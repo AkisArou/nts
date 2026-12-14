@@ -68,9 +68,11 @@ pub mod obligations;
 pub mod outcomes;
 pub mod possibly_undefined;
 pub mod presence;
+pub mod reference_presence;
 mod settled;
 mod small_dispatch;
 mod string_storage;
+pub mod string_units;
 pub mod suspend;
 pub mod tables;
 pub mod tags;
@@ -3385,6 +3387,9 @@ pub struct Program {
     pub native_dispatch: Option<native_dispatch::NativeDispatch>,
     /// Inline unit storage proved on the last native HIR revision.
     pub inline_strings: string_storage::Proofs,
+    /// Which unit and length reads of a string share one load of its header,
+    /// and where; planned last, for the native backends.
+    pub string_views: string_units::Views,
     /// Where a closure's written `call` sits in every dispatch table, and where
     /// its uniform entry sits.
     ///
@@ -9287,7 +9292,6 @@ fn prepare_lowered(
         // operation has the proof for its own identity.
         mark_exact(&mut program, options.roots);
     }
-
     if let Some(memory) = &mut memory {
         memory.compare_legacy(
             &program,
@@ -9325,6 +9329,18 @@ fn prepare_lowered(
             entry_decisions.extend(outlinings.iter().map(cold_regions::entry_decision));
             entry_decisions.sort_by(|a, b| a.function.cmp(&b.function));
         }
+    }
+
+    // Last of all, on the blocks and operations the backend will emit: a view
+    // names the reads it serves and the block or operation its loads go at,
+    // so nothing may move or renumber either after. Outlining cold regions
+    // rewrites a function's blocks, so it comes first.
+    if matches!(
+        options.backend,
+        backend::Backend::C | backend::Backend::Llvm
+    ) {
+        let presence = reference_presence::analyze(&program, options.roots);
+        program.string_views = string_units::plan(&program, &presence);
     }
 
     // Report against final value/function identities. This inventory only

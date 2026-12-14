@@ -9082,6 +9082,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/reference_presence.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/refused.rs",
       "declarations": {
         "imports": [],
@@ -9230,6 +9237,13 @@
     },
     {
       "source": "compiler/core/src/hir/string_storage/continuations.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/src/hir/string_units.rs",
       "declarations": {
         "imports": [],
         "assets": []
@@ -12464,6 +12478,24 @@
       "declarations": {
         "imports": [],
         "assets": [
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/settled-string-reads/tsconfig.json"
+          }
+        ]
+      }
+    },
+    {
+      "source": "compiler/core/tests/string_views.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/string-views/tsconfig.json"
+          },
           {
             "kind": "project-config",
             "role": "compiled-program",

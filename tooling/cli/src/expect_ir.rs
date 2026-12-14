@@ -18,9 +18,10 @@
 //! // expect-ir: jvm: field Box.value is f64
 //! // expect-ir: all: weigh returns i32
 //! // expect-ir: all: draw param max is integer
+//! // expect-ir: c llvm: units in loops of readString are viewed
 //! ```
 //!
-//! Before the colon, the backends it holds on: `all`, or any of `c llvm jvm`. After it, one of six facts:
+//! Before the colon, the backends it holds on: `all`, or any of `c llvm jvm`. After it, one of seven facts:
 //!
 //! | Fact | Holds when |
 //! |---|---|
@@ -31,6 +32,7 @@
 //! | `<fn> param <name> is <type>` | the named parameter's type is that |
 //! | `field <Layout>.<field> is <type>` | the layout's field is laid out so |
 //! | `block params in <fn> are <type>` | every numeric block parameter is |
+//! | `units in loops of <fn> are viewed` | every string unit or length read in a loop reads through a view made at a loop's entry (`hir::string_units`) |
 //!
 //! `<op>` is the word `nts hir` prints for the operation (`erase`,
 //! `call.virtual`, `toint32`, `object.new`, ...), plus `object.new.heap` and
@@ -109,6 +111,11 @@ pub(crate) enum Fact {
     BlockParams {
         func: String,
         ty: TypeSpec,
+    },
+    /// Every unit or length read of a string in a loop is served by a view
+    /// made at a loop's entry (`hir::string_units`).
+    UnitsViewed {
+        func: String,
     },
 }
 
@@ -516,6 +523,9 @@ pub(crate) fn parse(text: &str) -> Result<(Vec<Backend>, Fact), String> {
             func: (*func).to_owned(),
             ty: TypeSpec::parse(ty),
         },
+        ["units", "in", "loops", "of", func, "are", "viewed"] => Fact::UnitsViewed {
+            func: (*func).to_owned(),
+        },
         ["field", .., "is", ty] if words.len() >= 4 => {
             // A layout's name may hold spaces (`Map<string, number>`), so the
             // place is everything between `field` and the last `is`.
@@ -531,7 +541,7 @@ pub(crate) fn parse(text: &str) -> Result<(Vec<Backend>, Fact), String> {
         }
         _ => {
             return Err(format!(
-                "`{}` is not a fact: no, count, returns, param, field or block params",
+                "`{}` is not a fact: no, count, returns, param, field, block params or units",
                 fact.trim()
             ));
         }
@@ -631,8 +641,50 @@ pub(crate) fn check(program: &hir::Program, fact: &Fact) -> Verdict {
         Fact::BlockParams { func, ty } => {
             resolve(program, func, Reach::Outlined).map(|funcs| block_params(&funcs, ty))
         }
+        Fact::UnitsViewed { func } => {
+            resolve(program, func, Reach::Own).and_then(|funcs| units_viewed(program, &funcs, func))
+        }
     };
     result.unwrap_or_else(|unresolved| unresolved)
+}
+
+/// Whether every string unit or length read in a loop of `funcs` reads
+/// through a view made at a loop's entry. A function with no such read
+/// leaves the fact unresolved, so it cannot pass by having nothing to say.
+fn units_viewed(program: &hir::Program, funcs: &[&Func], named: &str) -> Result<Verdict, Verdict> {
+    let mut reads = 0;
+    let mut wrong = Vec::new();
+    for func in funcs {
+        let cyclic = hir::cfg::cyclic_blocks(func)
+            .map_err(|error| Verdict::Unresolved(format!("{}: {error:?}", func.name)))?;
+        let views = program.string_views.of(func);
+        for (index, block) in func.blocks.iter().enumerate() {
+            let id = hir::BlockId(u32::try_from(index).unwrap_or(u32::MAX));
+            if cyclic.is_cyclic(id) != Some(true) {
+                continue;
+            }
+            for &id in &block.ops {
+                let (OpKind::StringUnitAt { string: read, .. } | OpKind::Length(read)) =
+                    func.value(id).kind
+                else {
+                    continue;
+                };
+                if func.value(read).ty != HirType::Managed(hir::ManagedType::String) {
+                    continue;
+                }
+                reads += 1;
+                if views.and_then(|views| views.read(id)).is_none() {
+                    wrong.push(format!("%{} in {}", id.0, func.name));
+                }
+            }
+        }
+    }
+    if reads == 0 {
+        return Err(Verdict::Unresolved(format!(
+            "no string unit or length read in a loop of `{named}`"
+        )));
+    }
+    Ok(verdict(&wrong))
 }
 
 /// An operation fact's reach: the function's own body under `in hot`.

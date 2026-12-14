@@ -5977,6 +5977,13 @@ fn emit_body(
     }
 
     declare_scratches(writer, func, context)?;
+    // A string's header, loaded once before a loop for the loop's reads of it
+    // (`hir::string_units`).
+    if let Some(views) = context.program.string_views.of(func) {
+        for at in 0..views.views.len() {
+            writer.line(&func.origin, format!("NtsUnits {};", units_name(at)));
+        }
+    }
     if census.is_some() {
         writer.line(
             &func.origin,
@@ -6070,6 +6077,11 @@ fn emit_block(
             writer.line(&op.origin, "(void)nts_census_site(UINT64_C(0));");
         }
     }
+    if let Some(views) = context.program.string_views.of(func) {
+        for &at in views.at_end(block) {
+            load_units(writer, func, context, views, at);
+        }
+    }
     if context.program.census.is_some() && matches!(record.terminator, Terminator::Return(_)) {
         suspension_slots.release(writer);
         frames.release(writer);
@@ -6085,6 +6097,33 @@ fn emit_block(
 
     writer.dedent();
     Ok(())
+}
+
+/// The local holding view `at`'s loads.
+fn units_name(at: usize) -> String {
+    format!("__nts_units{at}")
+}
+
+/// Load view `at` of `views`: the string's data pointer, length and width.
+/// A string stored inline has its units right after its header, which is an
+/// address and not a load.
+fn load_units(
+    writer: &mut CodeWriter,
+    func: &Func,
+    context: &Context<'_>,
+    views: &nts_core::hir::string_units::FuncViews,
+    at: usize,
+) {
+    let string = views.views[at].string;
+    let helper = if context.program.inline_strings.contains(func, string) {
+        "nts_inline_units"
+    } else {
+        "nts_units"
+    };
+    writer.line(
+        &func.values[string.0 as usize].origin,
+        format!("{} = {helper}({});", units_name(at), value_name(string)),
+    );
 }
 
 #[derive(Default)]
@@ -6864,14 +6903,19 @@ fn memory_op(
         }
         OpKind::Length(array) => {
             let target = c_type(&op.ty, &op.origin)?;
-            // A string *is* a header, so its length is a direct member.
-            // Everything else here has one as its first field and reaches
-            // through it -- an array because it can grow and a string cannot, a
-            // table because it owns three arrays besides.
-            format!(
-                "{name} = ({target}){};",
-                length_expression(&func.values[array.0 as usize].ty, *array)
-            )
+            match context.program.string_views.read(func, value) {
+                // Read from the string's view, loaded once for every read it
+                // serves (`hir::string_units`).
+                Some((at, _)) => format!("{name} = ({target}){}.length;", units_name(at)),
+                // A string *is* a header, so its length is a direct member.
+                // Everything else here has one as its first field and reaches
+                // through it -- an array because it can grow and a string
+                // cannot, a table because it owns three arrays besides.
+                None => format!(
+                    "{name} = ({target}){};",
+                    length_expression(&func.values[array.0 as usize].ty, *array)
+                ),
+            }
         }
         OpKind::ArrayGet {
             array,
@@ -7134,9 +7178,28 @@ fn emit_op(
             checked,
         } => {
             let inline = context.program.inline_strings.contains(func, *string);
+            let viewed = context.program.string_views.read(func, value);
             // Proven inside the string, so there is no NaN to produce and no
             // range to test: a load, and the index is already an integer.
-            if *checked {
+            if let Some((at, _)) = viewed {
+                let units = units_name(at);
+                let integral = func.value(*index).ty.is_scalar()
+                    && !matches!(func.value(*index).ty, HirType::Float { .. });
+                match (*checked, integral) {
+                    (true, true) => format!(
+                        "{name} = nts_units_char_code_at_int({units}, {});",
+                        value_name(*index)
+                    ),
+                    (true, false) => format!(
+                        "{name} = nts_units_char_code_at({units}, {});",
+                        value_name(*index)
+                    ),
+                    (false, _) => format!(
+                        "{name} = nts_units_at({units}, (uint32_t){});",
+                        value_name(*index)
+                    ),
+                }
+            } else if *checked {
                 // An index specialization already made an integer does not go
                 // back through a double to be range-tested. The general form
                 // has to -- `s.charCodeAt(0.5)` is index 0 -- and paying that

@@ -3967,6 +3967,10 @@ pub const ALWAYS_DECLARED: &[&str] = &[
     "nts_inline_char_code_at_fn",
     "nts_inline_char_code_at_int_fn",
     "nts_inline_unit_fn",
+    // A unit read through a string's view (`string_units`).
+    "nts_units_at_fn",
+    "nts_units_char_code_at_fn",
+    "nts_units_char_code_at_int_fn",
     "nts_string_cmp",
     "nts_string_cmp_storage",
     "nts_string_eq",
@@ -4485,6 +4489,60 @@ fn name(value: ValueId) -> String {
     format!("%v{}", value.0)
 }
 
+/// View `at`'s three registers: the string's data pointer, length and flags.
+///
+/// The flags word, not a width bit: the helpers test the bit themselves. A
+/// width passed as an `i1` made LLVM lay a unit loop out worse than the read
+/// through the string it replaced (json-quote: 48,608 instructions per call
+/// against 47,347, and 47,345 with the flags word).
+fn units(at: usize) -> (String, String, String) {
+    (
+        format!("%units{at}.data"),
+        format!("%units{at}.length"),
+        format!("%units{at}.flags"),
+    )
+}
+
+/// Load view `at` of `views` (`hir::string_units`): the string's data
+/// pointer, length and flags, once for every read the view serves. A string
+/// stored inline has its units right after its header, which is an address
+/// and not a load.
+fn load_units(
+    program: &Program,
+    func: &Func,
+    views: &nts_core::hir::string_units::FuncViews,
+    at: usize,
+) -> String {
+    use nts_core::hir::layout::{LENGTH_OFFSET, POINTER, STRING_DATA, STRING_UNITS};
+    let string = views.views[at].string;
+    let receiver = name(string);
+    let (data, length, flags) = units(at);
+    let mut lines = Vec::new();
+    if program.inline_strings.contains(func, string) {
+        lines.push(format!(
+            "{data} = getelementptr i8, ptr {receiver}, i64 {STRING_UNITS}"
+        ));
+    } else {
+        lines.push(format!(
+            "{data}.at = getelementptr i8, ptr {receiver}, i64 {STRING_DATA}"
+        ));
+        lines.push(format!("{data} = load ptr, ptr {data}.at"));
+    }
+    lines.push(format!(
+        "{length}.at = getelementptr i8, ptr {receiver}, i64 {LENGTH_OFFSET}"
+    ));
+    lines.push(format!(
+        "{length} = load i32, ptr {length}.at{}",
+        tbaa("i32")
+    ));
+    let offset = 2 * POINTER;
+    lines.push(format!(
+        "{flags}.at = getelementptr i8, ptr {receiver}, i64 {offset}"
+    ));
+    lines.push(format!("{flags} = load i32, ptr {flags}.at{}", tbaa("i32")));
+    lines.join("\n  ")
+}
+
 fn label(block: BlockId) -> String {
     format!("b{}", block.0)
 }
@@ -4681,7 +4739,8 @@ fn function(
     // be discovered while writing in order.
     let small_fixed_arrays = small_fixed_arrays(func);
     let mut rendered = Vec::with_capacity(func.blocks.len());
-    for (block, &cold) in func.blocks.iter().zip(&cold_copies.blocks) {
+    let views = program.string_views.of(func);
+    for (index, (block, &cold)) in func.blocks.iter().zip(&cold_copies.blocks).enumerate() {
         let mut lines = Vec::new();
         let mut suspension_slots = Vec::new();
         for &value in &block.ops {
@@ -4721,6 +4780,11 @@ fn function(
                 if sites != 0 {
                     lines.push(census_scope(func, platform, "0")?);
                 }
+            }
+        }
+        if let Some(views) = views {
+            for &at in views.at_end(BlockId(u32::try_from(index).unwrap_or(u32::MAX))) {
+                lines.push(load_units(program, func, views, at));
             }
         }
         if program.census.is_some()
@@ -5899,13 +5963,22 @@ fn text_operation(
             let inline = program.inline_strings.contains(func, *string);
             let integral = func.value(*index).ty.is_scalar()
                 && !matches!(func.value(*index).ty, HirType::Float { .. });
-            let helper = match (*checked, inline, integral) {
-                (true, true, true) => "nts_inline_char_code_at_int_fn",
-                (true, true, false) => "nts_inline_char_code_at_fn",
-                (true, false, true) => "nts_str_char_code_at_int_fn",
-                (true, false, false) => "nts_str_char_code_at_fn",
-                (false, true, _) => "nts_inline_unit_fn",
-                (false, false, _) => "nts_unit_fn",
+            // Through the string's view, when one serves this read: its
+            // registers rather than the string (`hir::string_units`).
+            let viewed = program
+                .string_views
+                .read(func, value)
+                .map(|(at, _)| units(at));
+            let helper = match (viewed.is_some(), *checked, inline, integral) {
+                (true, true, _, true) => "nts_units_char_code_at_int_fn",
+                (true, true, _, false) => "nts_units_char_code_at_fn",
+                (true, false, _, _) => "nts_units_at_fn",
+                (false, true, true, true) => "nts_inline_char_code_at_int_fn",
+                (false, true, true, false) => "nts_inline_char_code_at_fn",
+                (false, true, false, true) => "nts_str_char_code_at_int_fn",
+                (false, true, false, false) => "nts_str_char_code_at_fn",
+                (false, false, true, _) => "nts_inline_unit_fn",
+                (false, false, false, _) => "nts_unit_fn",
             };
             // What the helper hands back, from the platform's table rather
             // than from memory: one is a `double` and the other a `uint16_t`,
@@ -5918,13 +5991,20 @@ fn text_operation(
                 .last()
                 .unwrap_or(known.returns);
             let mut lines = Vec::new();
-            let at = helper_operand(func, &out, helper, 1, *index, &mut lines)?;
-            let call = runtime_call::call(
-                Site::function(func),
-                platform,
-                helper,
-                &[Operand::new("ptr", name(*string)), at],
-            )?;
+            let mut operands = match viewed {
+                Some((data, length, flags)) if *checked => vec![
+                    Operand::new("ptr", data),
+                    Operand::new("i32", length),
+                    Operand::new("i32", flags),
+                ],
+                Some((data, _, flags)) => {
+                    vec![Operand::new("ptr", data), Operand::new("i32", flags)]
+                }
+                None => vec![Operand::new("ptr", name(*string))],
+            };
+            let at = helper_operand(func, &out, helper, operands.len(), *index, &mut lines)?;
+            operands.push(at);
+            let call = runtime_call::call(Site::function(func), platform, helper, &operands)?;
             if produced == returns {
                 lines.push(format!("{out} = {call}"));
             } else {
@@ -5981,6 +6061,15 @@ fn text_operation(
                     converted(&out, "double", returns, &counted, func)?
                 });
                 return Ok(lines.join("\n  "));
+            }
+            // The view's length, loaded once for every read it serves.
+            if let Some((at, _)) = program.string_views.read(func, value) {
+                let (_, length, _) = units(at);
+                return Ok(if returns == "i32" {
+                    format!("{out} = add i32 {length}, 0")
+                } else {
+                    converted(&out, "i32", returns, &length, func)?
+                });
             }
             let offset = nts_core::hir::layout::LENGTH_OFFSET;
             // A statically represented aggregate supplies its header count.
