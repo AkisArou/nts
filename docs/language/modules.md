@@ -102,8 +102,8 @@ source of each dependency the program imports:
    maps;
 2. a workspace package, used in place.
 
-The sources are vendored under `.nts/vendor`, and the build runs through a
-generated `tsconfig.nts.json` that maps each specifier there. A package that
+The sources are vendored under `.nts/vendor`. The build passes a generated
+config that maps each specifier there directly to the checker. A package that
 ships only JavaScript, typed by JSDoc or not, has nothing to recover, and the
 build lists it under "these have no TypeScript to compile". Most of npm is such
 packages. Compiling their `.js` against their JSDoc and `.d.ts` types, with

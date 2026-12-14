@@ -6,7 +6,8 @@ use crate::scratch;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 struct Fixture(scratch::StdScratchDir);
 
@@ -33,6 +34,183 @@ fn all_backends_build_identical_bytes_in_different_environments() {
 #[test]
 fn partial_builds_and_their_refusal_manifests_are_reproducible() {
     compare_builds(true);
+}
+
+fn config_capture_fixture() -> scratch::StdScratchDir {
+    let root = scratch::StdScratchDir::in_std_target("config-capture");
+    let app = root.join("app");
+    for path in [
+        "app/node_modules",
+        "dependency",
+        "pause",
+        "cwd",
+        "home",
+        "tmp",
+    ] {
+        std::fs::create_dir_all(root.join(path)).expect("fixture directory");
+    }
+    for (path, text) in [
+        ("pnpm-workspace.yaml", "packages: [app, dependency]"),
+        (
+            "app/package.json",
+            r#"{"type":"module","dependencies":{"dep":"workspace:*"}}"#,
+        ),
+        (
+            "dependency/package.json",
+            r#"{"name":"dep","version":"1.0.0","type":"module","exports":"./index.ts"}"#,
+        ),
+        (
+            "dependency/index.ts",
+            "export function value(): number { return 7; }",
+        ),
+        ("app/nts.config.ts", "export default {};"),
+        (
+            "app/tsconfig.good.json",
+            r#"{"compilerOptions":{"strict":true,"target":"esnext","module":"esnext","moduleResolution":"bundler","types":[]},"files":["main.ts"]}"#,
+        ),
+        (
+            "app/tsconfig.other.json",
+            r#"{"extends":"./tsconfig.good.json","files":["other.ts"]}"#,
+        ),
+        (
+            "app/main.ts",
+            "import {value} from 'dep'; export function answer(): number { return value(); }",
+        ),
+        (
+            "app/other.ts",
+            "import {value} from 'dep'; import {missing} from './missing'; export function answer(): number { return value() + missing; }",
+        ),
+    ] {
+        std::fs::write(root.join(path), text).expect("fixture input");
+    }
+    std::os::unix::fs::symlink(root.join("dependency"), app.join("node_modules/dep"))
+        .expect("installed workspace dependency");
+    scratch::write_executable(
+        root.join("node"),
+        r#"#!/bin/sh
+if [ -n "${NTS_TEST_CAPTURE_PAUSE:-}" ]; then
+    cd "$NTS_TEST_CAPTURE_PAUSE" || exit 1
+    touch ready
+    for step in $(seq 1 300); do
+        [ -f release ] && break
+        sleep .1
+    done
+    [ -f release ] || exit 1
+fi
+printf '{}'
+"#,
+    )
+    .expect("fixture config evaluator");
+    root
+}
+
+#[test]
+fn prepared_hir_uses_the_config_owned_by_its_capture() {
+    let root = config_capture_fixture();
+    let app = root.join("app");
+    let pause = root.join("pause");
+    let compiler_command = || {
+        let compiler =
+            std::env::var_os("NTS_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_nts").into());
+        let mut command = Command::new(compiler);
+        command
+            .current_dir(&app)
+            .env("NTS_NODE", root.join("node"))
+            .env_remove("NTS_TEST_CAPTURE_PAUSE")
+            .env_remove("NTS_NO_ACQUIRE");
+        command
+    };
+    let command = |config: &str| {
+        let mut command = compiler_command();
+        command.arg("hir").arg(app.join(config)).args([
+            "--prepared",
+            "--backend",
+            "c",
+            "--checkers",
+            "1",
+        ]);
+        command
+    };
+    let published_capture = || {
+        command("tsconfig.nts.json")
+            .arg("--no-acquire")
+            .output()
+            .expect("compile the published config")
+    };
+    let publish_named = || {
+        let acquired = compiler_command()
+            .arg("deps")
+            .arg(app.join("tsconfig.good.json"))
+            .output()
+            .expect("acquire the named config");
+        assert!(acquired.status.success(), "{acquired:?}");
+    };
+
+    publish_named();
+    let fresh = published_capture();
+    let good = command("tsconfig.good.json")
+        .output()
+        .expect("baseline HIR");
+    assert!(good.status.success(), "{good:?}");
+    assert!(String::from_utf8_lossy(&good.stdout).contains("func answer("));
+    same_capture(&good, &fresh);
+    let bad = command("tsconfig.other.json")
+        .output()
+        .expect("baseline diagnostics");
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad.stdout).contains("TS2307"));
+
+    let mut paused = command("tsconfig.good.json");
+    paused
+        .current_dir(root.join("cwd"))
+        .env("HOME", root.join("home"))
+        .env("TMPDIR", root.join("tmp"))
+        .env_remove("NTS_ORACLE_TYPESCRIPT")
+        .env_remove("NTS_ORACLE_DEPENDENCIES")
+        .env("NTS_TEST_CAPTURE_PAUSE", &pause);
+    let actual = std::thread::scope(|scope| {
+        let pending = scope.spawn(move || paused.output().expect("overlapping HIR"));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !pause.join("ready").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "capture did not reach its config evaluator"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Acquisition has finished and the checker has not opened the project.
+        // Publish the other config while the first command is still live.
+        let other = command("tsconfig.other.json")
+            .output()
+            .expect("overlapping diagnostics");
+        std::fs::write(pause.join("release"), "").expect("resume config evaluator");
+        same_capture(&bad, &other);
+        pending.join().expect("capture thread")
+    });
+    same_capture(&good, &actual);
+
+    same_capture(&bad, &published_capture());
+    publish_named();
+    same_capture(&good, &published_capture());
+
+    std::fs::write(
+        app.join("main.ts"),
+        "import {value} from 'dep'; import {changed} from './changed'; export function answer(): number { return value() + changed; }",
+    )
+    .expect("change the declared root");
+    let changed = command("tsconfig.good.json")
+        .output()
+        .expect("changed project");
+    assert_eq!(changed.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&changed.stdout).contains("TS2307 Cannot find module './changed'")
+    );
+}
+
+fn same_capture(expected: &Output, actual: &Output) {
+    assert_eq!(actual.status, expected.status, "{actual:?}");
+    assert_eq!(actual.stdout, expected.stdout, "{actual:?}");
+    assert_eq!(actual.stderr, expected.stderr, "{actual:?}");
 }
 
 fn compare_builds(partial: bool) {

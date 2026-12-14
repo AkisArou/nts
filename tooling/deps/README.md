@@ -48,8 +48,12 @@ that points at it. That is all this crate does.
 <workspace>/
   .nts/vendor/<name>@<version>/…   recovered source, one copy per workspace
   .nts/deps.lock                   artifact identity and source identity
-  <project>/tsconfig.nts.json      extends the project's config, adds the paths
+  <project>/tsconfig.nts.json      extends the selected config, adds the paths
 ```
+
+Each publication replaces `tsconfig.nts.json` for that project. Acquire the
+desired config before compiling the published file with `--no-acquire`.
+Automatic acquisition passes the generated config bytes directly to the checker.
 
 The project's `tsconfig.json`, `package.json` and `node_modules` are read and
 never written. That is a correctness rule, not tidiness: `nts check` compares a

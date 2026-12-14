@@ -90,7 +90,7 @@ pub fn render(acquisition: &Acquisition, verbose: bool) -> String {
     notes(acquisition, &acquired, &mut out);
 
     if let Some(tsconfig) = &acquisition.tsconfig {
-        let _ = write!(out, "\ncompile with: {tsconfig}\n");
+        let _ = write!(out, "\ncompile with: {}\n", tsconfig.config_path);
     }
 
     out
@@ -192,7 +192,7 @@ pub fn json(acquisition: &Acquisition) -> serde_json::Value {
     serde_json::json!({
         "project": acquisition.project,
         "workspace": acquisition.workspace,
-        "tsconfig": acquisition.tsconfig,
+        "tsconfig": acquisition.tsconfig.as_ref().map(|spec| &spec.config_path),
         "unchanged": acquisition.unchanged,
         "filesWritten": acquisition.files_written,
         "missing": acquisition.missing,

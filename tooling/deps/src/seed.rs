@@ -1,9 +1,9 @@
 //! Recovered sources can seed resolution; only the current program admits them.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use nts_frontend_tsrs::ProjectSpec;
 
 use crate::{Error, emit, manifest::Manifest, resolution};
 
@@ -11,13 +11,14 @@ type Observation = (Utf8PathBuf, String, Utf8PathBuf);
 
 pub(super) struct Seed {
     pub known: BTreeSet<Observation>,
-    directory: Option<Utf8PathBuf>,
+    pub config: Option<ProjectSpec>,
 }
 
 impl Seed {
     pub(super) fn new(
         project: &Utf8Path,
         tsconfig: &Utf8Path,
+        generated_path: &Utf8Path,
         workspace: &Utf8Path,
     ) -> Result<Self, Error> {
         let lock = current_lock(workspace);
@@ -37,52 +38,20 @@ impl Seed {
                 }
             }
         }
-        let mut seed = Self {
-            known,
-            directory: None,
-        };
-        if paths.is_empty() {
-            return Ok(seed);
-        }
         // The seed changes lookup targets, never roots. Extending the user's
         // real config keeps its current include/files/references authoritative.
-        // A private config also keeps --dry-run from touching the project.
-        let directory = temporary_directory()?;
-        seed.directory = Some(directory.clone());
-        let inherited = crate::inherited_paths(tsconfig)
-            .into_iter()
-            .map(|(name, targets)| {
-                let targets = targets
-                    .into_iter()
-                    .map(|target| project.join(target).to_string())
-                    .collect();
-                (name, targets)
+        let config = (!paths.is_empty())
+            .then(|| {
+                emit::generated_config(
+                    generated_path.to_owned(),
+                    &crate::relative(project, tsconfig),
+                    &crate::relative_dir(project, workspace),
+                    &paths,
+                    &crate::inherited_paths(tsconfig),
+                )
             })
-            .collect();
-        emit::write_tsconfig(
-            &directory,
-            tsconfig.as_str(),
-            workspace.as_str(),
-            &paths,
-            &inherited,
-        )?;
-        Ok(seed)
-    }
-
-    pub(super) fn config(&self) -> Option<Utf8PathBuf> {
-        self.directory
-            .as_ref()
-            .map(|directory| directory.join("tsconfig.nts.json"))
-    }
-}
-
-impl Drop for Seed {
-    fn drop(&mut self) {
-        if let Some(directory) = &self.directory
-            && let Err(error) = std::fs::remove_dir_all(directory)
-        {
-            eprintln!("cannot remove dependency source seed {directory}: {error}");
-        }
+            .transpose()?;
+        Ok(Self { known, config })
     }
 }
 
@@ -121,19 +90,4 @@ fn current_lock(workspace: &Utf8Path) -> emit::Lock {
             .is_ok_and(|manifest| manifest.version == package.version)
     });
     lock
-}
-
-fn temporary_directory() -> Result<Utf8PathBuf, Error> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let parent = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .map_err(|path| Error::SeedPath(path.display().to_string()))?;
-    loop {
-        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!("nts-deps-seed-{}-{serial}", std::process::id()));
-        match std::fs::create_dir(&path) {
-            Ok(()) => return Ok(path),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(source) => return Err(emit::EmitError::Write { path, source }.into()),
-        }
-    }
 }

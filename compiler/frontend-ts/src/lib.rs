@@ -78,7 +78,17 @@ pub fn entry_uris(
     let Ok(text) = std::fs::read_to_string(tsconfig) else {
         return Vec::new();
     };
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) else {
+    entry_uris_from_config_text(tsconfig, &text, snapshot)
+}
+
+/// Read the entry files from the same config text supplied to the checker.
+#[must_use]
+pub fn entry_uris_from_config_text(
+    tsconfig: &camino::Utf8Path,
+    text: &str,
+    snapshot: &nts_semantic_schema::SemanticSnapshot,
+) -> Vec<String> {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) else {
         return Vec::new();
     };
     let directory = tsconfig

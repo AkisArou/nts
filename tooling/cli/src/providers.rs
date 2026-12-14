@@ -395,7 +395,7 @@ struct FeatureAnswer {
 /// rows; the others still list.
 fn project(
     builtins: &Builtins,
-    tsconfig: &Utf8Path,
+    tsconfig: &crate::CompilationProject,
     only: Option<&str>,
 ) -> Result<Vec<ProductTarget>> {
     let config = nts_build::config::beside(tsconfig).with_context(|| {
@@ -423,7 +423,7 @@ fn project(
     let snapshot = crate::capture_project(&mut source, tsconfig)?;
     drop(source);
     let foreign = crate::foreign_tables(&snapshot)?;
-    let entry_files = nts_frontend_ts::entry_uris(tsconfig, &snapshot);
+    let entry_files = tsconfig.entry_uris(&snapshot);
     let raw = nts_core::hir::RawProgram::lower(&snapshot, &entry_files, &foreign);
     let packages: Vec<(String, String)> = raw
         .native_packages()

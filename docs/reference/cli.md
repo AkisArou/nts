@@ -349,7 +349,10 @@ contracts travel in the declarations' JSDoc (`@ntsJvm`).
 Acquires the TypeScript behind the project's npm dependencies and reports what
 could not be acquired: no JavaScript fallback exists, so a dependency without
 TypeScript is named here rather than refused later. It writes
-`<workspace>/.nts/` and `<project>/tsconfig.nts.json`, and nothing else.
+`<workspace>/.nts/` and publishes `<project>/tsconfig.nts.json`, which
+extends the selected config and adds the acquired dependency mappings.
+Acquire the desired config before compiling the published file with
+`--no-acquire`.
 
 | flag | effect |
 |---|---|

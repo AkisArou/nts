@@ -25,6 +25,7 @@
 //! [`crate::recover`] still has to find the source behind that answer.
 
 use camino::{Utf8Path, Utf8PathBuf};
+use nts_frontend_tsrs::ProjectSpec;
 
 /// One specifier, and the file the checker resolved it to.
 #[derive(Debug, Clone)]
@@ -93,8 +94,16 @@ pub fn resolve(
     tsconfig: &Utf8Path,
     count: Option<std::num::NonZeroU16>,
 ) -> Result<Resolution, ResolutionError> {
-    let (options, spec) = request(tsconfig, count)?;
+    resolve_spec(&ProjectSpec::new(tsconfig), count)
+}
+
+pub(crate) fn resolve_spec(
+    spec: &ProjectSpec,
+    count: Option<std::num::NonZeroU16>,
+) -> Result<Resolution, ResolutionError> {
+    let (options, spec) = request(spec, count)?;
     nts_frontend_tsrs::run(options, move |session| {
+        let config_path = spec.config_path.clone();
         let resolved = session
             .resolve(spec)
             .map_err(|error| ResolutionError::Project(error.to_string()))?;
@@ -122,7 +131,7 @@ pub fn resolve(
         }
         Ok(Resolution {
             modules,
-            diagnostics: diagnostics(resolved.diagnostics(), tsconfig),
+            diagnostics: diagnostics(resolved.diagnostics(), &config_path),
         })
     })
 }
@@ -131,13 +140,13 @@ pub fn resolve(
 ///
 /// # Errors
 /// The working directory or native project could not be loaded.
-pub(crate) fn check(
-    tsconfig: &Utf8Path,
+pub(crate) fn check_spec(
+    spec: &ProjectSpec,
     count: Option<std::num::NonZeroU16>,
     memo: &Utf8Path,
     write_memo: bool,
 ) -> Result<(Vec<Diagnostic>, bool), ResolutionError> {
-    let (options, spec) = request(tsconfig, count)?;
+    let (options, spec) = request(spec, count)?;
     nts_frontend_tsrs::run(options, move |session| {
         // Acquisition has just resolved the current roots. Replay the full
         // check's observations before reusing its facts, including negative
@@ -165,7 +174,7 @@ pub(crate) fn check(
             .start_diagnostics(nts_frontend_tsrs::DiagnosticScope::Files(&paths))
             .finish();
         let inputs = finished.inputs();
-        let reported = diagnostics(finished.diagnostics(), tsconfig);
+        let reported = diagnostics(finished.diagnostics(), &spec.config_path);
         if write_memo {
             crate::complaint_cache::write(memo, identity, &spec, inputs, &reported);
         }
@@ -174,7 +183,7 @@ pub(crate) fn check(
 }
 
 fn request(
-    tsconfig: &Utf8Path,
+    spec: &ProjectSpec,
     count: Option<std::num::NonZeroU16>,
 ) -> Result<
     (
@@ -186,14 +195,11 @@ fn request(
     let directory = std::env::current_dir().map_err(ResolutionError::Directory)?;
     let cwd =
         Utf8PathBuf::from_path_buf(directory).map_err(|_| ResolutionError::WorkingDirectory)?;
-    let config = if tsconfig.is_absolute() {
-        tsconfig.to_owned()
-    } else {
-        cwd.join(tsconfig)
-    };
+    let mut spec = spec.clone();
+    spec.config_path = cwd.join(&spec.config_path);
     let mut options = nts_frontend_tsrs::SessionOptions::new(cwd);
     options.checker_count = count;
-    Ok((options, nts_frontend_tsrs::ProjectSpec::new(config)))
+    Ok((options, spec))
 }
 
 fn text(

@@ -1,13 +1,12 @@
 //! Observation of production content proofs, not a typed-storage selector.
 
 use anyhow::{Result, bail};
-use camino::Utf8Path;
 use nts_core::hir::contents::{Tags, Unknown, ValueFact};
 use nts_core::hir::memory::{ContentsAllocation, ContentsWriter, SolveRevision};
 use nts_core::hir::{self, Callee, OpKind};
 use serde_json::{Value, json};
 
-pub(super) fn command(config: &Utf8Path) -> Result<()> {
+pub(super) fn command(config: &super::CompilationProject) -> Result<()> {
     if !super::rc_requested() {
         bail!("contents-census requires --rc: content cleanup uses the RC preparation");
     }

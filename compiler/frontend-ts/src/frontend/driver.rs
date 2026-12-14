@@ -45,11 +45,22 @@ enum Phase {
     Capture,
 }
 
-fn canonical_config(config: &camino::Utf8Path) -> Result<Utf8PathBuf, SnapshotError> {
+pub(super) fn project_spec(
+    frontend: &Frontend,
+    config: &camino::Utf8Path,
+) -> Result<ProjectSpec, SnapshotError> {
+    if let Some((named, spec)) = &frontend.project_override
+        && named == config
+    {
+        return Ok(spec.clone());
+    }
     // Resolve symlinks before the checker's lexical path normalization sees `..`.
-    config.canonicalize_utf8().map_err(|error| {
-        SnapshotError::Project(format!("cannot resolve project config {config}: {error}"))
-    })
+    config
+        .canonicalize_utf8()
+        .map(ProjectSpec::new)
+        .map_err(|error| {
+            SnapshotError::Project(format!("cannot resolve project config {config}: {error}"))
+        })
 }
 
 struct Driver {
@@ -67,12 +78,11 @@ struct Driver {
 
 pub(super) fn inspect<R: Send, E: From<SnapshotError> + Send>(
     session: &mut Session,
-    config: &camino::Utf8Path,
+    spec: ProjectSpec,
     mut visitor: impl FnMut(&TransformInput<'_>, &NodeTypes<'_>) -> Result<R, E>,
 ) -> Result<Vec<R>, E> {
-    let config = canonical_config(config).map_err(E::from)?;
     let checked = session
-        .open(ProjectSpec::new(config))
+        .open(spec)
         .map_err(|error| E::from(SnapshotError::Project(error.to_string())))?;
     let mut inclusion = Inclusion::default();
     let checked = select_diagnostics(checked, &mut inclusion).map_err(E::from)?;
@@ -275,14 +285,14 @@ fn run_sources<R, E: From<SnapshotError>>(
         Checked<'s, DiagnosticsSelected>,
     ) -> Result<Completion<R>, E>,
 ) -> Result<R, E> {
-    let config = canonical_config(config)?;
-    let project_root = config
+    let spec = project_spec(frontend, config)?;
+    let project_root = spec
+        .config_path
         .parent()
         .ok_or_else(|| {
             SnapshotError::Project("the requested config has no parent directory".into())
         })?
         .to_owned();
-    let spec = ProjectSpec::new(config);
     let mut driver = Driver {
         project_root,
         phase: Phase::Initial,
@@ -300,8 +310,8 @@ fn run_sources<R, E: From<SnapshotError>>(
     };
     let mut changes = None;
     loop {
-        // Cache observation groups will be collected here, with this revision's
-        // spec. In particular the first physical reads precede all overlays.
+        // Cache observation groups use each revision's spec, including any
+        // caller-provided config overlay in the initial revision.
         let action = {
             let checked = match changes.take() {
                 None => session.open(spec.clone()),

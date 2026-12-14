@@ -3,7 +3,6 @@
 use std::fmt::{Arguments, Write as _};
 
 use anyhow::{Result, bail};
-use camino::Utf8Path;
 use nts_codegen_common::Backend;
 use nts_core::hir;
 use nts_diagnostics::{Severity, SourceFile, SourceLocations};
@@ -195,7 +194,7 @@ pub(super) struct Input {
 
 impl Input {
     pub(super) fn open(
-        tsconfig: &Utf8Path,
+        tsconfig: &super::CompilationProject,
         emission: Emission<'_>,
         report: &mut Report,
     ) -> Result<Self> {
@@ -210,7 +209,7 @@ impl Input {
         let (entry_files, configured) =
             match configured_surface_to(tsconfig, &snapshot, emission, report)? {
                 Some(files) => (files, true),
-                None => (nts_frontend_ts::entry_uris(tsconfig, &snapshot), false),
+                None => (tsconfig.entry_uris(&snapshot), false),
             };
         let foreign = foreign_tables(&snapshot)?;
         let raw = hir::RawProgram::lower(&snapshot, &entry_files, &foreign);

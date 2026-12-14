@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 nts-frontend-tsrs.workspace = true
+nts-publication.workspace = true
 camino.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true

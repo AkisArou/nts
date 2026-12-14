@@ -6,7 +6,7 @@ use std::num::NonZeroU16;
 use std::time::Instant;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use nts_frontend_tsrs::{self as native, SessionOptions};
+use nts_frontend_tsrs::{self as native, ProjectSpec, SessionOptions};
 use nts_semantic_schema::{SemanticSnapshot, SnapshotError};
 
 use crate::{FrontendStats, generated::Generated, transform::SourceTransform};
@@ -16,6 +16,7 @@ use crate::{FrontendStats, generated::Generated, transform::SourceTransform};
 #[derive(Debug)]
 pub struct Frontend {
     options: SessionOptions,
+    project_override: Option<(Utf8PathBuf, ProjectSpec)>,
     generated: Option<Box<dyn Generated>>,
     transform: Option<Box<dyn SourceTransform>>,
     added: Vec<Utf8PathBuf>,
@@ -65,8 +66,9 @@ impl Frontend {
         } else {
             self.options.cwd.join(config)
         };
+        let spec = driver::project_spec(self, &config).map_err(E::from)?;
         native::run(self.options.clone(), |session| {
-            driver::inspect(session, &config, visitor)
+            driver::inspect(session, spec, visitor)
         })
     }
 
@@ -102,11 +104,21 @@ impl Frontend {
     pub fn new(cwd: impl Into<Utf8PathBuf>) -> Self {
         Self {
             options: SessionOptions::new(cwd),
+            project_override: None,
             generated: None,
             transform: None,
             added: Vec::new(),
             stats: FrontendStats::default(),
         }
+    }
+
+    /// Use the caller's resolved project when capturing the named config.
+    /// The spec owns any generated config text and enters the host before
+    /// opening the first revision.
+    #[must_use]
+    pub fn with_project_spec(mut self, named: &Utf8Path, spec: ProjectSpec) -> Self {
+        self.project_override = Some((self.options.cwd.join(named), spec));
+        self
     }
 
     /// Default: the native compiler chooses its checker pool size. Batch

@@ -2,7 +2,7 @@
 //!
 //! # What this is allowed to touch
 //!
-//! `<project>/.nts/` and `<project>/tsconfig.nts.json`, and nothing else. The
+//! `<project>/.nts/` and a generated sibling of the input config. The
 //! developer's `tsconfig.json`, `package.json` and `node_modules` are read and
 //! never written, because `nts check` compares a compiled program against node
 //! running the same TypeScript — which only works while the program still
@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use nts_frontend_tsrs::ProjectSpec;
 use serde::{Deserialize, Serialize};
 
 use crate::recover::RecoveredFile;
@@ -125,13 +126,13 @@ pub fn digest(files: &[RecoveredFile]) -> String {
 /// root file whether or not `include` mentions it, which is what makes the
 /// vendored tree part of the program without the generated config having to
 /// reproduce the project's file selection.
-pub fn write_tsconfig(
-    project: &Utf8Path,
+pub(super) fn generated_config(
+    path: Utf8PathBuf,
     extends: &str,
     root_dir: &str,
     paths: &BTreeMap<String, Vec<String>>,
     inherited: &BTreeMap<String, Vec<String>>,
-) -> Result<Utf8PathBuf, EmitError> {
+) -> Result<ProjectSpec, EmitError> {
     let mut merged: BTreeMap<String, Vec<String>> = inherited.clone();
     for (specifier, targets) in paths {
         // The project wins: a developer who mapped a specifier by hand meant it.
@@ -174,19 +175,29 @@ pub fn write_tsconfig(
         },
     });
 
-    let at = project.join("tsconfig.nts.json");
     let text = format!(
         "{}\n",
         serde_json::to_string_pretty(&document).map_err(EmitError::Encode)?
     );
-    if std::fs::read_to_string(&at).is_ok_and(|existing| existing == text) {
-        return Ok(at);
+    let mut spec = ProjectSpec::new(path.clone());
+    spec.overlays.insert(path, text);
+    Ok(spec)
+}
+
+#[must_use]
+pub(super) fn generated_path(project: &Utf8Path) -> Utf8PathBuf {
+    project.join("tsconfig.nts.json")
+}
+
+/// Publish the artifact for explicit use. The compiler already owns its bytes.
+pub(super) fn publish_config(spec: &ProjectSpec) -> Result<(), EmitError> {
+    let at = &spec.config_path;
+    let text = &spec.overlays[at];
+    if std::fs::read_to_string(at).is_ok_and(|existing| existing == *text) {
+        return Ok(());
     }
-    std::fs::write(&at, text).map_err(|source| EmitError::Write {
-        path: at.clone(),
-        source,
-    })?;
-    Ok(at)
+    nts_publication::write(at.as_std_path(), text)?;
+    Ok(())
 }
 
 #[must_use]
@@ -250,6 +261,8 @@ pub fn prune(vendor_root: &Utf8Path, keep: &[String]) -> Vec<String> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EmitError {
+    #[error(transparent)]
+    Publish(#[from] nts_publication::Error),
     #[error("could not write `{path}`: {source}")]
     Write {
         path: Utf8PathBuf,

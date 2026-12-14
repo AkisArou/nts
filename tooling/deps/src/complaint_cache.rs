@@ -122,11 +122,17 @@ pub(super) fn read(
         || memo.identity != identity(session)
         || memo.config != spec.config_path
         || !spec.roots.is_empty()
-        || !spec.overlays.is_empty()
     {
         return None;
     }
     let inputs: Vec<_> = memo.inputs.into_iter().map(Input::from).collect();
+    if spec.overlays.keys().any(|path| {
+        !inputs
+            .iter()
+            .any(|input| input.kind == InputKind::File && input.path.utf8() == Some(path.as_path()))
+    }) {
+        return None;
+    }
     session.inputs_match(spec, &inputs).ok()?;
     Some(memo.diagnostics)
 }
@@ -185,8 +191,8 @@ mod tests {
             )
         }
         fn check(&self) -> (Vec<Diagnostic>, bool) {
-            crate::resolution::check(
-                &self.0.join("project/tsconfig.json"),
+            crate::resolution::check_spec(
+                &ProjectSpec::new(self.0.join("project/tsconfig.json")),
                 Some(std::num::NonZeroU16::MIN),
                 &self.memo(),
                 true,
@@ -208,6 +214,43 @@ mod tests {
         let fixture = Fixture::new("export const n: number = 'wrong';");
         assert_eq!(fixture.codes(false), ["TS2322"]);
         assert_eq!(fixture.codes(true), ["TS2322"]);
+    }
+
+    #[test]
+    fn changing_only_the_generated_config_invalidates_its_observation() {
+        let fixture = Fixture::new("export const n: number = undefined;");
+        let config = fixture.0.join("project/tsconfig.nts.json");
+        let mut spec = ProjectSpec::new(&config);
+        let memo = path(&fixture.0.join("project"), &config);
+        let check = |spec: &ProjectSpec| {
+            crate::resolution::check_spec(spec, Some(std::num::NonZeroU16::MIN), &memo, true)
+                .unwrap()
+        };
+        let config_fingerprint = || {
+            let memo: Memo = serde_json::from_slice(&std::fs::read(&memo).unwrap()).unwrap();
+            memo.inputs
+                .into_iter()
+                .map(Input::from)
+                .find(|input| {
+                    input.kind == InputKind::File && input.path.utf8() == Some(config.as_path())
+                })
+                .unwrap()
+                .fingerprint
+        };
+        let text = r#"{"extends":"./tsconfig.json","compilerOptions":{"strictNullChecks":false}}"#;
+        spec.overlays.insert(config.clone(), text.to_owned());
+        assert!(check(&spec).0.is_empty());
+        assert!(check(&spec).1);
+        let original = config_fingerprint();
+
+        spec.overlays
+            .insert(config.clone(), text.replace("false", "true "));
+        let (diagnostics, reused) = check(&spec);
+        assert!(!reused);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, "TS2322");
+        assert_ne!(original, config_fingerprint());
+        assert!(!config.exists());
     }
 
     #[test]

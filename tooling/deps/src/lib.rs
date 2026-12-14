@@ -33,6 +33,7 @@ mod seed;
 use std::collections::BTreeMap;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use nts_frontend_tsrs::ProjectSpec;
 
 use crate::emit::{Lock, LockedPackage};
 use crate::manifest::Manifest;
@@ -99,8 +100,8 @@ impl PackageReport {
 pub struct Acquisition {
     pub project: Utf8PathBuf,
     pub workspace: Utf8PathBuf,
-    /// The config to point the compiler at, if one was written.
-    pub tsconfig: Option<Utf8PathBuf>,
+    /// The generated config owned by this request, also published for explicit use.
+    pub tsconfig: Option<ProjectSpec>,
     pub packages: Vec<PackageReport>,
     /// Declared as a dependency and not installed.
     pub missing: Vec<String>,
@@ -151,11 +152,11 @@ type WorkList = Vec<(resolve::Installed, Vec<(String, Utf8PathBuf)>)>;
 /// Only the native program decides which dependencies are reached.
 fn resolved_packages(
     checker_count: Option<std::num::NonZeroU16>,
-    tsconfig: &Utf8Path,
+    spec: &ProjectSpec,
     project: &Utf8Path,
     vendor_root: &Utf8Path,
 ) -> Result<Traced, Error> {
-    let mut resolution = resolution::resolve(tsconfig, checker_count)?;
+    let mut resolution = resolution::resolve_spec(spec, checker_count)?;
     let workspace = vendor_root
         .parent()
         .and_then(Utf8Path::parent)
@@ -245,9 +246,17 @@ pub fn acquire(
     let canonical_config = tsconfig
         .canonicalize_utf8()
         .unwrap_or_else(|_| tsconfig.to_owned());
-    let seed = seed::Seed::new(&project_dir, &canonical_config, &workspace_root)?;
-    let mut known = seed.known.clone();
-    let mut trace_with = seed.config().unwrap_or(canonical_config);
+    let generated_path = emit::generated_path(&project_dir);
+    let seed = seed::Seed::new(
+        &project_dir,
+        &canonical_config,
+        &generated_path,
+        &workspace_root,
+    )?;
+    let mut known = seed.known;
+    let mut trace_with = seed
+        .config
+        .unwrap_or_else(|| ProjectSpec::new(canonical_config.clone()));
     let mut last: Option<Acquisition> = None;
     // Across all passes, not the last one. A run that acquired a package on
     // pass 0 and wrote nothing on pass 1 reported itself "unchanged", which is
@@ -283,7 +292,13 @@ pub fn acquire(
             locals: local.clone(),
             diagnostics: Vec::new(),
         };
-        let mut acquisition = acquire_once(&project_dir, tsconfig, &resolved, options)?;
+        let mut acquisition = acquire_once(
+            &project_dir,
+            &canonical_config,
+            &generated_path,
+            &resolved,
+            options,
+        )?;
         if let Some(previous) = &last {
             for package in &mut acquisition.packages {
                 if matches!(package.route, Route::Recorded { .. })
@@ -334,7 +349,11 @@ pub fn acquire(
             None => break,
         }
     }
-    last.ok_or(Error::NoPass)
+    let acquisition = last.ok_or(Error::NoPass)?;
+    if let Some(spec) = &acquisition.tsconfig {
+        emit::publish_config(spec)?;
+    }
+    Ok(acquisition)
 }
 
 /// What to work through this pass, and the workspace specifiers to point at.
@@ -512,7 +531,15 @@ pub fn record_compilation(
     diagnostics: &[resolution::Diagnostic],
 ) -> Result<(), Error> {
     let project = tsconfig.parent().unwrap_or_else(|| Utf8Path::new("."));
-    let workspace = workspace::root(project);
+    let project = if project.as_str().is_empty() {
+        Utf8Path::new(".")
+    } else {
+        project
+    };
+    let absolute = project
+        .canonicalize_utf8()
+        .unwrap_or_else(|_| project.to_owned());
+    let workspace = workspace::root(&absolute);
     let grouped =
         complaints_by_package(diagnostics, &workspace.join(".nts/vendor")).unwrap_or_default();
     let mut lock = emit::read_lock(&workspace);
@@ -550,9 +577,13 @@ pub fn check_acquisition(
     original: &Utf8Path,
     options: &Options,
 ) -> Result<(), Error> {
-    let config = acquisition.tsconfig.as_deref().unwrap_or(original);
-    let memo = complaint_cache::path(&acquisition.workspace, config);
-    let diagnostics = resolution::check(config, options.checker_count, &memo, !options.dry_run)?.0;
+    let spec = acquisition
+        .tsconfig
+        .clone()
+        .unwrap_or_else(|| ProjectSpec::new(original));
+    let memo = complaint_cache::path(&acquisition.workspace, &spec.config_path);
+    let diagnostics =
+        resolution::check_spec(&spec, options.checker_count, &memo, !options.dry_run)?.0;
     let vendor_root = acquisition.workspace.join(".nts/vendor");
     for package in &mut acquisition.packages {
         package.complaints.clear();
@@ -826,6 +857,7 @@ fn acquire_package(
 fn acquire_once(
     project: &Utf8Path,
     tsconfig: &Utf8Path,
+    generated_path: &Utf8Path,
     resolved: &Traced,
     options: &Options,
 ) -> Result<Acquisition, Error> {
@@ -889,8 +921,15 @@ fn acquire_once(
     // that only re-states `extends` is a file the developer did not ask for and
     // has to wonder about.
     if !options.dry_run && !paths.is_empty() {
-        let (removed, config) =
-            finish(&project, tsconfig, &workspace, &vendor_root, &lock, &paths)?;
+        let (removed, config) = finish(
+            &project,
+            tsconfig,
+            generated_path,
+            &workspace,
+            &vendor_root,
+            &lock,
+            &paths,
+        )?;
         pruned = removed;
         written_tsconfig = Some(config);
     } else if !options.dry_run && !previous.packages.is_empty() {
@@ -903,12 +942,11 @@ fn acquire_once(
             .collect::<Vec<_>>();
         pruned = emit::prune(&vendor_root, &keep);
         emit::write_lock(&workspace, &lock)?;
-        let generated = project.join("tsconfig.nts.json");
-        if let Err(source) = std::fs::remove_file(&generated)
+        if let Err(source) = std::fs::remove_file(generated_path)
             && source.kind() != std::io::ErrorKind::NotFound
         {
             return Err(emit::EmitError::Write {
-                path: generated,
+                path: generated_path.to_owned(),
                 source,
             }
             .into());
@@ -928,15 +966,16 @@ fn acquire_once(
     })
 }
 
-/// Write the lock and the generated config, and drop what left the graph.
+/// Write the lock, drop what left the graph and construct this pass's config.
 fn finish(
     project: &Utf8Path,
     tsconfig: &Utf8Path,
+    generated_path: &Utf8Path,
     workspace: &Utf8Path,
     vendor_root: &Utf8Path,
     lock: &Lock,
     paths: &BTreeMap<String, Vec<String>>,
-) -> Result<(Vec<String>, Utf8PathBuf), Error> {
+) -> Result<(Vec<String>, ProjectSpec), Error> {
     let keep: Vec<String> = lock
         .packages
         .iter()
@@ -944,16 +983,9 @@ fn finish(
         .collect();
     let pruned = emit::prune(vendor_root, &keep);
     emit::write_lock(workspace, lock)?;
-    // The developer's config, named from beside the generated one. Both paths
-    // are canonicalised first: `strip_prefix` on a relative argument against an
-    // absolute project silently fell through to the whole given path, and
-    // `extends: ./examples/library/tsconfig.json` inherits nothing.
-    let canonical = tsconfig
-        .canonicalize_utf8()
-        .unwrap_or_else(|_| tsconfig.to_owned());
-    let config = emit::write_tsconfig(
-        project,
-        &relative(project, &canonical),
+    let config = emit::generated_config(
+        generated_path.to_owned(),
+        &relative(project, tsconfig),
         &relative_dir(project, workspace),
         paths,
         &inherited_paths(tsconfig),
@@ -1109,8 +1141,6 @@ fn strip_jsonc(text: &str) -> String {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("dependency source seed needs a UTF-8 path: {0}")]
-    SeedPath(String),
     #[error("acquisition made no pass at all, which cannot happen")]
     NoPass,
     #[error(transparent)]

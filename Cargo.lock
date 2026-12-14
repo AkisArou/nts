@@ -529,6 +529,7 @@ version = "0.0.0"
 dependencies = [
  "camino",
  "nts-frontend-tsrs",
+ "nts-publication",
  "rustc-hash",
  "serde",
  "serde_json",
