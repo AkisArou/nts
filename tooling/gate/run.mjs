@@ -2,7 +2,7 @@
 import {gitArguments} from "./git-arguments/main.ts";
 import {CheckStream} from './check-stream.ts';
 import {liveTreeRunLock,treeRunLockPath} from './tree-run-lock.ts';
-import {exitCommand,isCommandExit,registerCommandCloser,runAsCommand} from '../differential/command-entry/main.ts';
+import {exitCommand,isCommandExit,registerCommandCloser,reportCommandFailure,runAsCommand} from '../differential/command-entry/main.ts';
 import {FAIL_FAST_STOP} from './fail-fast.ts';
 // The gate's runner: every requested step of tooling/gate/all.sh, at once where
 // they can be, under one CPU, memory and frontend budget, with a verdict per
@@ -424,6 +424,9 @@ let interrupted = null;
 let failFastStep;
 let stopping = false;
 const startupAbort = new AbortController();
+const managerCleanup = new AbortController();
+/** @type {ToolingInstrumentError|undefined} */
+let fenceFailure;
 let preparing = true; // the run's scopes, its memory and its capture, before any step
 /** @type {GateScopes|undefined} */
 let scopes;
@@ -852,7 +855,7 @@ function boundOf(step) {
   return stepBound(step, workEstimate(step.name), width(step.name), { cost: plan.reduce((sum, name) => sum + workEstimate(name), 0), slots: SLOTS }, STEP_CEILING);
 }
 
-const caseMemory=new CaseMemoryBroker({root:ROOT,host,
+const caseMemory=new CaseMemoryBroker({root:ROOT,host,managerCleanup:managerCleanup.signal,
   boundary:name=>{
     const owned=running.get(name);if(!owned)throw Error(`case memory: ${name} has no running step`);
     return {group:owned.scope.workerGroup,raise:bytes=>owned.scope.caseLimit(Math.max(bytes,Math.min(owned.scope.workerLimit,Math.ceil((owned.charge??0)*1.25))))};
@@ -1065,7 +1068,7 @@ function releaseDisk(name) {
   diskSummaries.set(name, { attempts: admission.attempts, waited_s: admission.waitedMs / 1000 });
   diskAdmissions.delete(name);
   if (!admission.lease) return;
-  try { rmSync(admission.path, { recursive: true, force: true }); }
+  try { if(!fenceFailure)rmSync(admission.path, { recursive: true, force: true }); }
   finally { admission.lease.release(); }
 }
 // A step's measured peak at `slots`, whole: a fixed step's own, an elastic
@@ -1435,6 +1438,21 @@ function start(step, slots, rider = false) {
     completed = true;
     clearTimeout(boundTimer);
     delete owned.observeBound;
+    owned.draining = true;
+    const relinquished=()=>{
+      if(!fenceFailure)return false;
+      const {kind,message:reason}=fenceFailure;
+      finish(step.name,"INSTRUMENT",reason,{exit:code,signal,log,instrument:{kind,verdict:"INSTRUMENT",reason}});
+      running.delete(step.name);
+      treeAudit?.ended(step.name);
+      lifecycle?.finished(step.name);
+      report(step.name);
+      if(running.size===0&&!admitting&&auditPending.size===0)done();
+      return true;
+    };
+    try { await scope.joinLimits(); }
+    catch(error){if(isCommandExit(error))throw error;stop(`case memory: ${step.name} final worker cap failed: ${errorText(error)}`);}
+    if(relinquished())return;
     // A last sample of its slice, whose processes have exited: it exists
     // until the drain, unless a stop from outside the run removed it, which
     // only the drain can prove (step-scope.ts); a failed sample waits for it.
@@ -1445,20 +1463,22 @@ function start(step, slots, rider = false) {
     // A last sample, of whatever of the step still runs: a step shorter than
     // the sampling interval is measured by it.
     sampleStep(owned);
-    owned.draining = true;
     let drained, cleanupError, entered, entryError;
     try { entered = scope.entry(); } catch (error) {if(isCommandExit(error))throw error; entryError = `step scope entry was not proved: ${error.message}`; }
     try { drained = await scope.drain(); }
     catch (error) {if(isCommandExit(error))throw error;
+      if(relinquished())return;
       cleanupError = `step scope cleanup failed: ${error.message}`;
       scopeCleanup = { state: "error", reason: cleanupError };
       stop(cleanupError);
     }
+    if(relinquished())return;
     // Its run's root went with its slice: the run was stopped from outside,
     // never a step's verdict or a cleanup failure. Its final counters went too.
     if (drained?.departed) stop(`the run was stopped from outside: its root ${drained.departed.root} is ${drained.departed.state}`);
     else if (lastFailure) stop(lastFailure);
     try{await checkStream?.reaped(step.name);}catch(error){if(isCommandExit(error))throw error;caseCosts?.errors.push(`check telemetry drain: ${String(error)}`);}
+    if(relinquished())return;
     // Nothing of the step can write its temporary now.
     try { if (drained) releaseDisk(step.name); }
     catch (error) {if(isCommandExit(error))throw error; cleanupError ??= `step temporary cleanup failed: ${errorText(error)}`; stop(cleanupError); }
@@ -1584,14 +1604,14 @@ function start(step, slots, rider = false) {
       stop(FAIL_FAST_STOP);
     }
     if (!stopping) schedule();
-    else if (running.size === 0 && auditPending.size === 0) done();
+    else if (running.size === 0 && !admitting && auditPending.size === 0) done();
   };
   child.on("exit", (code, signal) => { void complete(code, signal); });
   child.on("error", error => { void complete(null, null, error); });
 }
 
 /** @param {string} why */
-function stop(why, canKillScopes = true) {
+function stop(why) {
   if (stopping) { if (why.startsWith("signal")) interrupted = why; return; }
   stopping = true;
   startupAbort.abort(new Error(why));
@@ -1600,7 +1620,7 @@ function stop(why, canKillScopes = true) {
   admitting?.controller.abort();
   for (const name of pending) finish(name, "NOT RUN", why, { stopped: true });
   pending = [];
-  for (const [, r] of canKillScopes ? running : []) {
+  for (const [, r] of fenceFailure ? [] : running) {
     try { r.scope.kill(); }
     catch (error) {if(isCommandExit(error))throw error; scopeCleanup = { state: "error", reason: `cannot cancel ${r.scope.slice}: ${errorText(error)}` }; }
   }
@@ -1732,7 +1752,8 @@ async function writeSummary() {
     red.push(name);
   }
   const oracleSetup=terminalOracleSetup??null;
-  const temporary = temporaryDisposition ?? {path:env.TMPDIR,state:"kept: temporary lifetime did not close"};
+  const temporary = temporaryDisposition ?? {path:env.TMPDIR,state:fenceFailure
+    ?"kept for the named run temporary backstop":"kept: temporary lifetime did not close"};
   process.stderr.write(`gate tmp: ${temporary.state}: ${temporary.path}\n`);
   const wall = (Date.now() - startedAt) / 1000;
   const costsSummary = await caseCosts?.summary(plan.map(name => ({ name, ...results.get(name) }))) ?? { version: 1, status: "unavailable" };
@@ -1975,7 +1996,10 @@ takeTreeLock();
 // Reports and the tree lock outlive the broker, all workers and the run's line registration.
 registerCommandCloser('gate run report '+RUN_DIR,{
   close:async({failures})=>{
-    if(failures.length)scopeCleanup={state:'error',reason:failures.join('; ')};
+    if(fenceFailure){
+      const fault=reportCommandFailure(fenceFailure);
+      scopeCleanup={state:'error',reason:[errorText(fenceFailure),...(fault===fenceFailure?[]:[errorText(fault)]),...failures].join('; ')};
+    }else if(failures.length)scopeCleanup={state:'error',reason:failures.join('; ')};
     let report;
     try{report=await writeSummary();}finally{releaseTreeLock();}
     process.stdout.write(report);
@@ -1983,7 +2007,6 @@ registerCommandCloser('gate run report '+RUN_DIR,{
 });
 const manager = ownUserManagerPeer(env);
 registerCommandCloser('gate user manager '+RUN_DIR,{close:async()=>{await manager.close();}});
-let fencedStopFailed=false;
 registerCommandCloser('gate run resources '+RUN_DIR,{
   cancel:reason=>{
     const why=reason.kind==='signal'? `signal ${reason.signal}`:`runner crashed: ${reason.error instanceof Error?reason.error.message:String(reason.error??'command failed')}`;
@@ -1993,16 +2016,18 @@ registerCommandCloser('gate run resources '+RUN_DIR,{
       try{manager.fence();}
       catch(error){
         if(isCommandExit(error))throw error;
-        fencedStopFailed=true;tok.cancel();stop(why,false);throw error;
+        fenceFailure=error instanceof ToolingInstrumentError?error:new ToolingInstrumentError('tooling-cleanup',errorText(error),{cause:error});
+        managerCleanup.abort(fenceFailure);
+        scopeCleanup={state:'error',reason:errorText(fenceFailure)};
+        tok.cancel();stop(why);
+        diagnostics?.interrupt(fenceFailure);
+        return;
       }
     }
     tok.cancel();
     stop(why);
   },
   close:async()=>{
-    // Without a manager reply only the named unit's stop and its backstop
-    // own the remaining kernel resources. The report retains the refusal.
-    if(fencedStopFailed)return;
     if(!summaryWritten)stop('command completed before the gate finished');
     await startupClosed;await runClosed;
     admitting?.controller.abort();clearInterval(costClock);clearInterval(memoryClock);
@@ -2010,12 +2035,14 @@ registerCommandCloser('gate run resources '+RUN_DIR,{
     const failures=[];
     try{tok.close();}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     try{await tok.closed;}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
+    await caseMemory.joinRegistrations();
     if(checkStream){
       try{await checkStream.close();}catch(error){if(isCommandExit(error))throw error;caseCosts?.errors.push(`check telemetry close: ${String(error)}`);}
       caseCosts?.errors.push(...checkStream.errors);
     }
     try{diagnostics?.close();}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);failures.push(error);}
-    try{if(resolutionSession){await closeNodeResolutionSession(resolutionSession);await resolutionClosed;}}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
+    try{if(resolutionSession)await closeNodeResolutionSession(resolutionSession);}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
+    try{await resolutionClosed;}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     // The gate run's peak and its cache-inclusive cgroup memory.peak are
     // evidence in the line's log. The landing owner (landing/run.ts) writes
     // the whole-landing peak that sizes the landing headroom.
@@ -2034,13 +2061,15 @@ registerCommandCloser('gate run resources '+RUN_DIR,{
       }catch(error){if(isCommandExit(error))throw error;}
     }
     try{if(runJob)leaveStarted(runJob.dir,runJob.id);}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
-    try{scopes?.close();}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
+    // The named unit and its backstop retain kernel cleanup authority when
+    // the fence failed. The runner still joins each of its local owners.
+    try{if(!fenceFailure)scopes?.close();}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     try{binaryPin?.release();}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     const setupLog=join(RUN_DIR,"oracle-setup.log");
     try{if(!existsSync(setupLog))writeFileSync(setupLog,"");terminalOracleSetup=captureCost(null,setupLog);}
     catch(error){if(isCommandExit(error))throw error;terminalOracleSetup={ownerStep:null,instrument:{kind:"tooling-setup",reason:String(error)}};}
     terminalOwnerCalls=ownerCalls(undefined,running.size===0&&results.size===plan.length);
-    try{if(temporaryLifetime)temporaryDisposition=temporaryLifetime.close(runIsGreen(failures));}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
+    try{if(temporaryLifetime&&!fenceFailure)temporaryDisposition=temporaryLifetime.close(runIsGreen(failures));}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     if(failures.length===1)throw failures[0];
     if(failures.length)throw new AggregateError(failures,'gate run resources failed to close');
   },
@@ -2137,7 +2166,7 @@ function settings() {
 // every step's slice is under the run's own, and the run's entry in the
 // machine's line is measured as that slice. Without either, no step can run.
 let setupFailure=preparedCompilerFailure??countSetupFailure??doctestSetupFailure, dependencySealFailure;
-try { if(!setupFailure&&!stopping)scopes = new GateScopes(env, { rank: PRIORITY, ownerFile: join(ROOT, "target/gate-scope-owner.json"), manager:manager.slice }); }
+try { if(!setupFailure&&!stopping)scopes = new GateScopes(env, { rank: PRIORITY, ownerFile: join(ROOT, "target/gate-scope-owner.json"), manager:manager.slice, managerCleanup:managerCleanup.signal }); }
 catch (error) {if(isCommandExit(error))throw error; setupFailure = `step scope setup failed: ${error.message}`; }
 if(diagnosticsFailure)setupFailure=`host observation setup failed: ${diagnosticsFailure}`;
 if(!setupFailure&&scopes){
@@ -2164,6 +2193,8 @@ if (!setupFailure && !stopping && oracleRun) {
 if (!stopping && !setupFailure && !dependencySealFailure) {
   tokenAddr = await tok.start();
   if (!tokenAddr) process.stderr.write("run.mjs: no token server; elastic steps run at fixed slot counts\n");
+}
+if (!stopping && !setupFailure && !dependencySealFailure) {
   pending = order(plan);
   // The tree's tracked files: an excused write to one is still named (tree-writes.ts).
   // A tree that is no checkout of its own tracks nothing; a checkout that cannot

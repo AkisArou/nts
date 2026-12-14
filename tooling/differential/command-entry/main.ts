@@ -6,7 +6,9 @@ import {DiskFullError,ToolingInstrumentError,diskFull,publishToolingFailure} fro
 import {UserManagerError} from './host-state.ts';
 import {publishUserManagerFault,takeHostStateGrant} from './host-state-receipt.ts';
 
-function reportFailure(error:unknown):unknown{
+/** Use the command's typed receipt path when a resource owner records a
+ * terminal fault as part of a larger report. */
+export function reportCommandFailure(error:unknown):unknown{
   // An ENOSPC that reaches the entry is the disk's, not the command's verdict.
   if(!(error instanceof ToolingInstrumentError)&&diskFull(error))error=new DiskFullError(error);
   if(error instanceof ToolingInstrumentError)try{
@@ -114,7 +116,7 @@ function processOwner():ProcessOwner{
   const signals={SIGINT:()=>onSignal('SIGINT'),SIGTERM:()=>onSignal('SIGTERM'),SIGHUP:()=>onSignal('SIGHUP')};
   const failed=(error:unknown)=>{
     if(error instanceof CommandExit){exitAfterOutput(error.code);return;}
-    error=reportFailure(error);
+    error=reportCommandFailure(error);
     state.pendingMain=false;console.error(error);void state.finish(Number(process.exitCode)||1,{kind:'failure',error}).then(()=>process.exit(Number(process.exitCode)||1));
   };
   // An unsettled body can own unref'd resources. Drain those too, but only
@@ -184,7 +186,7 @@ export function runAsCommand(url:string,main:Command,{realpath=false}:{realpath?
   const failed=(error:unknown)=>{
     finished();state.pendingMain=false;
     if(error instanceof CommandExit){exitAfterOutput(error.code);return;}
-    error=reportFailure(error);
+    error=reportCommandFailure(error);
     console.error(error);return state.finish(1,{kind:'failure',error});
   };
   process.once('beforeExit',arm);

@@ -20,9 +20,13 @@ import {generatedJavaScript} from '../generated-javascript.ts';
 import {hostObservations} from '../host-observations.ts';
 import {withoutHanded} from '../test-memory.ts';
 import {ownUnit} from './bound-slice.ts';
+import {cgroupIdentity} from './step-scope.ts';
+import {treeRunLockPath} from '../tree-run-lock.ts';
+import {USER_MANAGER_PROBE_MS} from '../user-manager.ts';
 
 type Summary={verdict:string;interrupted:string|null;scope_cleanup:{state:string;reason?:string};
-  diagnostics:{state:string;workersPressure:{observedAt:string;departedAt:string|null}};steps:{verdict:string}[]};
+  diagnostics:{state:string;workersPressure:{observedAt:string;departedAt:string|null}};
+  steps:{verdict:string;instrument?:{kind:string}}[]};
 
 function startDepartureUnit(name:string,command:string[],options:{cwd:string;env:NodeJS.ProcessEnv;stdin?:'pipe'}){
   const unit=`nts-test-${name}-${randomUUID()}.service`;
@@ -37,36 +41,77 @@ function startDepartureUnit(name:string,command:string[],options:{cwd:string;env
   return {unit,...startTestUnit(args,options)};
 }
 
-function departureFence(directory:string):string{return generatedJavaScript(`
-if (!setupFailure) {
- const fs=await import('node:fs'),{durableRecord}=await import('./durable-record.ts'),directory=${JSON.stringify(directory)};
- await new Promise(resolve=>{
-  const finish=()=>{if(fs.existsSync(directory+'/release')){watcher.close();process.off('SIGTERM',cancel);resolve();}};
-  const cancel=()=>{durableRecord(directory+'/signal.json',{ownedRootDeparted:scopes.departed()});watcher.close();resolve();};
-  const watcher=fs.watch(directory,finish);process.once('SIGTERM',cancel);
-  durableRecord(directory+'/ready.json',{group:scopes.group,pressure:diagnostics.report().workersPressure});finish();
- });
+function stage(source:string,at:string,replacement:string):string{
+  assert.equal(source.split(at).length,2,`expected one fixture entry at ${at}`);
+  return source.replace(at,replacement);
 }
+
+function departureRecords(directory:string):string{return generatedJavaScript(`
+import {existsSync as departureExists,watch as departureWatch} from 'node:fs';
+import {durableRecord as writeDepartureRecord} from './durable-record.ts';
+const departurePath=name=>${JSON.stringify(directory)}+'/'+name;
+const departureRecord=(name,value={})=>writeDepartureRecord(departurePath(name),value);
+const departureHas=name=>departureExists(departurePath(name));
+const departureWait=name=>new Promise(resolve=>{
+ const ready=()=>{if(departureHas(name)){watcher.close();resolve();}};
+ const watcher=departureWatch(${JSON.stringify(directory)},ready);ready();
+});
 `);}
 
-for(const arm of ['normal','cancel','admitted'] as const)test(`an acquired runner root ${arm==='normal'?'closes green':'departs before named cancellation cleanup without becoming green'}${arm==='admitted'?' through agent admission':''}`,async t=>{
+for(const arm of ['normal','cancel','admitted','unanswered'] as const)test(
+  arm==='unanswered'?'a withheld fence during step exit leaves kernel cleanup to the named owner and joins the report':
+  `an acquired runner root ${arm==='normal'?'closes green':'departs before named cancellation cleanup without becoming green'}${arm==='admitted'?' through agent admission':''}`,async t=>{
   const own=testScratch(t,'runner-root-departure-'+arm),repo=join(own,'repo'),run=join(own,'run'),env=fixtureEnvironment(t);
   copyModuleClosure(['tooling/gate/run.mjs','tooling/gate/durable-record.ts'],repo);
-  const entry=join(repo,'tooling/gate/run.mjs'),original=readFileSync(entry,'utf8');
-  const marker='if (!setupFailure) {\n  try {\n    registerRun();';assert.equal(original.split(marker).length,2);
-  // Pause only after the actual root and first pressure endpoint were acquired.
-  // There is no active step, and cancellation retains the production signal and
-  // summary owners. The normal arm releases the same barrier without a signal.
-  const fence=departureFence(own), manager='const manager = ownUserManagerPeer(env);', stopEntry='    tok.cancel();\n    stop(why);';
-  assert.equal(original.split(manager).length,2);
-  assert.equal(original.split(stopEntry).length,2);
-  const ordering=generatedJavaScript(`
-let managerReplied=false;
-const peer=ownUserManagerPeer(env);
-const manager={...peer,fence(){peer.fence();managerReplied=true;}};
-`);
-  const guard=generatedJavaScript(`if(reason.kind==='signal'&&!managerReplied)throw Error('cancellation began before the manager replied');`);
-  writeFileSync(entry,original.replace(marker,fence+'\n'+marker).replace(manager,ordering).replace(stopEntry,guard+'\n'+stopEntry));
+  const entry=join(repo,'tooling/gate/run.mjs'),worker=join(repo,'tooling/gate/user-manager-peer-worker.ts');
+  const peer=join(repo,'tooling/gate/user-manager.ts');
+  const stoppedStep=join(repo,'tooling/gate/departure-step.mjs');
+  const records=departureRecords(own);
+  const activeStep=arm==='unanswered';
+  const startup='if (!setupFailure) {\n  try {\n    registerRun();';
+  const cancel='    tok.cancel();\n    stop(why);';
+  let source=stage(readFileSync(entry,'utf8'),'#!/usr/bin/env node\n',records);
+  source=stage(source,startup,generatedJavaScript(`
+if(!setupFailure&&scopes){
+ departureRecord('ready.json',{group:scopes.group,pressure:diagnostics.report().workersPressure});
+ ${activeStep?'':'await departureWait("leave-startup");'}
+}
+`)+startup);
+  source=stage(source,cancel,generatedJavaScript(`
+if(reason.kind==='signal')departureRecord('cancellation.json',{replyPublished:departureHas('reply-published')});
+`)+cancel+generatedJavaScript(`
+if(reason.kind==='signal')departureRecord('leave-startup');
+`));
+  if(activeStep){
+    const completion='    const relinquished=()=>{';
+    source=stage(source,completion,generatedJavaScript(`
+departureRecord('step-completion');
+await departureWait('release-completion');
+`)+completion);
+    const scopeFile=join(repo,'tooling/gate/scopes/step-scope.ts'),drain='  async drain(): Promise<ScopeDrain> {';
+    writeFileSync(scopeFile,stage(readFileSync(scopeFile,'utf8'),drain,`${drain}
+    if((await import('node:fs')).existsSync(${JSON.stringify(join(own,'fail-fence'))}))
+      (await import('node:fs')).writeFileSync(${JSON.stringify(join(own,'unexpected-drain'))},'unexpected drain');`));
+    writeFileSync(stoppedStep,records+generatedJavaScript(`
+const keep=departureWatch(${JSON.stringify(own)},()=>{});
+process.once('SIGTERM',()=>keep.close());
+departureRecord('step-ready');
+`));
+  }
+  writeFileSync(entry,source);
+  const wait="    // The caller's deadline holds even while the worker is receiving messages.";
+  writeFileSync(peer,records+stage(readFileSync(peer,'utf8'),wait,generatedJavaScript(`
+if(operation.kind==='ping')departureRecord('reply-waiting');
+`)+wait));
+  const reply='  let bytes=Buffer.from(JSON.stringify(reply));';
+  writeFileSync(worker,records+stage(readFileSync(worker,'utf8'),reply,generatedJavaScript(`
+if(operation.kind==='ping'){
+ departureRecord('reply-held',{reply});
+ await departureWait('release-reply');
+ if(departureHas('fail-fence'))return;
+ departureRecord('reply-published');
+}
+`)+reply));
   const listed=spawnTest('sh',[fileURLToPath(new URL('../all.sh',import.meta.url)),'--list'],{cwd:repo,env,encoding:'utf8'});
   assert.equal(listed.status,0,listed.stderr);
   writeGateFixtureScript(join(repo,'tooling/gate/all.sh'),`#!/bin/sh
@@ -74,7 +119,7 @@ if [ "$1" = --list ]; then
 cat <<'NAMES'
 ${listed.stdout.trim()}
 NAMES
-else exit 0; fi
+else ${activeStep?`exec "${process.execPath}" "${stoppedStep}"`:'exit 0'}; fi
 `);
   const planned=gateEnvironment(withoutHanded(env),{run,owned:{...gateFixtureMemory(join(own,'observations'),repo,{pressure:{kind:'live'}}),
     NTS_GATE_STEPS:'old-paths',NTS_GATE_SLOTS:'1',CARGO_TARGET_DIR:join(own,'target')}});
@@ -83,7 +128,9 @@ else exit 0; fi
   const payload=arm==='admitted'
     ?[process.execPath,fileURLToPath(new URL('../admit.ts',import.meta.url)),'--key','tooling-tests','--',...runner]
     :runner;
-  const command=['/usr/bin/env',...Object.entries(planned.env).filter(([,value])=>value!==undefined).map(([name,value])=>name+'='+value),...payload];
+  const instrument=join(own,'runner-instrument.json');
+  const command=['/usr/bin/env',...Object.entries(planned.env).filter(([,value])=>value!==undefined).map(([name,value])=>name+'='+value),
+    ...(activeStep?[`NTS_GATE_STEP_RESULT=${instrument}`,'NTS_GATE_STEP=gate-child',`NTS_GATE_STEP_ATTEMPT=${run}`]:[]),...payload];
   const output=createWriteStream(join(own,'runner.log'));
   const {unit,child,ended,stopped}=startDepartureUnit('root-departure',command,{cwd:repo,env});
   child.stdout.pipe(output,{end:false});child.stderr.pipe(output,{end:false});
@@ -94,37 +141,73 @@ else exit 0; fi
       error=>output.end(()=>reject(error)));
   });
   void closed.catch(()=>{});
-  const stop=()=>{const answer=testUserManager('systemctl', ['stop',unit], { env });assert.equal(answer.status,0,answer.stderr);};
-  t.after(async()=>{if(!result)stop();await closed;});
+  const stop=()=>{const answer=testUserManager('systemctl', ['stop','--no-block',unit], { env });assert.equal(answer.status,0,answer.stderr);};
+  const has=(name:string)=>existsSync(join(own,name));
+  const put=(name:string)=>writeFileSync(join(own,name),'');
+  const read=(name:string)=>JSON.parse(readFileSync(join(own,name),'utf8'));
+  const summaryPath=join(run,'summary.json'),lock=treeRunLockPath(repo);
   try{
-  await waitFor('the actual runner to acquire its worker endpoint before any step',()=>existsSync(join(own,'ready.json')),
-    {stopped});
+  await waitFor('the actual runner to acquire its worker endpoint before any step',()=>has('ready.json'),{stopped});
   const placement=testUserManager('systemctl',['show','--property=Slice,CPUWeight,OOMScoreAdjust,KillMode',unit],{env});
   assert.equal(placement.status,0,placement.stderr);
   assert.deepEqual(placement.stdout.trim().split('\n').sort(),[
     `CPUWeight=${CPU_WEIGHT.agent}`,'KillMode=control-group',`OOMScoreAdjust=${OOM_SCORE.agent}`,`Slice=${RANK_SLICES.agent}`,
   ]);
-  const ready=JSON.parse(readFileSync(join(own,'ready.json'),'utf8')) as {pressure:{departedAt:string|null}};
+  const ready=read('ready.json') as {group:string;pressure:{departedAt:string|null}};
   assert.ok(ready.pressure);assert.equal(ready.pressure.departedAt,null);
-  if(arm==='normal')writeFileSync(join(own,'release'),'release');else stop();
-  const exit=await closed,summary=JSON.parse(readFileSync(join(run,'summary.json'),'utf8')) as Summary;
-  assert.equal(summary.scope_cleanup.state,'complete',summary.scope_cleanup.reason??'gate reported incomplete scope cleanup');
-  assert.equal(summary.diagnostics.state,'complete');
+  if(arm==='normal')put('leave-startup');
+  else{
+    if(activeStep)await waitFor('the real step to enter its scope',()=>has('step-ready'),{stopped});
+    stop();
+    await waitFor('the caller to wait while the peer withholds its reply',()=>
+      has('reply-waiting')&&has('reply-held')||has('cancellation.json'),{stopped});
+    assert.equal(has('cancellation.json'),false,'cancellation began before the manager reply was delivered');
+    assert.deepEqual((read('reply-held') as {reply:unknown}).reply,{},'the withheld peer result is a real successful Ping');
+    await waitFor('the acquired worker root to depart with the reply still withheld',()=>cgroupIdentity(ready.group)===undefined,{stopped});
+    assert.equal(has('cancellation.json'),false,'the worker root departed before cancellation');
+    assert.equal(existsSync(summaryPath),false);
+    if(activeStep)put('fail-fence');
+    put('release-reply');
+    if(activeStep){
+      await waitFor('the exited real step to enter local completion',()=>has('step-completion'),{stopped});
+      assert.equal(existsSync(lock),true,'the step completion still owns the tree lock');
+      assert.equal(existsSync(summaryPath),false,'the step completion still owns its report');
+      assert.equal(existsSync(instrument),false,'the typed receipt waits for local owners');
+      put('release-completion');
+    }
+  }
+  const exit=await closed,summary=JSON.parse(readFileSync(summaryPath,'utf8')) as Summary;
+  assert.equal(existsSync(lock),false);
+  assert.equal(summary.scope_cleanup.state,activeStep?'error':'complete',summary.scope_cleanup.reason??'gate reported incomplete scope cleanup');
+  assert.equal(summary.diagnostics.state,activeStep?'incomplete':'complete');
+  const finalDiagnostic=JSON.parse(readFileSync(join(run,'diagnostics.jsonl'),'utf8').trimEnd().split('\n').at(-1)!) as {kind:string};
+  assert.equal(finalDiagnostic.kind,'run-diagnostics-complete','the terminal diagnostics record precedes the report');
   if(arm==='normal'){
     assert.equal(exit.code,0);assert.equal(summary.verdict,'green');assert.equal(summary.interrupted,null);
     assert.equal(summary.diagnostics.workersPressure.departedAt,null);
   }else{
-    const signal=JSON.parse(readFileSync(join(own,'signal.json'),'utf8')) as {ownedRootDeparted:boolean};
-    assert.equal(signal.ownedRootDeparted,true);assert.equal(exit.code,143);assert.equal(summary.interrupted,'signal SIGTERM');
+    assert.equal(exit.code,143);assert.equal(summary.interrupted,'signal SIGTERM');
     assert.notEqual(summary.verdict,'green');assert.ok(summary.steps.every(step=>step.verdict!=='PASS'));
-    assert.ok(summary.diagnostics.workersPressure.departedAt);
-    assert.ok(summary.diagnostics.workersPressure.observedAt<=summary.diagnostics.workersPressure.departedAt);
+    if(activeStep){
+      assert.ok(summary.scope_cleanup.reason?.includes(`no reply within ${USER_MANAGER_PROBE_MS} ms`));
+      assert.equal(has('unexpected-drain'),false);
+      assert.equal(has('cancellation.json'),false);
+      assert.equal(summary.steps[0]?.instrument?.kind,'user-manager');
+      const fault=read('runner-instrument.json') as {kind:string;step:string;reason:string};
+      assert.equal(fault.kind,'user-manager');assert.equal(fault.step,'gate-child');
+      assert.ok(fault.reason.includes(`no reply within ${USER_MANAGER_PROBE_MS} ms`));
+    }else{
+      assert.deepEqual(read('cancellation.json'),{replyPublished:true});
+      assert.ok(summary.diagnostics.workersPressure.departedAt);
+      assert.ok(summary.diagnostics.workersPressure.observedAt<=summary.diagnostics.workersPressure.departedAt);
+    }
   }
   t.diagnostic(JSON.stringify({arm,exit,verdict:summary.verdict,interrupted:summary.interrupted,cleanup:summary.scope_cleanup,
     diagnostics:summary.diagnostics.state,workersPressure:summary.diagnostics.workersPressure}));
   }finally{
     // Drain before testScratch/fixtureEnvironment's teardown hooks can remove
     // files still used by the runner or its temporary backstop's ExecStopPost.
+    put('release-reply');put('release-completion');put('leave-startup');
     try{if(!result)stop();}finally{
       try{await closed;}finally{
         if(existsSync(receipt)){
@@ -140,7 +223,7 @@ else exit 0; fi
   }
 });
 
-test('departure readiness and signal records stay private until payload output completes',async t=>{
+test('departure readiness and reply records stay private until payload output completes',async t=>{
  const own=testScratch(t,'departure-record-publication'),repo=join(own,'repo'),env=fixtureEnvironment(t);
  const observations=hostObservations(env);
  copyModuleClosure(['tooling/gate/durable-record.ts'],repo);
@@ -159,15 +242,22 @@ const put=(target,bytes,options)=>{
 const facade={...fs.default,writeFileSync:put},exports={...fs,default:facade,writeFileSync:put};
 if('module.exports' in exports)exports['module.exports']=facade;
 mock.module('node:fs',{exports});
-const setupFailure=false,scopes={group:'owned-group',departed:()=>true},diagnostics={report:()=>({workersPressure:{departedAt:null}})};
-`)+departureFence(own));
+await import('./departure-records.mjs');
+`));
+ writeFileSync(join(repo,'tooling/gate/departure-records.mjs'),departureRecords(own)+generatedJavaScript(`
+await new Promise(resolve=>{
+ const keep=departureWatch(${JSON.stringify(own)},()=>{});
+ process.once('SIGTERM',()=>{departureRecord('reply-held',{reply:{}});keep.close();resolve();});
+ departureRecord('ready.json',{group:'owned-group',pressure:{departedAt:null}});
+});
+`));
  const {unit,child,ended,stopped}=startDepartureUnit('departure-publication',
    [process.execPath,'--experimental-test-module-mocks',entry],{cwd:repo,env,stdin:'pipe'});
  const opened:number[]=[];
  createInterface({input:child.stdout}).on('line',line=>{opened.push((JSON.parse(line) as {opened:number}).opened);});
  const ctl=(verb:string)=>{const result=testUserManager('systemctl', [verb,...(verb==='kill'?['--signal=SIGTERM']:[]),unit], { env });assert.equal(result.status,0,result.stderr);};
  try{
-  for(const [index,name]of ['ready.json','signal.json'].entries()){
+  for(const [index,name]of ['ready.json','reply-held'].entries()){
    await waitFor('departure publisher opened '+name,()=>opened.length>index,{stopped});
    assert.equal(opened[index],index+1);const target=join(own,name);
    assert.equal(existsSync(target),false,'the final departure record is absent while its payload is incomplete');
@@ -176,11 +266,11 @@ const setupFailure=false,scopes={group:'owned-group',departed:()=>true},diagnost
    child.stdin!.write('x');
    await waitFor('complete departure publication '+name,()=>existsSync(target),{stopped});
    const value=JSON.parse(readFileSync(target,'utf8'));
-   assert.deepEqual(value,index===0?{group:'owned-group',pressure:{departedAt:null}}:{ownedRootDeparted:true});
+   assert.deepEqual(value,index===0?{group:'owned-group',pressure:{departedAt:null}}:{reply:{}});
    if(index===0)ctl('kill');
   }
   const result=await ended;assert.deepEqual([result.status,result.signal],[0,null],result.stderr);
-  assert.deepEqual(readdirSync(own).filter(file=>/^((ready|signal)\.json)\./.test(file)),[]);
+  assert.deepEqual(readdirSync(own).filter(file=>/^(ready\.json|reply-held)\./.test(file)),[]);
  }finally{
   const teardownStarted=observations.now();
   if(child.exitCode===null&&child.signalCode===null){

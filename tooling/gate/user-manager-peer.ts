@@ -1,18 +1,17 @@
-// Only Peer.Ping and the unit properties used by the gate are exposed. A
-// private connection needs neither Hello nor a destination in its headers.
+// Only Peer.Ping and the unit properties used by the gate are exposed.
 import {createConnection} from 'node:net';
+import {lstatSync} from 'node:fs';
+import {dirname} from 'node:path';
 
 const managerPath='/org/freedesktop/systemd1';
 const managerName='org.freedesktop.systemd1';
-const busName='org.freedesktop.DBus';
 const align=(offset:number,boundary:number)=>Math.ceil(offset/boundary)*boundary;
 const limit=1024*1024;
-const returnMessage=2,errorMessage=3,signalMessage=4;
+const returnMessage=2,errorMessage=3;
 
 export type ManagerRequest={kind:'ping'}|{kind:'slice';unit:string}|{kind:'active';unit:string};
 export type SliceState={loadState:string;activeState:string;group:string};
 export type ManagerReply=undefined|string|SliceState;
-export type ManagerEndpoint={path:string;session:boolean};
 
 function u32(value:number):Buffer{
   const bytes=Buffer.alloc(4);bytes.writeUInt32LE(value);return bytes;
@@ -35,7 +34,7 @@ export function managerUnitPath(unit:string):string{
   return managerPath+'/unit/'+label;
 }
 
-export function methodCall(serial:number,path:string,iface:string,method:string,args:readonly string[]=[],destination?:string):Buffer{
+export function methodCall(serial:number,path:string,iface:string,method:string,args:readonly string[]=[]):Buffer{
   const fields:Buffer[]=[];
   let length=0;
   const add=(code:number,type:string,value:Buffer)=>{
@@ -47,7 +46,7 @@ export function methodCall(serial:number,path:string,iface:string,method:string,
   add(1,'o',string(path));
   add(2,'s',string(iface));
   add(3,'s',string(method));
-  if(destination)add(6,'s',string(destination));
+  add(6,'s',string(managerName));
   if(args.length)add(8,'g',signature('s'.repeat(args.length)));
   const body:Buffer[]=[];
   let bodySize=0;
@@ -55,7 +54,7 @@ export function methodCall(serial:number,path:string,iface:string,method:string,
     const field=Buffer.concat([Buffer.alloc(align(bodySize,4)-bodySize),string(arg)]);
     bodySize+=field.length;body.push(field);
   }
-  return Buffer.concat([Buffer.from([108,1,destination?2:0,1]),u32(bodySize),u32(serial),u32(length),...fields,
+  return Buffer.concat([Buffer.from([108,1,0,1]),u32(bodySize),u32(serial),u32(length),...fields,
     Buffer.alloc(align(length,8)-length),...body]);
 }
 
@@ -102,7 +101,7 @@ export class ManagerReplyError extends Error{
   }
 }
 
-export function methodReply(bytes:Buffer,serial:number,expected:''|'s'|'v'):string|undefined{
+function replyFields(bytes:Buffer):{fields:Map<number,string|number>;bodyStart:number}{
   if(bytes.length!==messageSize(bytes)||![returnMessage,errorMessage].includes(bytes[1]!))throw Error('expected a D-Bus method reply');
   const fixed=new ReadMessage(bytes,12),headerEnd=16+fixed.number();
   const header=new ReadMessage(bytes,16,headerEnd);
@@ -114,8 +113,11 @@ export function methodReply(bytes:Buffer,serial:number,expected:''|'s'|'v'):stri
     if(value===undefined||fields.has(code))throw Error('invalid D-Bus header field '+code);
     fields.set(code,value);
   }
-  if(fields.get(5)!==serial)throw Error('D-Bus reply names another request');
-  const body=new ReadMessage(bytes,align(headerEnd,8));
+  return {fields,bodyStart:align(headerEnd,8)};
+}
+
+function replyBody(bytes:Buffer,{fields,bodyStart}:ReturnType<typeof replyFields>,expected:''|'v'):string|undefined{
+  const body=new ReadMessage(bytes,bodyStart);
   const type=fields.get(8)??'';
   if(bytes[1]===errorMessage){
     const name=fields.get(4);
@@ -128,52 +130,94 @@ export function methodReply(bytes:Buffer,serial:number,expected:''|'s'|'v'):stri
     if(body.signature()!=='s')throw Error('expected a D-Bus string property');
     value=body.string();
   }
-  if(expected==='s')value=body.string();
   if(body.offset!==body.end)throw Error('trailing bytes in D-Bus method reply');
   return value;
 }
 
-export async function managerPeer({path,session}:ManagerEndpoint,uid:number,request:ManagerRequest,bound:number):Promise<ManagerReply>{
-  const socket=createConnection(path);
-  const incoming=socket[Symbol.asyncIterator]();
-  const timeout=setTimeout(()=>socket.destroy(Error('user manager did not reply within '+bound+' ms')),bound);
-  let pending:Buffer=Buffer.alloc(0),serial=0;
-  const take=(size:number)=>{
-    const result=pending.subarray(0,size);
-    pending=pending.subarray(size);return result;
-  };
-  const more=async()=>{
-    const next=await incoming.next();
-    if(next.done)throw Error('user manager closed its connection before replying');
-    pending=Buffer.concat([pending,next.value as Buffer]);
-    if(pending.length>limit)throw Error('oversize user manager reply');
-  };
-  const call=async(path:string,iface:string,method:string,args:readonly string[],expected:''|'s'|'v',destination=managerName)=>{
-    socket.write(methodCall(++serial,path,iface,method,args,session?destination:undefined));
-    for(;;){
-      while(pending.length<16)await more();
-      const size=messageSize(pending);
-      while(pending.length<size)await more();
-      const frame=take(size);
-      // The manager can announce a unit it loaded while serving this call.
-      if(frame[1]!==signalMessage)return methodReply(frame,serial,expected);
+/** Each frame consumes its own length. A signal in the same read as a
+ * reply, or one spanning reads, leaves the cursor on the next header. */
+export class ManagerMessages{
+  #incoming:AsyncIterator<Buffer>;
+  #remaining:Buffer;
+  #checkDeadline:()=>void;
+  constructor(incoming:AsyncIterator<Buffer>,remaining:Buffer,checkDeadline:()=>void){
+    this.#incoming=incoming;this.#remaining=remaining;this.#checkDeadline=checkDeadline;
+  }
+  async #take(size:number,copy=true):Promise<Buffer>{
+    if(size<=this.#remaining.length){
+      const part=this.#remaining.subarray(0,size);
+      this.#remaining=this.#remaining.subarray(size);
+      return part;
     }
-  };
+    const bytes=copy?Buffer.allocUnsafe(size):Buffer.alloc(0);
+    let offset=0;
+    while(offset<size){
+      const available=Math.min(this.#remaining.length,size-offset);
+      if(copy)this.#remaining.copy(bytes,offset,0,available);
+      offset+=available;
+      this.#remaining=this.#remaining.subarray(available);
+      if(offset===size)break;
+      this.#checkDeadline();
+      const next=await this.#incoming.next();
+      if(next.done)throw Error('user manager closed its connection before replying');
+      this.#remaining=next.value;
+    }
+    return bytes;
+  }
+  async reply(serial:number,expected:''|'v'):Promise<string|undefined>{
+    for(;;){
+      this.#checkDeadline();
+      const header=await this.#take(16),size=messageSize(header);
+      const isReply=header[1]===returnMessage||header[1]===errorMessage;
+      const rest=await this.#take(size-16,isReply);
+      if(!isReply)continue;
+      const frame=Buffer.concat([header,rest],size);
+      const reply=replyFields(frame);
+      if(reply.fields.get(5)!==serial)continue;
+      if(reply.fields.get(7)!==managerName)throw Error('D-Bus reply did not come from '+managerName);
+      this.#checkDeadline();
+      return replyBody(frame,reply,expected);
+    }
+  }
+}
+
+export async function managerPeer(path:string,uid:number,request:ManagerRequest,bound:number):Promise<ManagerReply>{
+  // This is a peer socket in the uid's protected runtime directory. There
+  // is no broker, so the endpoint itself identifies the replying manager.
+  const runtime=lstatSync(dirname(dirname(path))),directory=lstatSync(dirname(path)),endpoint=lstatSync(path);
+  if([runtime,directory].some(info=>!info.isDirectory()||info.uid!==uid||(info.mode&0o022)!==0)||
+      !endpoint.isSocket()||endpoint.uid!==uid)
+    throw Error('user manager private socket is outside its protected runtime directory');
+  const socket=createConnection(path);
+  const incoming=socket[Symbol.asyncIterator]() as AsyncIterator<Buffer>;
+  const deadline=new AbortController();
+  const timeout=setTimeout(()=>{
+    const error=Error('user manager did not reply within '+bound+' ms');
+    deadline.abort(error);socket.destroy(error);
+  },bound);
+  const checkDeadline=()=>deadline.signal.throwIfAborted();
+  let pending:Buffer=Buffer.alloc(0),serial=0;
   try{
-    socket.write('\x00AUTH EXTERNAL '+Buffer.from(String(uid)).toString('hex')+'\r\n');
+    // As in sd-bus, send BEGIN with the auth transcript, then wait for OK
+    // before writing binary data. A frame received alongside a late BEGIN
+    // can otherwise be left in the manager's authentication read buffer.
+    socket.write('\x00AUTH EXTERNAL '+Buffer.from(String(uid)).toString('hex')+'\r\nBEGIN\r\n');
     let end=pending.indexOf('\r\n');
     while(end<0){
-      await more();
-      if(pending.length>4096)throw Error('oversize user manager authentication reply');
+      checkDeadline();
+      const next=await incoming.next();
+      if(next.done)throw Error('user manager closed its connection before authenticating');
+      pending=Buffer.concat([pending,next.value]);
       end=pending.indexOf('\r\n');
+      if(end>4096||(end<0&&pending.length>4096))throw Error('oversize user manager authentication reply');
     }
-    const auth=take(end+2).toString('ascii');
+    const auth=pending.toString('ascii',0,end+2);
     if(!/^OK [0-9a-f]{32}\r\n$/.test(auth))throw Error('user manager refused EXTERNAL authentication');
-    socket.write('BEGIN\r\n');
-    if(session){
-      const unique=await call('/org/freedesktop/DBus',busName,'Hello',[],'s',busName);
-      if(!unique?.startsWith(':'))throw Error('D-Bus Hello did not assign a unique connection name');
-    }
+    const messages=new ManagerMessages(incoming,pending.subarray(end+2),checkDeadline);
+    const call=(path:string,iface:string,method:string,args:readonly string[],expected:''|'v')=>{
+      socket.write(methodCall(++serial,path,iface,method,args));
+      return messages.reply(serial,expected);
+    };
     if(request.kind==='ping')return await call(managerPath,'org.freedesktop.DBus.Peer','Ping',[],'');
     const unitPath=managerUnitPath(request.unit);
     const property=async(iface:string,name:string)=>{

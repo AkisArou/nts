@@ -10,7 +10,8 @@ import {ToolingInstrumentError} from './step-result.ts';
 export type CaseTokenRequest={step:string;lease?:string;context:string|null;answered?:boolean;memory?:CaseMemoryLease};
 type WorkerBoundary={group:string;raise(bytes:number):Promise<void>};
 type RegisteredWorker={group:string;scope:string;cap:number;groupIdentity:CgroupIdentity;scopeIdentity:CgroupIdentity};
-type BrokerOptions={root:string;host:HostObservations;boundary(step:string):WorkerBoundary;report(message:string):void};
+type Registration={group:string;cap:number;scope:string};
+type BrokerOptions={root:string;host:HostObservations;boundary(step:string):WorkerBoundary;report(message:string):void;managerCleanup?:AbortSignal};
 function decoded(text:string|null):Record<string,unknown>{
   if(text?.startsWith('json64:'))return JSON.parse(Buffer.from(text.slice(7),'base64url').toString('utf8')) as Record<string,unknown>;
   throw Error('case memory: a leased token has no declared case identity');
@@ -46,6 +47,7 @@ function registeredWorkerPresent(worker:RegisteredWorker):boolean{
 
 export class CaseMemoryBroker {
   #workers=new Map<string,Map<string,RegisteredWorker>>();
+  #registrations=new Set<Promise<void>>();
   #options:BrokerOptions;
   constructor(options:BrokerOptions){this.#options=options;}
   prepare(request:CaseTokenRequest):void{
@@ -73,7 +75,17 @@ export class CaseMemoryBroker {
     return [...groups].filter(([group])=>![...groups.keys()].some(other=>other!==group&&under(other,group)))
       .reduce((sum,[,cap])=>sum+cap,0);
   }
-  async attach(request:CaseTokenRequest,{group,cap,scope}:{group:string;cap:number;scope:string}):Promise<void>{
+  async attach(request:CaseTokenRequest,worker:Registration):Promise<void>{
+    const registration=this.#register(request,worker);
+    this.#registrations.add(registration);
+    try{await registration;}finally{this.#registrations.delete(registration);}
+  }
+  /** After the token server closes, join the remaining kernel registrations.
+   * A lost registration socket has no acknowledgement left to deliver. */
+  async joinRegistrations():Promise<void>{await Promise.allSettled(this.#registrations);}
+  async #register(request:CaseTokenRequest,{group,cap,scope}:Registration):Promise<void>{
+    const {managerCleanup}=this.#options;
+    managerCleanup?.throwIfAborted();
     const lease=request.memory;if(!lease||lease.closed)throw Error('case memory: registration has no live lease');
     const boundary=this.#options.boundary(request.step);
     if(!group||!scope||!under(boundary.group,group)||!under(group,scope)||!Number.isSafeInteger(cap)||cap<1)throw Error('case memory: worker registration escapes its step');
@@ -97,6 +109,7 @@ export class CaseMemoryBroker {
     workers.set(scope,worker);
     await boundary.raise(this.caps(request.step));
     for(const at of [group,scope]){
+      managerCleanup?.throwIfAborted();
       // A resident worker retains its kernel cap across leases. Read it
       // afresh; only bootstrap or a changed request needs a manager write.
       const before=readLimits(at).max;
@@ -113,6 +126,9 @@ export class CaseMemoryBroker {
     lease.close();
     // A lost controller cannot return its CPU token while its workers
     // still run. The broker owns these exact authenticated slice names.
-    if(!request.answered)for(const group of groups)await stopWorker(basename(group));
+    if(!request.answered)for(const group of groups){
+      if(this.#options.managerCleanup?.aborted)return;
+      await stopWorker(basename(group));
+    }
   }
 }

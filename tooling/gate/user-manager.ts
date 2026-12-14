@@ -12,44 +12,34 @@ import {isAbsolute,join} from 'node:path';
 import {Worker} from 'node:worker_threads';
 import {UserBusUnreachableError,UserManagerSignalError,type UserManagerPhase} from '../differential/command-entry/host-state.ts';
 import {hostObservations} from './host-observations.ts';
-import type {ManagerEndpoint,ManagerReply,ManagerRequest,SliceState} from './user-manager-peer.ts';
+import type {ManagerReply,ManagerRequest,SliceState} from './user-manager-peer.ts';
 import type {PeerReply,PeerRequest} from './user-manager-peer-worker.ts';
 export {UserBusUnreachableError,UserManagerSignalError,UserManagerError,type UserManagerPhase} from '../differential/command-entry/host-state.ts';
 
 export const USER_MANAGER_PROBE_MS=30_000;
 
-function peerEndpoint(env:NodeJS.ProcessEnv):ManagerEndpoint{
-  // The private connection receives the manager's unfiltered broadcasts.
-  // Canonical gate callers already supply their session bus, where only
-  // messages routed to this connection can precede its answer.
-  for(const entry of (env.DBUS_SESSION_BUS_ADDRESS??'').split(';')){
-    const match=/^unix:(?:[^,]*,)*(path|abstract)=([^,]+)/.exec(entry);
-    if(match){
-      const address=decodeURIComponent(match[2]!);
-      if(match[1]==='abstract'||isAbsolute(address))
-        return {path:match[1]==='abstract'?'\x00'+address:address,session:true};
-    }
-  }
-  if(env.XDG_RUNTIME_DIR&&isAbsolute(env.XDG_RUNTIME_DIR))return {path:join(env.XDG_RUNTIME_DIR,'systemd/private'),session:false};
-  throw new UserBusUnreachableError('tooling-setup','systemd user manager requires a Unix session bus or an absolute XDG_RUNTIME_DIR');
-}
-
 /** The runner's observations are synchronous. Its thread handles network I/O
  * in the same process, so a systemd cgroup sweep cannot kill its bus client. */
 export function ownUserManagerPeer(env:NodeJS.ProcessEnv){
-  const endpoint=peerEndpoint(env),uid=process.getuid?.(),bound=USER_MANAGER_PROBE_MS;
-  if(uid===undefined)throw new UserBusUnreachableError('tooling-setup','systemd user manager authentication requires a Unix uid');
-  const worker=new Worker(new URL('./user-manager-peer-worker.ts',import.meta.url),{execArgv:[],workerData:{endpoint,uid,bound}});
-  let workerFailure:Error|undefined,closed:Promise<number>|undefined;
-  worker.on('error',error=>{workerFailure=error instanceof Error?error:Error(String(error));});
-  worker.unref();
+  const runtime=env.XDG_RUNTIME_DIR,uid=process.getuid?.(),bound=USER_MANAGER_PROBE_MS;
+  const path=runtime&&isAbsolute(runtime)?join(runtime,'systemd/private'):undefined;
+  let worker:Worker|undefined,workerFailure:Error|undefined,closed:Promise<number>|undefined;
   const request=(operation:ManagerRequest,phase:UserManagerPhase):ManagerReply=>{
+    // The gate can report missing host capabilities before it needs a peer.
+    if(!path)throw new UserBusUnreachableError(phase,'systemd user manager requires an absolute XDG_RUNTIME_DIR');
+    if(uid===undefined)throw new UserBusUnreachableError(phase,'systemd user manager authentication requires a Unix uid');
     const label=operation.kind==='ping'?'receive the cancellation fence':`observe ${operation.unit}`;
-    const unavailable=(reason:string)=>new UserBusUnreachableError(phase,`systemd user manager ${label} via ${endpoint.session?'the session bus':endpoint.path}: ${reason}`);
+    const unavailable=(reason:string)=>new UserBusUnreachableError(phase,`systemd user manager ${label} via ${path}: ${reason}`);
     if(closed||workerFailure)throw unavailable(workerFailure?.message??'peer closed');
+    if(!worker){
+      worker=new Worker(new URL('./user-manager-peer-worker.ts',import.meta.url),{execArgv:[],workerData:{path,uid,bound}});
+      worker.on('error',error=>{workerFailure=error instanceof Error?error:Error(String(error));});
+      worker.unref();
+    }
     const buffer=new SharedArrayBuffer(4096);
     const flag=new Int32Array(buffer,0,1);
     worker.postMessage({operation,buffer} satisfies PeerRequest);
+    // The caller's deadline holds even while the worker is receiving messages.
     if(Atomics.wait(flag,0,0,bound)==='timed-out')throw unavailable(`no reply within ${bound} ms`);
     const reply=JSON.parse(Buffer.from(buffer,4,Atomics.load(flag,0)).toString()) as PeerReply;
     if('error' in reply)throw reply.refused?Error(`systemd user manager ${label}: ${reply.error}`):unavailable(reply.error);
@@ -59,7 +49,7 @@ export function ownUserManagerPeer(env:NodeJS.ProcessEnv){
     fence():void{request({kind:'ping'},'tooling-cleanup');},
     slice(unit:string):SliceState{return request({kind:'slice',unit},'tooling-cleanup') as SliceState;},
     active(unit:string):string{return request({kind:'active',unit},'tooling-setup') as string;},
-    close():Promise<number>{return closed??=worker.terminate();},
+    close():Promise<number>{return closed??=worker?.terminate()??Promise.resolve(0);},
   };
 }
 

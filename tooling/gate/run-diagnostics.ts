@@ -114,6 +114,9 @@ export class RunDiagnostics{
     if(this.error!==null){this.error+='; '+String(error);return;}
     this.error=String(error);clearInterval(this.timer);this.timer=undefined;this.options.failed(error);
   }
+  /** The terminal report can retain its last sample when the owner cannot
+   * take a final observation of the worker root. */
+  interrupt(error:Error):void{this.fail(error);}
   sample():Endpoint{
     if(this.closed)throw new HostObservationError('host observation diagnostics sampler is closed');
     const next=this.endpoint();

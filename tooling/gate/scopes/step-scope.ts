@@ -168,6 +168,7 @@ export class StepScope {
   private readonly identity: RootIdentity;
   private readonly root: { slice: string; group: string };
   private readonly manager: (slice:string)=>SliceState;
+  private readonly managerCleanup: AbortSignal|undefined;
   private closed = false;
   private launched = false;
   private readonly nonce = randomUUID();
@@ -211,6 +212,7 @@ export class StepScope {
     this.identity = acquireCgroup(this.group);
     this.root = { slice: root.slice, group: root.group };
     this.manager = root.manager;
+    this.managerCleanup = root.managerCleanup;
   }
   /** The limits the kernel holds the slice to: the last ones it was seen to take. */
   get limits(): StepLimits { return this.held; }
@@ -232,11 +234,14 @@ export class StepScope {
     this.limiting ??= this.apply().finally(() => { this.limiting = null; });
     return this.limiting;
   }
+  async joinLimits():Promise<void>{await this.limiting;}
   private async apply(): Promise<void> {
-    while (!this.closed && (this.wanted.max !== this.held.max||Math.max(this.wanted.max,this.caseFloor)!==this.workerMax)) {
+    while (!this.closed && !this.managerCleanup?.aborted &&
+        (this.wanted.max !== this.held.max||Math.max(this.wanted.max,this.caseFloor)!==this.workerMax)) {
       const want = this.wanted;
       const workerMax=Math.max(want.max,this.caseFloor);
       for (const [slice,max] of [[this.supervisorSlice,want.max],[this.workerSlice,workerMax]] as const) {
+        if(this.managerCleanup?.aborted)return;
         const previous=slice===this.supervisorSlice?this.held.max:this.workerMax;
         if(max===previous)continue;
         await new Promise<void>((resolve, reject) => {
@@ -247,7 +252,7 @@ export class StepScope {
           child.on("close", code => code === 0 ? resolve() : reject(new Error(`systemctl set-property ${slice}: ${err.trim() || `exit ${code}`}`)));
         });
       }
-      if (this.closed) return;
+      if (this.closed||this.managerCleanup?.aborted) return;
       if (!enforced(this.supervisorGroup, want) || !enforced(this.workerGroup, {max:workerMax})) {
         throw new Error(`the kernel does not hold the step's sibling boundaries to MemoryMax=${want.max}`);
       }
@@ -281,7 +286,7 @@ export class StepScope {
   entry(): StepEntry { return readStepEntry(this.entryPath, { nonce: this.nonce, unit: this.unit, group: `${this.supervisorGroup}/${this.unit}` }); }
   /** A slice already gone with its run's stop has nothing left to kill: the observation proves it, never a refused kill alone. */
   kill(): void {
-    if (this.closed) return;
+    if (this.closed||this.managerCleanup?.aborted) return;
     try { control("kill", "--kill-whom=all", "--signal=SIGKILL", this.slice); }
     catch (error) { if (!this.stopping()) throw error; }
   }
@@ -302,9 +307,14 @@ export class StepScope {
   }
   async drain(): Promise<ScopeDrain> {
     if (this.closed) throw new Error("step scope drained twice");
+    this.managerCleanup?.throwIfAborted();
     let state = this.observe();
     if (state.state === "present" && state.populated) this.kill();
-    await waitForEmptyCgroup(() => { state = this.observe(); return state.state === "present" ? state.populated : 0; });
+    await waitForEmptyCgroup(() => {
+      this.managerCleanup?.throwIfAborted();
+      state = this.observe(); return state.state === "present" ? state.populated : 0;
+    });
+    this.managerCleanup?.throwIfAborted();
     if (state.state === "departed") return this.departed();
     let cpu: CgroupCpu, peak: number | null, events: MemoryEvents, stopping = false;
     try {
@@ -351,6 +361,7 @@ export class GateScopes {
   readonly group: string;
   readonly directory: string;
   readonly manager: (slice:string)=>SliceState;
+  readonly managerCleanup: AbortSignal|undefined;
   private readonly temporary: boolean;
   private readonly owner: ReturnType<typeof claimRunOwner> | undefined;
   private readonly identity:RootIdentity;
@@ -358,10 +369,11 @@ export class GateScopes {
   /** The run's place among every rank's work (ranks.ts), which its root slice's CPU weight gives it. */
   readonly rank: Priority;
   /** `rank` is the run's own, named by its launcher's code: the gate runner's PRIORITY. */
-  constructor(env: NodeJS.ProcessEnv, options: { rank: Priority; ownerFile?: string; manager?: (slice:string)=>SliceState }) {
-    const { rank, ownerFile, manager=sliceManager } = options;
+  constructor(env: NodeJS.ProcessEnv, options: { rank: Priority; ownerFile?: string; manager?: (slice:string)=>SliceState; managerCleanup?:AbortSignal }) {
+    const { rank, ownerFile, manager=sliceManager, managerCleanup } = options;
     this.rank = rank;
     this.manager = manager;
+    this.managerCleanup = managerCleanup;
     this.host=hostObservations(env);
     for (const name of ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"]) if (!env[name]) throw new Error(`step scopes require host capability ${name}; launch with the canonical host environment`);
     this.temporary = !env.NTS_GATE_RUN_DIR;
@@ -390,6 +402,7 @@ export class GateScopes {
   }
   close(): void {
     if(this.closed)return;
+    this.managerCleanup?.throwIfAborted();
     const observation=this.observation();
     if(observation.state==='present'){
       if(observation.populated)throw new Error("gate still owns populated step scopes");
