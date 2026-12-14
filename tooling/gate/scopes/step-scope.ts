@@ -16,9 +16,11 @@ import {CgroupDeparted,HostObservationError,hostObservations,isCgroupDeparture,t
 import type {OwnedPressureEndpoint} from '../host-pressure.ts';
 import {STEP_CPU_MEASURE} from '../step-time.ts';
 import {readLimits} from './memory-limits.ts';
+import {USER_MANAGER_PROBE_MS} from '../user-manager.ts';
+import type {SliceState} from '../user-manager-peer.ts';
 
 const CGROUP = "/sys/fs/cgroup";
-const DRAIN_HANG_MS = 30_000;
+const DRAIN_HANG_MS = USER_MANAGER_PROBE_MS;
 /**
  * A step scope's drain proof. `populated: 0` is a live read of the acquired
  * cgroup, or the kernel's own answer once the cgroup is gone: cgroup v2
@@ -165,6 +167,7 @@ export class StepScope {
   readonly workerGroup: string;
   private readonly identity: RootIdentity;
   private readonly root: { slice: string; group: string };
+  private readonly manager: (slice:string)=>SliceState;
   private closed = false;
   private launched = false;
   private readonly nonce = randomUUID();
@@ -207,6 +210,7 @@ export class StepScope {
     this.wanted = this.held = limits;
     this.identity = acquireCgroup(this.group);
     this.root = { slice: root.slice, group: root.group };
+    this.manager = root.manager;
   }
   /** The limits the kernel holds the slice to: the last ones it was seen to take. */
   get limits(): StepLimits { return this.held; }
@@ -283,10 +287,10 @@ export class StepScope {
   }
   /** Whether a stop has the step: its cgroup departed, or the manager
    * stopping its slice (the stop removes `-s` and `-w` before the slice). */
-  private stopping(): boolean { return this.observe().state === "departed" || sliceStop(this.slice) !== undefined; }
+  private stopping(): boolean { return this.observe().state === "departed" || sliceStop(this.slice,this.manager) !== undefined; }
   /** The acquired step cgroup, read through the one owned-cgroup observation. */
   private observe(): OwnedCgroupObservation {
-    return observeOwnedCgroup("step cgroup", this.identity, { identity: () => cgroupIdentity(this.group), populated: () => populated(this.group), manager: () => sliceManager(this.slice) });
+    return observeOwnedCgroup("step cgroup", this.identity, { identity: () => cgroupIdentity(this.group), populated: () => populated(this.group), manager: () => this.manager(this.slice) });
   }
   /** The step's measured peak: the slice's memory.peak, which `drain` reads once its last process has exited; null before, or unread. */
   get memoryPeakBytes(): number | null { return this.peak; }
@@ -316,7 +320,7 @@ export class StepScope {
       // Its run's root stopping explains a lost read or a refused stop. Without
       // that, a slice gone before this drain asked for its stop was stopped
       // from outside; anything else, its own stop included, fails as itself.
-      if (sliceStop(this.root.slice)) return this.departed();
+      if (sliceStop(this.root.slice,this.manager)) return this.departed();
       if (!stopping && this.stopping()) return this.departed();
       throw error;
     }
@@ -334,7 +338,7 @@ export class StepScope {
    * live was stopped from outside the run, and fails by name.
    */
   private departed(): ScopeDrain {
-    const state = sliceStop(this.root.slice);
+    const state = sliceStop(this.root.slice,this.manager);
     if (!state) throw new Error(`step slice ${this.slice} was stopped from outside its run while its root ${this.root.slice} stays live`);
     this.closed = true;
     return this.proof(null, { root: this.root.slice, state });
@@ -346,6 +350,7 @@ export class GateScopes {
   readonly slice: string;
   readonly group: string;
   readonly directory: string;
+  readonly manager: (slice:string)=>SliceState;
   private readonly temporary: boolean;
   private readonly owner: ReturnType<typeof claimRunOwner> | undefined;
   private readonly identity:RootIdentity;
@@ -353,9 +358,10 @@ export class GateScopes {
   /** The run's place among every rank's work (ranks.ts), which its root slice's CPU weight gives it. */
   readonly rank: Priority;
   /** `rank` is the run's own, named by its launcher's code: the gate runner's PRIORITY. */
-  constructor(env: NodeJS.ProcessEnv, options: { rank: Priority; ownerFile?: string }) {
-    const { rank, ownerFile } = options;
+  constructor(env: NodeJS.ProcessEnv, options: { rank: Priority; ownerFile?: string; manager?: (slice:string)=>SliceState }) {
+    const { rank, ownerFile, manager=sliceManager } = options;
     this.rank = rank;
+    this.manager = manager;
     this.host=hostObservations(env);
     for (const name of ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"]) if (!env[name]) throw new Error(`step scopes require host capability ${name}; launch with the canonical host environment`);
     this.temporary = !env.NTS_GATE_RUN_DIR;
@@ -372,7 +378,7 @@ export class GateScopes {
   }
   step(limits: StepLimits): StepScope { if(this.closed)throw Error('gate scopes are closed');return new StepScope(this, limits); }
   private observation():OwnedCgroupObservation{
-    return observeOwnedCgroup('gate root',this.identity,{identity:()=>cgroupIdentity(this.group),populated:()=>populated(this.group),manager:()=>sliceManager(this.slice)});
+    return observeOwnedCgroup('gate root',this.identity,{identity:()=>cgroupIdentity(this.group),populated:()=>populated(this.group),manager:()=>this.manager(this.slice)});
   }
   /** Only an acquired root whose manager and path both prove departure may
    * retire a diagnostic endpoint. Missing live roots remain failed reads. */
@@ -432,14 +438,14 @@ export function sliceStop(slice:string,manager=sliceManager,jobs=(name:string)=>
   return jobs(slice).split('\n').some(row=>{const [,unit,type]=row.trim().split(/\s+/);return unit===slice&&type==='stop';})?'stopping':undefined;
 }
 /** A slice's state as its manager holds it. */
-function sliceManager(slice:string):{loadState:string;activeState:string;group:string}{
+function sliceManager(slice:string):SliceState{
   const text=control('show',slice,'--property=LoadState','--property=ActiveState','--property=ControlGroup');
   const field=(name:string):string=>{const rows=text.split('\n').filter(row=>row.startsWith(name+'='));if(rows.length!==1)throw Error(`${slice} manager lacks ${name}`);return rows[0]!.slice(name.length+1);};
   return {loadState:field('LoadState'),activeState:field('ActiveState'),group:field('ControlGroup')};
 }
 
 export type OwnedCgroupObservation={state:'present';populated:0|1}|{state:'departed'};
-type CgroupEffects={identity:()=>RootIdentity|undefined;populated:()=>0|1;manager:()=>{loadState:string;activeState:string;group:string}};
+type CgroupEffects={identity:()=>RootIdentity|undefined;populated:()=>0|1;manager:()=>SliceState};
 /** Absence alone is not a departure proof. Preserve the acquired identity,
  * and require the manager's terminal state plus a second absent-path answer.
  * The kernel removes a cgroup v2 only when it holds no task and no child, and

@@ -7,7 +7,7 @@
 import { readFileSync } from "node:fs";
 import { checkedUnitName, childSlice, toolingSliceArgs, unitComponent } from "../tooling-slice.ts";
 import { ToolingInstrumentError } from "../step-result.ts";
-import { userManager, userManagerFailure, type UserManagerCommand, type UserManagerPhase, type UserManagerSpawn } from "../user-manager.ts";
+import { USER_MANAGER_PROBE_MS, userManager, userManagerFailure, type UserManagerCommand, type UserManagerPhase, type UserManagerSpawn } from "../user-manager.ts";
 import { CPU_WEIGHT, RANK_SLICE, RANK_SLICES, rankOfSlice, type Priority } from "../ranks.ts";
 
 /**
@@ -68,12 +68,11 @@ export function rankedScopeArgs(rank: Priority, env: NodeJS.ProcessEnv = process
     `--property=BindsTo=${owner}`, `--property=After=${owner}`, ...memory, "--"];
 }
 
-const SLICE_SETUP_HANG_MS=30_000;
 /** One manager call through its owner (user-manager.ts): an unanswered
  * manager is its UserManagerError; an answer that refuses is this slice's
  * failure, named by the manager's own words. */
 const checked=(command:UserManagerCommand,args:string[],options:{phase:UserManagerPhase;once?:boolean},spawn?:UserManagerSpawn):string=>{
-  const result=userManager(command,args,{...options,timeoutMs:SLICE_SETUP_HANG_MS},spawn);
+  const result=userManager(command,args,{...options,timeoutMs:USER_MANAGER_PROBE_MS},spawn);
   if(result.error||result.status!==0)throw Error(`${command} --user ${args[0]}: ${userManagerFailure(result)}`);
   return result.stdout.trim();
 };

@@ -18,9 +18,10 @@ import {testScratch} from '../test-scratch.ts';
 import {spawnTest,waitFor} from '../test-wait.ts';
 import {generatedJavaScript} from '../generated-javascript.ts';
 import {hostObservations} from '../host-observations.ts';
+import {withoutHanded} from '../test-memory.ts';
 import {ownUnit} from './bound-slice.ts';
 
-type Summary={verdict:string;interrupted:string|null;scope_cleanup:{state:string};
+type Summary={verdict:string;interrupted:string|null;scope_cleanup:{state:string;reason?:string};
   diagnostics:{state:string;workersPressure:{observedAt:string;departedAt:string|null}};steps:{verdict:string}[]};
 
 function startDepartureUnit(name:string,command:string[],options:{cwd:string;env:NodeJS.ProcessEnv;stdin?:'pipe'}){
@@ -28,7 +29,7 @@ function startDepartureUnit(name:string,command:string[],options:{cwd:string;env
   const parent=ownUnit();assert.ok(parent);
   const args=[
     `--unit=${unit}`,'--collect','--quiet','--wait','--pipe',`--slice=${RANK_SLICES.agent}`,
-    '--property=LimitCORE=0',`--property=PartOf=${parent}`,
+    '--property=LimitCORE=0','--property=KillMode=control-group',`--property=PartOf=${parent}`,
     `--property=CPUWeight=${CPU_WEIGHT.agent}`,`--property=OOMScoreAdjust=${OOM_SCORE.agent}`,
     `--property=CPUAffinity=${gateCpus('0-31').replaceAll(',',' ')}`,
     `--working-directory=${options.cwd}`,...systemdEnvironment(options.env),'--',...command,
@@ -48,7 +49,7 @@ if (!setupFailure) {
 }
 `);}
 
-for(const arm of ['normal','cancel'] as const)test(`an acquired runner root ${arm==='normal'?'closes green':'departs before named cancellation cleanup without becoming green'}`,async t=>{
+for(const arm of ['normal','cancel','admitted'] as const)test(`an acquired runner root ${arm==='normal'?'closes green':'departs before named cancellation cleanup without becoming green'}${arm==='admitted'?' through agent admission':''}`,async t=>{
   const own=testScratch(t,'runner-root-departure-'+arm),repo=join(own,'repo'),run=join(own,'run'),env=fixtureEnvironment(t);
   copyModuleClosure(['tooling/gate/run.mjs','tooling/gate/durable-record.ts'],repo);
   const entry=join(repo,'tooling/gate/run.mjs'),original=readFileSync(entry,'utf8');
@@ -56,8 +57,16 @@ for(const arm of ['normal','cancel'] as const)test(`an acquired runner root ${ar
   // Pause only after the actual root and first pressure endpoint were acquired.
   // There is no active step, and cancellation retains the production signal and
   // summary owners. The normal arm releases the same barrier without a signal.
-  const fence=departureFence(own);
-  writeFileSync(entry,original.replace(marker,fence+'\n'+marker));
+  const fence=departureFence(own), manager='const manager = ownUserManagerPeer(env);', stopEntry='    tok.cancel();\n    stop(why);';
+  assert.equal(original.split(manager).length,2);
+  assert.equal(original.split(stopEntry).length,2);
+  const ordering=generatedJavaScript(`
+let managerReplied=false;
+const peer=ownUserManagerPeer(env);
+const manager={...peer,fence(){peer.fence();managerReplied=true;}};
+`);
+  const guard=generatedJavaScript(`if(reason.kind==='signal'&&!managerReplied)throw Error('cancellation began before the manager replied');`);
+  writeFileSync(entry,original.replace(marker,fence+'\n'+marker).replace(manager,ordering).replace(stopEntry,guard+'\n'+stopEntry));
   const listed=spawnTest('sh',[fileURLToPath(new URL('../all.sh',import.meta.url)),'--list'],{cwd:repo,env,encoding:'utf8'});
   assert.equal(listed.status,0,listed.stderr);
   writeGateFixtureScript(join(repo,'tooling/gate/all.sh'),`#!/bin/sh
@@ -67,9 +76,14 @@ ${listed.stdout.trim()}
 NAMES
 else exit 0; fi
 `);
-  const planned=gateEnvironment(env,{run,owned:{...gateFixtureMemory(join(own,'observations'),repo,{pressure:{kind:'live'}}),
+  const planned=gateEnvironment(withoutHanded(env),{run,owned:{...gateFixtureMemory(join(own,'observations'),repo,{pressure:{kind:'live'}}),
     NTS_GATE_STEPS:'old-paths',NTS_GATE_SLOTS:'1',CARGO_TARGET_DIR:join(own,'target')}});
-  const command=['/usr/bin/env',...Object.entries(planned.env).filter(([,value])=>value!==undefined).map(([name,value])=>name+'='+value),...fixedMembersUnitCommand([process.execPath,entry])];
+  const receipt=join(run,'temporary-owner-'+planned.temporary.creation!.token+'.json');
+  const runner=fixedMembersUnitCommand([process.execPath,entry]);
+  const payload=arm==='admitted'
+    ?[process.execPath,fileURLToPath(new URL('../admit.ts',import.meta.url)),'--key','tooling-tests','--',...runner]
+    :runner;
+  const command=['/usr/bin/env',...Object.entries(planned.env).filter(([,value])=>value!==undefined).map(([name,value])=>name+'='+value),...payload];
   const output=createWriteStream(join(own,'runner.log'));
   const {unit,child,ended,stopped}=startDepartureUnit('root-departure',command,{cwd:repo,env});
   child.stdout.pipe(output,{end:false});child.stderr.pipe(output,{end:false});
@@ -85,16 +99,17 @@ else exit 0; fi
   try{
   await waitFor('the actual runner to acquire its worker endpoint before any step',()=>existsSync(join(own,'ready.json')),
     {stopped});
-  const placement=testUserManager('systemctl',['show','--property=Slice,CPUWeight,OOMScoreAdjust',unit],{env});
+  const placement=testUserManager('systemctl',['show','--property=Slice,CPUWeight,OOMScoreAdjust,KillMode',unit],{env});
   assert.equal(placement.status,0,placement.stderr);
   assert.deepEqual(placement.stdout.trim().split('\n').sort(),[
-    `CPUWeight=${CPU_WEIGHT.agent}`,`OOMScoreAdjust=${OOM_SCORE.agent}`,`Slice=${RANK_SLICES.agent}`,
+    `CPUWeight=${CPU_WEIGHT.agent}`,'KillMode=control-group',`OOMScoreAdjust=${OOM_SCORE.agent}`,`Slice=${RANK_SLICES.agent}`,
   ]);
   const ready=JSON.parse(readFileSync(join(own,'ready.json'),'utf8')) as {pressure:{departedAt:string|null}};
   assert.ok(ready.pressure);assert.equal(ready.pressure.departedAt,null);
   if(arm==='normal')writeFileSync(join(own,'release'),'release');else stop();
   const exit=await closed,summary=JSON.parse(readFileSync(join(run,'summary.json'),'utf8')) as Summary;
-  assert.equal(summary.scope_cleanup.state,'complete');assert.equal(summary.diagnostics.state,'complete');
+  assert.equal(summary.scope_cleanup.state,'complete',summary.scope_cleanup.reason??'gate reported incomplete scope cleanup');
+  assert.equal(summary.diagnostics.state,'complete');
   if(arm==='normal'){
     assert.equal(exit.code,0);assert.equal(summary.verdict,'green');assert.equal(summary.interrupted,null);
     assert.equal(summary.diagnostics.workersPressure.departedAt,null);
@@ -109,8 +124,19 @@ else exit 0; fi
     diagnostics:summary.diagnostics.state,workersPressure:summary.diagnostics.workersPressure}));
   }finally{
     // Drain before testScratch/fixtureEnvironment's teardown hooks can remove
-    // files still used by the runner or its resource reporters.
-    try{if(!result)stop();}finally{await closed;}
+    // files still used by the runner or its temporary backstop's ExecStopPost.
+    try{if(!result)stop();}finally{
+      try{await closed;}finally{
+        if(existsSync(receipt)){
+          const {backstop}=JSON.parse(readFileSync(receipt,'utf8')) as {backstop:string};
+          await waitFor('the run temporary backstop to finish',()=>{
+            const state=testUserManager('systemctl',['show',backstop,'--property=ActiveState','--value'],{env});
+            assert.equal(state.status,0,state.stderr);
+            return /^(inactive|failed)\s*$/.test(state.stdout);
+          });
+        }
+      }
+    }
   }
 });
 

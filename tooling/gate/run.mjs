@@ -99,6 +99,7 @@ import {CgroupDeparted,HostObservationError,sampleCgroup} from "./host-observati
 import {ToolingInstrumentError, completedStep, failedParentCapture, readStepInstrument} from "./step-result.ts";
 import {acceptsLegacyNativeCountsSkip} from "./verdict-policy.ts";
 import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
+import {ownUserManagerPeer} from "./user-manager.ts";
 import {admitLive,appendLog,gib,JOB_ENV,leaveStarted,lineDir,processIdentity,publishRunGrowth,recordRunPeak,RunPeakSampler,STARTED_VERSION,writeStarted} from "./live-admission.ts";
 import {rustTestSelection,wholeSteps} from "./narrowed-steps.ts";
 import {partsToCome, historyFile, inheritedStepWork, machinePeaks, orderStepStarts, readCostHistory, readPreviousStepCpu, rustTestAdmissionPeak, rustTestForecast, shareHistory, stepCpu, stepPeak, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
@@ -1589,7 +1590,8 @@ function start(step, slots, rider = false) {
   child.on("error", error => { void complete(null, null, error); });
 }
 
-function stop(why) {
+/** @param {string} why */
+function stop(why, canKillScopes = true) {
   if (stopping) { if (why.startsWith("signal")) interrupted = why; return; }
   stopping = true;
   startupAbort.abort(new Error(why));
@@ -1598,9 +1600,9 @@ function stop(why) {
   admitting?.controller.abort();
   for (const name of pending) finish(name, "NOT RUN", why, { stopped: true });
   pending = [];
-  for (const [, r] of running) {
+  for (const [, r] of canKillScopes ? running : []) {
     try { r.scope.kill(); }
-    catch (error) {if(isCommandExit(error))throw error; scopeCleanup = { state: "error", reason: `cannot cancel ${r.scope.slice}: ${error.message}` }; }
+    catch (error) {if(isCommandExit(error))throw error; scopeCleanup = { state: "error", reason: `cannot cancel ${r.scope.slice}: ${errorText(error)}` }; }
   }
   if (running.size === 0 && !admitting && auditPending.size === 0 && !preparing) done();
 }
@@ -1979,12 +1981,28 @@ registerCommandCloser('gate run report '+RUN_DIR,{
     process.stdout.write(report);
   },
 });
+const manager = ownUserManagerPeer(env);
+registerCommandCloser('gate user manager '+RUN_DIR,{close:async()=>{await manager.close();}});
+let fencedStopFailed=false;
 registerCommandCloser('gate run resources '+RUN_DIR,{
   cancel:reason=>{
+    const why=reason.kind==='signal'? `signal ${reason.signal}`:`runner crashed: ${reason.error instanceof Error?reason.error.message:String(reason.error??'command failed')}`;
+    if(reason.kind==='signal'){
+      // systemd signals the service's main process and sweeps its cgroup in
+      // one manager operation. Its next reply comes after that sweep.
+      try{manager.fence();}
+      catch(error){
+        if(isCommandExit(error))throw error;
+        fencedStopFailed=true;tok.cancel();stop(why,false);throw error;
+      }
+    }
     tok.cancel();
-    stop(reason.kind==='signal'?`signal ${reason.signal}`:`runner crashed: ${reason.error instanceof Error?reason.error.message:String(reason.error??'command failed')}`);
+    stop(why);
   },
   close:async()=>{
+    // Without a manager reply only the named unit's stop and its backstop
+    // own the remaining kernel resources. The report retains the refusal.
+    if(fencedStopFailed)return;
     if(!summaryWritten)stop('command completed before the gate finished');
     await startupClosed;await runClosed;
     admitting?.controller.abort();clearInterval(costClock);clearInterval(memoryClock);
@@ -2119,7 +2137,7 @@ function settings() {
 // every step's slice is under the run's own, and the run's entry in the
 // machine's line is measured as that slice. Without either, no step can run.
 let setupFailure=preparedCompilerFailure??countSetupFailure??doctestSetupFailure, dependencySealFailure;
-try { if(!setupFailure)scopes = new GateScopes(env, { rank: PRIORITY, ownerFile: join(ROOT, "target/gate-scope-owner.json") }); }
+try { if(!setupFailure&&!stopping)scopes = new GateScopes(env, { rank: PRIORITY, ownerFile: join(ROOT, "target/gate-scope-owner.json"), manager:manager.slice }); }
 catch (error) {if(isCommandExit(error))throw error; setupFailure = `step scope setup failed: ${error.message}`; }
 if(diagnosticsFailure)setupFailure=`host observation setup failed: ${diagnosticsFailure}`;
 if(!setupFailure&&scopes){
