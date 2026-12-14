@@ -6303,7 +6303,16 @@ same cached value. Equality still follows the symbol's cell. Once hashing
 is keyed, fixed keys in count runs keep probe placement reproducible for a
 given creation sequence.
 
-The parent and candidate five-repeat counts are in
-`~/.cache/nts-scratch/1178/parent-candidate-focused.tsv` (SHA-256
-`14fba4e679d7779ab861d5ffcf76d3ed2d199d656028eba0f62c1926e1ae8756`).
+The five-repeat counts against parent `00274ab5aa8f`, including the
+32-bit pointer-mixer control, are in
+`~/.cache/nts-scratch/1178/rebased-focused.tsv` (SHA-256
+`44e6c5890e684173b156a9945186f23b73acdfcfc0eaf55dce25eb6f565a996e`).
+The pointer mixer kept address-dependent probe work. The cached hash stayed
+inside both native bands in every repeat and lowered the symbol Map's
+instruction count and CPU-4 time. The all-row count verdict is
+`~/.cache/nts-scratch/1178/rebased-candidate-gate/verdict.json` (SHA-256
+`97dd2c17c5ce3cc993fd5116bd88b3d4cece6f94b00598cac411916047abaaf7`).
+The locked timing summary is
+`~/.cache/nts-scratch/1178/rebased-timing-summary.tsv` (SHA-256
+`a6a72a048712fe172b8790983a000490649fa6b4ea523f062dbdc3917426679d`).
 The object-key control still varies with allocation placement (#1583).

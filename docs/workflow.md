@@ -925,12 +925,11 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   counts only disagreeing repeats, and its agreeing pair still decides, so
   one stray disagreement never stops a real change from moving its base.
   A reproduced rise past the band is red unless it matches an owner approval.
-  A comparable
-  count that disappears is red when the row ran and produced none (refused,
-  failed to build, aborted, disagreed), and holds when the count instrument
-  failed or the row named no result. A counted run's failure is the
-  program's only when perf ran it to its end and passed its status through
-  (`count-driver.ts`'s `countedRunFailure`). timeout's bound, a wrapper
+  A comparable count that disappears is red when the row ran and produced
+  none (refused, failed to build, aborted, disagreed), and holds when the
+  count instrument failed or the row named no result. A counted run's failure
+  is the program's only when perf ran it to its end and passed its status
+  through (`count-driver.ts`'s `countedRunFailure`). timeout's bound, a wrapper
   that could not run, perf writing no counter line, and a SIGKILL (the OOM
   killer's) are the instrument's. A drop past the band, a new row and a
   row whose source or driver identity changed are written at acceptance; a

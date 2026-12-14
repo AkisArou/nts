@@ -5,15 +5,9 @@
 // every class that extends `EventEmitter`. This times the lookup the dispatch
 // actually performs.
 //
-// **A symbol key needs no hashing.** Its identity is its address, so
-// `nts_hash_key` mixes a pointer where a string key walks its bytes, and
-// `nts_key_eq` compares pointers where a string key compares contents. Neither
-// needed a line of symbol-specific code: both already had a reference fallback,
-// written to be general and now load-bearing for a type that postdates them.
-//
-// The reference is what a C++ programmer writes for the same thing — a table
-// keyed by an address — rather than a string map, because a string map would be
-// measuring the hashing this deliberately does not do.
+// The native runtime reads a hash cached when each symbol was created and
+// compares symbol identities by address. The C++ reference uses an
+// address-keyed table.
 //
 // Four keys and one that was never inserted, so the loop takes the miss path as
 // often as the hit path. That is not padding: an emitter asks about events
