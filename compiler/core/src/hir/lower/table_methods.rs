@@ -1,5 +1,10 @@
 //! Construct and operate on Map and Set storage, including insertion, pair walking, and callbacks.
 
+use nts_semantic_schema::{Library, PropertyKey, SymbolId, VariableKind};
+use rustc_hash::FxHashSet;
+
+use super::construction::CheckedGlobalReference;
+
 use super::{
     Absent, BinOp, Binds, CallbackResult, CallbackReturn, Callee, Counts, Diagnostic, FuncBuilder,
     HirType, ManagedType, NativeBy, NodeId, OpKind, Origin, Pair, Representation, SemanticSnapshot,
@@ -31,6 +36,48 @@ pub(super) fn table_key_within(
             held
         },
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableMethod {
+    Get,
+    Set,
+    Add,
+    Has,
+    Delete,
+    Clear,
+}
+
+impl TableMethod {
+    fn select(name: &str, map: bool) -> Option<Self> {
+        Some(match (name, map) {
+            ("get", true) => Self::Get,
+            ("set", true) => Self::Set,
+            ("add", false) => Self::Add,
+            ("has", _) => Self::Has,
+            ("delete", _) => Self::Delete,
+            ("clear", _) => Self::Clear,
+            _ => return None,
+        })
+    }
+
+    fn runtime(self, table: &HirType) -> (&'static str, usize, HirType) {
+        match self {
+            Self::Get => ("nts_map_get", 1, HirType::Erased),
+            Self::Set => ("nts_map_set", 2, table.clone()),
+            Self::Add => ("nts_set_add", 1, table.clone()),
+            Self::Has => ("nts_map_has", 1, HirType::Bool),
+            Self::Delete => ("nts_map_delete", 1, HirType::Bool),
+            Self::Clear => ("nts_map_clear", 0, HirType::Void),
+        }
+    }
+}
+
+/// Uses of a private data slot and its fresh table. A use that might replace
+/// the slot, change a method or publish the table prevents this proof.
+struct PrivateTable {
+    map: bool,
+    uses: Vec<(TableMethod, NodeId)>,
 }
 
 /// Whether a walk reads two values a turn -- a `Map`'s or `Set`'s entries,
@@ -78,6 +125,293 @@ pub(super) fn table_fill(table: &HirType, read: &str, element: &HirType) -> Opti
 }
 
 impl FuncBuilder<'_> {
+    fn cut_private_table(&self, receiver: NodeId) -> Option<PrivateTable> {
+        let receiver = self.through_assertions(receiver);
+        let access = self.member_reference(receiver)?;
+        let (_, PropertyKey::Private(_)) = self.member_access_key(receiver)? else {
+            return None;
+        };
+        let symbol = self
+            .access_member_symbol(receiver, access.key)
+            .or(self.node(receiver).symbol)?;
+        let [field] = self.snapshot.symbols[symbol.0 as usize]
+            .declarations
+            .as_slice()
+        else {
+            return None;
+        };
+        let initializer = super::instance_initializer(self, *field)?;
+        let constructor = self.invocation(self.through_assertions(initializer))?;
+        if !constructor.construct || !constructor.arguments(self).is_empty() {
+            return None;
+        }
+        let map = match self.cut_unpublished_intrinsic(constructor.callee)?.as_str() {
+            "Map" => true,
+            "Set" => false,
+            _ => return None,
+        };
+        let declaration_name = self.name_node(*field)?;
+        let mentions = self.snapshot.mentions_of(symbol);
+        if !mentions.contains(&access.key) && !mentions.contains(&receiver) {
+            return None;
+        }
+        let uses = mentions
+            .iter()
+            .copied()
+            .filter(|&mention| mention != declaration_name && mention != *field)
+            .map(|mention| {
+                let field_read = if self.member_reference(mention).is_some() {
+                    mention
+                } else {
+                    self.syntactic_parent(mention)?
+                };
+                let field_access = self.member_reference(field_read)?;
+                if (field_read != mention && field_access.key != mention) || field_access.optional {
+                    return None;
+                }
+                let method = self.syntactic_parent(field_read)?;
+                let (table, name) = self.member_access(method)?;
+                let call = self.call_site(self.syntactic_parent(method)?)?;
+                if table != field_read || call.callee != method || call.optional {
+                    return None;
+                }
+                let selected = TableMethod::select(&name, map)?;
+                // Map.set and Set.add hand back the table. A used result can
+                // publish it even when the private field itself is never read
+                // as a value.
+                if matches!(selected, TableMethod::Set | TableMethod::Add)
+                    && !matches!(
+                        self.syntactic_parent(call.id)
+                            .and_then(|at| self.kind_of(at)),
+                        Some(syntax::EXPRESSION_STATEMENT | syntax::VOID_EXPRESSION)
+                    )
+                {
+                    return None;
+                }
+                Some((selected, call.id))
+            })
+            .collect::<Option<_>>()?;
+        Some(PrivateTable { map, uses })
+    }
+
+    fn cut_table_value_is_weak_ref(&self, at: NodeId) -> Option<()> {
+        let call = self.call_site(self.through_assertions(at))?;
+        let (receiver, name) = self.member_access(call.callee)?;
+        let table = self.cut_private_table(receiver)?;
+        if TableMethod::select(&name, table.map)? != TableMethod::Get
+            || !table.uses.contains(&(TableMethod::Get, call.id))
+        {
+            return None;
+        }
+        for (method, use_site) in table.uses {
+            if method == TableMethod::Get {
+                let access = self.syntactic_parent(use_site)?;
+                let reference = self.member_reference(access)?;
+                let invocation = self.call_site(self.syntactic_parent(access)?)?;
+                if reference.receiver != use_site
+                    || reference.indexed
+                    || self.called_member_name(reference.key).as_deref() != Some("deref")
+                    || invocation.callee != access
+                {
+                    return None;
+                }
+                continue;
+            }
+            if method != TableMethod::Set {
+                continue;
+            }
+            let arguments = self.call_site(use_site)?.arguments(self);
+            let [key, value] = arguments.as_slice() else {
+                return None;
+            };
+            if self.kind_of(*key) == Some(syntax::SPREAD_ELEMENT) {
+                return None;
+            }
+            if !self.cut_weak_ref_allocation(*value) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// Resolve the operation from the same table as executable lowering. Only
+    /// the placed operand evaluations and potential handler are needed: the
+    /// table and the lookup payload do not need physical storage.
+    pub(super) fn probe_private_table_method(
+        &mut self,
+        id: NodeId,
+        reference: super::call_site::MemberReference,
+        arguments: &[NodeId],
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        let name = self.called_member_name(reference.key)?;
+        if name == "deref"
+            && !reference.indexed
+            && arguments.is_empty()
+            && ((reference.optional
+                && self
+                    .cut_table_value_is_weak_ref(reference.receiver)
+                    .is_some())
+                || self
+                    .cut_finalizer_members(reference.receiver)
+                    .is_some_and(|sources| {
+                        sources
+                            .into_iter()
+                            .all(|source| self.cut_weak_ref_allocation(source))
+                    }))
+        {
+            return Some((|| {
+                self.lower_for_its_effects(reference.receiver)?;
+                Ok(self.unknown_cut_value(id, self.type_of(id).unwrap_or(HirType::Erased)))
+            })());
+        }
+        if reference.optional {
+            return None;
+        }
+        let table = self.cut_private_table(reference.receiver)?;
+        let method = TableMethod::select(&name, table.map)?;
+        if !table.uses.contains(&(method, id))
+            || arguments
+                .iter()
+                .any(|&arg| self.kind_of(arg) == Some(syntax::SPREAD_ELEMENT))
+        {
+            return None;
+        }
+        let access = self.member_reference(reference.receiver)?;
+        Some((|| {
+            self.lower_for_its_effects(access.receiver)?;
+            self.evaluate_selected_member_key(reference.access)?;
+            for &argument in arguments {
+                self.lower_for_its_effects(argument)?;
+            }
+            if self.a_handler_in_this_function_would_catch() {
+                self.emit_the_raise_test(&self.origin(id));
+            }
+            Ok(self.unknown_cut_value(id, self.type_of(id).unwrap_or(HirType::Erased)))
+        })())
+    }
+
+    fn cut_weak_ref_allocation(&self, value: NodeId) -> bool {
+        self.invocation(self.through_assertions(value))
+            .filter(|allocation| allocation.construct)
+            .and_then(|allocation| self.cut_unpublished_intrinsic(allocation.callee))
+            .as_deref()
+            == Some("WeakRef")
+    }
+
+    /// A provided constructor whose methods cannot be reached through a
+    /// published object. Construction, branding and closed membership tests
+    /// can use its identity without publishing it.
+    pub(super) fn cut_unpublished_intrinsic(&self, at: NodeId) -> Option<String> {
+        let global = self.checked_global_reference(at)?;
+        self.cut_intrinsic_uses_are_closed(&global, &mut FxHashSet::default())?;
+        Some(global.name)
+    }
+
+    fn cut_intrinsic_uses_are_closed(
+        &self,
+        global: &CheckedGlobalReference,
+        seen: &mut FxHashSet<SymbolId>,
+    ) -> Option<()> {
+        if global.library != Library::Es || !global.bindings.is_empty() {
+            return None;
+        }
+        if !seen.insert(global.symbol) {
+            // A Set can contain its own constructor. Its other mentions are
+            // still checked by the active traversal of this symbol.
+            return Some(());
+        }
+        for &usage in self.snapshot.mentions_of(global.symbol) {
+            if self.kind_of(usage) != Some(syntax::IDENTIFIER) || !super::reads_a_name(self, usage)
+            {
+                continue;
+            }
+            let parent = self.syntactic_parent(usage)?;
+            let kind = self.kind_of(parent);
+            if kind.is_some_and(syntax::is_type_node)
+                || kind == Some(syntax::TYPE_OF_EXPRESSION)
+                || (self.snapshot.symbols[global.symbol.0 as usize]
+                    .declarations
+                    .contains(&parent)
+                    && self.name_node(parent) == Some(usage))
+                || self
+                    .invocation(parent)
+                    .is_some_and(|site| site.construct && site.callee == usage)
+                || (self.kind_of(parent) == Some(syntax::BINARY_EXPRESSION)
+                    && matches!(self.children(parent).as_slice(), [_, op, value]
+                        if *value == usage && self.kind_of(*op) == Some(syntax::INSTANCEOF_KEYWORD)))
+            {
+                continue;
+            }
+            let set = self.cut_membership_set(parent)?;
+            self.cut_intrinsic_uses_are_closed(&set, seen)?;
+        }
+        Some(())
+    }
+
+    /// The literal array is consumed directly by a fresh Set, and the Set's
+    /// only consumer is the provided membership method. A returned container
+    /// or an iterator over it could expose the constructors it holds.
+    fn cut_membership_set(&self, array: NodeId) -> Option<CheckedGlobalReference> {
+        if self.kind_of(array) != Some(syntax::ARRAY_LITERAL_EXPRESSION)
+            || self
+                .children(array)
+                .into_iter()
+                .any(|at| self.kind_of(at) == Some(syntax::SPREAD_ELEMENT))
+        {
+            return None;
+        }
+        let allocation = self.invocation(self.syntactic_parent(array)?)?;
+        let global = self.checked_global_reference(allocation.callee)?;
+        if !allocation.construct
+            || global.library != Library::Es
+            || global.name != "Set"
+            || allocation.arguments(self).as_slice() != [array]
+        {
+            return None;
+        }
+        let declaration = self.syntactic_parent(allocation.id)?;
+        let [Some(name), _, _, Some(initializer)] = self.child_slots::<4>(declaration)? else {
+            return None;
+        };
+        if self.kind_of(declaration) != Some(syntax::VARIABLE_DECLARATION)
+            || self.declaration_kind(declaration) != VariableKind::Const
+            || initializer != allocation.id
+        {
+            return None;
+        }
+        let symbol = self.node(name).symbol?;
+        if self.snapshot.modules.iter().any(|module| {
+            module
+                .exports
+                .iter()
+                .any(|(_, exported)| self.denoted_symbol(*exported) == symbol)
+        }) {
+            return None;
+        }
+        for &usage in self.snapshot.mentions_of(symbol) {
+            if usage == name || usage == declaration {
+                continue;
+            }
+            let at = self.syntactic_parent(usage)?;
+            let access = self.member_reference(at)?;
+            let (_, method) = self.member_access(at)?;
+            let call = self.call_site(self.syntactic_parent(at)?)?;
+            if access.receiver != usage
+                || access.optional
+                || call.callee != at
+                || call.optional
+                || TableMethod::select(&method, false) != Some(TableMethod::Has)
+                || !matches!(
+                    self.type_of(usage),
+                    Some(HirType::Managed(ManagedType::Set(_)))
+                )
+            {
+                return None;
+            }
+        }
+        Some(global)
+    }
+
     /// `map.forEach(cb)` and `set.forEach(cb)`, as the walk they are.
     ///
     /// The same loop `for...of` builds over a table -- `walk_cursor` for the
@@ -881,20 +1215,13 @@ impl FuncBuilder<'_> {
         }
 
         // (runtime function, arguments after the receiver, result)
-        let (helper, arity, ty) = match (name.as_str(), is_a_map) {
-            ("get", true) => ("nts_map_get", 1, HirType::Erased),
-            ("set", true) => ("nts_map_set", 2, table.clone()),
-            ("add", false) => ("nts_set_add", 1, table.clone()),
-            ("has", _) => ("nts_map_has", 1, HirType::Bool),
-            ("delete", _) => ("nts_map_delete", 1, HirType::Bool),
-            ("clear", _) => ("nts_map_clear", 0, HirType::Void),
-            _ => {
-                return Err(self.unsupported(
-                    member,
-                    &format!("`{what}#{name}`, which this table has not"),
-                ));
-            }
+        let Some(method) = TableMethod::select(&name, is_a_map) else {
+            return Err(self.unsupported(
+                member,
+                &format!("`{what}#{name}`, which this table has not"),
+            ));
         };
+        let (helper, arity, ty) = method.runtime(table);
         if arguments.len() != arity {
             return Err(self.unsupported(
                 id,

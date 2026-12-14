@@ -54,6 +54,98 @@ const A_BOUND_FUNCTION_IN_A_GENERIC: &str =
     "a `bind` inside a generic function or class, whose bound values a copy would re-type";
 
 impl FuncBuilder<'_> {
+    /// Binding a known function needs its reference and arguments evaluated.
+    /// Only a consumer of the result needs the new function and its layout.
+    pub(super) fn lower_discarded_bind(&mut self, id: NodeId) -> Result<bool, Diagnostic> {
+        let Some(site) = self.call_site(id) else {
+            return Ok(false);
+        };
+        let Some(member) = site.member(self) else {
+            return Ok(false);
+        };
+        if self.kind_of(id) != Some(syntax::CALL_EXPRESSION)
+            || site.optional
+            || self.ends_an_optional_chain(member.access)
+            || !self.is_function_typed(member.receiver)
+            || self
+                .member_access(member.access)
+                .is_none_or(|(_, name)| name != "bind")
+        {
+            return Ok(false);
+        }
+        let builtin = self
+            .snapshot
+            .call_targets
+            .get(&id)
+            .and_then(|target| target.declaration)
+            .and_then(|declaration| {
+                self.snapshot
+                    .declaration_sources
+                    .get(declaration.source.0 as usize)
+            })
+            .is_some_and(|source| {
+                nts_semantic_schema::Library::of_path(source.path.as_str())
+                    == Some(nts_semantic_schema::Library::Es)
+            });
+        let arguments = site.arguments(self);
+        if !builtin
+            || arguments
+                .iter()
+                .any(|&argument| self.kind_of(argument) == Some(syntax::SPREAD_ELEMENT))
+        {
+            return Ok(false);
+        }
+        let receiver = self.through_assertions(member.receiver);
+        if let Some(result) = self.lower_named_reference_effects(receiver) {
+            result?;
+        } else if !self.lower_function_reference_effects(receiver)? {
+            return Ok(false);
+        }
+        self.evaluate_selected_member_key(member.access)?;
+        for argument in arguments {
+            if let Some(result) = self.lower_named_reference_effects(argument) {
+                result?;
+            } else {
+                self.lower_for_its_effects(argument)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// These functions are guaranteed present after their reference evaluates.
+    /// A possibly absent or computed function value still needs a value read.
+    pub(super) fn lower_function_reference_effects(
+        &mut self,
+        id: NodeId,
+    ) -> Result<bool, Diagnostic> {
+        if matches!(
+            self.kind_of(id),
+            Some(syntax::ARROW_FUNCTION | syntax::FUNCTION_EXPRESSION)
+        ) {
+            return Ok(true);
+        }
+        if self.node(id).flags & syntax::NODE_FLAGS_OPTIONAL_CHAIN != 0 {
+            return Ok(false);
+        }
+        if let Some(member) = self.member_reference(id)
+            && let Some(symbol) = self.access_member_symbol(id, member.key)
+            && self.snapshot.symbols[symbol.0 as usize]
+                .declarations
+                .iter()
+                .any(|&declaration| {
+                    self.kind_of(declaration) == Some(syntax::METHOD_DECLARATION)
+                        && super::is_static_member(self.snapshot, declaration)
+                })
+            && let Some(reference) = self.ambient_static_reference(id, symbol)
+        {
+            self.check_ambient_value_root(id)?;
+            self.read_constructor_binding(member.receiver, &reference)?;
+            self.evaluate_selected_member_key(id)?;
+            return Ok(true);
+        }
+        self.lower_literal_method_reference(id)
+    }
+
     /// What a bound function holds and takes, from the `bind` call's node: its
     /// fields -- the function, the `this`, the bound arguments at the types the
     /// function declares for them -- and its own parameters and result, from the

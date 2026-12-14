@@ -436,6 +436,13 @@ impl FuncBuilder<'_> {
         if site.optional {
             return self.lower_optional_call(id);
         }
+        if self.probing_cut_writes()
+            && let Some(result) = self
+                .probe_registry_unregistration(site)
+                .or_else(|| self.probe_module_closure_call(site))
+        {
+            return result;
+        }
         let Some(target) = self.snapshot.call_targets.get(&id) else {
             return Err(self.unresolved_call(id));
         };

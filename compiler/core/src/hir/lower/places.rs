@@ -220,6 +220,10 @@ impl FuncBuilder<'_> {
         let [target] = children.as_slice() else {
             return Err(self.unsupported(id, "a `delete` of unexpected shape"));
         };
+        if let Some(result) = self.probe_class_prototype_delete(*target) {
+            result?;
+            return Ok(self.unknown_cut_value(id, HirType::Bool));
+        }
         if matches!(
             self.kind_of(*target),
             Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION)
@@ -359,6 +363,16 @@ impl FuncBuilder<'_> {
         if let Err(diagnostic) = self.check_class_binding(target) {
             return Some(Err(diagnostic));
         }
+        self.static_field_destination(target, member)
+            .map(|result| result.map(Place::Global))
+    }
+
+    /// Resolve a static field's slot without evaluating the reference.
+    pub(super) fn static_field_destination(
+        &self,
+        target: NodeId,
+        member: NodeId,
+    ) -> Option<Result<u32, Diagnostic>> {
         let symbol = self.access_member_symbol(target, member)?;
         if !is_static_member_symbol(self.snapshot, symbol) {
             return None;
@@ -389,7 +403,7 @@ impl FuncBuilder<'_> {
             }));
         }
         if let Some(&global) = self.module.variables.get(&symbol.0) {
-            return Some(Ok(Place::Global(global)));
+            return Some(Ok(global));
         }
         rebound.then(|| Err(self.unsupported_computed_static(target)))
     }

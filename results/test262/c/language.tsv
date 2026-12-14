@@ -2045,7 +2045,6 @@ test/language/expressions/class/elements/fields-duplicate-privatenames.js	fail	a
 test/language/expressions/class/elements/fields-literal-name-propname-constructor.js	pass	
 test/language/expressions/class/elements/fields-literal-name-static-propname-constructor.js	pass	
 test/language/expressions/class/elements/fields-literal-name-static-propname-prototype.js	fail	accepted: ran and threw Test262Error
-test/language/expressions/class/elements/fields-multiple-definitions-static-private-methods-proxy.js	fail	nts: uncaught Test262Error: throws: nothing was thrown
 test/language/expressions/class/elements/fields-string-name-propname-constructor.js	pass	
 test/language/expressions/class/elements/fields-string-name-static-propname-constructor.js	pass	
 test/language/expressions/class/elements/fields-string-name-static-propname-prototype.js	fail	accepted: ran and threw Test262Error
@@ -2150,12 +2149,10 @@ test/language/expressions/class/elements/static-comp-name-init-err-contains-argu
 test/language/expressions/class/elements/static-comp-name-init-err-contains-super.js	fail	accepted: was refused later (lowering)
 test/language/expressions/class/elements/static-literal-init-err-contains-arguments.js	fail	accepted: was refused later (lowering)
 test/language/expressions/class/elements/static-literal-init-err-contains-super.js	fail	accepted: ran and threw Test262Error
-test/language/expressions/class/elements/static-private-fields-proxy-default-handler-throws.js	fail	nts: uncaught Test262Error: throws: nothing was thrown
 test/language/expressions/class/elements/static-private-getter.js	fail	nts: uncaught Test262Error: Accessed static private getter from an arbitrary object
 test/language/expressions/class/elements/static-private-init-err-contains-arguments.js	fail	accepted: was refused later (lowering)
 test/language/expressions/class/elements/static-private-init-err-contains-super.js	fail	accepted: ran and threw Test262Error
 test/language/expressions/class/elements/static-private-method-subclass-receiver.js	fail	nts: uncaught Test262Error: D does not contain static private method #g
-test/language/expressions/class/elements/static-private-methods-proxy-default-handler-throws.js	fail	nts: uncaught Test262Error: throws: nothing was thrown
 test/language/expressions/class/elements/static-string-literal-name-init-err-contains-arguments.js	fail	accepted: was refused later (lowering)
 test/language/expressions/class/elements/static-string-literal-name-init-err-contains-super.js	fail	accepted: ran and threw Test262Error
 test/language/expressions/class/elements/string-literal-name-init-err-contains-arguments.js	fail	accepted: ran and threw Test262Error
@@ -5324,8 +5321,6 @@ test/language/module-code/top-level-await/syntax/export-dft-class-decl-await-exp
 test/language/module-code/top-level-await/syntax/export-dft-class-decl-await-expr-regexp.js	pass	
 test/language/module-code/top-level-await/syntax/export-dft-class-decl-await-expr-template-literal.js	pass	
 test/language/module-code/top-level-await/syntax/export-dft-class-decl-await-expr-this.js	pass	
-test/language/module-code/top-level-await/syntax/export-lex-decl-await-expr-func-expression.js	pass	
-test/language/module-code/top-level-await/syntax/export-var-await-expr-func-expression.js	pass	
 test/language/punctuators/S7.7_A2_T1.js	pass	
 test/language/punctuators/S7.7_A2_T10.js	pass	
 test/language/punctuators/S7.7_A2_T2.js	pass	
@@ -6551,7 +6546,6 @@ test/language/statements/class/elements/static-field-initializer-error.js	pass
 test/language/statements/class/elements/static-fielddefinition-initializer-abrupt-completion.js	fail	nts: uncaught Test262Error: throws: nothing was thrown
 test/language/statements/class/elements/static-literal-init-err-contains-arguments.js	fail	accepted: was refused later (lowering)
 test/language/statements/class/elements/static-literal-init-err-contains-super.js	fail	accepted: ran and threw Test262Error
-test/language/statements/class/elements/static-private-fields-proxy-default-handler-throws.js	fail	nts: uncaught Test262Error: throws: nothing was thrown
 test/language/statements/class/elements/static-private-getter.js	fail	nts: uncaught Test262Error: Accessed static private getter from an arbitrary object
 test/language/statements/class/elements/static-private-init-err-contains-arguments.js	fail	accepted: was refused later (lowering)
 test/language/statements/class/elements/static-private-init-err-contains-super.js	fail	accepted: ran and threw Test262Error
@@ -7642,7 +7636,6 @@ test/language/statements/for/tco-const-body.js	pass
 test/language/statements/for/tco-let-body.js	pass	
 test/language/statements/for/tco-lhs-body.js	pass	
 test/language/statements/for/tco-var-body.js	pass	
-test/language/statements/function/13.0_4-17gs.js	pass	
 test/language/statements/function/13.0_4-5gs.js	pass	
 test/language/statements/function/13.1-13gs.js	pass	
 test/language/statements/function/13.1-1gs.js	pass	

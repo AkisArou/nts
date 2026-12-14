@@ -63,6 +63,66 @@ fn has(prepared: &hir::Prepared, name: &str) -> bool {
 }
 
 #[test]
+fn a_deferred_cut_includes_unresolved_calls_and_reached_handler_writes() {
+    let corpus = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../")
+        .canonicalize_utf8()
+        .unwrap();
+    let fixture = corpus.join("tests/programs/a-raising-check-in-a-catch-keeps-its-source-owner");
+    let root = crate::scratch::ScratchDir::in_target("deferred-cut-effects");
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    for file in ["main.ts", "cycle.ts", "raise.ts", "visits.ts"] {
+        std::fs::copy(fixture.join("src").join(file), src.join(file)).unwrap();
+    }
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        format!(
+            r#"{{"extends":"{}","include":["src/**/*.ts"]}}"#,
+            corpus.join("tsconfig.fixtures.json")
+        ),
+    )
+    .unwrap();
+    let control = std::fs::read_to_string(fixture.join("src/late.ts")).unwrap();
+    let unresolved = control.replace("present(1)", "eval(\"throw 1\")");
+    let handler = control.replace("catch { lost = 98; }", "catch { lost = 98; note(); }");
+    for (label, late, keeps_reader) in [
+        ("resolved call and handler", &control, true),
+        ("unresolved call", &unresolved, false),
+        ("handler writes visits", &handler, false),
+    ] {
+        std::fs::write(src.join("late.ts"), late).unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert_eq!(
+                has(&prepared, "probeLazy"),
+                keeps_reader,
+                "{backend:?}: {label}: {:?}",
+                prepared.diagnostics
+            );
+            if keeps_reader {
+                assert_eq!(
+                    prepared.program.module_evaluation_cuts.len(),
+                    3,
+                    "{backend:?}: {label}: {:?}",
+                    prepared.diagnostics
+                );
+            } else {
+                assert!(
+                    prepared
+                        .diagnostics
+                        .iter()
+                        .any(|d| { d.code == "NTS1003" && d.message.contains("reads `visits`") }),
+                    "{backend:?}: {label}: {:?}",
+                    prepared.diagnostics
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_null_constant_read_depends_on_its_initializer_statement() {
     let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -496,4 +556,1395 @@ fn a_refused_module_initializer_is_recorded_as_a_cut() {
         "the one refused initializer: {:?}",
         prepared.diagnostics
     );
+}
+
+#[test]
+fn an_unused_initializer_without_storage_names_the_cut() {
+    let root = crate::scratch::ScratchDir::in_target("module-initializer-disposition");
+    let config = root.join("tsconfig.json");
+    let source = root.join("main.js");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[],"allowJs":true},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    for (body, reason, has_work) in [
+        (
+            "var unused = new Boolean(true);",
+            Some("unrepresentable type (`Boolean`)"),
+            false,
+        ),
+        (
+            "var unused = new Boolean(true); console.log(42);",
+            Some("unrepresentable type (`Boolean`)"),
+            true,
+        ),
+        (
+            "var { unused } = { unused: new Boolean(true) };",
+            Some("unrepresentable type"),
+            false,
+        ),
+        (
+            "class C { static unused = new Boolean(true); }",
+            Some("unrepresentable type"),
+            false,
+        ),
+        (
+            "const C = class { static unused = new Boolean(true); };",
+            Some("unrepresentable type (`Boolean`)"),
+            false,
+        ),
+        (
+            "var unused = new Function(\"return 1\");",
+            Some("a `new` of unrepresentable type (`Function`)"),
+            false,
+        ),
+        (
+            "export const unused = await function () { return 1; };",
+            Some("top-level `await`"),
+            false,
+        ),
+        ("const unused = 42;", None, false),
+        ("var unused = Boolean(true); console.log(42);", None, true),
+        ("var unused = undefined;", None, false),
+        ("var unused = undefined; console.log(42);", None, true),
+        ("var unused = (console.log(42), undefined);", None, true),
+    ] {
+        std::fs::write(&source, body).unwrap();
+        let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
+            .with_checkers(std::num::NonZeroU16::MIN)
+            .snapshot(&config)
+            .unwrap();
+        assert!(!snapshot.has_errors(), "{body}: {:?}", snapshot.diagnostics);
+        let raw = hir::lower::lower(&snapshot);
+        assert_eq!(
+            raw.program.module_evaluation_cuts.len(),
+            usize::from(reason.is_some()),
+            "{body}: {:?}",
+            raw.diagnostics
+        );
+        if let Some(reason) = reason {
+            assert!(
+                raw.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.code == "NTS1001" && diagnostic.message.contains(reason)
+                }),
+                "{body}: {reason}: {:?}",
+                raw.diagnostics
+            );
+        }
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = hir::prepare(&snapshot, backend, hir::EntryUnwind::Terminal).unwrap();
+            assert_eq!(
+                prepared.program.module_evaluation_cuts,
+                raw.program.module_evaluation_cuts
+            );
+            let init = prepared
+                .program
+                .funcs
+                .iter()
+                .find(|func| func.name == hir::lower::MODULE_INIT)
+                .expect("module initializer");
+            assert_eq!(
+                init.blocks.iter().any(|block| !block.ops.is_empty()),
+                has_work,
+                "{backend:?}: {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_named_function_alias_only_needs_storage_when_consumed_as_a_value() {
+    let root = crate::scratch::ScratchDir::in_target("module-alias-disposition");
+    let config = root.join("tsconfig.json");
+    let source = root.join("main.ts");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    for (body, refuses) in [
+        (
+            "const callback = indirect; export function work(n: string) { return callback(n); }",
+            false,
+        ),
+        (
+            "const escaped = escapedWriter; export function work(n: string) { return escaped(n); }",
+            false,
+        ),
+        ("const callback = indirect; export { callback };", false),
+        (
+            "const callback = indirect; export function work() { return callback; }",
+            true,
+        ),
+    ] {
+        std::fs::write(
+            &source,
+            format!(
+                "function indirect(n: string) {{ return n + \"!\"; }}\n\
+                 function escapedWriter(n: string) {{ return n + \"?\"; }}\n{body}"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert_eq!(
+                prepared.program.module_evaluation_cuts.as_slice(),
+                [],
+                "{backend:?}: {body}"
+            );
+            if refuses {
+                assert!(prepared.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.code == "NTS1001" && diagnostic.message.contains("closure layout")
+                }));
+            } else {
+                assert!(
+                    prepared.diagnostics.is_empty(),
+                    "{:?}",
+                    prepared.diagnostics
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_typed_constructor_alias_has_no_storage_for_a_value_read() {
+    let root = crate::scratch::ScratchDir::in_target("module-constructor-alias-disposition");
+    let config = root.join("tsconfig.json");
+    let source = root.join("main.ts");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    let control = include_str!(
+        "../../../tests/programs/a-constructor-reached-through-a-typed-const-alias/src/main.ts"
+    );
+    for read_alias in ["", "\nexport function readAlias() { return C; }\n"] {
+        std::fs::write(&source, format!("{control}{read_alias}")).unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert_eq!(
+                prepared.program.module_evaluation_cuts.as_slice(),
+                [],
+                "{backend:?}: {read_alias}"
+            );
+            assert_eq!(
+                prepared.diagnostics.len(),
+                usize::from(!read_alias.is_empty()),
+                "{backend:?}: {:?}",
+                prepared.diagnostics
+            );
+            if let Some(diagnostic) = prepared.diagnostics.first() {
+                assert_eq!(diagnostic.code, "NTS1001");
+                assert!(diagnostic.message.contains("closure layout"));
+                assert!(diagnostic.primary.span.start as usize > control.len());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_closure_carries_a_static_initializer_throw_back_to_its_caller() {
+    let root = crate::scratch::ScratchDir::in_target("class-static-raising");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    for class in [
+        "class Subject { static value = raises(); }",
+        "const Subject = class { static { raises(); } };",
+    ] {
+        std::fs::write(
+            root.join("main.ts"),
+            format!(
+                "function raises(): number {{ throw 42; }}\n\
+                 function attempt(run: () => void): unknown {{\n\
+                   try {{ run(); }} catch (error) {{ return error; }}\n\
+                   return 0;\n\
+                 }}\n\
+                 export function caught(): unknown {{ return attempt(() => {{ {class} }}); }}\n"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert!(
+                prepared.diagnostics.is_empty(),
+                "{backend:?}: {:?}",
+                prepared.diagnostics
+            );
+            assert!(has(&prepared, "caught"), "{backend:?}: {class}");
+            assert!(prepared.program.funcs.iter().any(|func| {
+                func.name.contains("@raises") && func.values.iter().any(|value| {
+                    matches!(&value.kind, hir::OpKind::Call { callee: hir::Callee::Direct(name), .. }
+                             if name == "raises@raises")
+                })
+            }), "{backend:?}: the caller needs the actual raising initializer: {class}");
+        }
+    }
+}
+
+#[test]
+fn a_cut_class_accounts_for_writes_in_an_unsupported_static_initializer() {
+    let root = crate::scratch::ScratchDir::in_target("class-static-cut-effects");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    for (effect, writes_count) in [("count = 7, ", true), ("", false)] {
+        std::fs::write(
+            root.join("main.js"),
+            format!(
+                "let count = 0;\n\
+                 class C {{\n\
+                   static ignored = ({effect}new Boolean(true));\n\
+                   static fail = eval(\"1\");\n\
+                 }}\n\
+                 console.log(42);\n\
+                 export function read() {{ return count; }}\n"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert!(prepared.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "NTS1001" && diagnostic.message.contains("`Boolean`")
+            }));
+            assert!(prepared.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "NTS1005"
+                    && prepared
+                        .program
+                        .module_evaluation_cuts
+                        .contains(&diagnostic.primary)
+            }));
+            assert_eq!(
+                has(&prepared, "read"),
+                !writes_count,
+                "{backend:?}: {:?}",
+                prepared.diagnostics
+            );
+            assert_eq!(
+                prepared.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.code == "NTS1003" && diagnostic.message.contains("reads `count`")
+                }),
+                writes_count
+            );
+            let init = prepared
+                .program
+                .funcs
+                .iter()
+                .find(|func| func.name == hir::lower::MODULE_INIT)
+                .unwrap();
+            assert!(
+                init.values.iter().any(|value| matches!(
+                    &value.kind,
+                    hir::OpKind::Call { callee: hir::Callee::External(name), .. }
+                        if name == "nts_console_write"
+                )),
+                "{backend:?}: the sibling print must survive"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cut_class_accounts_only_for_callable_bodies_it_enters() {
+    let root = crate::scratch::ScratchDir::in_target("class-static-cut-callable");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    for (initializer, writes_count) in [
+        ("() => {}", false),
+        ("() => { count = 7; }", false),
+        ("(() => { count = 7; })()", true),
+        ("new Promise((resolve) => { count = 7; resolve(0); })", true),
+        ("(() => { try {} catch { count = 7; } })()", false),
+        (
+            "(() => { try { if (false) throw 1; } catch { count = 7; } })()",
+            false,
+        ),
+        ("(() => { try { throw 1; } catch { count = 7; } })()", true),
+    ] {
+        std::fs::write(
+            root.join("main.js"),
+            format!(
+                "let count = 0;\n\
+                 class C {{\n\
+                   static ignored = {initializer};\n\
+                   static fail = new Boolean(true);\n\
+                 }}\n\
+                 console.log(42);\n\
+                 export function read() {{ return count; }}\n"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert!(
+                prepared.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.code == "NTS1001" && diagnostic.message.contains("`Boolean`")
+                }),
+                "{backend:?}: {initializer}: {:?}",
+                prepared.diagnostics
+            );
+            assert_eq!(
+                has(&prepared, "read"),
+                !writes_count,
+                "{backend:?}: {initializer}: {:?}",
+                prepared.diagnostics
+            );
+            assert_eq!(
+                prepared.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.code == "NTS1003" && diagnostic.message.contains("reads `count`")
+                }),
+                writes_count,
+                "{backend:?}: {initializer}: {:?}",
+                prepared.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cut_accounts_for_calls_through_receivers_and_computed_class_keys() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-receiver-and-key");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    for (statement, control, refusal) in [
+        (
+            "((function () { count = 7; }).call(undefined), new Boolean(true));",
+            "((function () { count = 7; }).call(undefined), true);",
+            "`Boolean`",
+        ),
+        (
+            "(({ run() { count = 7; } }).run(), new Boolean(true));",
+            "(({ run() { count = 7; } }).run(), true);",
+            "`Boolean`",
+        ),
+        (
+            "class C { static [(count = 7, String(count))] = 3; }",
+            "class C { static fixed = 3; }",
+            "a member whose name the program computes",
+        ),
+        (
+            "class C { [(count = 7, String(count))]() {} }",
+            "class C { fixed() {} }",
+            "a member whose name the program computes",
+        ),
+    ] {
+        for (arm, cut) in [(statement, true), (control, false)] {
+            std::fs::write(
+                root.join("main.js"),
+                format!(
+                    "let count = 0;\n{arm}\nconsole.log(42);\n\
+                     export function read() {{ return count; }}\n"
+                ),
+            )
+            .unwrap();
+            for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+                let prepared = prepare_config_for(&config, backend);
+                assert_eq!(
+                    prepared.program.module_evaluation_cuts.len(),
+                    usize::from(cut),
+                    "{backend:?}: {arm}: {:?}",
+                    prepared.diagnostics
+                );
+                assert_eq!(
+                    has(&prepared, "read"),
+                    !cut,
+                    "{backend:?}: {arm}: {:?}",
+                    prepared.diagnostics
+                );
+                if cut {
+                    for (code, message) in [("NTS1001", refusal), ("NTS1003", "reads `count`")] {
+                        assert!(
+                            prepared.diagnostics.iter().any(|diagnostic| {
+                                diagnostic.code == code && diagnostic.message.contains(message)
+                            }),
+                            "{backend:?}: {arm}: {code}: {:?}",
+                            prepared.diagnostics
+                        );
+                    }
+                } else {
+                    assert!(
+                        prepared.diagnostics.is_empty(),
+                        "{:?}",
+                        prepared.diagnostics
+                    );
+                }
+                let init = prepared
+                    .program
+                    .funcs
+                    .iter()
+                    .find(|func| func.name == hir::lower::MODULE_INIT)
+                    .unwrap();
+                assert!(
+                    init.values.iter().any(|value| matches!(
+                        &value.kind,
+                        hir::OpKind::Call { callee: hir::Callee::External(name), .. }
+                            if name == "nts_console_write"
+                    )),
+                    "{backend:?}: {arm}: the sibling print must survive"
+                );
+            }
+        }
+    }
+}
+
+// Source statement, whether it is cut, whether its reader is stale, and whether a store survives.
+const CUT_EFFECT_CASES: &[(&str, bool, bool, bool)] = &[
+    (
+        "class C { static [Symbol.iterator] = (count = 7, new Boolean(true)); }",
+        true,
+        true,
+        false,
+    ),
+    (
+        "class C { static [Symbol.iterator] = (count = 7, true); }",
+        false,
+        false,
+        true,
+    ),
+    (
+        "class C { static field = (count = 7, new Boolean(true)); }",
+        true,
+        true,
+        false,
+    ),
+    (
+        "class C { static field = (count = 7, true); }",
+        false,
+        false,
+        true,
+    ),
+    (
+        "{ const write = () => { count = 7; }; (write(), new Boolean(true)); }",
+        true,
+        true,
+        false,
+    ),
+    (
+        "{ const write = () => { count = 7; }; (write(), true); }",
+        false,
+        false,
+        true,
+    ),
+    (
+        "((() => { count = 7; }).bind(undefined)(), new Boolean(true));",
+        true,
+        true,
+        false,
+    ),
+    (
+        "((() => { count = 7; }).bind(undefined)(), true);",
+        false,
+        false,
+        true,
+    ),
+    (
+        "(({ get run() { count = 7; return 0; } }).run, new Boolean(true));",
+        true,
+        true,
+        false,
+    ),
+    (
+        "(({ get run() { count = 7; return 0; } }).run, true);",
+        false,
+        false,
+        true,
+    ),
+    (
+        "class C { static fail = new Boolean(true); static { try {} catch { count = 7; } } }",
+        true,
+        false,
+        false,
+    ),
+    (
+        "class C { static fail = new Boolean(true); static { try {} catch {} } }",
+        true,
+        false,
+        false,
+    ),
+    (
+        "class C { static fail = new Boolean(true); static { try { throw 1; } catch { count = 7; } } }",
+        true,
+        true,
+        false,
+    ),
+];
+
+#[test]
+fn module_cuts_use_resolved_effects_or_keep_possible_writes() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-effects");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    for &(statement, cuts, stale, write) in CUT_EFFECT_CASES {
+        std::fs::write(
+            root.join("main.js"),
+            format!("let count = 0;\n{statement}\nconsole.log(42);\nexport function read() {{ return count; }}\n"),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert_eq!(
+                prepared.program.module_evaluation_cuts.len(),
+                usize::from(cuts),
+                "{backend:?}: {statement}: {:?}",
+                prepared.diagnostics
+            );
+            assert_eq!(
+                has(&prepared, "read"),
+                !stale,
+                "{backend:?}: {statement}: {:?}",
+                prepared.diagnostics
+            );
+            assert_eq!(
+                prepared
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "NTS1003" && d.message.contains("reads `count`")),
+                stale
+            );
+            assert_eq!(
+                prepared
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "NTS1001" && d.message.contains("`Boolean`")),
+                cuts
+            );
+            let init = prepared
+                .program
+                .funcs
+                .iter()
+                .find(|f| f.name == hir::lower::MODULE_INIT)
+                .unwrap();
+            assert!(
+                init.values.iter().any(|value| matches!(
+                    &value.kind, hir::OpKind::Call { callee: hir::Callee::External(name), .. }
+                        if name == "nts_console_write"
+                )),
+                "{backend:?}: {statement}"
+            );
+            if write {
+                assert!(
+                    prepared.program.funcs.iter().any(|func| {
+                        func.values.iter().any(|op| {
+                            matches!(op.kind, hir::OpKind::GlobalSet { global, .. }
+                        if prepared.program.globals[global as usize].name == "count")
+                        })
+                    }),
+                    "{backend:?}: {statement}"
+                );
+            }
+        }
+    }
+}
+
+const BUILTIN_CUT_CASES: &[(&str, bool)] = &[
+    ("const ignored = new WeakMap();", false),
+    (
+        "const ignored = new FinalizationRegistry(() => { count = 7; });",
+        true,
+    ),
+    (
+        "const ignored = new WeakMap({ *[Symbol.iterator]() { count = 7; } });",
+        true,
+    ),
+    ("Object.getOwnPropertyNames(C.prototype);", false),
+    (
+        "const descriptor = {__proto__: null, value: 1}; Object.defineProperty(C.prototype, 'p', descriptor);",
+        false,
+    ),
+    ("(({ p: 0 })['p'] = 7, new Boolean(true));", false),
+    (
+        "(({ set p(n) { count = n; } })['p'] = 7, new Boolean(true));",
+        true,
+    ),
+    (
+        "Object.getOwnPropertyNames(new Proxy(C.prototype, {}));",
+        true,
+    ),
+    (
+        "Object.defineProperty(C.prototype, 'p', {get: () => { count = 7; }});",
+        true,
+    ),
+    (
+        "Object.defineProperty(new Proxy(C.prototype, {}), 'p', {get: () => { count = 7; }});",
+        true,
+    ),
+    (
+        "Object.defineProperty(C.prototype, 'p', {get value() { count = 7; return 1; }});",
+        true,
+    ),
+    (
+        "Object.defineProperty(new Proxy({ set p(n) { count = n; } }, {defineProperty(target, key, d) { return Reflect.set(target, key, d.value); }}), 'p', {value: 7});",
+        true,
+    ),
+    (
+        "{ ({ set p(n) { count = n; } }).p = 7; Object.defineProperty(C.prototype, 'p', {value: 1}); }",
+        true,
+    ),
+    (
+        "for (const key of Object.getOwnPropertyNames(C.prototype)) { const d = Object.getOwnPropertyDescriptor(C.prototype, key); if (d === undefined || d.enumerable) continue; d.enumerable = true; Object.defineProperty(C.prototype, key, d); }",
+        false,
+    ),
+    (
+        "for (const key of Object.getOwnPropertyNames(C.prototype)) { const d = Object.getOwnPropertyDescriptor(C.prototype, key); if (d === undefined || d.enumerable) continue; count = 7; Object.defineProperty(C.prototype, key, d); }",
+        true,
+    ),
+    (
+        "Object.defineProperty(C.prototype, 'other', {value: 1}); Object.defineProperty(C.prototype.p, 'length', {value: 1});",
+        false,
+    ),
+    (
+        "Object.defineProperty(C.prototype, 'p', {get: () => { count = 7; return () => {}; }}); Object.defineProperty(C.prototype.p, 'length', {value: 1});",
+        true,
+    ),
+    (
+        "function define(target, key, d) { if (key === 'other') Object.defineProperty(target, key, d); } Object.defineProperty(C.prototype.p, 'length', {value: 1});",
+        false,
+    ),
+    (
+        "function define(target, key, d) { if (key === 'other') { key = 'p'; Object.defineProperty(target, key, d); } } Object.defineProperty(C.prototype.p, 'length', {value: 1});",
+        true,
+    ),
+    (
+        "export function define(target, key, d) { Object.defineProperty(target, key, d); } Object.defineProperty(C.prototype.p, 'length', {value: 1});",
+        false,
+    ),
+    (
+        "export function define(target, key, d) { Object.defineProperty(target, key, d); } define(C.prototype, 'p', {get: () => { count = 7; return () => {}; }}); Object.defineProperty(C.prototype.p, 'length', {value: 1});",
+        true,
+    ),
+    (
+        "function f() {} (f['option'] = 1, new Boolean(true));",
+        false,
+    ),
+    (
+        "function f() {} Object.defineProperty(Function.prototype, 'option', {set: () => { count = 7; }}); (f['option'] = 1, new Boolean(true));",
+        true,
+    ),
+];
+
+#[test]
+fn a_cut_builtin_only_narrows_resolved_ordinary_operations() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-builtin-effects");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    for &(statement, stale) in BUILTIN_CUT_CASES {
+        std::fs::write(
+            root.join("main.js"),
+            format!(
+                "let count = 0;\nclass C {{ p() {{}} }}\n\
+                 export function write() {{ count = 7; }}\n{statement}\n\
+                 console.log(42);\nexport function read() {{ return count; }}\n"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert_ne!(
+                prepared.program.module_evaluation_cuts,
+                Vec::new(),
+                "{backend:?}: {statement}: {:?}",
+                prepared.diagnostics
+            );
+            assert_eq!(
+                has(&prepared, "read"),
+                !stale,
+                "{backend:?}: {statement}: {:?}",
+                prepared.diagnostics
+            );
+            assert_eq!(
+                prepared
+                    .diagnostics
+                    .iter()
+                    .any(|d| { d.code == "NTS1003" && d.message.contains("reads `count`") }),
+                stale,
+                "{backend:?}: {statement}: {:?}",
+                prepared.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cut_typed_array_update_only_tracks_its_operand_writes() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-typed-array-update");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    for (index, stale) in [("0", false), ("write()", true)] {
+        std::fs::write(
+            root.join("main.ts"),
+            format!(
+                "let count = 0;
+                 const bytes = new Uint8Array(4);
+                 export function write() {{ count = 7; return 0; }}
+                 bytes[{index}]! |= 1;
+                 export function read() {{ return count; }}"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert!(
+                !prepared.program.module_evaluation_cuts.is_empty(),
+                "{backend:?}: {:?}",
+                prepared.diagnostics
+            );
+            assert_eq!(
+                has(&prepared, "read"),
+                !stale,
+                "{backend:?}: {index}: {:?}",
+                prepared.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cut_implicit_constructor_tracks_registered_callback_writes() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-registered-constructor");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    for (callback, stale) in [("", false), ("count = 7;", true)] {
+        std::fs::write(
+            root.join("main.ts"),
+            format!(
+                "let count = 0;
+                 class Base {{ map = new WeakMap<object, number>(); }}
+                 class Holder extends Base {{
+                     #held = new WeakMap<object, number>();
+                     #references = new Map<number, WeakRef<object>>();
+                     hold(value: object) {{ this.#references.set(0, new WeakRef(value)); }}
+                     finalizer = new FinalizationRegistry<{{ ref: WeakRef<object> }}>((held) => {{
+                         void held;
+                         void this.#held;
+                         if (this.#references.get(0)?.deref() === undefined)
+                             this.#references.delete(0);
+                         {callback}
+                     }});
+                 }}
+                 const holder = new Holder();
+                 export function write() {{ count = 8; }}
+                 export function read() {{ return count; }}"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert!(
+                !prepared.program.module_evaluation_cuts.is_empty(),
+                "{backend:?}: {:?}",
+                prepared.diagnostics
+            );
+            assert_eq!(
+                has(&prepared, "read"),
+                !stale,
+                "{backend:?}: {callback}: {:?}",
+                prepared.diagnostics
+            );
+            assert_eq!(
+                prepared
+                    .diagnostics
+                    .iter()
+                    .any(|d| { d.code == "NTS1003" && d.message.contains("reads `count`") }),
+                stale,
+                "{backend:?}: {callback}: {:?}",
+                prepared.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cut_keeps_constructor_identity_separate_from_constructor_escape() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-constructor-membership");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("main.ts"),
+        "export { consume } from './identities';
+         let count = 0;
+         class Registry {
+             #map = new Map<number, WeakRef<object>>();
+             remember(value: object) { this.#map.set(0, new WeakRef(value)); }
+             #finalizer = new FinalizationRegistry<number>((key) => {
+                 if (this.#map.get(key)?.deref() === undefined) this.#map.delete(key);
+             });
+         }
+         const registry = new Registry();
+         export function write() { count = 8; }
+         export function read() { return count; }",
+    )
+    .unwrap();
+    for (use_set, stale) in [("known.has(value)", false), ("known", true)] {
+        std::fs::write(
+            root.join("identities.ts"),
+            format!(
+                "export function consume(value: unknown): unknown {{
+                     const known = new Set<unknown>([Map, Set]);
+                     return {use_set};
+                 }}"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert!(!prepared.program.module_evaluation_cuts.is_empty());
+            assert_eq!(
+                has(&prepared, "read"),
+                !stale,
+                "{backend:?}: {use_set}: {:?}",
+                prepared.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cut_keeps_namespace_publication_on_its_resolved_module() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-namespace-publication");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("data.ts"), "export const flag = 1;").unwrap();
+    std::fs::write(
+        root.join("configure.ts"),
+        "export const flag = 1;
+         export function install(target: object, parent: object) {
+             Object.setPrototypeOf(target, parent);
+         }",
+    )
+    .unwrap();
+    for (namespace, stale) in [("data", false), ("configure", true)] {
+        std::fs::write(
+            root.join("main.ts"),
+            format!(
+                "import * as ns from './{namespace}';
+                 export {{ install }} from './configure';
+                 let count = 0;
+                 const source = {{ flag: ns.flag }};
+                 function callable() {{ return 1; }}
+                 (callable as unknown as Record<PropertyKey, unknown>)['custom'] = source.flag;
+                 export function write() {{ count = 7; }}
+                 export function read() {{ return count; }}"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert!(!prepared.program.module_evaluation_cuts.is_empty());
+            assert_eq!(
+                has(&prepared, "read"),
+                !stale,
+                "{backend:?}: {namespace}: {:?}",
+                prepared.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cut_finalizer_reads_the_data_its_registry_delivers() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-finalizer-data");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    for (held, stale) in [
+        ("{ ref: new WeakRef(value) }", false),
+        (
+            "{ get ref() { count = 7; return new WeakRef(value); } }",
+            true,
+        ),
+    ] {
+        std::fs::write(
+            root.join("main.ts"),
+            format!(
+                "let count = 0;
+                 const registry = new FinalizationRegistry<{{ ref: WeakRef<object> }}>((held) => {{
+                     void held.ref.deref();
+                 }});
+                 export function register(value: object) {{ registry.register(value, {held}); }}
+                 export function write() {{ count = 8; }}
+                 export function read() {{ return count; }}"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert!(!prepared.program.module_evaluation_cuts.is_empty());
+            assert_eq!(
+                has(&prepared, "read"),
+                !stale,
+                "{backend:?}: {held}: {:?}",
+                prepared.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cut_follows_the_branch_selected_by_a_resolved_call() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-call-arguments");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    for (argument, stale) in [("", false), ("{ run: true }", true)] {
+        std::fs::write(
+            root.join("main.ts"),
+            format!(
+                "let count = 0;
+                 function apply(run: boolean | undefined) {{ if (run) count = 7; }}
+                 function init(options?: {{ run: boolean }}) {{ apply(options?.run); }}
+                 (init({argument}), new Boolean(true));
+                 export function read() {{ return count; }}"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert!(!prepared.program.module_evaluation_cuts.is_empty());
+            assert_eq!(
+                has(&prepared, "read"),
+                !stale,
+                "{backend:?}: {argument}: {:?}",
+                prepared.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cut_uses_the_field_supplier_before_requesting_the_record_layout() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-unrepresented-record");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    for (member, stale) in [
+        ("mark: 1", false),
+        ("get mark() { count = 7; return 1; }", true),
+    ] {
+        std::fs::write(
+            root.join("main.ts"),
+            format!(
+                "let count = 0;
+                 interface Held {{ weak: WeakRef<object> | null; mark: number }}
+                 const registry = new FinalizationRegistry<{{ record: Held }}>((held) => {{
+                     void held.record.mark;
+                 }});
+                 export function register(value: object) {{
+                     const record: Held = {{ weak: null, {member} }};
+                     registry.register(value, {{ record }});
+                 }}
+                 export function write() {{ count = 8; }}
+                 export function read() {{ return count; }}"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert!(!prepared.program.module_evaluation_cuts.is_empty());
+            assert_eq!(
+                has(&prepared, "read"),
+                !stale,
+                "{backend:?}: {member}: {:?}",
+                prepared.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cut_calls_the_body_of_a_method_without_instance_storage() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-unrepresented-method");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    for (write, stale) in [("", false), ("count = 7;", true)] {
+        std::fs::write(
+            root.join("main.ts"),
+            format!(
+                "let count = 0;
+                 class C {{
+                     #storage = new WeakMap<object, number>();
+                     run() {{ void this.#storage; {write} }}
+                 }}
+                 let invoke!: (value: C) => void;
+                 class Owner {{ static {{ invoke = (value) => {{ value.run(); }}; }} }}
+                 invoke(new C());
+                 export function write() {{ count = 8; }}
+                 export function read() {{ return count; }}"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert!(!prepared.program.module_evaluation_cuts.is_empty());
+            assert_eq!(
+                has(&prepared, "read"),
+                !stale,
+                "{backend:?}: {write}: {:?}",
+                prepared.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cut_constructor_resolves_callback_writes_across_imports() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-imported-callback");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("counter.ts"),
+        "export let count = 0; export function update() { count = 7; }",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("main.ts"),
+        "import { count } from './counter.js';
+         import { Holder } from './holder.js';
+         const holder = new Holder();
+         export function read() { return count; }",
+    )
+    .unwrap();
+    for (callback, stale) in [("", false), ("update();", true)] {
+        std::fs::write(
+            root.join("holder.ts"),
+            format!(
+                "import {{ update }} from './counter.js';
+                 export class Holder {{
+                     map = new WeakMap<object, number>();
+                     finalizer = new FinalizationRegistry<number>(() => {{ {callback} }});
+                 }}"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert!(
+                !prepared.program.module_evaluation_cuts.is_empty(),
+                "{backend:?}: {:?}",
+                prepared.diagnostics
+            );
+            assert_eq!(
+                has(&prepared, "read"),
+                !stale,
+                "{backend:?}: {callback}: {:?}",
+                prepared.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cut_downcast_leaves_unrelated_bindings_live() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-downcast");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    for (initializer, resolved) in [
+        ("base", true),
+        ("(globalThis as any).getLeaf() as Leaf", false),
+    ] {
+        std::fs::write(
+            root.join("main.ts"),
+            format!(
+                "class Base {{ kind = 1; }}
+                 class Leaf extends Base {{ extra = 2; }}
+                 function make(): Base {{ return new Leaf(); }}
+                 const base = make();
+                 let assigned = 0;
+                 let direct = 0;
+                 let unrelated = 0;
+                 export function write() {{ unrelated = 7; }}
+                 if (base instanceof Leaf) {{
+                     const alias = {initializer};
+                     assigned = alias.extra;
+                 }}
+                 if (base instanceof Leaf) direct = base.extra;
+                 export function readAssigned() {{ return assigned; }}
+                 export function readDirect() {{ return direct; }}
+                 export function readUnrelated() {{ return unrelated; }}"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            let cuts = &prepared.program.module_evaluation_cuts;
+            assert!(
+                if resolved {
+                    cuts.len() == 1
+                } else {
+                    !cuts.is_empty()
+                },
+                "{backend:?}: {initializer}: {:?}",
+                prepared.diagnostics
+            );
+            for (name, binding, kept) in [
+                ("readAssigned", "assigned", false),
+                ("readDirect", "direct", resolved),
+                ("readUnrelated", "unrelated", resolved),
+            ] {
+                assert_eq!(
+                    has(&prepared, name),
+                    kept,
+                    "{backend:?}: {initializer}: {:?}",
+                    prepared.diagnostics
+                );
+                assert_eq!(
+                    prepared.diagnostics.iter().any(|d| {
+                        d.code == "NTS1003" && d.message.contains(&format!("reads `{binding}`"))
+                    }),
+                    !kept,
+                    "{backend:?}: {initializer}: {:?}",
+                    prepared.diagnostics
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cut_class_accounts_for_writes_to_another_static_field() {
+    let root = crate::scratch::ScratchDir::in_target("class-static-cut-property");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    for target in ["C.f", "C[\"f\"]"] {
+        for (result, cuts) in [("new Boolean(true)", true), ("true", false)] {
+            std::fs::write(
+                root.join("main.js"),
+                format!(
+                    "class C {{ static f = 1; }}\n\
+                     class D {{ static ignored = ({target} = 7, {result}); }}\n\
+                     console.log(42);\n\
+                     export function read() {{ return C.f; }}\n"
+                ),
+            )
+            .unwrap();
+            for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+                let prepared = prepare_config_for(&config, backend);
+                assert_eq!(
+                    has(&prepared, "read"),
+                    !cuts,
+                    "{backend:?}: {target}: {:?}",
+                    prepared.diagnostics
+                );
+                if cuts {
+                    assert!(
+                        prepared.diagnostics.iter().any(|diagnostic| {
+                            diagnostic.code == "NTS1003"
+                                && diagnostic.message.contains("reads `C.f`")
+                        }),
+                        "{backend:?}: {target}: {:?}",
+                        prepared.diagnostics
+                    );
+                } else {
+                    assert!(
+                        prepared.diagnostics.is_empty(),
+                        "{:?}",
+                        prepared.diagnostics
+                    );
+                    let init = prepared
+                        .program
+                        .funcs
+                        .iter()
+                        .find(|func| func.name == hir::lower::MODULE_INIT)
+                        .unwrap();
+                    assert!(
+                        init.values.iter().any(|value| matches!(
+                            &value.kind,
+                            hir::OpKind::GlobalSet { global, .. }
+                                if prepared.program.globals[*global as usize].name == "C.f"
+                        )),
+                        "{backend:?}: the control must store into C.f through {target}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_static_field_initializers_write_one_property_in_source_order() {
+    let root = crate::scratch::ScratchDir::in_target("class-static-repeated-field");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    for (first, second) in [("++n", "++n"), ("1", "2")] {
+        std::fs::write(
+            root.join("main.js"),
+            format!(
+                "let n = 0;\n\
+                 class C {{\n\
+                   static f = {first};\n\
+                   static {{ console.log(C.f); }}\n\
+                   static f = {second};\n\
+                 }}\n\
+                 console.log(C.f);\n\
+                 export {{}};\n"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert!(
+                prepared.diagnostics.is_empty(),
+                "{backend:?}: {:?}",
+                prepared.diagnostics
+            );
+            let slots: Vec<_> = prepared
+                .program
+                .globals
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, global)| global.name.starts_with("C.f").then_some(slot))
+                .collect();
+            let [slot] = slots.as_slice() else {
+                panic!("{backend:?}: C.f must have one slot, found {slots:?}");
+            };
+            let slot = u32::try_from(*slot).unwrap();
+            let init = prepared
+                .program
+                .funcs
+                .iter()
+                .find(|func| func.name == hir::lower::MODULE_INIT)
+                .unwrap();
+            let writes: Vec<_> = init
+                .blocks
+                .iter()
+                .flat_map(|block| &block.ops)
+                .filter_map(|&op| match init.value(op).kind {
+                    hir::OpKind::GlobalSet { global, .. } if global == slot => Some("write"),
+                    hir::OpKind::GlobalGet(global) if global == slot => Some("read"),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                writes,
+                ["write", "read", "write", "read"],
+                "{backend:?}: field initializers {first}/{second}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_discarded_binding_reads_builtin_data_properties_and_runs_getters() {
+    let root = crate::scratch::ScratchDir::in_target("module-pattern-effects");
+    let config = root.join("tsconfig.json");
+    let source = root.join("main.ts");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    let bind = "const { max }: { max: (...values: number[]) => number } = Math;";
+    let direct = format!("{bind}\nexport function check() {{ return Math.max(-3, 5); }}");
+    let read = format!("{bind}\nexport function check() {{ return max(-3, 5); }}");
+    let accessor = r"
+        const Math = { get max(): undefined { console.log(7); return undefined; } };
+        const { max } = Math;
+        export {};
+    ";
+    for (body, reason, getter) in [
+        (direct.as_str(), None, false),
+        (
+            read.as_str(),
+            Some("a module-scope destructuring with a name of unrepresentable type"),
+            false,
+        ),
+        ("const { stringify } = JSON; export {};", None, false),
+        (accessor, None, true),
+    ] {
+        std::fs::write(&source, body).unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert!(
+                prepared.program.module_evaluation_cuts.is_empty(),
+                "{backend:?}: {body}"
+            );
+            assert_eq!(
+                prepared.diagnostics.len(),
+                usize::from(reason.is_some()),
+                "{backend:?}: {body}: {:?}",
+                prepared.diagnostics
+            );
+            if let Some(reason) = reason {
+                assert!(prepared.diagnostics[0].message.contains(reason));
+            }
+            if getter {
+                let init = prepared
+                    .program
+                    .funcs
+                    .iter()
+                    .find(|func| func.name == hir::lower::MODULE_INIT)
+                    .unwrap();
+                assert!(init.values.iter().any(|value| matches!(&value.kind, hir::OpKind::Call { callee: hir::Callee::Direct(name), .. } if name.contains("#get max"))), "{backend:?}: the destructuring must call the getter");
+            }
+        }
+    }
 }

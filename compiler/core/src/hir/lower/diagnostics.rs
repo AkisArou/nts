@@ -287,6 +287,29 @@ pub(super) fn note_member(
         .emitted_member_name(owner, member, instance)
         .ok()
         .map(|(_, emitted)| emitted);
+    if let Some(name) = emitted.as_ref()
+        && builder.suffix.is_empty()
+        && builder.substitution.is_empty()
+        && builder.retyped.is_empty()
+        && !builder.raises
+        && builder.syntactic_parent(member) == Some(owner)
+        && builder.kind_of(owner).is_some_and(super::declares_a_class)
+    {
+        let source = super::module_cut_writes::RefusedMember {
+            class: owner,
+            member,
+            instance,
+        };
+        lowered
+            .refused_members
+            .entry(name.clone())
+            .and_modify(|previous| {
+                if *previous != Some(source) {
+                    *previous = None;
+                }
+            })
+            .or_insert(Some(source));
+    }
     note_uncompiled(
         snapshot,
         &mut lowered.program,

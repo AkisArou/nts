@@ -1,13 +1,15 @@
 //! Plan module evaluation order and state, probe cut initializers, and lower their evaluation bodies.
 
+use super::module_bindings::{EvaluationDisposition, InitializerTarget};
+use super::module_cut_writes::{CutProbe, CutWrites};
 use super::{
     BinOp, Callee, Copy, Diagnostic, Exit, Func, FuncBuilder, Handler, HirType, LayoutCollector,
     Lowered, LoweringSnapshot, MODULE_INIT, ModuleScope, NO_FOREIGN, NodeId, OpKind, Origin,
-    SemanticSnapshot, Shared, Terminator, TypeId, ValueId, dead_zone_reads, declares_a_class,
-    dynamic_import_target, imports_dynamically, initialization, is_declaration_file,
-    rejects_its_options, spell, syntax,
+    SemanticSnapshot, Shared, Terminator, TypeId, ValueId, binds_its_own_this, children_that_run,
+    dead_zone_reads, declares_a_class, dynamic_import_target, imports_dynamically, initialization,
+    is_declaration_file, rejects_its_options, spell, syntax,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Whether a class declaration has a `static` field to initialize at evaluation.
 ///
@@ -755,6 +757,16 @@ pub(super) fn lower_module_initializer(
         &shared.module.roles.lazy,
         &shared.naming.initialization,
     );
+    #[cfg(debug_assertions)]
+    verify_initializer_dispositions(
+        snapshot,
+        shared,
+        initializer
+            .iter()
+            .flat_map(|(_, statements)| statements)
+            .chain(deferred.iter().flat_map(|(_, statements)| statements))
+            .copied(),
+    );
     // A module-scope construct evaluation cannot run, or a read of a binding
     // before its module ran: each changes what evaluation runs.
     for refusal in refusals {
@@ -848,6 +860,42 @@ pub(super) fn lower_module_initializer(
     }
 }
 
+#[cfg(debug_assertions)]
+fn verify_initializer_dispositions(
+    snapshot: &LoweringSnapshot<'_>,
+    shared: &Shared,
+    statements: impl Iterator<Item = NodeId>,
+) {
+    let probe = FuncBuilder::probe(snapshot);
+    for statement in statements {
+        let initialized: Vec<_> = match probe.kind_of(statement) {
+            Some(syntax::VARIABLE_STATEMENT) => probe
+                .variable_declarations(statement)
+                .into_iter()
+                .filter(|&declaration| {
+                    matches!(
+                        probe.child_slots::<4>(declaration),
+                        Some([_, _, _, Some(_)])
+                    )
+                })
+                .collect(),
+            Some(syntax::CLASS_DECLARATION) => probe
+                .children(statement)
+                .into_iter()
+                .filter(|&member| probe.static_field_initializer(member).is_some())
+                .collect(),
+            _ => continue,
+        };
+        for site in initialized {
+            debug_assert!(
+                shared.module.initializers.contains_key(&site),
+                "initialized declaration has no evaluation disposition: {:?}",
+                probe.location(site)
+            );
+        }
+    }
+}
+
 /// Keep the module-scope statements that lower, and refuse the rest one by one.
 ///
 /// Each statement is tried alone, and one that cannot lower is dropped and named
@@ -879,13 +927,22 @@ fn drop_the_unlowerable(
                     .map(|(value, _)| probe.values[value.0 as usize].origin.location)
                     .collect();
                 if !sites.is_empty() {
-                    pending.insert(*statement, probe.module_statement_cut(*statement, sites));
+                    pending.insert(
+                        *statement,
+                        probe.module_statement_cut(
+                            shared,
+                            *statement,
+                            sites,
+                            probe.module_cut_write_probe(shared, *statement, refused, lowered),
+                        ),
+                    );
                 }
                 true
             }
             Err(diagnostic) => {
+                let writes = probe.module_cut_write_probe(shared, *statement, refused, lowered);
                 probe
-                    .module_statement_cut(*statement, Vec::new())
+                    .module_statement_cut(shared, *statement, Vec::new(), writes)
                     .report(lowered, diagnostic, &[]);
                 false
             }
@@ -1031,6 +1088,67 @@ pub(super) fn initializer_function(
 }
 
 impl FuncBuilder<'_> {
+    fn module_cut_write_probe(
+        &self,
+        shared: &Shared,
+        statement: NodeId,
+        refused: &FxHashSet<u32>,
+        lowered: &Lowered,
+    ) -> CutWrites {
+        let mut probe = shared.builder(self.snapshot, self.foreign, Copy::default());
+        probe.cut_probe = CutProbe::Collect;
+        if probe.lower_module_statement(statement, refused).is_err() {
+            return CutWrites::Unresolved;
+        }
+        probe.resolved_cut_writes(shared, lowered)
+    }
+
+    /// Member names are evaluated before the fields and blocks run. A key
+    /// whose runtime value prevents lowering can still have effects.
+    fn class_cut_roots(&self, class: NodeId, assigned: &mut Vec<u32>) -> Vec<NodeId> {
+        let members = self.children(class);
+        let mut roots: Vec<_> = members
+            .iter()
+            .filter_map(|&member| self.computed_class_member_key(member))
+            .collect();
+        roots.extend(members.into_iter().filter_map(|member| {
+            if self.kind_of(member) == Some(syntax::CLASS_STATIC_BLOCK) {
+                return Some(member);
+            }
+            let initializer = self.static_field_initializer(member)?;
+            match self.module.initializers.get(&member)? {
+                EvaluationDisposition::Deferred(InitializerTarget::Global(global)) => {
+                    assigned.push(*global);
+                    Some(initializer)
+                }
+                EvaluationDisposition::Unsupported(_) => Some(initializer),
+                EvaluationDisposition::Static
+                | EvaluationDisposition::Deferred(InitializerTarget::Destructure) => None,
+            }
+        }));
+        roots
+    }
+
+    fn cut_children(&self, at: NodeId, assigned: &mut Vec<u32>) -> Vec<NodeId> {
+        if self.kind_of(at).is_some_and(declares_a_class) {
+            return self.class_cut_roots(at, assigned);
+        }
+        // Creating a callable evaluates its computed name, if any. Its body
+        // and parameter defaults belong to invocation.
+        if self
+            .kind_of(at)
+            .is_some_and(|kind| kind == syntax::ARROW_FUNCTION || binds_its_own_this(kind))
+            && !initialization::inline_executor(self, at)
+        {
+            return self
+                .children(at)
+                .into_iter()
+                .filter(|&child| self.kind_of(child) == Some(syntax::COMPUTED_PROPERTY_NAME))
+                .collect();
+        }
+        children_that_run(self, at)
+    }
+
     /// A module's top-level statements, as one function.
     ///
     /// Module evaluation is itself a job (`docs/records/notebooks/async.md` §3), so what this
@@ -1041,26 +1159,15 @@ impl FuncBuilder<'_> {
     /// and a lazy module's `#evaluate` alike.
     fn module_statement_cut(
         &self,
+        shared: &Shared,
         statement: NodeId,
         raising_sites: Vec<nts_diagnostics::Location>,
+        writes: CutWrites,
     ) -> StatementCut {
         let deferred = !raising_sites.is_empty();
         let mut assigned = Vec::new();
-        // A module-level class's constructor and methods are lowered on
-        // their own. Only its static blocks and field initializers create
-        // values as part of this statement's evaluation.
-        let roots = if deferred && self.kind_of(statement) == Some(syntax::CLASS_DECLARATION) {
-            self.children(statement)
-                .into_iter()
-                .filter_map(|member| {
-                    if self.kind_of(member) == Some(syntax::CLASS_STATIC_BLOCK) {
-                        return Some(member);
-                    }
-                    let (global, initializer) = self.deferred_static_field(member)?;
-                    assigned.push(global);
-                    Some(initializer)
-                })
-                .collect()
+        let roots = if self.kind_of(statement) == Some(syntax::CLASS_DECLARATION) {
+            self.class_cut_roots(statement, &mut assigned)
         } else {
             vec![statement]
         };
@@ -1068,20 +1175,30 @@ impl FuncBuilder<'_> {
         // declarations hoisted out of its nested blocks. An immediate error
         // uses the written destinations and the top-level declaration names,
         // even when the compiler could not allocate storage for them.
-        let mut declarations: Vec<_> = if deferred {
-            roots.iter().rev().copied().collect()
+        let mut declarations = if deferred {
+            Vec::new()
         } else {
             self.children(statement)
                 .into_iter()
                 .flat_map(|child| self.children(child))
-                .rev()
                 .collect()
         };
+        if deferred {
+            let mut evaluation: Vec<_> = roots.iter().rev().copied().collect();
+            while let Some(at) = evaluation.pop() {
+                if self.kind_of(at) == Some(syntax::VARIABLE_DECLARATION) {
+                    declarations.push(at);
+                }
+                evaluation.extend(self.cut_children(at, &mut assigned).into_iter().rev());
+            }
+        }
+        writes.include(shared, self, &mut assigned);
         let mut bindings = Vec::new();
-        while let Some(at) = declarations.pop() {
+        for at in declarations {
             if self.kind_of(at) == Some(syntax::VARIABLE_DECLARATION)
                 && let Some(name) = self.children(at).first().copied()
             {
+                let first = bindings.len();
                 match self.kind_of(name) {
                     Some(syntax::OBJECT_BINDING_PATTERN | syntax::ARRAY_BINDING_PATTERN) => {
                         self.pattern_names(name, &mut bindings);
@@ -1089,25 +1206,32 @@ impl FuncBuilder<'_> {
                     Some(syntax::IDENTIFIER) => bindings.push(name),
                     _ => {}
                 }
+                // A failed declaration may replace a value the same global
+                // already held. The existence of that earlier store is not
+                // evidence that this declaration's readers are still valid.
+                if matches!(
+                    self.module.initializers.get(&at),
+                    Some(EvaluationDisposition::Deferred(_))
+                ) && !deferred
+                {
+                    assigned.extend(bindings[first..].iter().filter_map(|&binding| {
+                        let symbol = self.node(binding).symbol?;
+                        self.module.variables.get(&symbol.0).copied()
+                    }));
+                }
             }
-            if deferred {
-                declarations.extend(self.children(at).into_iter().rev());
-            }
-        }
-        let mut writes = Vec::new();
-        for &root in &roots {
-            self.assigned_symbols(root, &mut writes);
         }
         let mut names = Vec::new();
         for name in bindings {
             if deferred {
-                let Some(symbol) = self.node(name).symbol else {
+                let Some(global) = self
+                    .node(name)
+                    .symbol
+                    .and_then(|symbol| self.module.variables.get(&symbol.0))
+                else {
                     continue;
                 };
-                if !self.module.variables.contains_key(&symbol.0) {
-                    continue;
-                }
-                writes.push(symbol.0);
+                assigned.push(*global);
             }
             if let Some(text) = self
                 .node(name)
@@ -1118,12 +1242,7 @@ impl FuncBuilder<'_> {
                 names.push(format!("`{text}`"));
             }
         }
-        let mut seen = rustc_hash::FxHashSet::default();
-        assigned.extend(
-            writes
-                .iter()
-                .filter_map(|symbol| self.module.variables.get(symbol).copied()),
-        );
+        let mut seen = FxHashSet::default();
         assigned.retain(|global| seen.insert(*global));
         StatementCut {
             location: self.location(statement),

@@ -191,6 +191,16 @@ pub(super) fn cast_field_failure(
 }
 
 impl FuncBuilder<'_> {
+    /// A storage refusal does not turn a resolved own-data access into an
+    /// accessor call. This is consulted only by the isolated cut replay.
+    pub(super) fn cut_data_property(&self, face: TypeId, key: &super::PropertyKey) -> bool {
+        self.hierarchy
+            .access_families
+            .data_before_layout
+            .contains(&(face, key.clone()))
+            && !self.cut_data_can_dispatch(face, key)
+    }
+
     /// A const alias still holds the family's complete tagged result. Its
     /// consumer decides whether to keep the tag or read a checked payload.
     /// Actual checker narrowing keeps `narrowed`'s existing proof path.
@@ -872,6 +882,7 @@ pub(super) struct Families {
     pub licensed: Vec<Family>,
     pub callable:
         BTreeMap<(TypeId, super::PropertyKey), std::sync::Arc<super::callable_fields::Contract>>,
+    data_before_layout: FxHashSet<(TypeId, super::PropertyKey)>,
     pub declined: BTreeMap<(TypeId, super::PropertyKey), &'static str>,
     by_member: FxHashMap<TypeId, BTreeMap<super::PropertyKey, usize>>,
     by_site: FxHashMap<NodeId, Vec<usize>>,
@@ -1010,6 +1021,9 @@ impl Families {
                 continue;
             };
             let properties = planning_properties(hierarchy, face, properties);
+            let missing_layout = properties
+                .iter()
+                .any(|field| field.kind.is_stored() && property_storage(probe, field).is_none());
             // A spread copies the own properties of whatever object is there,
             // and any object of the face's shape can be: the proof decides
             // which owners license the family, not which shapes a spread sees.
@@ -1035,6 +1049,26 @@ impl Families {
                 else {
                     continue;
                 };
+                // Both the field a layout cannot hold and its siblings can
+                // still resolve to their own literal data. Check each supplier's
+                // actual member syntax: a contextual field type can hide a
+                // getter in the object literal.
+                if missing_layout
+                    && wanted.kind.is_stored()
+                    && !hierarchy.cast_faces.contains(&face)
+                    && !candidates.is_empty()
+                    && candidates.iter().all(|owner| {
+                        sources.literals.get(owner).is_some_and(|literals| {
+                            !literals.is_empty()
+                                && literals
+                                    .iter()
+                                    .all(|&literal| own_literal_data(probe, literal, &member))
+                        }) && interfaces::property(probe.snapshot, *owner, &member)
+                            .is_some_and(|property| property.kind.is_stored())
+                    })
+                {
+                    result.data_before_layout.insert((face, member.clone()));
+                }
                 if before_read.contains(&(face, member.clone())) {
                     if let Some(contract) =
                         callable_contract(probe, hierarchy, &sources, face, wanted, &candidates)
@@ -1580,6 +1614,28 @@ fn literal_owners(probe: &mut FuncBuilder<'_>) -> BTreeMap<TypeId, Vec<NodeId>> 
         }
     }
     owners
+}
+
+/// Require the selected key to be supplied by a literal's own data, for
+/// every reaching allocation. A computed key, spread or prototype can
+/// replace that supply, so leave those on the ordinary route.
+fn own_literal_data(probe: &FuncBuilder<'_>, literal: NodeId, key: &super::PropertyKey) -> bool {
+    let mut supplied = false;
+    for member in probe.children(literal) {
+        let Some(member_key) = probe.member_key(member) else {
+            return false;
+        };
+        if member_key.is_name("__proto__") {
+            return false;
+        }
+        if member_key == *key {
+            supplied = matches!(
+                probe.kind_of(member),
+                Some(syntax::PROPERTY_ASSIGNMENT | syntax::SHORTHAND_PROPERTY_ASSIGNMENT)
+            );
+        }
+    }
+    supplied
 }
 
 fn family(

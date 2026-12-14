@@ -450,6 +450,12 @@ impl FuncBuilder<'_> {
     /// including record tables and optional values. Objects are leaves: their
     /// fields are deliberately not part of this discovery request.
     pub(super) fn materialize(&mut self, at: NodeId, mut ty: &HirType) -> Result<(), Diagnostic> {
+        // A cut probe consumes the placed operations, so its parameter and
+        // result types need no emitted layout. Accesses still resolve their
+        // specific member or return an unresolved write set.
+        if self.probing_cut_writes() {
+            return Ok(());
+        }
         let mut pending = Vec::new();
         loop {
             match ty {

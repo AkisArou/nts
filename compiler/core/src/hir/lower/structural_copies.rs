@@ -823,12 +823,19 @@ fn calls_under_constructing(
         return;
     }
     match probe.kind_of(id) {
-        Some(
-            syntax::FUNCTION_DECLARATION
-            | syntax::METHOD_DECLARATION
-            | syntax::CLASS_DECLARATION
-            | syntax::CLASS_EXPRESSION,
-        ) => return,
+        Some(syntax::FUNCTION_DECLARATION | syntax::METHOD_DECLARATION) => return,
+        Some(syntax::CLASS_DECLARATION | syntax::CLASS_EXPRESSION) => {
+            // Class evaluation runs its static elements in source order. The
+            // calls inside an instance field or a method belong to a later call.
+            for member in probe.children(id) {
+                if probe.kind_of(member) == Some(syntax::CLASS_STATIC_BLOCK) {
+                    calls_under_constructing(probe, member, into, constructing);
+                } else if let Some(initializer) = probe.static_field_initializer(member) {
+                    calls_under_constructing(probe, initializer, into, constructing);
+                }
+            }
+            return;
+        }
         // **A `new` belongs here too**, and did not: the walk yielded
         // `CallExpression` only, so a body that constructs a class whose
         // constructor or field initializer throws looked like a body that calls

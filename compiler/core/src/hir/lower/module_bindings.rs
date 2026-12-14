@@ -6,10 +6,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::{
     ClosureInfo, Diagnostic, FuncBuilder, Hierarchy, HirType, Layout, LazyModule, LoweringSnapshot,
     ModuleRoles, Naming, NodeId, NodeKind, SemanticSnapshot, SymbolId, TypeKind, add_lazy_modules,
-    ambient_handle, closure_typed_global, declaration_initializer, declaration_is_exported,
-    declared_literal, declared_string_literal, global_object, instance_type_of,
-    no_initializer_for_an_erased_slot, nominal_or_stand_in, settle_by_binding, settled_global_type,
-    storable, syntax, unshared_name,
+    ambient_handle, closure_typed_global, declaration_is_exported, declared_literal,
+    declared_string_literal, global_object, instance_type_of, no_initializer_for_an_erased_slot,
+    nominal_or_stand_in, settle_by_binding, settled_global_type, storable, syntax, unshared_name,
 };
 
 /// A binding's constant outside JavaScript's floating-point evaluator.
@@ -18,6 +17,23 @@ pub(super) enum BindingConstant {
     Pointer { bits: u64, ty: HirType },
     BigInt(i128),
 }
+
+/// The collector's storage outcome for an initialized source site.
+#[derive(Debug)]
+pub(super) enum EvaluationDisposition<Deferred> {
+    Static,
+    Deferred(Deferred),
+    /// There is no slot for this value. The initializer still runs.
+    Unsupported(String),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum InitializerTarget {
+    Global(u32),
+    Destructure,
+}
+
+pub(super) type InitializerDisposition = EvaluationDisposition<InitializerTarget>;
 
 /// What a module declares outside any function.
 ///
@@ -85,20 +101,15 @@ pub(super) struct ModuleScope {
     /// is assigned by `module#init`, in evaluation order with everything else.
     pub(super) deferred: rustc_hash::FxHashMap<u32, NodeId>,
 
-    /// Declarations whose name is a **binding pattern**, by declaration node.
-    ///
-    /// Keyed by the declaration rather than by a symbol, because the whole
-    /// point is that there is no single one: `const [a, b] = pair` is one
-    /// initializer and two names. [`Self::deferred`] cannot carry it for that
-    /// reason, and [`FuncBuilder::lower_module_binding`] asks this first.
-    pub(super) destructured: rustc_hash::FxHashSet<u32>,
+    /// Each initialized declaration or static field has one disposition at its
+    /// source site. Multiple declarations may share a symbol and its storage.
+    pub(super) initializers: FxHashMap<NodeId, InitializerDisposition>,
+    /// Source writes available to a module cut whose effects cannot be resolved.
+    pub(super) possible_cut_writes: std::cell::OnceCell<Vec<u32>>,
     /// Symbols this declares but cannot represent, and why.
     ///
-    /// Kept rather than refused on sight. A module-scope variable no function
-    /// reads costs nothing and should be refused by nothing -- and a corpus of
-    /// real files is mostly declarations that the file under test never touches.
-    /// Reporting them eagerly took the share of TypeScript's own test cases that
-    /// lower completely from 54 files to 25.
+    /// This is the reason a *read* cannot lower. A declaration with an
+    /// initializer also gives its own evaluation site a disposition.
     pub(super) unsupported: rustc_hash::FxHashMap<u32, String>,
     /// The layouts the globals need.
     ///
@@ -126,6 +137,26 @@ pub(super) struct ModuleScope {
 }
 
 impl ModuleScope {
+    fn record_initializer(
+        &mut self,
+        declaration: NodeId,
+        initializer: Option<NodeId>,
+        disposition: InitializerDisposition,
+    ) {
+        if initializer.is_some() {
+            let previous = self.initializers.insert(declaration, disposition);
+            debug_assert!(
+                previous.is_none(),
+                "initializer planned twice: {declaration:?}"
+            );
+        }
+    }
+
+    fn refuse_binding(&mut self, symbol: SymbolId, reason: String) -> InitializerDisposition {
+        self.unsupported.insert(symbol.0, reason.clone());
+        EvaluationDisposition::Unsupported(reason)
+    }
+
     fn for_snapshot(snapshot: &SemanticSnapshot) -> Self {
         let templates = snapshot
             .nodes
@@ -287,7 +318,7 @@ fn declare_a_closure_global(
     symbol: SymbolId,
     ty: HirType,
     initializer: Option<NodeId>,
-) {
+) -> u32 {
     let global = u32::try_from(scope.globals.len()).unwrap_or(u32::MAX);
     let spelling = probe
         .node(name_node)
@@ -311,6 +342,7 @@ fn declare_a_closure_global(
     if let Some(initializer) = initializer {
         scope.deferred.insert(symbol.0, initializer);
     }
+    global
 }
 
 fn module_scope_probe<'a>(
@@ -326,7 +358,6 @@ fn module_scope_probe<'a>(
     probe
 }
 
-#[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
 pub(super) fn collect_module_scope(
     snapshot: &LoweringSnapshot<'_>,
     foreign: &crate::hir::runtime::ForeignTable,
@@ -406,295 +437,43 @@ pub(super) fn collect_module_scope(
         // declarations execute per iteration and the body writes local storage.
         // `var` retains its module route; this does not change its head writes.
 
-        let children = probe.children(id);
-        // The *first* child, and only when it is a name. A declaration's name
-        // comes before everything else in it, so searching for "the first
-        // identifier" instead found the initializer whenever the name was a
-        // pattern: `export const [a, b] = arr` declared a global called `arr`,
-        // beside the real one, and the emitted C said `redefinition of 'arr'`.
-        //
-        // A **destructuring** declaration takes the branch below instead: its
-        // names are the pattern's, and each one needs storage of its own.
-        let Some(first) = children.first().copied() else {
+        let Some([Some(name), _, _, initializer]) = probe.child_slots::<4>(id) else {
             continue;
         };
-        if matches!(
-            probe.kind_of(first),
-            Some(syntax::OBJECT_BINDING_PATTERN | syntax::ARRAY_BINDING_PATTERN)
-        ) {
-            declare_a_destructured_module_binding(&mut scope, &mut probe, id, first, &children);
-            continue;
-        }
-        let Some(name_node) = children
-            .first()
-            .filter(|child| probe.kind_of(**child) == Some(syntax::IDENTIFIER))
-        else {
-            continue;
-        };
-        let Some(symbol) = probe.node(*name_node).symbol else {
-            continue;
-        };
-        // The last child that is neither the name nor the type annotation.
-        //
-        // By what it *is*, not by what it is not: skipping identifiers took
-        // `let held: Box | undefined = undefined` to mean the type annotation,
-        // which `module#init` then tried to lower as an expression -- and it
-        // made `let x = y` a declaration with no initializer at all, because
-        // `y` is an identifier too.
-        let initializer = declaration_initializer(&children, *name_node, |c| probe.kind_of(c));
-        let kind = probe
-            .ancestor(id, syntax::VARIABLE_DECLARATION_LIST)
-            .map_or(nts_semantic_schema::VariableKind::Var, |list| {
-                nts_semantic_schema::VariableKind::from_flags(probe.node(list).flags)
-            });
-
-        // **A second declaration of one symbol is a store, not an initial
-        // value.** `var` may be declared more than once at module scope, and
-        // `Global.initial` is written once, before any statement runs -- so
-        // folding a redeclaration's constant into it applied the value *before*
-        // the statements between the two declarations, instead of at the
-        // declaration's own position.
-        //
-        //   var x = 5;
-        //   x = 99;
-        //   var x = 5;   // node: 5.  ours, until this: 99
-        //
-        // Silently, on every backend, with no diagnostic: the second
-        // declaration emitted no code at all. Found by running
-        // `language/expressions/addition/S11.6.1_A2.4_T1.js`, which is a test
-        // about `+` and never mentions redeclaration.
-        let redeclared = scope.variables.contains_key(&symbol.0);
-
-        // An erased global's initial value needs a *tag*, and `Global.initial`
-        // is one `f64` with no room for one. So a constant initializer is not
-        // taken as one here: the declaration is deferred to `module#init`,
-        // where lowering erases it and the tag comes from the value's own
-        // type. Folding it instead put `0` in the payload with the tag left at
-        // `undefined`, and `typeof` then answered "undefined" for a global the
-        // source initialised to a number -- which the differential caught
-        // against node.
-        let erased = probe.type_of(*name_node) == Some(HirType::Erased);
-
-        // `let x: number;` -- declared here, written later. There is nothing to
-        // fold and nothing to defer, and the storage starts at the type's zero,
-        // which is what `hir::fields` already does for a class field written in
-        // its constructor: "zero, because that is what the allocator leaves".
-        //
-        // An *erased* one is refused, and now says which of the two it is. Its
-        // initial value would have to be `undefined`, which is a tag, and there
-        // is nowhere to put one -- so this is the representation talking rather
-        // than a lowering nobody wrote yet.
-        if initializer.is_none() && erased {
-            scope
-                .unsupported
-                .insert(symbol.0, no_initializer_for_an_erased_slot());
-            continue;
-        }
-
-        let constant = match initializer {
-            Some(initializer) if !erased => probe.constant_value(initializer, &scope.constants),
-            _ => None,
-        };
-        // **A declared constant's type *is* its value.** `declare const MAX:
-        // 512` has no initializer, so `constant` is `None` and `initial`
-        // became `0` -- and `globals::analyze` seeds a non-exported numeric
-        // global with `Facts::constant(initial)`, so every read folded to
-        // zero. `Catalog.MAX` printed `0` where Java says `512`, on this
-        // backend and on C, with no diagnostic on either.
-        //
-        // The value was always there: the checker resolves the annotation to
-        // `TypeKind::Literal`, which is the one place a declaration can carry
-        // one. Read here rather than special-cased later, so the global is
-        // right for every pass and every backend at once.
-        let declared = declared_literal(&probe, *name_node);
-        let value = constant.or(declared).unwrap_or(0.0);
-        // A null-only literal const is settled by its declaration. Inferring
-        // storage from its uses can pick a `never` from an unreachable read.
-        let literal_null = kind == nts_semantic_schema::VariableKind::Const
-            && initializer.is_some_and(|initializer| {
-                probe.kind_of(probe.through_parentheses(initializer)) == Some(syntax::NULL_KEYWORD)
-            })
-            && snapshot
-                .node_types
-                .get(name_node)
-                .and_then(|declared| snapshot.types.get(declared.0 as usize))
-                .is_some_and(|ty| matches!(ty.kind, TypeKind::Null))
-            && !redeclared
-            && declared_once(&probe, *name_node)
-            && !reassigned_anywhere(&probe, *name_node);
-        // **`or_else(evolved_type)`, the way a local has always done it.**
-        // `var x;` with no annotation has no type *at the declaration* -- the
-        // checker fills it in from the assignments that follow, and every later
-        // mention of the name carries what it settled on. `evolved_type` reads
-        // one back, and the two sites in `lower_variable_statement` have asked
-        // it from the beginning. This one asked `type_of` alone, so the same
-        // declaration was an ordinary local inside a function and refused at
-        // module scope:
-        //
-        //     var x;
-        //     x = -1;
-        //     x += -1;   // fine in a function, refused at module scope
-        //
-        // Two derivations of one question, and the narrower one was here. It is
-        // 36 files of the 413 that reach lowering in the slice-1 test262
-        // population -- and they rank under *two* headings, because the read
-        // that follows the missing global refuses again as `reading a name
-        // before it is bound`, which is the cascade rather than the cause.
-        let Some(ty) = literal_null
-            .then_some(HirType::Erased)
-            .or_else(|| settled_global_type(&probe, *name_node, initializer.is_some()))
-        else {
-            // **Named, because a refusal that does not name its type cannot be
-            // counted by kind.** That is `describe_node`'s whole reason for
-            // existing, and this message predated it: 29 files of the slice-1
-            // `test/language` population carry it, and opening them showed most
-            // are `var x = new Boolean(true)` — the wrapper objects, which have
-            // a ✗ row of their own and 26 more files under *a `X` of
-            // unrepresentable type*. One cause, two messages, and only one of
-            // them said so.
-            scope.unsupported.insert(
-                symbol.0,
-                format!(
-                    "a module-scope variable of unrepresentable type ({})",
-                    probe.describe_node(*name_node)
-                ),
-            );
-            continue;
-        };
-        // A declared string constant is its literal type's text, folded at
-        // each read, and needs no global: nothing could give one a value to
-        // start from. Only a declaration -- an initializer, even of the same
-        // literal, is the program's own and lowers as one.
-        if kind == nts_semantic_schema::VariableKind::Const
-            && initializer.is_none()
-            && let Some(text) = declared_string_literal(&probe, *name_node)
-        {
-            scope.string_constants.insert(symbol.0, text);
-            continue;
-        }
-        if settle_by_binding(
-            &probe,
-            &mut scope,
-            (id, symbol),
-            (kind, initializer.is_none() && declared.is_none(), &ty),
-        ) {
-            continue;
-        }
-        // **Refused, because accepting it was worse.** Nothing in this compiler
-        // had heard of `using`, so the declaration lowered as an ordinary
-        // binding and `[Symbol.dispose]` was **never called** -- the program
-        // compiled, ran, and silently did nothing at scope exit.
-        //
-        //     let disposed = 0;
-        //     class R { [Symbol.dispose]() { disposed = 1; } }
-        //     function f() { using r = new R(); }
-        //     f();                    // node: disposed is 1.  this: 0
-        //
-        // `docs/records/notebooks/typescript-ledger.md` listed `using` among shapes "probed and passing",
-        // which it is only if the probe stops at whether the program builds.
-        if kind.disposes() {
-            scope.unsupported.insert(
-                symbol.0,
-                "a `using` declaration, whose scope-exit disposal".to_owned(),
-            );
-            continue;
-        }
-        // A `const` whose initializer folds is a value rather than storage: the
-        // reader gets the number and nothing is allocated. One whose
-        // initializer is code is storage like any other, written once by
-        // `module#init`.
-        //
-        // Unless it is **exported**, and then it needs both. A reader inside
-        // this module still gets the number; a reader outside needs something
-        // to name, and `publish_surface` publishes a *global* -- so folding an
-        // exported constant away left nothing for the export table to point at
-        // and the name was silently absent from the artifact.
-        //
-        // The asymmetry is what makes it a defect rather than a policy:
-        // `export const a = 50` vanished and `export const b = 50 + 0` did not,
-        // differing only in whether the value was written down or arrived at. A
-        // backend declining to export values would decline both. `buffer`
-        // published one of its fifteen exports and two of the missing fourteen
-        // were this -- `kStringMaxLength` and `INSPECT_MAX_BYTES`, both read by
-        // node's own tests.
-        //
-        // Both, not one: the constant keeps folding for every use this module
-        // makes of it, and the global costs one static whose initial value is
-        // the number and which nothing ever writes.
-        if kind == nts_semantic_schema::VariableKind::Const && constant.is_some() {
-            scope.constants.insert(symbol.0, value);
-            if !declaration_is_exported(&probe, id) {
-                continue;
+        let disposition = match probe.kind_of(name) {
+            Some(syntax::OBJECT_BINDING_PATTERN | syntax::ARRAY_BINDING_PATTERN) => {
+                if initializer.is_some() {
+                    declare_a_destructured_module_binding(&mut scope, &mut probe, name)
+                } else {
+                    EvaluationDisposition::Static
+                }
             }
-        }
-        // A `const` that asks whether the target provides a runtime helper is
-        // that question wherever it is read (`ModuleScope::questions`), and
-        // needs a global only to be exported, as a folded constant does.
-        if kind == nts_semantic_schema::VariableKind::Const
-            && let Some(initializer) = initializer
-            && probe.asks_what_is_provided(initializer)
+            Some(syntax::IDENTIFIER) => plan_module_binding(
+                &mut scope,
+                &mut probe,
+                closures,
+                &mut exported_symbols,
+                ModuleBinding {
+                    id,
+                    name,
+                    initializer,
+                },
+            ),
+            _ => EvaluationDisposition::Static,
+        };
+        scope.record_initializer(id, initializer, disposition);
+    }
+    // Keep the existing shared-slot rule for redeclarations. If any declaration
+    // needs a runtime store, the other initializers of that slot do too.
+    for (&declaration, disposition) in &mut scope.initializers {
+        if matches!(disposition, EvaluationDisposition::Static)
+            && let Some(symbol) = probe
+                .name_node(declaration)
+                .and_then(|name| probe.node(name).symbol)
+            && scope.deferred.contains_key(&symbol.0)
+            && let Some(&global) = scope.variables.get(&symbol.0)
         {
-            scope.questions.insert(symbol.0, initializer);
-            if !declaration_is_exported(&probe, id) {
-                continue;
-            }
-        }
-
-        if let Some(ty) = closure_typed_global(&mut probe, closures, kind, *name_node, initializer)
-        {
-            declare_a_closure_global(&mut scope, &mut probe, *name_node, symbol, ty, initializer);
-            continue;
-        }
-
-        if let Err(reason) = storable(&mut probe, *name_node, &ty) {
-            scope.unsupported.insert(symbol.0, reason);
-            continue;
-        }
-        // **A `const` with no initializer is ambient** -- TypeScript accepts
-        // one nowhere else -- and so has no value: nothing assigns the global,
-        // and a read would answer null. A native handle is made by a call or
-        // named by a binding that knows how to (an Objective-C class); a
-        // declaration alone names nothing. This was refused, by accident, as
-        // a global having no storage for a handle, and a handle global made
-        // the accident the only thing standing in front of a silent null.
-        if let Some(reason) = ambient_handle(kind, initializer.is_some(), &ty) {
-            scope.unsupported.insert(symbol.0, reason);
-            continue;
-        }
-        // One condition, asked once and recorded in two places: on the global,
-        // where a backend and a later pass can see it, and in `scope.deferred`,
-        // which is the set `lower_module_binding` walks.
-        //
-        // A declaration with no initializer needs no code — its storage is
-        // already the type's zero. One whose value folds needs none either,
-        // because the number is in `initial`. A *re*declaration always does,
-        // since `initial` is written before any statement runs and cannot
-        // express a value that arrives partway through the module.
-        let needs_code =
-            initializer.is_some() && (literal_null || constant.is_none() || redeclared);
-        declare_a_module_global(
-            &mut scope, &probe, *name_node, symbol, &ty, value, needs_code,
-        );
-        if literal_null && let Some(&global) = scope.variables.get(&symbol.0) {
-            // Export lists name a binding even when its declaration carries no
-            // `export` modifier. A published module object may need its slot.
-            let exported = exported_symbols.get_or_insert_with(|| {
-                snapshot
-                    .modules
-                    .iter()
-                    .flat_map(|module| &module.exports)
-                    .map(|(_, symbol)| probe.denoted_symbol(*symbol))
-                    .collect::<rustc_hash::FxHashSet<_>>()
-            });
-            scope.null_globals.insert(
-                global,
-                declaration_is_exported(&probe, id) || exported.contains(&symbol),
-            );
-        }
-        if let Some(initializer) = initializer
-            && needs_code
-        {
-            scope.deferred.insert(symbol.0, initializer);
+            *disposition = EvaluationDisposition::Deferred(InitializerTarget::Global(global));
         }
     }
     collect_static_fields(snapshot, &mut probe, &mut scope);
@@ -707,6 +486,294 @@ pub(super) fn collect_module_scope(
     // builder reads it and a global must exist before a function names it.
     add_lazy_modules(snapshot, &mut scope);
     scope
+}
+
+#[derive(Clone, Copy)]
+struct ModuleBinding {
+    id: NodeId,
+    name: NodeId,
+    initializer: Option<NodeId>,
+}
+
+#[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
+fn plan_module_binding(
+    scope: &mut ModuleScope,
+    probe: &mut FuncBuilder<'_>,
+    closures: &[ClosureInfo],
+    exported_symbols: &mut Option<FxHashSet<SymbolId>>,
+    binding: ModuleBinding,
+) -> InitializerDisposition {
+    let ModuleBinding {
+        id,
+        name: name_node,
+        initializer,
+    } = binding;
+    let Some(symbol) = probe.node(name_node).symbol else {
+        return EvaluationDisposition::Static;
+    };
+    let kind = probe
+        .ancestor(id, syntax::VARIABLE_DECLARATION_LIST)
+        .map_or(nts_semantic_schema::VariableKind::Var, |list| {
+            nts_semantic_schema::VariableKind::from_flags(probe.node(list).flags)
+        });
+    // **A second declaration of one symbol is a store, not an initial
+    // value.** `var` may be declared more than once at module scope, and
+    // `Global.initial` is written once, before any statement runs -- so
+    // folding a redeclaration's constant into it applied the value *before*
+    // the statements between the two declarations, instead of at the
+    // declaration's own position.
+    //
+    //   var x = 5;
+    //   x = 99;
+    //   var x = 5;   // node: 5.  ours, until this: 99
+    //
+    // Silently, on every backend, with no diagnostic: the second
+    // declaration emitted no code at all. Found by running
+    // `language/expressions/addition/S11.6.1_A2.4_T1.js`, which is a test
+    // about `+` and never mentions redeclaration.
+    let redeclared = scope.variables.contains_key(&symbol.0);
+
+    // An erased global's initial value needs a *tag*, and `Global.initial`
+    // is one `f64` with no room for one. So a constant initializer is not
+    // taken as one here: the declaration is deferred to `module#init`,
+    // where lowering erases it and the tag comes from the value's own
+    // type. Folding it instead put `0` in the payload with the tag left at
+    // `undefined`, and `typeof` then answered "undefined" for a global the
+    // source initialised to a number -- which the differential caught
+    // against node.
+    let erased = probe.type_of(name_node) == Some(HirType::Erased);
+
+    // `let x: number;` -- declared here, written later. There is nothing to
+    // fold and nothing to defer, and the storage starts at the type's zero,
+    // which is what `hir::fields` already does for a class field written in
+    // its constructor: "zero, because that is what the allocator leaves".
+    //
+    // An *erased* one is refused, and now says which of the two it is. Its
+    // initial value would have to be `undefined`, which is a tag, and there
+    // is nowhere to put one -- so this is the representation talking rather
+    // than a lowering nobody wrote yet.
+    if initializer.is_none() && erased {
+        return scope.refuse_binding(symbol, no_initializer_for_an_erased_slot());
+    }
+
+    let constant = match initializer {
+        Some(initializer) if !erased => probe.constant_value(initializer, &scope.constants),
+        _ => None,
+    };
+    // **A declared constant's type *is* its value.** `declare const MAX:
+    // 512` has no initializer, so `constant` is `None` and `initial`
+    // became `0` -- and `globals::analyze` seeds a non-exported numeric
+    // global with `Facts::constant(initial)`, so every read folded to
+    // zero. `Catalog.MAX` printed `0` where Java says `512`, on this
+    // backend and on C, with no diagnostic on either.
+    //
+    // The value was always there: the checker resolves the annotation to
+    // `TypeKind::Literal`, which is the one place a declaration can carry
+    // one. Read here rather than special-cased later, so the global is
+    // right for every pass and every backend at once.
+    let declared = declared_literal(probe, name_node);
+    let value = constant.or(declared).unwrap_or(0.0);
+    // A null-only literal const is settled by its declaration. Inferring
+    // storage from its uses can pick a `never` from an unreachable read.
+    let literal_null = kind == nts_semantic_schema::VariableKind::Const
+        && initializer.is_some_and(|initializer| {
+            probe.kind_of(probe.through_parentheses(initializer)) == Some(syntax::NULL_KEYWORD)
+        })
+        && probe
+            .snapshot
+            .node_types
+            .get(&name_node)
+            .and_then(|declared| probe.snapshot.types.get(declared.0 as usize))
+            .is_some_and(|ty| matches!(ty.kind, TypeKind::Null))
+        && !redeclared
+        && declared_once(probe, name_node)
+        && !reassigned_anywhere(probe, name_node);
+    // **`or_else(evolved_type)`, the way a local has always done it.**
+    // `var x;` with no annotation has no type *at the declaration* -- the
+    // checker fills it in from the assignments that follow, and every later
+    // mention of the name carries what it settled on. `evolved_type` reads
+    // one back, and the two sites in `lower_variable_statement` have asked
+    // it from the beginning. This one asked `type_of` alone, so the same
+    // declaration was an ordinary local inside a function and refused at
+    // module scope:
+    //
+    //     var x;
+    //     x = -1;
+    //     x += -1;   // fine in a function, refused at module scope
+    //
+    // Two derivations of one question, and the narrower one was here. It is
+    // 36 files of the 413 that reach lowering in the slice-1 test262
+    // population -- and they rank under *two* headings, because the read
+    // that follows the missing global refuses again as `reading a name
+    // before it is bound`, which is the cascade rather than the cause.
+    let Some(ty) = literal_null
+        .then_some(HirType::Erased)
+        .or_else(|| settled_global_type(probe, name_node, initializer.is_some()))
+    else {
+        // **Named, because a refusal that does not name its type cannot be
+        // counted by kind.** That is `describe_node`'s whole reason for
+        // existing, and this message predated it: 29 files of the slice-1
+        // `test/language` population carry it, and opening them showed most
+        // are `var x = new Boolean(true)` — the wrapper objects, which have
+        // a ✗ row of their own and 26 more files under *a `X` of
+        // unrepresentable type*. One cause, two messages, and only one of
+        // them said so.
+        return scope.refuse_binding(
+            symbol,
+            format!(
+                "a module-scope variable of unrepresentable type ({})",
+                probe.describe_node(name_node)
+            ),
+        );
+    };
+    // A declared string constant is its literal type's text, folded at
+    // each read, and needs no global: nothing could give one a value to
+    // start from. Only a declaration -- an initializer, even of the same
+    // literal, is the program's own and lowers as one.
+    if kind == nts_semantic_schema::VariableKind::Const
+        && initializer.is_none()
+        && let Some(text) = declared_string_literal(probe, name_node)
+    {
+        scope.string_constants.insert(symbol.0, text);
+        return EvaluationDisposition::Static;
+    }
+    if settle_by_binding(
+        probe,
+        scope,
+        (id, symbol),
+        (kind, initializer.is_none() && declared.is_none(), &ty),
+    ) {
+        return scope.unsupported.get(&symbol.0).map_or_else(
+            || EvaluationDisposition::Static,
+            |reason| EvaluationDisposition::Unsupported(reason.clone()),
+        );
+    }
+    // **Refused, because accepting it was worse.** Nothing in this compiler
+    // had heard of `using`, so the declaration lowered as an ordinary
+    // binding and `[Symbol.dispose]` was **never called** -- the program
+    // compiled, ran, and silently did nothing at scope exit.
+    //
+    //     let disposed = 0;
+    //     class R { [Symbol.dispose]() { disposed = 1; } }
+    //     function f() { using r = new R(); }
+    //     f();                    // node: disposed is 1.  this: 0
+    //
+    // `docs/records/notebooks/typescript-ledger.md` listed `using` among shapes "probed and passing",
+    // which it is only if the probe stops at whether the program builds.
+    if kind.disposes() {
+        return scope.refuse_binding(
+            symbol,
+            "a `using` declaration, whose scope-exit disposal".to_owned(),
+        );
+    }
+    // A `const` whose initializer folds is a value rather than storage: the
+    // reader gets the number and nothing is allocated. One whose
+    // initializer is code is storage like any other, written once by
+    // `module#init`.
+    //
+    // Unless it is **exported**, and then it needs both. A reader inside
+    // this module still gets the number; a reader outside needs something
+    // to name, and `publish_surface` publishes a *global* -- so folding an
+    // exported constant away left nothing for the export table to point at
+    // and the name was silently absent from the artifact.
+    //
+    // The asymmetry is what makes it a defect rather than a policy:
+    // `export const a = 50` vanished and `export const b = 50 + 0` did not,
+    // differing only in whether the value was written down or arrived at. A
+    // backend declining to export values would decline both. `buffer`
+    // published one of its fifteen exports and two of the missing fourteen
+    // were this -- `kStringMaxLength` and `INSPECT_MAX_BYTES`, both read by
+    // node's own tests.
+    //
+    // Both, not one: the constant keeps folding for every use this module
+    // makes of it, and the global costs one static whose initial value is
+    // the number and which nothing ever writes.
+    if kind == nts_semantic_schema::VariableKind::Const && constant.is_some() {
+        scope.constants.insert(symbol.0, value);
+        if !declaration_is_exported(probe, id) {
+            return EvaluationDisposition::Static;
+        }
+    }
+    // A `const` that asks whether the target provides a runtime helper is
+    // that question wherever it is read (`ModuleScope::questions`), and
+    // needs a global only to be exported, as a folded constant does.
+    if kind == nts_semantic_schema::VariableKind::Const
+        && let Some(initializer) = initializer
+        && probe.asks_what_is_provided(initializer)
+    {
+        scope.questions.insert(symbol.0, initializer);
+        if !declaration_is_exported(probe, id) {
+            return EvaluationDisposition::Static;
+        }
+    }
+
+    if let Some(ty) = closure_typed_global(probe, closures, kind, name_node, initializer) {
+        let global = declare_a_closure_global(scope, probe, name_node, symbol, ty, initializer);
+        return if initializer.is_some() {
+            EvaluationDisposition::Deferred(InitializerTarget::Global(global))
+        } else {
+            EvaluationDisposition::Static
+        };
+    }
+
+    if let Err(reason) = storable(probe, name_node, &ty) {
+        return scope.refuse_binding(symbol, reason);
+    }
+    // **A `const` with no initializer is ambient** -- TypeScript accepts
+    // one nowhere else -- and so has no value: nothing assigns the global,
+    // and a read would answer null. A native handle is made by a call or
+    // named by a binding that knows how to (an Objective-C class); a
+    // declaration alone names nothing. This was refused, by accident, as
+    // a global having no storage for a handle, and a handle global made
+    // the accident the only thing standing in front of a silent null.
+    if let Some(reason) = ambient_handle(kind, initializer.is_some(), &ty) {
+        return scope.refuse_binding(symbol, reason);
+    }
+    // The global records whether it receives a runtime write. The source
+    // declaration carries the corresponding disposition at its own position.
+    //
+    // A declaration with no initializer needs no code — its storage is
+    // already the type's zero. One whose value folds needs none either,
+    // because the number is in `initial`. A *re*declaration always does,
+    // since `initial` is written before any statement runs and cannot
+    // express a value that arrives partway through the module.
+    let needs_code = initializer.is_some() && (literal_null || constant.is_none() || redeclared);
+    let global = declare_a_module_global(scope, probe, name_node, symbol, &ty, value, needs_code);
+    if literal_null && let Some(&global) = scope.variables.get(&symbol.0) {
+        // Export lists name a binding even when its declaration carries no
+        // `export` modifier. A published module object may need its slot.
+        scope.null_globals.insert(
+            global,
+            published_binding(probe, exported_symbols, id, symbol),
+        );
+    }
+    if let Some(initializer) = initializer
+        && needs_code
+    {
+        scope.deferred.insert(symbol.0, initializer);
+        return EvaluationDisposition::Deferred(InitializerTarget::Global(global));
+    }
+    EvaluationDisposition::Static
+}
+
+fn published_binding(
+    probe: &FuncBuilder<'_>,
+    exported_symbols: &mut Option<FxHashSet<SymbolId>>,
+    declaration: NodeId,
+    symbol: SymbolId,
+) -> bool {
+    declaration_is_exported(probe, declaration)
+        || exported_symbols
+            .get_or_insert_with(|| {
+                probe
+                    .snapshot
+                    .modules
+                    .iter()
+                    .flat_map(|module| &module.exports)
+                    .map(|(_, symbol)| probe.denoted_symbol(*symbol))
+                    .collect()
+            })
+            .contains(&symbol)
 }
 
 /// Readiness storage is independent of value storage: a folded constant and a
@@ -784,15 +851,8 @@ pub(super) fn binding_element_parts(
 fn declare_a_destructured_module_binding(
     scope: &mut ModuleScope,
     probe: &mut FuncBuilder,
-    declaration: NodeId,
     pattern: NodeId,
-    children: &[NodeId],
-) {
-    // Nothing to destructure *from*. `let [a, b];` is not legal JavaScript, and
-    // a declaration with no initializer has no reads for the names to take.
-    if declaration_initializer(children, pattern, |c| probe.kind_of(c)).is_none() {
-        return;
-    }
+) -> InitializerDisposition {
     let mut names = Vec::new();
     probe.pattern_names(pattern, &mut names);
 
@@ -809,8 +869,7 @@ fn declare_a_destructured_module_binding(
                 .map(|ty| (name, symbol, ty))
         });
         let Some(resolved) = resolved else {
-            refuse_the_whole_pattern(scope, probe, pattern);
-            return;
+            return refuse_the_whole_pattern(scope, probe, pattern);
         };
         storage.push(resolved);
     }
@@ -834,7 +893,7 @@ fn declare_a_destructured_module_binding(
     for (name, symbol, ty) in storage {
         declare_a_module_global(scope, probe, name, symbol, &ty, 0.0, true);
     }
-    scope.destructured.insert(declaration.0);
+    EvaluationDisposition::Deferred(InitializerTarget::Destructure)
 }
 
 /// Refuse every name a pattern declares, under one reason.
@@ -844,17 +903,20 @@ fn declare_a_destructured_module_binding(
 /// tell you is the one nobody wrote. `unsupported` is keyed by symbol and
 /// reported where a name is read, so each name needs its own entry for the
 /// refusal to be reachable at all.
-fn refuse_the_whole_pattern(scope: &mut ModuleScope, probe: &FuncBuilder, pattern: NodeId) {
+fn refuse_the_whole_pattern(
+    scope: &mut ModuleScope,
+    probe: &FuncBuilder,
+    pattern: NodeId,
+) -> InitializerDisposition {
+    let reason = "a module-scope destructuring with a name of unrepresentable type";
     let mut names = Vec::new();
     probe.pattern_names(pattern, &mut names);
     for name in names {
         if let Some(symbol) = probe.node(name).symbol {
-            scope.unsupported.insert(
-                symbol.0,
-                "a module-scope destructuring with a name of unrepresentable type".to_owned(),
-            );
+            scope.unsupported.insert(symbol.0, reason.to_owned());
         }
     }
+    EvaluationDisposition::Unsupported(reason.to_owned())
 }
 
 /// How a `[key, value]` pair hands over its two halves.
@@ -877,12 +939,12 @@ fn declare_a_module_global(
     ty: &HirType,
     initial: f64,
     needs_code: bool,
-) {
+) -> u32 {
     if let Some(existing) = scope.variables.get(&symbol.0).copied() {
         if needs_code {
             scope.globals[existing as usize].deferred = true;
         }
-        return;
+        return existing;
     }
     let global = u32::try_from(scope.globals.len()).unwrap_or(u32::MAX);
     let spelling = probe
@@ -909,6 +971,7 @@ fn declare_a_module_global(
     });
     scope.variables.insert(symbol.0, global);
     scope.types.push(ty.clone());
+    global
 }
 
 fn collect_static_fields(
@@ -930,94 +993,110 @@ fn collect_static_fields(
         let Some([_, Some(name_node), _, _, initializer]) = probe.child_slots::<5>(id) else {
             continue;
         };
-        let Some(symbol) = probe.node(name_node).symbol else {
-            continue;
-        };
-        let Some(class) = probe.enclosing_class(id) else {
-            continue;
-        };
-        let Some(field) = probe.literal_name(name_node) else {
-            continue;
-        };
-        // Never defined: its class throws first. See
-        // `FuncBuilder::static_named_prototype`.
-        if field == "prototype" {
-            continue;
-        }
-        let class_name = probe
-            .children(class)
-            .into_iter()
-            .find(|child| probe.kind_of(*child) == Some(syntax::IDENTIFIER))
-            .and_then(|child| {
-                probe
-                    .node(child)
-                    .text
-                    .as_ref()
-                    .and_then(|text| text.as_utf8())
-                    .map(str::to_owned)
-            });
-        // **An anonymous class takes the same stand-in its own methods do.**
-        //
-        // This refused, on the grounds that "a `static` is addressed by name
-        // from source -- `C.s` -- and a number here is a name no source can be
-        // traced back to", while noting that a *method* does take the numbered
-        // stand-in because nothing outside the program names it.
-        //
-        // The same is true of the field. This name reaches exactly one place:
-        // the label on a `Global`, which nothing outside the compiled program
-        // reads and which `unshared_name` below already disambiguates. `C.s` is
-        // resolved by *symbol* -- `scope.variables.insert(symbol.0, global)` on
-        // the last lines here -- so the spelling decides nothing, and a reader
-        // of a dump gets `Type17.s` beside the `Type17` layout and the
-        // `Type17#m` methods rather than a name that is absent from all three.
-        //
-        // `nominal_or_stand_in` is that one derivation, and `instance_type_of`
-        // is what turns a class *expression*'s constructor type into the
-        // instance type the layout and the methods are named for -- asking the
-        // node's type directly would name the field after `#2` while the
-        // methods beside it say `#7`.
-        //
-        // 7 files of the slice-1 `test/language` population, all `static #$`
-        // and friends in a `var C = class { … }`.
-        let class_name = class_name.unwrap_or_else(|| {
-            instance_type_of(snapshot, class).map_or_else(
-                || "class".to_owned(),
-                |ty| nominal_or_stand_in(snapshot, ty),
-            )
+        let disposition = plan_static_field(scope, probe, id, name_node, initializer);
+        scope.record_initializer(id, initializer, disposition);
+    }
+}
+
+fn plan_static_field(
+    scope: &mut ModuleScope,
+    probe: &mut FuncBuilder<'_>,
+    id: NodeId,
+    name_node: NodeId,
+    initializer: Option<NodeId>,
+) -> InitializerDisposition {
+    let Some(symbol) = probe.node(name_node).symbol else {
+        return EvaluationDisposition::Unsupported(
+            "a static field without a resolved binding".to_owned(),
+        );
+    };
+    let Some(class) = probe.enclosing_class(id) else {
+        return EvaluationDisposition::Static;
+    };
+    let Some(field) = probe.literal_name(name_node) else {
+        return scope.refuse_binding(symbol, "a static field without named storage".to_owned());
+    };
+    // Class evaluation throws before it reaches any field in this case.
+    if field == "prototype" {
+        return EvaluationDisposition::Static;
+    }
+    let class_name = probe
+        .children(class)
+        .into_iter()
+        .find(|child| probe.kind_of(*child) == Some(syntax::IDENTIFIER))
+        .and_then(|child| {
+            probe
+                .node(child)
+                .text
+                .as_ref()
+                .and_then(|text| text.as_utf8())
+                .map(str::to_owned)
         });
-        let Some(ty) = probe.type_of(name_node) else {
-            scope.unsupported.insert(
-                symbol.0,
-                "a static field of unrepresentable type".to_owned(),
-            );
-            continue;
-        };
-        if let Err(reason) = storable(probe, name_node, &ty) {
-            scope.unsupported.insert(symbol.0, reason);
-            continue;
+    // **An anonymous class takes the same stand-in its own methods do.**
+    //
+    // This refused, on the grounds that "a `static` is addressed by name
+    // from source -- `C.s` -- and a number here is a name no source can be
+    // traced back to", while noting that a *method* does take the numbered
+    // stand-in because nothing outside the program names it.
+    //
+    // The same is true of the field. This name reaches exactly one place:
+    // the label on a `Global`, which nothing outside the compiled program
+    // reads and which `unshared_name` below already disambiguates. `C.s` is
+    // resolved by *symbol* -- `scope.variables.insert(symbol.0, global)` on
+    // the last lines here -- so the spelling decides nothing, and a reader
+    // of a dump gets `Type17.s` beside the `Type17` layout and the
+    // `Type17#m` methods rather than a name that is absent from all three.
+    //
+    // `nominal_or_stand_in` is that one derivation, and `instance_type_of`
+    // is what turns a class *expression*'s constructor type into the
+    // instance type the layout and the methods are named for -- asking the
+    // node's type directly would name the field after `#2` while the
+    // methods beside it say `#7`.
+    //
+    // 7 files of the slice-1 `test/language` population, all `static #$`
+    // and friends in a `var C = class { … }`.
+    let class_name = class_name.unwrap_or_else(|| {
+        instance_type_of(probe.snapshot, class).map_or_else(
+            || "class".to_owned(),
+            |ty| nominal_or_stand_in(probe.snapshot, ty),
+        )
+    });
+    let Some(ty) = probe.type_of(name_node) else {
+        return scope.refuse_binding(symbol, "a static field of unrepresentable type".to_owned());
+    };
+    if let Err(reason) = storable(probe, name_node, &ty) {
+        return scope.refuse_binding(symbol, reason);
+    }
+    // The same rule module-scope constants follow: an erased slot has no
+    // room for the `undefined` tag its zero would need, so a declaration
+    // with no initializer is refused rather than started wrong.
+    let erased = ty == HirType::Erased;
+    if initializer.is_none() && erased {
+        return scope.refuse_binding(
+            symbol,
+            "a static field with no initializer, whose type has no representation \
+             for the `undefined` it starts as"
+                .to_owned(),
+        );
+    }
+    // A block or another field can read the property between definitions.
+    // Each definition must write its value at its own position, even a literal.
+    let constant = match initializer {
+        Some(initializer) if !erased && declared_once(probe, name_node) => {
+            probe.constant_value(initializer, &scope.constants)
         }
-        // The same rule module-scope constants follow: an erased slot has no
-        // room for the `undefined` tag its zero would need, so a declaration
-        // with no initializer is refused rather than started wrong.
-        let erased = ty == HirType::Erased;
-        if initializer.is_none() && erased {
-            scope.unsupported.insert(
-                symbol.0,
-                "a static field with no initializer, whose type has no representation \
-                 for the `undefined` it starts as"
-                    .to_owned(),
-            );
-            continue;
-        }
-        let constant = match initializer {
-            Some(initializer) if !erased => probe.constant_value(initializer, &scope.constants),
-            _ => None,
-        };
-        // The same as a module-scope `declare const`: a static declared with a
-        // literal type carries its value there and nowhere else. `nts bind`
-        // renders a Java `static final int MAX = 512` as `static readonly MAX:
-        // 512` for exactly this reason.
-        let declared = declared_literal(probe, name_node);
+        _ => None,
+    };
+    // The same as a module-scope `declare const`: a static declared with a
+    // literal type carries its value there and nowhere else. `nts bind`
+    // renders a Java `static final int MAX = 512` as `static readonly MAX:
+    // 512` for exactly this reason.
+    let declared = declared_literal(probe, name_node);
+    let deferred = initializer.filter(|_| constant.is_none());
+    let global = if let Some(&global) = scope.variables.get(&symbol.0) {
+        scope.globals[global as usize].deferred |= deferred.is_some();
+        global
+    } else {
         let global = u32::try_from(scope.globals.len()).unwrap_or(u32::MAX);
         scope.globals.push(crate::hir::Global {
             name: unshared_name(
@@ -1028,15 +1107,19 @@ fn collect_static_fields(
             ty: ty.clone(),
             initial: constant.or(declared).unwrap_or(0.0),
             exported: false,
-            deferred: constant.is_none() && initializer.is_some(),
+            deferred: deferred.is_some(),
             origin: probe.origin(name_node),
             written: probe.written_kind(name_node),
             constant: false,
         });
         scope.variables.insert(symbol.0, global);
         scope.types.push(ty);
-        if let (None, Some(initializer)) = (constant, initializer) {
-            scope.deferred.insert(symbol.0, initializer);
-        }
+        global
+    };
+    if let Some(initializer) = deferred {
+        scope.deferred.insert(symbol.0, initializer);
+        EvaluationDisposition::Deferred(InitializerTarget::Global(global))
+    } else {
+        EvaluationDisposition::Static
     }
 }

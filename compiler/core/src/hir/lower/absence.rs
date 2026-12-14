@@ -1039,13 +1039,22 @@ impl FuncBuilder<'_> {
         // none -- by what the name is bound to. Or a read the checker calls
         // present -- a string record's entry, a `!` -- which may be `undefined`
         // all the same: it arrives erased here (`claimed_reads`).
-        if self.type_of(value).or_else(|| self.bound_type(value)) != Some(HirType::Erased)
+        let source_representation = self.type_of(value).or_else(|| self.bound_type(value));
+        // A cut replay can resolve an operand's effects even when it cannot
+        // hold its value in the ordinary program. The absence comparison
+        // itself cannot dispatch authored code.
+        let abstract_operand = self.probing_cut_writes() && source_representation.is_none();
+        if source_representation != Some(HirType::Erased)
             && !claimed_reads::stays_erased(self, value)
+            && !abstract_operand
         {
             return self.absence_the_type_decides(id, operator, value, written);
         }
         Some((|| {
             let operand = self.lower_expression(value)?;
+            if abstract_operand && self.values[operand.0 as usize].ty != HirType::Erased {
+                return Ok(self.unknown_cut_value(id, HirType::Bool));
+            }
             if Self::tests_undefined(operator, written) {
                 self.observe_indexed_absence(value, operand);
             }

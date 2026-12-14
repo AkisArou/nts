@@ -316,14 +316,20 @@ impl FuncBuilder<'_> {
     /// walking into the target. Missing a pattern's names is the loop that
     /// never advances: `[line] = next()` wrote a value the header never saw.
     pub(super) fn target_names(&self, target: NodeId, into: &mut Vec<u32>) {
-        match self.kind_of(target) {
-            Some(syntax::IDENTIFIER) => {
-                if let Some(symbol) = self.node(target).symbol
-                    && !into.contains(&symbol.0)
-                {
-                    into.push(symbol.0);
-                }
+        self.visit_assignment_targets(target, &mut |leaf| {
+            if let Some(symbol) = self.assignment_target_binding(leaf)
+                && !into.contains(&symbol)
+            {
+                into.push(symbol);
             }
+        });
+    }
+
+    /// The destinations of an assignment pattern, including property and
+    /// element references. A key, default expression or receiver is evaluated
+    /// separately from the destination itself.
+    pub(super) fn visit_assignment_targets(&self, target: NodeId, visit: &mut impl FnMut(NodeId)) {
+        match self.kind_of(target) {
             Some(
                 syntax::PARENTHESIZED_EXPRESSION
                 | syntax::ARRAY_LITERAL_EXPRESSION
@@ -332,48 +338,60 @@ impl FuncBuilder<'_> {
                 | syntax::SPREAD_ASSIGNMENT,
             ) => {
                 for child in self.children(target) {
-                    self.target_names(child, into);
+                    self.visit_assignment_targets(child, visit);
                 }
             }
+            // `{ key: target }` names the destination in its value.
+            Some(syntax::PROPERTY_ASSIGNMENT) => {
+                if let Some(value) = self.children(target).last() {
+                    self.visit_assignment_targets(*value, visit);
+                }
+            }
+            // `[a = 1]` writes the destination before the default.
+            Some(syntax::BINARY_EXPRESSION) => {
+                if let Some(name) = self.children(target).first() {
+                    self.visit_assignment_targets(*name, visit);
+                }
+            }
+            Some(
+                syntax::IDENTIFIER
+                | syntax::SHORTHAND_PROPERTY_ASSIGNMENT
+                | syntax::PROPERTY_ACCESS_EXPRESSION
+                | syntax::ELEMENT_ACCESS_EXPRESSION,
+            ) => visit(target),
+            _ => {}
+        }
+    }
+
+    /// The binding named at an assignment destination. Writing through a
+    /// reference leaves its receiver's binding alone.
+    pub(super) fn assignment_target_binding(&self, target: NodeId) -> Option<u32> {
+        match self.kind_of(target) {
+            Some(syntax::IDENTIFIER) => self.node(target).symbol.map(|symbol| symbol.0),
             // `({ line } = o)`: the node carries the *property's* symbol, so
             // the binding is found by name among the ones in scope, as
             // `shorthand_value_symbol` finds it when the store is lowered --
             // one local of that spelling, or none carried (the store itself
             // then refuses a shadowed name, and a global needs no carrying).
             Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT) => {
-                let Some(text) = self.children(target).first().and_then(|name| {
+                let text = self.children(target).first().and_then(|name| {
                     self.node(*name)
                         .text
                         .as_ref()
                         .and_then(|text| text.as_utf8())
-                }) else {
-                    return;
-                };
+                })?;
                 let mut local = self.bindings.keys().copied().filter(|symbol| {
                     self.snapshot
                         .symbols
                         .get(*symbol as usize)
                         .is_some_and(|record| record.name.is_name(text.as_ref()))
                 });
-                if let (Some(symbol), None) = (local.next(), local.next())
-                    && !into.contains(&symbol)
-                {
-                    into.push(symbol);
+                match (local.next(), local.next()) {
+                    (Some(symbol), None) => Some(symbol),
+                    _ => None,
                 }
             }
-            // `{ key: target }`: the key names a property, not a binding.
-            Some(syntax::PROPERTY_ASSIGNMENT) => {
-                if let Some(value) = self.children(target).last() {
-                    self.target_names(*value, into);
-                }
-            }
-            // `[a = 1]`: the name before the default.
-            Some(syntax::BINARY_EXPRESSION) => {
-                if let Some(name) = self.children(target).first() {
-                    self.target_names(*name, into);
-                }
-            }
-            _ => {}
+            _ => None,
         }
     }
 

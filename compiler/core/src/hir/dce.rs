@@ -113,6 +113,12 @@ const PURE_RUNTIME_CALLS: &[&str] = &[
     "nts_bigint_pow",
 ];
 
+/// A helper whose unused result has no observable effect, even when it
+/// allocates a fresh result.
+pub(super) fn unused_runtime_result_is_inert(name: &str) -> bool {
+    PURE_RUNTIME_CALLS.contains(&name)
+}
+
 // Several arms answer `false` and each answers it for its own reason. Merged
 // they would be a list rather than a set of decisions, and the next operation
 // to arrive would join the list instead of being thought about.
@@ -180,7 +186,7 @@ pub(super) fn has_effects(op: &Op) -> bool {
         OpKind::Call {
             callee: super::Callee::External(name),
             ..
-        } if PURE_RUNTIME_CALLS.contains(&name.as_str()) => false,
+        } if unused_runtime_result_is_inert(name) => false,
         // A helper the header marks `NTS_READS_ONLY` reads and stores nothing
         // (`runtime::READS_ONLY`, checked against the header), so a call
         // nothing reads is dead -- and C must not be handed one as a

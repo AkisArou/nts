@@ -74,6 +74,9 @@ impl FuncBuilder<'_> {
         target: NodeId,
         source: NodeId,
     ) -> Result<ValueId, Diagnostic> {
+        if let Some(result) = self.probe_own_data_store(target, source) {
+            return result;
+        }
         // `[a, b] = [b, a]` and `({ x, y } = p)`. A pattern on the left is not
         // one place, so it cannot go through `place_of` at all: the value is
         // lowered *once* and each target is assigned a read of it, which is
@@ -285,6 +288,9 @@ impl FuncBuilder<'_> {
         lhs_node: NodeId,
         rhs_node: NodeId,
     ) -> Result<ValueId, Diagnostic> {
+        if let Some(result) = self.probe_numeric_element_update(id, lhs_node, rhs_node) {
+            return result;
+        }
         let place = self.place_of(lhs_node)?;
         let current = self.read_place(lhs_node, &place)?;
         let addend = self.lower_expression(rhs_node)?;

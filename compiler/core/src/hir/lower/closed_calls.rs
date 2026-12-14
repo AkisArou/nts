@@ -8,20 +8,43 @@ pub(super) struct Functions {
     references: FxHashMap<SymbolId, Vec<NodeId>>,
     calls: FxHashMap<NodeId, Vec<NodeId>>,
     closed: FxHashSet<NodeId>,
+    published: FxHashSet<SymbolId>,
+    namespace_exports: FxHashSet<SymbolId>,
 }
 
 impl Functions {
     pub(super) fn collect(probe: &FuncBuilder) -> Self {
         let snapshot = probe.snapshot;
         let mut out = Self::default();
+        let mut namespace_importers = FxHashSet::default();
+        let mut namespaces = FxHashSet::default();
+        let mut unknown_import = false;
         for (at, node) in snapshot.nodes.iter().enumerate() {
+            let at = NodeId(u32::try_from(at).unwrap_or(u32::MAX));
+            if node.kind == nts_semantic_schema::NodeKind::Syntax(syntax::NAMESPACE_IMPORT) {
+                let target = probe
+                    .name_node(at)
+                    .and_then(|name| snapshot.node_types.get(&name))
+                    .and_then(|&ty| super::module_namespaces::module_of_namespace(snapshot, ty));
+                if let Some(target) = target {
+                    namespaces.insert(target);
+                } else {
+                    namespace_importers.insert(node.origin.location.file);
+                }
+            } else if super::imports_dynamically(snapshot, at) {
+                if let Some((module, _)) = super::dynamic_import_target(snapshot, at) {
+                    namespaces.insert(module);
+                } else {
+                    unknown_import = true;
+                }
+            }
             if node.kind == nts_semantic_schema::NodeKind::Syntax(syntax::IDENTIFIER)
                 && let Some(symbol) = node.symbol
             {
                 out.references
                     .entry(walk::denoted(snapshot, symbol))
                     .or_default()
-                    .push(NodeId(u32::try_from(at).unwrap_or(u32::MAX)));
+                    .push(at);
             }
         }
         for (call, target) in &snapshot.call_targets {
@@ -29,7 +52,7 @@ impl Functions {
                 out.calls.entry(callee).or_default().push(*call);
             }
         }
-        let exported: FxHashSet<_> = snapshot
+        out.published = snapshot
             .modules
             .iter()
             .flat_map(|module| {
@@ -39,8 +62,42 @@ impl Functions {
                     .map(|(_, symbol)| walk::denoted(snapshot, *symbol))
             })
             .collect();
+        // A namespace import publishes its resolved module, even when the
+        // same file also imports individual bindings from other modules.
+        // Keep all of the importer's dependencies for unresolved namespaces.
+        for module in &snapshot.modules {
+            if namespace_importers.contains(&module.file) {
+                namespaces.extend(module.imports.iter().map(|import| import.0 as usize));
+            }
+        }
+        // A re-export of a namespace makes the same module's bindings
+        // available even if no source file writes a namespace import for it.
+        for (index, module) in snapshot.modules.iter().enumerate() {
+            if probe
+                .node(module.root)
+                .symbol
+                .is_some_and(|symbol| out.published.contains(&symbol))
+            {
+                namespaces.insert(index);
+            }
+        }
+        if unknown_import {
+            out.namespace_exports.extend(&out.published);
+        } else {
+            for module in namespaces
+                .into_iter()
+                .filter_map(|index| snapshot.modules.get(index))
+            {
+                out.namespace_exports.extend(
+                    module
+                        .exports
+                        .iter()
+                        .map(|(_, symbol)| walk::denoted(snapshot, *symbol)),
+                );
+            }
+        }
         for declaration in out.calls.keys().copied() {
-            if function_is_closed(probe, declaration, &out.references, &exported) {
+            if function_is_closed(probe, declaration, &out.references, &out.published) {
                 out.closed.insert(declaration);
             }
         }
@@ -56,6 +113,38 @@ impl Functions {
 
     pub(super) fn references(&self) -> &FxHashMap<SymbolId, Vec<NodeId>> {
         &self.references
+    }
+
+    /// A named function that the source never reads as a value or calls.
+    /// Exporting it makes it available to callers after module evaluation.
+    pub(super) fn only_published(&self, probe: &FuncBuilder, declaration: NodeId) -> bool {
+        if probe.kind_of(declaration) != Some(syntax::FUNCTION_DECLARATION) {
+            return false;
+        }
+        let Some(name) = probe.name_node(declaration) else {
+            return false;
+        };
+        let Some(symbol) = probe.node(name).symbol else {
+            return false;
+        };
+        let symbol = walk::denoted(probe.snapshot, symbol);
+        self.published.contains(&symbol)
+            && !self.namespace_exports.contains(&symbol)
+            && probe.snapshot.symbols[symbol.0 as usize]
+                .declarations
+                .as_slice()
+                == [declaration]
+            && self.references.get(&symbol).is_some_and(|references| {
+                references.iter().all(|&reference| {
+                    reference == name
+                        || probe.syntactic_parent(reference).is_some_and(|parent| {
+                            matches!(
+                                probe.kind_of(parent),
+                                Some(syntax::EXPORT_SPECIFIER | syntax::IMPORT_SPECIFIER)
+                            )
+                        })
+                })
+            })
     }
 
     /// A plain, unwritten parameter of a closed helper. Defaults, rest and

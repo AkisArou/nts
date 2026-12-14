@@ -129,24 +129,6 @@ pub(super) fn names_only_a_type_parameter(
             .all(|declaration| probe.kind_of(*declaration) == Some(syntax::TYPE_PARAMETER))
 }
 
-/// Every descendant of one syntax kind, in source order.
-pub(super) fn collect_kind(
-    snapshot: &SemanticSnapshot,
-    id: NodeId,
-    kind: u16,
-    into: &mut Vec<NodeId>,
-) {
-    let Some(node) = snapshot.nodes.get(id.0 as usize) else {
-        return;
-    };
-    if node.kind == NodeKind::Syntax(kind) {
-        into.push(id);
-    }
-    for child in &node.children {
-        collect_kind(snapshot, *child, kind, into);
-    }
-}
-
 /// The initializer in a variable declaration: the last child that is neither
 /// the name nor a type annotation.
 ///
@@ -171,7 +153,7 @@ pub(super) fn declaration_initializer(
 }
 
 /// The calls a function's body makes, in source order -- the closures in it
-/// included, and not a nested function declaration or class.
+/// and class static initialization included.
 ///
 /// A closure inside a copy is lowered in the copy's context (`closure_variants`
 /// gives it a closure of its own where it captures a re-typed parameter), so

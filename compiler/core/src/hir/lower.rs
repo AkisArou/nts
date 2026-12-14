@@ -186,7 +186,7 @@ use self::signature_entries::{
     relate_closures_to_signatures, signature_key, signature_layout,
 };
 use self::snapshot_queries::{
-    children_that_run, collect_kind, contains_kind, declaration_initializer, direct_children,
+    children_that_run, contains_kind, declaration_initializer, direct_children,
     is_a_declaration_path, is_declaration_file, kind_at, named, names_only_a_type_parameter,
     probe_kind, provided, reads_a_name, walk,
 };
@@ -470,6 +470,10 @@ pub struct Lowered {
     /// mechanism that did not exist, because the message said the function had
     /// no cause.
     pub refused_at: rustc_hash::FxHashSet<NodeId>,
+    /// Source bodies of refused members, paired with the same emitted identity
+    /// that a placed call selects. The cut probe replays these bodies without
+    /// requiring their calling convention or physical layout.
+    refused_members: rustc_hash::FxHashMap<String, Option<module_cut_writes::RefusedMember>>,
     /// See [`Arrivals`].
     pub arrivals: Arrivals,
     /// Globals a module statement that evaluation skips would have assigned
@@ -1602,6 +1606,12 @@ struct FuncBuilder<'a> {
     /// called and not where it is written.
     exits: Vec<Exit>,
     catch: catch_calls::Context,
+    /// Only an isolated module-cut probe may lower a discarded value this way.
+    cut_probe: module_cut_writes::CutProbe,
+    probed_descriptors: rustc_hash::FxHashSet<NodeId>,
+    probed_reflection_writes: rustc_hash::FxHashSet<u32>,
+    probed_registered_callbacks: rustc_hash::FxHashSet<module_cut_writes::RegisteredCallback>,
+    probed_finalizer_input: Option<module_cut_writes::FinalizerInput>,
     /// Layouts discovered while lowering this function.
     layouts: BuilderLayouts,
     layouts_in_progress: rustc_hash::FxHashMap<TypeId, Option<Layout>>,
@@ -2000,6 +2010,11 @@ impl<'a> FuncBuilder<'a> {
             pending_label: None,
             exits: Vec::new(),
             catch: catch_calls::Context::default(),
+            cut_probe: module_cut_writes::CutProbe::Ordinary,
+            probed_descriptors: rustc_hash::FxHashSet::default(),
+            probed_reflection_writes: rustc_hash::FxHashSet::default(),
+            probed_registered_callbacks: rustc_hash::FxHashSet::default(),
+            probed_finalizer_input: None,
             returns: HirType::Void,
             selected_result: None,
             layouts: BuilderLayouts::default(),
@@ -2189,6 +2204,7 @@ impl<'a> FuncBuilder<'a> {
 
     fn push(&mut self, kind: OpKind, ty: HirType, origin: Origin) -> ValueId {
         let id = ValueId(u32::try_from(self.values.len()).unwrap_or(u32::MAX));
+        let mut probe_exception = None;
         if matches!(
             &kind,
             OpKind::Call {
@@ -2200,10 +2216,19 @@ impl<'a> FuncBuilder<'a> {
             let raising_check = self
                 .take_catch_raising_check(origin.location)
                 .map(catch_calls::RaisingCheck::new);
+            if self.probing_cut_writes() && raising_check.is_some() {
+                probe_exception = Some(origin.clone());
+            }
             self.catch.sites.insert(id, raising_check);
         }
         self.values.push(Op { kind, ty, origin });
         self.blocks[self.current.0 as usize].ops.push(id);
+        // The placed ordinary callee is known, but its raising copy might
+        // not exist. Build both continuations in the isolated effect proof,
+        // with the same bindings a real raising call passes to its handler.
+        if let Some(origin) = probe_exception {
+            self.emit_the_raise_test(&origin);
+        }
         id
     }
 
@@ -2577,6 +2602,7 @@ mod method_calls;
 mod module_binding_bodies;
 mod module_binding_types;
 mod module_bindings;
+mod module_cut_writes;
 mod module_evaluation;
 mod module_exports;
 mod module_namespaces;
@@ -2612,6 +2638,7 @@ mod raising_copies;
 mod raising_reachability;
 mod receiver_binding;
 mod reference_index;
+mod reflection_builtins;
 mod regexp_builtins;
 mod representations;
 mod returns;

@@ -463,6 +463,20 @@ pub(super) fn provides_binding(library: &nts_semantic_schema::Library, name: &st
         && (builtin::is_error(name) || builtin::typed_array_element(name).is_some())
 }
 
+/// A listed ECMAScript static is an own data property of its intrinsic.
+pub(in crate::hir) fn provides_static_data_property(
+    library: &nts_semantic_schema::Library,
+    name: &str,
+    member: &str,
+) -> bool {
+    *library == nts_semantic_schema::Library::Es
+        && ROOTS
+            .binary_search_by_key(&name, |root| root.global)
+            .is_ok_and(|index| {
+                ROOTS[index].library == "es" && ROOTS[index].statics.contains(&member)
+            })
+}
+
 /// The compiler's current capabilities, sorted by feature and member. This is
 /// generated on demand for tooling, never allocated by the hot global lookup.
 #[must_use]

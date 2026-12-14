@@ -38,6 +38,11 @@ impl FuncBuilder<'_> {
         reference: MemberReference,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
+        if self.probing_cut_writes()
+            && let Some(result) = self.probe_private_table_method(id, reference, arguments)
+        {
+            return result;
+        }
         let (receiver_node, member) = (reference.receiver, reference.key);
         if reference.optional {
             if let Some(&receiver) = self.chain_present.get(&reference.access) {

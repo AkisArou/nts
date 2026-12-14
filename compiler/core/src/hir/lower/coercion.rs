@@ -534,6 +534,14 @@ impl FuncBuilder<'_> {
             return Ok(None);
         };
         if !self.hierarchy.access_families.carries(*source, *face) {
+            // A cast between objects that only fails the layout check is a
+            // representation refusal. The source binding takes the value
+            // as it is, without a conversion or accessor call. In the cut
+            // probe the operand has already been evaluated. Continue with
+            // an unknown value so ordinary lowering accounts for its uses.
+            if self.probing_cut_writes() && !matches!(why, NotAPrefix::Unknown) {
+                return Ok(Some(self.unknown_cut_operand()));
+            }
             let (source, face) = (
                 self.type_in_a_message(*source),
                 self.type_in_a_message(*face),

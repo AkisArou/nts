@@ -1006,7 +1006,6 @@ test/language/expressions/class/elements/async-private-method-static/returns-asy
 test/language/expressions/class/elements/async-private-method-static/returns-async-function.js	pass	
 test/language/expressions/class/elements/ctor-called-after-fields-init.js	pass	
 test/language/expressions/class/elements/fields-asi-2.js	pass	
-test/language/expressions/class/elements/fields-multiple-definitions-static-private-methods-proxy.js	fail	nts: uncaught Test262Error: throws: nothing was thrown
 test/language/expressions/class/elements/init-err-evaluation.js	pass	
 test/language/expressions/class/elements/private-async-generator-method-name.js	pass	
 test/language/expressions/class/elements/private-async-method-name.js	pass	
@@ -1048,10 +1047,8 @@ test/language/expressions/class/elements/regular-definitions-rs-static-method-pr
 test/language/expressions/class/elements/regular-definitions-rs-static-privatename-identifier-initializer-alt-by-classname.js	pass	
 test/language/expressions/class/elements/regular-definitions-rs-static-privatename-identifier-initializer-alt.js	pass	
 test/language/expressions/class/elements/regular-definitions-rs-static-privatename-identifier-initializer.js	pass	
-test/language/expressions/class/elements/static-private-fields-proxy-default-handler-throws.js	fail	nts: uncaught Test262Error: throws: nothing was thrown
 test/language/expressions/class/elements/static-private-getter.js	fail	nts: uncaught Test262Error: Accessed static private getter from an arbitrary object
 test/language/expressions/class/elements/static-private-method-subclass-receiver.js	fail	nts: uncaught Test262Error: D does not contain static private method #g
-test/language/expressions/class/elements/static-private-methods-proxy-default-handler-throws.js	fail	nts: uncaught Test262Error: throws: nothing was thrown
 test/language/expressions/class/elements/syntax/valid/grammar-class-body-ctor-no-heritage.js	pass	
 test/language/expressions/class/elements/syntax/valid/grammar-field-accessor.js	pass	
 test/language/expressions/class/elements/syntax/valid/grammar-field-classelementname-initializer-alt.js	pass	
@@ -2629,8 +2626,6 @@ test/language/module-code/top-level-await/syntax/export-dft-class-decl-await-exp
 test/language/module-code/top-level-await/syntax/export-dft-class-decl-await-expr-regexp.js	pass	
 test/language/module-code/top-level-await/syntax/export-dft-class-decl-await-expr-template-literal.js	pass	
 test/language/module-code/top-level-await/syntax/export-dft-class-decl-await-expr-this.js	pass	
-test/language/module-code/top-level-await/syntax/export-lex-decl-await-expr-func-expression.js	pass	
-test/language/module-code/top-level-await/syntax/export-var-await-expr-func-expression.js	pass	
 test/language/reserved-words/await-script.js	pass	
 test/language/rest-parameters/rest-index.js	pass	
 test/language/rest-parameters/rest-parameters-call.js	pass	
@@ -3391,7 +3386,6 @@ test/language/statements/class/elements/regular-definitions-rs-static-privatenam
 test/language/statements/class/elements/regular-definitions-rs-static-privatename-identifier-initializer.js	pass	
 test/language/statements/class/elements/static-field-initializer-error.js	pass	
 test/language/statements/class/elements/static-fielddefinition-initializer-abrupt-completion.js	fail	nts: uncaught Test262Error: throws: nothing was thrown
-test/language/statements/class/elements/static-private-fields-proxy-default-handler-throws.js	fail	nts: uncaught Test262Error: throws: nothing was thrown
 test/language/statements/class/elements/static-private-getter.js	fail	nts: uncaught Test262Error: Accessed static private getter from an arbitrary object
 test/language/statements/class/elements/static-private-method-and-instance-method-brand-check.js	fail	nts: uncaught Test262Error: Accessed static private method from instance of C
 test/language/statements/class/elements/static-private-method-subclass-receiver.js	fail	nts: uncaught Test262Error: D does not contain static private method #g
@@ -3963,7 +3957,6 @@ test/language/statements/for/tco-const-body.js	pass
 test/language/statements/for/tco-let-body.js	pass	
 test/language/statements/for/tco-lhs-body.js	pass	
 test/language/statements/for/tco-var-body.js	pass	
-test/language/statements/function/13.0_4-17gs.js	pass	
 test/language/statements/function/S10.1.1_A1_T1.js	pass	
 test/language/statements/function/S13.2.1_A1_T1.js	pass	
 test/language/statements/function/S13.2.1_A6_T3.js	pass	

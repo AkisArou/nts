@@ -4026,6 +4026,10 @@ pub const READS_A_SETTLEMENT: &[&str] = &[
 pub(super) enum MemoryEffect {
     /// Scalar computation. Any temporary storage is private to the helper.
     ScalarRead,
+    /// Allocates a result without authored iteration or callback.
+    FreshAllocation,
+    /// Reads string units and produces a string without dispatching a conversion.
+    StringResult,
     /// Records content facts and a proved prefix. No slot, value or reference
     /// count changes.
     StringFacts,
@@ -4066,7 +4070,36 @@ pub(super) fn memory_effect(name: &str) -> Option<MemoryEffect> {
         // tag, reads string units and may refuse BigInt. The object arm
         // returns NaN without running ToPrimitive. Its parser only allocates
         // private scratch, and neither helper releases a program value.
-        "nts_math_pow" | "nts_value_to_number" => MemoryEffect::ScalarRead,
+        // The lowering has already converted these operands to doubles.
+        // Narrowing the scalar cannot dispatch a user conversion.
+        "nts_math_pow"
+        | "nts_value_to_number"
+        | "nts_to_index"
+        | "nts_to_integer"
+        | "nts_to_int8"
+        | "nts_to_int8_fn"
+        | "nts_to_int16"
+        | "nts_to_int16_fn"
+        | "nts_to_int32"
+        | "nts_to_int32_fn"
+        | "nts_to_uint8"
+        | "nts_to_uint8_fn"
+        | "nts_to_uint16"
+        | "nts_to_uint16_fn"
+        | "nts_to_uint32"
+        | "nts_to_uint32_fn" => MemoryEffect::ScalarRead,
+        "nts_bigint_to_string"
+        | "nts_map_new"
+        | "nts_map_new_f64"
+        | "nts_set_new"
+        | "nts_table_new" => MemoryEffect::FreshAllocation,
+        "nts_str_to_lower_case"
+        | "nts_str_to_upper_case"
+        | "nts_str_normalize"
+        | "nts_str_normalize_nfc"
+        | "nts_str_normalize_nfd"
+        | "nts_str_normalize_nfkc"
+        | "nts_str_normalize_nfkd" => MemoryEffect::StringResult,
         "nts_json_first_escape" => MemoryEffect::StringFacts,
         "nts_table_membership" => MemoryEffect::KeyHeaderCache { host_keys: false },
         "nts_map_has" => MemoryEffect::KeyHeaderCache { host_keys: true },
@@ -4100,6 +4133,24 @@ pub fn stores_nothing(name: &str) -> bool {
         || REGION_CALLS.contains(&name)
         || READS_THE_STACK.contains(&name)
         || name == "nts_refused"
+}
+
+/// Helpers whose operands already have their native representation and whose
+/// execution cannot call an authored function or assign an authored binding.
+/// Allocation writes a fresh object, and the raise helpers write runtime
+/// exception state. Neither write belongs to an authored binding.
+pub(super) fn cannot_write_authored_bindings(name: &str) -> bool {
+    stores_nothing(name)
+        || matches!(
+            memory_effect(name),
+            Some(
+                MemoryEffect::FreshAllocation
+                    | MemoryEffect::StringResult
+                    | MemoryEffect::Raise
+                    | MemoryEffect::TakeRaise
+            )
+        )
+        || matches!(name, "nts_raising" | "nts_uncaught")
 }
 
 /// Whether the call preserves program slots with this program's foreign

@@ -1,0 +1,902 @@
+//! Module writes that may be lost when a source statement is cut.
+
+use nts_semantic_schema::{Library, PropertyKey, SymbolId, VariableKind};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+mod reachable;
+use reachable::{Literal, Reachable};
+
+use super::closure_bodies::{closure_aliases, closure_body_name, closure_copy};
+use super::{
+    Callee, Copy, Diagnostic, Func, FuncBuilder, HirType, Lowered, ManagedType, NodeId, OpKind,
+    Shared, closure_index, closure_names, initialization, is_static_member_symbol, syntax,
+};
+use crate::hir::{Op, ValueId, is_closure_type, runtime};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CutProbe {
+    Ordinary,
+    Collect,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct RegisteredCallback {
+    index: usize,
+    registry: Option<NodeId>,
+}
+
+pub(super) struct FinalizerInput {
+    symbol: SymbolId,
+    registered: Vec<NodeId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RefusedMember {
+    pub(super) class: NodeId,
+    pub(super) member: NodeId,
+    pub(super) instance: Option<super::TypeId>,
+}
+
+/// A partial lowering never certifies a write set. Any edge whose effects we
+/// cannot prove must keep the program's conservative set of possible writes.
+pub(super) enum CutWrites {
+    Resolved(FxHashSet<u32>),
+    Unresolved,
+}
+
+impl CutWrites {
+    pub(super) fn include(self, shared: &Shared, probe: &FuncBuilder, into: &mut Vec<u32>) {
+        match self {
+            Self::Resolved(written) => into.extend(written),
+            Self::Unresolved => into.extend(probe.module.possible_cut_writes.get_or_init(|| {
+                // This census belongs to the whole program. In particular it
+                // cannot depend on the locals of the first cut that asks.
+                shared
+                    .builder(probe.snapshot, probe.foreign, Copy::default())
+                    .all_cut_writes()
+            })),
+        }
+    }
+}
+
+struct Effects<'a> {
+    shared: &'a Shared,
+    lowered: &'a Lowered,
+    calls: FxHashMap<String, Vec<Option<Literal>>>,
+    refused_members: FxHashSet<String>,
+    closures: FxHashSet<(RegisteredCallback, bool)>,
+    written: FxHashSet<u32>,
+}
+
+impl Effects<'_> {
+    fn body(
+        &mut self,
+        probe: &FuncBuilder,
+        values: &[Op],
+        blocks: &[crate::hir::Block],
+        arguments: &[Option<Literal>],
+    ) -> Option<()> {
+        let reachable = Reachable::analyze(values, blocks, arguments);
+        for value in reachable.placed(blocks) {
+            let op = &values[value.0 as usize];
+            match &op.kind {
+                OpKind::GlobalSet { global, .. } => {
+                    self.written.insert(*global);
+                }
+                OpKind::Call { callee, args, .. } => {
+                    self.call(
+                        probe,
+                        callee,
+                        args.first().map(|arg| &values[arg.0 as usize].ty),
+                        args.iter().map(|&arg| reachable.value(arg)),
+                    )?;
+                }
+                OpKind::Await { .. }
+                | OpKind::Yield { .. }
+                | OpKind::Suspend { .. }
+                | OpKind::PromiseSubscribe { .. }
+                | OpKind::DelegateInvoke { .. } => return None,
+                // Accessor dispatch is already a Call, including on an
+                // erased receiver. A checked array load can stop but does
+                // not call a getter or write a module binding.
+                OpKind::FieldSet { .. }
+                | OpKind::OpenFieldSet { .. }
+                | OpKind::ArrayGet { .. }
+                | OpKind::ArraySet { .. }
+                | OpKind::ViewOfClass { .. }
+                | OpKind::CellReady { .. } => {}
+                _ if !crate::hir::dce::has_effects(op) => {}
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    fn call(
+        &mut self,
+        probe: &FuncBuilder,
+        callee: &Callee,
+        receiver: Option<&HirType>,
+        arguments: impl Iterator<Item = Option<Literal>>,
+    ) -> Option<()> {
+        let closure = match receiver {
+            Some(HirType::Managed(ManagedType::Object(ty))) if is_closure_type(*ty) => {
+                Some(closure_index(*ty))
+            }
+            _ => None,
+        };
+        match callee {
+            Callee::Direct(name) => {
+                if let Some(func) = self
+                    .lowered
+                    .program
+                    .funcs
+                    .iter()
+                    .find(|func| &func.name == name)
+                {
+                    if let Some(arguments) = self.new_call_inputs(name, func, arguments) {
+                        self.function(probe, func, &arguments)?;
+                    }
+                    return Some(());
+                }
+                if let Some(Some(source)) = self.lowered.refused_members.get(name) {
+                    if self.refused_members.insert(name.clone()) {
+                        self.refused_member(probe, *source)?;
+                    }
+                    return Some(());
+                }
+                let index = closure?;
+                let info = self.shared.closures.get(index)?;
+                if *name != closure_body_name(index, info.reads_this)
+                    && *name != closure_names(index).1
+                {
+                    return None;
+                }
+                self.closure(
+                    probe,
+                    RegisteredCallback {
+                        index,
+                        registry: None,
+                    },
+                    false,
+                )
+            }
+            Callee::Closure { slot }
+                if Some(*slot) == probe.hierarchy.erased_call_slot
+                    || Some(*slot) == probe.hierarchy.raising_call_slot =>
+            {
+                self.closure(
+                    probe,
+                    RegisteredCallback {
+                        index: closure?,
+                        registry: None,
+                    },
+                    Some(*slot) == probe.hierarchy.raising_call_slot,
+                )
+            }
+            // A refusal stub is a missing source operation, even though its
+            // implementation does not write program storage.
+            Callee::External(name) if name == "nts_refused" => None,
+            // Pending-raise plumbing and the terminal lowering of a source
+            // throw do not write module bindings. The probe separately places
+            // the handler that would receive the throw from the ordinary call.
+            Callee::External(name)
+                if runtime::cannot_write_authored_bindings(name)
+                    || crate::hir::dce::unused_runtime_result_is_inert(name) =>
+            {
+                Some(())
+            }
+            Callee::Closure { .. }
+            | Callee::External(_)
+            | Callee::Native(_)
+            | Callee::Virtual { .. } => None,
+        }
+    }
+
+    fn new_call_inputs(
+        &mut self,
+        name: &str,
+        function: &Func,
+        arguments: impl Iterator<Item = Option<Literal>>,
+    ) -> Option<Vec<Option<Literal>>> {
+        let arguments: Vec<_> = arguments.collect();
+        let arguments = if arguments.len() == function.params.len() {
+            arguments
+        } else {
+            vec![None; function.params.len()]
+        };
+        match self.calls.entry(name.to_owned()) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(arguments.clone());
+                Some(arguments)
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                // A recursive or second call can widen the effect context.
+                // Publish the join before visiting the body so each position
+                // widens at most once, even across a cycle of calls.
+                let known = slot.get_mut();
+                let mut changed = false;
+                for (earlier, argument) in known.iter_mut().zip(arguments) {
+                    if earlier.is_some() && *earlier != argument {
+                        *earlier = None;
+                        changed = true;
+                    }
+                }
+                changed.then(|| known.clone())
+            }
+        }
+    }
+
+    fn function(
+        &mut self,
+        probe: &FuncBuilder,
+        func: &Func,
+        arguments: &[Option<Literal>],
+    ) -> Option<()> {
+        if func.blocks.is_empty() {
+            return None;
+        }
+        self.body(probe, &func.values, &func.blocks, arguments)
+    }
+
+    fn refused_member(&mut self, caller: &FuncBuilder, source: RefusedMember) -> Option<()> {
+        let mut probe = self
+            .shared
+            .builder(caller.snapshot, caller.foreign, Copy::default());
+        probe.cut_probe = CutProbe::Collect;
+        let func = probe
+            .lower_method_of(source.class, source.member, source.instance)
+            .ok()?;
+        self.registered_writes(&probe)?;
+        self.function(&probe, &func, &[])
+    }
+
+    fn closure(
+        &mut self,
+        caller: &FuncBuilder,
+        callback: RegisteredCallback,
+        raises: bool,
+    ) -> Option<()> {
+        if !self.closures.insert((callback, raises)) {
+            return Some(());
+        }
+        let RegisteredCallback { index, registry } = callback;
+        let info = self.shared.closures.get(index)?;
+        // A wrapper (including bind) whose dispatch we cannot see here is
+        // unresolved. Its effects are included by the conservative census.
+        if !info.source.has_authored_captures() {
+            return None;
+        }
+        let mut probe =
+            self.shared
+                .builder(caller.snapshot, caller.foreign, closure_copy(info, raises));
+        probe.cut_probe = CutProbe::Collect;
+        probe.probed_finalizer_input =
+            registry.and_then(|site| probe.cut_finalizer_input(site, info.node));
+        probe.retyped_symbols = closure_aliases(caller.snapshot, &self.shared.closures, index);
+        let func = probe.lower_closure(index, info).ok()?;
+        self.registered_writes(&probe)?;
+        self.function(&probe, &func, &[])
+    }
+
+    fn registered_writes(&mut self, probe: &FuncBuilder) -> Option<()> {
+        self.written
+            .extend(probe.probed_reflection_writes.iter().copied());
+        for &callback in &probe.probed_registered_callbacks {
+            self.closure(probe, callback, false)?;
+        }
+        Some(())
+    }
+}
+
+impl FuncBuilder<'_> {
+    /// A module lexical cell holding one authored callable identity whenever
+    /// it is initialized. Resolve the cell's assignment before requiring its
+    /// closure ABI. The ordinary entry still refuses any unsupported storage.
+    pub(super) fn probe_module_closure_call(
+        &mut self,
+        site: super::CallSite,
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        if !self.is_a_statement(site.id) {
+            return None;
+        }
+        let symbol = self.denoted_symbol(self.reference_start(site.callee)?);
+        let [declaration] = self.snapshot.symbols[symbol.0 as usize]
+            .declarations
+            .as_slice()
+        else {
+            return None;
+        };
+        let [Some(name), _, _, None] = self.child_slots::<4>(*declaration)? else {
+            return None;
+        };
+        if self.kind_of(*declaration) != Some(syntax::VARIABLE_DECLARATION)
+            || self.declaration_kind(*declaration) != VariableKind::Let
+            || !self.is_module_scope(*declaration)
+            || self.node(*declaration).flags & syntax::NODE_FLAGS_AMBIENT != 0
+        {
+            return None;
+        }
+        let mut writes = self
+            .snapshot
+            .mentions_of(symbol)
+            .iter()
+            .copied()
+            .filter(|&usage| usage != name && self.writes_value_at(usage));
+        let assignment = self.through_assertions(self.assigned_value(writes.next()?)?);
+        if writes.next().is_some()
+            || !matches!(
+                self.kind_of(assignment),
+                Some(syntax::ARROW_FUNCTION | syntax::FUNCTION_EXPRESSION)
+            )
+        {
+            return None;
+        }
+        let index = self.capture_index(assignment, |source| source.has_authored_captures())?;
+        let arguments = site.arguments(self);
+        let parameters = super::parameters_of(self, assignment);
+        if arguments.len() != parameters.len()
+            || arguments
+                .iter()
+                .any(|&arg| self.kind_of(arg) == Some(syntax::SPREAD_ELEMENT))
+            || parameters.into_iter().any(|param| {
+                self.default_of(param).is_some()
+                    || self
+                        .children(param)
+                        .into_iter()
+                        .any(|part| self.kind_of(part) == Some(syntax::DOT_DOT_DOT_TOKEN))
+            })
+        {
+            return None;
+        }
+        Some((|| {
+            self.check_initialized(site.callee, symbol.0)?;
+            for argument in arguments {
+                self.lower_for_its_effects(argument)?;
+            }
+            let ty = HirType::Managed(ManagedType::Object(super::closure_type(index)));
+            let closure = self.unknown_cut_value(site.callee, ty);
+            let info = &self.closures[index];
+            let callee = Callee::Direct(closure_body_name(index, info.reads_this));
+            let origin = self.origin(site.id);
+            let call = self.push(
+                OpKind::Call {
+                    callee,
+                    args: vec![closure],
+                    frame: None,
+                },
+                HirType::Erased,
+                origin.clone(),
+            );
+            if self.a_handler_in_this_function_would_catch() {
+                self.emit_the_raise_test(&origin);
+            }
+            Ok(call)
+        })())
+    }
+
+    pub(super) fn probing_cut_writes(&self) -> bool {
+        self.cut_probe == CutProbe::Collect
+    }
+
+    /// An abstract input to the isolated replay. It contributes no literal
+    /// facts, and the builder's HIR is discarded after the write proof.
+    pub(super) fn unknown_cut_value(&mut self, at: NodeId, ty: HirType) -> ValueId {
+        self.push(self.unknown_cut_operand(), ty, self.origin(at))
+    }
+
+    pub(super) fn unknown_cut_operand(&self) -> OpKind {
+        debug_assert!(self.probing_cut_writes());
+        OpKind::Param(u32::MAX)
+    }
+
+    /// Registration can run the callback after the statement, so the cut
+    /// owns its possible writes too. Lowering must resolve the callable.
+    pub(super) fn register_cut_callback(
+        &mut self,
+        at: NodeId,
+        registry: Option<NodeId>,
+    ) -> Result<(), Diagnostic> {
+        debug_assert!(self.probing_cut_writes());
+        let literal = self.through_assertions(at);
+        if matches!(
+            self.kind_of(literal),
+            Some(syntax::ARROW_FUNCTION | syntax::FUNCTION_EXPRESSION)
+        ) && let Some(index) =
+            self.capture_index(literal, |source| source.has_authored_captures())
+        {
+            self.probed_registered_callbacks
+                .insert(RegisteredCallback { index, registry });
+            return Ok(());
+        }
+        let value = self.lower_expression(at)?;
+        match self.values[value.0 as usize].ty {
+            HirType::Managed(ManagedType::Object(ty)) if is_closure_type(ty) => {
+                self.probed_registered_callbacks.insert(RegisteredCallback {
+                    index: closure_index(ty),
+                    registry,
+                });
+                Ok(())
+            }
+            _ => Err(self.unsupported(at, "a registered callback of unresolved identity")),
+        }
+    }
+
+    pub(super) fn probe_registry_unregistration(
+        &mut self,
+        site: super::CallSite,
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        let (receiver, method) = self.member_access(site.callee)?;
+        if method != "unregister" {
+            return None;
+        }
+        let registry = self.cut_const_initializer(receiver)?;
+        self.cut_closed_registry(registry)?;
+        let arguments = site.arguments(self);
+        let &[argument] = arguments.as_slice() else {
+            return None;
+        };
+        if self.kind_of(argument) == Some(syntax::SPREAD_ELEMENT) {
+            return None;
+        }
+        Some((|| {
+            self.lower_for_its_effects(receiver)?;
+            self.evaluate_selected_member_key(site.callee)?;
+            self.lower_expression(argument)?;
+            if self.a_handler_in_this_function_would_catch() {
+                self.emit_the_raise_test(&self.origin(site.id));
+            }
+            Ok(self.unknown_cut_value(site.id, HirType::Bool))
+        })())
+    }
+
+    fn cut_closed_registry(&self, registry: NodeId) -> Option<Vec<NodeId>> {
+        let constructor = self.invocation(registry)?;
+        if !constructor.construct
+            || self.cut_unpublished_intrinsic(constructor.callee)?.as_str()
+                != "FinalizationRegistry"
+        {
+            return None;
+        }
+        let declaration = self.syntactic_parent(registry)?;
+        let [Some(name), _, _, Some(initializer)] = self.child_slots::<4>(declaration)? else {
+            return None;
+        };
+        if self.kind_of(declaration) != Some(syntax::VARIABLE_DECLARATION)
+            || self.declaration_kind(declaration) != VariableKind::Const
+            || initializer != registry
+        {
+            return None;
+        }
+        let symbol = self.node(name).symbol?;
+        if self.snapshot.modules.iter().any(|module| {
+            module
+                .exports
+                .iter()
+                .any(|(_, exported)| self.denoted_symbol(*exported) == symbol)
+        }) {
+            return None;
+        }
+        let mut registered = Vec::new();
+        for &usage in self.snapshot.mentions_of(symbol) {
+            if usage == name || usage == declaration {
+                continue;
+            }
+            let access = self.syntactic_parent(usage)?;
+            let (receiver, method) = self.member_access(access)?;
+            let call = self.call_site(self.syntactic_parent(access)?)?;
+            if receiver != usage
+                || call.callee != access
+                || call.optional
+                || self.member_reference(access)?.optional
+            {
+                return None;
+            }
+            match method.as_str() {
+                "register" => {
+                    let arguments = call.arguments(self);
+                    if arguments
+                        .iter()
+                        .any(|&arg| self.kind_of(arg) == Some(syntax::SPREAD_ELEMENT))
+                    {
+                        return None;
+                    }
+                    registered.push(*arguments.get(1)?);
+                }
+                "unregister" => {}
+                _ => return None,
+            }
+        }
+        Some(registered)
+    }
+
+    fn cut_finalizer_input(&self, registry: NodeId, callback: NodeId) -> Option<FinalizerInput> {
+        let registered = self.cut_closed_registry(registry)?;
+        let parameters = super::parameters_of(self, callback);
+        let &[parameter] = parameters.as_slice() else {
+            return None;
+        };
+        let name = self.name_node(parameter)?;
+        let symbol = self.reference_start(name)?;
+        if registered.is_empty()
+            || self.default_of(parameter).is_some()
+            || self
+                .children(parameter)
+                .into_iter()
+                .any(|node| self.kind_of(node) == Some(syntax::DOT_DOT_DOT_TOKEN))
+        {
+            return None;
+        }
+        // The freshly made held value stays in the registry and its callback.
+        // The callback may read its fields, but cannot publish or change the
+        // record, including by making it the receiver of an authored method.
+        for &usage in self.snapshot.mentions_of(symbol) {
+            if usage == name || usage == parameter {
+                continue;
+            }
+            let at = self.syntactic_parent(usage)?;
+            let access = self.member_reference(at)?;
+            let consumer = self.operand_parent(at)?;
+            if access.receiver != usage
+                || access.optional
+                || access.indexed
+                || self.writes_value_at(at)
+                || self.kind_of(consumer) == Some(syntax::DELETE_EXPRESSION)
+                || self
+                    .invocation(consumer)
+                    .is_some_and(|site| site.callee == at)
+            {
+                return None;
+            }
+        }
+        Some(FinalizerInput { symbol, registered })
+    }
+
+    /// Resolve a data read from the fresh record passed to the closed
+    /// registry. No backend layout or asserted parameter type supplies this
+    /// fact. A missing field or accessor keeps the read on its ordinary route.
+    pub(super) fn cut_finalizer_members(&self, at: NodeId) -> Option<Vec<NodeId>> {
+        let input = self.probed_finalizer_input.as_ref()?;
+        let (receiver, key) = self.member_access_key(at)?;
+        if self.reference_start(receiver) != Some(input.symbol) {
+            return None;
+        }
+        input
+            .registered
+            .iter()
+            .map(|&registered| {
+                let record = self.through_assertions(registered);
+                if self.kind_of(record) != Some(syntax::OBJECT_LITERAL_EXPRESSION) {
+                    return None;
+                }
+                let mut value = None;
+                for property in self.children(record) {
+                    if self.kind_of(self.name_node(property)?)
+                        == Some(syntax::COMPUTED_PROPERTY_NAME)
+                    {
+                        return None;
+                    }
+                    let name = self.member_key(property)?;
+                    match self.kind_of(property) {
+                        Some(syntax::PROPERTY_ASSIGNMENT) => {
+                            let children = self.children(property);
+                            let [_, field] = children.as_slice() else {
+                                return None;
+                            };
+                            if name == key && !name.is_name("__proto__") {
+                                value = Some(*field);
+                            }
+                        }
+                        Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT) => {
+                            if name == key {
+                                value = self.name_node(property);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                value
+            })
+            .collect()
+    }
+
+    /// Find what a constant reference actually holds, including an import
+    /// or const alias. The type of a reference can't authenticate its value.
+    pub(super) fn cut_const_initializer(&self, at: NodeId) -> Option<NodeId> {
+        let reference = self.referenced_value(at)?;
+        let &[declaration] = self.snapshot.symbols[reference.symbol.0 as usize]
+            .declarations
+            .as_slice()
+        else {
+            return None;
+        };
+        if self.kind_of(declaration) != Some(syntax::VARIABLE_DECLARATION)
+            || self.declaration_kind(declaration) != VariableKind::Const
+        {
+            return None;
+        }
+        let [_, _, _, initializer] = self.child_slots::<4>(declaration)?;
+        Some(self.through_assertions(initializer?))
+    }
+
+    fn probe_discarded_lexical_read(&mut self, at: NodeId) -> Option<Result<(), Diagnostic>> {
+        let symbol = self.denoted_symbol(self.reference_start(at)?);
+        let [declaration] = self.snapshot.symbols[symbol.0 as usize]
+            .declarations
+            .as_slice()
+        else {
+            return None;
+        };
+        // A source lexical cell has no property lookup. Its value need not
+        // have a layout when the only effect of reading it is the TDZ test.
+        if self.kind_of(*declaration) != Some(syntax::VARIABLE_DECLARATION)
+            || !self.is_module_scope(*declaration)
+            || !matches!(
+                self.declaration_kind(*declaration),
+                VariableKind::Let | VariableKind::Const
+            )
+            || self.node(*declaration).flags & syntax::NODE_FLAGS_AMBIENT != 0
+        {
+            return None;
+        }
+        Some(self.check_initialized(at, symbol.0))
+    }
+
+    /// A numeric update on an authenticated typed array writes its element.
+    /// The receiver, index and operand still run through regular lowering.
+    pub(super) fn probe_numeric_element_update(
+        &mut self,
+        at: NodeId,
+        target: NodeId,
+        source: NodeId,
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        let target = self.through_assertions(target);
+        if !self.probing_cut_writes()
+            || self.kind_of(target) != Some(syntax::ELEMENT_ACCESS_EXPRESSION)
+        {
+            return None;
+        }
+        let parts = self.children(target);
+        let &[receiver, index] = parts.as_slice() else {
+            return None;
+        };
+        let allocation = self.cut_const_initializer(receiver).unwrap_or(receiver);
+        let new = self.invocation(allocation).filter(|site| site.construct)?;
+        let global = self.checked_global_reference(new.callee)?;
+        if global.library != Library::Es
+            || crate::hir::builtin::typed_array_element(&global.name).is_none()
+        {
+            return None;
+        }
+        Some((|| {
+            self.lower_for_its_effects(receiver)?;
+            self.cut_numeric_operand(index)?;
+            let value = self.cut_numeric_operand(source)?;
+            Ok(self.unknown_cut_value(at, self.values[value.0 as usize].ty.clone()))
+        })())
+    }
+
+    fn cut_numeric_operand(&mut self, at: NodeId) -> Result<ValueId, Diagnostic> {
+        let value = self.lower_expression(at)?;
+        match self.values[value.0 as usize].ty {
+            HirType::Float { .. } | HirType::Int { .. } | HirType::BigInt => Ok(value),
+            _ => Err(self.unsupported(at, "a numeric update with unresolved conversion effects")),
+        }
+    }
+
+    /// Writing an own data property of a freshly made object cannot invoke
+    /// an inherited setter. Continue through ordinary lowering when the
+    /// actual property might dispatch instead.
+    pub(super) fn probe_own_data_store(
+        &mut self,
+        target: NodeId,
+        source: NodeId,
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        if !self.probing_cut_writes() {
+            return None;
+        }
+        let target = self.through_assertions(target);
+        let (receiver, key) = self.member_access_key(target)?;
+        if let Some(HirType::Managed(ManagedType::Object(face))) = self.type_of(receiver)
+            && self.static_class_reference(receiver).is_none()
+            && self.cut_data_property(face, &key)
+        {
+            return Some((|| {
+                self.lower_expression(receiver)?;
+                self.evaluate_selected_member_key(target)?;
+                self.lower_for_its_effects(source)?;
+                if self.a_handler_in_this_function_would_catch() {
+                    self.emit_the_raise_test(&self.origin(target));
+                }
+                let ty = self.type_of(source).unwrap_or(HirType::Erased);
+                Ok(self.unknown_cut_value(source, ty))
+            })());
+        }
+        let object = self.through_assertions(receiver);
+        if self.kind_of(object) != Some(syntax::OBJECT_LITERAL_EXPRESSION) {
+            return self.probe_function_data_store(target, receiver, &key, source);
+        }
+        let mut own_data = false;
+        for member in self.children(object) {
+            let member_key = self.member_key(member)?;
+            if member_key == key {
+                own_data = matches!(
+                    self.kind_of(member),
+                    Some(syntax::PROPERTY_ASSIGNMENT | syntax::SHORTHAND_PROPERTY_ASSIGNMENT)
+                );
+            }
+        }
+        if !own_data || key.is_name("__proto__") {
+            return None;
+        }
+        Some((|| {
+            self.lower_for_its_effects(receiver)?;
+            self.evaluate_selected_member_key(target)?;
+            self.lower_expression(source)
+        })())
+    }
+
+    pub(super) fn resolved_cut_writes(&self, shared: &Shared, lowered: &Lowered) -> CutWrites {
+        debug_assert!(self.probing_cut_writes());
+        let mut effects = Effects {
+            shared,
+            lowered,
+            calls: FxHashMap::default(),
+            refused_members: FxHashSet::default(),
+            closures: FxHashSet::default(),
+            written: FxHashSet::default(),
+        };
+        let blocks: Vec<_> = self
+            .blocks
+            .iter()
+            .map(|block| crate::hir::Block {
+                params: block.params.clone(),
+                ops: block.ops.clone(),
+                terminator: block
+                    .terminator
+                    .clone()
+                    .unwrap_or(crate::hir::Terminator::Unreachable),
+            })
+            .collect();
+        let writes = effects.body(self, &self.values, &blocks, &[]);
+        match writes.and_then(|()| effects.registered_writes(self)) {
+            Some(()) => CutWrites::Resolved(effects.written),
+            None => CutWrites::Unresolved,
+        }
+    }
+
+    /// A discarded comma has two effect operands. The builtin owners decide
+    /// whether a discarded invocation needs any effects beyond its operands.
+    pub(super) fn probe_discarded_cut_expression(
+        &mut self,
+        at: NodeId,
+    ) -> Option<Result<(), Diagnostic>> {
+        let at = self.through_assertions(at);
+        if self.kind_of(at) == Some(syntax::BINARY_EXPRESSION)
+            && let [left, operator, right] = self.children(at).as_slice()
+            && self.kind_of(*operator) == Some(syntax::COMMA_TOKEN)
+        {
+            return Some(
+                self.lower_for_its_effects(*left)
+                    .and_then(|()| self.lower_for_its_effects(*right)),
+            );
+        }
+        self.probe_discarded_lexical_read(at)
+            .or_else(|| self.discard_unrepresented_builtin_construction(at))
+            .or_else(|| self.discard_ordinary_reflection(at))
+            .or_else(|| self.ordinary_prototype_member_effects(at))
+            .or_else(|| self.discard_proven_data_literal(at))
+            .or_else(|| self.discard_descriptor_flag_assignment(at))
+    }
+
+    /// Even the conservative census can disregard a handler that no
+    /// execution can enter, including after an earlier lowering failure.
+    fn in_unreachable_handler(&self, at: NodeId) -> bool {
+        std::iter::successors(self.node(at).parent, |&parent| self.node(parent).parent).any(
+            |parent| {
+                self.kind_of(parent) == Some(syntax::CATCH_CLAUSE)
+                    && self.node(parent).parent.is_some_and(|guarded| {
+                        self.kind_of(guarded) == Some(syntax::TRY_STATEMENT)
+                            && self
+                                .children(guarded)
+                                .first()
+                                .is_some_and(|&body| self.an_empty_try_body(body))
+                    })
+            },
+        )
+    }
+
+    fn all_cut_writes(&self) -> Vec<u32> {
+        let mut written = FxHashSet::default();
+        let mut unresolved_keys = FxHashSet::<Option<PropertyKey>>::default();
+        for (index, _) in self.snapshot.nodes.iter().enumerate() {
+            let at = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
+            if let Some(target) = self.written_target(at).or_else(|| {
+                matches!(
+                    self.kind_of(at),
+                    Some(
+                        syntax::FOR_IN_STATEMENT
+                            | syntax::FOR_OF_STATEMENT
+                            | syntax::DELETE_EXPRESSION
+                    )
+                )
+                .then(|| {
+                    self.children(at)
+                        .into_iter()
+                        .find(|&part| self.kind_of(part) != Some(syntax::AWAIT_KEYWORD))
+                })
+                .flatten()
+            }) && !self.in_unreachable_handler(at)
+            {
+                self.visit_assignment_targets(target, &mut |leaf| {
+                    if let Some(global) = self.cut_destination(leaf) {
+                        written.insert(global);
+                    } else if self.member_reference(leaf).is_some() {
+                        unresolved_keys.insert(self.member_access_key(leaf).map(|(_, key)| key));
+                    }
+                    if self.kind_of(leaf) == Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT)
+                        && let Some(name) = self
+                            .name_node(leaf)
+                            .and_then(|name| self.literal_name(name))
+                    {
+                        // Shorthand carries a property symbol, even on an
+                        // assignment. Without lexical bindings, keep all
+                        // matching globals rather than assuming it is local.
+                        written.extend(self.module.variables.iter().filter_map(
+                            |(&symbol, &global)| {
+                                self.snapshot.symbols[symbol as usize]
+                                    .name
+                                    .is_name(&name)
+                                    .then_some(global)
+                            },
+                        ));
+                    }
+                });
+            }
+        }
+        for (&site, disposition) in &self.module.initializers {
+            if let super::module_bindings::EvaluationDisposition::Deferred(
+                super::module_bindings::InitializerTarget::Global(global),
+            ) = *disposition
+                && initialization::lowered_owner(self, site).is_some()
+                && !self.in_unreachable_handler(site)
+            {
+                written.insert(global);
+            }
+        }
+        if !unresolved_keys.is_empty() {
+            for (&symbol, &global) in &self.module.variables {
+                if is_static_member_symbol(self.snapshot, SymbolId(symbol))
+                    && self.snapshot.symbols[symbol as usize]
+                        .declarations
+                        .iter()
+                        .any(|&site| {
+                            unresolved_keys.contains(&None)
+                                || unresolved_keys.contains(&self.member_key(site))
+                        })
+                {
+                    written.insert(global);
+                }
+            }
+        }
+        let mut written: Vec<_> = written.into_iter().collect();
+        written.sort_unstable();
+        written
+    }
+
+    fn cut_destination(&self, target: NodeId) -> Option<u32> {
+        if let Some(symbol) = self.assignment_target_binding(target) {
+            return self.module.variables.get(&symbol).copied();
+        }
+        let member = self.member_reference(target)?;
+        if let Some(Ok(global)) = self.static_field_destination(target, member.key) {
+            return Some(global);
+        }
+        // The census must also retain a possible slot if the property's
+        // runtime receiver cannot be lowered.
+        let symbol = self.access_member_symbol(target, member.key)?;
+        is_static_member_symbol(self.snapshot, symbol)
+            .then(|| self.module.variables.get(&symbol.0).copied())
+            .flatten()
+    }
+}

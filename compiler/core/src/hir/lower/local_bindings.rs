@@ -9,12 +9,10 @@ use super::{
 };
 
 impl FuncBuilder<'_> {
-    pub(super) fn lower_variable_statement(&mut self, id: NodeId) -> Result<(), Diagnostic> {
-        // A `VariableDeclarationList` is an ordinary syntax node, not a NodeList,
-        // so `children` does not flatten it away — the declarations sit one level
-        // further down than they appear to.
-        let declarations: Vec<NodeId> = self
-            .children(id)
+    pub(super) fn variable_declarations(&self, id: NodeId) -> Vec<NodeId> {
+        // A VariableDeclarationList is a syntax node, so children leaves its
+        // declarations one level below the statement.
+        self.children(id)
             .into_iter()
             .flat_map(|child| {
                 if self.kind_of(child) == Some(syntax::VARIABLE_DECLARATION_LIST) {
@@ -23,12 +21,12 @@ impl FuncBuilder<'_> {
                     vec![child]
                 }
             })
-            .collect();
+            .filter(|child| self.kind_of(*child) == Some(syntax::VARIABLE_DECLARATION))
+            .collect()
+    }
 
-        for declaration in declarations {
-            if self.kind_of(declaration) != Some(syntax::VARIABLE_DECLARATION) {
-                continue;
-            }
+    pub(super) fn lower_variable_statement(&mut self, id: NodeId) -> Result<(), Diagnostic> {
+        for declaration in self.variable_declarations(id) {
             // name, `!`, type, initializer — the annotation is a child too, so
             // `const scale: number = 3` has three where `const scale = 3` has
             // two. Destructuring positionally refused every annotated local.

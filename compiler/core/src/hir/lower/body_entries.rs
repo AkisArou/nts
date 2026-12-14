@@ -671,6 +671,19 @@ impl FuncBuilder<'_> {
     /// `undefined` and `null` -- options' commonest values -- have one only where
     /// something expects it.
     pub(super) fn lower_for_its_effects(&mut self, id: NodeId) -> Result<(), Diagnostic> {
+        let operand = self.through_parentheses(id);
+        if self.probing_cut_writes()
+            && let Some(result) = self.probe_discarded_cut_expression(operand)
+        {
+            return result;
+        }
+        if self.lower_function_reference_effects(operand)?
+            || self.lower_discarded_bind(operand)?
+            || self.evaluate_a_class_initializer(Some(operand))?
+            || self.lower_discarded_object_literal(operand)?
+        {
+            return Ok(());
+        }
         self.lower_expecting(id, &HirType::Erased).map(drop)
     }
 
@@ -1053,6 +1066,9 @@ impl FuncBuilder<'_> {
                 let Some(expression) = self.children(id).first().copied() else {
                     return Ok(());
                 };
+                if self.probing_cut_writes() {
+                    return self.lower_for_its_effects(expression);
+                }
                 // `window.contentView?.hitTest(point);`: a chain whose value
                 // nothing reads, though its type -- `NSView | null |
                 // undefined` -- has no representation to read it in.
@@ -1189,7 +1205,9 @@ impl FuncBuilder<'_> {
             Some(syntax::AWAIT_EXPRESSION) => self.lower_await(id),
             Some(syntax::YIELD_EXPRESSION) => self.lower_yield(id),
             Some(syntax::PROPERTY_ACCESS_EXPRESSION) => {
-                let value = self.lower_property_access(id)?;
+                let value = self
+                    .probe_descriptor_read(id)
+                    .unwrap_or_else(|| self.lower_property_access(id))?;
                 assertions::dereferenced_getter_read(self, id, value)
             }
             // Assertions establish a native representation before reading its

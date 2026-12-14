@@ -717,7 +717,10 @@ impl FuncBuilder<'_> {
 
     /// Find a class through a binding or namespace export, preserving the
     /// alias bindings that the static access must check for initialization.
-    fn static_class_reference(&self, receiver: NodeId) -> Option<(NodeId, ReferencedValue)> {
+    pub(super) fn static_class_reference(
+        &self,
+        receiver: NodeId,
+    ) -> Option<(NodeId, ReferencedValue)> {
         let receiver = self.through_assertions(receiver);
         let start = self
             .reference_start(receiver)
@@ -896,6 +899,45 @@ impl FuncBuilder<'_> {
         self.check_initialized(at, reference.symbol.0)
     }
 
+    /// Proof for a discarded provided constructor. Empty collections have
+    /// no iterable to run. A finalizer is registered for a later job.
+    pub(super) fn discard_unrepresented_builtin_construction(
+        &mut self,
+        at: NodeId,
+    ) -> Option<Result<(), Diagnostic>> {
+        let site = self.invocation(at).filter(|site| site.construct)?;
+        let global = self.checked_global_reference(site.callee)?;
+        let arguments = site.arguments(self);
+        let (callback, can_throw) =
+            match (&global.library, global.name.as_str(), arguments.as_slice()) {
+                (Library::Es, "Boolean", _)
+                | (Library::Es, "Map" | "Set" | "WeakMap" | "WeakSet", []) => (None, false),
+                (Library::Es, "WeakRef", _) => (None, true),
+                (Library::Es, "FinalizationRegistry", [callback, ..]) => (Some(*callback), true),
+                _ => return None,
+            };
+        if arguments
+            .iter()
+            .any(|&at| self.kind_of(at) == Some(syntax::SPREAD_ELEMENT))
+        {
+            return None;
+        }
+        Some((|| {
+            self.check_global_reference_initialized(site.callee, &global)?;
+            for argument in arguments {
+                if Some(argument) == callback {
+                    self.register_cut_callback(argument, Some(at))?;
+                } else {
+                    self.lower_for_its_effects(argument)?;
+                }
+            }
+            if can_throw && self.a_handler_in_this_function_would_catch() {
+                self.emit_the_raise_test(&self.origin(at));
+            }
+            Ok(())
+        })())
+    }
+
     pub(super) fn lower_referenced_construction(
         &mut self,
         id: NodeId,
@@ -983,6 +1025,11 @@ impl FuncBuilder<'_> {
             return Err(self.unsupported(id, BASE_THROUGH_A_CAST));
         }
         self.require_an_implemented_constructor(id, type_id)?;
+        if self.probing_cut_writes()
+            && let Some(result) = self.probe_implicit_construction(id, declaration, &ty)
+        {
+            return result;
+        }
         let name = self
             .hierarchy
             .name
@@ -1447,6 +1494,25 @@ impl FuncBuilder<'_> {
         }
         self.evaluate_selected_member_key(operand.at)?;
         self.read_constructor_binding(operand.at, &operand.reference)
+    }
+
+    /// Evaluate an authenticated declaration reference whose value is discarded.
+    /// A named function or constructor needs its qualification and readiness
+    /// checks even when no function object or constructor value is built.
+    pub(super) fn lower_named_reference_effects(
+        &mut self,
+        at: NodeId,
+    ) -> Option<Result<(), Diagnostic>> {
+        let operand = self
+            .constructor_operand_reference(at, "a discarded reference")
+            .ok()?;
+        let symbol = operand.reference.symbol;
+        if self.referenced_declaration(symbol).is_none()
+            && self.checked_global_identity(symbol).is_none()
+        {
+            return None;
+        }
+        Some(self.read_ambient_constructor_operand(&operand))
     }
 
     pub(super) fn source_constructor_class(&self, reference: &ReferencedValue) -> Option<u32> {

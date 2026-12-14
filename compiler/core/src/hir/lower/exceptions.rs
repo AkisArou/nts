@@ -518,6 +518,10 @@ impl FuncBuilder<'_> {
         (parts.len() >= 2 && self.kind_of(last) == Some(syntax::BLOCK)).then_some(last)
     }
 
+    pub(super) fn an_empty_try_body(&self, body: NodeId) -> bool {
+        self.kind_of(body) == Some(syntax::BLOCK) && self.children(body).is_empty()
+    }
+
     /// The `try` and its `catch`, with whatever `finally` encloses them already
     /// on the exit stack.
     fn lower_guarded(
@@ -533,6 +537,9 @@ impl FuncBuilder<'_> {
         let Some(&handler_body) = clause_parts.last() else {
             return Err(self.unsupported(clause, "a `catch` with no body"));
         };
+        if self.an_empty_try_body(body) {
+            return Ok(());
+        }
         // `catch { }` is legal and binds nothing.
         let caught = if clause_parts.len() >= 2 {
             Some(clause_parts[0])

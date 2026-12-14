@@ -1,9 +1,9 @@
 //! Emit module binding writes and initialized-state checks for the reads and statements that use them.
 
+use super::module_bindings::{EvaluationDisposition, InitializerDisposition, InitializerTarget};
 use super::{
     BinOp, Diagnostic, FuncBuilder, HirType, LoweringSnapshot, NodeId, OpKind, PatternScope, Place,
-    ValueId, collect_kind, declaration_initializer, declares_a_class, names_a_class_element,
-    syntax,
+    ValueId, declares_a_class, names_a_class_element, syntax,
 };
 
 /// Reads that happen before the module declaring them has evaluated.
@@ -357,82 +357,92 @@ impl FuncBuilder<'_> {
                 "a `using` declaration, whose scope-exit disposal",
             ));
         }
-        let mut declarations = Vec::new();
-        collect_kind(
-            self.snapshot,
-            statement,
-            syntax::VARIABLE_DECLARATION,
-            &mut declarations,
-        );
-        for declaration in declarations {
-            // **Before the name is looked for.** A destructured declaration has
-            // no single name, and the search below takes the first `IDENTIFIER`
-            // it finds -- which for `const [a, b] = pair` is `a`, a name inside
-            // the pattern rather than the declaration's.
-            if self.module.destructured.contains(&declaration.0) {
-                self.lower_destructured_module_binding(declaration)?;
-                continue;
-            }
-            let children = self.children(declaration);
-            let Some(name) = children
-                .iter()
-                .find(|child| self.kind_of(**child) == Some(syntax::IDENTIFIER))
-            else {
-                continue;
+        for declaration in self.variable_declarations(statement) {
+            let Some([Some(name), _, _, initializer]) = self.child_slots::<4>(declaration) else {
+                return Err(
+                    self.unsupported(declaration, "a module declaration of unexpected shape")
+                );
             };
-            let Some(symbol) = self.node(*name).symbol else {
-                continue;
-            };
-            // Already refused on its own, above. Its global keeps the zero it
-            // was given, and the program is missing one value rather than all
-            // of them.
-            if refused.contains(&symbol.0) {
-                continue;
-            }
-            // **This declaration's initializer, not the symbol's.**
-            // `deferred` is keyed by symbol and answers *whether* the symbol
-            // needs a store; a module-scope `var` may be declared more than
-            // once, and the map holds only the last one. Reading the node from
-            // the map stored the last declaration's value at every
-            // declaration's position -- so `var x = 1; … var x = 2;` set `x` to
-            // 2 twice.
-            if !self.module.deferred.contains_key(&symbol.0) {
-                // Folding the value must preserve evaluation's exceptions, and
-                // a class expression, which has no value to store, is evaluated.
-                let initializer = declaration_initializer(&children, *name, |c| self.kind_of(c));
-                if !self.evaluate_a_class_initializer(initializer)?
-                    && let Some(initializer) = initializer
-                    && self.initialization.can_raise_at(initializer)
-                {
-                    self.lower_expression(initializer)?;
+            let symbol = self.node(name).symbol;
+            if let Some(initializer) = initializer {
+                match self.initializer_disposition(declaration)? {
+                    EvaluationDisposition::Static => {
+                        if symbol.is_some()
+                            && !self.evaluate_a_class_initializer(Some(initializer))?
+                            && self.initialization.can_raise_at(initializer)
+                        {
+                            self.lower_expression(initializer)?;
+                        }
+                    }
+                    EvaluationDisposition::Deferred(InitializerTarget::Destructure) => {
+                        self.lower_destructured_module_binding(
+                            name,
+                            initializer,
+                            PatternScope::Module,
+                        )?;
+                    }
+                    EvaluationDisposition::Deferred(InitializerTarget::Global(global)) => {
+                        // This root was reported by the initializer probe before
+                        // any body could compile against the unwritten value.
+                        if symbol.is_some_and(|symbol| refused.contains(&symbol.0)) {
+                            continue;
+                        }
+                        let global = *global;
+                        let want = self.module.types[global as usize].clone();
+                        let value = self.lower_module_binding_initializer(initializer, global)?;
+                        let value = self.coerce(value, &want, declaration)?;
+                        self.write_place(declaration, &Place::Global(global), value)?;
+                    }
+                    EvaluationDisposition::Unsupported(_storage_reason) => {
+                        if matches!(
+                            self.kind_of(name),
+                            Some(syntax::OBJECT_BINDING_PATTERN | syntax::ARRAY_BINDING_PATTERN)
+                        ) {
+                            let bindings = self.bindings.clone();
+                            let result = self.lower_destructured_module_binding(
+                                name,
+                                initializer,
+                                PatternScope::ModuleEffects,
+                            );
+                            self.bindings = bindings;
+                            result?;
+                        } else {
+                            self.lower_initializer_effects(initializer)?;
+                        }
+                    }
                 }
-                self.mark_initialized(declaration, symbol.0);
-                continue;
             }
-            let Some(initializer) = declaration_initializer(&children, *name, |c| self.kind_of(c))
-            else {
-                continue;
-            };
-            let Some(global) = self.module.variables.get(&symbol.0).copied() else {
-                continue;
-            };
-            // At the global's type, like every other slot a value meets. An
-            // erased global is the case that needs the coercion: the
-            // initializer is a number and the global holds a tag beside a
-            // payload.
-            //
-            // Lowered *expecting* that type rather than lowered and then
-            // converted, because some literals decide nothing on their own and
-            // take their shape from the slot. `[]` is the one: its element type
-            // is `never`, and inside a function the declaration supplies the
-            // real one while a module-scope initializer had nothing to ask.
-            let want = self.module.types[global as usize].clone();
-            let value = self.lower_module_binding_initializer(initializer, global)?;
-            let value = self.coerce(value, &want, declaration)?;
-            self.write_place(declaration, &Place::Global(global), value)?;
-            self.mark_initialized(declaration, symbol.0);
+            if let Some(symbol) = symbol {
+                self.mark_initialized(declaration, symbol.0);
+            }
         }
         Ok(())
+    }
+
+    fn initializer_disposition(
+        &self,
+        declaration: NodeId,
+    ) -> Result<&InitializerDisposition, Diagnostic> {
+        let disposition = self.module.initializers.get(&declaration);
+        debug_assert!(
+            disposition.is_some(),
+            "initialized declaration has no evaluation disposition: {:?}",
+            self.location(declaration)
+        );
+        disposition.ok_or_else(|| {
+            self.unsupported(
+                declaration,
+                "an initialized declaration with no evaluation disposition",
+            )
+        })
+    }
+
+    fn lower_initializer_effects(&mut self, initializer: NodeId) -> Result<(), Diagnostic> {
+        let initializer = self.through_assertions(initializer);
+        if let Some(result) = self.lower_named_reference_effects(initializer) {
+            return result;
+        }
+        self.lower_for_its_effects(initializer)
     }
 
     pub(super) fn lower_module_binding_initializer(
@@ -483,34 +493,54 @@ impl FuncBuilder<'_> {
     /// keyed refused only its own function, while the function evaluating
     /// the class ran on with the key's effect dropped.
     pub(super) fn member_named_at_run_time(&self, class: NodeId) -> Option<NodeId> {
-        self.children(class).into_iter().find(|member| {
-            names_a_class_element(self.kind_of(*member))
-                && self
-                    .name_node(*member)
-                    .filter(|name| self.kind_of(*name) == Some(syntax::COMPUTED_PROPERTY_NAME))
-                    .and_then(|name| self.children(name).first().copied())
-                    .is_some_and(|key| !self.names_one_member(key))
+        self.children(class).into_iter().find(|&member| {
+            self.computed_class_member_key(member)
+                .is_some_and(|key| !self.names_one_member(key))
         })
+    }
+
+    pub(super) fn computed_class_member_key(&self, member: NodeId) -> Option<NodeId> {
+        if !names_a_class_element(self.kind_of(member)) {
+            return None;
+        }
+        let name = self.name_node(member)?;
+        if self.kind_of(name) != Some(syntax::COMPUTED_PROPERTY_NAME) {
+            return None;
+        }
+        self.children(name).first().copied()
     }
 
     /// A class's `static` field initializers, which run at class definition.
     ///
-    /// `collect_static_fields` gives each one a global; this is where the ones
-    /// that are not constants get written, in the same `module#init` and the
-    /// same source order as every other deferred global. Class definition
-    /// happens during module evaluation, so the order is already right by
-    /// walking the statements as they are written.
-    ///
-    /// The body is `lower_module_binding`'s, keyed on the property's symbol
-    /// rather than a declaration's -- the two share `ModuleScope::deferred`,
-    /// which is what makes a static field's storage indistinguishable from a
-    /// module-scope `const`'s everywhere downstream.
+    /// Each initializer has its own disposition. Repeated definitions of the
+    /// same property write its shared global in source order, interleaved with
+    /// static blocks. A field without representable storage still runs its
+    /// initializer for effects.
     pub(super) fn lower_static_fields(&mut self, class: NodeId) -> Result<(), Diagnostic> {
+        if self.probing_cut_writes()
+            && self.children(class).into_iter().any(|child| {
+                matches!(
+                    self.kind_of(child),
+                    Some(syntax::DECORATOR | syntax::HERITAGE_CLAUSE)
+                ) || self.computed_class_member_key(child).is_some_and(|key| {
+                    // Computing a property key and knowing its identity are
+                    // different facts. This class path only consumes the
+                    // identity, so the probe can certify literal keys alone.
+                    !matches!(
+                        self.kind_of(key),
+                        Some(syntax::STRING_LITERAL | syntax::NUMERIC_LITERAL)
+                    )
+                }) || self
+                    .children(child)
+                    .into_iter()
+                    .any(|part| self.kind_of(part) == Some(syntax::DECORATOR))
+            })
+        {
+            return Err(self.unsupported(class, "an unresolved class definition in a cut"));
+        }
         self.lower_ambient_heritage(class)?;
         if let Some(member) = self.member_named_at_run_time(class) {
-            if let Some(key) = self
-                .name_node(member)
-                .and_then(|name| self.children(name).first().copied())
+            if let Some(key) = self.computed_class_member_key(member)
                 && self.ambient_in_operand(key).is_some()
             {
                 self.lower_expression(key)?;
@@ -575,32 +605,46 @@ impl FuncBuilder<'_> {
                 }
                 continue;
             }
-            let Some((global, initializer)) = self.deferred_static_field(member) else {
+            let Some(initializer) = self.static_field_initializer(member) else {
                 continue;
             };
-            let want = self.module.types[global as usize].clone();
-            let value = self.lower_expecting(initializer, &want)?;
-            let value = self.coerce(value, &want, member)?;
-            self.write_place(member, &Place::Global(global), value)?;
+            match self.initializer_disposition(member)? {
+                EvaluationDisposition::Static => {}
+                EvaluationDisposition::Deferred(InitializerTarget::Global(global)) => {
+                    let global = *global;
+                    let want = self.module.types[global as usize].clone();
+                    let value = self.lower_expecting(initializer, &want)?;
+                    let value = self.coerce(value, &want, member)?;
+                    self.write_place(member, &Place::Global(global), value)?;
+                }
+                EvaluationDisposition::Deferred(InitializerTarget::Destructure) => {
+                    return Err(self.unsupported(member, "a destructuring static field"));
+                }
+                EvaluationDisposition::Unsupported(_storage_reason) => {
+                    if self.probing_cut_writes()
+                        && self
+                            .name_node(member)
+                            .is_none_or(|name| self.literal_name(name).is_none())
+                    {
+                        return Err(
+                            self.unsupported(member, "a static field without named storage")
+                        );
+                    }
+                    self.lower_initializer_effects(initializer)?;
+                }
+            }
         }
         Ok(())
     }
 
-    /// The field write and initializer that belong to class evaluation.
-    pub(super) fn deferred_static_field(&self, member: NodeId) -> Option<(u32, NodeId)> {
+    pub(super) fn static_field_initializer(&self, member: NodeId) -> Option<NodeId> {
         if self.kind_of(member) != Some(syntax::PROPERTY_DECLARATION)
             || !super::is_static_member(self.snapshot, member)
         {
             return None;
         }
-        let [_, Some(name), _, _, _] = self.child_slots::<5>(member)? else {
-            return None;
-        };
-        let symbol = self.node(name).symbol?.0;
-        Some((
-            *self.module.variables.get(&symbol)?,
-            *self.module.deferred.get(&symbol)?,
-        ))
+        let [_, _, _, _, initializer] = self.child_slots::<5>(member)?;
+        initializer
     }
 
     /// `const [a, b] = pair` at module scope: destructure, then store.
@@ -616,16 +660,18 @@ impl FuncBuilder<'_> {
     /// written, and if those two lists ever disagreed a name would have a
     /// global that nothing writes — storage reading as zero for ever, with no
     /// diagnostic. One walk, asked twice.
-    fn lower_destructured_module_binding(&mut self, declaration: NodeId) -> Result<(), Diagnostic> {
-        let children = self.children(declaration);
-        let Some(pattern) = children.first().copied() else {
-            return Ok(());
-        };
-        let Some(initializer) = declaration_initializer(&children, pattern, |c| self.kind_of(c))
-        else {
-            return Ok(());
-        };
+    fn lower_destructured_module_binding(
+        &mut self,
+        pattern: NodeId,
+        initializer: NodeId,
+        scope: PatternScope,
+    ) -> Result<(), Diagnostic> {
+        if matches!(scope, PatternScope::ModuleEffects)
+            && let Some(result) = self.lower_builtin_pattern_effects(pattern, initializer)
+        {
+            return result;
+        }
         let value = self.lower_expression(initializer)?;
-        self.bind_pattern(pattern, value, PatternScope::Module)
+        self.bind_pattern(pattern, value, scope)
     }
 }

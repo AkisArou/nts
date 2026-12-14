@@ -470,7 +470,7 @@ fn owner_of(probe: &FuncBuilder, at: NodeId, through_executors: bool) -> Option<
 /// A promise executor, `new Promise((resolve) => ...)`: an arrow the builder
 /// of the body around it lowers inline where the promise is built, so it
 /// shares that body's bindings and runs once, synchronously.
-fn inline_executor(probe: &FuncBuilder, at: NodeId) -> bool {
+pub(super) fn inline_executor(probe: &FuncBuilder, at: NodeId) -> bool {
     probe.kind_of(at) == Some(syntax::ARROW_FUNCTION)
         && syntax_parent(probe, at).is_some_and(|parent| {
             probe.kind_of(parent) == Some(syntax::NEW_EXPRESSION)

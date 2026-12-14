@@ -197,8 +197,6 @@ test/built-ins/Date/prototype/getTime/this-value-invalid-date.js	pass
 test/built-ins/Date/prototype/getTime/this-value-valid-date.js	pass	
 test/built-ins/Date/prototype/valueOf/S9.4_A3_T1.js	pass	
 test/built-ins/Date/prototype/valueOf/S9.4_A3_T2.js	pass	
-test/built-ins/Function/15.3.2.1-11-8-s.js	pass	
-test/built-ins/Function/15.3.2.1-11-9-s.js	pass	
 test/built-ins/Function/prototype/bind/15.3.4.5-2-16.js	pass	
 test/built-ins/GeneratorPrototype/next/context-method-invocation.js	pass	
 test/built-ins/Infinity/S15.1.1.2_A1.js	pass	

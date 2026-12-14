@@ -14,6 +14,7 @@ use super::{
 pub(super) enum PatternScope {
     Local,
     Module,
+    ModuleEffects,
 }
 
 /// Whether every member of this type is an absence.
@@ -44,6 +45,47 @@ pub(super) enum Enumerated {
 }
 
 impl FuncBuilder<'_> {
+    /// An authenticated intrinsic can satisfy a pattern's property reads
+    /// without building the namespace or its member values. The provider's
+    /// static table supplies the member identity even for a namespace the
+    /// snapshot records as `Structured` without its properties.
+    pub(super) fn lower_builtin_pattern_effects(
+        &mut self,
+        pattern: NodeId,
+        initializer: NodeId,
+    ) -> Option<Result<(), Diagnostic>> {
+        if self.kind_of(pattern) != Some(syntax::OBJECT_BINDING_PATTERN) {
+            return None;
+        }
+        let global = self.builtin_global_reference(initializer)?;
+        if !self.children(pattern).into_iter().all(|element| {
+            let Some((property, binding, None)) = binding_element_parts(self, element) else {
+                return false;
+            };
+            if self.kind_of(binding) != Some(syntax::IDENTIFIER)
+                || self.kind_of(property) == Some(syntax::COMPUTED_PROPERTY_NAME)
+                || self
+                    .children(element)
+                    .iter()
+                    .any(|&part| self.kind_of(part) == Some(syntax::DOT_DOT_DOT_TOKEN))
+            {
+                return false;
+            }
+            self.property_key(property).is_some_and(|key| {
+                key.public_name().is_some_and(|member| {
+                    super::super::features::provides_static_data_property(
+                        &global.library,
+                        &global.name,
+                        member,
+                    )
+                })
+            })
+        }) {
+            return None;
+        }
+        Some(self.check_global_reference_initialized(initializer, &global))
+    }
+
     fn lower_pattern_key(&mut self, property: NodeId) -> Result<super::PropertyKey, Diagnostic> {
         let key = self
             .property_key(property)

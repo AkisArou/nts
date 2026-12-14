@@ -1039,6 +1039,10 @@ impl FuncBuilder<'_> {
         // The other half of the iterator-result decision, and the half that
         // makes the first one honest. See `refuse_unguarded_iterator_value`.
         self.refuse_unguarded_iterator_value(id, value, member_name)?;
+        if self.probing_cut_writes() && self.cut_finalizer_members(id).is_some() {
+            let ty = self.type_of(id).unwrap_or(HirType::Erased);
+            return Ok(self.unknown_cut_value(id, ty));
+        }
         if let Some(child) = self.template_child(id, value, member_name) {
             return Ok(child);
         }
@@ -1080,6 +1084,27 @@ impl FuncBuilder<'_> {
         if let HirType::Managed(ManagedType::Object(type_id)) =
             self.values[value.0 as usize].ty.clone()
         {
+            if self.probing_cut_writes()
+                && let key @ PropertyKey::Private(_) = self.required_access_key(id, member_name)?
+                && let Some(field) = self.member_declaration(type_id, &key)
+                && self.kind_of(field) == Some(syntax::PROPERTY_DECLARATION)
+            {
+                // This member selection is a private data read. Its brand
+                // check may throw, but cannot run a getter or a Proxy trap.
+                // Represent the result as unknown without laying out the
+                // containing class or asking for the field's physical slot.
+                if self.a_handler_in_this_function_would_catch() {
+                    self.emit_the_raise_test(&self.origin(id));
+                }
+                let ty = self.type_of(id).unwrap_or(HirType::Erased);
+                return Ok(self.unknown_cut_value(id, ty));
+            }
+            if self.probing_cut_writes()
+                && self.cut_data_property(type_id, &self.required_access_key(id, member_name)?)
+            {
+                let ty = self.type_of(id).unwrap_or(HirType::Erased);
+                return Ok(self.unknown_cut_value(id, ty));
+            }
             if let Some(read) = self.interface_field_read(
                 id,
                 value,

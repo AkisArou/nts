@@ -440,19 +440,10 @@ impl FuncBuilder<'_> {
                 // a conversion one line down that it never had to make; the
                 // want is already in hand here, and was being used only to
                 // coerce afterwards.
-                if self.initializing_fields.contains(&initializer) {
-                    return Err(self.unsupported(
-                        initializer,
-                        "a class field initializer that recursively initializes itself",
-                    ));
-                }
                 let want = layout.fields[field as usize].ty.clone();
-                self.initializing_fields.push(initializer);
-                let outer = self.this.replace(object);
-                let value = self.lower_expecting(initializer, &want);
-                self.this = outer;
-                self.initializing_fields.pop();
-                let value = value?;
+                let value = self.with_field_receiver(initializer, object, |builder| {
+                    builder.lower_expecting(initializer, &want)
+                })?;
                 // The layouts the field's own type needs, which used to be
                 // somebody else's doing. An initialiser was lowered at the
                 // allocation site, so a `Map<Conn, Entry>` built there got its
@@ -473,6 +464,64 @@ impl FuncBuilder<'_> {
             }
         }
         Ok(())
+    }
+
+    fn with_field_receiver<T>(
+        &mut self,
+        initializer: NodeId,
+        object: ValueId,
+        lower: impl FnOnce(&mut Self) -> Result<T, Diagnostic>,
+    ) -> Result<T, Diagnostic> {
+        if self.initializing_fields.contains(&initializer) {
+            return Err(self.unsupported(
+                initializer,
+                "a class field initializer that recursively initializes itself",
+            ));
+        }
+        self.initializing_fields.push(initializer);
+        let outer = self.this.replace(object);
+        let result = lower(self);
+        self.this = outer;
+        self.initializing_fields.pop();
+        result
+    }
+
+    /// An implicit constructor with a resolved source chain only runs its
+    /// field initializers. Their effects do not require a place to store the
+    /// resulting values in the fresh object's layout.
+    pub(super) fn probe_implicit_construction(
+        &mut self,
+        at: NodeId,
+        declaration: NodeId,
+        ty: &HirType,
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        let chain = super::the_inlined_chain(self, declaration)?;
+        if chain.constructor.is_some()
+            || !self.arguments_of(at).is_empty()
+            || chain.chain.iter().any(|&class| {
+                self.children(class)
+                    .iter()
+                    .any(|&member| self.kind_of(member) == Some(syntax::DECORATOR))
+                    || self
+                        .name_node(class)
+                        .is_some_and(|name| super::reassigned_anywhere(self, name))
+            })
+        {
+            return None;
+        }
+        Some((|| {
+            let object = self.unknown_cut_value(at, ty.clone());
+            for class in chain.chain.into_iter().rev() {
+                for member in self.children(class) {
+                    if let Some(initializer) = super::instance_initializer(self, member) {
+                        self.with_field_receiver(initializer, object, |builder| {
+                            builder.lower_for_its_effects(initializer)
+                        })?;
+                    }
+                }
+            }
+            Ok(object)
+        })())
     }
 
     /// Which classes' field initialisers the allocation site has to run.

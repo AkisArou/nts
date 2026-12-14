@@ -174,30 +174,52 @@ impl FuncBuilder<'_> {
         id: NodeId,
         operand: NodeId,
     ) -> Result<Option<ValueId>, Diagnostic> {
-        let Some((receiver, member)) = self.member_access_key(self.through_parentheses(operand))
-        else {
-            return Ok(None);
-        };
-        let Some(face) = self.snapshot.node_types.get(&receiver).copied() else {
-            return Ok(None);
-        };
-        if !literal_methods::supplies_method_value(self, face, &member)
-            || !interfaces::property(self.snapshot, face, &member).is_some_and(|property| {
-                !property.optional
-                    && matches!(property.kind, nts_semantic_schema::MemberKind::Method)
-            })
-        {
+        if !self.lower_literal_method_reference(self.through_parentheses(operand))? {
             return Ok(None);
         }
-        // Evaluate the receiver, without constructing an identity-changing
-        // wrapper for a read whose only observable answer is its kind.
-        self.lower_expression(receiver)?;
-        self.evaluate_selected_member_key(self.through_parentheses(operand))?;
         Ok(Some(self.push(
             OpKind::ConstString("function".into()),
             HirType::Managed(ManagedType::String),
             self.origin(id),
         )))
+    }
+
+    /// Evaluate a literal's method reference without making a function object.
+    pub(super) fn lower_literal_method_reference(
+        &mut self,
+        operand: NodeId,
+    ) -> Result<bool, Diagnostic> {
+        if self.node(operand).flags & syntax::NODE_FLAGS_OPTIONAL_CHAIN != 0 {
+            return Ok(false);
+        }
+        if super::access::can_throw(self, operand) {
+            return Ok(false);
+        }
+        let Some((receiver, member)) = self.member_access_key(operand) else {
+            return Ok(false);
+        };
+        let Some(face) = self.snapshot.node_types.get(&receiver).copied() else {
+            return Ok(false);
+        };
+        let Some(property) = interfaces::property(self.snapshot, face, &member) else {
+            return Ok(false);
+        };
+        if property.optional || !matches!(property.kind, nts_semantic_schema::MemberKind::Method) {
+            return Ok(false);
+        }
+        let declared_in_literal = property.declaration.is_some_and(|declaration| {
+            self.kind_of(declaration) == Some(syntax::METHOD_DECLARATION)
+                && self
+                    .operand_parent(declaration)
+                    .and_then(|parent| self.kind_of(parent))
+                    == Some(syntax::OBJECT_LITERAL_EXPRESSION)
+        });
+        if !declared_in_literal && !literal_methods::supplies_method_value(self, face, &member) {
+            return Ok(false);
+        }
+        self.lower_expression(receiver)?;
+        self.evaluate_selected_member_key(operand)?;
+        Ok(true)
     }
 
     /// A module name that is a value rather than storage, read: a binding's

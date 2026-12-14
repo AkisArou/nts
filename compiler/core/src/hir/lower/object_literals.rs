@@ -272,6 +272,31 @@ impl FuncBuilder<'_> {
             .and_then(|&name| self.property_key(name)))
     }
 
+    /// Method definitions only evaluate their names at creation. Other
+    /// properties, including spreads which can read getters, use the normal
+    /// literal path until their value and effect lowering can be separated.
+    pub(super) fn lower_discarded_object_literal(
+        &mut self,
+        id: NodeId,
+    ) -> Result<bool, Diagnostic> {
+        if self.kind_of(id) != Some(syntax::OBJECT_LITERAL_EXPRESSION) {
+            return Ok(false);
+        }
+        let members = self.children(id);
+        if !members.iter().all(|&member| {
+            matches!(
+                self.kind_of(member),
+                Some(syntax::METHOD_DECLARATION | syntax::GET_ACCESSOR | syntax::SET_ACCESSOR)
+            )
+        }) {
+            return Ok(false);
+        }
+        for member in members {
+            self.object_literal_member_key(member)?;
+        }
+        Ok(true)
+    }
+
     pub(super) fn lower_object_literal(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         if let Some(unbuilt) = self.unbuilt_literal(id) {
             return unbuilt;

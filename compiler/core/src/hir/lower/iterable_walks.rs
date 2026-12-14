@@ -1527,6 +1527,70 @@ impl FuncBuilder<'_> {
         }
     }
 
+    /// An isolated write probe needs the types at each position of a tuple,
+    /// even when the sequence's union of distinct tuple literals is erased.
+    /// Reuse a layout only when every fresh row has the same field types.
+    /// The witness supplies no element values or iteration count to lowering.
+    fn probe_tuple_walk(&mut self, sequence: NodeId) -> Option<Result<ValueId, Diagnostic>> {
+        let literal = self.through_assertions(sequence);
+        if self.kind_of(literal) != Some(syntax::ARRAY_LITERAL_EXPRESSION) {
+            return None;
+        }
+        let rows = self.children(literal);
+        let row_type = |row| {
+            (self.kind_of(row) == Some(syntax::ARRAY_LITERAL_EXPRESSION))
+                .then(|| self.type_of(row))
+                .flatten()
+                .and_then(|ty| match ty {
+                    HirType::Managed(ManagedType::Object(ty)) => Some(ty),
+                    _ => None,
+                })
+        };
+        let types: Vec<_> = rows.iter().copied().map(row_type).collect::<Option<_>>()?;
+        let first = *types.first()?;
+        Some((|| {
+            let shape = self.layout_of(literal, first)?;
+            for (row, ty) in rows.into_iter().zip(types) {
+                let layout = self.layout_of(row, ty)?;
+                if layout.fields.len() != shape.fields.len()
+                    || layout
+                        .fields
+                        .iter()
+                        .zip(&shape.fields)
+                        .any(|(a, b)| a.ty != b.ty)
+                    || self
+                        .children(row)
+                        .iter()
+                        .any(|&item| self.kind_of(item) == Some(syntax::SPREAD_ELEMENT))
+                {
+                    return Err(
+                        self.unsupported(row, "a tuple walk with unresolved element shapes")
+                    );
+                }
+                self.lower_expression(row)?;
+            }
+            let row = HirType::Managed(ManagedType::Object(first));
+            let ty = HirType::Managed(ManagedType::Array(Box::new(row)));
+            Ok(self.unknown_cut_value(sequence, ty))
+        })())
+    }
+
+    fn lower_for_of_sequence(
+        &mut self,
+        initializer: NodeId,
+        sequence: NodeId,
+    ) -> Result<ValueId, Diagnostic> {
+        if self.probing_cut_writes()
+            && self
+                .for_of_pattern(initializer, syntax::ARRAY_BINDING_PATTERN)
+                .is_some()
+            && let Some(value) = self.probe_tuple_walk(sequence)
+        {
+            return value;
+        }
+        self.lower_expression(sequence)
+    }
+
     pub(super) fn lower_for_of(&mut self, id: NodeId, over: Over) -> Result<(), Diagnostic> {
         // `for await` carries the keyword as a **fourth child**, so the shape
         // here is four rather than three.
@@ -1567,7 +1631,7 @@ impl FuncBuilder<'_> {
             Over::Keys => (sequence, None),
         };
         let sequence_value = match over {
-            Over::Elements => self.lower_expression(sequence)?,
+            Over::Elements => self.lower_for_of_sequence(initializer, sequence)?,
             // Named for the loop the source wrote rather than for the helper
             // this shares. `decide_object_keys` refuses an array as "an
             // `Object` static over something that is not an object", which is a
