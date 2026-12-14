@@ -204,8 +204,9 @@ mod tests {
     use super::*;
     use crate::hir::{Absent, Block, Op, Param, ParamShape, facts::Facts};
 
-    #[test]
-    fn case_continuations_only_split_when_eliding_ownership() {
+    /// A function that converts its string parameter and reads the result
+    /// once with `read`, then releases it.
+    fn read_case(read: impl FnOnce(ValueId) -> OpKind) -> (Program, OpKind) {
         let origin = nts_semantic_schema::Origin::source(nts_diagnostics::Location {
             file: nts_diagnostics::SourceId(0),
             span: nts_diagnostics::Span::new(0, 1),
@@ -217,8 +218,7 @@ mod tests {
         };
         let input = ValueId(0);
         let result = ValueId(1);
-        let index = ValueId(2);
-        let unit = ValueId(3);
+        let answer = ValueId(3);
         let case = OpKind::Call {
             callee: Callee::External("nts_str_to_lower_case".to_owned()),
             args: vec![input],
@@ -239,20 +239,13 @@ mod tests {
                 op(OpKind::Param(0), STRING),
                 op(case.clone(), STRING),
                 op(OpKind::ConstFloat(0.0), HirType::NUMBER),
-                op(
-                    OpKind::StringUnitAt {
-                        string: result,
-                        index,
-                        checked: true,
-                    },
-                    HirType::NUMBER,
-                ),
+                op(read(result), HirType::NUMBER),
                 op(OpKind::Release(result), HirType::Void),
             ],
             blocks: vec![Block {
                 params: Vec::new(),
-                ops: vec![input, result, index, unit, ValueId(4)],
-                terminator: Terminator::Return(Some(unit)),
+                ops: vec![input, result, ValueId(2), answer, ValueId(4)],
+                terminator: Terminator::Return(Some(answer)),
             }],
             origin: origin.clone(),
             exported: true,
@@ -268,22 +261,64 @@ mod tests {
             result_absent: Absent::Impossible,
             written_return_elements: Vec::new(),
         };
-        let mut naive = Program {
+        let program = Program {
             funcs: vec![func],
             ..Program::default()
         };
+        (program, case)
+    }
+
+    fn assert_split(program: &Program) {
+        let func = &program.funcs[0];
+        assert_eq!(func.blocks.len(), 4);
+        assert!(matches!(
+            &func.value(ValueId(1)).kind,
+            OpKind::Call { callee: Callee::External(name), .. }
+                if name == "nts_str_to_lower_case_changed"
+        ));
+    }
+
+    #[test]
+    fn case_continuations_only_split_when_eliding_ownership() {
+        let index = ValueId(2);
+        let (mut naive, case) = read_case(|string| OpKind::StringUnitAt {
+            string,
+            index,
+            checked: true,
+        });
         let mut elided = naive.clone();
 
         assert!(prepare(&mut naive, false).is_empty());
         assert_eq!(naive.funcs[0].blocks.len(), 1);
-        assert_eq!(naive.funcs[0].value(result).kind, case);
+        assert_eq!(naive.funcs[0].value(ValueId(1)).kind, case);
 
         assert!(!prepare(&mut elided, true).is_empty());
-        assert_eq!(elided.funcs[0].blocks.len(), 4);
-        assert!(matches!(
-            &elided.funcs[0].value(result).kind,
-            OpKind::Call { callee: Callee::External(name), .. }
-                if name == "nts_str_to_lower_case_changed"
-        ));
+        assert_split(&elided);
+    }
+
+    /// A conversion whose result is only measured still splits: the unchanged
+    /// arm reads the input's length with no retain and release of the result.
+    #[test]
+    fn a_length_only_case_continuation_splits() {
+        let (mut program, _) = read_case(OpKind::Length);
+        assert!(!prepare(&mut program, true).is_empty());
+        assert_split(&program);
+        let func = &program.funcs[0];
+        let general = func
+            .blocks
+            .iter()
+            .find(|block| {
+                block
+                    .ops
+                    .iter()
+                    .any(|&id| func.value(id).kind == OpKind::Length(ValueId(0)))
+            })
+            .expect("the unchanged arm reads the input's length");
+        assert!(
+            general
+                .ops
+                .iter()
+                .all(|&id| !matches!(func.value(id).kind, OpKind::Release(_) | OpKind::Retain(_)))
+        );
     }
 }

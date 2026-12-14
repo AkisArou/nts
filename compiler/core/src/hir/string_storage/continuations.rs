@@ -308,10 +308,10 @@ fn case_uses(
     }
     let (&release, reads) = reads_and_release.split_last()?;
     if func.value(release).kind != OpKind::Release(result)
+        || reads.is_empty()
         || reads
             .iter()
             .any(|&id| func.value(id).kind == OpKind::Release(result))
-        || indices.is_empty()
     {
         return None;
     }
