@@ -6,7 +6,7 @@
         "compiler/codegen/jvm/generate-members.ts"
       ],
       "counts": {},
-      "source": "sha256:e4138d85a30b43def5af0ba01e62323425462f2b43f639a88173632364d4ae97"
+      "source": "sha256:14aabf13aa257a37390ec3f8aa5f3cf317c5c7d8f42b8f7b8cf39e89c945a451"
     },
     "runtime/node/tsconfig.bindings.json": {
       "modules": [
@@ -137,7 +137,7 @@
       "counts": {
         "runtime/web-platform/test/wpt/harness.ts": 38
       },
-      "source": "sha256:2fc564671bc6bb21614530f0aeaab35ebbbd3fb104fba9c75c7729bcef4c59f0"
+      "source": "sha256:d282a9d67b2e06f06e95422b373e06aec7446f78388ff086e23561176983cddc"
     },
     "tooling/conformance/ecmascript/icu-compiled/tsconfig.c.json": {
       "modules": [
@@ -1210,6 +1210,9 @@
         "tooling/gate/unicode-freshness.test.ts",
         "tooling/gate/unicode-version.test.ts",
         "tooling/gate/unrouted.test.ts",
+        "tooling/gate/user-manager-peer-worker.ts",
+        "tooling/gate/user-manager-peer.test.ts",
+        "tooling/gate/user-manager-peer.ts",
         "tooling/gate/user-manager.test.ts",
         "tooling/gate/user-manager.ts",
         "tooling/gate/verdict-contract-fixture.ts",
@@ -1533,7 +1536,7 @@
         "tooling/gate/owed.mjs": 162,
         "tooling/gate/owed.test.mjs": 82,
         "tooling/gate/precise-changes.test.ts": 1,
-        "tooling/gate/run.mjs": 107,
+        "tooling/gate/run.mjs": 105,
         "tooling/gate/step-bound.ts": 1,
         "tooling/gate/step-result.test.ts": 1,
         "tooling/gate/step-table.mjs": 8,
@@ -1559,7 +1562,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:ccedb70f83e06e0eae1ac1e315778adeffb5a22d458c0fc01e76e240c08387ae"
+      "source": "sha256:cfe86e15ea9ebf3c5390f7d5aaf50cb08f5b7f4a341cf580c9d619ecbacef06b"
     }
   }
 }
