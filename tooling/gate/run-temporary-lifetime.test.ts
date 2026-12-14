@@ -1,4 +1,4 @@
-import { testUserManager, spawnTestUnit } from "./test-unit.ts";
+import { testUserManager, spawnTestUnit, startTestUnit } from "./test-unit.ts";
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {randomUUID} from 'node:crypto';
@@ -6,7 +6,11 @@ import {chmodSync,closeSync,constants,existsSync,lstatSync,mkdirSync,openSync,re
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {captureRunTemporary,createRunOracleImage,discardRunTemporary} from './run-temporary.ts';
-import {adoptPreparedRunTemporary,closeRunTemporary,ownRunTemporary} from './run-temporary-lifetime.ts';
+import {adoptPreparedRunTemporary,backstopSliceProperties,closeRunTemporary,ownRunTemporary} from './run-temporary-lifetime.ts';
+import {requirePlacement,requireOwnUnit,startBoundSlice} from './scopes/bound-slice.ts';
+import {newToolingSlice,stopToolingSlice} from './tooling-slice.ts';
+import {ownedSliceTeardown,registerOwnedTeardown} from './owned-slice-teardown-fixture.ts';
+import type {SpawnSyncReturns} from 'node:child_process';
 import {gateEnvironment} from './canonical-environment.ts';
 import {hostEnvironment} from './host-environment.ts';
 import {contentCacheEnvironment,FIXTURE_ENVIRONMENT} from './cache-environment.ts';
@@ -19,7 +23,7 @@ import {fixtureEnvironment} from './test-environment.ts';
 import {systemdEnvironment} from './environment.ts';
 import {durableRecord} from './durable-record.ts';
 import {infrastructureProbe} from './infrastructure-probe.ts';
-import {testScratch} from './test-scratch.ts';
+import {newTestScratch,testScratch} from './test-scratch.ts';
 import {spawnTest,waitFor} from './test-wait.ts';
 
 function fixture(t:Parameters<typeof testScratch>[0]){
@@ -351,4 +355,79 @@ for(const mode of ['green','red','signal','forced','force-copy'] as const)test(`
     assert.equal(readFileSync(join(closed.diagnostics.path,'files/stderr.txt'),'utf8'),'controlled stderr');
     assert.ok(readFileSync(join(row.run,'temporary.log'),'utf8').includes('diagnostic skipped:'),'mode-000 directory was logged and disposal continued');
   }
+});
+
+test("the backstop joins its owner's slice through the join check, and an owner with no slice keeps the manager's default",()=>{
+  const placed:string[]=[];
+  assert.deepEqual(backstopSliceProperties('',slice=>{placed.push(slice);}),[]);
+  assert.equal(placed.length,0,'no slice named: nothing is placed, as before #1586');
+  // A service and a scope report their slice the same way; either one's
+  // slice is joined, never started.
+  for(const slice of ['app.slice','nts-ragentjob-r1a2b3c4d.slice'] as string[])
+    assert.deepEqual(backstopSliceProperties(slice,at=>{placed.push(at);}),[['Slice','s',slice]]);
+  assert.deepEqual(placed,['app.slice','nts-ragentjob-r1a2b3c4d.slice']);
+  const shown=(text:string)=>(()=>({pid:0,output:[],stdout:text,stderr:'',status:0,signal:null}) as SpawnSyncReturns<string>);
+  const join=(text:string)=>(slice:string)=>{requirePlacement(slice,'join',shown(text));};
+  assert.deepEqual(backstopSliceProperties('app.slice',join('')),[['Slice','s','app.slice']],'a lasting slice needs no hold');
+  assert.deepEqual(backstopSliceProperties('nts-ragentjob-r1a2b3c4d.slice',join('LoadState=loaded\nActiveState=active\nBindsTo=nts-owner.service\nInvocationID=a\n')),
+    [['Slice','s','nts-ragentjob-r1a2b3c4d.slice']]);
+  assert.throws(()=>backstopSliceProperties('nts-ragentjob-r1a2b3c4d.slice',join('LoadState=not-found\nActiveState=inactive\nBindsTo=\nInvocationID=\n')),/created implicitly/);
+  assert.throws(()=>backstopSliceProperties('owner.service'),/not a slice unit name/);
+});
+
+// Kernel wiring control (#1586): a crashed owner's backstop shares that
+// owner's slice, under a memory limit, and still removes its run temporary
+// before the slice's stop returns, for a service and for a scope owner.
+const OWNER_SLICE_MAX=256*2**20;
+type SlicedOwner={home:string;slice:string;teardown:()=>Promise<void>};
+async function slicedOwnerControl(t:{after(fn:()=>void|Promise<void>):void},kind:'service'|'scope',
+  {expectedSlice=slice=>slice,started}:{expectedSlice?:(slice:string)=>string;started?:(owner:SlicedOwner)=>void}={}):Promise<void>{
+  const home=newTestScratch('temporary-slice'),slice=newToolingSlice(true,process.env),runs=join(home,'.cache/runs/forced');
+  let env:NodeJS.ProcessEnv|undefined,placed:string|undefined,ended:Promise<unknown>|undefined,stopped:(()=>string|undefined)|undefined;
+  // One ordered teardown, registered before anything it undoes: the slice
+  // (the owner and its backstop), its launch client, the backstop's state,
+  // then the scratch with the fixture's mode-000 diagnostics.
+  const teardown=ownedSliceTeardown({env:()=>env,slice:()=>placed,runs:()=>[runs],joins:()=>ended?[ended]:[],scratch:home});
+  registerOwnedTeardown(t,teardown);started?.({home,slice,teardown});
+  env=fixtureEnvironment(t,ownMemory(join(home,'observations'),{allocated:{kind:'live'}}));
+  const ready=join(home,'ready.json');durableRecord(join(home,'environment.json'),env);
+  placed=slice;startBoundSlice(slice,requireOwnUnit(),{rank:'agent',max:OWNER_SLICE_MAX});
+  const unit=`nts-1586-tmp-${randomUUID()}.${kind}`;
+  const command=[process.execPath,fileURLToPath(new URL('./run-temporary-lifetime-fixture.ts',import.meta.url)),home,'forced',ready];
+  if(kind==='service'){
+    const start=spawnTestUnit(['--collect',`--unit=${unit}`,`--slice=${slice}`,'-p','CPUWeight=20','-p','LimitCORE=0',...systemdEnvironment(env),...command],{env});
+    assert.equal(start.status,0,start.stderr);
+  }else ({ended,stopped}=startTestUnit(['--scope','--collect','--quiet',`--unit=${unit}`,`--slice=${slice}`,'--',...command],{env}));
+  // A launcher that ends first (the manager never started the scope, say)
+  // stops the wait at once, and its own outcome, a typed host fault
+  // included, is the one reported.
+  try{await waitFor('temporary owner readiness',()=>existsSync(ready),stopped?{stopped}:{});}
+  catch(error){if(ended)await ended;throw error;}
+  const row=JSON.parse(readFileSync(ready,'utf8')) as {run:string;receipt:string};
+  const backstop=JSON.parse(readFileSync(row.receipt,'utf8')).backstop as string;
+  const show=(name:string,property:string)=>testUserManager('systemctl',['show',name,'--property='+property,'--value'],{env}).stdout.trim();
+  assert.equal(show(backstop,'Slice'),expectedSlice(slice),"the backstop joins its owner's slice");
+  assert.equal(show(backstop,'ActiveState'),'active');
+  // The owner dies with no close: only the backstop can remove its scratch.
+  const killed=testUserManager('systemctl',['kill','--kill-whom=all','--signal=SIGKILL',unit],{env});
+  assert.equal(killed.status,0,killed.stderr);
+  if(ended)assert.notEqual(((await ended) as {status:number|null}).status,0,'the scope owner was killed');
+  stopToolingSlice(slice);
+  // No wait here: the slice's stop returned after the backstop's ExecStopPost.
+  const closed=JSON.parse(readFileSync(row.receipt,'utf8')).closed as {state:string}|undefined;
+  assert.equal(closed?.state,'removed after red',JSON.stringify(closed));
+  assert.equal(existsSync(join(row.run,'tmp')),false);
+  assert.equal(show(backstop,'ActiveState'),'inactive','the backstop ended cleanly, never refused or killed by its slice');
+}
+for(const kind of ['service','scope'] as const)test(`a SIGKILLed ${kind} owner's backstop removes its run temporary inside its slice's stop`,async t=>{
+  await slicedOwnerControl(t,kind);
+});
+test("a failed placement assertion still stops the owner's slice and removes its scratch",async t=>{
+  let owner:SlicedOwner|undefined;
+  await assert.rejects(slicedOwnerControl(t,'service',{expectedSlice:()=>'nts-not-the-owner.slice',started:started=>{owner=started;}}),/joins its owner's slice/);
+  assert.ok(owner);
+  // The registered teardown, run now rather than at the test's end; it runs once.
+  await owner.teardown();
+  assert.equal(testUserManager('systemctl',['show',owner.slice,'--property=ActiveState','--value']).stdout.trim(),'inactive');
+  assert.equal(existsSync(owner.home),false,'the scratch, its mode-000 diagnostics included, is removed');
 });

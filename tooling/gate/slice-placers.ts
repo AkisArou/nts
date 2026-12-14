@@ -18,6 +18,7 @@ const PLACERS: Record<string, string> = {
   "tooling/full-check/measure-command.ts": "a run's unit in the slice it started with startBoundSlice",
   "tooling/full-check/unit.ts": "the full check's rank slice",
   "tooling/landing/queue.ts": "the landing's rank slice",
+  "tooling/gate/run-temporary-lifetime.ts": "the run temporary backstop joins its owner unit's own slice through requirePlacement('join'), so that slice's stop waits for its ExecStopPost (#1586)",
   "tooling/gate/shell-commands.ts": "names systemd-run's option; places nothing",
   "tooling/gate/test-timing-reviewed.ts": "quotes reviewed test source; places nothing",
 };

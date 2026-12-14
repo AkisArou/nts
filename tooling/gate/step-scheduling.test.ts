@@ -18,10 +18,10 @@ import {fileURLToPath, pathToFileURL} from "node:url";
 import {gateEnvironment} from './canonical-environment.ts';
 import {hostEnvironment} from './host-environment.ts';
 import {removable} from "./run-temporary.ts";
+import {ownedSliceTeardown,registerOwnedTeardown} from "./owned-slice-teardown-fixture.ts";
 import {spawnTest} from "./test-wait.ts";
-import {spawnTestUnit, testUserManager } from "./test-unit.ts";
+import {spawnTestUnit} from "./test-unit.ts";
 import {createHash, randomUUID} from "node:crypto";
-import {stopToolingSlice} from "./tooling-slice.ts";
 import {startFixtureSlice} from "./tooling-slice-fixture.ts";
 import {admissionPeaks,COST_HISTORY_NAME,COST_HISTORY_VERSION,HISTORIES_DIR,LEGACY_HISTORIES_DIR,historyFile as schedulingHistoryFile, inheritedStepWork, jobPeak, KEPT_PEAKS, machinePeaks, measuredPeak, orderStepStarts, readCostHistory, readPreviousStepCpu, registerLock, stepCpu,
   shareHistory, sharedHistories, snapshotCostHistory, stepPeak, rustTestAdmissionPeak, rustTestChargePad, rustTestForecast, unmeasuredLimit, usableWidth, writeCostHistory, type RustTestCharge} from "./step-scheduling.ts";
@@ -379,16 +379,17 @@ type MemoryFixture = {
  * test writes, a line of the run's own, and a history of its own in which
  * each row's step was measured to hold what the row says.
  */
-function memoryRun(t: { after: (fn: () => void) => void }, { steps, rows, times, payload, availableKiB, totalKiB = 32 * 2 ** 20, liveResident=false,owned = {}, priority, before, acknowledgeCharge, lateCleanup,reportOrder }: MemoryFixture) {
-  const own = newTestScratch("step-scheduling-memory");
-  const env = fixtureEnvironment(t, { NTS_MACHINE_JOB: undefined, NTS_TOOLING_SLICE: undefined, NTS_MEMORY_PRIORITY: undefined });
+function memoryRun(t: { after: (fn: () => void | Promise<void>) => void }, { steps, rows, times, payload, availableKiB, totalKiB = 32 * 2 ** 20, liveResident=false,owned = {}, priority, before, acknowledgeCharge, lateCleanup,reportOrder }: MemoryFixture) {
+  const own = newTestScratch("step-scheduling-memory"), unit = `nts-test-step-memory-${randomUUID()}`;
+  let env: NodeJS.ProcessEnv | undefined, slice: string | undefined;
+  // One ordered teardown, registered before anything it undoes: the unit,
+  // then the slice that owns everything the run started, the run
+  // temporary's backstop included (#1586), then the scratch. A test that
+  // runs several fixtures joins their teardowns in one hook.
+  registerOwnedTeardown(t, ownedSliceTeardown({ env: () => env, slice: () => slice, units: () => [unit], runs: () => [join(own, "home/.cache/gate-run")], scratch: own }));
+  env = fixtureEnvironment(t, { NTS_MACHINE_JOB: undefined, NTS_TOOLING_SLICE: undefined, NTS_MEMORY_PRIORITY: undefined });
   // Give the fixture its own slice inside any enclosing kernel limits.
-  const unit = `nts-test-step-memory-${randomUUID()}`, { slice } = startFixtureSlice();
-  t.after(() => {
-    testUserManager("systemctl", ["stop", unit], { env });
-    stopToolingSlice(slice);
-    removable(own); rmSync(own, { recursive: true, force: true });
-  });
+  ({ slice } = startFixtureSlice());
   const root = join(own, "repo"), gate = join(root, "tooling/gate"), target = join(own, "target"), run = join(own, "home/.cache/gate-run");
   mkdirSync(gate, { recursive: true }); mkdirSync(join(target, "gate-costs"), { recursive: true });
   const source = fileURLToPath(new URL("./", import.meta.url));

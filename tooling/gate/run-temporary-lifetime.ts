@@ -14,7 +14,7 @@ import {assertNoUnitUsers,assertUnitTreeUnused,type UnitTreeOwnership} from './d
 import {processIdentity} from '../landing/lock.ts';
 import {lockStateFile} from './state-file.ts';
 import {assertStateVersion} from './state-version.ts';
-import {ownUnit,requireOwnUnit} from './scopes/bound-slice.ts';
+import {ownUnit,requireOwnUnit,requirePlacement} from './scopes/bound-slice.ts';
 import {runAsCommand} from '../differential/command-entry/main.ts';
 
 export const RUN_DIAGNOSTIC_BYTES=64*2**20;
@@ -287,6 +287,29 @@ export function closeRunTemporary(file:string,token:string,home:string,green:boo
   }finally{unlock();}
 }
 
+/**
+ * Where the backstop runs: in its owner unit's own slice, as the manager
+ * places that unit, whether a service or a scope. Whoever stops that slice
+ * then stops the owner first (Before=) and waits for the backstop's
+ * ExecStopPost, so nothing a run started outlives its slice's stop (#1586).
+ * In app.slice, before, a normal close's --no-block disarm still ran it after
+ * the owner's launcher had stopped everything and removed the run's scratch.
+ * An owner the manager names no slice for keeps the manager's default
+ * placement. A named slice is checked like any joined slice (#1369).
+ */
+export function backstopSliceProperties(slice:string,place:(slice:string)=>void=at=>{requirePlacement(at,'join');}):string[][]{
+  if(!slice)return [];
+  if(!/^[a-zA-Z0-9_:.-]+\.slice$/.test(slice))throw Error('run temporary owner slice is not a slice unit name: '+JSON.stringify(slice));
+  place(slice);
+  return [['Slice','s',slice]];
+}
+/** One `systemctl show` answer's named properties. */
+function shownProperties(text:string,names:readonly string[]):Map<string,string>{
+  const rows=new Map(text.split('\n').flatMap(row=>{const at=row.indexOf('=');return at<0?[]:[[row.slice(0,at),row.slice(at+1)] as const];}));
+  for(const name of names)if(!rows.has(name))throw Error('user manager answer lacks '+name+': '+JSON.stringify(text));
+  return rows;
+}
+
 /** Arm before starting work. Nested launchers borrow exactly this token; the
  * creator owns disarming, and every borrower can join the same guarded close. */
 export function ownRunTemporary(temporary:RunTemporary,env:NodeJS.ProcessEnv,host:HostObservations){
@@ -301,12 +324,13 @@ export function ownRunTemporary(temporary:RunTemporary,env:NodeJS.ProcessEnv,hos
     const unit=requireOwnUnit(),owner=processIdentity(process.pid);if(!owner)throw Error('run temporary owner identity unavailable');
     const parent=identity(temporary.parent),creation=temporary.creation;
     if(!creation||creation.parentDev!==parent.dev||creation.parentIno!==parent.ino)throw Error('run temporary was not created for this lifetime: '+temporary.path);
-    const token=creation.token,invocation=control(['show',unit,'--property=InvocationID','--value']);
+    const shown=shownProperties(control(['show',unit,'--property=InvocationID','--property=Slice']),['InvocationID','Slice']);
+    const token=creation.token,invocation=shown.get('InvocationID')!,placement=backstopSliceProperties(shown.get('Slice')!);
     r={version:1,token,run:temporary.parent,temporary,parent:identity(temporary.parent),owner,unit,invocation,backstop:`nts-tmp${token.replaceAll('-','')}.service`};
     writeFileSync(join(temporary.path,TOKEN),token,{flag:'wx',mode:0o400});durableRecord(file,r);readReceipt(file,token);
     const args=[process.execPath,fileURLToPath(ENTRY),file,token,home],environment=Object.entries(hostEnvironment(env)).flatMap(([key,value])=>value===undefined?[]:[key+'='+value]);
     if(env[HOST_OBSERVATIONS])environment.push(HOST_OBSERVATIONS+'='+env[HOST_OBSERVATIONS]);
-    const properties=[['Type','s','oneshot'],['RemainAfterExit','b','true'],['CollectMode','s','inactive-or-failed'],
+    const properties=[...placement,['Type','s','oneshot'],['RemainAfterExit','b','true'],['CollectMode','s','inactive-or-failed'],
       ['BindsTo','as','1',unit],['Before','as','1',unit],['LimitCORE','t','0'],['Nice','i','19'],['CPUWeight','t','20'],
       ['TimeoutStopUSec','t','300000000'],['WorkingDirectory','s',dirname(fileURLToPath(ENTRY))],['Environment','as',String(environment.length),...environment],
       ['ExecStart','a(sasb)','1','/usr/bin/true','1','/usr/bin/true','false'],
