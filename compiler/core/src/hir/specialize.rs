@@ -2215,6 +2215,94 @@ mod tests {
         assert_eq!(func.values[4].ty, integer);
     }
 
+    /// A unit the last bounds pass retyped to `i32` after specialization
+    /// converted its call, passed to a program function's `number` parameter:
+    /// `reconcile` converts the argument to the callee's final signature.
+    #[test]
+    fn reconcile_converts_a_program_callees_number_argument() {
+        let origin = Origin::source(Location {
+            file: SourceId(0),
+            span: Span::new(0, 1),
+        });
+        let i32_ = HirType::Int {
+            bits: 32,
+            signed: true,
+        };
+        let param = |name: &str, ty: HirType| Param {
+            name: name.to_owned(),
+            ty,
+            origin: origin.clone(),
+            known: crate::hir::facts::Facts::TOP,
+            written: None,
+            shape: crate::hir::ParamShape::Ordinary,
+        };
+        let func = |name: &str, params: Vec<Param>, values: Vec<Op>| Func {
+            name: name.to_owned(),
+            params,
+            return_type: HirType::Void,
+            blocks: vec![Block {
+                params: Vec::new(),
+                ops: (0..u32::try_from(values.len()).unwrap_or(0))
+                    .map(ValueId)
+                    .collect(),
+                terminator: Terminator::Return(None),
+            }],
+            values,
+            origin: origin.clone(),
+            exported: false,
+            raises: false,
+            initializes_receiver: false,
+            async_result: None,
+            frame: None,
+            abstract_declaration: false,
+            obligations: Vec::new(),
+            exact: rustc_hash::FxHashMap::default(),
+            written_return: None,
+            result_absent: crate::hir::Absent::Impossible,
+            validation: None,
+            written_return_elements: Vec::new(),
+        };
+        let note = func(
+            "note",
+            vec![param("code", HirType::NUMBER)],
+            vec![op(OpKind::Param(0), HirType::NUMBER)],
+        );
+        let scanner = func(
+            "scan",
+            vec![param("unit", i32_.clone())],
+            vec![
+                op(OpKind::Param(0), i32_),
+                op(
+                    OpKind::Call {
+                        callee: Callee::Direct("note".to_owned()),
+                        args: vec![ValueId(0)],
+                        frame: None,
+                    },
+                    HirType::Void,
+                ),
+            ],
+        );
+        let mut program = crate::hir::Program {
+            funcs: vec![note, scanner],
+            ..crate::hir::Program::default()
+        };
+        crate::hir::reconcile(&mut program);
+        let scan = &program.funcs[1];
+        let call = scan.blocks[0]
+            .ops
+            .iter()
+            .find_map(|value| match &scan.values[value.0 as usize].kind {
+                OpKind::Call { args, .. } => Some(args[0]),
+                _ => None,
+            })
+            .expect("the call stays");
+        assert_eq!(scan.values[call.0 as usize].ty, HirType::NUMBER);
+        assert_eq!(
+            scan.values[call.0 as usize].kind,
+            OpKind::Convert(ValueId(0))
+        );
+    }
+
     /// An `i32` compared with `1.5` and with `2^31`, each way round, and with
     /// a `u32`: what `reconcile_stores` leaves each comparison comparing.
     fn equalities_after_reconcile() -> Vec<(OpKind, OpKind)> {
