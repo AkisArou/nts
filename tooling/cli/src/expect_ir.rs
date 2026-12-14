@@ -26,6 +26,7 @@
 //! |---|---|
 //! | `no <op> in <fn>` | no operation of that kind is in the function |
 //! | `count <op> in <fn> <cmp> <n>` | their number compares so (`== != < <= > >=`) |
+//! | `no <op> in hot <fn>`, `count <op> in hot <fn> <cmp> <n>` | the same, over the function's own body alone |
 //! | `<fn> returns <type>` | the function's return type is that |
 //! | `<fn> param <name> is <type>` | the named parameter's type is that |
 //! | `field <Layout>.<field> is <type>` | the layout's field is laid out so |
@@ -41,6 +42,14 @@
 //! prints it (`i32`, `f64`, `bool`, ...) or one of `integer`, `float`,
 //! `number`. `<fn>` names a function and every copy specialization made of it:
 //! `run` is `run`, `run#whole` and any other `run#...`.
+//!
+//! An operation fact (`no`, `count`, `block params`) speaks about the source
+//! function, so it also reads every function native preparation outlined from
+//! it ([`hir::Program::outlined`]): moving throw-only blocks into a cold
+//! function is a layout decision, and the operations still run on the
+//! function's behalf. `in hot <fn>` reads only the function's own body, which
+//! is what states that something stays off the hot path. A signature fact
+//! (`returns`, `param`) reads the function itself.
 //!
 //! # Failing loudly
 //!
@@ -74,10 +83,12 @@ pub(crate) enum Fact {
     No {
         op: String,
         func: String,
+        hot: bool,
     },
     Count {
         op: String,
         func: String,
+        hot: bool,
         cmp: Cmp,
         n: usize,
     },
@@ -475,13 +486,23 @@ pub(crate) fn parse(text: &str) -> Result<(Vec<Backend>, Fact), String> {
         ["no", word, "in", func] => Fact::No {
             op: op(word)?,
             func: (*func).to_owned(),
+            hot: false,
         },
-        ["count", word, "in", func, cmp, n] => Fact::Count {
+        ["no", word, "in", "hot", func] => Fact::No {
             op: op(word)?,
             func: (*func).to_owned(),
-            cmp: Cmp::parse(cmp).ok_or_else(|| format!("`{cmp}` is not one of == != < <= > >="))?,
-            n: n.parse().map_err(|_| format!("`{n}` is not a count"))?,
+            hot: true,
         },
+        ["count", word, "in", func, cmp, n] | ["count", word, "in", "hot", func, cmp, n] => {
+            Fact::Count {
+                op: op(word)?,
+                func: (*func).to_owned(),
+                hot: words.len() == 7,
+                cmp: Cmp::parse(cmp)
+                    .ok_or_else(|| format!("`{cmp}` is not one of == != < <= > >="))?,
+                n: n.parse().map_err(|_| format!("`{n}` is not a count"))?,
+            }
+        }
         [func, "returns", ty] => Fact::Returns {
             func: (*func).to_owned(),
             ty: TypeSpec::parse(ty),
@@ -544,13 +565,32 @@ pub(crate) fn collect(file: &Utf8Path, text: &str) -> Result<Vec<Expectation>> {
     Ok(found)
 }
 
-/// The functions a fact's `<fn>` names: itself, and every copy of it.
-fn functions<'a>(program: &'a hir::Program, name: &str) -> Vec<&'a Func> {
+/// Which functions a fact about `<fn>` reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// The function and its copies: their own bodies and signatures.
+    Own,
+    /// Those, and every function preparation outlined from one of them.
+    Outlined,
+}
+
+/// The functions a fact's `<fn>` names: itself, every copy of it, and under
+/// [`Reach::Outlined`] each function [`hir::Program::outlined`] says was made
+/// from one of those.
+fn functions<'a>(program: &'a hir::Program, name: &str, reach: Reach) -> Vec<&'a Func> {
     let copies = format!("{name}#");
+    let own = |candidate: &str| candidate == name || candidate.starts_with(&copies);
     program
         .funcs
         .iter()
-        .filter(|func| func.name == name || func.name.starts_with(&copies))
+        .filter(|func| {
+            own(&func.name)
+                || (reach == Reach::Outlined
+                    && program
+                        .outlined
+                        .get(&func.name)
+                        .is_some_and(|from| own(from)))
+        })
         .collect()
 }
 
@@ -566,11 +606,17 @@ fn ops(func: &Func) -> impl Iterator<Item = (hir::ValueId, &hir::Op)> {
 /// What a fact comes to on one prepared program.
 pub(crate) fn check(program: &hir::Program, fact: &Fact) -> Verdict {
     let result = match fact {
-        Fact::No { op, func } => resolve(program, func).map(|funcs| count(&funcs, op, None)),
-        Fact::Count { op, func, cmp, n } => {
-            resolve(program, func).map(|funcs| count(&funcs, op, Some((*cmp, *n))))
+        Fact::No { op, func, hot } => {
+            resolve(program, func, body(*hot)).map(|funcs| count(&funcs, op, None))
         }
-        Fact::Returns { func, ty } => resolve(program, func).map(|funcs| {
+        Fact::Count {
+            op,
+            func,
+            hot,
+            cmp,
+            n,
+        } => resolve(program, func, body(*hot)).map(|funcs| count(&funcs, op, Some((*cmp, *n)))),
+        Fact::Returns { func, ty } => resolve(program, func, Reach::Own).map(|funcs| {
             let wrong: Vec<String> = funcs
                 .iter()
                 .filter(|func| !ty.admits(&func.return_type))
@@ -579,19 +625,28 @@ pub(crate) fn check(program: &hir::Program, fact: &Fact) -> Verdict {
             verdict(&wrong)
         }),
         Fact::Param { func, name, ty } => {
-            resolve(program, func).and_then(|funcs| param(&funcs, func, name, ty))
+            resolve(program, func, Reach::Own).and_then(|funcs| param(&funcs, func, name, ty))
         }
         Fact::Field { layout, field, ty } => self::field(program, layout, field, ty),
         Fact::BlockParams { func, ty } => {
-            resolve(program, func).map(|funcs| block_params(&funcs, ty))
+            resolve(program, func, Reach::Outlined).map(|funcs| block_params(&funcs, ty))
         }
     };
     result.unwrap_or_else(|unresolved| unresolved)
 }
 
+/// An operation fact's reach: the function's own body under `in hot`.
+const fn body(hot: bool) -> Reach {
+    if hot { Reach::Own } else { Reach::Outlined }
+}
+
 /// The functions a fact names, or why there are none.
-fn resolve<'a>(program: &'a hir::Program, name: &str) -> Result<Vec<&'a Func>, Verdict> {
-    let found = functions(program, name);
+fn resolve<'a>(
+    program: &'a hir::Program,
+    name: &str,
+    reach: Reach,
+) -> Result<Vec<&'a Func>, Verdict> {
+    let found = functions(program, name, reach);
     if found.is_empty() {
         Err(Verdict::Unresolved(format!("no function `{name}`")))
     } else {
@@ -788,10 +843,33 @@ mod tests {
                 BACKENDS.to_vec(),
                 Fact::No {
                     op: "erase".to_owned(),
-                    func: "sum".to_owned()
+                    func: "sum".to_owned(),
+                    hot: false,
                 }
             )
         );
+        assert_eq!(
+            parsed("all: no erase in hot sum").1,
+            Fact::No {
+                op: "erase".to_owned(),
+                func: "sum".to_owned(),
+                hot: true,
+            },
+            "`in hot` reads the function's own body"
+        );
+        assert!(matches!(
+            parsed("c: count erase in hot sum >= 2").1,
+            Fact::Count {
+                hot: true,
+                cmp: Cmp::Ge,
+                n: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parsed("c: count erase in sum >= 2").1,
+            Fact::Count { hot: false, .. }
+        ));
         assert_eq!(
             parsed("jvm c: count call.virtual in work <= 1").0,
             vec![Backend::C, Backend::Jvm],
