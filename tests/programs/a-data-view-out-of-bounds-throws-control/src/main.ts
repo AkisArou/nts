@@ -158,3 +158,41 @@ export function aResizeBetweenReads(n: number): string {
   const after = view.byteLength;
   return before + " " + during + " " + after;
 }
+
+// Through `ArrayBufferView`, which a `DataView` and a typed array both are:
+// the read asks which kind it holds, so the `DataView` still throws and the
+// typed array (whose `byteLength` out of bounds is 0) still answers.
+function lengthOfAView(view: ArrayBufferView): number {
+  return view.byteLength;
+}
+
+function offsetOfAView(view: ArrayBufferView): number {
+  return view.byteOffset;
+}
+
+export function aDataViewAsAnArrayBufferView(n: number): string {
+  const view = fixedView(n);
+  let answer = "";
+  try {
+    answer += "length " + lengthOfAView(view);
+  } catch (error) {
+    answer += described(error);
+  }
+  try {
+    answer += "; offset " + offsetOfAView(view);
+  } catch (error) {
+    answer += "; " + described(error);
+  }
+  return answer;
+}
+
+export function aTypedArrayAsAnArrayBufferView(n: number): string {
+  const buffer = new ArrayBuffer(8, { maxByteLength: 16 });
+  const view = new Uint8Array(buffer, 2, 4);
+  buffer.resize(sized(n));
+  try {
+    return "length " + lengthOfAView(view);
+  } catch (error) {
+    return described(error);
+  }
+}

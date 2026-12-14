@@ -1021,10 +1021,13 @@ impl FuncBuilder<'_> {
                  not give -- `byteLength` is the same question this type can answer",
             ));
         }
+        if anonymous && let Some(read) = self.any_view_extent(id, value, member_name) {
+            return read;
+        }
         self.view_property(id, value, member_name)
     }
 
-    fn view_property(
+    pub(super) fn view_property(
         &mut self,
         id: NodeId,
         value: ValueId,

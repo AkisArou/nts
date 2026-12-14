@@ -1,8 +1,8 @@
 //! Construct `ArrayBuffer` and `DataView` storage, and guard attachment, resizing, allocation, and byte-window operations.
 
 use super::{
-    BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Origin, PropertyKey,
-    Terminator, UnOp, ValueId, syntax,
+    Absent, BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Origin,
+    PropertyKey, Terminator, UnOp, ValueId, syntax,
 };
 
 fn data_view_extent_property(name: &str) -> Option<&'static str> {
@@ -325,10 +325,82 @@ impl FuncBuilder<'_> {
         if self.kind_of(id) != Some(syntax::PROPERTY_ACCESS_EXPRESSION) {
             return false;
         }
+        // An `ArrayBufferView` may hold a `DataView`, whose extent raises.
         matches!(self.access_key(id, ""), Some(PropertyKey::Name(name)) if data_view_extent_property(&name).is_some())
             && self.children(id).first().is_some_and(|receiver| {
-                self.type_of(*receiver) == Some(HirType::Managed(ManagedType::DataView))
+                matches!(
+                    self.type_of(*receiver),
+                    Some(HirType::Managed(
+                        ManagedType::DataView | ManagedType::AnyView
+                    ))
+                )
             })
+    }
+
+    /// `byteLength` or `byteOffset` of an `ArrayBufferView`, which may be a
+    /// `DataView` or a typed array, and the two answer differently out of
+    /// bounds: a `DataView` throws a `TypeError` where a typed array reads 0.
+    /// So the read asks which it holds and takes each kind's own path, a
+    /// `DataView` through [`Self::data_view_property`] and its guard. `None`
+    /// for any other property, which both kinds answer alike.
+    pub(super) fn any_view_extent(
+        &mut self,
+        id: NodeId,
+        value: ValueId,
+        member_name: &str,
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        data_view_extent_property(member_name)?;
+        Some(self.any_view_extent_arms(id, value, member_name))
+    }
+
+    fn any_view_extent_arms(
+        &mut self,
+        id: NodeId,
+        value: ValueId,
+        member_name: &str,
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(id);
+        let erased = self.push(
+            OpKind::Erase {
+                value,
+                absent: Absent::Impossible,
+                slots: Absent::Impossible,
+            },
+            HirType::Erased,
+            origin.clone(),
+        );
+        let is_data_view =
+            self.call_runtime("nts_is_data_view", vec![erased], HirType::Bool, &origin);
+        let data_view = self.new_block();
+        let typed_array = self.new_block();
+        let join = self.new_block();
+        let answer = self.push_block_param(join, HirType::NUMBER, origin.clone());
+        self.terminate(Terminator::Branch {
+            cond: is_data_view,
+            then_target: data_view,
+            then_args: Vec::new(),
+            else_target: typed_array,
+            else_args: Vec::new(),
+        });
+        self.switch_to(data_view);
+        let view = self.push(
+            OpKind::unerase(erased),
+            HirType::Managed(ManagedType::DataView),
+            origin.clone(),
+        );
+        let read = self.data_view_property(id, view, member_name)?;
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: vec![read],
+        });
+        self.switch_to(typed_array);
+        let read = self.view_property(id, value, member_name)?;
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: vec![read],
+        });
+        self.switch_to(join);
+        Ok(answer)
     }
 
     /// The three properties a `DataView` has.

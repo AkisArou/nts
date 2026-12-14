@@ -17,6 +17,10 @@
 // exited 134 (#1475). The test is now `nts_dataview_out_of_bounds`, branched on
 // by the lowering, and the helpers after it are total.
 //
+// `aDataViewAsAnArrayBufferView` reads the same through an `ArrayBufferView`
+// parameter, where a `DataView` and a typed array share one representation and
+// the read asks which kind it holds.
+//
 // `aResizeBetweenReads` is the arm a wrong `pure` would break: the same view
 // asked three times in one function, with a resize or a transfer between the
 // asks. Neither is pure, so neither lets an answer move across it.
@@ -196,4 +200,42 @@ export function aResizeBetweenReads(n: number): string {
     moved = error instanceof TypeError ? "TypeError" : "other";
   }
   return before + " " + during + " " + after + " " + moved;
+}
+
+// Through `ArrayBufferView`, which a `DataView` and a typed array both are:
+// the read asks which kind it holds, so the `DataView` still throws and the
+// typed array (whose `byteLength` out of bounds is 0) still answers.
+function lengthOfAView(view: ArrayBufferView): number {
+  return view.byteLength;
+}
+
+function offsetOfAView(view: ArrayBufferView): number {
+  return view.byteOffset;
+}
+
+export function aDataViewAsAnArrayBufferView(n: number): string {
+  const view = fixedView(n);
+  let answer = "";
+  try {
+    answer += "length " + lengthOfAView(view);
+  } catch (error) {
+    answer += described(error);
+  }
+  try {
+    answer += "; offset " + offsetOfAView(view);
+  } catch (error) {
+    answer += "; " + described(error);
+  }
+  return answer;
+}
+
+export function aTypedArrayAsAnArrayBufferView(n: number): string {
+  const buffer = new ArrayBuffer(8, { maxByteLength: 16 });
+  const view = new Uint8Array(buffer, 2, 4);
+  buffer.resize(sized(n));
+  try {
+    return "length " + lengthOfAView(view);
+  } catch (error) {
+    return described(error);
+  }
 }
