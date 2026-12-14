@@ -968,6 +968,8 @@
         "tooling/gate/owed-range.ts",
         "tooling/gate/owed.mjs",
         "tooling/gate/owed.test.mjs",
+        "tooling/gate/owned-slice-teardown-fixture.ts",
+        "tooling/gate/owned-slice-teardown.test.ts",
         "tooling/gate/owner-emission-calls.test.ts",
         "tooling/gate/owner-emission-calls.ts",
         "tooling/gate/phase-sequence.test.ts",
@@ -1562,7 +1564,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:b12786205c613d039d9a25090144e6e0677bdc943542a10d298f5cf8213a8a95"
+      "source": "sha256:fbca5a62108031101785f6e29a46b2a40e7eaf5ddd6a7d481a9c85e7c6ff6d5b"
     }
   }
 }
