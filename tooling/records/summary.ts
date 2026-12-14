@@ -17,7 +17,7 @@ import {gitArguments} from "../gate/git-arguments/main.ts";
 // Every summary is an object with, as the landing and full checks' status
 // (`--json`) has,
 //
-//   version   the kind's contract version; a reader-visible change takes its next number
+//   version   the kind's contract version; incompatible changes take the next number
 //   kind      "benchmarks" or "conformance"
 //   at        when it was read, as an ISO time
 //   read      { root, commit }: the tree it read, and that tree's HEAD (null
@@ -114,11 +114,11 @@ import {gitArguments} from "../gate/git-arguments/main.ts";
 // record steps check and the full check's recorders write; and the whole
 // test262 suite, as the full check's census last measured it.
 //
-//   census    the census reports of the full check's last green wide run
-//             (tooling/census/census-report.ts), read from the state file
-//             --full-check names, the full check's own by default; absent
-//             when that run kept no report:
-//             { run, commit, at,
+//   census    the reports of the newest full wide run with all census steps
+//             passed and all reports retained. The run store is beside the
+//             state file --full-check names, the full check's own by default.
+//             Absent when no run qualifies:
+//             { run, commit, at, verdict,
 //               backends: { <backend>: { selected, cases, attempted, outcomes,
 //                 inScope, excluded, negativesAccepted, notAttempted, refused,
 //                 degraded, slices: { <slice>: { file, ...its report } } } },
@@ -177,7 +177,7 @@ import { negativePhaseOf } from "../census/project.ts";
 import { parseTest262Record } from "../census/test262-record.ts";
 import { parseTypeScriptRecord } from "../census/typescript-record.ts";
 import { CENSUS_OUTCOMES, censusReportPath, parseCensusReport, type CensusReport } from "../census/census-report.ts";
-import { layout, readState } from "../full-check/state.ts";
+import { layout, wideRunsPassing } from "../full-check/state.ts";
 import {TEST262_SLICES} from './record-paths.ts';
 import {typescriptFamily} from '../census/typescript-record-family.ts';
 import {compileFamily} from '../bench/compile-record-family.ts';
@@ -396,24 +396,36 @@ function test262Files(directory: string): number {
     .filter(entry => entry.isFile() && entry.name.endsWith(".js") && !entry.name.endsWith("_FIXTURE.js")).length;
 }
 
-/**
- * The whole test262 suite as the full check last measured it: the census
- * reports of its last green wide run (census-report.ts), each backend's by
- * directory and together, and the checkout's test262 directories that no
- * report covers, by their file count. Undefined without a green wide run that
- * kept a report.
- */
-function census(root: string, fullCheck: string) {
-  const green = readState(fullCheck).wide.last_green;
-  if (!green) return undefined;
-  const reports = BACKENDS.flatMap(backend => Object.entries(TEST262_SLICES).flatMap(([slice, under]) => {
-    const file = censusReportPath(green.run, backend, slice);
-    if (!existsSync(file)) return [];
+const CENSUS_STEPS = BACKENDS.map(backend => `test262-census-${backend}`);
+const CENSUS_SLICES = BACKENDS.flatMap(backend =>
+  Object.entries(TEST262_SLICES).map(([slice, under]) => ({ backend, slice, under })));
+
+function censusReports(run: string) {
+  return CENSUS_SLICES.map(({ backend, slice, under }) => {
+    const file = censusReportPath(run, backend, slice);
     const report = parseCensusReport(readFileSync(file, "utf8"), file);
     assert.deepEqual([report.backend, report.under], [backend, under], `${file} reports ${report.under} on ${report.backend}`);
-    return [{ backend, slice, file, report }];
-  }));
-  if (reports.length === 0) return undefined;
+    return { backend, slice, file, report };
+  });
+}
+
+/** The whole test262 suite from one full wide run whose census steps passed. */
+function census(root: string, fullCheck: string) {
+  const hasReports = (run: string) =>
+    CENSUS_SLICES.every(({ backend, slice }) => existsSync(censusReportPath(run, backend, slice)));
+  for (const source of wideRunsPassing(fullCheck, CENSUS_STEPS, hasReports)) {
+    let reports;
+    try { reports = censusReports(source.run); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; // Retired while reading.
+      throw error;
+    }
+    return { ...source, ...censusTotals(root, reports) };
+  }
+  return undefined;
+}
+
+function censusTotals(root: string, reports: ReturnType<typeof censusReports>) {
   const totals = (of: readonly CensusReport[]) => ({
     selected: of.reduce((n, r) => n + r.selected, 0), cases: of.reduce((n, r) => n + r.cases, 0), attempted: of.reduce((n, r) => n + r.attempted, 0),
     outcomes: Object.fromEntries(CENSUS_OUTCOMES.map(o => [o, of.reduce((n, r) => n + r.outcomes[o], 0)])),
@@ -426,10 +438,9 @@ function census(root: string, fullCheck: string) {
     .filter(entry => entry.isDirectory() && !measured.has(`test/${entry.name}`)).map(entry => entry.name).sort()
     .map(name => [`test/${name}`, test262Files(join(tests, name))]));
   return {
-    run: green.run, commit: green.commit, at: green.at,
-    backends: Object.fromEntries(BACKENDS.flatMap(backend => {
+    backends: Object.fromEntries(BACKENDS.map(backend => {
       const own = reports.filter(one => one.backend === backend);
-      return own.length === 0 ? [] : [[backend, { ...totals(own.map(one => one.report)), slices: Object.fromEntries(own.map(({ slice, file, report }) => [slice, { file, ...report }])) }]];
+      return [backend, { ...totals(own.map(one => one.report)), slices: Object.fromEntries(own.map(({ slice, file, report }) => [slice, { file, ...report }])) }];
     })),
     unmeasured,
   };
@@ -472,7 +483,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     options.set(rest[k]!, rest[k + 1]);
   }
   const root = options.has("--root") ? options.get("--root") : fileURLToPath(new URL("../..", import.meta.url));
-  // The full check's own state, unless another is named: the census's whole-suite reports are in its last green wide run.
+  // The state path locates the full check's run store.
   const fullCheck = options.has("--full-check") ? options.get("--full-check") : layout().state;
   if (!(KINDS as readonly (string | undefined)[]).includes(kind) || !root || !fullCheck || unknown) {
     console.error(`usage: node tooling/records/summary.ts ${KINDS.join("|")} [--root <tree>] [--full-check <state.json>]`);

@@ -2,10 +2,13 @@
 import {closeSync,constants,fstatSync,lstatSync,openSync,readSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 
-type Selection={readonly [key:string]:Selection|true};
-const selection:Selection={schema:true,started:true,wall_s:true,verdict:true,interrupted:true,
+type ObjectSelection={readonly [key:string]:Selection|true};
+type Selection=ObjectSelection|[ObjectSelection];
+const selection:ObjectSelection={schema:true,started:true,wall_s:true,verdict:true,interrupted:true,
   scope_cleanup:{state:true},environment:{canonical:true},
   case_costs:{version:true,status:true,error_count:true,errors:true,steps:true}};
+const wideSelection:ObjectSelection={schema:true,started:true,verdict:true,environment:{canonical:true},
+  identities:{commit:true},steps:[{name:true,verdict:true}]};
 export type SummaryFact={kind:'object'|'array';empty:boolean}|{kind:'scalar';value:unknown};
 export type SummaryFacts={facts:ReadonlyMap<string,SummaryFact>;digest:string;bytes:number};
 const tokenLimit=4096,depthLimit=256;
@@ -73,19 +76,21 @@ class JsonInput {
 
 /** Every byte is validated and hashed. Only fixed decision paths are retained;
  * ignored strings may exceed V8's whole-string limit without being allocated. */
-export function projectSummary(chunks:Iterable<Uint8Array>):SummaryFacts{
+function project(chunks:Iterable<Uint8Array>,fields:ObjectSelection,stopAtStart=false):SummaryFacts{
   const hash=createHash('sha256');let bytes=0;
   function* observed(){for(const chunk of chunks){hash.update(chunk);bytes+=chunk.byteLength;yield chunk;}}
   const input=new JsonInput(observed()),facts=new Map<string,SummaryFact>();
+  const foundStart=Symbol();
   const value=(select:Selection|true|undefined,path:string,depth:number):void=>{
     if(depth>depthLimit)throw Error('summary JSON nesting exceeds its bound');
     input.space();const first=input.peek();
     if(first==='{'){
       input.take();input.space();let empty=true;
-      const selected=select&&select!==true?new Set<string>():undefined;
+      const object=select&&select!==true&&!Array.isArray(select)?select:undefined;
+      const selected=object?new Set<string>():undefined;
       if(input.peek()!=='}')for(;;){
-        const key=input.string(select&&select!==true?'key':false);input.space();input.expect(':');
-        const child=key!==undefined&&select&&select!==true&&Object.hasOwn(select,key)?select[key]:undefined;
+        const key=input.string(object?'key':false);input.space();input.expect(':');
+        const child=key!==undefined&&object&&Object.hasOwn(object,key)?object[key]:undefined;
         if(child){if(selected!.has(key!))throw Error('duplicate summary decision field: '+path+key);selected!.add(key!);}
         value(child,child?(path?path+'.':'')+key:'',depth+1);empty=false;input.space();
         const end=input.take();if(end==='}')break;if(end!==',')throw Error('malformed summary JSON object');input.space();
@@ -94,8 +99,10 @@ export function projectSummary(chunks:Iterable<Uint8Array>):SummaryFacts{
       if(select)facts.set(path,{kind:'object',empty});
     }else if(first==='['){
       input.take();input.space();let empty=true;
+      const item=Array.isArray(select)?select[0]:undefined;
+      let index=0;
       if(input.peek()!==']')for(;;){
-        value(undefined,'',depth+1);empty=false;input.space();const end=input.take();
+        value(item,item?path+'.'+index++:'',depth+1);empty=false;input.space();const end=input.take();
         if(end===']')break;if(end!==',')throw Error('malformed summary JSON array');
       }
       else input.take();
@@ -103,14 +110,19 @@ export function projectSummary(chunks:Iterable<Uint8Array>):SummaryFacts{
     }else{
       const result=first==='"'?input.string(select?'value':false):input.scalar();
       if(select)facts.set(path,{kind:'scalar',value:result});
+      if(stopAtStart&&path==='started')throw foundStart;
     }
   };
   try{
-    value(selection,'',0);input.space();if(input.peek())throw Error('trailing bytes in summary JSON');
+    value(fields,'',0);input.space();if(input.peek())throw Error('trailing bytes in summary JSON');
     if(facts.get('')?.kind!=='object')throw Error('summary JSON is not an object');
-    return {facts,digest:hash.digest('hex'),bytes};
+  }catch(error){
+    if(error!==foundStart)throw error;
   }finally{input.close();}
+  return {facts,digest:hash.digest('hex'),bytes};
 }
+
+export function projectSummary(chunks:Iterable<Uint8Array>):SummaryFacts{return project(chunks,selection);}
 
 function* fileChunks(path:string):Generator<Uint8Array>{
   const before=lstatSync(path);
@@ -127,6 +139,19 @@ function* fileChunks(path:string):Generator<Uint8Array>{
 }
 
 export function readSummaryFacts(path:string):SummaryFacts{return projectSummary(fileChunks(path));}
+
+/** Read the start field near the front of a summary to order reports.
+ * The chosen summary still needs complete validation. */
+export function readSummaryStart(path:string):unknown{
+  return summaryScalar(project(fileChunks(path),{started:true},true),'started');
+}
+
+export function readSummaryStepFacts(path:string):SummaryFacts{return project(fileChunks(path),wideSelection);}
+
+export function summaryScalar({facts}:SummaryFacts,path:string):unknown{
+  const fact=facts.get(path);
+  return fact?.kind==='scalar'?fact.value:undefined;
+}
 
 /** The final guard compares bytes to the already validated projection. */
 export function summaryDigest(path:string):string{

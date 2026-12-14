@@ -9,19 +9,76 @@ import {createHash} from 'node:crypto';
 // The controller owns progress; the answer command changes only task answers.
 // Both use one state flock, and progress writes merge persisted answers. The
 // hourly count keeps its own file.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Job } from "./background.ts";
 import type { GreenBoundary, Probe, ProbeVerdict, Reach } from "./culprit.ts";
 import type { MeasurementJob } from "./measure.ts";
 import type { LandingAnswer } from "./queue.ts";
 import type { HoldExpectation } from "../landing/queue.ts";
+import { readSummaryStart, readSummaryStepFacts, summaryScalar } from "./summary-facts.ts";
 
 export {layout,type Layout} from './layout.ts';
 
 /** The core runs on the newest main; the wide steps on the newest verified. */
 export type Part = "core" | "wide";
 export const PARTS: readonly Part[] = ["core", "wide"];
+
+export const measurementRunName = (label: string, commit: string, stamp: string): string =>
+  `${label}-${commit.slice(0, 12)}-${stamp}`;
+
+/** Full wide measurements only. The exact label excludes wide-probe and wide evidence. */
+function wideRunCommit(name: string): string | undefined {
+  const [, commit, stamp] = name.split("-");
+  if (commit && /^[a-f0-9]{12}$/.test(commit) && stamp && /^\d{8}T\d{6}Z$/.test(stamp) &&
+      name === measurementRunName("wide", commit, stamp)) return commit;
+  return undefined;
+}
+
+type WideRunSource = { run: string; commit: string; at: string; verdict: "green" | "red" };
+
+/** Order retained wide runs by the gate's recorded start. Only scan the full
+ * summary for candidates as the caller requests them. */
+export function* wideRunsPassing(
+  stateFile: string, requested: readonly string[], hasReports: (run: string) => boolean,
+): Generator<WideRunSource> {
+  const runs = join(dirname(stateFile), "runs");
+  let entries;
+  try { entries = readdirSync(runs, { withFileTypes: true }); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  const candidates = entries.flatMap(entry => {
+    const short = entry.isDirectory() ? wideRunCommit(entry.name) : undefined;
+    if (!short) return [];
+    const run = join(runs, entry.name);
+    if (!hasReports(run)) return [];
+    const file = join(run, "summary.json");
+    let at;
+    try { at = readSummaryStart(file); }
+    catch { return []; } // A retired or unreadable summary supplies no evidence.
+    const started = typeof at === "string" ? Date.parse(at) : NaN;
+    return typeof at === "string" && Number.isFinite(started) ? [{ run, short, file, at, started }] : [];
+  });
+  const wanted = new Set(requested);
+  candidate: for (const { run, short, file, at } of candidates.sort((a, b) => b.started - a.started || a.run.localeCompare(b.run))) {
+    let summary;
+    try { summary = readSummaryStepFacts(file); }
+    catch { continue; }
+    const commit = summaryScalar(summary, "identities.commit"), verdict = summaryScalar(summary, "verdict");
+    if (summaryScalar(summary, "schema") !== 1 || summaryScalar(summary, "environment.canonical") !== true ||
+        summaryScalar(summary, "started") !== at || typeof commit !== "string" || !/^[a-f0-9]{40}$/.test(commit) ||
+        !commit.startsWith(short) || (verdict !== "green" && verdict !== "red")) continue;
+    const pending = new Set(wanted);
+    for (let index = 0; summary.facts.has(`steps.${index}`); index++) {
+      const step = summaryScalar(summary, `steps.${index}.name`);
+      if (typeof step !== "string" || !wanted.has(step)) continue;
+      if (summaryScalar(summary, `steps.${index}.verdict`) !== "PASS" || !pending.delete(step)) continue candidate;
+    }
+    if (pending.size === 0) yield { run, commit, at, verdict };
+  }
+}
 
 export type RunRecord = {
   commit: string;

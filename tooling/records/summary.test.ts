@@ -20,6 +20,8 @@ import { censusReportPath, writeCensusReport, type CensusReport } from "../censu
 import { serializeTest262Record } from "../census/test262-record.ts";
 import { serializeTypeScriptRecord, type TypeScriptObservation } from "../census/typescript-record.ts";
 import { testScratch } from "../gate/test-scratch.ts";
+import { measurementRunName } from "../full-check/state.ts";
+import { BACKENDS as CENSUS_BACKENDS, TEST262_SLICES } from "./record-paths.ts";
 import { benchmarkSummary, conformanceSummary } from "./summary.ts";
 import { LAUNCH_COUNT, LAUNCH_PROTOCOL, LAUNCH_WARMUPS, launchCell, type Launch } from "../bench/launch-cell.ts";
 import { EXECUTABLE_SIZE_PROTOCOL, type ExecutableSize } from "../bench/executable-size-cell.ts";
@@ -225,7 +227,7 @@ test("numbers are numbers: no time, ratio or count is text", t => {
     const all = leaves(summary);
     const texts = all.filter(([, value]) => typeof value === "string" && /^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?$|\d\s*(?:ns|µs|ms)\b|×/.test(value));
     assert.deepEqual(texts, [], `${summary.kind}: numbers rendered as text`);
-    assert.equal(summary.version, summary.kind==='benchmarks'?5:1);
+    assert.equal(summary.version, summary.kind === "benchmarks" ? 5 : 1);
     const measures = all.filter(([at]) => /\.(nanoseconds|spread|ratio|tolerance|references\.(C\+\+|Java))$/.test(at));
     const counts = all.filter(([at]) => /\.counts\.[^.]+\.[^.]+\.[^.]+$|\.outcomes\.[^.]+$|\.(cases|pending)$/.test(at));
     assert.ok(measures.length + counts.length > 20, `${summary.kind}: the walk found its numbers`);
@@ -344,49 +346,101 @@ function censusReport(backend: string, under: string, pass: number, refused: num
   };
 }
 
-/** The full check's state, its last green wide run at `run`, as tooling/full-check/state.ts writes it. */
-function fullCheckState(t: { after(fn: () => void): void }, run: string | null): string {
-  const file = join(testScratch(t, "summary-full-check"), "state.json");
-  const green = { commit: "6".repeat(40), run, verdict: "green", at: "2026-11-11T03:00:01.023Z", failed: [], listed: { pending: 0, accepted: 0 } };
-  writeFileSync(file, JSON.stringify({ version: 1, core: {}, wide: run ? { last_run: green, last_green: green } : {}, culprits: [], probes: [], tasks: [] }));
-  return file;
+function fullCheckState(t: { after(fn: () => void): void }): string {
+  return join(testScratch(t, "summary-full-check"), "state.json");
 }
 
-test("the whole suite is the census reports of the full check's last green wide run, with the directories none covers", t => {
-  const root = conformanceTree(t), run = testScratch(t, "summary-wide-run");
+function wideCensusRun(fullCheck: string, {
+  commit = "6".repeat(40), at = "2026-11-11T03:00:01.023Z",
+  stamp = at.replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z"), label = "wide",
+  verdict = "green", steps = ["PASS", "PASS", "PASS"], pass = 1,
+}: {
+  commit?: string; at?: string; stamp?: string; label?: string;
+  verdict?: "green" | "red"; steps?: (string | null)[]; pass?: number;
+} = {}) {
+  const run = join(dirname(fullCheck), "runs", measurementRunName(label, commit, stamp));
+  const reports = CENSUS_BACKENDS.flatMap(backend => Object.entries(TEST262_SLICES).map(([slice, under]) => ({
+    file: censusReportPath(run, backend, slice), report: { ...censusReport(backend, under, pass, 0, 0), commit },
+  })));
+  for (const { file, report } of reports) writeCensusReport(file, report);
+  writeFileSync(join(run, "summary.json"), JSON.stringify({
+    schema: 1, started: at, verdict, identities: { commit }, environment: { canonical: true },
+    steps: [
+      ...CENSUS_BACKENDS.flatMap((backend, i) => {
+        const verdict = steps[i];
+        return verdict ? [{ name: `test262-census-${backend}`, verdict, accepted: verdict === "SKIPPED" }] : [];
+      }),
+      { name: "compile-time", verdict: verdict === "red" ? "FAIL" : "PASS" },
+    ],
+  }));
+  return { run, commit, at, verdict };
+}
+
+test("a red wide run with passing census steps supplies the whole suite and keeps its provenance and degraded flag", t => {
+  const root = conformanceTree(t), fullCheck = fullCheckState(t);
+  const green = wideCensusRun(fullCheck, { commit: older, at: "2026-11-10T03:00:01.023Z" });
+  writeFileSync(fullCheck, JSON.stringify({
+    version: 1, core: {}, wide: { last_green: { ...green, failed: [] } }, culprits: [], probes: [], tasks: [],
+  }));
+  const source = wideCensusRun(fullCheck, { verdict: "red" });
+  const { run } = source;
   // A directory no census runs, counted as the inventory counts: a module's fixture is no test.
-  for (const name of ["d.js", "e.js", "f_FIXTURE.js"]) mkdirSync(join(root, "third_party/test262/test/intl402"), { recursive: true }), writeFileSync(join(root, "third_party/test262/test/intl402", name), "");
-  const reports = { c: { language: censusReport("c", "test/language", 2, 5, 3), annexb: censusReport("c", "test/annexB", 1, 0, 4) }, llvm: { language: censusReport("llvm", "test/language", 1, 5, 3) } };
-  for (const [backend, slices] of Object.entries(reports)) for (const [slice, report] of Object.entries(slices)) writeCensusReport(censusReportPath(run, backend, slice), report);
-  const { census } = conformanceSummary(root, { fullCheck: fullCheckState(t, run) });
-  assert.deepEqual(census, {
-    run, commit: "6".repeat(40), at: "2026-11-11T03:00:01.023Z",
-    backends: {
-      c: {
-        selected: 17, cases: 17, attempted: 10, outcomes: { pass: 3, fail: 2, refused: 5, unsupported: 7, "no-verdict": 0 },
-        inScope: { cases: 10, pass: 3 }, excluded: 7, negativesAccepted: 2,
-        notAttempted: { "scope:initial-lane:no-strict": 7 }, refused: { "lowering (NTS1xxx)": 5 }, degraded: false,
-        slices: { language: { file: censusReportPath(run, "c", "language"), ...reports.c.language }, annexb: { file: censusReportPath(run, "c", "annexb"), ...reports.c.annexb } },
-      },
-      llvm: {
-        selected: 10, cases: 9, attempted: 6, outcomes: { pass: 1, fail: 0, refused: 5, unsupported: 3, "no-verdict": 0 },
-        inScope: { cases: 6, pass: 1 }, excluded: 3, negativesAccepted: 0,
-        notAttempted: { "scope:initial-lane:no-strict": 3 }, refused: { "lowering (NTS1xxx)": 5 }, degraded: true,
-        slices: { language: { file: censusReportPath(run, "llvm", "language"), ...reports.llvm.language } },
-      },
-    },
-    unmeasured: { "test/intl402": 2 },
+  const intl = join(root, "third_party/test262/test/intl402");
+  mkdirSync(intl, { recursive: true });
+  for (const name of ["d.js", "e.js", "f_FIXTURE.js"]) writeFileSync(join(intl, name), "");
+  const language = { ...censusReport("c", "test/language", 2, 5, 3), commit: source.commit };
+  const file = censusReportPath(run, "c", "language");
+  writeCensusReport(file, language);
+  const { census } = conformanceSummary(root, { fullCheck });
+  assert.ok(census);
+  const { backends, unmeasured, ...provenance } = census;
+  assert.deepEqual(provenance, source);
+  assert.deepEqual(unmeasured, { "test/intl402": 2 });
+  assert.deepEqual(Object.keys(backends), CENSUS_BACKENDS);
+  const { slices, ...totals } = backends.c!;
+  assert.deepEqual(totals, {
+    selected: 19, cases: 19, attempted: 16, outcomes: { pass: 6, fail: 5, refused: 5, unsupported: 3, "no-verdict": 0 },
+    inScope: { cases: 16, pass: 6 }, excluded: 3, negativesAccepted: 5,
+    notAttempted: { "scope:initial-lane:no-strict": 3 }, refused: { "lowering (NTS1xxx)": 5 }, degraded: false,
   });
+  assert.deepEqual(slices.language, { file, ...language });
+  assert.equal(backends.llvm!.degraded, true);
 });
 
-test("without a green wide run that kept a report there is no census part, and a report of another directory is an error", t => {
-  const root = conformanceTree(t), run = testScratch(t, "summary-wide-run");
+for (const verdict of ["FAIL", "NOT RUN", "SKIPPED", null]) test(`a census step with verdict ${verdict ?? "missing"} disqualifies its wide run`, t => {
+  const root = conformanceTree(t), fullCheck = fullCheckState(t);
+  const older = wideCensusRun(fullCheck);
+  wideCensusRun(fullCheck, { at: "2026-11-12T03:00:01.023Z", verdict: "red", steps: ["PASS", verdict, "PASS"] });
+  assert.equal(conformanceSummary(root, { fullCheck }).census?.run, older.run);
+});
+
+test("the newest qualifying full wide run wins by recorded time, and neither a probe nor an incomplete report set qualifies", t => {
+  const root = conformanceTree(t), fullCheck = fullCheckState(t);
+  wideCensusRun(fullCheck, { commit: older, stamp: "20261112T030001Z" });
+  const newest = wideCensusRun(fullCheck, { commit: current, at: "2026-11-12T03:00:01.023Z", stamp: "20261111T030001Z", pass: 3 });
+  wideCensusRun(fullCheck, { label: "wide-probe", at: "2026-11-13T03:00:01.023Z" });
+  const incomplete = wideCensusRun(fullCheck, { at: "2026-11-14T03:00:01.023Z" });
+  rmSync(censusReportPath(incomplete.run, "jvm", "harness"));
+  const { census } = conformanceSummary(root, { fullCheck });
+  assert.ok(census);
+  assert.equal(census.run, newest.run);
+  for (const backend of CENSUS_BACKENDS) {
+    assert.equal(census.backends[backend]?.outcomes.pass, 15);
+    for (const slice of Object.keys(TEST262_SLICES))
+      assert.equal(census.backends[backend]?.slices[slice]?.file, censusReportPath(newest.run, backend, slice));
+  }
+});
+
+test("without a qualifying wide run there is no census, and a report of another directory is an error", t => {
+  const root = conformanceTree(t), fullCheck = fullCheckState(t);
   assert.ok(!("census" in conformanceSummary(root)), "a caller that names no full check reads only the tree");
-  assert.ok(!("census" in conformanceSummary(root, { fullCheck: fullCheckState(t, null) })), "no green wide run");
-  assert.ok(!("census" in conformanceSummary(root, { fullCheck: fullCheckState(t, run) })), "a green wide run with no report");
-  assert.ok(!("census" in conformanceSummary(root, { fullCheck: join(run, "absent.json") })), "no full-check state at all");
-  writeCensusReport(censusReportPath(run, "jvm", "harness"), censusReport("jvm", "test/staging", 1, 1, 1));
-  assert.throws(() => conformanceSummary(root, { fullCheck: fullCheckState(t, run) }), /jvm\/harness\.json reports test\/staging on jvm/);
+  assert.ok(!("census" in conformanceSummary(root, { fullCheck })), "no full-check state or runs");
+  const { run } = wideCensusRun(fullCheck);
+  const finalReport = censusReportPath(run, "jvm", "harness");
+  rmSync(finalReport);
+  assert.ok(!("census" in conformanceSummary(root, { fullCheck })), "a wide run with a missing report");
+  writeCensusReport(finalReport, censusReport("jvm", "test/staging", 1, 1, 1));
+  assert.throws(() => conformanceSummary(root, { fullCheck }), /jvm\/harness\.json reports test\/staging on jvm/);
 });
 
 test("the command prints one summary, writes nothing, and names the commit of a checkout it reads", t => {

@@ -10,7 +10,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { NATIVE_COUNT_PROTOCOL, PLATFORM_PROGRAMS, PLATFORMS_UNRUN_OK, unrunPlatforms, type UnrunPolicy } from "../gate/verdict-policy.ts";
 import { textOnlyDiskFull } from "../differential/command-entry/instrument.ts";
-import type { Layout, RunRecord } from "./state.ts";
+import { measurementRunName, type Layout, type RunRecord } from "./state.ts";
 import {readStepBaseline} from "../gate/step-time.ts";
 import { newToolingSlice, toolingSlice } from "../gate/tooling-slice.ts";
 import { MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, readMeasurementProgress, runKey, runLedger, type RunBounds } from "./measure-command.ts";
@@ -872,7 +872,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
   };
   const measure = (commit: string, steps: readonly string[], label: string, lastGreen?: RunRecord, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[], countBase?: string, inventory?: InventoryPolicy, ownedRun?: { path: string; snapshot?: string }): Measurement => {
     if (!steps.length) throw new Error("no steps to run: an empty NTS_GATE_STEPS is every step");
-    const run = ownedRun?.path ?? join(layout.runs, `${label}-${commit.slice(0, 12)}-${stamp()}`);
+    const run = ownedRun?.path ?? join(layout.runs, measurementRunName(label, commit, stamp()));
     log(`measuring ${steps.join(" ")} at ${commit.slice(0, 12)}; logs ${run}`);
     let result:ReturnType<typeof spawnSync>;
     try {

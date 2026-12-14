@@ -253,11 +253,13 @@ counts move with every compiler change, and its no-verdict count moves with
 the machine's load (`degraded` names a run that saw swap traffic or little
 free memory). So reports are not committed. The census steps write one per
 backend and directory into their run's folder
-(`test262-census/<backend>/<slice>.json`), and the full check always keeps the
-folder of its last green wide run. `tooling/records/summary.ts conformance`
-reads that run's reports through the full check's state, and counts from the
-checkout the directories that no report covers: `test/intl402`, which no
-census runs yet.
+(`test262-census/<backend>/<slice>.json`). `tooling/records/summary.ts conformance`
+uses the recorded start times to select the newest full wide run whose C,
+LLVM and JVM census steps all recorded PASS and whose reports are all
+retained. It shows the run's commit, start time and overall wide verdict,
+along with each backend's totals and degraded flag. If no run qualifies,
+the census is absent. The summary counts the files in checkout directories
+that no report covers, including `test/intl402`.
 
 ## What the gate holds
 
