@@ -139,10 +139,14 @@ test("a selection closed twice, or inside another job, leaves nothing behind", a
 
 /**
  * The kernel control: a real selection in a unit of its own, live resident
- * sampling, a selector child that holds 192 MiB. Its started entry is charged
+ * sampling, a selector child that holds 256 MiB. Its started entry is charged
  * for that child while it runs, and the peak goes to the key's history.
  */
 test("a selection's peak is charged to its started entry while it runs and written under its key", async t => {
+  const expectedPeak = 192 * MiB;
+  // The sidecar publishes in steps of 64 MiB. Even if it published just
+  // below the expected peak during allocation, the held charge clears its next step.
+  const childBytes = expectedPeak + 64 * MiB;
   const root = newTestScratch("selection-memory-live"), units: string[] = [];
   const memory = ownMemory(join(root, "memory"), { availableKiB: 8 * 2 ** 20, totalKiB: 32 * 2 ** 20, resident: { kind: "live" } });
   const env = gateEnvironment(fixtureEnvironment(t, { [JOB_ENV]: undefined }), { run: join(root, "canonical"), standalone: true, owned: memory }).env;
@@ -155,11 +159,12 @@ test("a selection's peak is charged to its started entry while it runs and writt
   const ready = join(root, "ready"), release = join(root, "release");
   writeFileSync(release, "");
   // The selection blocks in a synchronous child as the real one does; its
-  // sampler, on a thread of its own, measures it all the same.
+  // sampler measures it on a separate thread. The child installs its release
+  // watcher before announcing readiness.
   const body = `const {holdSelection,closeSelection}=await import(${JSON.stringify(SELECTION)});
 const {spawnSync}=await import('node:child_process');
 const hold=await holdSelection('dry-run','${"a".repeat(40)}',${JSON.stringify(join(root, "tree/target"))},{report:line=>process.stderr.write(line+'\\n')});
-const child=spawnSync(process.execPath,['-e',"const fs=require('node:fs'),held=Buffer.alloc(192*2**20,1);fs.writeFileSync(process.argv[1],'ready');const w=fs.watch(process.argv[2],()=>{w.close();process.stdout.write(String(held.length));})",${JSON.stringify(ready)},${JSON.stringify(release)}],{encoding:'utf8'});
+const child=spawnSync(process.execPath,['-e',"const fs=require('node:fs'),held=Buffer.alloc(${childBytes},1);const w=fs.watch(process.argv[2],()=>{w.close();process.stdout.write(String(held.length));});fs.writeFileSync(process.argv[1],'ready');",${JSON.stringify(ready)},${JSON.stringify(release)}],{encoding:'utf8'});
 await closeSelection(hold);
 process.stdout.write(JSON.stringify({held:Number(child.stdout),status:child.status}));`;
   const unit = `nts-test-selection-memory-${randomUUID()}`; units.push(unit);
@@ -172,22 +177,22 @@ process.stdout.write(JSON.stringify({held:Number(child.stdout),status:child.stat
   let charged: ReturnType<typeof lineStatus>["started"][number] | undefined;
   await waitFor("the selection's started entry to be charged for its child", () => {
     charged = lineStatus(env).started.find(entry => entry.what === `landing selection of ${"a".repeat(12)} (--dry-run)`);
-    return (charged?.charge_bytes ?? 0) >= 192 * MiB;
+    return (charged?.charge_bytes ?? 0) >= childBytes;
   }, { stopped });
   assert.deepEqual([charged?.rank, charged?.key, charged?.peak_bytes], ["agent", SELECTION_KEY, null], "an agent's, never measured before");
-  // Its sampler says in the entry when it sees a new most.
+  // Wait for the sampler's publication for that same start before releasing the child.
   await waitFor("the selection's sampler to see its child", () =>
-    (lineStatus(env).started.find(entry => entry.id === charged!.id)?.sampled_peak_bytes ?? 0) >= 192 * MiB, { stopped });
+    (lineStatus(env).started.find(entry => entry.id === charged!.id)?.sampled_peak_bytes ?? 0) >= expectedPeak, { stopped });
   writeFileSync(release, "go");
   const {status:code,stdout:out,stderr:err} = await ended;
   assert.equal(code, 0, err);
   const result = JSON.parse(out);
-  assert.deepEqual([result.held, result.status], [192 * MiB, 0], err);
+  assert.deepEqual([result.held, result.status], [childBytes, 0], err);
   const history = readCostHistory(historyFile(memory));
   const kept = history.jobs.get(SELECTION_KEY);
   assert.ok(kept, `the peak went to ${SELECTION_KEY}'s history: ${err}`);
-  assert.ok(kept.observations.at(-1)!.peak >= 192 * MiB, `its peak counts its selector child: ${kept.observations.at(-1)!.peak}`);
-  assert.ok((jobPeak(history, SELECTION_KEY) ?? 0) >= 192 * MiB, "and is its next run's measured peak");
+  assert.ok(kept.observations.at(-1)!.peak >= expectedPeak, `its peak counts its selector child: ${kept.observations.at(-1)!.peak}`);
+  assert.ok((jobPeak(history, SELECTION_KEY) ?? 0) >= expectedPeak, "and is its next run's measured peak");
   assert.deepEqual(lineView(memory.NTS_MEMORY_LEDGER), { waiting: [], started: [] });
   assert.equal(readFileSync(release, "utf8"), "go");
 });
