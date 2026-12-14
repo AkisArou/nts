@@ -141,6 +141,52 @@ pub fn accumulator_caps(func: &Func, analysis: &Analysis) -> FxHashMap<ValueId, 
     caps
 }
 
+/// A loop with one way in: its header, the block whose edge enters it, and
+/// every block of its body, the header included.
+///
+/// The entering block is the header's immediate dominator, because every
+/// path to the header either comes through it or goes round the loop. So a
+/// value made at its end is made before every iteration, once per entry.
+pub(super) struct NaturalLoop {
+    pub header: BlockId,
+    pub entry: BlockId,
+    pub members: FxHashSet<BlockId>,
+}
+
+/// Every single-entry loop of `func`, outermost first: a loop that contains
+/// another has more members, and is listed before it.
+///
+/// A header with two entering edges is left out rather than given a
+/// preheader: nothing here may change the blocks.
+pub(super) fn natural_loops(func: &Func) -> Vec<NaturalLoop> {
+    let predecessors = predecessors(func);
+    let owners = owners(func);
+    let edges = Edges {
+        predecessors: &predecessors,
+        owners: &owners,
+    };
+    let dominates = dominance(func);
+    let mut found: Vec<NaturalLoop> = headers(func, &dominates)
+        .into_iter()
+        .filter_map(|header| {
+            let shape = shape(&predecessors, &dominates, header)?;
+            Some(NaturalLoop {
+                header,
+                entry: shape.entry,
+                members: natural_loop(&edges, header, &shape),
+            })
+        })
+        .collect();
+    found.sort_by(|one, other| {
+        other
+            .members
+            .len()
+            .cmp(&one.members.len())
+            .then(one.header.0.cmp(&other.header.0))
+    });
+    found
+}
+
 /// Which blocks jump to each block, and with what arguments.
 pub(super) fn predecessors(func: &Func) -> Vec<Vec<(BlockId, Vec<ValueId>)>> {
     let mut incoming = vec![Vec::new(); func.blocks.len()];

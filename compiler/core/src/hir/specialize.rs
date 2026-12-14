@@ -715,6 +715,7 @@ pub fn reconcile_stores<S: std::hash::BuildHasher>(
     layouts: &[super::Layout],
     globals: &[super::Global],
     returns: &std::collections::HashMap<String, HirType, S>,
+    expected: &super::signatures::Expected,
 ) -> usize {
     let mut blocks = std::mem::take(&mut func.blocks);
     let mut count = 0;
@@ -773,11 +774,9 @@ pub fn reconcile_stores<S: std::hash::BuildHasher>(
                     let rhs = convert(func, &mut rewritten, &mut count, rhs, &joint);
                     Some(OpKind::Binary { op: bin, lhs, rhs })
                 }
-                OpKind::Call {
-                    callee,
-                    args,
-                    frame,
-                } => call_arguments(func, &mut rewritten, &mut count, &callee, &args, frame),
+                kind @ OpKind::Call { .. } => {
+                    call_arguments(func, &mut rewritten, &mut count, &kind, expected)
+                }
                 // A number goes into an erased value as a `double`, because
                 // that is what the payload holds -- the union's first member,
                 // and the thing every reader of a `NTS_TAG_NUMBER` takes back
@@ -946,11 +945,48 @@ fn call_arguments(
     func: &mut Func,
     rewritten: &mut Vec<ValueId>,
     count: &mut usize,
-    callee: &super::Callee,
-    args: &[ValueId],
-    frame: Option<u32>,
+    call: &OpKind,
+    expected: &super::signatures::Expected,
 ) -> Option<OpKind> {
+    let OpKind::Call {
+        callee,
+        args,
+        frame,
+    } = call
+    else {
+        return None;
+    };
+    let frame = *frame;
     match callee {
+        // A program function takes what its final signature says, which is
+        // what `insert_conversions` converted every argument to. A width
+        // narrowed after that -- the last bounds pass retypes a proven code
+        // unit to `i32` -- reaches a `number` parameter still a double, so
+        // the argument is converted again here. Only a number to a number:
+        // nothing else narrows after specialization.
+        super::Callee::Direct(name) | super::Callee::Virtual { declared: name, .. } => {
+            let params = expected.get(name)?;
+            Some(OpKind::Call {
+                callee: callee.clone(),
+                args: numeric_arguments(func, rewritten, count, args, params),
+                frame,
+            })
+        }
+        super::Callee::Closure { slot } => {
+            let params =
+                args.first()
+                    .and_then(|receiver| match &func.values[receiver.0 as usize].ty {
+                        HirType::Managed(super::ManagedType::Object(ty)) => {
+                            expected.of_slot(*ty, *slot)
+                        }
+                        _ => None,
+                    })?;
+            Some(OpKind::Call {
+                callee: callee.clone(),
+                args: numeric_arguments(func, rewritten, count, args, params),
+                frame,
+            })
+        }
         super::Callee::External(target) => {
             runtime_arguments(func, rewritten, count, target, args, frame)
         }
@@ -977,8 +1013,27 @@ fn call_arguments(
                 frame,
             })
         }
-        _ => None,
     }
+}
+
+/// Each number argument at its parameter's number type, where the two differ.
+fn numeric_arguments(
+    func: &mut Func,
+    rewritten: &mut Vec<ValueId>,
+    count: &mut usize,
+    args: &[ValueId],
+    params: &[HirType],
+) -> Vec<ValueId> {
+    let number = |ty: &HirType| matches!(ty, HirType::Int { .. } | HirType::Float { .. });
+    args.iter()
+        .enumerate()
+        .map(|(at, &arg)| match params.get(at) {
+            Some(want) if number(want) && number(&func.values[arg.0 as usize].ty) => {
+                convert(func, rewritten, count, arg, want)
+            }
+            _ => arg,
+        })
+        .collect()
 }
 
 /// The arguments to a C runtime call, at the types C declares.
@@ -2220,7 +2275,13 @@ mod tests {
             validation: None,
             written_return_elements: Vec::new(),
         };
-        super::reconcile_stores(&mut func, &[], &[], &rustc_hash::FxHashMap::default());
+        super::reconcile_stores(
+            &mut func,
+            &[],
+            &[],
+            &rustc_hash::FxHashMap::default(),
+            &super::super::signatures::Expected::default(),
+        );
         func.blocks[0]
             .ops
             .iter()

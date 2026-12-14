@@ -6214,6 +6214,7 @@ fn reconcile(program: &mut Program) -> usize {
         .iter()
         .map(|func| (func.name.clone(), func.return_type.clone()))
         .collect();
+    let expected = signatures::expected(program);
     let Program {
         funcs,
         layouts,
@@ -6222,7 +6223,7 @@ fn reconcile(program: &mut Program) -> usize {
     } = program;
     funcs
         .iter_mut()
-        .map(|func| specialize::reconcile_stores(func, layouts, globals, &returns))
+        .map(|func| specialize::reconcile_stores(func, layouts, globals, &returns, &expected))
         .sum()
 }
 
@@ -9087,6 +9088,13 @@ fn prepare_lowered(
         .iter_mut()
         .map(simplify::forward_stores)
         .sum::<usize>();
+
+    // A settled string field is read once per object: out of the loops its
+    // object outlives, and once along a dominating chain (`cse`). After
+    // forwarding, which answers a read from its own store first, and before
+    // the orphans it leaves are collected and before ownership, which places
+    // the counts on what this leaves.
+    simplified += cse::settled_reads_once(&mut program, options.roots);
 
     // Specialization orphans values by design — a folded constant leaves its
     // unfolded original with no readers — and the C emitter declares a local for

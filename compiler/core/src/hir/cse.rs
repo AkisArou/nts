@@ -34,8 +34,9 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::reachable::Roots;
 use super::simplify::{substitute, substitute_terminator};
-use super::{BlockId, Func, HirType, ManagedType, OpKind, ValueId};
+use super::{BlockId, Func, HirType, ManagedType, OpKind, Program, ValueId};
 
 /// What makes two reads one: the operation, its operands, and the type it
 /// answers in.
@@ -154,6 +155,449 @@ pub fn reads_once(func: &mut Func) -> usize {
     }
     if replaced.is_empty() {
         return 0;
+    }
+    let of = |value: ValueId| replaced.get(&value).copied().unwrap_or(value);
+    for index in 0..func.values.len() {
+        let mut kind = func.values[index].kind.clone();
+        substitute(&mut kind, of);
+        func.values[index].kind = kind;
+    }
+    for block in &mut func.blocks {
+        substitute_terminator(&mut block.terminator, of);
+    }
+    for obligation in &mut func.obligations {
+        obligation.value = of(obligation.value);
+    }
+    replaced.len()
+}
+
+/// A string field no code writes once its object is built.
+///
+/// **Settled is computed, not declared.** The checker's `readonly` does not
+/// bind a mutable alias -- `const m: { source: string } = scanner; m.source
+/// = x` is legal TypeScript -- so a slot is settled here only when every
+/// store the program makes into its storage is an initializing store: a
+/// `FieldSet` on a constructor's own receiver ([`Func::initializes_receiver`]
+/// says that object arrived freshly allocated). Every other `FieldSet`, every
+/// `OpenFieldSet` arm and every slot a caller outside the program can reach
+/// ([`super::exposure`]) leaves its storage unsettled. Storage, not the
+/// layout: a store through a base layout lands in every layout sharing that
+/// prefix ([`super::fields::StorageGroups`]).
+struct Settled<'p> {
+    storage: super::fields::StorageGroups<'p>,
+    unsettled: FxHashSet<usize>,
+}
+
+impl<'p> Settled<'p> {
+    fn of(program: &'p Program, roots: Roots<'_>) -> Self {
+        let outward = super::reachable::root_names(program, roots)
+            .into_iter()
+            .chain(super::reachable::callback_names(program))
+            .collect();
+        let storage = super::fields::StorageGroups::build(program);
+        let exposure = super::exposure::analyze(&storage, &outward);
+        let mut unsettled: FxHashSet<usize> = exposure
+            .fields
+            .iter()
+            .filter_map(|&(layout, field)| storage.of(layout, field))
+            .collect();
+        for func in &program.funcs {
+            let receiver = func
+                .initializes_receiver
+                .then(|| parameter(func, 0))
+                .flatten();
+            for &op in func.blocks.iter().flat_map(|block| &block.ops) {
+                match &func.values[op.0 as usize].kind {
+                    OpKind::FieldSet { object, field, .. } if Some(*object) != receiver => {
+                        unsettled.extend(group(
+                            &storage,
+                            &func.values[object.0 as usize].ty,
+                            *field,
+                        ));
+                    }
+                    OpKind::OpenFieldSet { arms, .. } => {
+                        for arm in arms {
+                            let ty = HirType::Managed(ManagedType::Object(arm.ty));
+                            unsettled.extend(group(&storage, &ty, arm.field));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Self { storage, unsettled }
+    }
+
+    /// Whether `object.field`, read as `ty`, is a settled string slot. A read
+    /// whose layout or storage is unknown is not.
+    fn holds(&self, func: &Func, object: ValueId, field: u32, ty: &HirType) -> bool {
+        *ty == HirType::Managed(ManagedType::String)
+            && group(&self.storage, &func.values[object.0 as usize].ty, field)
+                .is_some_and(|group| !self.unsettled.contains(&group))
+    }
+}
+
+fn group(storage: &super::fields::StorageGroups<'_>, ty: &HirType, field: u32) -> Option<usize> {
+    storage.of(storage.layouts.of(ty)?, field)
+}
+
+/// The value `Param(index)` defines, where one is placed.
+fn parameter(func: &Func, index: u32) -> Option<ValueId> {
+    func.blocks
+        .iter()
+        .flat_map(|block| &block.ops)
+        .copied()
+        .find(|op| matches!(func.values[op.0 as usize].kind, OpKind::Param(at) if at == index))
+}
+
+/// A settled string field read once per object, wherever it is made: out of
+/// every loop its object outlives, and once along a dominating chain.
+///
+/// **Why only strings.** These reads are what [`super::cse`]'s unit and length
+/// reads stand on: `this.source.charCodeAt(at)` in a scanner's loop reads the
+/// field on every iteration, and each read is a new value, so nothing after
+/// this can tell the string is the one it read last time. A string is
+/// immutable, so the field's one value is also one string's units.
+///
+/// **Where a read moves to.** The end of the block entering the loop
+/// ([`super::loops::NaturalLoop::entry`]), so it runs once per entry and
+/// even when the loop runs no iteration. That is a load the program did not
+/// make, which is sound only where it cannot fault and cannot read a value
+/// the loop would not:
+///
+/// - the object is dereferenced already, by a field access in a block that
+///   dominates the entering block. A null object would have stopped there,
+///   so the moved load reads a real object. The field's *value* may be null
+///   (a read before its constructor stored it); loading a null pointer is no
+///   fault, and nothing here dereferences it;
+/// - the slot is [`Settled`], and the loop is not in the constructor whose
+///   receiver it is, so no store reaches it while the loop runs. A
+///   constructor running during the loop writes only its own fresh object;
+/// - the function suspends nowhere: an `await` or `yield` lets other code
+///   run between iterations;
+/// - no runtime helper in the loop that may store is handed an object or an
+///   erased value, which a helper could write through ([`writes_through`]).
+///
+/// A read dominated by a twin of the same object and field becomes the twin,
+/// under the same conditions without the loop, and in a function that places
+/// no such helper anywhere. The replaced reads are left
+/// in place with nothing reading them, as [`reads_once`] leaves its own.
+///
+/// Before ownership, so the counts are placed on the program this leaves.
+pub(super) fn settled_reads_once(program: &mut Program, roots: Roots<'_>) -> usize {
+    let settled = Settled::of(program, roots);
+    let plans: Vec<Vec<Plan>> = program
+        .funcs
+        .iter()
+        .map(|func| plan(func, &settled))
+        .collect();
+    plans
+        .into_iter()
+        .zip(&mut program.funcs)
+        .map(|(plans, func)| apply(func, plans))
+        .sum()
+}
+
+/// One read made once: where the kept read is (a new one at the end of a
+/// block, or an existing one), and the reads it answers for.
+struct Plan {
+    at: Kept,
+    replaces: Vec<ValueId>,
+}
+
+enum Kept {
+    /// A new read, appended to this block: `(object, field)` read as `ty`.
+    Hoisted {
+        block: BlockId,
+        object: ValueId,
+        field: u32,
+        ty: HirType,
+        origin: nts_semantic_schema::Origin,
+    },
+    /// An existing read that dominates the ones it replaces.
+    Existing(ValueId),
+}
+
+/// Whether `op` calls a runtime helper that may store and is handed an
+/// object or an erased value: it could write a field through it, which no
+/// `FieldSet` in the program shows.
+fn writes_through(func: &Func, op: ValueId) -> bool {
+    match &func.values[op.0 as usize].kind {
+        OpKind::Call {
+            callee: super::Callee::External(name),
+            args,
+            ..
+        } => {
+            !super::runtime::reads_only(name)
+                && args.iter().any(|arg| {
+                    matches!(
+                        func.values[arg.0 as usize].ty,
+                        HirType::Erased | HirType::Managed(ManagedType::Object(_))
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Ops that dereference their object operand.
+fn dereferences(kind: &OpKind) -> Option<ValueId> {
+    match kind {
+        OpKind::FieldGet { object, .. }
+        | OpKind::FieldSet { object, .. }
+        | OpKind::OpenFieldGet { object, .. }
+        | OpKind::OpenFieldSet { object, .. } => Some(*object),
+        OpKind::SharedFieldGet { value, .. } => Some(*value),
+        _ => None,
+    }
+}
+
+/// A settled read's identity: its object, its field and the type it reads.
+type Key = (ValueId, u32, HirType);
+
+fn plan(func: &Func, settled: &Settled<'_>) -> Vec<Plan> {
+    let suspends = placed(func).any(|op| {
+        matches!(
+            func.values[op.0 as usize].kind,
+            OpKind::Await { .. } | OpKind::Yield { .. } | OpKind::Suspend { .. }
+        )
+    });
+    if suspends {
+        return Vec::new();
+    }
+    let planner = Planner::new(func, settled);
+    if !placed(func).any(|op| planner.candidate(op).is_some()) {
+        return Vec::new();
+    }
+    let mut taken: FxHashSet<ValueId> = FxHashSet::default();
+    let mut plans = planner.hoists(&mut taken);
+    // A read dominated by an identical one, along the dominator tree. Not
+    // past a helper that could store through what it is handed: where one is
+    // placed at all, the chain is left alone.
+    if !placed(func).any(|op| writes_through(func, op)) {
+        plans.extend(planner.twins(&taken));
+    }
+    plans
+}
+
+fn placed(func: &Func) -> impl Iterator<Item = ValueId> + '_ {
+    func.blocks.iter().flat_map(|block| &block.ops).copied()
+}
+
+/// What planning one function reads: its dominators, where each value is
+/// defined, and which reads are settled.
+struct Planner<'f> {
+    func: &'f Func,
+    settled: &'f Settled<'f>,
+    receiver: Option<ValueId>,
+    reachable: FxHashSet<BlockId>,
+    idom: Vec<Option<BlockId>>,
+    defined: FxHashMap<ValueId, BlockId>,
+}
+
+impl<'f> Planner<'f> {
+    fn new(func: &'f Func, settled: &'f Settled<'f>) -> Self {
+        let reachable = super::verify::reachable_blocks(func);
+        let idom = super::verify::dominators(func, &reachable);
+        let mut defined: FxHashMap<ValueId, BlockId> = FxHashMap::default();
+        for (index, block) in func.blocks.iter().enumerate() {
+            let id = BlockId(u32::try_from(index).unwrap_or(u32::MAX));
+            for &value in block.params.iter().chain(&block.ops) {
+                defined.insert(value, id);
+            }
+        }
+        Self {
+            func,
+            settled,
+            receiver: func
+                .initializes_receiver
+                .then(|| parameter(func, 0))
+                .flatten(),
+            reachable,
+            idom,
+            defined,
+        }
+    }
+
+    /// The read `op` makes, when it is a settled read off an object other
+    /// than a constructor's own receiver.
+    fn candidate(&self, op: ValueId) -> Option<Key> {
+        let value = &self.func.values[op.0 as usize];
+        let OpKind::FieldGet { object, field } = value.kind else {
+            return None;
+        };
+        (Some(object) != self.receiver && self.settled.holds(self.func, object, field, &value.ty))
+            .then(|| (object, field, value.ty.clone()))
+    }
+
+    fn dominates(&self, over: BlockId, under: BlockId) -> bool {
+        let mut at = Some(under);
+        while let Some(block) = at {
+            if block == over {
+                return true;
+            }
+            at = self.idom[block.0 as usize];
+        }
+        false
+    }
+
+    /// Whether an access to `object` in a block dominating `block` would
+    /// already have stopped on a null.
+    fn dereferenced_before(&self, object: ValueId, block: BlockId) -> bool {
+        placed(self.func).any(|op| {
+            dereferences(&self.func.values[op.0 as usize].kind) == Some(object)
+                && self
+                    .defined
+                    .get(&op)
+                    .is_some_and(|&at| self.dominates(at, block))
+        })
+    }
+
+    /// Each loop's reads of objects made outside it, moved to the block
+    /// entering it, outermost loop first; the reads moved join `taken`.
+    fn hoists(&self, taken: &mut FxHashSet<ValueId>) -> Vec<Plan> {
+        let func = self.func;
+        let mut plans = Vec::new();
+        for found in super::loops::natural_loops(func) {
+            if !self.reachable.contains(&found.header) {
+                continue;
+            }
+            let ops = || {
+                found
+                    .members
+                    .iter()
+                    .flat_map(|block| &func.blocks[block.0 as usize].ops)
+                    .copied()
+            };
+            if ops().any(|op| writes_through(func, op)) {
+                continue;
+            }
+            let mut reads: FxHashMap<Key, Vec<ValueId>> = FxHashMap::default();
+            let mut order = Vec::new();
+            for op in ops().filter(|op| !taken.contains(op)) {
+                let Some(key) = self.candidate(op) else {
+                    continue;
+                };
+                let outside = self
+                    .defined
+                    .get(&key.0)
+                    .is_some_and(|block| !found.members.contains(block));
+                if !outside {
+                    continue;
+                }
+                let entry = reads.entry(key.clone()).or_default();
+                if entry.is_empty() {
+                    order.push(key);
+                }
+                entry.push(op);
+            }
+            for key in order {
+                if !self.dereferenced_before(key.0, found.entry) {
+                    continue;
+                }
+                let replaces = reads.remove(&key).unwrap_or_default();
+                let origin = func.values[replaces[0].0 as usize].origin.clone();
+                taken.extend(replaces.iter().copied());
+                let (object, field, ty) = key;
+                plans.push(Plan {
+                    at: Kept::Hoisted {
+                        block: found.entry,
+                        object,
+                        field,
+                        ty,
+                        origin,
+                    },
+                    replaces,
+                });
+            }
+        }
+        plans
+    }
+
+    /// Each read not in `taken` that an identical one dominates, answered by
+    /// that one.
+    fn twins(&self, taken: &FxHashSet<ValueId>) -> Vec<Plan> {
+        let mut children: Vec<Vec<BlockId>> = vec![Vec::new(); self.func.blocks.len()];
+        for (index, parent) in self.idom.iter().enumerate().skip(1) {
+            if let (Some(parent), Ok(index)) = (parent, u32::try_from(index)) {
+                children[parent.0 as usize].push(BlockId(index));
+            }
+        }
+        let mut first: FxHashMap<Key, usize> = FxHashMap::default();
+        let mut twins: Vec<Plan> = Vec::new();
+        let mut walk = vec![Step::Enter(BlockId(0))];
+        let mut left: Vec<Vec<Key>> = Vec::new();
+        while let Some(step) = walk.pop() {
+            let block = match step {
+                Step::Leave(_) => {
+                    for key in left.pop().unwrap_or_default() {
+                        first.remove(&key);
+                    }
+                    continue;
+                }
+                Step::Enter(block) => block,
+            };
+            if !self.reachable.contains(&block) {
+                continue;
+            }
+            let mut made = Vec::new();
+            for &op in &self.func.blocks[block.0 as usize].ops {
+                if taken.contains(&op) {
+                    continue;
+                }
+                let Some(key) = self.candidate(op) else {
+                    continue;
+                };
+                if let Some(&at) = first.get(&key) {
+                    twins[at].replaces.push(op);
+                } else {
+                    first.insert(key.clone(), twins.len());
+                    twins.push(Plan {
+                        at: Kept::Existing(op),
+                        replaces: Vec::new(),
+                    });
+                    made.push(key);
+                }
+            }
+            left.push(made);
+            walk.push(Step::Leave(Vec::new()));
+            for &child in children[block.0 as usize].iter().rev() {
+                walk.push(Step::Enter(child));
+            }
+        }
+        twins.retain(|plan| !plan.replaces.is_empty());
+        twins
+    }
+}
+
+fn apply(func: &mut Func, plans: Vec<Plan>) -> usize {
+    if plans.is_empty() {
+        return 0;
+    }
+    let mut replaced: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    for plan in plans {
+        let kept = match plan.at {
+            Kept::Existing(op) => op,
+            Kept::Hoisted {
+                block,
+                object,
+                field,
+                ty,
+                origin,
+            } => {
+                let id = ValueId(u32::try_from(func.values.len()).unwrap_or(u32::MAX));
+                func.values.push(super::Op {
+                    kind: OpKind::FieldGet { object, field },
+                    ty,
+                    origin,
+                });
+                func.blocks[block.0 as usize].ops.push(id);
+                id
+            }
+        };
+        for op in plan.replaces {
+            replaced.insert(op, kept);
+        }
     }
     let of = |value: ValueId| replaced.get(&value).copied().unwrap_or(value);
     for index in 0..func.values.len() {

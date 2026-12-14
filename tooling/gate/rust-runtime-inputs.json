@@ -12460,6 +12460,19 @@
       }
     },
     {
+      "source": "compiler/core/tests/settled_string_reads.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/settled-string-reads/tsconfig.json"
+          }
+        ]
+      }
+    },
+    {
       "source": "compiler/core/tests/string_accumulators.rs",
       "declarations": {
         "imports": [],
