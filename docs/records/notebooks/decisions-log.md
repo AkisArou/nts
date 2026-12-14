@@ -6295,3 +6295,15 @@ the coordinator without a task line. The reservation now keeps one task per
 withheld shard with its owner and proof. When the source change has no
 unique owner, the coordinator can assign one by answering that task.
 
+## Cache native symbol hashes at creation (12-14)
+
+Each native symbol caches the shared mixer's hash of its environment's
+creation ordinal in the symbol domain. Typed and erased tables read the
+same cached value. Equality still follows the symbol's cell. Once hashing
+is keyed, fixed keys in count runs keep probe placement reproducible for a
+given creation sequence.
+
+The parent and candidate five-repeat counts are in
+`~/.cache/nts-scratch/1178/parent-candidate-focused.tsv` (SHA-256
+`14fba4e679d7779ab861d5ffcf76d3ed2d199d656028eba0f62c1926e1ae8756`).
+The object-key control still varies with allocation placement (#1583).

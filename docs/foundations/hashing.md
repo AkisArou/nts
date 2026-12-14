@@ -15,7 +15,8 @@ collide, making every insert and lookup scan the whole table, so a `Map` or a
 | | today | problem |
 |---|---|---|
 | strings, native | FNV-1a over UTF-16 code units, one unit at a time, plus a 64-bit mixer; cached in the string; literal hashes fixed at compile time | **unseeded**, so colliding keys can be precomputed; one dependent multiply per unit makes long keys slow |
-| numbers, references | the same mixer, unseeded | the same |
+| numbers, object references | the same mixer, unseeded | the same |
+| symbols, native | the same mixer applied to a creation sequence, with the symbol tag and cached in the cell | unseeded until the process key is installed |
 | BigInt keys | `mix(low) ^ mix(high) ^ tag` (`runtime/c/nts_runtime.c`, the `NTS_TAG_BIGINT` case) | **swapping the halves gives the same hash, and equal halves cancel**: structural collisions, whatever the seed |
 | JVM tables | `String.hashCode` times a constant, then a shift (`runtime/jvm/src/nts/rt/NtsTable.java`, `hashString`) | Java's string hash collides trivially (`"Aa"` and `"BB"`), and a mixer cannot separate keys that already collide: **the JVM table can be flooded** |
 | Wasm | nothing built; the first implementation's 32-bit FNV-1a is the Binaryen backend's starting evidence | unseeded, and a different definition from native |
@@ -104,6 +105,13 @@ against the code.
   that iteration stays correct.
 
 Both are in the [log](../records/notebooks/decisions-log.md#objects-10-22).
+
+- **Native symbols cache a creation hash.** The shared key mixer hashes the
+  symbol's creation ordinal in the symbol domain. Typed and mixed tables
+  read the cached value and compare keys by cell identity. Probe placement
+  is deterministic for a given symbol creation sequence and hash key. Native
+  count runs use a fixed process key when keyed hashing is enabled.
+  [Decision log](../records/notebooks/decisions-log.md#cache-native-symbol-hashes-at-creation-12-14).
 
 - **Keyed, seeded hashing with the tree fallback** is adopted once its pending
   A/B shows the cost; on the JVM, J2 of
