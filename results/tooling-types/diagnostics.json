@@ -727,6 +727,7 @@
         "tooling/full-check/summary-facts.ts",
         "tooling/full-check/unit.test.ts",
         "tooling/full-check/unit.ts",
+        "tooling/full-check/withheld-records.ts",
         "tooling/gate/accepted-revision-data.test.ts",
         "tooling/gate/accepted-revision-data.ts",
         "tooling/gate/account-home-fixture.test.ts",
@@ -1324,6 +1325,7 @@
         "tooling/records/memory-comparison.ts",
         "tooling/records/native-counts.test.ts",
         "tooling/records/native-counts.ts",
+        "tooling/records/oracle-owner-fix.ts",
         "tooling/records/pending.test.ts",
         "tooling/records/pending.ts",
         "tooling/records/record-composition.test.ts",
@@ -1556,7 +1558,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:fbed41a927348990471675a2f05830ce5d18837f1b359124557a3983008bb8e7"
+      "source": "sha256:c94e7f2495e99c2ec5c4a5f49a7315f11c7e335501d1a11c1b5bd5390017f51a"
     }
   }
 }
