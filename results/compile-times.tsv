@@ -15,8 +15,8 @@ runtime/node/punycode	0.773	0.078
 runtime/node/querystring	7.331	1.271
 runtime/node/string_decoder	6.368	1.085
 runtime/node/timers	4.675	0.404
-runtime/node/tty	0.050	0.011
-runtime/node/url	25.024	4.423
+runtime/node/tty	0.058	0.013
+runtime/node/url	27.588	3.349
 runtime/node/zlib	351.882	33.218
 tests/compile-time/escape-analysis-scaling	1.583	0.276
 tests/compile-time/evolved-type-scaling	1.217	0.217
