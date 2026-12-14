@@ -1016,6 +1016,7 @@
         "tooling/gate/run-diagnostics.ts",
         "tooling/gate/run-directory.test.ts",
         "tooling/gate/run-lifecycle.ts",
+        "tooling/gate/run-parent-handoff.test.ts",
         "tooling/gate/run-temporary-lifetime-fixture.ts",
         "tooling/gate/run-temporary-lifetime.test.ts",
         "tooling/gate/run-temporary-lifetime.ts",
@@ -1558,7 +1559,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:c94e7f2495e99c2ec5c4a5f49a7315f11c7e335501d1a11c1b5bd5390017f51a"
+      "source": "sha256:9a2d40cafccd86cbc9411204d6bd5e46de479f3360c3e36a8f5c800594ed57c7"
     }
   }
 }
