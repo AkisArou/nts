@@ -1,4 +1,4 @@
-//! The property model behind RegExp property escapes (`\p{…}` and `\P{…}`),
+//! The property model behind `RegExp` property escapes (`\p{…}` and `\P{…}`),
 //! built from the vendored UCD and emitted as sorted, merged, inclusive
 //! code-point ranges with a name lookup per property kind.
 //!
@@ -10,8 +10,8 @@
 //! - `Script` (`sc`) and `Script_Extensions` (`scx`): every value alias
 //!   except `Katakana_Or_Hiragana`, which ECMA-262's value table omits;
 //! - a lone name: a `General_Category` value or one of the binary
-//!   properties in [`BINARY`], under any of its `PropertyAliases.txt`
-//!   names.
+//!   properties in [`BINARY`], under its `PropertyAliases.txt` names except
+//!   the ones in [`OMITTED_ALIASES`], which ECMA-262's table leaves out.
 //!
 //! Every set is built from the files' facts alone. A parse failure, an
 //! unknown script name or a property missing from its file fails the build.
@@ -93,6 +93,13 @@ const BINARY: &[(&str, Source)] = &[
     ("XID_Start", Source::DerivedCore),
 ];
 
+/// The `PropertyAliases.txt` names of ECMA-262's binary properties that its
+/// table leaves out: `White_Space` is `White_Space` or `space`, never its
+/// UCD short name. V8 accepts `WSpace` as well; TypeScript's checker, like
+/// the specification, refuses it. The build asserts each is still a UCD
+/// alias.
+const OMITTED_ALIASES: &[&str] = &["WSpace"];
+
 /// The script value ECMA-262 leaves out of its Script table. It names no
 /// code point in `Scripts.txt`, which the build asserts.
 const OMITTED_SCRIPT: &str = "Katakana_Or_Hiragana";
@@ -136,12 +143,11 @@ fn data_lines(text: &str) -> impl Iterator<Item = Vec<&str>> {
 }
 
 fn parse_span(span: &str, ctx: &str) -> (u32, u32) {
-    let (lo, hi) = match span.split_once("..") {
-        Some((a, b)) => (parse_cp(a, ctx), parse_cp(b, ctx)),
-        None => {
-            let cp = parse_cp(span, ctx);
-            (cp, cp)
-        }
+    let (lo, hi) = if let Some((a, b)) = span.split_once("..") {
+        (parse_cp(a, ctx), parse_cp(b, ctx))
+    } else {
+        let cp = parse_cp(span, ctx);
+        (cp, cp)
     };
     assert!(lo <= hi, "{ctx}: inverted range {span:?}");
     (lo, hi)
@@ -175,7 +181,7 @@ fn complement(ranges: &[(u32, u32)]) -> Ranges {
     out
 }
 
-/// `span ; Name` files (PropList, the derived files, emoji-data, Scripts):
+/// `span ; Name` files (`PropList`, the derived files, emoji-data, Scripts):
 /// each name's ranges. Lines with more fields (a property's value) are kept
 /// under their property name and ignored by the binary lookups.
 fn spans_by_name<'a>(text: &'a str, ctx: &str) -> BTreeMap<&'a str, Ranges> {
@@ -280,7 +286,7 @@ fn general_category(files: &Files<'_>) -> Kind {
     kind
 }
 
-/// Script and Script_Extensions. A code point `ScriptExtensions.txt` does
+/// Script and `Script_Extensions`. A code point `ScriptExtensions.txt` does
 /// not list has its Script as its only extension.
 fn scripts(files: &Files<'_>) -> (Kind, Kind) {
     let aliases = value_aliases(files.property_value_aliases, "sc");
@@ -322,7 +328,7 @@ fn scripts(files: &Files<'_>) -> (Kind, Kind) {
     }
     let mut sc: Vec<Ranges> = vec![Vec::new(); aliases.len()];
     let mut scx: Vec<Ranges> = vec![Vec::new(); aliases.len()];
-    let mut push = |sets: &mut Vec<Ranges>, value: usize, cp: u32| {
+    let push = |sets: &mut Vec<Ranges>, value: usize, cp: u32| {
         let ranges = &mut sets[value];
         match ranges.last_mut() {
             Some(last) if last.1 + 1 == cp => last.1 = cp,
@@ -375,6 +381,12 @@ fn binary(files: &Files<'_>) -> Kind {
     let names_of: BTreeMap<&str, Vec<&str>> = data_lines(files.property_aliases)
         .map(|fields| (fields[1], fields))
         .collect();
+    for omitted in OMITTED_ALIASES {
+        assert!(
+            names_of.values().flatten().any(|alias| alias == omitted),
+            "{omitted} is no longer a PropertyAliases name: ECMA-262's binary table must be read again"
+        );
+    }
     let mut kind = Kind::default();
     for &(name, source) in BINARY {
         let from = |file: &BTreeMap<&str, Ranges>, ctx: &str| -> Ranges {
@@ -408,6 +420,10 @@ fn binary(files: &Files<'_>) -> Kind {
             names.contains(&name),
             "PropertyAliases does not name {name}"
         );
+        let names: Vec<&str> = names
+            .into_iter()
+            .filter(|alias| !OMITTED_ALIASES.contains(alias))
+            .collect();
         kind.values.push((owned(&names), ranges));
     }
     kind

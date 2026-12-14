@@ -14,6 +14,7 @@ verify-slot-index = []
 [dependencies]
 nts-diagnostics.workspace = true
 nts-semantic-schema.workspace = true
+nts-unicode.workspace = true
 serde.workspace = true
 indexmap.workspace = true
 rustc-hash.workspace = true

@@ -100,7 +100,7 @@ pub(crate) fn emit(out: &mut String, sets: &BTreeMap<&'static str, StringSet>) {
     }
     let _ = writeln!(
         out,
-        "pub(crate) fn string_property(name: &str) -> Option<(&'static [(u32, u32)], &'static [&'static [u32]])> {{"
+        "pub(crate) fn string_property(name: &str) -> Option<super::StringProperty> {{"
     );
     let _ = writeln!(out, "    match name {{");
     for (index, name) in sets.keys().enumerate() {

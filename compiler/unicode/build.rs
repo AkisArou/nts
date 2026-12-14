@@ -1,4 +1,4 @@
-//! Generates the case-mapping, normalization and RegExp tables (property
+//! Generates the case-mapping, normalization and `RegExp` tables (property
 //! escapes, properties of strings and case closure) from the vendored UCD.
 //!
 //! The output is plain Rust data in `$OUT_DIR/case_tables.rs`,

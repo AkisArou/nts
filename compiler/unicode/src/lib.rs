@@ -12,8 +12,8 @@
 //! whole-string conversion over UTF-16 units ([`convert_case`]) that the
 //! run-time algorithms mirror.
 //!
-//! Stage 2 adds the RegExp property escapes ([`property_escape`]):
-//! General_Category, Script, Script_Extensions and ECMA-262's binary
+//! Stage 2 adds the `RegExp` property escapes ([`property_escape`]):
+//! `General_Category`, Script, `Script_Extensions` and ECMA-262's binary
 //! properties, under exactly the names ECMA-262 accepts. Case-insensitive
 //! patterns read [`case_closure`], under either [`Canonicalization`].
 //!
@@ -26,7 +26,7 @@ pub mod normalization;
 mod properties;
 
 pub use folding::{Canonicalization, canonicalize, case_closure, case_orbit};
-pub use properties::{property_escape, string_property};
+pub use properties::{StringProperty, property_escape, string_property};
 
 #[cfg(test)]
 mod build_guards;

@@ -27,6 +27,7 @@ const COMPILER_TOOLING_TESTS = new Set([
   "tooling/gate/step-result.test.ts",
   "tooling/gate/tooling-file-wiring.test.ts",
   "tooling/gate/unicode-census.test.ts",
+  "tooling/gate/unicode-regexp-census.test.ts",
   "tooling/gate/unicode-version.test.ts",
   "tooling/gate/verifier-worker-infrastructure.test.ts",
 ]);

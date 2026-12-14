@@ -553,12 +553,20 @@ const recipes:Readonly<Record<string,BuildRecipe>>={
     return ['Cargo.toml','Cargo.lock',...dirs];
   }},
   'compiler/frontend-tsrs/build.rs':{computed:3,paths:frontendTsrsInputs},
-  'compiler/unicode/build.rs':{computed:1,paths:read=>{
+  // The build watches the release's SHA256SUMS and every file it lists: it
+  // verifies them all before generating, and reads only listed files.
+  'compiler/unicode/build.rs':{computed:3,paths:read=>{
     const file='compiler/unicode/build.rs',source=read(file);
     const directory=/^const UCD_DIR: &str = "([^"]+)";$/m.exec(source)?.[1];
-    const inputs=[...source.matchAll(/\bread_ucd\(\&root,\s*"([^"]+)"/g)].map(match=>match[1]!);
-    if(!directory||!inputs.length)throw Error('Rust build input: unresolved Unicode inputs in '+file);
-    return inputs.map(input=>normalized(posix.join('compiler/unicode',directory),input,file));
+    if(!directory)throw Error('Rust build input: unresolved Unicode release directory in '+file);
+    const release=posix.join('compiler/unicode',directory),sums=normalized(release,'SHA256SUMS',file);
+    const listed=read(sums).split('\n').filter(line=>line!=='').map(line=>{
+      const name=/^[0-9a-f]{64}  (.+)$/.exec(line)?.[1];
+      if(!name)throw Error('Rust build input: malformed line in '+sums+': '+line);
+      return normalized(release,name,sums);
+    });
+    if(!listed.length)throw Error('Rust build input: '+sums+' lists no files');
+    return [sums,...listed];
   }},
   'tooling/cli/build.rs':{computed:3,recipeInputs:[sourceRoots,oracleRecipe],paths:generatorInputs,identityPaths:read=>emittedRoots('nts',read)},
   'tooling/bench/build.rs':{computed:2,recipeInputs:[sourceRoots,oracleRecipe],identityPaths:read=>emittedRoots('nts-bench',read)},

@@ -5,14 +5,35 @@ use super::JsText;
 
 pub const GLOBAL: u8 = 1;
 pub const STICKY: u8 = 2;
+/// `u`: the pattern and the subject are read as code points.
+pub const UNICODE: u8 = 64;
 pub(super) const SYNTAX_DIAGNOSTIC: &str = "NTS1010";
 
-const UNIT_END: u32 = 0x1_0000;
+/// One past the last UTF-16 code unit: the domain of a pattern without `u`.
+pub const UNIT_END: u32 = 0x1_0000;
+/// One past the last code point: the domain of a pattern with `u`.
+pub const POINT_END: u32 = 0x11_0000;
 
-/// Half-open, sorted, disjoint ranges. The literal compiler consumes this
-/// representation after property resolution and case closure. Neither the
-/// matcher nor its emitters depend on how the ranges were obtained.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+const LEAD: u32 = 0xD800;
+const TRAIL: u32 = 0xDC00;
+
+const fn is_lead(unit: u16) -> bool {
+    unit & 0xFC00 == 0xD800
+}
+
+const fn is_trail(unit: u16) -> bool {
+    unit & 0xFC00 == 0xDC00
+}
+
+const fn pair(lead: u16, trail: u16) -> u32 {
+    0x1_0000 + ((lead as u32 - LEAD) << 10) + (trail as u32 - TRAIL)
+}
+
+/// Half-open, sorted, disjoint ranges of characters: code units without `u`,
+/// code points with it. The literal compiler consumes this representation
+/// after property resolution and case closure. Neither the matcher nor its
+/// emitters depend on how the ranges were obtained.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CharacterSet(Vec<(u32, u32)>);
 
 impl CharacterSet {
@@ -21,8 +42,8 @@ impl CharacterSet {
         &self.0
     }
 
-    fn unit(unit: u16) -> Self {
-        Self::range(u32::from(unit), u32::from(unit) + 1)
+    fn point(point: u32) -> Self {
+        Self::range(point, point + 1)
     }
 
     fn range(start: u32, end: u32) -> Self {
@@ -49,7 +70,8 @@ impl CharacterSet {
         Self::from_ranges(self.0.iter().chain(&other.0).copied().collect())
     }
 
-    fn complement(&self) -> Self {
+    /// The characters of `0..domain` outside this set.
+    fn complement(&self, domain: u32) -> Self {
         let mut end = 0;
         let mut ranges = Vec::new();
         for &(start, next) in &self.0 {
@@ -58,13 +80,39 @@ impl CharacterSet {
             }
             end = next;
         }
-        if end < UNIT_END {
-            ranges.push((end, UNIT_END));
+        if end < domain {
+            ranges.push((end, domain));
         }
         Self(ranges)
     }
 
-    fn width(&self) -> u32 {
+    /// The code units that can begin one of this set's characters in UTF-16:
+    /// each member below 0x10000 itself, and the lead surrogate of each
+    /// supplementary member. A search for the image never skips a position
+    /// where a member starts.
+    #[must_use]
+    pub fn unit_image(&self) -> Self {
+        let lead = |point: u32| LEAD + ((point - UNIT_END) >> 10);
+        let mut ranges = Vec::with_capacity(self.0.len());
+        for &(start, end) in &self.0 {
+            if start < UNIT_END {
+                ranges.push((start, end.min(UNIT_END)));
+            }
+            if end > UNIT_END {
+                ranges.push((lead(start.max(UNIT_END)), lead(end - 1) + 1));
+            }
+        }
+        Self::from_ranges(ranges)
+    }
+
+    /// One past the largest member, or 0 for the empty set.
+    #[must_use]
+    pub fn end(&self) -> u32 {
+        self.0.last().map_or(0, |&(_, end)| end)
+    }
+
+    #[must_use]
+    pub fn width(&self) -> u32 {
         self.0.iter().map(|(start, end)| end - start).sum()
     }
 }
@@ -115,8 +163,42 @@ pub struct Matcher {
     pub entry: usize,
     pub repeat_slots: usize,
     pub capture_count: u32,
+    /// Code units a match can begin with, when no match is empty.
     pub first: Option<CharacterSet>,
+    /// Code units every match contains one of.
     pub required: Option<CharacterSet>,
+    /// Whether a step consumes a set read from the Unicode Character
+    /// Database (a property escape): the program then prints UCD-derived
+    /// data into its matcher, and carries the data's license notice. A
+    /// property the graph drops (`\p{L}{0}`) prints nothing.
+    pub unicode_data: bool,
+}
+
+impl Matcher {
+    /// Whether the subject is read as code points (`u`).
+    #[must_use]
+    pub const fn unicode(&self) -> bool {
+        self.flags & UNICODE != 0
+    }
+
+    /// Whether consuming from `set` must read a surrogate pair as one code
+    /// point. Only a set reaching the surrogates can tell a pair from its
+    /// lead: below 0xD800 both a pair and a lone surrogate are rejected.
+    #[must_use]
+    pub fn decodes(&self, set: &CharacterSet) -> bool {
+        self.unicode() && set.end() > LEAD
+    }
+
+    /// Whether no subject can match: every match holds a unit of each
+    /// prefilter, so an empty one (`/[]/`, `/\P{Any}/u`) rules out all of
+    /// them, and the search returns without reading the subject.
+    #[must_use]
+    pub fn matches_nothing(&self) -> bool {
+        [&self.first, &self.required]
+            .into_iter()
+            .flatten()
+            .any(|set| set.ranges().is_empty())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,7 +211,11 @@ pub enum Error {
 #[derive(Debug)]
 pub enum Expr {
     Empty,
-    Consume(CharacterSet),
+    Consume {
+        set: CharacterSet,
+        /// Whether the atom read a property escape, so `set` is UCD data.
+        unicode_data: bool,
+    },
     Assert {
         end: bool,
     },
@@ -157,7 +243,7 @@ struct First {
 impl Expr {
     fn first(&self) -> First {
         match self {
-            Self::Consume(set) => First {
+            Self::Consume { set, .. } => First {
                 chars: set.clone(),
                 nullable: false,
             },
@@ -211,7 +297,7 @@ impl Expr {
     /// before entering nested repetitions.
     fn required(&self) -> Option<CharacterSet> {
         match self {
-            Self::Consume(set) => Some(set.clone()),
+            Self::Consume { set, .. } => Some(set.clone()),
             Self::Sequence(terms) => terms
                 .iter()
                 .filter_map(Self::required)
@@ -234,11 +320,33 @@ struct Parser<'a> {
     units: &'a [u16],
     at: usize,
     captures: u32,
+    unicode: bool,
+    /// How many property escapes were read: an atom whose reading raised it
+    /// consumes UCD data.
+    properties: usize,
 }
 
 impl Parser<'_> {
     fn peek(&self) -> Option<u16> {
         self.units.get(self.at).copied()
+    }
+
+    /// Every character a pattern can name: code units, or code points under `u`.
+    const fn domain(&self) -> u32 {
+        if self.unicode { POINT_END } else { UNIT_END }
+    }
+
+    /// `unit`, already read, as a pattern character: under `u` a surrogate
+    /// pair in the source is one code point.
+    fn point(&mut self, unit: u16) -> u32 {
+        if self.unicode
+            && is_lead(unit)
+            && let Some(trail) = self.peek().filter(|&trail| is_trail(trail))
+        {
+            self.at += 1;
+            return pair(unit, trail);
+        }
+        u32::from(unit)
     }
 
     fn eat(&mut self, byte: u8) -> bool {
@@ -323,13 +431,36 @@ impl Parser<'_> {
             Ok(b'^' | b'$') => Ok(Expr::Assert {
                 end: unit == u16::from(b'$'),
             }),
-            Ok(b'[') => Ok(Expr::Consume(self.class()?)),
-            Ok(b'\\') => Ok(Expr::Consume(self.escape(false)?.into_set())),
-            Ok(b'.') => Ok(Expr::Consume(
-                CharacterSet::from_ranges(vec![(10, 11), (13, 14), (0x2028, 0x202a)]).complement(),
-            )),
+            Ok(b'[') => {
+                let read = self.properties;
+                let set = self.class()?;
+                Ok(self.consume(set, read))
+            }
+            Ok(b'\\') => {
+                let read = self.properties;
+                let set = self.escape(false)?.into_set();
+                Ok(self.consume(set, read))
+            }
+            Ok(b'.') => Ok(Expr::Consume {
+                set: CharacterSet::from_ranges(vec![(10, 11), (13, 14), (0x2028, 0x202a)])
+                    .complement(self.domain()),
+                unicode_data: false,
+            }),
             Ok(b'*' | b'+' | b'?') => Err(Error::Syntax("nothing to repeat")),
-            _ => Ok(Expr::Consume(CharacterSet::unit(unit))),
+            // Annex B reads these as text only without `u`.
+            Ok(b'{' | b'}' | b']') if self.unicode => Err(Error::Syntax("lone quantifier bracket")),
+            _ => Ok(Expr::Consume {
+                set: CharacterSet::point(self.point(unit)),
+                unicode_data: false,
+            }),
+        }
+    }
+
+    /// An atom's set, UCD data when a property escape was read since `read`.
+    const fn consume(&self, set: CharacterSet, read: usize) -> Expr {
+        Expr::Consume {
+            set,
+            unicode_data: self.properties > read,
         }
     }
 
@@ -407,8 +538,80 @@ impl Parser<'_> {
         Some(value)
     }
 
+    /// The rest of `\u` under `u`: `{X...}` up to U+10FFFF, or four hex
+    /// digits, where an escaped lead and an escaped trail make one point.
+    fn unicode_escape(&mut self) -> Result<u32, Error> {
+        if self.eat(b'{') {
+            let mut value = 0u32;
+            let mut digits = 0;
+            while let Some(hex) = self
+                .peek()
+                .and_then(|unit| char::from_u32(u32::from(unit)))
+                .and_then(|unit| unit.to_digit(16))
+            {
+                self.at += 1;
+                digits += 1;
+                value = (value << 4 | hex).min(POINT_END);
+            }
+            if digits == 0 || value >= POINT_END || !self.eat(b'}') {
+                return Err(Error::Syntax("invalid Unicode escape"));
+            }
+            return Ok(value);
+        }
+        let lead = self.hex(4).ok_or(Error::Syntax("invalid Unicode escape"))?;
+        // An escaped trail joins the lead into one code point; anything
+        // else after it, another escape included, is read on its own.
+        let resume = self.at;
+        if is_lead(lead)
+            && self.eat(b'\\')
+            && self.eat(b'u')
+            && let Some(trail) = self.hex(4).filter(|&trail| is_trail(trail))
+        {
+            return Ok(pair(lead, trail));
+        }
+        self.at = resume;
+        Ok(u32::from(lead))
+    }
+
+    /// The rest of `\p{...}` or `\P{...}` under `u`: a property, exactly as
+    /// ECMA-262 spells it, generated from the pinned UCD.
+    fn property(&mut self, negate: bool) -> Result<CharacterSet, Error> {
+        const INVALID: Error = Error::Syntax("invalid property name");
+        if !self.eat(b'{') {
+            return Err(INVALID);
+        }
+        let name = self.property_word();
+        let value = self.eat(b'=').then(|| self.property_word());
+        if !self.eat(b'}') {
+            return Err(INVALID);
+        }
+        let ranges = nts_unicode::property_escape(&name, value.as_deref()).ok_or(INVALID)?;
+        self.properties += 1;
+        let set = CharacterSet::from_ranges(ranges.iter().map(|&(lo, hi)| (lo, hi + 1)).collect());
+        Ok(if negate {
+            set.complement(POINT_END)
+        } else {
+            set
+        })
+    }
+
+    /// A property name or value: ASCII letters, digits and `_`.
+    fn property_word(&mut self) -> String {
+        let start = self.at;
+        while let Some(unit) = self.peek().and_then(|unit| u8::try_from(unit).ok())
+            && (unit == b'_' || unit.is_ascii_alphanumeric())
+        {
+            self.at += 1;
+        }
+        self.units[start..self.at]
+            .iter()
+            .map(|&unit| char::from(u8::try_from(unit).expect("an ASCII unit")))
+            .collect()
+    }
+
     fn escape(&mut self, in_class: bool) -> Result<ClassAtom, Error> {
         let unit = self.next().ok_or(Error::Syntax("trailing backslash"))?;
+        let domain = self.domain();
         let digit = || CharacterSet::range(48, 58);
         let word = || CharacterSet::from_ranges(vec![(48, 58), (65, 91), (95, 96), (97, 123)]);
         // ECMAScript WhiteSpace and LineTerminator, a fixed language set.
@@ -428,30 +631,46 @@ impl Parser<'_> {
         };
         let atom = match u8::try_from(unit) {
             Ok(b'd') => ClassAtom::Set(digit()),
-            Ok(b'D') => ClassAtom::Set(digit().complement()),
+            Ok(b'D') => ClassAtom::Set(digit().complement(domain)),
             Ok(b'w') => ClassAtom::Set(word()),
-            Ok(b'W') => ClassAtom::Set(word().complement()),
+            Ok(b'W') => ClassAtom::Set(word().complement(domain)),
             Ok(b's') => ClassAtom::Set(space()),
-            Ok(b'S') => ClassAtom::Set(space().complement()),
-            Ok(b'b') if in_class => ClassAtom::Unit(8),
+            Ok(b'S') => ClassAtom::Set(space().complement(domain)),
+            Ok(b'p' | b'P') if self.unicode => {
+                ClassAtom::Set(self.property(unit == u16::from(b'P'))?)
+            }
+            Ok(b'b') if in_class => ClassAtom::Point(8),
             Ok(b'b' | b'B') if !in_class => {
                 return Err(Error::Unsupported("a word-boundary assertion"));
             }
-            Ok(b'0') if !matches!(self.peek(), Some(48..=57)) => ClassAtom::Unit(0),
+            Ok(b'0') if !matches!(self.peek(), Some(48..=57)) => ClassAtom::Point(0),
             Ok(b'0'..=b'9' | b'k') => {
                 return Err(Error::Unsupported(
                     "a backreference or legacy decimal escape",
                 ));
             }
             Ok(b'c') => return Err(Error::Unsupported("a control-letter escape")),
-            Ok(b'n') => ClassAtom::Unit(10),
-            Ok(b'r') => ClassAtom::Unit(13),
-            Ok(b't') => ClassAtom::Unit(9),
-            Ok(b'f') => ClassAtom::Unit(12),
-            Ok(b'v') => ClassAtom::Unit(11),
-            Ok(b'x') => ClassAtom::Unit(self.hex(2).unwrap_or(unit)),
-            Ok(b'u') => ClassAtom::Unit(self.hex(4).unwrap_or(unit)),
-            _ => ClassAtom::Unit(unit),
+            Ok(b'n') => ClassAtom::Point(10),
+            Ok(b'r') => ClassAtom::Point(13),
+            Ok(b't') => ClassAtom::Point(9),
+            Ok(b'f') => ClassAtom::Point(12),
+            Ok(b'v') => ClassAtom::Point(11),
+            Ok(b'u') if self.unicode => ClassAtom::Point(self.unicode_escape()?),
+            Ok(b'x') if self.unicode => ClassAtom::Point(u32::from(
+                self.hex(2)
+                    .ok_or(Error::Syntax("invalid hexadecimal escape"))?,
+            )),
+            Ok(b'x') => ClassAtom::Point(u32::from(self.hex(2).unwrap_or(unit))),
+            Ok(b'u') => ClassAtom::Point(u32::from(self.hex(4).unwrap_or(unit))),
+            // Under `u` only a syntax character, `/`, and `-` in a class
+            // escape themselves.
+            Ok(
+                b'^' | b'$' | b'\\' | b'.' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']' | b'{'
+                | b'}' | b'|' | b'/',
+            ) => ClassAtom::Point(u32::from(unit)),
+            Ok(b'-') if in_class => ClassAtom::Point(u32::from(unit)),
+            _ if self.unicode => return Err(Error::Syntax("invalid escape")),
+            _ => ClassAtom::Point(self.point(unit)),
         };
         Ok(atom)
     }
@@ -460,9 +679,10 @@ impl Parser<'_> {
         if self.eat(b'\\') {
             self.escape(true)
         } else {
-            self.next()
-                .map(ClassAtom::Unit)
-                .ok_or(Error::Syntax("unterminated character class"))
+            let unit = self
+                .next()
+                .ok_or(Error::Syntax("unterminated character class"))?;
+            Ok(ClassAtom::Point(self.point(unit)))
         }
     }
 
@@ -476,33 +696,39 @@ impl Parser<'_> {
             {
                 self.at += 1;
                 let right = self.class_atom()?;
-                let (ClassAtom::Unit(start), ClassAtom::Unit(end)) = (left, right) else {
-                    return Err(Error::Unsupported(
-                        "a character class escape used as a range endpoint",
-                    ));
+                let (ClassAtom::Point(start), ClassAtom::Point(end)) = (left, right) else {
+                    return Err(if self.unicode {
+                        Error::Syntax("a character class escape used as a range endpoint")
+                    } else {
+                        Error::Unsupported("a character class escape used as a range endpoint")
+                    });
                 };
                 if start > end {
                     return Err(Error::Syntax("character-class range is out of order"));
                 }
-                ranges.push((u32::from(start), u32::from(end) + 1));
+                ranges.push((start, end + 1));
             } else {
                 ranges.extend(left.into_set().0);
             }
         }
         let set = CharacterSet::from_ranges(ranges);
-        Ok(if negate { set.complement() } else { set })
+        Ok(if negate {
+            set.complement(self.domain())
+        } else {
+            set
+        })
     }
 }
 
 enum ClassAtom {
-    Unit(u16),
+    Point(u32),
     Set(CharacterSet),
 }
 
 impl ClassAtom {
     fn into_set(self) -> CharacterSet {
         match self {
-            Self::Unit(unit) => CharacterSet::unit(unit),
+            Self::Point(point) => CharacterSet::point(point),
             Self::Set(set) => set,
         }
     }
@@ -511,6 +737,8 @@ impl ClassAtom {
 struct Graph {
     steps: Vec<Step>,
     repeat_slots: usize,
+    /// Whether a step consumes a UCD set ([`Matcher::unicode_data`]).
+    unicode_data: bool,
 }
 
 impl Graph {
@@ -523,10 +751,13 @@ impl Graph {
     fn expr(&mut self, expr: &Expr, next: usize) -> usize {
         match expr {
             Expr::Empty => next,
-            Expr::Consume(set) => self.add(Step::Consume {
-                set: set.clone(),
-                next,
-            }),
+            Expr::Consume { set, unicode_data } => {
+                self.unicode_data |= *unicode_data;
+                self.add(Step::Consume {
+                    set: set.clone(),
+                    next,
+                })
+            }
             Expr::Assert { end } => self.add(Step::Assert { end: *end, next }),
             Expr::Sequence(terms) => terms
                 .iter()
@@ -623,14 +854,14 @@ pub fn parse_literal(token: &JsText) -> Result<ParsedLiteral, Error> {
         let bit = match flag {
             'g' => GLOBAL,
             'y' => STICKY,
-            'd' | 'i' | 'm' | 's' | 'u' | 'v' => {
+            'u' => UNICODE,
+            'd' | 'i' | 'm' | 's' | 'v' => {
                 unsupported.get_or_insert(flag);
                 match flag {
                     'd' => 4,
                     'i' => 8,
                     'm' => 16,
                     's' => 32,
-                    'u' => 64,
                     _ => 128,
                 }
             }
@@ -652,6 +883,8 @@ pub fn parse_literal(token: &JsText) -> Result<ParsedLiteral, Error> {
         units: pattern,
         at: 0,
         captures: 1,
+        unicode: flags & UNICODE != 0,
+        properties: 0,
     };
     let expr = parser.alternatives(0)?;
     if parser.peek().is_some() {
@@ -683,9 +916,18 @@ pub fn literal(token: &JsText) -> Result<Matcher, Error> {
         capture_count,
         expr,
     } = parse_literal(token)?;
+    // The prefilters search code units. Under `u` a character set is of
+    // code points, so its search is for the units that can begin one.
+    let image = |set: CharacterSet| {
+        if flags & UNICODE == 0 {
+            set
+        } else {
+            set.unit_image()
+        }
+    };
     let first = expr.first();
-    let first = (!first.nullable).then_some(first.chars);
-    let required = expr.required().filter(|set| {
+    let first = (!first.nullable).then(|| image(first.chars));
+    let required = expr.required().map(image).filter(|set| {
         first
             .as_ref()
             .is_none_or(|first| set.width() < first.width())
@@ -693,6 +935,7 @@ pub fn literal(token: &JsText) -> Result<Matcher, Error> {
     let mut graph = Graph {
         steps: vec![Step::Accept],
         repeat_slots: 0,
+        unicode_data: false,
     };
     let entry = graph.expr(&expr, 0);
     Ok(Matcher {
@@ -704,5 +947,6 @@ pub fn literal(token: &JsText) -> Result<Matcher, Error> {
         capture_count,
         first,
         required,
+        unicode_data: graph.unicode_data,
     })
 }

@@ -1955,6 +1955,10 @@ typedef struct NtsRegExpScratch NtsRegExpScratch;
 typedef uint64_t (*NtsRegExpSearch)(const void *data, uint32_t length,
                                     uint32_t wide, uint32_t from,
                                     NtsRegExpScratch *scratch);
+/* `flags` holds the literal's flags; `g` and `y` make `test` read and
+ * write `lastIndex`. */
+#define NTS_REGEXP_GLOBAL 1u
+#define NTS_REGEXP_STICKY 2u
 typedef struct NtsRegExpMatcher {
   NtsRegExpSearch search;
   uint32_t repeat_slots;
@@ -1976,9 +1980,26 @@ uint32_t nts_regexp_repeat(NtsRegExpScratch *scratch, uint32_t slot,
                            uint32_t body, uint32_t next, uint32_t greedy);
 uint32_t nts_regexp_advance_repeat(NtsRegExpScratch *scratch, uint32_t slot,
                                    uint32_t at, uint32_t min);
+
+/* A prefilter set of code units, emitted once a program. A member is bit
+ * `u & 63` of `blocks[pages[u >> 8] * 4 + (u >> 6 & 3)]`, so equal 256-unit
+ * pages share one block. When the set has at most four Latin-1 members,
+ * `needle_count` is their number and `needles` holds them; otherwise
+ * `needle_count` is 5. Generated matchers test membership inline from the
+ * same arrays, and a code point at 0x10000 or above by bisecting the
+ * program's own supplementary ranges. */
+typedef struct NtsRegExpSet {
+  const uint8_t *pages;
+  const uint64_t *blocks;
+  uint8_t needle_count;
+  uint8_t needles[4];
+} NtsRegExpSet;
+
+/* The first code unit at or after `at` that is a member of `set`, or
+ * `length`. A prefilter set is of code units. */
 NTS_READS_ONLY uint32_t nts_regexp_find(const void *data, uint32_t length,
                                         uint32_t wide, uint32_t at,
-                                        const uint32_t *ranges, uint32_t count);
+                                        const NtsRegExpSet *set);
 
 /* `ArrayBuffer`.
  *

@@ -2249,7 +2249,7 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
     Signature {
         name: "nts_regexp_find",
         returns: "i32",
-        params: &["ptr", "i32", "i32", "i32", "ptr", "i32"],
+        params: &["ptr", "i32", "i32", "i32", "ptr"],
         attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {

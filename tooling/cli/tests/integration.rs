@@ -79,6 +79,9 @@ mod product_roots;
 #[path = "refused_virtual_slots.rs"]
 mod refused_virtual_slots;
 
+#[path = "regexp_notice.rs"]
+mod regexp_notice;
+
 #[path = "region_placements.rs"]
 mod region_placements;
 

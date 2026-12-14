@@ -14035,6 +14035,13 @@
       }
     },
     {
+      "source": "compiler/unicode/src/folding.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/unicode/src/normalization.rs",
       "declarations": {
         "imports": [],
@@ -14043,6 +14050,13 @@
     },
     {
       "source": "compiler/unicode/src/normalization/agreement.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/unicode/src/properties.rs",
       "declarations": {
         "imports": [],
         "assets": []
@@ -15729,6 +15743,13 @@
             "path": "../../../compiler/core/tests/programs/refused-virtual-slot-arity/nts.config.ts"
           }
         ]
+      }
+    },
+    {
+      "source": "tooling/cli/tests/regexp_notice.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
       }
     },
     {

@@ -358,7 +358,8 @@ pub fn every_support_name() -> Vec<&'static str> {
 
 /// Sources and full notices for exactly the runtime components this program links.
 /// Unicode sources and their notices are selected together when it converts
-/// case or normalizes.
+/// case or normalizes; `RegExp` property sets, printed into the program itself,
+/// bring the notice alone.
 #[must_use]
 pub fn support_files(needs: UnicodeNeeds) -> Vec<Support<'static>> {
     notices::support_files(needs)
@@ -755,9 +756,10 @@ struct BodyUses {
     dispatch: FxHashSet<usize>,
 }
 
-/// Which Unicode tables a program reaches: the case-conversion directions and
+/// Which Unicode data a program reaches: the case-conversion directions and
 /// the normalization tables, recorded as emission writes each call
-/// ([`call_text`]) and unioned over the bodies emission kept.
+/// ([`call_text`]) and unioned over the bodies emission kept, and the `RegExp`
+/// property sets its matchers print.
 ///
 /// Typed rather than one boolean because each part is separate data: a
 /// program that only lowercases ships the lowercase tables, and the
@@ -770,6 +772,10 @@ pub struct UnicodeNeeds {
     pub lower: bool,
     pub upper: bool,
     pub normalization: Normalization,
+    /// `RegExp` sets generated from the UCD (`\p{…}`), printed into the
+    /// program's own matcher tables: they link no runtime file, and owe only
+    /// the Unicode data notice.
+    pub regexp_sets: bool,
 }
 
 /// The normalization tables a program reads, each level including the one
@@ -789,15 +795,25 @@ impl UnicodeNeeds {
         lower: false,
         upper: false,
         normalization: Normalization::None,
+        regexp_sets: false,
     };
     pub const ALL: Self = Self {
         lower: true,
         upper: true,
         normalization: Normalization::Compatibility,
+        regexp_sets: true,
     };
 
+    /// Whether the program carries any UCD-derived data, and so its notice.
     #[must_use]
     pub const fn any(self) -> bool {
+        self.helpers() || self.regexp_sets
+    }
+
+    /// Whether a Unicode runtime helper is called, so `nts_unicode.h` is
+    /// included.
+    #[must_use]
+    pub const fn helpers(self) -> bool {
         self.case() || self.normalization()
     }
 
@@ -818,6 +834,7 @@ impl UnicodeNeeds {
             lower: self.lower || other.lower,
             upper: self.upper || other.upper,
             normalization: self.normalization.max(other.normalization),
+            regexp_sets: self.regexp_sets || other.regexp_sets,
         }
     }
 
@@ -881,8 +898,8 @@ pub struct Emitted {
     pub header: String,
     pub diagnostics: Vec<Diagnostic>,
     /// Which case-conversion directions the emitted bodies call, recorded as
-    /// their calls were written: decides the `#include` and which generated
-    /// tables ship.
+    /// their calls were written, and whether the matchers print UCD sets:
+    /// decides the `#include`, which generated tables ship and the notice.
     pub(crate) unicode_needs: UnicodeNeeds,
     /// The functions whose bodies this backend declined to emit.
     ///
@@ -1372,7 +1389,10 @@ pub fn emit_planned_for_census<'p>(
     // Recorded now, from the bodies that survived, and so before the
     // translation unit below is assembled: the `#include` and the shipped
     // tables both read this one recording.
-    let unicode_needs = recorded_unicode_needs(&bodies);
+    let unicode_needs = recorded_unicode_needs(&bodies).union(UnicodeNeeds {
+        regexp_sets: program.regexps.prints_unicode_data(),
+        ..UnicodeNeeds::NONE
+    });
     // The C names of the functions this translation unit will actually define,
     // after the backend's own refusals have taken their callers with them.
     // `program.funcs` is the wrong list: it still holds the bodies dropped just
@@ -1446,7 +1466,7 @@ pub fn emit_planned_for_census<'p>(
     // headers it needs, and every caller of `emit-c` gets the same answer
     // without a flag. `runtime/node/build.sh` had to revert exactly that flag
     // because of the conflict, and now needs no flag at all.
-    if unicode_needs.any() {
+    if unicode_needs.helpers() {
         writer.line(&origin, format!("#include \"{UNICODE_HEADER_NAME}\""));
     }
     writer.append(object_types);

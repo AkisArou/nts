@@ -1,4 +1,4 @@
-//! The case-insensitive RegExp model: the two canonicalizations ECMA-262's
+//! The case-insensitive `RegExp` model: the two canonicalizations ECMA-262's
 //! `Canonicalize` chooses between, and the classes of characters each makes
 //! equal ("orbits"), so a pattern compiler can close a character set under
 //! case at compile time.

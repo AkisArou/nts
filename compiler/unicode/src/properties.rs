@@ -1,8 +1,13 @@
-//! RegExp property escapes: the code points `\p{Name}` and
+//! `RegExp` property escapes: the code points `\p{Name}` and
 //! `\p{Name=Value}` name, exactly as ECMA-262 spells them (no loose
 //! matching), generated from the vendored UCD by `build.rs`.
 
-#[allow(unreachable_pub, dead_code)]
+#[allow(
+    unreachable_pub,
+    dead_code,
+    clippy::unreadable_literal,
+    clippy::too_many_lines
+)]
 pub(crate) mod generated {
     include!(concat!(env!("OUT_DIR"), "/property_tables.rs"));
 }
@@ -28,12 +33,16 @@ pub fn property_escape(name: &str, value: Option<&str>) -> Option<&'static [(u32
     }
 }
 
+/// A property of strings: its one-code-point members as inclusive ranges,
+/// and its longer members as code-point sequences.
+pub type StringProperty = (&'static [(u32, u32)], &'static [&'static [u32]]);
+
 /// The set a `v`-mode property of strings names (`\p{RGI_Emoji}` and the
 /// six it unites): its one-code-point members as sorted, merged inclusive
 /// ranges, and its longer members as code-point sequences, sorted. `None`
 /// for any other name; these names are valid only under `v`.
 #[must_use]
-pub fn string_property(name: &str) -> Option<(&'static [(u32, u32)], &'static [&'static [u32]])> {
+pub fn string_property(name: &str) -> Option<StringProperty> {
     generated::string_property(name)
 }
 
@@ -97,19 +106,13 @@ mod tests {
         ] {
             assert!(property_escape(name, None).is_some(), "{name}");
         }
-        for name in [
-            "WSpace",
-            "space",
-            "White_Space",
-            "Alpha",
-            "Bidi_M",
-            "EBase",
-            "Any",
-        ] {
+        for name in ["space", "White_Space", "Alpha", "Bidi_M", "EBase", "Any"] {
             assert!(property_escape(name, None).is_some(), "{name}");
         }
-        // No loose matching, no non-ECMA properties, no Katakana_Or_Hiragana.
+        // No loose matching, no non-ECMA properties or aliases, no
+        // Katakana_Or_Hiragana.
         for name in [
+            "WSpace",
             "letter",
             "L&",
             "lc",
@@ -132,7 +135,7 @@ mod tests {
     fn properties_of_strings() {
         let (keycap_points, keycaps) =
             super::string_property("Emoji_Keycap_Sequence").expect("keycaps");
-        assert!(keycap_points.is_empty());
+        assert_eq!(keycap_points, []);
         assert!(keycaps.contains(&&[0x23, 0xFE0F, 0x20E3][..]));
         let (points, strings) = super::string_property("RGI_Emoji").expect("RGI_Emoji");
         assert!(points.iter().any(|&(lo, hi)| (lo..=hi).contains(&0x231A)));

@@ -11114,7 +11114,8 @@ void nts_regexp_set_last_index(NtsRegExp *regexp, double index) {
 
 bool nts_regexp_test(NtsRegExp *regexp, const NtsString *input) {
   const NtsRegExpMatcher *matcher = regexp->matcher;
-  const bool update = matcher->flags != 0;
+  const bool update =
+      (matcher->flags & (NTS_REGEXP_GLOBAL | NTS_REGEXP_STICKY)) != 0;
   const double start = update ? nts_to_integer(regexp->last_index) : 0;
   const NtsUnits units = nts_units(input);
   uint64_t span = UINT64_MAX;
@@ -11214,15 +11215,11 @@ uint32_t nts_regexp_advance_repeat(NtsRegExpScratch *scratch, uint32_t slot,
   return 1;
 }
 
-static bool nts_regexp_in_ranges(uint32_t unit, const uint32_t *ranges,
-                                 uint32_t count) {
-  for (uint32_t i = 0; i < count; ++i) {
-    if (unit < ranges[2 * i])
-      return false;
-    if (unit < ranges[2 * i + 1])
-      return true;
-  }
-  return false;
+static inline bool nts_regexp_set_has_unit(const NtsRegExpSet *set,
+                                           uint32_t unit) {
+  const uint64_t word =
+      set->blocks[(uint32_t)set->pages[unit >> 8] << 2 | (unit >> 6 & 3)];
+  return (word >> (unit & 63) & 1) != 0;
 }
 
 /* Find any of up to four individual bytes in a word at once. Check the
@@ -11256,35 +11253,37 @@ static uint32_t nts_regexp_find_small(const unsigned char *data,
 }
 
 uint32_t nts_regexp_find(const void *data, uint32_t length, uint32_t wide,
-                         uint32_t at, const uint32_t *ranges, uint32_t count) {
-  if (at >= length || count == 0)
+                         uint32_t at, const NtsRegExpSet *set) {
+  if (at >= length)
     return length;
   if (wide == 0) {
-    unsigned char needles[4];
-    uint32_t size = 0;
-    bool small = true;
-    for (uint32_t i = 0; i < count && ranges[2 * i] < 256; ++i) {
-      const uint32_t end = ranges[2 * i + 1] < 256 ? ranges[2 * i + 1] : 256;
-      if (end - ranges[2 * i] > sizeof(needles) - size) {
-        small = false;
-        break;
-      }
-      for (uint32_t unit = ranges[2 * i]; unit < end; ++unit)
-        needles[size++] = (unsigned char)unit;
-    }
     const unsigned char *bytes = (const unsigned char *)data;
-    if (small && size == 0)
+    switch (set->needle_count) {
+    case 0:
       return length;
-    if (small && size == 1) {
-      const unsigned char *found = memchr(bytes + at, needles[0], length - at);
+    case 1: {
+      const unsigned char *found =
+          memchr(bytes + at, set->needles[0], length - at);
       return found == NULL ? length : (uint32_t)(found - bytes);
     }
-    if (small)
-      return nts_regexp_find_small(bytes, length, at, needles, size);
+    case 2:
+    case 3:
+    case 4:
+      return nts_regexp_find_small(bytes, length, at, set->needles,
+                                   set->needle_count);
+    default:
+      break;
+    }
+    const uint64_t *latin1 = set->blocks + ((uint32_t)set->pages[0] << 2);
+    for (; at < length; ++at) {
+      if (latin1[bytes[at] >> 6] >> (bytes[at] & 63) & 1)
+        return at;
+    }
+    return length;
   }
-  const NtsUnits units = {.data = data, .length = length, .wide = wide != 0};
+  const uint16_t *units = (const uint16_t *)data;
   for (; at < length; ++at) {
-    if (nts_regexp_in_ranges(nts_units_at(units, at), ranges, count))
+    if (nts_regexp_set_has_unit(set, units[at]))
       return at;
   }
   return length;

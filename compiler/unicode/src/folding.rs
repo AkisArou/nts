@@ -1,4 +1,4 @@
-//! Case-insensitive RegExp matching, decided at compile time: ECMA-262's
+//! Case-insensitive `RegExp` matching, decided at compile time: ECMA-262's
 //! `Canonicalize` under its two rules, and the closure of a character set
 //! under it, generated from the vendored UCD by `build.rs`.
 

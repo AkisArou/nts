@@ -689,58 +689,102 @@ fn emitted_programs_ship_only_the_notices_for_their_linked_components() {
             },
         ),
     ] {
-        let unicode = needs.any();
-        let (dir, emitted) = emit(name, source);
-        assert_eq!(emitted.unicode_needs(), needs);
-        let mut expected = vec!["notices/zmij/LICENSE"];
-        if unicode {
-            expected.push("notices/unicode-data/LICENSE");
-        }
-        expected.sort_unstable();
-        let mut actual: Vec<_> = emitted
+        ships_only_its_notices(name, source, needs);
+    }
+}
+
+/// The `RegExp` sets a property escape prints are UCD data: the program
+/// carries the Unicode notice, and no runtime file.
+#[test]
+fn a_property_escape_ships_the_unicode_notice() {
+    require_clang();
+    for (name, source, needs) in [
+        (
+            // A property escape prints UCD-derived sets into the program's
+            // own matcher: the notice, and no runtime file.
+            "notices-regexp-property",
+            r"export function value(s: string): boolean { return /\p{L}/u.test(s); }",
+            nts_codegen_c::UnicodeNeeds {
+                regexp_sets: true,
+                ..nts_codegen_c::UnicodeNeeds::NONE
+            },
+        ),
+        (
+            // Its control: a hand-written set is no Unicode data.
+            "notices-regexp-class",
+            r"export function value(s: string): boolean { return /[a-z]/u.test(s); }",
+            nts_codegen_c::UnicodeNeeds::NONE,
+        ),
+        (
+            // A property the graph drops with its repeat prints no set.
+            "notices-regexp-dropped",
+            r"export function value(s: string): boolean { return /\p{L}{0}/u.test(s); }",
+            nts_codegen_c::UnicodeNeeds::NONE,
+        ),
+    ] {
+        ships_only_its_notices(name, source, needs);
+    }
+}
+
+fn ships_only_its_notices(name: &str, source: &str, needs: nts_codegen_c::UnicodeNeeds) {
+    let unicode = needs.any();
+    let (dir, emitted) = emit(name, source);
+    assert_eq!(emitted.unicode_needs(), needs);
+    let mut expected = vec!["notices/zmij/LICENSE"];
+    if unicode {
+        expected.push("notices/unicode-data/LICENSE");
+    }
+    expected.sort_unstable();
+    let mut actual: Vec<_> = emitted
+        .support_files()
+        .into_iter()
+        .filter(|file| file.name.starts_with("notices/"))
+        .map(|file| file.name)
+        .collect();
+    actual.sort_unstable();
+    assert_eq!(
+        actual, expected,
+        "only linked third-party components owe notice files"
+    );
+    for notice in actual {
+        assert!(dir.join(notice).is_file(), "missing {notice}");
+    }
+    assert_eq!(
+        dir.join("notices").join("unicode-data/LICENSE").is_file(),
+        unicode,
+        "unicode-data/LICENSE"
+    );
+    // No quickjs code is linked any more, so its license never ships.
+    assert!(
+        !dir.join("notices").join("quickjs/LICENSE").exists(),
+        "quickjs/LICENSE"
+    );
+    assert!(
+        emitted
             .support_files()
-            .into_iter()
+            .iter()
             .filter(|file| file.name.starts_with("notices/"))
-            .map(|file| file.name)
-            .collect();
-        actual.sort_unstable();
-        assert_eq!(
-            actual, expected,
-            "only linked third-party components owe notice files"
-        );
-        for notice in actual {
-            assert!(dir.join(notice).is_file(), "missing {notice}");
-        }
-        assert_eq!(
-            dir.join("notices").join("unicode-data/LICENSE").is_file(),
-            unicode,
-            "unicode-data/LICENSE"
-        );
-        // No quickjs code is linked any more, so its license never ships.
-        assert!(
-            !dir.join("notices").join("quickjs/LICENSE").exists(),
-            "quickjs/LICENSE"
-        );
-        assert!(
-            emitted
-                .support_files()
-                .iter()
-                .filter(|file| file.name.starts_with("notices/"))
-                .all(|file| !file.compiled)
-        );
-        if unicode {
-            let text = std::fs::read_to_string(dir.join("notices/unicode-data/LICENSE")).unwrap();
-            assert!(text.starts_with("UNICODE LICENSE V3\n"));
-            assert!(text.contains("Copyright © 1991-2026 Unicode, Inc."));
-            assert!(text.ends_with("authorization of the copyright holder.\n"));
-            // Only the called direction's tables ship; the other direction
-            // is compiled out of the runtime with them.
-            let tables = std::fs::read_to_string(dir.join("nts_unicode_tables.h")).unwrap();
-            assert_eq!(tables.contains("__nts_case_lower_tables"), needs.lower);
-            assert_eq!(tables.contains("__nts_case_upper_tables"), needs.upper);
-        } else {
-            assert!(!dir.join("nts_unicode_tables.h").exists());
-        }
+            .all(|file| !file.compiled)
+    );
+    assert_eq!(
+        dir.join("nts_unicode.h").is_file(),
+        needs.helpers(),
+        "nts_unicode.h"
+    );
+    if unicode {
+        let text = std::fs::read_to_string(dir.join("notices/unicode-data/LICENSE")).unwrap();
+        assert!(text.starts_with("UNICODE LICENSE V3\n"));
+        assert!(text.contains("Copyright © 1991-2026 Unicode, Inc."));
+        assert!(text.ends_with("authorization of the copyright holder.\n"));
+    }
+    if needs.case() {
+        // Only the called direction's tables ship; the other direction
+        // is compiled out of the runtime with them.
+        let tables = std::fs::read_to_string(dir.join("nts_unicode_tables.h")).unwrap();
+        assert_eq!(tables.contains("__nts_case_lower_tables"), needs.lower);
+        assert_eq!(tables.contains("__nts_case_upper_tables"), needs.upper);
+    } else {
+        assert!(!dir.join("nts_unicode_tables.h").exists());
     }
 }
 

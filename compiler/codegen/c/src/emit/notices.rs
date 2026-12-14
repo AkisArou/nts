@@ -12,10 +12,12 @@ use super::{Support, UnicodeNeeds};
 #[derive(Clone, Copy)]
 enum Reach {
     Always,
-    /// Any Unicode helper: the shared header and the Unicode data notice.
-    /// Case conversion and normalization print tables from the same UCD
-    /// model, under one notice.
+    /// Any Unicode helper: the shared header.
     Unicode,
+    /// Any UCD-derived data: the Unicode data notice. Case conversion,
+    /// normalization and `RegExp` property sets print tables from the same UCD
+    /// model, under one notice.
+    UnicodeData,
     Case,
     Normalization,
 }
@@ -24,7 +26,8 @@ impl Reach {
     fn reached(self, needs: UnicodeNeeds) -> bool {
         match self {
             Self::Always => true,
-            Self::Unicode => needs.any(),
+            Self::Unicode => needs.helpers(),
+            Self::UnicodeData => needs.any(),
             Self::Case => needs.case(),
             Self::Normalization => needs.normalization(),
         }
@@ -145,7 +148,7 @@ static CATALOG: [Catalogued; 14] = [
         "notices/unicode-data/LICENSE",
         |_| nts_unicode::LICENSE,
         false,
-        Reach::Unicode,
+        Reach::UnicodeData,
     ),
 ];
 

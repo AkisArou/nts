@@ -17,12 +17,15 @@ fn shape(expr: &regexp::Expr) -> Value {
     };
     match expr {
         regexp::Expr::Empty => json!(["empty"]),
-        regexp::Expr::Consume(set) => Value::Array(
+        // The oracle projects a set onto code units, as below, so a `u`
+        // pattern's supplementary members are compared elsewhere.
+        regexp::Expr::Consume { set, .. } => Value::Array(
             std::iter::once(json!("set"))
                 .chain(
                     set.ranges()
                         .iter()
-                        .flat_map(|&(start, end)| [json!(start), json!(end)]),
+                        .filter(|&&(start, _)| start < regexp::UNIT_END)
+                        .flat_map(|&(start, end)| [json!(start), json!(end.min(regexp::UNIT_END))]),
                 )
                 .collect(),
         ),
@@ -180,5 +183,169 @@ fn unchecked_javascript_braced_quantifier_requires_an_atom() {
                     .any(|func| func.name == "test")
             );
         }
+    }
+}
+
+/// The sets a literal without choices consumes, in matching order: the
+/// continuation from its entry, not the steps' storage order.
+fn consumed(token: &str) -> Vec<Vec<(u32, u32)>> {
+    let matcher = regexp::literal(&JsText::from(token)).expect("a compiled literal");
+    let mut sets = Vec::new();
+    let mut at = matcher.entry;
+    while let regexp::Step::Consume { set, next } = &matcher.steps[at] {
+        sets.push(set.ranges().to_vec());
+        at = *next;
+    }
+    assert_eq!(
+        matcher.steps[at],
+        regexp::Step::Accept,
+        "{token} has choices"
+    );
+    sets
+}
+
+#[test]
+fn unicode_literals_consume_code_points() {
+    // A pair in the source, its escaped halves and a braced escape are one
+    // code point; without `u` the source pair is two units.
+    let deseret = vec![vec![(0x1_0400, 0x1_0401)]];
+    assert_eq!(consumed("/𐐀/u"), deseret);
+    assert_eq!(consumed(r"/\uD801\uDC00/u"), deseret);
+    assert_eq!(consumed(r"/\u{10400}/u"), deseret);
+    assert_eq!(
+        consumed("/𐐀/"),
+        vec![vec![(0xD801, 0xD802)], vec![(0xDC00, 0xDC01)]]
+    );
+    // A complement under `u` runs to the last code point.
+    assert_eq!(
+        consumed("/[^a]/u"),
+        vec![vec![(0, 0x61), (0x62, 0x11_0000)]]
+    );
+    assert_eq!(consumed("/[^a]/"), vec![vec![(0, 0x61), (0x62, 0x1_0000)]]);
+    assert_eq!(
+        consumed("/./u"),
+        vec![vec![(0, 10), (11, 13), (14, 0x2028), (0x202A, 0x11_0000)]]
+    );
+}
+
+#[test]
+fn property_escapes_name_the_unicode_crates_sets() {
+    let letters = consumed(r"/\p{L}/u").remove(0);
+    let expected: Vec<(u32, u32)> = nts_unicode::property_escape("L", None)
+        .unwrap()
+        .iter()
+        .map(|&(lo, hi)| (lo, hi + 1))
+        .collect();
+    assert_eq!(letters, expected);
+    assert_eq!(consumed(r"/\p{gc=L}/u")[0], letters);
+    assert_eq!(consumed(r"/\p{General_Category=Letter}/u")[0], letters);
+    // `\P` and a negated class of `\p` are the same complement.
+    assert_eq!(consumed(r"/\P{L}/u"), consumed(r"/[^\p{L}]/u"));
+    assert_eq!(consumed(r"/[\p{L}\P{L}]/u"), vec![vec![(0, 0x11_0000)]]);
+    // Without `u`, `\p` is the letter p.
+    assert_eq!(consumed(r"/\p/")[0], vec![(0x70, 0x71)]);
+    for token in [
+        r"/\p{Letter_}/u",
+        r"/\p{letter}/u",
+        r"/\p{sc=L}/u",
+        r"/\p{L/u",
+    ] {
+        assert_eq!(
+            regexp::literal(&JsText::from(token)),
+            Err(regexp::Error::Syntax("invalid property name")),
+            "{token}"
+        );
+    }
+}
+
+#[test]
+fn unicode_prefilters_search_the_units_a_character_begins_with() {
+    let matcher = regexp::literal(&JsText::from(r"/[\u{10400}-\u{1044F}é]x/u")).unwrap();
+    // Deseret's lead surrogate stands for its whole block.
+    assert_eq!(
+        matcher.first.as_ref().unwrap().ranges(),
+        &[(0xE9, 0xEA), (0xD801, 0xD802)]
+    );
+    assert!(matcher.unicode());
+    let set = regexp::CharacterSet::from_ranges(vec![(0x41, 0x5B)]);
+    assert!(!matcher.decodes(&set));
+    let surrogates = regexp::CharacterSet::from_ranges(vec![(0xDC00, 0xE000)]);
+    assert!(matcher.decodes(&surrogates));
+}
+
+#[test]
+fn a_pattern_whose_prefilter_is_empty_matches_nothing() {
+    // An empty `first` (no unit can begin a match) or an empty `required`
+    // (one set every match must consume has no members) rules out every
+    // subject; a set with one member does not.
+    for token in [r"/[]/", r"/\P{Any}/u", r"/[^\p{Any}]/u", r"/x[]/u"] {
+        let matcher = regexp::literal(&JsText::from(token)).unwrap();
+        assert!(matcher.matches_nothing(), "{token}");
+    }
+    for token in [r"/[a]/", r"/\p{Any}/u", r"/x[a]/u", r"/[]?/", r"/x|[]/"] {
+        let matcher = regexp::literal(&JsText::from(token)).unwrap();
+        assert!(!matcher.matches_nothing(), "{token}");
+    }
+}
+
+#[test]
+fn a_property_escape_marks_its_matcher_as_unicode_data() {
+    // A step consuming a set generated from the UCD owes the data's notice;
+    // a hand-written class, `\s` and `\w` (ECMA-262's own lists), and a
+    // property the graph drops with its repeat do not.
+    for token in [
+        r"/\p{L}/u",
+        r"/[\P{Lu}x]/u",
+        r"/a|\p{Script=Greek}/u",
+        r"/\p{L}?/u",
+        r"/x\p{L}{0,1}/u",
+        r"/\p{L}{0}\p{N}/u",
+    ] {
+        let matcher = regexp::literal(&JsText::from(token)).unwrap();
+        assert!(matcher.unicode_data, "{token}");
+    }
+    for token in [
+        r"/[a-z]/u",
+        r"/\s\w./u",
+        r"/\u{1F600}/u",
+        r"/\p{L}{0}/u",
+        r"/x(?:a|[\p{L}]){0}y/u",
+        r"/\p{L}{0}[a-z]/u",
+    ] {
+        let matcher = regexp::literal(&JsText::from(token)).unwrap();
+        assert!(!matcher.unicode_data, "{token}");
+    }
+}
+
+#[test]
+fn an_escaped_lead_without_an_escaped_trail_leaves_the_next_escape_whole() {
+    // `\uD800` then `\d`, `\u0041` or `\x41`: the lookahead for a trail
+    // gives back everything it read, so the next escape means itself.
+    for (token, members) in [
+        (r"/\uD800\d/u", [0x31, 0x39, 0x64]),
+        (r"/\uD800\u0041/u", [0x41, 0x41, 0x5C]),
+        (r"/\uD800\x41/u", [0x41, 0x41, 0x78]),
+    ] {
+        let parsed = regexp::parse_literal(&JsText::from(token)).unwrap();
+        let regexp::Expr::Sequence(terms) = &parsed.expr else {
+            panic!("{token} is a sequence");
+        };
+        let sets: Vec<_> = terms
+            .iter()
+            .map(|term| match term {
+                regexp::Expr::Consume { set, .. } => set,
+                other => panic!("{token}: {other:?}"),
+            })
+            .collect();
+        assert_eq!(sets.len(), 2, "{token}");
+        assert_eq!(sets[0].ranges(), [(0xD800, 0xD801)], "{token}");
+        let has = |point: u32| {
+            sets[1]
+                .ranges()
+                .iter()
+                .any(|&(start, end)| (start..end).contains(&point))
+        };
+        assert!(has(members[0]) && has(members[1]), "{token}");
+        assert!(!has(members[2]), "{token} reads the backslash as text");
     }
 }

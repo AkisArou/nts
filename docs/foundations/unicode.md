@@ -92,6 +92,9 @@ checker's lag recorded as known gaps.
      reordering, composition), not only the compatibility mappings.
 
    The generator encodes these edges, and a fixture per edge holds them.
+   UCD-derived data in a program's output brings the Unicode License V3
+   notice with it: the case and normalization tables, and the sets a
+   `\p{…}` matcher prints into the program.
 3. **The runtime keeps small hand-written algorithms:** case mapping (with
    Final_Sigma and the four locale rules V8 applies: `az`/`tr`, `lt`, `el`),
    normalization, grapheme breaking, RegExp folding, East Asian width. The
@@ -244,4 +247,5 @@ sources, is [in the records](../records/notebooks/studies/unicode.md).
 - `normalize-latin1`
 - `normalize-mixed`
 - `node-utf8`
+- `regexp-property-letters`
 - `utf8-encode`

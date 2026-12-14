@@ -1,63 +1,164 @@
 //! Spell the literal continuation graph as C control flow.
 
-use nts_codegen_common::regexp::{Pool, resume_points};
-use nts_core::hir::regexp::{CharacterSet, Matcher, STICKY, Step};
+use nts_codegen_common::regexp::{Membership, Pool, Table, resume_points};
+use nts_core::hir::regexp::{Matcher, STICKY, Step};
 use std::fmt::Write as _;
 
 pub(super) fn emit(pool: &Pool<'_>) -> String {
     let mut out = String::new();
+    for (id, table) in pool.tables() {
+        emit_table(&mut out, id, &table);
+    }
     for (id, matcher) in pool.iter() {
-        emit_matcher(&mut out, id, matcher);
+        emit_matcher(&mut out, pool, id, matcher);
     }
     out
 }
 
-fn ranges(out: &mut String, id: usize, name: &str, set: &CharacterSet) -> String {
-    if set.ranges().is_empty() {
-        return "NULL".into();
-    }
-    let label = format!("__nts_regexp_{id}_{name}");
-    let _ = write!(out, "static const uint32_t {label}[] = {{");
-    for &(start, end) in set.ranges() {
-        let _ = write!(out, "{start}, {end},");
+fn emit_table(out: &mut String, id: usize, table: &Table) {
+    let name = format!("__nts_regexp_set_{id}");
+    let _ = write!(out, "static const uint8_t {name}_pages[256] = {{");
+    for page in table.pages {
+        let _ = write!(out, "{page},");
     }
     let _ = writeln!(out, "}};");
-    label
+    let _ = write!(out, "static const uint64_t {name}_blocks[] = {{");
+    for word in table.blocks.iter().flatten() {
+        let _ = write!(out, "UINT64_C({word}),");
+    }
+    let _ = writeln!(out, "}};");
+    if !table.supplementary.is_empty() {
+        let _ = write!(out, "static const uint32_t {name}_supplementary[] = {{");
+        for &(start, end) in &table.supplementary {
+            let _ = write!(out, "{start},{end},");
+        }
+        let _ = writeln!(out, "}};");
+        // The last pair starting at or before `point`, by bisection over a
+        // count the program knows.
+        let _ = writeln!(
+            out,
+            "static inline bool {name}_has(uint32_t point) {{\n  const uint32_t *range = {name}_supplementary;\n  uint32_t count = {}u;\n  while (count > 1) {{\n    const uint32_t half = count >> 1;\n    range += point >= range[2 * half] ? 2 * half : 0;\n    count -= half;\n  }}\n  return point >= range[0] && point < range[1];\n}}",
+            table.supplementary.len()
+        );
+    }
+    if !table.prefilter {
+        return;
+    }
+    // C11 has no empty initializer: a set without needles spells a zero.
+    let needles = match table.needles.as_deref() {
+        Some(bytes) if !bytes.is_empty() => bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+        _ => "0".to_owned(),
+    };
+    let _ = writeln!(
+        out,
+        "static const NtsRegExpSet {name} = {{{name}_pages, {name}_blocks, {}, {{{needles}}}}};",
+        table.needles.as_ref().map_or(5, Vec::len)
+    );
 }
 
-fn emit_matcher(out: &mut String, id: usize, matcher: &Matcher) {
-    let first = matcher
-        .first
-        .as_ref()
-        .map(|set| (ranges(out, id, "first", set), set.ranges().len()));
-    let required = matcher
-        .required
-        .as_ref()
-        .map(|set| (ranges(out, id, "required", set), set.ranges().len()));
+/// A test of `unit`, a code point, against a set.
+fn member(membership: Membership<'_>, decodes: bool, has_supplementary: bool) -> String {
+    match membership {
+        Membership::Ranges(ranges) => ranges
+            .iter()
+            .map(|&(start, end)| {
+                if end == start + 1 {
+                    format!("unit == {start}u")
+                } else {
+                    format!("(unit - {start}u) < {}u", end - start)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" || "),
+        Membership::Table(id) => {
+            let set = format!("__nts_regexp_set_{id}");
+            let bit = format!(
+                "({set}_blocks[(uint32_t){set}_pages[unit >> 8] << 2 | (unit >> 6 & 3)] >> (unit & 63) & 1)"
+            );
+            match (decodes, has_supplementary) {
+                (false, _) => bit,
+                (true, false) => format!("(unit < 0x10000u && {bit})"),
+                (true, true) => {
+                    format!("(unit < 0x10000u ? {bit} : {set}_has(unit))")
+                }
+            }
+        }
+    }
+}
+
+/// Whether the units at `at - 1` and `at` are a lead and a trail surrogate.
+fn splits_pair(at: &str) -> String {
+    format!(
+        "wide && {at} > 0 && {at} < length && (units[{at}] & 0xFC00u) == 0xDC00u && (units[{at} - 1] & 0xFC00u) == 0xD800u"
+    )
+}
+
+fn emit_matcher(out: &mut String, pool: &Pool<'_>, id: usize, matcher: &Matcher) {
+    emit_search(out, pool, id, matcher);
+    let _ = writeln!(
+        out,
+        "static const NtsRegExpMatcher __nts_regexp_{id} = {{__nts_regexp_search_{id}, {}, {}}};",
+        matcher.repeat_slots, matcher.flags
+    );
+}
+
+fn emit_search(out: &mut String, pool: &Pool<'_>, id: usize, matcher: &Matcher) {
     let sticky = matcher.flags & STICKY != 0;
+    let unicode = matcher.unicode();
     let _ = writeln!(
         out,
         "static uint64_t __nts_regexp_search_{id}(const void *data, uint32_t length, uint32_t wide, uint32_t from, NtsRegExpScratch *scratch) {{"
     );
-    let _ = writeln!(out, "  uint32_t start = from, at, unit;");
-    let _ = writeln!(out, "  (void)data; (void)wide; (void)unit; (void)scratch;");
-    if let Some((ranges, count)) = required {
+    let _ = writeln!(out, "  uint32_t start = from, at, unit, step;");
+    let _ = writeln!(out, "  const uint16_t *units = (const uint16_t *)data;");
+    let _ = writeln!(
+        out,
+        "  (void)data; (void)wide; (void)unit; (void)step; (void)units; (void)scratch;"
+    );
+    if matcher.matches_nothing() {
         let _ = writeln!(
             out,
-            "  if (nts_regexp_find(data, length, wide, from, {ranges}, {count}) == length) return UINT64_MAX;"
+            "  (void)length; (void)start; (void)at;\n  return UINT64_MAX;\n}}"
+        );
+        return;
+    }
+    if unicode {
+        // A search under `u` that starts inside a surrogate pair starts at
+        // its lead, as node does.
+        let _ = writeln!(out, "  if ({}) --start;", splits_pair("start"));
+    }
+    if let Some(set) = &matcher.required {
+        let _ = writeln!(
+            out,
+            "  if (nts_regexp_find(data, length, wide, start, &__nts_regexp_set_{}) == length) return UINT64_MAX;",
+            pool.table(set)
         );
     }
     let _ = writeln!(out, "candidate:");
-    if let Some((ranges, count)) = first {
+    if let Some(set) = &matcher.first {
         let _ = writeln!(
             out,
-            "  at = nts_regexp_find(data, length, wide, start, {ranges}, {count});"
+            "  at = nts_regexp_find(data, length, wide, start, &__nts_regexp_set_{});",
+            pool.table(set)
         );
         let _ = writeln!(
             out,
             "  if (at == length{}) return UINT64_MAX;",
             if sticky { " || at != start" } else { "" }
         );
+        if unicode {
+            // The first unit found is a trail whose lead is not a start:
+            // no match starts inside the pair.
+            let _ = writeln!(
+                out,
+                "  if (at != start && {}) {{ start = at + 1; goto candidate; }}",
+                splits_pair("at")
+            );
+        }
         let _ = writeln!(out, "  start = at;");
     } else {
         let _ = writeln!(out, "  at = start;");
@@ -65,7 +166,7 @@ fn emit_matcher(out: &mut String, id: usize, matcher: &Matcher) {
     let _ = writeln!(out, "  goto rx{};", matcher.entry);
     for (index, step) in matcher.steps.iter().enumerate() {
         let _ = writeln!(out, "rx{index}:");
-        emit_step(out, step);
+        emit_step(out, pool, matcher, step);
     }
     let _ = writeln!(out, "backtrack:");
     let resume = resume_points(matcher);
@@ -81,49 +182,50 @@ fn emit_matcher(out: &mut String, id: usize, matcher: &Matcher) {
         let _ = writeln!(out, "  }}");
     }
     if !sticky {
-        let _ = writeln!(out, "  if (start < length) {{ ++start; goto candidate; }}");
+        if unicode {
+            // AdvanceStringIndex: past a whole surrogate pair.
+            let _ = writeln!(
+                out,
+                "  if (start < length) {{ start += 1 + (wide && start + 1 < length && (units[start] & 0xFC00u) == 0xD800u && (units[start + 1] & 0xFC00u) == 0xDC00u); goto candidate; }}"
+            );
+        } else {
+            let _ = writeln!(out, "  if (start < length) {{ ++start; goto candidate; }}");
+        }
     }
     let _ = writeln!(out, "  return UINT64_MAX;");
     let _ = writeln!(out, "}}");
-    let _ = writeln!(
-        out,
-        "static const NtsRegExpMatcher __nts_regexp_{id} = {{__nts_regexp_search_{id}, {}, {}}};",
-        matcher.repeat_slots, matcher.flags
-    );
 }
 
-fn emit_step(out: &mut String, step: &Step) {
+fn emit_step(out: &mut String, pool: &Pool<'_>, matcher: &Matcher, step: &Step) {
     match step {
         Step::Accept => {
             let _ = writeln!(out, "  return (uint64_t)start << 32 | at;");
         }
         Step::Consume { set, next } => {
+            if set.ranges().is_empty() {
+                let _ = writeln!(out, "  goto backtrack;");
+                return;
+            }
             let _ = writeln!(out, "  if (at >= length) goto backtrack;");
             let _ = writeln!(
                 out,
-                "  unit = wide ? ((const uint16_t *)data)[at] : ((const uint8_t *)data)[at];"
+                "  unit = wide ? units[at] : ((const uint8_t *)data)[at];"
             );
-            let mut tests = set
-                .ranges()
-                .iter()
-                .map(|&(start, end)| {
-                    if end == start + 1 {
-                        format!("unit == {start}")
-                    } else {
-                        format!("(unit - {start}u) < {}u", end - start)
-                    }
-                })
-                .peekable();
-            if tests.peek().is_none() {
-                let _ = writeln!(out, "  goto backtrack;");
-            } else {
+            let decodes = matcher.decodes(set);
+            if decodes {
                 let _ = writeln!(
                     out,
-                    "  if (!({})) goto backtrack;",
-                    tests.collect::<Vec<_>>().join(" || ")
+                    "  step = 1;\n  if (wide && (unit & 0xFC00u) == 0xD800u && at + 1 < length && (units[at + 1] & 0xFC00u) == 0xDC00u) {{ unit = 0x10000u + ((unit - 0xD800u) << 10) + (units[at + 1] - 0xDC00u); step = 2; }}"
                 );
-                let _ = writeln!(out, "  ++at; goto rx{next};");
             }
+            let test = member(
+                pool.membership(set),
+                decodes,
+                set.end() > nts_core::hir::regexp::UNIT_END,
+            );
+            let _ = writeln!(out, "  if (!({test})) goto backtrack;");
+            let advance = if decodes { "at += step" } else { "++at" };
+            let _ = writeln!(out, "  {advance}; goto rx{next};");
         }
         Step::Assert { end, next } => {
             let bound = if *end { "length" } else { "0" };
