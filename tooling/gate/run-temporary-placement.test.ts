@@ -5,7 +5,8 @@ import {join} from 'node:path';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 import {captureRunTemporary} from './run-temporary.ts';
 import {adoptPreparedRunTemporary,registerRunTemporaryLaunch} from './run-temporary-lifetime.ts';
-import {acquireTemporaryPlacement,validTemporaryPlacement,type TemporaryUnit} from './run-temporary-placement.ts';
+import {acquireTemporaryPlacement,observeTemporaryUnit,validTemporaryPlacement,type TemporaryUnit} from './run-temporary-placement.ts';
+import {USER_MANAGER_PROBE_MS,UserBusUnreachableError,type UserManagerSpawn} from './user-manager.ts';
 import {durableRecord} from './durable-record.ts';
 import {testScratch} from './test-scratch.ts';
 
@@ -15,6 +16,27 @@ const invocation='a'.repeat(32),launcher='launcher.scope';
 const sliceGroup=root+'/'+slice;
 const active=(group:string,extra:Partial<TemporaryUnit>={}):TemporaryUnit=>
   ({load:'loaded',state:'active',group,slice:'',invocation,bindsTo:[],boundBy:[],after:[],...extra});
+
+for(const phase of ['tooling-setup','tooling-cleanup'] as const)test(`a withheld placement response holds ${phase} within the manager probe bound`,()=>{
+  const timeout=Object.assign(Error('fixture withheld the systemctl reply'),{code:'ETIMEDOUT'});
+  let calls=0;
+  const withheld:UserManagerSpawn=(command,args,options)=>{
+    calls++;
+    assert.equal(command,'systemctl');
+    assert.deepEqual(args.slice(0,4),['--user','show','--all',unit]);
+    assert.deepEqual(options,{encoding:'utf8',timeout:USER_MANAGER_PROBE_MS,killSignal:'SIGKILL'});
+    return {pid:1,output:[],stdout:'',stderr:'',status:null,signal:'SIGKILL',error:timeout};
+  };
+  assert.throws(()=>observeTemporaryUnit(unit,phase,withheld),error=>{
+    assert.ok(error instanceof UserBusUnreachableError);
+    assert.equal(error.kind,'user-manager');
+    assert.equal(error.phase,phase);
+    assert.equal(error.cause,timeout);
+    assert.match(error.message,/fixture\.service: systemd user manager did not answer within/);
+    return true;
+  });
+  assert.equal(calls,1);
+});
 
 test('only an exact parent slice with an ordered owner binding widens acquisition',()=>{
   const member=sliceGroup+'/'+unit,owner=active(member,{slice});

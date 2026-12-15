@@ -64,7 +64,7 @@ export type UserManagerCommand='systemctl'|'busctl';
 export type UserManagerResult={status:number|null;signal:NodeJS.Signals|null;stdout:string;stderr:string;error?:Error;
   /** This answer followed one bus-unreachable attempt. */
   retried:boolean};
-export type UserManagerSpawn=(command:string,args:string[],options:{encoding:'utf8';timeout?:number})=>SpawnSyncReturns<string>;
+export type UserManagerSpawn=(command:string,args:string[],options:{encoding:'utf8';timeout?:number;killSignal?:'SIGKILL'})=>SpawnSyncReturns<string>;
 
 /** How a call ended, never 'undefined': its exit status or signal, or its spawn error. */
 export function userManagerExit(result:Pick<UserManagerResult,'status'|'signal'|'error'>):string{
@@ -104,7 +104,7 @@ const evidence=(fault:HostFault)=>'bus' in fault?fault.bus:`ended by signal ${fa
 export function userManager(command:UserManagerCommand,args:readonly string[],
   options:{phase:UserManagerPhase;timeoutMs?:number;once?:boolean},spawn:UserManagerSpawn=spawnSync):UserManagerResult{
   const attempt=(retried:boolean):UserManagerResult=>{
-    const result=spawn(command,['--user',...args],{encoding:'utf8',...(options.timeoutMs===undefined?{}:{timeout:options.timeoutMs})});
+    const result=spawn(command,['--user',...args],{encoding:'utf8',...(options.timeoutMs===undefined?{}:{timeout:options.timeoutMs,killSignal:'SIGKILL'})});
     return {status:result.status,signal:result.signal,stdout:result.stdout??'',stderr:result.stderr??'',...(result.error?{error:result.error}:{}),retried};
   };
   const first=attempt(false),firstFault=hostFault(first);

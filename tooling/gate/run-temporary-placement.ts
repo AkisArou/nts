@@ -2,7 +2,7 @@
 import {basename,dirname} from 'node:path';
 import {processCgroup} from '../landing/tree-users.ts';
 import {rankHierarchySlice} from './scopes/bound-slice.ts';
-import {userManager,userManagerFailure} from './user-manager.ts';
+import {USER_MANAGER_PROBE_MS,UserBusUnreachableError,userManager,userManagerFailure,type UserManagerPhase,type UserManagerSpawn} from './user-manager.ts';
 
 type SlicePlacement={unit:string;group:string;invocation:string};
 export type TemporaryPlacement={group:string;slice?:SlicePlacement};
@@ -26,9 +26,11 @@ export function validTemporaryPlacement(value:TemporaryPlacement,unit:string):bo
 }
 
 const properties=['Id','LoadState','ActiveState','ControlGroup','Slice','InvocationID','BindsTo','BoundBy','After'] as const;
-export const observeTemporaryUnit:TemporaryManager=unit=>{
+export function observeTemporaryUnit(unit:string,phase:UserManagerPhase='tooling-setup',spawn?:UserManagerSpawn):TemporaryUnit{
   if(!UNIT.test(unit))throw Error('invalid run temporary unit: '+unit);
-  const result=userManager('systemctl',['show','--all',unit,...properties.map(name=>'--property='+name)],{phase:'tooling-setup'});
+  const result=userManager('systemctl',['show','--all',unit,...properties.map(name=>'--property='+name)],{phase,timeoutMs:USER_MANAGER_PROBE_MS},spawn);
+  if((result.error as NodeJS.ErrnoException|undefined)?.code==='ETIMEDOUT')
+    throw new UserBusUnreachableError(phase,`run temporary placement ${unit}: systemd user manager did not answer within ${USER_MANAGER_PROBE_MS} ms`,{cause:result.error});
   if(result.error||result.status!==0)throw Error('run temporary placement '+unit+': '+userManagerFailure(result));
   const rows=new Map(result.stdout.trimEnd().split('\n').map(line=>{
     const at=line.indexOf('=');return [line.slice(0,at),line.slice(at+1)] as const;
@@ -42,7 +44,7 @@ export const observeTemporaryUnit:TemporaryManager=unit=>{
   if(get('Id')!==unit)throw Error('run temporary placement unit changed: '+unit);
   return {load:get('LoadState'),state:get('ActiveState'),group:get('ControlGroup'),slice:get('Slice'),
     invocation:get('InvocationID'),bindsTo:words('BindsTo'),boundBy:words('BoundBy'),after:words('After')};
-};
+}
 
 /** The shared rank, app and user-manager slices supply placement only.
  * A slice that has its own lifecycle is evidence when it is this unit's

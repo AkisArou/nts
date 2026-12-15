@@ -305,11 +305,9 @@ export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
     }
   };visit('tooling');visit('compiler',true);visit('runtime',true);
   function *sourceInputs():Iterable<SourceInput>{for(const file of inputs)yield {file,source:readFileSync(join(root,file),'utf8'),...(file.endsWith('.sh')?{parseFile:file+'.generated.ts'}:{})};}
-  for(const file of inputs)if(file.startsWith('tooling/')){
-    const source=readFileSync(join(root,file),'utf8');
-    signals.push(...rankSliceWriterProblems(file,source),...slicePlacementProblems(file,source),...temporaryLaunchProblems(file,source));
-  }
-  inspectSourceBatches(api,sourceInputs(),facts=>{if(facts.file.endsWith('.sh')){oracleShells.push({file:facts.file,source:facts.source,shell:facts.shell});testProfiles.push(...inspectShellCargoTests(facts.file,facts.source,facts.shell),...inspectShellCargoCalls(facts.file,facts.source,facts.shell));gitInvocations.push(...inspectShellGit(facts.file,facts.source,facts.shell));signals.push(...inspectShellSignalSends(facts.file,facts.source,facts.shell));}sources.set(facts.file,inspectHostSource(facts.file,facts.source,api,inspect,facts,(generated,offset,argv)=>{
+  inspectSourceBatches(api,sourceInputs(),facts=>{
+    signals.push(...rankSliceWriterProblems(facts.file,facts.source),...slicePlacementProblems(facts.file,facts.source),...temporaryLaunchProblems(facts));
+    if(facts.file.endsWith('.sh')){oracleShells.push({file:facts.file,source:facts.source,shell:facts.shell});testProfiles.push(...inspectShellCargoTests(facts.file,facts.source,facts.shell),...inspectShellCargoCalls(facts.file,facts.source,facts.shell));gitInvocations.push(...inspectShellGit(facts.file,facts.source,facts.shell));signals.push(...inspectShellSignalSends(facts.file,facts.source,facts.shell));}sources.set(facts.file,inspectHostSource(facts.file,facts.source,api,inspect,facts,(generated,offset,argv)=>{
     signals.push(...movedEnvironmentImportProblems(generated,argv,offset));
     signals.push(...inspectSignalSends(generated,offset));
     signals.push(...rawFlockProblems(generated,offset));

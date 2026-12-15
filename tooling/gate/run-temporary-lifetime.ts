@@ -323,7 +323,7 @@ export function closeRunTemporary(file:string,token:string,home:string,green:boo
     if(r.closed){if(lstatSync(r.temporary.path,{throwIfNoEntry:false}))throw Error('closed run temporary is present again: '+r.run);return r.closed;}
     if(options.backstop){
       if(ownUnit()!==r.backstop)throw Error('run temporary backstop unit mismatch: '+r.run);
-      const {invocation,state}=observeTemporaryUnit(r.unit);
+      const {invocation,state}=observeTemporaryUnit(r.unit,'tooling-cleanup');
       if(invocation&&invocation!==r.invocation)throw Error('run temporary owner unit invocation changed: '+r.run);
       if(!['inactive','failed'].includes(state))throw Error('run temporary owner unit has not ended: '+r.run+'; '+r.unit+' '+state);
       const pid=Number(r.owner.split(' ')[1]);

@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { fileInput } from './reader-inputs/main.ts';
+import { inspectSourceBatches } from './source-facts.ts';
 import { slicePlacementProblems, temporaryLaunchProblems } from "./slice-placers.ts";
 
 test("a slice placement outside the reviewed placers is refused; a reviewed placer, a test and a look-alike flag are not", () => {
@@ -20,12 +24,30 @@ test("a slice placement outside the reviewed placers is refused; a reviewed plac
   assert.deepEqual(slicePlacementProblems("tooling/census/run262.ts", "const slice1 = argv.includes('--slice1');\n"), []);
 });
 
+const {API}=createRequire(import.meta.url)('typescript/sync') as typeof import('typescript/sync');
+
+function launchProblems(file:string,source:string):string[]{
+  const api=new API(),problems:string[]=[];
+  try{inspectSourceBatches(api,[{file,source}],facts=>problems.push(...temporaryLaunchProblems(facts)));}
+  finally{api.close();}
+  return problems;
+}
+
 test('a raw start cannot bypass the run scratch handoff',()=>{
   const unbound="spawn('systemd-run', ['--user', '--scope', 'true']);";
-  const checked="const options = temporaryScopeBinding(unit, owner); spawn('systemd-run', options);";
+  const checked="import {temporaryScopeBinding} from '../gate/run-temporary-lifetime.ts'; const binding=temporaryScopeBinding(unit, owner); spawn('systemd-run', ['--user', ...binding, 'true']);";
   const known="tooling/chromium/browser.ts";
-  assert.match(temporaryLaunchProblems("tooling/gate/new-launcher.ts",unbound).join("\n"),/without a checked binding/);
-  assert.match(temporaryLaunchProblems(known,unbound).join("\n"),/without a checked binding/);
-  assert.deepEqual(temporaryLaunchProblems(known,checked),[]);
-  assert.match(temporaryLaunchProblems(known,checked+'\n'+unbound).join("\n"),/without a checked binding/);
+  assert.match(launchProblems("tooling/gate/new-launcher.ts",unbound).join("\n"),/without a checked binding/);
+  assert.match(launchProblems(known,unbound).join("\n"),/without a checked binding/);
+  assert.deepEqual(launchProblems(known,checked),[]);
+  assert.match(launchProblems(known,checked+'\n'+unbound).join("\n"),/without a checked binding/);
+});
+
+test('the Chromium launcher must pass its binding to systemd-run',()=>{
+  const file='tooling/chromium/browser.ts';
+  const original=readFileSync(fileInput(new URL('../chromium/browser.ts',import.meta.url)),'utf8');
+  const unbound=original.replace('...binding, "dbus-run-session"','...[], "dbus-run-session"');
+  assert.notEqual(unbound,original);
+  assert.deepEqual(launchProblems(file,original),[]);
+  assert.match(launchProblems(file,unbound).join("\n"),/tooling\/chromium\/browser\.ts:\d+: .*without a checked binding/);
 });
