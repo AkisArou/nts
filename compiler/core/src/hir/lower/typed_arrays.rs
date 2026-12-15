@@ -911,12 +911,7 @@ impl FuncBuilder<'_> {
             // `inspectValueWithin` to `StringDecoder#constructor`.
             "join" => {
                 let separator = self.join_separator(id, arguments)?;
-                Ok(self.call_runtime(
-                    "nts_view_join",
-                    vec![receiver, separator],
-                    HirType::Managed(ManagedType::String),
-                    &origin,
-                ))
+                self.checked_array_join(id, "nts_view_join_bounded", receiver, separator)
             }
             other => Err(self.unsupported(
                 id,

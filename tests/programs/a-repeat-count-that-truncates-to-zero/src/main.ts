@@ -19,15 +19,6 @@ function attempt(n: number): string {
   }
 }
 
-// **Every count here is written, none comes from the harness's pool**, and that is
-// deliberate rather than tidy. An arm driven at the pool's own values reaches a count
-// like `1e30`, where node throws a catchable `RangeError` ("Invalid string length")
-// and this runtime **aborts** (`nts_str_repeat` refuses a result longer than 2^32-1).
-// An abort is a *declined* case, so such an arm makes this example one of the
-// "compared only part of their cases" ten, and the gate's ceiling on those is a
-// ceiling because the right direction is down. The too-long-string abort is a real gap
-// and a separate one; it is not what this fixture is about.
-//
 // `n` is taken and multiplied by zero so each arm is still *driven* -- a function with
 // no scalar argument is compared nothing at all.
 
@@ -60,4 +51,10 @@ export function infinities(n: number): number {
 /** **Control.** An ordinary count still repeats, and a zero one is `""`. */
 export function ordinary(n: number): number {
   return attempt(3).length + attempt(0).length + n * 0;
+}
+
+/** Includes large finite counts such as 1e30, whose result cannot fit. */
+export function varyingCount(n: number): number {
+  const result = attempt(n);
+  return result === "threw" ? -1 : result.length;
 }

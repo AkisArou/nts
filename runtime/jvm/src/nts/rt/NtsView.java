@@ -218,6 +218,15 @@ public abstract class NtsView extends NtsAnyView {
         }
         return out.toString();
     }
+    public static String joinBounded(NtsView view, String separator, int limit) {
+        int n = elements(view);
+        if ((long) Math.max(0, n - 1) * separator.length() > limit) { return null; }
+        StringBuilder out = new StringBuilder(NtsArrays.joinCapacity(n, separator, 8));
+        for (int i = 0; i < n; i++) {
+            if (!NtsArrays.appendJoinedNumber(out, i == 0 ? "" : separator, view.readAt(i), limit)) { return null; }
+        }
+        return out.toString();
+    }
 
     public static double indexOf(NtsView view, double value, double from) {
         NtsBuffer.alive(view.buffer);

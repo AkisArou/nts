@@ -6346,3 +6346,22 @@ materialized substring keys.
 The owner asked for a follow-up to probe the Map with a borrowed span and
 materialize the key when it is stored.
 [#1653](https://github.com/AkisArou/nts/issues/1653)
+## Pack relative relocations within the existing glibc floor (12-17)
+
+The owner approved using ELF RELR for x86-64 GNU/Linux PIE executables.
+The loader can decode the static string data pointers from compact relative
+entries while the program retains its always-valid pointer layout. The
+binary's independent glibc version needs decide whether packing fits its
+existing deployment floor. An eligible link uses the packed artifact.
+Products with an older or unknown floor get the ordinary link.
+Speculation uses the unchanged driver checked by the bundled archive owner.
+Custom driver or resolver arguments retain the original invocation because
+they can select relocation policy and request outputs deriving their names
+from the executable path.
+## Share Node's maximum string length across backends (12-15)
+
+The owner approved Node's maximum of 536,870,888 UTF-16 code units for C,
+LLVM, N-API, the JVM and the rebuilt Wasm backend in #1478. One compiler
+constant governs the language limit across those backends. Runtime storage
+keeps its own bound. A length check stays at its original operation even
+when a concat chain allocates and copies only at its final link. [Strings](../../foundations/strings.md#decisions)

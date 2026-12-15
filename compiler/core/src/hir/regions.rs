@@ -245,7 +245,10 @@ fn helper_by_name(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Optio
         | "nts_number_to_precision"
         | "nts_array_new"
         | "nts_array_new_uninitialized"
-        | "nts_array_join_str" => Helper::Makes,
+        | "nts_array_join_str"
+        | "nts_array_join_str_bounded"
+        | "nts_array_join_num_bounded"
+        | "nts_view_join_bounded" => Helper::Makes,
         // The reference slice allocates even for an empty or full range.
         // It retains the selected elements in the new array.
         "nts_array_slice" | "nts_array_slice_ref" => Helper::Copies { from: 0 },

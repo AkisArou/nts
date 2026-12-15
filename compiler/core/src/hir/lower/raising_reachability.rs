@@ -306,6 +306,8 @@ fn a_synthesized_throw(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
         || probe.array_constructor_may_raise(at)
         || probe.data_view_property_can_raise(at)
         || an_operator_that_can_raise(probe, at)
+        || super::string_lengths::an_operator_can_exceed_length(probe, at)
+        || super::string_lengths::a_method_can_exceed_length(probe, at)
         || probe.iterators.close_can_raise(at)
         || an_immutable_store(probe, at)
         || (probe.kind_of(at).is_some_and(declares_a_class)
@@ -1014,6 +1016,7 @@ pub(super) fn a_copy_can_contain(
     // Both checks raise in the current body and have no raising entry to name.
     if probe.array_constructor_may_raise(call)
         || probe.data_view_property_can_raise(call)
+        || super::string_lengths::a_method_can_exceed_length(probe, call)
         || !a_call_that_can_raise(snapshot, probe, throwing, call)
     {
         return true;
@@ -1135,6 +1138,7 @@ pub(super) fn a_call_that_can_raise(
 ) -> bool {
     if probe.array_constructor_may_raise(call)
         || probe.data_view_property_can_raise(call)
+        || super::string_lengths::a_method_can_exceed_length(probe, call)
         || !probe.implicit_iterator_callees(call).is_empty()
         || probe.iterators.close_can_raise(call)
     {

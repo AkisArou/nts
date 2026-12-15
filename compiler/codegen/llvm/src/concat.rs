@@ -13,6 +13,12 @@ use super::{
 // NtsConcatPart's data, length, and tag. Strings carry only the width bit.
 const PART: &str = "{ ptr, i32, i8 }";
 
+pub(super) fn length(out: &str, fragment: &str) -> String {
+    format!(
+        "{out}.at = getelementptr {PART}, ptr {fragment}, i32 0, i32 1\n  {out}.raw = load i32, ptr {out}.at, align 4"
+    )
+}
+
 pub(super) fn fragment(
     func: &Func,
     out: &str,

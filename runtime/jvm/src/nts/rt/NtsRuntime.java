@@ -814,8 +814,10 @@ public final class NtsRuntime {
         if (count <= 0 || s.isEmpty()) { return ""; }
         if (count == 1) { return s; }
         int length = NtsArrays.checkedLength((long) s.length() * count);
-        StringBuilder out = new StringBuilder(length);
-        for (int i = 0; i < count; ++i) { out.append(s); }
+        StringBuilder out = new StringBuilder(length).append(s);
+        while (out.length() < length) {
+            out.append(out, 0, Math.min(out.length(), length - out.length()));
+        }
         return out.toString();
     }
     private static void appendPad(StringBuilder out, String pad, int amount) {
@@ -845,15 +847,11 @@ public final class NtsRuntime {
      * class, and one entry spelled differently is the asymmetry that goes wrong
      * the next time somebody adds a name.
      *
-     * <p>{@code --release 8} compiles {@code +} to a {@code StringBuilder}
-     * rather than to {@code invokedynamic makeConcatWithConstants}, which is
-     * what keeps the no-{@code invokedynamic} ratchet green here. That ratchet
-     * is no longer about the Android floor, which is 29 and would dex an
-     * {@code invoke-custom} happily; {@code runtime_jar.rs} says what it does
-     * still catch.
+     * <p>{@code String.concat} allocates the result directly at its final
+     * length, which the language guard has already checked.
      */
     public static String concat(String a, String b) {
-        return a + b;
+        return String.valueOf(a).concat(String.valueOf(b));
     }
 
     public static String strSubstring(String s, double from, double to) {
@@ -2021,6 +2019,9 @@ public final class NtsRuntime {
         for (int i = 0; i < a.length; ++i) { if (i != 0) { out.append(separator); } appendJoinElement(out, a[i]); }
         return out.toString();
     }
+    public static String arrayJoinStrBounded(Object[] a, String separator, int limit) {
+        return NtsArrays.joinText(a, a.length, separator, limit);
+    }
     /**
      * A subscript that may be fractional, out of range, or not a number at all.
      *
@@ -2127,6 +2128,14 @@ public final class NtsRuntime {
                 out.append(separator);
             }
             appendNumber(out, a[i]);
+        }
+        return out.toString();
+    }
+    public static String arrayJoinNumBounded(double[] a, String separator, int limit) {
+        if ((long) Math.max(0, a.length - 1) * separator.length() > limit) { return null; }
+        StringBuilder out = new StringBuilder(NtsArrays.joinCapacity(a.length, separator, 8));
+        for (int i = 0; i < a.length; i++) {
+            if (!NtsArrays.appendJoinedNumber(out, i == 0 ? "" : separator, a[i], limit)) { return null; }
         }
         return out.toString();
     }

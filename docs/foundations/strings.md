@@ -139,6 +139,11 @@ left to right, as written, so evaluating every operand first would change
 getters and exceptions. Growth keeps the old storage alive until the append
 has finished reading it.
 
+Concatenation, repeat, padding and join raise `RangeError` with the message
+`Invalid string length` when the result would exceed the string length limit.
+Fused concatenations keep the length check for each original operation at its
+evaluation point. A failed append leaves the value being assigned intact.
+
 ## What not to do
 
 - **No UTF-8 storage.**
@@ -193,6 +198,10 @@ the code.
   `rss-clbg-k-nucleotide-32768`.
   [Decision](../records/notebooks/decisions-log.md#accept-the-k-nucleotide-peak-rss-rise-12-17)
   [Evidence](../records/1581-k-nucleotide-peak-rss.md)
+- The compiler uses Node's maximum string length of 536,870,888 UTF-16 code
+  units for C, LLVM, N-API, the JVM and the rebuilt Wasm backend. One compiler
+  constant sets this language limit. `NTS_MAX_LENGTH` bounds runtime storage.
+  [Decision record](../records/notebooks/decisions-log.md#share-nodes-maximum-string-length-across-backends-12-15)
 
 ## Rows
 

@@ -6113,6 +6113,16 @@ fn text_operation(
         }
         OpKind::Length(of) => {
             let returns = ty_of(&op.ty, func)?;
+            if matches!(func.value(*of).kind, OpKind::StringFragment { .. }) {
+                let raw = format!("{out}.raw");
+                let mut lines = vec![concat::length(&out, &name(*of))];
+                lines.push(if returns == "i32" {
+                    format!("{out} = add i32 {raw}, 0")
+                } else {
+                    converted(&out, "i32", returns, &raw, func)?
+                });
+                return Ok(lines.join("\n  "));
+            }
             if func.values[of.0 as usize].ty == HirType::Erased {
                 // The shape guard proves array identity. A tuple also has that
                 // identity, so the descriptor must supply the storage count.

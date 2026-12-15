@@ -265,20 +265,17 @@ fn worth_guarding(func: &Func) -> bool {
     let recurses = func.values.iter().any(|op| {
         matches!(&op.kind, OpKind::Call { callee: Callee::Direct(name), .. } if *name == func.name)
     });
-    let loops = func
-        .blocks
-        .iter()
-        .enumerate()
-        .any(|(at, block)| match &block.terminator {
-            Terminator::Jump { target, .. } => target.0 as usize <= at,
-            Terminator::Branch {
-                then_target,
-                else_target,
-                ..
-            } => then_target.0 as usize <= at || else_target.0 as usize <= at,
-            Terminator::Return(_) | Terminator::Unreachable | Terminator::FellThrough => false,
-        });
-    recurses || loops
+    recurses
+        || func.blocks.iter().enumerate().any(|(at, block)| {
+            // Every cycle has an edge to an equal or earlier block index. A forward
+            // execution path into an earlier-allocated catch block can too.
+            block
+                .terminator
+                .successors()
+                .iter()
+                .any(|target| target.0 as usize <= at)
+                && super::loops::in_a_cycle(func, BlockId(u32::try_from(at).unwrap_or(u32::MAX)))
+        })
 }
 
 /// A copy of a function whose float parameters are the whole numbers only.

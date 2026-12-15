@@ -199,7 +199,7 @@ NTS_RUNTIME_SYMBOLS_BEGIN
  * and each of them already says what it wants; what none of them could say is
  * how many others there are. */
 
-/* The longest array or string this runtime will build: 2^31 - 2.
+/* The array and string storage bound: 2^31 - 2.
  *
  * `2^31` rather than `2^32` so that a length is an `int32` and the loop counter
  * comparing against it is one too -- an `i64` induction variable is a shape
@@ -3766,6 +3766,13 @@ NtsString *nts_array_join_str(const NtsArray *a, const NtsString *sep);
  * the result wide. */
 NtsString *nts_array_join_num(const NtsArray *a, const NtsString *sep);
 NtsString *nts_view_join(const NtsView *view, const NtsString *sep);
+/* A null result means the total exceeded the language operation's limit. */
+NtsString *nts_array_join_str_bounded(const NtsArray *a, const NtsString *sep,
+                                      uint32_t limit);
+NtsString *nts_array_join_num_bounded(const NtsArray *a, const NtsString *sep,
+                                      uint32_t limit);
+NtsString *nts_view_join_bounded(const NtsView *view, const NtsString *sep,
+                                 uint32_t limit);
 NtsArray *nts_array_reverse_ref(NtsArray *a);
 
 /* `xs.sort()` on an array of strings, with **no comparator**.
@@ -4165,8 +4172,9 @@ void nts_str_number_fragment(NtsStringFragment *part, double value);
 void nts_str_bool_fragment(NtsStringFragment *part, bool value);
 void nts_str_bigint_fragment(NtsStringFragment *part, uint64_t low,
                              uint64_t high);
-/* The emitters sum at width u64, check once, then fill disjoint unit spans
- * of the fresh inline allocation. The descriptors borrow through the copy. */
+/* The language checks each concatenation's length before this allocation.
+ * The emitters sum at width u64 and fill disjoint spans of the allocation.
+ * The descriptors borrow through the copy. */
 NTS_ALLOCATES NtsString *nts_str_concat_alloc(uint64_t length, int wide);
 void nts_str_concat_write_part(NtsString *string, uint32_t offset,
                                const void *data, uint32_t length, uint32_t kind,

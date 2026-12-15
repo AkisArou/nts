@@ -120,6 +120,13 @@ pub(super) fn plan(func: &Func, reuse: Option<Reuse<'_>>) -> Fold {
         for (position, &id) in block.ops.iter().enumerate() {
             locations[id.0 as usize] = (at, position);
             for operand in operands_of(&func.value(id).kind) {
+                // A primitive format's frame descriptor supplies the same length
+                // as the string it replaces. This read need not force a copy.
+                if matches!(func.value(id).kind, OpKind::Length(_))
+                    && conversion(func.value(operand)).is_some()
+                {
+                    continue;
+                }
                 reads[operand.0 as usize].record(Some(id));
             }
             if concat(func.value(id)).is_some() {

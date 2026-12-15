@@ -279,6 +279,17 @@ pub fn growable_external(name: &str, holds: &str) -> Option<(String, &'static st
             "joinStr",
             format!("(L{class};Ljava/lang/String;)Ljava/lang/String;"),
         ),
+        bounded
+            if matches!(
+                (bounded, holds),
+                ("join_str_bounded", "L") | ("join_num_bounded", "D")
+            ) =>
+        {
+            (
+                "joinStrBounded",
+                format!("(L{class};Ljava/lang/String;I)Ljava/lang/String;"),
+            )
+        }
         "new" | "new_uninitialized" => ("of", format!("(D)L{class};")),
         _ => return None,
     };
@@ -442,6 +453,11 @@ pub fn array_external(name: &str, element: &str) -> Option<(&'static str, &'stat
             "arrayJoinNum",
             format!("({array}Ljava/lang/String;)Ljava/lang/String;"),
         ),
+        "nts_array_join_num_bounded" if element == "D" => (
+            RUNTIME,
+            "arrayJoinNumBounded",
+            format!("({array}Ljava/lang/String;I)Ljava/lang/String;"),
+        ),
         "nts_array_at" => (RUNTIME, "arrayAt", format!("({array}D)D")),
         "nts_array_at_value" => (
             RUNTIME,
@@ -495,6 +511,11 @@ pub fn array_external(name: &str, element: &str) -> Option<(&'static str, &'stat
             RUNTIME,
             "arrayJoinStr",
             format!("({array}Ljava/lang/String;)Ljava/lang/String;"),
+        ),
+        "nts_array_join_str_bounded" if element == "L" => (
+            RUNTIME,
+            "arrayJoinStrBounded",
+            format!("({array}Ljava/lang/String;I)Ljava/lang/String;"),
         ),
         _ => return None,
     })
@@ -644,6 +665,11 @@ fn value_external(name: &str) -> Option<(&'static str, &'static str, &'static st
             types::VIEW_BASE,
             "join",
             "(Lnts/rt/NtsView;Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        "nts_view_join_bounded" => (
+            types::VIEW_BASE,
+            "joinBounded",
+            "(Lnts/rt/NtsView;Ljava/lang/String;I)Ljava/lang/String;",
         ),
         "nts_is_view_kind" => (types::VALUE, "isViewKind", "(Lnts/rt/NtsValue;D)Z"),
         _ => return None,

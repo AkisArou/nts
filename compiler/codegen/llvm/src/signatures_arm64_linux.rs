@@ -280,9 +280,21 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_join_num_bounded",
+        returns: "ptr",
+        params: &["ptr", "ptr", "i32"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_join_str",
         returns: "ptr",
         params: &["ptr", "ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_join_str_bounded",
+        returns: "ptr",
+        params: &["ptr", "ptr", "i32"],
         attributes: &[],
     },
     Signature {
@@ -3294,6 +3306,12 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         name: "nts_view_join",
         returns: "ptr",
         params: &["ptr", "ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_view_join_bounded",
+        returns: "ptr",
+        params: &["ptr", "ptr", "i32"],
         attributes: &[],
     },
     Signature {

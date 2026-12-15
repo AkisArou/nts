@@ -846,13 +846,7 @@ impl FuncBuilder<'_> {
         // has to be, and it is the whole of what used to make this refuse.
         if name == "join" {
             let separator = self.join_separator(id, arguments)?;
-            let origin = self.origin(id);
-            return Ok(self.call_runtime(
-                "nts_array_join_num",
-                vec![receiver, separator],
-                HirType::Managed(ManagedType::String),
-                &origin,
-            ));
+            return self.checked_array_join(id, "nts_array_join_num_bounded", receiver, separator);
         }
         if name == "toReversed" {
             return Ok(self.lower_to_reversed(id, receiver, &array, false));
@@ -1486,16 +1480,7 @@ impl FuncBuilder<'_> {
         // path, which has a helper that formats them.
         if name == "join" && text {
             let separator = self.join_separator(id, arguments)?;
-            let origin = self.origin(id);
-            return Ok(self.push(
-                OpKind::Call {
-                    callee: Callee::External("nts_array_join_str".to_owned()),
-                    args: vec![receiver, separator],
-                    frame: None,
-                },
-                HirType::Managed(ManagedType::String),
-                origin,
-            ));
+            return self.checked_array_join(id, "nts_array_join_str_bounded", receiver, separator);
         }
         // Lowered before the helper is chosen, because the choice now depends
         // on the needle's type and not only on the array's.

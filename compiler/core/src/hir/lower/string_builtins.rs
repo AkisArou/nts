@@ -85,14 +85,14 @@ impl FuncBuilder<'_> {
                     };
                     let value = self.lower_expression(*expression)?;
                     let value = self.as_string(*expression, value)?;
-                    result = Some(self.join(part, result, value, &text));
+                    result = Some(self.checked_template_part(part, result, value)?);
 
                     let literal_text = self.node(*literal).text.clone().unwrap_or_default();
                     if !literal_text.is_empty() {
                         let origin = self.origin(*literal);
                         let piece =
                             self.push(OpKind::ConstString(literal_text), text.clone(), origin);
-                        result = Some(self.join(part, result, piece, &text));
+                        result = Some(self.checked_template_part(part, result, piece)?);
                     }
                 }
                 _ => return Err(self.unsupported(part, "a template part of unexpected shape")),
@@ -106,6 +106,18 @@ impl FuncBuilder<'_> {
         }
         let origin = self.origin(id);
         Ok(self.push(OpKind::ConstString("".into()), text, origin))
+    }
+
+    fn checked_template_part(
+        &mut self,
+        at: NodeId,
+        left: Option<ValueId>,
+        right: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        match left {
+            Some(left) => self.checked_concat(at, left, right),
+            None => Ok(right),
+        }
     }
 
     /// Concatenate onto what a template has built so far, or start it.
@@ -568,60 +580,6 @@ impl FuncBuilder<'_> {
         )))
     }
 
-    /// A method on a string.
-    ///
-    /// Every one of these is a runtime call, because a string has no layout to
-    /// resolve a member against and no class the program declares. The set is
-    /// deliberately the operations that are *exactly* expressible over UTF-16
-    /// code units, which is what a `NtsString` holds -- so each is the same
-    /// function JavaScript specifies rather than an approximation of it.
-    ///
-    /// `toUpperCase`, `toLowerCase` and `trim` are absent for that reason. All
-    /// three are defined over Unicode, not over ASCII, and an ASCII version
-    /// would be right for most inputs and quietly wrong for the rest. Refusing
-    /// beats that.
-    /// The string calls whose n-ary form is a fold, and the empty one.
-    ///
-    /// `None` where the helper is neither, which is every other one: the arity
-    /// check is right about those, and the refusal it produces names the method.
-    fn fold_string_call(
-        &mut self,
-        helper: &str,
-        args: &[ValueId],
-        ty: &HirType,
-        origin: &Origin,
-    ) -> Option<ValueId> {
-        // **`s.concat()` is `s`.** With no arguments there is nothing to join,
-        // and the arity check would otherwise pad the missing one -- with a
-        // *number*, because the filler does not know this parameter is a
-        // string. That emitted `nts_concat(v0, v1)` with a `double` in the
-        // second slot, which clang rejects, on the gated binary, with no
-        // diagnostic from this compiler at all.
-        if helper == "nts_concat" && args.len() == 1 {
-            return Some(args[0]);
-        }
-
-        // **`s.concat(a, b, c)` is the fold**, for the reason
-        // `String.fromCharCode` folds: concatenation is associative and exact
-        // on strings, so pairing them left to right gives the string the n-ary
-        // call gives. The runtime offers two at a time and the arity check
-        // would otherwise refuse anything else as `a string method with this
-        // many arguments`, which is true of the helper and not of the method.
-        if helper == "nts_concat" && args.len() > 2 {
-            let mut folded = args[0];
-            for value in args.iter().skip(1) {
-                folded = self.runtime_call(
-                    "nts_concat",
-                    vec![folded, *value],
-                    ty.clone(),
-                    origin.clone(),
-                );
-            }
-            return Some(folded);
-        }
-        None
-    }
-
     /// **Every argument that is not a number is a `const NtsString *`.** The
     /// helpers `lower_string_method` calls take strings and numbers only; the
     /// numeric positions are the catalog's (`numeric_arguments::contract`),
@@ -789,13 +747,14 @@ impl FuncBuilder<'_> {
         // `"a".concat(o, "b")` with `o: any` reached `nts_concat` unchecked.
         self.require_string_arguments(id, &name, &args)?;
 
-        if let Some(folded) = self.fold_string_call(helper, &args, &ty, &origin) {
-            return Ok(folded);
-        }
-        // A count `repeat` will not accept throws before the helper is
-        // reached. See `guard_repeat_count`.
-        if helper == "nts_str_repeat" && args.len() == 2 {
-            self.guard_repeat_count(id, args[1])?;
+        if helper == "nts_concat" {
+            // Argument expressions have all run. Each future ToString conversion
+            // belongs in this loop, immediately before appending that argument.
+            let mut result = receiver;
+            for &value in &args[1..] {
+                result = self.checked_concat(id, result, value)?;
+            }
+            return Ok(result);
         }
 
         self.fill_string_arguments((id, name.as_str()), helper, arity, &mut args, &origin)?;
@@ -803,6 +762,17 @@ impl FuncBuilder<'_> {
         // The filler pads a missing argument with a number, which a string
         // position refuses here (`replace("a")`).
         self.require_string_arguments(id, &name, &args)?;
+
+        match (helper, args.as_slice()) {
+            ("nts_str_repeat", &[string, count]) => {
+                self.guard_repeat_count(id, count)?;
+                self.guard_repeat_length(id, string, count)?;
+            }
+            ("nts_str_pad_start" | "nts_str_pad_end", &[_, target, pad]) => {
+                self.guard_pad_length(id, target, pad)?;
+            }
+            _ => {}
+        }
 
         // `codePointAt` answers **`undefined`** for an index that is not there
         // and the helper answers NaN, which is not the same value: `?? 0` takes

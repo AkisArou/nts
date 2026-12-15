@@ -1056,6 +1056,9 @@ impl FuncBuilder<'_> {
 
         self.require_bigint_divisor(id, op, lhs, rhs)?;
 
+        if op == BinOp::Concat {
+            return self.checked_concat(id, lhs, rhs);
+        }
         let origin = self.origin(id);
         Ok(self.push(OpKind::Binary { op, lhs, rhs }, ty, origin))
     }

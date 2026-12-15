@@ -4434,12 +4434,11 @@ static uint16_t nts_unit_at(const NtsString *s, uint32_t at) {
  * Strings are values, so a copy is the same answer. */
 static NtsString *nts_str_pad(const NtsString *s, double target,
                               const NtsString *pad, int at_start) {
-  /* A NaN target fails both comparisons and asks for nothing, which is what
-   * `ToLength(NaN)` is. */
-  uint32_t want =
-      (target >= 0.0 && target <= 4294967295.0) ? (uint32_t)target : 0u;
-  uint32_t fill =
-      (want > s->length && pad->length > 0u) ? want - s->length : 0u;
+  /* The caller checks the target before narrowing when padding contributes
+   * units. A NaN target or empty filler leaves the input length alone. */
+  uint32_t fill = pad->length != 0u && target > (double)s->length
+                      ? (uint32_t)target - s->length
+                      : 0u;
   uint32_t total = s->length + fill;
   int wide = ((s->flags | (fill != 0u ? pad->flags : 0u)) & NTS_TWO_BYTE) != 0;
   NtsString *out = nts_str_raw(total, wide);
@@ -4662,23 +4661,24 @@ NtsString *nts_concat_into(NtsHeader *into, const NtsString *a,
   return out;
 }
 
-/* Lengths are summed before allocation, without rounding or wrapping. */
-static NtsString *nts_str_exact_total(uint64_t length, bool wide) {
+__attribute__((always_inline)) static inline void
+nts_write_u32_digits(void *out, uint32_t n, uint32_t length, bool wide);
+
+static inline NtsString *nts_str_allocate_total(uint64_t length, int wide) {
+  /* The caller enforces the language limit. Keep the allocator's storage
+   * invariant on internal callers, before narrowing their widened totals. */
   if (length > NTS_MAX_LENGTH) {
     fprintf(stderr, NTS_REFUSED "a string of %llu code units is too long\n",
             (unsigned long long)length);
     abort();
   }
-  return nts_str_raw((uint32_t)length, wide);
+  return nts_str_raw((uint32_t)length, wide != 0);
 }
-
-__attribute__((always_inline)) static inline void
-nts_write_u32_digits(void *out, uint32_t n, uint32_t length, bool wide);
 
 /* The emitters supply one scalar descriptor per part. ThinLTO can specialize
  * each fill to its part and width without importing a variable-arity loop. */
 NtsString *nts_str_concat_alloc(uint64_t length, int wide) {
-  return nts_str_exact_total(length, wide != 0);
+  return nts_str_allocate_total(length, wide);
 }
 
 __attribute__((always_inline)) void
@@ -5438,32 +5438,25 @@ NtsString *nts_str_relative_at(const NtsString *s, double at) {
 }
 
 NtsString *nts_str_repeat(const NtsString *s, double times) {
-  if (times != times || times < 0) {
-    times = 0;
-  }
-  times = floor(times);
-  /* A repeat that cannot fit in a string's length is an allocation that would
-   * fail anyway; refusing loudly beats a truncated answer. */
-  if (times * (double)s->length > 4294967295.0) {
-    fprintf(stderr,
-            NTS_REFUSED "repeat produces a string longer than 2^32-1\n");
-    abort();
-  }
-  uint32_t total = (uint32_t)(times * (double)s->length);
-  if (total == 0) {
+  if (!(times >= 1.0) || s->length == 0u) {
     return nts_str_alloc(0, 0);
   }
-  uint16_t *units =
-      (uint16_t *)nts_heap_alloc((size_t)total * sizeof(uint16_t), 0);
-  if (!units) {
-    fprintf(stderr, "nts: out of memory\n");
-    abort();
+  /* The language guard has checked the product before this allocation.
+   * Copy the original units once, then double the initialized prefix. */
+  uint32_t total = (uint32_t)(floor(times) * (double)s->length);
+  bool wide = (s->flags & NTS_TWO_BYTE) != 0;
+  NtsString *out = nts_str_raw(total, wide);
+  unsigned char *units = NTS_ELEMENTS(out, unsigned char);
+  size_t width = wide ? 2u : 1u;
+  size_t bytes = (size_t)total * width;
+  size_t written = (size_t)s->length * width;
+  memcpy(units, NTS_STRING_DATA(s), written);
+  while (written < bytes) {
+    size_t remaining = bytes - written;
+    size_t copy = remaining < written ? remaining : written;
+    memcpy(units + written, units, copy);
+    written += copy;
   }
-  for (uint32_t at = 0; at < total; at++) {
-    units[at] = nts_unit(s, at % s->length);
-  }
-  NtsString *out = nts_str_alloc(units, total);
-  nts_heap_free(units);
   return out;
 }
 
@@ -6650,6 +6643,16 @@ static void nts_join_put(NtsString *out, uint32_t offset, const char *from,
   }
 }
 
+/* Descriptor printing uses the storage check. A source join supplies its own
+ * semantic limit and can turn a null result into a catchable RangeError. */
+static inline NtsString *nts_str_join_allocation(uint64_t total, int wide,
+                                                 uint32_t limit) {
+  if (limit != UINT32_MAX && total > limit) {
+    return NULL;
+  }
+  return nts_str_allocate_total(total, wide);
+}
+
 /* `join`, on an array of numbers.
  *
  * The same two passes `nts_array_join_str` takes and one difference that
@@ -6661,16 +6664,20 @@ static void nts_join_put(NtsString *out, uint32_t offset, const char *from,
  *
  * Narrow unless the *separator* is wide, because every character a number
  * formats to is ASCII. */
-NtsString *nts_array_join_num(const NtsArray *a, const NtsString *sep) {
+NtsString *nts_array_join_num_bounded(const NtsArray *a, const NtsString *sep,
+                                      uint32_t limit) {
   const double *items = NTS_ITEMS(a, const double);
   uint32_t count = a->header.length;
   char scratch[32];
-  uint32_t total = count > 1u ? sep->length * (count - 1u) : 0u;
+  uint64_t total = count > 1u ? (uint64_t)sep->length * (count - 1u) : 0u;
   for (uint32_t at = 0; at < count; at++) {
     total += nts_join_one(scratch, items[at]);
   }
   int wide = count > 1u && (sep->flags & NTS_TWO_BYTE) != 0;
-  NtsString *out = nts_str_build(NULL, total, wide);
+  NtsString *out = nts_str_join_allocation(total, wide, limit);
+  if (!out) {
+    return NULL;
+  }
   uint32_t written = 0;
   for (uint32_t at = 0; at < count; at++) {
     if (at != 0) {
@@ -6684,18 +6691,26 @@ NtsString *nts_array_join_num(const NtsArray *a, const NtsString *sep) {
   return out;
 }
 
+NtsString *nts_array_join_num(const NtsArray *a, const NtsString *sep) {
+  return nts_array_join_num_bounded(a, sep, UINT32_MAX);
+}
+
 /* The same over a view, which differs only in how an element is read: a view
  * has an element width and an offset into a buffer, so `nts_view_get` is the
  * one place that knows how to fetch one. */
-NtsString *nts_view_join(const NtsView *view, const NtsString *sep) {
+NtsString *nts_view_join_bounded(const NtsView *view, const NtsString *sep,
+                                 uint32_t limit) {
   uint32_t count = (uint32_t)nts_view_length(view);
   char scratch[32];
-  uint32_t total = count > 1u ? sep->length * (count - 1u) : 0u;
+  uint64_t total = count > 1u ? (uint64_t)sep->length * (count - 1u) : 0u;
   for (uint32_t at = 0; at < count; at++) {
     total += nts_join_one(scratch, nts_view_get(view, (double)at));
   }
   int wide = count > 1u && (sep->flags & NTS_TWO_BYTE) != 0;
-  NtsString *out = nts_str_build(NULL, total, wide);
+  NtsString *out = nts_str_join_allocation(total, wide, limit);
+  if (!out) {
+    return NULL;
+  }
   uint32_t written = 0;
   for (uint32_t at = 0; at < count; at++) {
     if (at != 0) {
@@ -6707,6 +6722,10 @@ NtsString *nts_view_join(const NtsView *view, const NtsString *sep) {
     written += length;
   }
   return out;
+}
+
+NtsString *nts_view_join(const NtsView *view, const NtsString *sep) {
+  return nts_view_join_bounded(view, sep, UINT32_MAX);
 }
 
 /* Advance a cursor in a fresh string of the chosen width. */
@@ -6735,7 +6754,8 @@ nts_array_join_str_fill(unsigned char *out, const NtsString *const *items,
   }
 }
 
-NtsString *nts_array_join_str(const NtsArray *a, const NtsString *sep) {
+NtsString *nts_array_join_str_bounded(const NtsArray *a, const NtsString *sep,
+                                      uint32_t limit) {
   const NtsString *const *items = NTS_ITEMS(a, const NtsString *);
   const uint32_t count = a->header.length;
   const NtsUnits separator = count > 1u ? nts_units(sep) : (NtsUnits){0};
@@ -6750,7 +6770,10 @@ NtsString *nts_array_join_str(const NtsArray *a, const NtsString *sep) {
       wide |= (item->flags & NTS_TWO_BYTE) != 0;
     }
   }
-  NtsString *out = nts_str_exact_total(total, wide);
+  NtsString *out = nts_str_join_allocation(total, wide, limit);
+  if (!out) {
+    return NULL;
+  }
   unsigned char *units = (unsigned char *)out + NTS_STRING_UNITS;
   if (wide) {
     nts_array_join_str_fill(units, items, count, separator, true);
@@ -6758,6 +6781,10 @@ NtsString *nts_array_join_str(const NtsArray *a, const NtsString *sep) {
     nts_array_join_str_fill(units, items, count, separator, false);
   }
   return out;
+}
+
+NtsString *nts_array_join_str(const NtsArray *a, const NtsString *sep) {
+  return nts_array_join_str_bounded(a, sep, UINT32_MAX);
 }
 
 /* `Array.prototype.toString`: the elements joined by `","`, `null` and

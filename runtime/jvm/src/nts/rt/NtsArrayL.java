@@ -410,6 +410,9 @@ public final class NtsArrayL {
         }
         return out.toString();
     }
+    public static String joinStrBounded(NtsArrayL a, String separator, int limit) {
+        return NtsArrays.joinText(a.items, a.length, separator, limit);
+    }
     public static NtsValue popValue(NtsArrayL a) {
         return a.length == 0 ? NtsValue.UNDEFINED_VALUE : wrap(pop(a));
     }

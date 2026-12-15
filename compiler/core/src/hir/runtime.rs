@@ -67,6 +67,13 @@ pub enum Raising {
     Diverges,
 }
 
+pub(super) const STRING_JOIN_LIMIT_TYPE: HirType = HirType::Int {
+    bits: 32,
+    signed: false,
+};
+const BOUNDED_JOIN_PARAMETERS: Option<&[Option<HirType>]> =
+    Some(&[None, None, Some(STRING_JOIN_LIMIT_TYPE)]);
+
 /// Every helper, sorted by name so a lookup is a binary search.
 static SIGNATURES: &[Declared] = &[
     (
@@ -261,7 +268,19 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     ("nts_array_join_num", None, None, Raising::NoRaise),
+    (
+        "nts_array_join_num_bounded",
+        BOUNDED_JOIN_PARAMETERS,
+        None,
+        Raising::NoRaise,
+    ),
     ("nts_array_join_str", None, None, Raising::NoRaise),
+    (
+        "nts_array_join_str_bounded",
+        BOUNDED_JOIN_PARAMETERS,
+        None,
+        Raising::NoRaise,
+    ),
     ("nts_array_keep_first", None, None, Raising::NoRaise),
     (
         "nts_array_last_index_of",
@@ -3205,6 +3224,12 @@ static SIGNATURES: &[Declared] = &[
     ("nts_view_index", None, None, Raising::NoRaise),
     ("nts_view_index_fn", None, None, Raising::NoRaise),
     ("nts_view_join", None, None, Raising::NoRaise),
+    (
+        "nts_view_join_bounded",
+        BOUNDED_JOIN_PARAMETERS,
+        None,
+        Raising::NoRaise,
+    ),
     ("nts_view_lend_bytes", None, None, Raising::NoRaise),
     (
         "nts_view_length",
@@ -3580,6 +3605,9 @@ fn returns_acyclic_string(name: &str) -> bool {
             | "nts_number_to_fixed"
             | "nts_number_to_precision"
             | "nts_array_join_str"
+            | "nts_array_join_str_bounded"
+            | "nts_array_join_num_bounded"
+            | "nts_view_join_bounded"
             | "nts_json_quote"
             | "nts_json_syntax_message"
             | "nts_json_string"

@@ -65,6 +65,15 @@ impl ColdCopies {
     #[must_use]
     pub fn new(func: &Func) -> Self {
         let blocks = cold_blocks(func);
+        let measured: rustc_hash::FxHashSet<_> = func
+            .blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .filter_map(|&value| match func.value(value).kind {
+                OpKind::Length(of) => Some(of),
+                _ => None,
+            })
+            .collect();
         let mut numbers = FxHashMap::default();
         for (block, &cold) in func.blocks.iter().zip(&blocks) {
             if !cold {
@@ -75,7 +84,9 @@ impl ColdCopies {
                     continue;
                 };
                 for &part in parts {
-                    if let Some(number) = pure_number(func, part) {
+                    if !measured.contains(&part)
+                        && let Some(number) = pure_number(func, part)
+                    {
                         numbers.insert(part, number);
                     }
                 }
@@ -84,7 +95,7 @@ impl ColdCopies {
         Self { blocks, numbers }
     }
 
-    /// The HIR verifier gives each fragment exactly one use, its concat copy.
+    /// A fragment read by a length check stays at its original site.
     #[must_use]
     pub fn number(&self, part: ValueId) -> Option<ColdNumber> {
         self.numbers.get(&part).copied()

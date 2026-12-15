@@ -393,13 +393,19 @@ fn outline_func(func: &mut Func, taken: &mut FxHashSet<String>) -> Vec<(Func, Ou
         super::dce::prune_unreachable(func);
     }
     if !rematerialized.is_empty() {
-        // A shared block can still consume its fragment in the caller.
-        // Keep that producer until its last concat leaves the caller.
+        // A shared block can still read its fragment in the caller. Keep the
+        // producer where a copy or length check still needs it.
         for &id in func.blocks.iter().flat_map(|block| &block.ops) {
-            if let OpKind::ConcatParts(parts) = &func.value(id).kind {
-                for part in parts {
-                    rematerialized.remove(part);
+            match &func.value(id).kind {
+                OpKind::ConcatParts(parts) => {
+                    for part in parts {
+                        rematerialized.remove(part);
+                    }
                 }
+                OpKind::Length(of) => {
+                    rematerialized.remove(of);
+                }
+                _ => {}
             }
         }
         for block in &mut func.blocks {

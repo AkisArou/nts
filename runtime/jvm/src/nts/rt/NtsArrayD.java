@@ -376,6 +376,14 @@ public final class NtsArrayD {
         }
         return out.toString();
     }
+    public static String joinStrBounded(NtsArrayD a, String separator, int limit) {
+        if ((long) Math.max(0, a.length - 1) * separator.length() > limit) { return null; }
+        StringBuilder out = new StringBuilder(NtsArrays.joinCapacity(a.length, separator, 8));
+        for (int i = 0; i < a.length; i++) {
+            if (!NtsArrays.appendJoinedNumber(out, i == 0 ? "" : separator, a.items[i], limit)) { return null; }
+        }
+        return out.toString();
+    }
     public static NtsValue popValue(NtsArrayD a) {
         return a.length == 0 ? NtsValue.ABSENT_NUMBER : NtsValue.ofNumber(pop(a));
     }

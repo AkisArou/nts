@@ -62,4 +62,33 @@ final class NtsArrays {
         return (int) Math.max(16L, Math.min(65536L, size));
     }
 
+    static String joinText(Object[] items, int count, String separator, int limit) {
+        long length = (long) Math.max(0, count - 1) * separator.length();
+        for (int i = 0; i < count; i++) {
+            if (items[i] != null) { length += ((String) items[i]).length(); }
+        }
+        if (length > limit) { return null; }
+        StringBuilder out = new StringBuilder((int) length);
+        for (int i = 0; i < count; i++) {
+            if (i != 0) { out.append(separator); }
+            if (items[i] != null) { out.append((String) items[i]); }
+        }
+        return out.toString();
+    }
+
+    static boolean appendJoinedNumber(StringBuilder out, String separator, double value, int limit) {
+        long prefix = (long) out.length() + separator.length();
+        // Every Number spelling fits in 40 code units. Only format into a
+        // temporary when this bound cannot settle whether the part fits.
+        if (prefix + 40 <= limit) {
+            out.append(separator);
+            NtsRuntime.appendNumber(out, value);
+            return true;
+        }
+        String part = NtsRuntime.numberToString(value);
+        if (prefix + part.length() > limit) { return false; }
+        out.append(separator).append(part);
+        return true;
+    }
+
 }

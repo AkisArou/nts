@@ -1765,7 +1765,9 @@ fn check_lengths(func: &Func, problems: &mut Vec<Invalid>) {
             continue;
         };
         let found = &func.value(*of).ty;
-        if !super::carries_a_length(found) {
+        if !super::carries_a_length(found)
+            && !matches!(func.value(*of).kind, OpKind::StringFragment { .. })
+        {
             problems.push(Invalid::OperandType {
                 func: func.name.clone(),
                 op: "a length read from a type that keeps none",
@@ -2224,6 +2226,7 @@ fn check_string_fragments(func: &Func, problems: &mut Vec<Invalid>) {
         return;
     }
     let mut copies = rustc_hash::FxHashMap::default();
+    let mut measured = rustc_hash::FxHashSet::default();
     for &value in func.blocks.iter().flat_map(|block| &block.ops) {
         let Some(op) = func.values.get(value.0 as usize) else {
             continue;
@@ -2258,6 +2261,8 @@ fn check_string_fragments(func: &Func, problems: &mut Vec<Invalid>) {
             let fragment = matches!(input.kind, OpKind::StringFragment { .. });
             if copy && fragment {
                 *copies.entry(operand).or_insert(0) += 1;
+            } else if fragment && matches!(op.kind, OpKind::Length(_)) {
+                measured.insert(operand);
             } else if fragment || (copy && input.ty != string) {
                 reject(func, operand, problems);
             }
@@ -2271,7 +2276,7 @@ fn check_string_fragments(func: &Func, problems: &mut Vec<Invalid>) {
         }
     }
     for (fragment, count) in copies {
-        if count != 1 {
+        if count > 1 || (count == 0 && !measured.contains(&fragment)) {
             reject(func, fragment, problems);
         }
     }

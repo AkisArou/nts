@@ -6914,6 +6914,15 @@ fn memory_op(
                 value_name(*length)
             )
         }
+        OpKind::Length(fragment)
+            if matches!(func.value(*fragment).kind, OpKind::StringFragment { .. }) =>
+        {
+            let target = c_type(&op.ty, &op.origin)?;
+            format!(
+                "{name} = ({target})((const NtsStringFragment *){})->part.length;",
+                value_name(*fragment)
+            )
+        }
         OpKind::Length(array) => {
             let target = c_type(&op.ty, &op.origin)?;
             match context.program.string_views.read(func, value) {

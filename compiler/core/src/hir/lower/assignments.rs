@@ -329,6 +329,8 @@ impl FuncBuilder<'_> {
                 let origin = self.origin(id);
                 if bitwise_operator_of(op) {
                     self.push_bitwise(id, op, current, addend, ty, &origin)?
+                } else if op == BinOp::Concat {
+                    self.checked_concat(id, current, addend)?
                 } else {
                     self.require_bigint_divisor(id, op, current, addend)?;
                     self.push(

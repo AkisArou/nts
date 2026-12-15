@@ -1,7 +1,7 @@
 //! Bounds on storage at a producer, independent of how long it lives.
 
 use super::super::{
-    BinOp, Callee, Func, HirType, OpKind, StringFormat, ValueId,
+    BinOp, Callee, Func, HirType, Op, OpKind, StringFormat, ValueId,
     facts::{self, Facts},
 };
 use super::Storage;
@@ -81,10 +81,14 @@ pub(in crate::hir) fn frame_capacity(func: &Func, value: ValueId) -> Option<u32>
 }
 
 pub(in crate::hir) fn string_span(func: &Func, value: ValueId) -> Option<Facts> {
-    span_at(func, value, 0)
+    string_span_of(&func.values, value)
 }
 
-fn span_at(func: &Func, value: ValueId, depth: u32) -> Option<Facts> {
+pub(in crate::hir) fn string_span_of(values: &[Op], value: ValueId) -> Option<Facts> {
+    span_at(values, value, 0)
+}
+
+fn span_at(values: &[Op], value: ValueId, depth: u32) -> Option<Facts> {
     /// A slice of a slice of a slice is worth following; an unbounded chain is
     /// not, and a cheap cap means this needs no reasoning about cycles.
     const MAX_DEPTH: u32 = 8;
@@ -92,8 +96,8 @@ fn span_at(func: &Func, value: ValueId, depth: u32) -> Option<Facts> {
     if depth > MAX_DEPTH {
         return None;
     }
-    let span = |of: ValueId| Some(span_at(func, of, depth + 1)?.hi);
-    Some(match &func.values.get(value.0 as usize)?.kind {
+    let span = |of: ValueId| Some(span_at(values, of, depth + 1)?.hi);
+    Some(match &values.get(value.0 as usize)?.kind {
         // A literal's length is written down in the literal. It is the count of
         // UTF-16 code units and not of characters, which is what
         // `String::length` means -- an emoji is two.
@@ -113,11 +117,11 @@ fn span_at(func: &Func, value: ValueId, depth: u32) -> Option<Facts> {
         ),
         OpKind::StringFragment { input, format } => upto(match format {
             StringFormat::Number => {
-                let input = func.values.get(input.0 as usize)?;
+                let input = values.get(input.0 as usize)?;
                 // Widening an i32 to the formatter's double preserves its digits.
                 let ty = match input.kind {
                     OpKind::Convert(source) if input.ty == HirType::NUMBER => {
-                        &func.values.get(source.0 as usize)?.ty
+                        &values.get(source.0 as usize)?.ty
                     }
                     _ => &input.ty,
                 };
@@ -137,6 +141,9 @@ fn span_at(func: &Func, value: ValueId, depth: u32) -> Option<Facts> {
             args,
             ..
         } => match (name.as_str(), args.first()) {
+            ("nts_number_to_string", _) => upto(f64::from(NUMBER_STRING_MAX)),
+            ("nts_bool_to_string", _) => upto(5.0),
+            ("nts_bigint_to_string", _) => upto(40.0),
             // Both clamp into the receiver, so neither can be longer than it.
             ("nts_str_substring" | "nts_str_slice", Some(&source)) => upto(span(source)?),
             // At most one code unit, for two different reasons: `charAt` clamps
@@ -144,7 +151,8 @@ fn span_at(func: &Func, value: ValueId, depth: u32) -> Option<Facts> {
             // range, while `fromCharCode` truncates its argument to sixteen
             // bits and always yields exactly one.
             //
-            ("nts_str_at" | "nts_str_char_at" | "nts_string_from_char_code", _) => upto(1.0),
+            ("nts_str_at" | "nts_str_char_at", _) => upto(1.0),
+            ("nts_string_from_char_code", _) => Facts::constant(1.0),
             // One or two: a code point above the basic plane is a surrogate
             // pair, which is what makes this a different function.
             ("nts_string_from_code_point", _) => upto(2.0),
