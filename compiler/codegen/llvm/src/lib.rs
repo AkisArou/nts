@@ -4513,7 +4513,7 @@ fn load_units(
     views: &nts_core::hir::string_units::FuncViews,
     at: usize,
 ) -> String {
-    use nts_core::hir::layout::{LENGTH_OFFSET, POINTER, STRING_DATA, STRING_UNITS};
+    use nts_core::hir::layout::{FLAGS_OFFSET, LENGTH_OFFSET, STRING_DATA, STRING_UNITS};
     let string = views.views[at].string;
     let receiver = name(string);
     let (data, length, flags) = units(at);
@@ -4535,9 +4535,8 @@ fn load_units(
         "{length} = load i32, ptr {length}.at{}",
         tbaa("i32")
     ));
-    let offset = 2 * POINTER;
     lines.push(format!(
-        "{flags}.at = getelementptr i8, ptr {receiver}, i64 {offset}"
+        "{flags}.at = getelementptr i8, ptr {receiver}, i64 {FLAGS_OFFSET}"
     ));
     lines.push(format!("{flags} = load i32, ptr {flags}.at{}", tbaa("i32")));
     lines.join("\n  ")

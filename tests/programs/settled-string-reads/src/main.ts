@@ -87,6 +87,89 @@ class Built {
   }
 }
 
+/** A receiver stored through `this` and read through an array alias. */
+class AliasLoop {
+  loopWord: string;
+  constructor(rounds: number) {
+    const receivers: AliasLoop[] = [this];
+    const alias = receivers[0];
+    this.loopWord = "";
+    let total = alias.loopWord.length;
+    for (let round = 0; round < rounds; round++) {
+      this.loopWord = "x".repeat(round);
+      total += alias.loopWord.length;
+    }
+    console.log(total);
+  }
+}
+
+class AliasChain {
+  part: string;
+  constructor() {
+    const receivers: AliasChain[] = [this];
+    const alias = receivers[0];
+    this.part = "a";
+    const first = alias.part;
+    this.part = "bb";
+    console.log(first + " " + alias.part);
+  }
+}
+
+/** Both a direct alias and a separate object share the receiver layout. */
+class SameLayout {
+  layoutSource: string;
+  constructor(source: string, other: SameLayout | null, rounds: number) {
+    const self = this;
+    this.layoutSource = source;
+    if (other !== null) {
+      let total = other.layoutSource.length;
+      for (let round = 0; round < rounds; round++) {
+        total += self.layoutSource.length;
+        this.layoutSource = source + "x".repeat(round);
+        total += self.layoutSource.length + other.layoutSource.length;
+      }
+      console.log(total);
+    }
+  }
+}
+
+const inheritedSource = ["ab", "cd"].join("");
+class BaseSource {
+  readonly inherited = inheritedSource;
+}
+
+class DerivedSource extends BaseSource {
+  constructor(rounds: number) {
+    super();
+    const parents: BaseSource[] = [this];
+    const base = parents[0];
+    let total = base.inherited.length;
+    for (let round = 0; round < rounds; round++) {
+      total += base.inherited.charCodeAt(round);
+    }
+    console.log(total);
+  }
+}
+
+/** A method called by the constructor can hoist the initialized field. */
+class CalledFromConstructor {
+  readonly input: string;
+  readonly rounds: number;
+  constructor(source: string, rounds: number) {
+    this.input = source;
+    this.rounds = rounds;
+    console.log(this.sum());
+  }
+  sum(): number {
+    const rounds = this.rounds;
+    let total = 0;
+    for (let round = 0; round < rounds; round++) {
+      total += this.input.charCodeAt(round);
+    }
+    return total;
+  }
+}
+
 /**
  * The guard: a method the constructor calls before it stores the field. The
  * loop runs no iteration, so node never reads the string, and the moved read
@@ -115,6 +198,11 @@ console.log(scanner.key());
 console.log(new Shrinking("xyz").drain());
 console.log(new Aliased("q").sum(3));
 console.log(new Built(["a", "bc", "d"]).total);
+new AliasLoop(4);
+new AliasChain();
+new SameLayout("z", new SameLayout("ab", null, 0), 3);
+new DerivedSource(3);
+new CalledFromConstructor("abc", 3);
 const zero = [0].length - 1;
 const early = new Early("word", zero);
 console.log(early.result, early.scan(2));

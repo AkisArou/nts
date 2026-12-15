@@ -76,6 +76,9 @@ pub const DYING: u32 = 8;
 /// Array-only immutability flag, checked against the native header by C.
 pub const TEMPLATE_IMMUTABLE: u32 = 1 << 6;
 
+/// Where `NtsHeader::flags` sits, in bytes from the object's address.
+pub const FLAGS_OFFSET: u32 = 2 * POINTER;
+
 /// Where `NtsHeader::length` sits, in bytes from the object's address.
 ///
 /// The header is a descriptor pointer, the provider's word, `flags` and
@@ -87,7 +90,7 @@ pub const TEMPLATE_IMMUTABLE: u32 = 1 << 6;
 /// Checked by the same means as everything else: every emitted object asserts
 /// its first field is at `HEADER.size`, which cannot hold if the header's own
 /// shape is wrong.
-pub const LENGTH_OFFSET: u32 = 2 * POINTER + 4;
+pub const LENGTH_OFFSET: u32 = FLAGS_OFFSET + 4;
 
 /// The data pointer follows the common header. Inline units follow the pointer
 /// and 32-bit hash. LLVM sizes its frame strings from this same layout.

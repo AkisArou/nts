@@ -229,14 +229,6 @@ impl<'p> Settled<'p> {
         }
         Self { storage, unsettled }
     }
-
-    /// Whether `object.field`, read as `ty`, is a settled string slot. A read
-    /// whose layout or storage is unknown is not.
-    fn holds(&self, func: &Func, object: ValueId, field: u32, ty: &HirType) -> bool {
-        *ty == HirType::Managed(ManagedType::String)
-            && group(&self.storage, &func.values[object.0 as usize].ty, field)
-                .is_some_and(|group| !self.unsettled.contains(&group))
-    }
 }
 
 fn group(storage: &super::fields::StorageGroups<'_>, ty: &HirType, field: u32) -> Option<usize> {
@@ -272,9 +264,10 @@ fn parameter(func: &Func, index: u32) -> Option<ValueId> {
 ///   so the moved load reads a real object. The field's *value* may be null
 ///   (a read before its constructor stored it); loading a null pointer is no
 ///   fault, and nothing here dereferences it;
-/// - the slot is [`Settled`], and the loop is not in the constructor whose
-///   receiver it is, so no store reaches it while the loop runs. A
-///   constructor running during the loop writes only its own fresh object;
+/// - the slot is [`Settled`] and does not share storage with the receiver
+///   the current function initializes. Its own stores and an initializer
+///   it calls on that receiver can change what any alias reads. A constructor
+///   invoked on a newly allocated object writes only that fresh object;
 /// - the function suspends nowhere: an `await` or `yield` lets other code
 ///   run between iterations;
 /// - no runtime helper in the loop that may store is handed an object or an
@@ -384,6 +377,19 @@ fn reads_a_string_field(func: &Func) -> bool {
 type Key = (ValueId, u32, HirType);
 
 fn plan(func: &Func, settled: &Settled<'_>) -> Vec<Plan> {
+    let receiver_layout = if func.initializes_receiver {
+        let Some(layout) = parameter(func, 0).and_then(|receiver| {
+            settled
+                .storage
+                .layouts
+                .of(&func.values[receiver.0 as usize].ty)
+        }) else {
+            return Vec::new();
+        };
+        Some(layout)
+    } else {
+        None
+    };
     let suspends = placed(func).any(|op| {
         matches!(
             func.values[op.0 as usize].kind,
@@ -393,7 +399,7 @@ fn plan(func: &Func, settled: &Settled<'_>) -> Vec<Plan> {
     if suspends {
         return Vec::new();
     }
-    let planner = Planner::new(func, settled);
+    let planner = Planner::new(func, settled, receiver_layout);
     if !placed(func).any(|op| planner.candidate(op).is_some()) {
         return Vec::new();
     }
@@ -417,14 +423,14 @@ fn placed(func: &Func) -> impl Iterator<Item = ValueId> + '_ {
 struct Planner<'f> {
     func: &'f Func,
     settled: &'f Settled<'f>,
-    receiver: Option<ValueId>,
+    receiver_layout: Option<usize>,
     reachable: FxHashSet<BlockId>,
     idom: Vec<Option<BlockId>>,
     defined: FxHashMap<ValueId, BlockId>,
 }
 
 impl<'f> Planner<'f> {
-    fn new(func: &'f Func, settled: &'f Settled<'f>) -> Self {
+    fn new(func: &'f Func, settled: &'f Settled<'f>, receiver_layout: Option<usize>) -> Self {
         let reachable = super::verify::reachable_blocks(func);
         let idom = super::verify::dominators(func, &reachable);
         let mut defined: FxHashMap<ValueId, BlockId> = FxHashMap::default();
@@ -437,24 +443,31 @@ impl<'f> Planner<'f> {
         Self {
             func,
             settled,
-            receiver: func
-                .initializes_receiver
-                .then(|| parameter(func, 0))
-                .flatten(),
+            receiver_layout,
             reachable,
             idom,
             defined,
         }
     }
 
-    /// The read `op` makes, when it is a settled read off an object other
-    /// than a constructor's own receiver.
+    /// The settled string read `op` makes, excluding storage the current
+    /// function could still initialize through its receiver.
     fn candidate(&self, op: ValueId) -> Option<Key> {
         let value = &self.func.values[op.0 as usize];
         let OpKind::FieldGet { object, field } = value.kind else {
             return None;
         };
-        (Some(object) != self.receiver && self.settled.holds(self.func, object, field, &value.ty))
+        if value.ty != HirType::Managed(ManagedType::String) {
+            return None;
+        }
+        let storage = &self.settled.storage;
+        let slot = group(storage, &self.func.values[object.0 as usize].ty, field)?;
+        // A storage group shares a field's entire layout prefix, so its
+        // members have the same field index.
+        let receiver_slot = self
+            .receiver_layout
+            .and_then(|layout| storage.of(layout, field));
+        (!self.settled.unsettled.contains(&slot) && receiver_slot != Some(slot))
             .then(|| (object, field, value.ty.clone()))
     }
 
