@@ -97,7 +97,7 @@ function objectField(facts:SourceFacts,input:Node|undefined,key:string):Node|und
   if(!object||!ast.isObjectLiteralExpression(object))return;
   for(const field of object.properties){
     if(ast.isPropertyAssignment(field)&&facts.code(field.name)===key)return field.initializer;
-    if(ast.isShorthandPropertyAssignment(field)&&field.name.text===key)return field.name;
+    if(ast.isShorthandPropertyAssignment(field)&&facts.code(field.name)===key)return field.name;
   }
   return undefined;
 }
