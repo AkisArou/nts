@@ -46,17 +46,19 @@ test('explicit adoption binds the whole prepared root by identity regardless of 
     const adopted=adoptPreparedRunTemporary(prior,run,home),parent=lstatSync(run);
     assert.equal(adopted.dev,prior.dev);assert.equal(adopted.ino,prior.ino);
     assert.equal(adopted.creation!.parentDev,parent.dev);assert.equal(adopted.creation!.parentIno,parent.ino);
+    assert.equal(lstatSync(path).mode&0o7777,0o700);
     assert.match(adopted.creation!.token,/^[a-f0-9-]{36}$/);
     if(setup)assert.equal(readFileSync(join(path,'compiler-scratch'),'utf8'),'compiler');
   }
 });
 test('prepared adoption refuses root aliases, foreign uid identities, wrong parents and existing receipts by name',t=>{
-  for(const change of ['alias','foreign-uid','wrong-parent','wrong-run','replaced','receipt'] as const){
+  for(const change of ['alias','foreign-uid','wrong-parent','wrong-run','replaced','receipt','writable-parent'] as const){
     const home=testScratch(t,'invalid-prepared-temporary'),run=join(home,'.cache/run'),path=join(run,'tmp');
     mkdirSync(path,{recursive:true});const prior=captureRunTemporary(run,undefined,home);
     const receipt=join(run,'temporary-owner-'+randomUUID()+'.json');
     if(change==='alias'||change==='replaced'){renameSync(path,path+'-original');if(change==='alias')symlinkSync(path+'-original',path);else mkdirSync(path);}
     if(change==='receipt')writeFileSync(receipt,'existing authority');
+    if(change==='writable-parent')chmodSync(run,0o770);
     const handed=change==='foreign-uid'?{...prior,uid:prior.uid+1}:change==='wrong-parent'?{...prior,parent:home}:prior;
     const expected={
       alias:'run temporary directory was replaced: '+path,
@@ -65,6 +67,7 @@ test('prepared adoption refuses root aliases, foreign uid identities, wrong pare
       'wrong-run':'prepared run temporary path differs from its run: '+path,
       replaced:'run temporary directory was replaced: '+path,
       receipt:'prepared run temporary already has a lifetime receipt: '+receipt,
+      'writable-parent':'prepared run temporary parent is writable by other users: '+run,
     }[change];
     assert.throws(()=>adoptPreparedRunTemporary(handed,change==='wrong-run'?run+'-other':run,home),{message:expected});
     assert.equal(existsSync(path),true);
@@ -404,9 +407,11 @@ async function slicedOwnerControl(t:{after(fn:()=>void|Promise<void>):void},kind
   try{await waitFor('temporary owner readiness',()=>existsSync(ready),stopped?{stopped}:{});}
   catch(error){if(ended)await ended;throw error;}
   const row=JSON.parse(readFileSync(ready,'utf8')) as {run:string;receipt:string};
-  const backstop=JSON.parse(readFileSync(row.receipt,'utf8')).backstop as string;
+  const receipt=JSON.parse(readFileSync(row.receipt,'utf8'));
+  const backstop=receipt.backstop as string;
   const show=(name:string,property:string)=>testUserManager('systemctl',['show',name,'--property='+property,'--value'],{env}).stdout.trim();
   assert.equal(show(backstop,'Slice'),expectedSlice(slice),"the backstop joins its owner's slice");
+  assert.deepEqual(receipt.placement,{group:show(unit,'ControlGroup'),slice:{unit:slice,group:show(slice,'ControlGroup'),invocation:show(slice,'InvocationID')}});
   assert.equal(show(backstop,'ActiveState'),'active');
   // The owner dies with no close: only the backstop can remove its scratch.
   const killed=testUserManager('systemctl',['kill','--kill-whom=all','--signal=SIGKILL',unit],{env});

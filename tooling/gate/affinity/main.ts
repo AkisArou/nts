@@ -3,6 +3,7 @@ import {spawnSync} from 'node:child_process';
 import {runAsCommand} from '../../differential/command-entry/main.ts';
 import {cpuList,defaultCpus,gateCpus,gateScope,inheritedCpus,scopeArgs,verifyCeiling,type Placement} from '../affinity.ts';
 import {priorityOf} from '../ranks.ts';
+import {requireOwnUnit} from '../scopes/bound-slice.ts';
 // pinned.sh changes its own mask before starting any build, so every child
 // inherits the reservation, including a hand-started full run.
 runAsCommand(import.meta.url,()=>{
@@ -32,7 +33,7 @@ runAsCommand(import.meta.url,()=>{
     cpuList(cpus);
     // A caller can hold pinned.sh's tree lock across setup and execution.
     // Preserve that open description when entering the cpuset scope.
-    const child = spawnSync("systemd-run", [...scopeArgs(cpus, placement), "taskset", "-c", cpus, ...process.argv.slice(4)], {
+    const child = spawnSync("systemd-run", [...scopeArgs(cpus, placement, requireOwnUnit()), "taskset", "-c", cpus, ...process.argv.slice(4)], {
       stdio: process.env.NTS_GATE_LOCK_FD === "8" ? ["inherit","inherit","inherit",null,null,null,null,null,8] : "inherit",
     });
     // This is the actual command, not a capability probe. Never retry it.

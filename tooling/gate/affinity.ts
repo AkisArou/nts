@@ -1,4 +1,5 @@
 import {toolingSliceArgs} from "./tooling-slice.ts";
+import {requireOwnUnit} from "./scopes/bound-slice.ts";
 import type {Priority} from "./ranks.ts";
 // CPUs 4 and 5 are the two threads of the physical P-core reserved for
 // measurement. Restrict a gate's inherited set; never broaden an E-core job.
@@ -103,10 +104,12 @@ function cpusetDelegated(pid: number): boolean {
  */
 export type Placement = { rank: Priority; env: NodeJS.ProcessEnv; parentGroup?: string };
 
-export function scopeArgs(cpus: string | undefined, placement: Placement, boundTo?: string): string[] {
+/** Scope entry retains the launcher's cwd, environment and descriptors.
+ * Bind and order it to that unit before any of those reach a sibling cgroup. */
+export function scopeArgs(cpus: string | undefined, placement: Placement, boundTo: string): string[] {
   return ["--user", "--scope", ...toolingSliceArgs(placement.env, placement.rank), "--quiet", "--collect", "--no-ask-password", "--expand-environment=no",
     ...(cpus ? [`--property=AllowedCPUs=${cpus}`] : []),
-    ...(boundTo ? [`--property=BindsTo=${boundTo}`, `--property=After=${boundTo}`] : []), "--"];
+    `--property=BindsTo=${boundTo}`, `--property=After=${boundTo}`, "--"];
 }
 
 import {infrastructureProbe,type InfrastructureProbe} from "./infrastructure-probe.ts";
@@ -130,7 +133,8 @@ export function gateScope(cpus: string, placement: Placement, pid: number = proc
       const online = readFileSync("/sys/devices/system/cpu/online", "utf8").trim();
       // Deliberately widen inside the proposed scope. Only a kernel ceiling
       // can keep this grandchild inside cpus. It runs no gate work.
-      const result = probe({purpose:"verify the cpuset ceiling by widening",command:"systemd-run",args:[...scopeArgs(cpus, placement), "taskset", "-c", online, process.execPath, "-e",
+      const owner=requireOwnUnit('0::'+cgroupPath(pid));
+      const result = probe({purpose:"verify the cpuset ceiling by widening",command:"systemd-run",args:[...scopeArgs(cpus, placement, owner), "taskset", "-c", online, process.execPath, "-e",
         'process.stdout.write(require("node:fs").readFileSync("/proc/self/status","utf8").match(/^Cpus_allowed_list:\\s*(.+)$/m)[1])'],exits:'classify'});
       const mask = result.stdout?.trim();
       const ok = result.status === 0 && !!mask && cpuSubset(mask, cpus);
@@ -150,7 +154,7 @@ export function gateCommand(command: string, args: string[], placement: Placemen
   const scope = gateScope(cpus, placement);
   const pinned = ["-c", cpus, command, ...args];
   return scope.kind === "scope"
-    ? { command: "systemd-run", args: [...scopeArgs(cpus, placement), "taskset", ...pinned], cpus, mechanism: `cpuset scope; ${scope.reason}` }
+    ? { command: "systemd-run", args: [...scopeArgs(cpus, placement, requireOwnUnit()), "taskset", ...pinned], cpus, mechanism: `cpuset scope; ${scope.reason}` }
     : { command: "taskset", args: pinned, cpus, mechanism: `${scope.kind}; ${scope.reason}` };
 }
 

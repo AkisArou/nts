@@ -1,6 +1,11 @@
 // A run's scratch has one authenticated lifetime, including after SIGKILL.
+// Acquisition and close check the same physical, owned receipt parent and
+// its direct tmp child. Mode 0700 on tmp protects it from other UIDs; the
+// parent cannot be group- or world-writable for the private path to qualify.
+// Same-UID access follows the launcher's cwd, environment and descriptor
+// handoff into its unit and the managed hierarchy it starts.
 import {createHash,randomUUID} from 'node:crypto';
-import {appendFileSync,closeSync,constants,existsSync,fstatSync,fsyncSync,lstatSync,mkdirSync,mkdtempSync,openSync,readFileSync,readdirSync,readSync,realpathSync,renameSync,writeFileSync,writeSync} from 'node:fs';
+import {appendFileSync,closeSync,constants,existsSync,fchmodSync,fstatSync,fsyncSync,lstatSync,mkdirSync,mkdtempSync,openSync,readFileSync,readdirSync,readSync,realpathSync,renameSync,writeFileSync,writeSync} from 'node:fs';
 import {basename,dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {StringDecoder} from 'node:string_decoder';
@@ -16,6 +21,7 @@ import {lockStateFile} from './state-file.ts';
 import {assertStateVersion} from './state-version.ts';
 import {ownUnit,requireOwnUnit,requirePlacement} from './scopes/bound-slice.ts';
 import {runAsCommand} from '../differential/command-entry/main.ts';
+import {acquireTemporaryPlacement,INVOCATION,observeTemporaryUnit,temporaryOwnerGroup,validTemporaryPlacement,type TemporaryPlacement} from './run-temporary-placement.ts';
 
 export const RUN_DIAGNOSTIC_BYTES=64*2**20;
 export const RUN_DIAGNOSTIC_FILES=4096;
@@ -24,7 +30,9 @@ type Diagnostics={path:string;bytes:number;files:number;capped:boolean;cap_bytes
 type DiagnosticCheckpoint=(phase:'copying'|'prepared'|'published',directory:string)=>void;
 type DiagnosticPublication={version:1;stage:string;directory:Identity;manifest_sha256:string;result:Diagnostics};
 export type TemporaryDisposition={path:string;state:string;bytes:number;run:string;enclosing?:string;diagnostics?:Diagnostics};
-type Receipt={version:1;token:string;run:string;temporary:RunTemporary;parent:Identity;owner:string;unit:string;invocation:string;backstop:string;diagnostics?:DiagnosticPublication;closed?:TemporaryDisposition};
+// Accepted launchers and historical runners can exchange v1 receipts. The
+// acquisition placement is additive, and older receipts omit it.
+type Receipt={version:1;token:string;run:string;temporary:RunTemporary;parent:Identity;owner:string;unit:string;invocation:string;placement?:TemporaryPlacement;backstop:string;diagnostics?:DiagnosticPublication;closed?:TemporaryDisposition};
 const TOKEN='.nts-run-token';
 const ENTRY=new URL('./run-temporary-lifetime.ts',import.meta.url);
 const uuid=(value:unknown):value is string=>typeof value==='string'&&value.length===36&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value);
@@ -43,6 +51,10 @@ const identity=(path:string):Identity=>{
 function sameParent(receipt:Receipt):void{
   if(JSON.stringify(identity(receipt.parent.path))!==JSON.stringify(receipt.parent))throw Error('run temporary parent identity changed: '+receipt.run);
 }
+function privateTemporary(temporary:RunTemporary):boolean{
+  return temporary.path===join(temporary.parent,'tmp')&&
+    (lstatSync(temporary.parent).mode&0o022)===0&&(lstatSync(temporary.path).mode&0o7777)===0o700;
+}
 /** The running gate may acquire the old landing service's entire prepared
  * root by identity, including any scratch. This explicit handoff is never
  * historical discovery. Remove it once the landing service runs the #841
@@ -55,8 +67,17 @@ export function adoptPreparedRunTemporary(temporary:RunTemporary,run:string,home
   const parent=identity(temporary.parent);
   const receipt=readdirSync(parent.path).sort().find(name=>name.startsWith('temporary-owner-'));
   if(receipt)throw Error('prepared run temporary already has a lifetime receipt: '+join(parent.path,receipt));
+  if((lstatSync(parent.path).mode&0o022)!==0)throw Error('prepared run temporary parent is writable by other users: '+parent.path);
+  const fd=openSync(temporary.path,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW);
+  try{
+    const stat=fstatSync(fd);
+    if(stat.dev!==temporary.dev||stat.ino!==temporary.ino||stat.uid!==temporary.uid)
+      throw Error('prepared run temporary identity changed: '+run);
+    fchmodSync(fd,0o700);
+  }finally{closeSync(fd);}
   assertRunTemporary(temporary,home);
   if(JSON.stringify(identity(temporary.parent))!==JSON.stringify(parent))throw Error('prepared run temporary parent identity changed: '+run);
+  if(!privateTemporary(temporary))throw Error('prepared run temporary is not private: '+run);
   return {...temporary,creation:{token:randomUUID(),parentDev:parent.dev,parentIno:parent.ino}};
 }
 const diagnosticPath=(r:Receipt)=>join(r.run,'diagnostics-'+r.token);
@@ -74,7 +95,8 @@ function readReceipt(file:string,token?:string):Receipt{
     basename(file)!=='temporary-owner-'+r.token+'.json'||r.run!==dirname(file)||r.parent?.path!==r.run||r.temporary?.path!==join(r.run,'tmp')||!processBirth(r.owner)||
     r.temporary.creation?.token!==r.token||r.temporary.creation.parentDev!==r.parent.dev||r.temporary.creation.parentIno!==r.parent.ino||
     typeof r.unit!=='string'||!/^[a-zA-Z0-9_.:@-]+\.(?:service|scope)$/.test(r.unit)||
-    typeof r.invocation!=='string'||!/^[a-f0-9]{32}$/.test(r.invocation)||r.backstop!==`nts-tmp${r.token.replaceAll('-','')}.service`)
+    typeof r.invocation!=='string'||!INVOCATION.test(r.invocation)||
+    r.placement!==undefined&&!validTemporaryPlacement(r.placement,r.unit)||r.backstop!==`nts-tmp${r.token.replaceAll('-','')}.service`)
     throw Error('invalid run temporary identity/token: '+file);
   if(r.closed!==undefined&&(!r.closed||typeof r.closed!=='object'||Array.isArray(r.closed)||r.closed.path!==r.temporary.path||r.closed.run!==r.run||
     !Number.isSafeInteger(r.closed.bytes)||r.closed.bytes<0||!['removed after green','removed after red','already absent'].includes(r.closed.state)))
@@ -240,9 +262,8 @@ export function closeRunTemporary(file:string,token:string,home:string,green:boo
     if(r.closed){if(lstatSync(r.temporary.path,{throwIfNoEntry:false}))throw Error('closed run temporary is present again: '+r.run);return r.closed;}
     if(options.backstop){
       if(ownUnit()!==r.backstop)throw Error('run temporary backstop unit mismatch: '+r.run);
-      const current=control(['show',r.unit,'--property=InvocationID','--value']);
-      if(current&&current!==r.invocation)throw Error('run temporary owner unit invocation changed: '+r.run);
-      const state=control(['show',r.unit,'--property=ActiveState','--value']);
+      const {invocation,state}=observeTemporaryUnit(r.unit);
+      if(invocation&&invocation!==r.invocation)throw Error('run temporary owner unit invocation changed: '+r.run);
       if(!['inactive','failed'].includes(state))throw Error('run temporary owner unit has not ended: '+r.run+'; '+r.unit+' '+state);
       const pid=Number(r.owner.split(' ')[1]);
       if(processIdentity(pid)===r.owner)throw Error('run temporary owner is still alive: '+r.run);
@@ -303,13 +324,6 @@ export function backstopSliceProperties(slice:string,place:(slice:string)=>void=
   place(slice);
   return [['Slice','s',slice]];
 }
-/** One `systemctl show` answer's named properties. */
-function shownProperties(text:string,names:readonly string[]):Map<string,string>{
-  const rows=new Map(text.split('\n').flatMap(row=>{const at=row.indexOf('=');return at<0?[]:[[row.slice(0,at),row.slice(at+1)] as const];}));
-  for(const name of names)if(!rows.has(name))throw Error('user manager answer lacks '+name+': '+JSON.stringify(text));
-  return rows;
-}
-
 /** Arm before starting work. Nested launchers borrow exactly this token; the
  * creator owns disarming, and every borrower can join the same guarded close. */
 export function ownRunTemporary(temporary:RunTemporary,env:NodeJS.ProcessEnv,host:HostObservations){
@@ -324,9 +338,9 @@ export function ownRunTemporary(temporary:RunTemporary,env:NodeJS.ProcessEnv,hos
     const unit=requireOwnUnit(),owner=processIdentity(process.pid);if(!owner)throw Error('run temporary owner identity unavailable');
     const parent=identity(temporary.parent),creation=temporary.creation;
     if(!creation||creation.parentDev!==parent.dev||creation.parentIno!==parent.ino)throw Error('run temporary was not created for this lifetime: '+temporary.path);
-    const shown=shownProperties(control(['show',unit,'--property=InvocationID','--property=Slice']),['InvocationID','Slice']);
-    const token=creation.token,invocation=shown.get('InvocationID')!,placement=backstopSliceProperties(shown.get('Slice')!);
-    r={version:1,token,run:temporary.parent,temporary,parent:identity(temporary.parent),owner,unit,invocation,backstop:`nts-tmp${token.replaceAll('-','')}.service`};
+    const shown=observeTemporaryUnit(unit),ownerPlacement=acquireTemporaryPlacement(unit,shown,temporaryOwnerGroup(process.pid));
+    const token=creation.token,invocation=shown.invocation,placement=backstopSliceProperties(shown.slice);
+    r={version:1,token,run:temporary.parent,temporary,parent,owner,unit,invocation,placement:ownerPlacement,backstop:`nts-tmp${token.replaceAll('-','')}.service`};
     writeFileSync(join(temporary.path,TOKEN),token,{flag:'wx',mode:0o400});durableRecord(file,r);readReceipt(file,token);
     const args=[process.execPath,fileURLToPath(ENTRY),file,token,home],environment=Object.entries(hostEnvironment(env)).flatMap(([key,value])=>value===undefined?[]:[key+'='+value]);
     if(env[HOST_OBSERVATIONS])environment.push(HOST_OBSERVATIONS+'='+env[HOST_OBSERVATIONS]);

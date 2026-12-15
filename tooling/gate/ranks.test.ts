@@ -82,10 +82,11 @@ test("a unit outside any run goes into its rank's slice at the rank its launcher
 
 test("a gate command's cpuset scope goes where its launcher places it, at the launcher's rank", () => {
   // The delegated-cpuset path: the landing's build and runner keep the landing's weight, the full check's its own.
-  assert.deepEqual(scopeArgs("0-3,6-31", { rank: "landing", env: {} }).slice(0, 4), ["--user", "--scope", `--slice=${RANK_SLICES.landing}`, `--property=CPUWeight=${CPU_WEIGHT.landing}`]);
-  assert.deepEqual(scopeArgs("0-3,6-31", { rank: "agent", env: {} }).slice(2, 4), ["--slice=nts-ragentjob.slice", "--property=CPUWeight=100"]);
-  assert.deepEqual(scopeArgs("0-3,6-31", { rank: "full-check", env: {} }).slice(2, 4), [`--slice=${RANK_SLICES["full-check"]}`, `--property=CPUWeight=${CPU_WEIGHT["full-check"]}`]);
-  assert.deepEqual(scopeArgs("0-3,6-31", { rank: "landing", env: { NTS_TOOLING_SLICE: "nts-r12345678.slice" } }).slice(2, 4), ["--slice=nts-r12345678.slice", "--quiet"]);
+  const owner="nts-affinity-test.service";
+  assert.deepEqual(scopeArgs("0-3,6-31", { rank: "landing", env: {} },owner).slice(0, 4), ["--user", "--scope", `--slice=${RANK_SLICES.landing}`, `--property=CPUWeight=${CPU_WEIGHT.landing}`]);
+  assert.deepEqual(scopeArgs("0-3,6-31", { rank: "agent", env: {} },owner).slice(2, 4), ["--slice=nts-ragentjob.slice", "--property=CPUWeight=100"]);
+  assert.deepEqual(scopeArgs("0-3,6-31", { rank: "full-check", env: {} },owner).slice(2, 4), [`--slice=${RANK_SLICES["full-check"]}`, `--property=CPUWeight=${CPU_WEIGHT["full-check"]}`]);
+  assert.deepEqual(scopeArgs("0-3,6-31", { rank: "landing", env: { NTS_TOOLING_SLICE: "nts-r12345678.slice" } },owner).slice(2, 4), ["--slice=nts-r12345678.slice", "--quiet"]);
 });
 
 test("every run's root carries its rank's weight, and a slice nested in a run carries none", () => {

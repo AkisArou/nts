@@ -39,7 +39,6 @@ export async function runScopedTooling(files:string[],options:{idleMs?:number;ex
     ...(singleProcess?{singleProcess:true}:{})});
   // A by-hand run is its launcher's rank (NTS_MEMORY_PRIORITY); inside a run it is nested and shares that run's.
   const rank=priorityOf(process.env);
-  const command=gateCommand(process.execPath,[...(singleProcess?options.execArgv??[]:[]),fileURLToPath(new URL('./tooling-test-worker.ts',import.meta.url)),JSON.stringify(request)],{rank,env:{NTS_TOOLING_SLICE:slice}});
   const env:NodeJS.ProcessEnv={...process.env};
   assignOwnedValues(env,{NTS_TOOLING_SLICE:slice});
   for(const key of ["NODE_TEST_CONTEXT","NODE_CHANNEL_FD","NODE_CHANNEL_SERIALIZATION_MODE"])delete env[key];
@@ -47,6 +46,7 @@ export async function runScopedTooling(files:string[],options:{idleMs?:number;ex
   const clock=hostObservations().now,started=clock();
   try {
   startBoundSlice(slice,owner,{rank,...(options.memoryMax===undefined?{}:{max:options.memoryMax})});acquired=true;
+  const command=gateCommand(process.execPath,[...(singleProcess?options.execArgv??[]:[]),fileURLToPath(new URL('./tooling-test-worker.ts',import.meta.url)),JSON.stringify(request)],{rank,env:{NTS_TOOLING_SLICE:slice}});
   const limits=options.memoryMax===undefined?[]:[`--property=MemoryMax=${options.memoryMax}`,'--property=MemorySwapMax=0'];
   const child=spawn("systemd-run",["--user","--scope","--collect","--quiet",`--unit=${unit}`,`--slice=${slice}`,"--property=OOMPolicy=kill",
     ...(singleProcess?['--property=KillSignal=SIGKILL']:[]),...limits,command.command,...command.args],{
