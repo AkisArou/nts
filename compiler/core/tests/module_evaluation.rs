@@ -2016,7 +2016,7 @@ fn async_callee_replay_follows_fulfilment_and_rejection() {
         for setup in [
             "EFFECT await 0;",
             "await 0; EFFECT",
-            "try { await Promise.reject(0); } catch { EFFECT }",
+            "try { await Promise.reject('reason'); } catch { EFFECT }",
         ] {
             for effect in ["", reflection] {
                 let body = setup.replace("EFFECT", effect);
