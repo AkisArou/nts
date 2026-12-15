@@ -8,10 +8,12 @@ mod reachable;
 use reachable::{Literal, Reachable};
 
 use super::capture_discovery::ClosureSource;
-use super::closure_bodies::{closure_aliases, closure_body_name, closure_copy};
+use super::closure_bodies::{
+    closure_aliases, closure_body_name, closure_copy, receiving_function_name,
+};
 use super::{
     Callee, Copy, Diagnostic, Func, FuncBuilder, HirType, Lowered, ManagedType, NodeId, OpKind,
-    Shared, closure_index, closure_names, initialization, is_static_member_symbol, syntax,
+    Shared, TypeId, closure_index, closure_names, initialization, is_static_member_symbol, syntax,
 };
 use crate::hir::{Op, ValueId, is_closure_type, runtime};
 
@@ -38,10 +40,86 @@ pub(super) struct FinalizerInput {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RefusedMember {
-    pub(super) class: NodeId,
-    pub(super) member: NodeId,
-    pub(super) instance: Option<super::TypeId>,
+enum AuthoredBody {
+    Function(NodeId),
+    Member {
+        owner: NodeId,
+        member: NodeId,
+        instance: Option<TypeId>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RefusedBody {
+    body: AuthoredBody,
+    copy: Copy,
+    retyped_symbols: std::collections::BTreeMap<u32, HirType>,
+    member_retyped: FxHashSet<u32>,
+}
+
+impl Lowered {
+    /// Record the source selected by the emitted call, with the copy context
+    /// used to lower it. A name shared by two bodies cannot select either.
+    fn record_refused_body(
+        &mut self,
+        name: String,
+        body: AuthoredBody,
+        copy: &Copy,
+        builder: &FuncBuilder,
+    ) {
+        match self.refused_bodies.entry(name) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Some(RefusedBody {
+                    body,
+                    copy: copy.clone(),
+                    retyped_symbols: builder.retyped_symbols.clone(),
+                    member_retyped: builder.member_retyped.clone(),
+                }));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if slot
+                    .get()
+                    .as_ref()
+                    .is_some_and(|earlier| earlier.body != body)
+                {
+                    slot.insert(None);
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_refused_function(
+        &mut self,
+        name: &str,
+        declaration: NodeId,
+        copy: &Copy,
+        builder: &FuncBuilder,
+    ) {
+        let body = AuthoredBody::Function(declaration);
+        self.record_refused_body(name.to_owned(), body, copy, builder);
+        if builder.declaration_reads_this(declaration) {
+            self.record_refused_body(receiving_function_name(name), body, copy, builder);
+        }
+    }
+
+    pub(super) fn record_refused_member(
+        &mut self,
+        name: String,
+        (owner, member, instance): (NodeId, NodeId, Option<TypeId>),
+        copy: &Copy,
+        builder: &FuncBuilder,
+    ) {
+        self.record_refused_body(
+            name,
+            AuthoredBody::Member {
+                owner,
+                member,
+                instance,
+            },
+            copy,
+            builder,
+        );
+    }
 }
 
 /// A partial lowering never certifies a write set. Any edge whose effects we
@@ -70,7 +148,7 @@ struct Effects<'a> {
     shared: &'a Shared,
     lowered: &'a Lowered,
     calls: FxHashMap<String, Vec<Option<Literal>>>,
-    refused_members: FxHashSet<String>,
+    refused_bodies: FxHashSet<String>,
     closures: FxHashSet<(RegisteredCallback, bool)>,
     written: FxHashSet<u32>,
 }
@@ -160,16 +238,18 @@ impl Effects<'_> {
                     }
                     return Some(());
                 }
-                if let Some(Some(source)) = self.lowered.refused_members.get(name) {
-                    if self.refused_members.insert(name.clone()) {
-                        self.refused_member(probe, *source)?;
+                if let Some(source) = self.lowered.refused_bodies.get(name) {
+                    let source = source.as_ref()?;
+                    if self.refused_bodies.insert(name.clone()) {
+                        self.refused_body(probe, source)?;
                     }
                     return Some(());
                 }
                 let index = closure?;
                 let info = self.shared.closures.get(index)?;
-                if *name != closure_body_name(index, info.reads_this)
-                    && *name != closure_names(index).1
+                let (entry, raises) = super::without_the_raising_suffix(name);
+                if entry != closure_body_name(index, info.reads_this)
+                    && entry != closure_names(index).1
                 {
                     return None;
                 }
@@ -179,7 +259,7 @@ impl Effects<'_> {
                         index,
                         registry: None,
                     },
-                    false,
+                    !raises.is_empty(),
                 )
             }
             Callee::Closure { slot }
@@ -261,14 +341,22 @@ impl Effects<'_> {
         self.body(probe, &func.values, &func.blocks, arguments, placed_effects)
     }
 
-    fn refused_member(&mut self, caller: &FuncBuilder, source: RefusedMember) -> Option<()> {
+    fn refused_body(&mut self, caller: &FuncBuilder, source: &RefusedBody) -> Option<()> {
         let mut probe = self
             .shared
-            .builder(caller.snapshot, caller.foreign, Copy::default());
+            .builder(caller.snapshot, caller.foreign, source.copy.clone());
         probe.cut_probe = CutProbe::Collect;
-        let func = probe
-            .lower_method_of(source.class, source.member, source.instance)
-            .ok()?;
+        probe.retyped_symbols.clone_from(&source.retyped_symbols);
+        probe.member_retyped.clone_from(&source.member_retyped);
+        let func = match source.body {
+            AuthoredBody::Function(declaration) => probe.lower_function(declaration),
+            AuthoredBody::Member {
+                owner,
+                member,
+                instance,
+            } => probe.lower_method_of(owner, member, instance),
+        }
+        .ok()?;
         self.function(&probe, &func, &[], Some(&probe.probed_cut_effects))
     }
 
@@ -283,9 +371,10 @@ impl Effects<'_> {
         }
         let RegisteredCallback { index, registry } = callback;
         let info = self.shared.closures.get(index)?;
-        // A wrapper (including bind) whose dispatch we cannot see here is
-        // unresolved. Its effects are included by the conservative census.
-        if !info.source.has_authored_captures() {
+        // A function or method used as a value has a forwarding body. Lower
+        // that call and resolve its target through the same walk as a call
+        // written in an authored body.
+        if !(info.source.has_authored_captures() || info.source.wraps()) {
             return None;
         }
         let mut probe =
@@ -759,7 +848,7 @@ impl FuncBuilder<'_> {
             shared,
             lowered,
             calls: FxHashMap::default(),
-            refused_members: FxHashSet::default(),
+            refused_bodies: FxHashSet::default(),
             closures: FxHashSet::default(),
             written: FxHashSet::default(),
         };

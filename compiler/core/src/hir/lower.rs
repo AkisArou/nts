@@ -470,10 +470,10 @@ pub struct Lowered {
     /// mechanism that did not exist, because the message said the function had
     /// no cause.
     pub refused_at: rustc_hash::FxHashSet<NodeId>,
-    /// Source bodies of refused members, paired with the same emitted identity
+    /// Source bodies of refused callees, paired with the same emitted identity
     /// that a placed call selects. The cut probe replays these bodies without
     /// requiring their calling convention or physical layout.
-    refused_members: rustc_hash::FxHashMap<String, Option<module_cut_writes::RefusedMember>>,
+    refused_bodies: rustc_hash::FxHashMap<String, Option<module_cut_writes::RefusedBody>>,
     /// See [`Arrivals`].
     pub arrivals: Arrivals,
     /// Globals a module statement that evaluation skips would have assigned
@@ -1251,7 +1251,7 @@ pub fn lower_with(
             let probe = FuncBuilder::probe(snapshot);
             let retyped_symbols = retyped_symbols_of(&probe, id, &copy.retyped);
             let member_retyped = member_symbols(&probe, &shared.structural, id, &copy.suffix);
-            let mut builder = shared.builder(snapshot, foreign, copy);
+            let mut builder = shared.builder(snapshot, foreign, copy.clone());
             builder.retyped_symbols = retyped_symbols;
             builder.member_retyped = member_retyped;
             match builder.lower_function(id) {
@@ -1287,6 +1287,9 @@ pub fn lower_with(
                     // three unlike shapes.
                     refused_functions.insert(id);
                     let emitted = builder.emitted_function_name(id);
+                    if let Some(name) = emitted.as_deref() {
+                        lowered.record_refused_function(name, id, &copy, &builder);
+                    }
                     note_uncompiled(
                         snapshot,
                         &mut lowered.program,

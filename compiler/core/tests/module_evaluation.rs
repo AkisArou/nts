@@ -1829,6 +1829,116 @@ fn a_cut_downcast_leaves_unrelated_bindings_live() {
 }
 
 #[test]
+fn selected_callees_keep_their_writes_in_module_cut_replay() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-callee-identity");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    let routes = [
+        (
+            "function declaration",
+            "function write() { BODY }",
+            "write()",
+        ),
+        (
+            "function expression",
+            "const write = function () { BODY };",
+            "write()",
+        ),
+        ("arrow", "const write = () => { BODY };", "write()"),
+        (
+            "static method",
+            "class Writer { static write() { BODY } }",
+            "Writer.write()",
+        ),
+        (
+            "instance method",
+            "class Writer { write() { BODY } } const writer = new Writer();",
+            "writer.write()",
+        ),
+        (
+            "forwarded function",
+            "function write() { BODY } function forward() { write(); }",
+            "forward()",
+        ),
+        (
+            "function alias",
+            "function body() { BODY } const write = body;",
+            "write()",
+        ),
+    ];
+    let effects = [
+        ("no effect", ""),
+        (
+            "reflection",
+            r#"Object.defineProperty(C, "field", { value: 7 });"#,
+        ),
+        ("plain write", "C.field = 7;"),
+        (
+            "callback install",
+            r#"Object.defineProperty(C.prototype, "later", { get: () => { C.field = 7; return 0; } });"#,
+        ),
+    ];
+    for (route, declaration, invoke) in routes {
+        for (effect, body) in effects {
+            std::fs::write(
+                root.join("main.js"),
+                format!(
+                    "class C {{ static field = 1; }}\n\
+                     let unrelated = 0;\n\
+                     export function writeUnrelated() {{ unrelated = 9; }}\n\
+                     export function readUnrelated() {{ return unrelated; }}\n\
+                     {}\n\
+                     {{ {invoke}; new Boolean(true); }}\n\
+                     console.log(42);\n\
+                     export function read() {{ return C.field; }}\n",
+                    declaration.replace("BODY", body)
+                ),
+            )
+            .unwrap();
+            for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+                let prepared = prepare_config_for(&config, backend);
+                let diagnostics = &prepared.diagnostics;
+                let context = || format!("{backend:?} {route}, {effect}: {diagnostics:?}");
+                assert_eq!(
+                    prepared.program.module_evaluation_cuts.len(),
+                    1,
+                    "{}",
+                    context()
+                );
+                assert_eq!(has(&prepared, "read"), body.is_empty(), "{}", context());
+                assert!(
+                    has(&prepared, "readUnrelated"),
+                    "the unresolved census would count the unrelated write: {}",
+                    context()
+                );
+                assert_eq!(
+                    diagnostics
+                        .iter()
+                        .any(|d| { d.code == "NTS1003" && d.message.contains("reads `C.field`") }),
+                    !body.is_empty(),
+                    "{}",
+                    context()
+                );
+                let init = prepared
+                    .program
+                    .funcs
+                    .iter()
+                    .find(|f| f.name == hir::lower::MODULE_INIT)
+                    .unwrap();
+                assert!(init.values.iter().any(|op| matches!(
+                    &op.kind, hir::OpKind::Call { callee: hir::Callee::External(name), .. }
+                        if name == "nts_console_write"
+                )));
+            }
+        }
+    }
+}
+
+#[test]
 fn a_cut_reflection_write_must_be_reachable() {
     let root = crate::scratch::ScratchDir::in_target("module-cut-reflection-reach");
     let config = root.join("tsconfig.json");

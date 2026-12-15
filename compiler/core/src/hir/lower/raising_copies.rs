@@ -1536,7 +1536,7 @@ pub(super) fn raising_method(
         raises: true,
         ..ordinary
     };
-    let mut second = shared.builder(snapshot, foreign, copy);
+    let mut second = shared.builder(snapshot, foreign, copy.clone());
     match second.lower_method_of(class, member, instance) {
         Ok(mut raising) => {
             let ordinary = std::mem::take(&mut raising.name);
@@ -1568,11 +1568,18 @@ pub(super) fn raising_method(
         // says so.
         Err(diagnostic) => {
             if let Ok((_, name)) = second.emitted_member_name(class, member, instance) {
+                let name = format!("{name}{RAISING_SUFFIX}");
+                lowered.record_refused_member(
+                    name.clone(),
+                    (class, member, instance),
+                    &copy,
+                    &second,
+                );
                 lowered
                     .program
                     .uncompiled
                     .push(crate::hir::Uncompiled::refused(
-                        format!("{name}{RAISING_SUFFIX}"),
+                        name,
                         diagnostic.message.clone(),
                     ));
             }

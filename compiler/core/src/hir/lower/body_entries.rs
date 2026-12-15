@@ -1,5 +1,6 @@
 //! Build plain function and member bodies and dispatch each statement or expression to its owner.
 
+use super::diagnostics::note_member_body;
 use super::{
     AsyncResult, ClassCopy, Copy, Diagnostic, Facts, Func, FuncBuilder, HirType, ImportPhase,
     LayoutCollector, Lowered, LoweringSnapshot, ManagedType, NodeId, OpKind, Over, Param,
@@ -324,12 +325,13 @@ fn lower_literal_members_at(
             }
             Ok(func) => lowered.program.funcs.push(func),
             Err(diagnostic) => {
-                note_member(
+                note_member_body(
                     &mut builder,
                     lowered,
                     literal,
                     member,
                     Some(instance),
+                    &at.ordinary,
                     &diagnostic,
                 );
                 lowered.diagnostics.push(diagnostic);

@@ -216,15 +216,15 @@ pub(super) fn note_a_refused_function(
         .into_iter()
         .filter(|raises| !raises || raising)
     {
-        let asking = shared.builder(
-            snapshot,
-            foreign,
-            Copy {
-                raises,
-                ..Copy::default()
-            },
-        );
+        let copy = Copy {
+            raises,
+            ..Copy::default()
+        };
+        let asking = shared.builder(snapshot, foreign, copy.clone());
         let emitted = asking.emitted_function_name(id);
+        if let Some(name) = emitted.as_deref() {
+            lowered.record_refused_function(name, id, &copy, &asking);
+        }
         note_uncompiled(
             snapshot,
             &mut lowered.program,
@@ -282,33 +282,50 @@ pub(super) fn note_member(
     instance: Option<TypeId>,
     diagnostic: &Diagnostic,
 ) {
+    note_member_source(
+        builder,
+        lowered,
+        owner,
+        member,
+        (instance, None),
+        diagnostic,
+    );
+}
+
+pub(super) fn note_member_body(
+    builder: &mut FuncBuilder<'_>,
+    lowered: &mut Lowered,
+    owner: NodeId,
+    member: NodeId,
+    instance: Option<TypeId>,
+    copy: &Copy,
+    diagnostic: &Diagnostic,
+) {
+    note_member_source(
+        builder,
+        lowered,
+        owner,
+        member,
+        (instance, Some(copy)),
+        diagnostic,
+    );
+}
+
+fn note_member_source(
+    builder: &mut FuncBuilder<'_>,
+    lowered: &mut Lowered,
+    owner: NodeId,
+    member: NodeId,
+    (instance, copy): (Option<TypeId>, Option<&Copy>),
+    diagnostic: &Diagnostic,
+) {
     let snapshot = builder.snapshot;
     let emitted = builder
         .emitted_member_name(owner, member, instance)
         .ok()
         .map(|(_, emitted)| emitted);
-    if let Some(name) = emitted.as_ref()
-        && builder.suffix.is_empty()
-        && builder.substitution.is_empty()
-        && builder.retyped.is_empty()
-        && !builder.raises
-        && builder.syntactic_parent(member) == Some(owner)
-        && builder.kind_of(owner).is_some_and(super::declares_a_class)
-    {
-        let source = super::module_cut_writes::RefusedMember {
-            class: owner,
-            member,
-            instance,
-        };
-        lowered
-            .refused_members
-            .entry(name.clone())
-            .and_modify(|previous| {
-                if *previous != Some(source) {
-                    *previous = None;
-                }
-            })
-            .or_insert(Some(source));
+    if let (Some(name), Some(copy)) = (&emitted, copy) {
+        lowered.record_refused_member(name.clone(), (owner, member, instance), copy, builder);
     }
     note_uncompiled(
         snapshot,

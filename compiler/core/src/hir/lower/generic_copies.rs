@@ -252,7 +252,7 @@ pub(super) fn function_copies(
 
 /// One version of a function to emit: a generic instantiation, a structural
 /// specialisation, or the plain one with neither.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Copy {
     pub(super) substitution: Substitution,
     pub(super) sources: crate::hir::generics::Sources,

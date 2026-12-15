@@ -1,5 +1,6 @@
 //! Select the methods and constructors a class contributes, lower their copies, and hand platform registration to its owner.
 
+use super::diagnostics::note_member_body;
 #[cfg(test)]
 use super::view_class_tests;
 use super::{
@@ -521,7 +522,7 @@ fn target_constructor_copies(
                 constructs: Some(*target),
                 ..Copy::default()
             };
-            let mut builder = shared.builder(snapshot, foreign, copy);
+            let mut builder = shared.builder(snapshot, foreign, copy.clone());
             match builder.lower_method_of(class, member, None) {
                 Ok(mut func) => {
                     let ordinary = std::mem::take(&mut func.name);
@@ -535,6 +536,15 @@ fn target_constructor_copies(
                     lowered.program.funcs.push(func);
                 }
                 Err(diagnostic) => {
+                    if let Ok((_, name)) = builder.emitted_member_name(class, member, None) {
+                        let mode = if raises { RAISING_SUFFIX } else { "" };
+                        lowered.record_refused_member(
+                            format!("{name}{suffix}{mode}"),
+                            (class, member, None),
+                            &copy,
+                            &builder,
+                        );
+                    }
                     note_member(&mut builder, lowered, class, member, None, &diagnostic);
                     lowered.diagnostics.push(diagnostic);
                 }
@@ -593,7 +603,7 @@ fn constructor_copies(
                 raises,
                 ..Copy::default()
             };
-            let mut builder = shared.builder(snapshot, foreign, copy);
+            let mut builder = shared.builder(snapshot, foreign, copy.clone());
             builder.retyped_symbols.clone_from(&retyped_symbols);
             builder.member_retyped = member_symbols(&probe, &shared.structural, member, suffix);
             match builder.lower_method_of(class, member, None) {
@@ -605,6 +615,15 @@ fn constructor_copies(
                     lowered.program.funcs.push(func);
                 }
                 Err(diagnostic) => {
+                    if let Ok((_, name)) = builder.emitted_member_name(class, member, None) {
+                        let mode = if raises { RAISING_SUFFIX } else { "" };
+                        lowered.record_refused_member(
+                            format!("{name}{suffix}{mode}"),
+                            (class, member, None),
+                            &copy,
+                            &builder,
+                        );
+                    }
                     note_member(&mut builder, lowered, class, member, None, &diagnostic);
                     lowered.diagnostics.push(diagnostic);
                 }
@@ -847,7 +866,15 @@ fn lower_class(
                     // declare a constructor, and `Readable` is the single
                     // most-named export in that module's failing tests.
                     Err(diagnostic) => {
-                        note_member(&mut builder, lowered, class, member, instance, &diagnostic);
+                        note_member_body(
+                            &mut builder,
+                            lowered,
+                            class,
+                            member,
+                            instance,
+                            &ordinary,
+                            &diagnostic,
+                        );
                         lowered.diagnostics.push(diagnostic);
                     }
                 }
