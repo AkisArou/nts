@@ -832,17 +832,40 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
     fx.log(`no culprit search: the last green ${part} commit ${short(good)} is not an ancestor of ${short(red.commit)}`);
     return { result: "no search: the last green run is not an ancestor" };
   }
-  fixedForward(fx, state, red.commit);
+  const forward = fixedForward(fx, state, part, red.commit);
+  const releaseLinked = () => {
+    if (forward.size) state.culprits = state.culprits.filter(culprit => !forward.has(culprit));
+  };
   const failures = readFailureIdentities(red.run, red.failed);
-  const boundaries = state[part].green_boundaries?.filter(boundary => fx.git.isAncestor(boundary.commit, red.commit));
-  const blockerSubjects = red.failed.includes("blockers") && boundaries?.some(boundary => boundary.coverage.blockers != null);
-  const knownBlockers = blockerSubjects ? readBlockerFailures(red.run) : undefined;
-  if (knownBlockers) failures.blockers = knownBlockers.failed;
-  const subjectSteps = blockerSubjects ? new Set([...SUBJECT_IDENTITY_STEPS, "blockers"]) : SUBJECT_IDENTITY_STEPS;
+  const boundaries = state[part].green_boundaries?.filter(boundary => fx.git.isAncestor(boundary.commit, red.commit)) ?? [];
   await rejudgeStanding(fx, state, part, red.commit);
-  // A culprit whose revert could not be made stands until it is fixed
-  // forward: the steps it broke are awaited, not searched around it.
-  const standing = state.culprits.filter(c => c.part === part && c.revert === null && !c.reservation && fx.git.isAncestor(c.commit, red.commit));
+  const standing = state.culprits.filter(c => c.part === part && c.revert === null && !c.reservation && !c.cleared &&
+    !forward.has(c) && fx.git.isAncestor(c.commit, red.commit));
+  const blockerBoundary = boundaries.some(boundary => boundary.coverage.blockers != null);
+  const blockerWait = part === "core" && (forward.size > 0 || standing.some(c => c.steps.includes("blockers")));
+  const knownBlockers = red.failed.includes("blockers") && (blockerWait || blockerBoundary) ? readBlockerFailures(red.run) : undefined;
+  if (knownBlockers) failures.blockers = knownBlockers.failed;
+  const subjectSteps = knownBlockers || blockerBoundary ? new Set([...SUBJECT_IDENTITY_STEPS, "blockers"]) : SUBJECT_IDENTITY_STEPS;
+  const rememberBlockers = (commit: string, run: string, cases: string[]) => {
+    const boundary = { commit, run, coverage: { blockers: cases } };
+    boundaries.push(boundary);
+    (state[part].green_boundaries ??= []).push(boundary);
+  };
+  if (part === "core" && knownBlockers) for (const culprit of standing) {
+    if (!culprit.steps.includes("blockers")) continue;
+    const proof = state.probes.findLast(p => p.key === probeKey(culprit.commit, []) && p.step === "blockers" && p.verdict === "red");
+    const cases = culprit.failures?.blockers ?? readBlockerFailures(proof?.run)?.failed;
+    if (!cases?.length) continue;
+    culprit.failures = { ...culprit.failures, blockers: cases };
+    if (cases.some(name => knownBlockers.failed.includes(name) || knownBlockers.unmeasured.includes(name))) continue;
+    // A legacy fix may have no commit link. The current run can prove the
+    // awaited cases recovered even when different cases still fail.
+    rememberBlockers(red.commit, red.run, cases);
+    culprit.steps = culprit.steps.filter(step => step !== "blockers");
+    delete culprit.failures.blockers;
+    if (!culprit.steps.length) state.culprits = state.culprits.filter(c => c !== culprit);
+    fx.log(`${short(culprit.commit)} no longer awaits blockers: ${cases.join(" ")} passed at ${short(red.commit)} (${red.run})`);
+  }
   const failed = knownBlockers && !knownBlockers.failed.length ? red.failed.filter(step => step !== "blockers") : red.failed;
   const aimed = aim(failed, failures, standing.map(c => ({ commit: c.commit, steps: c.steps, ...(c.failures ? { failures: c.failures } : {}) })), subjectSteps);
   if (!failed.length) return { result: "held: blockers named no measured failure" };
@@ -851,9 +874,9 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   if (part === "wide" && aimed.steps.includes("interop") && !aimed.targets.interop) {
     const lastGreen = state.wide.last_green?.commit;
     const acrossPartial = (commit: string) => commit !== good && fx.git.isAncestor(good, commit) &&
-      !boundaries?.some(boundary => boundary.coverage.interop === null && fx.git.isAncestor(commit, boundary.commit));
+      !boundaries.some(boundary => boundary.coverage.interop === null && fx.git.isAncestor(commit, boundary.commit));
     const partialGreen = lastGreen && fx.git.isAncestor(lastGreen, red.commit) && acrossPartial(lastGreen);
-    const partialBoundary = boundaries?.some(boundary =>
+    const partialBoundary = boundaries.some(boundary =>
       Array.isArray(boundary.coverage.interop) && acrossPartial(boundary.commit));
     if (partialGreen || partialBoundary) {
       const reason = "interop has no failure identity across a wide run with only project-level interop evidence";
@@ -943,6 +966,21 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   const reverted = revertsOn(candidates);
   const pending = state.culprits.filter(c => foreignRevert(fx, c) ||
     (c.revertCommit && c.revert && fx.queue.answer(c.revert) === "waiting")).map(c => c.commit);
+  const linkedFixes = new Set(forward.values());
+  const fix = candidates.findLast(commit => commit !== red.commit && linkedFixes.has(commit));
+  const blockerTargets = aimed.targets.blockers;
+  if (part === "core" && fix && blockerTargets?.length && !pending.length) {
+    const checked = await probes.measure(fix, [], ["blockers"], false, undefined, undefined, blockerTargets);
+    const observed = checked.failures?.blockers;
+    if (checked.run && observed && !checked.unmeasured?.includes("blockers")) {
+      const green = blockerTargets.filter(name => !observed.includes(name) && !checked.unmeasuredSubjects?.blockers?.includes(name));
+      if (green.length) {
+        const run = checked.stepRuns?.blockers ?? checked.run;
+        rememberBlockers(fix, run, green);
+        fx.log(`blockers: ${green.join(" ")} passed at fix forward ${short(fix)} (${run})`);
+      }
+    }
+  }
   fx.log(`culprit search over ${candidates.length} commit(s) since ${short(good)} for ${aimed.steps.join(", ")}${pending.length ? `, taking out the pending reverts of ${pending.map(short).join(", ")}` : ""}`);
   const toolingFiles = aimed.steps.includes("tooling") ? aimed.targets.tooling ?? failures.tooling : undefined;
   if (aimed.steps.includes("tooling")) {
@@ -960,7 +998,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
     return chains;
   });
   const chains = toolingAt?.(start);
-  const greenBoundaries = boundaries?.map(boundary => {
+  const greenBoundaries = boundaries.map(boundary => {
     const files = boundary.coverage.tooling;
     if (!files || !chains) return boundary;
     const { named } = toolingNamesOn(fx.git, chains, boundary.commit);
@@ -970,7 +1008,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   const moved = [...new Set(chains?.flatMap(toolingNamesSince) ?? [])].sort();
   if (moved.length) fx.log(`tooling: the red files had other names since ${short(good)}: ${moved.join(" ")}`);
   const result = await searchAsync({ good, candidates, steps: aimed.steps, failures, pending, reverted, ...(Object.keys(aimed.targets).length ? { targets: aimed.targets } : {}),
-    ...(moved.length ? { toolingNames: moved } : {}), start, ...(greenBoundaries ? { greenBoundaries } : {}) },
+    ...(moved.length ? { toolingNames: moved } : {}), start, greenBoundaries },
     async (base, reverts, steps, fresh, toolingScope, blockers) => {
       if (replay) {
         const first = replay;
@@ -991,6 +1029,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
     },
     reach,
   });
+  if (result.kind === "flaky" || result.kind === "fixed-forward" || result.kind === "explained" || result.kind === "ambiguous") releaseLinked();
   if ("note" in result && result.note) fx.log(`culprit search: ${result.note}`);
   const evidence = result.main;
   if (evidence) fx.log(`fix-forward decision: main ${short(evidence.commit)}, valid through ${short(evidence.through)}; probe ${evidence.run}`);
@@ -1079,7 +1118,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       }
       const tip = fx.git.commit("refs/heads/main");
       if (tip && tip !== evidence.through &&
-          !state.culprits.some(c => c.commit === finding.culprit) && culpritOnMain(fx.git, finding.culprit, tip) === "present") {
+          !state.culprits.some(c => c.commit === finding.culprit && !forward.has(c)) && culpritOnMain(fx.git, finding.culprit, tip) === "present") {
         // A proved culprit survives an advance of main: what landed since the
         // pin is judged per failed step, and a step it may reach is checked
         // once more at the captured tip. Every other step keeps its proof.
@@ -1126,7 +1165,10 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
               else (state.core.green_boundaries ??= []).push({ commit: check, run: next.run, coverage });
             }
             fixedForwardAt(fixed, check, next.run);
-            if (fixed.length === result.failed.length) return outcome("");
+            if (fixed.length === result.failed.length) {
+              releaseLinked();
+              return outcome("");
+            }
             finding.steps = result.failed.filter(step => !fixed.includes(step));
             if (finding.failures) finding.failures = Object.fromEntries(Object.entries(finding.failures).filter(([step]) => !fixed.includes(step)));
           }
@@ -1145,6 +1187,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       }
       const records = selectRecordRevert(fx.git, finding, result.proof);
       if (records) finding.records = records;
+      releaseLinked();
       const deferred = prepareRevert(fx, state, finding);
       if (deferred) {
         const result = `${deferred.kind}: ${deferred.reason}`;
@@ -1584,24 +1627,33 @@ function taskOnce(fx: Effects, state: State, line: string): void {
 }
 
 /**
- * A culprit whose revert could not be made is fixed forward once a commit
- * that landed after it was found names one of its issues: the next search
- * takes its steps up again, and finds it again if the fix did not fix it.
+ * A landed fix releases the wait. Its trailer links an essential fix to the
+ * culprit even when the fix has its own issue. The next search measures red
+ * again and may still find the original culprit.
  */
-function fixedForward(fx: Effects, state: State, tip: string): void {
+function fixedForward(fx: Effects, state: State, part: Part, tip: string): Map<Culprit, string> {
+  const blockers = new Map<Culprit, string>();
   state.culprits = state.culprits.filter(culprit => {
-    if (culprit.revert !== null || !culprit.found_on || !fx.git.isAncestor(culprit.found_on, tip)) return true;
+    if (culprit.part !== part || culprit.revert !== null || culprit.reservation || culprit.cleared ||
+        !culprit.found_on || !fx.git.isAncestor(culprit.found_on, tip)) return true;
     const issues = issuesNamed(fx.git.run(["log", "-1", "--format=%B", culprit.commit]));
-    if (!issues.length) return true;
     for (const sha of firstParents(fx.git, culprit.found_on, tip)) {
-      const named = issuesNamed(fx.git.run(["log", "-1", "--format=%B", sha])).filter(n => issues.includes(n));
-      if (named.length) {
-        fx.log(`${short(culprit.commit)} is fixed forward by ${short(sha)}, which names #${named.join(", #")}`);
-        return false;
+      const [body = "", trailers = ""] = fx.git.output(["log", "-1", "--format=%B%x00%(trailers:key=Fix-forward-of,valueonly,unfold=true)", sha]).split("\0");
+      const linked = trailers.trim().split("\n").includes(culprit.commit);
+      const named = issuesNamed(body).filter(n => issues.includes(n));
+      if (linked || named.length) {
+        // Keep the link discoverable if the controller restarts during the
+        // case-targeted search. This owner does not participate in aim.
+        if (part === "core" && culprit.steps.includes("blockers")) {
+          blockers.set(culprit, sha);
+        }
+        fx.log(`${short(culprit.commit)} is fixed forward by ${short(sha)}${linked ? " (Fix-forward-of)" : `, which names #${named.join(", #")}`}`);
+        return blockers.has(culprit);
       }
     }
     return true;
   });
+  return blockers;
 }
 
 /** Probes and core runs advancing stale verified share this rank; chosen per run. */

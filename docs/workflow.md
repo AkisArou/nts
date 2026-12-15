@@ -1155,6 +1155,16 @@ What follows from a run:
   published conflict leaves the culprit standing for a fix forward. The next
   full core owns the new tip's verdict, and any ensuing search takes out
   pending reverts before attributing the remaining red.
+
+  An essential fix on a separate issue carries the Git trailer
+  `Fix-forward-of: <full culprit SHA>` in its commit message. The author adds
+  it by hand until the landing check supplies it. Once the linked commit is
+  on main, the controller searches any remaining red. A landed commit naming
+  the culprit's own issue also releases the wait. Blockers waits apply to the
+  proved failing cases. Other failing cases are searched, and a measured fix
+  commit bounds that search for the cases it shows green. A retained run can
+  show that the awaited cases recovered even when a legacy fix had no trailer.
+
   The full check reverts a still-red culprit, and re-landing it with a fix is
   a task again: the issue the commit names is reopened, with a comment
   that gives the red steps, their logs, the search and the revert. A commit

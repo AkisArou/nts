@@ -23,6 +23,7 @@ import {basename, dirname, join} from "node:path";
 import {test, type TestContext} from "node:test";
 import { gunzipSync } from "node:zlib";
 import { fileInput } from "../gate/reader-inputs/main.ts";
+import { BLOCKERS_RAW_LOG, blockerFixtureLog } from "../conformance/blocker-evidence.ts";
 import {applyEveryRow, assertMessage, checkoutIn, fakeGate, publishEveryRun as publishFixtureRun, recording, repository as diskRepository, stubBench as fixtureBench, stubQueue, stubUnits, type FakeGate, type Repository, type StubQueue, type StubUnits} from "./repository-fixture.ts";
 import {interopLog} from "./culprit-history-fixture.ts";
 import {repository} from "./repository-observations-fixture.ts";
@@ -2431,6 +2432,66 @@ test("a step a fixed-forward culprit broke is awaited with no probe, until a com
   assert.ok(gate.measured.filter(m => m.label === "core-probe").length > before, "searched again");
   assert.deepEqual(readState(repo.layout.state).culprits.map(c => [c.commit, c.revert]), [[first, null]]);
 });
+
+for (const mode of ["same case", "added case", "linked fix", "linked fix after new failure", "legacy fix", "issue link", "different culprit"] as const) {
+  test(`the core searches blockers by case while a fix forward is awaited (${mode})`, async t => {
+    const repo = diskRepository(t), steps = ["blockers"];
+    const gate = fakeGate(repo, { all: steps, wide: [] });
+    const old = "a-position-field-published-to-c", other = "a-null-constant-with-a-skipped-initializer";
+    const broken = (name: string) => `RED/blockers.${name}`;
+    const run = gate.run.bind(gate);
+    gate.run = (commit, requested, ...rest) => {
+      const observed = run(commit, requested, ...rest);
+      if (requested.includes("blockers")) {
+        const red = new Set(repo.git.run(["ls-tree", "-r", "--name-only", commit, "--", "RED/"]).split("\n"));
+        writeFileSync(join(observed.run, BLOCKERS_RAW_LOG), blockerFixtureLog([
+          [old, red.has(broken(old)) ? "REGRESSED" : "guard ok"],
+          [other, red.has(broken(other)) ? "CHANGED" : "reproduces"],
+        ]));
+      }
+      return observed;
+    };
+    const fx = harness(repo, gate);
+    const green = repo.commit({ "src.txt": "base\n" }, "green");
+    await cycle(fx);
+    const culprit = repo.commit({ [broken(old)]: "", "src.txt": "culprit\n" }, "break first case\n\nFixes #872");
+    const foundOn = repo.commit({ "src.txt": "dependent\n" }, "builds on the culprit");
+    const proof = gate.run(culprit, steps, "saved-proof");
+    const state = readState(repo.layout.state);
+    state.probes.push({ key: probeKey(culprit, []), step: "blockers", verdict: "red", run: proof.run, at: BEFORE.toISOString() });
+    state.culprits.push({ commit: culprit, part: "core", steps, run: proof.run, found_at: BEFORE.toISOString(), revert: null, found_on: foundOn });
+    writeState(repo.layout.state, state);
+
+    const linkedFix = () => repo.commit({ [broken(old)]: null }, `fix first case\n\nFixes #873\n\nFix-forward-of: ${culprit}`);
+    const fix = mode === "linked fix" ? linkedFix() : undefined;
+    let second: string | undefined;
+    if (mode === "added case" || mode === "legacy fix" || mode.startsWith("linked fix")) {
+      second = repo.commit({ [broken(other)]: "" }, "break second case");
+    }
+    if (mode === "linked fix after new failure") linkedFix();
+    if (mode === "legacy fix") repo.commit({ [broken(old)]: null }, "fix first case\n\nFixes #873");
+    if (mode === "issue link") repo.commit({}, "partial fix\n\nFixes #872");
+    if (mode === "different culprit") repo.commit({}, `another fix\n\nFix forward from ${culprit}.\n\nFix-forward-of: ${green}`);
+
+    await cycle(fx);
+    const saved = readState(repo.layout.state);
+    const probes = gate.measured.filter(call => call.label === "core-probe");
+    if (mode === "same case" || mode === "different culprit") {
+      assert.deepEqual(probes, []);
+      assert.equal(saved.core.last_run?.search?.result, `awaiting the fix forward of ${culprit.slice(0, 12)}`);
+      return;
+    }
+    const expected = mode === "issue link" ? culprit : second!;
+    assert.match(saved.core.last_run?.search?.result ?? "", new RegExp(`^culprit ${expected.slice(0, 12)}`));
+    assert.deepEqual(saved.culprits.map(row => row.commit), mode === "added case" ? [culprit, expected] : [expected]);
+    assert.deepEqual(saved.culprits.at(-1)?.failures, { blockers: [mode === "issue link" ? old : other] });
+    if (fix) {
+      assert.ok(probes.some(call => call.commit === fix), "the fix was measured green for the new case");
+      assert.ok(probes.every(call => repo.git.isAncestor(fix, call.commit)), fx.lines.join("\n"));
+      assert.ok(fx.lines.some(line => line.includes("(Fix-forward-of)")), fx.lines.join("\n"));
+    }
+  });
+}
 
 test("a pending revert that does not apply to an older candidate stops the search there", async t => {
   const repo = repository(t);
