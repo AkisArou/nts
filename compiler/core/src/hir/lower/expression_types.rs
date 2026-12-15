@@ -584,29 +584,20 @@ impl FuncBuilder<'_> {
     /// **Then the name's own type**, for a declaration that has no annotation
     /// to read.
     ///
-    /// **Then what the references settled on**, which is the step that was
-    /// missing. `var x = null; x = 2` has no annotation and no representable
-    /// type at the name, so both sources above decline and the `null` was
-    /// refused for standing in for something that is not a reference -- while
-    /// the binding one node up was a `number` by then.
+    /// **Then the storage of an unannotated `let`**, which the checker types
+    /// as evolving and so gives no type at the name. `var x = null; x = 2`
+    /// reads as a number at every reference, while the slot holds the `null`
+    /// until the assignment: [`Self::evolving_storage`] is the one owner of
+    /// that answer, the representation of the reads widened to the erased
+    /// value when an absence is written and the reads have no room for one. A
+    /// nullable *reference* needs no widening -- a pointer already holds the
+    /// absence, which is why `string | null` is one pointer and not a tag.
     ///
-    /// That last source needs widening, and the reason is worth stating because
-    /// it is not obvious: [`Self::evolved_type`] walks the nodes carrying the
-    /// symbol and **skips the declaration's own name**, so it answers `f64` for
-    /// `var x = null; x = 2` -- every *reference* is a number. The `null` the
-    /// slot carries until the assignment is not a reference and is nowhere in
-    /// that answer, so the slot has to be the erased value that holds both. The
-    /// annotated spelling reaches exactly that through the first source and
-    /// lowered the whole time.
-    ///
-    /// **Scalars only, and the arm that says so is a native pointer.**
-    /// `let held: Ptr<c_int> | null = null` is refused because a module-scope
-    /// variable has no storage for a native pointer, and that refusal is what
+    /// **A native pointer is never widened.** `let held: Ptr<c_int> | null =
+    /// null` is refused because a module-scope variable has no storage for a
+    /// native pointer, and that refusal is what
     /// `local_addresses_cannot_outlive_or_free_their_storage` depends on:
-    /// widening it to erased let a stack address escape into a global. A
-    /// nullable *reference* needs nothing either -- a pointer already holds the
-    /// absence, which is why `string | null` is one pointer and not a tag. Only
-    /// a `bool`, an integer or a double has no room for an absence beside it.
+    /// widening it to erased would let a stack address escape into a global.
     fn what_the_declaration_holds(&self, parent: NodeId, id: NodeId) -> Option<HirType> {
         let annotated = self
             .children(parent)

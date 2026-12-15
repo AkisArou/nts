@@ -1,0 +1,487 @@
+// An unannotated `let` -- TypeScript's *evolving* declaration -- written on
+// several paths, for every route that decides what the binding is stored as.
+//
+// `subject.ts` is AWFY DeltaBlue's `chooseOverridden` shape, kept byte for
+// byte as #1363 reduced it: `let overridden;` assigned `v.determinedBy` (a
+// `Constraint | null`, with `Constraint` abstract) on one branch and `null` on
+// the other. It was refused at `overridden = null` with NTS1001 ("`null` or
+// `undefined` where what it stands in for is not a reference"), and the
+// DeltaBlue row with it. `control.ts` is the same file with the one change
+// `let overridden: Constraint | null;`, which always lowered.
+//
+// The cause was not the `null`. An evolving `let` had no storage type: the
+// checker types the declared name `Evolving`, so every write kept its own
+// value's type and every site that needed the binding's representation
+// guessed from what was in front of it. The `null` found no type to be a null
+// pointer of; and a merge took the first arm's type, which is a wrong answer
+// with no refusal at all: `mergeSiblings` below typed `x` as `Square` after
+// `if (big) x = new Square(n) else x = shapeOf(n)`, devirtualized `x.area()`
+// to `Square#area`, and answered 0 and 4 where node answers 1 and 13.
+// `initNullSiblings` cast a `Circle` to a `Square` the same way, which clang
+// rejected. Now one owner (`FuncBuilder::evolving_storage`) settles the
+// storage -- the representation every read agrees on, where every write fits
+// it -- and every write, merge, loop header, `switch` clause, `try` exit and
+// closure cell takes it, exactly as the annotated spelling does.
+//
+// Each row has its annotated twin beside it, which agreed with node before the
+// change and must keep doing so. The rows the owner declines -- reads that
+// disagree, a write no node carries -- are refused by name, never compiled at a
+// guessed type: `tests/refusals/evolving-let-without-one-storage`.
+
+import { work as subjectWork } from "./subject.ts";
+import { work as controlWork } from "./control.ts";
+
+abstract class Shape {
+  abstract area(): number;
+}
+
+class Square extends Shape {
+  declare side: number;
+
+  constructor(side: number) {
+    super();
+    this.side = side;
+  }
+
+  area(): number {
+    return this.side * this.side;
+  }
+}
+
+class Circle extends Shape {
+  declare r: number;
+
+  constructor(r: number) {
+    super();
+    this.r = r;
+  }
+
+  area(): number {
+    return 3 * this.r * this.r + 1;
+  }
+}
+
+interface Named {
+  name: string;
+}
+
+class Box {
+  declare size: number;
+
+  constructor(size: number) {
+    this.size = size;
+  }
+}
+
+function shapeOf(seed: number): Shape {
+  return seed % 2 === 0 ? new Circle(seed) : new Square(seed);
+}
+
+function maybeShape(seed: number): Shape | null {
+  return seed > 2 ? shapeOf(seed) : null;
+}
+
+function namedOf(seed: number): Named | null {
+  return seed > 2 ? { name: "n" + seed } : null;
+}
+
+function boxOf(seed: number): Box | null {
+  return seed > 2 ? new Box(seed) : null;
+}
+
+/** The DeltaBlue reduction, and its one-change control. */
+export function subject(seed: number): number {
+  return subjectWork(seed);
+}
+
+export function control(seed: number): number {
+  return controlWork(seed);
+}
+
+// Branches: a value on one arm, `null` on the other.
+
+export function branchAbstract(seed: number): number {
+  let picked;
+  if (seed > 0) {
+    picked = maybeShape(seed);
+  } else {
+    picked = null;
+  }
+  return picked === null ? -1 : picked.area();
+}
+
+export function branchAbstractAnnotated(seed: number): number {
+  let picked: Shape | null;
+  if (seed > 0) {
+    picked = maybeShape(seed);
+  } else {
+    picked = null;
+  }
+  return picked === null ? -1 : picked.area();
+}
+
+export function branchInterface(seed: number): number {
+  let picked;
+  if (seed > 0) {
+    picked = namedOf(seed);
+  } else {
+    picked = null;
+  }
+  return picked === null ? -1 : picked.name.length;
+}
+
+export function branchInterfaceAnnotated(seed: number): number {
+  let picked: Named | null;
+  if (seed > 0) {
+    picked = namedOf(seed);
+  } else {
+    picked = null;
+  }
+  return picked === null ? -1 : picked.name.length;
+}
+
+export function branchClass(seed: number): number {
+  let picked;
+  if (seed > 0) {
+    picked = boxOf(seed);
+  } else {
+    picked = null;
+  }
+  return picked === null ? -1 : picked.size;
+}
+
+export function branchClassAnnotated(seed: number): number {
+  let picked: Box | null;
+  if (seed > 0) {
+    picked = boxOf(seed);
+  } else {
+    picked = null;
+  }
+  return picked === null ? -1 : picked.size;
+}
+
+export function branchString(seed: number): number {
+  let picked;
+  if (seed > 3) {
+    picked = "s" + seed;
+  } else {
+    picked = null;
+  }
+  return picked === null ? -1 : picked.length;
+}
+
+export function branchStringAnnotated(seed: number): number {
+  let picked: string | null;
+  if (seed > 3) {
+    picked = "s" + seed;
+  } else {
+    picked = null;
+  }
+  return picked === null ? -1 : picked.length;
+}
+
+/** A number or `null`, read whole: the storage is erased, and holds both. */
+export function branchNumberWhole(seed: number): number {
+  let picked;
+  if (seed > 3) {
+    picked = seed;
+  } else {
+    picked = null;
+  }
+  const held = picked;
+  return held === null ? -1 : held + 1;
+}
+
+export function branchNumberWholeAnnotated(seed: number): number {
+  let picked: number | null;
+  if (seed > 3) {
+    picked = seed;
+  } else {
+    picked = null;
+  }
+  const held = picked;
+  return held === null ? -1 : held + 1;
+}
+
+// Merges of two objects, where taking one arm's type was a wrong answer.
+
+export function mergeSiblings(seed: number): number {
+  let x;
+  if (seed > 3) {
+    x = new Square(seed);
+  } else {
+    x = shapeOf(seed);
+  }
+  return x.area();
+}
+
+export function mergeSiblingsAnnotated(seed: number): number {
+  let x: Shape;
+  if (seed > 3) {
+    x = new Square(seed);
+  } else {
+    x = shapeOf(seed);
+  }
+  return x.area();
+}
+
+export function initNullSiblings(seed: number): number {
+  let x = null;
+  if (seed > 2) {
+    x = new Square(seed);
+  } else if (seed > 1) {
+    x = new Circle(seed);
+  }
+  return x === null ? -1 : x.area();
+}
+
+export function initNullSiblingsAnnotated(seed: number): number {
+  let x: Shape | null = null;
+  if (seed > 2) {
+    x = new Square(seed);
+  } else if (seed > 1) {
+    x = new Circle(seed);
+  }
+  return x === null ? -1 : x.area();
+}
+
+// Initializers: `let x = null`, which the checker also types `Evolving`.
+
+export function initNullAbstract(seed: number): number {
+  let x = null;
+  if (seed > 2) {
+    x = maybeShape(seed);
+  }
+  return x === null ? -1 : x.area();
+}
+
+export function initNullAbstractAnnotated(seed: number): number {
+  let x: Shape | null = null;
+  if (seed > 2) {
+    x = maybeShape(seed);
+  }
+  return x === null ? -1 : x.area();
+}
+
+export function nullThenNumber(seed: number): number {
+  var x = null;
+  x = seed * 2;
+  return x;
+}
+
+export function nullThenNumberAnnotated(seed: number): number {
+  var x: number | null = null;
+  x = seed * 2;
+  return x;
+}
+
+// Loops: the header's parameter is the storage, so the back edge matches it.
+
+export function loopAbstract(seed: number): number {
+  let best = null;
+  for (let i = 0; i < seed % 5; i++) {
+    if (i % 2 === 0) {
+      best = maybeShape(seed + i);
+    } else {
+      best = null;
+    }
+  }
+  return best === null ? -1 : best.area();
+}
+
+export function loopAbstractAnnotated(seed: number): number {
+  let best: Shape | null = null;
+  for (let i = 0; i < seed % 5; i++) {
+    if (i % 2 === 0) {
+      best = maybeShape(seed + i);
+    } else {
+      best = null;
+    }
+  }
+  return best === null ? -1 : best.area();
+}
+
+export function loopAssignedBefore(seed: number): number {
+  let best;
+  best = null;
+  for (let i = 0; i < seed % 5; i++) {
+    if (i % 2 === 1) {
+      best = shapeOf(seed + i);
+    }
+  }
+  return best === null ? -1 : best.area();
+}
+
+export function loopAssignedBeforeAnnotated(seed: number): number {
+  let best: Shape | null;
+  best = null;
+  for (let i = 0; i < seed % 5; i++) {
+    if (i % 2 === 1) {
+      best = shapeOf(seed + i);
+    }
+  }
+  return best === null ? -1 : best.area();
+}
+
+// A `switch`'s clauses and a `try`'s two exits are joins too.
+
+export function switchAbstract(seed: number): number {
+  let picked;
+  switch (seed % 3) {
+    case 0:
+      picked = new Square(seed);
+      break;
+    case 1:
+      picked = shapeOf(seed);
+      break;
+    default:
+      picked = null;
+  }
+  return picked === null ? -1 : picked.area();
+}
+
+export function switchAbstractAnnotated(seed: number): number {
+  let picked: Shape | null;
+  switch (seed % 3) {
+    case 0:
+      picked = new Square(seed);
+      break;
+    case 1:
+      picked = shapeOf(seed);
+      break;
+    default:
+      picked = null;
+  }
+  return picked === null ? -1 : picked.area();
+}
+
+export function tryAbstract(seed: number): number {
+  let picked;
+  try {
+    if (seed % 2 === 0) throw new Error("even");
+    picked = new Square(seed);
+  } catch {
+    picked = shapeOf(seed + 1);
+  }
+  return picked.area();
+}
+
+export function tryAbstractAnnotated(seed: number): number {
+  let picked: Shape;
+  try {
+    if (seed % 2 === 0) throw new Error("even");
+    picked = new Square(seed);
+  } catch {
+    picked = shapeOf(seed + 1);
+  }
+  return picked.area();
+}
+
+// Closures: a name the closure writes lives in a cell, opened at the storage.
+
+export function closureAbstract(seed: number): number {
+  let held;
+  held = maybeShape(seed);
+  const clear = () => {
+    held = null;
+  };
+  if (seed % 2 === 0) clear();
+  return held === null ? -1 : held.area();
+}
+
+export function closureAbstractAnnotated(seed: number): number {
+  let held: Shape | null;
+  held = maybeShape(seed);
+  const clear = () => {
+    held = null;
+  };
+  if (seed % 2 === 0) clear();
+  return held === null ? -1 : held.area();
+}
+
+export function closureInterface(seed: number): number {
+  let held;
+  held = namedOf(seed);
+  const clear = () => {
+    held = null;
+  };
+  if (seed % 2 === 0) clear();
+  return held === null ? -1 : held.name.length;
+}
+
+export function closureInterfaceAnnotated(seed: number): number {
+  let held: Named | null;
+  held = namedOf(seed);
+  const clear = () => {
+    held = null;
+  };
+  if (seed % 2 === 0) clear();
+  return held === null ? -1 : held.name.length;
+}
+
+export function closureClass(seed: number): number {
+  let held;
+  held = boxOf(seed);
+  const clear = () => {
+    held = null;
+  };
+  if (seed % 2 === 0) clear();
+  return held === null ? -1 : held.size;
+}
+
+export function closureClassAnnotated(seed: number): number {
+  let held: Box | null;
+  held = boxOf(seed);
+  const clear = () => {
+    held = null;
+  };
+  if (seed % 2 === 0) clear();
+  return held === null ? -1 : held.size;
+}
+
+// A generic class with two live instantiations: each copy settles its own
+// storage, `Square` in one and `string` in the other.
+
+class Holder<T> {
+  item: T;
+
+  constructor(item: T) {
+    this.item = item;
+  }
+
+  pick(take: boolean): T | null {
+    let picked;
+    if (take) {
+      picked = this.item;
+    } else {
+      picked = null;
+    }
+    return picked;
+  }
+
+  pickAnnotated(take: boolean): T | null {
+    let picked: T | null;
+    if (take) {
+      picked = this.item;
+    } else {
+      picked = null;
+    }
+    return picked;
+  }
+}
+
+export function genericTwo(seed: number): number {
+  const shapes = new Holder<Square>(new Square(seed));
+  const words = new Holder<string>("w" + seed);
+  const s = shapes.pick(seed % 2 === 0);
+  const w = words.pick(seed % 3 === 0);
+  return (s === null ? -1 : s.area()) * 100 + (w === null ? -1 : w.length);
+}
+
+export function genericTwoAnnotated(seed: number): number {
+  const shapes = new Holder<Square>(new Square(seed));
+  const words = new Holder<string>("w" + seed);
+  const s = shapes.pickAnnotated(seed % 2 === 0);
+  const w = words.pickAnnotated(seed % 3 === 0);
+  return (s === null ? -1 : s.area()) * 100 + (w === null ? -1 : w.length);
+}
