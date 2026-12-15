@@ -136,27 +136,7 @@ impl Reachable {
                         );
                     }
                 }
-                match &block.terminator {
-                    Terminator::Jump { target, args } => {
-                        changed |= state.edge(blocks, *target, args, None);
-                    }
-                    Terminator::Branch {
-                        cond,
-                        then_target,
-                        then_args,
-                        else_target,
-                        else_args,
-                    } => {
-                        let fact = state.facts[cond.0 as usize];
-                        if !matches!(fact, Fact::Exact(Literal::Boolean(false)) | Fact::Pending) {
-                            changed |= state.edge(blocks, *then_target, then_args, None);
-                        }
-                        if !matches!(fact, Fact::Exact(Literal::Boolean(true)) | Fact::Pending) {
-                            changed |= state.edge(blocks, *else_target, else_args, None);
-                        }
-                    }
-                    Terminator::Return(_) | Terminator::Unreachable | Terminator::FellThrough => {}
-                }
+                changed |= state.follow_terminator(blocks, &block.terminator);
             }
         }
         // A missing producer is no proof of dead control. This also covers
@@ -170,6 +150,30 @@ impl Reachable {
             state.facts.fill(Fact::Unknown);
         }
         state
+    }
+
+    fn follow_terminator(&mut self, blocks: &[Block], terminator: &Terminator) -> bool {
+        match terminator {
+            Terminator::Jump { target, args } => self.edge(blocks, *target, args, None),
+            Terminator::Branch {
+                cond,
+                then_target,
+                then_args,
+                else_target,
+                else_args,
+            } => {
+                let mut changed = false;
+                let fact = self.facts[cond.0 as usize];
+                if !matches!(fact, Fact::Exact(Literal::Boolean(false)) | Fact::Pending) {
+                    changed |= self.edge(blocks, *then_target, then_args, None);
+                }
+                if !matches!(fact, Fact::Exact(Literal::Boolean(true)) | Fact::Pending) {
+                    changed |= self.edge(blocks, *else_target, else_args, None);
+                }
+                changed
+            }
+            Terminator::Return(_) | Terminator::Unreachable | Terminator::FellThrough => false,
+        }
     }
 
     fn edge(

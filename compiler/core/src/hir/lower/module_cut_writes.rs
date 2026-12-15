@@ -197,18 +197,18 @@ impl Effects<'_> {
                         args.iter().map(|&arg| reachable.value(arg)),
                     )?;
                 }
-                // The driver observes the module after microtasks have run.
-                // The unsplit HIR keeps success in this block and reachability
-                // follows the rejection edge into its handler.
-                OpKind::Await { .. } => {}
                 OpKind::Yield { .. }
                 | OpKind::Suspend { .. }
                 | OpKind::PromiseSubscribe { .. }
                 | OpKind::DelegateInvoke { .. } => return None,
+                // The driver observes the module after microtasks have run.
+                // The unsplit HIR keeps await success in this block and
+                // reachability follows the rejection into its handler.
+                OpKind::Await { .. }
                 // Accessor dispatch is already a Call, including on an
                 // erased receiver. A checked array load can stop but does
                 // not call a getter or write a module binding.
-                OpKind::FieldSet { .. }
+                | OpKind::FieldSet { .. }
                 | OpKind::OpenFieldSet { .. }
                 | OpKind::ArrayGet { .. }
                 | OpKind::ArraySet { .. }
