@@ -138,8 +138,10 @@ import {FIXED_AMBIENT} from '../gate/host-environment.ts';
 // `project<TAB>rule<TAB>subject<TAB>why`. The subject is the violation's text,
 // except under cascade-has-root, where it is the blamed cause alone: an entry
 // names the unrecorded root once, and covers every cascade through it, so a
-// new caller of an already-known cause is not a new violation. A violation listed there is printed
-// and passes; any other fails. A listed one that no longer occurs prints
+// new caller of an already-known cause is not a new violation. Top-level
+// binding cuts can name the written identifier and source position of the cut.
+// A violation listed there is printed and passes; any other fails.
+// A listed one that no longer occurs prints
 // "remove it" and passes -- going red on a fix is the wrong direction.
 //
 // # Incomplete measurement holds
@@ -319,13 +321,34 @@ export function readStatementCuts(text) {
   return [...cuts.values()];
 }
 
-const sourceLines = new Map();
+const sourceLines = new Map<string, string[] | null>();
 /** One line of a source file on disk, 1-based; undefined when it cannot be read. */
-function readSourceLine(file, n) {
+function readSourceLine(file: string, n: number): string | undefined {
   if (!sourceLines.has(file)) {
     try { sourceLines.set(file, readFileSync(file, "utf8").split("\n")); } catch(__ntsCommandExit) {if(isCommandExit(__ntsCommandExit))throw __ntsCommandExit; sourceLines.set(file, null); }
   }
   return sourceLines.get(file)?.[n - 1];
+}
+
+type SourceSite = { file: string; line: number; col: number };
+
+function relativeSourceFile(file: string, roots: string[]) {
+  const root = roots.find((root) => file.startsWith(`${root}/`));
+  return root === undefined ? undefined : relative(root, file);
+}
+
+/** Recover the binding token at the compiler's byte column. The rendered
+ * name only verifies the token, which can itself end in digits. */
+function bindingAt(site: SourceSite | undefined, rendered: string, sourceLine: (file: string, line: number) => string | undefined) {
+  if (!site || !site.file.startsWith("/")) return undefined;
+  const line = sourceLine(site.file, site.line);
+  if (line === undefined) return undefined;
+  const bytes = Buffer.from(line);
+  const at = site.col - 1;
+  if (tokenStart(bytes, at) !== null) return undefined;
+  const identifier = /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*/u.exec(bytes.subarray(at).toString())?.[0];
+  if (identifier === undefined || !rendered.startsWith(identifier) || !/^\d*$/.test(rendered.slice(identifier.length))) return undefined;
+  return identifier;
 }
 
 /** The first column of `nts refusals`. */
@@ -352,7 +375,7 @@ export function rootOf(name, reasons) {
 }
 
 /**
- * NTS1003 cascades, in the four shapes lowering prints, each with the kind of
+ * NTS1003 cascades, in the shapes lowering prints, each with the kind of
  * root it owes:
  *
  *   `W` cannot be compiled because it calls `X`            X is refused
@@ -373,12 +396,26 @@ export function rootOf(name, reasons) {
 export function readCascades(text) {
   const calls = [...text.matchAll(/NTS1003 `([^`]+)` cannot be compiled because it calls `([^`]+)`/g)].map(([, who, cause]) => ({ who, cause }));
   const reads = [...text.matchAll(/NTS1003 `([^`]+)` cannot be compiled because it reads `([^`]+)`/g)].map(([, who, global]) => ({ who, global }));
-  const initializers = [...text.matchAll(/NTS1003 the initializer of `([^`]+)` was not compiled because it calls `([^`]+)`/g)].map(([, global, cause]) => ({ global, cause }));
   const statements = [...text.matchAll(/NTS1003 this module-scope statement was dropped because it calls `([^`]+)`/g)].map(([, cause]) => ({ cause }));
-  // Module evaluation reading a binding it no longer assigns is cut with its
-  // statement (641b21042), and the line names the binding rather than a call.
-  const initializerReads = [...text.matchAll(/NTS1003 the initializer of `([^`]+)` was not compiled because it reads `([^`]+)`/g)].map(([, global, read]) => ({ global, read }));
-  const statementReads = [...text.matchAll(/NTS1003 this module-scope statement was dropped because it reads `([^`]+)`/g)].map(([, read]) => ({ read }));
+  const initializers: { global: string; cause: string; site?: SourceSite }[] = [];
+  const initializerReads: { global: string; read: string; site?: SourceSite }[] = [];
+  const statementReads: { read: string; site?: SourceSite }[] = [];
+  for (const [, file, line, col, body] of text.matchAll(/^[ \t]*(?:--[ \t]+)?(?:(.+?):(\d+):(\d+):? )?NTS1003 (.*)$/gm)) {
+    if (body === undefined) continue;
+    const site = file === undefined ? undefined : { file, line: Number(line), col: Number(col) };
+    const initializer = /^the initializer of `([^`]+)` was not compiled because it (calls|reads) `([^`]+)`/.exec(body);
+    if (initializer) {
+      const global = initializer[1]!;
+      const operation = initializer[2];
+      const cause = initializer[3]!;
+      if (operation === "calls") initializers.push({ global, cause, site });
+      else initializerReads.push({ global, read: cause, site });
+    }
+    // A statement reading a binding that module evaluation no longer assigns
+    // names the binding rather than the call it is cutting.
+    const statement = /^this module-scope statement was dropped because it reads `([^`]+)`/.exec(body);
+    if (statement) statementReads.push({ read: statement[1]!, site });
+  }
   // A skipped module-scope statement that leaves a global unwritten says so
   // (1c12d40c9): `NTS1005 this statement, which module evaluation therefore
   // skips, leaving `stdout` unwritten`. That is the global's record as much as
@@ -406,6 +443,21 @@ const generic = (name) => name.replace(/<\d+>/g, "");
  * entry keyed on one would expire and reappear as "new" the day they did.
  */
 const stable = (detail) => detail.replace(/Closure\d+/g, "ClosureN").replace(/<\d+>/g, "<N>").replace(/obj\d+/g, "objN");
+
+/** A binding cut names its source site. Apply rendered-name normalization
+ * only to the older subjects, since a source identifier can contain digits. */
+function integrityKey(project: string, rule: string, subject: string) {
+  const sourceBinding = rule === "top-level-cut" && /^(?:the initializer|a read statement) at /.test(subject);
+  return `${project}\t${rule}\t${sourceBinding ? subject : stable(subject)}`;
+}
+
+function violationKey(violation: { project: string; rule: string; subject: string; sourceSubject?: string }, known: ReadonlyMap<string, string>) {
+  const { project, rule, subject, sourceSubject } = violation;
+  const named = integrityKey(project, rule, subject);
+  if (sourceSubject === undefined) return named;
+  const source = integrityKey(project, rule, sourceSubject);
+  return known.has(named) && !known.has(source) ? named : source;
+}
 
 /**
  * What a program has under a name a cascade blames and nothing refused -- the
@@ -803,20 +855,36 @@ export function judge({ prepared, plain, layouts, refusals, whole = true, source
   // program that does less than its source says; the known file is the
   // ratchet that lets `nts build` treat one as an error the day it is empty.
   const reasons = readReasons(refusals);
-  const cut = (detail, subject, cause) => out.push({ rule: "top-level-cut", detail, subject, root: rootOf(cause, reasons) });
-  for (const { global, cause } of cascades.initializers) {
-    cut(`the initializer of \`${global}\` was not compiled (it calls \`${cause}\`)`, `the initializer of ${global}`, cause);
-  }
+  type Cut = { rule: "top-level-cut"; detail: string; subject: string; root: ReturnType<typeof rootOf>; sourceSubject?: string };
+  const cut = (detail: string, subject: string, cause: string): Cut => {
+    const violation: Cut = { rule: "top-level-cut", detail, subject, root: rootOf(cause, reasons) };
+    out.push(violation);
+    return violation;
+  };
+  const nameBindingCut = (violation: Cut, kind: string, site?: SourceSite, identifier?: string) => {
+    if (!site || identifier === undefined) return;
+    const file = relativeSourceFile(site.file, [treeRoot, ROOT, sourceRoot]);
+    if (file === undefined) return;
+    violation.sourceSubject = `${kind} at ${file}#${identifier}:${site.line}:${site.col}`;
+  };
+  const declarations = new Map<string, string>();
+  const initializer = (global: string, operation: "calls" | "reads", cause: string, site?: SourceSite) => {
+    const violation = cut(`the initializer of \`${global}\` was not compiled (it ${operation} \`${cause}\`)`, `the initializer of ${global}`, cause);
+    const identifier = bindingAt(site, global, sourceLine);
+    if (identifier !== undefined) declarations.set(global, identifier);
+    nameBindingCut(violation, "the initializer", site, identifier);
+  };
+  for (const { global, cause, site } of cascades.initializers) initializer(global, "calls", cause, site);
   for (const { cause } of cascades.statements) {
     cut(`a module-scope statement calling \`${cause}\` was dropped`, `a statement calling ${cause}`, cause);
   }
   // A cut that follows another is a cut all the same: named, and its root is
   // the binding's.
-  for (const { global, read } of cascades.initializerReads) {
-    cut(`the initializer of \`${global}\` was not compiled (it reads \`${read}\`)`, `the initializer of ${global}`, read);
-  }
-  for (const { read } of cascades.statementReads) {
-    cut(`a module-scope statement reading \`${read}\` was dropped`, `a statement reading ${read}`, read);
+  for (const { global, read, site } of cascades.initializerReads) initializer(global, "reads", read, site);
+  for (const { read, site } of cascades.statementReads) {
+    const violation = cut(`a module-scope statement reading \`${read}\` was dropped`, `a statement reading ${read}`, read);
+    // The statement can start at its callee, so prefer the declaration token.
+    nameBindingCut(violation, "a read statement", site, declarations.get(read) ?? bindingAt(site, read, sourceLine));
   }
   const statementCuts = readStatementCuts(prepared);
   for (const d of statementCuts) {
@@ -824,8 +892,7 @@ export function judge({ prepared, plain, layouts, refusals, whole = true, source
     // each run. The project-local source path, rather than that directory,
     // names the cut; a refusal fixture's other files are named from the
     // mirror's root or, resolved through its links, the tree's.
-    const base = [sourceRoot, treeRoot, ROOT].find((root) => d.file.startsWith(`${root}/`));
-    const file = base === undefined ? d.file : relative(base, d.file);
+    const file = relativeSourceFile(d.file, [sourceRoot, treeRoot, ROOT]) ?? d.file;
     const subject = `a statement at ${file}:${d.line}:${d.col}`;
     say("top-level-cut", `${subject} was dropped (${d.text})`, subject);
   }
@@ -1053,8 +1120,43 @@ function selfTest() {
   if (reads(init + following).violations?.some((v) => v.rule === "cascade-has-root")) return "an initializer cut for reading a cut binding, with that binding's line, read as rootless";
   if (!reads(init + following).violations?.some((v) => v.rule === "top-level-cut" && /it reads `pattern`/.test(v.detail))) return "an initializer cut for reading a cut binding went unnamed";
   if (!reads(following).violations?.some((v) => v.rule === "cascade-has-root")) return "an initializer cut for reading a binding with no line of its own was not caught";
+  // The declaration's written name ends in a digit of its own. The call
+  // reading it starts at `use`, so its spelling must come from the declaration.
+  const treeRoot = "/scratch/tree";
+  const project = "runtime/node/bindings";
+  const file = `${project}/main.ts`;
+  const prefix = "/* é */ const ";
+  const col = Buffer.byteLength(prefix) + 1;
+  const initializerSubject = `the initializer at ${file}#buffer2:12:${col}`;
+  const readSubject = `a read statement at ${file}#buffer2:13:1`;
+  const knownBindings = new Map([initializerSubject, readSubject].map((subject) => [integrityKey(project, "top-level-cut", subject), "fixture"]));
+  const initializerDiagnostic = (at: string, rendered: string) =>
+    `  -- ${treeRoot}/${at}:12:${col} NTS1003 the initializer of \`${rendered}\` was not compiled because it calls \`classify\`, which was refused above\n`;
+  const readDiagnostic = (at: string, line: number, column: number, rendered: string) =>
+    `  -- ${treeRoot}/${at}:${line}:${column} NTS1003 this module-scope statement was dropped because it reads \`${rendered}\`\n`;
+  const diagnostics = (at: string, rendered: string) => initializerDiagnostic(at, rendered) + readDiagnostic(at, 13, 1, rendered);
+  const bindingVerdict = (cuts: string, spelling: string) => judge({
+    ...clean, treeRoot, sourceRoot: `${treeRoot}/${project}`, prepared: clean.prepared + cuts, refusals: "classify\tx\n",
+  }, (_file, line) => line === 12 ? `${prefix}${spelling} = classify();` : `use(${spelling}); use(${spelling});`).violations ?? [];
+  const freshBindings = (cuts: string, spelling: string) => bindingVerdict(cuts, spelling)
+    .filter((violation) => !knownBindings.has(violationKey({ project, ...violation }, knownBindings)));
+  for (const rendered of ["buffer229", "buffer241"]) {
+    const cuts = diagnostics(file, rendered);
+    if (bindingVerdict(cuts, "buffer2").length !== 2 || freshBindings(cuts, "buffer2").length !== 0) return `a renumbered binding went unmatched: ${rendered}`;
+    for (const [line, column] of [[14, 1], [13, 15]] as const) {
+      const newRead = readDiagnostic(file, line, column, rendered);
+      const expected = `a read statement at ${file}#buffer2:${line}:${column}`;
+      const replacement = freshBindings(initializerDiagnostic(file, rendered) + newRead, "buffer2");
+      if (replacement.length !== 1 || replacement[0].sourceSubject !== expected) return `a replacement read was covered by the known site: ${expected}`;
+      const together = cuts + newRead;
+      const fresh = freshBindings(together, "buffer2");
+      if (bindingVerdict(together, "buffer2").length !== 3 || fresh.length !== 1 || fresh[0].sourceSubject !== expected) return `an additional read changed the verdict for the known site: ${expected}`;
+    }
+  }
+  if (freshBindings(diagnostics(`${project}/other.ts`, "buffer241"), "buffer2").length !== 2) return "a binding cut in another file matched the known file";
+  if (freshBindings(diagnostics(file, "buffer341"), "buffer3").length !== 2) return "a different binding cut in the same file matched the known identifier";
   // A diagnostic located in trivia: the node's full start, not its token.
-  const lines = { "/p/o.ts": ["export type MapFn = (", ") => unknown;", "", "export function map() {", "  const x = Object.getPrototypeOf(y);", "  const é = f(y);"] };
+  const lines: Record<string, string[]> = { "/p/o.ts": ["export type MapFn = (", ") => unknown;", "", "export function map() {", "  const x = Object.getPrototypeOf(y);", "  const é = f(y);"] };
   const located = (at) => judge({ ...clean, prepared: `${clean.prepared}\n  -- /p/o.ts:${at} NTS1001 a construct is not supported by this lowering yet\n` }, (f, n) => lines[f]?.[n - 1]).violations ?? [];
   if (located("4:1").length !== 0) return "a location on a token was flagged";
   if (located("5:13").length !== 0) return "a location on a token mid-line was flagged";
@@ -1322,12 +1424,12 @@ export function firstDisorder(lines) {
 }
 
 /** Known violations: `project<TAB>rule<TAB>detail` -> why. */
-const known = new Map(
+const known = new Map<string, string>(
   (existsSync(KNOWN) ? readFileSync(KNOWN, "utf8") : "")
     .split("\n")
     .filter((l) => l.trim() !== "" && !l.startsWith("#"))
     .map((l) => l.split("\t"))
-    .map(([project, rule, subject, why]) => [`${project}\t${rule}\t${stable(subject ?? "")}`, why ?? ""]),
+    .map(([project, rule, subject, why]) => [integrityKey(project!, rule!, subject ?? ""), why ?? ""]),
 );
 
 const disorder = firstDisorder(existsSync(KNOWN) ? readFileSync(KNOWN, "utf8").split("\n") : []);
@@ -1455,7 +1557,7 @@ await Promise.all(longestFirst(costKey, projects, (p) => pathOf.get(p) ?? p).map
 recordCosts(costKey, cost);
 if (KEEP) writeFileSync(join(KEEP, "meta.json"), JSON.stringify({ nts: NTS, sha256: sha256Of(NTS), counter_scope: COUNTER_SCOPE, work_profile: COMPILE_WORK_PROFILE, work_settings:compileWorkSettings(measuredCompileEnvironment(env)), arm: "nogc", projects }, null, 1));
 
-const key = (v) => `${v.project}\t${v.rule}\t${stable(v.subject)}`;
+const key = (v) => violationKey(v, known);
 const fresh = found.filter((v) => !known.has(key(v))).sort((a, b) => key(a).localeCompare(key(b)));
 const held = found.filter((v) => known.has(key(v)));
 const seen = new Set(found.map(key));
@@ -1468,7 +1570,10 @@ const gone = [...known.keys()].filter((k) => !existsSync(join(ROOT, k.split("\t"
 
 console.log(`  compiler ${NTS}`);
 console.log(`  ${measured} of ${projects.length} project(s) measured, ${functions} function(s), in ${Math.round((Date.now() - started) / 1000)} s`);
-for (const v of fresh) console.log(`  ${v.rule.padEnd(18)} ${v.project}: ${v.detail}`);
+for (const v of fresh) {
+  const source = v.sourceSubject === undefined ? "" : ` [known subject: ${v.sourceSubject}]`;
+  console.log(`  ${v.rule.padEnd(18)} ${v.project}: ${v.detail}${source}`);
+}
 // One line per known entry, with how many violations it holds: the open item,
 // not every function standing behind it.
 const heldBy = new Map();
