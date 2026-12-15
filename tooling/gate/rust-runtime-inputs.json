@@ -8151,6 +8151,34 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/lower/module_cut_writes.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/src/hir/lower/module_cut_writes/host_reach.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/src/hir/lower/module_cut_writes/promises.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/src/hir/lower/module_cut_writes/reachable.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/lower/module_evaluation.rs",
       "declarations": {
         "imports": [],
@@ -8423,6 +8451,13 @@
     },
     {
       "source": "compiler/core/src/hir/lower/reference_index.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/src/hir/lower/reflection_builtins.rs",
       "declarations": {
         "imports": [],
         "assets": []
