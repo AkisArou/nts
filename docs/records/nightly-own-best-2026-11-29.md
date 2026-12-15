@@ -170,12 +170,16 @@ and ScriptC when both legacy recipe fields are absent. It excludes the
 same best record when evaluating the December 14 recipe. The retained
 selector check reproduces both decisions. #1596 tracks the legacy case.
 
-The timed verdict uses the native elapsed allowance for each pair,
-`max(1.05, best native spread × flagged native spread)`. Each spread is
-the slowest divided by the fastest of the cell's five attempts. A
-repeatable rise must exceed that allowance in both orders. The 1 bp
-native cohort band applies to instruction counts. The replay rule was
-recorded before measurement. [Benchmark timing rules](../../tooling/bench/README.md)
+The original sitting's predeclared rule applies a 1 bp threshold to the
+native elapsed change, `(flagged/best − 1) × 10,000`. A rise above 1 bp in
+both orders supports a repeatable slowdown. Changes beyond 1 bp in
+opposite directions are order-sensitive. The record applies that rule
+to both sittings. The instruction-count checks use the separate 1 bp
+count cohort band.
+
+The tables also show the tooling's native spread allowance,
+`max(1.05, best native spread × flagged native spread)`. Each spread
+divides the slowest attempt by the fastest in its cell. [Benchmark timing rules](../../tooling/bench/README.md)
 
 ### Original sitting
 
@@ -192,16 +196,18 @@ native attempt retention in nts-bench.
 | Flagged → best | Flagged | 12.469 | 14.726 | 10.401 | 1.1988 | 1.4158 | 2 / 3,185 |
 | Flagged → best | Best | 12.479 | 14.788 | 10.434 | 1.1959 | 1.4173 | 1 / 2,816 |
 
-| Order | C elapsed flagged/best (allowance) | LLVM elapsed flagged/best (allowance) | Node elapsed flagged/best | Change in C/Node | Change in LLVM/Node |
+| Order | C elapsed flagged/best (spread allowance) | LLVM elapsed flagged/best (spread allowance) | Node elapsed flagged/best | Change in C/Node | Change in LLVM/Node |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Best → flagged | 1.086471× (1.050000×) | 1.076234× (1.073717×) | 1.002387× | 1.083884× | 1.073671× |
 | Flagged → best | 0.999217× (1.050000×) | 0.995795× (1.050000×) | 0.996821× | 1.002404× | 0.998971× |
 
-The first order exceeded the elapsed allowance on C and LLVM. The
-reverse order was within it on both. The best-arm elapsed time changed
-by 9.68% on C and 8.35% on LLVM across the two orders even though the
-best executable hashes matched. The original verdict is order-sensitive
-timing on both columns.
+The best-first order changed C by +864.71 bp and LLVM by +762.34 bp.
+The flagged-first order changed C by −7.83 bp and LLVM by −42.05 bp.
+Both backends are order-sensitive under the 1 bp rule.
+
+Under the spread allowance, the best-first rise exceeds the allowance
+for both backends and the reverse order is within it. The two
+byte-identical best arms differed by 9.68% on C and 8.35% on LLVM.
 
 ### Sitting with native attempt receipts
 
@@ -234,14 +240,17 @@ The 20 sealed Node attempts also reproduced their reductions, and all
 | Flagged → best | Flagged | 11.838 | 14.107 | 9.972 | 1.1871 | 1.4147 | 0 / 1,625 |
 | Flagged → best | Best | 12.236 | 14.375 | 10.221 | 1.1972 | 1.4063 | 0 / 1,788 |
 
-| Order | C elapsed flagged/best (allowance) | LLVM elapsed flagged/best (allowance) | Node elapsed flagged/best | Change in C/Node | Change in LLVM/Node |
+| Order | C elapsed flagged/best (spread allowance) | LLVM elapsed flagged/best (spread allowance) | Node elapsed flagged/best | Change in C/Node | Change in LLVM/Node |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Best → flagged | 1.015638× (1.050000×) | 1.023280× (1.050000×) | 1.031922× | 0.984219× | 0.991625× |
 | Flagged → best | 0.967402× (1.050000×) | 0.981367× (1.050000×) | 0.975574× | 0.991623× | 1.005939× |
 
-Both native backends stayed within the elapsed allowance in the
-replay. Across the two sittings, neither backend reproduced a rise
-beyond its allowance in both orders.
+The best-first order changed C by +156.38 bp and LLVM by +232.80 bp.
+The flagged-first order changed C by −325.98 bp and LLVM by −186.33 bp.
+Both backends are order-sensitive under the 1 bp rule.
+
+Under the spread allowance, both backends are within 1.05× in both
+replay orders.
 
 ## Awfy-bounce
 
