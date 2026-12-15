@@ -10,10 +10,11 @@ investigation, show which native increases persisted. The
 measured `ab4736a5985a` and supplies the recent timing column. The baseline
 reset limited that nightly's own-best coverage to 11 of 138 cells.
 
-The 30 flags resolve to 24 comparator changes, four timing-noise cells,
-and two native cells from one recovered compiler regression. All 23 native
-cells at verified count at or below best plus 1 bp. The findings produced
-no new follow-up tasks. Map-and-set remains in #805.
+The 30 flags resolve to 24 comparator changes, two JVM timing-noise cells,
+two order-sensitive Gaussian blur cells, and two native cells from one
+recovered compiler regression. All 23 native cells at verified count at
+or below best plus 1 bp. #1596 tracks the legacy own-best recipe mismatch.
+Map-and-set remains in #805.
 
 ## Measurement
 
@@ -76,8 +77,8 @@ basis points compares November 29 with best.
 | instanceof | C | `cad7d13dfbe6` | 0.0298134 → 0.0347325 (1.165×) | 0.0337432 | 450,052.0045 → 450,053.0448 → 450,051.9821 | +0.0231 | 1 | Comparator |
 | instanceof | LLVM | `cad7d13dfbe6` | 0.0297597 → 0.0343356 (1.154×) | 0.0335186 | 450,047.7848 → 450,053.0673 → 450,053.1121 | +0.1174 | 1 | Comparator |
 | instanceof | JVM | `cad7d13dfbe6` | 0.052529 → 0.0625233 (1.190×) | 0.0600944 | 1,775,560.5273 → 1,834,247.8596 → 1,852,345.4909 | +330.5285 | 968 (JIT) | Comparator |
-| jetstream-gaussian-blur | C | `ae4898abff47` | 1.07685 → 1.22945 (1.142×) | 1.19766 | 273,468,353.0000 → 273,467,979.0000 → 273,108,250.0000 | -0.0137 | 1 | Wall-time noise |
-| jetstream-gaussian-blur | LLVM | `ae4898abff47` | 1.2742 → 1.42007 (1.114×) | 1.29303 | 331,445,806.0000 → 331,445,701.0000 → 297,236,943.0000 | -0.0032 | 1 | Wall-time noise |
+| jetstream-gaussian-blur | C | `ae4898abff47` | 1.07685 → 1.22945 (1.142×) | 1.19766 | 273,468,353.0000 → 273,467,979.0000 → 273,108,250.0000 | -0.0137 | 1 | Order-sensitive timing |
+| jetstream-gaussian-blur | LLVM | `ae4898abff47` | 1.2742 → 1.42007 (1.114×) | 1.29303 | 331,445,806.0000 → 331,445,701.0000 → 297,236,943.0000 | -0.0032 | 1 | Order-sensitive timing |
 | growth-grown | C | `a4f323289c9a` | 0.436751 → 0.484082 (1.108×) | 0.490925 | 684,657.2381 → 684,640.6667 → 684,654.9388 | -0.2420 | 1 | Comparator |
 | clbg-mandelbrot | C | `312ea438435f` | 0.754287 → 0.836821 (1.109×) | 0.870175 | 23,068,457.0000 → 23,068,446.8000 → 23,052,122.4000 | -0.0044 | 1 | Comparator |
 | clbg-mandelbrot | LLVM | `312ea438435f` | 0.760038 → 0.84171 (1.107×) | 0.876656 | 23,068,452.4000 → 23,068,442.6000 → 23,052,153.4000 | -0.0042 | 1 | Comparator |
@@ -122,8 +123,8 @@ spreads from the two runs.
 | instanceof | C | C++ | 1.005× | 0.863× | 1.010× | 0.892× |
 | instanceof | LLVM | C++ | 0.996× | 0.863× | 1.005× | 0.892× |
 | instanceof | JVM | Java | 1.016× | 0.854× | 1.018× | 0.890× |
-| jetstream-gaussian-blur | C | ScriptC | 1.113× | 0.975× | 1.148× | 1.032× |
-| jetstream-gaussian-blur | LLVM | ScriptC | 1.087× | 0.975× | 1.048× | 1.032× |
+| jetstream-gaussian-blur | C | ScriptC (recipe differs, no verdict) | 1.113× | 0.975× | 1.148× | 1.032× |
+| jetstream-gaussian-blur | LLVM | ScriptC (recipe differs, no verdict) | 1.087× | 0.975× | 1.048× | 1.032× |
 | growth-grown | C | C++ | 1.008× | 0.909× | 1.015× | 0.903× |
 | clbg-mandelbrot | C | C++ | 1.032× | 0.930× | 0.958× | 0.831× |
 | clbg-mandelbrot | LLVM | C++ | 1.030× | 0.930× | 0.958× | 0.831× |
@@ -142,20 +143,73 @@ and 0.960× on December 14. Node against Java fell to 0.467× and 0.658× of
 best, respectively. For instanceof JVM, the corresponding JVM/Java
 factors are 1.016× and 1.018×, with Node/Java at 0.854× and 0.890×.
 
-ScriptC and Bun supply the Gaussian blur timing references. The three
-archived runs agreed on the workload, output checksum, and comparator
-digests. Against ScriptC, the November 29 Node factor was 0.975×, while
-C and LLVM rose to 1.113× and 1.087×. Bun AOT gives the same direction
-with Node at 0.990× and nts at 1.130× and 1.103×. The native counts stayed
-within the 1 bp allowance for an increase. December 14's nts/Node ratios
-were 1.112× and 1.015× their best ratios, within allowances of 1.127× and
-1.062×. The November 29 difference came from elapsed time in the native
-columns. The recent measurements did not establish a persistent cost
-above each column's observed timing variation.
-
 December 14 still places release-acyclic C and LLVM, Gaussian blur C and
 LLVM, and bytes JVM above 1.0 against Node. The decision table retains
 those ratios independently of the flag verdict.
+
+## Gaussian blur
+
+The archived November 29 times relative to the best were 1.068× for C,
+1.043× for LLVM and 0.936× for Node. Both the native elapsed times and the
+Node denominator contributed to the flags. The best and November 29 rows
+have the same workload, checksum and tool pins. Their generated timer,
+Bun AOT executable and ScriptC executable hashes differ. December 14
+also uses a different comparator workspace recipe.
+
+| Archived control | Run | C factor (allowance) | LLVM factor (allowance) | Node factor | Attribution |
+| --- | --- | ---: | ---: | ---: | --- |
+| Bun AOT | Nov 29 / best | 1.130× (1.119×) | 1.103× (1.057×) | 0.990× | Recipe differs, no verdict |
+| ScriptC | Nov 29 / best | 1.113× (1.110×) | 1.087× (1.050×) | 0.975× | Recipe differs, no verdict |
+| Bun JIT | Nov 29 / best | 1.159× (1.129×) | 1.131× (1.066×) | 1.015× | Recipe differs, no verdict |
+| Bun AOT | Dec 14 / best | 1.128× (1.180×) | 1.030× (1.112×) | 1.015× | Recipe differs, no verdict |
+| ScriptC | Dec 14 / best | 1.148× (1.097×) | 1.048× (1.050×) | 1.032× | Recipe differs, no verdict |
+| Bun JIT | Dec 14 / best | 1.133× (1.097×) | 1.034× (1.050×) | 1.019× | Recipe differs, no verdict |
+
+The own-best selector accepts the two November records for Node, Bun AOT
+and ScriptC when both legacy recipe fields are absent. It excludes the
+same best record when evaluating the December 14 recipe. The retained
+selector check reproduces both decisions. #1596 tracks the legacy case.
+
+The decision rule was set before the sitting. Compare the native
+flagged/best elapsed ratio with the tool-written native cohort band of
+1 bp for each column. A pair within that band supports noise. A rise
+outside the band in both orders establishes a repeatable elapsed-time
+cost and calls for checking layout or the timing driver when counts hold.
+The reversed pair is part of the same sitting and tests whether the first
+order's direction holds. A reversal of direction gives an order-sensitive
+verdict. The Node executable stays fixed in every arm. ScriptC and Bun
+AOT ratios decide a pair only when their generated artifacts agree.
+
+The sitting used CPU 4 under the bench-session lock and measured
+`ae4898abff47` and `927c10eec4d8` in both orders. The older harness
+needed a local sitting-only port. Each arm's emitted C, LLVM IR and
+linked binaries were byte-identical to the corresponding stock count
+artifacts and returned the archived checksum `41bbe2ce3b000000`. The two
+native timer source files also match across the endpoints. Every arm
+used the same Node 26.13.0 digest with the same generated entry source.
+The generated Node timer hash differs between pins, and the filtered
+sitting measured Node as its only standing comparator. The sealed
+receipts retain conditions and sibling observations for every arm.
+
+| Order | Arm | C ms/op | LLVM ms/op | Node ms/op | C/Node | LLVM/Node | CPU 5 user / total ticks |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Best → flagged | Best | 11.377 | 13.648 | 10.348 | 1.0995 | 1.3190 | 0 / 1,624 |
+| Best → flagged | Flagged | 12.361 | 14.689 | 10.372 | 1.1917 | 1.4161 | 3 / 7,283 |
+| Flagged → best | Flagged | 12.469 | 14.726 | 10.401 | 1.1988 | 1.4158 | 2 / 3,185 |
+| Flagged → best | Best | 12.479 | 14.788 | 10.434 | 1.1959 | 1.4173 | 1 / 2,816 |
+
+| Order | C elapsed flagged/best | LLVM elapsed flagged/best | Node elapsed flagged/best | Change in C/Node | Change in LLVM/Node |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Best → flagged | 1.086471× | 1.076234× | 1.002387× | 1.083884× | 1.073671× |
+| Flagged → best | 0.999217× | 0.995795× | 0.996821× | 1.002404× | 0.998971× |
+
+Both verdicts are order-sensitive timing. With Node nearly steady, the
+flagged binaries were slower in the first order and faster in reverse.
+The byte-identical best arms differed by 9.68% on C and 8.35% on LLVM,
+more than either first-order gap. One-minute load before the best row
+changed from 27.40 to 74.48. The linked `convolveRGBA` address also differs
+across the pins. The repeated best arm quantifies the variation with
+the layout held fixed.
 
 ## Awfy-bounce
 
@@ -285,7 +339,7 @@ in scratch.
 
 | File | SHA-256 |
 | --- | --- |
-| `~/.cache/nts-scratch/1208/benchmark-evidence.sha256` | `bf40631be9dd6531468f0afb85c24b9e9e65920a7d890efb51f2113827ea94d0` |
+| `~/.cache/nts-scratch/1208/benchmark-evidence.sha256` | `6a5dddfb30893be3bb9690e5818aeb45628294a398b59d020660aa8a23e7648a` |
 | `~/.cache/nts-scratch/1208/nightly-scope.json` | `defcd31ed055a5d000606ac09cc0d15e17a29d34a903bc83907e6d99e280a5b7` |
 | `~/.cache/nts-scratch/1208/current-count-bands.json` | `e75662156c0d76499b5b57792ca2af7d03def5b70e6a8e862040d4611ea1a3bc` |
 | `~/.cache/nts-scratch/1208/endpoint-counts.tsv` | `81baebfd84f58c73127f53b7e53a970524a762de10bf46b09e235a819aed40d8` |
@@ -296,7 +350,7 @@ in scratch.
 | `~/.cache/nts-scratch/1208/sitting-overlap-verified.json` | `8531b5ca5a2b243b2794898e4d65958c21464870fa6c16912dcb99273983aec1` |
 | `~/.cache/nts-scratch/1208/review-count-triples.json` | `f21885ba483542036f4f50262399b98f2b4270bf9a411e28b9c6b982e9b8983c` |
 | `~/.cache/nts-scratch/1208/review-reference-ratios.json` | `bdec30c5f2c99d345974d6a9c421b40a5203af9c667f889ad776238252711a32` |
-| `~/.cache/nts-scratch/1208/review-verdicts.json` | `15d5c7ad968464af41a467a933fe20dd31f240f4377552cae0c447021c4f81e8` |
+| `~/.cache/nts-scratch/1208/review-verdicts.json` | `611245c47fe42ec6a4b97c5534085fd68c61cfad8f4660e9b00a88478633aa67` |
 | `~/.cache/nts-scratch/1208/review-release-jvm-repeats.json` | `252a29d0316e384307df795b70c2793645f84e1a4104df997245fa9e10755742` |
 | `~/.cache/nts-scratch/1208/counts/flagged-927c-awfy/stdout.log` | `bbf776af9ea4f33dbdf34ac128df150421810e9258c7e5775e9bb1fc1b9d5c49` |
 | `~/.cache/nts-scratch/1208/counts/flagged-927c-rest/stdout.log` | `6d9517c1c319422dceff9d8b3f5ba13e12e0f4e9d84fd08ada575c09421e5683` |
@@ -313,9 +367,21 @@ in scratch.
 | `~/.cache/nts-scratch/1208/1208-node24-control-0eb0378238e4.committed.patch` | `505535bb172d5c205c8e071584eb16f0b25e81459f038e159ad5df655158c98d` |
 | `~/.cache/nts-scratch/1208/1208-sitting-653fb5235a07.committed.patch` | `5c44f2a326ae8689bec9e2e7b0c755684d9b9e5056e4eb4d8efd7739ec664e96` |
 | `~/.cache/nts-scratch/1208/1208-sitting-900e5e6cf861.committed.patch` | `c2ec45826d638705d6570fdb739ac685eb102b0cfc291dcdc14bf17029cc2b41` |
+| `~/.cache/nts-scratch/1208/1208-sitting-ae4898abff47.committed.patch` | `3ac3dedd023b0ae284ea0a8c247759cbb7ca80b6dd6253422302740a0dc3501a` |
 | `~/.cache/nts-scratch/1208/1208-sitting-cad7d13dfbe6.committed.patch` | `ef54702f005da539a221963026d94958dcb95cf4397db25521a469afbbe28a08` |
 | `~/.cache/nts-scratch/1208/1208-sitting-control-b72afbf6db91.committed.patch` | `0b5d5cca87a684b55fcb92c028cfa6dc4d4c8d5c916cd882e5484ac663ad1cd8` |
+| `~/.cache/nts-scratch/1208/sittings/gaussian-abba-retry/comparison.json` | `55b1b363cd43eee179410a5c40256635b5c6eae6964ee1fc6a6b538d02b95a2b` |
 | `~/.cache/nts-scratch/1208/sittings/jvm-653fb5235a07/comparison.json` | `c43ee88697b916bd434edb3be5d633941eb0d1d5711484b4988302310a402621` |
 | `~/.cache/nts-scratch/1208/sittings/jvm-900e5e6cf861-retry-1/comparison.json` | `6a64fd4a15c3217ab9d47b3f134a362856984745acec116133896667aeccc3e5` |
 | `~/.cache/nts-scratch/1208/sittings/jvm-cad7d13dfbe6/comparison.json` | `ba6c47b93b2cded859895a5981cc62c48f9130303cde62943d6f4de821fa0aea` |
 | `~/.cache/nts-scratch/1208/sittings/node24-node26/comparison.json` | `7ea50cbcea862160531049a5f5fc844a8e66124692da1d69b4e25ff58239ac50` |
+| `~/.cache/nts-scratch/1208/gaussian-review/decision-rule.md` | `5cd14ee740310914d547f774e17159f92ccc3b3f1fc8a18a90c389f5ead77877` |
+| `~/.cache/nts-scratch/1208/gaussian-review/archived-controls.json` | `daf0b44bdd0f611e71d85ccce35a128030680199828a81aabbbb7010251a18a6` |
+| `~/.cache/nts-scratch/1208/gaussian-review/own-best-control.json` | `3c2fa8e381bdf38b2bbc99ad0852bcf0340514d684e1fb9efbe95eef24afe0d9` |
+| `~/.cache/nts-scratch/1208/gaussian-review/comparator-task.json` | `de94e2cb0c6001b1bcc2a35d038cf2611a17ff1d1aef98407dd63e7c2f58a991` |
+| `~/.cache/nts-scratch/1208/gaussian-review/native-layout.txt` | `4f119e5857760acf9bbc7199b2a2cea6eb7ed813cee0e4ea58c21ee7031d9273` |
+| `~/.cache/nts-scratch/1208/gaussian-review/abba-unit.log` | `64ca9fb4fc96b605ab5916a3f0b769c9aac377f46d80979e3432d0e5987d6f9d` |
+| `~/.cache/nts-scratch/1208/sittings/gaussian-abba-retry/first-best/2026-12-15-81d5ce554e65-4ed56ca0c22c45c19bd604911e271790-sitting.json` | `733c63ed868b39fc5463bfe98c598b85fa450771b4d5490948fcb754f6075f55` |
+| `~/.cache/nts-scratch/1208/sittings/gaussian-abba-retry/first-flagged/2026-12-15-927c10eec4d8-999a6a590db3481e85764389f010a292-sitting.json` | `c2bb4f3413b8f3240baa6e96721f62fe9ebc663806cb3078990f2c5762a0074b` |
+| `~/.cache/nts-scratch/1208/sittings/gaussian-abba-retry/second-best/2026-12-15-81d5ce554e65-700fd28f7f2a460ebfc168edba4487d3-sitting.json` | `b6146b0611d54110eb811402ee556be784530c0ccf2007b9375ca55377916448` |
+| `~/.cache/nts-scratch/1208/sittings/gaussian-abba-retry/second-flagged/2026-12-15-927c10eec4d8-a1330445c1a44b73b040004f86aaf665-sitting.json` | `272c2b06472657910d547ab5aa1302ce5dc1b55ff7c899f3f79d3d74b0992671` |
