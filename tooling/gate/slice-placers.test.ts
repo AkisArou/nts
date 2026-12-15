@@ -51,3 +51,21 @@ test('the Chromium launcher must pass its binding to systemd-run',()=>{
   assert.deepEqual(launchProblems(file,original),[]);
   assert.match(launchProblems(file,unbound).join("\n"),/tooling\/chromium\/browser\.ts:\d+: .*without a checked binding/);
 });
+
+test('the gate step enters its registered supervisor slice',()=>{
+  const file='tooling/gate/scopes/step-scope.ts';
+  const original=readFileSync(fileInput(new URL('./scopes/step-scope.ts',import.meta.url)),'utf8');
+  const unplaced=original.replace(', `--slice=${this.supervisorSlice}`','');
+  assert.notEqual(unplaced,original);
+  assert.deepEqual(launchProblems(file,original),[]);
+  assert.match(launchProblems(file,unplaced).join('\n'),/step-scope\.ts:\d+: .*without a checked binding/);
+});
+
+test('nested admit forwards the ranked scope without dropping its caller dependency',()=>{
+  const file='tooling/gate/admit.ts';
+  const original=readFileSync(fileInput(new URL('./admit.ts',import.meta.url)),'utf8');
+  const unbound=original.replace('...placement, ...scopedInvocation','...placement.filter(arg => !arg.startsWith("--property=BindsTo=")), ...scopedInvocation');
+  assert.notEqual(unbound,original);
+  assert.deepEqual(launchProblems(file,original),[]);
+  assert.match(launchProblems(file,unbound).join('\n'),/admit\.ts:\d+: .*without a checked binding/);
+});

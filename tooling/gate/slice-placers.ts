@@ -43,9 +43,10 @@ const placement = /--slice(?:=|\b(?!\d))|\bSlice=|["']Slice["']|\b(?:scopeArgs|r
 // Review each raw start's actual argument vector. Repeating a route here
 // allows that many starts. A new start in a reviewed file still needs review.
 type Route = 'worker'|'worker-command'|'binding'|'cpuset'|'slice'|'slice-with-owner'
-  |'slice-properties'|'backstop'|'fixture'|'accounting'|'forward-args'|'proof';
+  |'slice-properties'|'backstop'|'fixture'|'accounting'|'forward-args'|'proof'
+  |'ranked'|'step-supervisor'|'step-command'|'admit-job'|'optional-worker';
 const RAW_STARTS:Readonly<Record<string,readonly Route[]>>={
-  'tooling/census/worker-memory.ts':['slice-properties','worker'],
+  'tooling/census/worker-memory.ts':['slice-properties','worker','worker'],
   'tooling/census/worker-pool.ts':['worker'],
   'tooling/chromium/browser.ts':['binding'],
   'tooling/differential/oracle-batch.ts':['worker'],
@@ -55,39 +56,112 @@ const RAW_STARTS:Readonly<Record<string,readonly Route[]>>={
   'tooling/full-check/bench-session.ts':['binding'],
   'tooling/full-check/measure-command.ts':['slice-with-owner'],
   'tooling/gate/active-command.ts':['worker-command'],
+  'tooling/gate/admit.ts':['ranked','admit-job'],
+  'tooling/gate/affinity.ts':['cpuset','cpuset'],
   'tooling/gate/affinity/main.ts':['cpuset'],
+  'tooling/gate/case-spawn.ts':['optional-worker'],
+  'tooling/gate/cputime.mjs':['optional-worker'],
   'tooling/gate/run-temporary-lifetime.ts':['backstop'],
+  'tooling/gate/run.mjs':['step-command'],
+  'tooling/gate/rust-test-measurement.ts':['cpuset'],
   'tooling/gate/scopes/bound-slice.ts':['slice-properties'],
+  'tooling/gate/scopes/step-scope.ts':['step-supervisor'],
   'tooling/gate/test-unit.ts':['accounting','fixture'],
   'tooling/gate/token-command.ts':['worker'],
   'tooling/gate/tooling-load.ts':['slice-with-owner'],
   'tooling/gate/tooling-runner.ts':['slice'],
   'tooling/gate/user-manager.ts':['forward-args','forward-args','forward-args','forward-args'],
+  'tooling/landing/check-command.ts':['ranked'],
   'tooling/landing/dry-run.ts':['proof'],
 };
-const rawStart=/\b(?:spawn(?:Sync|Child)?|execFile(?:Sync)?|activeCommand|observeCommand)\s*\(\s*['"](?:\/usr\/bin\/)?systemd-run['"]\s*,(?!\s*\[\s*['"]--version['"])|['"]StartTransientUnit['"]\s*,|(?<!function )\bstartTransientUnit\s*\(|(?:^|[\n;&|])\s*(?:exec\s+)?systemd-run\s+--user/g;
+const shellStart=/(?:^|[\n;&|])\s*(?:exec\s+)?systemd-run\s+--user/g;
+const systemdRun=/(?:^|\/)systemd-run$/;
+const placementOwner='tooling/gate/scopes/bound-slice.ts';
 
-type Launch = {argument?:Node|undefined;options:readonly Node[]};
+type Launch = {at:number;argument?:Node|undefined;options:readonly Node[]};
 
-function launchArguments(facts:SourceFacts,start:RegExpMatchArray):Launch|undefined{
-  const {ast,source}=facts;
-  const at=start.index!+start[0].search(/\S/);
-  if(/^['"]StartTransientUnit/.test(start[0])){
-    // The D-Bus method can be in a busctl array or passed to manager().
-    const method=facts.ofKind(ast.SyntaxKind.StringLiteral).find(node=>node.end>at&&node.pos<=at&&source.slice(at,node.end).slice(1,-1)==='StartTransientUnit');
-    const vector=method&&facts.parents.get(method);
-    if(vector&&ast.isArrayLiteralExpression(vector))return {options:vector.elements};
-    if(vector&&ast.isCallExpression(vector))return {options:vector.arguments};
-    return;
-  }
-  const open=start[0].indexOf('(');
-  if(open<0)return; // A raw shell start has no checked argument owner.
-  const calleeEnd=at+start[0].slice(0,open).trimEnd().length;
-  const call=facts.calls.find(node=>node.expression.pos<=at&&node.expression.end===calleeEnd);
-  if(!call)return;
-  const argument=call.arguments[start[0].startsWith('startTransientUnit')?0:1];
+function launchVector(facts:SourceFacts,at:number,argument:Node|undefined):Launch{
   const vector=argument&&facts.resolve(argument);
-  return {argument,options:vector&&ast.isArrayLiteralExpression(vector)?vector.elements:[]};
+  return {at,argument,options:vector&&facts.ast.isArrayLiteralExpression(vector)?vector.elements:[]};
+}
+
+function fromOwner(facts:SourceFacts,value:Node,name:string,owner:string):boolean{
+  if(!facts.ast.isCallExpression(value))return false;
+  const target=facts.name(value.expression,false),suffix='.'+name;
+  return target.endsWith(suffix)&&posix.join(posix.dirname(facts.file),target.slice(0,-suffix.length))===owner;
+}
+
+/** Raw launches can pass an executable path and argv separately, or package
+ * them in a command descriptor for a spawn owner. Check the same vector in
+ * either form. JSON diagnostics describe a launch without starting one. */
+function launches(facts:SourceFacts):Launch[]{
+  const {ast}=facts,rows:Launch[]=[];
+  const literal=(node:Node|undefined,match:RegExp)=>node&&ast.isStringLiteralLikeNode(node)&&match.test(node.text);
+  const local=(node:Node)=>facts.name(node,false).split('.').at(-1);
+  const isExecutable=(input:Node):boolean=>{
+    const value=facts.resolve(input);
+    if(literal(value,systemdRun))return true;
+    if(ast.isConditionalExpression(value))return isExecutable(value.whenTrue)||isExecutable(value.whenFalse);
+    return ast.isCallExpression(value)&&local(value.expression)==='locate'&&Boolean(literal(value.arguments[0],systemdRun));
+  };
+  for(const call of facts.calls){
+    const callee=local(call.expression),[command,args]=call.arguments;
+    if(callee==='startTransientUnit'){
+      rows.push(launchVector(facts,call.expression.end,command));continue;
+    }
+    const vector=launchVector(facts,call.expression.end,args);
+    const launchFunction=facts.resolve(call.expression,false);
+    const boundExec=ast.isCallExpression(launchFunction)&&ast.isPropertyAccessExpression(launchFunction.expression)&&
+      launchFunction.expression.name.text==='bind'&&facts.name(launchFunction.expression.expression)==='process.execve';
+    if(callee==='execve'||boundExec){
+      if(command&&(isExecutable(command)||literal(vector.options[0],systemdRun)))rows.push(vector);
+      continue;
+    }
+    if(!['spawn','spawnSync','spawnChild','execFile','execFileSync','activeCommand','observeCommand'].includes(callee??'')||!command)continue;
+    const value=facts.resolve(command);
+    // The top-level admit launcher forwards the located executable to runOnce.
+    // The step runner likewise forwards StepScope.command's descriptor.
+    const forwarded=facts.file==='tooling/gate/admit.ts'&&facts.code(value)==='launcher'||
+      facts.file==='tooling/gate/run.mjs'&&facts.code(value)==='launch.command';
+    if((forwarded||isExecutable(value))&&!literal(vector.options[0],/^--version$/))rows.push(vector);
+  }
+  for(const node of facts.ofKind(ast.SyntaxKind.PropertyAssignment)){
+    if(!ast.isPropertyAssignment(node)||facts.code(node.name)!=='command'||!isExecutable(node.initializer))continue;
+    const object=facts.parents.get(node);
+    if(!object||!ast.isObjectLiteralExpression(object))continue;
+    const parent=facts.parents.get(object);
+    if(parent&&ast.isCallExpression(parent)&&facts.name(parent.expression)==='JSON.stringify')continue;
+    const args=object.properties.find(property=>ast.isPropertyAssignment(property)&&facts.code(property.name)==='args');
+    rows.push(launchVector(facts,node.name.pos,args&&ast.isPropertyAssignment(args)?args.initializer:undefined));
+  }
+  for(const method of facts.ofKind(ast.SyntaxKind.StringLiteral)){
+    if(!literal(method,/^StartTransientUnit$/))continue;
+    const vector=facts.parents.get(method);
+    if(vector&&ast.isArrayLiteralExpression(vector))rows.push({at:method.pos,options:vector.elements});
+    if(vector&&ast.isCallExpression(vector)&&vector.arguments.some(argument=>argument===method))rows.push({at:method.pos,options:vector.arguments});
+  }
+  return rows;
+}
+
+function forwardsRankedScope(facts:SourceFacts,argument:Node):boolean{
+  const {ast}=facts,value=facts.resolve(argument);
+  const ranked=(node:Node)=>fromOwner(facts,facts.resolve(node),'rankedScopeArgs',placementOwner);
+  if(ranked(value))return true;
+  if(ast.isCallExpression(value)&&value.arguments.length===0){
+    // Admit adds its own error context in an immediately invoked closure.
+    const closure=facts.unwrap(value.expression);
+    if(ast.isArrowFunction(closure)&&ast.isBlock(closure.body)){
+      const returns=facts.within(closure.body,ast.SyntaxKind.ReturnStatement);
+      return returns.length===1&&returns.some(row=>ast.isReturnStatement(row)&&row.expression&&ranked(row.expression));
+    }
+  }
+  // Landing rerun assigns the vector in a try block and handles refusals.
+  if(!ast.isIdentifier(value))return false;
+  const enclosing=[...facts.ancestors(value)].find(ast.isFunctionDeclaration);
+  if(!enclosing)return false;
+  const writes=facts.within(enclosing,ast.SyntaxKind.BinaryExpression).filter(node=>ast.isBinaryExpression(node)&&
+    node.operatorToken.kind===ast.SyntaxKind.EqualsToken&&ast.isIdentifier(node.left)&&node.left.text===value.text);
+  return writes.length===1&&writes.some(node=>ast.isBinaryExpression(node)&&ranked(node.right));
 }
 
 function consumes(facts:SourceFacts,launch:Launch,route:Route):boolean{
@@ -96,12 +170,9 @@ function consumes(facts:SourceFacts,launch:Launch,route:Route):boolean{
   const argumentText=argument&&facts.code(argument);
   const optionNames=options.map(option=>ast.isStringLiteralLikeNode(option)?option.text:undefined);
   const spread=options.flatMap(option=>ast.isSpreadElement(option)?[option.expression]:[]);
-  const callFrom=(name:string,owner:string)=>spread.some(expression=>{
-    const value=facts.resolve(expression);
-    if(!ast.isCallExpression(value))return false;
-    const target=facts.name(value.expression,false),suffix='.'+name;
-    return target.endsWith(suffix)&&posix.join(posix.dirname(facts.file),target.slice(0,-suffix.length))===owner;
-  });
+  const callFrom=(name:string,owner:string)=>spread.some(expression=>fromOwner(facts,facts.resolve(expression),name,owner)||
+    // The probe and gate command build their own scopeArgs in affinity.ts.
+    facts.file===owner&&ast.isCallExpression(expression)&&facts.name(expression.expression,false)===name);
   const optionValue=(prefix:string)=>{
     for(const node of options){
       if(ast.isTemplateExpression(node)&&node.head.text===prefix&&node.templateSpans.length===1&&node.templateSpans[0]!.literal.text==='')return node.templateSpans[0]!.expression;
@@ -112,12 +183,15 @@ function consumes(facts:SourceFacts,launch:Launch,route:Route):boolean{
   const joinedSlice=()=>{
     const slice=optionValue('--slice='),binding=slice&&facts.binding(slice);
     return slice&&binding&&facts.calls.some(call=>call.end<slice.pos&&call.arguments[0]&&facts.binding(call.arguments[0])===binding&&
-      facts.name(call.expression,false).endsWith('/bound-slice.ts.startBoundSlice'));
+      fromOwner(facts,call,'startBoundSlice',placementOwner));
   };
   const ownerOption=(property:string)=>{
     const value=optionValue('--property='+property+'=');
     return value&&facts.code(value)==='owner';
   };
+  const sliceArgument=optionValue('--slice=');
+  const constructor=[...facts.ancestors(sliceArgument??argument??facts.root)].find(ast.isClassDeclaration)
+    ?.members.find(ast.isConstructorDeclaration);
   switch(route){
     case 'worker':return argumentText==='scope.argv';
     case 'worker-command':return argumentText==='worker.scope.argv';
@@ -140,6 +214,18 @@ function consumes(facts:SourceFacts,launch:Launch,route:Route):boolean{
     case 'accounting':return optionNames.includes('BindsTo')&&optionNames.includes('After');
     case 'forward-args':return optionNames[0]==='--user'&&spread.some(expression=>facts.code(expression)==='args');
     case 'proof':return argumentText==='args'&&facts.binding(argument!)?.kind==='parameter';
+    case 'ranked':return spread.some(expression=>forwardsRankedScope(facts,expression));
+    case 'step-supervisor':return Boolean(sliceArgument&&facts.code(sliceArgument)==='this.supervisorSlice'&&constructor&&
+      facts.callsWithin(constructor).some(call=>fromOwner(facts,call,'startBoundSlice',placementOwner)&&
+        call.arguments[0]&&facts.code(call.arguments[0])==='this.supervisorSlice'&&
+        call.arguments[1]&&facts.code(call.arguments[1])==='this.slice'));
+    case 'step-command':return argumentText==='launch.args';
+    case 'admit-job':return Boolean(sliceArgument&&facts.code(sliceArgument)==='slice'&&facts.binding(sliceArgument)?.kind==='parameter'&&
+      facts.calls.some(call=>facts.name(call.expression,false)==='runOnce'&&call.arguments[1]&&
+        facts.calls.some(start=>fromOwner(facts,start,'startBoundSlice',placementOwner)&&start.end<call.pos&&
+          start.arguments[0]&&facts.binding(start.arguments[0])===facts.binding(call.arguments[1]!))));
+    case 'optional-worker':return Boolean(argument&&ast.isBinaryExpression(argument)&&
+      argument.operatorToken.kind===ast.SyntaxKind.QuestionQuestionToken&&facts.code(argument.left)==='worker?.scope.argv');
   }
 }
 
@@ -147,12 +233,15 @@ export function temporaryLaunchProblems(facts:SourceFacts):string[]{
   const {file,source}=facts;
   if(test(file)||file===RULE||file==='tooling/gate/test-timing-reviewed.ts')return [];
   const reviewed=[...(RAW_STARTS[file]??[])];
-  return [...source.matchAll(rawStart)].flatMap(start=>{
-    const launch=launchArguments(facts,start);
-    const route=launch?reviewed.findIndex(candidate=>consumes(facts,launch,candidate)):-1;
-    if(route>=0){reviewed.splice(route,1);return [];}
-    return [`${file}:${facts.line(start.index!)}: systemd launch can carry run scratch without a checked binding; use a bound slice or temporaryScopeBinding and review the launch in ${RULE} (#1587)`];
-  });
+  const problem=(at:number)=>`${file}:${facts.line(at)}: systemd launch can carry run scratch without a checked binding; use a bound slice or temporaryScopeBinding and review the launch in ${RULE} (#1587)`;
+  return [
+    ...launches(facts).flatMap(launch=>{
+      const route=reviewed.findIndex(candidate=>consumes(facts,launch,candidate));
+      if(route>=0){reviewed.splice(route,1);return [];}
+      return [problem(launch.at)];
+    }),
+    ...[...source.matchAll(shellStart)].map(start=>problem(start.index!)),
+  ];
 }
 
 /** A slice placement in `source` (at `file`, relative to the root) outside the reviewed placers. */
