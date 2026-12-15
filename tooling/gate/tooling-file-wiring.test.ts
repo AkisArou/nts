@@ -128,12 +128,16 @@ if(!Number.isSafeInteger(readLimits(stepGroup).max)||readLimits(stepGroup).max<1
 ${index===1?nestedControl:''}
 if(${index}===1){
 const live=hostObservations({}),fileGroup=nested.stdout.slice(0,at+marker.length),workerGroup=fileGroup.slice(0,fileGroup.lastIndexOf('/'));
-const fileBefore=live.cgroupCharge(fileGroup),workerBefore=live.cgroupCharge(workerGroup),unit='nts-test-file-charge-'+randomUUID();
+const unit='nts-test-file-charge-'+randomUUID();
 const {child,ended,stopped}=startTestUnit(['--scope','--collect','--quiet','--unit='+unit,...toolingSliceArgs(process.env,'agent'),'python3','-c',"import sys; held=bytearray(64*1024**2); print('READY',flush=True); sys.stdin.readline()"],{stdin:'pipe'});
 t.after(()=>testUserManager('systemctl',['stop',unit+'.scope']));
 let ready=false;child.stdout.on('data',part=>{if(String(part).includes('READY'))ready=true;});
 await waitFor('the fixture unit has allocated its memory',()=>ready,{stopped});
-if(live.cgroupCharge(fileGroup)-fileBefore<32*2**20||live.cgroupCharge(workerGroup)-workerBefore<32*2**20)throw Error('fixture memory was not charged inside its file and leased worker');
+// The live allocation belongs to this exact descendant. Other processes in
+// the enclosing groups can release memory while the fixture starts.
+const fixtureCharge=live.cgroupCharge(fileGroup+'/'+unit+'.scope');
+const fileCharge=live.cgroupCharge(fileGroup),workerCharge=live.cgroupCharge(workerGroup);
+if(fixtureCharge<32*2**20||fileCharge<fixtureCharge||workerCharge<fixtureCharge)throw Error('fixture memory was not charged inside its file and leased worker: '+JSON.stringify({fixtureCharge,fileCharge,workerCharge}));
 child.stdin.end('done');if((await ended).status!==0)throw Error('charge fixture failed');
 }
 writeFileSync(${JSON.stringify(join(own,'entered-'+index))},nested.stdout);});`));
