@@ -1,7 +1,7 @@
 // The user manager names the exact cgroups that can receive run scratch.
 import {basename,dirname} from 'node:path';
 import {processCgroup} from '../landing/tree-users.ts';
-import {rankHierarchySlice} from './scopes/bound-slice.ts';
+import {rankHierarchySlice} from './ranks.ts';
 import {USER_MANAGER_PROBE_MS,UserBusUnreachableError,userManager,userManagerFailure,type UserManagerPhase,type UserManagerSpawn} from './user-manager.ts';
 
 type SlicePlacement={unit:string;group:string;invocation:string};

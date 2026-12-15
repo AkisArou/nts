@@ -14,7 +14,7 @@ import {cgroupIdentity} from '../gate/scopes/step-scope.ts';
 import { recordAggregatePeak } from "../gate/case-costs.ts";
 import { checkedUnitName, childSlice, toolingSlice, unitComponent } from "../gate/tooling-slice.ts";
 import { bindsToProperties, ownUnit, rankProperties, requirePlacement, stepWorkersSlice } from "../gate/scopes/bound-slice.ts";
-import { registerRunTemporaryLaunch,temporaryScopeBinding } from "../gate/run-temporary-lifetime.ts";
+import { registerRunTemporaryLaunch,temporaryScopeBinding } from "../gate/run-temporary-receipt.ts";
 import { priorityOf } from "../gate/ranks.ts";
 import { activeCommand, CommandNotMeasuredError, COMMAND_STARTUP_BOUND_MS } from "../gate/active-process.ts";
 import {caseEnvironment,caseReceipt,ownCaseWorker,retireCaseScope,type CaseReceipt} from '../gate/case-context.ts';

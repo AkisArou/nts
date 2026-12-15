@@ -19,7 +19,7 @@ import { JOB_ENV, LINE_ENV } from "../gate/live-admission.ts";
 import { measurementAdmission, MeasurementBusy } from "../gate/measurement-admission.ts";
 import { toolingSlice, toolingSliceArgs } from "../gate/tooling-slice.ts";
 import { oomRank, RANK_SLICES, withOomScore } from "../gate/ranks.ts";
-import { temporaryScopeBinding } from "../gate/run-temporary-lifetime.ts";
+import { temporaryScopeBinding } from "../gate/run-temporary-receipt.ts";
 import { userManager, userManagerFailure } from "../gate/user-manager.ts";
 import { systemdUnits } from "./background.ts";
 import type { BenchAttempt } from "./bench.ts";

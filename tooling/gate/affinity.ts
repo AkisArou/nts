@@ -1,7 +1,7 @@
 import {toolingSlice,toolingSliceArgs,unitComponent} from "./tooling-slice.ts";
 import {requireOwnUnit} from "./scopes/bound-slice.ts";
 import {RANK_SLICES,type Priority} from "./ranks.ts";
-import {temporaryScopeBinding} from "./run-temporary-lifetime.ts";
+import {temporaryScopeBinding} from "./run-temporary-receipt.ts";
 // CPUs 4 and 5 are the two threads of the physical P-core reserved for
 // measurement. Restrict a gate's inherited set; never broaden an E-core job.
 import { readFileSync } from "node:fs";

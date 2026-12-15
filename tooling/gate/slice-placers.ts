@@ -77,7 +77,7 @@ const RAW_STARTS:Readonly<Record<string,readonly Route[]>>={
 const shellStart=/(?:^|[\n;&|])\s*(?:exec\s+)?systemd-run\s+--user/g;
 const systemdRun=/(?:^|\/)systemd-run$/;
 const placementOwner='tooling/gate/scopes/bound-slice.ts';
-const temporaryOwner='tooling/gate/run-temporary-lifetime.ts';
+const temporaryOwner='tooling/gate/run-temporary-receipt.ts';
 
 type Launch = {at:number;argument?:Node|undefined;options:readonly Node[];method?:Node};
 

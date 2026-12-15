@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pinLaunchProcesses, scopeProcesses, type LaunchProcess } from "./processes.ts";
 import {registerCommandCloser} from '../differential/command-entry/main.ts';
-import {temporaryScopeBinding} from '../gate/run-temporary-lifetime.ts';
+import {temporaryScopeBinding} from '../gate/run-temporary-receipt.ts';
 import {ownUnit} from '../gate/scopes/bound-slice.ts';
 
 export interface Target { type: string; url: string; webSocketDebuggerUrl: string }

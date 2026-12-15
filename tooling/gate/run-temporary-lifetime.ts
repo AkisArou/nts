@@ -5,8 +5,8 @@
 // Same-UID access follows the launcher's cwd, environment and descriptor
 // handoff into its unit and the managed hierarchy it starts.
 import {createHash,randomUUID} from 'node:crypto';
-import {appendFileSync,closeSync,constants,existsSync,fchmodSync,fstatSync,fsyncSync,lstatSync,mkdirSync,mkdtempSync,openSync,readFileSync,readdirSync,readSync,realpathSync,renameSync,writeFileSync,writeSync} from 'node:fs';
-import {basename,dirname,join,resolve} from 'node:path';
+import {appendFileSync,closeSync,constants,existsSync,fchmodSync,fstatSync,fsyncSync,lstatSync,mkdirSync,mkdtempSync,openSync,readFileSync,readdirSync,readSync,renameSync,writeFileSync,writeSync} from 'node:fs';
+import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {StringDecoder} from 'node:string_decoder';
 import {durableRecord} from './durable-record.ts';
@@ -18,44 +18,15 @@ import {assertNoObservedProcessUsers} from '../landing/tree-users.ts';
 import {assertNoUnitUsers,assertUnitTreeUnused,type UnitTreeOwnership} from './disk-reclamation.ts';
 import {processIdentity} from '../landing/lock.ts';
 import {lockStateFile} from './state-file.ts';
-import {assertStateVersion} from './state-version.ts';
 import {ownUnit,requireOwnUnit,requirePlacement} from './scopes/bound-slice.ts';
 import {runAsCommand} from '../differential/command-entry/main.ts';
-import {acquireTemporaryPlacement,INVOCATION,observeTemporaryUnit,temporaryOwnerGroup,validTemporaryPlacement,type TemporaryPlacement} from './run-temporary-placement.ts';
-import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
-import type {Context} from './environment-types.ts';
+import {acquireTemporaryPlacement,observeTemporaryUnit,temporaryOwnerGroup} from './run-temporary-placement.ts';
+import {RUN_DIAGNOSTIC_BYTES,RUN_DIAGNOSTIC_FILES,TOKEN,diagnosticPath,diagnosticShape,diagnosticStagePrefix,identity,readReceipt,sameTemporary,sliceName,type Diagnostics,type Receipt,type TemporaryDisposition} from './run-temporary-receipt.ts';
 
-export const RUN_DIAGNOSTIC_BYTES=64*2**20;
-export const RUN_DIAGNOSTIC_FILES=4096;
-type Identity={path:string;dev:number;ino:number;uid:number};
-type Diagnostics={path:string;bytes:number;files:number;capped:boolean;cap_bytes:number;cap_files:number};
+export type {TemporaryDisposition} from './run-temporary-receipt.ts';
 type DiagnosticCheckpoint=(phase:'copying'|'prepared'|'published',directory:string)=>void;
-type DiagnosticPublication={version:1;stage:string;directory:Identity;manifest_sha256:string;result:Diagnostics};
-export type TemporaryDisposition={path:string;state:string;bytes:number;run:string;enclosing?:string;diagnostics?:Diagnostics};
-// Accepted launchers and historical runners can exchange v1 receipts. The
-// acquisition placement is additive, and older receipts omit it.
-type LaunchBinding={unit:string;boundTo:string;slice?:string};
-type Receipt={version:1;token:string;run:string;temporary:RunTemporary;parent:Identity;owner:string;unit:string;invocation:string;placement?:TemporaryPlacement;bindings?:LaunchBinding[];backstop:string;diagnostics?:DiagnosticPublication;closed?:TemporaryDisposition};
-const TOKEN='.nts-run-token';
 const ENTRY=new URL('./run-temporary-lifetime.ts',import.meta.url);
-const unitName=/^[a-zA-Z0-9_.:@-]+\.(?:slice|service|scope)$/;
-const sliceName=/^[a-zA-Z0-9_:.-]+\.slice$/;
-const uuid=(value:unknown):value is string=>typeof value==='string'&&value.length===36&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value);
-function processBirth(value:unknown):value is string{
-  if(typeof value!=='string')return false;
-  const parts=value.split(' ');
-  return parts.length===3&&uuid(parts[0])&&parts.slice(1).every(text=>{
-    const number=Number(text);return Number.isSafeInteger(number)&&number>0&&String(number)===text;
-  });
-}
-const identity=(path:string):Identity=>{
-  const s=lstatSync(path);
-  if(!s.isDirectory()||s.isSymbolicLink()||s.uid!==process.getuid?.()||realpathSync(path)!==path)throw Error('run temporary parent is not an owned physical directory: '+path);
-  return {path,dev:s.dev,ino:s.ino,uid:s.uid};
-};
-function sameParent(receipt:Receipt):void{
-  if(JSON.stringify(identity(receipt.parent.path))!==JSON.stringify(receipt.parent))throw Error('run temporary parent identity changed: '+receipt.run);
-}
+
 function privateTemporary(temporary:RunTemporary):boolean{
   return temporary.path===join(temporary.parent,'tmp')&&
     (lstatSync(temporary.parent).mode&0o022)===0&&(lstatSync(temporary.path).mode&0o7777)===0o700;
@@ -84,97 +55,6 @@ export function adoptPreparedRunTemporary(temporary:RunTemporary,run:string,home
   if(JSON.stringify(identity(temporary.parent))!==JSON.stringify(parent))throw Error('prepared run temporary parent identity changed: '+run);
   if(!privateTemporary(temporary))throw Error('prepared run temporary is not private: '+run);
   return {...temporary,creation:{token:randomUUID(),parentDev:parent.dev,parentIno:parent.ino}};
-}
-const diagnosticPath=(r:Receipt)=>join(r.run,'diagnostics-'+r.token);
-const diagnosticStagePrefix=(r:Receipt)=>'.nts-diagnostics-'+r.token+'-';
-function diagnosticShape(value:Diagnostics|undefined,path:string):boolean{
-  return Boolean(value&&typeof value==='object'&&!Array.isArray(value)&&value.path===path&&typeof value.capped==='boolean'&&
-    [value.bytes,value.files,value.cap_bytes,value.cap_files].every(n=>Number.isSafeInteger(n)&&n>=0)&&
-    value.bytes<=value.cap_bytes&&value.files<=value.cap_files&&value.cap_bytes<=RUN_DIAGNOSTIC_BYTES&&value.cap_files<=RUN_DIAGNOSTIC_FILES);
-}
-function readReceipt(file:string,token?:string):Receipt{
-  const s=lstatSync(file);
-  if(!s.isFile()||s.isSymbolicLink()||s.uid!==process.getuid?.()||s.nlink!==1)throw Error('run temporary receipt is not an owned regular file: '+file);
-  const r=JSON.parse(readFileSync(file,'utf8')) as Receipt;assertStateVersion(r,1,file);
-  if(!r||typeof r!=='object'||Array.isArray(r)||r.version!==1||!uuid(r.token)||token!==undefined&&r.token!==token||
-    basename(file)!=='temporary-owner-'+r.token+'.json'||r.run!==dirname(file)||r.parent?.path!==r.run||r.temporary?.path!==join(r.run,'tmp')||!processBirth(r.owner)||
-    r.temporary.creation?.token!==r.token||r.temporary.creation.parentDev!==r.parent.dev||r.temporary.creation.parentIno!==r.parent.ino||
-    typeof r.unit!=='string'||!/^[a-zA-Z0-9_.:@-]+\.(?:service|scope)$/.test(r.unit)||
-    typeof r.invocation!=='string'||!INVOCATION.test(r.invocation)||
-    r.placement!==undefined&&!validTemporaryPlacement(r.placement,r.unit)||r.backstop!==`nts-tmp${r.token.replaceAll('-','')}.service`)
-    throw Error('invalid run temporary identity/token: '+file);
-  if(r.closed!==undefined&&(!r.closed||typeof r.closed!=='object'||Array.isArray(r.closed)||r.closed.path!==r.temporary.path||r.closed.run!==r.run||
-    !Number.isSafeInteger(r.closed.bytes)||r.closed.bytes<0||!['removed after green','removed after red','already absent'].includes(r.closed.state)))
-    throw Error('invalid closed run temporary identity: '+file);
-  if(r.bindings!==undefined&&(!Array.isArray(r.bindings)||r.bindings.some(row=>!validBinding(row))||
-    new Set(r.bindings.map(row=>row.unit)).size!==r.bindings.length))throw Error('invalid run temporary launch bindings: '+file);
-  if(r.diagnostics!==undefined){
-    const d=r.diagnostics;assertStateVersion(d,1,file+' diagnostics');
-    if(!d||typeof d!=='object'||Array.isArray(d)||d.version!==1||typeof d.stage!=='string'||dirname(d.stage)!==r.temporary.path||
-      !basename(d.stage).startsWith(diagnosticStagePrefix(r))||d.directory?.path!==d.stage||d.directory.dev!==r.temporary.dev||d.directory.uid!==r.parent.uid||
-      !Number.isSafeInteger(d.directory.ino)||d.directory.ino<=0||typeof d.manifest_sha256!=='string'||!/^[a-f0-9]{64}$/.test(d.manifest_sha256)||
-      !diagnosticShape(d.result,diagnosticPath(r)))throw Error('invalid diagnostic publication identity: '+file);
-  }
-  sameParent(r);return r;
-}
-function sameTemporary(r:Receipt,home:string):void{
-  sameParent(r);assertRunTemporary(r.temporary,home);
-  const file=join(r.temporary.path,TOKEN),s=lstatSync(file);
-  if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.uid!==r.parent.uid||readFileSync(file,'utf8')!==r.token)throw Error('run temporary token changed: '+r.run);
-}
-function validBinding(row:Partial<LaunchBinding>):row is LaunchBinding{
-  return Boolean(row&&typeof row.unit==='string'&&unitName.test(row.unit)&&typeof row.boundTo==='string'&&unitName.test(row.boundTo)&&
-    row.unit!==row.boundTo&&(row.slice===undefined||typeof row.slice==='string'&&sliceName.test(row.slice)));
-}
-const insideSlice=(root:string,slice:string)=>slice===root||slice.startsWith(root.slice(0,-6)+'-');
-
-/** Before scope entry, publish where the cwd, TMPDIR or descriptors can go.
- * The invoking and payload environments can hold different lifetimes. A
- * nested scratch directory can also borrow its enclosing run's lifetime.
- * A prepared tree without an armed receipt still uses the general guard.
- * Once armed, a missing or closed receipt cannot authorize another launch.
- * Descendants of an owned slice are already covered by its registration. */
-export function registerRunTemporaryLaunch(unit:string,boundTo:string|undefined,{slice,env}:{slice?:string;env?:NodeJS.ProcessEnv}={},launcher=process.env):boolean{
-  const seen=new Set<string>();
-  const binding={unit,boundTo,...(slice===undefined?{}:{slice})};
-  let carriesTemporary=false;
-  for(const source of [launcher,env]){
-    const raw=source?.[ENVIRONMENT_CONTEXT];
-    if(!raw)continue;
-    const {temporary}=JSON.parse(raw) as Context;
-    for(let owned:RunTemporary|undefined=temporary;owned;owned=owned.enclosing){
-      const creation=owned.creation;
-      if(!creation)continue;
-      if(!uuid(creation.token))throw Error('invalid run temporary launch token: '+owned.path);
-      const file=join(owned.parent,'temporary-owner-'+creation.token+'.json');
-      if(seen.has(file))continue;
-      seen.add(file);
-      if(!lstatSync(file,{throwIfNoEntry:false})&&!lstatSync(join(owned.path,TOKEN),{throwIfNoEntry:false}))continue;
-      const unlock=lockStateFile(file);if(!unlock)throw Error('run temporary launch receipt stayed locked: '+file);
-      try{
-        const r=readReceipt(file,creation.token),home=hostEnvironment(source).HOME!;
-        if(r.closed)throw Error('run temporary is closed before launch: '+r.run);
-        sameTemporary(r,home);
-        if(r.temporary.dev!==owned.dev||r.temporary.ino!==owned.ino||r.temporary.path!==owned.path)
-          throw Error('run temporary launch handoff changed: '+file);
-        carriesTemporary=true;
-        const destination=slice??(unit.endsWith('.slice')?unit:undefined);
-        if(destination&&(r.placement?.slice&&insideSlice(r.placement.slice.unit,destination)||
-          r.bindings?.some(row=>row.unit.endsWith('.slice')&&insideSlice(row.unit,destination)&&row.unit!==unit)))continue;
-        if(!validBinding(binding))throw Error('run temporary launch lacks a bound unit: '+unit);
-        const prior=r.bindings?.find(row=>row.unit===unit);
-        if(prior){
-          if(prior.boundTo!==binding.boundTo||prior.slice!==binding.slice)throw Error('run temporary launch binding changed: '+unit);
-        }else durableRecord(file,{...r,bindings:[...r.bindings??[],binding]});
-      }finally{unlock();}
-    }
-  }
-  return carriesTemporary;
-}
-/** Scope options and their receipt are one handoff. */
-export function temporaryScopeBinding(unit:string,boundTo:string|undefined,options?:{slice?:string;env?:NodeJS.ProcessEnv;onlyWithTemporary?:boolean}):string[]{
-  const carriesTemporary=registerRunTemporaryLaunch(unit,boundTo,options);
-  return boundTo&&(carriesTemporary||!options?.onlyWithTemporary)?[`--property=BindsTo=${boundTo}`,`--property=After=${boundTo}`]:[];
 }
 function control(args:string[]):string{
   return infrastructureProbe({purpose:'run temporary lifetime',command:'systemctl',args:['--user',...args]}).stdout.trim();

@@ -8,8 +8,10 @@ import { readFileSync } from "node:fs";
 import { checkedUnitName, childSlice, toolingSlice, toolingSliceArgs, unitComponent } from "../tooling-slice.ts";
 import { ToolingInstrumentError } from "../step-result.ts";
 import { USER_MANAGER_PROBE_MS, userManager, userManagerFailure, type UserManagerCommand, type UserManagerPhase, type UserManagerSpawn } from "../user-manager.ts";
-import { CPU_WEIGHT, RANK_SLICE, RANK_SLICES, rankOfSlice, type Priority } from "../ranks.ts";
-import { registerRunTemporaryLaunch,temporaryScopeBinding } from "../run-temporary-lifetime.ts";
+import { CPU_WEIGHT, RANK_SLICE, RANK_SLICES, rankHierarchySlice, rankOfSlice, type Priority } from "../ranks.ts";
+import { registerRunTemporaryLaunch,temporaryScopeBinding } from "../run-temporary-receipt.ts";
+
+export {rankHierarchySlice} from "../ranks.ts";
 
 /**
  * The user-manager unit this process runs in, from its cgroup: the last
@@ -105,11 +107,6 @@ export function rankProperties(slice:string,rank:Priority):string[]{
  * so systemd stops it with its owner), and which start of it this is. */
 export type SliceHold={active:boolean;bound:boolean;invocation:string};
 
-/** `nts.slice` and the rank slices (ranks.ts): no run's, they last as long
- * as the user manager. */
-export function rankHierarchySlice(slice:string):boolean{
-  return slice==='nts.slice'||Object.values(RANK_SLICES).includes(slice);
-}
 /** A slice whose parent needs no owner: the rank hierarchy, or a top-level slice. */
 const lastingSlice=(slice:string)=>rankHierarchySlice(slice)||!slice.slice(0,-6).includes('-');
 

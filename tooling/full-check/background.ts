@@ -33,7 +33,7 @@ import { systemdEnvironment } from "../gate/environment.ts";
 import { toolingSlice, toolingSliceArgs } from "../gate/tooling-slice.ts";
 import { oomRank, rankOfSlice, RANK_SLICES, withOomScore, type Priority } from "../gate/ranks.ts";
 import { ownUnit, rankHierarchySlice, requirePlacement } from "../gate/scopes/bound-slice.ts";
-import { temporaryScopeBinding } from "../gate/run-temporary-lifetime.ts";
+import { temporaryScopeBinding } from "../gate/run-temporary-receipt.ts";
 import { moduleGraph } from "../gate/module-closure.ts";
 import { matchesModuleMember, selectionInput } from "../gate/reader-inputs/main.ts";
 import { parseNameStatus } from "../gate/change-paths.ts";

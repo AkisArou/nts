@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { moduleClosure } from './module-closure.ts';
 import { fileInput } from './reader-inputs/main.ts';
 import { inspectSourceBatches } from './source-facts.ts';
 import { slicePlacementProblems, temporaryLaunchProblems } from "./slice-placers.ts";
@@ -35,7 +38,7 @@ function launchProblems(file:string,source:string):string[]{
 
 test('a raw start cannot bypass the run scratch handoff',()=>{
   const unbound="spawn('systemd-run', ['--user', '--scope', 'true']);";
-  const checked="import {temporaryScopeBinding} from '../gate/run-temporary-lifetime.ts'; const binding=temporaryScopeBinding(unit, owner); spawn('systemd-run', ['--user', ...binding, 'true']);";
+  const checked="import {temporaryScopeBinding} from '../gate/run-temporary-receipt.ts'; const binding=temporaryScopeBinding(unit, owner); spawn('systemd-run', ['--user', ...binding, 'true']);";
   const known="tooling/chromium/browser.ts";
   assert.match(launchProblems("tooling/gate/new-launcher.ts",unbound).join("\n"),/without a checked binding/);
   assert.match(launchProblems(known,unbound).join("\n"),/without a checked binding/);
@@ -90,4 +93,17 @@ test('the gate root passes its canonical environment to bound-slice publication'
   assert.notEqual(unhanded,original);
   assert.deepEqual(launchProblems(file,original),[]);
   assert.match(launchProblems(file,unhanded).join('\n'),/step-scope\.ts:\d+: gate root must start .* canonical environment/);
+});
+
+test('launch modules keep run temporary cleanup and record writers outside their closure',()=>{
+  const root=fileURLToPath(new URL('../..',import.meta.url));
+  const launchers=[
+    new URL('./scopes/bound-slice.ts',import.meta.url),
+    new URL('./affinity.ts',import.meta.url),
+    new URL('./test-unit.ts',import.meta.url),
+  ];
+  const entries=launchers.map(url=>relative(root,fileURLToPath(url)));
+  const forbidden=moduleClosure(entries,{sourceRoot:root}).filter(path=>
+    path==='tooling/gate/run-temporary-lifetime.ts'||path.startsWith('tooling/records/'));
+  assert.deepEqual(forbidden,[]);
 });

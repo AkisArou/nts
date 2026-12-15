@@ -107,6 +107,12 @@ export const RANK_SLICES: Readonly<Record<Priority, string>> = {
   landing: "nts-rlandings.slice", "culprit-search": "nts-rculprits.slice", agent: "nts-ragentjob.slice", "full-check": "nts-rbackgrnd.slice",
 };
 
+/** `nts.slice` and the rank slices: no run's, they last as long
+ * as the user manager. */
+export function rankHierarchySlice(slice:string):boolean{
+  return slice===RANK_SLICE||Object.values(RANK_SLICES).includes(slice);
+}
+
 /** The rank whose slice holds `slice` (a slice unit name), or undefined outside every rank's slice. */
 export function rankOfSlice(slice: string): Priority | undefined {
   return PRIORITIES.find(rank => slice === RANK_SLICES[rank] || slice.startsWith(RANK_SLICES[rank].slice(0, -6) + "-"));

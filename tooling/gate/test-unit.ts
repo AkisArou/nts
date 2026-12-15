@@ -17,7 +17,7 @@ import {oomRank,oomScoreProperty,priorityOf,rankOfSlice} from './ranks.ts';
 import {commandAfterPrefixes} from './shell-commands.ts';
 import {fixtureLauncherCpu,fixtureUnitNow,fixtureUnitObservation,TestUnitBudget,TEST_UNIT_CPU_SECONDS,type UnitState} from './test-unit-guard.ts';
 import {requireOwnUnit,requirePlacement} from './scopes/bound-slice.ts';
-import {temporaryScopeBinding} from './run-temporary-lifetime.ts';
+import {temporaryScopeBinding} from './run-temporary-receipt.ts';
 
 function unitOptions(args:readonly string[]):readonly string[]{
   const {at}=commandAfterPrefixes(['systemd-run',...args]);

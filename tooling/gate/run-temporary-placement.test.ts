@@ -4,7 +4,8 @@ import {chmodSync,lstatSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs'
 import {join} from 'node:path';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 import {captureRunTemporary} from './run-temporary.ts';
-import {adoptPreparedRunTemporary,registerRunTemporaryLaunch} from './run-temporary-lifetime.ts';
+import {adoptPreparedRunTemporary} from './run-temporary-lifetime.ts';
+import {registerRunTemporaryLaunch} from './run-temporary-receipt.ts';
 import {acquireTemporaryPlacement,observeTemporaryUnit,validTemporaryPlacement,type TemporaryUnit} from './run-temporary-placement.ts';
 import {USER_MANAGER_PROBE_MS,UserBusUnreachableError,type UserManagerSpawn} from './user-manager.ts';
 import {durableRecord} from './durable-record.ts';
