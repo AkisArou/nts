@@ -55,7 +55,7 @@ import { issuesNamed } from "../tasks/links.ts";
 import { benchmarkVerdict, benchWithLock, measureJob, publishAt, publishRecord, recoverLostBenchmark, type BenchmarkResult, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
 import { BENCH_SESSION_STOP_MS, expireMeasurementBudget, legacyMeasurementUnits, readMeasurementUnit, stopBenchmarkMeasurement } from "./bench-session.ts";
 import { DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, type Schedule } from "./schedule.ts";
-import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type Searching, type State, type WidePassEvidence, type WithheldRecord } from "./state.ts";
+import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type Searching, type SearchTip, type State, type WidePassEvidence, type WithheldRecord } from "./state.ts";
 import { BENCH_UNIT, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
 import { acceptCounts, countApprovalFault, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
 import { COUNT_BACKENDS, absorbedCountApprovals, checkCountAcceptances, countApprovalKey, readCountAcceptancesAt, readSnapshots } from "../records/native-counts.ts";
@@ -710,6 +710,65 @@ function task(fx: Effects, state: State, line: string): string {
   return report.id;
 }
 
+/**
+ * Whether an open wide search owes main a look: main has moved past the
+ * newest main it judged (its start, or its last tip check), and the wide
+ * minimum gap has passed since that judgment, the cadence at which the wide
+ * steps measure a new tip outside a search. A search judged at no recorded
+ * time counts from its red run, which its start followed.
+ */
+function tipCheckDue(fx: Effects, state: State, main = fx.git.commit("refs/heads/main")): boolean {
+  const search = state.searching, red = state.wide.last_run;
+  if (search?.part !== "wide" || !search.start || search.decision || search.tip?.measuring) return false;
+  if (red?.commit !== search.commit || red.run !== search.run || !main || main === (search.tip?.commit ?? search.start)) return false;
+  return !(fx.now().getTime() - Date.parse(search.tip?.at ?? red.at) < WIDE_MIN_GAP_MS);
+}
+
+/**
+ * Before a resumed wide search measures history, the red steps the landings
+ * since its last look may reach are measured fresh at main, as it is. A step
+ * that completed PASS in that run (never a reused, held or interrupted
+ * result, and never with a target subject unmeasured) is fixed forward there
+ * and leaves the search; the rest go on from the pinned range with every
+ * receipt kept. Its result is a green boundary for later searches, not a
+ * green wide run: the next wide run measures the step as always. The check
+ * is saved before it measures, so a restart resumes that one probe.
+ */
+async function checkTip(fx: Effects, state: State, search: Searching, main: string, aimed: { steps: string[]; targets: Record<string, string[]> },
+  measure: ReturnType<typeof probe>["measure"], reach: (base: string, commits: string[]) => Reach[]): Promise<SearchTip["fixed"] | { held: string }> {
+  let tip = search.tip;
+  if (!tip?.measuring) {
+    if (!tipCheckDue(fx, state, main)) return [];
+    const since = tip?.commit ?? search.start!;
+    // A main that does not descend from the last look may reach every step.
+    const between = fx.git.isAncestor(since, main) ? firstParents(fx.git, since, main) : [];
+    const reached = between.length ? reach(since, between) : [];
+    const steps = between.length ? aimed.steps.filter(step => reached.some(one => reachesAny(one, [step]))) : aimed.steps;
+    search.tip = tip = { commit: main, at: fx.now().toISOString(), fixed: tip?.fixed ?? [], ...(steps.length ? { measuring: steps } : {}) };
+    writeState(fx.layout.state, state);
+    if (!steps.length) {
+      fx.log(`tip check: what landed from ${short(since)} to main ${short(main)} reaches none of ${aimed.steps.join(", ")}; the search keeps its pin`);
+      return [];
+    }
+    fx.log(`tip check: what landed from ${short(since)} to main ${short(main)} may reach ${steps.join(", ")}; measuring them there first`);
+  }
+  const { measuring, ...judged } = tip;
+  const steps = measuring!.filter(step => aimed.steps.includes(step));
+  const p = steps.length ? await measure(tip.commit, [], steps, true) : undefined;
+  if (p?.verdict === "held") return { held: `the tip check at ${short(tip.commit)} is held: ${p.reason ?? "no reason"}` };
+  const passed = new Set(!p?.run ? [] : p.verdict === "green" ? p.greenCoverage?.steps ?? [] : p.passed ?? []);
+  const unrun = (step: string) => aimed.targets[step]?.some(row => p?.unmeasuredSubjects?.[step]?.includes(row));
+  const fixed = steps.filter(step => passed.has(step) && !unrun(step));
+  if (p) fx.log(`tip check at ${short(tip.commit)} (probe ${p.run || "none"}): ${steps.map(step =>
+    `${step} ${fixed.includes(step) ? "green" : p.failed.includes(step) ? "red" : `without a verdict${p.reason ? ` (${p.reason})` : ""}`}`).join(", ")}`);
+  const rows = fixed.map(step => ({ step, commit: tip.commit, run: p!.run }));
+  search.tip = { ...judged, fixed: [...judged.fixed, ...rows] };
+  if (rows.length) rememberWideBoundary(fx, state, { commit: tip.commit, run: p!.run,
+    coverage: Object.fromEntries(fixed.map(step => [step, aimed.targets[step] ?? null])) });
+  writeState(fx.layout.state, state);
+  return rows;
+}
+
 /** The red's culprit, its revert submitted first, and the task line. */
 async function findCulprit(fx: Effects, state: State, part: Part, red: RunRecord): Promise<void> {
   await reconcileCulpritReverts(fx, state);
@@ -811,6 +870,44 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   };
   const probes = probe(fx, state, part, Boolean(aimed.targets.blockers), landedReverts);
   const search = state.searching;
+  const reach = (base: string, commits: string[]): Reach[] => {
+    // One selection per range for this red run, its stand-down searches included.
+    const tip = commits.at(-1)!;
+    const key = JSON.stringify([base, tip, commits.length]);
+    const known = asked[key];
+    if (known) return known;
+    const started = fx.now().getTime();
+    let reached: Reach[];
+    try {
+      reached = fx.reachEach(base, tip, commits);
+      if (reached.length !== commits.length) throw Error("incomplete range selection");
+      fx.log(`reach of ${commits.length} commit(s) since ${short(base)}: ${reached.filter(one => one === null).length} unknown (${Math.round((fx.now().getTime() - started) / 1000)} s)`);
+    } catch (error) {
+      fx.log(`reach unknown, every commit is searched: ${String(error)}`);
+      reached = commits.map(() => null);
+    }
+    asked[key] = reached;
+    if (state.searching) writeState(fx.layout.state, state);
+    return reached;
+  };
+  const fixed: string[] = [];
+  const fixedForwardAt = (steps: string[], commit: string, run: string) => {
+    if (!steps.length) return;
+    const decision = `${steps.join(", ")} fixed forward at ${short(commit)}${run ? ` (probe ${run})` : ""}`;
+    fixed.push(decision);
+    fx.log(`${decision}. The next core checks main again`);
+  };
+  const outcome = (result: string, heldRuns?: string[]) => ({ result: [result, ...fixed].filter(Boolean).join("; "), heldRuns });
+  // The steps a completed PASS at a newer tip fixed forward have left the search.
+  const tipSearch = part === "wide" && search?.part === "wide" && search.commit === red.commit && search.run === red.run ? search : undefined;
+  const leaveFixed = () => {
+    const gone = new Set(tipSearch?.tip?.fixed.map(row => row.step));
+    aimed.steps = aimed.steps.filter(step => !gone.has(step));
+    for (const step of gone) delete aimed.targets[step];
+  };
+  for (const row of tipSearch?.tip?.fixed ?? []) fixed.push(`${row.step} fixed forward at ${short(row.commit)} (probe ${row.run})`);
+  leaveFixed();
+  if (tipSearch?.tip?.fixed.length && !aimed.steps.length) return outcome("");
   let start = main;
   let replay: ReturnType<typeof probes.initialReceipt>;
   if (search?.start && search.start !== main) {
@@ -822,7 +919,21 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   if (search && search.start !== start) {
     search.start = start;
     delete search.decision;
+    // A newly pinned start is the search's newest measurement of main.
+    if (tipSearch) tipSearch.tip = { commit: start, at: fx.now().toISOString(), fixed: tipSearch.tip?.fixed ?? [] };
     writeState(fx.layout.state, state);
+  }
+  if (tipSearch && replay && !tipSearch.decision) {
+    const decided = await checkTip(fx, state, tipSearch, main, aimed, probes.measure, reach);
+    if ("held" in decided) return outcome(`held: ${decided.held}`);
+    for (const row of decided) {
+      fixedForwardAt([row.step], row.commit, row.run);
+    }
+    if (decided.length) {
+      leaveFixed();
+      if (!aimed.steps.length) return outcome("");
+      replay = probes.initialReceipt(start, aimed.steps);
+    }
   }
   for (const [step, rows] of Object.entries(aimed.targets)) {
     fx.log(standing.some(c => c.steps.includes(step)) ? `${step}: searching only the ${rows.length} failure(s) beyond the standing culprits' own`
@@ -858,26 +969,6 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   });
   const moved = [...new Set(chains?.flatMap(toolingNamesSince) ?? [])].sort();
   if (moved.length) fx.log(`tooling: the red files had other names since ${short(good)}: ${moved.join(" ")}`);
-  const reach = (base: string, commits: string[]): Reach[] => {
-    // One selection per range for this red run, its stand-down searches included.
-    const tip = commits.at(-1)!;
-    const key = JSON.stringify([base, tip, commits.length]);
-    const known = asked[key];
-    if (known) return known;
-    const started = fx.now().getTime();
-    let reached: Reach[];
-    try {
-      reached = fx.reachEach(base, tip, commits);
-      if (reached.length !== commits.length) throw Error("incomplete range selection");
-      fx.log(`reach of ${commits.length} commit(s) since ${short(base)}: ${reached.filter(one => one === null).length} unknown (${Math.round((fx.now().getTime() - started) / 1000)} s)`);
-    } catch (error) {
-      fx.log(`reach unknown, every commit is searched: ${String(error)}`);
-      reached = commits.map(() => null);
-    }
-    asked[key] = reached;
-    if (state.searching) writeState(fx.layout.state, state);
-    return reached;
-  };
   const result = await searchAsync({ good, candidates, steps: aimed.steps, failures, pending, reverted, ...(Object.keys(aimed.targets).length ? { targets: aimed.targets } : {}),
     ...(moved.length ? { toolingNames: moved } : {}), start, ...(greenBoundaries ? { greenBoundaries } : {}) },
     async (base, reverts, steps, fresh, toolingScope, blockers) => {
@@ -916,14 +1007,6 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
     }
   }
   const runs = result.probes.map(p => p.run).filter(Boolean);
-  const fixed: string[] = [];
-  const fixedForwardAt = (steps: string[], commit: string, run: string) => {
-    if (!steps.length) return;
-    const decision = `${steps.join(", ")} fixed forward at ${short(commit)}${run ? ` (probe ${run})` : ""}`;
-    fixed.push(decision);
-    fx.log(`${decision}. The next core checks main again`);
-  };
-  const outcome = (result: string, heldRuns?: string[]) => ({ result: [result, ...fixed].filter(Boolean).join("; "), heldRuns });
   if ("fixed" in result && result.fixed && evidence) fixedForwardAt(result.fixed, evidence.commit, evidence.run);
   switch (result.kind) {
     case "fixed-forward": {
@@ -962,9 +1045,15 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       taskOnce(fx, state, `- The full check's ${part} culprit search for ${aimed.steps.join(", ")} cannot take ${short(result.culprit)} out at ${short(result.at)}: ${result.reason}. Find the culprit by hand, or fix ${short(result.culprit)} forward; the full check's log names each red run it stopped in.`);
       return outcome(`blocked: ${result.reason}`);
     }
-    case "ambiguous":
-      task(fx, state, `- One of ${result.commits.map(short).join(", ")} turned ${result.failed.join(", ")} red in the full check's ${part} run (${red.run}); the search could not measure between them: find and revert it by hand.`);
-      return outcome(`ambiguous: ${result.commits.map(short).join(" ")}`);
+    case "ambiguous": {
+      // A range is a finding for a person: nothing is reverted or reopened.
+      const within = new Set(result.commits);
+      const skipped = result.probes.filter(p => p.verdict === "skip" && within.has(p.base));
+      const reasons = [...new Set(skipped.map(p => p.reason ?? "no verdict"))];
+      const unmeasured = skipped.length ? `, ${skipped.length} of them could not be measured (${reasons.join("; ")})` : "";
+      task(fx, state, `- One of ${result.commits.map(short).join(", ")} turned ${result.failed.join(", ")} red in the full check's ${part} run (${red.run}); the search could not measure between them${unmeasured}: find and revert it by hand.`);
+      return outcome(`ambiguous: ${result.commits.map(short).join(" ")}${skipped.length ? `; unmeasured: ${reasons.join("; ")}` : ""}`);
+    }
     case "culprit": {
       if (!evidence) return outcome("held: the culprit has no newest-main probe", runs);
       if (result.failed.includes("gate-inputs")) {
@@ -1619,7 +1708,7 @@ const HELD_APPROVAL_SITE = new RegExp(`^held: ${APPROVAL_HOLD}([0-9a-f]{40}): `)
 const approvalHoldReason = (commit: string, reason: string) => `${APPROVAL_HOLD}${commit}: ${reason}`;
 type CountProbeInputs = Pick<MeasurementRequest["options"], "countBase" | "countController" | "countSnapshot" | "countApprovals">;
 type PinnedCountProbeInputs = CountProbeInputs & { countController: string; countSnapshot: string };
-type ProbeOwner = ProbeMeasurement & { count?: { key: string; identity: CountProbeIdentity }; scopeKey?: string };
+type ProbeOwner = ProbeMeasurement & { count?: { key: string; identity: CountProbeIdentity }; scopeKey?: string; contract?: string };
 type CountProbeRequest = { options: CountProbeInputs; count?: ProbeOwner["count"] } | { verdict: "skip" | "held"; reason: string };
 const COUNT_PROBE_IDENTITY = "count-probe-inputs.json";
 
@@ -1719,7 +1808,7 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
     const request: CountProbeRequest = steps.includes(NATIVE_COUNTS) ? countRequest(base) : { options: {} };
     if ("reason" in request) return undefined;
     const key = requestKey(base, [], steps, true, request.count);
-    const saved = savedProbe(`${key}:1`);
+    const saved = savedProbe(`${key}:1`) ?? widerStartReceipt(base, steps, request.count?.key ?? null);
     if (!saved) return undefined;
     return { consume() {
       if (part === "wide") beforeWideMeasurement(fx, state);
@@ -1727,6 +1816,26 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
       occurrences.set(key, 1);
       return saved;
     } };
+  }
+
+  /**
+   * The start's receipt for more steps than the search now asks of it (a
+   * step fixed forward at a newer tip has left the search), narrowed to the
+   * steps it asks: those steps were measured in that run all the same.
+   */
+  function widerStartReceipt(base: string, steps: readonly string[], countKey: string | null): Probe | undefined {
+    for (const slot of Object.keys(state.searching?.probes ?? {})) {
+      if (!slot.endsWith(":1")) continue;
+      let request: unknown;
+      try { request = JSON.parse(slot.slice(0, -2)); } catch { continue; }
+      if (!Array.isArray(request) || request.length !== 5) continue;
+      const [at, reverts, saved, fresh, count] = request as [unknown, unknown, unknown, unknown, unknown];
+      if (at !== base || !Array.isArray(reverts) || reverts.length || fresh !== true || !Array.isArray(saved)) continue;
+      if (!steps.every(step => saved.includes(step)) || (steps.includes(NATIVE_COUNTS) && count !== countKey)) continue;
+      const receipt = savedProbe(slot);
+      if (receipt) return narrowedProbe(receipt, steps);
+    }
+    return undefined;
   }
 
   const measure = async (base: string, reverts: string[], steps: string[], fresh: boolean,
@@ -1772,8 +1881,15 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
     if (on?.unmeasured.length) return result("skip", "", [], `tooling: ${on.unmeasured.join("; ")}`);
     const named = on?.named;
     const files = named ? [...new Set(named.values())].sort() : undefined;
+    // What a skip was measured under. A saved skip in this slot replays only
+    // under the same contract, as `git bisect skip` keeps its skips: any
+    // other contract (the line, the revert scope, the steps, the count
+    // instrument or the tooling files the controller runs) is measured again.
+    const contract = JSON.stringify([base, reverts, scopeKey ?? null, steps, count?.key ?? null, files ?? null]);
+    const skipped = search?.probes[slot];
+    if (skipped?.verdict === "skip" && skipped.run && skipped.contract === contract) return skipped;
     const owner: ProbeOwner = { slot, base, reverts, steps, ...(named ? { names: [...named] } : {}), ...(count ? { count } : {}),
-      ...(scopeKey ? { scopeKey } : {}) };
+      ...(scopeKey ? { scopeKey } : {}), contract };
     if (!fresh) {
       const cached = steps.map(step => step === "tooling" && files && !files.length ? { verdict: "green" as const, run: "", step }
         : state.probes.find(p => p.key === probeCacheKey(base, reverts, step, files, count?.key, scopeKey) && p.step === step));
@@ -1803,6 +1919,7 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
     if (part === "wide") {
       beforeWideMeasurement(fx, state);
       yieldAtProbeBoundary(fx, state);
+      if (tipCheckDue(fx, state)) throw new SearchYield(`wide culprit search at ${short(state.searching!.commit)} yields at its probe boundary: main has moved past its last tip check, which comes first`);
     }
     const options = { reuseLanding: part === "core" && !fresh, rank: CULPRIT_SEARCH_RANK,
       ...(files?.length ? { tooling: files } : {}), ...(blockers?.length ? { blockers } : {}), ...countProbe,
@@ -1812,6 +1929,26 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
     return subjects(finishProbe(fx, state, owner, present, options, m));
   };
   return { initialReceipt, measure };
+}
+
+/** A red or green probe as it bears on `steps` alone, each step keeping its own verdict and evidence. */
+export function narrowedProbe(p: Probe, steps: readonly string[]): Probe {
+  const keep = (step: string) => steps.includes(step);
+  const pick = <T>(rows: Record<string, T> | undefined) => {
+    const kept = rows && Object.entries(rows).filter(([step]) => keep(step));
+    return kept?.length ? Object.fromEntries(kept) : undefined;
+  };
+  const { unmeasured: wasUnmeasured, failures, unmeasuredSubjects, greenCoverage, passed, stepRuns, reason, ...rest } = p;
+  const failed = p.failed.filter(keep), unmeasured = wasUnmeasured?.filter(keep) ?? [];
+  const verdict = failed.length ? "red" : unmeasured.length ? "skip" : "green";
+  const measured = greenCoverage?.steps ?? p.steps.filter(step => !p.failed.includes(step) && !wasUnmeasured?.includes(step));
+  const narrowed = { failures: pick(failures), unmeasuredSubjects: pick(unmeasuredSubjects), stepRuns: pick(stepRuns) };
+  return { ...rest, steps: [...steps], verdict, failed,
+    ...Object.fromEntries(Object.entries(narrowed).filter(([, rows]) => rows)),
+    ...(failed.length && unmeasured.length ? { unmeasured } : {}),
+    ...(verdict === "skip" ? { reason: `no verdict for ${unmeasured.join(", ")}` } : reason && failed.length ? { reason } : {}),
+    ...(verdict === "red" && passed?.some(keep) ? { passed: passed.filter(keep) } : {}),
+    ...(verdict === "green" ? { greenCoverage: { steps: measured.filter(keep), ...(greenCoverage?.tooling ? { tooling: greenCoverage.tooling } : {}) } } : {}) };
 }
 
 /** A cached probe verdict's key: a count's also binds its verified snapshot and approval policy. */
@@ -1843,7 +1980,7 @@ function probeFailures(owner: ProbeMeasurement, failures: Probe["failures"]): Pr
 }
 
 function finishProbe(fx: Effects, state: State, owner: ProbeOwner, present: readonly string[], options: MeasurementRequest["options"], m: Measurement, adopted = false): Probe {
-  const { base, reverts, steps, slot, count, scopeKey } = owner;
+  const { base, reverts, steps, slot, count, scopeKey, contract } = owner;
   const at = fx.now().toISOString();
   const runHold = m.verdict === "held" ? m.reason : undefined;
   const approvalFault = !runHold && options.countApprovals && m.steps[NATIVE_COUNTS] === "FAIL"
@@ -1865,18 +2002,21 @@ function finishProbe(fx: Effects, state: State, owner: ProbeOwner, present: read
   const failed = present.filter(step => m.steps[step] === "FAIL");
   const unmeasured = present.filter(step => m.steps[step] === "HELD");
   const unrun = runHold ? {} : readUnmeasuredSubjects(m.run, present.filter(step => SUBJECT_IDENTITY_STEPS.has(step) && (m.steps[step] === "PASS" || m.steps[step] === "FAIL")));
+  // The steps this run itself measured PASS: the only evidence a step is green at that commit.
+  const passed = runHold || m.verdict === "interrupted" ? [] : present.filter(step => m.steps[step] === "PASS" && !m.reused?.includes(step));
   const probe = { base, reverts, steps, failed, run: m.run, ...(failed.length && unmeasured.length ? { unmeasured } : {}),
     ...(Object.keys(unrun).length ? { unmeasuredSubjects: unrun } : {}) };
   const result: Probe = runHold ? { ...probe, failed: [], verdict: "held", reason: runHold }
     : approvalFault ? { ...probe, failed: [], verdict: "held", reason: approvalFault.kind === "evidence"
     ? approvalHoldReason(m.commit, approvalFault.reason) : `native-counts probe at ${short(base)}: ${approvalFault.reason}` }
-    : failed.length ? { ...probe, verdict: "red", failures: probeFailures(owner, m.failures) }
+    : failed.length ? { ...probe, verdict: "red", failures: probeFailures(owner, m.failures), ...(passed.length ? { passed } : {}) }
     : m.verdict === "green" ? { ...probe, verdict: "green", greenCoverage: {
       steps: present.filter(step => m.steps[step] === "PASS" && !m.reused?.includes(step)),
       ...(options.tooling ? { tooling: owner.names?.map(([file]) => file) ?? [] } : {}),
     } }
     : m.verdict === "interrupted" ? { ...probe, verdict: "skip", reason: `interrupted: ${m.reason}` }
-    : { ...probe, verdict: "skip", reason: present.filter(step => m.steps[step] === "HELD").map(step => `${step}: ${m.reasons[step]}`).join("; ") };
+    : { ...probe, verdict: "skip", reason: present.filter(step => m.steps[step] === "HELD").map(step => `${step}: ${m.reasons[step]}`).join("; "),
+      ...(passed.length ? { passed } : {}), ...(contract ? { contract } : {}) };
   if (m.verdict === "interrupted") fx.log(`probe at ${short(base)} interrupted: ${m.reason}; logs ${m.run}`);
   else if (result.reason) fx.log(`probe at ${short(base)} held: ${result.reason}`);
   consumeMeasurement(state);

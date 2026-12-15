@@ -22,7 +22,7 @@ import {fileInput, fixtureInput} from "../gate/reader-inputs/main.ts";
 import {fixtureEnvironment} from "../gate/test-environment.ts";
 import {testScratch} from "../gate/test-scratch.ts";
 import {spawnTest} from "../gate/test-wait.ts";
-import { aim, aimedAt, blockerFailures, rejudge, bisect, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, probeInstruments, reachesAny, search as searchAtMain, takenOut, type CountProbeIdentity, type Main, type Measure, type Probe, type SearchInput } from "./culprit.ts";
+import { aim, aimedAt, blockerFailures, rejudge, bisect, nextProbe, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, probeInstruments, reachesAny, search as searchAtMain, takenOut, type CountProbeIdentity, type Main, type Measure, type Probe, type SearchInput } from "./culprit.ts";
 import { assertFramedSearch, elevenTwentySix, interopLog, twoInteropFailures, GOOD, STEPS, undeclaredReader, type History } from "./culprit-history-fixture.ts";
 import {Git} from "./git.ts";
 
@@ -129,6 +129,32 @@ test("a candidate that cannot be measured is skipped, and a culprit hidden among
   assert.deepEqual(bisect(10, i => i === 5 ? "skip" : i >= 6 ? "red" : "green"), { range: [5, 6] });
   // Nothing measurable: the whole range.
   assert.deepEqual(bisect(4, () => "skip"), { range: [0, 3] });
+});
+
+test("a run of unmeasurable commits costs a logarithmic number of probes, each probed once", () => {
+  // 1009 candidates whose step cannot be measured at 428..600 (an instrument
+  // broken at one commit and mended at a later one), as the 12-14 rust-inputs search.
+  const n = 1009, unmeasurable = (i: number) => i >= 428 && i <= 600;
+  for (const first of [50, 427, 450, 600, 601, 900]) {
+    const probed: number[] = [];
+    const found = bisect(n, i => { probed.push(i); return unmeasurable(i) ? "skip" : i >= first ? "red" : "green"; });
+    assert.deepEqual([...new Set(probed)], probed, `first red ${first}: each index once`);
+    assert.ok(probed.length <= 3 * Math.ceil(Math.log2(n)), `first red ${first}: ${probed.length} probes`);
+    if (unmeasurable(first) || first === 601) {
+      // Hidden in the block, or just past it: the range from the block's first commit to the first red.
+      assert.deepEqual(found, { range: [428, 601] }, `first red ${first}`);
+    } else assert.deepEqual(found, { culprit: first }, `first red ${first}`);
+  }
+  // With nothing skipped the choice is the middle, as it always was.
+  assert.equal(nextProbe(-1, 9, new Set()), 4);
+  assert.equal(nextProbe(-1, 10, new Set()), 4);
+  assert.equal(nextProbe(3, 5, new Set()), 4);
+  assert.equal(nextProbe(3, 4, new Set()), undefined);
+  // A skipped block: the middle of the larger gap beside it, and nothing once both gaps are empty.
+  assert.equal(nextProbe(-1, 9, new Set([4])), 1);
+  assert.equal(nextProbe(1, 9, new Set([4])), 6);
+  assert.equal(nextProbe(3, 5, new Set([4])), undefined);
+  assert.equal(nextProbe(3, 9, new Set([1, 4, 6])), 7, "a skip outside the bounds is no part of the block");
 });
 
 /**

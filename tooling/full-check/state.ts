@@ -333,7 +333,16 @@ const STATE_VERSION = 3;
  * the pin (either part), so a restart resumes that one recheck.
  */
 type SearchProgress = { commit: string; run: string; probes: Record<string, Probe>;
-  start?: string; decision?: string; reach?: Record<string, Reach[]> };
+  start?: string; decision?: string; reach?: Record<string, Reach[]>; tip?: SearchTip };
+
+/**
+ * A wide search's view of main past its pin (service.ts `checkTip`): the
+ * newest main it judged, by the owed rules or by measuring, and when; the
+ * steps a completed PASS there fixed forward, which have left the search;
+ * and the tip measurement in progress, kept so a restart resumes that one
+ * probe rather than measuring again.
+ */
+export type SearchTip = { commit: string; at: string; fixed: { step: string; commit: string; run: string }[]; measuring?: string[] };
 
 /** A wide search gets one measurement before it may yield again. */
 type WideSearch = SearchProgress & { part: "wide"; probeNext?: true; displaced?: never };

@@ -1096,6 +1096,37 @@ What follows from a run:
   re-judge only completes or clears the record; it queues, withdraws and
   makes no revert.
 
+  A candidate whose searched steps gave no verdict (an INSTRUMENT step, a
+  target subject left unmeasured) is skipped, as `git bisect skip` does.
+  Its receipt is kept with its contract: the line (base and revert
+  composition with its scope), the steps, the count key and the tooling
+  files. A search that runs again after a controller restart, a yield or a
+  displacement replays the skip only under the same contract, and measures it
+  again under any other. An interrupted or held probe is no skip and is
+  measured again. Skipped candidates between the last green and the first
+  red are taken as one block, from the lowest to the highest. The next probe
+  is the middle of the larger open gap beside the block, so a run of
+  unmeasurable commits costs a logarithmic number of probes. When both gaps
+  are empty, the search ends as a range for a person: the task line names
+  the range, the unmeasured step and its reason. Nothing is reverted or
+  reopened.
+
+  An open wide search looks at main again once the wide minimum gap has
+  passed since its last look: its start, or its last tip check. A start
+  with no recorded look counts from its red run. The look runs when the
+  search is entered and at a probe boundary. The commits since the last
+  look are judged per searched step by the owed rules. The reached steps are
+  measured fresh at main, as it is. A step that completed PASS in that run
+  is fixed forward there and leaves the search. Reused, held and interrupted
+  results do not count, and neither does a run with a target subject
+  unmeasured. The log and the search's result name the tip run. A step that
+  is red, unmeasured or unreached goes on from the pinned range with every
+  receipt kept. A search whose steps are all fixed forward ends with no
+  culprit. A fixed step's run is a green boundary for later searches, never
+  a green run of the part: the next wide run measures the step as always.
+  The check is saved before it measures, so a restart adopts that probe and
+  never measures it twice.
+
   The selected range, its revert composition and the starting tip's
   failure evidence stay pinned through reach filtering, bisection and proof.
   The culprit must measure red and its first parent green on their respective

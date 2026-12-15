@@ -35,7 +35,10 @@
 //     nothing is reverted;
 //   - a candidate whose steps did not complete is skipped, as `git bisect
 //     skip` does, and a culprit hidden among skipped candidates is reported as
-//     a range.
+//     a range. Skipped candidates between the bounds are taken as one block,
+//     and the next probe is the middle of the larger open gap beside it
+//     (`nextProbe`), so a run of unmeasurable commits costs a logarithmic
+//     number of probes.
 
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -128,6 +131,13 @@ export type Probe = {
   unmeasuredSubjects?: Record<string, string[]>;
   /** Steps with no verdict in a probe that also failed another step. */
   unmeasured?: string[];
+  /** Steps that completed PASS in this probe's own run (not reused), when it is red or skipped. */
+  passed?: string[];
+  /**
+   * A skip's measurement contract: line, revert scope, steps, count key and
+   * tooling files. A saved skip replays only under the same contract.
+   */
+  contract?: string;
   /** Passing steps in a completed green measurement, before judging search targets.
    * A narrowed tooling run lists the measured files under their names in the red run. */
   greenCoverage?: { steps: string[]; tooling?: string[] };
@@ -245,17 +255,40 @@ function* bisecting<Request, Answer>(n: number, probe: (index: number) => Genera
   let green = -1, red = n - 1;
   const skipped = new Set<number>();
   for (;;) {
-    const open: number[] = [];
-    for (let index = green + 1; index < red; index++) if (!skipped.has(index)) open.push(index);
-    if (open.length === 0) break;
-    const middle = (green + red) / 2;
-    const next = open.reduce((best, index) => Math.abs(index - middle) < Math.abs(best - middle) ? index : best);
+    const next = nextProbe(green, red, skipped);
+    if (next === undefined) break;
     const verdict = yield* probe(next);
     if (verdict === "red") red = next;
     else if (verdict === "green") green = next;
     else skipped.add(next);
   }
   return red - green === 1 ? { culprit: red } : { range: [green + 1, red] };
+}
+
+/**
+ * The next index to measure between the last green and the first red. With
+ * nothing skipped between them, the middle. A step that cannot be measured
+ * stays so over a run of commits (its instrument breaks at one commit and is
+ * mended at a later one), so every unmeasured index between the bounds lies
+ * inside the block from the lowest skipped index to the highest: every probe
+ * between the bounds that gave a verdict moved a bound past it. The next
+ * probe is the middle of the larger open gap beside that block, so each probe
+ * moves a bound or halves a gap, and the block's measurable edges are found in
+ * a logarithmic number of probes rather than one neighbour at a time.
+ * Undefined when nothing is left to measure: what remains is a range.
+ */
+export function nextProbe(green: number, red: number, skipped: ReadonlySet<number>): number | undefined {
+  const inside = [...skipped].filter(index => index > green && index < red);
+  if (!inside.length) {
+    if (red - green < 2) return undefined;
+    // The lower of two equally central indices, as before skips were blocks.
+    return Math.floor((green + red) / 2);
+  }
+  const low = Math.min(...inside), high = Math.max(...inside);
+  const left = low - green - 1, right = red - high - 1;
+  if (!left && !right) return undefined;
+  const [from, to] = left >= right ? [green, low] : [high, red];
+  return Math.floor((from + to) / 2);
 }
 
 /**

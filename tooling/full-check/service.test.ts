@@ -471,6 +471,167 @@ for (const arm of ["red", "green", "unknown reach", "restart during the recheck"
   } else assert.equal(saved.wide.green_boundaries, undefined);
 });
 
+/**
+ * Drive an open wide search with the controller restarted around every probe
+ * (#1603): each probe is started by one controller and adopted, finished and
+ * followed by the next, which runs the search again from its receipts.
+ * `beforeAdopt` runs while a probe is in its unit (a landing, say). Returns
+ * every controller's log lines and how many probes ran.
+ */
+async function searchAcrossRestarts(repo: Repository, gate: FakeGate, units: StubUnits, make: () => Harness,
+  beforeAdopt: (active: NonNullable<State["measurement"]>) => void = () => {}): Promise<{ lines: string[]; ended: string; told: Harness["told"]; submitted: Harness["submitted"] }> {
+  const controllers: Harness[] = [];
+  const next = () => { const fx = make(); controllers.push(fx); return fx; };
+  let ended: string | undefined;
+  void cycle(next()).then(result => { ended = result; });
+  for (let probes = 0; ; probes++) {
+    assert.ok(probes < 30, "the search ends within a bounded number of probes");
+    await waitFor("the next probe or the end of the search", () => ended !== undefined || units.running(TEST_MEASUREMENT));
+    if (ended !== undefined) break;
+    const active = readState(repo.layout.state).measurement!;
+    beforeAdopt(active);
+    const restarted = next();
+    assert.equal(await cycle(restarted), "idle", "the restarted controller adopts the running probe");
+    units.finish(TEST_MEASUREMENT, () => runMeasurementJob(active, active.request.controller, gate));
+    void cycle(restarted).then(result => { ended = result; });
+  }
+  return { lines: controllers.flatMap(fx => fx.lines), ended: ended!, told: controllers.flatMap(fx => fx.told),
+    submitted: controllers.flatMap(fx => fx.submitted) };
+}
+
+test("a search whose probes are INSTRUMENT for one step probes each commit once across restarts and ends as a range it never reverts", async t => {
+  const repo = repository(t), units = stubUnits(), now = new Date("2026-11-06T12:00:00Z"), steps = ["rust-inputs"];
+  const gate = fakeGate(repo, { wide: steps, all: ["build", "tests", ...steps] });
+  const first = repo.commit({ "a.txt": "first" }, "first");
+  assert.equal(await cycle(measuredInline(harness(repo, gate), first)), "core");
+  // c1..c12: the step's instrument cannot measure c3..c8 (it breaks at c3, c9 mends it); c5 turns it red.
+  const c: string[] = [];
+  for (let i = 1; i <= 12; i++) c.push(repo.commit({ "a.txt": `c${i}`,
+    ...i === 3 ? { "HELD/rust-inputs": "" } : {}, ...i === 9 ? { "HELD/rust-inputs": null } : {},
+    ...i === 5 ? { "RED/rust-inputs": "" } : {} }, `c${i}${i === 5 ? "\n\nFixes #101" : ""}`));
+  const tip = c[11]!, redRun = join(repo.root, "red wide run");
+  const state = readState(repo.layout.state);
+  state.nightly = now.toISOString();
+  state.wide.last_green = { commit: first, at: now.toISOString(), verdict: "green", failed: [], run: join(repo.root, "green wide run") };
+  state.wide.last_run = { commit: tip, at: now.toISOString(), verdict: "red", failed: steps, run: redRun };
+  state.searching = { part: "wide", commit: tip, run: redRun, start: tip, probes: {} };
+  writeState(repo.layout.state, state);
+  const f = await searchAcrossRestarts(repo, gate, units, () => detached(harness(repo, gate, { units, now }), tip));
+  const probed = wideProbes(gate).map(row => row.commit);
+  assert.deepEqual([...new Set(probed)], probed, `each commit is probed once: ${probed.map(sha => `c${c.indexOf(sha) + 1}`).join(" ")}`);
+  // The start, then the block's edges: c6 c3 (skipped), c9 (red), c1 c2 (green), c7 c8 (skipped).
+  assert.deepEqual(probed.map(sha => `c${c.indexOf(sha) + 1}`), ["c12", "c6", "c3", "c9", "c1", "c7", "c2", "c8"]);
+  const saved = readState(repo.layout.state), range = c.slice(2, 9).map(sha => sha.slice(0, 12)).join(" ");
+  assert.equal(saved.searching, undefined, f.lines.join("\n"));
+  assert.equal(saved.wide.last_run?.search?.result, `ambiguous: ${range}; unmeasured: rust-inputs: INSTRUMENT: held`);
+  assert.ok(saved.tasks.some(row => row.line.includes(`${c.slice(2, 9).map(sha => sha.slice(0, 12)).join(", ")} turned rust-inputs red`) &&
+    row.line.includes("4 of them could not be measured (rust-inputs: INSTRUMENT: held)")), JSON.stringify(saved.tasks));
+  // A range is a finding for a person: nothing is reverted, submitted or reopened.
+  assert.deepEqual(saved.culprits, []);
+  assert.deepEqual(f.submitted, []);
+  assert.deepEqual(f.told, []);
+  assert.equal(saved.culpritAction, undefined);
+});
+
+test("a saved skip replays only under the contract it was measured under", async t => {
+  const repo = repository(t), units = stubUnits(), now = new Date("2026-11-06T12:00:00Z"), steps = ["rust-inputs"];
+  const gate = fakeGate(repo, { wide: steps, all: ["build", "tests", ...steps] });
+  const first = repo.commit({ "a.txt": "first" }, "first");
+  assert.equal(await cycle(measuredInline(harness(repo, gate), first)), "core");
+  const held = repo.commit({ "HELD/rust-inputs": "" }, "the instrument cannot measure this");
+  const tip = repo.commit({ "HELD/rust-inputs": null, "RED/rust-inputs": "" }, "red\n\nFixes #101");
+  const redRun = join(repo.root, "red wide run");
+  for (const contract of ["same", "other"] as const) {
+    gate.measured.length = 0;
+    const state = readState(repo.layout.state);
+    state.nightly = now.toISOString();
+    state.wide.last_green = { commit: first, at: now.toISOString(), verdict: "green", failed: [], run: join(repo.root, "green wide run") };
+    state.wide.last_run = { commit: tip, at: now.toISOString(), verdict: "red", failed: steps, run: redRun };
+    // The receipts an interrupted search kept: its red start, and a skip at `held` under a contract.
+    const start = gate.run(tip, steps, "wide-probe");
+    const skip = gate.run(held, steps, "wide-probe");
+    const slot = `${JSON.stringify([held, [], steps, false, null])}:1`;
+    const measuredUnder = JSON.stringify([held, [], null, steps, null, contract === "same" ? null : ["tooling/a.test.ts"]]);
+    state.searching = { part: "wide", commit: tip, run: redRun, start: tip, probes: {
+      [`${JSON.stringify([tip, [], steps, true, null])}:1`]: { base: tip, reverts: [], steps, verdict: "red", failed: steps, run: start.run },
+      [slot]: { base: held, reverts: [], steps, verdict: "skip", failed: [], run: skip.run, reason: "rust-inputs: INSTRUMENT: held", contract: measuredUnder },
+    } };
+    writeState(repo.layout.state, state);
+    gate.measured.length = 0;
+    assert.equal(await cycle(measuredInline(harness(repo, gate, { units, now }), tip)), "wide");
+    const again = wideProbes(gate).filter(row => row.commit === held);
+    assert.equal(again.length, contract === "same" ? 0 : 1, `${contract} contract: ${JSON.stringify(wideProbes(gate))}`);
+    const saved = readState(repo.layout.state);
+    assert.match(saved.wide.last_run?.search?.result ?? "", /^ambiguous: /, contract);
+  }
+});
+
+/**
+ * A wide search pinned at main1 for two red steps (#1603): rust-inputs, and
+ * integrity, which the same culprit broke. While it searches, `fix` lands as
+ * main2, and the owed rules say main2 reaches the `reached` steps. The controller
+ * restarts around every probe, the tip probe at main2 included.
+ */
+async function tipCheckedSearch(t: TestContext, fix: Record<string, string | null>, reached: string[]) {
+  const repo = repository(t), units = stubUnits(), now = new Date("2026-11-06T12:00:00Z");
+  const gate = fakeGate(repo, { wide: MOVED_STEPS, all: ["build", "tests", ...MOVED_STEPS] });
+  const first = repo.commit({ "a.txt": "first" }, "first");
+  assert.equal(await cycle(measuredInline(harness(repo, gate), first)), "core");
+  const parent = repo.commit({ "a.txt": "one" }, "one");
+  const culprit = repo.commit({ "RED/integrity": "", "RED/rust-inputs": "" }, "breaks two wide steps\n\nFixes #101");
+  repo.commit({ "a.txt": "three" }, "three");
+  const main1 = repo.commit({ "a.txt": "four" }, "four");
+  let main2 = "";
+  const reachEach: Effects["reachEach"] = (_base, _tip, commits) =>
+    commits.map(commit => commit === main2 ? { catalogue: MOVED_STEPS, reached } : null);
+  const state = readState(repo.layout.state), redRun = join(repo.root, "red wide run");
+  state.nightly = now.toISOString();
+  state.wide.last_green = { commit: first, at: now.toISOString(), verdict: "green", failed: [], run: join(repo.root, "green wide run") };
+  // The red run began five hours ago: the wide minimum gap since the search's start has passed.
+  state.wide.last_run = { commit: main1, at: new Date(now.getTime() - 5 * 3_600_000).toISOString(), verdict: "red", failed: MOVED_STEPS, run: redRun };
+  state.searching = { part: "wide", commit: main1, run: redRun, start: main1, probes: {} };
+  writeState(repo.layout.state, state);
+  const before = readState(repo.layout.state).wide;
+  const f = await searchAcrossRestarts(repo, gate, units, () => detached(harness(repo, gate, { units, now, reachEach }), main2 || main1), active => {
+    // The fix lands while the first historical probe runs.
+    if (!main2 && active.request.commit !== main1) main2 = repo.commit({ "c.txt": "fix", ...fix }, "fix forward");
+  });
+  return { repo, gate, f, culprit, parent, main1, main2, before, probes: wideProbes(gate) };
+}
+
+test("a step green at a newer tip leaves the wide search, and the search goes on for the others with its receipts", async t => {
+  const s = await tipCheckedSearch(t, { "RED/rust-inputs": null }, ["rust-inputs"]);
+  assert.deepEqual(s.probes.filter(row => row.commit === s.main2), [{ commit: s.main2, steps: ["rust-inputs"] }],
+    "one tip probe, of the step main2 reaches, adopted across the restart in it");
+  assert.deepEqual(s.probes.filter(row => row.commit === s.main1), [{ commit: s.main1, steps: MOVED_STEPS }], "the start is measured once");
+  const after = s.probes.slice(s.probes.findIndex(row => row.commit === s.main2) + 1);
+  assert.ok(after.length && after.every(row => row.steps.join() === "integrity"), `after the tip check only integrity is searched: ${JSON.stringify(s.probes)}`);
+  const saved = readState(s.repo.layout.state);
+  const tipRun = saved.wide.green_boundaries?.find(row => row.commit === s.main2)?.run;
+  assert.ok(tipRun, JSON.stringify(saved.wide.green_boundaries));
+  assert.ok(s.f.lines.includes(`rust-inputs fixed forward at ${s.main2.slice(0, 12)} (probe ${tipRun}). The next core checks main again`), s.f.lines.join("\n"));
+  assert.ok(s.f.lines.includes(`tip check at ${s.main2.slice(0, 12)} (probe ${tipRun}): rust-inputs green`), s.f.lines.join("\n"));
+  assert.equal(saved.wide.last_run?.search?.result, `culprit ${s.culprit.slice(0, 12)}; rust-inputs fixed forward at ${s.main2.slice(0, 12)} (probe ${tipRun})`);
+  assert.deepEqual(saved.culprits.map(row => [row.commit, row.steps]), [[s.culprit, ["integrity"]]]);
+  // A fix forward is a boundary for searches, never a green wide run: the next wide run measures rust-inputs as always.
+  assert.deepEqual(saved.wide.last_green, s.before.last_green);
+  assert.deepEqual({ ...saved.wide.last_run, search: undefined }, { ...s.before.last_run, search: undefined });
+  assert.deepEqual(partSteps("wide", { all: ["build", "tests", ...MOVED_STEPS], wide: MOVED_STEPS }), MOVED_STEPS);
+});
+
+test("every red step green at a newer tip ends the wide search with no culprit", async t => {
+  const s = await tipCheckedSearch(t, { "RED/rust-inputs": null, "RED/integrity": null }, MOVED_STEPS);
+  const saved = readState(s.repo.layout.state);
+  assert.equal(saved.searching, undefined);
+  assert.deepEqual(s.probes.filter(row => row.commit === s.main2), [{ commit: s.main2, steps: MOVED_STEPS }]);
+  assert.deepEqual(s.probes.map(row => row.commit), [s.main1, s.probes[1]!.commit, s.main2],
+    "the start, the probe main2 landed during, then the tip check, which ends the search");
+  const tipRun = saved.wide.green_boundaries?.find(row => row.commit === s.main2)?.run;
+  assert.equal(saved.wide.last_run?.search?.result, MOVED_STEPS.map(step => `${step} fixed forward at ${s.main2.slice(0, 12)} (probe ${tipRun})`).join("; "));
+  assert.deepEqual(saved.culprits, []);
+  assert.deepEqual(s.f.submitted, []);
+});
+
 for (const mode of ["ordinary", "fresh", "held parent"] as const) test(`an interrupted probe is remeasured and retained through ${mode}`, async t => {
   const ordinary = mode === "ordinary";
   const repo = repository(t), steps = ["gate-inputs"], gate = fakeGate(repo, { all: ["build", ...steps], wide: [] });
