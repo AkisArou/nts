@@ -3,6 +3,7 @@
 use nts_semantic_schema::{DeclarationModifiers, Library, PropertyKey, SymbolId, VariableKind};
 
 use super::construction::ReferencedValue;
+use super::module_cut_writes::CutEffect;
 use super::{Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, ValueId, syntax};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -348,8 +349,9 @@ impl FuncBuilder<'_> {
         }
     }
 
-    fn ordinary_descriptor(&mut self, at: NodeId) -> Result<(), Diagnostic> {
+    fn ordinary_descriptor(&mut self, at: NodeId) -> Result<Vec<CutEffect>, Diagnostic> {
         let literal = self.through_assertions(at);
+        let mut effects = Vec::new();
         if let Some(properties) = self.ordinary_descriptor_properties(literal) {
             for (key, property) in properties {
                 match self.children(property).as_slice() {
@@ -357,7 +359,7 @@ impl FuncBuilder<'_> {
                         if matches!(key.as_str(), "get" | "set")
                             && !self.is_the_undefined_literal(*value)
                         {
-                            self.register_cut_callback(*value, None)?;
+                            effects.push(CutEffect::Register(self.cut_callback(*value, None)?));
                         } else {
                             self.lower_for_its_effects(*value)?;
                         }
@@ -376,15 +378,14 @@ impl FuncBuilder<'_> {
                     }
                 }
             }
-            return Ok(());
+        } else if self.probed_descriptor_reference(at) {
+            self.lower_for_its_effects(at)?;
+        } else if let Some(reference) = self.unchanged_data_descriptor(at) {
+            self.read_constructor_binding(at, &reference)?;
+        } else {
+            return Err(self.unsupported(at, "a property descriptor with unresolved reads"));
         }
-        if self.probed_descriptor_reference(at) {
-            return self.lower_for_its_effects(at);
-        }
-        if let Some(reference) = self.unchanged_data_descriptor(at) {
-            return self.read_constructor_binding(at, &reference);
-        }
-        Err(self.unsupported(at, "a property descriptor with unresolved reads"))
+        Ok(effects)
     }
 
     fn ordinary_descriptor_properties(&self, literal: NodeId) -> Option<Vec<(String, NodeId)>> {
@@ -828,16 +829,18 @@ impl FuncBuilder<'_> {
             (OrdinaryReflection::Define, [receiver, key, descriptor]) => {
                 let constructor = self.ordinary_reflection_receiver(*receiver)?;
                 self.ordinary_reflection_key(*key)?;
-                self.ordinary_descriptor(*descriptor)?;
+                let mut effects = self.ordinary_descriptor(*descriptor)?;
                 if let Some(class) = constructor {
-                    self.note_reflected_static_fields(
+                    self.reflected_static_field_writes(
                         class,
                         (self.kind_of(*key) == Some(syntax::STRING_LITERAL))
                             .then(|| self.literal_name(*key).map(PropertyKey::Name))
                             .flatten()
                             .as_ref(),
+                        &mut effects,
                     );
                 }
+                self.place_cut_effects(at, effects);
                 Ok(())
             }
             (OrdinaryReflection::SetPrototype, [receiver, prototype]) => {
@@ -850,7 +853,12 @@ impl FuncBuilder<'_> {
         }
     }
 
-    fn note_reflected_static_fields(&mut self, class: NodeId, key: Option<&PropertyKey>) {
+    fn reflected_static_field_writes(
+        &self,
+        class: NodeId,
+        key: Option<&PropertyKey>,
+        effects: &mut Vec<CutEffect>,
+    ) {
         // A definition on a constructor can replace the property that backs a
         // static slot, including by shadowing an inherited slot. This is a
         // direct write even when neither operand can run authored code.
@@ -871,7 +879,7 @@ impl FuncBuilder<'_> {
                         && key.is_none_or(|key| self.member_key(declaration).as_ref() == Some(key))
                 })
             {
-                self.probed_reflection_writes.insert(global);
+                effects.push(CutEffect::Write(global));
             }
         }
     }

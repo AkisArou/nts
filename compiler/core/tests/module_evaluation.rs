@@ -1164,6 +1164,14 @@ const BUILTIN_CUT_CASES: &[(&str, bool)] = &[
         true,
     ),
     (
+        "{ while (false) { new FinalizationRegistry(() => { count = 7; }); break; } new Boolean(true); }",
+        false,
+    ),
+    (
+        "{ while (true) { new FinalizationRegistry(() => { count = 7; }); break; } new Boolean(true); }",
+        true,
+    ),
+    (
         "const ignored = new WeakMap({ *[Symbol.iterator]() { count = 7; } });",
         true,
     ),
@@ -1183,6 +1191,14 @@ const BUILTIN_CUT_CASES: &[(&str, bool)] = &[
     ),
     (
         "Object.defineProperty(C.prototype, 'p', {get: () => { count = 7; }});",
+        true,
+    ),
+    (
+        "{ while (false) { Object.defineProperty(C.prototype, 'p', {get: () => { count = 7; }}); break; } new Boolean(true); }",
+        false,
+    ),
+    (
+        "{ while (true) { Object.defineProperty(C.prototype, 'p', {get: () => { count = 7; }}); break; } new Boolean(true); }",
         true,
     ),
     (
@@ -1807,6 +1823,52 @@ fn a_cut_downcast_leaves_unrelated_bindings_live() {
                     "{backend:?}: {initializer}: {:?}",
                     prepared.diagnostics
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cut_reflection_write_must_be_reachable() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-reflection-reach");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    for entered in [false, true] {
+        std::fs::write(
+            root.join("main.js"),
+            format!(
+                "class C {{ static field = 1; }}\n\
+                 {{ while ({entered}) {{ Object.defineProperty(C, \"field\", {{ value: 7 }}); break; }} new Boolean(true); }}\n\
+                 console.log(42);\n\
+                 export function read() {{ return C.field; }}\n"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert_eq!(prepared.program.module_evaluation_cuts.len(), 1);
+            assert_eq!(
+                prepared
+                    .diagnostics
+                    .iter()
+                    .any(|d| { d.code == "NTS1003" && d.message.contains("reads `C.field`") }),
+                entered,
+                "{backend:?}: while ({entered}): {:?}",
+                prepared.diagnostics
+            );
+            let read = prepared.program.funcs.iter().find(|f| f.name == "read");
+            if entered {
+                assert!(read.is_none(), "{backend:?}: while (true)");
+            } else {
+                let read = read.expect("the unentered loop must keep the reader");
+                assert!(read.blocks.iter().any(|block| {
+                    matches!(block.terminator, hir::Terminator::Return(Some(value))
+                        if matches!(read.value(value).kind, hir::OpKind::ConstFloat(1.0)))
+                }));
             }
         }
     }

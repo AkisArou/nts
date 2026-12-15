@@ -6,6 +6,7 @@ use nts_semantic_schema::{
 };
 use rustc_hash::FxHashSet;
 
+use super::module_cut_writes::CutEffect;
 use super::{
     Callee, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, TypeKind, ValueId,
     call_site::CallSite, class_symbol, const_alias_of, declaration_initializer, declares_a_class,
@@ -924,13 +925,15 @@ impl FuncBuilder<'_> {
         }
         Some((|| {
             self.check_global_reference_initialized(site.callee, &global)?;
+            let mut effects = Vec::new();
             for argument in arguments {
                 if Some(argument) == callback {
-                    self.register_cut_callback(argument, Some(at))?;
+                    effects.push(CutEffect::Register(self.cut_callback(argument, Some(at))?));
                 } else {
                     self.lower_for_its_effects(argument)?;
                 }
             }
+            self.place_cut_effects(at, effects);
             if can_throw && self.a_handler_in_this_function_would_catch() {
                 self.emit_the_raise_test(&self.origin(at));
             }

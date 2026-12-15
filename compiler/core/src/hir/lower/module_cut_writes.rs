@@ -27,6 +27,11 @@ pub(super) struct RegisteredCallback {
     registry: Option<NodeId>,
 }
 
+pub(super) enum CutEffect {
+    Write(u32),
+    Register(RegisteredCallback),
+}
+
 pub(super) struct FinalizerInput {
     symbol: SymbolId,
     registered: Vec<NodeId>,
@@ -77,9 +82,20 @@ impl Effects<'_> {
         values: &[Op],
         blocks: &[crate::hir::Block],
         arguments: &[Option<Literal>],
+        placed_effects: Option<&FxHashMap<ValueId, Vec<CutEffect>>>,
     ) -> Option<()> {
         let reachable = Reachable::analyze(values, blocks, arguments);
         for value in reachable.placed(blocks) {
+            if let Some(effects) = placed_effects.and_then(|effects| effects.get(&value)) {
+                for effect in effects {
+                    match *effect {
+                        CutEffect::Write(global) => {
+                            self.written.insert(global);
+                        }
+                        CutEffect::Register(callback) => self.closure(probe, callback, false)?,
+                    }
+                }
+            }
             let op = &values[value.0 as usize];
             match &op.kind {
                 OpKind::GlobalSet { global, .. } => {
@@ -140,7 +156,7 @@ impl Effects<'_> {
                     .find(|func| &func.name == name)
                 {
                     if let Some(arguments) = self.new_call_inputs(name, func, arguments) {
-                        self.function(probe, func, &arguments)?;
+                        self.function(probe, func, &arguments, None)?;
                     }
                     return Some(());
                 }
@@ -237,11 +253,12 @@ impl Effects<'_> {
         probe: &FuncBuilder,
         func: &Func,
         arguments: &[Option<Literal>],
+        placed_effects: Option<&FxHashMap<ValueId, Vec<CutEffect>>>,
     ) -> Option<()> {
         if func.blocks.is_empty() {
             return None;
         }
-        self.body(probe, &func.values, &func.blocks, arguments)
+        self.body(probe, &func.values, &func.blocks, arguments, placed_effects)
     }
 
     fn refused_member(&mut self, caller: &FuncBuilder, source: RefusedMember) -> Option<()> {
@@ -252,8 +269,7 @@ impl Effects<'_> {
         let func = probe
             .lower_method_of(source.class, source.member, source.instance)
             .ok()?;
-        self.registered_writes(&probe)?;
-        self.function(&probe, &func, &[])
+        self.function(&probe, &func, &[], Some(&probe.probed_cut_effects))
     }
 
     fn closure(
@@ -280,17 +296,7 @@ impl Effects<'_> {
             registry.and_then(|site| probe.cut_finalizer_input(site, info.node));
         probe.retyped_symbols = closure_aliases(caller.snapshot, &self.shared.closures, index);
         let func = probe.lower_closure(index, info).ok()?;
-        self.registered_writes(&probe)?;
-        self.function(&probe, &func, &[])
-    }
-
-    fn registered_writes(&mut self, probe: &FuncBuilder) -> Option<()> {
-        self.written
-            .extend(probe.probed_reflection_writes.iter().copied());
-        for &callback in &probe.probed_registered_callbacks {
-            self.closure(probe, callback, false)?;
-        }
-        Some(())
+        self.function(&probe, &func, &[], Some(&probe.probed_cut_effects))
     }
 }
 
@@ -395,13 +401,13 @@ impl FuncBuilder<'_> {
         OpKind::Param(u32::MAX)
     }
 
-    /// Registration can run the callback after the statement, so the cut
-    /// owns its possible writes too. Lowering must resolve the callable.
-    pub(super) fn register_cut_callback(
+    /// Resolve a callable operand before placing the operation that may
+    /// register it for a later invocation.
+    pub(super) fn cut_callback(
         &mut self,
         at: NodeId,
         registry: Option<NodeId>,
-    ) -> Result<(), Diagnostic> {
+    ) -> Result<RegisteredCallback, Diagnostic> {
         debug_assert!(self.probing_cut_writes());
         let literal = self.through_assertions(at);
         if matches!(
@@ -409,20 +415,27 @@ impl FuncBuilder<'_> {
             Some(syntax::ARROW_FUNCTION | syntax::FUNCTION_EXPRESSION)
         ) && let Some(index) = self.capture_index(literal, ClosureSource::has_authored_captures)
         {
-            self.probed_registered_callbacks
-                .insert(RegisteredCallback { index, registry });
-            return Ok(());
+            return Ok(RegisteredCallback { index, registry });
         }
         let value = self.lower_expression(at)?;
         match self.values[value.0 as usize].ty {
             HirType::Managed(ManagedType::Object(ty)) if is_closure_type(ty) => {
-                self.probed_registered_callbacks.insert(RegisteredCallback {
+                Ok(RegisteredCallback {
                     index: closure_index(ty),
                     registry,
-                });
-                Ok(())
+                })
             }
             _ => Err(self.unsupported(at, "a registered callback of unresolved identity")),
+        }
+    }
+
+    /// An operation without an executable representation still occupies a
+    /// place in the replay HIR. Attach its effects to that operation after
+    /// lowering its operands so the ordinary reachability walk sees them.
+    pub(super) fn place_cut_effects(&mut self, at: NodeId, effects: Vec<CutEffect>) {
+        if !effects.is_empty() {
+            let operation = self.unknown_cut_value(at, HirType::Erased);
+            self.probed_cut_effects.insert(operation, effects);
         }
     }
 
@@ -762,8 +775,13 @@ impl FuncBuilder<'_> {
                     .unwrap_or(crate::hir::Terminator::Unreachable),
             })
             .collect();
-        let writes = effects.body(self, &self.values, &blocks, &[]);
-        match writes.and_then(|()| effects.registered_writes(self)) {
+        match effects.body(
+            self,
+            &self.values,
+            &blocks,
+            &[],
+            Some(&self.probed_cut_effects),
+        ) {
             Some(()) => CutWrites::Resolved(effects.written),
             None => CutWrites::Unresolved,
         }

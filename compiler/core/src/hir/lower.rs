@@ -1609,8 +1609,7 @@ struct FuncBuilder<'a> {
     /// Only an isolated module-cut probe may lower a discarded value this way.
     cut_probe: module_cut_writes::CutProbe,
     probed_descriptors: rustc_hash::FxHashSet<NodeId>,
-    probed_reflection_writes: rustc_hash::FxHashSet<u32>,
-    probed_registered_callbacks: rustc_hash::FxHashSet<module_cut_writes::RegisteredCallback>,
+    probed_cut_effects: rustc_hash::FxHashMap<ValueId, Vec<module_cut_writes::CutEffect>>,
     probed_finalizer_input: Option<module_cut_writes::FinalizerInput>,
     /// Layouts discovered while lowering this function.
     layouts: BuilderLayouts,
@@ -2012,8 +2011,7 @@ impl<'a> FuncBuilder<'a> {
             catch: catch_calls::Context::default(),
             cut_probe: module_cut_writes::CutProbe::Ordinary,
             probed_descriptors: rustc_hash::FxHashSet::default(),
-            probed_reflection_writes: rustc_hash::FxHashSet::default(),
-            probed_registered_callbacks: rustc_hash::FxHashSet::default(),
+            probed_cut_effects: rustc_hash::FxHashMap::default(),
             probed_finalizer_input: None,
             returns: HirType::Void,
             selected_result: None,
