@@ -113,7 +113,7 @@ The marks are features, not tests. The measured state is in `results/`
 | class expressions; classes declared inside a function | partly | a class declared in a function is one class for every call, sharing its statics, and a class object per evaluation is decided ([functions.md](functions.md#decisions)); refused: a class expression not bound to a name, and a class that reads the enclosing function's locals |
 | a class as a value: stored, passed, returned, compared | compiled | |
 | an error class called without `new` (`TypeError("m")`); `new` through a value holding a class | not yet | |
-| generic classes | partly | copied per instantiation; a generic method on a generic class is refused, and so is an exported generic class nothing instantiates (register [L9](../open-questions.md#1-language-and-compiler)) |
+| generic classes | partly | Copied per instantiation. Generic static methods specialize on their own arguments. Generic instance methods on generic classes and exported generic classes with no instantiation are refused (register [L9](../open-questions.md#1-language-and-compiler)) |
 | members keyed by symbols, including `[Symbol.iterator]()` | compiled | |
 | `#x in o` | compiled | |
 | `new.target` | not yet | refused, as `a meta property`; decided: implemented ([functions.md](functions.md#decisions)) |

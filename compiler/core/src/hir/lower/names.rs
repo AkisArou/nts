@@ -438,12 +438,9 @@ impl FuncBuilder<'_> {
     /// What a member of this class is named for, in the emitted program.
     ///
     /// A `static` member has no receiver, and TypeScript forbids it from
-    /// referencing a class type parameter (TS2302). So it is one function
-    /// however many copies the class has: there is nothing for a substitution
-    /// to change, and a call site writing `Factory.of(n)` names no
-    /// instantiation and could not choose between them if it wanted to. Naming
-    /// it for a copy emitted `Factory<86>.of` against a call to `Factory.of`,
-    /// and the call was dropped as calling something refused.
+    /// referencing a class type parameter (TS2302). Its class name is the same
+    /// in every method copy. A generic static method's own arguments determine
+    /// the suffix on the method name.
     pub(super) fn class_name_for(
         &mut self,
         class: NodeId,

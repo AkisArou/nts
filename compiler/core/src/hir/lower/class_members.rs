@@ -313,29 +313,32 @@ pub(super) fn member_copy(
 }
 
 /// Whether `member` is a method lowered **once per instance of its own type
-/// parameters** ([`copies_of_the_member`]): a class's method declaring type
-/// parameters, in a class no generic declaration encloses -- neither the class itself nor a
-/// function or class around it, whose copies would bind parameters the method's
-/// body can name too. One predicate for the four places that must agree: which
-/// copies are lowered, what they are named, what a call names, and whether a
-/// raising copy can be made of one.
+/// parameters** ([`copies_of_the_member`]). A static method cannot name its
+/// class's type parameters (TS2302), so only a generic lexical ancestor of the
+/// class can add a second specialization context. An instance method can also
+/// use its receiver's type parameters. The copy planner, emitted names, call
+/// sites and raising analysis all use this predicate.
 pub(super) fn a_method_with_its_own_instances(probe: &FuncBuilder, member: NodeId) -> bool {
-    probe.kind_of(member) == Some(syntax::METHOD_DECLARATION)
-        // A **class's** method: an object literal's members are lowered by
-        // `lower_object_literal_members`, which makes no copy per instance.
-        && probe
-            .syntactic_parent(member)
-            .and_then(|parent| probe.kind_of(parent))
-            .is_some_and(declares_a_class)
-        && super::is_generic_function(probe.snapshot, member)
-        && std::iter::successors(probe.node(member).parent, |at| probe.node(*at).parent).all(
-            |enclosing| {
-                !probe
-                    .children(enclosing)
-                    .into_iter()
-                    .any(|child| probe.kind_of(child) == Some(syntax::TYPE_PARAMETER))
-            },
-        )
+    if probe.kind_of(member) != Some(syntax::METHOD_DECLARATION)
+        || !super::is_generic_function(probe.snapshot, member)
+    {
+        return false;
+    }
+    let Some(class) = probe
+        .syntactic_parent(member)
+        .filter(|class| probe.kind_of(*class).is_some_and(declares_a_class))
+    else {
+        return false;
+    };
+    let static_member = is_static_member(probe.snapshot, member);
+    std::iter::successors(Some(class), |at| probe.node(*at).parent)
+        .filter(|enclosing| !static_member || *enclosing != class)
+        .all(|enclosing| {
+            !probe
+                .children(enclosing)
+                .into_iter()
+                .any(|child| probe.kind_of(child) == Some(syntax::TYPE_PARAMETER))
+        })
 }
 
 /// The copies of one class member to lower in one copy of its class: `class_copy`
@@ -352,12 +355,10 @@ pub(super) fn a_method_with_its_own_instances(probe: &FuncBuilder, member: NodeI
 /// no representation and refusing by name where they do, as before. A call that
 /// pins an instance names that instance's copy instead.
 ///
-/// **Only in a class with no type parameters of its own.** A generic class's copy
-/// binds its parameters per instantiation, and which of a method's instances a copy
-/// owes depends on the receiver each call names; that keying is not built, so such
-/// a method keeps its one body, which refuses by name where it needs a type its own
-/// parameters stand for ([`a_copy_can_be_made_of`](super::a_copy_can_be_made_of)
-/// draws the same line).
+/// A static method starts with an empty class copy. A generic instance method
+/// on a generic receiver would need a copy keyed by both the receiver and
+/// method arguments. Its unspecialized body still refuses where it needs the
+/// method parameters' representations.
 pub(super) fn copies_of_the_member(
     probe: &FuncBuilder,
     shared: &Shared,
@@ -367,14 +368,22 @@ pub(super) fn copies_of_the_member(
     if !a_method_with_its_own_instances(probe, member) {
         return vec![class_copy];
     }
+    // Only independently specialized statics use a receiver-free copy here.
+    // Ordinary statics still use the class context for private brand tests.
+    // #1605 will resolve brands to their declaring class and remove this choice.
+    let receiver_free = is_static_member(probe.snapshot, member);
+    let class_copy = if receiver_free {
+        Copy::default()
+    } else {
+        class_copy
+    };
     let instances: Vec<Copy> = shared
         .generics
         .copies
         .get(&member)
         .into_iter()
         .flatten()
-        // The class copy binds nothing here -- it is a class with no parameters --
-        // so the instance's bindings are the whole substitution.
+        // A method eligible for its own copies has no enclosing bindings.
         .map(|instance| Copy {
             substitution: instance.substitution.clone(),
             sources: instance.sources.clone(),
@@ -634,10 +643,7 @@ fn lower_class(
         copies_of(generic, class).into_iter().enumerate()
     {
         for &member in &members {
-            // One function for a `static` member, however many copies the class
-            // has -- see `class_name_for`, which names it without the
-            // instantiation for the same reason. Emitting it per copy would
-            // define `Factory.of` twice.
+            // Static entries are emitted only once across the class's copies.
             if copy > 0 && is_static_member(snapshot, member) {
                 continue;
             }
@@ -650,6 +656,7 @@ fn lower_class(
                 member,
                 member_copy(snapshot, instance, &substitution, &sources, false),
             ) {
+                let instance = ordinary.instance;
                 let mut builder = shared.builder(snapshot, foreign, ordinary.clone());
                 // An overload signature declares a call shape and has no body. The
                 // implementation beside it is the one member emitted, and every

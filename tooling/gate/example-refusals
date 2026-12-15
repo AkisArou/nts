@@ -90,7 +90,6 @@ a-member-read-through-a-bracket 1 a variable key, which is a member decided at r
 # leaving the napi wrapper to report the effect with the cause unsaid.
 advanced 2 an exported generic function this program never instantiates
 a-method-accepting-the-erased-argument 1 the unused structural `put` method declaration refuses; the unknown-parameter control's exported work still compares all 29 calls
-module-evaluation 1 deliberate eval refusal
 calls 1 an erased value where a concrete representation is wanted
 # Its `try` returns `handler(await failing(...))`, and `handler` is a function
 # value: if it threw, the `catch` beside it would not run. It does not throw here,
@@ -121,6 +120,8 @@ an-inferred-array-literal-at-its-binding 1 `passed`: an inferred array of record
 a-structural-alias-read-after-an-interface-view 1 main refuses the `S1` -> `Face` view; the fixture guards the alias read behind it
 a-class-whose-constants-are-prototype-getters 2 the readonly-tuple destructuring heading the descriptor loop after the class, and its cut statement; the loop is what the case exists to survive
 awfy-dictionary-hole-slots 13 the SOM Dictionary machinery it exercises (generic copies over K/V and the E[]|null storage) refuses around it; the three exported arms compile and agree
+awfy-generic-static-factory 7 #1372 retains three unspecialized static factory bodies and four instance method bodies over unresolved type parameters; every export uses a concrete copy and agrees
+awfy-generic-static-factory-control 1 #1372 retains the unspecialized Vector.with body; the export constructs Vector<Constraint> directly and agrees
 a-closure-calling-a-throwing-generic-method-inside-a-try 2 the unspecialized `Picker#pick` and `Picker.first`, kept for calls that pin nothing, refuse as before; every exported arm calls a pinned instance and agrees
 a-closure-calling-a-throwing-generic-method-inside-a-try-control 2 the same two unspecialized bodies as the fixture it controls
 a-generic-method-calling-a-generic-pins-the-bound-for-a-structural-argument-control 1 the unspecialized `Forward#outer`, kept for its slot, has no representation for `r: T`; its pinned copy is what both exports call, and they agree

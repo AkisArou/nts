@@ -449,10 +449,9 @@ fn why_it_cannot_be_copied(
 ///
 /// A generic function has one raising form per specialization, and so does a
 /// method with type parameters of its own ([`a_method_with_its_own_instances`]):
-/// each instance is paired with its raising form as a function's is. One inside a
-/// generic class or function is not, because its instances are not yet keyed by
-/// the enclosing copy. An `async` function rejects its promise rather than raising
-/// synchronously.
+/// each instance is paired with its raising form as a function's is. A generic
+/// receiver or lexical ancestor requires an additional copy key. An `async`
+/// function rejects its promise rather than raising synchronously.
 ///
 /// **How the copy is reached depends on the dispatch, and both answers exist.** A
 /// member no subclass overrides is already a `Callee::Direct`, so the copy is that

@@ -10,7 +10,8 @@ use nts_semantic_schema::{SymbolId, walk};
 use super::snapshot_queries::binding_is_immutable;
 use super::{
     Absent, BinOp, CONSTRUCTOR_KEY, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType,
-    NodeId, OpKind, PropertyKey, SemanticSnapshot, Terminator, TypeId, TypeKind, ValueId, syntax,
+    NodeId, OpKind, PropertyKey, SemanticSnapshot, Terminator, TypeId, TypeKind, ValueId,
+    is_a_generic_declaration, syntax,
 };
 use crate::hir::tags;
 
@@ -939,6 +940,12 @@ impl FuncBuilder<'_> {
             return Ok(None);
         }
         match self.enclosing_class_instance(lhs) {
+            // The declaration has no layout for the backend's class test.
+            // #1605 gives all instantiations the declaration's private brand.
+            Some(owner) if is_a_generic_declaration(self.snapshot, owner) => Err(self.unsupported(
+                lhs,
+                "a private brand test with no concrete generic class instance",
+            )),
             Some(owner) => Ok(Some(owner)),
             None => Err(self.unsupported(
                 lhs,
