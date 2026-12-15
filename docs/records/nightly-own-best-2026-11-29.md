@@ -2,122 +2,212 @@
 
 Issue #1208 covers 30 nts/node comparisons across 15 benchmark rows in the
 [November 29 run](../../results/benchmarks/runs/2026-11-29-927c10eec4d8-731fc00b681642ce884d6d1388e845de.json).
-Each cell uses its own best revision from that report.
-The count endpoint is the verified commit at the start of this investigation,
-`0eb0378238e460bf387d2b3b1bd7a519dd5182c8`. The
+The best revision is the one named for each backend in that report. Counts at
+`927c10eec4d8` classify the historical flag alongside archived timing
+controls. Counts at `0eb0378238e4`, the verified commit at the start of this
+investigation, show which native increases persisted. The
 [December 14 nightly](../../results/benchmarks/runs/2026-12-14-ab4736a5985a-009906f1ad894fb0b334e53115aafd18.json)
-measured `ab4736a5985a` and provides the recent ratios in the table. The own-best
-baseline reset limited that nightly's coverage to 11 of 138 cells.
+measured `ab4736a5985a` and supplies the recent timing column. The baseline
+reset limited that nightly's own-best coverage to 11 of 138 cells.
 
-The endpoint counts resolve all 23 native cells as recovered. Two JVM
-cells recovered in the nightly timing screen. The five paired JVM checks
-attribute three flags to comparator movement and two to noise. The
-measurements confirmed zero persistent compiler regressions or new
-follow-up tasks. Map-and-set stays in #805.
+The 30 flags resolve to 24 comparator changes, four timing-noise cells,
+and two native cells from one recovered compiler regression. All 23 native
+cells at verified count at or below best plus 1 bp. The findings produced
+no new follow-up tasks. Map-and-set remains in #805.
 
 ## Measurement
 
-Native columns used release builds of `nts-bench --count` on CPU 0. The pinned
-driver subtracts an empty bracket and divides the result by the number of
-counted operations. Workload inputs and output checksums were checked at the
-endpoints. The 20-run `fib` cohort gives a 1 bp band for C and LLVM and measures
-a 968 bp JVM spread. JVM counts are informational. A native count at or below
-its best count plus 1 bp qualifies as recovered at verified.
-
-All 23 native cells met that condition. The largest decrease was 19.14%
-for map-and-set C. Awfy-bounce fell by about 4.8% in both native columns,
-and Gaussian blur LLVM fell by 10.32%. The native result for map-and-set
-belongs with #805.
+Release builds of `nts-bench --count` ran on CPU 0. The pinned driver
+subtracts a matching empty bracket and divides by the counted operations.
+The 20-run `fib` cohort used the `nts-dev` build and provides the instrument
+band of 1 bp for C and LLVM and the informational JVM spread of 968 bp.
+The profile comparison in [#1082's record](count-gate-cost-1082.md) counted
+byte-identical native artifacts in both build profiles. Counts were checked
+against the archived Node output checksum.
 
 The three oldest revisions needed a local backport of the count entry.
 At `1dbce03ab506` both variants emitted identical C and LLVM artifacts for
 `awfy-bounce`, `exceptions`, `face-fields`, `instanceof` and `map-and-set`.
 The largest native count difference was 0.143 bp across the ten cells. The
-backported oracle agreed with the archived workload checksums. The backport supplied the
-harness count entry and its control protocol. The older build supervisor was
-redirected to the verified supervisor with the same CPU and idle bounds.
+older build supervisor was redirected to the verified supervisor with the
+same CPU and idle bounds.
 
-The October 30 and 31 release builds used the project's immutable Node 24.20.0
-inputs, as required by those revisions' build recipes. The pool tree's
-original 26.13.0 corpus and source links were restored and their inventory
-digests checked before measurement. Node 24.20.0 and 26.13.0 are distinct
-comparator builds. Where both compiler arms were timed, they used the same
-verified Node 26.13.0 executable. The version control uses the same verified
-nts-bench binary with both Node executables.
+The two October builds used the immutable Node 24.20.0 source and corpus
+required by their recipes. The pool tree's Node 26.13.0 links were restored
+and their inventory digests verified before measurement. Paired compiler
+timings use the same Node 26.13.0 executable. The version control changes
+the Node version while holding nts-bench byte-identical.
 
 The Node count was unavailable at the checksum and face-fields best
 endpoints. For checksum the one-operation calibration spent 213,514
 instructions with work and 295,226 on the empty bracket. For face-fields the
 final work bracket spent 3,799,555 instructions and the empty bracket
-6,438,207. The native checksum at both endpoints agrees with archived Node.
-The native columns decide these cells, so the refused Node observations
-were retained without a rerun.
-
-## Release-acyclic
-
-The first comparison was `0cd07c4baf18` against verified on C and LLVM.
-The flagged nightly was 162 first-parent commits after that best. Both
-ran `work(0)`. The native instructions per operation match to less than
-0.001 bp. Across the archived best and November 29 runs, C/C++ moved from
-0.32404 to 0.32444 and LLVM/C++ from 0.32817 to 0.32391. Node/C++ fell from
-0.32876 to 0.18857. The denominator explains the large November 29 ratio
-change. The native columns still exceed 1.0 against Node in the December 14
-nightly. Both Gaussian blur columns and the JVM bytes cell also exceed 1.0
-there.
-
-The release-acyclic JVM count varied from 493,374 to 571,309 across historical
-attempts. The higher attempt kept the JVM counter output after the
-Node host entry refused to load. Its JVM checksum agrees with the archived
-run. The December 14 JVM ratio was 1.459× its prior within-run ratio, inside
-the 1.495× timing allowance. For instanceof JVM the corresponding values
-were 1.144× and 1.151×. These two rows passed the historical-sitting screen.
+6,438,207. The November 29 count driver also refused the Node observations
+for awfy-bounce and face-fields. The native output checksums at those
+endpoints agree with the archived Node checksums.
 
 ## Decisions
 
-The best and November 29 ratios each divide the backend's time by Node's
-time in the same run. The parenthesized number divides those two ratios.
-Count changes use `(verified / best − 1) × 10,000`.
+Each nts/node value is calculated from times within its own nightly. The
+parenthesized factor divides the November 29 value by the best value.
+The count triple shows best → November 29 → verified, and its change in
+basis points compares November 29 with best.
 
-| Row | Backend | Best commit | Best → Nov 29 nts/node | Dec 14 nts/node | Instructions/op, best → verified | Change (bp) | Band (bp) | Verdict |
+| Row | Backend | Best commit | Best → Nov 29 nts/node | Dec 14 nts/node | Instructions/op, best → Nov 29 → verified | Nov 29 Δ (bp) | Band (bp) | Verdict |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| release-acyclic | C | `0cd07c4baf18` | 0.985645 → 1.72049 (1.746×) | 1.06002 | 935,421.1308 → 935,421.0935 | -0.0004 | 1 | Recovered |
-| release-acyclic | LLVM | `0cd07c4baf18` | 0.998212 → 1.7177 (1.721×) | 1.05645 | 935,405.1308 → 935,405.1028 | -0.0003 | 1 | Recovered |
-| release-acyclic | JVM | `99915c45f187` | 0.629116 → 1.46569 (2.330×) | 0.917997 | 493,373.7500 → 569,887.5075 | 1550.8275 | 968 (JIT) | Recovered (timing screen) |
-| awfy-bounce | C | `900e5e6cf861` | 0.388871 → 0.892773 (2.296×) | 0.342347 | 154,602.6573 → 147,183.0191 | -479.9166 | 1 | Recovered |
-| awfy-bounce | LLVM | `900e5e6cf861` | 0.389062 → 0.830382 (2.134×) | 0.36094 | 154,601.0139 → 147,180.2882 | -479.9920 | 1 | Recovered |
-| in-narrowing | C | `653fb5235a07` | 0.0387103 → 0.0686699 (1.774×) | 0.0664341 | 8,495.8778 → 8,496.0028 | 0.1472 | 1 | Recovered |
-| in-narrowing | LLVM | `653fb5235a07` | 0.0389234 → 0.0688461 (1.769×) | 0.0677523 | 8,497.9184 → 8,498.0018 | 0.0981 | 1 | Recovered |
-| in-narrowing | JVM | `653fb5235a07` | 0.0877892 → 0.153836 (1.752×) | 0.153526 | 53,419.4234 → 52,476.1276 | -176.5829 | 968 (JIT) | Comparator |
-| map-and-set | C | `cad7d13dfbe6` | 0.486414 → 0.6515 (1.339×) | 0.521255 | 135,204.2419 → 109,323.9563 | -1914.1622 | 1 | Recovered (#805) |
-| map-and-set | LLVM | `cad7d13dfbe6` | 0.483229 → 0.650704 (1.347×) | 0.531678 | 135,458.6523 → 109,835.9660 | -1891.5504 | 1 | Recovered (#805) |
-| map-and-set | JVM | `cad7d13dfbe6` | 0.660206 → 0.877223 (1.329×) | 0.905982 | 153,546.3874 → 153,603.5213 | 3.7210 | 968 (JIT) | Comparator (#805) |
-| exceptions | C | `900e5e6cf861` | 0.000407879 → 0.000519536 (1.274×) | 0.000500703 | 100,056.1000 → 100,056.0140 | -0.0086 | 1 | Recovered |
-| exceptions | LLVM | `900e5e6cf861` | 0.000387879 → 0.000521637 (1.345×) | 0.000500471 | 100,056.0100 → 100,055.1050 | -0.0904 | 1 | Recovered |
-| exceptions | JVM | `900e5e6cf861` | 0.00072052 → 0.000954645 (1.325×) | 0.000939325 | 452,364.2791 → 399,275.4571 | -1173.5856 | 968 (JIT) | Comparator |
-| erasure-stored-typed | C | `4de56c302544` | 0.120013 → 0.141456 (1.179×) | 0.126208 | 246,087.1081 → 246,087.4226 | 0.0128 | 1 | Recovered |
-| erasure-stored-typed | LLVM | `4de56c302544` | 0.125455 → 0.141972 (1.132×) | 0.126824 | 246,087.0983 → 246,086.6478 | -0.0183 | 1 | Recovered |
-| erasure-stored-unknown | C | `1f1c6d675717` | 0.108535 → 0.131942 (1.216×) | 0.123748 | 462,404.1889 → 462,400.1475 | -0.0874 | 1 | Recovered |
-| erasure-unknown | JVM | `653fb5235a07` | 0.844826 → 0.956578 (1.132×) | 0.948094 | 862,947.6667 → 863,008.5556 | 0.7056 | 968 (JIT) | Noise |
-| instanceof | C | `cad7d13dfbe6` | 0.0298134 → 0.0347325 (1.165×) | 0.0337432 | 450,052.0045 → 450,051.9821 | -0.0005 | 1 | Recovered |
-| instanceof | LLVM | `cad7d13dfbe6` | 0.0297597 → 0.0343356 (1.154×) | 0.0335186 | 450,047.7848 → 450,053.1121 | 0.1184 | 1 | Recovered |
-| instanceof | JVM | `cad7d13dfbe6` | 0.052529 → 0.0625233 (1.190×) | 0.0600944 | 1,775,560.5273 → 1,852,345.4909 | 432.4548 | 968 (JIT) | Recovered (timing screen) |
-| jetstream-gaussian-blur | C | `ae4898abff47` | 1.07685 → 1.22945 (1.142×) | 1.19766 | 273,468,353.0000 → 273,108,250.0000 | -13.1680 | 1 | Recovered |
-| jetstream-gaussian-blur | LLVM | `ae4898abff47` | 1.2742 → 1.42007 (1.114×) | 1.29303 | 331,445,806.0000 → 297,236,943.0000 | -1032.1103 | 1 | Recovered |
-| growth-grown | C | `a4f323289c9a` | 0.436751 → 0.484082 (1.108×) | 0.490925 | 684,657.2381 → 684,654.9388 | -0.0336 | 1 | Recovered |
-| clbg-mandelbrot | C | `312ea438435f` | 0.754287 → 0.836821 (1.109×) | 0.870175 | 23,068,457.0000 → 23,052,122.4000 | -7.0809 | 1 | Recovered |
-| clbg-mandelbrot | LLVM | `312ea438435f` | 0.760038 → 0.84171 (1.107×) | 0.876656 | 23,068,452.4000 → 23,052,153.4000 | -7.0655 | 1 | Recovered |
-| checksum | C | `fded76fbd420` | 0.805605 → 0.870705 (1.081×) | 0.863271 | 28,186.7734 → 28,186.9589 | 0.0658 | 1 | Recovered |
-| checksum | LLVM | `fded76fbd420` | 0.804131 → 0.877028 (1.091×) | 0.862645 | 28,186.9536 → 28,187.0807 | 0.0451 | 1 | Recovered |
-| face-fields | LLVM | `900e5e6cf861` | 0.328818 → 0.359085 (1.092×) | 0.35915 | 98,623.0069 → 98,594.7947 | -2.8606 | 1 | Recovered |
-| bytes | JVM | `cad7d13dfbe6` | 1.27492 → 1.37926 (1.082×) | 1.39274 | 10,698,757.0000 → 10,383,630.2500 | -294.5452 | 968 (JIT) | Noise |
+| release-acyclic | C | `0cd07c4baf18` | 0.985645 → 1.72049 (1.746×) | 1.06002 | 935,421.1308 → 935,421.1121 → 935,421.0935 | -0.0002 | 1 | Comparator |
+| release-acyclic | LLVM | `0cd07c4baf18` | 0.998212 → 1.7177 (1.721×) | 1.05645 | 935,405.1308 → 935,403.9720 → 935,405.1028 | -0.0124 | 1 | Comparator |
+| release-acyclic | JVM | `99915c45f187` | 0.629116 → 1.46569 (2.330×) | 0.917997 | 493,373.7500 → 584,703.4451 → 569,887.5075 | +1851.1259 | 968 (JIT) | Comparator |
+| awfy-bounce | C | `900e5e6cf861` | 0.388871 → 0.892773 (2.296×) | 0.342347 | 154,602.6573 → 279,480.0251 → 147,183.0191 | +8077.3106 | 1 | Real, recovered |
+| awfy-bounce | LLVM | `900e5e6cf861` | 0.389062 → 0.830382 (2.134×) | 0.36094 | 154,601.0139 → 294,479.0294 → 147,180.2882 | +9047.6778 | 1 | Real, recovered |
+| in-narrowing | C | `653fb5235a07` | 0.0387103 → 0.0686699 (1.774×) | 0.0664341 | 8,495.8778 → 8,496.0009 → 8,496.0028 | +0.1449 | 1 | Comparator |
+| in-narrowing | LLVM | `653fb5235a07` | 0.0389234 → 0.0688461 (1.769×) | 0.0677523 | 8,497.9184 → 8,498.0214 → 8,498.0018 | +0.1212 | 1 | Comparator |
+| in-narrowing | JVM | `653fb5235a07` | 0.0877892 → 0.153836 (1.752×) | 0.153526 | 53,419.4234 → 52,274.7465 → 52,476.1276 | -214.2810 | 968 (JIT) | Comparator |
+| map-and-set | C | `cad7d13dfbe6` | 0.486414 → 0.6515 (1.339×) | 0.521255 | 135,204.2419 → 135,208.3302 → 109,323.9563 | +0.3024 | 1 | Comparator (#805) |
+| map-and-set | LLVM | `cad7d13dfbe6` | 0.483229 → 0.650704 (1.347×) | 0.531678 | 135,458.6523 → 135,464.6527 → 109,835.9660 | +0.4430 | 1 | Comparator (#805) |
+| map-and-set | JVM | `cad7d13dfbe6` | 0.660206 → 0.877223 (1.329×) | 0.905982 | 153,546.3874 → 154,895.0339 → 153,603.5213 | +87.8332 | 968 (JIT) | Comparator (#805) |
+| exceptions | C | `900e5e6cf861` | 0.000407879 → 0.000519536 (1.274×) | 0.000500703 | 100,056.1000 → 100,054.8239 → 100,056.0140 | -0.1275 | 1 | Comparator |
+| exceptions | LLVM | `900e5e6cf861` | 0.000387879 → 0.000521637 (1.345×) | 0.000500471 | 100,056.0100 → 100,054.5980 → 100,055.1050 | -0.1411 | 1 | Comparator |
+| exceptions | JVM | `900e5e6cf861` | 0.00072052 → 0.000954645 (1.325×) | 0.000939325 | 452,364.2791 → 462,911.6912 → 399,275.4571 | +233.1619 | 968 (JIT) | Comparator |
+| erasure-stored-typed | C | `4de56c302544` | 0.120013 → 0.141456 (1.179×) | 0.126208 | 246,087.1081 → 246,087.0934 → 246,087.4226 | -0.0006 | 1 | Comparator |
+| erasure-stored-typed | LLVM | `4de56c302544` | 0.125455 → 0.141972 (1.132×) | 0.126824 | 246,087.0983 → 246,087.1057 → 246,086.6478 | +0.0003 | 1 | Comparator |
+| erasure-stored-unknown | C | `1f1c6d675717` | 0.108535 → 0.131942 (1.216×) | 0.123748 | 462,404.1889 → 462,405.7373 → 462,400.1475 | +0.0335 | 1 | Comparator |
+| erasure-unknown | JVM | `653fb5235a07` | 0.844826 → 0.956578 (1.132×) | 0.948094 | 862,947.6667 → 864,442.8276 → 863,008.5556 | +17.3262 | 968 (JIT) | Noise |
+| instanceof | C | `cad7d13dfbe6` | 0.0298134 → 0.0347325 (1.165×) | 0.0337432 | 450,052.0045 → 450,053.0448 → 450,051.9821 | +0.0231 | 1 | Comparator |
+| instanceof | LLVM | `cad7d13dfbe6` | 0.0297597 → 0.0343356 (1.154×) | 0.0335186 | 450,047.7848 → 450,053.0673 → 450,053.1121 | +0.1174 | 1 | Comparator |
+| instanceof | JVM | `cad7d13dfbe6` | 0.052529 → 0.0625233 (1.190×) | 0.0600944 | 1,775,560.5273 → 1,834,247.8596 → 1,852,345.4909 | +330.5285 | 968 (JIT) | Comparator |
+| jetstream-gaussian-blur | C | `ae4898abff47` | 1.07685 → 1.22945 (1.142×) | 1.19766 | 273,468,353.0000 → 273,467,979.0000 → 273,108,250.0000 | -0.0137 | 1 | Wall-time noise |
+| jetstream-gaussian-blur | LLVM | `ae4898abff47` | 1.2742 → 1.42007 (1.114×) | 1.29303 | 331,445,806.0000 → 331,445,701.0000 → 297,236,943.0000 | -0.0032 | 1 | Wall-time noise |
+| growth-grown | C | `a4f323289c9a` | 0.436751 → 0.484082 (1.108×) | 0.490925 | 684,657.2381 → 684,640.6667 → 684,654.9388 | -0.2420 | 1 | Comparator |
+| clbg-mandelbrot | C | `312ea438435f` | 0.754287 → 0.836821 (1.109×) | 0.870175 | 23,068,457.0000 → 23,068,446.8000 → 23,052,122.4000 | -0.0044 | 1 | Comparator |
+| clbg-mandelbrot | LLVM | `312ea438435f` | 0.760038 → 0.84171 (1.107×) | 0.876656 | 23,068,452.4000 → 23,068,442.6000 → 23,052,153.4000 | -0.0042 | 1 | Comparator |
+| checksum | C | `fded76fbd420` | 0.805605 → 0.870705 (1.081×) | 0.863271 | 28,186.7734 → 28,187.3497 → 28,186.9589 | +0.2045 | 1 | Comparator |
+| checksum | LLVM | `fded76fbd420` | 0.804131 → 0.877028 (1.091×) | 0.862645 | 28,186.9536 → 28,187.0821 → 28,187.0807 | +0.0456 | 1 | Comparator |
+| face-fields | LLVM | `900e5e6cf861` | 0.328818 → 0.359085 (1.092×) | 0.35915 | 98,623.0069 → 98,596.0108 → 98,594.7947 | -2.7373 | 1 | Comparator |
+| bytes | JVM | `cad7d13dfbe6` | 1.27492 → 1.37926 (1.082×) | 1.39274 | 10,698,757.0000 → 9,988,206.0000 → 10,383,630.2500 | -664.1435 | 968 (JIT) | Noise |
+
+## Archived timing controls
+
+Each value below divides a within-run nts/reference or Node/reference ratio
+by the corresponding ratio in that cell's own best run. For example, the
+November 29 release-acyclic C/Node change is 1.001 ÷ 0.574, about 1.746×.
+A backend that holds against its reference while Node/reference drops can
+lose ground against Node without doing more native work. A comparator
+verdict attributes the archived ratio change to the larger movement in
+the measured Node denominator. The exact values and timing allowances
+are in the scratch receipts. A timing allowance is
+the greater of 1.05 and the product of the four backend and reference
+spreads from the two runs.
+
+| Row | Backend | Reference | Nov 29 nts/reference | Nov 29 Node/reference | Dec 14 nts/reference | Dec 14 Node/reference |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| release-acyclic | C | C++ | 1.001× | 0.574× | 1.005× | 0.934× |
+| release-acyclic | LLVM | C++ | 0.987× | 0.574× | 0.989× | 0.934× |
+| release-acyclic | JVM | Java | 1.087× | 0.467× | 0.960× | 0.658× |
+| awfy-bounce | C | C++ | 2.351× | 1.024× | 0.883× | 1.003× |
+| awfy-bounce | LLVM | C++ | 2.186× | 1.024× | 0.930× | 1.003× |
+| in-narrowing | C | C++ | 1.034× | 0.583× | 0.987× | 0.575× |
+| in-narrowing | LLVM | C++ | 1.031× | 0.583× | 1.001× | 0.575× |
+| in-narrowing | JVM | Java | 0.997× | 0.569× | 1.011× | 0.578× |
+| map-and-set | C | C++ | 1.020× | 0.762× | 0.818× | 0.764× |
+| map-and-set | LLVM | C++ | 1.026× | 0.762× | 0.840× | 0.764× |
+| map-and-set | JVM | Java | 1.029× | 0.774× | 1.067× | 0.778× |
+| exceptions | C | C++ | 0.964× | 0.757× | 0.958× | 0.781× |
+| exceptions | LLVM | C++ | 1.017× | 0.757× | 1.007× | 0.781× |
+| exceptions | JVM | Java | 1.023× | 0.772× | 1.008× | 0.773× |
+| erasure-stored-typed | C | C++ | 1.051× | 0.892× | 1.045× | 0.993× |
+| erasure-stored-typed | LLVM | C++ | 1.009× | 0.892× | 1.004× | 0.993× |
+| erasure-stored-unknown | C | C++ | 1.071× | 0.881× | 1.056× | 0.927× |
+| erasure-unknown | JVM | Java | 1.011× | 0.893× | 1.030× | 0.918× |
+| instanceof | C | C++ | 1.005× | 0.863× | 1.010× | 0.892× |
+| instanceof | LLVM | C++ | 0.996× | 0.863× | 1.005× | 0.892× |
+| instanceof | JVM | Java | 1.016× | 0.854× | 1.018× | 0.890× |
+| jetstream-gaussian-blur | C | ScriptC | 1.113× | 0.975× | 1.148× | 1.032× |
+| jetstream-gaussian-blur | LLVM | ScriptC | 1.087× | 0.975× | 1.048× | 1.032× |
+| growth-grown | C | C++ | 1.008× | 0.909× | 1.015× | 0.903× |
+| clbg-mandelbrot | C | C++ | 1.032× | 0.930× | 0.958× | 0.831× |
+| clbg-mandelbrot | LLVM | C++ | 1.030× | 0.930× | 0.958× | 0.831× |
+| checksum | C | C++ | 0.958× | 0.886× | 0.959× | 0.895× |
+| checksum | LLVM | C++ | 0.966× | 0.886× | 0.960× | 0.895× |
+| face-fields | LLVM | C++ | 1.013× | 0.928× | 0.990× | 0.907× |
+| bytes | JVM | Java | 1.029× | 0.952× | 1.021× | 0.935× |
+
+Release-acyclic was measured first. The November 29 nightly was 162
+first-parent commits after the native best at `0cd07c4baf18`. Both ran
+`work(0)`. The native instructions per operation agree within the 1 bp
+band. Node took 0.18857 times the C++ time on November 29, down from
+0.32876 at the native best. This explains the large ratio change on C and
+LLVM. On the JVM, the numerator was 1.087× best against Java on November 29
+and 0.960× on December 14. Node against Java fell to 0.467× and 0.658× of
+best, respectively. For instanceof JVM, the corresponding JVM/Java
+factors are 1.016× and 1.018×, with Node/Java at 0.854× and 0.890×.
+
+ScriptC and Bun supply the Gaussian blur timing references. The three
+archived runs agreed on the workload, output checksum, and comparator
+digests. Against ScriptC, the November 29 Node factor was 0.975×, while
+C and LLVM rose to 1.113× and 1.087×. Bun AOT gives the same direction
+with Node at 0.990× and nts at 1.130× and 1.103×. The native counts stayed
+within the 1 bp allowance for an increase. December 14's nts/Node ratios
+were 1.112× and 1.015× their best ratios, within allowances of 1.127× and
+1.062×. The November 29 difference came from elapsed time in the native
+columns. The recent measurements did not establish a persistent cost
+above each column's observed timing variation.
+
+December 14 still places release-acyclic C and LLVM, Gaussian blur C and
+LLVM, and bytes JVM above 1.0 against Node. The decision table retains
+those ratios independently of the flag verdict.
+
+## Awfy-bounce
+
+The November 29 count rose 80.8% on C and 90.5% on LLVM. The archived
+nts/C++ ratios rose 2.351× and 2.186× while Node/C++ changed 1.024×. The
+extra work was a retain and release of the array element around each
+`Ball.bounce()` in the inner loop, 5,000 pairs per operation. The archived
+Node checksum `3ff0000000000000` matches both native brackets at the
+flagged endpoint. The old Node count driver refused its own cell there.
+
+The following generated files are relative to
+`~/.cache/nts-scratch/1208/counts/`. The cited lines show the element
+load, the call, and whether it is surrounded by reference counting.
+
+| Revision | Artifact | SHA-256 |
+| --- | --- | --- |
+| Best | `best-900e5e6cf861/build/awfy-bounce.specialized.c:525-527` | `2798347e6aa3579d314f81fb90537c97e8535fd9cd6182c68013ef2e15fcf0e9` |
+| November 29 | `flagged-927c-awfy/build/awfy-bounce.specialized.c:542-546` | `5498a6c3ccae16bfabefdde53c84bf9d336952af762c849a68bcb9e4551121ff` |
+| Verified | `verified-rest/build/awfy-bounce.specialized.c:538-540` | `d4f967c6b97f483c8440dc102be6f59fbc90c462c36355904049766a8f8227ea` |
+| Best | `best-900e5e6cf861/build/awfy-bounce.specialized.ll:515-517` | `b8d18541313394353d1965623461099493bc4588e42e621d2086e1f5edf7bd19` |
+| November 29 | `flagged-927c-awfy/build/awfy-bounce.specialized.ll:697-701` | `d9e5102b1c4ce24a98fd9330494c3ad22ddf515d9c952735959a1619bf5f8a1b` |
+| Verified | `verified-rest/build/awfy-bounce.specialized.ll:687-689` | `02aaf12af6c021d9e77cc4d2ed147d38b9cadcaa18e5e9ff58360e6510014502` |
+
+The recovering commit was `28ebe2188d50` on December 9. It merges
+straight-line blocks before ownership analysis. The full check's
+retained culprit probes used stock `nts-bench --count` with the same
+repetition counts at that commit and its direct parent `797b0cffee08`.
+They moved from 279,481 to 147,183 instructions per operation on C and
+294,479 to 147,182 on LLVM. The repeat at the recovering commit reproduced
+both lower counts. The introduction predates the full check's
+`native-counts` step, added by `c2f3c0bd0683` at 13:47 UTC on
+November 29, after the measured nightly revision. The accepted native-count
+snapshot contains `benchmarks/cases/awfy-bounce` for both columns. A
+reproduced comparable rise past the 1 bp band fails the full check.
 
 ## JVM timing
 
-The December 14 ratios put five JVM cells beyond their own archived timing
-allowances. These were in-narrowing, erasure-unknown, exceptions, map-and-set,
-and bytes. The paired sittings used the JVM lane, Node 26.13.0 and Java
-references on CPU 4, with CPU 5 monitored under the single bench-session
-lock. Each arm sealed its machine conditions and output. At the overlap
+Three accepted counts at release-acyclic's historical JVM best
+`99915c45f187` gave 493,373.75, 569,722.23, and 592,107.10 instructions
+per operation. All used the same release benchmark binary and returned
+the archived checksum. The observed spread was 2,001.2 bp. Both the
+November 29 count of 584,703.45 and the verified count of 569,887.51
+lie inside this range. The verified count is 1,550.8 bp above the lowest
+historical observation, which exceeds the 968 bp `fib` spread. The repeat
+range uses only completed runs with accepted checksums. The release-acyclic
+and instanceof JVM verdicts use the archived Java controls above.
+
+The December 14 JVM/Node ratios for in-narrowing, erasure-unknown, exceptions,
+map-and-set, and bytes exceeded their historical JVM/Node timing allowances.
+Those five cells received paired historical and verified timings. The
+sittings used the JVM lane, Node 26.13.0 and Java on CPU 4, with CPU 5
+monitored under the single bench-session lock. Each arm sealed its machine conditions and output. At the overlap
 between `9520f013ab80` and the sitting port on its parent, all five workload
 identities and checksums agreed, and all 37 emitted class or jar artifacts
 were byte-identical. The rebuilt verified nts-bench matched the original
@@ -131,8 +221,8 @@ the measured comparator explains the flag with the same Node executable.
 
 Erasure-unknown's paired ratios were 0.95819 and 0.92762, a 0.968× change
 against a 1.050× allowance. Its archived JVM/Java and Node/Java shifts fall
-inside their timing allowances, and the 0.706 bp instruction count change
-falls inside the informational JVM band. The archived gap did not reproduce.
+inside their timing allowances, and the November 29 count changed by
+17.326 bp, inside the informational JVM band. The archived gap did not reproduce.
 
 Exceptions held at 0.00093068 → 0.00093464 with Node 26 fixed.
 The 1.004× ratio change falls inside the 1.082× timing allowance. Its
@@ -142,8 +232,9 @@ Node and Java while nts throws without one. A change to the cost of the
 reference trace is especially visible in this ratio.
 
 Map-and-set JVM measured 0.85609 → 0.92326 with Node 26 fixed. Its
-1.078× change was inside the 1.157× timing allowance. Its 3.721 bp count
-change was inside the informational JVM band. #805 owns the row.
+1.078× change was inside the 1.157× timing allowance. The paired JVM/Java
+ratio also rose 1.078×, and the archived December 14 JVM/Java ratio rose
+1.067×, both within their own allowances. #805 owns the row.
 
 Bytes JVM measured 1.37500 → 1.38897 with Node 26 fixed. Its 1.010× change
 was inside the 1.095× timing allowance. Its instruction count fell by
@@ -194,7 +285,7 @@ in scratch.
 
 | File | SHA-256 |
 | --- | --- |
-| `~/.cache/nts-scratch/1208/benchmark-evidence.sha256` | `d2a665f6761e037fdd1112c717fc45594d1c167cda0ad626d4cdf5ee672acd11` |
+| `~/.cache/nts-scratch/1208/benchmark-evidence.sha256` | `bf40631be9dd6531468f0afb85c24b9e9e65920a7d890efb51f2113827ea94d0` |
 | `~/.cache/nts-scratch/1208/nightly-scope.json` | `defcd31ed055a5d000606ac09cc0d15e17a29d34a903bc83907e6d99e280a5b7` |
 | `~/.cache/nts-scratch/1208/current-count-bands.json` | `e75662156c0d76499b5b57792ca2af7d03def5b70e6a8e862040d4611ea1a3bc` |
 | `~/.cache/nts-scratch/1208/endpoint-counts.tsv` | `81baebfd84f58c73127f53b7e53a970524a762de10bf46b09e235a819aed40d8` |
@@ -203,6 +294,18 @@ in scratch.
 | `~/.cache/nts-scratch/1208/counts/verified-rest/counts.jsonl` | `f3373116d6370774c16c98497845d88382f519fd8b557f0b49b776344528d949` |
 | `~/.cache/nts-scratch/1208/count-overlap-verified.json` | `1d353ff4f24750652b424c453aa482006005a740968326a4f7d934a15f814aa1` |
 | `~/.cache/nts-scratch/1208/sitting-overlap-verified.json` | `8531b5ca5a2b243b2794898e4d65958c21464870fa6c16912dcb99273983aec1` |
+| `~/.cache/nts-scratch/1208/review-count-triples.json` | `f21885ba483542036f4f50262399b98f2b4270bf9a411e28b9c6b982e9b8983c` |
+| `~/.cache/nts-scratch/1208/review-reference-ratios.json` | `bdec30c5f2c99d345974d6a9c421b40a5203af9c667f889ad776238252711a32` |
+| `~/.cache/nts-scratch/1208/review-verdicts.json` | `15d5c7ad968464af41a467a933fe20dd31f240f4377552cae0c447021c4f81e8` |
+| `~/.cache/nts-scratch/1208/review-release-jvm-repeats.json` | `252a29d0316e384307df795b70c2793645f84e1a4104df997245fa9e10755742` |
+| `~/.cache/nts-scratch/1208/counts/flagged-927c-awfy/stdout.log` | `bbf776af9ea4f33dbdf34ac128df150421810e9258c7e5775e9bb1fc1b9d5c49` |
+| `~/.cache/nts-scratch/1208/counts/flagged-927c-rest/stdout.log` | `6d9517c1c319422dceff9d8b3f5ba13e12e0f4e9d84fd08ada575c09421e5683` |
+| `~/.cache/nts-scratch/1208/review-native-guard/gate-introduction.txt` | `60d5d9a32bb9508dab252b21d91eb7ec38a172b3cf7e38b8fe108df8330472ab` |
+| `~/.cache/nts-scratch/1208/review-native-guard/c.tsv` | `076fea57394a723099928a749fa45a840799bd3a4eb75f63724a9f9d1c647a1f` |
+| `~/.cache/nts-scratch/1208/review-native-guard/llvm.tsv` | `10d1fecb8c6d8c6b5255906621eb9b60c5620cfb212ca93a20c7feb23d5cd288` |
+| `~/.cache/nts-scratch/1208/review-awfy-recovery/core-probe-28ebe2188d50-20261209T095957Z-counts/awfy-bounce.jsonl` | `1a383001ac0f39401281915954398f15cf74ec4c943c3343eb7fcfc36da8d5c3` |
+| `~/.cache/nts-scratch/1208/review-awfy-recovery/core-probe-28ebe2188d50-20261209T095957Z-counts/awfy-bounce.repeat.jsonl` | `b818432bd41d517b6860557b2015db5ee59b4ce9c00306d3095a939ec2880289` |
+| `~/.cache/nts-scratch/1208/review-awfy-recovery/core-probe-797b0cffee08-20261209T101706Z-counts/awfy-bounce.jsonl` | `35ac03faf1a8e4166e50597360b893f6b504ec168f849b33cebbfc92e6e9bc02` |
 | `~/.cache/nts-scratch/1208/1208-count-900e5e6cf861.committed.patch` | `60706f09837d315dd76781857f889e81e0c8f97dd3b78bd96706d2b516228d8c` |
 | `~/.cache/nts-scratch/1208/1208-count-99915c45f187.committed.patch` | `489aed5f8b6d010ea7c55bdbaa3e495823ed0dbb0890bb1660209cda20fcd498` |
 | `~/.cache/nts-scratch/1208/1208-count-cad7d13dfbe6.committed.patch` | `30af4e54273488c5132db70553c62c15c73c65b04806642410a5f5dfec0fc9e1` |
