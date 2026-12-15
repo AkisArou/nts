@@ -48,6 +48,13 @@ fn concat(op: &Op) -> Option<(ValueId, ValueId)> {
     }
 }
 
+/// Whether `func` holds a string concatenation. Planning has nothing to fold
+/// without one, so this is the one test of whether there is a plan to make, for
+/// [`plan`] and for the program-wide facts only a plan reads.
+pub(super) fn has_concatenation(func: &Func) -> bool {
+    func.values.iter().any(|op| concat(op).is_some())
+}
+
 fn conversion(op: &Op) -> Option<(ValueId, StringFormat)> {
     let OpKind::Call {
         callee: Callee::External(name),
@@ -98,7 +105,7 @@ impl Fold {
 }
 
 pub(super) fn plan(func: &Func, reuse: Option<Reuse<'_>>) -> Fold {
-    if !func.values.iter().any(|op| concat(op).is_some()) {
+    if !has_concatenation(func) {
         return Fold::default();
     }
     let order = super::flow::reverse_postorder(func);

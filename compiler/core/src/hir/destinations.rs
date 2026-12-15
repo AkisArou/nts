@@ -175,11 +175,21 @@ pub(super) fn pass(
 
 /// Compute the exact copies once from the original bodies before any trial
 /// adds destination variants.
+///
+/// Only a function with a concatenation has a plan, and the program-wide facts
+/// below (ownership's consumption, accumulations, builders) are read only by
+/// one. A program with no concatenation computes none of them; a function
+/// without one asks nothing of them.
 fn plan_original_folds(
     program: &Program,
     answers: &FxHashMap<String, BTreeMap<ValueId, ReturnedString>>,
     wanted: &BTreeSet<String>,
 ) -> Vec<super::concat::Fold> {
+    if !program.funcs.iter().any(super::concat::has_concatenation) {
+        return std::iter::repeat_with(super::concat::Fold::default)
+            .take(program.funcs.len())
+            .collect();
+    }
     let consumes = super::own::reference_consumption(program);
     let accumulations = super::concat::accumulations(program);
     let builders = returned_builders(program, answers, &accumulations);
@@ -188,6 +198,9 @@ fn plan_original_folds(
         .iter()
         .zip(&accumulations)
         .map(|(func, accumulation)| {
+            if !super::concat::has_concatenation(func) {
+                return super::concat::Fold::default();
+            }
             let appends_into_builders = appended_calls(func)
                 .into_iter()
                 .filter(|&call| {
