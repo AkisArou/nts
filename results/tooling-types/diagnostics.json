@@ -1468,7 +1468,7 @@
         "tooling/conformance/hijackstdio.mjs": 10,
         "tooling/conformance/honours-addon-out.mjs": 4,
         "tooling/conformance/instance-shape-diff.mjs": 5,
-        "tooling/conformance/integrity.ts": 161,
+        "tooling/conformance/integrity.ts": 155,
         "tooling/conformance/jvm-failure-retention.test.ts": 1,
         "tooling/conformance/jvm-verifies.ts": 79,
         "tooling/conformance/native-case-result.ts": 1,
@@ -1568,7 +1568,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:c7333a36324da90e899d1b608131be3ad0f7706e297505f40261bba19ce46351"
+      "source": "sha256:f6256f7d16bdf47aa5b2a7070fde0c45fb7b800900667460de8d2c8c1471ae18"
     }
   }
 }
