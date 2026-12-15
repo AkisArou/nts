@@ -518,6 +518,18 @@ public final class NtsEnv {
      */
     private static void checkpoint(NtsEnv env) {
         boolean previous = env.checkpointing;
+        runJobs(env);
+        if (previous) { return; }
+        reportRejections(env);
+    }
+
+    /**
+     * Drain the ticks, then the microtasks, until both are empty, without
+     * reporting a rejection: the first half of a checkpoint, and all of the
+     * one at module start ({@link #evaluateModule}).
+     */
+    private static void runJobs(NtsEnv env) {
+        boolean previous = env.checkpointing;
         env.checkpointing = true;
         try {
             do {
@@ -528,7 +540,10 @@ public final class NtsEnv {
         } finally {
             env.checkpointing = previous;
         }
-        if (previous) { return; }
+    }
+
+    /** Report every rejection still unhandled: the second half of an outermost checkpoint. */
+    private static void reportRejections(NtsEnv env) {
         for (int at = 0; at < env.rejected.size(); at++) {
             NtsPromise promise = env.rejected.get(at);
             if (NtsPromise.unhandled(promise)) {
@@ -576,6 +591,50 @@ public final class NtsEnv {
         env.depth = 1;
         leave(env);
         while (pump(env)) { }
+    }
+
+    /**
+     * Start a program's module: its initializer, then the turn's checkpoint.
+     * Returns false when the program has no module evaluation (a module that
+     * only declares things, or one whose evaluation lowering dropped whole).
+     *
+     * <p><b>Every entry starts a module here</b>: {@link NtsMain}, which then
+     * runs the loop to quiescence, and the differential's {@link Check}, which
+     * then calls the cases. They used to start it each on their own, and
+     * {@code Check} ran the initializer without the checkpoint, so whatever
+     * module evaluation queued (a module-scope {@code .then}) never ran
+     * there, and its output was missing from every JVM comparison (#1595).
+     *
+     * <p>The jobs and not {@link #drain}: module evaluation is itself a job,
+     * so the ticks and microtasks it queued run after it, and timers do not.
+     * That is what node's {@code await import()} does before its driver calls
+     * the first case.
+     *
+     * <p><b>No rejection is reported here.</b> Node's driver resumes after
+     * {@code await import()} inside the same macrotask and calls its
+     * synchronous cases there, so a case can still attach the handler a
+     * module-scope rejection lacks: node reports only when that turn's
+     * microtask queue empties. {@code NtsMain} reports at the first
+     * checkpoint of its {@link #drain}; the differential, at the end of its
+     * run's turn.
+     *
+     * <p>Throws what the program raised, unwrapped from the reflective call,
+     * so each entry reports a refusal or a defect in its own way.
+     */
+    public static boolean evaluateModule(Class<?> program) throws Throwable {
+        java.lang.reflect.Method init;
+        try {
+            init = program.getMethod("¢nts$moduleInit");
+        } catch (NoSuchMethodException nothing) {
+            return false;
+        }
+        try {
+            init.invoke(null);
+        } catch (java.lang.reflect.InvocationTargetException raised) {
+            throw raised.getCause();
+        }
+        runJobs(current());
+        return true;
     }
 
     /**

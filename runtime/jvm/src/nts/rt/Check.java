@@ -125,10 +125,12 @@ public final class Check {
         }
         return cause;
     }
-    private static void run(String file, long from) throws Exception {
+    private static void run(String file, long from) throws Throwable {
         Class<?> program = Class.forName(PROGRAM);
-        try { program.getMethod("¢nts$moduleInit").invoke(null); }
-        catch (NoSuchMethodException absent) { /* No module-scope initializer. */ }
+        // The module starts as `NtsMain` starts it, through the one entry:
+        // what its evaluation queued runs before the first case, as node's
+        // `await import()` runs it before its driver's first call.
+        NtsEnv.evaluateModule(program);
         Map<String, Map<String, Plan>> plans = new HashMap<String, Map<String, Plan>>();
         try (BufferedReader reader = Files.newBufferedReader(Paths.get(file), StandardCharsets.UTF_8)) {
             long index = 0;

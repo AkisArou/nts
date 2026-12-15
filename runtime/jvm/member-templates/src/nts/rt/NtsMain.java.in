@@ -31,20 +31,15 @@ public final class NtsMain {
             System.err.println("usage: nts.rt.NtsMain <program class>, e.g. nts.gen.Program");
             System.exit(2);
         }
-        java.lang.reflect.Method init;
+        Class<?> program = Class.forName(args[0]);
         try {
-            init = Class.forName(args[0]).getMethod("@@MODULE_INIT@@");
-        } catch (NoSuchMethodException nothing) {
-            System.exit(0);
-            return;
-        }
-        try {
-            init.invoke(null);
+            if (!NtsEnv.evaluateModule(program)) {
+                System.exit(0);
+                return;
+            }
             NtsEnv.drain(NtsEnv.current());
-        } catch (java.lang.reflect.InvocationTargetException e) {
-            report(e.getCause());
-        } catch (NtsRefusal e) {
-            report(e);
+        } catch (Throwable raised) {
+            report(raised);
         }
         System.out.flush();
         System.exit(0);
