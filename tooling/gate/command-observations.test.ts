@@ -189,7 +189,7 @@ test('a clock fault ends the snapshot with its processes list and names the faul
 
 test('the live procfs reader is the default inactivity reader',()=>{
   assert.equal(liveInactivityProcfs.stat(process.pid)?.comm,readProcessStat(process.pid)?.comm);
-  assert.ok([...liveInactivityProcfs.pids(never)].includes(process.pid));
+  assert.ok([...liveInactivityProcfs.pids()].includes(process.pid));
 });
 
 test('a live process that stops itself between its reads is never published asleep in its stop',async t=>{

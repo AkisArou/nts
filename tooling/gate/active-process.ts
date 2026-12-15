@@ -1,6 +1,6 @@
 // A command's exit decides its result. Silence can only leave it unmeasured.
 import {execFileSync,spawn} from "node:child_process";
-import {opendirSync,readFileSync,readdirSync,readlinkSync} from "node:fs";
+import {readFileSync,readdirSync,readlinkSync} from "node:fs";
 import {basename} from "node:path";
 import {StringDecoder} from "node:string_decoder";
 import {CommandLiveness,validateCommandPolicy,type CommandPolicy} from "./command-liveness.ts";
@@ -48,20 +48,19 @@ function diagnosticRead<T>(read:()=>T):T|UnavailableDiagnostic{
 }
 
 type DescriptorSnapshot={entries:{fd:string;target:string|UnavailableDiagnostic}[];omitted:number;scanIncomplete?:true};
+/** Procfs lists an entry whose process or descriptor is going away with an
+ * unknown type, and a typed listing (fs.Dir) resolves that type with an lstat
+ * that then fails the whole listing. Snapshots list names only. */
+function procNames(directory:string):string[]{return readdirSync(directory);}
+
 function descriptorSnapshot(directory:string,expired:()=>boolean):DescriptorSnapshot{
   const entries:DescriptorSnapshot['entries']=[];
-  let omitted=0;
-  const descriptors=opendirSync(directory);
-  try{
-    while(!expired()){
-      const entry=descriptors.readSync();
-      if(!entry)return {entries,omitted};
-      if(entries.length<INACTIVITY_SNAPSHOT_FDS)
-        entries.push({fd:entry.name,target:diagnosticRead(()=>readlinkSync(`${directory}/${entry.name}`))});
-      else omitted++;
-    }
-    return {entries,omitted,scanIncomplete:true};
-  }finally{descriptors.closeSync();}
+  const names=procNames(directory),omitted=Math.max(0,names.length-INACTIVITY_SNAPSHOT_FDS);
+  for(const name of names.slice(0,INACTIVITY_SNAPSHOT_FDS)){
+    if(expired())return {entries,omitted,scanIncomplete:true};
+    entries.push({fd:name,target:diagnosticRead(()=>readlinkSync(`${directory}/${name}`))});
+  }
+  return {entries,omitted};
 }
 
 const PROCESS_WAIT_ATTEMPTS=3;
@@ -120,11 +119,11 @@ export function processWaitReader(pid:number):(file:'status'|'wchan')=>string{
 /** The procfs reads one inactivity snapshot makes, so a test can script each
  * fault. `stat` answers undefined only once the entry is gone and throws any
  * other fault; `survey` reads an unrelated process, whose unreadable record is
- * absent. `pids` lists processes lazily and closes its listing when left. */
+ * absent. `pids` lists the processes procfs names. */
 export type InactivityProcfs={
   stat(pid:number):ProcessStat|undefined;
   survey(pid:number):ProcessStat|undefined;
-  pids(expired:()=>boolean):Iterable<number>;
+  pids():Iterable<number>;
   wait(pid:number,expired:()=>boolean):ProcessWait;
   fds(pid:number,expired:()=>boolean):DescriptorSnapshot;
   cgroup(pid:number):string|undefined;
@@ -134,21 +133,10 @@ function processCgroup(pid:number):string|undefined{
   return /^0::(\/.*)$/m.exec(readFileSync(`/proc/${pid}/cgroup`,'utf8'))?.[1];
 }
 
-function* procPids(expired:()=>boolean):Generator<number>{
-  const proc=opendirSync('/proc');
-  try{
-    while(!expired()){
-      const entry=proc.readSync();
-      if(!entry)return;
-      if(/^\d+$/.test(entry.name))yield Number(entry.name);
-    }
-  }finally{proc.closeSync();}
-}
-
 export const liveInactivityProcfs:InactivityProcfs={
   stat:pid=>readProcessStat(pid),
   survey:pid=>readProcessStat(pid,undefined,unreadableIsAbsent),
-  pids:procPids,
+  pids:()=>procNames('/proc').filter(name=>/^\d+$/.test(name)).map(Number),
   wait:(pid,expired)=>processWait(processWaitReader(pid),expired),
   fds:(pid,expired)=>descriptorSnapshot(`/proc/${pid}/fd`,expired),
   cgroup:processCgroup,
@@ -222,7 +210,7 @@ export function inactivitySnapshot(birth:ProcessGroupBirth,command:string,args:r
   };
   if(live&&!expired()&&belongs(birth.pid,live))capture(birth.pid,live);
   try{
-    for(const pid of procfs.pids(expired)){
+    for(const pid of procfs.pids()){
       if(expired())break;
       if(pid===birth.pid)continue;
       const observed=procfs.survey(pid);
