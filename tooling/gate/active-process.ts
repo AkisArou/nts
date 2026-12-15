@@ -53,9 +53,11 @@ type DescriptorSnapshot={entries:{fd:string;target:string|UnavailableDiagnostic}
  * that then fails the whole listing. Snapshots list names only. */
 function procNames(directory:string):string[]{return readdirSync(directory);}
 
+/** The cap keeps the lowest descriptors, stdio and the runtime's own first,
+ * as procfs lists them; a name listing is not in descriptor order. */
 function descriptorSnapshot(directory:string,expired:()=>boolean):DescriptorSnapshot{
   const entries:DescriptorSnapshot['entries']=[];
-  const names=procNames(directory),omitted=Math.max(0,names.length-INACTIVITY_SNAPSHOT_FDS);
+  const names=procNames(directory).sort((a,b)=>Number(a)-Number(b)),omitted=Math.max(0,names.length-INACTIVITY_SNAPSHOT_FDS);
   for(const name of names.slice(0,INACTIVITY_SNAPSHOT_FDS)){
     if(expired())return {entries,omitted,scanIncomplete:true};
     entries.push({fd:name,target:diagnosticRead(()=>readlinkSync(`${directory}/${name}`))});
@@ -199,7 +201,8 @@ export function inactivitySnapshot(birth:ProcessGroupBirth,command:string,args:r
     })===true);
   const capture=(pid:number,observed:ProcessStat)=>{
     const wait=diagnosticRead(()=>procfs.wait(pid,expired));
-    const fds=diagnosticRead(()=>procfs.fds(pid,expired));
+    // Neither listing starts once the deadline has passed.
+    const fds=expired()?{unavailable:'deadline expired before the descriptor listing'}:diagnosticRead(()=>procfs.fds(pid,expired));
     const current=diagnosticRead(()=>procfs.stat(pid));
     if(!current)processes.push({pid,disposition:'departed during capture'});
     else if('unavailable' in current)processes.push({pid,disposition:'stat unreadable during capture',...current});
@@ -210,7 +213,7 @@ export function inactivitySnapshot(birth:ProcessGroupBirth,command:string,args:r
   };
   if(live&&!expired()&&belongs(birth.pid,live))capture(birth.pid,live);
   try{
-    for(const pid of procfs.pids()){
+    if(!expired())for(const pid of procfs.pids()){
       if(expired())break;
       if(pid===birth.pid)continue;
       const observed=procfs.survey(pid);

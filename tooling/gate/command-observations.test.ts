@@ -177,14 +177,37 @@ test('a command group whose identity changed is not this command\'s evidence',()
   }
 });
 
+/** Records which procfs reads a snapshot starts, in order. */
+function readLog(over:Partial<InactivityProcfs>={}){
+  const reads:string[]=[],proc=scriptedSnapshotProc(over);
+  return {reads,procfs:{...proc,
+    stat:(pid:number)=>{reads.push(`stat ${pid}`);return proc.stat(pid);},
+    pids:()=>{reads.push('pids');return proc.pids();},
+    wait:(pid:number,expired:()=>boolean)=>{reads.push(`wait ${pid}`);return proc.wait(pid,expired);},
+    fds:(pid:number,expired:()=>boolean)=>{reads.push(`fds ${pid}`);return proc.fds(pid,expired);}} satisfies InactivityProcfs};
+}
+
 test('a clock fault ends the snapshot with its processes list and names the fault',()=>{
   let reads=0;
-  const report=scriptedSnapshot(scriptedSnapshotProc(),()=>{if(reads++===0)return 0;throw Error('clock gone');});
+  const log=readLog();
+  const report=scriptedSnapshot(log.procfs,()=>{if(reads++===0)return 0;throw Error('clock gone');});
+  assert.deepEqual(log.reads,['stat 51','stat 51'],'no listing starts once the clock has failed');
   assert.deepEqual(report.processes,[]);
   assert.equal(report.unavailable,'clock unreadable during capture: Error: clock gone');
   assert.equal(report.scanIncomplete,true);
   const before=scriptedSnapshot(scriptedSnapshotProc(),()=>{throw Error('clock gone');});
   assert.deepEqual(before,{leader:51,processes:[],scanIncomplete:true,unavailable:'clock unreadable before capture: Error: clock gone'});
+});
+
+test('a deadline that passes during the leader\'s wait read starts neither listing',()=>{
+  let clock=0;
+  const log=readLog({wait:(_pid,expired)=>{clock=1_000_000;assert.ok(expired());return {state:asleep,wchan:'do_epoll_wait'};}});
+  const report=scriptedSnapshot(log.procfs,()=>clock);
+  assert.deepEqual(log.reads,['stat 51','wait 51','stat 51','stat 51']);
+  assert.deepEqual(report.processes,[{pid:51,comm:'node',state:asleep,wchan:'do_epoll_wait',
+    fds:{unavailable:'deadline expired before the descriptor listing'}}]);
+  assert.equal(report.scanIncomplete,true);
+  assert.equal(report.unavailable,undefined);
 });
 
 test('the live procfs reader is the default inactivity reader',()=>{
@@ -325,7 +348,14 @@ await waitFor('the leader to exit in the kernel',()=>!readProcessStat(Number(pid
     return captured.fds;
   };
   const fds=check(pid,held);
-  if(!descendants){assert.equal(fds.entries.length,64);assert.ok(fds.omitted>=16);}
+  if(!descendants){
+    assert.equal(fds.entries.length,64);assert.ok(fds.omitted>=16);
+    // The cap keeps the lowest descriptors: stdio and the runtime's own
+    // pipes and event descriptors, opened before the fixture's held files.
+    const numbers=fds.entries.map(entry=>Number(entry.fd));
+    assert.deepEqual(numbers,[...numbers].sort((a,b)=>a-b),hung);
+    assert.deepEqual(numbers.slice(0,10),[0,1,2,3,4,5,6,7,8,9],hung);
+  }
   if(child)check(child,childHeld);
 });
 
