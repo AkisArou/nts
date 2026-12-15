@@ -6,7 +6,7 @@
 use nts_core::hir::runtime::{self, Raising};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 
 #[path = "runtime_effects/graph.rs"]
@@ -205,12 +205,9 @@ const OUTSIDE_THE_GRAPH: [&str; 1] = ["nts_gobject_is_boxed"];
 const STRING_HEADER_MEMOS: [&str; 3] =
     ["nts_str_scan_facts", "nts_hash_string", "nts_str_terminate"];
 
-fn runtime_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../runtime/c")
-}
-
 /// Clang's AST dump of `source`, a runtime file or `-` for `input`.
 fn ast_dump(generated: &Path, source: &str, definitions: &[&str], input: Option<&str>) -> String {
+    let runtime = crate::repo_input::directory("runtime/c");
     let mut command = std::process::Command::new("clang");
     command
         .current_dir(generated)
@@ -219,11 +216,11 @@ fn ast_dump(generated: &Path, source: &str, definitions: &[&str], input: Option<
         .arg("-I")
         .arg(generated)
         .arg("-I")
-        .arg(runtime_dir());
+        .arg(runtime.as_path());
     if input.is_some() {
         command.args(["-x", "c", "-"]);
     } else {
-        command.arg(runtime_dir().join(source));
+        command.arg(runtime.join(source));
     }
     let mut child = command
         .stdin(Stdio::piped())

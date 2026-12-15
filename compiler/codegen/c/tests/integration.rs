@@ -10,6 +10,9 @@ mod scratch;
 #[path = "support/node_deps.rs"]
 mod node_deps;
 
+#[path = "support/repo_input.rs"]
+mod repo_input;
+
 #[path = "../../common/test-support/c_symbols.rs"]
 mod c_symbols;
 

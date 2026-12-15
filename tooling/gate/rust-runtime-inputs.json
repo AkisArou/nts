@@ -3021,6 +3021,13 @@
       }
     },
     {
+      "source": "compiler/codegen/c/tests/support/repo_input.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/c/tests/tag_range.rs",
       "declarations": {
         "imports": [],
