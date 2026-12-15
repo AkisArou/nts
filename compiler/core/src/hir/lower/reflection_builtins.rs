@@ -2,7 +2,8 @@
 
 use nts_semantic_schema::{DeclarationModifiers, Library, PropertyKey, SymbolId, VariableKind};
 
-use super::construction::ReferencedValue;
+use super::call_site::CallSite;
+use super::construction::{CheckedGlobalReference, ReferencedValue};
 use super::module_cut_writes::CutEffect;
 use super::{Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, ValueId, syntax};
 
@@ -831,14 +832,9 @@ impl FuncBuilder<'_> {
                 self.ordinary_reflection_key(*key)?;
                 let mut effects = self.ordinary_descriptor(*descriptor)?;
                 if let Some(class) = constructor {
-                    self.reflected_static_field_writes(
-                        class,
-                        (self.kind_of(*key) == Some(syntax::STRING_LITERAL))
-                            .then(|| self.literal_name(*key).map(PropertyKey::Name))
-                            .flatten()
-                            .as_ref(),
-                        &mut effects,
-                    );
+                    self.reflected_static_field_writes(class, *key, |global| {
+                        effects.push(CutEffect::Write(global));
+                    });
                 }
                 self.place_cut_effects(at, effects);
                 Ok(())
@@ -856,9 +852,12 @@ impl FuncBuilder<'_> {
     fn reflected_static_field_writes(
         &self,
         class: NodeId,
-        key: Option<&PropertyKey>,
-        effects: &mut Vec<CutEffect>,
+        key: NodeId,
+        mut write: impl FnMut(u32),
     ) {
+        let key = (self.kind_of(key) == Some(syntax::STRING_LITERAL))
+            .then(|| self.literal_name(key).map(PropertyKey::Name))
+            .flatten();
         // A definition on a constructor can replace the property that backs a
         // static slot, including by shadowing an inherited slot. This is a
         // direct write even when neither operand can run authored code.
@@ -876,11 +875,41 @@ impl FuncBuilder<'_> {
                         && self
                             .enclosing_class(declaration)
                             .is_some_and(|owner| classes.contains(&owner))
-                        && key.is_none_or(|key| self.member_key(declaration).as_ref() == Some(key))
+                        && key
+                            .as_ref()
+                            .is_none_or(|key| self.member_key(declaration).as_ref() == Some(key))
                 })
             {
-                effects.push(CutEffect::Write(global));
+                write(global);
             }
+        }
+    }
+
+    fn object_reflection(
+        &self,
+        at: NodeId,
+    ) -> Option<(CallSite, CheckedGlobalReference, OrdinaryReflection)> {
+        let site = self.call_site(at).filter(|site| !site.optional)?;
+        let (global, member) = self.builtin_global_member(site.callee)?;
+        if global.library != Library::Es || global.name != "Object" {
+            return None;
+        }
+        Some((site, global, OrdinaryReflection::for_member(&member)?))
+    }
+
+    /// Once the replay is unresolved, a recognized property definition can
+    /// still write the same static slots. The whole-program scan already
+    /// visits the bodies of callbacks it might install, including any
+    /// definitions inside those bodies.
+    pub(super) fn census_reflection_writes(&self, at: NodeId, write: impl FnMut(u32)) {
+        let Some((site, _, OrdinaryReflection::Define)) = self.object_reflection(at) else {
+            return;
+        };
+        let arguments = site.arguments(self);
+        if let [receiver, key, _] = arguments.as_slice()
+            && let Some((class, _)) = self.ordinary_constructor(*receiver)
+        {
+            self.reflected_static_field_writes(class, *key, write);
         }
     }
 
@@ -890,12 +919,7 @@ impl FuncBuilder<'_> {
         &mut self,
         at: NodeId,
     ) -> Option<Result<(), Diagnostic>> {
-        let site = self.call_site(at).filter(|site| !site.optional)?;
-        let (global, member) = self.builtin_global_member(site.callee)?;
-        if global.library != Library::Es || global.name != "Object" {
-            return None;
-        }
-        let op = OrdinaryReflection::for_member(&member)?;
+        let (site, global, op) = self.object_reflection(at)?;
         Some((|| {
             self.check_global_reference_initialized(site.callee, &global)?;
             self.prove_ordinary_reflection(at, op, &site.arguments(self))?;

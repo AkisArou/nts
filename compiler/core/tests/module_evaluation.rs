@@ -1947,6 +1947,170 @@ fn selected_callees_keep_their_writes_in_module_cut_replay() {
 }
 
 #[test]
+fn unresolved_replay_keeps_reflected_writes_in_the_census() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-census-reflection");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    for effect in [
+        "",
+        r#"Object.defineProperty(C, "field", { value: 7 });"#,
+        r#"Object.defineProperty(C.prototype, "later", { get: () => { Object.defineProperty(C, "field", { value: 7 }); return 0; } });"#,
+        r#"new FinalizationRegistry(() => { Object.defineProperty(C, "field", { value: 7 }); });"#,
+    ] {
+        std::fs::write(
+            root.join("main.js"),
+            format!(
+                "class C {{ static field = 1; }}\n\
+                 function write() {{ eval('1'); {effect} }}\n\
+                 {{ write(); new Boolean(true); }}\n\
+                 console.log(42);\n\
+                 export function read() {{ return C.field; }}\n"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert_eq!(
+                has(&prepared, "read"),
+                effect.is_empty(),
+                "{backend:?}: {effect}: {:?}",
+                prepared.diagnostics
+            );
+            assert_eq!(
+                prepared
+                    .diagnostics
+                    .iter()
+                    .any(|d| { d.code == "NTS1003" && d.message.contains("reads `C.field`") }),
+                !effect.is_empty(),
+                "{backend:?}: {effect}: {:?}",
+                prepared.diagnostics
+            );
+        }
+    }
+}
+
+const CUT_ASYNC_ROUTES: &[(&str, &str)] = &[
+    ("async function write() { BODY }", "write()"),
+    ("const write = async () => { BODY };", "write()"),
+    (
+        "class Writer { static async write() { BODY } }",
+        "Writer.write()",
+    ),
+];
+
+#[test]
+fn async_callee_replay_follows_fulfilment_and_rejection() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-async-replay");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    let reflection = r#"Object.defineProperty(C, "field", { value: 7 });"#;
+    for &(declaration, invoke) in CUT_ASYNC_ROUTES {
+        for setup in [
+            "EFFECT await 0;",
+            "await 0; EFFECT",
+            "try { await Promise.reject(0); } catch { EFFECT }",
+        ] {
+            for effect in ["", reflection] {
+                let body = setup.replace("EFFECT", effect);
+                std::fs::write(
+                    root.join("main.js"),
+                    format!(
+                        "class C {{ static field = 1; }}\n\
+                         let unrelated = 0;\n\
+                         export function writeUnrelated() {{ unrelated = 9; }}\n\
+                         export function readUnrelated() {{ return unrelated; }}\n\
+                         {}\n\
+                         {{ {invoke}; new Boolean(true); }}\n\
+                         console.log(42);\n\
+                         export function read() {{ return C.field; }}\n",
+                        declaration.replace("BODY", &body)
+                    ),
+                )
+                .unwrap();
+                for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+                    let prepared = prepare_config_for(&config, backend);
+                    let diagnostics = &prepared.diagnostics;
+                    assert!(
+                        has(&prepared, "readUnrelated"),
+                        "a private async result must not force the census: {backend:?}: {declaration}: {body}: {diagnostics:?}"
+                    );
+                    assert_eq!(
+                        has(&prepared, "read"),
+                        effect.is_empty(),
+                        "{backend:?}: {declaration}: {body}: {diagnostics:?}"
+                    );
+                    assert_eq!(
+                        diagnostics.iter().any(|d| {
+                            d.code == "NTS1003" && d.message.contains("reads `C.field`")
+                        }),
+                        !effect.is_empty(),
+                        "{backend:?}: {declaration}: {body}: {diagnostics:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn advancing_generators_keeps_written_bindings_in_the_cut() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-generator-write");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    let reflection = r#"Object.defineProperty(C, "field", { value: 7 });"#;
+    for (mode, suspend) in [("", "yield 0;"), ("async ", "await 0;")] {
+        for after in [false, true] {
+            for effect in ["", reflection] {
+                let (before, after) = if after { ("", effect) } else { (effect, "") };
+                for invoke in ["write();", "const g = write(); g.next(); g.next();"] {
+                    std::fs::write(
+                        root.join("main.js"),
+                        format!(
+                            "class C {{ static field = 1; }}\n\
+                             {mode}function* write() {{ {before} {suspend} {after} }}\n\
+                             {{ {invoke} new Boolean(true); }}\n\
+                             console.log(42);\n\
+                             export function read() {{ return C.field; }}\n"
+                        ),
+                    )
+                    .unwrap();
+                    for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+                        let prepared = prepare_config_for(&config, backend);
+                        let diagnostics = &prepared.diagnostics;
+                        if effect.is_empty() || invoke.contains(".next()") {
+                            assert_eq!(
+                                has(&prepared, "read"),
+                                effect.is_empty(),
+                                "{backend:?}: {mode} {invoke} {before} {after}: {diagnostics:?}"
+                            );
+                            assert_eq!(
+                                diagnostics.iter().any(|d| {
+                                    d.code == "NTS1003" && d.message.contains("reads `C.field`")
+                                }),
+                                !effect.is_empty(),
+                                "{backend:?}: {mode} {invoke} {before} {after}: {diagnostics:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_cut_reflection_write_must_be_reachable() {
     let root = crate::scratch::ScratchDir::in_target("module-cut-reflection-reach");
     let config = root.join("tsconfig.json");

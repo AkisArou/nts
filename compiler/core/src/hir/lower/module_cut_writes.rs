@@ -4,6 +4,7 @@ use nts_semantic_schema::{Library, PropertyKey, SymbolId, VariableKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 mod host_reach;
+mod promises;
 mod reachable;
 use reachable::{Literal, Reachable};
 
@@ -163,6 +164,7 @@ impl Effects<'_> {
         placed_effects: Option<&FxHashMap<ValueId, Vec<CutEffect>>>,
     ) -> Option<()> {
         let reachable = Reachable::analyze(values, blocks, arguments);
+        let private_promises = promises::unexposed(values, blocks);
         for value in reachable.placed(blocks) {
             if let Some(effects) = placed_effects.and_then(|effects| effects.get(&value)) {
                 for effect in effects {
@@ -179,6 +181,14 @@ impl Effects<'_> {
                 OpKind::GlobalSet { global, .. } => {
                     self.written.insert(*global);
                 }
+                OpKind::Call {
+                    callee: Callee::External(name),
+                    args,
+                    ..
+                } if runtime::settles_private_promise(name)
+                    && args
+                        .first()
+                        .is_some_and(|result| private_promises.contains(result)) => {}
                 OpKind::Call { callee, args, .. } => {
                     self.call(
                         probe,
@@ -187,8 +197,11 @@ impl Effects<'_> {
                         args.iter().map(|&arg| reachable.value(arg)),
                     )?;
                 }
-                OpKind::Await { .. }
-                | OpKind::Yield { .. }
+                // The driver observes the module after microtasks have run.
+                // The unsplit HIR keeps success in this block and reachability
+                // follows the rejection edge into its handler.
+                OpKind::Await { .. } => {}
+                OpKind::Yield { .. }
                 | OpKind::Suspend { .. }
                 | OpKind::PromiseSubscribe { .. }
                 | OpKind::DelegateInvoke { .. } => return None,
@@ -922,6 +935,12 @@ impl FuncBuilder<'_> {
         let mut unresolved_keys = FxHashSet::<Option<PropertyKey>>::default();
         for (index, _) in self.snapshot.nodes.iter().enumerate() {
             let at = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
+            if self.kind_of(at) == Some(syntax::CALL_EXPRESSION) && !self.in_unreachable_handler(at)
+            {
+                self.census_reflection_writes(at, |global| {
+                    written.insert(global);
+                });
+            }
             if let Some(target) = self.written_target(at).or_else(|| {
                 matches!(
                     self.kind_of(at),

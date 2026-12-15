@@ -123,10 +123,22 @@ impl Reachable {
                         _ => Fact::Unknown,
                     };
                     changed |= state.facts[value.0 as usize].join(fact);
+                    if let OpKind::Await {
+                        rejects_to: Some(rejection),
+                        ..
+                    } = &op.kind
+                    {
+                        changed |= state.edge(
+                            blocks,
+                            rejection.handler,
+                            &rejection.args,
+                            Some(rejection.reason_at),
+                        );
+                    }
                 }
                 match &block.terminator {
                     Terminator::Jump { target, args } => {
-                        changed |= state.edge(blocks, *target, args);
+                        changed |= state.edge(blocks, *target, args, None);
                     }
                     Terminator::Branch {
                         cond,
@@ -137,10 +149,10 @@ impl Reachable {
                     } => {
                         let fact = state.facts[cond.0 as usize];
                         if !matches!(fact, Fact::Exact(Literal::Boolean(false)) | Fact::Pending) {
-                            changed |= state.edge(blocks, *then_target, then_args);
+                            changed |= state.edge(blocks, *then_target, then_args, None);
                         }
                         if !matches!(fact, Fact::Exact(Literal::Boolean(true)) | Fact::Pending) {
-                            changed |= state.edge(blocks, *else_target, else_args);
+                            changed |= state.edge(blocks, *else_target, else_args, None);
                         }
                     }
                     Terminator::Return(_) | Terminator::Unreachable | Terminator::FellThrough => {}
@@ -160,11 +172,21 @@ impl Reachable {
         state
     }
 
-    fn edge(&mut self, blocks: &[Block], target: BlockId, args: &[ValueId]) -> bool {
+    fn edge(
+        &mut self,
+        blocks: &[Block],
+        target: BlockId,
+        args: &[ValueId],
+        unknown: Option<usize>,
+    ) -> bool {
         let target = target.0 as usize;
         let mut changed = !std::mem::replace(&mut self.blocks[target], true);
-        for (&param, &arg) in blocks[target].params.iter().zip(args) {
-            let input = self.facts[arg.0 as usize];
+        for (index, (&param, &arg)) in blocks[target].params.iter().zip(args).enumerate() {
+            let input = if Some(index) == unknown {
+                Fact::Unknown
+            } else {
+                self.facts[arg.0 as usize]
+            };
             changed |= self.facts[param.0 as usize].join(input);
         }
         changed

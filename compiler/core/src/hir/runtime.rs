@@ -4092,6 +4092,7 @@ pub(super) fn memory_effect(name: &str) -> Option<MemoryEffect> {
         "nts_bigint_to_string"
         | "nts_map_new"
         | "nts_map_new_f64"
+        | "nts_promise_new"
         | "nts_set_new"
         | "nts_table_new" => MemoryEffect::FreshAllocation,
         "nts_str_to_lower_case"
@@ -4152,6 +4153,26 @@ pub(super) fn cannot_write_authored_bindings(name: &str) -> bool {
             )
         )
         || matches!(name, "nts_raising" | "nts_uncaught")
+}
+
+/// Settlement helpers whose only destination is the promise in argument zero.
+/// Adoption and erased resolution involve only runtime jobs. A caller that
+/// proves the destination private also rules out registered authored reactions.
+pub(super) fn settles_private_promise(name: &str) -> bool {
+    matches!(
+        name,
+        "nts_promise_adopt"
+            | "nts_promise_fulfill_number"
+            | "nts_promise_fulfill_pointer"
+            | "nts_promise_fulfill_reference"
+            | "nts_promise_fulfill_tagged"
+            | "nts_promise_fulfill_value"
+            | "nts_promise_fulfill_void"
+            | "nts_promise_reject"
+            | "nts_promise_reject_value"
+            | "nts_promise_reject_with"
+            | "nts_promise_resolve_value"
+    )
 }
 
 /// Whether the call preserves program slots with this program's foreign
