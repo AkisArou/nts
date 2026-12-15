@@ -69,3 +69,25 @@ test('nested admit forwards the ranked scope without dropping its caller depende
   assert.deepEqual(launchProblems(file,original),[]);
   assert.match(launchProblems(file,unbound).join('\n'),/admit\.ts:\d+: .*without a checked binding/);
 });
+
+test('a bound slice must publish its own receipt entry before starting',()=>{
+  const file='tooling/gate/scopes/bound-slice.ts';
+  const original=readFileSync(fileInput(new URL('./scopes/bound-slice.ts',import.meta.url)),'utf8');
+  const publication='  registerRunTemporaryLaunch(slice,boundTo,{env:policy.env});\n';
+  const unpublished=original.replace(publication,'');
+  const late=unpublished.replace("    control('tooling-setup','start',slice);","    control('tooling-setup','start',slice);\n"+publication);
+  assert.notEqual(unpublished,original);
+  assert.notEqual(late,unpublished);
+  assert.deepEqual(launchProblems(file,original),[]);
+  for(const source of [unpublished,late])
+    assert.match(launchProblems(file,source).join('\n'),/bound-slice\.ts:\d+: .*without a checked binding/);
+});
+
+test('the gate root passes its canonical environment to bound-slice publication',()=>{
+  const file='tooling/gate/scopes/step-scope.ts';
+  const original=readFileSync(fileInput(new URL('./scopes/step-scope.ts',import.meta.url)),'utf8');
+  const unhanded=original.replace('startBoundSlice(this.slice, owner, { rank, env })','startBoundSlice(this.slice, owner, { rank })');
+  assert.notEqual(unhanded,original);
+  assert.deepEqual(launchProblems(file,original),[]);
+  assert.match(launchProblems(file,unhanded).join('\n'),/step-scope\.ts:\d+: gate root must start .* canonical environment/);
+});

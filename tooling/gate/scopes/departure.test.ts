@@ -10,6 +10,9 @@ import {fileURLToPath} from 'node:url';
 import {createInterface} from 'node:readline';
 import {gateCpus} from '../affinity.ts';
 import {gateEnvironment} from '../canonical-environment.ts';
+import {contentCacheEnvironment,FIXTURE_ENVIRONMENT} from '../cache-environment.ts';
+import {hostEnvironment} from '../host-environment.ts';
+import {ENVIRONMENT_CONTEXT} from '../../differential/oracle-seal/main.ts';
 import {systemdEnvironment} from '../environment.ts';
 import {copyModuleClosure} from '../module-closure-fixture.ts';
 import {CPU_WEIGHT,OOM_SCORE,RANK_SLICES} from '../ranks.ts';
@@ -58,7 +61,8 @@ const departureWait=name=>new Promise(resolve=>{
 });
 `);}
 
-for(const arm of ['normal','cancel','admitted','unanswered'] as const)test(
+for(const arm of ['normal','standalone','cancel','admitted','unanswered'] as const)test(
+  arm==='standalone'?'a standalone gate publishes its exact root slice and owner before the first step':
   arm==='unanswered'?'a withheld fence during step exit leaves kernel cleanup to the named owner and joins the report':
   `an acquired runner root ${arm==='normal'?'closes green':'departs before named cancellation cleanup without becoming green'}${arm==='admitted'?' through agent admission':''}`,async t=>{
   const own=testScratch(t,'runner-root-departure-'+arm),repo=join(own,'repo'),run=join(own,'run'),env=fixtureEnvironment(t);
@@ -67,13 +71,14 @@ for(const arm of ['normal','cancel','admitted','unanswered'] as const)test(
   const peer=join(repo,'tooling/gate/user-manager.ts');
   const stoppedStep=join(repo,'tooling/gate/departure-step.mjs');
   const records=departureRecords(own);
-  const activeStep=arm==='unanswered';
+  const activeStep=arm==='unanswered',standalone=arm==='standalone',finishes=arm==='normal'||standalone;
   const startup='if (!setupFailure) {\n  try {\n    registerRun();';
   const cancel='    tok.cancel();\n    stop(why);';
   let source=stage(readFileSync(entry,'utf8'),'#!/usr/bin/env node\n',records);
   source=stage(source,startup,generatedJavaScript(`
 if(!setupFailure&&scopes){
- departureRecord('ready.json',{group:scopes.group,pressure:diagnostics.report().workersPressure});
+ departureRecord('ready.json',{slice:scopes.slice,group:scopes.group,pressure:diagnostics.report().workersPressure,
+   inheritedContext:process.env[${JSON.stringify(ENVIRONMENT_CONTEXT)}]!==undefined});
  ${activeStep?'':'await departureWait("leave-startup");'}
 }
 `)+startup);
@@ -121,15 +126,25 @@ ${listed.stdout.trim()}
 NAMES
 else ${activeStep?`exec "${process.execPath}" "${stoppedStep}"`:'exit 0'}; fi
 `);
-  const planned=gateEnvironment(withoutHanded(env),{run,owned:{...gateFixtureMemory(join(own,'observations'),repo,{pressure:{kind:'live'}}),
-    NTS_GATE_STEPS:'old-paths',NTS_GATE_SLOTS:'1',CARGO_TARGET_DIR:join(own,'target')}});
-  const receipt=join(run,'temporary-owner-'+planned.temporary.creation!.token+'.json');
+  const owned={...gateFixtureMemory(join(own,'observations'),repo,{pressure:{kind:'live'}}),
+    NTS_GATE_STEPS:'old-paths',NTS_GATE_SLOTS:'1',CARGO_TARGET_DIR:join(own,'target')};
+  // Give the standalone runner a private observation packet while letting
+  // run.mjs create its canonical context locally after process startup.
+  const runnerEnv=standalone
+    ?{...hostEnvironment(env),...contentCacheEnvironment(env),[FIXTURE_ENVIRONMENT]:'1',...owned,NTS_GATE_RUN_DIR:run}
+    :gateEnvironment(withoutHanded(env),{run,owned}).env;
+  const receiptFile=()=>{
+    if(!existsSync(run))return undefined;
+    const receipts=readdirSync(run).filter(name=>/^temporary-owner-.*\.json$/.test(name));
+    assert.ok(receipts.length<=1,'each fixture runner owns at most one temporary');
+    return receipts[0]?join(run,receipts[0]):undefined;
+  };
   const runner=fixedMembersUnitCommand([process.execPath,entry]);
   const payload=arm==='admitted'
     ?[process.execPath,fileURLToPath(new URL('../admit.ts',import.meta.url)),'--key','tooling-tests','--',...runner]
     :runner;
   const instrument=join(own,'runner-instrument.json');
-  const command=['/usr/bin/env',...Object.entries(planned.env).filter(([,value])=>value!==undefined).map(([name,value])=>name+'='+value),
+  const command=['/usr/bin/env',...(standalone?['--unset='+ENVIRONMENT_CONTEXT]:[]),...Object.entries(runnerEnv).filter(([,value])=>value!==undefined).map(([name,value])=>name+'='+value),
     ...(activeStep?[`NTS_GATE_STEP_RESULT=${instrument}`,'NTS_GATE_STEP=gate-child',`NTS_GATE_STEP_ATTEMPT=${run}`]:[]),...payload];
   const output=createWriteStream(join(own,'runner.log'));
   const {unit,child,ended,stopped}=startDepartureUnit('root-departure',command,{cwd:repo,env});
@@ -153,9 +168,17 @@ else ${activeStep?`exec "${process.execPath}" "${stoppedStep}"`:'exit 0'}; fi
   assert.deepEqual(placement.stdout.trim().split('\n').sort(),[
     `CPUWeight=${CPU_WEIGHT.agent}`,'KillMode=control-group',`OOMScoreAdjust=${OOM_SCORE.agent}`,`Slice=${RANK_SLICES.agent}`,
   ]);
-  const ready=read('ready.json') as {group:string;pressure:{departedAt:string|null}};
+  const ready=read('ready.json') as {slice:string;group:string;pressure:{departedAt:string|null};inheritedContext:boolean};
   assert.ok(ready.pressure);assert.equal(ready.pressure.departedAt,null);
-  if(arm==='normal')put('leave-startup');
+  if(standalone){
+    assert.equal(ready.inheritedContext,false);
+    const file=receiptFile();assert.ok(file,'run temporary receipt exists before the gate starts its first step');
+    const receipt=JSON.parse(readFileSync(file,'utf8'));
+    assert.equal(receipt.unit,unit);
+    assert.deepEqual(receipt.bindings?.find((binding:{unit:string})=>binding.unit===ready.slice),
+      {unit:ready.slice,boundTo:unit},'the exact gate root and launcher are in the receipt before first step entry');
+  }
+  if(finishes)put('leave-startup');
   else{
     if(activeStep)await waitFor('the real step to enter its scope',()=>has('step-ready'),{stopped});
     stop();
@@ -182,7 +205,7 @@ else ${activeStep?`exec "${process.execPath}" "${stoppedStep}"`:'exit 0'}; fi
   assert.equal(summary.diagnostics.state,activeStep?'incomplete':'complete');
   const finalDiagnostic=JSON.parse(readFileSync(join(run,'diagnostics.jsonl'),'utf8').trimEnd().split('\n').at(-1)!) as {kind:string};
   assert.equal(finalDiagnostic.kind,'run-diagnostics-complete','the terminal diagnostics record precedes the report');
-  if(arm==='normal'){
+  if(finishes){
     assert.equal(exit.code,0);assert.equal(summary.verdict,'green');assert.equal(summary.interrupted,null);
     assert.equal(summary.diagnostics.workersPressure.departedAt,null);
   }else{
@@ -210,7 +233,8 @@ else ${activeStep?`exec "${process.execPath}" "${stoppedStep}"`:'exit 0'}; fi
     put('release-reply');put('release-completion');put('leave-startup');
     try{if(!result)stop();}finally{
       try{await closed;}finally{
-        if(existsSync(receipt)){
+        const receipt=receiptFile();
+        if(receipt){
           const {backstop}=JSON.parse(readFileSync(receipt,'utf8')) as {backstop:string};
           await waitFor('the run temporary backstop to finish',()=>{
             const state=testUserManager('systemctl',['show',backstop,'--property=ActiveState','--value'],{env});
