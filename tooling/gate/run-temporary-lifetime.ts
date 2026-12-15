@@ -22,6 +22,8 @@ import {assertStateVersion} from './state-version.ts';
 import {ownUnit,requireOwnUnit,requirePlacement} from './scopes/bound-slice.ts';
 import {runAsCommand} from '../differential/command-entry/main.ts';
 import {acquireTemporaryPlacement,INVOCATION,observeTemporaryUnit,temporaryOwnerGroup,validTemporaryPlacement,type TemporaryPlacement} from './run-temporary-placement.ts';
+import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
+import type {Context} from './environment-types.ts';
 
 export const RUN_DIAGNOSTIC_BYTES=64*2**20;
 export const RUN_DIAGNOSTIC_FILES=4096;
@@ -32,9 +34,12 @@ type DiagnosticPublication={version:1;stage:string;directory:Identity;manifest_s
 export type TemporaryDisposition={path:string;state:string;bytes:number;run:string;enclosing?:string;diagnostics?:Diagnostics};
 // Accepted launchers and historical runners can exchange v1 receipts. The
 // acquisition placement is additive, and older receipts omit it.
-type Receipt={version:1;token:string;run:string;temporary:RunTemporary;parent:Identity;owner:string;unit:string;invocation:string;placement?:TemporaryPlacement;backstop:string;diagnostics?:DiagnosticPublication;closed?:TemporaryDisposition};
+type LaunchBinding={unit:string;boundTo:string;slice?:string};
+type Receipt={version:1;token:string;run:string;temporary:RunTemporary;parent:Identity;owner:string;unit:string;invocation:string;placement?:TemporaryPlacement;bindings?:LaunchBinding[];backstop:string;diagnostics?:DiagnosticPublication;closed?:TemporaryDisposition};
 const TOKEN='.nts-run-token';
 const ENTRY=new URL('./run-temporary-lifetime.ts',import.meta.url);
+const unitName=/^[a-zA-Z0-9_.:@-]+\.(?:slice|service|scope)$/;
+const sliceName=/^[a-zA-Z0-9_:.-]+\.slice$/;
 const uuid=(value:unknown):value is string=>typeof value==='string'&&value.length===36&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value);
 function processBirth(value:unknown):value is string{
   if(typeof value!=='string')return false;
@@ -101,6 +106,8 @@ function readReceipt(file:string,token?:string):Receipt{
   if(r.closed!==undefined&&(!r.closed||typeof r.closed!=='object'||Array.isArray(r.closed)||r.closed.path!==r.temporary.path||r.closed.run!==r.run||
     !Number.isSafeInteger(r.closed.bytes)||r.closed.bytes<0||!['removed after green','removed after red','already absent'].includes(r.closed.state)))
     throw Error('invalid closed run temporary identity: '+file);
+  if(r.bindings!==undefined&&(!Array.isArray(r.bindings)||r.bindings.some(row=>!validBinding(row))||
+    new Set(r.bindings.map(row=>row.unit)).size!==r.bindings.length))throw Error('invalid run temporary launch bindings: '+file);
   if(r.diagnostics!==undefined){
     const d=r.diagnostics;assertStateVersion(d,1,file+' diagnostics');
     if(!d||typeof d!=='object'||Array.isArray(d)||d.version!==1||typeof d.stage!=='string'||dirname(d.stage)!==r.temporary.path||
@@ -114,6 +121,60 @@ function sameTemporary(r:Receipt,home:string):void{
   sameParent(r);assertRunTemporary(r.temporary,home);
   const file=join(r.temporary.path,TOKEN),s=lstatSync(file);
   if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.uid!==r.parent.uid||readFileSync(file,'utf8')!==r.token)throw Error('run temporary token changed: '+r.run);
+}
+function validBinding(row:Partial<LaunchBinding>):row is LaunchBinding{
+  return Boolean(row&&typeof row.unit==='string'&&unitName.test(row.unit)&&typeof row.boundTo==='string'&&unitName.test(row.boundTo)&&
+    row.unit!==row.boundTo&&(row.slice===undefined||typeof row.slice==='string'&&sliceName.test(row.slice)));
+}
+const insideSlice=(root:string,slice:string)=>slice===root||slice.startsWith(root.slice(0,-6)+'-');
+
+/** Before scope entry, publish where the cwd, TMPDIR or descriptors can go.
+ * The invoking and payload environments can hold different lifetimes. A
+ * nested scratch directory can also borrow its enclosing run's lifetime.
+ * A prepared tree without an armed receipt still uses the general guard.
+ * Once armed, a missing or closed receipt cannot authorize another launch.
+ * Descendants of an owned slice are already covered by its registration. */
+export function registerRunTemporaryLaunch(unit:string,boundTo:string|undefined,{slice,env}:{slice?:string;env?:NodeJS.ProcessEnv}={},launcher=process.env):boolean{
+  const seen=new Set<string>();
+  const binding={unit,boundTo,...(slice===undefined?{}:{slice})};
+  let carriesTemporary=false;
+  for(const source of [launcher,env]){
+    const raw=source?.[ENVIRONMENT_CONTEXT];
+    if(!raw)continue;
+    const {temporary}=JSON.parse(raw) as Context;
+    for(let owned:RunTemporary|undefined=temporary;owned;owned=owned.enclosing){
+      const creation=owned.creation;
+      if(!creation)continue;
+      if(!uuid(creation.token))throw Error('invalid run temporary launch token: '+owned.path);
+      const file=join(owned.parent,'temporary-owner-'+creation.token+'.json');
+      if(seen.has(file))continue;
+      seen.add(file);
+      if(!lstatSync(file,{throwIfNoEntry:false})&&!lstatSync(join(owned.path,TOKEN),{throwIfNoEntry:false}))continue;
+      const unlock=lockStateFile(file);if(!unlock)throw Error('run temporary launch receipt stayed locked: '+file);
+      try{
+        const r=readReceipt(file,creation.token),home=hostEnvironment(source).HOME!;
+        if(r.closed)throw Error('run temporary is closed before launch: '+r.run);
+        sameTemporary(r,home);
+        if(r.temporary.dev!==owned.dev||r.temporary.ino!==owned.ino||r.temporary.path!==owned.path)
+          throw Error('run temporary launch handoff changed: '+file);
+        carriesTemporary=true;
+        const destination=slice??(unit.endsWith('.slice')?unit:undefined);
+        if(destination&&(r.placement?.slice&&insideSlice(r.placement.slice.unit,destination)||
+          r.bindings?.some(row=>row.unit.endsWith('.slice')&&insideSlice(row.unit,destination)&&row.unit!==unit)))continue;
+        if(!validBinding(binding))throw Error('run temporary launch lacks a bound unit: '+unit);
+        const prior=r.bindings?.find(row=>row.unit===unit);
+        if(prior){
+          if(prior.boundTo!==binding.boundTo||prior.slice!==binding.slice)throw Error('run temporary launch binding changed: '+unit);
+        }else durableRecord(file,{...r,bindings:[...r.bindings??[],binding]});
+      }finally{unlock();}
+    }
+  }
+  return carriesTemporary;
+}
+/** Scope options and their receipt are one handoff. */
+export function temporaryScopeBinding(unit:string,boundTo:string|undefined,options?:{slice?:string;env?:NodeJS.ProcessEnv;onlyWithTemporary?:boolean}):string[]{
+  const carriesTemporary=registerRunTemporaryLaunch(unit,boundTo,options);
+  return boundTo&&(carriesTemporary||!options?.onlyWithTemporary)?[`--property=BindsTo=${boundTo}`,`--property=After=${boundTo}`]:[];
 }
 function control(args:string[]):string{
   return infrastructureProbe({purpose:'run temporary lifetime',command:'systemctl',args:['--user',...args]}).stdout.trim();
@@ -320,7 +381,7 @@ export function closeRunTemporary(file:string,token:string,home:string,green:boo
  */
 export function backstopSliceProperties(slice:string,place:(slice:string)=>void=at=>{requirePlacement(at,'join');}):string[][]{
   if(!slice)return [];
-  if(!/^[a-zA-Z0-9_:.-]+\.slice$/.test(slice))throw Error('run temporary owner slice is not a slice unit name: '+JSON.stringify(slice));
+  if(!sliceName.test(slice))throw Error('run temporary owner slice is not a slice unit name: '+JSON.stringify(slice));
   place(slice);
   return [['Slice','s',slice]];
 }
@@ -340,7 +401,9 @@ export function ownRunTemporary(temporary:RunTemporary,env:NodeJS.ProcessEnv,hos
     if(!creation||creation.parentDev!==parent.dev||creation.parentIno!==parent.ino)throw Error('run temporary was not created for this lifetime: '+temporary.path);
     const shown=observeTemporaryUnit(unit),ownerPlacement=acquireTemporaryPlacement(unit,shown,temporaryOwnerGroup(process.pid));
     const token=creation.token,invocation=shown.invocation,placement=backstopSliceProperties(shown.slice);
-    r={version:1,token,run:temporary.parent,temporary,parent,owner,unit,invocation,placement:ownerPlacement,backstop:`nts-tmp${token.replaceAll('-','')}.service`};
+    const backstop=`nts-tmp${token.replaceAll('-','')}.service`;
+    r={version:1,token,run:temporary.parent,temporary,parent,owner,unit,invocation,placement:ownerPlacement,backstop,
+      bindings:[{unit:backstop,boundTo:unit,...(shown.slice?{slice:shown.slice}:{})}]};
     writeFileSync(join(temporary.path,TOKEN),token,{flag:'wx',mode:0o400});durableRecord(file,r);readReceipt(file,token);
     const args=[process.execPath,fileURLToPath(ENTRY),file,token,home],environment=Object.entries(hostEnvironment(env)).flatMap(([key,value])=>value===undefined?[]:[key+'='+value]);
     if(env[HOST_OBSERVATIONS])environment.push(HOST_OBSERVATIONS+'='+env[HOST_OBSERVATIONS]);

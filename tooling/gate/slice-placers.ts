@@ -36,6 +36,40 @@ const RULE = "tooling/gate/slice-placers.ts";
 const test = (file: string) => /\.test\.[cm]?[jt]s$|-fixture\.[cm]?[jt]s$/.test(file);
 const placement = /--slice(?:=|\b(?!\d))|\bSlice=|["']Slice["']|\b(?:scopeArgs|rankedScopeArgs|startBoundSlice|toolingSliceArgs)\s*\(/;
 
+// Each raw start either consumes one of the checked handoffs or owns a
+// documented boundary itself. Counts also reject new raw starts in a file
+// that already contains a reviewed launch. Fixture starts have their own
+// manager-spawn ratchet, including generated code.
+const RAW_STARTS:Record<string,{count:number;through:string}>={
+  'tooling/census/worker-memory.ts':{count:2,through:'registerRunTemporaryLaunch'},
+  'tooling/census/worker-pool.ts':{count:1,through:'scope.argv'},
+  'tooling/chromium/browser.ts':{count:1,through:'temporaryScopeBinding'},
+  'tooling/differential/oracle-batch.ts':{count:1,through:'scope.argv'},
+  'tooling/differential/oracle-dependencies.ts':{count:1,through:'scope.argv'},
+  'tooling/differential/oracle-execution.ts':{count:1,through:'scope.argv'},
+  'tooling/full-check/background.ts':{count:1,through:'temporaryScopeBinding'},
+  'tooling/full-check/bench-session.ts':{count:1,through:'temporaryScopeBinding'},
+  'tooling/full-check/measure-command.ts':{count:1,through:'startBoundSlice'},
+  'tooling/gate/active-command.ts':{count:1,through:'worker.scope.argv'},
+  'tooling/gate/affinity/main.ts':{count:1,through:'scopeArgs'},
+  'tooling/gate/run-temporary-lifetime.ts':{count:1,through:'bindings:[{unit:backstop'},
+  'tooling/gate/scopes/bound-slice.ts':{count:1,through:'registerRunTemporaryLaunch'},
+  'tooling/gate/test-unit.ts':{count:2,through:'temporaryScopeBinding'},
+  'tooling/gate/token-command.ts':{count:1,through:'scope.argv'},
+  'tooling/gate/tooling-load.ts':{count:1,through:'startBoundSlice'},
+  'tooling/gate/tooling-runner.ts':{count:1,through:'startBoundSlice'},
+  'tooling/gate/user-manager.ts':{count:4,through:'--user'},
+  'tooling/landing/dry-run.ts':{count:1,through:'startTransientUnit(args'},
+};
+const rawStart=/\b(?:spawn(?:Sync|Child)?|execFile(?:Sync)?|activeCommand|observeCommand)\(\s*['"](?:\/usr\/bin\/)?systemd-run['"]\s*,(?!\s*\[\s*['"]--version['"])|['"]StartTransientUnit['"]\s*,|(?<!function )\bstartTransientUnit\s*\(|(?:^|[\n;&|])\s*(?:exec\s+)?systemd-run\s+--user/g;
+
+export function temporaryLaunchProblems(file:string,source:string):string[]{
+  if(test(file)||file===RULE||file==='tooling/gate/test-timing-reviewed.ts')return [];
+  const starts=[...source.matchAll(rawStart)],review=RAW_STARTS[file];
+  if(!starts.length||review&&starts.length<=review.count&&source.includes(review.through))return [];
+  return [`${file}: systemd launch can carry run scratch without a checked binding; use a bound slice or temporaryScopeBinding and review the launch in ${RULE} (#1587)`];
+}
+
 /** A slice placement in `source` (at `file`, relative to the root) outside the reviewed placers. */
 export function slicePlacementProblems(file: string, source: string): string[] {
   if (test(file) || file === RULE || file in PLACERS || !placement.test(source)) return [];

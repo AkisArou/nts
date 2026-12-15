@@ -129,7 +129,7 @@ async function round(directory:string):Promise<number>{
     const tests=artifacts.artifacts.filter(row=>row.manifest_path===join(ROOT,'tooling/cli/Cargo.toml')&&row.target.name==='integration'&&row.executable);
     if(artifacts.version!==1||artifacts.status!==0||!artifacts.buildFinished||tests.length!==1)fail('CLI test profile did not emit exactly one integration harness');
     const binary={path:tests[0]!.executable!,sha256:hash(tests[0]!.executable!)};
-    const group=startBoundSlice(slice,owner,{rank:'agent'});acquired=true;
+    const group=startBoundSlice(slice,owner,{rank:'agent',env});acquired=true;
     probe('experiment CPU quota','systemctl',['--user','set-property',slice,'CPUQuota='+QUOTA+'%'],env);
     const cpu=cpuControls(group),initial=cpu.read();
     if(initial.quotaUsec!==initial.periodUsec*QUOTA/100)fail('kernel did not apply experiment CPU quota');

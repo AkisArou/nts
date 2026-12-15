@@ -17,6 +17,7 @@ import {oomRank,oomScoreProperty,priorityOf,rankOfSlice} from './ranks.ts';
 import {commandAfterPrefixes} from './shell-commands.ts';
 import {fixtureLauncherCpu,fixtureUnitNow,fixtureUnitObservation,TestUnitBudget,TEST_UNIT_CPU_SECONDS,type UnitState} from './test-unit-guard.ts';
 import {requireOwnUnit,requirePlacement} from './scopes/bound-slice.ts';
+import {temporaryScopeBinding} from './run-temporary-lifetime.ts';
 
 function unitOptions(args:readonly string[]):readonly string[]{
   const {at}=commandAfterPrefixes(['systemd-run',...args]);
@@ -70,7 +71,7 @@ export function testUserManager(command:UserManagerCommand,args:readonly string[
 type UnitAllowance={seconds:number;reason:string};
 type UnitOptions={cpuAllowance?:UnitAllowance;maxBuffer?:number;niceReason?:string};
 type UnitLaunch={unit:string;owner:string;callingUnit:string;holder:string;waits:boolean;noBlock:boolean;args:readonly string[];cpuSeconds:number};
-function unitLaunch(args:readonly string[],allowance:UnitAllowance|undefined,niceReason?:string):UnitLaunch{
+function unitLaunch(args:readonly string[],allowance:UnitAllowance|undefined,niceReason:string|undefined,env:NodeJS.ProcessEnv):UnitLaunch{
   const options=unitOptions(args),scope=options.includes('--scope');
   if(options.some(arg=>/^(?:--property=|-p=?)?RuntimeMax(?:Sec|USec)=/.test(arg)))
     throw Error('test units use the shared CPU and inactivity guard instead of a RuntimeMaxSec property');
@@ -91,7 +92,7 @@ function unitLaunch(args:readonly string[],allowance:UnitAllowance|undefined,nic
   const waits=scope||options.includes('--wait')||options.includes('--pipe');
   // Waiting for the launch client is separate from the unit's lifetime.
   // The manager stops the fixture even if the caller and its client die.
-  const ownership=[`--property=BindsTo=${callingUnit}`,`--property=After=${callingUnit}`];
+  const ownership=temporaryScopeBinding(unit,callingUnit,{slice,env});
   return {unit,owner,callingUnit,holder,waits,noBlock:options.includes('--no-block'),
     args:[`--description=${owner}`,...ownership,...rankedArgs],cpuSeconds};
 }
@@ -246,7 +247,7 @@ const COMMAND=fileURLToPath(import.meta.url);
  * launch also exposes completion after its terminal observation and cleanup. */
 export function spawnTestUnit(args:readonly string[],options:SyncOptions={},what?:string):SpawnedUnit{
   const {env=testEnvironment(),cwd,maxBuffer=2**20,cpuAllowance,niceReason,now=fixtureUnitNow}=options;
-  const launch=unitLaunch(args,cpuAllowance,niceReason);
+  const launch=unitLaunch(args,cpuAllowance,niceReason,env);
   const release=retainAccounting(launch,env);
   let handedOff=false,primary:unknown;
   try{
@@ -295,7 +296,7 @@ type StartedUnit=Omit<ReturnType<typeof startTransientUnit>,'ended'>&{ended:Prom
  * comes; `ended` rejects with the manager's fault, or settles with the result. */
 export function startTestUnit(args:readonly string[],options:StartOptions={},now=fixtureUnitNow):StartedUnit{
   const {cpuAllowance,niceReason,...spawnOptions}=options;
-  return startGuardedUnit(unitLaunch(args,cpuAllowance,niceReason),spawnOptions,now);
+  return startGuardedUnit(unitLaunch(args,cpuAllowance,niceReason,spawnOptions.env??testEnvironment()),spawnOptions,now);
 }
 
 function startGuardedUnit(launch:UnitLaunch,options:Omit<StartOptions,'cpuAllowance'|'niceReason'>,now:()=>number,outerAccounting=false):StartedUnit{

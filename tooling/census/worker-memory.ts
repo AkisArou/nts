@@ -14,6 +14,7 @@ import {cgroupIdentity} from '../gate/scopes/step-scope.ts';
 import { recordAggregatePeak } from "../gate/case-costs.ts";
 import { checkedUnitName, childSlice, toolingSlice, unitComponent } from "../gate/tooling-slice.ts";
 import { bindsToProperties, ownUnit, rankProperties, requirePlacement, stepWorkersSlice } from "../gate/scopes/bound-slice.ts";
+import { registerRunTemporaryLaunch,temporaryScopeBinding } from "../gate/run-temporary-lifetime.ts";
 import { priorityOf } from "../gate/ranks.ts";
 import { activeCommand, CommandNotMeasuredError, COMMAND_STARTUP_BOUND_MS } from "../gate/active-process.ts";
 import {caseEnvironment,caseReceipt,ownCaseWorker,retireCaseScope,type CaseReceipt} from '../gate/case-context.ts';
@@ -395,6 +396,7 @@ export class MemoryRun {
   }
   #slice(unit: string, bytes: number | null, boundTo: string | undefined, parent?: string) {
     const since = new Date().toISOString();
+    registerRunTemporaryLaunch(unit,boundTo);
     try {
       const cap = bytes === null ? [] : ["MemoryMax", "t", String(bytes)];
       const binds = bindsToProperties(boundTo), cpu = rankProperties(unit, priorityOf());
@@ -519,6 +521,7 @@ export class MemoryWorker {
     this.#receipt=caseReceipt(childEnvironment);
     const bootstrap=Math.min(this.bytes,this.run.effectiveBudgetBytes());
     const workerEnvironment={...childEnvironment};
+    const binding=temporaryScopeBinding(unit,this.slice,{slice:this.slice,env:workerEnvironment});
     assignOwnedValues(workerEnvironment,{...hostInfrastructure(process.env),...workerRoleValues({workerGroup:this.group,
       workerMax:String(this.bytes),runGroup:this.run.group,runMax:String(this.run.budgetBytes)})});
     const startup = publishWorkerStartup(this.#receipt, unit, supervised);
@@ -527,7 +530,8 @@ export class MemoryWorker {
     // The bounded-entry scope uses only its parent's declared infrastructure.
     const scope = {
       unit, ready, startup,
-      argv: ["--user", "--scope", "--collect", "--quiet", `--unit=${unit}`, `--slice=${this.slice}`, "-p", `MemoryMax=${bootstrap}`, "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill", "bash", "--noprofile", "--norc", "--posix", "-c", ENTRY, "nts-resident-worker", ready, this.group, String(this.bytes), startup?.directory ?? '', command, ...args],
+      argv: ["--user", "--scope", "--collect", "--quiet", `--unit=${unit}`, `--slice=${this.slice}`,
+        ...binding, "-p", `MemoryMax=${bootstrap}`, "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill", "bash", "--noprofile", "--norc", "--posix", "-c", ENTRY, "nts-resident-worker", ready, this.group, String(this.bytes), startup?.directory ?? '', command, ...args],
       env:workerEnvironment,
     };
     this.#scopes.add(scope);

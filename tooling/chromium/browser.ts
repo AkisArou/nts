@@ -16,6 +16,8 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pinLaunchProcesses, scopeProcesses, type LaunchProcess } from "./processes.ts";
 import {registerCommandCloser} from '../differential/command-entry/main.ts';
+import {temporaryScopeBinding} from '../gate/run-temporary-lifetime.ts';
+import {ownUnit} from '../gate/scopes/bound-slice.ts';
 
 export interface Target { type: string; url: string; webSocketDebuggerUrl: string }
 
@@ -134,8 +136,9 @@ export async function openPage(executable: string, url: string, options: LaunchO
     ...(options.args ?? []), url];
   const command = options.cpu === undefined ? [executable, ...args] : ["taskset", "-c", String(options.cpu), executable, ...args];
   if(cancelled)throw Error('Chromium launch cancelled before entry');
+  const binding=temporaryScopeBinding(unit,ownUnit());
   const launched = child = spawn("systemd-run", ["--user", "--scope", "--quiet", "--collect", `--unit=${unit}`,
-    "dbus-run-session", `--config-file=${busConfig}`, "--", "xvfb-run", "-a", "-s", "-screen 0 1280x900x24", ...command], { stdio: ["ignore", "pipe", "pipe"] });
+    ...binding, "dbus-run-session", `--config-file=${busConfig}`, "--", "xvfb-run", "-a", "-s", "-screen 0 1280x900x24", ...command], { stdio: ["ignore", "pipe", "pipe"] });
   childClosed=new Promise<void>(resolve=>{launched.once('close',()=>resolve());});
   started();
   let log = "";

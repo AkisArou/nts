@@ -241,7 +241,9 @@ async function takeJoint(dir: string, joint: JointAdmission, signal: AbortSignal
   }
 }
 
-/** Inside another job: take the CPUs if asked, then become the command, in a capped scope when asked. */
+/** Inside another job: take the CPUs if asked, then become the command.
+ * The existing unit carries the handoff unless rankedScopeArgs binds and
+ * registers a new scope for a cap or a move to the rank hierarchy. */
 async function insideJob(options: Options, file: string, joint: (JointAdmission & { close(): void }) | undefined): Promise<void> {
   const placement = (() => {
     try { return rankedScopeArgs(options.priority, process.env, options.memoryMax === undefined ? {} : { memoryMax: String(options.memoryMax) }); }
@@ -323,6 +325,8 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
     closed: async () => { await ended; await cleanup(); },
   });
   try {
+    // The job's payload inherits the launcher descriptors in this slice.
+    // startBoundSlice publishes the new boundary before the payload enters.
     const name = newToolingSlice(false, env, options.priority);
     let group: string;
     try { group = startBoundSlice(name, owner, { rank: options.priority, ...(options.memoryMax === undefined ? {} : { max: options.memoryMax }) }); }

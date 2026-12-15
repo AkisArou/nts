@@ -17,8 +17,9 @@ import { hostObservations, HOST_OBSERVATIONS } from "../gate/host-observations.t
 import { admitJob } from "../gate/job-admission.ts";
 import { JOB_ENV, LINE_ENV } from "../gate/live-admission.ts";
 import { measurementAdmission, MeasurementBusy } from "../gate/measurement-admission.ts";
-import { toolingSliceArgs } from "../gate/tooling-slice.ts";
-import { oomRank, withOomScore } from "../gate/ranks.ts";
+import { toolingSlice, toolingSliceArgs } from "../gate/tooling-slice.ts";
+import { oomRank, RANK_SLICES, withOomScore } from "../gate/ranks.ts";
+import { temporaryScopeBinding } from "../gate/run-temporary-lifetime.ts";
 import { userManager, userManagerFailure } from "../gate/user-manager.ts";
 import { systemdUnits } from "./background.ts";
 import type { BenchAttempt } from "./bench.ts";
@@ -258,11 +259,12 @@ export async function runSession(tree: string, run: string, binary: string, hist
   const measurement = { unit, budgetMs, budgetUntil: planned.observations.wallNow() + budgetMs } satisfies MeasurementUnit;
   durableRecord(join(run, SESSION_UNIT), measurement);
   writeFileSync(handoff, JSON.stringify({ cwd: tree, env: sealed.env, binary, journal } satisfies Measurement));
+  const binding=temporaryScopeBinding(unit+'.service',ownerUnit+'.service',{slice:toolingSlice()??RANK_SLICES["full-check"],env:sealed.env});
   const child = spawn("systemd-run", ["--user", ...toolingSliceArgs(process.env, "full-check"), `--unit=${unit}`, "--collect", "--quiet", "--wait", "--pipe",
     ...withOomScore(lowPriority(), oomRank("full-check")).map(setting => `--property=${setting}`),
     `--property=TimeoutStopSec=${BENCH_SESSION_STOP_MS / 1000}s`, "--property=KillMode=control-group",
     "--property=OOMPolicy=stop",
-    `--property=BindsTo=${ownerUnit}.service`, `--property=After=${ownerUnit}.service`,
+    ...binding,
     `--working-directory=${tree}`, ...systemdEnvironment(), "--setenv=NTS_MEMORY_PRIORITY=full-check", `--setenv=NTS_GATE_COSTS_DIR=${history}`,
     process.execPath, fileURLToPath(import.meta.url), "--measure", handoff], { stdio: "inherit" });
   const stop = () => {

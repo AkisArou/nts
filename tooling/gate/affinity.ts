@@ -1,6 +1,7 @@
-import {toolingSliceArgs} from "./tooling-slice.ts";
+import {toolingSlice,toolingSliceArgs,unitComponent} from "./tooling-slice.ts";
 import {requireOwnUnit} from "./scopes/bound-slice.ts";
-import type {Priority} from "./ranks.ts";
+import {RANK_SLICES,type Priority} from "./ranks.ts";
+import {temporaryScopeBinding} from "./run-temporary-lifetime.ts";
 // CPUs 4 and 5 are the two threads of the physical P-core reserved for
 // measurement. Restrict a gate's inherited set; never broaden an E-core job.
 import { readFileSync } from "node:fs";
@@ -107,9 +108,12 @@ export type Placement = { rank: Priority; env: NodeJS.ProcessEnv; parentGroup?: 
 /** Scope entry retains the launcher's cwd, environment and descriptors.
  * Bind and order it to that unit before any of those reach a sibling cgroup. */
 export function scopeArgs(cpus: string | undefined, placement: Placement, boundTo: string): string[] {
+  const unit=`nts-${unitComponent('s')}.scope`;
+  const binding=temporaryScopeBinding(unit,boundTo,{slice:toolingSlice(placement.env)??RANK_SLICES[placement.rank],env:placement.env});
   return ["--user", "--scope", ...toolingSliceArgs(placement.env, placement.rank), "--quiet", "--collect", "--no-ask-password", "--expand-environment=no",
+    `--unit=${unit}`,
     ...(cpus ? [`--property=AllowedCPUs=${cpus}`] : []),
-    `--property=BindsTo=${boundTo}`, `--property=After=${boundTo}`, "--"];
+    ...binding, "--"];
 }
 
 import {infrastructureProbe,type InfrastructureProbe} from "./infrastructure-probe.ts";

@@ -111,7 +111,8 @@ test('a retained worker scope keeps its destination, owner and selected CPU ceil
   const bestEffort=scopeArgs(undefined,placement,owner);
   assert.ok(args.includes('--slice=nts-r12345678-w-c12345678.slice'));
   assert.deepEqual(args.slice(-4),[`--property=AllowedCPUs=${cpus}`,`--property=BindsTo=${owner}`,`--property=After=${owner}`,'--']);
-  assert.deepEqual(bestEffort,args.filter(arg=>arg!==`--property=AllowedCPUs=${cpus}`));
+  const withoutUnit=(argv:string[])=>argv.filter(arg=>!arg.startsWith('--unit='));
+  assert.deepEqual(withoutUnit(bestEffort),withoutUnit(args).filter(arg=>arg!==`--property=AllowedCPUs=${cpus}`));
 });
 
 test("the real host scope is verified, or the absence is reported before launching any work", { skip: process.platform !== "linux" }, (t) => {

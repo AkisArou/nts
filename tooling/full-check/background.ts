@@ -31,7 +31,9 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { systemdEnvironment } from "../gate/environment.ts";
 import { toolingSlice, toolingSliceArgs } from "../gate/tooling-slice.ts";
-import { oomRank, rankOfSlice, withOomScore, type Priority } from "../gate/ranks.ts";
+import { oomRank, rankOfSlice, RANK_SLICES, withOomScore, type Priority } from "../gate/ranks.ts";
+import { ownUnit } from "../gate/scopes/bound-slice.ts";
+import { temporaryScopeBinding } from "../gate/run-temporary-lifetime.ts";
 import { moduleGraph } from "../gate/module-closure.ts";
 import { matchesModuleMember, selectionInput } from "../gate/reader-inputs/main.ts";
 import { parseNameStatus } from "../gate/change-paths.ts";
@@ -197,9 +199,10 @@ export function systemdUnits(properties: (rank: Priority) => readonly string[], 
       const slice = toolingSlice(env);
       const configured = [...properties(rank), ...spec.properties ?? []];
       const settings = slice === undefined ? configured : withOomScore(configured, rankOfSlice(slice) ?? oomRank(rank));
+      const binding=temporaryScopeBinding(spec.name+'.service',ownUnit(),{slice:slice??RANK_SLICES[rank],env,onlyWithTemporary:true});
       const r = spawnSync("systemd-run", [
         "--user", `--unit=${spec.name}`, "--collect", "--quiet", "--expand-environment=no", ...toolingSliceArgs(env, rank),
-        "--property=Type=exec", ...settings.map(property => `--property=${property}`),
+        "--property=Type=exec", ...settings.map(property => `--property=${property}`), ...binding,
         `--property=StandardOutput=append:${spec.log}`, `--property=StandardError=append:${spec.log}`,
         `--working-directory=${spec.cwd}`, ...systemdEnvironment(env),
         ...(spec.rank && slice ? [`--setenv=NTS_TOOLING_SLICE=${slice}`] : []), "--", ...spec.command,

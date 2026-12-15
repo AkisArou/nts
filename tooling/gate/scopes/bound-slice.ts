@@ -5,10 +5,11 @@
 // a census's slices bound to nothing and a census killed mid-run left them
 // loaded for ever.
 import { readFileSync } from "node:fs";
-import { checkedUnitName, childSlice, toolingSliceArgs, unitComponent } from "../tooling-slice.ts";
+import { checkedUnitName, childSlice, toolingSlice, toolingSliceArgs, unitComponent } from "../tooling-slice.ts";
 import { ToolingInstrumentError } from "../step-result.ts";
 import { USER_MANAGER_PROBE_MS, userManager, userManagerFailure, type UserManagerCommand, type UserManagerPhase, type UserManagerSpawn } from "../user-manager.ts";
 import { CPU_WEIGHT, RANK_SLICE, RANK_SLICES, rankOfSlice, type Priority } from "../ranks.ts";
+import { registerRunTemporaryLaunch,temporaryScopeBinding } from "../run-temporary-lifetime.ts";
 
 /**
  * The user-manager unit this process runs in, from its cgroup: the last
@@ -63,9 +64,11 @@ export function rankedScopeArgs(rank: Priority, env: NodeJS.ProcessEnv = process
   const cgroup = options.cgroup ?? selfCgroup();
   if (options.memoryMax === undefined && underRankSlice(cgroup)) return null;
   const owner = requireOwnUnit(cgroup);
+  const unit=`nts-${unitComponent('r')}.scope`;
+  const binding=temporaryScopeBinding(unit,owner,{slice:toolingSlice(env)??RANK_SLICES[rank],env});
   const memory = options.memoryMax === undefined ? [] : [`--property=MemoryMax=${options.memoryMax}`, "--property=MemorySwapMax=0"];
-  return ["--user", "--scope", "--quiet", "--collect", "--expand-environment=no", ...toolingSliceArgs(env, rank),
-    `--property=BindsTo=${owner}`, `--property=After=${owner}`, ...memory, "--"];
+  return ["--user", "--scope", "--quiet", "--collect", "--expand-environment=no", `--unit=${unit}`, ...toolingSliceArgs(env, rank),
+    ...binding, ...memory, "--"];
 }
 
 /** One manager call through its owner (user-manager.ts): an unanswered
@@ -157,7 +160,7 @@ export function requirePlacement(slice:string,how:'start'|'join',spawn?:UserMana
  * the `rank` its launcher's code names; a root without one is refused before
  * anything is created, so no run competes at a rank nobody chose. A slice
  * nested in a run shares its root's weight. */
-export function startBoundSlice(slice:string,boundTo:string,policy:{max?:number;rank?:Priority}={},spawn?:UserManagerSpawn):string{
+export function startBoundSlice(slice:string,boundTo:string,policy:{max?:number;rank?:Priority;env?:NodeJS.ProcessEnv}={},spawn?:UserManagerSpawn):string{
   if(!boundTo)throw new ToolingInstrumentError('tooling-setup','tooling slice requires a bound owner');
   checkedUnitName(slice);checkedUnitName(boundTo);
   if(rankRoot(slice)&&policy.rank===undefined)throw new ToolingInstrumentError('tooling-setup',`root slice ${slice} names no rank: a run under nts.slice competes at its rank's CPU weight (ranks.ts)`);
@@ -169,6 +172,7 @@ export function startBoundSlice(slice:string,boundTo:string,policy:{max?:number;
   const binds=bindsToProperties(boundTo);
   const control=(phase:UserManagerPhase,...args:string[])=>checked('systemctl',args,{phase},spawn);
   const [anchor]=[...requirePlacement(slice,'start',spawn)];
+  registerRunTemporaryLaunch(slice,boundTo,{env:policy.env});
   try{
     // A fixed name: a retry after a lost reply would read its own unit as
     // "already exists", so the start is asked once.

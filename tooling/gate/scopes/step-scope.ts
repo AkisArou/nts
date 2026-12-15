@@ -384,7 +384,7 @@ export class GateScopes {
     this.slice = newToolingSlice(false, env, rank);
     this.owner = ownerFile ? claimRunOwner(ownerFile, this.slice, reapPreviousRoot) : undefined;
     const owner = requireOwnUnit();
-    this.group = startBoundSlice(this.slice, owner, { rank });
+    this.group = startBoundSlice(this.slice, owner, { rank, env });
     this.identity=acquireCgroup(this.group);
     this.owner?.complete(this.identity);
   }
