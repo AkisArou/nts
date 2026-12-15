@@ -1906,7 +1906,13 @@ fn selected_callees_keep_their_writes_in_module_cut_replay() {
                 let diagnostics = &prepared.diagnostics;
                 let context = || format!("{backend:?} {route}, {effect}: {diagnostics:?}");
                 assert_eq!(
-                    prepared.program.module_evaluation_cuts.len(),
+                    diagnostics
+                        .iter()
+                        .filter(|d| {
+                            d.code == "NTS1005"
+                                && prepared.program.module_evaluation_cuts.contains(&d.primary)
+                        })
+                        .count(),
                     1,
                     "{}",
                     context()
