@@ -527,7 +527,7 @@ impl FuncBuilder<'_> {
     pub(super) fn evolving_storage(&self, symbol: u32) -> Option<HirType> {
         match self.evolving(symbol) {
             Evolving::Stored(storage) => Some(storage),
-            Evolving::NotEvolving | Evolving::Unstored { .. } => None,
+            Evolving::Declared | Evolving::Unstored { .. } => None,
         }
     }
 
@@ -540,7 +540,7 @@ impl FuncBuilder<'_> {
 
     /// Whether `symbol` is a function-local evolving declaration at all.
     pub(super) fn is_evolving(&self, symbol: u32) -> bool {
-        !matches!(self.evolving(symbol), Evolving::NotEvolving)
+        !matches!(self.evolving(symbol), Evolving::Declared)
     }
 
     fn evolving(&self, symbol: u32) -> Evolving {
@@ -556,7 +556,7 @@ impl FuncBuilder<'_> {
 
     fn settle_evolving(&self, symbol: u32) -> Evolving {
         let Some((name, initializer)) = self.evolving_declaration(symbol) else {
-            return Evolving::NotEvolving;
+            return Evolving::Declared;
         };
         // What each write stores: the right of a plain `=`, and the whole
         // expression of a compound assignment or a step, whose result is the
@@ -1207,8 +1207,8 @@ impl FuncBuilder<'_> {
 #[derive(Clone)]
 pub(super) enum Evolving {
     /// Declared some other way: an annotation, an initializer the checker
-    /// types, a parameter, or more than one declaration.
-    NotEvolving,
+    /// types, a parameter, or more than one declaration: not evolving.
+    Declared,
     /// One storage holds every write and answers every read.
     Stored(HirType),
     /// No storage; `agree` when every value the name can hold still has one

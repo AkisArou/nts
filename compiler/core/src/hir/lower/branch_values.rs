@@ -200,7 +200,7 @@ impl FuncBuilder<'_> {
                 None => Err(self.refuse_an_unstored_join(id)),
             };
         }
-        Ok(self.declared_merge(id, symbol, then_ty, else_ty))
+        Ok(self.declared_merge(id, symbol, then_ty, &else_ty))
     }
 
     /// The type a join's parameter for `symbol` takes, given the type of the
@@ -246,13 +246,13 @@ impl FuncBuilder<'_> {
         id: NodeId,
         symbol: u32,
         then_ty: HirType,
-        else_ty: HirType,
+        else_ty: &HirType,
     ) -> HirType {
         // Only where both arms are objects, which is where a sibling pair can
         // masquerade as one class. An erased arm is already the top and needs
         // no help; a numeric pair is a width question this does not answer.
         if !matches!(
-            (&then_ty, &else_ty),
+            (&then_ty, else_ty),
             (
                 HirType::Managed(ManagedType::Object(_)),
                 HirType::Managed(ManagedType::Object(_))
