@@ -137,7 +137,7 @@
       "counts": {
         "runtime/web-platform/test/wpt/harness.ts": 38
       },
-      "source": "sha256:bd1acec5ac4f1ee114bbeefdf7ac4cc713d5886c991124fd5614a50682daff5d"
+      "source": "sha256:b7852098a911d71d4b0b3e885bdac4ee8acbc48d1e6efc3f607ff34d035be6f6"
     },
     "tooling/conformance/ecmascript/icu-compiled/tsconfig.c.json": {
       "modules": [
@@ -1024,6 +1024,7 @@
         "tooling/gate/run-temporary-lifetime.ts",
         "tooling/gate/run-temporary-placement.test.ts",
         "tooling/gate/run-temporary-placement.ts",
+        "tooling/gate/run-temporary-receipt.ts",
         "tooling/gate/run-temporary.test.ts",
         "tooling/gate/run-temporary.ts",
         "tooling/gate/run.mjs",
@@ -1567,7 +1568,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:80654e2ff1dc3a0a7029c155f5dd336b4949d4214a92220b2b0a424d745cf712"
+      "source": "sha256:c7333a36324da90e899d1b608131be3ad0f7706e297505f40261bba19ce46351"
     }
   }
 }
