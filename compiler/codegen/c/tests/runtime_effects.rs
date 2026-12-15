@@ -1,8 +1,12 @@
-//! A no-raise helper must not reach the C pending-raise producer.
+//! Two contracts on the C runtime's helpers, checked over clang's call graph:
+//! a no-raise helper must not reach the C pending-raise producer, and a
+//! reads-only one (`NTS_READS_ONLY`, `runtime::READS_ONLY`) must write no
+//! runtime object.
 
 use nts_core::hir::runtime::{self, Raising};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 #[path = "runtime_effects/graph.rs"]
@@ -174,6 +178,209 @@ fn clang_sees_a_transitive_raise_but_not_diagnostic_text() {
         assert_eq!(
             graph.reaching(["nts_raise"]).contains("nts_math_imul"),
             expected
+        );
+    }
+}
+
+/// The runtime sources that need nothing else to compile. Every reads-only
+/// helper is defined in one of them or in the header they include, except the
+/// helpers in [`OUTSIDE_THE_GRAPH`].
+const READS_ONLY_SOURCES: [&str; 4] = [
+    "nts_runtime.c",
+    "nts_json.c",
+    "nts_unicode.c",
+    "nts_normalize.c",
+];
+
+/// Reads-only helpers whose definitions this check cannot parse.
+/// `nts_gobject_is_boxed` is in `nts_gobject.c`, which needs `GLib`'s headers.
+/// It tests a `GType` against a value's handle and reads no runtime object's
+/// header. A new reads-only helper outside the parsed sources fails below, so
+/// it is either moved, or named here with its reason.
+const OUTSIDE_THE_GRAPH: [&str; 1] = ["nts_gobject_is_boxed"];
+
+/// The readers that memoize into a string's header: the content facts and
+/// proved prefix, the hash, and the terminator. The check must find each of
+/// them by both of its signals, or it is no longer looking.
+const STRING_HEADER_MEMOS: [&str; 3] =
+    ["nts_str_scan_facts", "nts_hash_string", "nts_str_terminate"];
+
+fn runtime_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../runtime/c")
+}
+
+/// Clang's AST dump of `source`, a runtime file or `-` for `input`.
+fn ast_dump(generated: &Path, source: &str, definitions: &[&str], input: Option<&str>) -> String {
+    let mut command = std::process::Command::new("clang");
+    command
+        .current_dir(generated)
+        .args(["-std=c11", "-Xclang", "-ast-dump", "-fsyntax-only"])
+        .args(definitions)
+        .arg("-I")
+        .arg(generated)
+        .arg("-I")
+        .arg(runtime_dir());
+    if input.is_some() {
+        command.args(["-x", "c", "-"]);
+    } else {
+        command.arg(runtime_dir().join(source));
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("clang is required to check C memory contracts");
+    let mut stdin = child.stdin.take().expect("piped source");
+    if let Some(input) = input {
+        stdin
+            .write_all(input.as_bytes())
+            .expect("write the source control");
+    }
+    drop(stdin);
+    let output = child.wait_with_output().expect("clang's AST dump");
+    assert!(
+        output.status.success(),
+        "{source}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("clang prints UTF-8")
+}
+
+/// The generated tables `nts_unicode.c` and `nts_normalize.c` include.
+fn generated_tables(name: &str) -> crate::scratch::StdScratchDir {
+    let out = crate::scratch::StdScratchDir::in_std_target(name);
+    for file in nts_codegen_c::support_files(nts_codegen_c::UnicodeNeeds::ALL) {
+        if file.name.ends_with("_tables.h") {
+            file.write(&out).expect("write a generated table");
+        }
+    }
+    out
+}
+
+/// The graph of every reads-only source, under both memory providers: a
+/// helper's promise must hold in the build the program chooses.
+fn reads_only_graph(generated: &Path) -> Graph {
+    let mut graph = Graph::default();
+    for source in READS_ONLY_SOURCES {
+        for provider in [&[][..], &["-DNTS_PROVIDER_RC"][..]] {
+            graph.add(&ast_dump(generated, source, provider, None));
+        }
+    }
+    graph
+}
+
+/// `pure` licenses the optimizer to answer a second call from the first and
+/// to move a call across loads of what it reads. A reader that memoizes into
+/// an object's header changes no value it returns, and is still not pure:
+/// `nts_json_first_escape` was marked so while its scan wrote the string's
+/// flags and proved prefix, and a facts read after the call could then be
+/// folded with one before it. Such a helper takes a `runtime::MemoryEffect`
+/// (`StringFacts`) instead. `READS_ONLY` is the one source: the header must
+/// agree with it, and the LLVM tables are generated from the header.
+#[test]
+fn reads_only_helpers_write_no_runtime_object() {
+    let generated = generated_tables("clang-reads-only");
+    let graph = reads_only_graph(generated.as_path());
+    for memo in STRING_HEADER_MEMOS {
+        assert!(
+            graph
+                .stores
+                .get(memo)
+                .is_some_and(|writes| writes.anywhere.is_some()),
+            "the store signal no longer finds {memo}"
+        );
+        assert!(
+            graph.const_casts.contains_key(memo),
+            "the const-cast signal no longer finds {memo}"
+        );
+    }
+    let unplaced: Vec<_> = runtime::READS_ONLY
+        .iter()
+        .filter(|name| graph.defined.contains(**name) == OUTSIDE_THE_GRAPH.contains(name))
+        .collect();
+    assert!(
+        unplaced.is_empty(),
+        "reads-only helpers the graph does not define, or that OUTSIDE_THE_GRAPH \
+         names though it does: {unplaced:?}"
+    );
+    let writes = graph.writes();
+    let writing: Vec<_> = runtime::READS_ONLY
+        .iter()
+        .filter(|name| writes.get(**name).is_some_and(graph::Writes::any))
+        .map(|name| Graph::explain(&writes, name))
+        .collect();
+    assert!(
+        writing.is_empty(),
+        "reads-only helpers that write a runtime object:\n{}",
+        writing.join("\n")
+    );
+    let indirect = graph.reaching(graph.indirect.iter().map(|(owner, _)| owner.as_str()));
+    let calling: Vec<_> = runtime::READS_ONLY
+        .iter()
+        .filter(|name| indirect.contains(**name))
+        .collect();
+    assert!(
+        calling.is_empty(),
+        "reads-only helpers that reach a call through a pointer, whose writes \
+         this check cannot see: {calling:?}"
+    );
+}
+
+/// Each way of writing is seen, through the runtime's own helpers, and a read
+/// or a write to the caller's own frame is not taken for one.
+#[test]
+fn clang_sees_each_way_a_reader_writes() {
+    let generated = generated_tables("clang-reads-only-controls");
+    let runtime = ast_dump(
+        generated.as_path(),
+        "nts_runtime.c",
+        &["-DNTS_PROVIDER_RC"],
+        None,
+    );
+    for (body, expected) in [
+        (
+            "static bool prove(const NtsString *s) { return nts_str_proved(s, NTS_STRING_ASCII) != 0; }\n\
+             bool probe(const NtsString *s) { return prove(s); }",
+            true,
+        ),
+        (
+            "bool probe(const NtsString *s) { ((NtsString *)s)->flags |= NTS_STRING_ASCII; return true; }",
+            true,
+        ),
+        (
+            "bool probe(NtsString *s) { s->flags |= NTS_STRING_ASCII; return true; }",
+            true,
+        ),
+        (
+            "static void fill(NtsUnits *out) { out->length = 1; }\n\
+             bool probe(NtsUnits *units) { fill(units); return true; }",
+            true,
+        ),
+        (
+            "bool probe(const NtsString *s) { return (s->flags & NTS_STRING_ASCII) != 0; }",
+            false,
+        ),
+        (
+            "static void fill(NtsUnits *out) { out->length = 1; }\n\
+             bool probe(const NtsString *s) { NtsUnits units; fill(&units); return units.length != (uint32_t)(s != 0); }",
+            false,
+        ),
+    ] {
+        let source = format!("#include \"nts_runtime.h\"\n{body}\n");
+        let mut graph = Graph::of(&runtime);
+        graph.add(&ast_dump(
+            generated.as_path(),
+            "control",
+            &[],
+            Some(&source),
+        ));
+        let writes = graph.writes();
+        assert_eq!(
+            writes.get("probe").is_some_and(graph::Writes::any),
+            expected,
+            "{body}: {}",
+            Graph::explain(&writes, "probe")
         );
     }
 }

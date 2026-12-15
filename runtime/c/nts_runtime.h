@@ -53,7 +53,19 @@
  * the lowering turns that into the `RangeError` node raises, so the check must
  * survive being compiled. */
 #define NTS_ALLOCATES_OR_NULL __attribute__((malloc))
-/* Some readers allocate scratch whose census effects are observable. */
+/* `pure`: the call reads memory and writes none a caller can see, so an
+ * optimizer may answer a second call from the first and move one across loads
+ * of what it reads. A reader that memoizes into a runtime object's header --
+ * a string's content facts and proved prefix (`nts_str_scan_facts`), its hash,
+ * its terminator -- returns the same value either way and is still not pure: a
+ * header read after its call could be folded with one before it. Such a
+ * helper stays off this macro and declares its memory effect in
+ * `hir/runtime.rs` (`MemoryEffect::StringFacts`). No `NTS_READS_ONLY` helper
+ * may reach a store into an `Nts` object through a pointer, or a cast that
+ * drops one's `const`: `compiler/codegen/c/tests/runtime_effects.rs` checks
+ * that over the runtime's call graph.
+ *
+ * Some readers allocate scratch whose census effects are observable. */
 #ifdef NTS_MEMORY_CENSUS
 #define NTS_READS_ONLY
 #else
@@ -165,6 +177,9 @@ NTS_RUNTIME_SYMBOLS_BEGIN
  *      it, or a second call may be answered from the first. `nts_raising` is
  *      the worked example, and the `returns_nonnull` note on
  *      `NTS_ALLOCATES_OR_NULL` above is the same hazard one attribute over.
+ *      Nor may a helper that writes any object's header, a memo included:
+ *      `compiler/codegen/c/tests/runtime_effects.rs` holds every
+ *      `READS_ONLY` helper to writing no runtime object.
  *
  *   Raising effects are a separate contract in the shared
  *   `compiler/core/src/hir/runtime.rs` helper catalog: every helper declares
