@@ -19,14 +19,14 @@
 // to `Square#area`, and answered 0 and 4 where node answers 1 and 13.
 // `initNullSiblings` cast a `Circle` to a `Square` the same way, which clang
 // rejected. Now one owner (`FuncBuilder::evolving_storage`) settles the
-// storage -- the representation every read agrees on, where every write fits
-// it -- and every write, merge, loop header, `switch` clause, `try` exit and
-// closure cell takes it, exactly as the annotated spelling does.
+// storage -- the representation every read can be served from, where every
+// write fits it -- and every write, merge, loop header, `switch` clause, `try`
+// exit and closure cell takes it, exactly as the annotated spelling does.
 //
 // Each row has its annotated twin beside it, which agreed with node before the
-// change and must keep doing so. The rows the owner declines -- reads that
-// disagree, a write no node carries -- are refused by name, never compiled at a
-// guessed type: `tests/refusals/evolving-let-without-one-storage`.
+// change and must keep doing so. The rows the owner declines -- two concrete
+// reads that differ, a write no node carries -- are refused by name, never
+// compiled at a guessed type: `tests/refusals/evolving-let-without-one-storage`.
 
 import { work as subjectWork } from "./subject.ts";
 import { work as controlWork } from "./control.ts";
@@ -201,6 +201,80 @@ export function branchNumberWholeAnnotated(seed: number): number {
   }
   const held = picked;
   return held === null ? -1 : held + 1;
+}
+
+// Reads that see different values are served from the erased storage, which
+// holds them all: a number and a string, and a number read whole beside the
+// same number narrowed.
+
+export function numberOrString(seed: number): number {
+  let x;
+  if (seed > 3) {
+    x = seed;
+  } else {
+    x = "s" + seed;
+  }
+  return typeof x === "string" ? x.length : x;
+}
+
+export function numberOrStringAnnotated(seed: number): number {
+  let x: number | string;
+  if (seed > 3) {
+    x = seed;
+  } else {
+    x = "s" + seed;
+  }
+  return typeof x === "string" ? x.length : x;
+}
+
+export function numberOrNullNarrowed(seed: number): number {
+  let x;
+  if (seed > 3) {
+    x = seed;
+  } else {
+    x = null;
+  }
+  return x === null ? -1 : x;
+}
+
+export function numberOrNullNarrowedAnnotated(seed: number): number {
+  let x: number | null;
+  if (seed > 3) {
+    x = seed;
+  } else {
+    x = null;
+  }
+  return x === null ? -1 : x;
+}
+
+// A name nothing writes, and one written only before its loop whose update is
+// unreachable: the checker types that `++x` as `any`, so its reads are a
+// number and an erased value, and the storage is erased.
+
+export function neverWritten(seed: number): number {
+  var x;
+  return typeof x === "undefined" ? seed : -1;
+}
+
+export function neverWrittenAnnotated(seed: number): number {
+  var x: number | undefined;
+  return typeof x === "undefined" ? seed : -1;
+}
+
+export function unreachableUpdate(seed: number): number {
+  var x;
+  for (x = 0; x < 1; ++x) {
+    return seed + x;
+  }
+  return -1;
+}
+
+export function unreachableUpdateAnnotated(seed: number): number {
+  var x: number;
+  for (x = 0; x < 1; ++x) {
+    return seed + x;
+  }
+  return -1;
 }
 
 // Merges of two objects, where taking one arm's type was a wrong answer.

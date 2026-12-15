@@ -459,24 +459,8 @@ impl FuncBuilder<'_> {
     /// the first assignment sees a narrower type than one after it, and picking
     /// whichever came first in the node list would be picking arbitrarily.
     pub(super) fn evolved_type(&self, name: NodeId) -> Option<HirType> {
-        let symbol = self.node(name).symbol?;
         let mut settled: Option<HirType> = None;
-        for &id in self.snapshot.mentions_of(symbol) {
-            if id == name {
-                continue;
-            }
-            let Some(ty) = self.type_of(id) else {
-                continue;
-            };
-            // An unsettled observation is not a disagreement. `var xs = []`
-            // leaves `never[]` on the declaration *and* on every reference the
-            // checker had not yet widened, and letting one of those veto a
-            // settled sibling is what kept `var bases = []; bases[0] = 1`
-            // without a type at module scope -- 26 files of the slice-1
-            // `test/language` population.
-            if is_an_unsettled_array(&ty) {
-                continue;
-            }
+        for ty in self.read_types(name) {
             match &settled {
                 Some(known) if *known != ty => return None,
                 Some(_) => {}
@@ -484,6 +468,59 @@ impl FuncBuilder<'_> {
             }
         }
         settled
+    }
+
+    /// What each mention of `name`'s symbol other than the declaration reads
+    /// as, where the checker settled it.
+    ///
+    /// An unsettled observation is not a disagreement. `var xs = []` leaves
+    /// `never[]` on the declaration *and* on every reference the checker had
+    /// not yet widened, and letting one of those veto a settled sibling is what
+    /// kept `var bases = []; bases[0] = 1` without a type at module scope -- 26
+    /// files of the slice-1 `test/language` population.
+    fn read_types(&self, name: NodeId) -> Vec<HirType> {
+        let Some(symbol) = self.node(name).symbol else {
+            return Vec::new();
+        };
+        self.snapshot
+            .mentions_of(symbol)
+            .iter()
+            .filter(|&&id| id != name)
+            .filter_map(|&id| self.type_of(id))
+            .filter(|ty| !is_an_unsettled_array(ty))
+            .collect()
+    }
+
+    /// The one representation every read of an evolving local can be served
+    /// from: the reads' slot types, joined.
+    ///
+    /// Where [`Self::evolved_type`] wants every read to agree, a storage only
+    /// has to *hold* what each read sees, and the erased value holds every
+    /// other one. So an erased read widens the answer to erased instead of
+    /// vetoing it, and a read the checker types `undefined` -- `var x; return
+    /// x` -- is the slot that can hold one ([`in_a_slot`]). An erased read is
+    /// also how the checker types a mention it could not follow: `var x; for
+    /// (x = 0; x < 1; ++x) return f(x)` types the unreachable `++x` as `any`,
+    /// which can see the `undefined` the slot holds before `x = 0`, and the
+    /// numbers its other reads see narrow out of the erased storage. Two
+    /// concrete reads that differ have no one storage: `None`.
+    fn joined_reads(&self, name: NodeId) -> Option<HirType> {
+        let mut joined: Option<HirType> = None;
+        for read in self.read_types(name) {
+            let read = in_a_slot(read);
+            joined = Some(match joined {
+                None => read,
+                Some(known) if known == read => known,
+                Some(known)
+                    if (known == HirType::Erased && erasable(&read))
+                        || (read == HirType::Erased && erasable(&known)) =>
+                {
+                    HirType::Erased
+                }
+                Some(_) => return None,
+            });
+        }
+        joined
     }
 
     /// What a function-local *evolving* declaration is stored as, for its
@@ -504,7 +541,7 @@ impl FuncBuilder<'_> {
     ///
     /// **The reads say what it is, and every write has to fit.** The checker's
     /// type at a read is the union of the writes reaching it, so the
-    /// representation the reads agree on ([`Self::evolved_type`]) holds every
+    /// representation the reads are served from ([`Self::joined_reads`]) holds every
     /// write a read can observe -- and coercing each write to it is an
     /// identity or an upcast. A write no read observes can still be anything
     /// (`x = box; x = square; x.area()`), and coercing *that* would refuse a
@@ -571,7 +608,7 @@ impl FuncBuilder<'_> {
                 writes.push(self.written_value(at));
             }
         }
-        let stored = self.evolved_type(name).and_then(|read| {
+        let stored = self.joined_reads(name).and_then(|read| {
             let absent = writes
                 .iter()
                 .flatten()
@@ -663,8 +700,7 @@ impl FuncBuilder<'_> {
         };
         match (&held, storage) {
             (held, storage) if held == storage => true,
-            (HirType::Void | HirType::NativePointer(_), _) => false,
-            (_, HirType::Erased) => true,
+            (held, HirType::Erased) => erasable(held),
             (
                 HirType::Managed(ManagedType::Object(held)),
                 HirType::Managed(ManagedType::Object(storage)),
@@ -1201,6 +1237,12 @@ impl FuncBuilder<'_> {
         }
         Err(self.refuse_nameless(id, &self.describe_name(id, symbol)))
     }
+}
+
+/// Whether the erased value can hold a `ty`: everything but nothing (`Void`)
+/// and a native pointer, which has no tag and must not escape into one.
+fn erasable(ty: &HirType) -> bool {
+    !matches!(ty, HirType::Void | HirType::NativePointer(_))
 }
 
 /// What [`FuncBuilder::evolving`] settled about one name.
