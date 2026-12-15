@@ -1,4 +1,10 @@
-// expect: NTS1003 `sentinelRead` cannot be compiled because it reads `X`, whose initializer was not compiled
+// expect: NTS1003 `sentinelRead` cannot be compiled because it reads `X`, which a module statement evaluation skips would have assigned
+//
+// `X = null` compiles on its own. Its whole statement is cut (NTS1005) because
+// its sibling declarator calls `Reflect.apply`, so `X` is stale: the statement
+// evaluation skips would have assigned it. This fixture pins that wording. A
+// reader of a stale binding names the skipped statement, not a failed
+// initializer of its own.
 //
 // The module-evaluation integration test also checks the readers in main.ts
 // and reader.ts after putting published in its own declaration.
