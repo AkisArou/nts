@@ -792,18 +792,20 @@ fn placed(func: &Func) -> impl Iterator<Item = &super::Op> {
         .map(|id| &func.values[id.0 as usize])
 }
 
-/// Remove every function the roots cannot reach, and report how many.
 /// Every function the roots can reach, telling `edge` how each edge enters
 /// its target: `true` for a direct call written in the program, `false` for
 /// every other way in -- a root, a dispatch row, the runtime calling back, a
 /// bridge, an interface target. [`prune`] keeps what this reaches;
 /// [`entered_only_directly`] asks which functions no `false` edge enters.
 /// One walk for both, so an edge added for pruning is an indirect entry for
-/// every reader of the second without anyone listing it twice.
+/// every reader of the second without anyone listing it twice. `edge` is a
+/// trait object so that the walk is compiled once: two copies of it left the
+/// per-op work they share out of line in both, which cost pruning 7% of its
+/// instructions.
 fn walk<'p>(
     program: &'p Program,
     roots: Roots<'_>,
-    mut edge: impl FnMut(&'p str, bool),
+    edge: &mut dyn FnMut(&'p str, bool),
 ) -> FxHashSet<&'p str> {
     // Both indexes read the program once for questions this walk asks per
     // name and per external call: which function answers to a name, and which
@@ -836,13 +838,29 @@ fn walk<'p>(
     for name in &pending {
         edge(name, false);
     }
+    // Enter the function `target` names, by a direct call written in the
+    // program or not.
+    let mut follow = |target: &str,
+                      written: bool,
+                      reached: &mut FxHashSet<&'p str>,
+                      pending: &mut Vec<&'p str>| {
+        let Some(callee) = by_name
+            .get(target)
+            .map(|at| program.funcs[*at].name.as_str())
+        else {
+            return;
+        };
+        edge(callee, written);
+        if reached.insert(callee) {
+            pending.push(callee);
+        }
+    };
 
     while let Some(name) = pending.pop() {
         let Some(func) = by_name.get(name).map(|at| &program.funcs[*at]) else {
             continue;
         };
         let mut targets = dispatch.enter(func);
-        let mut direct: Vec<&str> = Vec::new();
         for op in placed(func) {
             targets.extend(called_by_the_runtime(
                 program,
@@ -874,7 +892,7 @@ fn walk<'p>(
                 OpKind::Call {
                     callee: Callee::Direct(target),
                     ..
-                } => direct.push(target.as_str()),
+                } => follow(target, true, &mut reached, &mut pending),
                 // What a bridge calls to convert an argument C passes.
                 OpKind::NativeBridge { bridging, .. } => {
                     targets.extend(
@@ -891,18 +909,8 @@ fn walk<'p>(
                 _ => {}
             }
         }
-        let tagged = targets
-            .into_iter()
-            .map(|target| (target, false))
-            .chain(direct.into_iter().map(|target| (target, true)));
-        for (target, written) in tagged {
-            let Some(callee) = by_name.get(target).map(|at| &program.funcs[*at]) else {
-                continue;
-            };
-            edge(callee.name.as_str(), written);
-            if reached.insert(callee.name.as_str()) {
-                pending.push(callee.name.as_str());
-            }
+        for target in targets {
+            follow(target, false, &mut reached, &mut pending);
         }
     }
     reached
@@ -917,7 +925,7 @@ pub(super) fn entered_only_directly(program: &Program, roots: Roots<'_>) -> FxHa
     // The runtime calls these with arguments the program does not show, even
     // in an executable whose roots do not name them.
     indirect.extend(callback_names(program));
-    let reached = walk(program, roots, |target, direct| {
+    let reached = walk(program, roots, &mut |target, direct| {
         if !direct {
             indirect.insert(target);
         }
@@ -929,8 +937,9 @@ pub(super) fn entered_only_directly(program: &Program, roots: Roots<'_>) -> FxHa
         .collect()
 }
 
+/// Remove every function the roots cannot reach, and report how many.
 pub fn prune(program: &mut Program, roots: Roots<'_>) -> usize {
-    let keep: FxHashSet<String> = walk(program, roots, |_, _| {})
+    let keep: FxHashSet<String> = walk(program, roots, &mut |_, _| {})
         .into_iter()
         .map(str::to_owned)
         .collect();
