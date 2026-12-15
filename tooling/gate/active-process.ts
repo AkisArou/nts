@@ -47,8 +47,9 @@ function diagnosticRead<T>(read:()=>T):T|UnavailableDiagnostic{
   try{return read();}catch(error){return {unavailable:String(error)};}
 }
 
-function descriptorSnapshot(directory:string,expired:()=>boolean){
-  const entries:{fd:string;target:string|UnavailableDiagnostic}[]=[];
+type DescriptorSnapshot={entries:{fd:string;target:string|UnavailableDiagnostic}[];omitted:number;scanIncomplete?:true};
+function descriptorSnapshot(directory:string,expired:()=>boolean):DescriptorSnapshot{
+  const entries:DescriptorSnapshot['entries']=[];
   let omitted=0;
   const descriptors=opendirSync(directory);
   try{
@@ -116,73 +117,122 @@ export function processWaitReader(pid:number):(file:'status'|'wchan')=>string{
   return file=>readFileSync(`/proc/${pid}/${file}`,'utf8');
 }
 
+/** The procfs reads one inactivity snapshot makes, so a test can script each
+ * fault. `stat` answers undefined only once the entry is gone and throws any
+ * other fault; `survey` reads an unrelated process, whose unreadable record is
+ * absent. `pids` lists processes lazily and closes its listing when left. */
+export type InactivityProcfs={
+  stat(pid:number):ProcessStat|undefined;
+  survey(pid:number):ProcessStat|undefined;
+  pids(expired:()=>boolean):Iterable<number>;
+  wait(pid:number,expired:()=>boolean):ProcessWait;
+  fds(pid:number,expired:()=>boolean):DescriptorSnapshot;
+  cgroup(pid:number):string|undefined;
+};
+
 function processCgroup(pid:number):string|undefined{
   return /^0::(\/.*)$/m.exec(readFileSync(`/proc/${pid}/cgroup`,'utf8'))?.[1];
 }
 
+function* procPids(expired:()=>boolean):Generator<number>{
+  const proc=opendirSync('/proc');
+  try{
+    while(!expired()){
+      const entry=proc.readSync();
+      if(!entry)return;
+      if(/^\d+$/.test(entry.name))yield Number(entry.name);
+    }
+  }finally{proc.closeSync();}
+}
+
+export const liveInactivityProcfs:InactivityProcfs={
+  stat:pid=>readProcessStat(pid),
+  survey:pid=>readProcessStat(pid,undefined,unreadableIsAbsent),
+  pids:procPids,
+  wait:(pid,expired)=>processWait(processWaitReader(pid),expired),
+  fds:(pid,expired)=>descriptorSnapshot(`/proc/${pid}/fd`,expired),
+  cgroup:processCgroup,
+};
+
 /** A systemd scope may retain a helper that opened a new session. Observe
  * only an explicitly named launch scope that the owned leader has entered. */
-function commandScope(pid:number,command:string,args:readonly string[]):string|undefined{
+function commandScope(pid:number,command:string,args:readonly string[],procfs:InactivityProcfs):string|undefined{
   if(basename(command)!=='systemd-run'||!args.includes('--scope'))return;
   const unitOption=args.indexOf('--unit');
   const argument=args.find(value=>value.startsWith('--unit='))?.slice('--unit='.length)
     ??(unitOption<0?undefined:args[unitOption+1]);
   if(!argument||!/^[a-zA-Z0-9_.:@-]+$/.test(argument))return;
   const unit=argument.endsWith('.scope')?argument:argument+'.scope';
-  const scope=diagnosticRead(()=>processCgroup(pid));
+  const scope=diagnosticRead(()=>procfs.cgroup(pid));
   return typeof scope==='string'&&scope.endsWith('/'+unit)?scope:undefined;
 }
 
-function* snapshotPids(leader:number,expired:()=>boolean):Generator<number>{
-  yield leader;
-  const proc=opendirSync('/proc');
-  try{
-    while(!expired()){
-      const entry=proc.readSync();
-      if(!entry)return;
-      if(/^\d+$/.test(entry.name)&&Number(entry.name)!==leader)yield Number(entry.name);
-    }
-  }finally{proc.closeSync();}
-}
-
 /** Evidence only. Read procfs links without opening their targets. A process
- * must still have the sampled birth at the end of its snapshot. */
-function inactivitySnapshot(birth:ProcessGroupBirth,command:string,args:readonly string[],now:()=>number):string{
-  const report=diagnosticRead(()=>{
-    const deadline=now()+INACTIVITY_SNAPSHOT_MS;
-    const expired=()=>now()>=deadline;
-    const expected={started:birth.started,group:birth.pid,session:birth.pid};
-    const leader=readProcessStat(birth.pid);
-    assertProcessGroupIdentity(birth.pid,expected,leader);
-    const scope=leader?.live?commandScope(birth.pid,command,args):undefined;
-    const belongs=(pid:number,stat:ProcessStat)=>stat.started>=birth.started&&(
-      stat.session===birth.pid||scope!==undefined&&diagnosticRead(()=>{
-        const path=processCgroup(pid);
-        return path===scope||path?.startsWith(scope+'/')===true;
-      })===true);
-    const processes:unknown[]=[];
-    if(!leader)processes.push({pid:birth.pid,disposition:'departed before capture'});
-    else if(!leader.live)processes.push({pid:birth.pid,comm:leader.comm,state:leader.state,disposition:'exited before capture'});
-    for(const pid of snapshotPids(birth.pid,expired)){
+ * must still have the sampled birth at the end of its snapshot. Each stage
+ * records its own fault beside what it captured: `processes` is always a list,
+ * and `unavailable` names the first stage that could not be read. */
+export function inactivitySnapshot(birth:ProcessGroupBirth,command:string,args:readonly string[],now:()=>number,
+  procfs:InactivityProcfs=liveInactivityProcfs):string{
+  const processes:unknown[]=[];
+  let unavailable:string|undefined,scope:string|undefined,incomplete=false;
+  const fault=(stage:string,error:unknown)=>{unavailable??=`${stage}: ${String(error)}`;};
+  const report=()=>JSON.stringify({leader:birth.pid,...(scope===undefined?{}:{scope}),processes,
+    ...(incomplete||expired()?{scanIncomplete:true}:{}),
+    ...(unavailable!==undefined?{unavailable}:!processes.length?{unavailable:'no live owned process was readable'}:{})});
+  // A clock fault ends the capture at once, as an expired deadline would.
+  let deadline=Number.NaN;
+  const expired=()=>{
+    if(Number.isNaN(deadline))return true;
+    try{return now()>=deadline;}catch(error){fault('clock unreadable during capture',error);deadline=Number.NaN;return true;}
+  };
+  try{deadline=now()+INACTIVITY_SNAPSHOT_MS;}catch(error){fault('clock unreadable before capture',error);return report();}
+  const expected={started:birth.started,group:birth.pid,session:birth.pid};
+  // The fence: a group whose identity changed is another command's, so
+  // nothing captured under it is this command's evidence.
+  const changed=(stage:string,current:ProcessStat|undefined)=>{
+    const refused=diagnosticRead(()=>assertProcessGroupIdentity(birth.pid,expected,current));
+    if(!refused)return false;
+    processes.length=0;scope=undefined;unavailable=`command group changed ${stage}: ${refused.unavailable}`;
+    return true;
+  };
+  const leader=diagnosticRead(()=>procfs.stat(birth.pid));
+  if(leader&&'unavailable' in leader){
+    fault('leader stat unreadable before capture',leader.unavailable);
+    processes.push({pid:birth.pid,disposition:'stat unreadable before capture',unavailable:leader.unavailable});
+  }else if(changed('before capture',leader))return report();
+  else if(!leader)processes.push({pid:birth.pid,disposition:'departed before capture'});
+  else if(!leader.live)processes.push({pid:birth.pid,comm:leader.comm,state:leader.state,disposition:'exited before capture'});
+  const live=leader&&!('unavailable' in leader)&&leader.live?leader:undefined;
+  if(live)scope=commandScope(birth.pid,command,args,procfs);
+  const belongs=(pid:number,stat:ProcessStat)=>stat.started>=birth.started&&(
+    stat.session===birth.pid||scope!==undefined&&diagnosticRead(()=>{
+      const path=procfs.cgroup(pid);
+      return path===scope||path?.startsWith(scope+'/')===true;
+    })===true);
+  const capture=(pid:number,observed:ProcessStat)=>{
+    const wait=diagnosticRead(()=>procfs.wait(pid,expired));
+    const fds=diagnosticRead(()=>procfs.fds(pid,expired));
+    const current=diagnosticRead(()=>procfs.stat(pid));
+    if(!current)processes.push({pid,disposition:'departed during capture'});
+    else if('unavailable' in current)processes.push({pid,disposition:'stat unreadable during capture',...current});
+    else if(current.started!==observed.started)processes.push({pid,disposition:'birth changed during capture'});
+    else if(!current.live)processes.push({pid,comm:current.comm,state:current.state,disposition:'exited during capture'});
+    else if(!belongs(pid,current))processes.push({pid,disposition:'ownership changed during capture'});
+    else processes.push({pid,comm:observed.comm,...('unavailable' in wait?{wait}:wait),fds});
+  };
+  if(live&&!expired()&&belongs(birth.pid,live))capture(birth.pid,live);
+  try{
+    for(const pid of procfs.pids(expired)){
       if(expired())break;
-      const observed=pid===birth.pid?leader:readProcessStat(pid,undefined,unreadableIsAbsent);
-      if(!observed?.live||!belongs(pid,observed))continue;
-      const root=`/proc/${pid}`;
-      const wait=diagnosticRead(()=>processWait(processWaitReader(pid),expired));
-      const fds=diagnosticRead(()=>descriptorSnapshot(`${root}/fd`,expired));
-      const current=diagnosticRead(()=>readProcessStat(pid));
-      if(!current)processes.push({pid,disposition:'departed during capture'});
-      else if('unavailable' in current)processes.push({pid,disposition:'stat unreadable during capture',...current});
-      else if(current.started!==observed.started)processes.push({pid,disposition:'birth changed during capture'});
-      else if(!current.live)processes.push({pid,comm:current.comm,state:current.state,disposition:'exited during capture'});
-      else if(!belongs(pid,current))processes.push({pid,disposition:'ownership changed during capture'});
-      else processes.push({pid,comm:observed.comm,...('unavailable' in wait?{wait}:wait),fds});
+      if(pid===birth.pid)continue;
+      const observed=procfs.survey(pid);
+      if(observed?.live&&belongs(pid,observed))capture(pid,observed);
     }
-    assertProcessGroupIdentity(birth.pid,expected,readProcessStat(birth.pid));
-    return {scope,processes,...(expired()?{scanIncomplete:true}:{}),
-      ...(!processes.length?{unavailable:'no live owned process was readable'}:{})};
-  });
-  return JSON.stringify({leader:birth.pid,...report});
+  }catch(error){incomplete=true;fault('process listing failed during capture',error);}
+  const closing=diagnosticRead(()=>procfs.stat(birth.pid));
+  if(closing&&'unavailable' in closing)fault('leader stat unreadable after capture',closing.unavailable);
+  else changed('during capture',closing);
+  return report();
 }
 /** Read-only identity and counters; a rooted observer gains no signal owner. */
 export function commandProcessIdentity(pid:number){return processAt(pid);}

@@ -3,13 +3,13 @@ import {spawn} from 'node:child_process';
 import {existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {test} from 'node:test';
-import {activeCommand,processWait,processWaitReader,type CommandObservations,type BoundedEntry,type ProcessWaitRead} from './active-command.ts';
+import {activeCommand,inactivitySnapshot,liveInactivityProcfs,processWait,processWaitReader,type CommandObservations,type BoundedEntry,type InactivityProcfs,type ProcessWaitRead} from './active-command.ts';
 import {commandObservationFixture} from './command-observations-fixture.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {testScratch} from './test-scratch.ts';
 import {spawnTest,waitFor} from './test-wait.ts';
 import {readStepInstrument} from './step-result.ts';
-import {readProcessStat} from '../differential/process-stat/main.ts';
+import {readProcessStat,type ProcessStat} from '../differential/process-stat/main.ts';
 
 function fixture(t:Parameters<typeof fixtureEnvironment>[0]){
   const root=testScratch(t,'command-observations'),ready=join(root,'ready'),release=join(root,'release');
@@ -131,6 +131,65 @@ test('an expired snapshot deadline stops re-reading an unsettled wait',()=>{
   const proc=scriptedProc([[[running,10,2],'do_epoll_wait',[asleep,11,2]]]);
   assert.deepEqual(processWait(proc.read,()=>true),{unavailable:'no paired read settled (1 attempted)',
     reads:[{before:mark([running,10,2]),wchan:'do_epoll_wait',after:mark([asleep,11,2])}]});
+});
+
+/** A scripted procfs for one inactivity snapshot: leader 51, born at 100,
+ * with one owned child 52. Each test replaces the read it faults. */
+const birth={version:1,pid:51,started:100,boot:'scripted'} as const;
+const owned=(pid:number,over:Partial<ProcessStat>={}):ProcessStat=>({parent:pid===51?1:51,group:51,session:51,cpu:0,own:0,started:100,
+  busy:false,live:true,state:'S',comm:'node',...over});
+const scriptedSnapshotProc=(over:Partial<InactivityProcfs>={}):InactivityProcfs=>({
+  stat:pid=>pid===51||pid===52?owned(pid):undefined,survey:pid=>pid===52?owned(pid):undefined,pids:()=>[51,52],
+  wait:()=>({state:asleep,wchan:'do_epoll_wait'}),fds:pid=>({entries:[{fd:'3',target:`/held/${pid}`}],omitted:0}),cgroup:()=>undefined,...over});
+type SnapshotReport={leader:number;processes:{pid:number;disposition?:string;unavailable?:string;fds?:unknown}[];scanIncomplete?:true;unavailable?:string};
+const scriptedSnapshot=(procfs:InactivityProcfs,now:()=>number=()=>0)=>
+  JSON.parse(inactivitySnapshot(birth,'node',[],now,procfs)) as SnapshotReport;
+const eio=()=>Object.assign(new Error('EIO: i/o error, read'),{code:'EIO'});
+const captured=(pid:number)=>({pid,comm:'node',state:asleep,wchan:'do_epoll_wait',fds:{entries:[{fd:'3',target:`/held/${pid}`}],omitted:0}});
+
+test('an inactivity snapshot records its leader and owned child',()=>{
+  assert.deepEqual(scriptedSnapshot(scriptedSnapshotProc()),{leader:51,processes:[captured(51),captured(52)]});
+});
+
+test('an unreadable leader stat keeps the processes list and the owned child',()=>{
+  let reads=0;
+  const report=scriptedSnapshot(scriptedSnapshotProc({stat:pid=>{if(pid===51&&reads++===0)throw eio();return owned(pid);}}));
+  assert.deepEqual(report.processes,[{pid:51,disposition:'stat unreadable before capture',unavailable:'Error: EIO: i/o error, read'},captured(52)]);
+  assert.equal(report.unavailable,'leader stat unreadable before capture: Error: EIO: i/o error, read');
+  assert.equal(report.scanIncomplete,undefined);
+});
+
+test('a process listing that fails partway keeps what it captured and names the fault',()=>{
+  const report=scriptedSnapshot(scriptedSnapshotProc({pids:function*(){yield 51;yield 52;throw eio();}}));
+  assert.deepEqual(report.processes,[captured(51),captured(52)]);
+  assert.equal(report.unavailable,'process listing failed during capture: Error: EIO: i/o error, read');
+  assert.equal(report.scanIncomplete,true);
+});
+
+test('a command group whose identity changed is not this command\'s evidence',()=>{
+  for(const [stage,stat] of [
+    ['before capture',(pid:number)=>owned(pid,{started:999})],
+    ['during capture',(()=>{let leaderReads=0;return (pid:number)=>owned(pid,pid===51&&leaderReads++>0?{started:999}:{});})()],
+  ] as const){
+    const report=scriptedSnapshot(scriptedSnapshotProc({stat}));
+    assert.deepEqual(report.processes,[]);
+    assert.equal(report.unavailable,`command group changed ${stage}: Error: refusing to stop a changed command group (PID 51)`);
+  }
+});
+
+test('a clock fault ends the snapshot with its processes list and names the fault',()=>{
+  let reads=0;
+  const report=scriptedSnapshot(scriptedSnapshotProc(),()=>{if(reads++===0)return 0;throw Error('clock gone');});
+  assert.deepEqual(report.processes,[]);
+  assert.equal(report.unavailable,'clock unreadable during capture: Error: clock gone');
+  assert.equal(report.scanIncomplete,true);
+  const before=scriptedSnapshot(scriptedSnapshotProc(),()=>{throw Error('clock gone');});
+  assert.deepEqual(before,{leader:51,processes:[],scanIncomplete:true,unavailable:'clock unreadable before capture: Error: clock gone'});
+});
+
+test('the live procfs reader is the default inactivity reader',()=>{
+  assert.equal(liveInactivityProcfs.stat(process.pid)?.comm,readProcessStat(process.pid)?.comm);
+  assert.ok([...liveInactivityProcfs.pids(never)].includes(process.pid));
 });
 
 test('a live process that stops itself between its reads is never published asleep in its stop',async t=>{
@@ -256,6 +315,7 @@ await waitFor('the leader to exit in the kernel',()=>!readProcessStat(Number(pid
       disposition?:string;fds:{entries:{fd:string;target:string}[];omitted:number}}[]
   };
   assert.equal(snapshot.leader,pid);
+  assert.ok(Array.isArray(snapshot.processes),hung);
   const check=(member:number,target:string)=>{
     const captured=snapshot.processes.find(record=>record.pid===member);
     assert.ok(captured,hung);
@@ -267,6 +327,28 @@ await waitFor('the leader to exit in the kernel',()=>!readProcessStat(Number(pid
   const fds=check(pid,held);
   if(!descendants){assert.equal(fds.entries.length,64);assert.ok(fds.omitted>=16);}
   if(child)check(child,childHeld);
+});
+
+test('a clock fault during a live inactivity snapshot keeps its processes list and names the fault',async t=>{
+  const f=fixture(t),control=commandObservationFixture();
+  // Armed for the inactivity sample: its own reading, the snapshot's
+  // deadline, then the snapshot's first deadline check, which faults.
+  let armed=false,calls=0;
+  const observations={...control.observations,now:()=>{
+    if(armed&&++calls===3)throw Error('clock gone');
+    return control.observations.now();
+  }};
+  const running=activeCommand(process.execPath,['--input-type=module','-e',f.body,f.ready,f.release],{cwd:f.root,env:f.env,idleMs:300,observations});
+  try{
+    await control.attached;await ready(f,running);
+    armed=true;control.sample(300);
+    const hung=(await running).hung;
+    assert.ok(hung,'the command reports its inactivity stop');
+    assert.ok(hung.includes('; command inactivity snapshot: '),hung);
+    const snapshot=JSON.parse(hung.split('; command inactivity snapshot: ')[1]!) as SnapshotReport;
+    assert.ok(Array.isArray(snapshot.processes),hung);
+    assert.equal(snapshot.unavailable,'clock unreadable during capture: Error: clock gone',hung);
+  }finally{writeFileSync(f.release,'release');await running;}
 });
 
 test('every missing command observation fails before any live process can be started',async t=>{
