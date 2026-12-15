@@ -599,7 +599,12 @@ impl FuncBuilder<'_> {
         let mut latch_params = Vec::new();
         let mut exit_types = Vec::new();
         for (symbol, entering) in carried.iter().zip(&incoming) {
+            // The entering value's type, which a back edge has to match --
+            // except for an unannotated `let`, whose back edge brings what the
+            // body wrote and whose header is its storage or a refusal: see
+            // `carried_type`.
             let ty = self.values[entering.0 as usize].ty.clone();
+            let ty = self.carried_type(id, *symbol, ty)?;
             let param = self.push_block_param(header, ty.clone(), origin.clone());
             self.bindings.insert(*symbol, param);
             exit_types.push(ty.clone());

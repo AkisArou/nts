@@ -597,8 +597,7 @@ impl FuncBuilder<'_> {
             (body_tail, body_open, body_bindings),
             (handler_tail, handler_open, handler_bindings),
             entry,
-        );
-        Ok(())
+        )
     }
 
     /// Lower the `finally` bodies above `floor`, innermost first.
@@ -778,13 +777,13 @@ impl FuncBuilder<'_> {
         body: (BlockId, bool, rustc_hash::FxHashMap<u32, ValueId>),
         handler: (BlockId, bool, rustc_hash::FxHashMap<u32, ValueId>),
         entry: rustc_hash::FxHashMap<u32, ValueId>,
-    ) {
+    ) -> Result<(), Diagnostic> {
         let (body_tail, body_open, body_bindings) = body;
         let (handler_tail, handler_open, handler_bindings) = handler;
         if !body_open && !handler_open {
             // Both ways out ended in a `return` or a `throw`. Anything after
             // the `try` is unreachable and the block is already closed.
-            return;
+            return Ok(());
         }
 
         let merge = self.new_block();
@@ -807,7 +806,7 @@ impl FuncBuilder<'_> {
 
         let mut params = Vec::new();
         for (symbol, from_body, from_handler) in &merged {
-            let ty = self.merged_type(id, *symbol, *from_body, *from_handler);
+            let ty = self.merged_type(id, *symbol, *from_body, *from_handler)?;
             params.push((*symbol, self.push_block_param(merge, ty, origin.clone())));
         }
 
@@ -842,5 +841,6 @@ impl FuncBuilder<'_> {
                 live
             }
         };
+        Ok(())
     }
 }

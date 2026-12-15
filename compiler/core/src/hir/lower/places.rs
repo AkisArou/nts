@@ -968,7 +968,16 @@ impl FuncBuilder<'_> {
         // From the target, which is where the checker gives the *declared*
         // type: the left of an assignment is not narrowed by what came before
         // it, because the assignment is what does the narrowing.
-        let ty = self.type_of(target);
+        //
+        // An evolving `let` has none to give -- the checker types the target
+        // `Evolving` -- and takes the storage its reads and writes settle on,
+        // which is the annotation the program did not write. Every write is
+        // then lowered *at* it, so `overridden = null` is a null of that
+        // reference rather than an absence of nothing, and coerced to it, so a
+        // merge or a loop header meets one type on every edge.
+        let ty = self
+            .type_of(target)
+            .or_else(|| self.evolving_storage(symbol.0));
         Ok(Place::Binding {
             at: target,
             symbol: symbol.0,

@@ -81,7 +81,11 @@ impl FuncBuilder<'_> {
                 .settler_promise_type(capture.at)
                 .ok_or_else(|| self.unrepresentable(capture.at, "a captured promise settler"));
         }
+        // An evolving `let` is read at its storage, the type its cell was
+        // opened with, before the mention's: the checker types a mention that
+        // writes it `Evolving`, and one that reads it by what reaches it there.
         self.closure_bound_to(capture.symbol)
+            .or_else(|| self.evolving_storage(capture.symbol))
             .or_else(|| self.type_of(capture.at))
             .ok_or_else(|| self.unrepresentable(capture.at, "a captured variable"))
     }

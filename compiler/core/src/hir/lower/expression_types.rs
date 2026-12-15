@@ -623,8 +623,7 @@ impl FuncBuilder<'_> {
         if let Some(ty) = self.type_of(name) {
             return Some(ty);
         }
-        self.evolved_type(name)
-            .map(|ty| if ty.is_scalar() { HirType::Erased } else { ty })
+        self.evolving_storage(self.node(name).symbol?.0)
     }
 
     pub(super) fn contextual_type(&self, id: NodeId, depth: u32) -> Option<HirType> {

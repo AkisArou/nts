@@ -2005,6 +2005,9 @@ struct FuncBuilder<'a> {
     sort_helpers: array_sort::Registry,
     /// See [`Arrivals`]; drained by [`FuncBuilder::harvest`].
     arrivals: Arrivals,
+    /// Each evolving local's storage, settled once per builder: see
+    /// [`FuncBuilder::evolving_storage`].
+    evolving_storages: std::cell::RefCell<rustc_hash::FxHashMap<u32, local_bindings::Evolving>>,
 }
 
 /// The empty binding table, for the probe builders below.
@@ -2116,6 +2119,7 @@ impl<'a> FuncBuilder<'a> {
             json_observers: std::rc::Rc::default(),
             sort_helpers: array_sort::Registry::default(),
             arrivals: Arrivals::default(),
+            evolving_storages: std::cell::RefCell::default(),
             substitution: Substitution::default(),
             sources: super::generics::Sources::default(),
             omitting_for: None,

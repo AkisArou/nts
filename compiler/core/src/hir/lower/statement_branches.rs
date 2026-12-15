@@ -241,8 +241,11 @@ impl FuncBuilder<'_> {
         let entering = self.carried_now(&carried);
         let mut exit_types = Vec::new();
         let mut clause_params: Vec<Vec<ValueId>> = vec![Vec::new(); clauses.len()];
-        for value in &entering {
+        for (symbol, value) in carried.iter().zip(&entering) {
+            // Each clause's parameters take the entering types, as a loop
+            // header's do: see `begin_loop`.
             let ty = self.values[value.0 as usize].ty.clone();
+            let ty = self.carried_type(id, *symbol, ty)?;
             exit_types.push(ty.clone());
             for (clause, block) in clause_params.iter_mut().zip(&blocks) {
                 clause.push(self.push_block_param(*block, ty.clone(), origin.clone()));
@@ -892,7 +895,7 @@ impl FuncBuilder<'_> {
 
         let mut params = Vec::new();
         for (symbol, from_then, from_else) in &merged {
-            let ty = self.merged_type(id, *symbol, *from_then, *from_else);
+            let ty = self.merged_type(id, *symbol, *from_then, *from_else)?;
             params.push((*symbol, self.push_block_param(merge, ty, origin.clone())));
         }
 

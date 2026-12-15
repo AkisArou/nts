@@ -237,7 +237,8 @@ impl FuncBuilder<'_> {
                 .retyped_symbols
                 .get(&symbol.0)
                 .cloned()
-                .or_else(|| self.type_of(name));
+                .or_else(|| self.type_of(name))
+                .or_else(|| self.evolving_storage(symbol.0));
             let value = self.coerce_declared(value, declared, declaration, initializer)?;
             // A name some closure writes to lives in a cell from here on, and
             // the binding is the cell. Every read and write below goes through
@@ -397,12 +398,15 @@ impl FuncBuilder<'_> {
         // name then `undefined` is what every read sees, which is node's answer;
         // and if something does write it after all, an erased slot holds
         // whatever that is, so being wrong about the premise costs a
-        // representation and not an answer. `evolved_type` answering is what
-        // keeps a narrower slot where one is provable -- this is reached only
-        // when it does not.
+        // representation and not an answer. `evolving_storage` answering is
+        // what keeps a narrower slot where one is provable -- this is reached
+        // only when it does not.
         let ty = in_a_slot(
             self.type_of(name)
-                .or_else(|| self.evolved_type(name))
+                .or_else(|| {
+                    let symbol = self.node(name).symbol?;
+                    self.evolving_storage(symbol.0)
+                })
                 .unwrap_or(HirType::Erased),
         );
         let origin = self.origin(declaration);
@@ -480,6 +484,193 @@ impl FuncBuilder<'_> {
             }
         }
         settled
+    }
+
+    /// What a function-local *evolving* declaration is stored as, for its
+    /// whole life: the one answer every write, read, merge, loop header and
+    /// capture of the name takes.
+    ///
+    /// `let overridden;` has no declared type -- the checker types the name
+    /// `Evolving` and each later reference by the writes that reach it -- so
+    /// without this each site needing the binding's representation guessed
+    /// from what was in front of it. A write kept its value's own type, so a
+    /// branch writing a `Square` and one writing a `Shape` met at a merge
+    /// that took the first arm's type and devirtualized `x.area()` to
+    /// `Square#area` for a `Circle` (`programs/awfy-evolving-let-abstract-null`
+    /// answered 0 where node answers 1); and `overridden = null` had no type
+    /// to be a null pointer of and was refused. An annotation gives the same
+    /// program one storage and lowers it; this is that annotation, read off
+    /// the checker.
+    ///
+    /// **The reads say what it is, and every write has to fit.** The checker's
+    /// type at a read is the union of the writes reaching it, so the
+    /// representation the reads agree on ([`Self::evolved_type`]) holds every
+    /// write a read can observe -- and coercing each write to it is an
+    /// identity or an upcast. A write no read observes can still be anything
+    /// (`x = box; x = square; x.area()`), and coercing *that* would refuse a
+    /// program which lowers today, so a write that does not fit answers
+    /// `None` rather than a storage it would be refused at. So does a write
+    /// whose value no node carries: a pattern or a loop head (a compound
+    /// assignment or a step stores its whole expression's value, which the
+    /// checker types). `None` is the old behaviour, one value type per write,
+    /// and a join whose edges then disagree refuses by name
+    /// ([`Self::merged_type`], [`Self::carried_type`]).
+    ///
+    /// **A scalar that is also written an absence is erased**, the rule
+    /// `var x = null; x = 2` has always had: the reads are numbers, but a
+    /// double has no room for the `null` the slot holds until the write, so
+    /// the slot is the erased value that holds both and each read narrows.
+    ///
+    /// Asked of the *symbol* and kept per builder, so each instantiation of a
+    /// generic has its own answer and a name with many writes walks its
+    /// mentions once.
+    pub(super) fn evolving_storage(&self, symbol: u32) -> Option<HirType> {
+        match self.evolving(symbol) {
+            Evolving::Stored(storage) => Some(storage),
+            Evolving::NotEvolving | Evolving::Unstored { .. } => None,
+        }
+    }
+
+    /// Whether `symbol` is an evolving local with no storage whose values do
+    /// not share one representation, so a join carrying it would meet two:
+    /// [`Self::refuse_an_unstored_join`].
+    pub(super) fn evolving_without_one_storage(&self, symbol: u32) -> bool {
+        matches!(self.evolving(symbol), Evolving::Unstored { agree: false })
+    }
+
+    /// Whether `symbol` is a function-local evolving declaration at all.
+    pub(super) fn is_evolving(&self, symbol: u32) -> bool {
+        !matches!(self.evolving(symbol), Evolving::NotEvolving)
+    }
+
+    fn evolving(&self, symbol: u32) -> Evolving {
+        if let Some(known) = self.evolving_storages.borrow().get(&symbol) {
+            return known.clone();
+        }
+        let settled = self.settle_evolving(symbol);
+        self.evolving_storages
+            .borrow_mut()
+            .insert(symbol, settled.clone());
+        settled
+    }
+
+    fn settle_evolving(&self, symbol: u32) -> Evolving {
+        let Some((name, initializer)) = self.evolving_declaration(symbol) else {
+            return Evolving::NotEvolving;
+        };
+        // What each write stores: the right of a plain `=`, and the whole
+        // expression of a compound assignment or a step, whose result is the
+        // value written. `None` for a write whose value no node carries -- a
+        // pattern or a loop head.
+        let mut writes: Vec<Option<NodeId>> = initializer.map(Some).into_iter().collect();
+        for &at in self
+            .snapshot
+            .mentions_of(nts_semantic_schema::SymbolId(symbol))
+        {
+            if at != name && self.writes_value_at(at) {
+                writes.push(self.written_value(at));
+            }
+        }
+        let stored = self.evolved_type(name).and_then(|read| {
+            let absent = writes
+                .iter()
+                .flatten()
+                .any(|value| self.writes_an_absence(*value));
+            let storage = if absent && !read.is_managed() {
+                HirType::Erased
+            } else {
+                read
+            };
+            writes
+                .iter()
+                .all(|value| value.is_some_and(|value| self.fits_storage(value, &storage)))
+                .then_some(storage)
+        });
+        if let Some(storage) = stored {
+            return Evolving::Stored(storage);
+        }
+        // Without a storage each write keeps its own value's type, and the
+        // name's placeholder until the first one is erased (`unwritten`). An
+        // absence written here has nothing to be a null of and is refused
+        // where it is written, so it carries no type of its own to a join.
+        let mut held: Vec<Option<HirType>> = Vec::new();
+        if initializer.is_none() {
+            held.push(Some(HirType::Erased));
+        }
+        for value in &writes {
+            match value {
+                Some(value) if self.writes_an_absence(*value) => {}
+                Some(value) => held.push(self.type_of(*value)),
+                None => held.push(None),
+            }
+        }
+        let agree = held
+            .first()
+            .and_then(Option::as_ref)
+            .is_some_and(|first| held.iter().all(|ty| ty.as_ref() == Some(first)));
+        Evolving::Unstored { agree }
+    }
+
+    /// The name and initializer of `symbol`'s one declaration, where the
+    /// checker typed that name `Evolving`: an unannotated `let x;`, `var x;`
+    /// or `let x = null;`.
+    fn evolving_declaration(&self, symbol: u32) -> Option<(NodeId, Option<NodeId>)> {
+        let record = self.snapshot.symbols.get(symbol as usize)?;
+        // One declaration: a `var` declared twice is two statements writing
+        // one name, which this does not model.
+        let [declaration] = record.declarations.as_slice() else {
+            return None;
+        };
+        let [Some(name), _, _, initializer] = self.child_slots::<4>(*declaration)? else {
+            return None;
+        };
+        let evolving = self.kind_of(name) == Some(syntax::IDENTIFIER)
+            && self
+                .snapshot
+                .node_types
+                .get(&name)
+                .and_then(|ty| self.snapshot.types.get(ty.0 as usize))
+                .is_some_and(|record| {
+                    matches!(record.kind, nts_semantic_schema::TypeKind::Evolving)
+                });
+        evolving.then_some((name, initializer))
+    }
+
+    /// The node whose value a write to the name at `target` stores.
+    fn written_value(&self, target: NodeId) -> Option<NodeId> {
+        if let Some(value) = self.assigned_value(target) {
+            return Some(value);
+        }
+        let parent = self.node(target).parent?;
+        (self.written_target(parent) == Some(target)).then_some(parent)
+    }
+
+    /// Whether the value written is only ever `null` or `undefined`.
+    fn writes_an_absence(&self, value: NodeId) -> bool {
+        self.snapshot
+            .node_types
+            .get(&value)
+            .is_some_and(|ty| self.holds_only_absences(*ty))
+    }
+
+    /// Whether storing `value` at `storage` is an identity or an upcast.
+    fn fits_storage(&self, value: NodeId, storage: &HirType) -> bool {
+        if self.writes_an_absence(value) {
+            return storage.is_managed() || *storage == HirType::Erased;
+        }
+        let Some(held) = self.type_of(value) else {
+            return false;
+        };
+        match (&held, storage) {
+            (held, storage) if held == storage => true,
+            (HirType::Void | HirType::NativePointer(_), _) => false,
+            (_, HirType::Erased) => true,
+            (
+                HirType::Managed(ManagedType::Object(held)),
+                HirType::Managed(ManagedType::Object(storage)),
+            ) => self.descends_from(*held, *storage),
+            _ => false,
+        }
     }
 
     /// What a name's initializer settles about which function the name holds.
@@ -1010,4 +1201,17 @@ impl FuncBuilder<'_> {
         }
         Err(self.refuse_nameless(id, &self.describe_name(id, symbol)))
     }
+}
+
+/// What [`FuncBuilder::evolving`] settled about one name.
+#[derive(Clone)]
+pub(super) enum Evolving {
+    /// Declared some other way: an annotation, an initializer the checker
+    /// types, a parameter, or more than one declaration.
+    NotEvolving,
+    /// One storage holds every write and answers every read.
+    Stored(HirType),
+    /// No storage; `agree` when every value the name can hold still has one
+    /// representation, so a join carrying it meets one type on every edge.
+    Unstored { agree: bool },
 }

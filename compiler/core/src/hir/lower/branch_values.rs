@@ -173,18 +173,81 @@ impl FuncBuilder<'_> {
     /// erased value against a concrete one -- and making every one of them
     /// honest means inserting coercions on the edges, which is a larger change
     /// than this and is not what makes the program above wrong.
+    ///
+    /// **An unannotated `let` has no declared type to take**, and taking
+    /// either arm's type for it is the wrong answer this doc opens with, met
+    /// without a closure: `let x; if (big) x = new Square(n); else x =
+    /// shapeOf(n); x.area()` typed the merge `Square` and called
+    /// `Square#area` for a `Circle`. Its storage
+    /// ([`Self::evolving_storage`]) is what every write is coerced to, so its
+    /// arms agree wherever it has one; where they still differ there is no
+    /// type the merge could be, and it is refused by name.
     pub(super) fn merged_type(
         &mut self,
         id: NodeId,
         symbol: u32,
         from_then: ValueId,
         from_else: ValueId,
-    ) -> HirType {
+    ) -> Result<HirType, Diagnostic> {
         let then_ty = self.values[from_then.0 as usize].ty.clone();
         let else_ty = self.values[from_else.0 as usize].ty.clone();
         if then_ty == else_ty {
-            return then_ty;
+            return Ok(then_ty);
         }
+        if self.is_evolving(symbol) {
+            return match self.evolving_storage(symbol) {
+                Some(_) => self.carried_type(id, symbol, then_ty),
+                None => Err(self.refuse_an_unstored_join(id)),
+            };
+        }
+        Ok(self.declared_merge(id, symbol, then_ty, else_ty))
+    }
+
+    /// The type a join's parameter for `symbol` takes, given the type of the
+    /// value one edge brings.
+    ///
+    /// An evolving local's storage, where it has one: a write is coerced to
+    /// it, and a coercion that is an upcast can leave the value typed as what
+    /// was written (`x = new Square(n)` into a `Shape`), so the edges into a
+    /// join can carry subtypes of it and only the storage is every one of
+    /// them. An evolving local without one has no type the join could be
+    /// unless every value it can hold shares one, and that one is then the
+    /// edge's. Anything else is the edge's own type, as it always was.
+    pub(super) fn carried_type(
+        &mut self,
+        id: NodeId,
+        symbol: u32,
+        edge: HirType,
+    ) -> Result<HirType, Diagnostic> {
+        if let Some(storage) = self.evolving_storage(symbol) {
+            if let HirType::Managed(ManagedType::Object(at)) = storage {
+                self.layout_of(id, at)?;
+            }
+            return Ok(storage);
+        }
+        if self.evolving_without_one_storage(symbol) {
+            return Err(self.refuse_an_unstored_join(id));
+        }
+        Ok(edge)
+    }
+
+    /// Refuse a join of an evolving local whose edges carry two
+    /// representations: see [`Self::merged_type`] and
+    /// [`Self::evolving_without_one_storage`].
+    pub(super) fn refuse_an_unstored_join(&self, id: NodeId) -> Diagnostic {
+        self.unsupported(
+            id,
+            "an unannotated `let` whose paths join holding values no one storage holds",
+        )
+    }
+
+    fn declared_merge(
+        &mut self,
+        id: NodeId,
+        symbol: u32,
+        then_ty: HirType,
+        else_ty: HirType,
+    ) -> HirType {
         // Only where both arms are objects, which is where a sibling pair can
         // masquerade as one class. An erased arm is already the top and needs
         // no help; a numeric pair is a width question this does not answer.
@@ -676,7 +739,7 @@ impl FuncBuilder<'_> {
 
         let mut params = Vec::new();
         for (symbol, from_then, from_else) in &merged {
-            let carried = self.merged_type(id, *symbol, *from_then, *from_else);
+            let carried = self.merged_type(id, *symbol, *from_then, *from_else)?;
             params.push((
                 *symbol,
                 self.push_block_param(merge, carried, origin.clone()),
