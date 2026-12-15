@@ -170,26 +170,20 @@ and ScriptC when both legacy recipe fields are absent. It excludes the
 same best record when evaluating the December 14 recipe. The retained
 selector check reproduces both decisions. #1596 tracks the legacy case.
 
-The decision rule was set before the sitting. Compare the native
-flagged/best elapsed ratio with the tool-written native cohort band of
-1 bp for each column. A pair within that band supports noise. A rise
-outside the band in both orders establishes a repeatable elapsed-time
-cost and calls for checking layout or the timing driver when counts hold.
-The reversed pair is part of the same sitting and tests whether the first
-order's direction holds. A reversal of direction gives an order-sensitive
-verdict. The Node executable stays fixed in every arm. ScriptC and Bun
-AOT ratios decide a pair only when their generated artifacts agree.
+The timed verdict uses the native elapsed allowance for each pair,
+`max(1.05, best native spread × flagged native spread)`. Each spread is
+the slowest divided by the fastest of the cell's five attempts. A
+repeatable rise must exceed that allowance in both orders. The 1 bp
+native cohort band applies to instruction counts. The replay rule was
+recorded before measurement. [Benchmark timing rules](../../tooling/bench/README.md)
 
-The sitting used CPU 4 under the bench-session lock and measured
-`ae4898abff47` and `927c10eec4d8` in both orders. The older harness
-needed a local sitting-only port. Each arm's emitted C, LLVM IR and
-linked binaries were byte-identical to the corresponding stock count
-artifacts and returned the archived checksum `41bbe2ce3b000000`. The two
-native timer source files also match across the endpoints. Every arm
-used the same Node 26.13.0 digest with the same generated entry source.
-The generated Node timer hash differs between pins, and the filtered
-sitting measured Node as its only standing comparator. The sealed
-receipts retain conditions and sibling observations for every arm.
+### Original sitting
+
+The original CPU-4 sitting measured `ae4898abff47` and `927c10eec4d8`
+in both orders under the bench-session lock with Node 26.13.0 fixed.
+The native runner kept the minimum and spread and discarded the
+individual attempts. The Node cells retained all five. #1597 tracks
+native attempt retention in nts-bench.
 
 | Order | Arm | C ms/op | LLVM ms/op | Node ms/op | C/Node | LLVM/Node | CPU 5 user / total ticks |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -198,18 +192,56 @@ receipts retain conditions and sibling observations for every arm.
 | Flagged → best | Flagged | 12.469 | 14.726 | 10.401 | 1.1988 | 1.4158 | 2 / 3,185 |
 | Flagged → best | Best | 12.479 | 14.788 | 10.434 | 1.1959 | 1.4173 | 1 / 2,816 |
 
-| Order | C elapsed flagged/best | LLVM elapsed flagged/best | Node elapsed flagged/best | Change in C/Node | Change in LLVM/Node |
+| Order | C elapsed flagged/best (allowance) | LLVM elapsed flagged/best (allowance) | Node elapsed flagged/best | Change in C/Node | Change in LLVM/Node |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Best → flagged | 1.086471× | 1.076234× | 1.002387× | 1.083884× | 1.073671× |
-| Flagged → best | 0.999217× | 0.995795× | 0.996821× | 1.002404× | 0.998971× |
+| Best → flagged | 1.086471× (1.050000×) | 1.076234× (1.073717×) | 1.002387× | 1.083884× | 1.073671× |
+| Flagged → best | 0.999217× (1.050000×) | 0.995795× (1.050000×) | 0.996821× | 1.002404× | 0.998971× |
 
-Both verdicts are order-sensitive timing. With Node nearly steady, the
-flagged binaries were slower in the first order and faster in reverse.
-The byte-identical best arms differed by 9.68% on C and 8.35% on LLVM,
-more than either first-order gap. One-minute load before the best row
-changed from 27.40 to 74.48. The linked `convolveRGBA` address also differs
-across the pins. The repeated best arm quantifies the variation with
-the layout held fixed.
+The first order exceeded the elapsed allowance on C and LLVM. The
+reverse order was within it on both. The best-arm elapsed time changed
+by 9.68% on C and 8.35% on LLVM across the two orders even though the
+best executable hashes matched. The original verdict is order-sensitive
+timing on both columns.
+
+### Sitting with native attempt receipts
+
+The replay used the same two pins, order, CPU, Node digest and
+bench-session lock. The temporary changes left `measure_once` and the
+native timer sources byte-identical to stock. The parent collects each
+result after `measure_once` returns and writes the receipt after all
+five children exit. Each replay arm's generated C, LLVM IR and linked
+executables matched stock byte for byte. The independent stock and
+receipt-build count comparisons reproduced the archived checksum
+`41bbe2ce3b000000` and agreed within the 1 bp instrument band.
+
+| Pin | Backend | Stock instructions/op | Receipt build instructions/op | Change (bp) |
+| --- | --- | ---: | ---: | ---: |
+| `ae4898abff47` | C | 273,468,353.00 | 273,468,106.00 | -0.0090 |
+| `ae4898abff47` | LLVM | 331,445,806.00 | 331,445,847.00 | +0.0012 |
+| `927c10eec4d8` | C | 273,467,979.00 | 273,467,976.00 | -0.0001 |
+| `927c10eec4d8` | LLVM | 331,445,701.00 | 331,445,684.00 | -0.0005 |
+
+The four private parent logs contain 40 native attempts in execution
+order. Their extracted JSON receipts retain each timing and checksum.
+Every five-attempt group reproduced its sealed minimum and spread.
+The 20 sealed Node attempts also reproduced their reductions, and all
+60 attempts returned the archived checksum.
+
+| Order | Arm | C ms/op | LLVM ms/op | Node ms/op | C/Node | LLVM/Node | CPU 5 user / total ticks |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Best → flagged | Best | 11.954 | 14.020 | 9.895 | 1.2081 | 1.4168 | 0 / 1,613 |
+| Best → flagged | Flagged | 12.141 | 14.346 | 10.211 | 1.1890 | 1.4050 | 0 / 1,707 |
+| Flagged → best | Flagged | 11.838 | 14.107 | 9.972 | 1.1871 | 1.4147 | 0 / 1,625 |
+| Flagged → best | Best | 12.236 | 14.375 | 10.221 | 1.1972 | 1.4063 | 0 / 1,788 |
+
+| Order | C elapsed flagged/best (allowance) | LLVM elapsed flagged/best (allowance) | Node elapsed flagged/best | Change in C/Node | Change in LLVM/Node |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Best → flagged | 1.015638× (1.050000×) | 1.023280× (1.050000×) | 1.031922× | 0.984219× | 0.991625× |
+| Flagged → best | 0.967402× (1.050000×) | 0.981367× (1.050000×) | 0.975574× | 0.991623× | 1.005939× |
+
+Both native backends stayed within the elapsed allowance in the
+replay. Across the two sittings, neither backend reproduced a rise
+beyond its allowance in both orders.
 
 ## Awfy-bounce
 
@@ -339,7 +371,7 @@ in scratch.
 
 | File | SHA-256 |
 | --- | --- |
-| `~/.cache/nts-scratch/1208/benchmark-evidence.sha256` | `6a5dddfb30893be3bb9690e5818aeb45628294a398b59d020660aa8a23e7648a` |
+| `~/.cache/nts-scratch/1208/benchmark-evidence.sha256` | `f7bce13df72361a22afab3676644974dec290179931ff6c7088543387f19f6ad` |
 | `~/.cache/nts-scratch/1208/nightly-scope.json` | `defcd31ed055a5d000606ac09cc0d15e17a29d34a903bc83907e6d99e280a5b7` |
 | `~/.cache/nts-scratch/1208/current-count-bands.json` | `e75662156c0d76499b5b57792ca2af7d03def5b70e6a8e862040d4611ea1a3bc` |
 | `~/.cache/nts-scratch/1208/endpoint-counts.tsv` | `81baebfd84f58c73127f53b7e53a970524a762de10bf46b09e235a819aed40d8` |
@@ -360,6 +392,8 @@ in scratch.
 | `~/.cache/nts-scratch/1208/review-awfy-recovery/core-probe-28ebe2188d50-20261209T095957Z-counts/awfy-bounce.jsonl` | `1a383001ac0f39401281915954398f15cf74ec4c943c3343eb7fcfc36da8d5c3` |
 | `~/.cache/nts-scratch/1208/review-awfy-recovery/core-probe-28ebe2188d50-20261209T095957Z-counts/awfy-bounce.repeat.jsonl` | `b818432bd41d517b6860557b2015db5ee59b4ce9c00306d3095a939ec2880289` |
 | `~/.cache/nts-scratch/1208/review-awfy-recovery/core-probe-797b0cffee08-20261209T101706Z-counts/awfy-bounce.jsonl` | `35ac03faf1a8e4166e50597360b893f6b504ec168f849b33cebbfc92e6e9bc02` |
+| `~/.cache/nts-scratch/1208/1208-attempts-927c10eec4d8.committed.patch` | `659c45e0a74cd915db489a8906d6d9c46c211fdd3a804762590729022bfd8b4a` |
+| `~/.cache/nts-scratch/1208/1208-attempts-ae4898abff47.committed.patch` | `4452a390e1c9dc849a5be3d1eaffbc2061c8c2275cc2b509e27690b6f7cf5266` |
 | `~/.cache/nts-scratch/1208/1208-count-900e5e6cf861.committed.patch` | `60706f09837d315dd76781857f889e81e0c8f97dd3b78bd96706d2b516228d8c` |
 | `~/.cache/nts-scratch/1208/1208-count-99915c45f187.committed.patch` | `489aed5f8b6d010ea7c55bdbaa3e495823ed0dbb0890bb1660209cda20fcd498` |
 | `~/.cache/nts-scratch/1208/1208-count-cad7d13dfbe6.committed.patch` | `30af4e54273488c5132db70553c62c15c73c65b04806642410a5f5dfec0fc9e1` |
@@ -371,6 +405,7 @@ in scratch.
 | `~/.cache/nts-scratch/1208/1208-sitting-cad7d13dfbe6.committed.patch` | `ef54702f005da539a221963026d94958dcb95cf4397db25521a469afbbe28a08` |
 | `~/.cache/nts-scratch/1208/1208-sitting-control-b72afbf6db91.committed.patch` | `0b5d5cca87a684b55fcb92c028cfa6dc4d4c8d5c916cd882e5484ac663ad1cd8` |
 | `~/.cache/nts-scratch/1208/sittings/gaussian-abba-retry/comparison.json` | `55b1b363cd43eee179410a5c40256635b5c6eae6964ee1fc6a6b538d02b95a2b` |
+| `~/.cache/nts-scratch/1208/sittings/gaussian-native-attempts/comparison.json` | `598cc4d11df502f15535a03d43f061db8602f4b21f95f49f106695316eae228a` |
 | `~/.cache/nts-scratch/1208/sittings/jvm-653fb5235a07/comparison.json` | `c43ee88697b916bd434edb3be5d633941eb0d1d5711484b4988302310a402621` |
 | `~/.cache/nts-scratch/1208/sittings/jvm-900e5e6cf861-retry-1/comparison.json` | `6a64fd4a15c3217ab9d47b3f134a362856984745acec116133896667aeccc3e5` |
 | `~/.cache/nts-scratch/1208/sittings/jvm-cad7d13dfbe6/comparison.json` | `ba6c47b93b2cded859895a5981cc62c48f9130303cde62943d6f4de821fa0aea` |
@@ -385,3 +420,18 @@ in scratch.
 | `~/.cache/nts-scratch/1208/sittings/gaussian-abba-retry/first-flagged/2026-12-15-927c10eec4d8-999a6a590db3481e85764389f010a292-sitting.json` | `c2bb4f3413b8f3240baa6e96721f62fe9ebc663806cb3078990f2c5762a0074b` |
 | `~/.cache/nts-scratch/1208/sittings/gaussian-abba-retry/second-best/2026-12-15-81d5ce554e65-700fd28f7f2a460ebfc168edba4487d3-sitting.json` | `b6146b0611d54110eb811402ee556be784530c0ccf2007b9375ca55377916448` |
 | `~/.cache/nts-scratch/1208/sittings/gaussian-abba-retry/second-flagged/2026-12-15-927c10eec4d8-a1330445c1a44b73b040004f86aaf665-sitting.json` | `272c2b06472657910d547ab5aa1302ce5dc1b55ff7c899f3f79d3d74b0992671` |
+| `~/.cache/nts-scratch/1208/gaussian-attempts/decision-rule.md` | `d1d056801a9124633f233891ee2bb1cf4765652b3ff2cc48ad052bae003b3c8a` |
+| `~/.cache/nts-scratch/1208/gaussian-attempts/count-controls.json` | `f6def2a6fb2746b77c9e0970628ef4fc41d49655916d20a35493db0beee188cc` |
+| `~/.cache/nts-scratch/1208/gaussian-attempts/receipt-source-audit.json` | `4d9ad7feef34d447c1907d0b7269fc7e66347aec9b39c15572e85c0938e6b389` |
+| `~/.cache/nts-scratch/1208/gaussian-attempts/original-elapsed.json` | `d131d8e75c10c190d2be4d18810a0c13de5023434da70be54ae10e1c3c853c1e` |
+| `~/.cache/nts-scratch/1208/gaussian-attempts/prepare.log` | `d566b7be98afe67038360bb89640497e9bcc31e2de6d92aaad8286e171744fee` |
+| `~/.cache/nts-scratch/1208/gaussian-attempts/replay-unit.log` | `ee1dbf3bc4f626caccbe58f9d78d33544561abed24207088bf1a7633dd7589ff` |
+| `~/.cache/nts-scratch/1208/sittings/gaussian-native-attempts/first-best/2026-12-15-14cdec645474-11929fedc0d24b09b2a7b74b5670ea1a-sitting.json` | `a64ec38f75f8b3b19e4889f6f71c077acf774e27e88bfe320f32cf4104c5cd2e` |
+| `~/.cache/nts-scratch/1208/sittings/gaussian-native-attempts/first-flagged/2026-12-15-c59a8078312a-936cf07e551b4ebaab94d0fc8a893eba-sitting.json` | `b2b157192438aac31585c15f8f510a63ca64da85caaaaeb2ec7d9413f500864f` |
+| `~/.cache/nts-scratch/1208/sittings/gaussian-native-attempts/second-best/2026-12-15-14cdec645474-c9e206e8b9a34e92a728ca28c4dadbe8-sitting.json` | `7c225cc27921567929c0a6ce84c1a84118b532f01102a9fdc65b7a8a10fd023c` |
+| `~/.cache/nts-scratch/1208/sittings/gaussian-native-attempts/second-flagged/2026-12-15-c59a8078312a-2cb18dc8f79d4be69db246bea875a3d8-sitting.json` | `ac3fa848728226351e43b3f7d78ca7e7640d9516425a6247ffdd1ca1de1ce16c` |
+| `~/.cache/nts-scratch/1208/sittings/gaussian-native-attempts/first-best.log` | `c5c4ed38d98b033cf39eeb8df3612c53e6a8e4d6a64992c0ba45e5fc8c73b333` |
+| `~/.cache/nts-scratch/1208/sittings/gaussian-native-attempts/first-flagged.log` | `3e5cdba88bbb8b948fa41dbcfaecabcf1bc4b1d64efc869196e55f581cd2c68f` |
+| `~/.cache/nts-scratch/1208/sittings/gaussian-native-attempts/second-flagged.log` | `a42c9ecd9197c947a6f729ca71fd20bdbb222b9c68d9c4d25721aefa45b3db1d` |
+| `~/.cache/nts-scratch/1208/sittings/gaussian-native-attempts/second-best.log` | `49018955c45085f8ba5606e9d843f06f9339363dd7d0629f73bb8b722b5015cd` |
+| `~/.cache/nts-scratch/1208/sittings/gaussian-native-attempts/native-attempts.json` | `df3a6bbbf7226926e7bcc86a1b42b12aeacab932c311bd237eb2ae5ea0a4559d` |
