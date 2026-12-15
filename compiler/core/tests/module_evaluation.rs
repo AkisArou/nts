@@ -22,7 +22,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use camino::Utf8Path;
+use crate::repo_input;
+use camino::{Utf8Path, Utf8PathBuf};
 use nts_core::hir;
 use nts_core::hir::backend::Backend;
 use nts_frontend_ts::Frontend;
@@ -48,9 +49,12 @@ fn prepare_config(tsconfig: &Utf8Path) -> hir::Prepared {
     prepare_config_for(tsconfig, Backend::C)
 }
 
+fn frontend() -> Frontend {
+    Frontend::new(env!("CARGO_MANIFEST_DIR")).with_checkers(std::num::NonZeroU16::MIN)
+}
+
 fn prepare_config_for(tsconfig: &Utf8Path, backend: Backend) -> hir::Prepared {
-    let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
-        .with_checkers(std::num::NonZeroU16::MIN)
+    let snapshot = frontend()
         .snapshot(tsconfig)
         .expect("snapshot should succeed");
     assert!(!snapshot.has_errors(), "{:?}", snapshot.diagnostics);
@@ -64,23 +68,26 @@ fn has(prepared: &hir::Prepared, name: &str) -> bool {
 
 #[test]
 fn a_deferred_cut_includes_unresolved_calls_and_reached_handler_writes() {
-    let corpus = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../")
-        .canonicalize_utf8()
-        .unwrap();
-    let fixture = corpus.join("tests/programs/a-raising-check-in-a-catch-keeps-its-source-owner");
+    let fixture =
+        repo_input::project("tests/programs/a-raising-check-in-a-catch-keeps-its-source-owner");
+    let fixture_config = repo_input::file("tsconfig.fixtures.json");
     let root = crate::scratch::ScratchDir::in_target("deferred-cut-effects");
-    let src = root.join("src");
-    std::fs::create_dir(&src).unwrap();
-    for file in ["main.ts", "cycle.ts", "raise.ts", "visits.ts"] {
-        std::fs::copy(fixture.join("src").join(file), src.join(file)).unwrap();
+    for file in [
+        "src/main.ts",
+        "src/cycle.ts",
+        "src/raise.ts",
+        "src/visits.ts",
+    ] {
+        let staged = root.join(file);
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::copy(fixture.join(file), staged).unwrap();
     }
     let config = root.join("tsconfig.json");
     std::fs::write(
         &config,
         format!(
             r#"{{"extends":"{}","include":["src/**/*.ts"]}}"#,
-            corpus.join("tsconfig.fixtures.json")
+            fixture_config.display()
         ),
     )
     .unwrap();
@@ -92,7 +99,7 @@ fn a_deferred_cut_includes_unresolved_calls_and_reached_handler_writes() {
         ("unresolved call", &unresolved, false),
         ("handler writes visits", &handler, false),
     ] {
-        std::fs::write(src.join("late.ts"), late).unwrap();
+        std::fs::write(root.join("src/late.ts"), late).unwrap();
         for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
             let prepared = prepare_config_for(&config, backend);
             assert_eq!(
@@ -124,23 +131,27 @@ fn a_deferred_cut_includes_unresolved_calls_and_reached_handler_writes() {
 
 #[test]
 fn a_null_constant_read_depends_on_its_initializer_statement() {
-    let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize_utf8()
-        .unwrap();
-    let fixture = root.join("tests/refusals/a-null-constant-with-a-skipped-initializer");
+    let fixture = Utf8PathBuf::try_from(repo_input::project(
+        "tests/refusals/a-null-constant-with-a-skipped-initializer",
+    ))
+    .expect("a UTF-8 fixture path");
+    let fixture_config = repo_input::file("tsconfig.fixtures.json");
     let subject = fixture.join("tsconfig.json");
     let control = crate::scratch::ScratchDir::in_target("null-initializer-delimiter");
-    std::fs::create_dir(control.join("src")).unwrap();
+    let control_source = control.join("src/main.ts");
+    std::fs::create_dir(control_source.parent().unwrap()).unwrap();
     let source = std::fs::read_to_string(fixture.join("src/main.ts")).unwrap();
     let split = source.replacen(", published = null;", "; const published = null;", 1);
     assert_ne!(split, source, "the delimiter is the only control edit");
-    std::fs::write(control.join("src/main.ts"), split).unwrap();
+    std::fs::write(control_source, split).unwrap();
     std::fs::copy(fixture.join("src/reader.ts"), control.join("src/reader.ts")).unwrap();
     let control_config = control.join("tsconfig.json");
     std::fs::write(
         &control_config,
-        format!(r#"{{"extends":"{root}/tsconfig.fixtures.json","include":["src"]}}"#),
+        format!(
+            r#"{{"extends":"{}","include":["src"]}}"#,
+            fixture_config.display()
+        ),
     )
     .unwrap();
 
@@ -611,10 +622,7 @@ fn an_unused_initializer_without_storage_names_the_cut() {
         ("var unused = (console.log(42), undefined);", None, true),
     ] {
         std::fs::write(&source, body).unwrap();
-        let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
-            .with_checkers(std::num::NonZeroU16::MIN)
-            .snapshot(&config)
-            .unwrap();
+        let snapshot = frontend().snapshot(&config).unwrap();
         assert!(!snapshot.has_errors(), "{body}: {:?}", snapshot.diagnostics);
         let raw = hir::lower::lower(&snapshot);
         assert_eq!(
