@@ -1212,6 +1212,7 @@
         "tooling/gate/typescript-build-fixture.ts",
         "tooling/gate/unicode-census.test.ts",
         "tooling/gate/unicode-freshness.test.ts",
+        "tooling/gate/unicode-regexp-census.test.ts",
         "tooling/gate/unicode-version.test.ts",
         "tooling/gate/unrouted.test.ts",
         "tooling/gate/user-manager-peer-worker.ts",
@@ -1566,7 +1567,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:89ff433250942b798d3d053cfe289de44900a92b00caf547940202f914b028cd"
+      "source": "sha256:80654e2ff1dc3a0a7029c155f5dd336b4949d4214a92220b2b0a424d745cf712"
     }
   }
 }
