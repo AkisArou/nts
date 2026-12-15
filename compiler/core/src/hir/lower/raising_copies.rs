@@ -1502,7 +1502,7 @@ pub(super) fn raising_method(
     lowered: &mut Lowered,
     class: NodeId,
     member: NodeId,
-    ordinary: Copy,
+    ordinary: &Copy,
     wanted: &mut std::collections::BTreeSet<usize>,
 ) {
     // **And its raising copy, where a `try` can reach it.** Lowered a
@@ -1534,7 +1534,7 @@ pub(super) fn raising_method(
     let instance = ordinary.instance;
     let copy = Copy {
         raises: true,
-        ..ordinary
+        ..ordinary.clone()
     };
     let mut second = shared.builder(snapshot, foreign, copy.clone());
     match second.lower_method_of(class, member, instance) {

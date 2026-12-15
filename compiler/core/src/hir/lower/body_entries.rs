@@ -262,7 +262,7 @@ fn lower_literal_members_at(
             lowered,
             literal,
             member,
-            at.raising.clone(),
+            &at.raising,
             wanted,
         );
         // A member the type lays out as storage is a closure, emitted through

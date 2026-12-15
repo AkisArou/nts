@@ -822,7 +822,7 @@ fn lower_class(
                 // and which is the weaker of two sentences about one cause. Eight of them
                 // in `outcomes/a-teed-stream-read-back`.
                 raising_method(
-                    snapshot, foreign, shared, lowered, class, member, ordinary, wanted,
+                    snapshot, foreign, shared, lowered, class, member, &ordinary, wanted,
                 );
                 if instance.is_none() && builder.kind_of(member) == Some(syntax::CONSTRUCTOR) {
                     constructor_copies(

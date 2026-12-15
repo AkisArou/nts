@@ -1828,6 +1828,53 @@ fn a_cut_downcast_leaves_unrelated_bindings_live() {
     }
 }
 
+const CUT_CALLEE_ROUTES: &[(&str, &str, &str)] = &[
+    (
+        "function declaration",
+        "function write() { BODY }",
+        "write()",
+    ),
+    (
+        "function expression",
+        "const write = function () { BODY };",
+        "write()",
+    ),
+    ("arrow", "const write = () => { BODY };", "write()"),
+    (
+        "static method",
+        "class Writer { static write() { BODY } }",
+        "Writer.write()",
+    ),
+    (
+        "instance method",
+        "class Writer { write() { BODY } } const writer = new Writer();",
+        "writer.write()",
+    ),
+    (
+        "forwarded function",
+        "function write() { BODY } function forward() { write(); }",
+        "forward()",
+    ),
+    (
+        "function alias",
+        "function body() { BODY } const write = body;",
+        "write()",
+    ),
+];
+
+const CUT_CALLEE_EFFECTS: &[(&str, &str)] = &[
+    ("no effect", ""),
+    (
+        "reflection",
+        r#"Object.defineProperty(C, "field", { value: 7 });"#,
+    ),
+    ("plain write", "C.field = 7;"),
+    (
+        "callback install",
+        r#"Object.defineProperty(C.prototype, "later", { get: () => { C.field = 7; return 0; } });"#,
+    ),
+];
+
 #[test]
 fn selected_callees_keep_their_writes_in_module_cut_replay() {
     let root = crate::scratch::ScratchDir::in_target("module-cut-callee-identity");
@@ -1837,53 +1884,8 @@ fn selected_callees_keep_their_writes_in_module_cut_replay() {
         r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
     )
     .unwrap();
-    let routes = [
-        (
-            "function declaration",
-            "function write() { BODY }",
-            "write()",
-        ),
-        (
-            "function expression",
-            "const write = function () { BODY };",
-            "write()",
-        ),
-        ("arrow", "const write = () => { BODY };", "write()"),
-        (
-            "static method",
-            "class Writer { static write() { BODY } }",
-            "Writer.write()",
-        ),
-        (
-            "instance method",
-            "class Writer { write() { BODY } } const writer = new Writer();",
-            "writer.write()",
-        ),
-        (
-            "forwarded function",
-            "function write() { BODY } function forward() { write(); }",
-            "forward()",
-        ),
-        (
-            "function alias",
-            "function body() { BODY } const write = body;",
-            "write()",
-        ),
-    ];
-    let effects = [
-        ("no effect", ""),
-        (
-            "reflection",
-            r#"Object.defineProperty(C, "field", { value: 7 });"#,
-        ),
-        ("plain write", "C.field = 7;"),
-        (
-            "callback install",
-            r#"Object.defineProperty(C.prototype, "later", { get: () => { C.field = 7; return 0; } });"#,
-        ),
-    ];
-    for (route, declaration, invoke) in routes {
-        for (effect, body) in effects {
+    for &(route, declaration, invoke) in CUT_CALLEE_ROUTES {
+        for &(effect, body) in CUT_CALLEE_EFFECTS {
             std::fs::write(
                 root.join("main.js"),
                 format!(
