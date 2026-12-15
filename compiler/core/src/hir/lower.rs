@@ -175,7 +175,7 @@ use self::raising_reachability::{
 use self::receiver_binding::{A_GENERIC_DECLARATION_READING_THIS, binds_its_own_this};
 use self::representations::{
     Representation, an_unchosen_collection, chooses, constant_fits, in_a_slot,
-    named_representation, representation_within, slot_for,
+    named_representation, representation_of_union, representation_within, slot_for,
 };
 pub use self::representations::{erasable, representation, representation_with};
 pub(super) use self::returns::result_crosses;
@@ -2244,6 +2244,19 @@ impl<'a> FuncBuilder<'a> {
             self.snapshot,
             ty,
             &mut Vec::new(),
+            &Representation {
+                substitution: &self.substitution,
+                cast_faces: &self.hierarchy.cast_faces,
+            },
+        )
+    }
+
+    /// What a union of `members` represents as, under this instantiation's
+    /// substitution: [`representation_of_union`].
+    fn represent_union(&self, members: &[TypeId]) -> Option<HirType> {
+        representation_of_union(
+            self.snapshot,
+            members,
             &Representation {
                 substitution: &self.substitution,
                 cast_faces: &self.hierarchy.cast_faces,

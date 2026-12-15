@@ -238,19 +238,7 @@ impl FuncBuilder<'_> {
         for _ in &clauses {
             blocks.push(self.new_block());
         }
-        let entering = self.carried_now(&carried);
-        let mut exit_types = Vec::new();
-        let mut clause_params: Vec<Vec<ValueId>> = vec![Vec::new(); clauses.len()];
-        for (symbol, value) in carried.iter().zip(&entering) {
-            // Each clause's parameters take the entering types, as a loop
-            // header's do: see `begin_loop`.
-            let ty = self.values[value.0 as usize].ty.clone();
-            let ty = self.carried_type(id, *symbol, ty)?;
-            exit_types.push(ty.clone());
-            for (clause, block) in clause_params.iter_mut().zip(&blocks) {
-                clause.push(self.push_block_param(*block, ty.clone(), origin.clone()));
-            }
-        }
+        let (exit_types, clause_params) = self.clause_parameters(id, &carried, &blocks, &origin)?;
 
         let depth = self.breakables.len();
         self.breakables.push(Breakable {
@@ -308,9 +296,14 @@ impl FuncBuilder<'_> {
             }
         }
 
+        // Every edge into a clause and the exit now exists.
+        let left = self.breakables[depth].exit.clone();
+        let mut joins = blocks.clone();
+        joins.extend(left.as_ref().map(|(exit, _)| *exit));
+        self.refuse_disagreeing_edges(id, &carried, &joins)?;
+
         // A `switch` every clause returns from, with a `default` so nothing
         // falls past it, has nothing after it.
-        let left = self.breakables[depth].exit.clone();
         self.breakables.pop();
         if let Some((exit, params)) = left {
             self.switch_to(exit);
@@ -319,6 +312,30 @@ impl FuncBuilder<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Each `switch` clause's parameters for the names it carries, and the
+    /// exit's types: the entering types, as a loop header's are -- see
+    /// [`Self::carried_type`].
+    fn clause_parameters(
+        &mut self,
+        id: NodeId,
+        carried: &[u32],
+        blocks: &[BlockId],
+        origin: &Origin,
+    ) -> Result<(Vec<HirType>, Vec<Vec<ValueId>>), Diagnostic> {
+        let entering = self.carried_now(carried);
+        let mut exit_types = Vec::new();
+        let mut clause_params: Vec<Vec<ValueId>> = vec![Vec::new(); blocks.len()];
+        for (symbol, value) in carried.iter().zip(&entering) {
+            let ty = self.values[value.0 as usize].ty.clone();
+            let ty = self.carried_type(id, *symbol, ty)?;
+            exit_types.push(ty.clone());
+            for (clause, block) in clause_params.iter_mut().zip(blocks) {
+                clause.push(self.push_block_param(*block, ty.clone(), origin.clone()));
+            }
+        }
+        Ok((exit_types, clause_params))
     }
 
     /// The comparison chain a `switch` tests through, in source order.

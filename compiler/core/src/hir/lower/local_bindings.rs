@@ -3,7 +3,7 @@
 use super::snapshot_queries::binding_parents;
 use super::{
     Diagnostic, FuncBuilder, HirType, Layout, ManagedType, NodeId, OpKind, PatternScope, Place,
-    SemanticSnapshot, Settled, SymbolFlags, ValueId, closure_type, in_a_slot,
+    SemanticSnapshot, Settled, SymbolFlags, TypeId, ValueId, closure_type, erasable, in_a_slot,
     is_an_unsettled_array, names_a_body, reassigned_anywhere, representation_word,
     settled_declaration_type, syntax,
 };
@@ -479,6 +479,14 @@ impl FuncBuilder<'_> {
     /// kept `var bases = []; bases[0] = 1` without a type at module scope -- 26
     /// files of the slice-1 `test/language` population.
     fn read_types(&self, name: NodeId) -> Vec<HirType> {
+        self.read_mentions(name)
+            .into_iter()
+            .map(|(_, ty)| ty)
+            .collect()
+    }
+
+    /// [`Self::read_types`], with the mention each was read at.
+    fn read_mentions(&self, name: NodeId) -> Vec<(NodeId, HirType)> {
         let Some(symbol) = self.node(name).symbol else {
             return Vec::new();
         };
@@ -486,41 +494,48 @@ impl FuncBuilder<'_> {
             .mentions_of(symbol)
             .iter()
             .filter(|&&id| id != name)
-            .filter_map(|&id| self.type_of(id))
-            .filter(|ty| !is_an_unsettled_array(ty))
+            .filter_map(|&id| Some((id, self.type_of(id)?)))
+            .filter(|(_, ty)| !is_an_unsettled_array(ty))
             .collect()
     }
 
     /// The one representation every read of an evolving local can be served
-    /// from: the reads' slot types, joined.
+    /// from, and every absence written to it held in: the join of what they
+    /// are.
     ///
-    /// Where [`Self::evolved_type`] wants every read to agree, a storage only
-    /// has to *hold* what each read sees, and the erased value holds every
-    /// other one. So an erased read widens the answer to erased instead of
-    /// vetoing it, and a read the checker types `undefined` -- `var x; return
-    /// x` -- is the slot that can hold one ([`in_a_slot`]). An erased read is
-    /// also how the checker types a mention it could not follow: `var x; for
-    /// (x = 0; x < 1; ++x) return f(x)` types the unreachable `++x` as `any`,
-    /// which can see the `undefined` the slot holds before `x = 0`, and the
-    /// numbers its other reads see narrow out of the erased storage. Two
-    /// concrete reads that differ have no one storage: `None`.
-    fn joined_reads(&self, name: NodeId) -> Option<HirType> {
-        let mut joined: Option<HirType> = None;
-        for read in self.read_types(name) {
-            let read = in_a_slot(read);
-            joined = Some(match joined {
-                None => read,
-                Some(known) if known == read => known,
-                Some(known)
-                    if (known == HirType::Erased && erasable(&read))
-                        || (read == HirType::Erased && erasable(&known)) =>
-                {
-                    HirType::Erased
-                }
-                Some(_) => return None,
-            });
+    /// Reads that all agree, on a representation that also holds each
+    /// absence written (a reference's null pointer, or the erased value), are
+    /// served from that one; a read the checker types `undefined` -- `var x;
+    /// return x` -- is the slot that can hold one ([`in_a_slot`]). Anything
+    /// else is the representation of their *union*: `typeof x === "string" ?
+    /// x.length : x` reads the whole `number | string`, and its narrowed
+    /// reads see a number and a string, so the storage is what `let x: number
+    /// | string` would be, and each read narrows out of it. `var x = null; x =
+    /// 2` reads only numbers, and the union with the `null` the slot holds
+    /// until the write is `number | null`'s representation. An `any` the
+    /// checker gives a mention it could not follow -- `var x; for (x = 0; x <
+    /// 1; ++x) return f(x)` types the unreachable `++x` so -- is one more
+    /// member. A union with no representation is no storage: `None`.
+    ///
+    /// A join of the *set* of reads, so the order the checker lists mentions
+    /// in cannot change it.
+    fn joined_reads(&self, name: NodeId, absences: &[TypeId]) -> Option<HirType> {
+        let reads = self.read_mentions(name);
+        let first = in_a_slot(reads.first()?.1.clone());
+        let agree = reads
+            .iter()
+            .all(|(_, read)| in_a_slot(read.clone()) == first);
+        if agree && (absences.is_empty() || first.is_managed() || first == HirType::Erased) {
+            return Some(first);
         }
-        joined
+        let mut members = Vec::new();
+        let typed = reads
+            .iter()
+            .map(|(at, _)| self.snapshot.node_types.get(at).copied());
+        for ty in typed.chain(absences.iter().copied().map(Some)) {
+            union_members(self.snapshot, ty?, &mut members);
+        }
+        self.represent_union(&members)
     }
 
     /// What a function-local *evolving* declaration is stored as, for its
@@ -551,12 +566,12 @@ impl FuncBuilder<'_> {
     /// assignment or a step stores its whole expression's value, which the
     /// checker types). `None` is the old behaviour, one value type per write,
     /// and a join whose edges then disagree refuses by name
-    /// ([`Self::merged_type`], [`Self::carried_type`]).
+    /// ([`Self::merged_type`], [`Self::refuse_disagreeing_edges`]).
     ///
-    /// **A scalar that is also written an absence is erased**, the rule
-    /// `var x = null; x = 2` has always had: the reads are numbers, but a
-    /// double has no room for the `null` the slot holds until the write, so
-    /// the slot is the erased value that holds both and each read narrows.
+    /// **An absence written is held too**, though no read may see it: `var x
+    /// = null; x = 2` reads only numbers, but the slot holds the `null` until
+    /// the write, so the storage is the union of the reads with it -- `number
+    /// | null`'s representation, the erased value -- and each read narrows.
     ///
     /// Asked of the *symbol* and kept per builder, so each instantiation of a
     /// generic has its own answer and a name with many writes walks its
@@ -564,15 +579,18 @@ impl FuncBuilder<'_> {
     pub(super) fn evolving_storage(&self, symbol: u32) -> Option<HirType> {
         match self.evolving(symbol) {
             Evolving::Stored(storage) => Some(storage),
-            Evolving::Declared | Evolving::Unstored { .. } => None,
+            Evolving::Declared | Evolving::Unstored => None,
         }
     }
 
-    /// Whether `symbol` is an evolving local with no storage whose values do
-    /// not share one representation, so a join carrying it would meet two:
-    /// [`Self::refuse_an_unstored_join`].
-    pub(super) fn evolving_without_one_storage(&self, symbol: u32) -> bool {
-        matches!(self.evolving(symbol), Evolving::Unstored { agree: false })
+    /// Whether a join carrying `symbol` has no type of its own to take: an
+    /// evolving local with no storage, bound to its value rather than to a
+    /// cell. Such a join takes the type of the edge that enters it, and the
+    /// others are held to it once they are known
+    /// ([`Self::refuse_disagreeing_edges`]). A captured-and-written name is
+    /// bound to its cell, and every edge carries that one pointer.
+    pub(super) fn joins_without_storage(&self, symbol: u32) -> bool {
+        self.cell_of(symbol).is_none() && matches!(self.evolving(symbol), Evolving::Unstored)
     }
 
     /// Whether `symbol` is a function-local evolving declaration at all.
@@ -608,44 +626,23 @@ impl FuncBuilder<'_> {
                 writes.push(self.written_value(at));
             }
         }
-        let stored = self.joined_reads(name).and_then(|read| {
-            let absent = writes
-                .iter()
-                .flatten()
-                .any(|value| self.writes_an_absence(*value));
-            let storage = if absent && !read.is_managed() {
-                HirType::Erased
-            } else {
-                read
-            };
+        let absences: Vec<TypeId> = writes
+            .iter()
+            .flatten()
+            .filter(|value| self.writes_an_absence(**value))
+            .filter_map(|value| self.snapshot.node_types.get(value).copied())
+            .collect();
+        let stored = self.joined_reads(name, &absences).filter(|storage| {
             writes
                 .iter()
-                .all(|value| value.is_some_and(|value| self.fits_storage(value, &storage)))
-                .then_some(storage)
+                .all(|value| value.is_some_and(|value| self.fits_storage(value, storage)))
         });
-        if let Some(storage) = stored {
-            return Evolving::Stored(storage);
+        match stored {
+            Some(storage) => Evolving::Stored(storage),
+            // Each write keeps its own value's type, and the name's
+            // placeholder until the first one is erased (`unwritten`).
+            None => Evolving::Unstored,
         }
-        // Without a storage each write keeps its own value's type, and the
-        // name's placeholder until the first one is erased (`unwritten`). An
-        // absence written here has nothing to be a null of and is refused
-        // where it is written, so it carries no type of its own to a join.
-        let mut held: Vec<Option<HirType>> = Vec::new();
-        if initializer.is_none() {
-            held.push(Some(HirType::Erased));
-        }
-        for value in &writes {
-            match value {
-                Some(value) if self.writes_an_absence(*value) => {}
-                Some(value) => held.push(self.type_of(*value)),
-                None => held.push(None),
-            }
-        }
-        let agree = held
-            .first()
-            .and_then(Option::as_ref)
-            .is_some_and(|first| held.iter().all(|ty| ty.as_ref() == Some(first)));
-        Evolving::Unstored { agree }
     }
 
     /// The name and initializer of `symbol`'s one declaration, where the
@@ -1239,10 +1236,18 @@ impl FuncBuilder<'_> {
     }
 }
 
-/// Whether the erased value can hold a `ty`: everything but nothing (`Void`)
-/// and a native pointer, which has no tag and must not escape into one.
-fn erasable(ty: &HirType) -> bool {
-    !matches!(ty, HirType::Void | HirType::NativePointer(_))
+/// Add `ty` to a union's `members`, each once: a union's own members rather
+/// than the union, so the absences it holds are counted beside the others'.
+fn union_members(snapshot: &SemanticSnapshot, ty: TypeId, members: &mut Vec<TypeId>) {
+    let flat = match snapshot.types.get(ty.0 as usize).map(|record| &record.kind) {
+        Some(nts_semantic_schema::TypeKind::Union(inner)) => inner.clone(),
+        _ => vec![ty],
+    };
+    for member in flat {
+        if !members.contains(&member) {
+            members.push(member);
+        }
+    }
 }
 
 /// What [`FuncBuilder::evolving`] settled about one name.
@@ -1253,7 +1258,7 @@ pub(super) enum Evolving {
     Declared,
     /// One storage holds every write and answers every read.
     Stored(HirType),
-    /// No storage; `agree` when every value the name can hold still has one
-    /// representation, so a join carrying it meets one type on every edge.
-    Unstored { agree: bool },
+    /// No storage: each write keeps its own value's type, and a join is held
+    /// to the edges that actually reach it.
+    Unstored,
 }

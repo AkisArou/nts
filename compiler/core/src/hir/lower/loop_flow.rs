@@ -79,6 +79,8 @@ pub(super) struct Breakable {
 /// through, and what it carries between the two.
 #[derive(Debug, Clone)]
 pub(super) struct Loop {
+    /// The loop's node, which a refused join names.
+    id: NodeId,
     header: BlockId,
     pub(super) body: BlockId,
     /// Where this loop sits on the enclosing-construct stack, which is how its
@@ -600,9 +602,8 @@ impl FuncBuilder<'_> {
         let mut exit_types = Vec::new();
         for (symbol, entering) in carried.iter().zip(&incoming) {
             // The entering value's type, which a back edge has to match --
-            // except for an unannotated `let`, whose back edge brings what the
-            // body wrote and whose header is its storage or a refusal: see
-            // `carried_type`.
+            // except for an unannotated `let` with a storage, whose header is
+            // that storage: see `carried_type`.
             let ty = self.values[entering.0 as usize].ty.clone();
             let ty = self.carried_type(id, *symbol, ty)?;
             let param = self.push_block_param(header, ty.clone(), origin.clone());
@@ -625,6 +626,7 @@ impl FuncBuilder<'_> {
             continues_at: self.exits.len(),
         });
         Ok(Loop {
+            id,
             header,
             body,
             depth,
@@ -780,10 +782,15 @@ impl FuncBuilder<'_> {
             });
         }
 
+        // Every edge into the header, the latch and the exit now exists.
+        let left = self.breakables[record.depth].exit.clone();
+        let mut joins = vec![record.header, record.latch];
+        joins.extend(left.as_ref().map(|(exit, _)| *exit));
+        self.refuse_disagreeing_edges(record.id, &record.carried, &joins)?;
+
         // A loop nothing leaves has no exit, and what follows it is
         // unreachable -- so the enclosing block stays closed, exactly as it
         // does when both arms of an `if` end.
-        let left = self.breakables[record.depth].exit.clone();
         self.breakables.pop();
         if let Some((exit, params)) = left {
             self.switch_to(exit);
@@ -980,11 +987,13 @@ impl FuncBuilder<'_> {
             &carried,
             "a labelled block assigning a name declared outside it",
         )?;
-        let exit_types: Vec<HirType> = self
-            .carried_now(&carried)
-            .into_iter()
-            .map(|value| self.values[value.0 as usize].ty.clone())
-            .collect();
+        // The exit's parameters take the entering types, as a loop header's
+        // do: see `carried_type`.
+        let mut exit_types: Vec<HirType> = Vec::new();
+        for (symbol, value) in carried.iter().zip(self.carried_now(&carried)) {
+            let ty = self.values[value.0 as usize].ty.clone();
+            exit_types.push(self.carried_type(id, *symbol, ty)?);
+        }
 
         let depth = self.breakables.len();
         self.breakables.push(Breakable {
@@ -1009,6 +1018,9 @@ impl FuncBuilder<'_> {
         let left = self.breakables[depth].exit.clone();
         self.breakables.pop();
         lowered?;
+        if let Some((exit, _)) = &left {
+            self.refuse_disagreeing_edges(id, &carried, &[*exit])?;
+        }
         if let Some((exit, params)) = left {
             self.switch_to(exit);
             for (symbol, param) in carried.iter().zip(&params) {

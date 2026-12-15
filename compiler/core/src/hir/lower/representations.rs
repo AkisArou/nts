@@ -773,6 +773,19 @@ fn decided_representation(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<Dec
         .map(|_| Decided::As(HirType::Managed(ManagedType::Object(ty))))
 }
 
+/// What a union of exactly `members` represents as: what `A | B` written
+/// with them would, whether or not the checker has such a union to name.
+/// An unannotated `let` is the one asker: its reads are each typed by the
+/// writes reaching them, and its storage is their union
+/// (`FuncBuilder::evolving_storage`).
+pub(super) fn representation_of_union(
+    snapshot: &SemanticSnapshot,
+    members: &[TypeId],
+    subst: &Representation<'_>,
+) -> Option<HirType> {
+    union_representation(snapshot, members, &mut Vec::new(), subst)
+}
+
 /// A union whose members all share one representation has that
 /// representation. `0 | 1 | 2` is three literal types and one machine
 /// type, and refusing it would reject the most useful thing TypeScript

@@ -81,19 +81,39 @@ impl FuncBuilder<'_> {
                 .settler_promise_type(capture.at)
                 .ok_or_else(|| self.unrepresentable(capture.at, "a captured promise settler"));
         }
-        // An evolving `let` is read at its storage, the type its cell was
-        // opened with, and never at a mention's: the checker types a mention
-        // that writes it `Evolving` and one that reads it by what reaches it
-        // *there*, which a write in the closure is not among. Without a
-        // storage there is no type the cell could be, and it is refused.
-        self.closure_bound_to(capture.symbol)
-            .or_else(|| self.evolving_storage(capture.symbol))
+        self.cell_holds(capture.symbol, capture.at).ok_or_else(|| {
+            if self.is_evolving(capture.symbol) {
+                // The checker settled every mention; what is missing is the
+                // one storage all the writes fit (`evolving_storage`).
+                self.unsupported(
+                    capture.at,
+                    "an unannotated `let` a closure captures, whose writes no one storage holds",
+                )
+            } else {
+                self.unrepresentable(capture.at, "a captured variable")
+            }
+        })
+    }
+
+    /// What a captured name's cell holds, given a mention of it at `at`: the
+    /// one answer the cell is opened with -- at its declaration or early, by
+    /// a closure written above it -- and every capture reads it at.
+    ///
+    /// A closure's synthetic class first: the checker types a closure by its
+    /// signature, which no layout hangs on (`closure_bound_to`). Then an
+    /// evolving `let`'s storage, and never a mention's type: the checker types
+    /// a mention that writes it `Evolving` and one that reads it by what
+    /// reaches it *there*, which a write in the closure is not among. Without
+    /// a storage there is no type the cell could be. Anything else is the
+    /// mention's type, which a declared name's every mention shares.
+    fn cell_holds(&self, symbol: u32, at: NodeId) -> Option<HirType> {
+        self.closure_bound_to(symbol)
+            .or_else(|| self.evolving_storage(symbol))
             .or_else(|| {
-                (!self.is_evolving(capture.symbol))
-                    .then(|| self.type_of(capture.at))
+                (!self.is_evolving(symbol))
+                    .then(|| self.type_of(at))
                     .flatten()
             })
-            .ok_or_else(|| self.unrepresentable(capture.at, "a captured variable"))
     }
 
     pub(super) fn bind_captures(
@@ -395,14 +415,12 @@ impl FuncBuilder<'_> {
     /// stop until its cell can represent JavaScript's initial undefined.
     pub(super) fn open_cell_early(&mut self, symbol: u32, at: NodeId) -> Option<ValueId> {
         let index = self.cell_of(symbol)?;
-        // **`closure_bound_to` first, exactly as `captured_as` asks it.** The
-        // checker's type for a closure is its *signature* -- `__function` --
-        // which no layout hangs on; a closure's layout is on the synthetic
-        // closure class. Typing the cell from the signature built a cell whose
-        // element type nothing had a layout for, and the backend said `an
-        // object type with no layout` about a program the lowering had called
-        // clean. Two derivations of one fact, and this was the narrow one.
-        let ty = self.closure_bound_to(symbol).or_else(|| self.type_of(at))?;
+        // **What `captured_as` reads the cell at, from the same owner.** Typing
+        // the cell from a closure's signature built a cell whose element type
+        // nothing had a layout for, and typing an evolving `let`'s from its
+        // declaration found nothing: two derivations of one fact, and this was
+        // the narrow one both times.
+        let ty = self.cell_holds(symbol, at)?;
         let origin = self.origin(at);
         self.layouts.push(self.cell_layout(index, ty));
         let id = ValueId(u32::try_from(self.values.len()).unwrap_or(u32::MAX));

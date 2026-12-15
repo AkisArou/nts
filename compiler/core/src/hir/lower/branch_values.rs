@@ -4,9 +4,9 @@ use super::literals::enum_member;
 use super::module_namespaces::{denotes_a_module, module_export_symbol};
 use super::snapshot_queries::{binding_is_immutable, names_a_member};
 use super::{
-    Branch, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType, NodeId, OpKind, Origin,
-    SemanticSnapshot, Terminator, TypeId, TypeKind, UnOp, ValueId, an_unchosen_collection, chooses,
-    syntax, through_parentheses,
+    BlockId, Branch, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType, NodeId, OpKind,
+    Origin, SemanticSnapshot, Terminator, TypeId, TypeKind, UnOp, ValueId, an_unchosen_collection,
+    chooses, named_representation, syntax, through_parentheses,
 };
 use nts_semantic_schema::{VariableKind, walk};
 
@@ -181,7 +181,8 @@ impl FuncBuilder<'_> {
     /// `Square#area` for a `Circle`. Its storage
     /// ([`Self::evolving_storage`]) is what every write is coerced to, so its
     /// arms agree wherever it has one; where they still differ there is no
-    /// type the merge could be, and it is refused by name.
+    /// type the merge could be, and it is refused by name. A name bound to its
+    /// cell brings the one cell pointer down both arms, and is equal above.
     pub(super) fn merged_type(
         &mut self,
         id: NodeId,
@@ -197,47 +198,112 @@ impl FuncBuilder<'_> {
         if self.is_evolving(symbol) {
             return match self.evolving_storage(symbol) {
                 Some(_) => self.carried_type(id, symbol, then_ty),
-                None => Err(self.refuse_an_unstored_join(id)),
+                None => Err(self.refuse_an_unstored_join(id, &then_ty, &else_ty)),
             };
         }
         Ok(self.declared_merge(id, symbol, then_ty, &else_ty))
     }
 
-    /// The type a join's parameter for `symbol` takes, given the type of the
-    /// value one edge brings.
+    /// The type a loop header's or a `switch` clause's parameter for `symbol`
+    /// takes, given the type of the value entering it.
     ///
     /// An evolving local's storage, where it has one: a write is coerced to
     /// it, and a coercion that is an upcast can leave the value typed as what
     /// was written (`x = new Square(n)` into a `Shape`), so the edges into a
     /// join can carry subtypes of it and only the storage is every one of
-    /// them. An evolving local without one has no type the join could be
-    /// unless every value it can hold shares one, and that one is then the
-    /// edge's. Anything else is the edge's own type, as it always was.
+    /// them. A name bound to its cell carries the cell, whatever the cell
+    /// holds. Anything else is the entering edge's own type, as it always was;
+    /// for an evolving local without a storage, the edges that reach the join
+    /// later are held to it once the construct is lowered
+    /// ([`Self::refuse_disagreeing_edges`]).
     pub(super) fn carried_type(
         &mut self,
         id: NodeId,
         symbol: u32,
         edge: HirType,
     ) -> Result<HirType, Diagnostic> {
-        if let Some(storage) = self.evolving_storage(symbol) {
+        if self.cell_of(symbol).is_none()
+            && let Some(storage) = self.evolving_storage(symbol)
+        {
             if let HirType::Managed(ManagedType::Object(at)) = storage {
                 self.layout_of(id, at)?;
             }
             return Ok(storage);
         }
-        if self.evolving_without_one_storage(symbol) {
-            return Err(self.refuse_an_unstored_join(id));
-        }
         Ok(edge)
     }
 
-    /// Refuse a join of an evolving local whose edges carry two
-    /// representations: see [`Self::merged_type`] and
-    /// [`Self::evolving_without_one_storage`].
-    pub(super) fn refuse_an_unstored_join(&self, id: NodeId) -> Diagnostic {
+    /// Refuse the loop or `switch` at `id` if an edge into one of `joins`
+    /// brings an evolving local without a storage in a representation other
+    /// than its parameter's.
+    ///
+    /// Such a parameter took the entering value's type ([`Self::carried_type`]),
+    /// and only the edges themselves say what the body wrote: `x = x + 1` in a
+    /// loop brings a number back to a number, and `x = "dead"` after the loop
+    /// reaches no join at all. So the check is over the edges, once every one
+    /// of them exists -- each join block's parameters are the carried names, in
+    /// order -- and not over the writes, a dead one of which would refuse a
+    /// program whose every edge agrees.
+    pub(super) fn refuse_disagreeing_edges(
+        &self,
+        id: NodeId,
+        carried: &[u32],
+        joins: &[BlockId],
+    ) -> Result<(), Diagnostic> {
+        let watched: Vec<usize> = (0..carried.len())
+            .filter(|at| self.joins_without_storage(carried[*at]))
+            .collect();
+        if watched.is_empty() {
+            return Ok(());
+        }
+        for block in &self.blocks {
+            let edges: Vec<(BlockId, &[ValueId])> = match &block.terminator {
+                Some(Terminator::Jump { target, args }) => vec![(*target, args)],
+                Some(Terminator::Branch {
+                    then_target,
+                    then_args,
+                    else_target,
+                    else_args,
+                    ..
+                }) => vec![(*then_target, then_args), (*else_target, else_args)],
+                _ => Vec::new(),
+            };
+            for (target, args) in edges {
+                if !joins.contains(&target) {
+                    continue;
+                }
+                let params = &self.blocks[target.0 as usize].params;
+                for at in &watched {
+                    let (Some(arg), Some(param)) = (args.get(*at), params.get(*at)) else {
+                        continue;
+                    };
+                    let brought = &self.values[arg.0 as usize].ty;
+                    let held = &self.values[param.0 as usize].ty;
+                    if brought != held {
+                        return Err(self.refuse_an_unstored_join(id, held, brought));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a join of an evolving local without a storage whose edges carry
+    /// two representations: see [`Self::merged_type`] and
+    /// [`Self::refuse_disagreeing_edges`].
+    pub(super) fn refuse_an_unstored_join(
+        &self,
+        id: NodeId,
+        one: &HirType,
+        other: &HirType,
+    ) -> Diagnostic {
         self.unsupported(
             id,
-            "an unannotated `let` whose paths join holding values no one storage holds",
+            &format!(
+                "an unannotated `let` whose paths join holding {} and {}, which no one storage holds",
+                named_representation(one),
+                named_representation(other)
+            ),
         )
     }
 

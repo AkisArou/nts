@@ -19,14 +19,22 @@
 // to `Square#area`, and answered 0 and 4 where node answers 1 and 13.
 // `initNullSiblings` cast a `Circle` to a `Square` the same way, which clang
 // rejected. Now one owner (`FuncBuilder::evolving_storage`) settles the
-// storage -- the representation every read can be served from, where every
-// write fits it -- and every write, merge, loop header, `switch` clause, `try`
-// exit and closure cell takes it, exactly as the annotated spelling does.
+// storage -- what the reads agree on, or else the representation of the union
+// they see, where every write fits it: the annotation `let x: <that union>`,
+// read off the checker -- and every write, merge, loop header, `switch`
+// clause, `try` exit, labelled block and closure cell takes it, exactly as the
+// annotated spelling does. A name a closure writes is bound to its cell, and
+// a join carries the cell. Without a storage each write keeps its own type,
+// and a join is held to the edges that actually reach it, so a write no join
+// sees (`deadWriteAfterLoop`) changes nothing.
 //
 // Each row has its annotated twin beside it, which agreed with node before the
-// change and must keep doing so. The rows the owner declines -- two concrete
-// reads that differ, a write no node carries -- are refused by name, never
-// compiled at a guessed type: `tests/refusals/evolving-let-without-one-storage`.
+// change and must keep doing so. The rows the owner declines are refused by
+// name, never compiled at a guessed type: a union with no representation
+// (`tests/refusals/evolving-let-without-one-storage`), a write no node
+// carries (`tests/refusals/evolving-let-destructuring-join`), and a closure
+// writing what the reads do not see
+// (`tests/refusals/evolving-let-closure-writes-unrelated`).
 
 import { work as subjectWork } from "./subject.ts";
 import { work as controlWork } from "./control.ts";
@@ -203,9 +211,10 @@ export function branchNumberWholeAnnotated(seed: number): number {
   return held === null ? -1 : held + 1;
 }
 
-// Reads that see different values are served from the erased storage, which
-// holds them all: a number and a string, and a number read whole beside the
-// same number narrowed.
+// Reads that see different values are served from their union's
+// representation, the one the annotated twin is stored as: a number and a
+// string, and a number read whole beside the same number narrowed. Erased
+// today, for both spellings alike.
 
 export function numberOrString(seed: number): number {
   let x;
@@ -558,4 +567,381 @@ export function genericTwoAnnotated(seed: number): number {
   const s = shapes.pickAnnotated(seed % 2 === 0);
   const w = words.pickAnnotated(seed % 3 === 0);
   return (s === null ? -1 : s.area()) * 100 + (w === null ? -1 : w.length);
+}
+
+// Initializers: `let x = null` and later writes.
+
+export function initNullInterface(seed: number): number {
+  let x = null;
+  if (seed > 2) {
+    x = namedOf(seed);
+  }
+  return x === null ? -1 : x.name.length;
+}
+
+export function initNullInterfaceAnnotated(seed: number): number {
+  let x: Named | null = null;
+  if (seed > 2) {
+    x = namedOf(seed);
+  }
+  return x === null ? -1 : x.name.length;
+}
+
+export function initNullClass(seed: number): number {
+  let x = null;
+  if (seed > 2) {
+    x = boxOf(seed);
+  }
+  return x === null ? -1 : x.size;
+}
+
+export function initNullClassAnnotated(seed: number): number {
+  let x: Box | null = null;
+  if (seed > 2) {
+    x = boxOf(seed);
+  }
+  return x === null ? -1 : x.size;
+}
+
+export function initNullString(seed: number): number {
+  let x = null;
+  if (seed > 2) {
+    x = "s" + seed;
+  }
+  return x === null ? -1 : x.length;
+}
+
+export function initNullStringAnnotated(seed: number): number {
+  let x: string | null = null;
+  if (seed > 2) {
+    x = "s" + seed;
+  }
+  return x === null ? -1 : x.length;
+}
+
+export function initNullNumberWhole(seed: number): number {
+  let x = null;
+  if (seed > 2) {
+    x = seed;
+  }
+  const held = x;
+  return held === null ? -1 : held + 1;
+}
+
+export function initNullNumberWholeAnnotated(seed: number): number {
+  let x: number | null = null;
+  if (seed > 2) {
+    x = seed;
+  }
+  const held = x;
+  return held === null ? -1 : held + 1;
+}
+
+// Loops.
+
+export function loopInterface(seed: number): number {
+  let best = null;
+  for (let i = 0; i < seed % 5; i++) {
+    best = i % 2 === 0 ? namedOf(seed + i) : null;
+  }
+  return best === null ? -1 : best.name.length;
+}
+
+export function loopInterfaceAnnotated(seed: number): number {
+  let best: Named | null = null;
+  for (let i = 0; i < seed % 5; i++) {
+    best = i % 2 === 0 ? namedOf(seed + i) : null;
+  }
+  return best === null ? -1 : best.name.length;
+}
+
+export function loopClass(seed: number): number {
+  let best = null;
+  for (let i = 0; i < seed % 5; i++) {
+    best = i % 2 === 0 ? boxOf(seed + i) : null;
+  }
+  return best === null ? -1 : best.size;
+}
+
+export function loopClassAnnotated(seed: number): number {
+  let best: Box | null = null;
+  for (let i = 0; i < seed % 5; i++) {
+    best = i % 2 === 0 ? boxOf(seed + i) : null;
+  }
+  return best === null ? -1 : best.size;
+}
+
+export function loopString(seed: number): number {
+  let best = null;
+  for (let i = 0; i < seed % 5; i++) {
+    best = i % 2 === 0 ? "s" + i : null;
+  }
+  return best === null ? -1 : best.length;
+}
+
+export function loopStringAnnotated(seed: number): number {
+  let best: string | null = null;
+  for (let i = 0; i < seed % 5; i++) {
+    best = i % 2 === 0 ? "s" + i : null;
+  }
+  return best === null ? -1 : best.length;
+}
+
+export function loopNumberWhole(seed: number): number {
+  let best = null;
+  for (let i = 0; i < seed % 5; i++) {
+    best = i % 2 === 0 ? seed + i : null;
+  }
+  const held = best;
+  return held === null ? -1 : held + 1;
+}
+
+export function loopNumberWholeAnnotated(seed: number): number {
+  let best: number | null = null;
+  for (let i = 0; i < seed % 5; i++) {
+    best = i % 2 === 0 ? seed + i : null;
+  }
+  const held = best;
+  return held === null ? -1 : held + 1;
+}
+
+// Closures.
+
+export function closureString(seed: number): number {
+  let held;
+  held = seed > 2 ? "s" + seed : null;
+  const clear = () => {
+    held = null;
+  };
+  if (seed % 2 === 0) clear();
+  return held === null ? -1 : held.length;
+}
+
+export function closureStringAnnotated(seed: number): number {
+  let held: string | null;
+  held = seed > 2 ? "s" + seed : null;
+  const clear = () => {
+    held = null;
+  };
+  if (seed % 2 === 0) clear();
+  return held === null ? -1 : held.length;
+}
+
+export function closureNumberWhole(seed: number): number {
+  let held;
+  held = seed > 2 ? seed : null;
+  const clear = () => {
+    held = null;
+  };
+  if (seed % 2 === 0) clear();
+  const whole = held;
+  return whole === null ? -1 : whole + 1;
+}
+
+export function closureNumberWholeAnnotated(seed: number): number {
+  let held: number | null;
+  held = seed > 2 ? seed : null;
+  const clear = () => {
+    held = null;
+  };
+  if (seed % 2 === 0) clear();
+  const whole = held;
+  return whole === null ? -1 : whole + 1;
+}
+
+// A name a closure writes lives in a cell, and a join carries the cell.
+
+export function loopCell(seed: number): number {
+  let x;
+  x = seed;
+  const write = () => {
+    x = seed + 1;
+  };
+  for (let i = 0; i < 2; i++) {
+    write();
+    x = x + 1;
+  }
+  return x;
+}
+
+export function loopCellAnnotated(seed: number): number {
+  let x: number;
+  x = seed;
+  const write = () => {
+    x = seed + 1;
+  };
+  for (let i = 0; i < 2; i++) {
+    write();
+    x = x + 1;
+  }
+  return x;
+}
+
+export function switchCell(seed: number): number {
+  let x;
+  x = seed;
+  const write = () => {
+    x = seed + 1;
+  };
+  write();
+  switch (seed % 2) {
+    case 0:
+      x = x + 1;
+      break;
+    default:
+      x = x + 2;
+  }
+  return x;
+}
+
+export function switchCellAnnotated(seed: number): number {
+  let x: number;
+  x = seed;
+  const write = () => {
+    x = seed + 1;
+  };
+  write();
+  switch (seed % 2) {
+    case 0:
+      x = x + 1;
+      break;
+    default:
+      x = x + 2;
+  }
+  return x;
+}
+
+// A write no join sees: the joins carry only numbers.
+
+export function deadWriteAfterLoop(seed: number): number {
+  let x;
+  x = seed;
+  for (let i = 0; i < 2; i++) {
+    x = x + 1;
+  }
+  const answer = x;
+  x = "dead";
+  return answer;
+}
+
+export function deadWriteAfterLoopAnnotated(seed: number): number {
+  let x: number | string;
+  x = seed;
+  for (let i = 0; i < 2; i++) {
+    x = x + 1;
+  }
+  const answer = x;
+  x = "dead";
+  return answer;
+}
+
+export function deadWriteAfterSwitch(seed: number): number {
+  let x;
+  x = seed;
+  switch (seed % 3) {
+    case 0:
+      x = x + 1;
+      break;
+    case 1:
+      x = x * 2;
+      break;
+  }
+  const answer = x;
+  x = "dead";
+  return answer;
+}
+
+export function deadWriteAfterSwitchAnnotated(seed: number): number {
+  let x: number | string;
+  x = seed;
+  switch (seed % 3) {
+    case 0:
+      x = x + 1;
+      break;
+    case 1:
+      x = x * 2;
+      break;
+  }
+  const answer = x;
+  x = "dead";
+  return answer;
+}
+
+// The same reads and writes in two orders: one storage either way.
+
+export function unionReadFirst(seed: number): number {
+  let x;
+  if (seed > 3) x = seed;
+  else x = "word";
+  const n1 = typeof x === "string" ? x.length : x;
+  x = seed;
+  const n2 = x + 1;
+  x = "word";
+  const n3 = x.length;
+  return n1 + n2 + n3;
+}
+
+export function unionReadLast(seed: number): number {
+  let x;
+  x = seed;
+  const n2 = x + 1;
+  x = "word";
+  const n3 = x.length;
+  if (seed > 3) x = seed;
+  else x = "word";
+  const n1 = typeof x === "string" ? x.length : x;
+  return n1 + n2 + n3;
+}
+
+export function unionReadAnnotated(seed: number): number {
+  let x: number | string;
+  x = seed;
+  const n2 = x + 1;
+  x = "word";
+  const n3 = x.length;
+  if (seed > 3) x = seed;
+  else x = "word";
+  const n1 = typeof x === "string" ? x.length : x;
+  return n1 + n2 + n3;
+}
+
+// A closure written above the declaration opens the cell early, at the same
+// storage.
+
+export function forwardCell(seed: number): number {
+  const write = () => {
+    x = seed + 1;
+  };
+  let x;
+  x = seed;
+  write();
+  return x;
+}
+
+export function forwardCellAnnotated(seed: number): number {
+  const write = () => {
+    x = seed + 1;
+  };
+  let x: number;
+  x = seed;
+  write();
+  return x;
+}
+
+// Module scope is a separate owner, the global's type (`module_bindings`),
+// which this fixture records as it lowers today.
+
+let moduleHeld = null;
+moduleHeld = maybeShape(5);
+const moduleArea: number = moduleHeld === null ? -1 : moduleHeld.area();
+
+let moduleCount;
+moduleCount = 2;
+for (let i = 0; i < 3; i++) {
+  moduleCount = moduleCount + i;
+}
+const moduleTotal: number = moduleCount;
+
+export function moduleScope(seed: number): number {
+  return moduleArea + moduleTotal + seed;
 }
