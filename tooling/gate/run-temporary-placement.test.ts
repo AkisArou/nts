@@ -24,7 +24,9 @@ for(const phase of ['tooling-setup','tooling-cleanup'] as const)test(`a withheld
     calls++;
     assert.equal(command,'systemctl');
     assert.deepEqual(args.slice(0,4),['--user','show','--all',unit]);
-    assert.deepEqual(options,{encoding:'utf8',timeout:USER_MANAGER_PROBE_MS,killSignal:'SIGKILL'});
+    assert.equal(options.encoding,'utf8');
+    assert.equal(options.timeout,USER_MANAGER_PROBE_MS);
+    assert.equal(options.killSignal,'SIGKILL');
     return {pid:1,output:[],stdout:'',stderr:'',status:null,signal:'SIGKILL',error:timeout};
   };
   assert.throws(()=>observeTemporaryUnit(unit,phase,withheld),error=>{

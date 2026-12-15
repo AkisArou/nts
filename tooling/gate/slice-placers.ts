@@ -107,10 +107,11 @@ function consumes(facts:SourceFacts,launch:Launch,route:Route):boolean{
       if(ast.isTemplateExpression(node)&&node.head.text===prefix&&node.templateSpans.length===1&&node.templateSpans[0]!.literal.text==='')return node.templateSpans[0]!.expression;
       if(ast.isBinaryExpression(node)&&node.operatorToken.kind===ast.SyntaxKind.PlusToken&&ast.isStringLiteralLikeNode(node.left)&&node.left.text===prefix)return node.right;
     }
+    return undefined;
   };
   const joinedSlice=()=>{
     const slice=optionValue('--slice='),binding=slice&&facts.binding(slice);
-    return binding&&facts.calls.some(call=>call.end<slice!.pos&&call.arguments[0]&&facts.binding(call.arguments[0])===binding&&
+    return slice&&binding&&facts.calls.some(call=>call.end<slice.pos&&call.arguments[0]&&facts.binding(call.arguments[0])===binding&&
       facts.name(call.expression,false).endsWith('/bound-slice.ts.startBoundSlice'));
   };
   const ownerOption=(property:string)=>{
