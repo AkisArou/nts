@@ -406,3 +406,57 @@ export function refusedThroughARun(over: boolean): string {
     return outcome(error);
   }
 }
+
+// A later test covers an earlier one only where it throws to the same handler
+// with the same state. Under the limit each is its own control, and
+// `refusedThroughARun` is the run whose handler sees nothing that changed.
+
+/** A local assigned between the refusing operation and the run's end: the
+ * handler sees it as it was when the operation refused. */
+export function refusedBeforeAnAssignment(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  let step = 0;
+  try {
+    const s = part + part;
+    step = 1;
+    const t = s + "!";
+    step = 2;
+    return String(t.length);
+  } catch (error) {
+    return outcome(error) + ":" + String(step);
+  }
+}
+
+/** The run's own string, assigned to a local the handler reads: the handler
+ * sees the string from before the operation, never the refused one. */
+export function refusedIntoAHandlersLocal(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  let s = "";
+  try {
+    s = part + part;
+    s = s + "!";
+    return String(s.length);
+  } catch (error) {
+    return outcome(error) + ":" + String(s.length);
+  }
+}
+
+/** An inner handler: the operation it guards throws to it, not to the outer
+ * handler that guards what the result is carried into. */
+export function refusedInAnInnerTry(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  const events: string[] = [];
+  try {
+    let r = "";
+    try {
+      r = part + part;
+    } catch (error) {
+      events.push("inner " + outcome(error));
+      r = "?";
+    }
+    events.push(String(("<" + r).length));
+  } catch (error) {
+    events.push("outer " + outcome(error));
+  }
+  return events.join(",");
+}

@@ -102,7 +102,13 @@ refusedInALoopWithAnEffect true true Invalid string length:2050
 refusedAtTheEnd false built
 refusedAtTheEnd true true Invalid string length
 refusedThroughARun false 8
-refusedThroughARun true true Invalid string length";
+refusedThroughARun true true Invalid string length
+refusedBeforeAnAssignment false 7
+refusedBeforeAnAssignment true true Invalid string length:0
+refusedIntoAHandlersLocal false 7
+refusedIntoAHandlersLocal true true Invalid string length:0
+refusedInAnInnerTry false 7
+refusedInAnInnerTry true inner true Invalid string length,2";
 
 /// A project whose one source is `source`, in `dir`: the fixture's options.
 /// Its names are the scratch project's own, never a package's tracked files.

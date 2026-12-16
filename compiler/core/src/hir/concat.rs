@@ -177,10 +177,26 @@ fn measure_refusal(
 }
 
 /// Whether a folded link's refusal test `test` is covered by the next link
-/// `parent`'s: the test's branch goes on to the block that holds `parent`,
-/// and nothing observable comes between them. That link is at least as long,
-/// so it refuses wherever this one would, and nobody can tell the throw moved.
-fn covered(func: &Func, test: ValueId, parent: ValueId, locations: &[(BlockId, usize)]) -> bool {
+/// `parent`'s, tested by `parent_tests`: the test's branch goes on to the
+/// block that holds `parent`, nothing observable comes between them, and a
+/// test of `parent` throws where this one would, with the same state
+/// ([`super::string_limit::same_throw`]). That link is at least as long, so
+/// it refuses wherever this one would, and nobody can tell the throw moved.
+fn covered(
+    func: &Func,
+    test: ValueId,
+    (parent, parent_tests): (ValueId, &[ValueId]),
+    locations: &[(BlockId, usize)],
+) -> bool {
+    let throws_alike = super::string_limit::throw_of(func, test).is_some_and(|throws| {
+        parent_tests.iter().any(|&later| {
+            super::string_limit::throw_of(func, later)
+                .is_some_and(|later| super::string_limit::same_throw(func, throws, later))
+        })
+    });
+    if !throws_alike {
+        return false;
+    }
     let (block, position) = locations[test.0 as usize];
     let (parent_block, parent_position) = locations[parent.0 as usize];
     let ops = &func.blocks[block.0 as usize].ops;
@@ -303,9 +319,10 @@ impl Links<'_> {
                 continue;
             };
             let parent = self.parents[&link];
+            let parent_tests = self.tests.get(&parent).map_or(&[][..], Vec::as_slice);
             for &test in link_tests {
                 nulls.entry(null_of(func, test)).or_default().1 += 1;
-                if covered(func, test, parent, self.locations) {
+                if covered(func, test, (parent, parent_tests), self.locations) {
                     plan.covered.push(test);
                 } else {
                     let mut parts = Vec::new();

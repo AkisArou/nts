@@ -6375,7 +6375,9 @@ already takes past the limit, so the path with room gains no instruction, and
 the compiler tests once where a run's string is first seen
 (`hir::refusal_spans`). That test reads the answer's length rather than
 comparing its address: the address compare held a register across the run and
-made `str-concat-pair` count 155 bp more. Lowering `s === ""` to a length test
-was rejected. The
+made `str-concat-pair` count 155 bp more. A later test stands for an earlier
+one only where it throws to the same handler with the same values: review
+found an inner `catch` skipped and a handler reading a local as it was after
+the refusing operation. Lowering `s === ""` to a length test was rejected. The
 limit is a program's, threaded to the runtimes, so a backend's tests reach it
 in kilobytes. [Strings](../../foundations/strings.md#decisions)

@@ -31,9 +31,19 @@
 //!
 //! Another refusal test met on the way throws the same error, so its throwing
 //! edge ends that path as well.
+//!
+//! A covering test, or another refusal met on the way, must also throw where
+//! the earlier test would have ([`same_throw`]): to the same handler with the
+//! same values, or out of the function. A handler sees the state its throw
+//! carries, so a later test that throws to an inner `catch`'s outer one, or
+//! with a local reassigned since, is a different answer, and the earlier test
+//! stays. A value the refusal reached does not pass either: carried to a
+//! handler, it is the refused string itself, where node's handler sees the
+//! value from before the operation.
 
 use rustc_hash::FxHashSet;
 
+use super::string_limit::{Edge, same_throw, then_edge};
 use super::{BlockId, Callee, Func, OpKind, Program, Terminator, ValueId};
 
 /// How many blocks one test's search may visit before it keeps the test.
@@ -63,10 +73,14 @@ fn carry_in(func: &mut Func, variant: bool, variants: &FxHashSet<String>) -> usi
             let Some(tested) = test_at(func, at) else {
                 continue;
             };
+            let Some(throws) = then_edge(func, at) else {
+                continue;
+            };
             let search = Search {
                 func,
                 variant,
                 variants,
+                throws,
                 visited: 0,
             };
             if !search.covered(at, tested) {
@@ -134,6 +148,8 @@ struct Search<'a> {
     func: &'a Func,
     variant: bool,
     variants: &'a FxHashSet<String>,
+    /// Where the test being dropped throws: its then-edge.
+    throws: Edge<'a>,
     visited: usize,
 }
 
@@ -211,15 +227,29 @@ impl Search<'_> {
                 then_args,
                 else_target,
                 else_args,
-            } => match super::string_limit::refused(func, func.value(*cond)) {
-                Some(tested) if reached.contains(&tested) => true,
-                // Another refusal throws the same error on its own edge.
-                Some(_) => self.edge(*else_target, else_args, &reached, path),
-                None => {
-                    self.edge(*then_target, then_args, &reached, path)
-                        && self.edge(*else_target, else_args, &reached, path)
+            } => {
+                let thrown = Edge {
+                    target: *then_target,
+                    args: then_args,
+                };
+                match super::string_limit::refused(func, func.value(*cond)) {
+                    // A later test covers this one where it throws the same
+                    // error to the same place with the same state.
+                    Some(tested) if reached.contains(&tested) => {
+                        same_throw(func, self.throws, thrown)
+                    }
+                    // Another refusal throws the same error on its own edge, where
+                    // that edge is this one's.
+                    Some(_) => {
+                        same_throw(func, self.throws, thrown)
+                            && self.edge(*else_target, else_args, &reached, path)
+                    }
+                    None => {
+                        self.edge(*then_target, then_args, &reached, path)
+                            && self.edge(*else_target, else_args, &reached, path)
+                    }
                 }
-            },
+            }
         };
         path[at] = false;
         covered

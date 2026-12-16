@@ -23,7 +23,7 @@
 //! operation just wrote, where an address compare keeps the refused string's
 //! address live in a register across the run.
 
-use super::{BinOp, Func, Op, OpKind, ValueId};
+use super::{BinOp, BlockId, Func, Op, OpKind, ValueId};
 
 /// Maximum string length in UTF-16 code units: node's limit on 64-bit hosts,
 /// and the only default of a program's [`StringLimit`]. The C runtime's
@@ -222,6 +222,79 @@ pub fn refuses(helper: &str) -> bool {
             | "nts_array_join_str_bounded"
             | "nts_view_join_bounded"
     )
+}
+
+/// A branch's edge: its target and the arguments it carries.
+#[derive(Clone, Copy)]
+pub(super) struct Edge<'a> {
+    pub(super) target: BlockId,
+    pub(super) args: &'a [ValueId],
+}
+
+/// Block `at`'s then-edge, where its terminator is a branch.
+pub(super) fn then_edge(func: &Func, at: usize) -> Option<Edge<'_>> {
+    match &func.blocks[at].terminator {
+        super::Terminator::Branch {
+            then_target,
+            then_args,
+            ..
+        } => Some(Edge {
+            target: *then_target,
+            args: then_args,
+        }),
+        _ => None,
+    }
+}
+
+/// Whether two refusal tests' then-edges throw the same error to the same
+/// place with the same state.
+///
+/// The same edge, or two throwing blocks that are one block apart from the
+/// values each defines itself: the same operations in order, reading the same
+/// values from outside, and ending the same way -- a jump to one block with
+/// the same arguments, or out of the function. Lowering builds each test's
+/// throw from the same template, so two throws to one handler differ only in
+/// the arguments, which is exactly where a handler would see a difference.
+pub(super) fn same_throw(func: &Func, earlier: Edge<'_>, later: Edge<'_>) -> bool {
+    if earlier.args != later.args {
+        return false;
+    }
+    if earlier.target == later.target {
+        return true;
+    }
+    let (a, b) = (
+        &func.blocks[earlier.target.0 as usize],
+        &func.blocks[later.target.0 as usize],
+    );
+    if a.params.len() != b.params.len() || a.ops.len() != b.ops.len() {
+        return false;
+    }
+    // The later block's own values, by position, as the earlier block's.
+    let mut own: rustc_hash::FxHashMap<ValueId, ValueId> = b
+        .params
+        .iter()
+        .copied()
+        .zip(a.params.iter().copied())
+        .collect();
+    own.extend(b.ops.iter().copied().zip(a.ops.iter().copied()));
+    let as_earlier = |value: ValueId| own.get(&value).copied().unwrap_or(value);
+    let same_ops = a.ops.iter().zip(&b.ops).all(|(&x, &y)| {
+        let (x, y) = (func.value(x), func.value(y));
+        let mut kind = y.kind.clone();
+        super::simplify::substitute(&mut kind, as_earlier);
+        x.ty == y.ty && x.kind == kind
+    });
+    let mut ends = b.terminator.clone();
+    super::simplify::substitute_terminator(&mut ends, as_earlier);
+    same_ops && ends == a.terminator
+}
+
+/// Where refusal test `test` throws: the then-edge of the branch it decides.
+pub(super) fn throw_of(func: &Func, test: ValueId) -> Option<Edge<'_>> {
+    (0..func.blocks.len()).find_map(|at| match &func.blocks[at].terminator {
+        super::Terminator::Branch { cond, .. } if *cond == test => then_edge(func, at),
+        _ => None,
+    })
 }
 
 /// Whether evaluating `op` can be seen by nothing but its answer: no store, no

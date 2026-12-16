@@ -154,7 +154,10 @@ The checks never cost a string-building optimization:
   run's string is first seen. That is before the first effect, escape (a
   store, a call argument, a return, a throw or a yield), observation (a
   length, an index, a comparison, a switch, a hash or a key), loop back-edge
-  whose body has an effect, or the end of the function. The test reads the
+  whose body has an effect, or the end of the function. A later test stands
+  for an earlier one only where it throws to the same handler with the same
+  state, so an inner `catch` and a local assigned between the two keep the
+  earlier test, in a run and in a fused chain alike. The test reads the
   string's length, past the limit only for the refused string, rather than
   comparing its address, which would hold a register across the run.
 - A function's `#into` variant, which appends onto its caller's string,

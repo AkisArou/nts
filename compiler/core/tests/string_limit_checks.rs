@@ -363,6 +363,89 @@ export function logged(a: string, b: string, c: string, k: number, log: string[]
     );
 }
 
+#[test]
+fn a_test_is_covered_only_by_one_that_throws_where_it_would() {
+    let program = prepared(
+        r#"
+export function unchanged(part: string): string {
+  let step = 0;
+  try {
+    const a = part + part;
+    const b = a + "!";
+    step = 2;
+    return String(b.length);
+  } catch {
+    return String(step);
+  }
+}
+export function assigned(part: string): string {
+  let step = 0;
+  try {
+    const a = part + part;
+    step = 1;
+    const b = a + "!";
+    step = 2;
+    return String(b.length);
+  } catch {
+    return String(step);
+  }
+}
+export function reached(part: string): string {
+  let s = "";
+  try {
+    s = part + part;
+    s = s + "!";
+    return String(s.length);
+  } catch {
+    return String(s.length);
+  }
+}
+export function outerOnly(part: string, events: string[]): void {
+  try {
+    let r = "";
+    r = part + part;
+    events.push(String(("<" + r).length));
+  } catch {
+    events.push("outer");
+  }
+}
+export function inner(part: string, events: string[]): void {
+  try {
+    let r = "";
+    try {
+      r = part + part;
+    } catch {
+      events.push("inner");
+      r = "?";
+    }
+    events.push(String(("<" + r).length));
+  } catch {
+    events.push("outer");
+  }
+}
+"#,
+    );
+    // A fused chain's folded link that keeps its test measures its parts
+    // (`str.concat.parts` and a `>` of their lengths), so both kinds count.
+    let tests = |name: &str| {
+        let func = named(&program, name);
+        refusal_tests(func).len() + compares(func)
+    };
+    assert_eq!(tests("unchanged"), 1, "the handler sees the same state");
+    assert_eq!(
+        tests("assigned"),
+        2,
+        "a local assigned between the two tests"
+    );
+    assert_eq!(
+        tests("reached"),
+        2,
+        "the later test would hand the handler the refused string"
+    );
+    assert_eq!(tests("outerOnly"), 1, "both tests throw to the one handler");
+    assert_eq!(tests("inner"), 2, "the inner handler is not the outer one");
+}
+
 /// Whether the provided `RangeError`'s layout can be in a reference cycle.
 fn range_error_is_cyclic(program: &hir::Program) -> bool {
     let at = program
