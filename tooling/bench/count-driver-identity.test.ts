@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { COUNT_DRIVER_ENTRY as PROBE_DRIVER_ENTRY } from "./count-probe-launcher.ts";
 import { COUNT_DRIVER_ENTRY, COUNT_DRIVER_PATHS, countAcceptanceDriverProblems, countDriverIdentity, countDriverListing, driverIdentityOf } from "./count-driver-identity.ts";
 import { compareCounts, verdictOf, type CountAcceptance, type VerifiedDriver } from "../records/native-counts.ts";
+import { gitArguments } from "../gate/git-arguments/main.ts";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 // The host tools under which the full check measured these identities.
@@ -22,6 +24,32 @@ test("the identity is unchanged by its move: #1420's parent and #1420 keep the i
   assert.equal(countDriverIdentity(ROOT, "3aa670f26c7a70119bbc57e80b07e698177f5625", MEASURED_TOOLS), "031a815f4a847bf44986545ee50afc1f35c8dbc957f3ef67e99d7998de5f3cce");
   const listing = countDriverListing(ROOT, "3aa670f26c7a70119bbc57e80b07e698177f5625");
   assert.equal(driverIdentityOf(listing, MEASURED_TOOLS), "031a815f4a847bf44986545ee50afc1f35c8dbc957f3ef67e99d7998de5f3cce");
+});
+
+test("#1492 preserves the native identity for the exact ScriptC adapter blobs", () => {
+  const before = countDriverListing(ROOT, "9d9e2ec127044e157036a131ae162baafc1e7f06");
+  const adapters = [
+    ["tooling/bench/host-columns.ts", "25eda09968f4ca8d6edc2a9211c6cbea0fbdfcdb", "8b64b19fca5958790d87b82d6082516b223594ff"],
+    ["tooling/bench/src/capture.rs", "1a990832385860baf214702bd96f38680661180f", "b66a7c34d3367aaa578a44829e2a78058cc24165"],
+    ["tooling/bench/src/main.rs", "53b81b24109b04c24a215d8d1b55d54c624532c1", "e15e6c34470ac68a88358196e4922bd26cce96d7"],
+  ] as const;
+  const entry = (path: string, blob: string) => `100644 blob ${blob}\t${path}\n`;
+  let after = before;
+  for (const [path, old, updated] of adapters) {
+    assert.ok(after.includes(entry(path, old)));
+    after = after.replace(entry(path, old), entry(path, updated));
+  }
+  const identity = driverIdentityOf(before, MEASURED_TOOLS);
+  assert.equal(driverIdentityOf(after, MEASURED_TOOLS), identity);
+  for (const [path, old, updated] of adapters) {
+    const bytes = execFileSync("git", gitArguments(["cat-file", "blob", updated]), { cwd: ROOT });
+    bytes[0] = bytes[0]! ^ 1;
+    const edited = execFileSync("git", gitArguments(["hash-object", "--stdin"]), { cwd: ROOT, input: bytes, encoding: "utf8" }).trim();
+    assert.notEqual(driverIdentityOf(after.replace(entry(path, updated), entry(path, edited)), MEASURED_TOOLS), identity);
+    const other = "tooling/bench/src/other.rs";
+    assert.notEqual(driverIdentityOf(after + entry(other, updated), MEASURED_TOOLS),
+      driverIdentityOf(after + entry(other, old), MEASURED_TOOLS));
+  }
 });
 
 const acceptance = (driver: string, path = "benchmarks/cases/fib"): CountAcceptance => ({

@@ -2,7 +2,7 @@ import {runAsCommand} from "../differential/command-entry/main.ts";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { countDriver } from "./count-driver.ts";
-import {activeCommand, COMPILE_CPU_BOUND_SECONDS} from "../gate/active-command.ts";
+import {activeCommand, COMMAND_IDLE_GUARD_MS, COMPILE_CPU_BOUND_SECONDS} from "../gate/active-command.ts";
 import {ToolingInstrumentError, publishToolingFailure} from "../gate/step-result.ts";
 import { readFileSync, readdirSync, writeFileSync, mkdirSync, existsSync, rmSync } from "node:fs";
 import { join, dirname, resolve, isAbsolute } from "node:path";
@@ -29,6 +29,7 @@ type Receipt = {
   status: number | null;
   signal: string | null;
   timeout?: string;
+  supervision?: string;
   stdout: string;
   stderr: string;
   wallNanoseconds: number;
@@ -78,34 +79,46 @@ function affinity(timed: boolean): string {
   assert.ok(selected.length, "no unreserved inherited CPUs");
   return selected.join(",");
 }
+type BuildBudget = { elapsedMs: number; idleMs: number };
+type BuildOptions = {
+  extra?: Record<string, string>;
+  budget?: BuildBudget;
+  supervise?: typeof activeCommand;
+};
+
 /** Untimed compiler and linker work uses the same per-process policy as native builds. */
 export async function buildCommand(program: string, args: string[], cwd: string,
-  extra: Record<string,string> = {}, supervise = activeCommand): Promise<Receipt> {
+  { extra, budget, supervise = activeCommand }: BuildOptions = {}): Promise<Receipt> {
   const command = ["taskset", "-c", affinity(false), program, ...args];
   const startedAt = new Date().toISOString(), began = process.hrtime.bigint(), before = cpu5();
   const env = {...process.env, ...extra};
   delete env.NTS_BENCH_STARTUP;
   for (const key of Object.keys(env)) if (key.startsWith("NTS_BENCH_COUNT_")) delete env[key];
-  const result = await supervise(command[0], command.slice(1), {cwd, env, eachProcessCpuSeconds: COMPILE_CPU_BOUND_SECONDS});
+  // The signal lets the command owner stop and join the whole build group.
+  // An RPC worker waiting for its peer uses no CPU, and activity elsewhere
+  // in the group can keep renewing the idle guard.
+  const deadline = budget && AbortSignal.timeout(budget.elapsedMs);
+  const result = await supervise(command[0], command.slice(1), {
+    cwd, env, eachProcessCpuSeconds: COMPILE_CPU_BOUND_SECONDS,
+    ...(budget && { signal: deadline, idleMs: budget.idleMs, reportLiveness: false as const }),
+  });
   if(result.error) {
     const error=new ToolingInstrumentError("tooling-setup", `benchmark build not measured: ${result.error.message}`);
     publishToolingFailure(error,env);throw error;
   }
-  if(result.hung || result.runaway)
-    throw new ToolingInstrumentError("tooling-setup", `benchmark build not measured: ${result.hung ?? result.runaway}`);
+  const supervision = result.hung ?? result.runaway;
+  if (supervision && !budget)
+    throw new ToolingInstrumentError("tooling-setup", `benchmark build not measured: ${supervision}`);
+  let timeout = result.timeout;
+  if (budget && !timeout) {
+    if (result.hung) timeout = `inactivity bound of ${budget.idleMs / 1000} s reached`;
+    else if (result.runaway) timeout = result.runaway;
+    else if (deadline?.aborted && result.signal === "SIGKILL")
+      timeout = `elapsed bound of ${budget.elapsedMs / 1000} s reached`;
+  }
   return {command, cwd, startedAt, finishedAt: new Date().toISOString(), status: result.status,
-    signal: result.signal, ...(result.timeout ? {timeout: result.timeout} : {}),
+    signal: result.signal, ...(timeout ? {timeout} : {}), ...(supervision ? {supervision} : {}),
     stdout: result.stdout, stderr: result.stderr, wallNanoseconds: Number(process.hrtime.bigint()-began), cpu5: delta(before,cpu5())};
-}
-async function execute(
-  program: string,
-  args: string[],
-  cwd: string,
-  timed: boolean,
-  extra: Record<string, string> = {},
-): Promise<Receipt> {
-  if (!timed) return buildCommand(program, args, cwd, extra);
-  return bounded(program, args, cwd, affinity(true), extra);
 }
 /** One comparator run on `cpus` under the timed runs' wall and CPU bounds, with
  * the startup protocol and counting variables only as `extra` sets them. */
@@ -266,7 +279,7 @@ async function measure(
   const attempts: Receipt[] = [],
     numbers: { ns: number; checksum: string }[] = [];
   for (let i = 0; i < 5; i++) {
-    const receipt = await execute(program, args, cwd, true);
+    const receipt = await bounded(program, args, cwd, affinity(true), {});
     attempts.push(receipt);
     const measured = parseMeasurement(receipt, expected ?? numbers[0]?.checksum ?? null);
     if ("status" in measured)
@@ -367,7 +380,7 @@ export function buildFailure(receipt: Receipt): Cell {
 /** `bun build --compile --aot` of one staged entry, from its workspace: the executable, or the cell its failure is. */
 async function buildBunAot(workspace: ComparatorWorkspace, bun: string, entry: string, directory: string): Promise<{ binary: string; build: Receipt } | Cell> {
   const binary = join(directory, "bun-aot"),
-    build = await execute(bun, ["build", ...workspace.bunBuild, "--compile", "--aot", entry, "--outfile", binary], workspace.directory, false);
+    build = await buildCommand(bun, ["build", ...workspace.bunBuild, "--compile", "--aot", entry, "--outfile", binary], workspace.directory);
   return build.status === 0 && !build.timeout ? { binary, build } : buildFailure(build);
 }
 /** ScriptC's native build of one staged entry, Node islands off, from the workspace like every other comparator
@@ -377,13 +390,23 @@ async function buildScriptC(root: string, scriptc: NonNullable<Pins["scriptc"]>,
   // directory of their own so Bun's workspace config stays apart.
   const wrapper = workspace.write("scriptc/entry.mjs", "import " + JSON.stringify(entry) + ";\n");
   workspace.write("scriptc/tsconfig.json", scriptcProject(root));
-  const binary = join(directory, "scriptc-native"),
-    build = await execute(
-      process.execPath,
-      [scriptc.command, "build", wrapper, "--node-islands=off", "--optimization=release", "--target-cpu=native", "--print=diagnostics", "-o", binary],
-      workspace.directory,
-      false,
-    );
+  const binary = join(directory, "scriptc-native");
+  rmSync(binary, { force: true });
+  const build = await buildCommand(
+    process.execPath,
+    [scriptc.command, "build", wrapper, "--node-islands=off", "--optimization=release", "--target-cpu=native", "--print=diagnostics", "-o", binary],
+    workspace.directory,
+    // A staged workspace is built once. Keep its checker inside the build's
+    // owned group instead of letting ScriptC start a reusable server.
+    COUNTING ? {
+      extra: { SCRIPTC_CHECKER_SERVER: "0" },
+      budget: { elapsedMs: 600_000, idleMs: COMMAND_IDLE_GUARD_MS },
+    } : {},
+  );
+  if (build.timeout) {
+    rmSync(binary, { force: true });
+    return buildFailure(build);
+  }
   let report: { success?: boolean; diagnostics?: { category: string; code: string; message: string }[] } | null = null;
   try {
     report = JSON.parse(build.stdout);
@@ -508,7 +531,7 @@ async function buildNts(root: string, nts: { binary: string; sha256: string; ver
     "",
   ].join("\n"));
   const output = join(project, "out"), command = ["build", join(project, "tsconfig.json"), "--out", output];
-  const build = await execute(nts.binary, command, project, false, { NTS_NODE: process.execPath, ...(tools ? { CC: tools.clang.path } : {}) });
+  const build = await buildCommand(nts.binary, command, project, { extra: { NTS_NODE: process.execPath, ...(tools ? { CC: tools.clang.path } : {}) } });
   const recipe = { tool: "nts build", backend, product: "app.cli", command: [nts.binary, ...command], ntsSha256: nts.sha256, ntsSourceDigest: nts.sourceDigest, ntsVersion: nts.version,
     config: readFileSync(join(project, "nts.config.ts"), "utf8"), ...(tools ? { clang: tools.clang } : {}) };
   if (build.status !== 0 || build.timeout) {

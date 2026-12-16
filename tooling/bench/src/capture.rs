@@ -1,7 +1,7 @@
 //! The identities of the files actually checked, owned before the snapshot is dropped.
 use anyhow::{Context, Result, bail, ensure};
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
-use nts_semantic_schema::SemanticSnapshot;
+use nts_semantic_schema::{SemanticSnapshot, reachability::is_declaration_file};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -9,6 +9,8 @@ pub(super) struct File {
     path: String,
     digest: String,
     rewritten_by: Option<String>,
+    #[serde(skip)]
+    repository_declaration: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -28,12 +30,19 @@ impl Capture {
         let mut workload = Vec::new();
         let mut declarations = Vec::new();
         for source in &snapshot.sources {
+            let display = Utf8Path::new(source.display_path.as_str());
+            let declaration = is_declaration_file(&source.uri);
             let file = File {
                 path: source.uri.clone(),
                 digest: hex(&source.digest.0),
                 rewritten_by: source.rewritten_by.clone(),
+                repository_declaration: declaration
+                    && display.is_absolute()
+                    && !display
+                        .components()
+                        .any(|part| part.as_str() == "node_modules"),
             };
-            if source.uri.ends_with(".d.ts") {
+            if declaration {
                 declarations.push(file.clone());
             }
             // Unknown or workload-owned declarations may affect emission (for example const enums).
@@ -59,15 +68,15 @@ impl Capture {
         })
     }
 
-    /// The repository files a comparator executes: every captured source but
-    /// the declarations, as a path below `root`. `project` is the directory of
-    /// the config the snapshot was captured from, which its workspace URIs are
-    /// relative to. A source outside `root` is not one the benchmark declares,
-    /// and refuses the row by name.
-    pub(super) fn executed_sources(
+    /// The files a comparator needs below `root`. `ScriptC` checks the staged
+    /// project, so it also needs its captured repository declarations. Bundled
+    /// libraries and installed types belong to the comparator's toolchain.
+    /// Workspace URIs are relative to the captured config's directory.
+    pub(super) fn comparator_sources(
         &self,
         project: &Utf8Path,
         root: &Utf8Path,
+        include_declarations: bool,
     ) -> Result<Vec<Utf8PathBuf>> {
         let project = project
             .canonicalize_utf8()
@@ -77,7 +86,9 @@ impl Capture {
             .with_context(|| format!("resolving {root}"))?;
         let mut sources = Vec::new();
         for file in &self.workload {
-            if file.path.ends_with(".d.ts") {
+            if is_declaration_file(&file.path)
+                && !(include_declarations && file.repository_declaration)
+            {
                 continue;
             }
             let relative = file
@@ -96,7 +107,7 @@ impl Capture {
                 }
             }
             let Ok(below) = path.strip_prefix(&root) else {
-                bail!("{path} is a source the comparators would run from outside {root}");
+                bail!("{path} is a comparator source outside {root}");
             };
             sources.push(below.to_owned());
         }
@@ -131,9 +142,11 @@ mod tests {
         std::fs::write(&config,serde_json::json!({"extends":root.join("tsconfig.fixtures.json"),"files":["main.ts","config.d.ts"]}).to_string())?;
         std::fs::write(
             case.join("main.ts"),
-            "import { Config } from './config.js'; export function work(n:number):number { return n+Config.value; }",
+            "import { Config } from './config.js'; import type { Input } from './input.d.ts'; export function work(n:Input):number { return n+Config.value; }",
         )?;
         let declaration = case.join("config.d.ts");
+        std::fs::write(case.join("input.d.ts"), "export type Input = number;")?;
+        std::fs::write(case.join("unused.d.ts"), "export type Unused = string;")?;
         std::fs::write(&declaration, "export declare const enum Config { value=1 }")?;
         let before = Capture::of(&crate::capture_snapshot(&config)?, &root, &case)?;
         std::fs::write(&declaration, "export declare const enum Config { value=2 }")?;
@@ -154,12 +167,27 @@ mod tests {
             select(&after),
             "the one changed declaration must change the workload inventory"
         );
+        let case_path = case.canonicalize_utf8()?;
+        let stage_root = case_path.parent().context("the case has a parent")?;
+        let relative = case_path.strip_prefix(stage_root)?;
+        assert_eq!(
+            before.comparator_sources(&case, stage_root, true)?,
+            [
+                relative.join("config.d.ts"),
+                relative.join("input.d.ts"),
+                relative.join("main.ts"),
+            ],
+        );
+        assert_eq!(
+            before.comparator_sources(&case, stage_root, false)?,
+            [relative.join("main.ts")],
+        );
         std::fs::remove_dir_all(case)?;
         Ok(())
     }
 
     #[test]
-    fn executed_sources_are_the_repository_files_below_root_and_refuse_any_outside() -> Result<()> {
+    fn comparator_sources_exclude_bundled_libraries_and_installed_types() -> Result<()> {
         let scratch = crate::scratch::ScratchDir::in_target("benchmark-executed-sources");
         let root = scratch.join("repository");
         let project = root.join("target/bench");
@@ -168,6 +196,7 @@ mod tests {
             path: path.to_owned(),
             digest: String::new(),
             rewritten_by: None,
+            repository_declaration: false,
         };
         let capture = |workload: Vec<File>| Capture {
             algorithm: String::new(),
@@ -183,12 +212,12 @@ mod tests {
             file("nts-workspace:///lib.es5.d.ts"),
         ]);
         assert_eq!(
-            inside.executed_sources(&project, &root)?,
+            inside.comparator_sources(&project, &root, true)?,
             ["benchmarks/cases/a/case.ts", "benchmarks/common/shared.ts"]
         );
         let outside = capture(vec![file("nts-workspace:///../../../stray.ts")]);
         let refused = outside
-            .executed_sources(&project, &root)
+            .comparator_sources(&project, &root, true)
             .err()
             .context("a source outside the repository must refuse the row")?;
         assert!(refused.to_string().contains("stray.ts"), "{refused}");

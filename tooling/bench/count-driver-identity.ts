@@ -43,11 +43,17 @@ export const COUNT_DRIVER_REPLAY_COMPATIBILITY: Readonly<{ previous: string; rep
   previous: "281c2aa18f7fb56121f956324ca4529c6849d7d5",
   replay: "0cf1a0487ce48b7899f5a59b320be71601321bf2",
 };
-// Adding the explicit driver path changes how the same instrument is reached.
-// Only these exact adapter blobs preserve that part of the driver identity.
-const COUNT_ADAPTER_TRANSPORT = [
+// Only these exact adapter blobs preserve the native count driver's identity.
+const COUNT_ADAPTER_COMPATIBILITY = [
+  // The explicit driver path reaches the same instrument.
   ["tooling/bench/src/cli.rs", "706a2349e905ae27de40c9080e0de8bceae224bb", "8a5f493b4049cb7f2b1ca8977db21a1d4ac53c2f"],
   ["tooling/bench/src/main.rs", "002ca8071b594445098ab78dabd23ebd3395d4cb", "6558d278b8f71d58bab1f6b6ea9c094237937f51"],
+  // #1492 stages declarations for ScriptC, bounds its build, and reports
+  // its timeout. The native lane filter skips the declarations and build,
+  // and the count table reports afterward.
+  ["tooling/bench/host-columns.ts", "25eda09968f4ca8d6edc2a9211c6cbea0fbdfcdb", "8b64b19fca5958790d87b82d6082516b223594ff"],
+  ["tooling/bench/src/capture.rs", "1a990832385860baf214702bd96f38680661180f", "b66a7c34d3367aaa578a44829e2a78058cc24165"],
+  ["tooling/bench/src/main.rs", "53b81b24109b04c24a215d8d1b55d54c624532c1", "e15e6c34470ac68a88358196e4922bd26cce96d7"],
 ] as const;
 
 export interface HostTools { clang: string; perf: string }
@@ -73,7 +79,7 @@ const countDriverEntry = (blob: string) => `100644 blob ${blob}\t${COUNT_DRIVER_
 export function compatibleCountDriverTree(tree: string): string {
   const { previous, replay } = COUNT_DRIVER_REPLAY_COMPATIBILITY;
   const replacements = new Map([[countDriverEntry(replay), countDriverEntry(previous)],
-    ...COUNT_ADAPTER_TRANSPORT.map(([path, old, updated]) => [`100644 blob ${updated}\t${path}`, `100644 blob ${old}\t${path}`] as const)]);
+    ...COUNT_ADAPTER_COMPATIBILITY.map(([path, old, updated]) => [`100644 blob ${updated}\t${path}`, `100644 blob ${old}\t${path}`] as const)]);
   return tree.split("\n").map(line => replacements.get(line) ?? line).join("\n");
 }
 

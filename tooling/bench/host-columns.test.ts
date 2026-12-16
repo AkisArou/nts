@@ -1,4 +1,4 @@
-import {scriptedCommand,commandSample} from '../gate/command-observations-fixture.ts';
+import {scriptedCommand,commandSample,commandObservationFixture} from '../gate/command-observations-fixture.ts';
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
@@ -18,7 +18,9 @@ import { buildLauncher, launchEnvironment } from "./launcher.ts";
 import { LAUNCH_PROTOCOL } from "./launch-cell.ts";
 import { dirname, join } from "node:path";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import {type activeCommand, COMPILE_CPU_BOUND_SECONDS} from "../gate/active-command.ts";
+import {activeCommand, COMPILE_CPU_BOUND_SECONDS, liveCommandObservations} from "../gate/active-command.ts";
+import {assertObservedGroupEmpty, type ProcessGroupBirth} from "../gate/process-group.ts";
+import {processIdentity} from "../gate/live-admission.ts";
 import {testScratch} from "../gate/test-scratch.ts";
 function receipt() {
   return {
@@ -111,13 +113,13 @@ test("comparator builds share the compile bound and record a spinning child with
     return args.includes('--next')?scriptedCommand(command,options,[],{stdout:'next built'}):
       scriptedCommand(command,options,[commandSample(300,{cpu:60_000,own:0,busy:true,processOwn:{pid:71,cpu:60_000}})]);
   };
-  const stopped=await buildCommand('/supplied-driver',[],root,{},supervise);
+  const stopped=await buildCommand('/supplied-driver',[],root,{supervise});
   assert.match(stopped.timeout??"",/process \d+ own CPU reached/);
   const cell=buildFailure(stopped);
   assert.equal(cell.status,"TIMED_OUT");
   assert.match(cell.reason??"",/^timed out building:/);
   assert.equal(cell.nanoseconds,null);
-  const next=await buildCommand('/supplied-driver',['--next'],root,{},supervise);
+  const next=await buildCommand('/supplied-driver',['--next'],root,{supervise});
   assert.equal(next.status,0,next.stderr);
   assert.equal(next.stdout,"next built");
 });
@@ -126,7 +128,92 @@ test("an unmeasured comparator build keeps its hold instead of yielding a failur
   const root=testScratch(t,"comparator-build-hold");
   const supervise:typeof activeCommand=async(command,_args,options)=>scriptedCommand(command,{...options,idleMs:200},[commandSample(200)]);
   await assert.rejects(()=>buildCommand("python3",["-c","import time; time.sleep(60)"],root,
-    {},supervise),/build not measured:.*hung/);
+    {supervise}),/build not measured:.*hung/);
+});
+
+test("inactivity becomes a timeout cell for the optional build", async t => {
+  const cwd = testScratch(t, "optional-build-idle");
+  const supervise: typeof activeCommand = async (command, _args, options) => {
+    assert.equal(options.reportLiveness, false);
+    return scriptedCommand(command, options, [commandSample(300)]);
+  };
+  const result = await buildCommand("/supplied-driver", [], cwd, {
+    budget: { elapsedMs: 2000, idleMs: 300 },
+    supervise,
+  });
+  assert.equal(buildFailure(result).status, "TIMED_OUT");
+  assert.equal(buildFailure(result).reason, "timed out building: inactivity bound of 0.3 s reached");
+  assert.match(result.supervision ?? "", /command NOT RUN \(hung\)/);
+});
+
+test("the optional build's elapsed bound drains a live checker and permits another build", async t => {
+  const cwd = testScratch(t, "optional-build-elapsed");
+  let birth: ProcessGroupBirth | undefined;
+  const supervise: typeof activeCommand = async (command, args, options) => {
+    const live = liveCommandObservations(options.env);
+    return activeCommand(command, args, {
+      ...options,
+      observations: {
+        ...live,
+        watch(watch) {
+          const identity = processIdentity(watch.group);
+          assert.ok(identity);
+          assert.equal(identity.start, String(watch.started));
+          birth = { version: 1, pid: watch.group, started: watch.started, boot: identity.boot };
+          return live.watch(watch);
+        },
+      },
+    });
+  };
+  const checker = 'console.log("checker-ready"); process.stdin.resume();';
+  const parent = `
+    require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(checker)}],
+      { stdio: ["pipe", "inherit", "inherit"] });
+  `;
+  const budget = { elapsedMs: 2000, idleMs: 60_000 };
+  const stopped = await buildCommand(process.execPath, ["-e", parent], cwd, { budget, supervise });
+  assert.match(stopped.stdout, /checker-ready/);
+  assert.equal(buildFailure(stopped).status, "TIMED_OUT");
+  assert.equal(buildFailure(stopped).reason, "timed out building: elapsed bound of 2 s reached");
+  assertObservedGroupEmpty(birth);
+  const next = await buildCommand(process.execPath, ["-e", 'console.log("next built")'], cwd, { budget });
+  assert.equal(next.status, 0, next.stderr);
+  assert.equal(next.stdout, "next built\n");
+  assert.equal(next.timeout, undefined);
+});
+
+test("an optional build that keeps making progress past the idle window completes", async t => {
+  const cwd = testScratch(t, "optional-build-progress");
+  const budget = { elapsedMs: 5000, idleMs: 300 };
+  const control = commandObservationFixture();
+  const release = join(cwd, "release");
+  const child = `
+    const watcher = require("node:fs").watch(".", () => {
+      if (!require("node:fs").existsSync("release")) return;
+      watcher.close();
+      console.log("built");
+    });
+    console.log("ready");
+  `;
+  const supervise: typeof activeCommand = async (command, args, options) => {
+    let ready = false;
+    return activeCommand(command, args, {
+      ...options,
+      observations: control.observations,
+      onActivity() {
+        if (ready) return;
+        ready = true;
+        control.sample(200, { cpu: 1 });
+        control.sample(400, { cpu: 2 });
+        control.sample(600, { cpu: 3 });
+        writeFileSync(release, "");
+      },
+    });
+  };
+  const result = await buildCommand(process.execPath, ["-e", child], cwd, { budget, supervise });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "ready\nbuilt\n");
+  assert.equal(result.timeout, undefined);
 });
 
 test("the cold-startup arm is one launch of the launch timer, under its named protocol", async t => {

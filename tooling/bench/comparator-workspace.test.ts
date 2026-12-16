@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 
@@ -15,7 +15,9 @@ function repository(base: string): string {
     writeFileSync(join(root, path), text);
   };
   write("benchmarks/common/shared.ts", "export const shared = (n: number): number => n * 2;\n");
-  write("benchmarks/cases/a/case.ts", 'import { shared } from "../../common/shared.ts";\nexport function work(n: number): number { return shared(n) + 1; }\n');
+  write("benchmarks/cases/a/case.ts", 'import { shared } from "../../common/shared.ts";\nimport type { Input } from "./input.d.ts";\nexport function work(n: Input): number { return shared(n) + 1; }\n');
+  write("benchmarks/cases/a/input.d.ts", "export type Input = number;\n");
+  write("benchmarks/cases/a/unused.d.ts", "export type Unused = string;\n");
   write("benchmarks/cases/a/README.md", "not a source\n");
   // What a stray root would change: CommonJS makes node refuse the cases' ESM.
   write("package.json", JSON.stringify({ type: "commonjs" }));
@@ -24,7 +26,7 @@ function repository(base: string): string {
   return root;
 }
 
-const SOURCES = ["benchmarks/cases/a/case.ts", "benchmarks/common/shared.ts"];
+const SOURCES = ["benchmarks/cases/a/case.ts", "benchmarks/cases/a/input.d.ts", "benchmarks/common/shared.ts"];
 
 test("a comparator workspace holds exactly the row's sources and its fixed configuration, outside the repository", t => {
   const base = testScratch(t, "comparator-workspace"), root = repository(base), parent = join(base, "temporary");
@@ -47,11 +49,17 @@ test("a comparator workspace holds exactly the row's sources and its fixed confi
   assert.equal(readFileSync(join(workspace.directory, "bunfig.toml"), "utf8"), "");
   assert.equal(existsSync(join(workspace.directory, ".env")), false);
   assert.equal(existsSync(join(workspace.directory, "benchmarks/cases/a/README.md")), false);
+  assert.equal(existsSync(join(workspace.directory, "benchmarks/cases/a/unused.d.ts")), false);
   assert.equal(workspace.staged(join(root, "benchmarks/cases/a/case.ts")), join(workspace.directory, "benchmarks/cases/a/case.ts"));
   assert.throws(() => workspace.staged(join(root, "benchmarks/cases/a/README.md")), /not among the row's captured sources/);
   workspace.write("entry.ts", "");
-  assert.deepEqual(workspace.manifest().map(file => file.path),
-    ["benchmarks/cases/a/case.ts", "benchmarks/common/shared.ts", "bunfig.toml", "entry.ts", "package.json", "tsconfig.json"]);
+  const expected = [...SOURCES, "bunfig.toml", "entry.ts", "package.json", "tsconfig.json"].sort();
+  assert.deepEqual(workspace.manifest().map(file => file.path), expected);
+  const staged = readdirSync(workspace.directory, { recursive: true, withFileTypes: true })
+    .filter(file => file.isFile())
+    .map(file => relative(workspace.directory, join(file.parentPath, file.name)))
+    .sort();
+  assert.deepEqual(staged, expected);
   assert.match(workspace.manifest()[0]!.sha256, /^[0-9a-f]{64}$/);
   workspace.remove();
   assert.equal(existsSync(workspace.directory), false);

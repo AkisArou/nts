@@ -484,27 +484,30 @@ fn count_cell(measured: &Measurements, at: Option<usize>, host: Option<&str>) ->
     "--".to_owned()
 }
 
-/// A counted host column that ran and gave no count says why beside the
-/// row: a count the driver could not take under load, or one whose checksum
-/// left the oracle's. It is informational; the row's verdict is
-/// `verify_counted`'s.
-fn note_uncounted_hosts(measured: &Measurements) {
+/// Report host counts lost to calibration, disagreement or a bound. Retain
+/// timed-out cells beside the counts from the rest of the row.
+fn note_uncounted_hosts(measured: &Measurements) -> serde_json::Map<String, serde_json::Value> {
+    let mut timeouts = serde_json::Map::new();
     let Some(cells) = measured
         .hosts
         .as_ref()
         .and_then(|hosts| hosts["cells"].as_object())
     else {
-        return;
+        return timeouts;
     };
     for (column, cell) in cells {
+        let reason = cell["reason"].as_str().unwrap_or("gave no count");
         if cell["status"] == "INVALID" {
-            println!(
-                "note: {:<16} {column} {}",
-                measured.shown,
-                cell["reason"].as_str().unwrap_or("gave no count")
+            println!("note: {:<16} {column} {reason}", measured.shown);
+        } else if cell["status"] == "TIMED_OUT" {
+            println!("note: {:<16} {column} TIMED_OUT {reason}", measured.shown);
+            timeouts.insert(
+                column.clone(),
+                serde_json::json!({"status": "TIMED_OUT", "absent": reason}),
             );
         }
     }
+    timeouts
 }
 
 /// A counted table's column: its name, its index into a case's variant
@@ -602,6 +605,7 @@ fn count_cases(
     println!("case\t{}", columns.map(|(name, _, _, _)| name).join("\t"));
     let mut failed: Vec<String> = Vec::new();
     let mut row_failures = std::collections::BTreeMap::new();
+    let mut host_timeout_count = 0;
     let build_session = build::Session::new(root)?;
     for case in cases {
         let name = case.file_name().unwrap_or("?");
@@ -626,6 +630,8 @@ fn count_cases(
         let Some(measured) = accept_build(name, computed, &mut row_failures, &mut failed)? else {
             continue;
         };
+        let timeouts = note_uncounted_hosts(&measured);
+        host_timeout_count += timeouts.len();
         let verified = verify_counted(&measured, lanes.is_some());
         if let Err(error) = &verified {
             counts.failed(name, error)?;
@@ -633,12 +639,18 @@ fn count_cases(
         if accept_result(&measured.shown, verified, &mut failed).is_none() {
             continue;
         }
-        note_uncounted_hosts(&measured);
         let cells = columns.map(|(_, variant, host, _)| count_cell(&measured, variant, host));
         println!("{}\t{}", measured.shown, cells.join("\t").as_str());
-        counts.counted(name, &measured)?;
+        counts.counted(name, &measured, timeouts)?;
     }
-    require_valid_rows(&failed)
+    if host_timeout_count > 0 {
+        println!("host comparator timeouts: {host_timeout_count}");
+    }
+    require_valid_rows(&failed)?;
+    if host_timeout_count > 0 {
+        bail!("{host_timeout_count} host comparator count(s) timed out");
+    }
+    Ok(())
 }
 
 /// A counted row's failure in the count instrument itself: the count
@@ -683,12 +695,18 @@ impl CountsFile {
     }
 
     /// A counted row: each generated column's count, or why it has none.
-    fn counted(&mut self, row: &str, measured: &Measurements) -> Result<()> {
+    fn counted(
+        &mut self,
+        row: &str,
+        measured: &Measurements,
+        host_timeouts: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<()> {
         let cells: serde_json::Map<String, serde_json::Value> = COUNT_COLUMNS
             .iter()
             .filter_map(|(column, variant, _, _)| {
                 variant.map(|at| ((*column).to_owned(), counted_cell(measured, at)))
             })
+            .chain(host_timeouts)
             .collect();
         self.write(&serde_json::json!({
             "version": 1, "row": row, "status": "counted", "cells": cells
@@ -1117,7 +1135,9 @@ fn run_workload_case(
     let plain = out.join(format!("{name}.plain.c"));
     let rendered = out.join(format!("{name}.specialized.ll"));
     let mode = counting.map_or(MeasurementMode::Timed, |_| MeasurementMode::Counted);
-    let selection = Selection::new(wanted_lanes(), mode);
+    let lanes = wanted_lanes();
+    let include_declarations = lanes.is_none();
+    let selection = Selection::new(lanes, mode);
     let emitted = emit_row(root, case, &tsconfig, provider, selection.as_ref(), builds)?;
     let renderable = emitted.write(&specialized, &plain, &rendered)?;
     let workload = emitted.workload;
@@ -1151,7 +1171,14 @@ fn run_workload_case(
         selection.as_ref(),
         builds,
     )?;
-    let sources = comparator_sources(&emitted.source_capture, &tsconfig, root, out, name)?;
+    let sources = comparator_sources(
+        &emitted.source_capture,
+        &tsconfig,
+        root,
+        out,
+        name,
+        include_declarations,
+    )?;
     let hosts = measure_hosts(root, case, out, name, &workload, &sources, counting, builds)?;
     let node = results::host_measured(&hosts, "node")?;
     let bun = results::host_measured(&hosts, "Bun JIT")?;
@@ -1384,7 +1411,7 @@ fn run_launch_case(
         let snapshot = capture_snapshot(&tsconfig)?;
         capture::Capture::of(&snapshot, root, case)
     })?;
-    let sources = comparator_sources(&source_capture, &tsconfig, root, out, name)?;
+    let sources = comparator_sources(&source_capture, &tsconfig, root, out, name, true)?;
     let nts = std::env::current_exe()
         .context("benchmark executable path")?
         .with_file_name("nts");
@@ -2051,11 +2078,12 @@ fn comparator_sources(
     root: &Utf8Path,
     out: &Utf8Path,
     name: &str,
+    include_declarations: bool,
 ) -> Result<Utf8PathBuf> {
     let project = tsconfig
         .parent()
         .context("a row's config sits in a directory")?;
-    let sources = capture.executed_sources(project, root)?;
+    let sources = capture.comparator_sources(project, root, include_declarations)?;
     let path = out.join(format!("{name}.sources.json"));
     std::fs::write(&path, serde_json::to_string(&sources)?)
         .with_context(|| format!("writing {path}"))?;
@@ -3823,6 +3851,29 @@ mod tests {
         serde_json::json!({"status": "INVALID", "nanoseconds": null, "checksum": null,
             "reason": "count failed: count driver: invalid one-operation net instructions",
             "details": {"calibration": "failed", "build": null}})
+    }
+
+    #[test]
+    fn a_host_timeout_keeps_the_rows_other_counts() -> anyhow::Result<()> {
+        let mut measured = counted_observation(&oracle_ok(), &node_counted());
+        measured.hosts.as_mut().expect("a host frame")["cells"]["ScriptC"] = serde_json::json!({
+            "status": "TIMED_OUT",
+            "reason": "timed out building: elapsed bound of 600 s reached"
+        });
+        let timeouts = super::note_uncounted_hosts(&measured);
+        assert_eq!(timeouts.len(), 1);
+        let scratch = super::scratch::ScratchDir::in_target("count-host-timeout");
+        let path = scratch.join("counts.jsonl");
+        let mut counts = super::CountsFile::create(Some(path.as_str()))?;
+        counts.counted("case", &measured, timeouts)?;
+        let row: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        assert_eq!(row["cells"]["nts C"]["instructions"], 1_000_000);
+        assert_eq!(row["cells"]["ScriptC"]["status"], "TIMED_OUT");
+        assert_eq!(
+            row["cells"]["ScriptC"]["absent"],
+            "timed out building: elapsed bound of 600 s reached"
+        );
+        Ok(())
     }
 
     #[test]
