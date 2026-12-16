@@ -146,25 +146,26 @@ impl FuncBuilder<'_> {
         let mut width = Width::Omitted;
         for &source in arguments {
             if let Some((operand, shape)) = self.argument_tuple_spread(source) {
-                if shape
+                let position = shape.elements.first().copied();
+                let fixed_arity = shape
                     .element_flags
                     .iter()
-                    .any(|kind| *kind != TupleElementKind::Required)
-                {
+                    .all(|kind| *kind == TupleElementKind::Required);
+                let tuple = self.lower_expression(operand)?;
+                let array_backed = matches!(
+                    self.values[tuple.0 as usize].ty,
+                    HirType::Managed(ManagedType::Array(_))
+                );
+                if !array_backed && !fixed_arity {
                     return Err(
                         self.unsupported(source, "a Number width spread without a fixed tuple")
                     );
                 }
-                let position = shape.elements.first().copied();
-                let tuple = self.lower_expression(operand)?;
                 if matches!(width, Width::Supplied(..)) {
                     continue;
                 }
                 // Array-backed tuples can grow or shrink through a writable alias.
-                if matches!(
-                    self.values[tuple.0 as usize].ty,
-                    HirType::Managed(ManagedType::Array(_))
-                ) {
+                if array_backed {
                     width = self.capture_array_width(operand, tuple, position, width)?;
                 } else if let Some(position) = position {
                     let value = self.read_spread_position(tuple, 0, position, operand)?;
