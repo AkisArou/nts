@@ -773,6 +773,45 @@ impl<'a> Graph<'a> {
         }
     }
 
+    /// Every node from which a layout whose release is not proved inert is
+    /// reachable ([`InertReleases`]): the layouts holding a field of a type
+    /// that is not inert before any edge to another layout is followed, and
+    /// the erased value and promise reactions, which can be anything.
+    fn inert(self) -> InertReleases {
+        let count = self.program.layouts.len();
+        let mut backwards = vec![Vec::new(); self.edges.len()];
+        for (from, edges) in self.edges.iter().enumerate() {
+            for &to in edges {
+                backwards[to].push(from);
+            }
+        }
+        let mut live = vec![false; self.edges.len()];
+        let mut work: Vec<usize> = (0..count)
+            .filter(|&at| {
+                self.program.layouts[at]
+                    .fields
+                    .iter()
+                    .any(|field| !inert_before_layouts(&field.ty))
+            })
+            .chain(self.erased)
+            .chain(self.reactions)
+            .collect();
+        for &at in &work {
+            live[at] = true;
+        }
+        while let Some(at) = work.pop() {
+            for &from in &backwards[at] {
+                if !std::mem::replace(&mut live[from], true) {
+                    work.push(from);
+                }
+            }
+        }
+        InertReleases {
+            layout_of: self.layout_of,
+            slot: live[count..2 * count].iter().map(|live| !live).collect(),
+        }
+    }
+
     fn answer(self) -> Cycles {
         let count = self.program.layouts.len();
         let component = strongly_connected(&self.edges);
@@ -817,6 +856,96 @@ pub(super) fn analyze(program: &Program) -> Cycles {
 
 pub(super) fn foreign_releases(program: &Program) -> ForeignReleases {
     Graph::build(program).foreign()
+}
+
+pub(super) fn inert_releases(program: &Program) -> InertReleases {
+    Graph::build(program).inert()
+}
+
+/// Which values are **proved release-inert**: giving one up frees memory the
+/// program's own runtime made and gives up its parts, and nothing else -- no
+/// foreign release, destructor, finalizer, `GType` free function or program
+/// code runs, and nothing outside the program can observe when it happens.
+///
+/// A positive proof, so anything it cannot show is not inert: a primitive
+/// is; a string is; an array, set or map is when its elements are; an
+/// object is when every layout a slot of its type can hold -- itself, a
+/// subclass, a structural match, what an erasure can put back
+/// ([`Graph::build`]'s slot edges) -- has only inert fields, transitively,
+/// a cycle being inert only when every member is. Everything else is not:
+/// an erased value, a promise (its reason has no type, its reactions hold
+/// closures), a buffer or view (its memory may be a host's), a date, regular
+/// expression, template or region, and every native form -- branded,
+/// `@ntsClass` or `@ntsProtocol`, `Boxed`, `Owned`, `GObject`, COM,
+/// Objective-C.
+///
+/// Built once per program from the cycle graph ([`Program::inert_releases`]).
+#[derive(Debug, Default)]
+pub struct InertReleases {
+    /// The first layout naming each object type.
+    layout_of: FxHashMap<TypeId, usize>,
+    /// By layout index: whether every layout a slot of that layout's type can
+    /// hold is inert.
+    slot: Vec<bool>,
+}
+
+impl InertReleases {
+    /// Whether giving up a value of this type is proved to run nothing.
+    /// Exhaustive, so a new HIR type must decide what its release does.
+    #[must_use]
+    pub fn proved(&self, ty: &HirType) -> bool {
+        match ty {
+            HirType::Managed(ManagedType::Object(id)) => {
+                self.layout_of.get(id).is_some_and(|&at| self.slot[at])
+            }
+            HirType::PossiblyUndefined(payload)
+            | HirType::Managed(ManagedType::Array(payload) | ManagedType::Set(payload)) => {
+                self.proved(payload)
+            }
+            HirType::Managed(ManagedType::Map(key, value) | ManagedType::Table(key, value)) => {
+                self.proved(key) && self.proved(value)
+            }
+            HirType::Managed(
+                ManagedType::String | ManagedType::BoxedBigInt | ManagedType::Symbol,
+            )
+            | HirType::Void
+            | HirType::Never
+            | HirType::Bool
+            | HirType::Int { .. }
+            | HirType::Float { .. }
+            | HirType::BigInt => true,
+            HirType::Managed(
+                ManagedType::Promise(_)
+                | ManagedType::View(_)
+                | ManagedType::Template
+                | ManagedType::Date
+                | ManagedType::RegExp
+                | ManagedType::Region
+                | ManagedType::Buffer
+                | ManagedType::AnyView
+                | ManagedType::DataView,
+            )
+            | HirType::Erased
+            | HirType::NativePointer(_) => false,
+        }
+    }
+}
+
+/// [`InertReleases::proved`] of a field's type before any edge to another
+/// layout is followed: an object is answered by the graph, so it is inert
+/// here, and a container is what its parts are.
+fn inert_before_layouts(ty: &HirType) -> bool {
+    match ty {
+        HirType::Managed(ManagedType::Object(_)) => true,
+        HirType::PossiblyUndefined(payload)
+        | HirType::Managed(ManagedType::Array(payload) | ManagedType::Set(payload)) => {
+            inert_before_layouts(payload)
+        }
+        HirType::Managed(ManagedType::Map(key, value) | ManagedType::Table(key, value)) => {
+            inert_before_layouts(key) && inert_before_layouts(value)
+        }
+        other => InertReleases::default().proved(other),
+    }
 }
 
 /// Which references, given up, can free a foreign handle and so run program

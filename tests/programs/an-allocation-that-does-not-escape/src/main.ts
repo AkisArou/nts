@@ -33,6 +33,13 @@ class Point {
 // that is overwritten keeps the escape and keeps the live set constant.
 let kept: Point = new Point(0, 0);
 
+/** Reads the slot, so a store to it is one the program can observe: a slot
+ *  nothing reads keeps no store, and an object stored only there escapes
+ *  nowhere. */
+export function keptX(): number {
+  return kept.x;
+}
+
 function sum(p: Point): number {
   return p.x + p.y;
 }

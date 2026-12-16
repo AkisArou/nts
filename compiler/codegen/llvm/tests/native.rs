@@ -4647,7 +4647,7 @@ int errors_seen(void) { return errors; }
 /// The host's collector finds a handle on the native stack (Oilpan scans it),
 /// so one the program only uses in the frame -- a result read and passed on,
 /// an upcast, a loop walking siblings, a node an internal helper returns, a
-/// node or null merged at a branch -- is borrowed and costs no call at all. One it keeps is rooted with the binding's pair: a module global (one
+/// node or null merged at a branch -- is borrowed and costs no call at all. One it keeps is rooted with the binding's pair: a module global the program reads (one
 /// root while held, none after), an array, a closure's capture, a handle held
 /// across an `await` (one root while the suspended frame -- heap memory, which
 /// no stack scan reaches -- holds it), and a handle returned to C, which the
@@ -4681,6 +4681,7 @@ export function walk(): number {
 }
 export function keep(): number { kept = node_at(2 as c_int); return roots_held(); }
 export function drop(): number { kept = null; return roots_held(); }
+export function keptValue(): number { return kept === null ? 0 : node_value(kept); }
 export function listed(): number {
     const xs: Node[] = [node_at(0 as c_int), node_at(1 as c_int)];
     let sum = 0;

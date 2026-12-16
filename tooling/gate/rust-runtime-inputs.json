@@ -3035,6 +3035,30 @@
       }
     },
     {
+      "source": "compiler/codegen/c/tests/unread_declarations.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "file",
+            "path": "../../../../tsconfig.fixtures.json"
+          },
+          {
+            "kind": "file",
+            "path": "../../../../runtime/native/libc.d.ts"
+          },
+          {
+            "kind": "conservative",
+            "path": "../../../../runtime/native/"
+          },
+          {
+            "kind": "conservative",
+            "path": "../../../../runtime/native/node_modules/"
+          }
+        ]
+      }
+    },
+    {
       "source": "compiler/codegen/c/tests/value_publication.rs",
       "declarations": {
         "imports": [],

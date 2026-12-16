@@ -2115,7 +2115,8 @@ declare module "c:counted" {
   export function thing_measure(thing: Thing, extent: Ptr<Extent>): void;
 }
 "#;
-    // A handle the program holds, so the counting pair is declared; and a
+    // A handle the program holds and reads, so the counting pair is declared
+    // (a store to a global nothing reads is not kept); and a
     // struct the header lays out, so the header is included (`program.c`
     // includes the bindings' headers only to check such a layout).
     let program = r#"import { thing_new, thing_size, thing_measure, type Extent, type Thing } from "c:counted";
@@ -2128,6 +2129,7 @@ export function size(): number {
   thing_measure(thing, extent);
   return thing_size(thing) + extent.width;
 }
+export function holding(): number { return held === null ? 0 : 1; }
 "#;
     let declarations = "struct Thing;\n\
         struct thing_extent { int width; };\n\

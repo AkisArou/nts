@@ -112,5 +112,8 @@ mod runtime_visibility;
 #[path = "tag_range.rs"]
 mod tag_range;
 
+#[path = "unread_declarations.rs"]
+mod unread_declarations;
+
 #[path = "value_publication.rs"]
 mod value_publication;

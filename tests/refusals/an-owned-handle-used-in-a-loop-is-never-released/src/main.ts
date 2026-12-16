@@ -26,6 +26,11 @@ function each(d: Document): number {
   for (const n of [1, 2]) touch(d, n);
   return 0;
 }
+// Read, so the closure stored there is one the program keeps: a store to a
+// global nothing reads is not kept, and the capture with it.
+export function holding(): boolean {
+  return kept !== null;
+}
 export function go(): number {
   const d = document();
   each(d);

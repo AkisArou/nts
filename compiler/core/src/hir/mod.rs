@@ -87,7 +87,7 @@ pub mod written_storage;
 mod bridges;
 pub mod cse;
 mod cycles;
-pub use cycles::ForeignReleases;
+pub use cycles::{ForeignReleases, InertReleases};
 #[cfg(test)]
 mod cycles_oracle;
 mod dispatch;
@@ -3987,6 +3987,48 @@ pub struct Global {
 }
 
 impl Program {
+    /// The globals something outside the compiled program can read: an
+    /// export, and a name the public API or a public namespace publishes.
+    /// Linkage is a reader no operation shows.
+    #[must_use]
+    pub fn external_globals(&self) -> rustc_hash::FxHashSet<u32> {
+        let published: rustc_hash::FxHashSet<&str> = self
+            .public_api
+            .iter()
+            .map(|(internal, _)| internal.as_str())
+            .chain(
+                self.public_namespaces
+                    .iter()
+                    .flat_map(|(_, members)| members.iter().map(|(_, internal)| internal.as_str())),
+            )
+            .collect();
+        self.globals
+            .iter()
+            .enumerate()
+            .filter(|(_, global)| global.exported || published.contains(global.name.as_str()))
+            .filter_map(|(at, _)| u32::try_from(at).ok())
+            .collect()
+    }
+
+    /// The globals a placed operation of `funcs` reads, with every
+    /// [`Program::external_globals`] one. An operation a fold took out of
+    /// its block stays in the value arena and reads nothing.
+    #[must_use]
+    pub fn read_globals<'f>(
+        &self,
+        funcs: impl IntoIterator<Item = &'f Func>,
+    ) -> rustc_hash::FxHashSet<u32> {
+        let mut read = self.external_globals();
+        for func in funcs {
+            for value in func.blocks.iter().flat_map(|block| &block.ops) {
+                if let OpKind::GlobalGet(global) = func.values[value.0 as usize].kind {
+                    read.insert(global);
+                }
+            }
+        }
+        read
+    }
+
     /// The function `name` and each function [`cold_regions`] moved its
     /// throw-only blocks into: every operation the source function runs,
     /// wherever preparation placed it.
@@ -4176,36 +4218,42 @@ impl Program {
     /// Allocations and descriptor tests choose through the same class types as
     /// `distinct_identities`; an interface cast can still name the shape even
     /// when no plain record is allocated. Inspect live ops, since dead arena
-    /// entries cannot keep a descriptor in the emitted program.
+    /// entries cannot keep a descriptor in the emitted program -- a plain
+    /// record ([`Program::plain_records`]) included: lowering recorded where
+    /// one was allocated, and a fold may since have taken the allocation out
+    /// of every block, as `an-inherited-name-in-an-in-test` showed.
     #[must_use]
     pub fn uses_layout_identity(&self, layout: &Layout) -> bool {
+        let used: rustc_hash::FxHashSet<TypeId> = self
+            .native_funcs()
+            .flat_map(|func| {
+                func.blocks
+                    .iter()
+                    .flat_map(|block| &block.ops)
+                    .map(|value| &func.values[value.0 as usize])
+            })
+            .flat_map(identity_uses)
+            .collect();
+        self.uses_layout_identity_among(layout, &used)
+    }
+
+    /// [`Program::uses_layout_identity`], asked of the types the operations a
+    /// backend emits use by identity ([`identity_uses`]): a backend that
+    /// declines a body emits none of its allocations or tests.
+    #[must_use]
+    pub fn uses_layout_identity_among(
+        &self,
+        layout: &Layout,
+        used: &rustc_hash::FxHashSet<TypeId>,
+    ) -> bool {
         let classes = self.distinct_identities(layout);
-        if classes.is_empty()
-            || layout
-                .types
-                .iter()
-                .any(|ty| self.plain_records.contains(ty))
-        {
+        if classes.is_empty() {
             return true;
         }
-        let uses_shape = |ty: &TypeId| {
-            layout.types.contains(ty) && !classes.iter().any(|class| class.types.contains(ty))
-        };
-        self.native_funcs().any(|func| {
-            func.blocks.iter().flat_map(|block| &block.ops).any(|value| {
-                let op = &func.values[value.0 as usize];
-                match &op.kind {
-                    OpKind::InstanceOf { classes, .. } => classes.iter().any(uses_shape),
-                    OpKind::OpenFieldGet { arms, .. } | OpKind::OpenFieldSet { arms, .. } => {
-                        arms.iter().any(|arm| uses_shape(&arm.ty))
-                    }
-                    OpKind::ObjectNew { .. } | OpKind::ClosureStatic => {
-                        matches!(&op.ty, HirType::Managed(ManagedType::Object(ty)) if uses_shape(ty))
-                    }
-                    _ => false,
-                }
-            })
-        })
+        layout
+            .types
+            .iter()
+            .any(|ty| used.contains(ty) && !classes.iter().any(|class| class.types.contains(ty)))
     }
 
     /// Every class laid out as `layout`, one per declaration, in declaration
@@ -4369,6 +4417,15 @@ impl Program {
     #[must_use]
     pub fn foreign_releases(&self) -> ForeignReleases {
         cycles::foreign_releases(self)
+    }
+
+    /// Which releases are proved to run nothing but the program's own
+    /// frees, from the same graph as [`Self::cycles`]. A store to a global
+    /// nothing reads is removed before ownership only when what it holds and
+    /// what it replaces are (`drop_unread_global_stores`).
+    #[must_use]
+    pub fn inert_releases(&self) -> InertReleases {
+        cycles::inert_releases(self)
     }
 
     /// [`Self::cycles`]'s answer for layouts alone, by layout index.
@@ -6349,19 +6406,17 @@ pub fn made_class(op: &Op) -> Option<TypeId> {
     }
 }
 
-/// The classes whose descriptor an operation names: the one it allocates, a
+/// The types an operation uses by their descriptor: the one it allocates, a
 /// static closure instance's, and every class an `instanceof` or an open
-/// field's arms test against.
-///
-/// With the classes a host constructs (`Program::published_classes`) these
-/// are every layout a backend emits a descriptor for, and so every class an
-/// object can be an instance of at run time: the runtime allocates only
-/// descriptors of its own, and an error it raises is a sentinel the compiled
-/// check turns into a `new RangeError(...)` here. The C backend emits exactly
-/// these descriptors, and reachability keeps a class's printer only while one
-/// can exist, since only a descriptor names it (`reachable::prune`).
-pub fn described_classes(op: &Op) -> impl Iterator<Item = TypeId> + '_ {
-    let made = made_class(op);
+/// field's arms test against. A view of a class names no descriptor.
+pub fn identity_uses(op: &Op) -> impl Iterator<Item = TypeId> + '_ {
+    let made = match (&op.kind, &op.ty) {
+        (
+            OpKind::ObjectNew { .. } | OpKind::ClosureStatic,
+            HirType::Managed(ManagedType::Object(ty)),
+        ) => Some(*ty),
+        _ => None,
+    };
     let tested: &[TypeId] = match &op.kind {
         OpKind::InstanceOf { classes, .. } => classes,
         _ => &[],
@@ -6373,6 +6428,24 @@ pub fn described_classes(op: &Op) -> impl Iterator<Item = TypeId> + '_ {
     made.into_iter()
         .chain(tested.iter().copied())
         .chain(arms.iter().map(|arm| arm.ty))
+}
+
+/// The classes whose descriptor an operation names: [`identity_uses`], and
+/// the class a view of one makes.
+///
+/// With the classes a host constructs (`Program::published_classes`) these
+/// are every layout a backend emits a descriptor for, and so every class an
+/// object can be an instance of at run time: the runtime allocates only
+/// descriptors of its own, and an error it raises is a sentinel the compiled
+/// check turns into a `new RangeError(...)` here. The C backend emits exactly
+/// these descriptors, and reachability keeps a class's printer only while one
+/// can exist, since only a descriptor names it (`reachable::prune`).
+pub fn described_classes(op: &Op) -> impl Iterator<Item = TypeId> + '_ {
+    let viewed = match &op.kind {
+        OpKind::ViewOfClass { class, .. } => Some(*class),
+        _ => None,
+    };
+    identity_uses(op).chain(viewed)
 }
 
 pub fn prepare(
@@ -9229,6 +9302,20 @@ fn prepare_lowered(
     // everything it assigns.
     collect_orphans(&mut program);
 
+    // A read a fold answered as a constant is an orphan the collection above
+    // took out of its block, and a global those leave unread is written for
+    // nothing. Before escape and ownership, so the value is placed and counted
+    // as one nothing stores; its orphans, a value only the store used, go
+    // with it. A counted foreign handle's store stays: the host sees it held.
+    simplified += drop_unread_global_stores(
+        &mut program,
+        if options.provider == Memory::ReferenceCounting {
+            StoreDuty::InertOnly
+        } else {
+            StoreDuty::None
+        },
+    );
+
     // What the first bounds pass left checked on an erased slot answers
     // `undefined` out of range rather than trapping. After that pass, so a
     // proven read keeps its load; before escape and counting, which have to see
@@ -9409,6 +9496,16 @@ fn prepare_lowered(
     // tables are projected, which read the rows this leaves.
     pruned += reachable::prune_last(&mut program, options.roots);
     collect_orphans(&mut program);
+    // And the reads these passes and that prune took: a store is removed now
+    // only where counting gave it no reference to hold.
+    simplified += drop_unread_global_stores(
+        &mut program,
+        if options.provider == Memory::ReferenceCounting {
+            StoreDuty::References
+        } else {
+            StoreDuty::None
+        },
+    );
     let checks_kept = program
         .funcs
         .iter()
@@ -9668,6 +9765,88 @@ fn mark_exact(program: &mut Program, roots: reachable::Roots<'_>) {
     let analyses = interprocedural::analyze_program(program, roots);
     for (func, analysis) in program.funcs.iter_mut().zip(&analyses) {
         exact::mark(func, analysis);
+    }
+}
+
+/// What a store to a global nothing reads still owes besides the write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoreDuty {
+    /// Nothing: a never-free program gives nothing back, so no store's value
+    /// outlives anything because of it.
+    None,
+    /// Before counting: a store is only a write, and without it the value is
+    /// an ordinary one that counting gives back where it dies. That is
+    /// invisible only where giving the value back is: a store goes when what
+    /// it installs and what it displaces are proved release-inert
+    /// ([`Program::inert_releases`]), and stays otherwise, as
+    /// [`StoreDuty::References`] keeps it. Anything not proved keeps its
+    /// store: a host observes a handle's lifetime (`thing_live()` after a
+    /// `const held: Thing = thing_new()`), a `GType`'s free function runs
+    /// when a `Boxed` record is released, and a promise holds a settled value
+    /// of any type.
+    InertOnly,
+    /// After counting: a store into a counted global holds the reference
+    /// counting handed it and releases the one it replaces, so only stores
+    /// into a global no counted value occupies are removed.
+    References,
+}
+
+/// **A store to a global nothing reads is not one.** A fold that answers a
+/// read as a constant -- `sink === undefined` for a `number` -- leaves the
+/// global written and never read: the store is removed and the value it would
+/// have kept is still computed, so an initializer's effects run. Nothing is
+/// asked of the value arena, where a folded read stays.
+///
+/// Before ownership is assigned this removes every such store whose release
+/// is proved inert ([`StoreDuty::InertOnly`]), which makes the stored value
+/// one counting releases where it dies. After, a store into a counted global
+/// is the reference's destination and stays, global and all
+/// ([`StoreDuty`]): dropping it would leak what it holds or what it replaces.
+///
+/// A removed store's orphans are collected, and a global read only to compute
+/// one (`const second = first`) is then unread in turn, so the removal runs
+/// until a round removes nothing.
+fn drop_unread_global_stores(program: &mut Program, duty: StoreDuty) -> usize {
+    // Removing a store adds no type or layout, so the proof is the same in
+    // every round.
+    let inert = (duty == StoreDuty::InertOnly).then(|| program.inert_releases());
+    let owed = |ty: &HirType| match duty {
+        StoreDuty::None => false,
+        StoreDuty::InertOnly => !inert.as_ref().is_some_and(|inert| inert.proved(ty)),
+        StoreDuty::References => ty.is_counted(),
+    };
+    // A store both installs its value and displaces the global's occupant, so
+    // what it owes is decided by the global's type, which bounds both; the
+    // value's type is asked too, for a value wider than its slot says.
+    let owed_by_global: Vec<bool> = program
+        .globals
+        .iter()
+        .map(|global| owed(&global.ty))
+        .collect();
+    let mut dropped = 0;
+    loop {
+        let read = program.read_globals(&program.funcs);
+        let mut round = 0;
+        for func in &mut program.funcs {
+            let Func { blocks, values, .. } = func;
+            for block in blocks.iter_mut() {
+                let before = block.ops.len();
+                block.ops.retain(|at| match &values[at.0 as usize].kind {
+                    OpKind::GlobalSet { global, value } => {
+                        read.contains(global)
+                            || owed_by_global[*global as usize]
+                            || owed(&values[value.0 as usize].ty)
+                    }
+                    _ => true,
+                });
+                round += before - block.ops.len();
+            }
+        }
+        if round == 0 {
+            return dropped;
+        }
+        dropped += round;
+        collect_orphans(program);
     }
 }
 
