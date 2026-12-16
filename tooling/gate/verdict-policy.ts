@@ -56,7 +56,7 @@ const JVM_PROGRAM_DISAGREEMENTS: typeof PROGRAM_DISAGREEMENTS = Object.freeze({
   "a-quiet-getter-beside-a-raising-one-in-an-access-family-control": "NTS4001: interface field accessor dispatch through getters requires JVM stateful interfaces; owned by #1196",
   "an-async-source-returned-through-an-empty-interface": "NTS4001: the nominal cast into the empty AsyncIterable target would fail JVM verification; owned by #995",
   "a-regexp-stored-in-erased-storage": Object.freeze({
-    reason: "NTS4001: RegExp operations are declined on the JVM until its generated matchers land (`nts_regexp_test` and each literal's `RegExpMatcher`), owned by #1541; once they run, its template-strings concat fails JVM verification (an NtsTemplate where concat's helper takes Object[]), owned by #1542",
+    reason: "NTS4001: RegExp operations are declined on the JVM until its generated matchers land (`nts_regexp_test` and each literal's `RegExpMatcher`), owned by #1541",
     failures: jvmRegExpDeclines("tested", ["inAMapOfUnknown", "inARecordOfUnknown", "inAMapOfAUnion",
       "inASetOfAUnion", "inASetOfAnOptional", "concatenatedToAnOptional", "concatenatedToRegExps"]),
   }),

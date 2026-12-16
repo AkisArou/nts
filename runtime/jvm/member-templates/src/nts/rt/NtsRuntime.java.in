@@ -2205,6 +2205,12 @@ public final class NtsRuntime {
     public static double arrayAt(double[] a, double index) {
         int at = NtsArrays.offset(index, a.length); return at < 0 ? Double.NaN : a[at];
     }
+
+    /** Concat reads a tagged template's cooked storage into its fresh array. */
+    public static Object[] arrayConcat(Object[] a, NtsTemplate b) {
+        return arrayConcat(a, b.cooked());
+    }
+
     /**
      * {@code "k" in v} where {@code v}'s class is not known until run time and
      * some type declares {@code k} optionally.

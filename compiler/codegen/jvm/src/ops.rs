@@ -4203,6 +4203,29 @@ impl Emitter<'_> {
             Some(HirType::Managed(ManagedType::Array(holds))) if **holds == HirType::Erased
         );
         let grows = receiver_growth == ArrayGrowth::Growable;
+        // A template's cooked strings spread like an array, but the JVM holds
+        // them in an immutable NtsTemplate. The helper borrows that storage
+        // while copying into its fresh result.
+        if name == "nts_array_concat_ref"
+            && let [_, right] = args
+            && matches!(self.ty(*right), HirType::Managed(ManagedType::Template))
+        {
+            let template = types::TEMPLATE_DESCRIPTOR;
+            return Some(if grows {
+                (
+                    "nts/rt/NtsArrayL",
+                    "concat",
+                    format!("(Lnts/rt/NtsArrayL;{template})Lnts/rt/NtsArrayL;"),
+                )
+            } else {
+                let array = "[Ljava/lang/Object;";
+                (
+                    RUNTIME,
+                    "arrayConcat",
+                    format!("({array}{template}){array}"),
+                )
+            });
+        }
         if name == "nts_array_sort_writeback_ref"
             && let [target, snapshot, order] = *args
             && self.array_growth(snapshot) == ArrayGrowth::Fixed

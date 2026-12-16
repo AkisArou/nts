@@ -355,10 +355,17 @@ public final class NtsArrayL {
         return like(a, new NtsArrayL(start == end ? EMPTY : Arrays.copyOfRange(a.items, start, end), end - start));
     }
     public static NtsArrayL concat(NtsArrayL a, NtsArrayL b) {
-        int n = NtsArrays.checkedLength((long) a.length + b.length);
+        return concat(a, b.items, b.length);
+    }
+    public static NtsArrayL concat(NtsArrayL a, NtsTemplate b) {
+        String[] cooked = b.cooked();
+        return concat(a, cooked, cooked.length);
+    }
+    private static NtsArrayL concat(NtsArrayL a, Object[] items, int length) {
+        int n = NtsArrays.checkedLength((long) a.length + length);
         Object[] joined = n == 0 ? EMPTY : new Object[n];
         System.arraycopy(a.items, 0, joined, 0, a.length);
-        System.arraycopy(b.items, 0, joined, a.length, b.length);
+        System.arraycopy(items, 0, joined, a.length, length);
         return like(a, new NtsArrayL(joined, n));
     }
     public static NtsArrayL extend(NtsArrayL a, NtsArrayL b) {
