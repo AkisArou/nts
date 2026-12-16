@@ -9,10 +9,13 @@ use crate::hir::{
 
 mod refine;
 
-/// Work allowed per value, block and edge argument of the function. Every
-/// value is decided once, when the last of its sources is, so the analysis
-/// uses a constant share of this; the budget only stops a defect.
-const WORK_PER_ITEM: usize = 16;
+/// A value costs at most nine charges before refinement: two arena scans,
+/// parameter indexing, registration, a unary dependency and its release,
+/// a ready pop, and two context-owner passes. It can refine at most once.
+/// A block costs at most four charges (indexing, context setup and up to two
+/// successor records), and an edge argument at most four (indexing, dependency
+/// registration and release, and joining). Use the largest share for each item.
+const WORK_PER_ITEM: usize = 9 + refine::WORK_PER_REFINEMENT;
 
 struct Budget {
     left: usize,
@@ -34,9 +37,7 @@ impl Budget {
                 _ => 0,
             })
             .sum();
-        let total = WORK_PER_ITEM
-            .saturating_mul(func.values.len() + func.blocks.len() + edges)
-            .max(WORK_PER_ITEM);
+        let total = WORK_PER_ITEM.saturating_mul(func.values.len() + func.blocks.len() + edges);
         Self { left: total, total }
     }
 
@@ -219,10 +220,15 @@ fn propagated(
                         if contexts.is_none() {
                             *contexts = Some(refine::Contexts::new(func, budget)?);
                         }
-                        contexts
+                        #[cfg(any(debug_assertions, test))]
+                        let before = budget.used();
+                        let refined = contexts
                             .as_ref()
                             .ok_or(())?
-                            .at(func, id, *value, fact, budget)?
+                            .at(func, id, *value, fact, budget);
+                        #[cfg(any(debug_assertions, test))]
+                        assert!(budget.used() - before <= refine::WORK_PER_REFINEMENT);
+                        refined?
                     };
                     // An unproved coercion still returns a number, but not a
                     // bounded one. Never use just the numeric subset while

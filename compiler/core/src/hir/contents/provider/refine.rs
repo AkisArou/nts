@@ -4,6 +4,15 @@
 use super::{Budget, Facts, Func, HirType, OpKind, Tags, Terminator, ValueFact, ValueId};
 use crate::hir::{BinOp, BlockId, UnOp};
 
+const PREDECESSOR_VISITS: usize = 8;
+const PREDICATE_NODES: usize = 16;
+const BINARY_PUSHES: usize = 2;
+
+/// A predecessor walk can enter one predicate, which charges each accepted
+/// pop, one rejected pop at the limit, and up to two pushes per accepted pop.
+pub(super) const WORK_PER_REFINEMENT: usize =
+    PREDECESSOR_VISITS + PREDICATE_NODES + 1 + PREDICATE_NODES * BINARY_PUSHES;
+
 #[derive(Clone, Copy, Default)]
 enum Incoming {
     #[default]
@@ -72,7 +81,7 @@ impl Contexts {
             return Ok(fact);
         };
         let mut seen = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..PREDECESSOR_VISITS {
             budget.charge(1)?;
             if seen.contains(&block) {
                 return Ok(fact);
@@ -113,7 +122,7 @@ fn tested(
     let mut seen = Vec::new();
     while let Some((condition, truth)) = pending.pop() {
         budget.charge(1)?;
-        if seen.len() >= 16 || seen.contains(&condition) {
+        if seen.len() >= PREDICATE_NODES || seen.contains(&condition) {
             return Ok(None);
         }
         seen.push(condition);
@@ -128,7 +137,7 @@ fn tested(
                 if func.value(lhs).ty != HirType::Bool || func.value(rhs).ty != HirType::Bool {
                     return Ok(None);
                 }
-                budget.charge(2)?;
+                budget.charge(BINARY_PUSHES)?;
                 pending.extend([(lhs, truth), (rhs, truth)]);
             }
             OpKind::Binary {

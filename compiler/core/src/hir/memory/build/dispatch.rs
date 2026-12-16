@@ -298,9 +298,9 @@ impl Builder<'_> {
                 let Some(child) = self.fallback_contexts[target] else {
                     unreachable!("a saturated implementation has its merged context");
                 };
-                if self.dispatch.slots[&key].fallbacks.contains(&child) {
-                    return;
-                }
+                // Each target leaves open once per slot and arity and owns
+                // its fallback context, so appending preserves uniqueness.
+                debug_assert_eq!(self.contexts[child].function, target);
                 for (parameter, slot) in self.parameters[target].clone() {
                     let value = self.value(child, parameter);
                     if let Some(receiver) = self.dispatched_receiver(target, slot) {
@@ -590,6 +590,11 @@ mod tests {
         let build = solved(&program, Limits::default(), Purpose::MemoryReport);
         assert!(build.graph.failure.is_none(), "{:?}", build.graph.failure);
         let root = root(&build);
+        let fallbacks = &build.dispatch.slots[&(0, 1)].fallbacks;
+        let expected: Vec<_> = (1..=implementations)
+            .map(|target| build.fallback_contexts[target].expect("saturated implementation"))
+            .collect();
+        assert_eq!(*fallbacks, expected);
         let expanded = build.dispatch_summary_calls();
         assert_eq!(expanded.len(), (calls - bound) * implementations);
         for target in 1..=implementations {
