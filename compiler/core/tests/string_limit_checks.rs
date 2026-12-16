@@ -1,5 +1,5 @@
 //! The string limit (`hir::string_limit`): a string-building operation
-//! answers null past it, and the test of that answer throws the RangeError.
+//! answers null past it, and the test of that answer throws the `RangeError`.
 //!
 //! Lowering tests each concatenation's answer and nothing else, so the
 //! building path carries no measurement of its own (`lower::string_lengths`).
@@ -124,7 +124,7 @@ export function short(flag: boolean): string { return (flag ? "ab" : "cd") + "ef
         !located(piece).any(|(_, _, op)| matches!(kind(piece, op), OpKind::Length(_))),
         "no length is measured"
     );
-    assert!(refusal_tests(named(&program, "short")).is_empty());
+    assert_eq!(refusal_tests(named(&program, "short")), Vec::new());
 }
 
 /// A fused chain keeps a folded link's test only where something observable
