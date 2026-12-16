@@ -2,8 +2,10 @@
 //!
 //! Each function in the fixture is one shape, and what is asserted is the
 //! representation `javap` shows: a held accumulator constructs a
-//! `java/lang/StringBuilder` and calls no `String.concat`, and a refused one is
-//! the reverse. Each of the module note's refusals has an arm here -- a
+//! `java/lang/StringBuilder` and concatenates no string, and a refused one is
+//! the reverse: it concatenates through `NtsRuntime.concatWithin`, which
+//! refuses a result past the string limit, or `String.concat` where the
+//! result is known to fit. Each of the module note's refusals has an arm here -- a
 //! straight line read by more than its return (`straight`), one consumer
 //! (`twice`, `after`, `inLoop`, `measuredAfter`), one materialisation a
 //! lifetime (`perIteration`), no prepend (`prepended`) -- beside the held
@@ -115,7 +117,7 @@ fn assert_representations(bodies: &[(String, String)]) {
     ] {
         let held = body(kept);
         assert!(held.contains("java/lang/StringBuilder"), "{kept}:\n{held}");
-        assert!(!held.contains("java/lang/String.concat"), "{kept}:\n{held}");
+        assert!(!concatenates(&held), "{kept}:\n{held}");
     }
     // The two reads a held accumulator allows, each in its own spelling.
     let measured = body("perRound");
@@ -160,11 +162,13 @@ fn assert_representations(bodies: &[(String, String)]) {
             !listing.contains("java/lang/StringBuilder"),
             "{refused} holds a builder another consumer would see:\n{listing}"
         );
-        assert!(
-            listing.contains("java/lang/String.concat"),
-            "{refused}:\n{listing}"
-        );
+        assert!(concatenates(&listing), "{refused}:\n{listing}");
     }
+}
+
+/// Whether a `javap` listing concatenates two strings.
+fn concatenates(listing: &str) -> bool {
+    listing.contains("java/lang/String.concat") || listing.contains("NtsRuntime.concatWithin")
 }
 
 fn compare_unit_reads_with_node(dir: &std::path::Path) {

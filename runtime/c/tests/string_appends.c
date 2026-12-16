@@ -416,7 +416,19 @@ static NtsString *copy_parts(const NtsConcatPart *parts, size_t count,
   return out;
 }
 
-static bool concat_stops_at_bound(bool fused, uint64_t length) {
+/* `nts_concat` of two strings whose lengths sum to `length`, each with one
+ * real unit behind it: the answer must come from the lengths alone. */
+static bool concat_refuses(uint64_t length) {
+  const char byte = 'x';
+  NtsInlineString left = {.header = {.length = (uint32_t)(length / 2u)},
+                          .data = &byte};
+  NtsInlineString right = {.header = {.length = (uint32_t)((length + 1u) / 2u)},
+                           .data = &byte};
+  return nts_concat((const NtsString *)&left, (const NtsString *)&right) ==
+         NULL;
+}
+
+static bool concat_stops_at_bound(uint64_t length) {
   int err[2];
   if (pipe(err) != 0) {
     return false;
@@ -430,16 +442,7 @@ static bool concat_stops_at_bound(bool fused, uint64_t length) {
     }
     close(err[0]);
     close(err[1]);
-    if (fused) {
-      (void)nts_str_concat_alloc(length, 0);
-    } else {
-      const char byte = 'x';
-      NtsInlineString left = {.header = {.length = (uint32_t)(length / 2u)},
-                              .data = &byte};
-      NtsInlineString right = {
-          .header = {.length = (uint32_t)((length + 1u) / 2u)}, .data = &byte};
-      (void)nts_concat((const NtsString *)&left, (const NtsString *)&right);
-    }
+    (void)nts_str_concat_alloc(length, 0);
     _exit(0);
   }
   close(err[1]);
@@ -657,12 +660,14 @@ int main(void) {
   pending_append("slice", append_slice, "yz");
   pending_through_a_leaf_loop();
   exact_concat_parts();
-  const uint64_t passed_bound = (uint64_t)NTS_MAX_LENGTH + 1u;
-  check("concat's scalar allocation rejects the same length as a pair",
-        concat_stops_at_bound(false, passed_bound) &&
-            concat_stops_at_bound(true, passed_bound));
+  check("a pair past the language's limit answers null, reading no unit",
+        concat_refuses(NTS_STRING_LIMIT + 1u) &&
+            concat_refuses((uint64_t)NTS_MAX_LENGTH + 1u) &&
+            concat_refuses(2u * (uint64_t)NTS_MAX_LENGTH));
+  check("concat's scalar allocation stops past the storage bound",
+        concat_stops_at_bound((uint64_t)NTS_MAX_LENGTH + 1u));
   check("concat's scalar allocation checks the whole u64 length",
-        concat_stops_at_bound(true, UINT64_C(0x100000001)));
+        concat_stops_at_bound(UINT64_C(0x100000001)));
 
   nts_release(text_xyz);
   printf("%s\n", failures ? "FAILED" : "string append checks passed");
