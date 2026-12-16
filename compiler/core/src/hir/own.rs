@@ -3173,6 +3173,35 @@ struct Surroundings<'a> {
     settled_globals: &'a rustc_hash::FxHashSet<u32>,
 }
 
+/// The operations `func`'s blocks hold: what it does, where its value arena
+/// also keeps what a pass made unreachable.
+fn held_ops(func: &Func) -> impl Iterator<Item = &OpKind> {
+    func.blocks
+        .iter()
+        .flat_map(|block| &block.ops)
+        .map(|value| &func.values[value.0 as usize].kind)
+}
+
+/// Whether `object` is an object or array its own function allocates.
+fn allocated_here(func: &Func, object: ValueId) -> bool {
+    matches!(
+        func.values[object.0 as usize].kind,
+        OpKind::ObjectNew { .. } | OpKind::ArrayNew { .. }
+    )
+}
+
+/// The functions, and the dispatch slots, whose call can overwrite a slot a
+/// caller's borrow was read from: by a store of their own, or by calling one
+/// that can.
+///
+/// What a function does is the operations its blocks hold. Its value arena
+/// also keeps what a pass made unreachable: a `#into` variant is its original
+/// with each refusal sent to a null return, and the original's error object,
+/// built for the throw, is still there, stores and all.
+///
+/// A store into an object this activation allocated overwrites no such slot:
+/// the object did not exist when the caller read the borrow. That is the
+/// error a throw builds before it leaves (`RangeError`'s message and name).
 fn mutating(
     program: &Program,
     exit: Exit,
@@ -3183,11 +3212,12 @@ fn mutating(
         .funcs
         .iter()
         .filter(|func| {
-            func.values.iter().any(|op| {
-                matches!(
-                    op.kind,
-                    OpKind::FieldSet { .. } | OpKind::ArraySet { .. } | OpKind::GlobalSet { .. }
-                )
+            held_ops(func).any(|kind| match kind {
+                OpKind::FieldSet { object, .. } | OpKind::ArraySet { array: object, .. } => {
+                    !allocated_here(func, *object)
+                }
+                OpKind::GlobalSet { .. } => true,
+                _ => false,
             })
         })
         .map(|func| func.name.clone())
@@ -3199,7 +3229,7 @@ fn mutating(
             if mutates.contains(&func.name) {
                 continue;
             }
-            let reaches = func.values.iter().any(|op| match &op.kind {
+            let reaches = held_ops(func).any(|kind| match kind {
                 OpKind::Call {
                     callee: super::Callee::Direct(name),
                     ..
@@ -3226,7 +3256,7 @@ fn mutating(
                     callee: super::Callee::External(name),
                     ..
                 } => {
-                    !exit.terminates(&op.kind)
+                    !exit.terminates(kind)
                         && !super::runtime::leaves_slots_untouched(name, foreign_counts)
                 }
                 OpKind::Call { .. } => true,
@@ -5795,6 +5825,45 @@ mod tests {
         // needs no ownership at all. The borrowed calling convention is the
         // consumes(None) assertion above; neither side takes a reference.
         assert_eq!(ownership.of(super::ValueId(0)), super::Ownership::Unowned);
+    }
+
+    /// A store a function's blocks no longer hold, and a store into an
+    /// object the function allocated, overwrite no slot a caller's borrow was
+    /// read from. The first is a `#into` variant's copy of its original's
+    /// refusal throw; the second is the `RangeError` a live throw builds.
+    #[test]
+    fn a_dead_store_or_one_into_a_fresh_object_does_not_mutate() {
+        let mut program = stopped_summary_program();
+        let writes = program.funcs[1].clone();
+        let store = writes.blocks[0].ops[1];
+        assert!(matches!(
+            writes.values[store.0 as usize].kind,
+            super::OpKind::FieldSet { .. }
+        ));
+        let mut dead = writes.clone();
+        dead.name = "dead".to_owned();
+        dead.blocks[0].ops.remove(1);
+        let mut builds = writes.clone();
+        builds.name = "builds".to_owned();
+        let fresh = super::ValueId(u32::try_from(builds.values.len()).expect("five values"));
+        builds.values.push(crate::hir::Op {
+            kind: super::OpKind::ObjectNew { frame: false },
+            ty: builds.values[0].ty.clone(),
+            origin: builds.origin.clone(),
+        });
+        if let super::OpKind::FieldSet { object, .. } = &mut builds.values[store.0 as usize].kind {
+            *object = fresh;
+        }
+        builds.blocks[0].ops.insert(1, fresh);
+        program.funcs.extend([dead, builds]);
+        crate::hir::verify::verify(&program).expect("the summary controls are valid HIR");
+        let summaries = super::summarize(&program, &program.layouts);
+        assert!(
+            summaries.mutates.contains("writes"),
+            "the control still mutates"
+        );
+        assert!(!summaries.mutates.contains("dead"));
+        assert!(!summaries.mutates.contains("builds"));
     }
 
     fn summary_receiver(id: u32) -> super::HirType {
