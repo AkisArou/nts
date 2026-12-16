@@ -1,5 +1,6 @@
 //! Lower local declarations and identifier reads, including evolved types and declaration/initializer facts.
 
+use super::absence::{Absence, absence_of_member};
 use super::snapshot_queries::binding_parents;
 use super::{
     Diagnostic, FuncBuilder, HirType, Layout, ManagedType, NodeId, OpKind, PatternScope, Place,
@@ -519,23 +520,61 @@ impl FuncBuilder<'_> {
     ///
     /// A join of the *set* of reads, so the order the checker lists mentions
     /// in cannot change it.
+    ///
+    /// **A reference holds one absence, not two.** Its null pointer is
+    /// whichever absence the type at a read admits, so a `string` written
+    /// `null` on one path and `undefined` on another cannot be one pointer:
+    /// `classify(x)` would see `null` for both. The absences counted are the
+    /// ones written, and the ones a read observes -- a read the checker types
+    /// `null | undefined` has no representation of its own and is no member
+    /// of `reads`, but it is still a read of both. Two of them make the
+    /// storage the union's representation, which is what `let x: string |
+    /// null | undefined` gets.
     fn joined_reads(&self, name: NodeId, absences: &[TypeId]) -> Option<HirType> {
         let reads = self.read_mentions(name);
+        let absent_reads = self.absent_reads(name);
         let first = in_a_slot(reads.first()?.1.clone());
         let agree = reads
             .iter()
             .all(|(_, read)| in_a_slot(read.clone()) == first);
-        if agree && (absences.is_empty() || first.is_managed() || first == HirType::Erased) {
-            return Some(first);
-        }
         let mut members = Vec::new();
         let typed = reads
             .iter()
             .map(|(at, _)| self.snapshot.node_types.get(at).copied());
-        for ty in typed.chain(absences.iter().copied().map(Some)) {
+        let held = absences.iter().chain(&absent_reads).copied().map(Some);
+        for ty in typed.chain(held) {
             union_members(self.snapshot, ty?, &mut members);
         }
+        let admits = |absence: Absence| {
+            members
+                .iter()
+                .any(|member| absence_of_member(self.snapshot, *member) == Some(absence))
+        };
+        let one_absence = !(admits(Absence::Null) && admits(Absence::Undefined));
+        let none_held = absences.is_empty() && absent_reads.is_empty();
+        if agree && (first == HirType::Erased || (one_absence && (none_held || first.is_managed())))
+        {
+            return Some(first);
+        }
         self.represent_union(&members)
+    }
+
+    /// The types of the mentions of `name`'s symbol the checker types as
+    /// only absences: `null`, `undefined` or both. A read of `null |
+    /// undefined` has no representation of its own ([`Self::type_of`] has no
+    /// answer for it), so it is not among [`Self::read_mentions`], and only
+    /// this says it observes two absences.
+    fn absent_reads(&self, name: NodeId) -> Vec<TypeId> {
+        let Some(symbol) = self.node(name).symbol else {
+            return Vec::new();
+        };
+        self.snapshot
+            .mentions_of(symbol)
+            .iter()
+            .filter(|&&id| id != name && self.type_of(id).is_none())
+            .filter_map(|id| self.snapshot.node_types.get(id).copied())
+            .filter(|ty| self.holds_only_absences(*ty))
+            .collect()
     }
 
     /// What a function-local *evolving* declaration is stored as, for its
@@ -671,7 +710,16 @@ impl FuncBuilder<'_> {
     }
 
     /// The node whose value a write to the name at `target` stores.
+    ///
+    /// The place is the name with its parentheses: `(x) = value` writes `x`
+    /// as `x = value` does, and the assignment is the parentheses' parent.
     fn written_value(&self, target: NodeId) -> Option<NodeId> {
+        let mut target = target;
+        while let Some(parent) = self.node(target).parent
+            && self.kind_of(parent) == Some(syntax::PARENTHESIZED_EXPRESSION)
+        {
+            target = parent;
+        }
         if let Some(value) = self.assigned_value(target) {
             return Some(value);
         }

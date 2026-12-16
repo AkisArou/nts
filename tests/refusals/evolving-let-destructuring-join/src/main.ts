@@ -3,14 +3,14 @@
 // An unannotated `let` (TypeScript's evolving declaration) written on one arm
 // through a pattern: a write whose value no node carries, so the storage owner
 // (`FuncBuilder::evolving_storage`) settles nothing, and each write keeps its
-// own value's type. The merge of a `Square` and a `Shape` then has no type to
-// be, and is refused by name. On the compiler before the owner the merge took
-// the first arm's type and called `Square#area` for a `Circle`: 0 and 4 where
-// node answers 1 and 13.
+// own value's type. The merge of a `Square` and a `Box` -- no class either
+// extends -- then has no type to be, and is refused by name rather than
+// typed as either arm.
 //
-// Control, one difference: `mergeSiblings` in
-// `tests/programs/awfy-evolving-let-abstract-null`, the same merge with a plain
-// `=` on both arms, which has a storage and agrees with node.
+// Control, one difference: `destructuringUpcast` in
+// `tests/programs/awfy-evolving-let-abstract-null`, the same merge with a
+// `Shape` in place of the `Box`, which joins at the base class `Shape` and
+// agrees with node.
 abstract class Shape {
   abstract area(): number;
 }
@@ -53,12 +53,12 @@ function shapeOf(seed: number): Shape {
   return seed % 2 === 0 ? new Circle(seed) : new Square(seed);
 }
 
-export function siblingsWithDestructuring(seed: number): number {
+export function unrelatedWithDestructuring(seed: number): number {
   let x;
   if (seed > 3) {
     x = new Square(seed);
   } else {
-    [x] = [shapeOf(seed)];
+    [x] = [new Box(seed)];
   }
-  return x.area();
+  return x instanceof Square ? x.area() : x.size;
 }

@@ -25,14 +25,18 @@
 // clause, `try` exit, labelled block and closure cell takes it, exactly as the
 // annotated spelling does. A name a closure writes is bound to its cell, and
 // a join carries the cell. Without a storage each write keeps its own type,
-// and a join is held to the edges that actually reach it, so a write no join
-// sees (`deadWriteAfterLoop`) changes nothing.
+// and a join is held to the edges that actually reach it -- taking the base
+// class where a subclass's edge arrives (`upcastLoop`) -- so a write no join
+// sees (`deadWriteAfterLoop`) changes nothing. A reference's null pointer is
+// one absence, so a binding written both `null` and `undefined`
+// (`twoAbsences`) is stored as the union that holds both.
 //
 // Each row has its annotated twin beside it, which agreed with node before the
 // change and must keep doing so. The rows the owner declines are refused by
 // name, never compiled at a guessed type: a union with no representation
 // (`tests/refusals/evolving-let-without-one-storage`), a write no node
-// carries (`tests/refusals/evolving-let-destructuring-join`), and a closure
+// carries joining an unrelated class
+// (`tests/refusals/evolving-let-destructuring-join`), and a closure
 // writing what the reads do not see
 // (`tests/refusals/evolving-let-closure-writes-unrelated`).
 
@@ -926,6 +930,169 @@ export function forwardCellAnnotated(seed: number): number {
   x = seed;
   write();
   return x;
+}
+
+// A reference holds one absence. `null` written on one path and `undefined`
+// on the other cannot share a string's null pointer, so the storage is
+// `string | null | undefined`'s, the erased value; and a read the checker
+// types `null | undefined` sees both even when only one is written.
+
+function classify(value: unknown): number {
+  return value === null ? 10 : value === undefined ? 20 : 30;
+}
+
+export function twoAbsences(seed: number): number {
+  let x;
+  x = "hello";
+  const length = x.length;
+  if (seed > 2) x = null;
+  else x = undefined;
+  return length + classify(x);
+}
+
+export function twoAbsencesAnnotated(seed: number): number {
+  let x: string | null | undefined;
+  x = "hello";
+  const length = x.length;
+  if (seed > 2) x = null;
+  else x = undefined;
+  return length + classify(x);
+}
+
+export function absentRead(seed: number): number {
+  let x;
+  if (seed > 2) x = null;
+  const seen = classify(x);
+  x = "hello";
+  return seen + x.length;
+}
+
+export function absentReadAnnotated(seed: number): number {
+  let x: string | null | undefined;
+  if (seed > 2) x = null;
+  const seen = classify(x);
+  x = "hello";
+  return seen + x.length;
+}
+
+// A write no read sees (`x = 1` after the last one) leaves no storage every
+// write fits, and the joins still take the base class a subclass's edge
+// arrives at, on either arm.
+
+export function upcastLoop(seed: number): number {
+  let x;
+  x = shapeOf(seed);
+  for (let i = 0; i < seed % 5; i++) x = new Square(seed + 1);
+  const area = x.area();
+  x = 1;
+  return area;
+}
+
+export function upcastLoopAnnotated(seed: number): number {
+  let x: Shape | number;
+  x = shapeOf(seed);
+  for (let i = 0; i < seed % 5; i++) x = new Square(seed + 1);
+  const area = x.area();
+  x = 1;
+  return area;
+}
+
+export function upcastSwitch(seed: number): number {
+  let x;
+  x = shapeOf(seed);
+  switch (seed % 3) {
+    case 0:
+      x = new Square(seed + 1);
+      break;
+    default:
+      break;
+  }
+  const area = x.area();
+  x = 1;
+  return area;
+}
+
+export function upcastSwitchAnnotated(seed: number): number {
+  let x: Shape | number;
+  x = shapeOf(seed);
+  switch (seed % 3) {
+    case 0:
+      x = new Square(seed + 1);
+      break;
+    default:
+      break;
+  }
+  const area = x.area();
+  x = 1;
+  return area;
+}
+
+export function upcastBaseFirst(seed: number): number {
+  let x;
+  if (seed > 2) x = shapeOf(seed);
+  else x = new Square(seed + 1);
+  const area = x.area();
+  x = 1;
+  return area;
+}
+
+export function upcastSubclassFirst(seed: number): number {
+  let x;
+  if (seed > 2) x = new Square(seed + 1);
+  else x = shapeOf(seed);
+  const area = x.area();
+  x = 1;
+  return area;
+}
+
+export function upcastBranchAnnotated(seed: number): number {
+  let x: Shape | number;
+  if (seed > 2) x = new Square(seed + 1);
+  else x = shapeOf(seed);
+  const area = x.area();
+  x = 1;
+  return area;
+}
+
+// A write through a pattern carries no value node, so there is no storage;
+// the merge of a `Square` and a `Shape` still joins at the base class.
+// `tests/refusals/evolving-let-destructuring-join` is the same merge with an
+// unrelated `Box`, which has no such class.
+
+export function destructuringUpcast(seed: number): number {
+  let x;
+  if (seed > 3) {
+    x = new Square(seed);
+  } else {
+    [x] = [shapeOf(seed)];
+  }
+  return x.area();
+}
+
+export function destructuringUpcastAnnotated(seed: number): number {
+  let x: Shape;
+  if (seed > 3) {
+    x = new Square(seed);
+  } else {
+    [x] = [shapeOf(seed)];
+  }
+  return x.area();
+}
+
+// `(x) = value` writes `x` as `x = value` does.
+
+export function parenthesisedWrite(seed: number): number {
+  let x;
+  if (seed > 2) (x) = "hello";
+  else (x) = null;
+  return x === null ? -1 : x.length;
+}
+
+export function parenthesisedWriteAnnotated(seed: number): number {
+  let x: string | null;
+  if (seed > 2) (x) = "hello";
+  else (x) = null;
+  return x === null ? -1 : x.length;
 }
 
 // Module scope is a separate owner, the global's type (`module_bindings`),

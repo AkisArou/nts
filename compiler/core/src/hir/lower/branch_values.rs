@@ -180,9 +180,13 @@ impl FuncBuilder<'_> {
     /// shapeOf(n); x.area()` typed the merge `Square` and called
     /// `Square#area` for a `Circle`. Its storage
     /// ([`Self::evolving_storage`]) is what every write is coerced to, so its
-    /// arms agree wherever it has one; where they still differ there is no
-    /// type the merge could be, and it is refused by name. A name bound to its
-    /// cell brings the one cell pointer down both arms, and is equal above.
+    /// arms agree wherever it has one. Without one -- a write no read sees
+    /// can keep a storage from being every write (`x = 1` after the last
+    /// read of a `Shape`) -- the merge is the class one arm's object extends
+    /// the other's to ([`Self::upcast_join`]), whichever arm brings it; where
+    /// the arms are no such pair there is no type the merge could be, and it
+    /// is refused by name. A name bound to its cell brings the one cell
+    /// pointer down both arms, and is equal above.
     pub(super) fn merged_type(
         &mut self,
         id: NodeId,
@@ -198,7 +202,9 @@ impl FuncBuilder<'_> {
         if self.is_evolving(symbol) {
             return match self.evolving_storage(symbol) {
                 Some(_) => self.carried_type(id, symbol, then_ty),
-                None => Err(self.refuse_an_unstored_join(id, &then_ty, &else_ty)),
+                None => self
+                    .upcast_join(&then_ty, &else_ty)
+                    .ok_or_else(|| self.refuse_an_unstored_join(id, &then_ty, &else_ty)),
             };
         }
         Ok(self.declared_merge(id, symbol, then_ty, &else_ty))
@@ -234,8 +240,9 @@ impl FuncBuilder<'_> {
     }
 
     /// Refuse the loop or `switch` at `id` if an edge into one of `joins`
-    /// brings an evolving local without a storage in a representation other
-    /// than its parameter's.
+    /// brings an evolving local without a storage in a representation its
+    /// parameter does not hold: neither the parameter's own nor an object of
+    /// a class extending the parameter's ([`Self::upcast_join`]).
     ///
     /// Such a parameter took the entering value's type ([`Self::carried_type`]),
     /// and only the edges themselves say what the body wrote: `x = x + 1` in a
@@ -279,13 +286,44 @@ impl FuncBuilder<'_> {
                     };
                     let brought = &self.values[arg.0 as usize].ty;
                     let held = &self.values[param.0 as usize].ty;
-                    if brought != held {
+                    if self.upcast_join(brought, held).as_ref() != Some(held) {
                         return Err(self.refuse_an_unstored_join(id, held, brought));
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// The one representation two edges of a join can both arrive in without
+    /// a conversion: either, where they are the same, and the base class's
+    /// where one object's class extends the other's.
+    ///
+    /// Base-first layout makes a pointer to a `Square` a pointer to its
+    /// `Shape` at the same address, so a `Shape` parameter takes it as it is
+    /// -- the verifier accepts that edge and the emitter casts it -- and a
+    /// call on the parameter dispatches. Taking the subclass instead is the
+    /// wrong answer [`Self::merged_type`] opens with. Only the `extends`
+    /// chain: an interface a class implements is a structural target, whose
+    /// fields need not sit where the class's do.
+    pub(super) fn upcast_join(&self, one: &HirType, other: &HirType) -> Option<HirType> {
+        if one == other {
+            return Some(one.clone());
+        }
+        let (
+            HirType::Managed(ManagedType::Object(left)),
+            HirType::Managed(ManagedType::Object(right)),
+        ) = (one, other)
+        else {
+            return None;
+        };
+        if self.extends(*left, *right) {
+            Some(other.clone())
+        } else if self.extends(*right, *left) {
+            Some(one.clone())
+        } else {
+            None
+        }
     }
 
     /// Refuse a join of an evolving local without a storage whose edges carry
