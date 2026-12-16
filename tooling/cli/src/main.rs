@@ -2761,6 +2761,14 @@ fn print_program(program: &hir::Program, locations: &mut SourceLocations<'_>) {
     for face in &program.cast_faces {
         println!("cast-face {}", face.0);
     }
+    // Outlining can carry a live-in named `this` into an ordinary function.
+    // Publish the outlining fact without changing the function headers.
+    for (helper, parent) in &program.outlined {
+        println!(
+            "// outlined: {}",
+            serde_json::json!({"helper": helper, "parent": parent})
+        );
+    }
     // Final owned proof facts, before function headers: existing readers keep
     // the same function/operation populations. Raw lowering has no contracts.
     let mut body_hashes = std::collections::BTreeMap::new();

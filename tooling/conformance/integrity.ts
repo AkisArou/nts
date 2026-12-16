@@ -33,9 +33,9 @@ import {FIXED_AMBIENT} from '../gate/host-environment.ts';
 //                      name only supplies a signature, and a refused declared
 //                      method dispatches fine through its receiver's table.
 //   table-resolves     every entry of a `methods` table is defined exactly once.
-//   owner-has-layout   every instance method's `this` type (a definition taking
-//                      `this`; `apply#Closure1` is a specialisation) is a class
-//                      `layouts` lists.
+//   owner-has-layout   every instance method's `this` type is a class `layouts`
+//                      lists. An outlined function can carry a live-in named
+//                      `this`; the HIR's outline rows identify those helpers.
 //   override-in-table  a method whose name an ancestor's table dispatches is in
 //                      its own class's table -- the `Thing` defect, where both
 //                      classes merged into one layout with no table. Methods
@@ -193,8 +193,8 @@ const WORKERS = Number(process.env.NTS_INTEGRITY_JOBS ?? 4);
 
 /**
  * Definitions (with multiplicity), which of them are instance methods, direct
- * calls, and `module#init`'s calls. An instance method is one whose first
- * parameter is `this`: `#` alone also spells a specialisation (`apply#Closure1`).
+ * calls, and `module#init`'s calls. A method takes `this` first. The HIR
+ * records outlined functions separately even when they take `this` as a live-in.
  */
 export function readHir(text) {
   const defined = new Map();
@@ -202,10 +202,15 @@ export function readHir(text) {
   const methods = new Map();
   /** Definitions with a body: a `declare func` shell is emitted for dispatch and compiles nothing. */
   const compiled = new Set();
-  for (const m of text.matchAll(/^(?:export )?(declare )?func (.+?)\((?:this: managed<obj#(\d+)>)?/gm)) {
-    defined.set(m[2], (defined.get(m[2]) ?? 0) + 1);
-    if (!m[1]) compiled.add(m[2]);
-    if (m[3]) methods.set(m[2], m[3]);
+  const outlined = new Set([...text.matchAll(/^\/\/ outlined: (.+)$/gm)].map((match) => {
+    const { helper } = JSON.parse(match[1]!) as { helper: string };
+    return helper;
+  }));
+  for (const match of text.matchAll(/^(?:export )?(declare )?func (.+?)\((?:this: managed<obj#(\d+)>)?/gm)) {
+    const name = match[2]!;
+    defined.set(name, (defined.get(name) ?? 0) + 1);
+    if (!match[1]) compiled.add(name);
+    if (match[3] && !outlined.has(name)) methods.set(name, match[3]);
   }
   const calls = [...text.matchAll(/= call (.+?)\(/g)].map((m) => m[1]);
   // A generated bridge can be shared by class and interface slots. Its
@@ -1119,6 +1124,18 @@ function selfTest() {
   // A table that lost an override, with the owner known.
   const lost = judge({ ...clean, layouts: clean.layouts.replace("  methods Other#value\n", "") });
   if (!lost.violations?.some((v) => v.rule === "override-in-table")) return "an override missing from its table was not caught";
+  const helper = "helper#value";
+  const withHelper = {
+    ...clean,
+    prepared: `// outlined: ${JSON.stringify({ helper, parent: "Other#value" })}\n` + clean.prepared
+      .replace("export func Other#value(this: managed<obj#11>) -> f64 {\n", `export func Other#value(this: managed<obj#11>) -> f64 {\n  %1 = call ${helper}(%0) : f64\n`)
+      .replace(summary(5), `\nfunc ${helper}(this: managed<obj#11>) -> f64 {\n}\n${summary(6)}`),
+  };
+  if (judge(withHelper).violations?.length !== 0) return "an outlined function taking a receiver live-in read as an override";
+  const lostWithHelper = judge({ ...withHelper, layouts: clean.layouts.replace("  methods Other#value\n", "") });
+  const [missingOverride] = lostWithHelper.violations ?? [];
+  if (lostWithHelper.violations?.length !== 1 || missingOverride?.rule !== "override-in-table" ||
+      !missingOverride.detail.includes("`Other#value`")) return "outlining hid a missing override";
   // A table holding an override through its bridge -- `Other#value@erased`,
   // the slot's erased form -- holds the override, and the bridge with it.
   const bridgeFixture = {
