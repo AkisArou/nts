@@ -8,6 +8,8 @@
 //! [`EXPECTED`] is node's answer for the fixture with each length that
 //! depends on the limit derived for this one by hand.
 
+use std::fmt::Write as _;
+
 /// The limit the cases are built for: a multiple of eight, so that the
 /// fixture's quarter and eighth of it are whole.
 pub(crate) const LIMIT: u32 = 4096;
@@ -37,9 +39,8 @@ pub(crate) fn source() -> String {
     source.push_str("\nexport function escapes(): string {\n  const lines: string[] = [];\n");
     for case in cases {
         for over in ["false", "true"] {
-            source.push_str(&format!(
-                "  lines.push(\"{case} {over} \" + {case}({over}));\n"
-            ));
+            writeln!(source, "  lines.push(\"{case} {over} \" + {case}({over}));")
+                .expect("writing to a string");
         }
     }
     source.push_str("  return lines.join(\"\\n\");\n}\n");
