@@ -94,9 +94,55 @@ fn read_of(func: &Func, op: ValueId, of: impl Fn(ValueId) -> ValueId) -> Option<
 
 /// The dominator-tree walk, one block at a time: entering a block, and leaving
 /// it with the reads it made, which then stop dominating.
-enum Step {
+enum Step<K, V> {
     Enter(BlockId),
-    Leave(Vec<Read>),
+    Leave(Vec<K>),
+    /// Entering a handler an `await` in its dominator rejects into: the reads
+    /// that dominator made after that `await` did not happen on the way in.
+    Hide(Vec<K>),
+    /// Leaving that handler's subtree: those reads dominate again.
+    Restore(Vec<(K, V)>),
+}
+
+/// Where each `await` in `block` that rejects into a handler stands, as the
+/// number of reads `made` before it: the reads from there on do not dominate
+/// that handler, since the rejection leaves the block at the `await`.
+fn rejections(func: &Func, op: ValueId, made: usize, into: &mut Vec<(BlockId, usize)>) {
+    if let OpKind::Await {
+        rejects_to: Some(rejection),
+        ..
+    } = &func.values[op.0 as usize].kind
+    {
+        into.push((rejection.handler, made));
+    }
+}
+
+/// Push `child`'s visit, hiding for its subtree the reads `made` after the
+/// first `await` that rejects into it, and restoring them after.
+fn visit<K: Clone + Eq + std::hash::Hash, V: Copy>(
+    walk: &mut Vec<Step<K, V>>,
+    first: &FxHashMap<K, V>,
+    child: BlockId,
+    made: &[K],
+    rejections: &[(BlockId, usize)],
+) {
+    let after = rejections
+        .iter()
+        .filter(|(handler, _)| *handler == child)
+        .map(|(_, at)| *at)
+        .min();
+    let hidden: Vec<K> = after.map_or_else(Vec::new, |at| made[at..].to_vec());
+    if !hidden.is_empty() {
+        let restored = hidden
+            .iter()
+            .filter_map(|key| Some((key.clone(), *first.get(key)?)))
+            .collect();
+        walk.push(Step::Restore(restored));
+    }
+    walk.push(Step::Enter(child));
+    if !hidden.is_empty() {
+        walk.push(Step::Hide(hidden));
+    }
 }
 
 /// Replace each pure read dominated by an identical one, returning how many.
@@ -110,7 +156,7 @@ pub fn reads_once(func: &mut Func) -> usize {
         return 0;
     }
     let reachable = super::verify::reachable_blocks(func);
-    let idom = super::verify::dominators(func, &reachable);
+    let idom = super::verify::dominators_with_rejections(func, &reachable);
     // The dominator tree, walked from the entry with one scope per block: a
     // twin found in an enclosing scope dominates the operation.
     let mut children: Vec<Vec<BlockId>> = vec![Vec::new(); func.blocks.len()];
@@ -126,10 +172,14 @@ pub fn reads_once(func: &mut Func) -> usize {
     while let Some(step) = walk.pop() {
         let block = match step {
             // Leaving a block: what it read no longer dominates.
-            Step::Leave(made) => {
+            Step::Leave(made) | Step::Hide(made) => {
                 for read in made {
                     first.remove(&read);
                 }
+                continue;
+            }
+            Step::Restore(hidden) => {
+                first.extend(hidden);
                 continue;
             }
             Step::Enter(block) => block,
@@ -138,7 +188,9 @@ pub fn reads_once(func: &mut Func) -> usize {
             continue;
         }
         let mut made = Vec::new();
+        let mut rejected: Vec<(BlockId, usize)> = Vec::new();
         for &op in &func.blocks[block.0 as usize].ops {
+            rejections(func, op, made.len(), &mut rejected);
             let twin_of = |value: ValueId| replaced.get(&value).copied().unwrap_or(value);
             let Some(read) = read_of(func, op, twin_of) else {
                 continue;
@@ -150,9 +202,9 @@ pub fn reads_once(func: &mut Func) -> usize {
                 made.push(read);
             }
         }
-        walk.push(Step::Leave(made));
+        walk.push(Step::Leave(made.clone()));
         for &child in children[block.0 as usize].iter().rev() {
-            walk.push(Step::Enter(child));
+            visit(&mut walk, &first, child, &made, &rejected);
         }
     }
     if replaced.is_empty() {
@@ -432,7 +484,7 @@ struct Planner<'f> {
 impl<'f> Planner<'f> {
     fn new(func: &'f Func, settled: &'f Settled<'f>, receiver_layout: Option<usize>) -> Self {
         let reachable = super::verify::reachable_blocks(func);
-        let idom = super::verify::dominators(func, &reachable);
+        let idom = super::verify::dominators_with_rejections(func, &reachable);
         let mut defined: FxHashMap<ValueId, BlockId> = FxHashMap::default();
         for (index, block) in func.blocks.iter().enumerate() {
             let id = BlockId(u32::try_from(index).unwrap_or(u32::MAX));
@@ -566,14 +618,17 @@ impl<'f> Planner<'f> {
         }
         let mut first: FxHashMap<Key, usize> = FxHashMap::default();
         let mut twins: Vec<Plan> = Vec::new();
-        let mut walk = vec![Step::Enter(BlockId(0))];
-        let mut left: Vec<Vec<Key>> = Vec::new();
+        let mut walk: Vec<Step<Key, usize>> = vec![Step::Enter(BlockId(0))];
         while let Some(step) = walk.pop() {
             let block = match step {
-                Step::Leave(_) => {
-                    for key in left.pop().unwrap_or_default() {
+                Step::Leave(made) | Step::Hide(made) => {
+                    for key in made {
                         first.remove(&key);
                     }
+                    continue;
+                }
+                Step::Restore(hidden) => {
+                    first.extend(hidden);
                     continue;
                 }
                 Step::Enter(block) => block,
@@ -582,7 +637,9 @@ impl<'f> Planner<'f> {
                 continue;
             }
             let mut made = Vec::new();
+            let mut rejected: Vec<(BlockId, usize)> = Vec::new();
             for &op in &self.func.blocks[block.0 as usize].ops {
+                rejections(self.func, op, made.len(), &mut rejected);
                 if taken.contains(&op) {
                     continue;
                 }
@@ -600,10 +657,9 @@ impl<'f> Planner<'f> {
                     made.push(key);
                 }
             }
-            left.push(made);
-            walk.push(Step::Leave(Vec::new()));
+            walk.push(Step::Leave(made.clone()));
             for &child in children[block.0 as usize].iter().rev() {
-                walk.push(Step::Enter(child));
+                visit(&mut walk, &first, child, &made, &rejected);
             }
         }
         twins.retain(|plan| !plan.replaces.is_empty());
@@ -730,6 +786,111 @@ mod tests {
                 panic!("fixture comparison")
             };
             assert_eq!((lhs, rhs), (ValueId(1), ValueId(3)));
+        }
+    }
+
+    /// A length read after an `await` does not reach the handler the `await`
+    /// rejects into: that edge leaves the block before the read. One read
+    /// before the `await` does.
+    #[test]
+    fn a_read_after_an_await_does_not_stand_for_one_in_its_handler() {
+        let origin = nts_semantic_schema::Origin::source(nts_diagnostics::Location {
+            file: nts_diagnostics::SourceId(0),
+            span: nts_diagnostics::Span { start: 0, end: 1 },
+        });
+        let op = |kind, ty| Op {
+            kind,
+            ty,
+            origin: origin.clone(),
+        };
+        let string = HirType::Managed(ManagedType::String);
+        let length = HirType::Int {
+            bits: 64,
+            signed: true,
+        };
+        for before in [false, true] {
+            let read = |at| op(OpKind::Length(ValueId(at)), length.clone());
+            let mut values = vec![
+                op(OpKind::Param(0), string.clone()),
+                op(OpKind::Param(1), HirType::Erased),
+                op(
+                    OpKind::Await {
+                        promise: ValueId(1),
+                        rejects_to: Some(crate::hir::Rejection {
+                            handler: BlockId(1),
+                            args: vec![ValueId(1)],
+                            reason_at: 0,
+                        }),
+                    },
+                    HirType::Erased,
+                ),
+                read(0),
+                read(0),
+            ];
+            let mut entry: Vec<ValueId> = (0..4).map(ValueId).collect();
+            if before {
+                values.push(read(0));
+                entry.insert(2, ValueId(5));
+            }
+            let mut func = Func {
+                name: "awaits".to_owned(),
+                params: vec![
+                    Param {
+                        name: "text".to_owned(),
+                        ty: string.clone(),
+                        origin: origin.clone(),
+                        shape: ParamShape::Ordinary,
+                        known: crate::hir::facts::Facts::TOP,
+                        written: None,
+                    },
+                    Param {
+                        name: "promise".to_owned(),
+                        ty: HirType::Erased,
+                        origin: origin.clone(),
+                        shape: ParamShape::Ordinary,
+                        known: crate::hir::facts::Facts::TOP,
+                        written: None,
+                    },
+                ],
+                return_type: length.clone(),
+                written_return: None,
+                validation: None,
+                written_return_elements: Vec::new(),
+                result_absent: Absent::Impossible,
+                values,
+                blocks: vec![
+                    // The handler is also the normal successor, so it is a
+                    // child of the entry in the dominator tree.
+                    Block {
+                        params: Vec::new(),
+                        ops: entry,
+                        terminator: Terminator::Jump {
+                            target: BlockId(1),
+                            args: Vec::new(),
+                        },
+                    },
+                    Block {
+                        params: Vec::new(),
+                        ops: vec![ValueId(4)],
+                        terminator: Terminator::Return(Some(ValueId(4))),
+                    },
+                ],
+                origin: origin.clone(),
+                exported: false,
+                raises: false,
+                initializes_receiver: false,
+                abstract_declaration: false,
+                async_result: None,
+                frame: None,
+                obligations: Vec::new(),
+                exact: crate::hir::ExactArithmetic::default(),
+            };
+            reads_once(&mut func);
+            let Terminator::Return(Some(handled)) = func.blocks[1].terminator else {
+                panic!("fixture handler")
+            };
+            let expected = if before { ValueId(5) } else { ValueId(4) };
+            assert_eq!(handled, expected, "a read before the await: {before}");
         }
     }
 }

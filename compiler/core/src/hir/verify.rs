@@ -2760,18 +2760,57 @@ pub(super) fn reachable_blocks_from(func: &Func, mut worklist: Vec<BlockId>) -> 
 /// `idom[i]` is the immediate dominator of block `i`, or `None` for the entry and
 /// for unreachable blocks.
 pub(super) fn dominators(func: &Func, reachable: &FxHashSet<BlockId>) -> Vec<Option<BlockId>> {
+    dominators_over(func, reachable, &|block: BlockId| {
+        func.blocks[block.0 as usize].terminator.successors()
+    })
+}
+
+/// [`dominators`], with each `await`'s rejection into its handler as an edge
+/// from the awaiting block: a handler reached that way is dominated only by
+/// what dominates that block, not by what the block's later operations reach.
+pub(super) fn dominators_with_rejections(
+    func: &Func,
+    reachable: &FxHashSet<BlockId>,
+) -> Vec<Option<BlockId>> {
+    dominators_over(func, reachable, &|block: BlockId| {
+        let block = &func.blocks[block.0 as usize];
+        let mut targets = block.terminator.successors();
+        for value in &block.ops {
+            if let OpKind::Await {
+                rejects_to: Some(rejection),
+                ..
+            } = &func.values[value.0 as usize].kind
+            {
+                targets.push(rejection.handler);
+            }
+        }
+        targets
+    })
+}
+
+fn dominators_over(
+    func: &Func,
+    reachable: &FxHashSet<BlockId>,
+    successors: &dyn Fn(BlockId) -> Vec<BlockId>,
+) -> Vec<Option<BlockId>> {
     let count = func.blocks.len();
     let mut predecessors: Vec<Vec<BlockId>> = vec![Vec::new(); count];
-    for (index, block) in func.blocks.iter().enumerate() {
+    for index in 0..count {
         let from = BlockId(u32::try_from(index).unwrap_or(u32::MAX));
-        for target in block.terminator.successors() {
+        for target in successors(from) {
             predecessors[target.0 as usize].push(from);
         }
     }
 
     // Reverse postorder makes the fixpoint converge in few passes: a block is
     // visited after the predecessors that can reach it, except across back edges.
-    let order = reverse_postorder(func);
+    let order = {
+        let mut order = Vec::new();
+        let mut seen = FxHashSet::default();
+        postorder_over(BlockId(0), successors, &mut seen, &mut order);
+        order.reverse();
+        order
+    };
     let mut position = vec![usize::MAX; count];
     for (rank, block) in order.iter().enumerate() {
         position[block.0 as usize] = rank;
@@ -2838,6 +2877,21 @@ pub(super) fn reverse_postorder(func: &Func) -> Vec<BlockId> {
     postorder(func, BlockId(0), &mut seen, &mut order);
     order.reverse();
     order
+}
+
+fn postorder_over(
+    block: BlockId,
+    successors: &dyn Fn(BlockId) -> Vec<BlockId>,
+    seen: &mut FxHashSet<BlockId>,
+    order: &mut Vec<BlockId>,
+) {
+    if !seen.insert(block) {
+        return;
+    }
+    for target in successors(block) {
+        postorder_over(target, successors, seen, order);
+    }
+    order.push(block);
 }
 
 fn postorder(func: &Func, block: BlockId, seen: &mut FxHashSet<BlockId>, order: &mut Vec<BlockId>) {
