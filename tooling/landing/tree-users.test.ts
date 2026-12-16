@@ -248,16 +248,18 @@ function failedProcRead(reader:ControlledReader,t:TestContext,field:string,code:
   return {...f,file,reads,options:owner?.options??f.options};
 }
 
-test('only private run scratch can exclude a denied process in a foreign rank',async t=>{
+test("private run scratch excludes a denied process only outside the run's own cgroups",async t=>{
   const f=treeProcessFixture(t),reader=await controlledProcReader(t),observer=join(f.proc,'43');
-  const parent='/user.slice/user-1000.slice/user@1000.service/nts.slice';
-  const landing=`${parent}/nts-rlandings.slice/nts-rlandings-r12345678.slice/nts-test-step-memory.service`;
-  const probe=`${parent}/nts-rculprits.slice/nts-full-check-gate.service`;
-  mkdirSync(observer);writeFileSync(join(observer,'cgroup'),`0::${probe}\n`);
+  const rank='/user.slice/user-1000.slice/user@1000.service/nts.slice/nts-ragentjob.slice';
+  const owner=`${rank}/nts-run-owner.service`,step=`${rank}/nts-run-step.scope`;
+  // The closer and the outsider share one rank slice (#1587).
+  const outsider=`${rank}/nts-1586-nondumpable.service`;
+  mkdirSync(observer);writeFileSync(join(observer,'cgroup'),`0::${owner}\n`);
   const cgroup=join(f.task,'cgroup'),cwd=join(f.task,'cwd'),fd=join(f.task,'fd');
-  writeFileSync(cgroup,`0::${landing}\n`);
+  writeFileSync(cgroup,`0::${outsider}\n`);
   const options={...f.options,self:43,pids:[42]};
-  const observeScratch=()=>reader.observeTreeProcesses([f.tree],options,'private-run-temporary');
+  const scope={kind:'private-run-temporary' as const,groups:[owner,step],units:['nts-run-owner.service','nts-run-step.scope','nts-run-collected.scope']};
+  const observeScratch=(within=scope)=>reader.observeTreeProcesses([f.tree],options,within);
   const checkScratch=()=>reader.assertNoObservedProcessUsers(observeScratch());
   const deny=(path:string,syscall:string)=>reader.failures.set(path,()=>{
     throw Object.assign(Error(`EACCES: supplied ${path}`),{code:'EACCES',syscall,path});
@@ -265,7 +267,7 @@ test('only private run scratch can exclude a denied process in a foreign rank',a
   deny(fd,'scandir');
   const reading=observeScratch();
   assert.deepEqual(reading.unreadable,[]);
-  assert.deepEqual(reading.foreignRank,[{pid:42,birth:'99',command:'worker',group:landing,denied:[`EACCES: supplied ${fd}`]}]);
+  assert.deepEqual(reading.outsideRun,[{pid:42,birth:'99',command:'worker',group:outsider,denied:[`EACCES: supplied ${fd}`]}]);
   assert.deepEqual(checkScratch(),[]);
   assert.throws(()=>reader.treeUsers(f.tree,options),/unreadable process 42.*EACCES/,'pool reset keeps the same root');
 
@@ -274,32 +276,85 @@ test('only private run scratch can exclude a denied process in a foreign rank',a
   rmSync(cwd);symlinkSync('/outside',cwd);
 
   deny(cwd,'readlink');
-  assert.deepEqual(observeScratch().foreignRank?.[0]?.denied,[`EACCES: supplied ${cwd}`,`EACCES: supplied ${fd}`]);
-  assert.deepEqual(checkScratch(),[],'a denied cwd in the landing rank permits probe scratch');
+  assert.deepEqual(observeScratch().outsideRun?.[0]?.denied,[`EACCES: supplied ${cwd}`,`EACCES: supplied ${fd}`]);
+  assert.deepEqual(checkScratch(),[],'a denied cwd outside the run permits its scratch');
   rmSync(join(f.task,'exe'));symlinkSync(join(f.tree,'program'),join(f.task,'exe'));
   assert.throws(checkScratch,{message:`process 42 owns exe in ${join(f.tree,'program')}`});
   rmSync(join(f.task,'exe'));symlinkSync('/outside/program',join(f.task,'exe'));
 
-  for(const group of [probe,`${parent}/nts-rlandings.slice/tmux-spawn-42.scope`,
-    '/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-42.scope',
-    '/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope','/']){
+  // Inside the run: its owner, a bound scope, their descendants, and a
+  // recorded unit the manager no longer shows but whose cgroup remains.
+  for(const group of [owner,`${owner}/payload`,step,`${rank}/nts-run-collected.scope`,`${rank}/nts-run-collected.scope/payload`]){
     writeFileSync(cgroup,`0::${group}\n`);
-    assert.throws(checkScratch,/unreadable process 42.*EACCES/,group);
+    assert.throws(checkScratch,new RegExp(`unreadable process 42: live unreadable process inside the run 42; cgroup ${group}: EACCES`),group);
+  }
+  // Components compare whole: a sibling sharing a run group's prefix is outside.
+  for(const group of [`${owner}-sibling`,`${rank}/nts-run-step.scopex`,`${rank}/x-nts-run-collected.scope`,
+    `${rank.replace('nts-ragentjob','nts-rlandings')}/nts-test-step.service`,
+    '/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-42.scope','/user.slice/user-1000.slice/user@1000.service/init.scope','/']){
+    writeFileSync(cgroup,`0::${group}\n`);
+    assert.deepEqual(observeScratch().outsideRun?.map(row=>row.group),[group]);
+    assert.deepEqual(checkScratch(),[],group);
   }
   writeFileSync(cgroup,'0::missing-absolute-path\n');
   assert.throws(checkScratch,/unreadable process 42: invalid unified cgroup identity/);
-  const daemon='/user.slice/user-1000.slice/user@1000.service/init.scope';
-  writeFileSync(cgroup,`0::${daemon}\n`);
-  assert.deepEqual(checkScratch(),[`ignored non-dumpable outside nts: pid 42 worker; birth 99; cgroup ${daemon}`]);
+  for(const groups of [['relative'],[`${owner}/`],[`${rank}/../nts-run-owner.service`],[`${rank}//x`]])
+    assert.throws(()=>observeScratch({...scope,groups}),/invalid private run temporary cgroup/);
+  assert.throws(()=>observeScratch({...scope,units:['not a unit']}),/invalid private run temporary unit/);
 
-  writeFileSync(cgroup,`0::${landing}\n`);
-  reader.failures.set(join(f.task,'comm'),()=>writeFileSync(cgroup,`0::${probe}\n`));
+  writeFileSync(cgroup,`0::${outsider}\n`);
+  reader.failures.set(join(f.task,'comm'),()=>writeFileSync(cgroup,`0::${owner}\n`));
   assert.throws(checkScratch,/process cgroup changed during attribution 42/);
-  writeFileSync(cgroup,`0::${landing}\n`);
+  writeFileSync(cgroup,`0::${outsider}\n`);
   const stat=join(f.task,'stat'),originalStat=readFileSync(stat,'utf8');
   reader.failures.set(join(f.task,'comm'),()=>writeFileSync(stat,originalStat.replace(/99$/,'100')));
   const reused=observeScratch();
   assert.deepEqual(reused,{users:[],ignored:[],unreadable:[]},'the replacement process has no attribution to log');
+});
+
+test('a run temporary that is no longer private refuses every unreadable holder, where pool scans keep their rule',async t=>{
+  const f=treeProcessFixture(t),reader=await controlledProcReader(t);
+  const cgroup=join(f.task,'cgroup'),fd=join(f.task,'fd'),options={...f.options,pids:[42]};
+  const strict={kind:'strict-run-temporary' as const};
+  reader.failures.set(fd,()=>{throw Object.assign(Error(`EACCES: supplied ${fd}`),{code:'EACCES',syscall:'scandir',path:fd});});
+  for(const group of ['/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-42.scope','/user.slice/user-1000.slice/user@1000.service/init.scope',
+    '/user.slice/user-1000.slice/user@1000.service/nts.slice/nts-ragentjob.slice/nts-1586-nondumpable.service']){
+    writeFileSync(cgroup,`0::${group}\n`);
+    assert.throws(()=>reader.assertNoObservedProcessUsers(reader.observeTreeProcesses([f.tree],options,strict)),
+      new RegExp(`unreadable process 42: live unreadable process beside a run temporary that is not private 42; cgroup ${group.replace(/[.@]/g,'\\$&')}: EACCES`),group);
+  }
+  // The pool and reclamation rule is unchanged: outside nts the same process is ignored by name.
+  writeFileSync(cgroup,'0::/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-42.scope\n');
+  assert.deepEqual(reader.observeTreeProcesses([f.tree],options).ignored.map((row:{pid:number})=>row.pid),[42]);
+  // Readable links still decide ownership first.
+  rmSync(join(f.task,'cwd'));symlinkSync(f.tree,join(f.task,'cwd'));
+  assert.throws(()=>reader.assertNoObservedProcessUsers(reader.observeTreeProcesses([f.tree],options,strict)),{message:`process 42 owns cwd in ${f.tree}`});
+  assert.throws(()=>reader.observeTreeProcesses([f.tree],options,{...strict,groups:[]} as never),/invalid run temporary scope/);
+  reader.failures.delete(fd);
+});
+
+test('a readable run temporary holder whose command label is denied still keeps tmp',async t=>{
+  const f=treeProcessFixture(t),reader=await controlledProcReader(t);
+  const comm=join(f.task,'comm'),options={...f.options,pids:[42]};
+  // The repository's terminal layout, where the pool rule ignores a denied process.
+  writeFileSync(join(f.task,'cgroup'),'0::/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-42.scope\n');
+  rmSync(join(f.task,'cwd'));symlinkSync(join(f.tree,'work'),join(f.task,'cwd'));
+  const scopes=[{kind:'private-run-temporary' as const,groups:['/user.slice/user-1000.slice/user@1000.service/nts.slice/nts-ragentjob.slice/fixture.service'],units:['fixture.service']},
+    {kind:'strict-run-temporary' as const}];
+  for(const scope of scopes){
+    // Denied on the first read of the label, answered on every later one, with
+    // the same birth and cgroup throughout: on each pass of the close guard.
+    for(let pass=0;pass<3;pass++){
+      let denied=false;
+      reader.failures.set(comm,()=>{if(denied)return;denied=true;throw Object.assign(Error(`EACCES: supplied ${comm}`),{code:'EACCES',syscall:'open',path:comm});});
+      const reading=reader.observeTreeProcesses([f.tree],options,scope);
+      assert.equal(denied,true,'the label read was denied once');
+      assert.deepEqual(reading.ignored,[],scope.kind);
+      assert.throws(()=>reader.assertNoObservedProcessUsers(reading),/keeps unreadable process 42.*EACCES/,scope.kind);
+    }
+  }
+  reader.failures.delete(comm);
+  assert.throws(()=>reader.assertNoObservedProcessUsers(reader.observeTreeProcesses([f.tree],options,scopes[0])),{message:`process 42 owns cwd in ${join(f.tree,'work')}`});
 });
 
 test('supplied per-process read failures',async t=>{

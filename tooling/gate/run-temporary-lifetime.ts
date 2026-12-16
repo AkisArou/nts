@@ -4,6 +4,22 @@
 // parent cannot be group- or world-writable for the private path to qualify.
 // Same-UID access follows the launcher's cwd, environment and descriptor
 // handoff into its unit and the managed hierarchy it starts.
+//
+// Who can hold a private tmp at close is decided from the run's ownership,
+// never from where the closer runs. The run hands the path only to its owner
+// unit and the units its receipt records before each launch; cgroup
+// membership survives fork, and only the user manager moves a process. So a
+// process inside those units' cgroups, or below a cgroup named like one of
+// them (a collected unit can leave a process behind), may hold it, and when
+// its links are unreadable it refuses. An unreadable same-UID process
+// elsewhere was never handed the path by the run and does not keep tmp.
+// That exemption does not protect a process outside the run that learned the
+// path another way, such as from a log. The cost is bounded: tmp is the ended
+// run's private scratch, never shared state. Readable processes are still
+// judged by their cwd, executable and descriptors wherever they run. A tmp
+// that is no longer private gets the strict scan instead: every same-UID
+// process with a denied link refuses, in any cgroup, terminal scopes included.
+// The pool and reclamation rule for non-nts cgroups never applies here.
 import {createHash,randomUUID} from 'node:crypto';
 import {appendFileSync,closeSync,constants,existsSync,fchmodSync,fstatSync,fsyncSync,lstatSync,mkdirSync,mkdtempSync,openSync,readFileSync,readdirSync,readSync,renameSync,writeFileSync,writeSync} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
@@ -11,10 +27,10 @@ import {fileURLToPath} from 'node:url';
 import {StringDecoder} from 'node:string_decoder';
 import {durableRecord} from './durable-record.ts';
 import {assertRunTemporary,assertRunTemporaryOpen,discardRunTemporary,removable,runTemporaryImageRoots,type RunTemporary} from './run-temporary.ts';
-import {hostObservations,HOST_OBSERVATIONS,type HostObservations} from './host-observations.ts';
+import {hostObservations,HOST_OBSERVATIONS,type HostObservations,type UnitOwnershipObservation} from './host-observations.ts';
 import {hostEnvironment} from './host-environment.ts';
 import {infrastructureProbe,type InfrastructureProbe} from './infrastructure-probe.ts';
-import {assertNoObservedProcessUsers} from '../landing/tree-users.ts';
+import {assertNoObservedProcessUsers,type TreeProcessScope} from '../landing/tree-users.ts';
 import {assertNoUnitUsers,assertUnitTreeUnused,type UnitTreeOwnership} from './disk-reclamation.ts';
 import {processIdentity} from '../landing/lock.ts';
 import {lockStateFile} from './state-file.ts';
@@ -193,6 +209,20 @@ function retainDiagnostics(file:string,r:Receipt,home:string,capBytes:number,cap
   durableRecord(file,r);checkpoint?.('prepared',stage);
   const published=publishDiagnostics(r,home);checkpoint?.('published',published.path);return published;
 }
+/** The units the receipt records and their cgroups: those recorded at
+ * acquisition and each unit's current one from the unit view. A unit the
+ * view no longer shows still names its cgroup by its unit name. Read under
+ * the receipt's lock, so no launch can add a binding meanwhile. */
+function runOwnership(r:Receipt,view:UnitOwnershipObservation):TreeProcessScope{
+  const units=[...new Set([r.unit,...(r.placement?.slice?[r.placement.slice.unit]:[]),...(r.bindings??[]).map(row=>row.unit)])];
+  const groups=new Set<string>();
+  if(r.placement){groups.add(r.placement.group);if(r.placement.slice)groups.add(r.placement.slice.group);}
+  for(const unit of units){
+    const group=view.kind==='fixed'?view.units.find(row=>row.unit===unit)?.controlGroup:observeTemporaryUnit(unit,'tooling-cleanup').group;
+    if(group)groups.add(group);
+  }
+  return {kind:'private-run-temporary',groups:[...groups],units};
+}
 /** Shared by the normal drain and the unit's ExecStop. A closed receipt is
  * idempotent only while its tmp remains absent; it never authorizes a new root. */
 export function closeRunTemporary(file:string,token:string,home:string,green:boolean,host:HostObservations|undefined,
@@ -217,9 +247,9 @@ export function closeRunTemporary(file:string,token:string,home:string,green:boo
     sameTemporary(r,home);
     host??=hostObservations();
     const processUsers:HostObservations['processUsers']=roots=>{
-      const reading=host!.processUsers(roots,options.backstop?undefined:'private-run-temporary');
-      for(const row of reading.foreignRank??[]){
-        log(`gate tmp: excluded foreign rank pid ${row.pid} ${JSON.stringify(row.command)}; birth ${row.birth}; cgroup ${row.group}; denied ${JSON.stringify(row.denied)}`);
+      const reading=host!.processUsers(roots,privateTemporary(r.temporary)?runOwnership(r,host!.unitUsers()):{kind:'strict-run-temporary'});
+      for(const row of reading.outsideRun??[]){
+        log(`gate tmp: excluded unreadable pid ${row.pid} ${JSON.stringify(row.command)} outside the run's cgroups; birth ${row.birth}; cgroup ${row.group}; denied ${JSON.stringify(row.denied)}`);
       }
       return reading;
     };

@@ -18,6 +18,7 @@ import {GateResource} from './gate-resource.ts';
 import {acquire,processIdentity,withLock} from '../landing/lock.ts';
 import {assertNoProcessUsers,observeTreeProcesses,processCgroup} from '../landing/tree-users.ts';
 import {spawnTest,TEST_HANG_MS,waitFor} from './test-wait.ts';
+import {buildNonDumpable} from './non-dumpable-fixture.ts';
 import {assignTestValues} from './test-environment.ts';
 import {UserBusUnreachableError,UserManagerError} from './user-manager.ts';
 import {generatedJavaScript} from './generated-javascript.ts';
@@ -822,10 +823,7 @@ test('a real cwd owner keeps a free scratch tree by name until it drains',async 
 });
 
 test('a real non-dumpable C child in the nts unit keeps its root by name',async t=>{
-  const f=fixture(t),tree=f.tree('1'),executable=join(f.s.dir,'non-dumpable');
-  const code='#include <sys/prctl.h>\n#include <unistd.h>\n#include <stdio.h>\nint main(int argc,char **argv){if(argc!=2||chdir(argv[1])||prctl(PR_SET_DUMPABLE,0))return 2;puts("ready");fflush(stdout);char byte;while(read(0,&byte,1)>0){}return 0;}\n';
-  const build=spawnTest('clang',['-x','c','-','-o',executable],{input:code,env:f.s.env,encoding:'utf8'});
-  assert.equal(build.status,0,build.stderr);
+  const f=fixture(t),tree=f.tree('1'),executable=buildNonDumpable(f.s.dir,f.s.env);
   const child=spawn(executable,[tree],{env:f.s.env,stdio:['pipe','pipe','pipe']});
   const exited=once(child,'exit');let out='',error='';
   child.stdout.on('data',bytes=>{out+=String(bytes);});child.stderr.on('data',bytes=>{error+=String(bytes);});

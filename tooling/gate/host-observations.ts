@@ -169,7 +169,9 @@ export type OwnCpu = {userUsec:number;systemUsec:number};
  * seen half moved. */
 export type CgroupCpuSample = {atMs:number;cpu:CgroupCpu;pressure:PressureReading};
 export type ScopeMemoryPeak = {readonly resettable:boolean;reset():void;read():number;close():void};
-export type UnitOwnershipReading={unit:string;workingDirectory:string;rootDirectory:string;
+/** `controlGroup` is the unit's cgroup as the user manager reports it; a
+ * fixed unit without one has no cgroup, as an inactive unit has none live. */
+export type UnitOwnershipReading={unit:string;workingDirectory:string;rootDirectory:string;controlGroup?:string;
   commands:{property:'ExecStartPre'|'ExecStart'|'ExecStartPost';path:string;args:string[]}[]};
 export type UnitOwnershipObservation={kind:'fixed';units:UnitOwnershipReading[]}|{kind:'live'};
 
@@ -506,6 +508,7 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(p
       if(value.unitUsers?.kind==='fixed'){
         if(!Array.isArray(value.unitUsers.units)||value.unitUsers.units.some(unit=>
           !unit||typeof unit!=='object'||typeof unit.unit!=='string'||!unit.unit||typeof unit.workingDirectory!=='string'||typeof unit.rootDirectory!=='string'||
+          unit.controlGroup!==undefined&&(typeof unit.controlGroup!=='string'||!unit.controlGroup.startsWith('/'))||
           !Array.isArray(unit.commands)||unit.commands.some(command=>!command||typeof command!=='object'||
             !['ExecStartPre','ExecStart','ExecStartPost'].includes(command.property)||typeof command.path!=='string'||!command.path.startsWith('/')||
             !Array.isArray(command.args)||command.args.some(argument=>typeof argument!=='string'))))

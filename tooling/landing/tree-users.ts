@@ -6,16 +6,26 @@ import {cgroupOwnershipIdentity} from '../gate/host-observations.ts';
 import {HostObservationError} from '../gate/host-observation-error.ts';
 import {processEntryGone,readProcessStats} from '../differential/process-stat/main.ts';
 import {parseRunOwner} from '../gate/scopes/run-owner.ts';
-import {RANK_SLICE,RANK_SLICES} from '../gate/ranks.ts';
 import type {TreePin} from './tree-pin.ts';
 
 export type TreeUser={pid:number;command:string;where:string};
 type ObservedUser=TreeUser&{link:string;path:string};
 export type TreeProcessOptions={proc?:string;self?:number;ownPin?:TreePin;/** A fixture's explicitly owned kernel processes. */pids?:readonly number[];/** Registered pool trees, supplied by their Git owner. */runTrees?:readonly string[];/** Private cgroup filesystem with a supplied proc tree. */cgroups?:string; files?:TreeProcessFiles};
-/** Only the lifetime owner of an authenticated private run temporary may opt in. */
-export type TreeProcessScope='private-run-temporary';
+/**
+ * Only the lifetime owner of an authenticated run temporary may opt in.
+ * `private-run-temporary` names the run's own cgroups and every unit its
+ * receipt records: a process whose ownership links are denied is then judged
+ * by its unified cgroup alone. Inside a run group, or below any component
+ * named like a recorded unit (a collected unit can leave a process in its
+ * cgroup), it refuses; anywhere else the run never handed it the path.
+ * `strict-run-temporary` is for a run temporary that is no longer private:
+ * any same-UID process with a denied ownership link refuses, whatever its
+ * cgroup, since anyone may have reached the path. Readable links decide
+ * ownership in both. Scans with no scope keep the pool and reclamation rule.
+ */
+export type TreeProcessScope={kind:'private-run-temporary';groups:readonly string[];units:readonly string[]}|{kind:'strict-run-temporary'};
 type ProcessProvenance={pid:number;birth:string;command:string;group:string};
-export type TreeProcessObservation={users:ObservedUser[];ignored:ProcessProvenance[];unreadable:Error[];foreignRank?: (ProcessProvenance&{denied:string[]})[]};
+export type TreeProcessObservation={users:ObservedUser[];ignored:ProcessProvenance[];unreadable:Error[];outsideRun?: (ProcessProvenance&{denied:string[]})[]};
 const PROC='/proc';
 /** Node may omit the path when a read fails after open. The proc reader knows it. */
 function procRead<T>(path:string,read:(path:string)=>T):T{
@@ -144,17 +154,21 @@ function unifiedGroup(pid:number,proc:string,files:TreeProcessFiles):string{
 const deniedRead=(error:unknown)=>['EACCES','EPERM'].includes((error as NodeJS.ErrnoException).code??'');
 /** Process scans treat denied observations in nts cgroups as unknown. */
 const ntsGroup=(group:string)=>group.split('/').some(part=>/^nts(?:[.-]|$)/.test(part));
-/** An app scope can carry a terminal session, with any working directory. */
-function terminalScope(group:string):boolean{
-  const parts=group.split('/'),app=parts.indexOf('app.slice');
-  return parts.some((part,index)=>part.endsWith('.scope')&&(part.startsWith('tmux-spawn-')||app>=0&&index>app));
+const UNIT_NAME=/^[a-zA-Z0-9_.:@-]+\.(?:slice|service|scope)$/;
+/** Run groups compare by whole components: each is an absolute path with no
+ * empty, '.' or '..' component, so /a/b never covers /a/bc. */
+type PrivateRunScope=Extract<TreeProcessScope,{kind:'private-run-temporary'}>;
+function checkedRunScope(scope:TreeProcessScope):TreeProcessScope{
+  if(scope?.kind==='strict-run-temporary'&&Object.keys(scope).length===1)return scope;
+  if(scope?.kind!=='private-run-temporary'||!Array.isArray(scope.groups)||!Array.isArray(scope.units))throw Error('invalid run temporary scope');
+  for(const group of scope.groups)if(typeof group!=='string'||!group.startsWith('/')||
+    group.slice(1).split('/').some(part=>part===''||part==='.'||part==='..'||/[\n\0]/.test(part)))
+    throw Error('invalid private run temporary cgroup: '+JSON.stringify(group));
+  for(const unit of scope.units)if(typeof unit!=='string'||!UNIT_NAME.test(unit))throw Error('invalid private run temporary unit: '+JSON.stringify(unit));
+  return scope;
 }
-/** Use the exact rank slice under the common nts parent. Its descendants
- * inherit the rank, regardless of their transient unit names. */
-function rankedGroup(group:string){
-  const parts=group.split('/'),parent=parts.indexOf(RANK_SLICE),slice=parts[parent+1];
-  if(parent<0||!Object.values(RANK_SLICES).some(known=>known===slice))return;
-  return {parent:parts.slice(0,parent+1).join('/'),slice};
+function insideRun(group:string,scope:PrivateRunScope):boolean{
+  return scope.groups.some(root=>under(root,group))||group.split('/').some(part=>scope.units.includes(part));
 }
 /** This user's processes and their stat records, by the rule every observer
  * here shares; each process that could not be read is named in `unreadable`. */
@@ -187,7 +201,8 @@ function ownProcessStats({proc=PROC,self,pids,cgroups,files=liveTreeProcessFiles
 }
 
 export function observeTreeProcesses(roots:readonly string[],{proc=PROC,self,ownPin,pids,runTrees,cgroups,files=liveTreeProcessFiles}:TreeProcessOptions={},scope?:TreeProcessScope):TreeProcessObservation{
-  const privateRunTemporary=scope==='private-run-temporary';
+  const checked=scope===undefined?undefined:checkedRunScope(scope);
+  const run=checked?.kind==='private-run-temporary'?checked:undefined,strict=checked?.kind==='strict-run-temporary';
   const normalized=roots.map(root=>resolve(root));
   const reading:TreeProcessObservation={users:[],ignored:[],unreadable:[]};
   const records=ownProcessStats({proc,self,pids,cgroups,files},reading.unreadable);
@@ -195,11 +210,11 @@ export function observeTreeProcesses(roots:readonly string[],{proc=PROC,self,own
     if(!stat.live)continue;
     const pid=String(number),dir=join(proc,pid),birth=String(stat.started);
     const denials:Error[]=[];
-    // The rank can explain a missing link, but every readable link can
-    // establish ownership, including one after the first denial.
+    // The run's cgroups can explain a missing link, but every readable link
+    // can establish ownership, including one after the first denial.
     const inspectRead=<T,>(read:()=>T):T|undefined=>{
       try{return read();}catch(error){
-        if(!privateRunTemporary||!deniedRead(error))throw error;
+        if(!checked||!deniedRead(error))throw error;
         denials.push(observation(error,{proc,cgroups}) as Error);
         return undefined;
       }
@@ -229,7 +244,21 @@ export function observeTreeProcesses(roots:readonly string[],{proc=PROC,self,own
       try{
         if(!processStillLive(number,proc,files,birth))continue;
         const group=unifiedGroup(number,proc,files);
-        if(deniedRead(error)&&!(privateRunTemporary&&(group==='/'||terminalScope(group)))){
+        if(strict&&deniedRead(error))
+          throw new OwnershipObservationFailure('live unreadable process beside a run temporary that is not private '+pid+'; cgroup '+group+': '+errorText(error));
+        if(run&&deniedRead(error)&&insideRun(group,run))
+          throw new OwnershipObservationFailure('live unreadable process inside the run '+pid+'; cgroup '+group+': '+errorText(error));
+        if(run&&error===denials[0]){
+          const command=procText(join(dir,'comm'),files).trim()||'?';
+          if(unifiedGroup(number,proc,files)!==group)throw new OwnershipObservationFailure('process cgroup changed during attribution '+pid);
+          if(!processStillLive(number,proc,files,birth))continue;
+          (reading.outsideRun??=[]).push({pid:number,birth,command,group,denied:denials.map(errorText)});
+          continue;
+        }
+        // The pool and reclamation rule belongs to unscoped scans alone. In a
+        // run temporary's scan, any other denied read (a command label after a
+        // readable link reached tmp, say) is unknown and keeps tmp.
+        if(!checked&&deniedRead(error)){
           if(!ntsGroup(group)){
             const command=procText(join(dir,'comm'),files).trim();
             if(!processStillLive(number,proc,files,birth))continue;
@@ -245,17 +274,6 @@ export function observeTreeProcesses(roots:readonly string[],{proc=PROC,self,own
             if(currentGroup!=='0::'+group)throw new OwnershipObservationFailure('process cgroup changed during attribution '+pid);
             if(root)reading.users.push({pid:number,command,where:'its owned gate run in '+tree+'; cgroup '+group,link:'cgroup',path:tree});
             continue;
-          }
-          if(error===denials[0]&&self!==undefined){
-            const foreign=rankedGroup(group);
-            const own=foreign&&rankedGroup(unifiedGroup(self,proc,files));
-            if(foreign&&own&&foreign.parent===own.parent&&foreign.slice!==own.slice){
-              const command=procText(join(dir,'comm'),files).trim()||'?';
-              if(unifiedGroup(number,proc,files)!==group)throw new OwnershipObservationFailure('process cgroup changed during attribution '+pid);
-              if(!processStillLive(number,proc,files,birth))continue;
-              (reading.foreignRank??=[]).push({pid:number,birth,command,group,denied:denials.map(errorText)});
-              continue;
-            }
           }
         }
         throw new OwnershipObservationFailure('live unreadable tool process '+pid+'; cgroup '+group+': '+errorText(error));

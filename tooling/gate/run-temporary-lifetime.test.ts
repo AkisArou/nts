@@ -1,6 +1,6 @@
 import { testUserManager, spawnTestUnit, startTestUnit } from "./test-unit.ts";
 import assert from 'node:assert/strict';
-import {test} from 'node:test';
+import {test,type TestContext} from 'node:test';
 import {randomUUID} from 'node:crypto';
 import {chmodSync,closeSync,constants,existsSync,lstatSync,mkdirSync,openSync,readFileSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
@@ -25,6 +25,11 @@ import {durableRecord} from './durable-record.ts';
 import {infrastructureProbe} from './infrastructure-probe.ts';
 import {newTestScratch,testScratch} from './test-scratch.ts';
 import {spawnTest,waitFor} from './test-wait.ts';
+import {buildNonDumpable} from './non-dumpable-fixture.ts';
+import {processCgroup} from '../landing/tree-users.ts';
+import {spawn,type ChildProcess} from 'node:child_process';
+import {UserBusUnreachableError} from './user-manager.ts';
+import {once} from 'node:events';
 
 function fixture(t:Parameters<typeof testScratch>[0]){
   const home=testScratch(t,'temporary-lifetime'),run=join(home,'.cache/runs/test');
@@ -295,32 +300,160 @@ test('live process users and unregistered historical scratch remain untouched',t
   assert.throws(()=>ownRunTemporary(old,f.env,f.host),/not created for this lifetime/);
   assert.equal(readFileSync(join(old.path,'keep'),'utf8'),'old bytes');
 });
-test('private run scratch applies and logs foreign-rank attribution for its registered image',t=>{
-  const f=fixture(t),processes=treeProcessFixture(t),observer=join(processes.proc,String(process.pid));
-  const imageParent=join(f.temporary.path,'oracle-dependencies');mkdirSync(imageParent);
-  const image=createRunOracleImage(f.temporary,f.home,join(imageParent,'tree'));
-  const parent='/user.slice/user-1000.slice/user@1000.service/nts.slice';
-  const landing=`${parent}/nts-rlandings.slice/nts-rlandings-r12345678.slice/nts-test-step-memory.service`;
-  mkdirSync(observer);writeFileSync(join(observer,'cgroup'),`0::${parent}/nts-rculprits.slice/nts-full-check-gate.service\n`);
-  writeFileSync(join(processes.task,'cgroup'),`0::${landing}\n`);
-  ownMemory(join(f.home,'observations'),{processUsers:{kind:'proc',root:processes.proc}});
-  const descriptors=join(processes.task,'fd'),cwd=join(processes.task,'cwd');chmodSync(descriptors,0);
-  try{
+test("private run scratch closes beside a same-rank unreadable outsider and refuses one inside the run",t=>{
+  const rank='/user.slice/user-1000.slice/user@1000.service/nts.slice/nts-ragentjob.slice';
+  const owner=`${rank}/fixture.service`,step=`${rank}/nts-run-step.scope`,steps=`${rank}/nts-run-steps.slice`;
+  const setup=()=>{
+    const f=fixture(t),processes=treeProcessFixture(t),observer=join(processes.proc,String(process.pid));
+    // The closer runs in the run's own rank slice, beside the outsider (#1587).
+    mkdirSync(observer);writeFileSync(join(observer,'cgroup'),`0::${owner}\n`);
+    durableRecord(f.file,{...f.r,bindings:[{unit:'nts-run-step.scope',boundTo:'fixture.service'},{unit:'nts-run-collected.scope',boundTo:'fixture.service'},
+      {unit:'nts-run-steps.slice',boundTo:'fixture.service'}]});
+    const memory=(units:{unit:string;controlGroup?:string}[])=>ownMemory(join(f.home,'observations'),{processUsers:{kind:'proc',root:processes.proc},
+      unitUsers:{kind:'fixed',units:units.map(row=>({workingDirectory:'',rootDirectory:'',commands:[],...row}))}});
+    memory([{unit:'fixture.service',controlGroup:owner},{unit:'nts-run-step.scope',controlGroup:step},{unit:'nts-run-steps.slice',controlGroup:steps}]);
+    // The test scratch removes this proc tree only once its fd folder is readable again.
+    const descriptors=join(processes.task,'fd');chmodSync(descriptors,0);
+    return {f,processes,memory,cgroup:(group:string)=>writeFileSync(join(processes.task,'cgroup'),`0::${group}\n`),done:()=>chmodSync(descriptors,0o700)};
+  };
+  const each=(body:(case_:ReturnType<typeof setup>)=>void)=>{const case_=setup();try{body(case_);}finally{case_.done();}};
+  each(({f,processes,cgroup})=>{
+    const imageParent=join(f.temporary.path,'oracle-dependencies');mkdirSync(imageParent);
+    const image=createRunOracleImage(f.temporary,f.home,join(imageParent,'tree'));
+    const outsider=`${rank}/nts-1586-nondumpable.service`,cwd=join(processes.task,'cwd');cgroup(outsider);
     rmSync(cwd);symlinkSync(image,cwd);
-    assert.throws(()=>f.close(true),{message:`process 42 owns cwd in ${image}`});
-    assert.equal(existsSync(image),true);
+    assert.throws(()=>f.close(true),{message:`process 42 owns cwd in ${image}`},'a readable holder outside the run still owns it');
     rmSync(cwd);symlinkSync('/outside',cwd);
-    assert.throws(()=>discardRunTemporary(f.temporary,f.home,f.host),/keeps unreadable process 42.*EACCES/);
+    assert.throws(()=>discardRunTemporary(f.temporary,f.home,f.host),/keeps unreadable process 42.*EACCES/,'an unscoped scan keeps it');
     assert.equal(existsSync(image),true);
     assert.equal(f.close(true).state,'removed after green');
     assert.equal(existsSync(f.temporary.path),false);
     const removing=f.log.findIndex(line=>line.startsWith('gate tmp: removing run='));
     assert.ok(removing>0);
     const excluded=f.log[removing+1]!;
-    assert.match(excluded,/excluded foreign rank pid 42 "worker".*EACCES.*scandir/);
-    assert.ok(excluded.includes(landing)&&excluded.includes(descriptors),excluded);
+    assert.match(excluded,/excluded unreadable pid 42 "worker" outside the run's cgroups.*EACCES.*scandir/);
+    assert.ok(excluded.includes(outsider)&&excluded.includes(join(processes.task,'fd')),excluded);
     assert.ok(f.log.at(-1)?.startsWith('gate tmp: removed run='));
-  }finally{chmodSync(descriptors,0o700);}
+  });
+  // Inside the run: the owner's unit and a descendant, a bound scope, a
+  // recorded binding the unit view no longer shows whose cgroup remains, and
+  // units a bound slice started that the receipt does not list one by one.
+  for(const group of [owner,`${owner}/payload`,step,`${rank}/nts-run-collected.scope`,`${steps}/nts-run-step-7.service`,`${steps}/nts-run-step-8.scope`])each(({f,cgroup})=>{
+    cgroup(group);
+    assert.throws(()=>f.close(),new RegExp(`keeps unreadable process 42: live unreadable process inside the run 42; cgroup ${group}: EACCES`),group);
+    assert.equal(existsSync(f.temporary.path),true);
+  });
+  // A unit view that loses the owner's cgroup cannot shrink the run: the
+  // unit's name still claims it.
+  each(({f,memory,cgroup})=>{
+    memory([]);cgroup(owner);
+    assert.throws(()=>f.close(),/live unreadable process inside the run 42/);assert.equal(existsSync(f.temporary.path),true);
+  });
+  // A tmp that is no longer private refuses every unreadable holder, in an
+  // nts rank, a terminal scope or the user manager's own, where the pool and
+  // reclamation scans would ignore it.
+  for(const group of [`${rank}/nts-1586-nondumpable.service`,'/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-42.scope',
+    '/user.slice/user-1000.slice/user@1000.service/init.scope'])each(({f,cgroup})=>{
+    cgroup(group);chmodSync(f.temporary.path,0o755);
+    try{
+      assert.throws(()=>f.close(),new RegExp(`keeps unreadable process 42: live unreadable process beside a run temporary that is not private 42; cgroup ${group.replace(/[.@]/g,'\\$&')}: EACCES`),group);
+      assert.equal(existsSync(f.temporary.path),true);
+    }finally{chmodSync(f.temporary.path,0o700);}
+  });
+});
+/** Ends a direct child holder through its own handle: close its stdin, wait
+ * on its exit, and SIGKILL it through the handle only past a bound. */
+async function drainChild(child:ChildProcess|undefined):Promise<void>{
+  if(!child||child.exitCode!==null||child.signalCode!==null)return;
+  const exited=once(child,'exit');child.stdin?.end();
+  try{await waitFor('non-dumpable outsider exit',()=>child.exitCode!==null||child.signalCode!==null,{timeoutMs:10_000});}
+  catch{child.kill('SIGKILL');}
+  await exited;
+}
+type LiveHolder={unit:string;env:NodeJS.ProcessEnv;outsider?:ChildProcess;completion?:Promise<unknown>};
+/**
+ * Kernel wiring control: the closer reads the real process and the real user
+ * manager; the owner unit keeps its own fixture observations. A live
+ * non-dumpable holder blocks other runs' closes until this rule lands, so the
+ * body itself stops the owner unit and drains its direct child before any
+ * after hook, and drains the child even when stopping the unit throws. The
+ * owner unit starts with --no-block, so its accounting monitor ends in a
+ * completion this body joins last: a manager outage it observes is reported
+ * here, typed, never as a stray rejection after the test.
+ */
+async function liveNonDumpable(t:TestContext,place:'outside'|'inside',stopUnit:(unit:string,env:NodeJS.ProcessEnv)=>void,held:Partial<LiveHolder>={},
+  beforeStop:(env:NodeJS.ProcessEnv)=>void=()=>{}):Promise<void>{
+  const home=testScratch(t,'temporary-non-dumpable'),env=fixtureEnvironment(t,ownMemory(join(home,'observations'),{allocated:{kind:'live'}})),ready=join(home,'ready.json');
+  durableRecord(join(home,'environment.json'),env);
+  const executable=buildNonDumpable(home,env),unit=`nts-1587-tmp-${randomUUID()}.service`;
+  Object.assign(held,{unit,env});
+  let stopped=false,primary:unknown;
+  try{
+    if(place==='outside'){
+      const child=spawn(executable,[home],{env,stdio:['pipe','pipe','inherit']});held.outsider=child;let out='';
+      child.stdout!.on('data',bytes=>{out+=String(bytes);});
+      await waitFor('non-dumpable outsider readiness',()=>out.includes('ready\n'),{stopped:()=>child.exitCode===null?undefined:'child exited '+child.exitCode});
+    }
+    const start=spawnTestUnit(['--no-block','--collect',`--unit=${unit}`,'-p','CPUWeight=20','-p','LimitCORE=0',...systemdEnvironment(env),process.execPath,
+      fileURLToPath(new URL('./run-temporary-lifetime-fixture.ts',import.meta.url)),home,place==='inside'?'hold-child':'signal',ready,...(place==='inside'?[executable]:[])], { env });
+    held.completion=start.completion;
+    assert.equal(start.status,0,start.stderr);
+    await waitFor('temporary owner readiness',()=>existsSync(ready));
+    const row=JSON.parse(readFileSync(ready,'utf8')) as {run:string;receipt:string;token:string;child?:number};
+    const pid=place==='inside'?row.child!:held.outsider!.pid!;
+    const group=processCgroup(pid).trim().replace(/^0::/,'');
+    assert.equal(group.split('/').includes(unit),place==='inside',group);
+    const closer=fixtureEnvironment(t,ownMemory(join(home,'closer-observations'),{allocated:{kind:'live'},processUsers:{kind:'live',pids:[pid]},unitUsers:{kind:'live'}}));
+    const log:string[]=[],close=()=>closeRunTemporary(row.receipt,row.token,home,true,hostObservations(closer),{log:line=>log.push(line)});
+    if(place==='outside'){
+      assert.equal(close().state,'removed after green');
+      assert.equal(existsSync(join(row.run,'tmp')),false);
+      assert.ok(log.some(line=>line.includes(`excluded unreadable pid ${pid} "non-dumpable" outside the run's cgroups`)&&line.includes(group)),log.join('\n'));
+    }else{
+      assert.throws(close,new RegExp(`keeps unreadable process ${pid}: live unreadable process inside the run ${pid}; cgroup ${group.replace(/[.@]/g,'\\$&')}: EACCES`));
+      assert.equal(existsSync(join(row.run,'tmp')),true);
+    }
+    beforeStop(env);
+    stopUnit(unit,env);stopped=true;
+    await waitFor('authenticated temporary disposal',()=>Boolean(JSON.parse(readFileSync(row.receipt,'utf8')).closed));
+    assert.equal(existsSync(join(row.run,'tmp')),false);
+  }catch(error){primary=error;throw error;}
+  finally{
+    // A failed stop never outranks the body's own failure, and never skips the drain.
+    try{if(!stopped)stopUnit(unit,env);}
+    catch(error){if(primary===undefined)throw error;}
+    finally{
+      await drainChild(held.outsider);
+      try{await held.completion;}catch(error){if(primary===undefined)throw error;}
+    }
+  }
+}
+const stopTestUnit=(unit:string,env:NodeJS.ProcessEnv)=>{
+  const stopped=testUserManager('systemctl', ['stop',unit], { env });assert.equal(stopped.status,0,stopped.stderr);
+};
+for(const place of ['outside','inside'] as const)test(`a real non-dumpable process ${place} the run's unit ${place==='outside'?'leaves its tmp removable':'keeps its tmp'}`,async t=>{
+  await liveNonDumpable(t,place,stopTestUnit);
+});
+test('a user manager lost after readiness still drains the live outsider and reports the outage typed',async t=>{
+  // After readiness the fixture's own manager view points at a bus that
+  // refuses connections: the stop and the unit's accounting monitor both fail
+  // as a real outage would, through the same env object. With no runtime
+  // directory the manager is reached through the session bus address, here an
+  // abstract socket nobody listens on: no socket file, so no path length bound.
+  const held:Partial<LiveHolder>={},saved:Record<string,string|undefined>={};
+  const lose=(env:NodeJS.ProcessEnv)=>{
+    for(const key of ['XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS'])saved[key]=env[key];
+    delete env.XDG_RUNTIME_DIR;env.DBUS_SESSION_BUS_ADDRESS='unix:abstract=nts-lost-user-bus-'+randomUUID();
+  };
+  try{
+    await assert.rejects(liveNonDumpable(t,'outside',stopTestUnit,held,lose),UserBusUnreachableError);
+    assert.ok(held.outsider,'the outsider started');
+    assert.ok(held.outsider.exitCode!==null||held.outsider.signalCode!==null,'the outsider is gone when the failure reaches the test');
+    await assert.rejects(held.completion!,UserBusUnreachableError,'the monitor reports the outage typed through the joined completion');
+  }finally{
+    if(held.env)for(const [key,value] of Object.entries(saved))if(value===undefined)delete held.env[key];else held.env[key]=value;
+    if(held.unit)testUserManager('systemctl', ['stop',held.unit], { env:held.env });
+  }
 });
 for(const mode of ['green','red','signal','forced','force-copy'] as const)test(`the real unit's ${mode} exit removes tmp and preserves red diagnostics`,async t=>{
   // Kernel wiring control: the allocated-byte view is explicitly live, while

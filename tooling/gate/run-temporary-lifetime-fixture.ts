@@ -1,6 +1,7 @@
 import {chmodSync,mkdirSync,openSync,readFileSync,readSync,watch,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {spawnSync} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
+import {once} from 'node:events';
 import {captureRunTemporary,createRunOracleImage} from './run-temporary.ts';
 import {closeRunTemporary,ownRunTemporary} from './run-temporary-lifetime.ts';
 import {hostObservations} from './host-observations.ts';
@@ -36,6 +37,18 @@ runAsCommand(import.meta.url,async()=>{
       throw Error('copy interruption fixture unexpectedly resumed');
     }});
     throw Error('copy interruption fixture unexpectedly closed');
+  }
+  if(mode==='hold-child'){
+    // A child inside this unit, holding nothing in tmp, until this owner ends.
+    const executable=process.argv[5];if(!executable)throw Error('hold-child fixture needs an executable');
+    const child=spawn(executable,[home],{stdio:['pipe','pipe','inherit']});let out='';
+    child.stdout.on('data',bytes=>{out+=String(bytes);});
+    while(!out.includes('ready\n')){
+      if(child.exitCode!==null)throw Error('hold-child fixture child exited '+child.exitCode);
+      await Promise.race([once(child.stdout,'data'),once(child,'exit')]);
+    }
+    durableRecord(ready,{run,receipt:owner.file,token:owner.token,child:child.pid});
+    await new Promise<void>(()=>{watch(home,()=>{});});
   }
   durableRecord(ready,{run,receipt:owner.file,token:owner.token});
   if(mode==='green'){green=true;return;}
