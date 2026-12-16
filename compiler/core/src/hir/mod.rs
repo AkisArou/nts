@@ -71,6 +71,7 @@ pub mod presence;
 pub mod reference_presence;
 mod settled;
 mod small_dispatch;
+pub mod string_limit;
 mod string_storage;
 pub mod string_units;
 pub mod suspend;

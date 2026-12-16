@@ -1529,6 +1529,22 @@ void nts_template_reflection(NtsValue value);
 #define NTS_STRING_DOUBLE_TO (1u << 20)
 #define NTS_STRING_CHUNK (1u << 20)
 
+/* The longest string the language lets a program build, in code units:
+ * node's limit on 64-bit hosts. An operation that would build a longer one
+ * throws `RangeError: Invalid string length` there, before it allocates.
+ *
+ * Here the helpers that build a string the program asked for refuse it
+ * instead, answering null and allocating nothing: `nts_concat`, the
+ * `nts_str_append_*` and `nts_str_concat_*` families and the JSON-quoted
+ * append. A consuming helper still takes over `a` when it refuses, so the
+ * caller owns nothing it handed in either way. The compiler tests the answer
+ * against null only where the lengths could pass this (`hir::lower`'s
+ * `string_lengths`), and throws there. The test costs an append nothing on
+ * the path where the string has room: a grown string's capacity never passes
+ * this limit (`nts_round_up_pow2`), so only growth can refuse, and once the
+ * append is inlined the compiler sees the answer is `a` on every other path. */
+#define NTS_STRING_LIMIT 536870888u
+
 /* Elements of an array of references. Every reference is a pointer, so one
  * descriptor serves them all -- it describes the element's shape, not what the
  * element points at. `traced` is set, which is what a collector will read. */
@@ -2293,7 +2309,9 @@ void nts_dataview_set_bigint64(NtsDataView *view, double at, __int128 value,
 void nts_dataview_set_biguint64(NtsDataView *view, double at, __int128 value,
                                 bool little_endian);
 
-NTS_ALLOCATES NtsString *nts_concat(const NtsString *a, const NtsString *b);
+/* `a + b`, or null past the language's limit (`NTS_STRING_LIMIT`). */
+NTS_ALLOCATES_OR_NULL NtsString *nts_concat(const NtsString *a,
+                                            const NtsString *b);
 bool nts_string_eq(const NtsString *a, const NtsString *b);
 /* Storage bits 0 and 1 prove inline units for a and b respectively. */
 bool nts_string_eq_storage(const NtsString *a, const NtsString *b,

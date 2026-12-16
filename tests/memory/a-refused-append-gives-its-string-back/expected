@@ -1,0 +1,20 @@
+ideal 0
+allocated 1
+because One call. `s` is `HALF + c`, one unit more than half the string
+because limit, and `s += HALF` would be 536,870,893 units, past node's
+because 536,870,888, so it throws `RangeError: Invalid string length`.
+because
+because Allocations: one, `s` itself. `nts_str_concat_char_code` builds it to
+because fit, and the read of its last unit keeps it a string of its own
+because rather than one copy with the append. The append is
+because `nts_str_append(s, HALF)`, which is handed `s` because nothing reads
+because `s` after the throw. It measures the total before it grows anything,
+because so the refusal allocates nothing; the `RangeError` the handler tests
+because lives in the frame and costs nothing.
+because
+because Operations: none. The append took `s`, so the refusal gives it back
+because inside the helper, as a grown append gives back the string it
+because replaced, and the harness's leak count is what shows that it did:
+because a refusal that kept `s` would leak it, half a gigabyte, once per call.
+because The error's message and name are literals, so its walk is elided,
+because and the `- 1` path's release of `s` is not taken.

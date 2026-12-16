@@ -6043,10 +6043,33 @@ impl Emitter<'_> {
         &mut self,
         code: &mut Code,
         pool: &mut Pool,
+        value: ValueId,
         op: BinOp,
         lhs: ValueId,
         rhs: ValueId,
     ) -> Result<Option<Placed>, Diagnostic> {
+        // A string-building operation's refusal past the limit is a null
+        // answer (`hir::string_limit`): a test of the reference, builder or
+        // string, that reads none of its units.
+        if let Some(present) = self.refusal_test(op, lhs, rhs) {
+            let origin = self.func.values[lhs.0 as usize].origin.clone();
+            let Some(scratch) = self.scratch else {
+                return Err(refuse(self.func, "a comparison with no scratch slot"));
+            };
+            let taken = code.label();
+            let done = code.label();
+            self.load_reference(code, pool, lhs)?;
+            code.branch_present(&origin, present, taken);
+            code.const_int(&origin, pool, 0);
+            code.store(&origin, Kind::Int, scratch);
+            code.goto(&origin, done);
+            code.bind(taken);
+            code.const_int(&origin, pool, 1);
+            code.store(&origin, Kind::Int, scratch);
+            code.bind(done);
+            code.load(&origin, Kind::Int, scratch);
+            return Ok(Some(Placed::OnStack));
+        }
         // A bigint is a reference on this backend, so every operation on one
         // is a call rather than an instruction. `hir::verify` has already
         // checked that both sides are bigints.
@@ -6121,6 +6144,9 @@ impl Emitter<'_> {
             }
             _ if op == BinOp::Concat => {
                 let origin = self.func.values[lhs.0 as usize].origin.clone();
+                // Where the program tests for a refusal past the string limit,
+                // the helpers that answer null there instead of building it.
+                let within = nts_core::hir::string_limit::tested_for_refusal(self.func, value);
                 // An accumulator is already a builder, and `append` returns the
                 // same builder -- so the result of the concatenation is the
                 // receiver and the store that follows writes the reference back
@@ -6145,31 +6171,55 @@ impl Emitter<'_> {
                             &origin,
                             pool,
                             RUNTIME,
-                            "appendCharCode",
+                            if within {
+                                "appendCharCodeWithin"
+                            } else {
+                                "appendCharCode"
+                            },
                             "(Ljava/lang/StringBuilder;D)Ljava/lang/StringBuilder;",
                         );
                         return Ok(Some(Placed::OnStack));
                     }
                     self.load_held(code, pool, lhs)?;
                     self.load(code, pool, rhs)?;
-                    code.invoke_virtual(
-                        &origin,
-                        pool,
-                        crate::builder::BUILDER,
-                        "append",
-                        "(Ljava/lang/String;)Ljava/lang/StringBuilder;",
-                    );
+                    if within {
+                        code.invoke_static(
+                            &origin,
+                            pool,
+                            RUNTIME,
+                            "appendWithin",
+                            "(Ljava/lang/StringBuilder;Ljava/lang/String;)Ljava/lang/StringBuilder;",
+                        );
+                    } else {
+                        code.invoke_virtual(
+                            &origin,
+                            pool,
+                            crate::builder::BUILDER,
+                            "append",
+                            "(Ljava/lang/String;)Ljava/lang/StringBuilder;",
+                        );
+                    }
                     return Ok(Some(Placed::OnStack));
                 }
                 self.load(code, pool, lhs)?;
                 self.load(code, pool, rhs)?;
-                code.invoke_virtual(
-                    &origin,
-                    pool,
-                    types::STRING,
-                    "concat",
-                    "(Ljava/lang/String;)Ljava/lang/String;",
-                );
+                if within {
+                    code.invoke_static(
+                        &origin,
+                        pool,
+                        RUNTIME,
+                        "concatWithin",
+                        "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                    );
+                } else {
+                    code.invoke_virtual(
+                        &origin,
+                        pool,
+                        types::STRING,
+                        "concat",
+                        "(Ljava/lang/String;)Ljava/lang/String;",
+                    );
+                }
                 return Ok(Some(Placed::OnStack));
             }
             _ => return Ok(None),
@@ -6183,6 +6233,34 @@ impl Emitter<'_> {
             code.bitwise(&origin, insn::XOR, Kind::Int);
         }
         Ok(Some(Placed::OnStack))
+    }
+
+    /// Whether `lhs op rhs` tests a string-building operation's refusal past
+    /// the limit (`hir::string_limit`), and the branch it takes when the
+    /// reference is present: `eq` takes it on null, `ne` on a string.
+    fn refusal_test(&self, op: BinOp, lhs: ValueId, rhs: ValueId) -> Option<bool> {
+        if !matches!(op, BinOp::Eq | BinOp::Ne)
+            || !matches!(self.func.value(rhs).kind, OpKind::ConstNull)
+            || *self.ty(lhs) != HirType::Managed(ManagedType::String)
+        {
+            return None;
+        }
+        Some(op == BinOp::Ne)
+    }
+
+    /// A string's reference as it is held: the builder an accumulator is, or
+    /// the string.
+    fn load_reference(
+        &mut self,
+        code: &mut Code,
+        pool: &mut Pool,
+        value: ValueId,
+    ) -> Result<(), Diagnostic> {
+        if self.accumulated.contains(&value) {
+            self.load_held(code, pool, value)
+        } else {
+            self.load(code, pool, value)
+        }
     }
 
     /// A comparison whose result is a value rather than a branch: 0 or 1
@@ -6384,7 +6462,7 @@ impl Emitter<'_> {
         rhs: ValueId,
     ) -> Result<Placed, Diagnostic> {
         let origin = self.func.origin.clone();
-        if let Some(placed) = self.reference_binary(code, pool, op, lhs, rhs)? {
+        if let Some(placed) = self.reference_binary(code, pool, value, op, lhs, rhs)? {
             return Ok(placed);
         }
         if let Some(compare) = comparison(op) {
@@ -6627,6 +6705,17 @@ impl Emitter<'_> {
             rhs,
         } = test;
         let origin = self.func.values[lhs.0 as usize].origin.clone();
+        // A refusal past the string limit, as `reference_binary` tests it.
+        let equality = match compare {
+            Compare::Eq => Some(BinOp::Eq),
+            Compare::Ne => Some(BinOp::Ne),
+            _ => None,
+        };
+        if let Some(present) = equality.and_then(|op| self.refusal_test(op, lhs, rhs)) {
+            self.load_reference(code, pool, lhs)?;
+            code.branch_present(&origin, present != negate, target);
+            return Ok(());
+        }
         let kind = self.kind_of(lhs)?;
         if *self.ty(lhs) == HirType::Erased || *self.ty(rhs) == HirType::Erased {
             return self.branch_on_erased(code, pool, test, target, &origin);

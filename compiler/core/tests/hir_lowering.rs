@@ -77,8 +77,8 @@ fn plus_on_strings_is_not_the_same_operator_as_plus_on_numbers() {
     // The same `+` token. On numbers it is arithmetic; on strings it is
     // concatenation, and the two lower to nothing alike. Resolving it here means
     // no backend has to ask again.
-    // The operator whose value is returned: a concatenation also sums its
-    // operands' lengths against the string limit first.
+    // The operator whose value is returned: a concatenation's answer is also
+    // compared with null, its refusal past the string limit.
     let op_of = |f: &Func| {
         f.blocks
             .iter()

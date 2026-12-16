@@ -81,6 +81,13 @@ pub(super) struct Fold {
     copies: Vec<(ValueId, Vec<ValueId>)>,
     formats: Vec<(ValueId, ValueId, StringFormat)>,
     removed: FxHashSet<ValueId>,
+    /// Tests of a folded link's refusal past the string limit that a later
+    /// link's test covers: nothing observable comes between them.
+    covered: Vec<ValueId>,
+    /// Tests of a folded link's refusal that stay where they are, because
+    /// something observable follows them, measured from the parts that link
+    /// would have copied.
+    measured: Vec<(ValueId, Vec<ValueId>)>,
 }
 
 impl Fold {
@@ -98,9 +105,112 @@ impl Fold {
         for (root, parts) in &self.copies {
             func.values[root.0 as usize].kind = OpKind::ConcatParts(parts.clone());
         }
+        for &test in &self.covered {
+            func.values[test.0 as usize].kind = OpKind::ConstBool(false);
+        }
+        for (test, parts) in &self.measured {
+            measure_refusal(func, *test, parts);
+        }
         for block in &mut func.blocks {
             block.ops.retain(|id| !self.removed.contains(id));
         }
+    }
+}
+
+/// The test `test` of a folded link's refusal, as the sum of the lengths of
+/// `parts`, the link's parts, past the limit: the copy it stood for is gone,
+/// and the test stays before what follows it.
+fn measure_refusal(func: &mut Func, test: ValueId, parts: &[ValueId]) {
+    const LENGTH: HirType = HirType::Int {
+        bits: 64,
+        signed: true,
+    };
+    let origin = func.value(test).origin.clone();
+    let mut added = Vec::new();
+    let mut push = |func: &mut Func, kind: OpKind, ty: HirType| {
+        let id = ValueId(u32::try_from(func.values.len()).unwrap_or(u32::MAX));
+        func.values.push(Op {
+            kind,
+            ty,
+            origin: origin.clone(),
+        });
+        added.push(id);
+        id
+    };
+    let mut total = None;
+    for &part in parts {
+        let units = push(func, OpKind::Length(part), LENGTH);
+        total = Some(match total {
+            None => units,
+            Some(sum) => push(
+                func,
+                OpKind::Binary {
+                    op: BinOp::Add,
+                    lhs: sum,
+                    rhs: units,
+                },
+                LENGTH,
+            ),
+        });
+    }
+    let Some(total) = total else {
+        func.values[test.0 as usize].kind = OpKind::ConstBool(false);
+        return;
+    };
+    let limit = push(
+        func,
+        OpKind::ConstInt(i128::from(super::string_limit::MAX_STRING_LENGTH)),
+        LENGTH,
+    );
+    func.values[test.0 as usize].kind = OpKind::Binary {
+        op: BinOp::Gt,
+        lhs: total,
+        rhs: limit,
+    };
+    for block in &mut func.blocks {
+        if let Some(at) = block.ops.iter().position(|op| *op == test) {
+            block.ops.splice(at..at, added);
+            break;
+        }
+    }
+}
+
+/// Whether a folded link's refusal test `test` is covered by the next link
+/// `parent`'s: the test's branch goes on to the block that holds `parent`,
+/// and nothing observable comes between them. That link is at least as long,
+/// so it refuses wherever this one would, and nobody can tell the throw moved.
+fn covered(func: &Func, test: ValueId, parent: ValueId, locations: &[(BlockId, usize)]) -> bool {
+    let (block, position) = locations[test.0 as usize];
+    let (parent_block, parent_position) = locations[parent.0 as usize];
+    let ops = &func.blocks[block.0 as usize].ops;
+    let quiet = |ops: &[ValueId]| {
+        ops.iter()
+            .all(|&op| super::string_limit::unobservable(func.value(op)))
+    };
+    if block == parent_block {
+        return position < parent_position && quiet(&ops[position + 1..parent_position]);
+    }
+    let Terminator::Branch {
+        cond, else_target, ..
+    } = &func.blocks[block.0 as usize].terminator
+    else {
+        return false;
+    };
+    *cond == test
+        && *else_target == parent_block
+        && quiet(&ops[position + 1..])
+        && quiet(&func.blocks[parent_block.0 as usize].ops[..parent_position])
+}
+
+/// The parts a folded link `value` would have copied, in order: the leaves of
+/// its tree below the links folded with it.
+fn link_parts(func: &Func, value: ValueId, inner: &FxHashSet<ValueId>, parts: &mut Vec<ValueId>) {
+    match concat(func.value(value)) {
+        Some((lhs, rhs)) if inner.contains(&value) => {
+            link_parts(func, lhs, inner, parts);
+            link_parts(func, rhs, inner, parts);
+        }
+        _ => parts.push(value),
     }
 }
 
@@ -110,6 +220,10 @@ pub(super) fn plan(func: &Func, reuse: Option<Reuse<'_>>) -> Fold {
     }
     let order = super::flow::reverse_postorder(func);
     let mut reads = vec![Read::None; func.values.len()];
+    let mut tests: FxHashMap<ValueId, Vec<ValueId>> = FxHashMap::default();
+    // Each refusal test's null, and how many tests compare with it: a null
+    // only rewritten tests read goes with them.
+    let mut nulls: FxHashMap<ValueId, (usize, usize)> = FxHashMap::default();
     let mut locations = vec![(BlockId(0), 0); func.values.len()];
     let mut operations = Vec::new();
     for at in order {
@@ -119,6 +233,15 @@ pub(super) fn plan(func: &Func, reuse: Option<Reuse<'_>>) -> Fold {
         }
         for (position, &id) in block.ops.iter().enumerate() {
             locations[id.0 as usize] = (at, position);
+            // A refusal test reads no unit of the string; a folded link's
+            // is kept or covered below.
+            if let Some(tested) = super::string_limit::refused(func, func.value(id))
+                && concat(func.value(tested)).is_some()
+            {
+                tests.entry(tested).or_default().push(id);
+                nulls.entry(null_of(func, id)).or_default().0 += 1;
+                continue;
+            }
             for operand in operands_of(&func.value(id).kind) {
                 // A primitive format's frame descriptor supplies the same length
                 // as the string it replaces. This read need not force a copy.
@@ -167,6 +290,7 @@ pub(super) fn plan(func: &Func, reuse: Option<Reuse<'_>>) -> Fold {
         let (lhs, rhs) = concat(func.value(id)).expect("collected concatenation");
         let mut pending = vec![(id, rhs), (id, lhs)];
         let mut inner = Vec::new();
+        let mut parents = FxHashMap::default();
         let mut parts = Vec::new();
         while let Some((parent, value)) = pending.pop() {
             if reads[value.0 as usize].only(parent)
@@ -175,6 +299,7 @@ pub(super) fn plan(func: &Func, reuse: Option<Reuse<'_>>) -> Fold {
                 && same_execution(value, id)
             {
                 inner.push(value);
+                parents.insert(value, parent);
                 pending.push((value, rhs));
                 pending.push((value, lhs));
             } else {
@@ -197,9 +322,38 @@ pub(super) fn plan(func: &Func, reuse: Option<Reuse<'_>>) -> Fold {
             borrowed.push(value);
         }
         plan.copies.push((id, borrowed));
+        let folded: FxHashSet<ValueId> = inner.iter().copied().collect();
+        for &link in &inner {
+            let Some(link_tests) = tests.get(&link) else {
+                continue;
+            };
+            let parent = parents[&link];
+            for &test in link_tests {
+                nulls.entry(null_of(func, test)).or_default().1 += 1;
+                if covered(func, test, parent, &locations) {
+                    plan.covered.push(test);
+                } else {
+                    let mut parts = Vec::new();
+                    link_parts(func, link, &folded, &mut parts);
+                    plan.measured.push((test, parts));
+                }
+            }
+        }
         plan.removed.extend(inner);
     }
+    plan.removed
+        .extend(nulls.into_iter().filter_map(|(null, (tests, rewritten))| {
+            (tests == rewritten && matches!(reads[null.0 as usize], Read::None)).then_some(null)
+        }));
     plan
+}
+
+/// The null a refusal test `test` compares its string with.
+fn null_of(func: &Func, test: ValueId) -> ValueId {
+    match func.value(test).kind {
+        OpKind::Binary { rhs, .. } => rhs,
+        _ => unreachable!("a refusal test is a comparison with null"),
+    }
 }
 
 pub(super) struct Reuse<'a> {

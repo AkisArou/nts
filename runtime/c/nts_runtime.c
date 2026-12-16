@@ -4540,7 +4540,12 @@ static uint32_t nts_round_up_pow2(uint32_t n) {
    * The invariant holds either way -- this is still the capacity a length
    * implies -- because both halves are functions of `n` alone. */
   if (n > NTS_STRING_DOUBLE_TO) {
-    return (n + (NTS_STRING_CHUNK - 1u)) & ~(NTS_STRING_CHUNK - 1u);
+    /* Never past the language's limit: an append that fits a grown string's
+     * room is then one the limit allows, so only growth has to ask
+     * (`NTS_STRING_LIMIT`). The last chunk is the only one it shortens. */
+    const uint32_t chunked =
+        (n + (NTS_STRING_CHUNK - 1u)) & ~(NTS_STRING_CHUNK - 1u);
+    return chunked > NTS_STRING_LIMIT ? NTS_STRING_LIMIT : chunked;
   }
   /* The next power of two at or above `n`, from the bit position of the
    * highest one in `n - 1`. `n > NTS_STRING_FLOOR` above, so `n - 1` is at
@@ -4631,12 +4636,30 @@ nts_concat_fill(NtsString *out, NtsUnits a, NtsUnits b, bool wide) {
   }
 }
 
-NtsString *nts_concat(const NtsString *a, const NtsString *b) {
+/* `a + b` for the runtime's own strings, which stops past the storage bound
+ * rather than answer null: a function's or a symbol's printed name. */
+static NtsString *nts_concat_own(const NtsString *a, const NtsString *b) {
   const NtsUnits left = nts_units(a);
   const NtsUnits right = nts_units(b);
   const bool wide = left.wide || right.wide;
   NtsString *out = nts_str_allocate(left.length + right.length, wide,
                                     nts_str_inline_flags(wide));
+  nts_concat_fill(out, left, right, wide);
+  return out;
+}
+
+NtsString *nts_concat(const NtsString *a, const NtsString *b) {
+  /* Each length is within the storage bound, below 2^31, so the sum does not
+   * wrap; and once it is within the language's limit the allocation's own
+   * bound is proved, so this is the only test the call makes. */
+  const uint32_t total = a->length + b->length;
+  if (total > NTS_STRING_LIMIT) {
+    return NULL;
+  }
+  const NtsUnits left = nts_units(a);
+  const NtsUnits right = nts_units(b);
+  const bool wide = left.wide || right.wide;
+  NtsString *out = nts_str_allocate(total, wide, nts_str_inline_flags(wide));
   nts_concat_fill(out, left, right, wide);
   return out;
 }
@@ -4705,17 +4728,11 @@ nts_str_concat_write_part(NtsString *string, uint32_t offset, const void *data,
   }
 }
 
-/* How many code units this string can hold without moving. See `NTS_GROWN`. */
-static uint32_t nts_str_capacity(const NtsString *s) {
-  return (s->flags & NTS_GROWN) != 0 ? nts_round_up_pow2(s->length) : s->length;
-}
-
 /* A grown copy of `a` with room for `total` units at width `wide`, holding
  * `a`'s units and its length. `a` is left for the caller to retire once it has
- * appended, since what it appends may be read out of `a` itself. Out of line:
- * every append inlines `nts_str_reserve`, and this is its rare half. */
-static NTS_NOINLINE NtsString *nts_str_regrow(const NtsString *a,
-                                              uint32_t total, int wide) {
+ * appended, since what it appends may be read out of `a` itself. */
+__attribute__((always_inline)) static inline NtsString *
+nts_str_grow_copy(const NtsString *a, uint32_t total, int wide) {
   /* Sized to the next power of two so that the *next* append has somewhere to
    * go. That is what makes a loop of n appends cost log n allocations instead
    * of n, and it is why the capacity can be derived from the length rather
@@ -4735,13 +4752,16 @@ static NTS_NOINLINE NtsString *nts_str_regrow(const NtsString *a,
   return out;
 }
 
-/* `a`, which the caller hands over, with room for `extra` more code units, two
- * bytes wide if `wide` or if `a` already is: `a` itself where the append may
- * write into it, or a grown copy (`nts_str_regrow`). The caller writes the
- * units and the length, and then, if it was handed a copy, gives `a` back
- * (`nts_str_retire`). An append keeps no fact and writes no terminator: the
- * facts are proved for a prefix the appends leave alone, and a borrow
- * terminates.
+/* `nts_str_grow_copy`, out of line, for a caller with no append of its own. */
+static NTS_NOINLINE NtsString *nts_str_regrow(const NtsString *a,
+                                              uint32_t total, int wide) {
+  return nts_str_grow_copy(a, total, wide);
+}
+
+/* Whether `a`, which the caller hands over, takes `extra` more code units, two
+ * bytes wide if `wide`, in place. An append keeps no fact and writes no
+ * terminator: the facts are proved for a prefix the appends leave alone, and
+ * a borrow terminates.
  *
  * One growth policy for every append -- `nts_str_append`, and the helpers that
  * append a number, a unit or a slice without making a string of it first.
@@ -4751,19 +4771,16 @@ static NTS_NOINLINE NtsString *nts_str_regrow(const NtsString *a,
  * be looking at the units being overwritten. An immortal string -- a literal,
  * or frame storage -- fails it, which is right: neither is ours to write. And
  * the room is there only in an `NTS_GROWN` string, which is never hashed
- * (`NTS_HASHED`), so no kept hash can go stale. Only `nts_str_regrow` makes
- * one, so the string answered is inline storage, even for an append of
- * nothing (`NTS_ROOM`). */
-static inline NtsString *nts_str_reserve(NtsString *a, uint32_t extra,
-                                         int wide) {
+ * (`NTS_HASHED`), so no kept hash can go stale. Only `nts_str_grow_copy`
+ * makes one, so the string written is inline storage, even for an append of
+ * nothing (`NTS_ROOM`). A grown string's capacity never passes the language's
+ * limit (`nts_round_up_pow2`), so what fits needs no test of the limit. */
+__attribute__((always_inline)) static inline int
+nts_str_fits(const NtsString *a, uint64_t extra, int wide) {
   const int already_wide = (a->flags & NTS_TWO_BYTE) != 0;
-  wide = wide || already_wide;
-  const uint32_t total = a->length + extra;
-  if (a->reserved == 1u && (a->flags & NTS_GROWN) != 0 &&
-      wide == already_wide && total <= nts_round_up_pow2(a->length)) {
-    return a;
-  }
-  return nts_str_regrow(a, total, wide);
+  return a->reserved == 1u && (a->flags & NTS_GROWN) != 0 &&
+         (wide || already_wide) == already_wide &&
+         (uint64_t)a->length + extra <= nts_round_up_pow2(a->length);
 }
 
 /* Give back the string a grown copy replaced.
@@ -5501,11 +5518,11 @@ NtsString *nts_str_substring(const NtsString *s, double from, double to) {
  *
  * Two entry points for each, as `+` has two. `nts_str_append_*` consumes `a`,
  * as `nts_str_append` does, and grows it by the same policy
- * (`nts_str_reserve`): in place only where the count is one. `nts_str_concat_*`
+ * (`nts_str_fits`): in place only where the count is one. `nts_str_concat_*`
  * leaves `a` as it was and answers a fresh grown string, as `nts_concat` does:
  * `rc` chooses it where `a` is read again or is not this function's to give,
  * which is the split it makes between `nts_str_append` and `nts_concat`, so no
- * call ever asks which it is. Each reads what it appends before reserving,
+ * call ever asks which it is. Each reads what it appends before growing,
  * since that may be `a` itself. */
 
 static uint32_t nts_number_format(char *out, double x);
@@ -5513,28 +5530,37 @@ static uint32_t nts_digits10(uint32_t n);
 __attribute__((always_inline)) static inline int nts_u32toa(char *buf,
                                                             uint32_t n);
 
-/* The units of an append's target (`nts_str_room`). */
+/* The units of an append's target, a grown string (`nts_str_fits`). */
 #define NTS_ROOM(out, T) ((T *)((unsigned char *)(out) + NTS_STRING_UNITS))
 
-/* Where an append writes: `a` or its grown copy when `a` is handed over, else
- * always a fresh grown copy. `consume` is a constant at every call. Either
- * way a grown string (`nts_str_reserve`), whose units are inline: an append
- * addresses them from the header (`NTS_ROOM`), with no load of its data
- * pointer. */
+/* Every append is two halves. The inline half writes into `a` where it is
+ * handed over and fits (`nts_str_fits`), and answers `a`; nothing else is
+ * live across its copy, and it makes no test of the limit. The other half is
+ * a helper's `_grown` function, out of line: it grows `a` here, writes, and
+ * gives `a` back when it was handed over. `consume` is a constant at every
+ * call, so a non-consuming entry is a call to its `_grown` half alone.
+ *
+ * The grown copy has room for `extra` more units, two bytes wide if `wide` or
+ * if `a` already is; or it is null past the language's limit
+ * (`NTS_STRING_LIMIT`), with `a` as it was. Either way a grown string's units
+ * are inline: an append addresses them from the header (`NTS_ROOM`), with no
+ * load of its data pointer. */
 __attribute__((always_inline)) static inline NtsString *
-nts_str_room(NtsString *a, uint32_t extra, int wide, int consume) {
-  if (consume) {
-    return nts_str_reserve(a, extra, wide);
+nts_str_grow(const NtsString *a, uint64_t extra, int wide) {
+  const uint64_t total = (uint64_t)a->length + extra;
+  if (total > NTS_STRING_LIMIT) {
+    return NULL;
   }
-  return nts_str_regrow(a, a->length + extra,
-                        wide || (a->flags & NTS_TWO_BYTE) != 0);
+  return nts_str_grow_copy(a, (uint32_t)total,
+                           wide || (a->flags & NTS_TWO_BYTE) != 0);
 }
 
-/* After writing: give back the string a copy replaced, when it was handed
- * over. */
+/* A `_grown` half's answer once written: `out`, with `a` given back when it
+ * was handed over. Or, where `out` is null, null: the append was refused,
+ * nothing was written, and `a` is given back the same way. */
 __attribute__((always_inline)) static inline NtsString *
-nts_str_written(NtsString *out, NtsString *a, int consume) {
-  if (consume && out != a) {
+nts_str_replaced(NtsString *out, NtsString *a, int consume) {
+  if (consume) {
     nts_str_retire(a);
   }
   return out;
@@ -5550,27 +5576,19 @@ nts_str_unchanged(NtsString *a, int consume) {
   return nts_str_regrow(a, a->length, (a->flags & NTS_TWO_BYTE) != 0);
 }
 
-/* `a + b`: `b`'s units onto `a`. `b` is read whole before `a` is reserved:
- * it may be `a` itself, whose units stay valid until `nts_str_written` gives
- * it back, and the reservation may be a call, past which a frame string's
- * header (whose address its data pointer holds) is reloaded rather than
- * known. */
-__attribute__((always_inline)) static inline NtsString *
-nts_str_add_string(NtsString *a, const NtsString *b, int consume) {
-  const NtsUnits right = nts_units(b);
-  const uint32_t at = a->length;
-  NtsString *out = nts_str_room(a, right.length, right.wide, consume);
-  /* One unit on the right, spelled out rather than handed to a copy.
-   *
-   * `out += c` is the shape a decoder writes, once per code point, and the
-   * right-hand side of it is a string of length one. `memcpy` of one byte is a
-   * call into the C library's vector dispatch, which reads its length, picks a
-   * strategy and moves a byte: on `benches/cases/node-utf8` that was 494,776
-   * calls to `__memcpy_avx_unaligned_erms`, seven per cent of the whole
-   * program, to do 494,776 bytes of work.
-   *
-   * The branch is free where it does not hit -- one compare against a length
-   * already loaded -- and where it does it is a store. */
+/* `right` written at `at` in `out`, whose room holds it.
+ *
+ * One unit on the right is spelled out rather than handed to a copy. `out +=
+ * c` is the shape a decoder writes, once per code point, and the right-hand
+ * side of it is a string of length one. `memcpy` of one byte is a call into
+ * the C library's vector dispatch, which reads its length, picks a strategy
+ * and moves a byte: on `benches/cases/node-utf8` that was 494,776 calls to
+ * `__memcpy_avx_unaligned_erms`, seven per cent of the whole program, to do
+ * 494,776 bytes of work. The branch is free where it does not hit -- one
+ * compare against a length already loaded -- and where it does it is a
+ * store. */
+__attribute__((always_inline)) static inline void
+nts_str_put_string(NtsString *out, uint32_t at, NtsUnits right) {
   if ((out->flags & NTS_TWO_BYTE) != 0) {
     uint16_t *units = NTS_ROOM(out, uint16_t) + at;
     if (right.length == 1u) {
@@ -5587,7 +5605,30 @@ nts_str_add_string(NtsString *a, const NtsString *b, int consume) {
     }
   }
   out->length = at + right.length;
-  return nts_str_written(out, a, consume);
+}
+
+static NTS_NOINLINE NtsString *
+nts_str_add_string_grown(NtsString *a, NtsUnits right, int consume) {
+  const uint32_t at = a->length;
+  NtsString *out = nts_str_grow(a, right.length, right.wide);
+  if (out != NULL) {
+    nts_str_put_string(out, at, right);
+  }
+  return nts_str_replaced(out, a, consume);
+}
+
+/* `a + b`: `b`'s units onto `a`. `b` is read whole first: it may be `a`
+ * itself, whose units stay valid until `nts_str_replaced` gives it back, and
+ * growth is a call, past which a frame string's header (whose address its
+ * data pointer holds) is reloaded rather than known. */
+__attribute__((always_inline)) static inline NtsString *
+nts_str_add_string(NtsString *a, const NtsString *b, int consume) {
+  const NtsUnits right = nts_units(b);
+  if (consume && nts_str_fits(a, right.length, right.wide)) {
+    nts_str_put_string(a, a->length, right);
+    return a;
+  }
+  return nts_str_add_string_grown(a, right, consume);
 }
 
 __attribute__((always_inline)) NtsString *nts_str_append(NtsString *a,
@@ -5601,20 +5642,94 @@ NtsString *nts_str_concat_grown(const NtsString *a, const NtsString *b) {
   return nts_str_add_string((NtsString *)a, b, 0);
 }
 
+/* `unit` written at `at` in `out`, whose room holds it. */
+__attribute__((always_inline)) static inline void
+nts_str_put_unit(NtsString *out, uint32_t at, uint16_t unit) {
+  if ((out->flags & NTS_TWO_BYTE) != 0) {
+    NTS_ROOM(out, uint16_t)[at] = unit;
+  } else {
+    NTS_ROOM(out, unsigned char)[at] = (unsigned char)unit;
+  }
+  out->length = at + 1u;
+}
+
+static NTS_NOINLINE NtsString *
+nts_str_add_unit_grown(NtsString *a, uint16_t unit, int consume) {
+  const uint32_t at = a->length;
+  NtsString *out = nts_str_grow(a, 1u, unit > 0xFFu);
+  if (out != NULL) {
+    nts_str_put_unit(out, at, unit);
+  }
+  return nts_str_replaced(out, a, consume);
+}
+
 /* One code unit onto `a`. */
 __attribute__((always_inline)) static inline NtsString *
 nts_str_add_unit(NtsString *a, uint16_t unit, int consume) {
-  const uint32_t at = a->length;
-  NtsString *out = nts_str_room(a, 1u, unit > 0xFFu, consume);
-  if ((out->flags & NTS_TWO_BYTE) != 0) {
-    uint16_t *units = NTS_ROOM(out, uint16_t);
-    units[at] = unit;
-  } else {
-    unsigned char *bytes = NTS_ROOM(out, unsigned char);
-    bytes[at] = (unsigned char)unit;
+  if (consume && nts_str_fits(a, 1u, unit > 0xFFu)) {
+    nts_str_put_unit(a, a->length, unit);
+    return a;
   }
-  out->length = at + 1u;
-  return nts_str_written(out, a, consume);
+  return nts_str_add_unit_grown(a, unit, consume);
+}
+
+/* A number's text, measured before anything is written: the digits of a
+ * whole number in the `i32` range, or the general formatter's text. */
+typedef struct NtsNumberText {
+  char text[NTS_NUMBER_STRING_MAX];
+  uint32_t length;
+  uint32_t magnitude;
+  uint32_t sign;
+  int integral;
+} NtsNumberText;
+
+__attribute__((always_inline)) static inline void
+nts_number_text(NtsNumberText *t, double n) {
+  const int32_t whole =
+      n >= -2147483648.0 && n <= 2147483647.0 ? (int32_t)n : 0;
+  t->integral = (double)whole == n;
+  t->magnitude = whole < 0 ? (uint32_t)(-(int64_t)whole) : (uint32_t)whole;
+  t->sign = whole < 0 ? 1u : 0u;
+  t->length = t->integral ? nts_digits10(t->magnitude) + t->sign
+                          : nts_number_format(t->text, n);
+}
+
+/* `t` written at `at` in `out`, whose room holds it. */
+__attribute__((always_inline)) static inline void
+nts_str_put_number(NtsString *out, uint32_t at, NtsNumberText *t) {
+  if ((out->flags & NTS_TWO_BYTE) == 0) {
+    char *data = (char *)NTS_ROOM(out, unsigned char) + at;
+    if (t->integral) {
+      if (t->sign != 0u) {
+        data[0] = '-';
+      }
+      nts_u32toa(data + t->sign, t->magnitude);
+    } else {
+      memcpy(data, t->text, t->length);
+    }
+  } else {
+    if (t->integral) {
+      if (t->sign != 0u) {
+        t->text[0] = '-';
+      }
+      nts_u32toa(t->text + t->sign, t->magnitude);
+    }
+    uint16_t *units = NTS_ROOM(out, uint16_t) + at;
+    for (uint32_t i = 0; i < t->length; i++) {
+      units[i] = (unsigned char)t->text[i];
+    }
+  }
+  out->length = at + t->length;
+}
+
+static NTS_NOINLINE NtsString *
+nts_str_add_number_grown(NtsString *a, NtsNumberText *t, int consume) {
+  const uint32_t at = a->length;
+  NtsString *out = nts_str_grow(a, t->length, 0);
+  if (out != NULL) {
+    nts_str_put_number(out, at, t);
+  }
+  return nts_str_replaced(out, a, consume);
 }
 
 /* `a + String(n)`: the number's text, as `nts_number_to_string` writes it,
@@ -5628,41 +5743,13 @@ nts_str_add_unit(NtsString *a, uint16_t unit, int consume) {
  * replaced. Anything else is `nts_number_format` and one copy. */
 __attribute__((always_inline)) static inline NtsString *
 nts_str_add_number(NtsString *a, double n, int consume) {
-  char text[NTS_NUMBER_STRING_MAX];
-  const int32_t whole =
-      n >= -2147483648.0 && n <= 2147483647.0 ? (int32_t)n : 0;
-  const int integral = (double)whole == n;
-  const uint32_t magnitude =
-      whole < 0 ? (uint32_t)(-(int64_t)whole) : (uint32_t)whole;
-  const uint32_t sign = whole < 0 ? 1u : 0u;
-  const uint32_t length =
-      integral ? nts_digits10(magnitude) + sign : nts_number_format(text, n);
-  const uint32_t at = a->length;
-  NtsString *out = nts_str_room(a, length, 0, consume);
-  if ((out->flags & NTS_TWO_BYTE) == 0) {
-    char *data = (char *)NTS_ROOM(out, unsigned char) + at;
-    if (integral) {
-      if (sign != 0u) {
-        data[0] = '-';
-      }
-      nts_u32toa(data + sign, magnitude);
-    } else {
-      memcpy(data, text, length);
-    }
-  } else {
-    if (integral) {
-      if (sign != 0u) {
-        text[0] = '-';
-      }
-      nts_u32toa(text + sign, magnitude);
-    }
-    uint16_t *units = NTS_ROOM(out, uint16_t) + at;
-    for (uint32_t i = 0; i < length; i++) {
-      units[i] = (unsigned char)text[i];
-    }
+  NtsNumberText t;
+  nts_number_text(&t, n);
+  if (consume && nts_str_fits(a, t.length, 0)) {
+    nts_str_put_number(a, a->length, &t);
+    return a;
   }
-  out->length = at + length;
-  return nts_str_written(out, a, consume);
+  return nts_str_add_number_grown(a, &t, consume);
 }
 
 /* `a + s[i]`, with `s[i]`'s rule for an index that is not there: it stops the
@@ -5686,28 +5773,12 @@ nts_str_add_char_at(NtsString *a, const NtsString *s, double at, int consume) {
   return nts_str_add_unit(a, nts_unit(s, (uint32_t)at), consume);
 }
 
-/* `a + s.slice(from, to)`, with `slice`'s bounds: negative counts from the
- * end, and an empty range appends nothing. A slice of a wide string that
- * holds no wide unit keeps a narrow `a` narrow. */
-__attribute__((always_inline)) static inline NtsString *
-nts_str_add_slice(NtsString *a, const NtsString *s, double from, double to,
-                  int consume) {
-  const uint32_t start = nts_str_clamp(from, s->length, 1);
-  const uint32_t end = nts_str_clamp(to, s->length, 1);
-  if (end <= start) {
-    return nts_str_unchanged(a, consume);
-  }
-  const uint32_t length = end - start;
+/* `length` units of `s` from `start` written at `at` in `out`, whose room
+ * holds them. */
+__attribute__((always_inline)) static inline void
+nts_str_put_slice(NtsString *out, uint32_t at, const NtsString *s,
+                  uint32_t start, uint32_t length) {
   const int from_wide = (s->flags & NTS_TWO_BYTE) != 0;
-  int wide = 0;
-  if (from_wide && (a->flags & NTS_TWO_BYTE) == 0) {
-    const uint16_t *units = NTS_ELEMENTS(s, const uint16_t) + start;
-    for (uint32_t i = 0; i < length && !wide; i++) {
-      wide = units[i] > 0xFFu;
-    }
-  }
-  const uint32_t at = a->length;
-  NtsString *out = nts_str_room(a, length, wide, consume);
   if ((out->flags & NTS_TWO_BYTE) != 0) {
     uint16_t *into = NTS_ROOM(out, uint16_t) + at;
     if (from_wide) {
@@ -5731,7 +5802,43 @@ nts_str_add_slice(NtsString *a, const NtsString *s, double from, double to,
     }
   }
   out->length = at + length;
-  return nts_str_written(out, a, consume);
+}
+
+static NTS_NOINLINE NtsString *
+nts_str_add_slice_grown(NtsString *a, const NtsString *s, uint32_t start,
+                        uint32_t length, int wide, int consume) {
+  const uint32_t at = a->length;
+  NtsString *out = nts_str_grow(a, length, wide);
+  if (out != NULL) {
+    nts_str_put_slice(out, at, s, start, length);
+  }
+  return nts_str_replaced(out, a, consume);
+}
+
+/* `a + s.slice(from, to)`, with `slice`'s bounds: negative counts from the
+ * end, and an empty range appends nothing. A slice of a wide string that
+ * holds no wide unit keeps a narrow `a` narrow. */
+__attribute__((always_inline)) static inline NtsString *
+nts_str_add_slice(NtsString *a, const NtsString *s, double from, double to,
+                  int consume) {
+  const uint32_t start = nts_str_clamp(from, s->length, 1);
+  const uint32_t end = nts_str_clamp(to, s->length, 1);
+  if (end <= start) {
+    return nts_str_unchanged(a, consume);
+  }
+  const uint32_t length = end - start;
+  int wide = 0;
+  if ((s->flags & NTS_TWO_BYTE) != 0 && (a->flags & NTS_TWO_BYTE) == 0) {
+    const uint16_t *units = NTS_ELEMENTS(s, const uint16_t) + start;
+    for (uint32_t i = 0; i < length && !wide; i++) {
+      wide = units[i] > 0xFFu;
+    }
+  }
+  if (consume && nts_str_fits(a, length, wide)) {
+    nts_str_put_slice(a, a->length, s, start, length);
+    return a;
+  }
+  return nts_str_add_slice_grown(a, s, start, length, wide, consume);
 }
 
 /* Inlined, as `nts_number_to_string_into` is: a caller that knows its number
@@ -6059,22 +6166,15 @@ static uint32_t nts_json_escape(char text[6], uint16_t unit) {
 }
 
 /* How many units `s` quoted takes, `first` being its first escape: its own,
- * the two quotes, and what each escape adds. Refused past the longest string
- * this runtime builds, counting the `before` units it is appended to, as
- * `nts_str_raw` refuses the string the TypeScript would have made. */
-static uint32_t nts_json_quoted_length(uint32_t before, const NtsString *s,
-                                       uint32_t first) {
+ * the two quotes, and what each escape adds. Wide enough for any string: the
+ * caller decides what is too long. */
+static uint64_t nts_json_quoted_length(const NtsString *s, uint32_t first) {
   uint64_t total = (uint64_t)s->length + 2u;
   char text[6];
   for (uint32_t at = first; at < s->length; at = nts_json_scan(s, at + 1u)) {
     total += nts_json_escape(text, nts_unit(s, at)) - 1u;
   }
-  if ((uint64_t)before + total > (uint64_t)NTS_MAX_LENGTH) {
-    fprintf(stderr, NTS_REFUSED "a string of %llu code units is too long\n",
-            (unsigned long long)((uint64_t)before + total));
-    abort();
-  }
-  return (uint32_t)total;
+  return total;
 }
 
 /* `count` units of ASCII `text` into `out` at unit `into`; where it ends. */
@@ -6148,49 +6248,57 @@ nts_json_write(NtsString *out, uint32_t into, const NtsString *s,
  * uses, and only one that has an escape; one with none is sized exactly. */
 #define NTS_JSON_ONE_PASS 64u
 
-/* The room `s` quoted needs after `before` units, `first` being its first
- * escape: exact where nothing or more than `NTS_JSON_ONE_PASS` units follow
- * it, else the worst case for what does (`nts_json_write` answers the exact
- * end). Refused past the longest string, as `nts_json_quoted_length` is. */
-static uint32_t nts_json_room(uint32_t before, const NtsString *s,
-                              uint32_t first) {
+/* The room `s` quoted needs, `first` being its first escape: exact where
+ * nothing or more than `NTS_JSON_ONE_PASS` units follow it, else the worst
+ * case for what does (`nts_json_write` answers the exact end). */
+static uint64_t nts_json_room(const NtsString *s, uint32_t first) {
   const uint32_t tail = s->length - first;
   if (tail == 0u || tail > NTS_JSON_ONE_PASS) {
-    return nts_json_quoted_length(before, s, first);
+    return nts_json_quoted_length(s, first);
   }
-  const uint64_t total = (uint64_t)s->length + 2u + 5u * (uint64_t)tail;
-  if ((uint64_t)before + total > (uint64_t)NTS_MAX_LENGTH) {
-    return nts_json_quoted_length(before, s, first);
+  return (uint64_t)s->length + 2u + 5u * (uint64_t)tail;
+}
+
+/* The worst case only where it is written in place anyway: an estimate
+ * must never be what makes the append grow its string. So a room that did
+ * not fit is measured exactly before growing, and may fit after all. */
+static NTS_NOINLINE NtsString *
+nts_str_add_json_quoted_grown(NtsString *a, const NtsString *s, uint32_t first,
+                              uint64_t room, int consume) {
+  const int wide = (s->flags & NTS_TWO_BYTE) != 0;
+  if (room != (uint64_t)s->length + 2u) {
+    room = nts_json_quoted_length(s, first);
   }
-  return (uint32_t)total;
+  if (consume && nts_str_fits(a, room, wide)) {
+    a->length = nts_json_write(a, a->length, s, first);
+    return a;
+  }
+  const uint32_t at = a->length;
+  NtsString *out = nts_str_grow(a, room, wide);
+  if (out != NULL) {
+    out->length = nts_json_write(out, at, s, first);
+  }
+  return nts_str_replaced(out, a, consume);
 }
 
 /* `a + quoteJSONString(s)`, by `nts_str_append_*`'s rules: wide where either
  * side is, as `nts_str_append` widens, and `s` read whole before `a` is
- * reserved, since it may be `a` itself. */
+ * written, since it may be `a` itself. */
 __attribute__((always_inline)) static inline NtsString *
 nts_str_add_json_quoted(NtsString *a, const NtsString *s, int consume) {
   const uint32_t first = nts_json_first_escape_at(s, 0u);
-  const uint32_t at = a->length;
-  const int wide = (s->flags & NTS_TWO_BYTE) != 0;
-  uint32_t room = nts_json_room(at, s, first);
-  /* The worst case only where it is written in place anyway: an estimate
-   * must never be what makes the append grow its string. */
-  if (room != s->length + 2u &&
-      !(consume && a->reserved == 1u &&
-        (wide == 0 || (a->flags & NTS_TWO_BYTE) != 0) &&
-        at + room <= nts_str_capacity(a))) {
-    room = nts_json_quoted_length(at, s, first);
+  const uint64_t room = nts_json_room(s, first);
+  if (consume && nts_str_fits(a, room, (s->flags & NTS_TWO_BYTE) != 0)) {
+    a->length = nts_json_write(a, a->length, s, first);
+    return a;
   }
-  NtsString *out = nts_str_room(a, room, wide, consume);
-  out->length = nts_json_write(out, at, s, first);
-  return nts_str_written(out, a, consume);
+  return nts_str_add_json_quoted_grown(a, s, first, room, consume);
 }
 
 NtsString *nts_json_quote(const NtsString *s) {
   const uint32_t first = nts_json_first_escape_at(s, 0u);
-  NtsString *out =
-      nts_str_raw(nts_json_room(0u, s, first), (s->flags & NTS_TWO_BYTE) != 0);
+  NtsString *out = nts_str_allocate_total(nts_json_room(s, first),
+                                          (s->flags & NTS_TWO_BYTE) != 0);
   out->length = nts_json_write(out, 0u, s, first);
   out->flags |= (nts_str_facts(s) & NTS_STRING_ASCII) | NTS_STRING_WELL_FORMED |
                 NTS_STRING_NUL_FREE;
@@ -6878,7 +6986,7 @@ static NtsString *nts_function_name_of(const NtsHeader *function) {
         *(NtsHeader *const *)((const char *)function + descriptor->offsets[0]);
     NtsString *of = nts_function_name_of(target);
     NtsString *prefix = NTS_TEXT("bound ");
-    NtsString *out = nts_concat(prefix, of);
+    NtsString *out = nts_concat_own(prefix, of);
     nts_release((NtsHeader *)prefix);
     nts_release((NtsHeader *)of);
     return out;
@@ -12542,8 +12650,8 @@ NtsString *nts_symbol_to_string(const NtsSymbol *symbol) {
   NtsString *close = nts_string_from_utf8(")", 1);
   const NtsString *inside =
       symbol && symbol->description ? symbol->description : 0;
-  NtsString *head = inside ? nts_concat(open, inside) : open;
-  NtsString *whole = nts_concat(head, close);
+  NtsString *head = inside ? nts_concat_own(open, inside) : open;
+  NtsString *whole = nts_concat_own(head, close);
   if (head != open) {
     nts_release((NtsHeader *)head);
   }

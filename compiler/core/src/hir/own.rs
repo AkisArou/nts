@@ -2012,13 +2012,23 @@ fn nulls(func: &Func) -> Vec<rustc_hash::FxHashSet<ValueId>> {
 /// in `x`. Managed references only: for an erased value the null is a *tag*, and
 /// whether the payload beside it is a reference is a different question.
 fn proves_null(func: &Func, from: BlockId, to: usize) -> rustc_hash::FxHashSet<ValueId> {
+    proves_null_by(func, &func.blocks[from.0 as usize].terminator, to)
+}
+
+/// [`proves_null`] for the edge `terminator` takes to block `to`, with the
+/// terminator in hand: a caller that has taken the blocks out asks this.
+pub(super) fn proves_null_by(
+    func: &Func,
+    terminator: &super::Terminator,
+    to: usize,
+) -> rustc_hash::FxHashSet<ValueId> {
     let mut here = rustc_hash::FxHashSet::default();
     let super::Terminator::Branch {
         cond,
         then_target,
         else_target,
         ..
-    } = &func.blocks[from.0 as usize].terminator
+    } = terminator
     else {
         return here;
     };
@@ -2156,6 +2166,17 @@ fn inert_slots(
                     }
                     stored.entry((*object, *field)).or_default().push(*put);
                 }
+                // A runtime helper that cannot write an authored binding
+                // writes no slot here either, whatever it is handed. The raise
+                // helpers are the ones that asked: the error a raise hands to
+                // `nts_raise` or `nts_uncaught` is an object, and every
+                // concatenation past the string limit gained such a raise, so
+                // `caught-message` gave up all of its slots again for an
+                // error it never builds.
+                OpKind::Call {
+                    callee: super::Callee::External(name),
+                    ..
+                } if super::runtime::cannot_write_authored_bindings(name) => {}
                 OpKind::Call {
                     callee: super::Callee::Direct(name),
                     ..

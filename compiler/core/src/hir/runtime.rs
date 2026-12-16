@@ -4099,8 +4099,10 @@ pub(super) fn memory_effect(name: &str) -> Option<MemoryEffect> {
         // returns NaN without running ToPrimitive. Its parser only allocates
         // private scratch, and neither helper releases a program value.
         // The lowering has already converted these operands to doubles.
-        // Narrowing the scalar cannot dispatch a user conversion.
+        // Narrowing the scalar cannot dispatch a user conversion. A
+        // finiteness test reads its double and nothing else.
         "nts_math_pow"
+        | "nts_is_finite"
         | "nts_str_to_number"
         | "nts_value_to_number"
         | "nts_to_index"
@@ -4226,8 +4228,9 @@ pub const READS_THE_STACK: &[&str] = &[STACK_CHECK_OR_EXIT, STACK_EXHAUSTED];
 /// or run program code. This is the same family `keeps` uses for argument 0.
 /// It is deliberately not `READS_ONLY`: an unused call still consumes a string.
 ///
-/// All seven C entries use `nts_str_room`/`nts_str_written`. `nts_str_reserve`
-/// reuses bytes only at reserved == 1; otherwise `nts_str_regrow` copies them.
+/// All seven C entries write in place only where `nts_str_fits` holds, at
+/// reserved == 1; otherwise their `_grown` half copies the bytes
+/// (`nts_str_grow_copy`) or refuses past the string limit with no write.
 /// Slices/substrings copy their units (`nts_str_range`), and char reads return
 /// a value. `nts_str_retire` frees or decrements only a string, whose payload
 /// contains no managed/foreign references. Its surviving non-cyclic decrement
@@ -4250,10 +4253,9 @@ pub const CONSUMES_STRING: &[&str] = &[
 /// modify a field or element slot, release a reference or run program code:
 /// the non-appending siblings of [`CONSUMES_STRING`]'s writers, each answering
 /// what its sibling appends. A string's payload holds no references, and
-/// allocation polls no collector. A string-limit check measures one of these
-/// again on its cold path (`lower::string_lengths`), between a borrowed left
-/// side's load and its append, so a borrow must survive the call as it
-/// survives the append itself.
+/// allocation polls no collector. So a borrow survives the call, and a
+/// function that calls one can still be a destination variant's
+/// (`destinations::refusal_transparent`).
 pub const MAKES_A_LEAF_STRING: &[&str] = &[
     "nts_bigint_to_string",
     "nts_bool_to_string",

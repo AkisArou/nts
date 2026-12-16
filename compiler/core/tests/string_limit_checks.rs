@@ -1,21 +1,22 @@
-//! The string-limit check each concatenation owes (`lower::string_lengths`).
+//! The string limit (`hir::string_limit`): a string-building operation
+//! answers null past it, and the test of that answer throws the RangeError.
 //!
-//! An operand a pure runtime helper makes, whose length has a small known
-//! bound, is checked against that bound first, `len(out) + 40 > limit` for
-//! `String(n)`; only when that fast check fails is the operand made again on
-//! the cold path and measured exactly. So the helper's call stays where the
-//! append can fuse it (`nts_str_append_number`), and the exact length is
-//! never taken on the hot path. An operand without such a bound is measured
-//! once and checked once.
+//! Lowering tests each concatenation's answer and nothing else, so the
+//! building path carries no measurement of its own (`lower::string_lengths`).
+//! A fused chain keeps each folded link's test only where something
+//! observable lies between it and the next link, and there measures the
+//! link's parts, so the throw stays before what follows (`hir::concat`). A
+//! destination variant answers null wherever it refuses, and its caller's
+//! test throws (`hir::destinations`).
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::scratch;
 
 use camino::Utf8PathBuf;
-use nts_core::hir::{self, BinOp, Callee, Func, OpKind};
+use nts_core::hir::{self, BinOp, BlockId, Callee, Func, Memory, OpKind, Options, Terminator};
 use nts_frontend_ts::Frontend;
 
-fn lower(source: &str) -> hir::Program {
+fn snapshot(source: &str) -> (scratch::ScratchDir, nts_semantic_schema::SemanticSnapshot) {
     let parent = Utf8PathBuf::from_path_buf(std::env::temp_dir()).unwrap();
     let root = scratch::ScratchDir::new(&parent, "string-limit-checks");
     std::fs::write(root.join("tsconfig.json"), r#"{"compilerOptions":{"strict":true,"target":"es2022","noEmit":true,"types":[]},"files":["main.ts"]}"#).unwrap();
@@ -25,9 +26,26 @@ fn lower(source: &str) -> hir::Program {
         .snapshot(&root.join("tsconfig.json"))
         .unwrap();
     assert!(!snapshot.has_errors(), "{:?}", snapshot.diagnostics);
+    (root, snapshot)
+}
+
+fn lower(source: &str) -> hir::Program {
+    let (_root, snapshot) = snapshot(source);
     let lowered = hir::lower::lower(&snapshot);
     assert!(lowered.rejected.is_empty(), "{:?}", lowered.rejected);
     lowered.program
+}
+
+/// `source` as the C backend sees it under reference counting.
+fn prepared(source: &str) -> hir::Program {
+    let (_root, snapshot) = snapshot(source);
+    let options = Options {
+        provider: Memory::ReferenceCounting,
+        ..Options::new(hir::backend::Backend::C, hir::EntryUnwind::Terminal)
+    };
+    hir::prepare_with(&snapshot, &options)
+        .expect("prepared HIR verifies")
+        .program
 }
 
 fn named<'p>(program: &'p hir::Program, name: &str) -> &'p Func {
@@ -35,67 +53,256 @@ fn named<'p>(program: &'p hir::Program, name: &str) -> &'p Func {
         .funcs
         .iter()
         .find(|func| func.name == name)
-        .unwrap_or_else(|| panic!("`{name}` is lowered"))
+        .unwrap_or_else(|| panic!("`{name}` is in the program"))
 }
 
-fn live(func: &Func) -> impl Iterator<Item = &OpKind> {
-    func.blocks
-        .iter()
-        .flat_map(|block| &block.ops)
-        .map(|op| &func.values[op.0 as usize].kind)
+fn has(program: &hir::Program, name: &str) -> bool {
+    program.funcs.iter().any(|func| func.name == name)
 }
 
-fn compares(func: &Func) -> usize {
-    live(func)
-        .filter(|kind| matches!(kind, OpKind::Binary { op: BinOp::Gt, .. }))
-        .count()
-}
-
-fn helper_calls(func: &Func, helper: &str) -> usize {
-    live(func)
-        .filter(|kind| {
-            matches!(kind, OpKind::Call { callee: Callee::External(name), .. } if name == helper)
-        })
-        .count()
-}
-
-/// Whether some sum adds the constant `bound` to a length.
-fn adds_bound(func: &Func, bound: i128) -> bool {
-    live(func).any(|kind| match kind {
-        OpKind::Binary {
-            op: BinOp::Add,
-            lhs,
-            rhs,
-        } => [lhs, rhs].iter().any(
-            |side| matches!(func.values[side.0 as usize].kind, OpKind::ConstInt(n) if n == bound),
-        ),
-        _ => false,
+/// Every evaluated operation, with its block and position.
+fn located(func: &Func) -> impl Iterator<Item = (usize, usize, hir::ValueId)> + '_ {
+    func.blocks.iter().enumerate().flat_map(|(at, block)| {
+        block
+            .ops
+            .iter()
+            .enumerate()
+            .map(move |(position, op)| (at, position, *op))
     })
 }
 
+fn kind(func: &Func, value: hir::ValueId) -> &OpKind {
+    &func.values[value.0 as usize].kind
+}
+
+/// The refusal tests `func` evaluates: `eq <string>, null`.
+fn refusal_tests(func: &Func) -> Vec<hir::ValueId> {
+    located(func)
+        .map(|(_, _, op)| op)
+        .filter(|op| hir::string_limit::refused(func, &func.values[op.0 as usize]).is_some())
+        .collect()
+}
+
+fn compares(func: &Func) -> usize {
+    located(func)
+        .filter(|(_, _, op)| matches!(kind(func, *op), OpKind::Binary { op: BinOp::Gt, .. }))
+        .count()
+}
+
+/// Where `func` calls a method or getter named `name`: block and position.
+fn direct_call(func: &Func, name: &str) -> Option<(usize, usize)> {
+    located(func).find_map(|(at, position, op)| {
+        matches!(kind(func, op), OpKind::Call { callee: Callee::Direct(callee), .. } if callee.contains(name))
+            .then_some((at, position))
+    })
+}
+
+/// A concatenation is tested by its answer alone: one test of null, and no
+/// length measured or compared. The control: a concatenation whose operands'
+/// lengths are known to fit is not tested.
 #[test]
-fn a_bounded_helper_operand_is_checked_by_its_bound_and_measured_only_cold() {
+fn a_concatenation_is_tested_by_its_answer() {
     let program = lower(
-        r"
-export function number(out: string, n: number): string { return out + String(n); }
+        r#"
 export function piece(out: string, piece: string): string { return out + piece; }
-",
+export function short(flag: boolean): string { return (flag ? "ab" : "cd") + "ef"; }
+"#,
     );
-    let number = named(&program, "number");
-    assert!(
-        adds_bound(number, 40),
-        "the fast check adds String(n)'s bound"
-    );
-    assert_eq!(compares(number), 2, "a fast check, then the exact one cold");
-    assert_eq!(
-        helper_calls(number, "nts_number_to_string"),
-        2,
-        "the operand, and its remeasure on the cold path"
-    );
-    // The control: an operand with no known bound is measured and checked once.
     let piece = named(&program, "piece");
-    assert_eq!(compares(piece), 1);
-    assert!(!adds_bound(piece, 40));
+    let tests = refusal_tests(piece);
+    assert_eq!(tests.len(), 1, "one test of the concatenation's answer");
+    let tested = hir::string_limit::refused(piece, &piece.values[tests[0].0 as usize]).unwrap();
+    assert!(matches!(
+        kind(piece, tested),
+        OpKind::Binary {
+            op: BinOp::Concat,
+            ..
+        }
+    ));
+    assert_eq!(compares(piece), 0, "no length is compared");
+    assert!(
+        !located(piece).any(|(_, _, op)| matches!(kind(piece, op), OpKind::Length(_))),
+        "no length is measured"
+    );
+    assert!(refusal_tests(named(&program, "short")).is_empty());
+}
+
+/// A fused chain keeps a folded link's test only where something observable
+/// lies between it and the next link: there the link's parts are measured and
+/// compared, before the getter runs. The control has nothing between its
+/// links, and its one copy's answer is its only test.
+#[test]
+fn a_fused_chain_measures_a_link_only_before_what_can_be_seen() {
+    let program = prepared(
+        r#"
+class Operands {
+  readonly events: string[] = [];
+  constructor(readonly part: string) {}
+  get later(): string { this.events.push("later"); return this.part; }
+}
+export function getter(a: string, b: string, o: Operands): string {
+  return a + b + o.later + a;
+}
+export function plain(a: string, b: string, c: string): string {
+  return a + b + c + a;
+}
+"#,
+    );
+    let getter = named(&program, "getter");
+    assert_eq!(
+        compares(getter),
+        1,
+        "the link before the getter is measured"
+    );
+    let (compare_block, compare_at) = located(getter)
+        .find(|(_, _, op)| matches!(kind(getter, *op), OpKind::Binary { op: BinOp::Gt, .. }))
+        .map(|(at, position, _)| (at, position))
+        .unwrap();
+    let (getter_block, getter_at) = direct_call(getter, "later").expect("the getter is called");
+    assert!(
+        compare_block != getter_block || compare_at < getter_at,
+        "the measured test comes before the getter"
+    );
+    let plain = named(&program, "plain");
+    assert_eq!(
+        compares(plain),
+        0,
+        "nothing to measure where nothing is seen"
+    );
+    assert_eq!(refusal_tests(plain).len(), 1, "the copy's answer is tested");
+}
+
+/// A function whose only effect is its string gets a destination variant, and
+/// the variant keeps no throw: each refusal answers null, and the caller tests
+/// the variant's answer. The control logs once its string is built, which a
+/// caller can see, so it keeps its own throw and gets no variant: a variant
+/// would refuse before the log where node logs and then throws at the
+/// caller's append.
+#[test]
+fn a_variant_answers_null_and_its_caller_throws() {
+    let program = prepared(
+        r#"
+function quoted(text: string): string {
+  let out = '"';
+  for (let i = 0; i < text.length; i++) out += text[i]!;
+  return out + '"';
+}
+function logged(text: string, log: string[]): string {
+  let out = '"';
+  for (let i = 0; i < text.length; i++) out += text[i]!;
+  log.push("built");
+  return out + '"';
+}
+export function quiet(parts: string[]): number {
+  let out = "{";
+  for (const part of parts) out += quoted(part);
+  return out.length;
+}
+export function loud(parts: string[], log: string[]): number {
+  let out = "{";
+  for (const part of parts) out += logged(part, log);
+  return out.length;
+}
+"#,
+    );
+    let variant = named(&program, "quoted#into");
+    let tests = refusal_tests(variant);
+    assert!(!tests.is_empty(), "the variant tests its appends");
+    for block in &variant.blocks {
+        let Terminator::Branch {
+            cond, then_target, ..
+        } = &block.terminator
+        else {
+            continue;
+        };
+        if !tests.contains(cond) {
+            continue;
+        }
+        let BlockId(target) = *then_target;
+        let refusing = &variant.blocks[target as usize];
+        assert!(
+            matches!(refusing.terminator, Terminator::Return(Some(value)) if matches!(kind(variant, value), OpKind::ConstNull)),
+            "a refusal in the variant answers null"
+        );
+    }
+    let quiet = named(&program, "quiet");
+    assert!(
+        refusal_tests(quiet).iter().any(|test| {
+            let tested = hir::string_limit::refused(quiet, &quiet.values[test.0 as usize]).unwrap();
+            matches!(kind(quiet, tested), OpKind::Call { callee: Callee::Direct(name), .. } if name == "quoted#into")
+        }),
+        "the caller tests the variant's answer"
+    );
+    assert!(
+        !has(&program, "logged#into"),
+        "an effect between appends keeps its throw"
+    );
+}
+
+/// Under a handler a call names its callee's raising copy, and its raise test
+/// splits the call from the append. The copy's only throw is a refusal, so it
+/// gets a variant too, and the call is sent to it: the variant answers null
+/// rather than raising, so the raise test goes and the caller's refusal test
+/// throws to the handler. The control reads the caller's string in the
+/// handler, so its string is not given away and the copy is called as it
+/// was.
+#[test]
+fn a_call_under_a_handler_is_sent_to_its_raising_copy_variant() {
+    let program = prepared(
+        r#"
+function pieces(part: string): string {
+  let out = "<";
+  out += part;
+  out += part;
+  return out;
+}
+export function tried(part: string): string {
+  let result = "[";
+  try {
+    result += pieces(part);
+    return String(result.length);
+  } catch (error) {
+    return String(error);
+  }
+}
+export function read(part: string): string {
+  let result = "[";
+  try {
+    result += pieces(part);
+    return String(result.length);
+  } catch (error) {
+    return result + String(error);
+  }
+}
+"#,
+    );
+    let calls = |func: &Func| -> Vec<String> {
+        located(func)
+            .filter_map(|(_, _, value)| match kind(func, value) {
+                OpKind::Call {
+                    callee: Callee::Direct(name) | Callee::External(name),
+                    ..
+                } => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let tried = calls(named(&program, "tried"));
+    assert!(
+        tried
+            .iter()
+            .any(|name| name.starts_with("pieces") && name.ends_with("#into")),
+        "the call is sent to a variant: {tried:?}"
+    );
+    assert!(
+        !tried.iter().any(|name| name == "nts_raising"),
+        "the variant does not raise, so nothing tests for a raise: {tried:?}"
+    );
+    let read = calls(named(&program, "read"));
+    assert!(
+        read.iter().any(|name| name == "pieces@raises"),
+        "the control calls the raising copy: {read:?}"
+    );
 }
 
 /// Whether the provided `RangeError`'s layout can be in a reference cycle.

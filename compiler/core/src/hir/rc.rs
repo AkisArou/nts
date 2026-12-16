@@ -350,6 +350,10 @@ fn insert_into(
             // of this block; with more, each edge needs a block of its own.
             let single = edges.len() == 1;
             for (slot, (successor, args)) in edges.into_iter().enumerate() {
+                // What this edge's own test proved: the block it lands in may
+                // have other ways in, which a proof for the block must agree
+                // with (a refusal's shared answer, `hir::destinations`).
+                let proven = own::proves_null_by(func, &block.terminator, successor.0 as usize);
                 let mut dying: Vec<ValueId> = ordered(func, layouts, &map, live.available(at))
                     .into_iter()
                     .filter(|value| {
@@ -365,6 +369,7 @@ fn insert_into(
                             // far side of it. Asking about the block the branch
                             // is in gets nothing, because that is where the
                             // question was asked rather than answered.
+                            && !proven.contains(value)
                             && !map
                                 .null_in(successor)
                                 .is_some_and(|proven| proven.contains(value))

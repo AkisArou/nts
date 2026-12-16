@@ -5,8 +5,7 @@ use super::{
 };
 use crate::hir::{Origin, UnOp, ValueId};
 
-/// Maximum string length in UTF-16 code units. Matches Node's 64-bit limit.
-const MAX_STRING_LENGTH: u32 = 536_870_888;
+use crate::hir::string_limit::MAX_STRING_LENGTH;
 
 const STRING: HirType = HirType::Managed(ManagedType::String);
 const LENGTH: HirType = HirType::Int {
@@ -72,30 +71,6 @@ pub(super) fn a_method_can_exceed_length(probe: &FuncBuilder<'_>, at: NodeId) ->
     }
 }
 
-/// The length a concatenation produces, as its later links read it: an exact
-/// sum of measured and constant lengths, plus the sides only bounded so far.
-#[derive(Clone, Debug)]
-pub(super) struct ConcatLength {
-    exact: Option<ValueId>,
-    measured: Vec<Remeasured>,
-}
-
-impl ConcatLength {
-    fn exact(units: ValueId) -> Self {
-        Self {
-            exact: Some(units),
-            measured: Vec::new(),
-        }
-    }
-}
-
-/// A side whose length the check bounds, and the pure call that measures it.
-#[derive(Clone, Debug)]
-struct Remeasured {
-    bound: ValueId,
-    made: OpKind,
-}
-
 impl FuncBuilder<'_> {
     pub(super) fn checked_array_join(
         &mut self,
@@ -110,26 +85,19 @@ impl FuncBuilder<'_> {
             crate::hir::runtime::STRING_JOIN_LIMIT_TYPE,
             origin.clone(),
         );
-        let result = self.runtime_call(
-            helper,
-            vec![receiver, separator, limit],
-            STRING,
-            origin.clone(),
-        );
-        let none = self.push(OpKind::ConstNull, STRING, origin.clone());
-        let exceeds = self.length_test(BinOp::Eq, result, none, &origin);
-        self.guard_string_length(at, exceeds)?;
+        let result = self.runtime_call(helper, vec![receiver, separator, limit], STRING, origin);
+        self.guard_refusal(at, result)?;
         Ok(result)
     }
 
-    /// `lhs + rhs`, checked against the string limit at this link.
+    /// `lhs + rhs`, which throws where the string would pass the limit.
     ///
-    /// A side a pure helper made with a known bound -- `String(n)`, `s[i]`,
-    /// `s.slice(a, b)`, a JSON quote -- is not measured on the way: the check
-    /// adds its bound, and only a sum past the limit measures it exactly, on a
-    /// cold path, by calling the helper again. So the helper's answer is read
-    /// only by this concatenation, and an append that writes it in place
-    /// (`nts_str_append_number`) still can.
+    /// The concatenation answers null there rather than build the string
+    /// ([`crate::hir::string_limit`]), and the test of its answer comes before
+    /// anything evaluated after it. Where both sides' lengths are bounded below
+    /// the limit there is nothing to test. A chain fused into one copy later
+    /// keeps a link's test only where something observable follows it
+    /// ([`crate::hir::concat`]).
     pub(super) fn checked_concat(
         &mut self,
         at: NodeId,
@@ -137,17 +105,6 @@ impl FuncBuilder<'_> {
         rhs: ValueId,
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(at);
-        let left = self.concat_length(lhs, &origin);
-        let right = self.concat_length(rhs, &origin);
-        let length = ConcatLength {
-            exact: self.length_sum(left.exact, right.exact, &origin),
-            measured: left.measured.into_iter().chain(right.measured).collect(),
-        };
-        if self.string_length_bound(lhs) + self.string_length_bound(rhs)
-            > f64::from(MAX_STRING_LENGTH)
-        {
-            self.guard_concat_length(at, &length, &origin)?;
-        }
         let string = self.push(
             OpKind::Binary {
                 op: BinOp::Concat,
@@ -157,160 +114,21 @@ impl FuncBuilder<'_> {
             STRING,
             origin,
         );
-        // A later concatenation can use the sum even if Stage E elides this copy.
-        self.concat_lengths.insert(string, length);
+        if self.string_length_bound(lhs) + self.string_length_bound(rhs)
+            > f64::from(MAX_STRING_LENGTH)
+        {
+            self.guard_refusal(at, string)?;
+        }
         Ok(string)
     }
 
-    fn guard_concat_length(
-        &mut self,
-        at: NodeId,
-        length: &ConcatLength,
-        origin: &Origin,
-    ) -> Result<(), Diagnostic> {
-        let limit = self.push(
-            OpKind::ConstInt(i128::from(MAX_STRING_LENGTH)),
-            LENGTH,
-            origin.clone(),
-        );
-        let exact = length
-            .exact
-            .unwrap_or_else(|| self.push(OpKind::ConstInt(0), LENGTH, origin.clone()));
-        if length.measured.is_empty() {
-            let exceeds = self.length_test(BinOp::Gt, exact, limit, origin);
-            return self.guard_string_length(at, exceeds);
-        }
-        let mut bounded = exact;
-        for side in &length.measured {
-            bounded = self
-                .length_sum(Some(bounded), Some(side.bound), origin)
-                .unwrap_or(bounded);
-        }
-        let near = self.length_test(BinOp::Gt, bounded, limit, origin);
-        let measure = self.new_block();
-        let done = self.new_block();
-        self.branch_on_string_length(near, measure, done);
-        self.switch_to(measure);
-        let mut total = exact;
-        for side in &length.measured {
-            let made = self.push(side.made.clone(), STRING, origin.clone());
-            let units = self.push(OpKind::Length(made), LENGTH, origin.clone());
-            total = self
-                .length_sum(Some(total), Some(units), origin)
-                .unwrap_or(total);
-        }
-        let exceeds = self.length_test(BinOp::Gt, total, limit, origin);
-        self.guard_string_length(at, exceeds)?;
-        self.terminate(Terminator::Jump {
-            target: done,
-            args: Vec::new(),
-        });
-        self.switch_to(done);
-        Ok(())
-    }
-
-    fn length_sum(
-        &mut self,
-        left: Option<ValueId>,
-        right: Option<ValueId>,
-        origin: &Origin,
-    ) -> Option<ValueId> {
-        match (left, right) {
-            (Some(lhs), Some(rhs)) => Some(self.push(
-                OpKind::Binary {
-                    op: BinOp::Add,
-                    lhs,
-                    rhs,
-                },
-                LENGTH,
-                origin.clone(),
-            )),
-            (one, None) | (None, one) => one,
-        }
-    }
-
-    fn concat_length(&mut self, value: ValueId, origin: &Origin) -> ConcatLength {
-        if let Some(length) = self.concat_lengths.get(&value) {
-            return length.clone();
-        }
-        if let Some(span) = crate::hir::memory::storage::string_span_of(&self.values, value)
-            && span.is_singleton()
-        {
-            // String spans have integral bounds no greater than u32::MAX.
-            #[allow(clippy::cast_possible_truncation)]
-            let units = self.push(OpKind::ConstInt(span.hi as i128), LENGTH, origin.clone());
-            return ConcatLength::exact(units);
-        }
-        if let Some(measured) = self.remeasured(value, origin) {
-            return ConcatLength {
-                exact: None,
-                measured: vec![measured],
-            };
-        }
-        let units = self.push(OpKind::Length(value), LENGTH, origin.clone());
-        ConcatLength::exact(units)
-    }
-
-    /// A string a pure helper made, whose length a bound covers without
-    /// reading it, and which the helper can make again to measure exactly.
-    fn remeasured(&mut self, value: ValueId, origin: &Origin) -> Option<Remeasured> {
-        let made = self.values.get(value.0 as usize)?.kind.clone();
-        let OpKind::Call {
-            callee: crate::hir::Callee::External(helper),
-            args,
-            frame: None,
-        } = &made
-        else {
-            return None;
-        };
-        let bounded = |hi: f64| {
-            // String spans have integral bounds no greater than u32::MAX.
-            #[allow(clippy::cast_possible_truncation)]
-            OpKind::ConstInt(hi as i128)
-        };
-        let span =
-            crate::hir::memory::storage::string_span_of(&self.values, value).map(|span| span.hi);
-        let bound = match (helper.as_str(), args.as_slice(), span) {
-            (
-                "nts_number_to_string"
-                | "nts_bool_to_string"
-                | "nts_bigint_to_string"
-                | "nts_str_at"
-                | "nts_str_char_at"
-                | "nts_string_from_code_point",
-                _,
-                Some(hi),
-            ) => self.push(bounded(hi), LENGTH, origin.clone()),
-            ("nts_str_slice", [source, ..], _) => {
-                self.push(OpKind::Length(*source), LENGTH, origin.clone())
-            }
-            // Each unit escapes to at most six (`\u001f`), inside two quotes.
-            ("nts_json_quote", [source], _) => {
-                let units = self.push(OpKind::Length(*source), LENGTH, origin.clone());
-                let six = self.push(OpKind::ConstInt(6), LENGTH, origin.clone());
-                let escaped = self.push(
-                    OpKind::Binary {
-                        op: BinOp::Mul,
-                        lhs: units,
-                        rhs: six,
-                    },
-                    LENGTH,
-                    origin.clone(),
-                );
-                let quotes = self.push(OpKind::ConstInt(2), LENGTH, origin.clone());
-                self.push(
-                    OpKind::Binary {
-                        op: BinOp::Add,
-                        lhs: escaped,
-                        rhs: quotes,
-                    },
-                    LENGTH,
-                    origin.clone(),
-                )
-            }
-            _ => return None,
-        };
-        Some(Remeasured { bound, made })
+    /// Throw where `built`, a string-building operation's answer, is the
+    /// refusal past the limit.
+    fn guard_refusal(&mut self, at: NodeId, built: ValueId) -> Result<(), Diagnostic> {
+        let origin = self.origin(at);
+        let none = self.push(OpKind::ConstNull, STRING, origin.clone());
+        let refused = self.length_test(BinOp::Eq, built, none, &origin);
+        self.guard_string_length(at, refused)
     }
 
     fn string_length_bound(&self, value: ValueId) -> f64 {

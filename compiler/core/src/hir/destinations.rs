@@ -57,8 +57,8 @@ use super::appended_results::{
     ReturnedString, appended_calls, appended_runtime_calls, returned_strings,
 };
 use super::{
-    BinOp, Block, Callee, Func, HirType, ManagedType, Memory, Op, OpKind, Param, ParamShape,
-    Program, Terminator, ValueId, reachable::Roots,
+    BinOp, Block, BlockId, Callee, Func, HirType, ManagedType, Memory, Op, OpKind, Param,
+    ParamShape, Program, Terminator, ValueId, reachable::Roots,
 };
 
 const STRING: HirType = HirType::Managed(ManagedType::String);
@@ -253,6 +253,143 @@ fn returned_builders(
     }
 }
 
+/// The functions a variant may build onto its caller's string, by the
+/// string limit's rule: those whose only effect a caller can see is the
+/// string they answer, and whose only throw is a string-building operation's
+/// refusal past the limit (`string_limit`).
+///
+/// A variant appends onto the caller's string, so its appends refuse where the
+/// caller's string and its own together pass the limit, which can be before
+/// the original's own string would. Node would finish the original and throw
+/// at the caller's concatenation instead. Nothing tells the two apart when the
+/// rest of the original can only build its answer or throw the same error:
+/// no store, no call into code that could see or change the program's state,
+/// and no other throw. A greatest fixpoint over direct calls, from the
+/// compiler's own facts about each operation
+/// ([`super::string_limit::unobservable`]): a function stays transparent until
+/// it calls one that is not, so an unknown callee keeps the original and a
+/// recursion that only builds strings is transparent. Recursion adds no
+/// throw of its own here: its stack check stops the process
+/// (`nts_stack_check_or_exit`) whichever string was being built.
+fn refusal_transparent(program: &Program) -> FxHashSet<&str> {
+    let names: FxHashMap<&str, usize> = program
+        .funcs
+        .iter()
+        .enumerate()
+        .map(|(index, func)| (func.name.as_str(), index))
+        .collect();
+    let mut blocked = vec![false; program.funcs.len()];
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); program.funcs.len()];
+    for (index, func) in program.funcs.iter().enumerate() {
+        if func.abstract_declaration || func.blocks.is_empty() {
+            blocked[index] = true;
+            continue;
+        }
+        let normal = reached_without_refusing(func);
+        if !refusals_only_throw(func, &normal) {
+            blocked[index] = true;
+            continue;
+        }
+        for block in normal {
+            for &value in &func.blocks[block].ops {
+                let op = func.value(value);
+                match &op.kind {
+                    // A raising copy's raise leaves the flag set for the
+                    // caller to test, and the variant built from this body
+                    // would hand its caller a string with the flag still set.
+                    OpKind::Call {
+                        callee: Callee::Direct(name),
+                        ..
+                    } if name.ends_with(super::lower::RAISING_SUFFIX) => blocked[index] = true,
+                    OpKind::Call {
+                        callee: Callee::Direct(name),
+                        ..
+                    } => match names.get(name.as_str()) {
+                        Some(&target) => callers[target].push(index),
+                        None => blocked[index] = true,
+                    },
+                    _ => {
+                        if !super::string_limit::unobservable(op) {
+                            blocked[index] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut front: Vec<usize> = (0..program.funcs.len())
+        .filter(|&index| blocked[index])
+        .collect();
+    while let Some(index) = front.pop() {
+        for caller in std::mem::take(&mut callers[index]) {
+            if !blocked[caller] {
+                blocked[caller] = true;
+                front.push(caller);
+            }
+        }
+    }
+    program
+        .funcs
+        .iter()
+        .zip(&blocked)
+        .filter(|(_, blocked)| !**blocked)
+        .map(|(func, _)| func.name.as_str())
+        .collect()
+}
+
+/// Whether every block only a refusal past the string limit reaches builds an
+/// error and throws it out of `func`: a handler there would run its code at
+/// the early refusal.
+fn refusals_only_throw(func: &Func, normal: &[usize]) -> bool {
+    let mut seen = vec![false; func.blocks.len()];
+    for &at in normal {
+        seen[at] = true;
+    }
+    func.blocks.iter().enumerate().all(|(at, block)| {
+        seen[at]
+            || block.ops.iter().all(|&value| {
+                let op = func.value(value);
+                match &op.kind {
+                    OpKind::Call {
+                        callee: Callee::External(name),
+                        ..
+                    } => matches!(name.as_str(), "nts_uncaught" | "nts_raise"),
+                    OpKind::FieldSet { .. } => true,
+                    _ => !super::dce::has_effects(op),
+                }
+            }) && match &block.terminator {
+                Terminator::Unreachable | Terminator::Return(_) => true,
+                Terminator::Jump { target, .. } => !seen[target.0 as usize],
+                _ => false,
+            }
+    })
+}
+
+/// The blocks of `func` its entry reaches without taking the throwing edge of
+/// a string-limit test: everything but the throws past the limit.
+fn reached_without_refusing(func: &Func) -> Vec<usize> {
+    let mut seen = vec![false; func.blocks.len()];
+    let mut order = Vec::new();
+    let mut front = vec![0usize];
+    while let Some(at) = front.pop() {
+        if at >= seen.len() || std::mem::replace(&mut seen[at], true) {
+            continue;
+        }
+        order.push(at);
+        let terminator = &func.blocks[at].terminator;
+        if let Terminator::Branch {
+            cond, else_target, ..
+        } = terminator
+            && super::string_limit::refused(func, func.value(*cond)).is_some()
+        {
+            front.push(else_target.0 as usize);
+            continue;
+        }
+        front.extend(terminator.successors().iter().map(|next| next.0 as usize));
+    }
+    order
+}
+
 /// The functions worth a variant: those some only-appended call reaches, and
 /// whose returns build into an accumulation, hand on to a function that does,
 /// or answer a runtime helper that appends instead (`fused`) -- `return
@@ -264,7 +401,10 @@ fn wanted(
 ) -> BTreeSet<String> {
     // Which would gain: an accumulation returned, or a call returned or
     // seeding one into a function that gains. A least fixpoint, so a cycle of
-    // functions only handing on to each other gains nothing.
+    // functions only handing on to each other gains nothing. Only a function
+    // whose early refusal nobody can tell from node's late one
+    // ([`refusal_transparent`]).
+    let transparent = refusal_transparent(program);
     let mut gains: BTreeSet<String> = BTreeSet::new();
     loop {
         let before = gains.len();
@@ -279,7 +419,7 @@ fn wanted(
                     func.is_some_and(|func| appends_instead(func, *value))
                 }
             });
-            if gain {
+            if gain && transparent.contains(name.as_str()) {
                 gains.insert(name.clone());
             }
         }
@@ -383,6 +523,7 @@ fn variant(
     if let Some(entry) = variant.blocks.first_mut() {
         entry.ops.insert(0, into);
     }
+    let refusing = refusing_block(&mut variant);
     let mut seeded: FxHashSet<ValueId> = FxHashSet::default();
     for (&returned, answer) in answers {
         match answer {
@@ -397,7 +538,7 @@ fn variant(
                         | OpKind::Call {
                             callee: Callee::External(_),
                             ..
-                        } => append_after(&mut variant, member, into),
+                        } => append_after(&mut variant, member, into, refusing),
                         OpKind::Call {
                             callee: Callee::Direct(callee),
                             args,
@@ -411,8 +552,9 @@ fn variant(
                                     args,
                                     frame,
                                 };
+                                test_refusal(&mut variant, member, refusing);
                             } else {
-                                append_after(&mut variant, member, into);
+                                append_after(&mut variant, member, into, refusing);
                             }
                         }
                         _ => {}
@@ -443,78 +585,49 @@ fn variant(
             ReturnedString::Value(_) => append_at_returns(&mut variant, returned, into),
         }
     }
-    let accumulated: BTreeSet<ValueId> = answers
-        .iter()
-        .filter(|(_, answer)| matches!(answer, ReturnedString::Accumulated(_)))
-        .flat_map(|(&returned, _)| super::appended_results::location_of(&variant, returned))
-        .collect();
-    measure_from_entry(&mut variant, into, &accumulated);
+    answer_null_at_refusals(&mut variant, refusing);
+    super::dce::prune_unreachable(&mut variant);
     variant
 }
 
-/// Each length the variant reads of its accumulation, measured from where the
-/// caller's string `into` ended on entry: what the original's own string
-/// would have measured. The string-limit checks inside the variant then fail
-/// exactly where the original's did; the caller checks the whole string after
-/// the call returns (`send_appends`).
-fn measure_from_entry(func: &mut Func, into: ValueId, accumulated: &BTreeSet<ValueId>) {
-    let mut starts: Vec<(HirType, ValueId)> = Vec::new();
-    for at in 0..func.blocks.len() {
-        let mut position = 0;
-        while position < func.blocks[at].ops.len() {
-            let id = func.blocks[at].ops[position];
-            let OpKind::Length(of) = func.values[id.0 as usize].kind else {
-                position += 1;
-                continue;
-            };
-            if of == into || !accumulated.contains(&of) {
-                position += 1;
-                continue;
-            }
-            let ty = func.values[id.0 as usize].ty.clone();
-            let origin = func.values[id.0 as usize].origin.clone();
-            let start = if let Some((_, start)) = starts.iter().find(|(known, _)| *known == ty) {
-                *start
-            } else {
-                let start = push_typed(func, OpKind::Length(into), ty.clone(), &origin);
-                let entry = &mut func.blocks[0].ops;
-                let after = entry
-                    .iter()
-                    .position(|op| *op == into)
-                    .map_or(0, |at| at + 1);
-                entry.insert(after, start);
-                if at == 0 && after <= position {
-                    position += 1;
-                }
-                starts.push((ty.clone(), start));
-                start
-            };
-            let total = push_typed(func, OpKind::Length(of), ty, &origin);
-            func.values[id.0 as usize].kind = OpKind::Binary {
-                op: BinOp::Sub,
-                lhs: total,
-                rhs: start,
-            };
-            func.blocks[at].ops.insert(position, total);
-            position += 2;
-        }
-    }
+/// The block that answers null: where every refusal in a variant goes. The
+/// caller tests the variant's answer as it tested its concatenation's
+/// (`string_limit`, [`send_appends`]), and throws there; nothing the variant
+/// would have evaluated after the refusal can be seen
+/// ([`refusal_transparent`]). So the variant keeps no throw of its own, and
+/// is no larger than its appends and their tests.
+fn refusing_block(func: &mut Func) -> BlockId {
+    let answered = push(func, OpKind::ConstNull, &func.origin.clone());
+    func.values[answered.0 as usize].ty = STRING;
+    let refusing = BlockId(u32::try_from(func.blocks.len()).unwrap_or(u32::MAX));
+    func.blocks.push(Block {
+        params: Vec::new(),
+        ops: vec![answered],
+        terminator: Terminator::Return(Some(answered)),
+    });
+    refusing
 }
 
-/// A new value of type `ty` in `func`, not yet in any block.
-fn push_typed(
-    func: &mut Func,
-    kind: OpKind,
-    ty: HirType,
-    origin: &nts_semantic_schema::Origin,
-) -> ValueId {
-    let id = ValueId(u32::try_from(func.values.len()).unwrap_or(u32::MAX));
-    func.values.push(Op {
-        kind,
-        ty,
-        origin: origin.clone(),
-    });
-    id
+/// Each refusal test the variant inherited, sent to `refusing` instead of its
+/// throw; the throws are then unreachable.
+fn answer_null_at_refusals(func: &mut Func, refusing: BlockId) {
+    for at in 0..func.blocks.len() {
+        let Terminator::Branch { cond, .. } = func.blocks[at].terminator else {
+            continue;
+        };
+        if super::string_limit::refused(func, func.value(cond)).is_none() {
+            continue;
+        }
+        if let Terminator::Branch {
+            then_target,
+            then_args,
+            ..
+        } = &mut func.blocks[at].terminator
+        {
+            *then_target = refusing;
+            then_args.clear();
+        }
+    }
 }
 
 /// Every value some block evaluates.
@@ -541,7 +654,7 @@ fn push(func: &mut Func, kind: OpKind, origin: &nts_semantic_schema::Origin) -> 
 }
 
 /// `into + seed` right after `seed`, standing for it everywhere it was read.
-fn append_after(func: &mut Func, seed: ValueId, into: ValueId) {
+fn append_after(func: &mut Func, seed: ValueId, into: ValueId, refusing: BlockId) {
     let origin = func.values[seed.0 as usize].origin.clone();
     let appended = push(
         func,
@@ -552,13 +665,9 @@ fn append_after(func: &mut Func, seed: ValueId, into: ValueId) {
         },
         &origin,
     );
-    let rename = |value: ValueId| if value == seed { appended } else { value };
-    for block in &mut func.blocks {
-        for &op in &block.ops {
-            super::simplify::substitute(&mut func.values[op.0 as usize].kind, rename);
-        }
-        super::simplify::substitute_terminator(&mut block.terminator, rename);
-    }
+    let empty =
+        matches!(&func.values[seed.0 as usize].kind, OpKind::ConstString(text) if text.is_empty());
+    rename(func, seed, appended);
     // The substitution renamed the new value's own operand too.
     func.values[appended.0 as usize].kind = OpKind::Binary {
         op: BinOp::Concat,
@@ -571,9 +680,70 @@ fn append_after(func: &mut Func, seed: ValueId, into: ValueId) {
             break;
         }
     }
+    // Appending nothing cannot pass the limit. The append itself stays: the
+    // caller's string is handed over on every path, and a path that handed
+    // it back unchanged would not be taking it over.
+    if !empty {
+        test_refusal(func, appended, refusing);
+    }
+}
+
+/// `to` read everywhere `from` was.
+fn rename(func: &mut Func, from: ValueId, to: ValueId) {
+    let of = |value: ValueId| if value == from { to } else { value };
+    for block in &mut func.blocks {
+        for &op in &block.ops {
+            super::simplify::substitute(&mut func.values[op.0 as usize].kind, of);
+        }
+        super::simplify::substitute_terminator(&mut block.terminator, of);
+    }
+}
+
+/// Past the string limit the append `appended` goes to `refusing`
+/// ([`refusing_block`]).
+fn test_refusal(func: &mut Func, appended: ValueId, refusing: BlockId) {
+    let Some((at, position)) = func.blocks.iter().enumerate().find_map(|(at, block)| {
+        block
+            .ops
+            .iter()
+            .position(|op| *op == appended)
+            .map(|position| (at, position))
+    }) else {
+        return;
+    };
+    let origin = func.values[appended.0 as usize].origin.clone();
+    let none = push(func, OpKind::ConstNull, &origin);
+    func.values[none.0 as usize].ty = STRING;
+    let refused = push(
+        func,
+        OpKind::Binary {
+            op: BinOp::Eq,
+            lhs: appended,
+            rhs: none,
+        },
+        &origin,
+    );
+    func.values[refused.0 as usize].ty = HirType::Bool;
+    let rest = func.blocks[at].ops.split_off(position + 1);
+    let terminator = std::mem::replace(&mut func.blocks[at].terminator, Terminator::Unreachable);
+    let continued = BlockId(u32::try_from(func.blocks.len()).unwrap_or(u32::MAX));
+    func.blocks.push(Block {
+        params: Vec::new(),
+        ops: rest,
+        terminator,
+    });
+    func.blocks[at].ops.extend([none, refused]);
+    func.blocks[at].terminator = Terminator::Branch {
+        cond: refused,
+        then_target: refusing,
+        then_args: Vec::new(),
+        else_target: continued,
+        else_args: Vec::new(),
+    };
 }
 
 /// `into + returned` before each return of `returned`, returned instead.
+/// Past the string limit that answers null, which the caller tests.
 fn append_at_returns(func: &mut Func, returned: ValueId, into: ValueId) {
     let origin = func.values[returned.0 as usize].origin.clone();
     for at in 0..func.blocks.len() {
@@ -608,103 +778,95 @@ fn send_appends(
         let Some(callee) = direct_callee(func, call).map(str::to_owned) else {
             continue;
         };
-        if !wanted.contains(&callee) {
+        let Some(variant) = names.get(&callee).filter(|_| wanted.contains(&callee)) else {
+            continue;
+        };
+        if !callee.ends_with(super::lower::RAISING_SUFFIX) {
+            rewritten += usize::from(send_one(func, call, variant));
             continue;
         }
-        let Some((block, appended, lhs)) = eligible_appending(func, call) else {
-            continue;
-        };
-        let OpKind::Call { args, frame, .. } = func.values[call.0 as usize].kind.clone() else {
-            continue;
-        };
-        measure_around_call(func, call, block, appended, lhs);
-        let mut args = args;
-        args.push(lhs);
-        func.values[call.0 as usize].kind = OpKind::Call {
-            callee: Callee::Direct(names[&callee].clone()),
-            args,
-            frame,
-        };
-        let rename = |value: ValueId| if value == appended { call } else { value };
-        for block in &mut func.blocks {
-            for &op in &block.ops {
-                super::simplify::substitute(&mut func.values[op.0 as usize].kind, rename);
-            }
-            super::simplify::substitute_terminator(&mut block.terminator, rename);
+        let mut trial = func.clone();
+        if settle_raising_call(&mut trial, call) && send_one(&mut trial, call, variant) {
+            super::dce::prune_unreachable(&mut trial);
+            *func = trial;
+            rewritten += 1;
         }
-        func.blocks[block].ops.retain(|op| *op != appended);
-        rewritten += 1;
     }
     rewritten
 }
 
-/// The string-limit check between `call` and the concatenation `appended`
-/// once the call appends its answer onto `lhs` itself: `lhs` is measured
-/// before the call takes it, and the answer's length is what the returned
-/// string gained. The check then reads the whole string, as node's does after
-/// the callee returns.
-fn measure_around_call(
-    func: &mut Func,
-    call: ValueId,
-    block: usize,
-    appended: ValueId,
-    lhs: ValueId,
-) {
-    let Some(between) = between(func, call, block, appended) else {
-        return;
+/// Send `call`, whose answer is only appended, to `variant` with the
+/// appending concatenation's left side, if that string is given away there.
+fn send_one(func: &mut Func, call: ValueId, variant: &str) -> bool {
+    let Some((block, appended, lhs)) = eligible_appending(func, call) else {
+        return false;
     };
-    let Some(called) = func.blocks.iter().position(|it| it.ops.contains(&call)) else {
-        return;
+    // The variant answers null wherever it refuses, and this test, which
+    // goes on to test the call, is what throws.
+    if !super::string_limit::tested_for_refusal(func, appended) {
+        return false;
+    }
+    let OpKind::Call { args, frame, .. } = func.values[call.0 as usize].kind.clone() else {
+        return false;
     };
-    let mut before: Vec<(HirType, ValueId)> = Vec::new();
-    let mut pre = |func: &mut Func, ty: HirType, origin: &nts_semantic_schema::Origin| {
-        if let Some((_, value)) = before.iter().find(|(known, _)| *known == ty) {
-            return *value;
-        }
-        let value = push_typed(func, OpKind::Length(lhs), ty.clone(), origin);
-        let ops = &mut func.blocks[called].ops;
-        let at = ops.iter().position(|op| *op == call).unwrap_or(0);
-        ops.insert(at, value);
-        before.push((ty, value));
-        value
+    let mut args = args;
+    args.push(lhs);
+    func.values[call.0 as usize].kind = OpKind::Call {
+        callee: Callee::Direct(variant.to_owned()),
+        args,
+        frame,
     };
-    let mut renamed: FxHashMap<ValueId, ValueId> = FxHashMap::default();
-    for op in between {
-        let OpKind::Length(of) = func.values[op.0 as usize].kind else {
-            continue;
-        };
-        let ty = func.values[op.0 as usize].ty.clone();
-        let origin = func.values[op.0 as usize].origin.clone();
-        if of == lhs {
-            let value = pre(func, ty, &origin);
-            renamed.insert(op, value);
-        } else if of == call {
-            let start = pre(func, ty.clone(), &origin);
-            let total = push_typed(func, OpKind::Length(call), ty, &origin);
-            func.values[op.0 as usize].kind = OpKind::Binary {
-                op: BinOp::Sub,
-                lhs: total,
-                rhs: start,
-            };
-            for it in &mut func.blocks {
-                if let Some(at) = it.ops.iter().position(|value| *value == op) {
-                    it.ops.insert(at, total);
-                    break;
-                }
-            }
-        }
+    rename(func, appended, call);
+    func.blocks[block].ops.retain(|op| *op != appended);
+    true
+}
+
+/// A call to a raising copy, sent to its variant, goes on in its own block:
+/// the variant answers null wherever the copy would raise, since a refusal
+/// past the limit is its only throw ([`refusal_transparent`]), so the raise
+/// test after the call is never taken. The test goes, and the block it would
+/// carry on in joins the call's, as the append follows the call where no
+/// handler could take a raise.
+fn settle_raising_call(func: &mut Func, call: ValueId) -> bool {
+    let Some(at) = func
+        .blocks
+        .iter()
+        .position(|block| block.ops.contains(&call))
+    else {
+        return false;
+    };
+    let block = &func.blocks[at];
+    let Some(position) = block.ops.iter().position(|op| *op == call) else {
+        return false;
+    };
+    if super::lower::raise_test(func, &block.ops[position..], &block.terminator).is_none() {
+        return false;
     }
-    if renamed.is_empty() {
-        return;
+    let Terminator::Branch {
+        else_target,
+        else_args,
+        ..
+    } = &block.terminator
+    else {
+        return false;
+    };
+    let next = else_target.0 as usize;
+    let entered = func
+        .blocks
+        .iter()
+        .flat_map(|block| block.terminator.successors())
+        .filter(|target| target.0 as usize == next)
+        .count();
+    if !else_args.is_empty() || next == at || entered != 1 || !func.blocks[next].params.is_empty() {
+        return false;
     }
-    let rename = |value: ValueId| renamed.get(&value).copied().unwrap_or(value);
-    for it in &mut func.blocks {
-        for &op in &it.ops {
-            super::simplify::substitute(&mut func.values[op.0 as usize].kind, rename);
-        }
-        super::simplify::substitute_terminator(&mut it.terminator, rename);
-        it.ops.retain(|op| !renamed.contains_key(op));
-    }
+    let mut ops = std::mem::take(&mut func.blocks[next].ops);
+    let terminator = std::mem::replace(&mut func.blocks[next].terminator, Terminator::Unreachable);
+    let block = &mut func.blocks[at];
+    block.ops.truncate(position + 1);
+    block.ops.append(&mut ops);
+    block.terminator = terminator;
+    true
 }
 
 fn eligible_appending(func: &Func, call: ValueId) -> Option<(usize, ValueId, ValueId)> {
@@ -732,8 +894,8 @@ fn fused(helper: &str) -> Option<&'static str> {
 
 /// Send each runtime-helper call in `func` whose answer is only appended to
 /// the helper that appends it: `lhs + nts_number_to_string(n)` becomes
-/// `nts_str_append_number(lhs, n)` where the concatenation stands, and the
-/// call goes.
+/// `nts_str_append_number(lhs, n)` where the call stands, and the
+/// concatenation goes.
 fn send_helper_appends(func: &mut Func) -> usize {
     let mut rewritten = 0;
     for call in appended_runtime_calls(func) {
@@ -748,24 +910,27 @@ fn send_helper_appends(func: &mut Func) -> usize {
         let Some(writer) = fused(&helper) else {
             continue;
         };
-        let Some((_, appended, lhs)) = appending(func, call) else {
+        let Some((block, appended, lhs)) = appending(func, call) else {
             continue;
         };
         if !defined_before(func, lhs, call) {
             continue;
         }
-        // Where the concatenation stood, after the string-limit check that
-        // precedes it: the helper is pure, and its answer is read nowhere else.
         let mut arguments = vec![lhs];
         arguments.extend(args);
-        func.values[appended.0 as usize].kind = OpKind::Call {
+        func.values[call.0 as usize].kind = OpKind::Call {
             callee: Callee::External(writer.to_owned()),
             args: arguments,
             frame: None,
         };
+        let rename = |value: ValueId| if value == appended { call } else { value };
         for block in &mut func.blocks {
-            block.ops.retain(|op| *op != call);
+            for &op in &block.ops {
+                super::simplify::substitute(&mut func.values[op.0 as usize].kind, rename);
+            }
+            super::simplify::substitute_terminator(&mut block.terminator, rename);
         }
+        func.blocks[block].ops.retain(|op| *op != appended);
         rewritten += 1;
     }
     rewritten
@@ -773,12 +938,11 @@ fn send_helper_appends(func: &mut Func) -> usize {
 
 /// Whether the left side of the concatenation `appended`, onto which `call`'s
 /// answer is appended, is a string its function gives away there: one it made
-/// (or a literal), read by nothing between the call and the concatenation but
-/// the string-limit check's measure of it, and by nothing after. Sent to a
-/// variant, it is handed over at the call; a left side that survives would
-/// have the variant borrow its string and copy all of it at the first append,
-/// so such a call keeps calling the original. A parameter is left out, since
-/// which ones are taken over is not known here.
+/// (or a literal), read by nothing between the call and the concatenation and
+/// by nothing after. Sent to a variant, it is handed over at the call; a left
+/// side that survives would have the variant borrow its string and copy all of
+/// it at the first append, so such a call keeps calling the original. A
+/// parameter is left out, since which ones are taken over is not known here.
 fn gives_itself_away(
     func: &Func,
     block: usize,
@@ -786,114 +950,24 @@ fn gives_itself_away(
     appended: ValueId,
     lhs: ValueId,
 ) -> bool {
-    let Some(between) = between(func, call, block, appended) else {
+    let ops = &func.blocks[block].ops;
+    let position = |wanted: ValueId| ops.iter().position(|op| *op == wanted);
+    let (Some(at_call), Some(at_concat)) = (position(call), position(appended)) else {
         return false;
     };
-    let read_between = between.iter().any(|&op| {
-        !matches!(func.values[op.0 as usize].kind, OpKind::Length(of) if of == lhs)
-            && super::operands_of(&func.values[op.0 as usize].kind).contains(&lhs)
-    });
-    if read_between {
+    if at_call > at_concat
+        || ops[at_call + 1..at_concat]
+            .iter()
+            .any(|op| super::operands_of(&func.values[op.0 as usize].kind).contains(&lhs))
+    {
         return false;
     }
-    let Some(at_concat) = func.blocks[block].ops.iter().position(|op| *op == appended) else {
-        return false;
-    };
     let Ok(live) = super::liveness::analyze(func).map_err(super::liveness::Failure::for_optional)
     else {
         return false;
     };
     super::own::dies_at(func, &live, block, at_concat, lhs)
         && super::own::fresh(func, lhs, &FxHashMap::default(), &mut FxHashSet::default())
-}
-
-/// The operations from just after `call` to just before the concatenation
-/// `appended` in block `block`: the rest of the call's block, every block on a
-/// path between the two, and the concatenation's block up to it. `None` where
-/// no such path is the only way between them -- the concatenation comes
-/// first, a block on the way also leaves for another, or the way loops.
-///
-/// The way is the call's block alone, or that block's string-limit check: a
-/// branch whose other arm throws, and the arms that measure a bounded side.
-fn between(func: &Func, call: ValueId, block: usize, appended: ValueId) -> Option<Vec<ValueId>> {
-    let called = func.blocks.iter().position(|it| it.ops.contains(&call))?;
-    let at_call = func.blocks[called].ops.iter().position(|op| *op == call)?;
-    let at_concat = func.blocks[block]
-        .ops
-        .iter()
-        .position(|op| *op == appended)?;
-    if called == block {
-        return (at_call < at_concat)
-            .then(|| func.blocks[block].ops[at_call + 1..at_concat].to_vec());
-    }
-    // Blocks reachable from the call's without passing the concatenation's,
-    // which reach it: the way between. Any other block reached leaves the
-    // function without the concatenation (a throw) and reads nothing here.
-    let mut ops = func.blocks[called].ops[at_call + 1..].to_vec();
-    let reaching = |from: usize| -> bool {
-        let mut seen = FxHashSet::default();
-        let mut front = vec![from];
-        while let Some(at) = front.pop() {
-            if at == block {
-                return true;
-            }
-            if at == called || !seen.insert(at) {
-                continue;
-            }
-            front.extend(
-                func.blocks[at]
-                    .terminator
-                    .successors()
-                    .into_iter()
-                    .map(|next| next.0 as usize),
-            );
-        }
-        false
-    };
-    let mut seen = FxHashSet::default();
-    let mut front: Vec<usize> = func.blocks[called]
-        .terminator
-        .successors()
-        .into_iter()
-        .map(|next| next.0 as usize)
-        .collect();
-    while let Some(at) = front.pop() {
-        if at == called {
-            return None;
-        }
-        if at == block || !reaching(at) || !seen.insert(at) {
-            continue;
-        }
-        if !func.blocks[at].params.is_empty() {
-            return None;
-        }
-        ops.extend(func.blocks[at].ops.iter().copied());
-        front.extend(
-            func.blocks[at]
-                .terminator
-                .successors()
-                .into_iter()
-                .map(|next| next.0 as usize),
-        );
-    }
-    if !reaching_only_through(func, called, block, &seen) || !func.blocks[block].params.is_empty() {
-        return None;
-    }
-    ops.extend(func.blocks[block].ops[..at_concat].iter().copied());
-    Some(ops)
-}
-
-/// Whether every predecessor of `block` is `called` or one of `way`, so the
-/// concatenation runs only after the call.
-fn reaching_only_through(func: &Func, called: usize, block: usize, way: &FxHashSet<usize>) -> bool {
-    func.blocks.iter().enumerate().all(|(at, it)| {
-        !it.terminator
-            .successors()
-            .iter()
-            .any(|next| next.0 as usize == block)
-            || at == called
-            || way.contains(&at)
-    })
 }
 
 /// The concatenation that appends `call`'s answer: its block, itself, and

@@ -778,6 +778,35 @@ public final class NtsRuntime {
     public static StringBuilder appendCharCode(StringBuilder into, double code) {
         return into.append((char) toUint16(code));
     }
+
+    /**
+     * The longest string a program may build, in UTF-16 code units: node's
+     * limit on a 64-bit host, and the native runtime's {@code NTS_STRING_LIMIT}.
+     * Java's own is larger, so the helpers below enforce this one.
+     */
+    public static final int STRING_LIMIT = 536870888;
+
+    /**
+     * {@code a + b}, or null where it would pass {@link #STRING_LIMIT}. The
+     * backend calls this where the program tests the answer, and throws
+     * {@code RangeError} on null; nothing is built past the limit.
+     */
+    public static String concatWithin(String a, String b) {
+        if ((long) a.length() + b.length() > STRING_LIMIT) { return null; }
+        return a.concat(b);
+    }
+
+    /** {@code into += s} on a builder, by {@link #concatWithin}'s rule. */
+    public static StringBuilder appendWithin(StringBuilder into, String s) {
+        if ((long) into.length() + s.length() > STRING_LIMIT) { return null; }
+        return into.append(s);
+    }
+
+    /** {@link #appendCharCode}, by {@link #concatWithin}'s rule. */
+    public static StringBuilder appendCharCodeWithin(StringBuilder into, double code) {
+        if (into.length() >= STRING_LIMIT) { return null; }
+        return into.append((char) toUint16(code));
+    }
     public static String stringFromCodePoint(double code) { return new String(Character.toChars((int) toInteger(code))); }
     /**
      * {@code console.log} and {@code console.error}: the line the lowering

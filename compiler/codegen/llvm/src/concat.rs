@@ -113,13 +113,20 @@ pub(super) fn emit_wrappers(
                     slots.push(slot);
                 }
             }
-            code.push_str(&copy_with(func, "%result", parts, platform, |part| {
-                if cold_copies.number(part.source).is_some() {
-                    format!("%fragment{}", part.index)
-                } else {
-                    format!("%input{}", part.index)
-                }
-            })?);
+            code.push_str(&copy_with(
+                func,
+                value,
+                "%result",
+                parts,
+                platform,
+                |part| {
+                    if cold_copies.number(part.source).is_some() {
+                        format!("%fragment{}", part.index)
+                    } else {
+                        format!("%input{}", part.index)
+                    }
+                },
+            )?);
             for slot in slots {
                 if let Some(release) = slot.release(func, platform)? {
                     let _ = writeln!(code, "{release}");
@@ -166,15 +173,17 @@ fn cold_name(source: &str, value: ValueId) -> String {
 
 pub(super) fn copy(
     func: &Func,
+    value: ValueId,
     out: &str,
     parts: &[ValueId],
     platform: Platform,
 ) -> Result<String, Diagnostic> {
-    copy_with(func, out, parts, platform, |part| name(part.source))
+    copy_with(func, value, out, parts, platform, |part| name(part.source))
 }
 
 fn copy_with(
     func: &Func,
+    value: ValueId,
     out: &str,
     parts: &[ValueId],
     platform: Platform,
@@ -184,6 +193,17 @@ fn copy_with(
     let mut total = "0".to_owned();
     let mut kind = "0".to_owned();
     let mut offset = "0".to_owned();
+    // Past the language's limit the copy is refused, as `nts_concat` refuses
+    // it, wherever the program tests for that (`hir::string_limit`). The
+    // result is then null and nothing is allocated or written.
+    let refusable = nts_core::hir::string_limit::tested_for_refusal(func, value);
+    let label = out.trim_start_matches('%');
+    let made = if refusable {
+        format!("{out}.made")
+    } else {
+        out.to_owned()
+    };
+    let out = made.as_str();
     for step in string_concat::steps(func, parts) {
         match step {
             Step::Size(part) => {
@@ -207,6 +227,13 @@ fn copy_with(
                 kind = format!("{slot}.combined");
             }
             Step::Allocate => {
+                if refusable {
+                    let _ = writeln!(
+                        code,
+                        "%{label}.over = icmp ugt i64 {total}, {}\n  br i1 %{label}.over, label %{label}.refused, label %{label}.copy\n{label}.copy:",
+                        nts_core::hir::string_limit::MAX_STRING_LENGTH
+                    );
+                }
                 let _ = writeln!(code, "{out}.flag = and i8 {kind}, {}", layout::STRING_WIDE);
                 let _ = writeln!(code, "{out}.iswide = icmp ne i8 {out}.flag, 0");
                 let _ = writeln!(code, "{out}.wide = zext i1 {out}.iswide to i32");
@@ -244,6 +271,12 @@ fn copy_with(
                 }
             }
         }
+    }
+    if refusable {
+        let _ = writeln!(
+            code,
+            "br label %{label}.done\n{label}.refused:\n  br label %{label}.done\n{label}.done:\n  %{label} = phi ptr [ {out}, %{label}.copy ], [ null, %{label}.refused ]"
+        );
     }
     Ok(code)
 }

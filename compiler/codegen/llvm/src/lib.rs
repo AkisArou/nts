@@ -5271,7 +5271,7 @@ fn operation(
             *format,
             platform,
         )?,
-        OpKind::ConcatParts(parts) => concat::copy(func, &out, parts, platform)?,
+        OpKind::ConcatParts(parts) => concat::copy(func, value, &out, parts, platform)?,
         OpKind::Optional { .. } | OpKind::OptionalDefined(_) | OpKind::OptionalPayload(_) => {
             optional::operation(func, value)?
         }

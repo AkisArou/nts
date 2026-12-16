@@ -1585,7 +1585,6 @@ struct FuncBuilder<'a> {
     foreign: &'a super::runtime::ForeignTable,
     /// Every value the function defines.
     values: Vec<Op>,
-    concat_lengths: rustc_hash::FxHashMap<ValueId, string_lengths::ConcatLength>,
     blocks: Vec<PartialBlock>,
     current: BlockId,
     /// Where a value must fit a written scalar kind, in this function (see
@@ -2048,7 +2047,6 @@ impl<'a> FuncBuilder<'a> {
             guarded: std::rc::Rc::default(),
             in_closure: false,
             values: Vec::new(),
-            concat_lengths: rustc_hash::FxHashMap::default(),
             blocks: vec![PartialBlock::default()],
             current: BlockId(0),
             obligations: Vec::new(),
@@ -2355,7 +2353,6 @@ impl<'a> FuncBuilder<'a> {
                 });
         }
 
-        self.concat_lengths.clear();
         Func {
             name,
             params,

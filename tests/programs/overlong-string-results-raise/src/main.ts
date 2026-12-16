@@ -136,6 +136,60 @@ export function appendInLoop(over: boolean): string {
   }
 }
 
+/** A refused append leaves the string it was handed as it was. */
+export function appendOnce(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  let s = part;
+  try {
+    s += part;
+    return String(s.length);
+  } catch (error) {
+    return String(s.length) + " " + String(error instanceof RangeError);
+  }
+}
+
+/** The same with nothing reading the string after the throw: the append
+ * consumes it, and gives it back when it refuses. */
+export function appendOnceUnread(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  let s = part + "!";
+  try {
+    s += part;
+    return String(s.length);
+  } catch (error) {
+    return String(error instanceof RangeError);
+  }
+}
+
+/**
+ * Builds nothing anyone can see but its string, so its string can be built
+ * onto the caller's (`hir::destinations`), and a refusal there is the
+ * caller's throw.
+ */
+/**
+ * The same pieces with no effect: called only to be appended, it appends onto
+ * the caller's string (`hir::destinations`), and its refusal there is the
+ * same `RangeError` node throws at its own second append.
+ */
+function pieces(part: string): string {
+  let out = "<";
+  out += part;
+  out += part;
+  return out;
+}
+
+/** A callee with no effect crosses at its second part. */
+export function intoTransparentCallee(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  let result = "[";
+  try {
+    result += pieces(part);
+    return String(result.length);
+  } catch (error) {
+    return describe(error);
+  }
+}
+
 /**
  * Builds its own string onto a literal; called only to be appended, so under
  * counting the caller's string is passed in and this appends onto it
