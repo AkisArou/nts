@@ -181,21 +181,36 @@ fn rendered_under(
     (emitted.text, dir.hold(prepared.program))
 }
 
-/// Optimize the module the way `tooling/bench` does and hand back the assembly.
+/// Optimize the module the way `tooling/bench` does and hand back the assembly,
+/// or `None` when there is no clang to ask.
+///
+/// Only a missing clang is a skip. A module clang rejects is a defect in what
+/// the emitter wrote, so it fails here with clang's own message, as does a
+/// scratch file that cannot be written.
 fn optimized(case: &str, module: &str) -> Option<String> {
     let dir = crate::scratch::StdScratchDir::path_in_std_target(&format!("nts-opt-{case}"));
+    std::fs::create_dir_all(&dir)
+        .unwrap_or_else(|error| panic!("{case}: cannot make {}: {error}", dir.display()));
     let path = dir.join("program.ll");
-    std::fs::write(&path, module).ok()?;
-    let out = std::process::Command::new("clang")
+    std::fs::write(&path, module)
+        .unwrap_or_else(|error| panic!("{case}: cannot write {}: {error}", path.display()));
+    let out = match std::process::Command::new("clang")
         .args(["-x", "ir", "-O2", "-S", "-w"])
         .arg(&path)
         .arg("-o")
         .arg("-")
         .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    {
+        Ok(out) => out,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => panic!("{case}: cannot run clang: {error}"),
+    };
+    assert!(
+        out.status.success(),
+        "{case}: clang rejected the emitted module:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// A loop counter bounded by a length is an **`i32`**, not a double and not an
@@ -530,14 +545,24 @@ fn a_double_index_keeps_its_helpers_slot() {
 /// The char node aliases everything, so an erased read could not pass an
 /// inlined `nts_retain`'s count or flags store: awfy-richards' `TaskControlBlock`
 /// constructor kept reading a just-zeroed field and its whole release branch
-/// (#1503). Every kind of erased storage is here: a field, an array element, a
-/// global, and the release and trace callbacks of an object that holds one.
+/// (#1503).
+///
+/// Every kind of erased storage the emitter reaches is here, and each access
+/// is checked where it is, not as one witness per width anywhere in the
+/// module: each erased field, element and global read or write in `run`, found
+/// by its HIR operation; the open chain a union whose layouts disagree about
+/// `held` reads through, once per arm; and every object's release and trace
+/// callbacks.
 #[test]
 fn erased_storage_is_read_through_ntsvalues_fields() {
-    // Counted, so the object's release and trace callbacks are emitted.
-    let (module, _) = rendered_under(
+    // Counted, so the objects' release and trace callbacks are emitted.
+    // `Box | Pair` keeps `held` at two offsets (an open chain), `Box | Cell`
+    // at one (a shared read).
+    let (module, program) = rendered_under(
         "erased-tags",
         "class Box { held: unknown; constructor(v: unknown) { this.held = v; } }\n\
+         class Pair { first = 1; held: unknown; constructor(v: unknown) { this.held = v; } }\n\
+         class Cell { held: unknown; count = 2; constructor(v: unknown) { this.held = v; } }\n\
          let last: unknown = 0;\n\
          export function run(n: number): number {\n\
          const items: unknown[] = [n, 'text', new Box(n)];\n\
@@ -545,7 +570,10 @@ fn erased_storage_is_read_through_ntsvalues_fields() {
          box.held = items[1];\n\
          items[2] = box.held;\n\
          last = items[n & 1];\n\
-         return typeof last === 'number' ? last : items.length;\n}",
+         const open: Box | Pair = n > 1 ? box : new Pair(last);\n\
+         const shared: Box | Cell = n > 2 ? box : new Cell(open.held);\n\
+         const seen = shared.held;\n\
+         return typeof seen === 'number' ? seen : items.length;\n}",
         hir::Memory::ReferenceCounting,
     );
     for whole in ["load { i32, i64 }, ptr", "store { i32, i64 } "] {
@@ -556,28 +584,121 @@ fn erased_storage_is_read_through_ntsvalues_fields() {
             found.join("\n")
         );
     }
-    for (field, tag) in [("i32", "!21"), ("i64", "!22")] {
-        for access in [format!("load {field}, ptr"), format!("store {field} ")] {
-            assert!(
-                module
-                    .lines()
-                    .any(|line| line.contains(&access) && line.ends_with(&format!("!tbaa {tag}"))),
-                "no `{access}` carries NtsValue's field tag {tag}:\n{module}"
-            );
+    let run = definition(&module, "@run");
+    let func = program
+        .funcs
+        .iter()
+        .find(|func| func.name == "run")
+        .expect("run is lowered");
+    let mut seen = std::collections::BTreeSet::new();
+    for id in func.blocks.iter().flat_map(|block| &block.ops) {
+        let Some(kind) = erased_storage(func, &func.values[id.0 as usize]) else {
+            continue;
+        };
+        seen.insert(kind);
+        if kind == OPEN_READ {
+            // The read is a call; its loads are in the chain it calls, one
+            // pair per arm.
+            let call = format!("%v{} = call ", id.0);
+            let line = run
+                .lines()
+                .find(|line| line.trim_start().starts_with(&call))
+                .unwrap_or_else(|| panic!("no call for the open read %v{}:\n{run}", id.0));
+            let (symbol, _) = line
+                .split_once("@\"")
+                .and_then(|(_, rest)| rest.split_once('"'))
+                .unwrap_or_else(|| panic!("the open read calls no chain: {line}"));
+            let chain = format!("@\"{symbol}\"");
+            fields_tagged("the open chain", definition(&module, &chain), 2);
+            continue;
         }
+        let mention = format!("%v{}.", id.0);
+        let lines = run
+            .lines()
+            .filter(|line| line.contains(&mention))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fields_tagged(&format!("{kind} (%v{})", id.0), &lines, 1);
     }
-    for callback in ["@__nts_release_fields_Box", "@__nts_trace_fields_Box"] {
-        let body: String = module
-            .split("\ndefine ")
-            .find(|definition| definition.contains(&format!("{callback}(")))
-            .unwrap_or_else(|| panic!("no {callback} in:\n{module}"))
-            .to_owned();
+    let every = [
+        "a field read",
+        "a shared field read",
+        "an element read",
+        "a global read",
+        "a field write",
+        "an element write",
+        "a global write",
+        OPEN_READ,
+    ];
+    for kind in every {
         assert!(
-            body.contains("!tbaa !21") && body.contains("!tbaa !22"),
-            "{callback} reads the erased field without NtsValue's tags:\n{body}"
+            seen.contains(kind),
+            "the fixture no longer exercises {kind}:\n{run}"
         );
+    }
+    for class in ["Box", "Pair", "Cell"] {
+        for callback in ["release", "trace"] {
+            let symbol = format!("@__nts_{callback}_fields_{class}");
+            fields_tagged(&symbol, definition(&module, &symbol), 1);
+        }
     }
     if optimized("erased-tags", &module).is_none() {
         eprintln!("SKIP: clang is unavailable, so the module is not compiled");
+    }
+}
+
+/// The open chain's read, which [`erased_storage`] names apart because its
+/// loads are in the chain's own function.
+const OPEN_READ: &str = "an open field read";
+
+/// Which kind of erased storage `op` reads or writes, if it is one.
+fn erased_storage(func: &hir::Func, op: &hir::Op) -> Option<&'static str> {
+    use hir::{HirType, OpKind};
+    let erased = |id: hir::ValueId| func.values[id.0 as usize].ty == HirType::Erased;
+    let read = op.ty == HirType::Erased;
+    Some(match &op.kind {
+        OpKind::FieldGet { .. } if read => "a field read",
+        OpKind::SharedFieldGet { .. } if read => "a shared field read",
+        OpKind::OpenFieldGet { .. } if read => OPEN_READ,
+        OpKind::ArrayGet { .. } if read => "an element read",
+        OpKind::GlobalGet(_) if read => "a global read",
+        OpKind::FieldSet { value, .. } if erased(*value) => "a field write",
+        OpKind::ArraySet { value, .. } if erased(*value) => "an element write",
+        OpKind::GlobalSet { value, .. } if erased(*value) => "a global write",
+        _ => return None,
+    })
+}
+
+/// The text of `symbol`'s definition in `module`.
+fn definition<'a>(module: &'a str, symbol: &str) -> &'a str {
+    module
+        .split("\ndefine ")
+        .find(|definition| {
+            definition
+                .lines()
+                .next()
+                .is_some_and(|header| header.contains(&format!("{symbol}(")))
+        })
+        .unwrap_or_else(|| panic!("no {symbol} in:\n{module}"))
+}
+
+/// `text` reads or writes an erased value's fields exactly `pairs` times each,
+/// the tag as an `i32` under `NtsValue.tag`'s tag (`!21`) and the payload as an
+/// `i64` under `NtsValue.payload`'s (`!22`), with no other 4- or 8-byte integer
+/// access beside them.
+fn fields_tagged(what: &str, text: &str, pairs: usize) {
+    for (field, tag) in [("i32", "!tbaa !21"), ("i64", "!tbaa !22")] {
+        let accesses: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                line.contains(&format!("load {field}, ptr"))
+                    || line.contains(&format!("store {field} "))
+            })
+            .collect();
+        assert!(
+            accesses.len() == pairs && accesses.iter().all(|line| line.ends_with(tag)),
+            "{what}: expected {pairs} `{field}` access(es), each ending `{tag}`, found:\n{}",
+            accesses.join("\n")
+        );
     }
 }
