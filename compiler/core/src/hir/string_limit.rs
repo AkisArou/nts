@@ -97,8 +97,9 @@ pub fn tested_for_refusal(func: &Func, value: ValueId) -> bool {
 /// helper; one whose lengths are known needs no test and builds without it.
 #[must_use]
 pub fn may_refuse(limit: StringLimit, func: &Func, value: ValueId) -> bool {
+    let limit = f64::from(limit.units());
     super::memory::storage::string_span(func, value)
-        .is_none_or(|span| !(span.hi <= f64::from(limit.units())))
+        .is_none_or(|span| span.hi.is_nan() || span.hi > limit)
 }
 
 /// Whether `op`, handed the refused string in each of the operand positions
