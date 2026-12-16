@@ -5392,6 +5392,27 @@ fn operation(
         OpKind::ViewOfClass { view, class } => {
             view_of_class(platform, program, func, *view, *class)?
         }
+        // A string-building operation's refusal test (`hir::string_limit`)
+        // asks its result's length, not its address: the refused string is
+        // the one string longer than the limit. The C backend says why the
+        // address costs more.
+        OpKind::Binary { .. }
+            if let Some(built) = nts_core::hir::string_limit::refused(func, op) =>
+        {
+            let offset = nts_core::hir::layout::LENGTH_OFFSET;
+            [
+                format!(
+                    "{out}.at = getelementptr i8, ptr {}, i64 {offset}",
+                    name(built)
+                ),
+                format!("{out}.length = load i32, ptr {out}.at{}", tbaa("i32")),
+                format!(
+                    "{out} = icmp ugt i32 {out}.length, {}",
+                    program.source.string_limit.units()
+                ),
+            ]
+            .join("\n  ")
+        }
         // Before the general binary arm, because it *is* a binary and the
         // general one would match it first -- and an `icmp` on a sixteen-byte
         // aggregate is not an instruction.

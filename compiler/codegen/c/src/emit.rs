@@ -532,7 +532,13 @@ pub fn main_for(shape: MainShape) -> String {
 ///   converts as its operands so the analyses read it unchanged. Counted, they
 ///   were two locals assigned and never read, and `event-state` stopped
 ///   compiling.
+/// - **A refusal test's refused string.** The test reads the built string's
+///   length (`binary_text`), so the refused string it is compared with in the
+///   HIR is not read.
 fn operands_in_c(func: &Func, op: &nts_core::hir::Op) -> Vec<ValueId> {
+    if let Some(built) = nts_core::hir::string_limit::refused(func, op) {
+        return vec![built];
+    }
     match &op.kind {
         OpKind::NativeBridge { .. } => Vec::new(),
         OpKind::Call { callee, args, .. }
@@ -5850,6 +5856,7 @@ fn emit_body(
                     | OpKind::ArrayGet { .. }
                     | OpKind::Convert(_)
                     | OpKind::NativeStringView { .. }
+                    | OpKind::RefusedString
             )
     });
 
@@ -6287,6 +6294,16 @@ fn binary_text(
         && let Some(text) = checked_bigint_text(name, bin, lhs, rhs)
     {
         return text;
+    }
+
+    // A string-building operation's refusal test (`hir::string_limit`) asks
+    // its result's length, not its address. The refused string is the one
+    // string longer than the limit, so the two answers agree; the length is
+    // already in the header the operation just wrote, where comparing with the
+    // sentinel's address kept that address in a register across the whole
+    // span (`str-concat-pair`).
+    if let Some(built) = nts_core::hir::string_limit::refused(func, op) {
+        return format!("{name} = {}->length > NTS_STRING_LIMIT;", value_name(built));
     }
 
     // A comparison against the absent reference is a comparison of addresses,
@@ -7172,7 +7189,10 @@ fn emit_op(
             format!("{name} = ({ty})0;")
         }
         // What a string-building helper answers past the language's limit
-        // (`hir::string_limit`).
+        // (`hir::string_limit`). A refusal test reads its built string's
+        // length rather than the refused string (`operands_in_c`), so one
+        // only tests read is not emitted.
+        OpKind::RefusedString if !context.read.contains(&value) => return Ok(()),
         OpKind::RefusedString => format!("{name} = NTS_REFUSED_STRING;"),
         // Enough digits to round-trip an f64 exactly. Fewer would change the
         // program's arithmetic.

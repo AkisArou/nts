@@ -154,7 +154,9 @@ The checks never cost a string-building optimization:
   run's string is first seen. That is before the first effect, escape (a
   store, a call argument, a return, a throw or a yield), observation (a
   length, an index, a comparison, a switch, a hash or a key), loop back-edge
-  whose body has an effect, or the end of the function.
+  whose body has an effect, or the end of the function. The test reads the
+  string's length, past the limit only for the refused string, rather than
+  comparing its address, which would hold a register across the run.
 - A function's `#into` variant, which appends onto its caller's string,
   answers the refused string and carries no test; its caller's run covers it.
 - In checked builds every runtime entry that reads a string's units or length

@@ -44,7 +44,8 @@ immortal.
 ## Neutral entries
 
 - Retain, release and retire: immortal, so each is a no-op.
-- The refusal test itself: a pointer compare with the refused string.
+- The refusal test itself: on C and LLVM, a read of the answer's length,
+  past the limit only for the refused string; on the JVM, a null compare.
 - `nts_cstring_release`, `nts_utf16_release`, `nts_hstring_release`,
   `nts_string_unlend`: they release what a reader lent, so they never see a
   refusal that a reader did not see first.
@@ -88,7 +89,7 @@ C, LLVM and the JVM at a limit of 4096:
 The JVM has no refused string. `concatWithin`, `appendWithin` and
 `appendCharCodeWithin` answer null past the limit they are passed, and a null
 operand carries the same way. The program tests `== null` where a native
-program compares with the refused string. Any other runtime method handed null
+program tests for the refused string. Any other runtime method handed null
 throws `NullPointerException`, which the small-limit tests would show as a
 wrong answer.
 

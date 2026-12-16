@@ -18,6 +18,10 @@
 //!
 //! The test is `eq %built, refused` on a string-building operation's answer.
 //! Passes that replace the operation carry the test with it ([`refused`]).
+//! The native backends emit it as a test of the answer's length past the
+//! limit, which only the refused string has: the length is in the header the
+//! operation just wrote, where an address compare keeps the refused string's
+//! address live in a register across the run.
 
 use super::{BinOp, Func, Op, OpKind, ValueId};
 

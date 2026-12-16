@@ -6373,6 +6373,9 @@ limit answers one immortal refused string rather than null. Its length past
 the limit makes each later append or concatenation refuse on the path it
 already takes past the limit, so the path with room gains no instruction, and
 the compiler tests once where a run's string is first seen
-(`hir::refusal_spans`). Lowering `s === ""` to a length test was rejected. The
+(`hir::refusal_spans`). That test reads the answer's length rather than
+comparing its address: the address compare held a register across the run and
+made `str-concat-pair` count 155 bp more. Lowering `s === ""` to a length test
+was rejected. The
 limit is a program's, threaded to the runtimes, so a backend's tests reach it
 in kilobytes. [Strings](../../foundations/strings.md#decisions)
