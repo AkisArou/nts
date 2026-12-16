@@ -3621,27 +3621,40 @@ fn emit_templates(
     }
 }
 
-/// A 128-bit integer as C source.
+/// A 128-bit integer as C source, always of a signed type.
 ///
 /// C has no literal wider than `long long`, so a `bigint` past 64 bits cannot
 /// be written as digits: clang rejects `170141183460469231731687303715884105727`
 /// with "integer literal is too large to be represented in any integer type",
 /// which is what every `bigint` literal above 2^63 emitted.
 ///
-/// Built from halves instead, which every C compiler accepts and constant-folds
-/// away. The low half is taken as unsigned so its top bit is not a sign.
+/// A value that fits int64 is written in decimal, except int64's minimum. C
+/// reads a negative literal as the negation of its magnitude, and
+/// `9223372036854775808` does not fit int64, so `-9223372036854775808` is an
+/// unsigned literal negated (`-Wimplicitly-unsigned-literal`). `INT64_MIN` is
+/// the same value with type `int64_t`.
+///
+/// A wider value is built from its halves, which every C compiler accepts and
+/// constant-folds away. They are put together as `unsigned __int128`: a high
+/// half with its top bit set, which every value below int64's minimum has,
+/// would overflow a signed shift into the sign bit, which C leaves undefined
+/// (`-Wshift-sign-overflow`). The one conversion to `__int128` at the end
+/// keeps the bits, as clang and GCC define it.
 // Both casts reinterpret rather than convert, which is the whole job: the sign
 // is carried by the top bit of the high half and the halves are put back
 // together by the shift below.
 #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 fn integer_literal(value: i128) -> String {
+    if value == i128::from(i64::MIN) {
+        return "INT64_MIN".to_owned();
+    }
     if let Ok(narrow) = i64::try_from(value) {
         return format!("{narrow}");
     }
     let bits = value as u128;
     let high = (bits >> 64) as u64;
     let low = bits as u64;
-    format!("(((__int128)0x{high:x}ULL << 64) | 0x{low:x}ULL)")
+    format!("((__int128)(((unsigned __int128)0x{high:x}ULL << 64) | 0x{low:x}ULL))")
 }
 
 /// The name of the single instance a named function's closure has.
@@ -8572,6 +8585,93 @@ mod tests {
         assert_eq!(
             declared, known,
             "the header's `NtsHeader *` parameters and `ERASES_CLASS` disagree"
+        );
+    }
+
+    /// Every integer constant is spelled as a C literal of signed type.
+    ///
+    /// Each width's edges: int64's minimum, whose magnitude alone is not an
+    /// int64, and the 128-bit values whose high half sets the sign bit. Each
+    /// spelling is compiled under the warnings that caught them, with its
+    /// value checked by a static assertion, so a spelling that is the right
+    /// text but the wrong value fails too. clang is required: this crate's
+    /// tests compile C, and a skipped check would pass a regression.
+    #[test]
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    fn integer_literal_spells_every_width_edge_as_signed() {
+        use std::fmt::Write as _;
+        let cases: [(i128, &str); 12] = [
+            (0, "0"),
+            (-1, "-1"),
+            (i128::from(i64::MAX), "9223372036854775807"),
+            (i128::from(i64::MIN) + 1, "-9223372036854775807"),
+            (i128::from(i64::MIN), "INT64_MIN"),
+            (
+                i128::from(i64::MIN) - 1,
+                "((__int128)(((unsigned __int128)0xffffffffffffffffULL << 64) | 0x7fffffffffffffffULL))",
+            ),
+            (
+                i128::from(i64::MAX) + 1,
+                "((__int128)(((unsigned __int128)0x0ULL << 64) | 0x8000000000000000ULL))",
+            ),
+            (
+                i128::from(u64::MAX),
+                "((__int128)(((unsigned __int128)0x0ULL << 64) | 0xffffffffffffffffULL))",
+            ),
+            (
+                -(1_i128 << 64),
+                "((__int128)(((unsigned __int128)0xffffffffffffffffULL << 64) | 0x0ULL))",
+            ),
+            (
+                i128::MAX,
+                "((__int128)(((unsigned __int128)0x7fffffffffffffffULL << 64) | 0xffffffffffffffffULL))",
+            ),
+            (
+                i128::MIN + 1,
+                "((__int128)(((unsigned __int128)0x8000000000000000ULL << 64) | 0x1ULL))",
+            ),
+            (
+                i128::MIN,
+                "((__int128)(((unsigned __int128)0x8000000000000000ULL << 64) | 0x0ULL))",
+            ),
+        ];
+        let mut probe = String::from("#include <stdint.h>\n");
+        for (index, (value, spelled)) in cases.iter().enumerate() {
+            assert_eq!(super::integer_literal(*value), *spelled, "{value}");
+            // The expected bits, put together in unsigned arithmetic, which
+            // cannot overflow; the sign assertion checks the conversion kept
+            // the sign those bits carry.
+            let bits = *value as u128;
+            writeln!(
+                probe,
+                "_Static_assert(({spelled}) == (__int128)(((unsigned __int128)0x{:x}ULL << 64) | 0x{:x}ULL), \"case {index}\");\n\
+                 _Static_assert((({spelled}) < 0) == {}, \"sign {index}\");",
+                (bits >> 64) as u64,
+                bits as u64,
+                i32::from(*value < 0),
+            )
+            .expect("a String takes every write");
+        }
+        let dir = crate::scratch::StdScratchDir::path_in_std_target("nts-integer-literals");
+        std::fs::create_dir_all(&dir).expect("the probe's scratch directory");
+        std::fs::write(dir.join("probe.c"), &probe).expect("the probe's source");
+        let output = std::process::Command::new("clang")
+            .args([
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Wimplicitly-unsigned-literal",
+                "-Wshift-sign-overflow",
+                "-Werror",
+                "-fsyntax-only",
+            ])
+            .arg(dir.join("probe.c"))
+            .output()
+            .expect("clang is required for this guard");
+        assert!(
+            output.status.success(),
+            "the integer spellings compile as signed values:\n{}\n{probe}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }
