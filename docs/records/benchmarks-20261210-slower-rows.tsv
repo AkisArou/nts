@@ -1,0 +1,15 @@
+row	backend	comparator	best_commit	nightly_to_best_backend_time	best_instructions_per_op	nightly_instructions_per_op	main_instructions_per_op	nightly_vs_best_bp	main_vs_best_bp	native_band_bp	paired_timing_verdict	length_replay
+closure-merge	C	Bun AOT	8a7ae08b7f7bfdbf674dc86d116ccd16cc716b39	1.06321	8226.00074	8226.00082	8226.00132	0.000	0.001	1	not reproduced	control: lengths
+closure-merge	LLVM	node	1f1c6d67571714893b18ab49fda0fe1153392883	1.10451	8226.00082	8226.00090	8226.00123	0.000	0.000	1	not reproduced	control: caveat
+closure-merge	LLVM	Bun AOT	8a7ae08b7f7bfdbf674dc86d116ccd16cc716b39	1.09514	8225.88342	8226.00090	8226.00123	0.143	0.143	1	not reproduced	control: perturbed
+closure-merge	JVM	node	1f1c6d67571714893b18ab49fda0fe1153392883	1.10595	87224.01099	73806.01014	72471.49480				open (warmup not comparable)	control: lengths
+closure-merge	JVM	Bun JIT	1f1c6d67571714893b18ab49fda0fe1153392883	1.10595	87224.01099	73806.01014	72471.49480				open (warmup not comparable)	control: lengths
+closure-merge	JVM	Bun AOT	1f1c6d67571714893b18ab49fda0fe1153392883	1.10595	87224.01099	73806.01014	72471.49480				open (warmup not comparable)	control: lengths
+closure-merge	JVM	ScriptC	1f1c6d67571714893b18ab49fda0fe1153392883	1.10595	87224.01099	73806.01014	72471.49480				open (warmup not comparable)	control: lengths
+uniform-callback-arguments	C	node	5b2864d6b9906554088f9cb4b4796d2b856ee203	1.21340	29749.93099	29750.00149	10685.87523	0.024	-6408.101	1	not reproduced	control: caveat
+uniform-callback-arguments	C	Bun JIT	5b2864d6b9906554088f9cb4b4796d2b856ee203	1.21340	29749.93099	29750.00149	10685.87523	0.024	-6408.101	1	reproduced	control: caveat
+uniform-callback-arguments	C	Bun AOT	5b2864d6b9906554088f9cb4b4796d2b856ee203	1.21340	29749.93099	29750.00149	10685.87523	0.024	-6408.101	1	reproduced	control: caveat
+uniform-callback-arguments	C	ScriptC	5b2864d6b9906554088f9cb4b4796d2b856ee203	1.21340	29749.93099	29750.00149	10685.87523	0.024	-6408.101	1	reproduced	control: caveat
+uniform-callback-arguments	LLVM	node	5b2864d6b9906554088f9cb4b4796d2b856ee203	1.09925	31794.00223	31794.00318	10681.00107	0.000	-6640.561	1	not reproduced	control: lengths
+uniform-callback-arguments	LLVM	Bun AOT	5b2864d6b9906554088f9cb4b4796d2b856ee203	1.09925	31794.00223	31794.00318	10681.00107	0.000	-6640.561	1	not reproduced	control: lengths
+uniform-callback-arguments	LLVM	ScriptC	5b2864d6b9906554088f9cb4b4796d2b856ee203	1.09925	31794.00223	31794.00318	10681.00107	0.000	-6640.561	1	not reproduced	control: lengths
