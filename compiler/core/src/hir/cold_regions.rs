@@ -546,6 +546,7 @@ fn free(kind: &OpKind) -> bool {
             | OpKind::ConstBool(_)
             | OpKind::ConstString(_)
             | OpKind::ConstNull
+            | OpKind::RefusedString
             | OpKind::ConstUndefined
             | OpKind::ConstTemplate { .. }
             | OpKind::ConstHandle { .. }

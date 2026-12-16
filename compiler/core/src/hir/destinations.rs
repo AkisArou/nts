@@ -67,13 +67,15 @@ const STRING: HirType = HirType::Managed(ManagedType::String);
 /// chains before routing the remaining appends. A finite chain can otherwise
 /// disappear into its last operand's destination variant, leaving a temporary
 /// prefix the exact copy no longer sees.
+///
+/// Answers the names of the variants it built.
 pub(super) fn pass(
     program: &mut Program,
     provider: Memory,
     roots: Roots<'_>,
     backend: super::backend::Backend,
     foreign_counts: bool,
-) {
+) -> FxHashSet<String> {
     let exact = matches!(
         backend,
         super::backend::Backend::C | super::backend::Backend::Llvm
@@ -84,7 +86,7 @@ pub(super) fn pass(
                 super::concat::plan(func, None).apply(func);
             }
         }
-        return;
+        return FxHashSet::default();
     }
     let answers: FxHashMap<String, BTreeMap<ValueId, ReturnedString>> = program
         .funcs
@@ -133,7 +135,7 @@ pub(super) fn pass(
         if wanted.is_empty() {
             debug_assert_eq!((program.funcs.len(), names.len()), pristine_size);
             *program = trial;
-            return;
+            return FxHashSet::default();
         }
         // The calls first, then the question: whether a variant takes its
         // string over is asked of its callers as well (`own`), and these are
@@ -165,7 +167,7 @@ pub(super) fn pass(
             .collect();
         if refused.is_empty() {
             *program = trial;
-            return;
+            return wanted.iter().map(|name| names[name].clone()).collect();
         }
         for name in refused {
             wanted.remove(&name);
@@ -585,19 +587,20 @@ fn variant(
             ReturnedString::Value(_) => append_at_returns(&mut variant, returned, into),
         }
     }
-    answer_null_at_refusals(&mut variant, refusing);
+    answer_refused_at_refusals(&mut variant, refusing);
     super::dce::prune_unreachable(&mut variant);
     variant
 }
 
-/// The block that answers null: where every refusal in a variant goes. The
-/// caller tests the variant's answer as it tested its concatenation's
-/// (`string_limit`, [`send_appends`]), and throws there; nothing the variant
-/// would have evaluated after the refusal can be seen
-/// ([`refusal_transparent`]). So the variant keeps no throw of its own, and
-/// is no larger than its appends and their tests.
+/// The block that answers the refused string: where every refusal in a
+/// variant goes. The caller tests the variant's answer as it tested its
+/// concatenation's (`string_limit`, [`send_appends`]), and throws there;
+/// nothing the variant would have evaluated after the refusal can be seen
+/// ([`refusal_transparent`]). So the variant keeps no throw of its own, and a
+/// test whose refusal its appends carry to its answer goes as well
+/// (`refusal_spans`): it is no larger than its appends.
 fn refusing_block(func: &mut Func) -> BlockId {
-    let answered = push(func, OpKind::ConstNull, &func.origin.clone());
+    let answered = push(func, OpKind::RefusedString, &func.origin.clone());
     func.values[answered.0 as usize].ty = STRING;
     let refusing = BlockId(u32::try_from(func.blocks.len()).unwrap_or(u32::MAX));
     func.blocks.push(Block {
@@ -610,7 +613,7 @@ fn refusing_block(func: &mut Func) -> BlockId {
 
 /// Each refusal test the variant inherited, sent to `refusing` instead of its
 /// throw; the throws are then unreachable.
-fn answer_null_at_refusals(func: &mut Func, refusing: BlockId) {
+fn answer_refused_at_refusals(func: &mut Func, refusing: BlockId) {
     for at in 0..func.blocks.len() {
         let Terminator::Branch { cond, .. } = func.blocks[at].terminator else {
             continue;
@@ -712,7 +715,7 @@ fn test_refusal(func: &mut Func, appended: ValueId, refusing: BlockId) {
         return;
     };
     let origin = func.values[appended.0 as usize].origin.clone();
-    let none = push(func, OpKind::ConstNull, &origin);
+    let none = push(func, OpKind::RefusedString, &origin);
     func.values[none.0 as usize].ty = STRING;
     let refused = push(
         func,
@@ -743,7 +746,8 @@ fn test_refusal(func: &mut Func, appended: ValueId, refusing: BlockId) {
 }
 
 /// `into + returned` before each return of `returned`, returned instead.
-/// Past the string limit that answers null, which the caller tests.
+/// Past the string limit that answers the refused string, which the caller
+/// tests.
 fn append_at_returns(func: &mut Func, returned: ValueId, into: ValueId) {
     let origin = func.values[returned.0 as usize].origin.clone();
     for at in 0..func.blocks.len() {
@@ -801,8 +805,8 @@ fn send_one(func: &mut Func, call: ValueId, variant: &str) -> bool {
     let Some((block, appended, lhs)) = eligible_appending(func, call) else {
         return false;
     };
-    // The variant answers null wherever it refuses, and this test, which
-    // goes on to test the call, is what throws.
+    // The variant answers the refused string wherever it refuses, and this
+    // test, which goes on to test the call, is what throws.
     if !super::string_limit::tested_for_refusal(func, appended) {
         return false;
     }
@@ -822,9 +826,9 @@ fn send_one(func: &mut Func, call: ValueId, variant: &str) -> bool {
 }
 
 /// A call to a raising copy, sent to its variant, goes on in its own block:
-/// the variant answers null wherever the copy would raise, since a refusal
-/// past the limit is its only throw ([`refusal_transparent`]), so the raise
-/// test after the call is never taken. The test goes, and the block it would
+/// the variant answers the refused string wherever the copy would raise,
+/// since a refusal past the limit is its only throw ([`refusal_transparent`]),
+/// so the raise test after the call is never taken. The test goes, and the block it would
 /// carry on in joins the call's, as the append follows the call where no
 /// handler could take a raise.
 fn settle_raising_call(func: &mut Func, call: ValueId) -> bool {

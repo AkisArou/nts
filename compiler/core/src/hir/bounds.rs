@@ -682,6 +682,7 @@ fn may_move_a_length(kind: &OpKind) -> bool {
         | OpKind::GlobalGet(..)
         | OpKind::GlobalSet { .. }
         | OpKind::ConstNull
+        | OpKind::RefusedString
         | OpKind::ConstUndefined
         | OpKind::ObjectNew { .. }
         | OpKind::CellReady { .. }

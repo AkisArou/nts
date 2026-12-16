@@ -1082,25 +1082,30 @@ nts_normalize_as(const NtsString *s, int form) {
 }
 
 NtsString *nts_str_normalize_nfc(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   return nts_normalize_as(s, NTS_NFC);
 }
 
 NtsString *nts_str_normalize_nfd(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   return nts_normalize_as(s, NTS_NFD);
 }
 
 #ifdef __nts_NORMALIZE_COMPAT
 NtsString *nts_str_normalize_nfkc(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   return nts_normalize_as(s, NTS_NFKC);
 }
 
 NtsString *nts_str_normalize_nfkd(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   return nts_normalize_as(s, NTS_NFKD);
 }
 
 /* A form chosen at run time, already checked by `nts_str_normalization_form`
  * (the compiler throws the RangeError for -1 before calling this). */
 NtsString *nts_str_normalize(const NtsString *s, double form) {
+  NTS_NOT_REFUSED(s);
   switch ((int)form) {
   case NTS_NFC:
     return nts_normalize_as(s, NTS_NFC);
@@ -1116,6 +1121,7 @@ NtsString *nts_str_normalize(const NtsString *s, double form) {
 
 /* "NFC", "NFD", "NFKC" or "NFKD" as 0 to 3, anything else as -1. */
 double nts_str_normalization_form(const NtsString *name) {
+  NTS_NOT_REFUSED(name);
   const uint32_t length = name->length;
   if (length < 3u || length > 4u) {
     return -1.0;

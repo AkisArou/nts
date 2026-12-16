@@ -71,6 +71,7 @@ NTS_RUNTIME_SYMBOLS_BEGIN
  * reading this table. No runtime initialization or mutable table is needed. */
 
 static NtsString *nts_case_unchanged(const NtsString *s, bool changed_only) {
+  NTS_NOT_REFUSED(s);
   if (changed_only) {
     return NULL;
   }
@@ -882,20 +883,24 @@ nts_str_case_convert(const NtsString *s, const __nts_case_tables *tables,
 
 #ifdef __nts_UNICODE_LOWER
 NtsString *nts_str_to_lower_case(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   return nts_str_case_convert(s, &__nts_case_lower_tables, 1, false);
 }
 
 NtsString *nts_str_to_lower_case_changed(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   return nts_str_case_convert(s, &__nts_case_lower_tables, 1, true);
 }
 #endif
 
 #ifdef __nts_UNICODE_UPPER
 NtsString *nts_str_to_upper_case(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   return nts_str_case_convert(s, &__nts_case_upper_tables, 0, false);
 }
 
 NtsString *nts_str_to_upper_case_changed(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   return nts_str_case_convert(s, &__nts_case_upper_tables, 0, true);
 }
 #endif

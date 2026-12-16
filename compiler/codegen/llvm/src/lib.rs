@@ -1139,6 +1139,12 @@ fn literals(
         out,
         "@nts_bound_function_name = external constant %NtsHeader"
     );
+    // What a string-building helper answers past the language's limit: a
+    // string's header, data pointer and hash, which a part's measure reads.
+    let _ = writeln!(
+        out,
+        "@nts_string_refused = external constant {{ %NtsHeader, ptr, i32 }}"
+    );
     let templates = template_data(program, pool, &pool.templates(kept));
     for (index, text) in pool.definitions(kept) {
         let units: Vec<u16> = text.encode_utf16().collect();
@@ -4235,10 +4241,13 @@ fn string_compare_call(
 ///
 /// Fifteen crashes in `tests/programs/optional-access` were this, and the arm shipped
 /// without it for one build.
+///
+/// The refused string is a pointer question too (`hir::string_limit`): the
+/// runtime's one immortal string, which no string the program built can be.
 fn absent(func: &Func, value: ValueId) -> bool {
     matches!(
         func.values[value.0 as usize].kind,
-        OpKind::ConstNull | OpKind::ConstUndefined
+        OpKind::ConstNull | OpKind::ConstUndefined | OpKind::RefusedString
     )
 }
 
@@ -5432,6 +5441,11 @@ fn operation(
             if matches!(op.ty, HirType::Managed(_) | HirType::NativePointer(_)) =>
         {
             format!("{out} = inttoptr i64 0 to ptr")
+        }
+        // What a string-building helper answers past the language's limit
+        // (`hir::string_limit`): the runtime's immortal refused string.
+        OpKind::RefusedString => {
+            format!("{out} = getelementptr i8, ptr @nts_string_refused, i64 0")
         }
         // Where there are *two* absences the value is erased and each has a tag
         // of its own, which is the whole reason that union is not a pointer.

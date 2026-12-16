@@ -2841,10 +2841,12 @@ fn null_comparison(
     lhs: ValueId,
     rhs: ValueId,
 ) -> Option<String> {
+    // The refused string is an address too: the runtime's one immortal string
+    // (`nts_string_refused`), which no string the program built can be.
     let absent = |value: ValueId| {
         matches!(
             func.values[value.0 as usize].kind,
-            OpKind::ConstNull | OpKind::ConstUndefined
+            OpKind::ConstNull | OpKind::ConstUndefined | OpKind::RefusedString
         )
     };
     if !matches!(bin, BinOp::Eq | BinOp::Ne) || !(absent(lhs) || absent(rhs)) {
@@ -7158,6 +7160,9 @@ fn emit_op(
             let ty = c_type_of(context.program, &op.ty, &op.origin)?;
             format!("{name} = ({ty})0;")
         }
+        // What a string-building helper answers past the language's limit
+        // (`hir::string_limit`).
+        OpKind::RefusedString => format!("{name} = NTS_REFUSED_STRING;"),
         // Enough digits to round-trip an f64 exactly. Fewer would change the
         // program's arithmetic.
         OpKind::ConstFloat(v) => format!("{name} = {};", float_literal(*v)),

@@ -115,8 +115,8 @@ fn emit_copy(
 ) {
     let origin = &func.value(value).origin;
     // Past the language's limit the copy is refused, as `nts_concat` refuses
-    // it, wherever the program tests for that (`hir::string_limit`).
-    let refusable = nts_core::hir::string_limit::tested_for_refusal(func, value);
+    // it, wherever the parts' lengths could pass it (`hir::string_limit`).
+    let refusable = nts_core::hir::string_limit::may_refuse(func, value);
     writer.line(origin, "uint64_t total = 0;");
     writer.line(origin, "unsigned kind = 0;");
     for step in string_concat::steps(func, parts) {
@@ -138,7 +138,7 @@ fn emit_copy(
             }
             Step::Allocate => {
                 if refusable {
-                    writer.line(origin, format!("{out} = NULL;"));
+                    writer.line(origin, format!("{out} = NTS_REFUSED_STRING;"));
                     writer.line(origin, "if (total <= NTS_STRING_LIMIT) {");
                     writer.indent();
                 }

@@ -47,6 +47,7 @@ static _Thread_local NtsHstringFrame *nts_hstring_free;
 static _Thread_local NtsHstringFrame *nts_hstring_used;
 
 void *nts_string_to_hstring(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   if (s == 0 || s->length == 0) {
     return 0;
   }
@@ -1247,6 +1248,7 @@ static void *nts_factory(const NtsString *class_name, const IID *wanted) {
 
 void *nts_winrt_factory(const NtsString *class_name, uint64_t iid_low,
                         uint64_t iid_high) {
+  NTS_NOT_REFUSED(class_name);
   IID wanted = nts_iid(iid_low, iid_high);
   return nts_factory(class_name, &wanted);
 }
@@ -1257,6 +1259,7 @@ void *nts_winrt_factory(const NtsString *class_name, uint64_t iid_low,
  * reference the caller owns. */
 void *nts_winrt_activate(const NtsString *class_name, uint64_t iid_low,
                          uint64_t iid_high) {
+  NTS_NOT_REFUSED(class_name);
   /* `IActivationFactory`: {00000035-0000-0000-C000-000000000046}. */
   static const IID activation = {
       0x00000035, 0x0000, 0x0000, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
@@ -1355,6 +1358,7 @@ void *nts_com_answer(void *object) {
 }
 
 void *nts_com_answer_string(NtsString *s) {
+  NTS_NOT_REFUSED(s);
   HSTRING answered = 0;
   if (s != 0 && s->length > 0) {
     const uint16_t *units = 0;
@@ -1642,6 +1646,7 @@ void nts_com_register(NtsComClass *cls) {
 }
 
 void *nts_com_compose_named(const NtsString *name) {
+  NTS_NOT_REFUSED(name);
   for (NtsComRegistered *at = nts_com_registered; at != 0; at = at->next) {
     const char *registered = at->cls->name;
     size_t length = strlen(registered);

@@ -6255,7 +6255,10 @@ impl<'p> Builder<'p> {
             OpKind::ConstInt(_) => self.graph.payload(into, known(Tags::BIGINT)),
             OpKind::ConstNull => self.graph.payload(into, known(Tags::NULL)),
             OpKind::ConstUndefined => self.graph.payload(into, ValueFact::undefined()),
-            OpKind::ConstString(_) | OpKind::ConstTemplate { .. } | OpKind::ClosureStatic => {
+            OpKind::ConstString(_)
+            | OpKind::RefusedString
+            | OpKind::ConstTemplate { .. }
+            | OpKind::ClosureStatic => {
                 if let Some(immortal) = self.immortal {
                     self.graph.insert(into, immortal);
                 } else {

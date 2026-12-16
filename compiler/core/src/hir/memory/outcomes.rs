@@ -159,6 +159,7 @@ fn intrinsic(op: &Op, by_name: &BTreeMap<&str, usize>, exit: Exit) -> Outcome {
         | OpKind::ConstFloat(_)
         | OpKind::ConstBool(_)
         | OpKind::ConstNull
+        | OpKind::RefusedString
         | OpKind::ConstUndefined
         | OpKind::ConstString(_)
         | OpKind::ConstTemplate { .. }
@@ -360,6 +361,7 @@ fn literal(kind: &OpKind) -> bool {
             | OpKind::ConstFloat(_)
             | OpKind::ConstBool(_)
             | OpKind::ConstNull
+            | OpKind::RefusedString
             | OpKind::ConstUndefined
             | OpKind::ConstString(_)
     )

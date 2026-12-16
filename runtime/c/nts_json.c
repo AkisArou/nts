@@ -517,6 +517,7 @@ static Verdict nts_json_scan_wide(const Text *text, Tape *tape, Open **stack,
 }
 
 NtsArray *nts_json_tape(const NtsString *source) {
+  NTS_NOT_REFUSED(source);
   const Text text = nts_json_text(source);
   Tape tape = {NULL, 0, 0};
   nts_json_reserve((void **)&tape.items, &tape.capacity, 64u, sizeof(double));
@@ -637,6 +638,7 @@ static bool nts_json_special(const Text *text) {
 
 NtsString *nts_json_syntax_message(const NtsString *source,
                                    const NtsArray *tape) {
+  NTS_NOT_REFUSED(source);
   const Text text = nts_json_text(source);
   const double *items = NTS_ITEMS(tape, const double);
   const Problem problem = (Problem)(int)items[1];
@@ -807,6 +809,7 @@ static uint32_t nts_json_decode(const Text *text, uint32_t start, uint32_t end,
 
 NtsString *nts_json_string(const NtsString *source, const NtsArray *tape,
                            double at) {
+  NTS_NOT_REFUSED(source);
   const Text text = nts_json_text(source);
   uint32_t start, end;
   bool escaped;
@@ -868,6 +871,8 @@ static bool nts_json_key_is(const Text *text, uint32_t start, uint32_t end,
 
 double nts_json_key_index(const NtsString *source, const NtsArray *tape,
                           double at, const NtsString *keys, double hint) {
+  NTS_NOT_REFUSED(source);
+  NTS_NOT_REFUSED(keys);
   const Text text = nts_json_text(source);
   uint32_t start, end;
   bool escaped;
@@ -1032,6 +1037,8 @@ static void nts_json_put_string(Units *out, const NtsString *s) {
 
 NtsString *nts_json_mismatch(const NtsString *source, const NtsArray *tape,
                              double at, const NtsString *expected) {
+  NTS_NOT_REFUSED(source);
+  NTS_NOT_REFUSED(expected);
   const Text text = nts_json_text(source);
   Units out = {NULL, 0, 0};
   nts_json_put_path(&out, &text, tape, (uint32_t)at);
@@ -1045,6 +1052,8 @@ NtsString *nts_json_mismatch(const NtsString *source, const NtsArray *tape,
 
 NtsString *nts_json_missing(const NtsString *source, const NtsArray *tape,
                             double at, const NtsString *key) {
+  NTS_NOT_REFUSED(source);
+  NTS_NOT_REFUSED(key);
   const Text text = nts_json_text(source);
   Units out = {NULL, 0, 0};
   nts_json_put_path(&out, &text, tape, (uint32_t)at);

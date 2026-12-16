@@ -1534,16 +1534,58 @@ void nts_template_reflection(NtsValue value);
  * throws `RangeError: Invalid string length` there, before it allocates.
  *
  * Here the helpers that build a string the program asked for refuse it
- * instead, answering null and allocating nothing: `nts_concat`, the
- * `nts_str_append_*` and `nts_str_concat_*` families and the JSON-quoted
- * append. A consuming helper still takes over `a` when it refuses, so the
- * caller owns nothing it handed in either way. The compiler tests the answer
- * against null only where the lengths could pass this (`hir::lower`'s
- * `string_lengths`), and throws there. The test costs an append nothing on
- * the path where the string has room: a grown string's capacity never passes
- * this limit (`nts_round_up_pow2`), so only growth can refuse, and once the
- * append is inlined the compiler sees the answer is `a` on every other path. */
+ * instead, answering the refused string (`nts_string_refused`, below) and
+ * allocating nothing: `nts_concat`, the `nts_str_append_*` and
+ * `nts_str_concat_*` families, the JSON-quoted append and the bounded joins.
+ * A consuming helper still takes over `a` when it refuses, so the caller owns
+ * nothing it handed in either way. The compiler tests the answer only where
+ * the lengths could pass this (`hir::lower`'s `string_lengths`), and once
+ * for a run of string-building operations nothing else observes
+ * (`hir::refusal_spans`), and throws there. The test costs an append nothing
+ * on the path where the string has room: a grown string's capacity never
+ * passes this limit (`nts_round_up_pow2`), so only growth can refuse, and once
+ * the append is inlined the compiler sees the answer is `a` on every other
+ * path. */
 #define NTS_STRING_LIMIT 536870888u
+
+/* The refused string: what a string-building helper answers where the string
+ * would pass `NTS_STRING_LIMIT`, in place of building it.
+ *
+ * One immortal string for every refusal, so that a refusal carries through
+ * the operations after it at no cost to them: its length is one past the
+ * limit, so every helper that sums it into a total refuses again on the path
+ * it already takes past the limit, and it is immortal and never `NTS_GROWN`,
+ * so no append takes it in place (`nts_str_fits`), a count never moves and
+ * giving it back is nothing. It has no units: nothing may read it. The
+ * compiler tests for it before anything observes the string
+ * (`hir::refusal_spans`), and the checked builds assert that every reader of a
+ * string's units or length is never handed it (`NTS_NOT_REFUSED`). */
+extern const NtsInlineString nts_string_refused;
+#define NTS_REFUSED_STRING ((NtsString *)&nts_string_refused)
+
+/* Stops the program, naming `where`: a reader was handed the refused string,
+ * which the compiler's test should have thrown on first. */
+__attribute__((noreturn, cold)) void nts_refused_observed(const char *where);
+
+/* In the checked builds (`NTS_CHECK_REFUSED`, and every address-sanitized
+ * build), each runtime entry that reads a string's units or length asserts
+ * that it was not handed the refused string. Elsewhere it is nothing. */
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) && !defined(NTS_CHECK_REFUSED)
+#define NTS_CHECK_REFUSED 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && !defined(NTS_CHECK_REFUSED)
+#define NTS_CHECK_REFUSED 1
+#endif
+#ifdef NTS_CHECK_REFUSED
+#define NTS_NOT_REFUSED(s)                                                     \
+  ((const void *)(s) == (const void *)&nts_string_refused                      \
+       ? nts_refused_observed(__func__)                                        \
+       : (void)0)
+#else
+#define NTS_NOT_REFUSED(s) ((void)0)
+#endif
 
 /* Elements of an array of references. Every reference is a pointer, so one
  * descriptor serves them all -- it describes the element's shape, not what the
@@ -2309,9 +2351,10 @@ void nts_dataview_set_bigint64(NtsDataView *view, double at, __int128 value,
 void nts_dataview_set_biguint64(NtsDataView *view, double at, __int128 value,
                                 bool little_endian);
 
-/* `a + b`, or null past the language's limit (`NTS_STRING_LIMIT`). */
-NTS_ALLOCATES_OR_NULL NtsString *nts_concat(const NtsString *a,
-                                            const NtsString *b);
+/* `a + b`, or the refused string past the language's limit
+ * (`NTS_STRING_LIMIT`): not an allocator's answer, which no other pointer
+ * could equal, since the refused string is one every caller can name. */
+NtsString *nts_concat(const NtsString *a, const NtsString *b);
 bool nts_string_eq(const NtsString *a, const NtsString *b);
 /* Storage bits 0 and 1 prove inline units for a and b respectively. */
 bool nts_string_eq_storage(const NtsString *a, const NtsString *b,
@@ -3784,7 +3827,8 @@ NtsString *nts_array_join_str(const NtsArray *a, const NtsString *sep);
  * the result wide. */
 NtsString *nts_array_join_num(const NtsArray *a, const NtsString *sep);
 NtsString *nts_view_join(const NtsView *view, const NtsString *sep);
-/* A null result means the total exceeded the language operation's limit. */
+/* The refused string (`nts_string_refused`) where the total exceeds
+ * `limit`, the language operation's limit. */
 NtsString *nts_array_join_str_bounded(const NtsArray *a, const NtsString *sep,
                                       uint32_t limit);
 NtsString *nts_array_join_num_bounded(const NtsArray *a, const NtsString *sep,

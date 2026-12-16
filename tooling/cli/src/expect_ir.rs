@@ -236,6 +236,7 @@ pub(crate) fn op_word(kind: &OpKind) -> &'static str {
         | OpKind::ConstString(_)
         | OpKind::ConstTemplate { .. }
         | OpKind::ConstNull
+        | OpKind::RefusedString
         | OpKind::ConstUndefined
         | OpKind::ClosureStatic => "const",
         OpKind::Provided(_) => "provided",

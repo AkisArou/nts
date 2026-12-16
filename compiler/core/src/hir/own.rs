@@ -2035,9 +2035,13 @@ pub(super) fn proves_null_by(
     let OpKind::Binary { op, lhs, rhs } = &func.values[cond.0 as usize].kind else {
         return here;
     };
+    // The refused string is immortal: an edge that proved a value is it
+    // proves it holds nothing to give back, as a null holds nothing.
     let against_null = |one: ValueId, other: ValueId| {
-        (matches!(func.values[other.0 as usize].kind, OpKind::ConstNull)
-            && matches!(func.values[one.0 as usize].ty, HirType::Managed(_)))
+        (matches!(
+            func.values[other.0 as usize].kind,
+            OpKind::ConstNull | OpKind::RefusedString
+        ) && matches!(func.values[one.0 as usize].ty, HirType::Managed(_)))
         .then_some(one)
     };
     if let Some(subject) = against_null(*lhs, *rhs).or_else(|| against_null(*rhs, *lhs)) {
@@ -2286,6 +2290,7 @@ fn costs_nothing(
         // loaded it and released it -- a load, a call and a branch an
         // iteration, to read an immortal word and return.
         OpKind::ConstNull
+        | OpKind::RefusedString
         | OpKind::ConstUndefined
         | OpKind::ObjectNew { frame: true }
         | OpKind::ConstString(_)
@@ -3394,6 +3399,7 @@ fn counted_here(func: &Func, layouts: &[Layout], value: ValueId) -> bool {
         OpKind::ConstString(_)
         | OpKind::ConstTemplate { .. }
         | OpKind::ConstNull
+        | OpKind::RefusedString
         | OpKind::ConstUndefined
         | OpKind::ClosureStatic
         | OpKind::Call { frame: Some(_), .. } => false,
@@ -3519,6 +3525,7 @@ fn quiet(kind: &OpKind) -> bool {
         | OpKind::ConstString(_)
         | OpKind::ConstTemplate { .. }
         | OpKind::ConstNull
+        | OpKind::RefusedString
         | OpKind::ConstUndefined
         | OpKind::ClosureStatic
         | OpKind::TagOf { .. }

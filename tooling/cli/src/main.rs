@@ -3735,6 +3735,7 @@ fn render_constant(index: usize, ty: &str, kind: &OpKind) -> String {
         OpKind::ConstString(v) => format!("{v:?}"),
         OpKind::ConstTemplate { site, cooked } => format!("template#{site} {cooked:?}"),
         OpKind::ConstNull => "null".to_owned(),
+        OpKind::RefusedString => "refused".to_owned(),
         OpKind::ConstUndefined => "undefined".to_owned(),
         // A constant with an address: the one instance of a named function's
         // closure. Nullary like the rest, which is why it renders here.
@@ -4044,6 +4045,7 @@ fn render_op(index: usize, op: &nts_core::hir::Op) -> String {
         | OpKind::ConstString(_)
         | OpKind::ConstTemplate { .. }
         | OpKind::ConstNull
+        | OpKind::RefusedString
         | OpKind::ConstUndefined
         | OpKind::ClosureStatic => render_constant(index, &ty, &op.kind),
         OpKind::InstanceOf {

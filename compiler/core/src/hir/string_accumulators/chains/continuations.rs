@@ -210,6 +210,7 @@ fn effect(op: &OpKind) -> Effect<'_> {
         | OpKind::GlobalGet(_)
         | OpKind::GlobalSet { .. }
         | OpKind::ConstNull
+        | OpKind::RefusedString
         | OpKind::ConstUndefined
         | OpKind::ObjectNew { .. }
         | OpKind::CellReady { .. }

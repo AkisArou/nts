@@ -194,9 +194,9 @@ fn copy_with(
     let mut kind = "0".to_owned();
     let mut offset = "0".to_owned();
     // Past the language's limit the copy is refused, as `nts_concat` refuses
-    // it, wherever the program tests for that (`hir::string_limit`). The
-    // result is then null and nothing is allocated or written.
-    let refusable = nts_core::hir::string_limit::tested_for_refusal(func, value);
+    // it, wherever the parts' lengths could pass it (`hir::string_limit`). The
+    // result is then the refused string and nothing is allocated or written.
+    let refusable = nts_core::hir::string_limit::may_refuse(func, value);
     let label = out.trim_start_matches('%');
     let made = if refusable {
         format!("{out}.made")
@@ -275,7 +275,7 @@ fn copy_with(
     if refusable {
         let _ = writeln!(
             code,
-            "br label %{label}.done\n{label}.refused:\n  br label %{label}.done\n{label}.done:\n  %{label} = phi ptr [ {out}, %{label}.copy ], [ null, %{label}.refused ]"
+            "br label %{label}.done\n{label}.refused:\n  br label %{label}.done\n{label}.done:\n  %{label} = phi ptr [ {out}, %{label}.copy ], [ @nts_string_refused, %{label}.refused ]"
         );
     }
     Ok(code)

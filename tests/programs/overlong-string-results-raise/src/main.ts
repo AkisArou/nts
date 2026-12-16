@@ -226,3 +226,183 @@ export function intoCalleeCrossesUnread(over: boolean): string {
   }
   return events.join(",");
 }
+
+// A refusal carries through the string-building operations after it, and the
+// program tests once, where a run of them ends (`hir::refusal_spans`). Each
+// case below builds a string past the limit and goes straight on to one thing
+// that ends such a run; each must throw node's `RangeError` there, before
+// that thing sees the string. Under the limit each is its own control.
+
+function outcome(error: unknown): string {
+  return String(error instanceof RangeError) + " " + describe(error);
+}
+
+/** An effect: the push must not run. */
+export function refusedBeforeAnEffect(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  const events: string[] = [];
+  try {
+    const s = part + part;
+    events.push("effect");
+    events.push(String(s.length));
+  } catch (error) {
+    events.push(outcome(error));
+  }
+  return events.join(",");
+}
+
+class Holder {
+  value = "";
+}
+
+/** A store: the field keeps its old string. */
+export function refusedBeforeAStore(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  const holder = new Holder();
+  try {
+    holder.value = part + part;
+    return String(holder.value.length);
+  } catch (error) {
+    return outcome(error) + ":" + String(holder.value.length);
+  }
+}
+
+function measured(s: string): number {
+  return s.length;
+}
+
+/** A call argument: the callee never sees it. */
+export function refusedBeforeACall(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  try {
+    return String(measured(part + part));
+  } catch (error) {
+    return outcome(error);
+  }
+}
+
+function joined(part: string): string {
+  return part + part;
+}
+
+/** A return: the caller's catch takes it. */
+export function refusedBeforeAReturn(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  try {
+    return String(joined(part).length);
+  } catch (error) {
+    return outcome(error);
+  }
+}
+
+/** A throw of the string itself: the RangeError is what is thrown. */
+export function refusedBeforeAThrow(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  try {
+    throw part + part;
+  } catch (error) {
+    return typeof error === "string" ? String(error.length) : outcome(error);
+  }
+}
+
+/** Its length. */
+export function refusedBeforeItsLength(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  try {
+    return String((part + part).length);
+  } catch (error) {
+    return outcome(error);
+  }
+}
+
+/** An index into it. */
+export function refusedBeforeAnIndex(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  try {
+    return String((part + part).charCodeAt(4));
+  } catch (error) {
+    return outcome(error);
+  }
+}
+
+/** A comparison with it. */
+export function refusedBeforeAComparison(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  try {
+    return String(part + part === "xxxxxx");
+  } catch (error) {
+    return outcome(error);
+  }
+}
+
+/** A switch on it. */
+export function refusedBeforeASwitch(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  try {
+    switch (part + part) {
+      case "xxxxxx":
+        return "six";
+      default:
+        return "other";
+    }
+  } catch (error) {
+    return outcome(error);
+  }
+}
+
+/** A key: the map stays empty. */
+export function refusedBeforeAKey(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  const seen = new Map<string, number>();
+  try {
+    seen.set(part + part, 1);
+    return String(seen.size);
+  } catch (error) {
+    return outcome(error) + ":" + String(seen.size);
+  }
+}
+
+/** A loop whose body has an effect: the second round's push must not run. */
+export function refusedInALoopWithAnEffect(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  const events: string[] = [];
+  let s = part;
+  try {
+    for (let i = 0; i < 3; i++) {
+      s += part;
+      events.push(String(i));
+    }
+    events.push(String(s.length));
+  } catch (error) {
+    events.push(outcome(error) + ":" + String(s.length));
+  }
+  return events.join(",");
+}
+
+function discarded(part: string): void {
+  const s = part + part;
+}
+
+/** The end of the function: a string nothing reads still throws. */
+export function refusedAtTheEnd(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  try {
+    discarded(part);
+    return "built";
+  } catch (error) {
+    return outcome(error);
+  }
+}
+
+/** A run: the first concatenation refuses, the second carries it, and the
+ * one test at the length throws. */
+export function refusedThroughARun(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  try {
+    const s = part + part;
+    const t = "<" + s + ">";
+    return String(t.length);
+  } catch (error) {
+    return outcome(error);
+  }
+}

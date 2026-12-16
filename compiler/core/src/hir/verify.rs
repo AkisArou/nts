@@ -3141,6 +3141,7 @@ pub(crate) fn reads(kind: &OpKind) -> Reads<'_> {
         | OpKind::Provided(_)
         | OpKind::ConstTemplate { .. }
         | OpKind::ConstNull
+        | OpKind::RefusedString
         | OpKind::ConstUndefined
         | OpKind::ClosureStatic
         | OpKind::ObjectNew { .. }

@@ -705,6 +705,7 @@ impl<'p, 's> Facts<'p, 's> {
                 // Nothing at all: stored, it points at nothing, and a store
                 // into it throws before it writes.
                 | OpKind::ConstNull
+                | OpKind::RefusedString
                 | OpKind::ConstUndefined
                 // Immortal, and never a container: harmless wherever a fresh
                 // value is.

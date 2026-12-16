@@ -1927,6 +1927,12 @@ impl Emitter<'_> {
             OpKind::ConstNull | OpKind::ConstUndefined => {
                 self.absence(code, pool, &op.kind, &op.ty, &origin)?
             }
+            // A string-building helper's refusal past the language's limit is
+            // a null here (`hir::string_limit`).
+            OpKind::RefusedString => {
+                code.const_null(&origin);
+                Placed::OnStack
+            }
             OpKind::Binary { op: bin, lhs, rhs } => {
                 match self.integral_remainder(code, pool, value)? {
                     Some(placed) => placed,
@@ -4216,6 +4222,11 @@ impl Emitter<'_> {
         // promises first and the values second, and it is the values
         // that carry the payload representation. A table fill takes the
         // table first and the array it fills second.
+        // `a.concat(b)` refuses past the language's limit as `a + b` does,
+        // with the null the program tests for (`hir::string_limit`).
+        if name == "nts_concat" && nts_core::hir::string_limit::may_refuse(self.func, value) {
+            return Some((RUNTIME, "concatWithin", STRING_STRING_TO_STRING.to_owned()));
+        }
         let fill = matches!(name, "nts_map_keys_into" | "nts_map_values_into");
         let which = usize::from(name == "nts_promise_all" || fill);
         let subject = args.get(which).map(|&first| self.ty(first).clone());
@@ -6144,9 +6155,10 @@ impl Emitter<'_> {
             }
             _ if op == BinOp::Concat => {
                 let origin = self.func.values[lhs.0 as usize].origin.clone();
-                // Where the program tests for a refusal past the string limit,
-                // the helpers that answer null there instead of building it.
-                let within = nts_core::hir::string_limit::tested_for_refusal(self.func, value);
+                // Where the lengths could pass the string limit, the helpers
+                // that answer null there instead of building it, and answer
+                // null again when handed one (`hir::refusal_spans`).
+                let within = nts_core::hir::string_limit::may_refuse(self.func, value);
                 // An accumulator is already a builder, and `append` returns the
                 // same builder -- so the result of the concatenation is the
                 // receiver and the store that follows writes the reference back
@@ -6240,7 +6252,7 @@ impl Emitter<'_> {
     /// reference is present: `eq` takes it on null, `ne` on a string.
     fn refusal_test(&self, op: BinOp, lhs: ValueId, rhs: ValueId) -> Option<bool> {
         if !matches!(op, BinOp::Eq | BinOp::Ne)
-            || !matches!(self.func.value(rhs).kind, OpKind::ConstNull)
+            || !matches!(self.func.value(rhs).kind, OpKind::RefusedString)
             || *self.ty(lhs) != HirType::Managed(ManagedType::String)
         {
             return None;
@@ -9138,6 +9150,7 @@ pub(crate) fn declined_before_storage(kind: &OpKind) -> Option<String> {
 fn unsupported(kind: &OpKind) -> String {
     match kind {
         OpKind::ConstNull | OpKind::ConstUndefined => "an absent value".to_owned(),
+        OpKind::RefusedString => "the refused string".to_owned(),
         OpKind::RegExpMatcher(_) => {
             "a compiled RegExp literal's matcher (`RegExpMatcher`), which only C and LLVM generate"
                 .to_owned()

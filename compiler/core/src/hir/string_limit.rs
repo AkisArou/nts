@@ -4,16 +4,20 @@
 //! An operation that would build a string longer than [`MAX_STRING_LENGTH`]
 //! throws `RangeError: Invalid string length` in node, before it allocates and
 //! before anything evaluated after it. Here the operation refuses instead: a
-//! concatenation, an append (`nts_str_append` and its siblings) or a fused copy
-//! (`str.concat.parts`) answers null and builds nothing, and the program tests
-//! the answer against null and throws on that edge (`lower::string_lengths`).
-//! A grown string's capacity never passes the limit, so only growth refuses,
+//! concatenation, an append (`nts_str_append` and its siblings), a fused copy
+//! (`str.concat.parts`) or a bounded join answers the refused string
+//! ([`OpKind::RefusedString`]) and builds nothing, and the program compares
+//! the answer with it and throws on that edge (`lower::string_lengths`). A
+//! grown string's capacity never passes the limit, so only growth refuses,
 //! and once an append is inlined its answer is the string it was given on the
 //! path with room: the test costs that path nothing.
 //!
-//! The test is `eq %built, null` on the string-building operation's own
-//! answer, read by nothing else before it. Passes that replace the operation
-//! carry the test with it ([`refused`]).
+//! A refusal carries: an operation handed a refused string in a position that
+//! only measures it ([`carries`]) refuses too, so one test at the end of a
+//! run of such operations tests them all ([`super::refusal_spans`]).
+//!
+//! The test is `eq %built, refused` on a string-building operation's answer.
+//! Passes that replace the operation carry the test with it ([`refused`]).
 
 use super::{BinOp, Func, Op, OpKind, ValueId};
 
@@ -22,7 +26,7 @@ use super::{BinOp, Func, Op, OpKind, ValueId};
 pub const MAX_STRING_LENGTH: u32 = 536_870_888;
 
 /// The string-building operation whose refusal `op` tests, if `op` is such a
-/// test: `eq %built, null`.
+/// test: `eq %built, refused`.
 #[must_use]
 pub fn refused(func: &Func, op: &Op) -> Option<ValueId> {
     match op.kind {
@@ -32,7 +36,7 @@ pub fn refused(func: &Func, op: &Op) -> Option<ValueId> {
             rhs,
         } if matches!(
             func.values.get(rhs.0 as usize).map(|it| &it.kind),
-            Some(OpKind::ConstNull)
+            Some(OpKind::RefusedString)
         ) && func.values.get(lhs.0 as usize).is_some_and(builds_a_string) =>
         {
             Some(lhs)
@@ -50,7 +54,65 @@ pub fn tested_for_refusal(func: &Func, value: ValueId) -> bool {
         .any(|&op| refused(func, func.value(op)) == Some(value))
 }
 
-/// An operation that can refuse past the limit and answer null.
+/// Whether `value`, a string-building operation's answer, can be the refused
+/// string: whether the lengths it builds from are not known to stay within
+/// the limit. A backend builds such an operation with its runtime's refusing
+/// helper; one whose lengths are known needs no test and builds without it.
+#[must_use]
+pub fn may_refuse(func: &Func, value: ValueId) -> bool {
+    super::memory::storage::string_span(func, value)
+        .is_none_or(|span| !(span.hi <= f64::from(MAX_STRING_LENGTH)))
+}
+
+/// Whether `op`, handed the refused string in each of the operand positions
+/// `refused` names, refuses in turn without reading a unit of it: an operand
+/// it only measures. The appended string of an append or a concatenation is
+/// one; the string a slice, an index or a JSON quote reads is not.
+pub(super) fn carries(op: &Op, refused: impl Fn(ValueId) -> bool) -> bool {
+    let measured: &[usize] = match &op.kind {
+        OpKind::Binary {
+            op: BinOp::Concat,
+            lhs,
+            rhs,
+        } => return refused(*lhs) || refused(*rhs),
+        OpKind::ConcatParts(parts) => return parts.iter().any(|part| refused(*part)),
+        OpKind::Call {
+            callee: super::Callee::External(name),
+            ..
+        } => match name.as_str() {
+            "nts_concat" | "nts_str_append" | "nts_str_concat_grown" => &[0, 1],
+            "nts_str_append_number"
+            | "nts_str_concat_number"
+            | "nts_str_append_char_code"
+            | "nts_str_concat_char_code"
+            | "nts_str_append_at"
+            | "nts_str_concat_at"
+            | "nts_str_append_char_at"
+            | "nts_str_concat_char_at"
+            | "nts_str_append_slice"
+            | "nts_str_concat_slice"
+            | "nts_str_append_json_quoted"
+            | "nts_str_concat_json_quoted" => &[0],
+            _ => &[],
+        },
+        _ => &[],
+    };
+    let OpKind::Call { args, .. } = &op.kind else {
+        return false;
+    };
+    let mut any = false;
+    for (at, &arg) in args.iter().enumerate() {
+        if refused(arg) {
+            if !measured.contains(&at) {
+                return false;
+            }
+            any = true;
+        }
+    }
+    any
+}
+
+/// An operation that can refuse past the limit and answer the refused string.
 fn builds_a_string(op: &Op) -> bool {
     match &op.kind {
         OpKind::Binary {
@@ -61,8 +123,8 @@ fn builds_a_string(op: &Op) -> bool {
             callee: super::Callee::External(name),
             ..
         } => refuses(name),
-        // A destination variant answers null where an append it makes for
-        // its caller refuses (`destinations`).
+        // A destination variant answers the refused string where an append
+        // it makes for its caller refuses (`destinations`).
         OpKind::Call {
             callee: super::Callee::Direct(_),
             ..
@@ -71,7 +133,8 @@ fn builds_a_string(op: &Op) -> bool {
     }
 }
 
-/// A runtime helper that answers null past the limit (`NTS_STRING_LIMIT`).
+/// A runtime helper that answers the refused string past the limit
+/// (`NTS_STRING_LIMIT`).
 #[must_use]
 pub fn refuses(helper: &str) -> bool {
     matches!(

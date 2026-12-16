@@ -236,6 +236,7 @@ pub(super) fn has_effects(op: &Op) -> bool {
         | OpKind::Provided(_)
         | OpKind::ConstTemplate { .. }
         | OpKind::ConstNull
+        | OpKind::RefusedString
         | OpKind::ConstUndefined
         | OpKind::ClosureStatic
         | OpKind::Binary { .. }

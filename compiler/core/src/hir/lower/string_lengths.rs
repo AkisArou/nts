@@ -126,7 +126,7 @@ impl FuncBuilder<'_> {
     /// refusal past the limit.
     fn guard_refusal(&mut self, at: NodeId, built: ValueId) -> Result<(), Diagnostic> {
         let origin = self.origin(at);
-        let none = self.push(OpKind::ConstNull, STRING, origin.clone());
+        let none = self.push(OpKind::RefusedString, STRING, origin.clone());
         let refused = self.length_test(BinOp::Eq, built, none, &origin);
         self.guard_string_length(at, refused)
     }

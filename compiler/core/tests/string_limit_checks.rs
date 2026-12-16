@@ -1,12 +1,14 @@
 //! The string limit (`hir::string_limit`): a string-building operation
-//! answers null past it, and the test of that answer throws the `RangeError`.
+//! answers the refused string past it, and the test of that answer throws the
+//! `RangeError`. An operation handed a refusal answers one, so a run of appends
+//! is tested once, before anything sees its string (`hir::refusal_spans`).
 //!
 //! Lowering tests each concatenation's answer and nothing else, so the
 //! building path carries no measurement of its own (`lower::string_lengths`).
 //! A fused chain keeps each folded link's test only where something
 //! observable lies between it and the next link, and there measures the
 //! link's parts, so the throw stays before what follows (`hir::concat`). A
-//! destination variant answers null wherever it refuses, and its caller's
+//! destination variant answers the refused string wherever it refuses, and its caller's
 //! test throws (`hir::destinations`).
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -75,7 +77,7 @@ fn kind(func: &Func, value: hir::ValueId) -> &OpKind {
     &func.values[value.0 as usize].kind
 }
 
-/// The refusal tests `func` evaluates: `eq <string>, null`.
+/// The refusal tests `func` evaluates: `eq <string>, refused`.
 fn refusal_tests(func: &Func) -> Vec<hir::ValueId> {
     located(func)
         .map(|(_, _, op)| op)
@@ -97,7 +99,7 @@ fn direct_call(func: &Func, name: &str) -> Option<(usize, usize)> {
     })
 }
 
-/// A concatenation is tested by its answer alone: one test of null, and no
+/// A concatenation is tested by its answer alone: one test for a refusal, and no
 /// length measured or compared. The control: a concatenation whose operands'
 /// lengths are known to fit is not tested.
 #[test]
@@ -187,13 +189,13 @@ export function plain(a: string, b: string, c: string): string {
 }
 
 /// A function whose only effect is its string gets a destination variant, and
-/// the variant keeps no throw: each refusal answers null, and the caller tests
+/// the variant keeps no throw: each refusal answers the refused string, and the caller tests
 /// the variant's answer. The control logs once its string is built, which a
 /// caller can see, so it keeps its own throw and gets no variant: a variant
 /// would refuse before the log where node logs and then throws at the
 /// caller's append.
 #[test]
-fn a_variant_answers_null_and_its_caller_throws() {
+fn a_variant_answers_the_refused_string_and_its_caller_throws() {
     let program = prepared(
         r#"
 function quoted(text: string): string {
@@ -235,8 +237,8 @@ export function loud(parts: string[], log: string[]): number {
         let BlockId(target) = *then_target;
         let refusing = &variant.blocks[target as usize];
         assert!(
-            matches!(refusing.terminator, Terminator::Return(Some(value)) if matches!(kind(variant, value), OpKind::ConstNull)),
-            "a refusal in the variant answers null"
+            matches!(refusing.terminator, Terminator::Return(Some(value)) if matches!(kind(variant, value), OpKind::RefusedString)),
+            "a refusal in the variant answers the refused string"
         );
     }
     let quiet = named(&program, "quiet");
@@ -255,7 +257,7 @@ export function loud(parts: string[], log: string[]): number {
 
 /// Under a handler a call names its callee's raising copy, and its raise test
 /// splits the call from the append. The copy's only throw is a refusal, so it
-/// gets a variant too, and the call is sent to it: the variant answers null
+/// gets a variant too, and the call is sent to it: the variant answers a refusal
 /// rather than raising, so the raise test goes and the caller's refusal test
 /// throws to the handler. The control reads the caller's string in the
 /// handler, so its string is not given away and the copy is called as it
@@ -316,6 +318,42 @@ export function read(part: string): string {
     assert!(
         read.iter().any(|name| name == "pieces@raises"),
         "the control calls the raising copy: {read:?}"
+    );
+}
+
+/// A run of appends whose only effects are the appends is tested once, where
+/// its string is first seen: each append handed a refusal answers one, so the
+/// test at the run's end throws for any of them. The control logs between its
+/// appends, an effect node runs before the second append throws, so its first
+/// append keeps its own test.
+#[test]
+fn a_run_of_appends_is_tested_where_its_string_is_seen() {
+    let program = prepared(
+        r#"
+export function run(a: string, b: string, c: string): number {
+  let s = a;
+  s += b;
+  s += c;
+  s += a;
+  return s.length;
+}
+export function logged(a: string, b: string, c: string, log: string[]): number {
+  let s = a;
+  s += b;
+  log.push("between");
+  s += c;
+  s += a;
+  return s.length;
+}
+"#,
+    );
+    let run = named(&program, "run");
+    assert_eq!(refusal_tests(run).len(), 1, "one test for the run");
+    let logged = named(&program, "logged");
+    assert_eq!(
+        refusal_tests(logged).len(),
+        2,
+        "the effect splits the run in two"
     );
 }
 

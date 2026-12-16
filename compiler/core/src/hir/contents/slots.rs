@@ -812,6 +812,7 @@ fn effect(kind: &OpKind) -> Effect {
         | OpKind::Length(_)
         | OpKind::StringUnitAt { .. }
         | OpKind::ConstNull
+        | OpKind::RefusedString
         | OpKind::ConstUndefined
         | OpKind::CellReady { .. }
         | OpKind::ClosureStatic

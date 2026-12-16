@@ -275,6 +275,7 @@ fn stores(func: &Func, op: ValueId) -> bool {
         | OpKind::ConstFloat(_)
         | OpKind::ConstBool(_)
         | OpKind::ConstNull
+        | OpKind::RefusedString
         | OpKind::ConstUndefined
         | OpKind::ConstString(_)
         | OpKind::StringUnitAt { .. }

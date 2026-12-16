@@ -60,6 +60,7 @@ pub fn movable(kind: &OpKind) -> bool {
             | OpKind::ConstBool(_)
             | OpKind::ConstString(_)
             | OpKind::ConstNull
+            | OpKind::RefusedString
             | OpKind::ConstUndefined
             | OpKind::Erase { .. }
             | OpKind::TagOf { .. }

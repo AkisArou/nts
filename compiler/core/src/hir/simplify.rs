@@ -515,6 +515,7 @@ pub fn substitute(kind: &mut OpKind, of: impl Fn(ValueId) -> ValueId) {
         | OpKind::Provided(_)
         | OpKind::ConstTemplate { .. }
         | OpKind::ConstNull
+        | OpKind::RefusedString
         | OpKind::ConstUndefined
         | OpKind::ClosureStatic
         | OpKind::ObjectNew { .. }
@@ -763,7 +764,10 @@ pub(super) fn forward_stores(func: &mut Func) -> usize {
                     // count of the *source construct* and not of the pattern.
                     let stored_is_immortal = matches!(
                         func.values[value.0 as usize].kind,
-                        OpKind::ConstString(_) | OpKind::ConstNull | OpKind::ConstUndefined
+                        OpKind::ConstString(_)
+                            | OpKind::ConstNull
+                            | OpKind::RefusedString
+                            | OpKind::ConstUndefined
                     );
                     let owned_reference =
                         matches!(func.values[op.0 as usize].ty, HirType::Managed(_))
@@ -811,6 +815,7 @@ const fn leaves_fields_alone(kind: &OpKind) -> bool {
             | OpKind::RegExpMatcher(_)
             | OpKind::ConstTemplate { .. }
             | OpKind::ConstNull
+            | OpKind::RefusedString
             | OpKind::ConstUndefined
             | OpKind::Binary { .. }
             | OpKind::Unary { .. }

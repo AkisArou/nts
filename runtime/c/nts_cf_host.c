@@ -162,6 +162,7 @@ char *nts_nserror_message(void *error) {
 }
 
 void *nts_nsstring_of(const NtsString *string) {
+  NTS_NOT_REFUSED(string);
   if (!string) {
     return NULL;
   }

@@ -2278,6 +2278,7 @@ nts_each_traced(NtsHeader *object, void (*visit)(NtsHeader *)) {
 /* The out-of-line half of erased strict equality. Declared beside the inline
  * scalar forms in the header; here because they call through pointers. */
 bool nts_value_eq_string(NtsValue value, const NtsString *text) {
+  NTS_NOT_REFUSED(text);
   return value.tag == NTS_TAG_STRING &&
          nts_string_eq((const NtsString *)nts_value_reference(value), text);
 }
@@ -3391,6 +3392,7 @@ _Noreturn void nts_no_arm(const char *member) {
 }
 
 _Noreturn void nts_refused(const NtsString *what) {
+  NTS_NOT_REFUSED(what);
   fflush(stdout);
   fputs("nts: refused at run time: ", stderr);
   for (uint32_t at = 0; what && at < what->length; at++) {
@@ -3401,6 +3403,7 @@ _Noreturn void nts_refused(const NtsString *what) {
 }
 
 _Noreturn void nts_assertion_failed(const NtsString *what) {
+  NTS_NOT_REFUSED(what);
   fflush(stdout);
   fputs("nts: refused: ", stderr);
   for (uint32_t at = 0; what && at < what->length; at++) {
@@ -3411,6 +3414,7 @@ _Noreturn void nts_assertion_failed(const NtsString *what) {
 }
 
 _Noreturn void nts_no_arm_of(NtsValue subject, const NtsString *member) {
+  NTS_NOT_REFUSED(member);
   const char *name = "a value with no descriptor";
   if (NTS_TAG_IS_MANAGED(nts_value_tag(subject))) {
     const NtsHeader *header = (const NtsHeader *)nts_value_reference(subject);
@@ -3435,6 +3439,7 @@ _Noreturn void nts_no_arm_of(NtsValue subject, const NtsString *member) {
 }
 
 _Noreturn void nts_uncaught(NtsValue value, const NtsString *detail) {
+  NTS_NOT_REFUSED(detail);
   if (detail == NULL && (nts_value_tag(value) == NTS_TAG_OBJECT ||
                          nts_value_tag(value) == NTS_TAG_FUNCTION)) {
     const NtsHeader *object = nts_value_reference(value);
@@ -4222,6 +4227,7 @@ bool nts_array_includes_ref(const NtsArray *a, const void *needle) {
  * identity comparison would answer -1 -- the one cell of this that a shared
  * implementation gets wrong, and the reason strings have their own pair. */
 double nts_array_index_of_str(const NtsArray *a, const NtsString *needle) {
+  NTS_NOT_REFUSED(needle);
   const NtsString *const *items = NTS_ITEMS(a, const NtsString *);
   for (uint32_t at = 0; at < a->header.length; at++) {
     if (items[at] == needle || nts_string_eq(items[at], needle)) {
@@ -4232,6 +4238,7 @@ double nts_array_index_of_str(const NtsArray *a, const NtsString *needle) {
 }
 
 bool nts_array_includes_str(const NtsArray *a, const NtsString *needle) {
+  NTS_NOT_REFUSED(needle);
   return nts_array_index_of_str(a, needle) >= 0.0;
 }
 
@@ -4464,11 +4471,15 @@ static NtsString *nts_str_pad(const NtsString *s, double target,
 
 NtsString *nts_str_pad_start(const NtsString *s, double target,
                              const NtsString *pad) {
+  NTS_NOT_REFUSED(s);
+  NTS_NOT_REFUSED(pad);
   return nts_str_pad(s, target, pad, 1);
 }
 
 NtsString *nts_str_pad_end(const NtsString *s, double target,
                            const NtsString *pad) {
+  NTS_NOT_REFUSED(s);
+  NTS_NOT_REFUSED(pad);
   return nts_str_pad(s, target, pad, 0);
 }
 
@@ -4478,6 +4489,7 @@ NtsString *nts_str_pad_end(const NtsString *s, double target,
  * whole of the answer for them. A wide one answers from its facts, scanning
  * only what they do not yet cover. */
 bool nts_str_is_well_formed(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   if ((s->flags & NTS_TWO_BYTE) == 0) {
     return true;
   }
@@ -4487,6 +4499,7 @@ bool nts_str_is_well_formed(const NtsString *s) {
 
 /* The same string with every lone surrogate replaced by U+FFFD. */
 NtsString *nts_str_to_well_formed(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   int wide = (s->flags & NTS_TWO_BYTE) != 0;
   NtsString *out = nts_str_raw(s->length, wide);
   if (!wide) {
@@ -4636,6 +4649,18 @@ nts_concat_fill(NtsString *out, NtsUnits a, NtsUnits b, bool wide) {
   }
 }
 
+const NtsInlineString nts_string_refused = {
+    {&nts_desc_string1, NTS_IMMORTAL, NTS_STRING_STATIC, NTS_STRING_LIMIT + 1u},
+    NULL,
+    0u};
+
+void nts_refused_observed(const char *where) {
+  fprintf(stderr,
+          NTS_REFUSED "%s was handed a refused string (`nts_string_refused`)\n",
+          where);
+  abort();
+}
+
 /* `a + b` for the runtime's own strings, which stops past the storage bound
  * rather than answer null: a function's or a symbol's printed name. */
 static NtsString *nts_concat_own(const NtsString *a, const NtsString *b) {
@@ -4651,10 +4676,12 @@ static NtsString *nts_concat_own(const NtsString *a, const NtsString *b) {
 NtsString *nts_concat(const NtsString *a, const NtsString *b) {
   /* Each length is within the storage bound, below 2^31, so the sum does not
    * wrap; and once it is within the language's limit the allocation's own
-   * bound is proved, so this is the only test the call makes. */
+   * bound is proved, so this is the only test the call makes. The refused
+   * string's length is one past the limit, so an operand that is a refusal
+   * refuses here too. */
   const uint32_t total = a->length + b->length;
   if (total > NTS_STRING_LIMIT) {
-    return NULL;
+    return NTS_REFUSED_STRING;
   }
   const NtsUnits left = nts_units(a);
   const NtsUnits right = nts_units(b);
@@ -4755,6 +4782,10 @@ nts_str_grow_copy(const NtsString *a, uint32_t total, int wide) {
 /* `nts_str_grow_copy`, out of line, for a caller with no append of its own. */
 static NTS_NOINLINE NtsString *nts_str_regrow(const NtsString *a,
                                               uint32_t total, int wide) {
+  /* A refusal stays one: an append of nothing onto the refused string. */
+  if (a->length > NTS_STRING_LIMIT) {
+    return NTS_REFUSED_STRING;
+  }
   return nts_str_grow_copy(a, total, wide);
 }
 
@@ -4969,6 +5000,7 @@ static uint32_t nts_wide_facts(const uint16_t *units, uint32_t from,
  * no prefix: it is settled, so its whole facts are final, and it keeps them
  * exact (`NTS_STRING_EXACT`), false ones included. */
 uint32_t nts_str_scan_facts(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   uint32_t flags = s->flags;
   const bool wide = (flags & NTS_TWO_BYTE) != 0;
   uint32_t from = 0;
@@ -5266,6 +5298,7 @@ static double nts_str_find(const NtsString *s, const NtsString *needle,
 }
 
 double nts_str_code_point_at(const NtsString *s, double at) {
+  NTS_NOT_REFUSED(s);
   at = nts_to_integer(at);
   double unit = nts_str_char_code_at(s, at);
   if (unit != unit) {
@@ -5284,6 +5317,8 @@ double nts_str_code_point_at(const NtsString *s, double at) {
 }
 
 double nts_str_index_of(const NtsString *s, const NtsString *needle) {
+  NTS_NOT_REFUSED(s);
+  NTS_NOT_REFUSED(needle);
   return nts_str_find(s, needle, 0u, 0);
 }
 
@@ -5293,10 +5328,14 @@ double nts_str_index_of(const NtsString *s, const NtsString *needle) {
  * a scan that resumes -- is what wanted the other. */
 double nts_str_index_of_from(const NtsString *s, const NtsString *needle,
                              double from) {
+  NTS_NOT_REFUSED(s);
+  NTS_NOT_REFUSED(needle);
   return nts_str_find(s, needle, nts_str_clamp(from, s->length, 0), 0);
 }
 
 double nts_str_last_index_of(const NtsString *s, const NtsString *needle) {
+  NTS_NOT_REFUSED(s);
+  NTS_NOT_REFUSED(needle);
   return nts_str_find(s, needle, s->length, 1);
 }
 
@@ -5304,16 +5343,22 @@ double nts_str_last_index_of(const NtsString *s, const NtsString *needle) {
  * selects the end, just as an omitted or undefined position does. */
 double nts_str_last_index_of_from(const NtsString *s, const NtsString *needle,
                                   double from) {
+  NTS_NOT_REFUSED(s);
+  NTS_NOT_REFUSED(needle);
   uint32_t start = isnan(from) ? s->length : nts_str_clamp(from, s->length, 0);
   return nts_str_find(s, needle, start, 1);
 }
 
 bool nts_str_includes_from(const NtsString *s, const NtsString *needle,
                            double from) {
+  NTS_NOT_REFUSED(s);
+  NTS_NOT_REFUSED(needle);
   return nts_str_index_of_from(s, needle, from) >= 0.0;
 }
 
 bool nts_str_includes(const NtsString *s, const NtsString *needle) {
+  NTS_NOT_REFUSED(s);
+  NTS_NOT_REFUSED(needle);
   return nts_str_find(s, needle, 0u, 0) >= 0.0;
 }
 
@@ -5367,21 +5412,29 @@ static bool nts_str_matches_at(const NtsString *s, const NtsString *needle,
 }
 
 bool nts_str_starts_with(const NtsString *s, const NtsString *needle) {
+  NTS_NOT_REFUSED(s);
+  NTS_NOT_REFUSED(needle);
   return nts_str_matches_at(s, needle, 0u);
 }
 
 bool nts_str_starts_with_at(const NtsString *s, const NtsString *needle,
                             double at) {
+  NTS_NOT_REFUSED(s);
+  NTS_NOT_REFUSED(needle);
   return nts_str_matches_at(s, needle, nts_str_clamp_in(at, s->length, 0, 1));
 }
 
 bool nts_str_ends_with(const NtsString *s, const NtsString *needle) {
+  NTS_NOT_REFUSED(s);
+  NTS_NOT_REFUSED(needle);
   return needle->length <= s->length &&
          nts_str_matches_at(s, needle, s->length - needle->length);
 }
 
 bool nts_str_ends_with_at(const NtsString *s, const NtsString *needle,
                           double at) {
+  NTS_NOT_REFUSED(s);
+  NTS_NOT_REFUSED(needle);
   uint32_t end = nts_str_clamp(at, s->length, 0);
   return needle->length <= end &&
          nts_str_matches_at(s, needle, end - needle->length);
@@ -5389,6 +5442,7 @@ bool nts_str_ends_with_at(const NtsString *s, const NtsString *needle,
 
 NtsString *nts_str_char_at_into(NtsHeader *into, const NtsString *s,
                                 double at) {
+  NTS_NOT_REFUSED(s);
   at = nts_to_integer(at);
   if (at < 0 || at >= (double)s->length) {
     /* Out of range is the empty string, unlike `charCodeAt`'s NaN. */
@@ -5399,6 +5453,7 @@ NtsString *nts_str_char_at_into(NtsHeader *into, const NtsString *s,
 }
 
 NtsString *nts_str_char_at(const NtsString *s, double at) {
+  NTS_NOT_REFUSED(s);
   return nts_str_char_at_into(NULL, s, at);
 }
 
@@ -5411,6 +5466,7 @@ NtsString *nts_str_char_at(const NtsString *s, double at) {
  * bargain rather than inventing a third answer: an index outside the string
  * stops the program where an index outside an array would. */
 NtsString *nts_str_at_into(NtsHeader *into, const NtsString *s, double at) {
+  NTS_NOT_REFUSED(s);
   /* **Not `nts_to_integer` first.** A property key is an *index* only when it
    * is a non-negative integer, so node answers `undefined` for `s[1.7]` and
    * `s[NaN]`: `"1.7"` and `"NaN"` are property names that are not there.
@@ -5432,6 +5488,7 @@ NtsString *nts_str_at_into(NtsHeader *into, const NtsString *s, double at) {
 }
 
 NtsString *nts_str_at(const NtsString *s, double at) {
+  NTS_NOT_REFUSED(s);
   return nts_str_at_into(NULL, s, at);
 }
 
@@ -5446,6 +5503,7 @@ NtsString *nts_str_at(const NtsString *s, double at) {
  * And `at` is the only one of the three that counts a negative index from the
  * end, which is the reason the method exists at all. */
 NtsString *nts_str_relative_at(const NtsString *s, double at) {
+  NTS_NOT_REFUSED(s);
   double offset = nts_relative_offset(at, s->length);
   if (offset < 0) {
     return NULL;
@@ -5455,6 +5513,7 @@ NtsString *nts_str_relative_at(const NtsString *s, double at) {
 }
 
 NtsString *nts_str_repeat(const NtsString *s, double times) {
+  NTS_NOT_REFUSED(s);
   if (!(times >= 1.0) || s->length == 0u) {
     return nts_str_alloc(0, 0);
   }
@@ -5479,6 +5538,7 @@ NtsString *nts_str_repeat(const NtsString *s, double times) {
 
 NtsString *nts_str_slice_into(NtsHeader *into, const NtsString *s, double from,
                               double to) {
+  NTS_NOT_REFUSED(s);
   /* Negative counts from the end, which is what distinguishes `slice` from
    * `substring`. */
   uint32_t start = nts_str_clamp(from, s->length, 1);
@@ -5487,11 +5547,13 @@ NtsString *nts_str_slice_into(NtsHeader *into, const NtsString *s, double from,
 }
 
 NtsString *nts_str_slice(const NtsString *s, double from, double to) {
+  NTS_NOT_REFUSED(s);
   return nts_str_slice_into(NULL, s, from, to);
 }
 
 NtsString *nts_str_substring_general(NtsHeader *into, const NtsString *s,
                                      double from, double to) {
+  NTS_NOT_REFUSED(s);
   /* Negative clamps to zero and the two ends swap if they are out of order,
    * which is what distinguishes `substring` from `slice`. */
   uint32_t start = nts_str_clamp(from, s->length, 0);
@@ -5505,6 +5567,7 @@ NtsString *nts_str_substring_general(NtsHeader *into, const NtsString *s,
 }
 
 NtsString *nts_str_substring(const NtsString *s, double from, double to) {
+  NTS_NOT_REFUSED(s);
   return nts_str_substring_general(NULL, s, from, to);
 }
 
@@ -5611,7 +5674,9 @@ static NTS_NOINLINE NtsString *
 nts_str_add_string_grown(NtsString *a, NtsUnits right, int consume) {
   const uint32_t at = a->length;
   NtsString *out = nts_str_grow(a, right.length, right.wide);
-  if (out != NULL) {
+  if (out == NULL) {
+    out = NTS_REFUSED_STRING;
+  } else {
     nts_str_put_string(out, at, right);
   }
   return nts_str_replaced(out, a, consume);
@@ -5657,7 +5722,9 @@ static NTS_NOINLINE NtsString *
 nts_str_add_unit_grown(NtsString *a, uint16_t unit, int consume) {
   const uint32_t at = a->length;
   NtsString *out = nts_str_grow(a, 1u, unit > 0xFFu);
-  if (out != NULL) {
+  if (out == NULL) {
+    out = NTS_REFUSED_STRING;
+  } else {
     nts_str_put_unit(out, at, unit);
   }
   return nts_str_replaced(out, a, consume);
@@ -5726,7 +5793,9 @@ static NTS_NOINLINE NtsString *
 nts_str_add_number_grown(NtsString *a, NtsNumberText *t, int consume) {
   const uint32_t at = a->length;
   NtsString *out = nts_str_grow(a, t->length, 0);
-  if (out != NULL) {
+  if (out == NULL) {
+    out = NTS_REFUSED_STRING;
+  } else {
     nts_str_put_number(out, at, t);
   }
   return nts_str_replaced(out, a, consume);
@@ -5809,7 +5878,9 @@ nts_str_add_slice_grown(NtsString *a, const NtsString *s, uint32_t start,
                         uint32_t length, int wide, int consume) {
   const uint32_t at = a->length;
   NtsString *out = nts_str_grow(a, length, wide);
-  if (out != NULL) {
+  if (out == NULL) {
+    out = NTS_REFUSED_STRING;
+  } else {
     nts_str_put_slice(out, at, s, start, length);
   }
   return nts_str_replaced(out, a, consume);
@@ -5854,20 +5925,24 @@ nts_str_concat_number(const NtsString *a, double n) {
 }
 
 NtsString *nts_str_append_at(NtsString *a, const NtsString *s, double at) {
+  NTS_NOT_REFUSED(s);
   return nts_str_add_at(a, s, at, 1);
 }
 
 NtsString *nts_str_concat_at(const NtsString *a, const NtsString *s,
                              double at) {
+  NTS_NOT_REFUSED(s);
   return nts_str_add_at((NtsString *)a, s, at, 0);
 }
 
 NtsString *nts_str_append_char_at(NtsString *a, const NtsString *s, double at) {
+  NTS_NOT_REFUSED(s);
   return nts_str_add_char_at(a, s, at, 1);
 }
 
 NtsString *nts_str_concat_char_at(const NtsString *a, const NtsString *s,
                                   double at) {
+  NTS_NOT_REFUSED(s);
   return nts_str_add_char_at((NtsString *)a, s, at, 0);
 }
 
@@ -5883,11 +5958,13 @@ NtsString *nts_str_concat_char_code(const NtsString *a, double code) {
 
 NtsString *nts_str_append_slice(NtsString *a, const NtsString *s, double from,
                                 double to) {
+  NTS_NOT_REFUSED(s);
   return nts_str_add_slice(a, s, from, to, 1);
 }
 
 NtsString *nts_str_concat_slice(const NtsString *a, const NtsString *s,
                                 double from, double to) {
+  NTS_NOT_REFUSED(s);
   return nts_str_add_slice((NtsString *)a, s, from, to, 0);
 }
 
@@ -6275,7 +6352,9 @@ nts_str_add_json_quoted_grown(NtsString *a, const NtsString *s, uint32_t first,
   }
   const uint32_t at = a->length;
   NtsString *out = nts_str_grow(a, room, wide);
-  if (out != NULL) {
+  if (out == NULL) {
+    out = NTS_REFUSED_STRING;
+  } else {
     out->length = nts_json_write(out, at, s, first);
   }
   return nts_str_replaced(out, a, consume);
@@ -6296,6 +6375,7 @@ nts_str_add_json_quoted(NtsString *a, const NtsString *s, int consume) {
 }
 
 NtsString *nts_json_quote(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   const uint32_t first = nts_json_first_escape_at(s, 0u);
   NtsString *out = nts_str_allocate_total(nts_json_room(s, first),
                                           (s->flags & NTS_TWO_BYTE) != 0);
@@ -6306,6 +6386,7 @@ NtsString *nts_json_quote(const NtsString *s) {
 }
 
 double nts_json_first_escape(const NtsString *s, double from) {
+  NTS_NOT_REFUSED(s);
   /* The TypeScript loop's own guard: nothing from the end on, nor from NaN. */
   if (!(from < (double)s->length)) {
     return -1.0;
@@ -6316,10 +6397,12 @@ double nts_json_first_escape(const NtsString *s, double from) {
 }
 
 NtsString *nts_str_append_json_quoted(NtsString *a, const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   return nts_str_add_json_quoted(a, s, 1);
 }
 
 NtsString *nts_str_concat_json_quoted(const NtsString *a, const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   return nts_str_add_json_quoted((NtsString *)a, s, 0);
 }
 
@@ -6534,6 +6617,7 @@ uint32_t nts_view_index_fn(const NtsView *view, double index) {
 __attribute__((always_inline)) NtsString *
 nts_str_substring_into_fn(NtsHeader *into, const NtsString *s, double from,
                           double to) {
+  NTS_NOT_REFUSED(s);
   return nts_str_substring_into(into, s, from, to);
 }
 
@@ -6555,27 +6639,33 @@ uint16_t nts_to_uint16_fn(double x) { return nts_to_uint16(x); }
  * with a short circuit between them, and an LLVM backend that inlined it would
  * have to invent a basic block to keep the load out of the null case. */
 uint16_t nts_unit_fn(const NtsString *s, uint32_t at) {
+  NTS_NOT_REFUSED(s);
   return nts_unit(s, at);
 }
 
 double nts_str_char_code_at_fn(const NtsString *s, double at) {
+  NTS_NOT_REFUSED(s);
   return nts_str_char_code_at(s, at);
 }
 
 double nts_str_char_code_at_int_fn(const NtsString *s, int64_t at) {
+  NTS_NOT_REFUSED(s);
   return nts_str_char_code_at_int(s, at);
 }
 
 __attribute__((always_inline)) uint16_t nts_inline_unit_fn(const NtsString *s,
                                                            uint32_t at) {
+  NTS_NOT_REFUSED(s);
   return nts_inline_unit(s, at);
 }
 
 double nts_inline_char_code_at_fn(const NtsString *s, double at) {
+  NTS_NOT_REFUSED(s);
   return nts_inline_char_code_at(s, at);
 }
 
 double nts_inline_char_code_at_int_fn(const NtsString *s, int64_t at) {
+  NTS_NOT_REFUSED(s);
   return nts_inline_char_code_at_int(s, at);
 }
 
@@ -6752,7 +6842,8 @@ static void nts_join_put(NtsString *out, uint32_t offset, const char *from,
 }
 
 /* Descriptor printing uses the storage check. A source join supplies its own
- * semantic limit and can turn a null result into a catchable RangeError. */
+ * semantic limit, past which it answers the refused string, which the program
+ * turns into a catchable RangeError. */
 static inline NtsString *nts_str_join_allocation(uint64_t total, int wide,
                                                  uint32_t limit) {
   if (limit != UINT32_MAX && total > limit) {
@@ -6774,6 +6865,7 @@ static inline NtsString *nts_str_join_allocation(uint64_t total, int wide,
  * formats to is ASCII. */
 NtsString *nts_array_join_num_bounded(const NtsArray *a, const NtsString *sep,
                                       uint32_t limit) {
+  NTS_NOT_REFUSED(sep);
   const double *items = NTS_ITEMS(a, const double);
   uint32_t count = a->header.length;
   char scratch[32];
@@ -6784,7 +6876,7 @@ NtsString *nts_array_join_num_bounded(const NtsArray *a, const NtsString *sep,
   int wide = count > 1u && (sep->flags & NTS_TWO_BYTE) != 0;
   NtsString *out = nts_str_join_allocation(total, wide, limit);
   if (!out) {
-    return NULL;
+    return NTS_REFUSED_STRING;
   }
   uint32_t written = 0;
   for (uint32_t at = 0; at < count; at++) {
@@ -6800,6 +6892,7 @@ NtsString *nts_array_join_num_bounded(const NtsArray *a, const NtsString *sep,
 }
 
 NtsString *nts_array_join_num(const NtsArray *a, const NtsString *sep) {
+  NTS_NOT_REFUSED(sep);
   return nts_array_join_num_bounded(a, sep, UINT32_MAX);
 }
 
@@ -6808,6 +6901,7 @@ NtsString *nts_array_join_num(const NtsArray *a, const NtsString *sep) {
  * one place that knows how to fetch one. */
 NtsString *nts_view_join_bounded(const NtsView *view, const NtsString *sep,
                                  uint32_t limit) {
+  NTS_NOT_REFUSED(sep);
   uint32_t count = (uint32_t)nts_view_length(view);
   char scratch[32];
   uint64_t total = count > 1u ? (uint64_t)sep->length * (count - 1u) : 0u;
@@ -6817,7 +6911,7 @@ NtsString *nts_view_join_bounded(const NtsView *view, const NtsString *sep,
   int wide = count > 1u && (sep->flags & NTS_TWO_BYTE) != 0;
   NtsString *out = nts_str_join_allocation(total, wide, limit);
   if (!out) {
-    return NULL;
+    return NTS_REFUSED_STRING;
   }
   uint32_t written = 0;
   for (uint32_t at = 0; at < count; at++) {
@@ -6833,6 +6927,7 @@ NtsString *nts_view_join_bounded(const NtsView *view, const NtsString *sep,
 }
 
 NtsString *nts_view_join(const NtsView *view, const NtsString *sep) {
+  NTS_NOT_REFUSED(sep);
   return nts_view_join_bounded(view, sep, UINT32_MAX);
 }
 
@@ -6864,6 +6959,7 @@ nts_array_join_str_fill(unsigned char *out, const NtsString *const *items,
 
 NtsString *nts_array_join_str_bounded(const NtsArray *a, const NtsString *sep,
                                       uint32_t limit) {
+  NTS_NOT_REFUSED(sep);
   const NtsString *const *items = NTS_ITEMS(a, const NtsString *);
   const uint32_t count = a->header.length;
   const NtsUnits separator = count > 1u ? nts_units(sep) : (NtsUnits){0};
@@ -6880,7 +6976,7 @@ NtsString *nts_array_join_str_bounded(const NtsArray *a, const NtsString *sep,
   }
   NtsString *out = nts_str_join_allocation(total, wide, limit);
   if (!out) {
-    return NULL;
+    return NTS_REFUSED_STRING;
   }
   unsigned char *units = (unsigned char *)out + NTS_STRING_UNITS;
   if (wide) {
@@ -6892,6 +6988,7 @@ NtsString *nts_array_join_str_bounded(const NtsArray *a, const NtsString *sep,
 }
 
 NtsString *nts_array_join_str(const NtsArray *a, const NtsString *sep) {
+  NTS_NOT_REFUSED(sep);
   return nts_array_join_str_bounded(a, sep, UINT32_MAX);
 }
 
@@ -8741,14 +8838,17 @@ finish:
 }
 
 void nts_console_write(const NtsString *line, bool to_stderr) {
+  NTS_NOT_REFUSED(line);
   (void)nts_stdio_write(line, to_stderr, true);
 }
 
 double nts_write_stdout(const NtsString *text) {
+  NTS_NOT_REFUSED(text);
   return nts_stdio_write(text, false, false);
 }
 
 double nts_write_stderr(const NtsString *text) {
+  NTS_NOT_REFUSED(text);
   return nts_stdio_write(text, true, false);
 }
 
@@ -8803,6 +8903,7 @@ static char *nts_cstring_copy(const NtsString *s, bool ascii) {
 }
 
 const char *nts_string_to_cstring(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   if (s == NULL) {
     return NULL;
   }
@@ -8824,6 +8925,7 @@ static inline void nts_cstring_handoff(char *copy) {
 }
 
 char *nts_string_to_owned_cstring(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   if (s == NULL) {
     return NULL;
   }
@@ -9061,6 +9163,7 @@ static uint32_t nts_first_zero_unit(const NtsString *s) {
 }
 
 const uint16_t *nts_string_to_utf16(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   if (s == NULL) {
     return NULL;
   }
@@ -9319,6 +9422,7 @@ static bool nts_str_integer(const NtsString *s, NtsIntegerString *out) {
 }
 
 double nts_bigint_compare_string(__int128 value, const NtsString *text) {
+  NTS_NOT_REFUSED(text);
   NtsIntegerString parsed;
   if (!nts_str_integer(text, &parsed)) {
     return (double)NAN;
@@ -9667,6 +9771,7 @@ static NtsString *nts_uri_string(const uint16_t *units, uint32_t length) {
  * `"/"`. That is not a nicety -- `decodeURI` exists to leave a URI's structure
  * intact, so decoding its separators would change what the string means. */
 NtsString *nts_decode_uri(const NtsString *s, double component) {
+  NTS_NOT_REFUSED(s);
   if (!s) {
     return NULL;
   }
@@ -9774,6 +9879,7 @@ NtsString *nts_decode_uri(const NtsString *s, double component) {
 /* `encodeURI` and `encodeURIComponent`. `NULL` is a `URIError`, which here
  * means an unpaired surrogate: there is no UTF-8 for half a character. */
 NtsString *nts_encode_uri(const NtsString *s, double component) {
+  NTS_NOT_REFUSED(s);
   if (!s) {
     return NULL;
   }
@@ -9851,6 +9957,7 @@ NtsString *nts_encode_uri(const NtsString *s, double component) {
  * its answer is the nearest double -- `-0` and `1e400` (Infinity) included.
  * Here rather than beside the scan because ffc is this file's. */
 double nts_json_number(const NtsString *s, const NtsArray *tape, double at) {
+  NTS_NOT_REFUSED(s);
   const double *items = NTS_ITEMS(tape, const double);
   const uint32_t entry = (uint32_t)at;
   const uint32_t start = (uint32_t)items[entry + 1];
@@ -9877,6 +9984,7 @@ double nts_json_number(const NtsString *s, const NtsArray *tape, double at) {
 }
 
 double nts_parse_float(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   if (!s) {
     return (double)NAN;
   }
@@ -9974,6 +10082,7 @@ double nts_parse_float(const NtsString *s) {
 }
 
 double nts_parse_int(const NtsString *s, int32_t base) {
+  NTS_NOT_REFUSED(s);
   if (!s) {
     return (double)NAN;
   }
@@ -10036,6 +10145,7 @@ double nts_parse_int(const NtsString *s, int32_t base) {
 }
 
 double nts_str_to_number(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   if (s == NULL) {
     return 0.0;
   }
@@ -10088,14 +10198,17 @@ double nts_str_to_number(const NtsString *s) {
 }
 
 NtsString *nts_str_trim(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   return nts_str_trimmed(s, true, true);
 }
 
 NtsString *nts_str_trim_start(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   return nts_str_trimmed(s, true, false);
 }
 
 NtsString *nts_str_trim_end(const NtsString *s) {
+  NTS_NOT_REFUSED(s);
   return nts_str_trimmed(s, false, true);
 }
 
@@ -10117,6 +10230,8 @@ NtsString *nts_str_trim_end(const NtsString *s) {
  * where `for...of` over the same string counts points.
  */
 NtsArray *nts_str_split(const NtsString *s, const NtsString *sep) {
+  NTS_NOT_REFUSED(s);
+  NTS_NOT_REFUSED(sep);
   if (sep->length == 0) {
     NtsArray *out = nts_array_new(&nts_desc_ref, (double)s->length);
     for (uint32_t at = 0; at < s->length; at++) {
@@ -10281,6 +10396,9 @@ static uint32_t nts_str_expand(const NtsString *rep, const NtsString *s,
 
 NtsString *nts_str_replace_general(const NtsString *s, const NtsString *pattern,
                                    const NtsString *replacement, bool all) {
+  NTS_NOT_REFUSED(s);
+  NTS_NOT_REFUSED(pattern);
+  NTS_NOT_REFUSED(replacement);
   /* An empty pattern advances by one so the walk terminates; a non-empty one
    * resumes past the match, which is what keeps `"aaa".replaceAll("aa", "b")`
    * to a single replacement, as node has it. */
@@ -10341,11 +10459,17 @@ NtsString *nts_str_replace_general(const NtsString *s, const NtsString *pattern,
 
 NtsString *nts_str_replace(const NtsString *s, const NtsString *pattern,
                            const NtsString *replacement) {
+  NTS_NOT_REFUSED(s);
+  NTS_NOT_REFUSED(pattern);
+  NTS_NOT_REFUSED(replacement);
   return nts_str_replace_general(s, pattern, replacement, false);
 }
 
 NtsString *nts_str_replace_all(const NtsString *s, const NtsString *pattern,
                                const NtsString *replacement) {
+  NTS_NOT_REFUSED(s);
+  NTS_NOT_REFUSED(pattern);
+  NTS_NOT_REFUSED(replacement);
   return nts_str_replace_general(s, pattern, replacement, true);
 }
 
@@ -10413,6 +10537,8 @@ nts_string_eq_storage(const NtsString *a, const NtsString *b,
 }
 
 bool nts_string_eq(const NtsString *a, const NtsString *b) {
+  NTS_NOT_REFUSED(a);
+  NTS_NOT_REFUSED(b);
   return nts_string_eq_storage(a, b, 0u);
 }
 
@@ -10482,6 +10608,8 @@ nts_string_cmp_narrow(const NtsString *a, const NtsString *b,
 }
 
 int nts_string_cmp(const NtsString *a, const NtsString *b) {
+  NTS_NOT_REFUSED(a);
+  NTS_NOT_REFUSED(b);
   if (a == b) {
     return 0;
   }
@@ -11273,6 +11401,7 @@ void nts_regexp_set_last_index(NtsRegExp *regexp, double index) {
 }
 
 bool nts_regexp_test(NtsRegExp *regexp, const NtsString *input) {
+  NTS_NOT_REFUSED(input);
   const NtsRegExpMatcher *matcher = regexp->matcher;
   const bool update =
       (matcher->flags & (NTS_REGEXP_GLOBAL | NTS_REGEXP_STICKY)) != 0;
@@ -12549,6 +12678,7 @@ static const NtsDescriptor nts_desc_symbol = {
  * So it is not a leak; it is the semantics. */
 
 NtsSymbol *nts_symbol_new(NtsString *description) {
+  NTS_NOT_REFUSED(description);
   NtsSymbol *symbol = (NtsSymbol *)nts_alloc(sizeof(NtsSymbol));
   symbol->header.descriptor = &nts_desc_symbol;
   symbol->header.reserved = nts_fresh_count();
@@ -12564,6 +12694,7 @@ NtsSymbol *nts_symbol_new(NtsString *description) {
 }
 
 NtsSymbol *nts_symbol_for(NtsString *key) {
+  NTS_NOT_REFUSED(key);
   if (!nts_env->symbol_registry) {
     nts_env->symbol_registry =
         nts_map_alloc(&nts_desc_map, NTS_KEY_STRING, NTS_MAP_TAGGED);
@@ -14077,6 +14208,7 @@ double nts_set_key_at_f64(const NtsMap *set, int32_t at) {
  * itself, which is what JavaScript does with unpaired surrogates rather than
  * an error. */
 double nts_str_point_width(const NtsString *s, double at) {
+  NTS_NOT_REFUSED(s);
   if (!(at >= 0.0) || at + 1.0 >= (double)s->length) {
     return 1.0;
   }

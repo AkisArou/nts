@@ -108,6 +108,7 @@ pub mod own;
 pub mod project_policy;
 pub mod rc;
 pub mod reachable;
+mod refusal_spans;
 mod refused;
 pub mod regexp;
 pub mod regions;
@@ -1748,6 +1749,18 @@ pub enum OpKind {
     ///
     /// See [`OpKind::ConstNull`] for why the two are separate.
     ConstUndefined,
+    /// The refused string: what a string-building operation answers where the
+    /// string would pass the language's limit ([`string_limit`]), in place of
+    /// building it. A program never sees it: the operation's refusal test
+    /// compares the answer with this and throws `RangeError` first
+    /// ([`refusal_spans`]). Typed as the string it stands in for.
+    ///
+    /// Not [`OpKind::ConstNull`]: the native runtimes answer one immortal
+    /// string (`nts_string_refused`), whose length past the limit makes every
+    /// operation it reaches refuse again at no cost to the path with room,
+    /// while the JVM answers `null`. Each backend spells it as its runtime
+    /// does.
+    RefusedString,
     ObjectNew {
         frame: bool,
     },
@@ -9187,13 +9200,20 @@ fn prepare_lowered(
     // A string a call builds only for its caller to append is built in the
     // caller's string instead, under counting (`destinations`). Before escape
     // and counting, which have to see the variants and the calls sent to them.
-    destinations::pass(
+    let variants = destinations::pass(
         &mut program,
         options.provider,
         options.roots,
         options.backend,
         foreign_counts,
     );
+
+    // One refusal test for each run of string-building operations nothing
+    // else observes (`refusal_spans`). After the variants and the folds that
+    // decide each operation's final form, which is what says whether it
+    // carries a refusal; before escape and counting, which count on the tests
+    // that are left.
+    refusal_spans::carry(&mut program, &variants);
 
     // A decided test leaves a jump, not a lifetime boundary. Canonicalize all
     // straight-line chains before escape, ownership and counting: retaining a

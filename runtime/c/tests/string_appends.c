@@ -425,7 +425,51 @@ static bool concat_refuses(uint64_t length) {
   NtsInlineString right = {.header = {.length = (uint32_t)((length + 1u) / 2u)},
                            .data = &byte};
   return nts_concat((const NtsString *)&left, (const NtsString *)&right) ==
-         NULL;
+         NTS_REFUSED_STRING;
+}
+
+/* A refusal carries through every string-building helper it reaches: each
+ * answers the refused string again, allocating nothing, and a consuming
+ * helper still gives back the string it was handed, once. */
+static void refusal_carries(void) {
+  const size_t live = nts_live_count();
+  NtsString *refused = NTS_REFUSED_STRING;
+  NtsString *text = exact("xyz");
+  NtsString *empty = exact("");
+  check("the refused string is one past the language's limit, and immortal",
+        refused->length == NTS_STRING_LIMIT + 1u &&
+            refused->reserved == NTS_IMMORTAL &&
+            (refused->flags & NTS_GROWN) == 0u);
+  check("a concatenation with a refusal on either side is refused",
+        nts_concat(refused, text) == refused &&
+            nts_concat(text, refused) == refused &&
+            nts_concat(refused, refused) == refused);
+  check("each append onto a refusal is refused",
+        nts_str_append(refused, text) == refused &&
+            nts_str_append(refused, empty) == refused &&
+            nts_str_append_number(refused, 1.5) == refused &&
+            nts_str_append_char_code(refused, 65.0) == refused &&
+            nts_str_append_char_at(refused, text, 1.0) == refused &&
+            nts_str_append_at(refused, text, 1.0) == refused &&
+            nts_str_append_slice(refused, text, 0.0, 2.0) == refused &&
+            nts_str_append_slice(refused, text, 1.0, 1.0) == refused &&
+            nts_str_append_json_quoted(refused, text) == refused);
+  check("each non-consuming append onto a refusal is refused",
+        nts_str_concat_grown(refused, text) == refused &&
+            nts_str_concat_number(refused, 1.5) == refused &&
+            nts_str_concat_char_code(refused, 65.0) == refused &&
+            nts_str_concat_char_at(refused, text, 1.0) == refused &&
+            nts_str_concat_at(refused, text, 1.0) == refused &&
+            nts_str_concat_slice(refused, text, 0.0, 2.0) == refused &&
+            nts_str_concat_slice(refused, text, 1.0, 1.0) == refused &&
+            nts_str_concat_json_quoted(refused, text) == refused);
+  NtsString *held = grown("abc");
+  check("a refusal appended onto a string is refused, and gives the string "
+        "back",
+        nts_str_append(held, refused) == refused);
+  nts_release((NtsHeader *)text);
+  nts_release((NtsHeader *)empty);
+  check("a refusal leaves nothing alive", nts_live_count() == live);
 }
 
 static bool concat_stops_at_bound(uint64_t length) {
@@ -660,7 +704,8 @@ int main(void) {
   pending_append("slice", append_slice, "yz");
   pending_through_a_leaf_loop();
   exact_concat_parts();
-  check("a pair past the language's limit answers null, reading no unit",
+  refusal_carries();
+  check("a pair past the language's limit is refused, reading no unit",
         concat_refuses(NTS_STRING_LIMIT + 1u) &&
             concat_refuses((uint64_t)NTS_MAX_LENGTH + 1u) &&
             concat_refuses(2u * (uint64_t)NTS_MAX_LENGTH));

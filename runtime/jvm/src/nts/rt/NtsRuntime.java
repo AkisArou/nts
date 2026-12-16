@@ -788,23 +788,29 @@ public final class NtsRuntime {
 
     /**
      * {@code a + b}, or null where it would pass {@link #STRING_LIMIT}. The
-     * backend calls this where the program tests the answer, and throws
-     * {@code RangeError} on null; nothing is built past the limit.
+     * backend calls this where the lengths could pass it, and the program
+     * throws {@code RangeError} on null where it tests the answer; nothing is
+     * built past the limit. A refusal carries: handed a null, this answers
+     * null, so one test can stand for a run of these.
      */
     public static String concatWithin(String a, String b) {
-        if ((long) a.length() + b.length() > STRING_LIMIT) { return null; }
+        if (a == null || b == null || (long) a.length() + b.length() > STRING_LIMIT) {
+            return null;
+        }
         return a.concat(b);
     }
 
     /** {@code into += s} on a builder, by {@link #concatWithin}'s rule. */
     public static StringBuilder appendWithin(StringBuilder into, String s) {
-        if ((long) into.length() + s.length() > STRING_LIMIT) { return null; }
+        if (into == null || s == null || (long) into.length() + s.length() > STRING_LIMIT) {
+            return null;
+        }
         return into.append(s);
     }
 
     /** {@link #appendCharCode}, by {@link #concatWithin}'s rule. */
     public static StringBuilder appendCharCodeWithin(StringBuilder into, double code) {
-        if (into.length() >= STRING_LIMIT) { return null; }
+        if (into == null || into.length() >= STRING_LIMIT) { return null; }
         return into.append((char) toUint16(code));
     }
     public static String stringFromCodePoint(double code) { return new String(Character.toChars((int) toInteger(code))); }
