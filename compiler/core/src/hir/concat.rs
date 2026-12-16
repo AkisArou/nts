@@ -214,6 +214,70 @@ fn link_parts(func: &Func, value: ValueId, inner: &FxHashSet<ValueId>, parts: &m
     }
 }
 
+/// What planning a function's folds reads of it: each value's readers, each
+/// concatenation's refusal tests, each refusal null's test counts, where each
+/// value is, and the concatenations in reverse postorder.
+struct Scan {
+    reads: Vec<Read>,
+    tests: FxHashMap<ValueId, Vec<ValueId>>,
+    /// Each refusal test's null, and how many tests compare with it, then how
+    /// many of them a fold rewrites: a null only rewritten tests read goes
+    /// with them.
+    nulls: FxHashMap<ValueId, (usize, usize)>,
+    locations: Vec<(BlockId, usize)>,
+    operations: Vec<ValueId>,
+}
+
+fn scan(func: &Func) -> Scan {
+    let order = super::flow::reverse_postorder(func);
+    let mut reads = vec![Read::None; func.values.len()];
+    let mut tests: FxHashMap<ValueId, Vec<ValueId>> = FxHashMap::default();
+    let mut nulls: FxHashMap<ValueId, (usize, usize)> = FxHashMap::default();
+    let mut locations = vec![(BlockId(0), 0); func.values.len()];
+    let mut operations = Vec::new();
+    for at in order {
+        let block = &func.blocks[at.0 as usize];
+        for &id in &block.params {
+            locations[id.0 as usize] = (at, 0);
+        }
+        for (position, &id) in block.ops.iter().enumerate() {
+            locations[id.0 as usize] = (at, position);
+            // A refusal test reads no unit of the string; a folded link's
+            // is kept or covered below.
+            if let Some(tested) = super::string_limit::refused(func, func.value(id))
+                && concat(func.value(tested)).is_some()
+            {
+                tests.entry(tested).or_default().push(id);
+                nulls.entry(null_of(func, id)).or_default().0 += 1;
+                continue;
+            }
+            for operand in operands_of(&func.value(id).kind) {
+                // A primitive format's frame descriptor supplies the same length
+                // as the string it replaces. This read need not force a copy.
+                if matches!(func.value(id).kind, OpKind::Length(_))
+                    && conversion(func.value(operand)).is_some()
+                {
+                    continue;
+                }
+                reads[operand.0 as usize].record(Some(id));
+            }
+            if concat(func.value(id)).is_some() {
+                operations.push(id);
+            }
+        }
+        for operand in operands_of_terminator(&block.terminator) {
+            reads[operand.0 as usize].record(None);
+        }
+    }
+    Scan {
+        reads,
+        tests,
+        nulls,
+        locations,
+        operations,
+    }
+}
+
 /// The links one copy folds, with what deciding their refusal tests reads.
 struct Links<'a> {
     inner: &'a [ValueId],
@@ -256,48 +320,13 @@ pub(super) fn plan(func: &Func, reuse: Option<Reuse<'_>>) -> Fold {
     if !has_concatenation(func) {
         return Fold::default();
     }
-    let order = super::flow::reverse_postorder(func);
-    let mut reads = vec![Read::None; func.values.len()];
-    let mut tests: FxHashMap<ValueId, Vec<ValueId>> = FxHashMap::default();
-    // Each refusal test's null, and how many tests compare with it: a null
-    // only rewritten tests read goes with them.
-    let mut nulls: FxHashMap<ValueId, (usize, usize)> = FxHashMap::default();
-    let mut locations = vec![(BlockId(0), 0); func.values.len()];
-    let mut operations = Vec::new();
-    for at in order {
-        let block = &func.blocks[at.0 as usize];
-        for &id in &block.params {
-            locations[id.0 as usize] = (at, 0);
-        }
-        for (position, &id) in block.ops.iter().enumerate() {
-            locations[id.0 as usize] = (at, position);
-            // A refusal test reads no unit of the string; a folded link's
-            // is kept or covered below.
-            if let Some(tested) = super::string_limit::refused(func, func.value(id))
-                && concat(func.value(tested)).is_some()
-            {
-                tests.entry(tested).or_default().push(id);
-                nulls.entry(null_of(func, id)).or_default().0 += 1;
-                continue;
-            }
-            for operand in operands_of(&func.value(id).kind) {
-                // A primitive format's frame descriptor supplies the same length
-                // as the string it replaces. This read need not force a copy.
-                if matches!(func.value(id).kind, OpKind::Length(_))
-                    && conversion(func.value(operand)).is_some()
-                {
-                    continue;
-                }
-                reads[operand.0 as usize].record(Some(id));
-            }
-            if concat(func.value(id)).is_some() {
-                operations.push(id);
-            }
-        }
-        for operand in operands_of_terminator(&block.terminator) {
-            reads[operand.0 as usize].record(None);
-        }
-    }
+    let Scan {
+        reads,
+        tests,
+        mut nulls,
+        locations,
+        operations,
+    } = scan(func);
     let mut revisits = FxHashMap::default();
     let mut same_execution = |producer: ValueId, copy: ValueId| {
         let producer = locations[producer.0 as usize].0;
