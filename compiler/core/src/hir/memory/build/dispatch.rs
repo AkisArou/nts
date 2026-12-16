@@ -21,6 +21,8 @@
 //! over-approximation, and only past the bound. The memory report reads the
 //! exact caller relation through [`Builder::dispatch_summary_calls`].
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::graph::Node;
@@ -59,11 +61,29 @@ struct DispatchSummary {
     /// Calls past the bound: their context and call.
     members: Vec<(usize, ValueId)>,
     /// Merged contexts the summary reaches, in link order.
-    fallbacks: Vec<usize>,
+    fallbacks: Vec<FallbackContext>,
     /// Some implementation's parametric summary is applied to it.
     summarized: bool,
     /// Field writes of the parametric summaries applied to it.
     writes: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Eq)]
+#[cfg_attr(not(test), derive(PartialEq))]
+struct FallbackContext(usize);
+
+#[cfg(test)]
+thread_local! {
+    static FALLBACK_COMPARISONS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+impl PartialEq for FallbackContext {
+    fn eq(&self, other: &Self) -> bool {
+        // A membership scan spends comparisons outside the graph's budget.
+        FALLBACK_COMPARISONS.set(FALLBACK_COMPARISONS.get() + 1);
+        self.0 == other.0
+    }
 }
 
 impl DispatchSummary {
@@ -112,7 +132,7 @@ impl Builder<'_> {
         let mut calls = Vec::new();
         for summary in self.dispatch.slots.values() {
             for &(context, call) in &summary.members {
-                for &child in &summary.fallbacks {
+                for &FallbackContext(child) in &summary.fallbacks {
                     calls.push((context, child, call));
                 }
             }
@@ -298,6 +318,7 @@ impl Builder<'_> {
                 let Some(child) = self.fallback_contexts[target] else {
                     unreachable!("a saturated implementation has its merged context");
                 };
+                let fallback = FallbackContext(child);
                 // Each target leaves open once per slot and arity and owns
                 // its fallback context, so appending preserves uniqueness.
                 debug_assert_eq!(self.contexts[child].function, target);
@@ -321,7 +342,7 @@ impl Builder<'_> {
                     .get_mut(&key)
                     .expect("opened")
                     .fallbacks
-                    .push(child);
+                    .push(fallback);
             }
         }
     }
@@ -390,6 +411,7 @@ mod tests {
 
     use super::super::tests::{function, origin};
     use super::super::{Builder, Limits, Purpose, solved};
+    use super::FALLBACK_COMPARISONS;
     use crate::hir::facts::Facts;
     use crate::hir::{
         Block, BlockId, Callee, HirType, Layout, ManagedType, OpKind, Param, ParamShape, Program,
@@ -499,9 +521,12 @@ mod tests {
         for purpose in [Purpose::Contents, Purpose::MemoryReport] {
             for leaf in [false, true] {
                 let mut per_item = Vec::new();
+                let mut fallback_comparisons = Vec::new();
                 for n in [16, 64, 256] {
                     let program = program(n, n, leaf, true);
+                    FALLBACK_COMPARISONS.set(0);
                     let build = solved(&program, Limits::default(), purpose);
+                    let comparisons = FALLBACK_COMPARISONS.get();
                     assert!(
                         build.graph.failure.is_none(),
                         "n={n}: {:?}",
@@ -527,18 +552,23 @@ mod tests {
                     // Thousandths of a unit per call and implementation.
                     let work = linked * 1000 / (2 * n);
                     println!(
-                        "memory-cost-control\tdispatch\tpurpose={purpose:?}\tleaf={leaf}\tn={n}\twork={}\treport-rows={expanded}\tedges={}\tcontexts={}",
+                        "memory-cost-control\tdispatch\tpurpose={purpose:?}\tleaf={leaf}\tn={n}\twork={}\treport-rows={expanded}\tedges={}\tcontexts={}\tfallback-comparisons={comparisons}",
                         build.graph.work,
                         build.graph.edges,
                         build.contexts.len()
                     );
                     per_item.push(work);
+                    fallback_comparisons.push(comparisons);
                 }
                 // Pairwise links made this n²: 16 times the work per item
                 // from 16 to 256.
                 assert!(
                     4 * per_item[2] <= 5 * per_item[0],
                     "purpose={purpose:?} leaf={leaf}: work per call and implementation grows: {per_item:?}"
+                );
+                assert_eq!(
+                    fallback_comparisons, [0; 3],
+                    "purpose={purpose:?} leaf={leaf}: saturation scanned previous fallbacks at 16, 64 or 256 targets"
                 );
             }
         }
@@ -594,7 +624,7 @@ mod tests {
         let expected: Vec<_> = (1..=implementations)
             .map(|target| build.fallback_contexts[target].expect("saturated implementation"))
             .collect();
-        assert_eq!(*fallbacks, expected);
+        assert!(fallbacks.iter().map(|fallback| fallback.0).eq(expected));
         let expanded = build.dispatch_summary_calls();
         assert_eq!(expanded.len(), (calls - bound) * implementations);
         for target in 1..=implementations {
