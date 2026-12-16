@@ -244,6 +244,63 @@ fn a_fragment_is_formatted_in_the_function_that_copies_it() {
 }
 
 #[test]
+fn a_shared_cold_block_keeps_its_fragment_in_the_caller() {
+    let mut func = function("shared_fragment");
+    let number = value(&mut func, OpKind::ConstFloat(2.0), HirType::NUMBER);
+    let fragment = value(
+        &mut func,
+        OpKind::StringFragment {
+            input: number,
+            format: StringFormat::Number,
+        },
+        crate::hir::concat::FRAGMENT,
+    );
+    let first = value(&mut func, OpKind::ConstBool(true), HirType::Bool);
+    let second = value(&mut func, OpKind::ConstBool(false), HirType::Bool);
+    let work = call(&mut func, "build_message", vec![number]);
+    let string = HirType::Managed(ManagedType::String);
+    let prefix = value(
+        &mut func,
+        OpKind::ConstString("index ".into()),
+        string.clone(),
+    );
+    let message = value(
+        &mut func,
+        OpKind::ConcatParts(vec![prefix, fragment]),
+        string,
+    );
+
+    // Both cold entries reach block 4. With only one operation that counts as
+    // work in the shared block, only the entry through block 1 can outline.
+    func.blocks = vec![
+        block(vec![number, fragment, first, second], branch(first, 1, 2)),
+        block(vec![work], jump(4)),
+        block(Vec::new(), branch(second, 3, 5)),
+        block(Vec::new(), jump(4)),
+        block(vec![prefix, message], Terminator::Unreachable),
+        block(Vec::new(), Terminator::Return(Some(number))),
+    ];
+    let mut program = Program {
+        funcs: vec![func],
+        ..Program::default()
+    };
+    crate::hir::verify::verify(&program).expect("valid HIR before outlining");
+    assert_eq!(super::outline(&mut program).len(), 1);
+    let [caller, cold] = program.funcs.as_slice() else {
+        panic!("one caller and one outlined function");
+    };
+    assert_eq!(cold.name, "@cold:shared_fragment");
+    crate::hir::verify::verify(&program).expect("shared concat has a defined fragment operand");
+    assert!(caller.blocks[0].ops.contains(&fragment));
+    assert!(
+        caller
+            .blocks
+            .iter()
+            .any(|block| block.ops.contains(&message))
+    );
+}
+
+#[test]
 fn a_throw_a_local_handler_catches_is_not_doomed() {
     // 0 test; 1 builds and "throws" by jumping to the handler 2, which
     // returns normally; 3 returns.

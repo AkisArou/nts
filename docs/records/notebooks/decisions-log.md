@@ -6205,6 +6205,7 @@ run, 594afd1c15, went red the same way.
   right culprit.
 
 The contract is in [workflow](../../workflow.md#records).
+
 ## Throw-only code leaves its function (12-10)
 
 For #1481, the coordinator approved moving each function's doomed blocks
