@@ -139,7 +139,8 @@ import {FIXED_AMBIENT} from '../gate/host-environment.ts';
 // except under cascade-has-root, where it is the blamed cause alone: an entry
 // names the unrecorded root once, and covers every cascade through it, so a
 // new caller of an already-known cause is not a new violation. Top-level
-// binding cuts can name the written identifier and source position of the cut.
+// binding cuts can name the file and written identifier. Only cuts sharing
+// that subject within a project need a source position to distinguish them.
 // A violation listed there is printed and passes; any other fails.
 // A listed one that no longer occurs prints
 // "remove it" and passes -- going red on a fix is the wrong direction.
@@ -444,19 +445,74 @@ const generic = (name) => name.replace(/<\d+>/g, "");
  */
 const stable = (detail) => detail.replace(/Closure\d+/g, "ClosureN").replace(/<\d+>/g, "<N>").replace(/obj\d+/g, "objN");
 
-/** A binding cut names its source site. Apply rendered-name normalization
- * only to the older subjects, since a source identifier can contain digits. */
+/** Source subjects keep their identifiers and paths verbatim. Qualified legacy
+ * subjects already carry a normalized rendered name before the path is added. */
 function integrityKey(project: string, rule: string, subject: string) {
-  const sourceBinding = rule === "top-level-cut" && /^(?:the initializer|a read statement) at /.test(subject);
+  const sourceBinding = rule === "top-level-cut" && (
+    /^(?:the initializer|a read statement) at /.test(subject) ||
+    /^(?:the initializer of|a statement reading) .+ at .+:\d+:\d+$/.test(subject)
+  );
   return `${project}\t${rule}\t${sourceBinding ? subject : stable(subject)}`;
 }
 
-function violationKey(violation: { project: string; rule: string; subject: string; sourceSubject?: string }, known: ReadonlyMap<string, string>) {
-  const { project, rule, subject, sourceSubject } = violation;
+type BindingCollision = {
+  subject: string;
+  legacy: boolean;
+  sites: ReadonlyMap<string, string>;
+};
+type BindingSubjects = {
+  sourceSubject?: string;
+  qualifiedBindingSubjects?: string[];
+  bindingCollisions?: BindingCollision[];
+};
+type ProjectViolation = BindingSubjects & { project: string; rule: string; subject: string };
+
+function violationKey(violation: ProjectViolation, known: ReadonlyMap<string, string>) {
+  const { project, rule, subject, sourceSubject, qualifiedBindingSubjects, bindingCollisions } = violation;
+  const preferred = integrityKey(project, rule, sourceSubject ?? subject);
+  if (known.has(preferred)) return preferred;
   const named = integrityKey(project, rule, subject);
-  if (sourceSubject === undefined) return named;
-  const source = integrityKey(project, rule, sourceSubject);
-  return known.has(named) && !known.has(source) ? named : source;
+  if (bindingCollisions === undefined && known.has(named)) return named;
+  // An exact qualification still names this site if its peer disappeared.
+  for (const exact of qualifiedBindingSubjects ?? []) {
+    const key = integrityKey(project, rule, exact);
+    if (known.has(key)) return key;
+  }
+  return preferred;
+}
+
+function knownRowMessages(known: ReadonlyMap<string, string>, violations: ProjectViolation[], projects: string[]) {
+  const seen = new Set<string>();
+  const collisions = new Map<string, BindingCollision>();
+  const hints = new Map<string, string>();
+  for (const violation of violations) {
+    const { project, rule, subject, sourceSubject, qualifiedBindingSubjects, bindingCollisions } = violation;
+    const key = violationKey(violation, known);
+    seen.add(key);
+    for (const collision of bindingCollisions ?? []) {
+      collisions.set(integrityKey(project, rule, collision.subject), collision);
+    }
+    if (qualifiedBindingSubjects) {
+      const preferred = integrityKey(project, rule, sourceSubject ?? subject);
+      const exact = qualifiedBindingSubjects.map((subject) => integrityKey(project, rule, subject));
+      if (exact.includes(key) && !exact.includes(preferred)) {
+        hints.set(key, `  ^ known binding has one site, use the bare key: ${key.replaceAll("\t", " | ")} → ${preferred.replaceAll("\t", " | ")}`);
+      }
+    }
+  }
+  // An entry for a project this run did not scan is not expired, only unasked.
+  const expired = [...known.keys()].filter((key) => projects.includes(key.split("\t")[0]) && !seen.has(key)).map((key) => {
+    const row = key.replaceAll("\t", " | ");
+    const collision = collisions.get(key);
+    if (!collision) return `  ^ no longer occurs, remove it from tooling/conformance/integrity.known: ${row}`;
+    const remedy = collision.legacy
+      ? `this legacy binding row matches ${collision.sites.size} sites: use the known subject for each site`
+      : `this binding now has ${collision.sites.size} sites: qualify the known row with line:column`;
+    const sites = [...collision.sites].sort(([a], [b]) => a.localeCompare(b))
+      .map(([site, subject]) => `${site} → ${subject}`).join(" | ");
+    return `  ^ no longer occurs, ${remedy}: ${row} (${sites})`;
+  });
+  return [...hints.values(), ...expired];
 }
 
 /**
@@ -855,24 +911,39 @@ export function judge({ prepared, plain, layouts, refusals, whole = true, source
   // program that does less than its source says; the known file is the
   // ratchet that lets `nts build` treat one as an error the day it is empty.
   const reasons = readReasons(refusals);
-  type Cut = { rule: "top-level-cut"; detail: string; subject: string; root: ReturnType<typeof rootOf>; sourceSubject?: string };
+  type Cut = BindingSubjects & {
+    rule: "top-level-cut";
+    detail: string;
+    subject: string;
+    root: ReturnType<typeof rootOf>;
+  };
   const cut = (detail: string, subject: string, cause: string): Cut => {
     const violation: Cut = { rule: "top-level-cut", detail, subject, root: rootOf(cause, reasons) };
     out.push(violation);
     return violation;
   };
-  const nameBindingCut = (violation: Cut, kind: string, site?: SourceSite, identifier?: string) => {
-    if (!site || identifier === undefined) return;
+  type BindingSite = { violation: Cut; at: string; position: string };
+  const sourceCuts = new Map<string, BindingSite[]>();
+  const legacyCuts = new Map<string, BindingSite[]>();
+  const addCut = (groups: Map<string, BindingSite[]>, subject: string, cutSite: BindingSite) => {
+    const group = groups.get(subject) ?? [];
+    group.push(cutSite);
+    groups.set(subject, group);
+  };
+  const collectBindingCut = (violation: Cut, kind: string, site?: SourceSite, identifier?: string) => {
+    if (!site) return;
     const file = relativeSourceFile(site.file, [treeRoot, ROOT, sourceRoot]);
-    if (file === undefined) return;
-    violation.sourceSubject = `${kind} at ${file}#${identifier}:${site.line}:${site.col}`;
+    const position = `${site.line}:${site.col}`;
+    const cutSite = { violation, at: `${file ?? site.file}:${position}`, position };
+    addCut(legacyCuts, stable(violation.subject), cutSite);
+    if (file !== undefined && identifier !== undefined) addCut(sourceCuts, `${kind} at ${file}#${identifier}`, cutSite);
   };
   const declarations = new Map<string, string>();
   const initializer = (global: string, operation: "calls" | "reads", cause: string, site?: SourceSite) => {
     const violation = cut(`the initializer of \`${global}\` was not compiled (it ${operation} \`${cause}\`)`, `the initializer of ${global}`, cause);
     const identifier = bindingAt(site, global, sourceLine);
     if (identifier !== undefined) declarations.set(global, identifier);
-    nameBindingCut(violation, "the initializer", site, identifier);
+    collectBindingCut(violation, "the initializer", site, identifier);
   };
   for (const { global, cause, site } of cascades.initializers) initializer(global, "calls", cause, site);
   for (const { cause } of cascades.statements) {
@@ -884,7 +955,35 @@ export function judge({ prepared, plain, layouts, refusals, whole = true, source
   for (const { read, site } of cascades.statementReads) {
     const violation = cut(`a module-scope statement reading \`${read}\` was dropped`, `a statement reading ${read}`, read);
     // The statement can start at its callee, so prefer the declaration token.
-    nameBindingCut(violation, "a read statement", site, declarations.get(read) ?? bindingAt(site, read, sourceLine));
+    collectBindingCut(violation, "a read statement", site, declarations.get(read) ?? bindingAt(site, read, sourceLine));
+  }
+  const recordCollision = (group: BindingSite[], subject: string, legacy: boolean) => {
+    const sites = new Map(group.map(({ at, violation }) => [at, violation.sourceSubject!]));
+    const collision = { subject, legacy, sites };
+    for (const { violation } of group) {
+      (violation.bindingCollisions ??= []).push(collision);
+    }
+  };
+  const hasDistinctSites = (group: BindingSite[]) => group.some(({ at }) => at !== group[0]?.at);
+  for (const [subject, group] of sourceCuts) {
+    const ambiguous = hasDistinctSites(group);
+    for (const { violation, position } of group) {
+      const exact = `${subject}:${position}`;
+      violation.sourceSubject = ambiguous ? exact : subject;
+      violation.qualifiedBindingSubjects = [exact];
+    }
+    if (ambiguous) recordCollision(group, subject, false);
+  }
+  // The cut statement may start at its callee and the lost write may only
+  // have an NTS1005 diagnostic. Even then a legacy row covers one source site.
+  for (const [subject, group] of legacyCuts) {
+    const ambiguous = hasDistinctSites(group);
+    for (const { violation, at } of group) {
+      const exact = `${subject} at ${at}`;
+      (violation.qualifiedBindingSubjects ??= []).push(exact);
+      if (ambiguous) violation.sourceSubject ??= exact;
+    }
+    if (ambiguous) recordCollision(group, subject, true);
   }
   const statementCuts = readStatementCuts(prepared);
   for (const d of statementCuts) {
@@ -1127,34 +1226,120 @@ function selfTest() {
   const file = `${project}/main.ts`;
   const prefix = "/* é */ const ";
   const col = Buffer.byteLength(prefix) + 1;
-  const initializerSubject = `the initializer at ${file}#buffer2:12:${col}`;
-  const readSubject = `a read statement at ${file}#buffer2:13:1`;
-  const knownBindings = new Map([initializerSubject, readSubject].map((subject) => [integrityKey(project, "top-level-cut", subject), "fixture"]));
-  const initializerDiagnostic = (at: string, rendered: string) =>
-    `  -- ${treeRoot}/${at}:12:${col} NTS1003 the initializer of \`${rendered}\` was not compiled because it calls \`classify\`, which was refused above\n`;
+  const initializerSubject = `the initializer at ${file}#buffer2`;
+  const readSubject = `a read statement at ${file}#buffer2`;
+  const bindingKey = (subject: string) => integrityKey(project, "top-level-cut", subject);
+  const knownBindings = new Map([initializerSubject, readSubject].map((subject) => [bindingKey(subject), "fixture"]));
+  const initializerDiagnostic = (at: string, line: number, rendered: string) =>
+    `  -- ${treeRoot}/${at}:${line}:${col} NTS1003 the initializer of \`${rendered}\` was not compiled because it calls \`classify\`, which was refused above\n`;
   const readDiagnostic = (at: string, line: number, column: number, rendered: string) =>
     `  -- ${treeRoot}/${at}:${line}:${column} NTS1003 this module-scope statement was dropped because it reads \`${rendered}\`\n`;
-  const diagnostics = (at: string, rendered: string) => initializerDiagnostic(at, rendered) + readDiagnostic(at, 13, 1, rendered);
-  const bindingVerdict = (cuts: string, spelling: string) => judge({
+  const diagnostics = (at: string, rendered: string, shift = 0) =>
+    initializerDiagnostic(at, 12 + shift, rendered) + readDiagnostic(at, 13 + shift, 1, rendered);
+  const bindingLines = (spelling: string) => [
+    ...Array<string>(11).fill(""),
+    `${prefix}${spelling} = classify();`,
+    `use(${spelling}); use(${spelling});`,
+    `use(${spelling});`,
+  ];
+  const bindingVerdict = (cuts: string, lines: string[]) => (judge({
     ...clean, treeRoot, sourceRoot: `${treeRoot}/${project}`, prepared: clean.prepared + cuts, refusals: "classify\tx\n",
-  }, (_file, line) => line === 12 ? `${prefix}${spelling} = classify();` : `use(${spelling}); use(${spelling});`).violations ?? [];
-  const freshBindings = (cuts: string, spelling: string) => bindingVerdict(cuts, spelling)
-    .filter((violation) => !knownBindings.has(violationKey({ project, ...violation }, knownBindings)));
+  }, (_file, line) => lines[line - 1]).violations ?? []).map((violation) => ({ project, ...violation }));
+  const freshBindings = (violations: ReturnType<typeof bindingVerdict>, entries = knownBindings) =>
+    violations.filter((violation) => !entries.has(violationKey(violation, entries)));
+  const checkShrunkBinding = (
+    pair: ReturnType<typeof bindingVerdict>, survivor: ReturnType<typeof bindingVerdict>,
+    entries: Map<string, string>, retained: string, removed: string, bare: string,
+  ) => {
+    if (freshBindings(pair, entries).length !== 0 || knownRowMessages(entries, pair, [project]).length !== 0) return "two qualified rows did not cover their sites";
+    if (freshBindings(survivor, entries).length !== 0) return "the surviving qualified binding site went fresh";
+    const row = (subject: string) => bindingKey(subject).replaceAll("\t", " | ");
+    const expires = (subject: string) => `  ^ no longer occurs, remove it from tooling/conformance/integrity.known: ${row(subject)}`;
+    const hint = `  ^ known binding has one site, use the bare key: ${row(retained)} → ${row(bare)}`;
+    const notices = knownRowMessages(entries, survivor, [project]);
+    if (notices.length !== 2 || !notices.includes(hint) || !notices.includes(expires(removed))) return "a shrinking group did not keep and explain only its surviving row";
+    const withBare = new Map(entries).set(bindingKey(bare), "fixture");
+    const redundant = knownRowMessages(withBare, survivor, [project]);
+    if (freshBindings(survivor, withBare).length !== 0 || redundant.length !== 2 ||
+        !redundant.includes(expires(retained)) || !redundant.includes(expires(removed))) return "a qualified row was not redundant beside its bare row";
+    return null;
+  };
+  const originalLines = bindingLines("buffer2");
+  const comments = ["// Added before the known binding.", "// The declaration and its read move together."];
   for (const rendered of ["buffer229", "buffer241"]) {
     const cuts = diagnostics(file, rendered);
-    if (bindingVerdict(cuts, "buffer2").length !== 2 || freshBindings(cuts, "buffer2").length !== 0) return `a renumbered binding went unmatched: ${rendered}`;
+    const original = bindingVerdict(cuts, originalLines);
+    if (original.length !== 2 || freshBindings(original).length !== 0) return `a renumbered binding went unmatched: ${rendered}`;
+    const moved = bindingVerdict(diagnostics(file, rendered, comments.length), [...comments, ...originalLines]);
+    if (moved.length !== 2 || freshBindings(moved).length !== 0) return `comment lines above a known binding made it fresh: ${rendered}`;
+    const repeated = bindingVerdict(cuts + readDiagnostic(file, 13, 1, rendered), originalLines);
+    if (repeated.length !== 3 || freshBindings(repeated).length !== 0) return "a repeated diagnostic at the same site split the known row";
     for (const [line, column] of [[14, 1], [13, 15]] as const) {
       const newRead = readDiagnostic(file, line, column, rendered);
-      const expected = `a read statement at ${file}#buffer2:${line}:${column}`;
-      const replacement = freshBindings(initializerDiagnostic(file, rendered) + newRead, "buffer2");
-      if (replacement.length !== 1 || replacement[0].sourceSubject !== expected) return `a replacement read was covered by the known site: ${expected}`;
-      const together = cuts + newRead;
-      const fresh = freshBindings(together, "buffer2");
-      if (bindingVerdict(together, "buffer2").length !== 3 || fresh.length !== 1 || fresh[0].sourceSubject !== expected) return `an additional read changed the verdict for the known site: ${expected}`;
+      const originalSite = `${readSubject}:13:1`;
+      const newSite = `${readSubject}:${line}:${column}`;
+      for (const together of [cuts + newRead, newRead + cuts]) {
+        const collisions = bindingVerdict(together, originalLines);
+        const fresh = freshBindings(collisions);
+        const subjects = fresh.map((violation) => violation.sourceSubject);
+        if (fresh.length !== 2 || !subjects.includes(originalSite) || !subjects.includes(newSite)) return `a bare known row covered an ambiguous read: ${newSite}`;
+        const expired = knownRowMessages(knownBindings, collisions, [project]);
+        const expected = `  ^ no longer occurs, this binding now has 2 sites: qualify the known row with line:column: ${project} | top-level-cut | ${readSubject} (${file}:13:1 → ${originalSite} | ${file}:${line}:${column} → ${newSite})`;
+        if (expired.length !== 1 || expired[0] !== expected) return "an expired bare row did not explain how to qualify the collision";
+        const qualified = new Map(knownBindings);
+        qualified.delete(bindingKey(readSubject));
+        qualified.set(bindingKey(originalSite), "fixture");
+        qualified.set(bindingKey(`a statement reading ${rendered}`), "legacy fixture");
+        const unmatched = freshBindings(collisions, qualified);
+        if (unmatched.length !== 1 || unmatched[0].sourceSubject !== newSite) return `a new read was not distinguished from the qualified site: ${newSite}`;
+        qualified.delete(bindingKey(`a statement reading ${rendered}`));
+        qualified.set(bindingKey(newSite), "fixture");
+        const shrank = checkShrunkBinding(collisions, original, qualified, originalSite, newSite, readSubject);
+        if (shrank) return shrank;
+      }
     }
   }
-  if (freshBindings(diagnostics(`${project}/other.ts`, "buffer241"), "buffer2").length !== 2) return "a binding cut in another file matched the known file";
-  if (freshBindings(diagnostics(file, "buffer341"), "buffer3").length !== 2) return "a different binding cut in the same file matched the known identifier";
+  if (freshBindings(bindingVerdict(diagnostics(`${project}/other.ts`, "buffer241"), originalLines)).length !== 2) return "a binding cut in another file matched the known file";
+  if (freshBindings(bindingVerdict(diagnostics(file, "buffer341"), bindingLines("buffer3"))).length !== 2) return "a different binding cut in the same file matched the known identifier";
+  // An NTS1005 lost write can point at an enclosing statement, and the reads
+  // point at their callees. Their legacy key must still cover only one site.
+  const skippedWrite = `  -- ${treeRoot}/${file}:12:1 NTS1005 this statement, which module evaluation therefore skips, leaving \`viaNarrowedConst\` as it was; the rest of the module's evaluation still runs\n`;
+  const readAfterWrite = readDiagnostic(file, 13, 1, "viaNarrowedConst");
+  const extraRead = readDiagnostic(file, 14, 1, "viaNarrowedConst");
+  const legacySubject = "a statement reading viaNarrowedConst";
+  const knownLegacy = new Map([
+    [bindingKey(legacySubject), "fixture"],
+    [bindingKey("a statement at main.ts:12:1"), "fixture"],
+  ]);
+  const skippedWriteLines = [
+    ...Array<string>(11).fill(""),
+    "if (value) { viaNarrowedConst = value.extra; }",
+    "observe(viaNarrowedConst);",
+    "observe(viaNarrowedConst);",
+  ];
+  for (const readsAtOneSite of [readAfterWrite, readAfterWrite + readAfterWrite]) {
+    const singleSite = bindingVerdict(skippedWrite + readsAtOneSite, skippedWriteLines);
+    if (freshBindings(singleSite, knownLegacy).length !== 0 || knownRowMessages(knownLegacy, singleSite, [project]).length !== 0) return "a legacy read with one source site was not covered";
+  }
+  const legacySites = bindingVerdict(skippedWrite + readAfterWrite + extraRead, skippedWriteLines);
+  const freshLegacy = freshBindings(legacySites, knownLegacy);
+  const firstSite = `${legacySubject} at ${file}:13:1`;
+  const secondSite = `${legacySubject} at ${file}:14:1`;
+  if (freshLegacy.length !== 2 || freshLegacy[0].sourceSubject !== firstSite || freshLegacy[1].sourceSubject !== secondSite) return "a legacy read after a skipped write covered a second site";
+  const expiredLegacy = knownRowMessages(knownLegacy, legacySites, [project]);
+  const legacyMessage = `  ^ no longer occurs, this legacy binding row matches 2 sites: use the known subject for each site: ${project} | top-level-cut | ${legacySubject} (${file}:13:1 → ${firstSite} | ${file}:14:1 → ${secondSite})`;
+  if (expiredLegacy.length !== 1 || expiredLegacy[0] !== legacyMessage) return "the expired legacy row did not name the two sites and their subjects";
+  const qualifiedLegacy = new Map(knownLegacy);
+  qualifiedLegacy.set(bindingKey(firstSite), "fixture");
+  const freshQualified = freshBindings(legacySites, qualifiedLegacy);
+  if (freshQualified.length !== 1 || freshQualified[0].sourceSubject !== secondSite) return "a qualified legacy read did not cover just its own site";
+  qualifiedLegacy.delete(bindingKey(legacySubject));
+  qualifiedLegacy.set(bindingKey(secondSite), "fixture");
+  const survivingLegacy = bindingVerdict(skippedWrite + readAfterWrite + readAfterWrite, skippedWriteLines);
+  const shrank = checkShrunkBinding(legacySites, survivingLegacy, qualifiedLegacy, firstSite, secondSite, legacySubject);
+  if (shrank) return shrank;
+  const otherRead = readDiagnostic(`${project}/other.ts`, 13, 1, "viaNarrowedConst");
+  if (freshBindings(bindingVerdict(skippedWrite + readAfterWrite + otherRead, skippedWriteLines), knownLegacy).length !== 2) return "a legacy row matched the same position in two files";
   // A diagnostic located in trivia: the node's full start, not its token.
   const lines: Record<string, string[]> = { "/p/o.ts": ["export type MapFn = (", ") => unknown;", "", "export function map() {", "  const x = Object.getPrototypeOf(y);", "  const é = f(y);"] };
   const located = (at) => judge({ ...clean, prepared: `${clean.prepared}\n  -- /p/o.ts:${at} NTS1001 a construct is not supported by this lowering yet\n` }, (f, n) => lines[f]?.[n - 1]).violations ?? [];
@@ -1560,10 +1745,7 @@ if (KEEP) writeFileSync(join(KEEP, "meta.json"), JSON.stringify({ nts: NTS, sha2
 const key = (v) => violationKey(v, known);
 const fresh = found.filter((v) => !known.has(key(v))).sort((a, b) => key(a).localeCompare(key(b)));
 const held = found.filter((v) => known.has(key(v)));
-const seen = new Set(found.map(key));
-// An entry for a project this run did not scan is not expired, only unasked.
-const expired = [...known.keys()].filter((k) => projects.includes(k.split("\t")[0]) && !seen.has(k));
-// Nor is one for a project that is not there at all -- it is gone, and no run
+// An entry for a project that is not there at all is gone, and no run
 // would ever ask: a fixture renamed, promoted to tests/programs, or deleted
 // while its entry stayed. Four did, silently, until this said so.
 const gone = [...known.keys()].filter((k) => !existsSync(join(ROOT, k.split("\t")[0])));
@@ -1618,7 +1800,7 @@ if (tally.size > 0) {
     console.log(`    ${t.padEnd(26)} ${String(row.entries.size).padStart(4)} entr${row.entries.size === 1 ? "y" : "ies"}, ${row.violations} violation(s)`);
   }
 }
-for (const k of expired) console.log(`  ^ no longer occurs, remove it from tooling/conformance/integrity.known: ${k.replaceAll("\t", " | ")}`);
+for (const message of knownRowMessages(known, found, projects)) console.log(message);
 for (const k of gone) console.log(`  ^ names no project, move or remove it in tooling/conformance/integrity.known: ${k.replaceAll("\t", " | ")}`);
 for (const u of unmeasured.sort()) console.log(`  NOT MEASURED       ${u}`);
 for (const s of skipped.sort()) console.log(`  skipped            ${s}`);

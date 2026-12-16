@@ -7,9 +7,13 @@
 # toward `nts build` refusing a cut: the day none is left, it can.
 # A generic statement cut is named `a statement at <file>:<line>:<column>`;
 # files are project-relative, or repository-relative for imported dependencies.
-# A binding cut can use `the initializer at <file>#<identifier>:<line>:<column>`
-# or `a read statement at <file>#<identifier>:<line>:<column>`. The file is
-# tree-relative and the identifier is written as it appears in the source.
+# A binding cut can use `the initializer at <file>#<identifier>` or
+# `a read statement at <file>#<identifier>`. The file is tree-relative and the
+# identifier is written as it appears in the source. When multiple sites in
+# the project share a subject, append `:<line>:<column>` to identify each site.
+# A legacy rendered-name binding row also covers one site. If it matches
+# multiple sites, use the subject reported for each. When the declared
+# identifier is unavailable, the legacy subject ends with ` at <file>:<line>:<column>`.
 # Under location-on-a-token the subject is the diagnostic code: one cause (a
 # node's full start used for its token start), so a project names it once.
 # Closure numbers and type ids are normalised (ClosureN, <N>, objN). An entry
@@ -1034,7 +1038,7 @@ runtime/node/process	cascade-has-root	nts_process_seteuid	a `declare`d binding t
 runtime/node/process	cascade-has-root	nts_process_setgid	a `declare`d binding taken as a value: its wrapper closure calls a binding nothing declares (checked by hand, 2026-09-27)
 runtime/node/process	cascade-has-root	nts_process_setuid	a `declare`d binding taken as a value: its wrapper closure calls a binding nothing declares (checked by hand, 2026-09-27)
 runtime/node/process	cascade-has-root	processSyncResult@raises__resume	the generator already refuses through primitiveToUint8Array and a cut module initializer. Its raising caller names a generated resume with no refusal row. #1386 owns preserving the original cause.
-runtime/node/process	top-level-cut	a read statement at runtime/node/process/src/main.ts#process:1094:1	Registering the process warning handler reads the cut Process instance; Process#constructor still refuses its Set<string> base.
+runtime/node/process	top-level-cut	a read statement at runtime/node/process/src/main.ts#process	Registering the process warning handler reads the cut Process instance; Process#constructor still refuses its Set<string> base.
 runtime/node/process	top-level-cut	a statement at runtime/node/diagnostics_channel/src/main.ts:242:1	#1486 exposes the silently omitted WeakRefMap initializer at runtime/node/diagnostics_channel/src/main.ts:242, whose expression has no representation.
 runtime/node/process	top-level-cut	a statement at runtime/node/internal/async-hooks.ts:88:1	#1486 exposes the silently omitted WeakMap initializer at runtime/node/internal/async-hooks.ts:88, whose expression has no representation.
 runtime/node/process	top-level-cut	a statement at runtime/node/net/src/main.ts:395:1	#1486 exposes the silently omitted WeakMap initializer at runtime/node/net/src/main.ts:395, whose expression has no representation.
@@ -1121,7 +1125,7 @@ runtime/node/process	top-level-cut	a statement calling ClosureN#call	one of 47cb
 runtime/node/process	top-level-cut	a statement calling Process#constructor	one of 47cba8c15's 29 dropped statements: the module runs without it until its callee compiles (a compiler gap)
 runtime/node/process	top-level-cut	a statement calling createPool	Node 26 slab allocation adds the module-scope pool initialization; its createUnsafeAlignedBuffer path reaches the refused generic FastBuffer constructor. tests/refusals/a-type-parameter-in-a-typed-array-subclass-base pins this generic-base refusal with a concrete-backing-type control.
 runtime/node/process	top-level-cut	a statement calling onWarningFor@0objN	one of 47cba8c15's 29 dropped statements: the module runs without it until its callee compiles (a compiler gap)
-runtime/node/process	top-level-cut	the initializer at runtime/node/process/src/main.ts#process:1092:7	Process#constructor still refuses its Set<string> base, leaving the module's Process instance unwritten.
+runtime/node/process	top-level-cut	the initializer at runtime/node/process/src/main.ts#process	Process#constructor still refuses its Set<string> base, leaving the module's Process instance unwritten.
 runtime/node/process	top-level-cut	the initializer of HEADERS_ITERATOR_PROTOTYPE	a per-global cut: the module runs with this global unwritten, and its readers refused (a compiler gap)
 runtime/node/process	top-level-cut	the initializer of SEARCH_PARAMS_ITERATOR_PROTOTYPE	a per-global cut: the module runs with this global unwritten, and its readers refused (a compiler gap)
 runtime/node/process	top-level-cut	the initializer of execveChannel	a per-global cut: the module runs with this global unwritten, and its readers refused (a compiler gap)
@@ -1501,8 +1505,8 @@ runtime/node/zlib	top-level-cut	a statement calling promisifyVoid<[erased]x1>	#1
 runtime/node/zlib	top-level-cut	a statement calling promisifyVoid<[erased]x2>	#1486 exposes a previously omitted call to promisifyVoid in module evaluation; the callee still refuses.
 runtime/node/zlib	top-level-cut	a statement calling promisifyVoid<[erased]x3>	#1486 exposes a previously omitted call to promisifyVoid in module evaluation; the callee still refuses.
 runtime/node/zlib	top-level-cut	a statement calling promisifyVoid<objNx3>	#1486 exposes a previously omitted call to promisifyVoid in module evaluation; the callee still refuses.
-runtime/node/zlib	top-level-cut	the initializer at runtime/node/fs/src/utf8-stream.ts#EMPTY_BUFFER:48:7	The generic Buffer view/factory split leaves this initializer downstream of a refused BufferFactories.allocUnsafe; tests/refusals/a-type-parameter-in-a-typed-array-subclass-base retains the generic/concrete backing-type control.
-runtime/node/zlib	top-level-cut	the initializer at runtime/node/zlib/src/zip/constants.ts#EMPTY_BUFFER:14:7	The generic Buffer view/factory split leaves this initializer downstream of a refused BufferFactories.alloc; tests/refusals/a-type-parameter-in-a-typed-array-subclass-base retains the generic/concrete backing-type control.
+runtime/node/zlib	top-level-cut	the initializer at runtime/node/fs/src/utf8-stream.ts#EMPTY_BUFFER	The generic Buffer view/factory split leaves this initializer downstream of a refused BufferFactories.allocUnsafe; tests/refusals/a-type-parameter-in-a-typed-array-subclass-base retains the generic/concrete backing-type control.
+runtime/node/zlib	top-level-cut	the initializer at runtime/node/zlib/src/zip/constants.ts#EMPTY_BUFFER	The generic Buffer view/factory split leaves this initializer downstream of a refused BufferFactories.alloc; tests/refusals/a-type-parameter-in-a-typed-array-subclass-base retains the generic/concrete backing-type control.
 runtime/node/zlib	top-level-cut	the initializer of HEADERS_ITERATOR_PROTOTYPE	a per-global cut: the module runs with this global unwritten, and its readers refused (a compiler gap)
 runtime/node/zlib	top-level-cut	the initializer of SEARCH_PARAMS_ITERATOR_PROTOTYPE	a per-global cut: the module runs with this global unwritten, and its readers refused (a compiler gap)
 runtime/node/zlib	top-level-cut	the initializer of createBrotliCompress	a per-global cut: the module runs with this global unwritten, and its readers refused (a compiler gap)
