@@ -94,11 +94,13 @@ wrong answer.
 
 ## Every route that compiles or links the native runtime
 
-The program names its limit at link time with `NTS_STRING_LIMIT_IS(<units>)`.
-In C this is a static assertion and a kept reference to
-`nts_string_refused_<units>`. In LLVM it is an `@llvm.used` witness of the
-same symbol. A program built for another limit than its runtime fails to
-compile (C) or to link (C and LLVM).
+A program that builds strings names its limit at link time with
+`NTS_STRING_LIMIT_IS(<units>)` (`string_limit::builds_strings`). In C this is a
+static assertion and a kept reference to `nts_string_refused_<units>`. In LLVM
+it is an `@llvm.used` witness of the same symbol. Such a program, built for
+another limit than its runtime, fails to compile (C) or to link (C and LLVM). A
+program that builds no string cannot tell one limit from another. It names
+none, so it can still link without the runtime.
 
 No route defines `NTS_STRING_LIMIT`, so each builds the runtime at the header's
 default:

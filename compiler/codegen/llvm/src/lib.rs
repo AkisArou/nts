@@ -1141,19 +1141,23 @@ fn literals(
     );
     // What a string-building helper answers past the language's limit: a
     // string's header, data pointer and hash, which a part's measure reads.
-    // Named by the limit the program is built for, and referenced from a
-    // retained constant, so that only a runtime compiled for the same limit
-    // links (`NTS_STRING_LIMIT_IS`); the reference costs no instruction.
+    // Named by the limit the program is built for, and, in a program that
+    // builds strings, referenced from a retained constant, so that only a
+    // runtime compiled for the same limit links (`NTS_STRING_LIMIT_IS`); the
+    // reference costs no instruction. A program that builds no string cannot
+    // tell one limit from another, and may link without the runtime at all.
     let refused = concat::refused_string(program.string_limit);
     let _ = writeln!(
         out,
         "{refused} = external constant {{ %NtsHeader, ptr, i32 }}"
     );
-    let _ = writeln!(
-        out,
-        "@nts_string_limit_witness = internal constant ptr {refused}\n\
-         @llvm.used = appending global [1 x ptr] [ptr @nts_string_limit_witness], section \"llvm.metadata\""
-    );
+    if nts_core::hir::string_limit::builds_strings(program) {
+        let _ = writeln!(
+            out,
+            "@nts_string_limit_witness = internal constant ptr {refused}\n\
+             @llvm.used = appending global [1 x ptr] [ptr @nts_string_limit_witness], section \"llvm.metadata\""
+        );
+    }
     let templates = template_data(program, pool, &pool.templates(kept));
     for (index, text) in pool.definitions(kept) {
         let units: Vec<u16> = text.encode_utf16().collect();

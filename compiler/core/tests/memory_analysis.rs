@@ -651,7 +651,6 @@ const JSON_PARSE_SITES: &[(&str, u32, &str, &str)] = &[
     ("source", 141, "Object", "driver"),
     ("syntaxError", 2, "Object", "raised"),
     ("syntaxError", 4, "String", "raised"),
-    ("syntaxError", 9, "Object", "raised"),
     ("syntaxError", 15, "CallResult", "raised"),
     ("syntaxError", 15, "CallStorage", "raised"),
     ("syntaxError", 21, "Object", "raised"),

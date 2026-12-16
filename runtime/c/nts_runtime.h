@@ -1576,13 +1576,15 @@ void nts_template_reflection(NtsValue value);
 extern const NtsInlineString nts_string_refused;
 #define NTS_REFUSED_STRING ((NtsString *)&nts_string_refused)
 
-/* What a generated program says first: the limit it was built for. A
- * different header limit in its own unit fails to compile, and a runtime
- * compiled for a different one fails to link, since only the runtime built
- * for `units` defines the refused string under that name
+/* What a generated program that builds strings says first: the limit it was
+ * built for. A different header limit in its own unit fails to compile, and a
+ * runtime compiled for a different one fails to link, since only the runtime
+ * built for `units` defines the refused string under that name
  * (`nts_string_refused_<units>`). The reference is kept from every
- * dead-stripping pass (`used`, `retain`), so it holds in a program that never
- * builds a string, and it costs no instruction. */
+ * dead-stripping pass (`used`, `retain`), so it holds wherever the program's
+ * own references to the refused string were folded away, and it costs no
+ * instruction. A program that builds no string cannot tell one limit from
+ * another and says nothing, so it may link without the runtime. */
 #if defined(__has_attribute)
 #if __has_attribute(retain)
 #define NTS_RETAIN __attribute__((used, retain))

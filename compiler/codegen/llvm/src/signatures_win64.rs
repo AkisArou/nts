@@ -2490,6 +2490,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &["noreturn"],
     },
     Signature {
+        name: "nts_refused_observed",
+        returns: "void",
+        params: &["ptr"],
+        attributes: &["cold", "noreturn"],
+    },
+    Signature {
         name: "nts_regexp_advance_repeat",
         returns: "i32",
         params: &["ptr", "i32", "i32", "i32"],

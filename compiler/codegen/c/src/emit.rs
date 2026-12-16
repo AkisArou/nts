@@ -1427,11 +1427,15 @@ pub fn emit_planned_for_census<'p>(
     writer.line(&origin, format!("#include \"{RUNTIME_HEADER_NAME}\""));
     // The limit the program is built for, which the runtime it links against
     // must be built for too: a compile-time check of this unit's header and a
-    // link-time one of the runtime's (`NTS_STRING_LIMIT_IS`).
-    writer.line(
-        &origin,
-        format!("NTS_STRING_LIMIT_IS({});", program.string_limit.units()),
-    );
+    // link-time one of the runtime's (`NTS_STRING_LIMIT_IS`). A program that
+    // builds no string cannot tell one limit from another, and may link
+    // without the runtime at all.
+    if nts_core::hir::string_limit::builds_strings(program) {
+        writer.line(
+            &origin,
+            format!("NTS_STRING_LIMIT_IS({});", program.string_limit.units()),
+        );
+    }
     for line in regexp::emit(&program.regexps).lines() {
         writer.line(&origin, line);
     }

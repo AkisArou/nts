@@ -32,8 +32,9 @@ pub const MAX_STRING_LENGTH: u32 = 536_870_888;
 /// ([`super::Options::string_limit`]). Lowering reads it once and records it
 /// on [`super::Program::string_limit`], where every pass and backend reads it:
 /// the native runtime is compiled for the same limit (`NTS_STRING_LIMIT`), and
-/// a program links only against a runtime compiled for its own
-/// (`NTS_STRING_LIMIT_IS`); the JVM passes it to each refusing helper.
+/// a program that builds strings links only against a runtime compiled for its
+/// own ([`builds_strings`], `NTS_STRING_LIMIT_IS`); the JVM passes it to each
+/// refusing helper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StringLimit(u32);
 
@@ -169,6 +170,27 @@ fn builds_a_string(op: &Op) -> bool {
         } => op.ty == super::HirType::Managed(super::ManagedType::String),
         _ => false,
     }
+}
+
+/// Whether `program` builds a string past which the runtime could refuse: a
+/// concatenation, a fused copy or a call to a refusing helper ([`refuses`]).
+/// Only such a program can tell one runtime limit from another, so only such a
+/// program names its limit to the linker (`NTS_STRING_LIMIT_IS`); one that
+/// builds no string can link without the runtime at all.
+#[must_use]
+pub fn builds_strings(program: &super::Program) -> bool {
+    program.funcs.iter().any(|func| {
+        func.blocks.iter().flat_map(|block| &block.ops).any(|&op| {
+            let op = func.value(op);
+            !matches!(
+                op.kind,
+                OpKind::Call {
+                    callee: super::Callee::Direct(_),
+                    ..
+                }
+            ) && builds_a_string(op)
+        })
+    })
 }
 
 /// A runtime helper that answers the refused string past the limit

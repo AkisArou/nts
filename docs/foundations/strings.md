@@ -224,8 +224,9 @@ the code.
   units for C, LLVM, N-API, the JVM and the rebuilt Wasm backend. One compiler
   constant sets this language limit. A program records the limit it is built
   for, which only a backend's tests lower, to reach it in kilobytes. The native
-  runtime is compiled for the same limit, and a program links only against a
-  runtime compiled for its own. The JVM runtime holds no limit: the program
+  runtime is compiled for the same limit, and a program that builds strings
+  links only against a runtime compiled for its own; one that builds none can
+  link without the runtime. The JVM runtime holds no limit: the program
   passes its own to each refusing helper. `NTS_MAX_LENGTH` bounds runtime
   storage.
   [Decision record](../records/notebooks/decisions-log.md#share-nodes-maximum-string-length-across-backends-12-15)

@@ -130,6 +130,11 @@ fn each_escape_of_a_refused_string_throws_at_a_small_limit_on_both_native_backen
     assert_eq!(run(&llvm), EXPECTED, "LLVM");
 }
 
+/// A program that builds a string the runtime could refuse: a concatenation of
+/// two strings whose lengths lowering does not know.
+const BUILDS_A_STRING: &str = "const parts: string[] = [\"no\", \"ne\"];\n\
+     export function escapes(): string { return parts[0] + parts[1]; }\n";
+
 /// Built for a small limit, a program links only against a runtime compiled
 /// for it: the C unit's own header is checked when it compiles, and the
 /// runtime's refused string is named by its limit, which both backends'
@@ -138,8 +143,7 @@ fn each_escape_of_a_refused_string_throws_at_a_small_limit_on_both_native_backen
 #[test]
 fn a_program_built_for_one_limit_does_not_link_against_a_runtime_for_another() {
     let dir = crate::scratch::StdScratchDir::path_in_std_target("nts-llvm-string-limit-link");
-    let source = "export function escapes(): string { return \"none\"; }\n";
-    let Some(runtime) = emit(&dir, source, StringLimit::new(LIMIT)) else {
+    let Some(runtime) = emit(&dir, BUILDS_A_STRING, StringLimit::new(LIMIT)) else {
         return;
     };
     let define = format!("-DNTS_STRING_LIMIT={LIMIT}");
@@ -182,13 +186,14 @@ fn a_program_built_for_one_limit_does_not_link_against_a_runtime_for_another() {
     }
 }
 
-/// Built by default, a program names the language's limit on both backends,
-/// and the runtime header's fallback is the compiler's.
+/// Built by default, a program that builds a string names the language's limit
+/// on both backends, and the runtime header's fallback is the compiler's. The
+/// control builds no string: it names no limit, so it can link without the
+/// runtime.
 #[test]
 fn a_program_built_by_default_names_the_languages_limit() {
     let dir = crate::scratch::StdScratchDir::path_in_std_target("nts-llvm-string-limit-default");
-    let source = "export function escapes(): string { return \"none\"; }\n";
-    let Some(_) = emit(&dir, source, StringLimit::default()) else {
+    let Some(_) = emit(&dir, BUILDS_A_STRING, StringLimit::default()) else {
         return;
     };
     assert_eq!(StringLimit::default().units(), 536_870_888);
@@ -199,7 +204,24 @@ fn a_program_built_by_default_names_the_languages_limit() {
     );
     let ir = std::fs::read_to_string(dir.join("program.ll")).unwrap();
     assert!(
-        ir.contains("@nts_string_refused_536870888 = external constant"),
+        ir.contains("@nts_string_refused_536870888 = external constant")
+            && ir.contains(
+                "@nts_string_limit_witness = internal constant ptr @nts_string_refused_536870888"
+            ),
         "the IR names it"
+    );
+
+    let control =
+        crate::scratch::StdScratchDir::path_in_std_target("nts-llvm-string-limit-stringless");
+    let source = "export function escapes(): number { return 1; }\n";
+    let Some(_) = emit(&control, source, StringLimit::default()) else {
+        return;
+    };
+    let c = std::fs::read_to_string(control.join("program.c")).unwrap();
+    assert!(!c.contains("NTS_STRING_LIMIT_IS"), "the C names no limit");
+    let ir = std::fs::read_to_string(control.join("program.ll")).unwrap();
+    assert!(
+        !ir.contains("@nts_string_limit_witness"),
+        "the IR names no limit"
     );
 }

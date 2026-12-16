@@ -2046,6 +2046,7 @@ static SIGNATURES: &[Declared] = &[
     ("nts_raise_take", None, None, Raising::NoRaise),
     ("nts_raising", None, None, Raising::NoRaise),
     ("nts_refused", None, None, Raising::Diverges),
+    ("nts_refused_observed", None, None, Raising::Diverges),
     ("nts_regexp_advance_repeat", None, None, Raising::NoRaise),
     (
         "nts_regexp_backtrack",
