@@ -117,7 +117,7 @@ fn assert_representations(bodies: &[(String, String)]) {
     ] {
         let held = body(kept);
         assert!(held.contains("java/lang/StringBuilder"), "{kept}:\n{held}");
-        assert!(!concatenates(&held), "{kept}:\n{held}");
+        assert!(!concatenates(held), "{kept}:\n{held}");
     }
     // The two reads a held accumulator allows, each in its own spelling.
     let measured = body("perRound");
@@ -162,7 +162,7 @@ fn assert_representations(bodies: &[(String, String)]) {
             !listing.contains("java/lang/StringBuilder"),
             "{refused} holds a builder another consumer would see:\n{listing}"
         );
-        assert!(concatenates(&listing), "{refused}:\n{listing}");
+        assert!(concatenates(listing), "{refused}:\n{listing}");
     }
 }
 
