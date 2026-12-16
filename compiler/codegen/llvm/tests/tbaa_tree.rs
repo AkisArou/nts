@@ -239,3 +239,30 @@ fn ntsvalues_tags_are_clangs_on_apple_arm64() {
         crate::signatures::arm64_flags(),
     );
 }
+
+/// Intel macOS: the `darwin` rule, not an arm64 one, decides `"long long"`.
+#[test]
+fn ntsvalues_tags_are_clangs_on_apple_x86_64() {
+    // The same SDK, asked for the Intel target.
+    let headers = crate::signatures::arm64_flags().map(|flags| {
+        flags
+            .into_iter()
+            .map(|flag| {
+                if flag.starts_with("--target=") {
+                    "--target=x86_64-apple-macos13".to_owned()
+                } else {
+                    flag
+                }
+            })
+            .collect()
+    });
+    agrees(
+        "apple-x86_64",
+        Platform {
+            darwin: true,
+            ..Platform::SYSV_X86_64
+        },
+        "x86_64-apple-macos13",
+        headers,
+    );
+}

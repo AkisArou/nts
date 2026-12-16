@@ -550,9 +550,9 @@ fn a_double_index_keeps_its_helpers_slot() {
 /// Every kind of erased storage the emitter reaches is here, and each access
 /// is checked where it is, not as one witness per width anywhere in the
 /// module: each erased field, element and global read or write in `run`, found
-/// by its HIR operation; the open chain a union whose layouts disagree about
-/// `held` reads through, once per arm; and every object's release and trace
-/// callbacks.
+/// by its HIR operation; the zeroing of a frame object's erased fields; the
+/// open chain a union whose layouts disagree about `held` reads through, once
+/// per arm; and every object's release and trace callbacks.
 #[test]
 fn erased_storage_is_read_through_ntsvalues_fields() {
     // Counted, so the objects' release and trace callbacks are emitted.
@@ -592,33 +592,17 @@ fn erased_storage_is_read_through_ntsvalues_fields() {
         .expect("run is lowered");
     let mut seen = std::collections::BTreeSet::new();
     for id in func.blocks.iter().flat_map(|block| &block.ops) {
-        let Some(kind) = erased_storage(func, &func.values[id.0 as usize]) else {
+        let Some((kind, pairs)) = erased_storage(&program, func, &func.values[id.0 as usize])
+        else {
             continue;
         };
         seen.insert(kind);
-        if kind == OPEN_READ {
-            // The read is a call; its loads are in the chain it calls, one
-            // pair per arm.
-            let call = format!("%v{} = call ", id.0);
-            let line = run
-                .lines()
-                .find(|line| line.trim_start().starts_with(&call))
-                .unwrap_or_else(|| panic!("no call for the open read %v{}:\n{run}", id.0));
-            let (symbol, _) = line
-                .split_once("@\"")
-                .and_then(|(_, rest)| rest.split_once('"'))
-                .unwrap_or_else(|| panic!("the open read calls no chain: {line}"));
-            let chain = format!("@\"{symbol}\"");
-            fields_tagged("the open chain", definition(&module, &chain), 2);
-            continue;
-        }
-        let mention = format!("%v{}.", id.0);
-        let lines = run
-            .lines()
-            .filter(|line| line.contains(&mention))
-            .collect::<Vec<_>>()
-            .join("\n");
-        fields_tagged(&format!("{kind} (%v{})", id.0), &lines, 1);
+        let text = if kind == OPEN_READ {
+            definition(&module, &open_chain(run, id.0)).to_owned()
+        } else {
+            accesses_of(run, id.0, kind)
+        };
+        fields_tagged(&format!("{kind} (%v{})", id.0), &text, pairs);
     }
     let every = [
         "a field read",
@@ -629,6 +613,7 @@ fn erased_storage_is_read_through_ntsvalues_fields() {
         "an element write",
         "a global write",
         OPEN_READ,
+        FRAME_INIT,
     ];
     for kind in every {
         assert!(
@@ -651,22 +636,84 @@ fn erased_storage_is_read_through_ntsvalues_fields() {
 /// loads are in the chain's own function.
 const OPEN_READ: &str = "an open field read";
 
-/// Which kind of erased storage `op` reads or writes, if it is one.
-fn erased_storage(func: &hir::Func, op: &hir::Op) -> Option<&'static str> {
-    use hir::{HirType, OpKind};
+/// A frame object's initialization, which zeroes every field where
+/// `nts_object_new` would have handed back zeroed memory.
+const FRAME_INIT: &str = "a frame object's field initialization";
+
+/// Which kind of erased storage `op` reads or writes, if it is one, and how
+/// many tag and payload pairs it accesses: one, but one per arm of an open
+/// chain and one per erased field of a frame object.
+fn erased_storage(
+    program: &hir::Program,
+    func: &hir::Func,
+    op: &hir::Op,
+) -> Option<(&'static str, usize)> {
+    use hir::{HirType, ManagedType, OpKind};
     let erased = |id: hir::ValueId| func.values[id.0 as usize].ty == HirType::Erased;
     let read = op.ty == HirType::Erased;
-    Some(match &op.kind {
+    let kind = match &op.kind {
         OpKind::FieldGet { .. } if read => "a field read",
         OpKind::SharedFieldGet { .. } if read => "a shared field read",
-        OpKind::OpenFieldGet { .. } if read => OPEN_READ,
+        OpKind::OpenFieldGet { arms, .. } if read => return Some((OPEN_READ, arms.len())),
         OpKind::ArrayGet { .. } if read => "an element read",
         OpKind::GlobalGet(_) if read => "a global read",
         OpKind::FieldSet { value, .. } if erased(*value) => "a field write",
         OpKind::ArraySet { value, .. } if erased(*value) => "an element write",
         OpKind::GlobalSet { value, .. } if erased(*value) => "a global write",
+        OpKind::ObjectNew { frame: true } => {
+            let HirType::Managed(ManagedType::Object(class)) = &op.ty else {
+                return None;
+            };
+            let layout = program
+                .layouts
+                .iter()
+                .find(|layout| layout.types.contains(class))?;
+            let fields = layout
+                .fields
+                .iter()
+                .filter(|field| field.ty == HirType::Erased)
+                .count();
+            return (fields > 0).then_some((FRAME_INIT, fields));
+        }
         _ => return None,
-    })
+    };
+    Some((kind, 1))
+}
+
+/// The lines of `run` that access storage for the operation `%v{id}`: the
+/// field slots (`%v{id}.f0`, ...) of a frame object, and everything named
+/// after the operation otherwise.
+fn accesses_of(run: &str, id: u32, kind: &str) -> String {
+    let named = format!("%v{id}.");
+    let slot = format!("%v{id}.f");
+    let field_slot = |line: &str| {
+        line.match_indices(&slot)
+            .any(|(at, _)| line[at + slot.len()..].starts_with(|c: char| c.is_ascii_digit()))
+    };
+    run.lines()
+        .filter(|line| {
+            if kind == FRAME_INIT {
+                field_slot(line)
+            } else {
+                line.contains(&named)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The chain the open read `%v{id}` calls.
+fn open_chain(run: &str, id: u32) -> String {
+    let call = format!("%v{id} = call ");
+    let line = run
+        .lines()
+        .find(|line| line.trim_start().starts_with(&call))
+        .unwrap_or_else(|| panic!("no call for the open read %v{id}:\n{run}"));
+    let (symbol, _) = line
+        .split_once("@\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .unwrap_or_else(|| panic!("the open read calls no chain: {line}"));
+    format!("@\"{symbol}\"")
 }
 
 /// The text of `symbol`'s definition in `module`.
