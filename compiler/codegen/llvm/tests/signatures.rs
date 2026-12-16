@@ -75,7 +75,7 @@ const ARM64_WINDOWS: Table = Table {
 /// clang's flags for arm64 macOS: the target and the SDK the Apple lane
 /// builds with (`NTS_APPLE_SDK`, or where `tooling/apple/sync-sdk.sh` puts
 /// it). `None` without it.
-fn arm64_flags() -> Option<Vec<String>> {
+pub(crate) fn arm64_flags() -> Option<Vec<String>> {
     let sdk = std::env::var_os("NTS_APPLE_SDK")
         .map(std::path::PathBuf::from)
         .or_else(|| {
@@ -118,7 +118,7 @@ fn zig_flags(target: &str, directories: &[String]) -> Option<Vec<String>> {
 
 /// clang's flags for Windows on `arch`: the target and zig's mingw headers,
 /// as `nts build` compiles the runtime there. `None` without zig.
-fn windows_flags(arch: &str) -> Option<Vec<String>> {
+pub(crate) fn windows_flags(arch: &str) -> Option<Vec<String>> {
     let mut flags = zig_flags(
         &format!("{arch}-w64-windows-gnu"),
         &[
@@ -136,13 +136,13 @@ fn windows_flags(arch: &str) -> Option<Vec<String>> {
 }
 
 /// clang's flags for `x86_64` Windows.
-fn win64_flags() -> Option<Vec<String>> {
+pub(crate) fn win64_flags() -> Option<Vec<String>> {
     windows_flags("x86_64")
 }
 
 /// clang's flags for arm64 Linux: the target and zig's glibc headers, as
 /// `nts build` compiles the runtime there. `None` without zig.
-fn arm64_linux_flags() -> Option<Vec<String>> {
+pub(crate) fn arm64_linux_flags() -> Option<Vec<String>> {
     zig_flags(
         "aarch64-linux-gnu",
         &[

@@ -256,9 +256,20 @@ fn erased_runtime_arguments_match_each_targets_abi() {
                             .any(|next| *next == format!("movx0,{tag}"))
                 })
         });
-        let tag = setup
-            .iter()
-            .any(|line| line.starts_with("ldrw0,") || line.starts_with("ldrx0,"));
+        // The tag is read on its own (`ldr w0`), or into a scratch register
+        // and moved, which the 32-bit `ldr` has already zero-extended.
+        let tag = setup.iter().enumerate().any(|(at, line)| {
+            line.starts_with("ldrw0,")
+                || line.starts_with("ldrx0,")
+                || line
+                    .strip_prefix("ldrw")
+                    .and_then(|operands| operands.split_once(','))
+                    .is_some_and(|(register, _)| {
+                        setup[at + 1..]
+                            .iter()
+                            .any(|next| *next == format!("movx0,x{register}"))
+                    })
+        });
         let payload = setup.iter().any(|line| line.starts_with("ldrx1,"));
         assert!(
             pair || (tag && payload),

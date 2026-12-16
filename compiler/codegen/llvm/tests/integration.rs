@@ -4,6 +4,9 @@
 #[path = "published_consuming.rs"]
 mod published_consuming;
 
+#[path = "support/repo_input.rs"]
+mod repo_input;
+
 #[path = "../../../test-support/scratch.rs"]
 mod scratch;
 
@@ -93,6 +96,9 @@ mod store_cycle_roots;
 
 #[path = "task_receiver_roles.rs"]
 mod task_receiver_roles;
+
+#[path = "tbaa_tree.rs"]
+mod tbaa_tree;
 
 #[path = "typed_release.rs"]
 mod typed_release;

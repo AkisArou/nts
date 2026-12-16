@@ -523,3 +523,61 @@ fn a_double_index_keeps_its_helpers_slot() {
         body.join("\n")
     );
 }
+
+/// An erased value is read and written as `NtsValue`'s two fields, each under
+/// clang's struct-path tag for it, and never whole under the char node.
+///
+/// The char node aliases everything, so an erased read could not pass an
+/// inlined `nts_retain`'s count or flags store: awfy-richards' `TaskControlBlock`
+/// constructor kept reading a just-zeroed field and its whole release branch
+/// (#1503). Every kind of erased storage is here: a field, an array element, a
+/// global, and the release and trace callbacks of an object that holds one.
+#[test]
+fn erased_storage_is_read_through_ntsvalues_fields() {
+    // Counted, so the object's release and trace callbacks are emitted.
+    let (module, _) = rendered_under(
+        "erased-tags",
+        "class Box { held: unknown; constructor(v: unknown) { this.held = v; } }\n\
+         let last: unknown = 0;\n\
+         export function run(n: number): number {\n\
+         const items: unknown[] = [n, 'text', new Box(n)];\n\
+         const box = new Box(items[0]);\n\
+         box.held = items[1];\n\
+         items[2] = box.held;\n\
+         last = items[n & 1];\n\
+         return typeof last === 'number' ? last : items.length;\n}",
+        hir::Memory::ReferenceCounting,
+    );
+    for whole in ["load { i32, i64 }, ptr", "store { i32, i64 } "] {
+        let found: Vec<&str> = module.lines().filter(|line| line.contains(whole)).collect();
+        assert!(
+            found.is_empty(),
+            "an erased value is accessed whole, under one tag for both fields:\n{}",
+            found.join("\n")
+        );
+    }
+    for (field, tag) in [("i32", "!21"), ("i64", "!22")] {
+        for access in [format!("load {field}, ptr"), format!("store {field} ")] {
+            assert!(
+                module
+                    .lines()
+                    .any(|line| line.contains(&access) && line.ends_with(&format!("!tbaa {tag}"))),
+                "no `{access}` carries NtsValue's field tag {tag}:\n{module}"
+            );
+        }
+    }
+    for callback in ["@__nts_release_fields_Box", "@__nts_trace_fields_Box"] {
+        let body: String = module
+            .split("\ndefine ")
+            .find(|definition| definition.contains(&format!("{callback}(")))
+            .unwrap_or_else(|| panic!("no {callback} in:\n{module}"))
+            .to_owned();
+        assert!(
+            body.contains("!tbaa !21") && body.contains("!tbaa !22"),
+            "{callback} reads the erased field without NtsValue's tags:\n{body}"
+        );
+    }
+    if optimized("erased-tags", &module).is_none() {
+        eprintln!("SKIP: clang is unavailable, so the module is not compiled");
+    }
+}

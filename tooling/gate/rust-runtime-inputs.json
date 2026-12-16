@@ -6313,6 +6313,13 @@
       }
     },
     {
+      "source": "compiler/codegen/llvm/tests/support/repo_input.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/llvm/tests/task_receiver_roles.rs",
       "declarations": {
         "imports": [],
@@ -6368,6 +6375,22 @@
           {
             "kind": "conservative",
             "path": "../../../../runtime/node_modules/"
+          }
+        ]
+      }
+    },
+    {
+      "source": "compiler/codegen/llvm/tests/tbaa_tree.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "file",
+            "path": "../../../../runtime/c/nts_runtime.h"
+          },
+          {
+            "kind": "file",
+            "path": "../../../../runtime/c/nts_string_view.h"
           }
         ]
       }

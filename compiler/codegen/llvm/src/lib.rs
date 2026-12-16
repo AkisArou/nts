@@ -601,7 +601,7 @@ pub fn emit_for_census<'a>(
     let _ = writeln!(text, "{}", literals(program, &pool, &kept));
     text.push_str(&entry_points(program, platform, &mut diagnostics));
     text.push_str(&bodies);
-    let _ = writeln!(text, "\n{TBAA_TREE}");
+    let _ = writeln!(text, "\n{}", tbaa_tree(platform));
     Emitted { text, diagnostics }
 }
 
@@ -718,22 +718,44 @@ fn callback_adapters(
 /// signed and unsigned share one node, so `uint32_t` is `"int"`; `int64_t` and
 /// `uintptr_t` are both `"long"`; `_Bool` keeps its underscore.
 ///
-/// # Why it is only types, and not fields
+/// # Why it is types, and not fields, but for one struct
 ///
 /// Clang additionally emits struct-path tags, which say `Point.x` and `Point.y`
 /// do not alias. Scalar tags are strictly weaker, so mixing ours with the
 /// runtime's paths is safe, and the plain type rule already recovered the whole
-/// measured difference.
+/// measured difference for a program's own fields. `NtsValue` is the exception,
+/// below.
 ///
 /// # What makes this sound here
 ///
 /// Every field is accessed at exactly one LLVM type: the type comes from
 /// `field_at`, off the field's HIR type, and it is the same type `emit.rs`
 /// would have written in C -- so the tag agrees with the runtime's by
-/// construction rather than by coincidence. An erased value is read and written
-/// whole and gets the char node, because `NtsValue` is a union in C and this is
-/// not the place to make a claim about one.
-const TBAA_TREE: &str = "!0 = !{!\"Simple C/C++ TBAA\"}
+/// construction rather than by coincidence.
+///
+/// # Erased values: the one struct path
+///
+/// An erased value is `NtsValue`, `{ uint32_t tag; uint64_t payload; }`, and
+/// is read and written as its two scalars, each with the struct-path tag clang
+/// gives `value->tag` and `value->payload` (`erased_load`, `erased_store`).
+/// A scalar tag would not do: the payload's `"long"` is also the header's
+/// count word (`uintptr_t reserved`), and the tag's `"int"` its `flags`, so an
+/// inlined `nts_retain` between two reads of one payload would force the second.
+/// Under `NtsValue`'s path the two are different bases, and neither contains
+/// the other.
+///
+/// The struct node has to be clang's node, operand for operand, or it is a
+/// different `NtsValue` that LTO believes aliases nothing of the runtime's. Its
+/// payload member is the target's `uint64_t`, so the tree is the target's
+/// (`tbaa_tree`), and `tests/tbaa_tree.rs` asks clang for the runtime header's
+/// node on every platform and compares.
+///
+/// Measured: the old-value read in `TaskControlBlock`'s constructor (an erased
+/// field set right after the object was zeroed) crossed the stores of an
+/// inlined `nts_retain` under the char node, and kept its release branch;
+/// under this path the zero is forwarded and the branch is gone
+/// (awfy-richards, #1503).
+const SCALAR_TREE: &str = "!0 = !{!\"Simple C/C++ TBAA\"}
 !1 = !{!\"omnipotent char\", !0, i64 0}
 !2 = !{!\"any pointer\", !1, i64 0}
 !3 = !{!\"double\", !1, i64 0}
@@ -751,7 +773,82 @@ const TBAA_TREE: &str = "!0 = !{!\"Simple C/C++ TBAA\"}
 !15 = !{!6, !6, i64 0}
 !16 = !{!7, !7, i64 0}
 !17 = !{!8, !8, i64 0}
-!18 = !{!9, !9, i64 0}";
+!18 = !{!9, !9, i64 0}
+!19 = !{!\"long long\", !1, i64 0}";
+
+/// The module's whole alias tree for `platform`, as clang spells the
+/// runtime's: the scalar nodes, then `NtsValue`'s struct node (`!20`) and its
+/// two access tags (`!21`, `!22`).
+///
+/// Only `NtsValue` depends on the target so far. Its payload is a `uint64_t`,
+/// which is `unsigned long` where `long` is 64 bits and the C library is not
+/// Apple's, and `unsigned long long` on Darwin and Windows. The scalar nodes
+/// make the same distinction for `int64_t` and `uintptr_t` and do not yet
+/// (#1634).
+#[must_use]
+pub fn tbaa_tree(platform: Platform) -> String {
+    let payload = if platform.abi.long_bits == 64 && !platform.darwin {
+        "!8"
+    } else {
+        "!19"
+    };
+    format!(
+        "{SCALAR_TREE}\n\
+         !20 = !{{!\"NtsValue\", !7, i64 0, {payload}, i64 8}}\n\
+         !21 = !{{!20, !7, i64 0}}\n\
+         !22 = !{{!20, {payload}, i64 8}}"
+    )
+}
+
+/// `NtsValue.tag`'s and `NtsValue.payload`'s access tags.
+const ERASED_TAG_TBAA: &str = ", !tbaa !21";
+const ERASED_PAYLOAD_TBAA: &str = ", !tbaa !22";
+
+/// A load of `ty` from `at` into `out`, tagged as C would tag it.
+///
+/// Every memory read of a value goes through here or `erased_load`, so no
+/// erased value is read whole under the char node.
+fn typed_load(out: &str, ty: &str, at: &str) -> String {
+    if ty == ERASED_TYPE {
+        erased_load(out, at)
+    } else {
+        format!("{out} = load {ty}, ptr {at}{}", tbaa(ty))
+    }
+}
+
+/// A store of `value`, of type `ty`, to `at`, tagged as C would tag it.
+/// An erased store names its locals after `local`, which must be a local name.
+fn typed_store(ty: &str, value: &str, at: &str, local: &str) -> String {
+    if ty == ERASED_TYPE {
+        erased_store(value, at, local)
+    } else {
+        format!("store {ty} {value}, ptr {at}{}", tbaa(ty))
+    }
+}
+
+/// An `NtsValue` read as `nts_value_load` reads it: the tag, then the payload,
+/// each under its own field's tag. The names are `out`'s, suffixed.
+fn erased_load(out: &str, at: &str) -> String {
+    format!(
+        "{out}.vt = load i32, ptr {at}, align 8{ERASED_TAG_TBAA}\n  \
+         {out}.vp.at = getelementptr inbounds i8, ptr {at}, i64 8\n  \
+         {out}.vp = load i64, ptr {out}.vp.at, align 8{ERASED_PAYLOAD_TBAA}\n  \
+         {out}.vh = insertvalue {ERASED_TYPE} undef, i32 {out}.vt, 0\n  \
+         {out} = insertvalue {ERASED_TYPE} {out}.vh, i64 {out}.vp, 1"
+    )
+}
+
+/// An `NtsValue` written field by field, as C's assignment of one is. The
+/// names are `local`'s, suffixed.
+fn erased_store(value: &str, at: &str, local: &str) -> String {
+    format!(
+        "{local}.vt = extractvalue {ERASED_TYPE} {value}, 0\n  \
+         {local}.vp = extractvalue {ERASED_TYPE} {value}, 1\n  \
+         store i32 {local}.vt, ptr {at}, align 8{ERASED_TAG_TBAA}\n  \
+         {local}.vp.at = getelementptr inbounds i8, ptr {at}, i64 8\n  \
+         store i64 {local}.vp, ptr {local}.vp.at, align 8{ERASED_PAYLOAD_TBAA}"
+    )
+}
 
 /// The access tag for a load or store at this LLVM type, as a suffix.
 ///
@@ -773,8 +870,8 @@ fn tbaa(ty: &str) -> &'static str {
         "i32" => ", !tbaa !16",
         "i64" => ", !tbaa !17",
         "i128" => ", !tbaa !18",
-        // `i8` and `NtsValue` included: a character type aliases everything in
-        // C, and a union is not something to make a claim about from here.
+        // `i8` included: a character type aliases everything in C. An erased
+        // value never arrives here; `typed_load` splits it into its fields.
         _ => ", !tbaa !10",
     }
 }
@@ -1895,7 +1992,11 @@ fn render_reference_fields(
             out,
             "  %m{at}.at = getelementptr i8, ptr %object, i64 {offset}"
         );
-        let _ = writeln!(out, "  %m{at} = load ptr, ptr %m{at}.at");
+        let _ = writeln!(
+            out,
+            "  {}",
+            typed_load(&format!("%m{at}"), "ptr", &format!("%m{at}.at"))
+        );
         let _ = writeln!(out, "  %m{at}.live = icmp ne ptr %m{at}, null");
         let _ = writeln!(
             out,
@@ -1909,7 +2010,11 @@ fn render_reference_fields(
             out,
             "  %e{at}.at = getelementptr i8, ptr %object, i64 {offset}"
         );
-        let _ = writeln!(out, "  %e{at} = load {ERASED_TYPE}, ptr %e{at}.at");
+        let _ = writeln!(
+            out,
+            "  {}",
+            erased_load(&format!("%e{at}"), &format!("%e{at}.at"))
+        );
         let _ = writeln!(out, "  %t{at} = extractvalue {ERASED_TYPE} %e{at}, 0");
         let _ = writeln!(out, "  %lo{at} = icmp uge i32 %t{at}, {}", tags::STRING);
         let _ = writeln!(out, "  %hi{at} = icmp ule i32 %t{at}, {}", tags::OBJECT);
@@ -5650,7 +5755,7 @@ fn frame_object(
         lines.push(format!(
             "{slot} = getelementptr i8, ptr {out}, i64 {offset}"
         ));
-        lines.push(format!("store {ty} {zero}, ptr {slot}{}", tbaa(ty)));
+        lines.push(typed_store(ty, zero, &slot, &slot));
     }
     Ok(lines.join("\n  "))
 }
@@ -5787,13 +5892,10 @@ fn element_access(
         inbounds,
         nonnegative,
     ));
+    let at = format!("{out}.at");
     lines.push(match stored {
-        Some(value) => format!(
-            "store {element} {}, ptr {out}.at{}",
-            name(value),
-            tbaa(element)
-        ),
-        None => format!("{out} = load {element}, ptr {out}.at{}", tbaa(element)),
+        Some(value) => typed_store(element, &name(value), &at, &at),
+        None => typed_load(out, element, &at),
     });
     Ok(lines.join("\n  "))
 }
@@ -5897,19 +5999,15 @@ fn counting_or_global(
         }
         OpKind::GlobalGet(global) => {
             let ty = ty_of(&op.ty, func)?;
-            format!(
-                "{out} = load {ty}, ptr {}{}",
-                program.source_global(*global as usize),
-                tbaa(ty)
-            )
+            typed_load(&out, ty, &program.source_global(*global as usize))
         }
         OpKind::GlobalSet { global, value } => {
             let ty = ty_of(&func.values[value.0 as usize].ty, func)?;
-            format!(
-                "store {ty} {}, ptr {}{}",
-                name(*value),
-                program.source_global(*global as usize),
-                tbaa(ty)
+            typed_store(
+                ty,
+                &name(*value),
+                &program.source_global(*global as usize),
+                &out,
             )
         }
         other => {
@@ -7009,9 +7107,9 @@ fn memory_operation(
             let (offset, ty) = field_at(program, func, *object, *field, &op.ty)?;
             let at = format!("{out}.at");
             format!(
-                "{at} = getelementptr i8, ptr {}, i64 {offset}\n  {out} = load {ty}, ptr {at}{}",
+                "{at} = getelementptr i8, ptr {}, i64 {offset}\n  {}",
                 name(*object),
-                tbaa(ty)
+                typed_load(&out, ty, &at)
             )
         }
         // A field every arm of an erased union puts in the same place.
@@ -7043,8 +7141,8 @@ fn memory_operation(
             format!(
                 "{prelude}\n  \
                  {out}.at = getelementptr i8, ptr {receiver}, i64 {offset}\n  \
-                 {out} = load {ty}, ptr {out}.at{0}",
-                tbaa(ty)
+                 {0}",
+                typed_load(&out, ty, &format!("{out}.at"))
             )
         }
         // A field whose index depends on which layout arrived: the chain, called
@@ -7061,10 +7159,9 @@ fn memory_operation(
             let (offset, ty) = field_at(program, func, *object, *field, &stored)?;
             let at = format!("{out}.at");
             format!(
-                "{at} = getelementptr i8, ptr {}, i64 {offset}\n  store {ty} {}, ptr {at}{}",
+                "{at} = getelementptr i8, ptr {}, i64 {offset}\n  {}",
                 name(*object),
-                name(*value),
-                tbaa(ty)
+                typed_store(ty, &name(*value), &at, &at)
             )
         }
         // Everything that touches memory is next door: it is the half of this
@@ -8316,12 +8413,14 @@ fn open_chain_body(
         let _ = writeln!(text, "  br i1 %c{at}, label %hit{at}, label %{next}");
         let _ = writeln!(text, "hit{at}:");
         let _ = writeln!(text, "  %at{at} = getelementptr i8, ptr %ref, i64 {offset}");
-        if stored {
-            let _ = writeln!(text, "  store {ty} %stored, ptr %at{at}{}", tbaa(ty));
+        let slot = format!("%at{at}");
+        let access = if stored {
+            typed_store(ty, "%stored", &slot, &slot)
         } else {
-            let _ = writeln!(text, "  %r{at} = load {ty}, ptr %at{at}{}", tbaa(ty));
             hits.push(format!("[ %r{at}, %hit{at} ]"));
-        }
+            typed_load(&format!("%r{at}"), ty, &slot)
+        };
+        let _ = writeln!(text, "  {access}");
         let _ = writeln!(text, "  br label %done");
     }
 
