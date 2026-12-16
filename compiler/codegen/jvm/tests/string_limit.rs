@@ -26,7 +26,7 @@ public final class Drive {
 
 fn emitted(dir: &std::path::Path, source: &str, limit: StringLimit) -> nts_codegen_jvm::Emitted {
     let tsconfig = string_limit_escapes::write_project(dir, source);
-    let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
+    let snapshot = Frontend::new(tsconfig.parent().expect("the project directory"))
         .with_checkers(std::num::NonZeroU16::MIN)
         .snapshot(&tsconfig)
         .expect("snapshot should succeed");
@@ -117,9 +117,9 @@ fn a_program_built_by_default_passes_the_languages_limit() {
         emitted.classes.iter().any(|class| holds(&class.bytes)),
         "the program's class holds the language's limit"
     );
-    let runtime = std::fs::read_to_string(
-        common::repository().join("runtime/jvm/member-templates/src/nts/rt/NtsRuntime.java.in"),
-    )
+    let runtime = std::fs::read_to_string(crate::repo_input::file(
+        "runtime/jvm/member-templates/src/nts/rt/NtsRuntime.java.in",
+    ))
     .unwrap();
     assert!(
         !runtime.contains("536870888"),

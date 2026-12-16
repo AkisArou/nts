@@ -39,7 +39,7 @@ fn emit(dir: &Path, source: &str, limit: StringLimit) -> Option<Vec<PathBuf>> {
         return None;
     }
     let tsconfig = string_limit_escapes::write_project(dir, source);
-    let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
+    let snapshot = Frontend::new(tsconfig.parent().expect("the project directory"))
         .with_checkers(std::num::NonZeroU16::MIN)
         .snapshot(&tsconfig)
         .expect("snapshot should succeed");

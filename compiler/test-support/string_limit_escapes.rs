@@ -104,18 +104,17 @@ refusedThroughARun false 8
 refusedThroughARun true true Invalid string length";
 
 /// A project whose one source is `source`, in `dir`: the fixture's options.
+/// Its names are the scratch project's own, never a package's tracked files.
 pub(crate) fn write_project(dir: &std::path::Path, source: &str) -> camino::Utf8PathBuf {
-    let src = dir.join("src");
-    std::fs::create_dir_all(&src).expect("a work directory");
-    std::fs::write(src.join("main.ts"), source).expect("write the program");
+    std::fs::create_dir_all(dir).expect("a work directory");
+    std::fs::write(dir.join("escapes.ts"), source).expect("write the program");
+    let config = dir.join("escapes.tsconfig.json");
     std::fs::write(
-        dir.join("tsconfig.json"),
+        &config,
         r#"{ "compilerOptions": { "target": "ESNext", "module": "ESNext",
              "moduleResolution": "bundler", "strict": true, "noEmit": true },
-             "include": ["src"] }"#,
+             "files": ["escapes.ts"] }"#,
     )
     .expect("write the tsconfig");
-    camino::Utf8Path::from_path(dir)
-        .expect("utf-8 path")
-        .join("tsconfig.json")
+    camino::Utf8PathBuf::from_path_buf(config).expect("utf-8 path")
 }

@@ -4853,6 +4853,18 @@
       }
     },
     {
+      "source": "compiler/codegen/jvm/tests/string_limit.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "file",
+            "path": "../../../../runtime/jvm/member-templates/src/nts/rt/NtsRuntime.java.in"
+          }
+        ]
+      }
+    },
+    {
       "source": "compiler/codegen/jvm/tests/structural_adapters.rs",
       "declarations": {
         "imports": [],
@@ -6310,6 +6322,13 @@
             "path": "../../../../runtime/node_modules/"
           }
         ]
+      }
+    },
+    {
+      "source": "compiler/codegen/llvm/tests/string_limit.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
       }
     },
     {
@@ -9185,6 +9204,13 @@
     },
     {
       "source": "compiler/core/src/hir/reference_presence.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/src/hir/refusal_spans.rs",
       "declarations": {
         "imports": [],
         "assets": []
@@ -14512,6 +14538,18 @@
       "declarations": {
         "imports": [],
         "assets": []
+      }
+    },
+    {
+      "source": "compiler/test-support/string_limit_escapes.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "file",
+            "path": "../../tests/programs/overlong-string-results-raise/src/main.ts"
+          }
+        ]
       }
     },
     {
