@@ -743,6 +743,45 @@ fn entries<'p>(
     names
 }
 
+/// Where [`walk`] starts: the roots, the JVM callback faces the surface
+/// keeps, and the entries of each closure layout a surface type carries
+/// that the program makes somewhere.
+///
+/// A closure reaches the outside only once something has made it. One whose
+/// only maker a fold took out of every block -- `typeof f` answered as
+/// `"function"` -- made nothing, and its `#call` and `#erased_call` were
+/// kept as roots of a library. Made *somewhere* rather than in a reached
+/// function: a published value is made by module evaluation, which a
+/// declared surface does not name as a root.
+fn walk_entries<'p>(
+    program: &'p Program,
+    roots: Roots<'_>,
+    by_name: &FxHashMap<&str, usize>,
+    layouts: &super::fields::LayoutIndex,
+) -> Vec<&'p str> {
+    let mut names = root_names(program, roots);
+    if matches!(roots, Roots::Entry(_)) {
+        return names;
+    }
+    let surface = surface::frame_entries(program, &names, roots, by_name);
+    let made: FxHashSet<usize> = program
+        .funcs
+        .iter()
+        .flat_map(placed)
+        .filter_map(super::made_class)
+        .filter_map(|ty| layouts.of_class(ty))
+        .collect();
+    names.extend(
+        surface
+            .frames
+            .into_iter()
+            .filter(|(layout, _)| made.contains(layout))
+            .map(|(_, name)| name),
+    );
+    names.extend(surface.faces);
+    names
+}
+
 /// What can run in a function: the operations placed in its blocks.
 ///
 /// The arena also keeps operations a pass took out of every block -- `dce`
@@ -771,6 +810,7 @@ fn placed(func: &Func) -> impl Iterator<Item = &super::Op> {
 fn walk<'p>(
     program: &'p Program,
     roots: Roots<'_>,
+    slots: dispatch::Slots,
     edge: &mut dyn FnMut(&'p str, bool),
 ) -> FxHashSet<&'p str> {
     // Both indexes read the program once for questions this walk asks per
@@ -784,10 +824,11 @@ fn walk<'p>(
         .map(|(at, func)| (func.name.as_str(), at))
         .collect();
     let hierarchy = Hierarchy::build(program);
-    let mut dispatch = dispatch::Dispatch::build(program);
+    let mut dispatch = dispatch::Dispatch::build(program, slots);
     let mut printers = Printers::new(program, &hierarchy.layouts);
     let mut reached: FxHashSet<&str> = FxHashSet::default();
-    let mut pending: Vec<&str> = entries(program, roots, &by_name);
+    let mut pending: Vec<&str> = walk_entries(program, roots, &by_name, &hierarchy.layouts);
+    pending.extend(dispatch.held());
     // **And what the outside calls through a function it is handed.** A
     // library whose surface carries a function type gives a caller this
     // program cannot see a value to call, or a slot to fill, and that caller
@@ -891,11 +932,16 @@ pub(super) fn entered_only_directly(program: &Program, roots: Roots<'_>) -> FxHa
     // The runtime calls these with arguments the program does not show, even
     // in an executable whose roots do not name them.
     indirect.extend(callback_names(program));
-    let reached = walk(program, roots, &mut |target, direct| {
-        if !direct {
-            indirect.insert(target);
-        }
-    });
+    let reached = walk(
+        program,
+        roots,
+        dispatch::Slots::Called,
+        &mut |target, direct| {
+            if !direct {
+                indirect.insert(target);
+            }
+        },
+    );
     reached
         .into_iter()
         .filter(|name| !indirect.contains(name))
@@ -905,10 +951,77 @@ pub(super) fn entered_only_directly(program: &Program, roots: Roots<'_>) -> FxHa
 
 /// Remove every function the roots cannot reach, and report how many.
 pub fn prune(program: &mut Program, roots: Roots<'_>) -> usize {
-    let keep: FxHashSet<String> = walk(program, roots, &mut |_, _| {})
+    let keep: FxHashSet<String> = walk(program, roots, dispatch::Slots::Called, &mut |_, _| {})
         .into_iter()
         .map(str::to_owned)
         .collect();
+    retain(program, &keep)
+}
+
+/// Remove every function the roots cannot reach, after the passes that
+/// change what a call reaches are done, and report how many.
+///
+/// Rows are kept whole ([`dispatch::Slots::Held`]): what this removes is what
+/// a pass after the other prunes left with no maker or caller -- the row of a
+/// class or closure nothing makes any more, a function no call names, and
+/// what only those reach. Clearing the entries of a slot devirtualization
+/// left uncalled is a further step this does not take.
+pub fn prune_last(program: &mut Program, roots: Roots<'_>) -> usize {
+    let keep: FxHashSet<String> = walk(program, roots, dispatch::Slots::Held, &mut |_, _| {})
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    debug_assert!(
+        dropped_references(program, &keep).is_empty(),
+        "the last prune removed what kept code names: {:?}",
+        dropped_references(program, &keep)
+    );
+    retain(program, &keep)
+}
+
+/// What [`prune_last`] must never remove, that `keep` leaves out: what a
+/// contract holds from the start ([`dispatch::Dispatch::held`]), and what a
+/// kept body names -- a direct callee, a virtual call's declaration, a
+/// function a bridge converts through.
+///
+/// Always empty, by the walk's own edges; checked in every build with debug
+/// assertions, which every test and landing compiles, so an edge the walk
+/// someday misses is a named failure and not a link error.
+fn dropped_references<'p>(program: &'p Program, keep: &FxHashSet<String>) -> Vec<&'p str> {
+    let named = program
+        .funcs
+        .iter()
+        .filter(|func| keep.contains(&func.name))
+        .flat_map(|func| {
+            placed(func).flat_map(|op| -> Vec<&str> {
+                match &op.kind {
+                    OpKind::Call {
+                        callee: Callee::Direct(name) | Callee::Virtual { declared: name, .. },
+                        ..
+                    } => vec![name.as_str()],
+                    OpKind::NativeBridge { bridging, .. } => bridging
+                        .converted
+                        .iter()
+                        .map(|converted| converted.function.as_str())
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            })
+        });
+    let defined: FxHashSet<&str> = program
+        .funcs
+        .iter()
+        .map(|func| func.name.as_str())
+        .collect();
+    dispatch::Dispatch::build(program, dispatch::Slots::Held)
+        .held()
+        .into_iter()
+        .chain(named)
+        .filter(|name| defined.contains(name) && !keep.contains(*name))
+        .collect()
+}
+
+fn retain(program: &mut Program, keep: &FxHashSet<String>) -> usize {
     let before = program.funcs.len();
     program.funcs.retain(|func| keep.contains(&func.name));
     // A proof can license bridge sharing only while both names remain live.
@@ -941,7 +1054,7 @@ pub fn prune(program: &mut Program, roots: Roots<'_>) -> usize {
         }
     }
     super::refused::retain_guarded(program);
-    retain_printed(program, &keep);
+    retain_printed(program, keep);
     before - program.funcs.len()
 }
 

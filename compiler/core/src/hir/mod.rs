@@ -6330,6 +6330,25 @@ pub fn may_stop(op: &Op) -> bool {
     matches!(op.kind, OpKind::ArrayGet { checked: true, .. }) && op.ty != HirType::Void
 }
 
+/// The class an operation makes an instance of: the one it allocates, a static
+/// closure instance's, or a view's made as a class extending a typed array.
+///
+/// With the classes a host constructs (`Program::published_classes`) these
+/// are the only instances of program layouts that exist at run time (see
+/// [`described_classes`]), so reachability keeps a dispatch row only for a
+/// layout one of these makes in a reached function (`reachable::dispatch`).
+#[must_use]
+pub fn made_class(op: &Op) -> Option<TypeId> {
+    match (&op.kind, &op.ty) {
+        (
+            OpKind::ObjectNew { .. } | OpKind::ClosureStatic,
+            HirType::Managed(ManagedType::Object(ty)),
+        ) => Some(*ty),
+        (OpKind::ViewOfClass { class, .. }, _) => Some(*class),
+        _ => None,
+    }
+}
+
 /// The classes whose descriptor an operation names: the one it allocates, a
 /// static closure instance's, and every class an `instanceof` or an open
 /// field's arms test against.
@@ -6342,15 +6361,7 @@ pub fn may_stop(op: &Op) -> bool {
 /// these descriptors, and reachability keeps a class's printer only while one
 /// can exist, since only a descriptor names it (`reachable::prune`).
 pub fn described_classes(op: &Op) -> impl Iterator<Item = TypeId> + '_ {
-    let made = match (&op.kind, &op.ty) {
-        (
-            OpKind::ObjectNew { .. } | OpKind::ClosureStatic,
-            HirType::Managed(ManagedType::Object(ty)),
-        ) => Some(*ty),
-        // A view made as a class extending a typed array.
-        (OpKind::ViewOfClass { class, .. }, _) => Some(*class),
-        _ => None,
-    };
+    let made = made_class(op);
     let tested: &[TypeId] = match &op.kind {
         OpKind::InstanceOf { classes, .. } => classes,
         _ => &[],
@@ -9124,7 +9135,7 @@ fn prepare_lowered(
         fields::devirtualize(&mut program, &held);
     }
     let (forwarded, orphaned) = forward_identities(&mut program, options.roots);
-    let pruned = pruned + dropped + orphaned;
+    let mut pruned = pruned + dropped + orphaned;
     let unions_split = split_unions(&mut program);
     interface_access::materialize(&mut program);
     // After the copies that give a call its class, so that only an access
@@ -9387,6 +9398,17 @@ fn prepare_lowered(
         // `dce` or after `place_allocations` --- and one did after this.
         conversions += reconcile(&mut program);
     }
+    // **What every pass above removed, collected once they are done.** The
+    // prunes and collections earlier in preparation each run after the pass
+    // that needed them, and the passes after them still fold, narrow and
+    // remove: `namedAlpha.name` folds to a string after the last prune, so
+    // the closure value it read made nothing and its `#call` stayed, and the
+    // last bounds pass leaves the constant it replaced with no reader. A
+    // backend declares what the program keeps, so what is kept is what can
+    // run. Rows stay whole (`reachable::prune_last`). Before the native
+    // tables are projected, which read the rows this leaves.
+    pruned += reachable::prune_last(&mut program, options.roots);
+    collect_orphans(&mut program);
     let checks_kept = program
         .funcs
         .iter()

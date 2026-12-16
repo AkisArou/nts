@@ -59,7 +59,33 @@ pub(super) fn entries<'p>(
     selection: Roots<'_>,
     by_name: &FxHashMap<&str, usize>,
 ) -> Vec<&'p str> {
+    let Entries { frames, faces } = observed(program, roots, selection, by_name, &mut ());
+    frames
+        .into_iter()
+        .map(|(_, name)| name)
+        .chain(faces)
+        .collect()
+}
+
+/// The same entries, each closure's kept with the layout of its frame.
+pub(super) fn frame_entries<'p>(
+    program: &'p Program,
+    roots: &[&str],
+    selection: Roots<'_>,
+    by_name: &FxHashMap<&str, usize>,
+) -> Entries<'p> {
     observed(program, roots, selection, by_name, &mut ())
+}
+
+/// What the surface can call: the entries of each closure layout a surface
+/// type carries, by layout, and the JVM callback faces it keeps besides.
+///
+/// A closure reaches the outside only once something has made it, so pruning
+/// roots a frame's entries only where the program makes its layout;
+/// publication names all of them.
+pub(super) struct Entries<'p> {
+    pub(super) frames: Vec<(usize, &'p str)>,
+    pub(super) faces: Vec<&'p str>,
 }
 
 fn observed<'p>(
@@ -68,7 +94,7 @@ fn observed<'p>(
     selection: Roots<'_>,
     by_name: &FxHashMap<&str, usize>,
     observer: &mut impl Observer,
-) -> Vec<&'p str> {
+) -> Entries<'p> {
     let mut pending = Vec::new();
     let roots: FxHashSet<_> = roots
         .iter()
@@ -91,8 +117,11 @@ fn observed<'p>(
             pending.push(Value::Typed(&global.ty));
         }
     }
-    let (entries, types) = walk(program, pending, by_name, observer);
-    keep_jvm_callback_faces(program, &types, entries)
+    let (frames, types) = walk(program, pending, by_name, observer);
+    Entries {
+        frames,
+        faces: keep_jvm_callback_faces(program, &types, Vec::new()),
+    }
 }
 
 fn value_names<'p>(
@@ -146,7 +175,7 @@ fn walk<'p>(
     mut pending: Vec<Value<'p>>,
     by_name: &FxHashMap<&str, usize>,
     observer: &mut impl Observer,
-) -> (Vec<&'p str>, FxHashSet<TypeId>) {
+) -> (Vec<(usize, &'p str)>, FxHashSet<TypeId>) {
     // A type may inhabit several layouts, and a layout may represent several
     // types. Keep every relation; Program::layout's first match is insufficient.
     let mut layouts: FxHashMap<TypeId, Vec<usize>> = FxHashMap::default();
@@ -247,7 +276,7 @@ fn walk<'p>(
             }
         }
     }
-    (entries.into_iter().flatten().flatten().collect(), types)
+    (frames(entries), types)
 }
 
 fn keep_jvm_callback_faces<'p>(
@@ -285,6 +314,15 @@ fn keep_jvm_callback_faces<'p>(
     }
     entries.extend(positional);
     entries
+}
+
+/// Each layout's entries, with the layout.
+fn frames(entries: Vec<[Option<&str>; 2]>) -> Vec<(usize, &str)> {
+    entries
+        .into_iter()
+        .enumerate()
+        .flat_map(|(at, slots)| slots.into_iter().flatten().map(move |name| (at, name)))
+        .collect()
 }
 
 fn results<'p>(func: &'p Func, pending: &mut Vec<Value<'p>>) {

@@ -94,7 +94,13 @@ fn visit<'p>(program: &'p Program, counts: &mut Counts) -> Vec<&'p str> {
         .enumerate()
         .map(|(index, func)| (func.name.as_str(), index))
         .collect();
-    observed(program, &[], Roots::EntrySurface, &by_name, counts)
+    let entries = observed(program, &[], Roots::EntrySurface, &by_name, counts);
+    entries
+        .frames
+        .into_iter()
+        .map(|(_, name)| name)
+        .chain(entries.faces)
+        .collect()
 }
 
 fn cyclic_records(n: u32) -> Program {

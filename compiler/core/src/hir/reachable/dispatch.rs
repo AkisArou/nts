@@ -1,40 +1,127 @@
-//! A slot reaches source closure frames that can exist in this program.
+//! A slot reaches the rows of layouts whose objects can exist in this program.
 //!
-//! Generic templates can survive source specialization without any remaining
-//! allocation. Keeping their entries solely because another closure uses the
-//! same slot also keeps their otherwise unreachable calls and refusals.
-//! Allocations and used slots therefore grow together. Explicit published or
-//! runtime-callback entries activate their frames as well; their root rules
-//! remain conservative. Ordinary class rows retain the existing contract.
+//! A virtual or closure call through slot `s` can only land in the row of an
+//! object something made: a placed allocation or static closure instance in a
+//! reached function ([`crate::hir::made_class`]), or a class a host constructs
+//! through its published factory. The runtime allocates descriptors of its
+//! own only, so nothing else makes an instance of a program layout. Keeping a
+//! row because the hierarchy *declares* it (class-hierarchy analysis) kept the
+//! methods of classes nothing makes -- `ConcretePainter#paint` behind an
+//! interface call whose only argument is `null`, `Box#m` where only `Sub` is
+//! made -- and C, which emits no descriptor for such a class, refused the
+//! uncalled static under `-Werror`. Every pass the walk feeds also lost facts
+//! to a caller that cannot run.
+//!
+//! So allocations and used slots grow together, for classes as for closures
+//! (rapid type analysis). A closure's row entry reached explicitly -- a
+//! published or runtime-callback entry -- also activates its frames; a class
+//! method reached directly (`super.m()`) is kept by that call and activates
+//! nothing, because a direct call is made on an object some allocation
+//! already accounts for.
+//!
+//! Only a class's or a closure's row waits; a row that is a contract is kept
+//! as the hierarchy declares it. [`Row`] is where each layout is classified.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::hir::fields::LayoutIndex;
-use crate::hir::{Func, HirType, ManagedType, OpKind, Program};
+use crate::hir::{Func, Program};
+
+/// How a layout's row is kept: **the one place reachability decides it**, so
+/// a new kind of layout has to choose here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    /// Kept once an object of the layout is made in a reached function
+    /// ([`crate::hir::made_class`]): a class's, a closure's or a generator's
+    /// frame, whose instances only compiled code allocates.
+    Allocated,
+    /// Kept from the start, as the hierarchy declares it: a row that is a
+    /// contract rather than code something must have made.
+    ///
+    /// - a face no allocation names as itself -- an interface, a function
+    ///   signature's class, a record's shape: its declarations give a call
+    ///   through it its ABI and a JVM interface its members;
+    /// - the owner of an interface field family: the family requires an
+    ///   accessor row at every owner, which verification checks and the JVM
+    ///   declares, though a pass may since have taken its allocation apart;
+    /// - a published class: a host constructs it through its factory,
+    ///   whether or not the program does.
+    Contract,
+}
+
+/// What [`Row`] reads, gathered once per program.
+struct Rows {
+    classes: FxHashSet<crate::hir::TypeId>,
+    contracts: FxHashSet<usize>,
+}
+
+impl Rows {
+    fn of(program: &Program, layouts: &LayoutIndex) -> Self {
+        let classes = program
+            .classes
+            .iter()
+            .flat_map(|class| class.types.iter().copied())
+            .collect();
+        let contracts = program
+            .interface_access
+            .families
+            .iter()
+            .flat_map(|family| family.owners.iter().copied())
+            .chain(program.published_classes().map(|class| class.receiver))
+            .filter_map(|ty| layouts.of_class(ty))
+            .collect();
+        Self { classes, contracts }
+    }
+
+    fn row(&self, at: usize, layout: &crate::hir::Layout) -> Row {
+        let allocated = layout.types.iter().any(|ty| {
+            self.classes.contains(ty)
+                || crate::hir::has_a_closure_body(*ty)
+                || crate::hir::is_generator_frame(*ty)
+        });
+        if allocated && !self.contracts.contains(&at) {
+            Row::Allocated
+        } else {
+            Row::Contract
+        }
+    }
+}
+
+/// Which entries of a kept row the walk keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Slots {
+    /// The slots a reached call dispatches through. Before the passes that
+    /// make calls direct, a slot's calls are the dispatch there is, and an
+    /// entry of a slot nothing calls is code no call can enter.
+    Called,
+    /// Every entry the row still holds, after those passes. A call a pass
+    /// made direct was a dispatch the rows were laid out for: the row an
+    /// emitted descriptor names stays whole, and so does a contract's -- the
+    /// declarations of a face, a family's accessors at every owner, which
+    /// verification checks together, and a published class's methods. The
+    /// rows of what nothing makes still go, and what only they reach.
+    Held,
+}
 
 pub(super) struct Dispatch<'p> {
     program: &'p Program,
+    slots: Slots,
     layouts: LayoutIndex,
     rows: FxHashMap<u32, Vec<(usize, &'p str)>>,
     entries: FxHashMap<&'p str, Vec<usize>>,
-    closures: FxHashSet<usize>,
     active: FxHashSet<usize>,
     used: FxHashSet<u32>,
 }
 
 impl<'p> Dispatch<'p> {
-    pub(super) fn build(program: &'p Program) -> Self {
+    pub(super) fn build(program: &'p Program, slots: Slots) -> Self {
         let mut rows: FxHashMap<u32, Vec<(usize, &str)>> = FxHashMap::default();
         let mut entries: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
-        let mut closures = FxHashSet::default();
         for (at, layout) in program.layouts.iter().enumerate() {
             let closure = layout
                 .types
                 .iter()
                 .any(|ty| crate::hir::has_a_closure_body(*ty));
-            if closure {
-                closures.insert(at);
-            }
             for (slot, name) in layout.methods.iter().enumerate() {
                 let Some(name) = name.as_deref() else {
                     continue;
@@ -48,13 +135,22 @@ impl<'p> Dispatch<'p> {
                 }
             }
         }
+        let layouts = LayoutIndex::build(program);
+        let kinds = Rows::of(program, &layouts);
+        let active = program
+            .layouts
+            .iter()
+            .enumerate()
+            .filter(|(at, layout)| kinds.row(*at, layout) == Row::Contract)
+            .map(|(at, _)| at)
+            .collect();
         Self {
             program,
-            layouts: LayoutIndex::build(program),
+            slots,
+            layouts,
             rows,
             entries,
-            closures,
-            active: FxHashSet::default(),
+            active,
             used: FxHashSet::default(),
         }
     }
@@ -65,15 +161,15 @@ impl<'p> Dispatch<'p> {
             .get(func.name.as_str())
             .cloned()
             .unwrap_or_default();
-        frames.extend(func.values.iter().filter_map(|op| {
-            if matches!(op.kind, OpKind::ObjectNew { .. } | OpKind::ClosureStatic)
-                && let HirType::Managed(ManagedType::Object(ty)) = op.ty
-            {
-                self.layouts.of_class(ty)
-            } else {
-                None
-            }
-        }));
+        // The operations placed in its blocks, not the value arena: an
+        // allocation a fold took out of every block makes nothing, and read
+        // from the arena it kept `namedAlpha`'s closure frame -- and its
+        // `#call` -- after `namedAlpha.name` folded to a string.
+        frames.extend(
+            super::placed(func)
+                .filter_map(crate::hir::made_class)
+                .filter_map(|ty| self.layouts.of_class(ty)),
+        );
         frames
             .into_iter()
             .flat_map(|at| self.activate(at))
@@ -81,16 +177,51 @@ impl<'p> Dispatch<'p> {
     }
 
     fn activate(&mut self, at: usize) -> Vec<&'p str> {
-        if !self.closures.contains(&at) || !self.active.insert(at) {
+        if !self.active.insert(at) {
             return Vec::new();
         }
+        self.entries_of(at)
+    }
+
+    fn entries_of(&self, at: usize) -> Vec<&'p str> {
         self.program.layouts[at]
             .methods
             .iter()
             .enumerate()
-            .filter(|(slot, _)| u32::try_from(*slot).is_ok_and(|slot| self.used.contains(&slot)))
+            .filter(|(slot, _)| {
+                self.slots == Slots::Held
+                    || u32::try_from(*slot).is_ok_and(|slot| self.used.contains(&slot))
+            })
             .filter_map(|(_, name)| name.as_deref())
             .collect()
+    }
+
+    /// What a walk over [`Slots::Held`] keeps from the start: every entry of
+    /// a contract's row, and every interface field family's declarations and
+    /// selector defaults, which no row names: the default answers for every
+    /// class without a row, as a row does.
+    pub(super) fn held(&self) -> Vec<&'p str> {
+        if self.slots != Slots::Held {
+            return Vec::new();
+        }
+        let program = self.program;
+        let mut held: Vec<&'p str> = self
+            .active
+            .iter()
+            .flat_map(|at| self.entries_of(*at))
+            .collect();
+        held.extend(
+            program
+                .interface_access
+                .families
+                .iter()
+                .flat_map(crate::hir::interface_access::Family::entries)
+                .flat_map(|entry| {
+                    std::iter::once(entry.declared.as_str())
+                        .chain(program.interface_access.default_for(entry.slot))
+                }),
+        );
+        held
     }
 
     pub(super) fn targets(&mut self, slot: u32) -> Vec<&'p str> {
@@ -101,7 +232,7 @@ impl<'p> Dispatch<'p> {
             .get(&slot)
             .into_iter()
             .flatten()
-            .filter(|(at, _)| !self.closures.contains(at) || self.active.contains(at))
+            .filter(|(at, _)| self.active.contains(at))
             .map(|(_, name)| *name)
             .collect()
     }
@@ -134,7 +265,7 @@ mod tests {
     #[test]
     fn a_later_allocation_wakes_every_previously_used_slot() {
         let program = program();
-        let mut dispatch = Dispatch::build(&program);
+        let mut dispatch = Dispatch::build(&program, Slots::Called);
         assert_eq!(dispatch.targets(0), ["class"]);
         assert_eq!(dispatch.targets(1), ["class_raising"]);
         assert_eq!(dispatch.activate(1), ["b", "b_raising"]);
@@ -145,10 +276,27 @@ mod tests {
     #[test]
     fn a_slot_discovered_after_the_allocation_keeps_its_body() {
         let program = program();
-        let mut dispatch = Dispatch::build(&program);
+        let mut dispatch = Dispatch::build(&program, Slots::Called);
         assert_eq!(dispatch.activate(0), [] as [&str; 0]);
         assert_eq!(dispatch.targets(0), ["a", "class"]);
         assert_eq!(dispatch.activate(0), [] as [&str; 0]);
         assert!(!dispatch.active.contains(&1));
+    }
+
+    /// A class row is kept as a closure row is: by an object of the class,
+    /// not by the hierarchy declaring it. A face's is kept from the start.
+    #[test]
+    fn a_class_row_waits_for_an_instance_of_its_class() {
+        let mut program = program();
+        program.classes.push(crate::hir::ClassIdentity {
+            symbol: 1,
+            name: "ClosureLookingName".to_owned(),
+            source: None,
+            types: vec![TypeId(1)],
+        });
+        let mut dispatch = Dispatch::build(&program, Slots::Called);
+        assert_eq!(dispatch.targets(0), [] as [&str; 0]);
+        assert_eq!(dispatch.activate(2), ["class"]);
+        assert_eq!(dispatch.targets(1), ["class_raising"]);
     }
 }
