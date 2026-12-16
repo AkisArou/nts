@@ -188,6 +188,11 @@ the code.
   as the price of one read path for every string kind. No tagged layout is
   measured, and the compiler gets no storage-kind fact to skip the pointer
   ([log](../records/notebooks/decisions-log.md#the-string-data-pointer-is-the-final-layout-12-05)).
+- The peak RSS cost of the data pointer is accepted for the C and LLVM
+  launch rows `rss-clbg-k-nucleotide-16384` and
+  `rss-clbg-k-nucleotide-32768`.
+  [Decision](../records/notebooks/decisions-log.md#accept-the-k-nucleotide-peak-rss-rise-12-17)
+  [Evidence](../records/1581-k-nucleotide-peak-rss.md)
 
 ## Rows
 

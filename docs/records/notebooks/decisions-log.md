@@ -6332,3 +6332,16 @@ survives an independent reclaim of that debug profile. Unknown target
 siblings keep their own paths.
 Pressure now retains two compatible free targets, as hourly upkeep does,
 and then offers build output from held trees with explicitly detached workers.
+
+## Accept the k-nucleotide peak RSS rise (12-17)
+
+The owner accepted #1581's peak RSS rise from the native string data
+pointer in #1129. The first landing moved the C peak from 21.76 to
+23.49 MB at 16,384 and from 40.57 to 43.21 MB at 32,768. LLVM moved by
+the same amount within the run's spread. The [peak RSS record](../1581-k-nucleotide-peak-rss.md)
+gives the pinned comparisons and attributes the extra bytes to the
+materialized substring keys.
+
+The owner asked for a follow-up to probe the Map with a borrowed span and
+materialize the key when it is stored.
+[#1653](https://github.com/AkisArou/nts/issues/1653)
