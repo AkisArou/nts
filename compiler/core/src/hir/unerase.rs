@@ -41,6 +41,162 @@ use super::{
     Absent, Callee, Func, HirType, ManagedType, OpKind, Program, SignatureFace, TypeId, ValueId,
 };
 
+/// Give a fixed local erased array its scalar element type before closure
+/// devirtualization. Keep an `Erase` at each old read site so the existing
+/// written-entry proof can take its payload, while uses that need the erased
+/// value still see the same tag and value.
+pub(super) fn type_scalar_arrays(program: &mut Program) {
+    for func in &mut program.funcs {
+        let arrays: Vec<_> = func
+            .blocks
+            .iter()
+            .flat_map(|block| block.ops.iter().copied())
+            .filter(|&id| {
+                let op = func.value(id);
+                matches!(op.kind, OpKind::ArrayNew { .. })
+                    && matches!(&op.ty, HirType::Managed(ManagedType::Array(element)) if **element == HirType::Erased)
+            })
+            .collect();
+        if arrays.is_empty() {
+            continue;
+        }
+        let readers = super::ArrayReaders::new();
+        let initialized = super::initialized::Reads::analyze(func);
+        let columns: Vec<_> = arrays
+            .into_iter()
+            .filter_map(|array| scalar_column(func, &readers, &initialized, array))
+            .collect();
+        expose_scalar_reads(func, columns);
+    }
+}
+
+struct ScalarColumn {
+    array: ValueId,
+    element: HirType,
+    stores: Vec<(ValueId, ValueId)>,
+    reads: Vec<ValueId>,
+}
+
+fn scalar_column(
+    func: &Func,
+    readers: &super::ArrayReaders,
+    initialized: &super::initialized::Reads,
+    array: ValueId,
+) -> Option<ScalarColumn> {
+    let OpKind::ArrayNew { length, .. } = func.value(array).kind else {
+        return None;
+    };
+    let length = constant_slot(func, length)?;
+    if readers.read_by_a_terminator(func, array) {
+        return None;
+    }
+    let mut element = None;
+    let mut written = FxHashSet::default();
+    let mut stores = Vec::new();
+    let mut reads = Vec::new();
+    for &id in readers.readers(func, array) {
+        let op = func.value(id);
+        match op.kind {
+            OpKind::ArraySet {
+                array: of,
+                index,
+                value,
+                ..
+            } if of == array => {
+                let slot = constant_slot(func, index)?;
+                let payload = payload_without_absence(func, value)?;
+                let ty = &func.value(payload).ty;
+                // A fixed column only takes its initializer stores. In
+                // particular, a write through a coalesced alias can revisit
+                // a slot while still naming the original allocation's ID.
+                if slot >= length
+                    || !written.insert(slot)
+                    || !matches!(
+                        ty,
+                        HirType::Bool | HirType::Int { .. } | HirType::Float { .. }
+                    )
+                    || element.is_some_and(|known| known != ty)
+                {
+                    return None;
+                }
+                element = Some(ty);
+                stores.push((id, payload));
+            }
+            OpKind::ArrayGet { array: of, .. }
+                if of == array && op.ty == HirType::Erased && initialized.contains(id) =>
+            {
+                reads.push(id);
+            }
+            OpKind::Length(of) if of == array => {}
+            // An uninitialized read needs the undefined tag. Any other use
+            // of the array can observe its identity or change its contents
+            // or length outside the stores checked here.
+            _ => return None,
+        }
+    }
+    if reads.is_empty() {
+        return None;
+    }
+    Some(ScalarColumn {
+        array,
+        element: element?.clone(),
+        stores,
+        reads,
+    })
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn constant_slot(func: &Func, value: ValueId) -> Option<u32> {
+    match func.value(value).kind {
+        OpKind::ConstInt(value) => u32::try_from(value).ok(),
+        OpKind::ConstFloat(value)
+            if value.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&value) =>
+        {
+            Some(value as u32)
+        }
+        _ => None,
+    }
+}
+
+fn expose_scalar_reads(func: &mut Func, columns: Vec<ScalarColumn>) {
+    let mut reads = FxHashMap::default();
+    for column in columns {
+        func.values[column.array.0 as usize].ty =
+            HirType::Managed(ManagedType::Array(Box::new(column.element.clone())));
+        for (store, payload) in column.stores {
+            if let OpKind::ArraySet { value, .. } = &mut func.values[store.0 as usize].kind {
+                *value = payload;
+            }
+        }
+        for read in column.reads {
+            reads.insert(read, column.element.clone());
+        }
+    }
+    if reads.is_empty() {
+        return;
+    }
+    for block in &mut func.blocks {
+        let ops = std::mem::take(&mut block.ops);
+        let mut placed = Vec::with_capacity(ops.len());
+        for id in ops {
+            if let Some(ty) = reads.remove(&id) {
+                let mut load = func.values[id.0 as usize].clone();
+                load.ty = ty;
+                let value = ValueId(u32::try_from(func.values.len()).expect("a value index"));
+                func.values.push(load);
+                placed.push(value);
+                func.values[id.0 as usize].kind = OpKind::Erase {
+                    value,
+                    absent: Absent::Impossible,
+                    slots: Absent::Impossible,
+                };
+            }
+            placed.push(id);
+        }
+        block.ops = placed;
+    }
+}
+
 /// Removing an erasure must preserve its tag as well as its payload storage.
 /// A nullable reference carries an absence that its machine type alone cannot
 /// distinguish. Keep that value erased. Valid primitive erasures already carry

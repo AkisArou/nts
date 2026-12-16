@@ -9045,6 +9045,7 @@ fn prepare_lowered(
     // function nothing can call should pay for none of that.
     let pruned = reachable::prune(&mut program, options.roots);
 
+    unerase::type_scalar_arrays(&mut program);
     let devirtualized = devirtualize_closures(&mut program);
 
     let (cloned, copied, dropped) = reshape_calls(&mut program, options.roots);

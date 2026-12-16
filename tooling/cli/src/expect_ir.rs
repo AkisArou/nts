@@ -15,13 +15,14 @@
 //! // expect-ir: c llvm: count call.virtual in work <= 1
 //! // expect-ir: all: count call.extern(nts_raising) in work == 1
 //! // expect-ir: all: block params in run#whole are integer
+//! // expect-ir: all: call Closure0#call in run#whole takes 1 f64 array.get
 //! // expect-ir: jvm: field Box.value is f64
 //! // expect-ir: all: weigh returns i32
 //! // expect-ir: all: draw param max is integer
 //! // expect-ir: c llvm: units in loops of readString are viewed
 //! ```
 //!
-//! Before the colon, the backends it holds on: `all`, or any of `c llvm jvm`. After it, one of seven facts:
+//! Before the colon, the backends it holds on: `all`, or any of `c llvm jvm`. After it, one of these facts:
 //!
 //! | Fact | Holds when |
 //! |---|---|
@@ -32,6 +33,7 @@
 //! | `<fn> param <name> is <type>` | the named parameter's type is that |
 //! | `field <Layout>.<field> is <type>` | the layout's field is laid out so |
 //! | `block params in <fn> are <type>` | every numeric block parameter is |
+//! | `call <callee> in <fn> takes <n> <type> <op>` | every direct call to that exact callee takes exactly that many arguments produced by that operation with that result type |
 //! | `units in loops of <fn> are viewed` | every string unit or length read in a loop reads through a view made at a loop's entry (`hir::string_units`) |
 //!
 //! `<op>` is the word `nts hir` prints for the operation (`erase`,
@@ -111,6 +113,13 @@ pub(crate) enum Fact {
     BlockParams {
         func: String,
         ty: TypeSpec,
+    },
+    CallArguments {
+        callee: String,
+        func: String,
+        n: usize,
+        ty: TypeSpec,
+        op: String,
     },
     /// Every unit or length read of a string in a loop is served by a view
     /// made at a loop's entry (`hir::string_units`).
@@ -523,6 +532,13 @@ pub(crate) fn parse(text: &str) -> Result<(Vec<Backend>, Fact), String> {
             func: (*func).to_owned(),
             ty: TypeSpec::parse(ty),
         },
+        ["call", callee, "in", func, "takes", n, ty, word] => Fact::CallArguments {
+            callee: (*callee).to_owned(),
+            func: (*func).to_owned(),
+            n: n.parse().map_err(|_| format!("`{n}` is not a count"))?,
+            ty: TypeSpec::parse(ty),
+            op: op(word)?,
+        },
         ["units", "in", "loops", "of", func, "are", "viewed"] => Fact::UnitsViewed {
             func: (*func).to_owned(),
         },
@@ -541,7 +557,7 @@ pub(crate) fn parse(text: &str) -> Result<(Vec<Backend>, Fact), String> {
         }
         _ => {
             return Err(format!(
-                "`{}` is not a fact: no, count, returns, param, field, block params or units",
+                "`{}` is not a fact: no, count, returns, param, field, block params, call or units",
                 fact.trim()
             ));
         }
@@ -641,11 +657,61 @@ pub(crate) fn check(program: &hir::Program, fact: &Fact) -> Verdict {
         Fact::BlockParams { func, ty } => {
             resolve(program, func, Reach::Outlined).map(|funcs| block_params(&funcs, ty))
         }
+        Fact::CallArguments {
+            callee,
+            func,
+            n,
+            ty,
+            op,
+        } => resolve(program, func, Reach::Own)
+            .and_then(|funcs| call_arguments(&funcs, callee, *n, ty, op)),
         Fact::UnitsViewed { func } => {
             resolve(program, func, Reach::Own).and_then(|funcs| units_viewed(program, &funcs, func))
         }
     };
     result.unwrap_or_else(|unresolved| unresolved)
+}
+
+fn call_arguments(
+    funcs: &[&Func],
+    callee: &str,
+    expected: usize,
+    ty: &TypeSpec,
+    op: &str,
+) -> Result<Verdict, Verdict> {
+    let mut matched = false;
+    let mut wrong = Vec::new();
+    for func in funcs {
+        for (id, value) in ops(func) {
+            let OpKind::Call {
+                callee: hir::Callee::Direct(target),
+                args,
+                ..
+            } = &value.kind
+            else {
+                continue;
+            };
+            if target != callee {
+                continue;
+            }
+            matched = true;
+            let found = args
+                .iter()
+                .map(|&arg| func.value(arg))
+                .filter(|value| ty.admits(&value.ty) && named(op, &value.kind))
+                .count();
+            if found != expected {
+                wrong.push(format!(
+                    "{} %{} calls {callee} with {found} matching argument(s), expected {expected}",
+                    func.name, id.0
+                ));
+            }
+        }
+    }
+    if !matched {
+        return Err(Verdict::Unresolved(format!("no direct call to `{callee}`")));
+    }
+    Ok(verdict(&wrong))
 }
 
 /// Whether every string unit or length read in a loop of `funcs` reads
@@ -955,6 +1021,12 @@ mod tests {
                 ty: TypeSpec::Number,
                 ..
             }
+        ));
+        assert!(matches!(
+            parsed("all: call Closure0#call in run#whole takes 1 f64 array.get").1,
+            Fact::CallArguments {
+                callee, func, n: 1, ty: TypeSpec::Exact(ty), op,
+            } if callee == "Closure0#call" && func == "run#whole" && ty == "f64" && op == "array.get"
         ));
         assert_eq!(
             parsed("jvm: field Map<string, number>.size is f64").1,

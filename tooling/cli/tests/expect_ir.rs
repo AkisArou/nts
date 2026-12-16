@@ -107,6 +107,28 @@ fn named_helper_counts_do_not_count_other_external_calls() {
 }
 
 #[test]
+fn a_call_argument_fact_checks_the_immediate_producer_and_type() {
+    let (passed, text) = expect_ir(&fixture(
+        "expect-ir-call-arguments",
+        "
+// expect-ir: all: call step in run#whole takes 1 f64 convert
+// expect-ir: all: call step in run#whole takes 1 f64 blockparam
+// expect-ir: all: call step in run#whole takes 1 i32 convert
+// expect-ir: all: call absent in run#whole takes 0 f64 convert
+",
+    ));
+    assert!(!passed, "{text}");
+    assert_eq!(text.matches("PASS").count(), 1, "{text}");
+    assert_eq!(text.matches("FAIL").count(), 6, "{text}");
+    assert_eq!(text.matches("UNRESOLVED").count(), 3, "{text}");
+    assert!(
+        text.contains("calls step with 0 matching argument"),
+        "{text}"
+    );
+    assert!(text.contains("no direct call to `absent`"), "{text}");
+}
+
+#[test]
 fn a_fact_about_a_function_that_is_not_there_is_unresolved_and_fails() {
     let (passed, text) = expect_ir(&fixture(
         "expect-ir-unresolved",
