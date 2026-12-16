@@ -214,6 +214,44 @@ fn link_parts(func: &Func, value: ValueId, inner: &FxHashSet<ValueId>, parts: &m
     }
 }
 
+/// The links one copy folds, with what deciding their refusal tests reads.
+struct Links<'a> {
+    inner: &'a [ValueId],
+    parents: &'a FxHashMap<ValueId, ValueId>,
+    tests: &'a FxHashMap<ValueId, Vec<ValueId>>,
+    locations: &'a [(BlockId, usize)],
+}
+
+impl Links<'_> {
+    /// Each folded link's refusal test is covered by the copy's own, or
+    /// measures the link's parts where it stands; `nulls` counts the tests of
+    /// each null this rewrites.
+    fn settle_tests(
+        &self,
+        func: &Func,
+        nulls: &mut FxHashMap<ValueId, (usize, usize)>,
+        plan: &mut Fold,
+    ) {
+        let folded: FxHashSet<ValueId> = self.inner.iter().copied().collect();
+        for &link in self.inner {
+            let Some(link_tests) = self.tests.get(&link) else {
+                continue;
+            };
+            let parent = self.parents[&link];
+            for &test in link_tests {
+                nulls.entry(null_of(func, test)).or_default().1 += 1;
+                if covered(func, test, parent, self.locations) {
+                    plan.covered.push(test);
+                } else {
+                    let mut parts = Vec::new();
+                    link_parts(func, link, &folded, &mut parts);
+                    plan.measured.push((test, parts));
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn plan(func: &Func, reuse: Option<Reuse<'_>>) -> Fold {
     if !has_concatenation(func) {
         return Fold::default();
@@ -322,23 +360,13 @@ pub(super) fn plan(func: &Func, reuse: Option<Reuse<'_>>) -> Fold {
             borrowed.push(value);
         }
         plan.copies.push((id, borrowed));
-        let folded: FxHashSet<ValueId> = inner.iter().copied().collect();
-        for &link in &inner {
-            let Some(link_tests) = tests.get(&link) else {
-                continue;
-            };
-            let parent = parents[&link];
-            for &test in link_tests {
-                nulls.entry(null_of(func, test)).or_default().1 += 1;
-                if covered(func, test, parent, &locations) {
-                    plan.covered.push(test);
-                } else {
-                    let mut parts = Vec::new();
-                    link_parts(func, link, &folded, &mut parts);
-                    plan.measured.push((test, parts));
-                }
-            }
-        }
+        let links = Links {
+            inner: &inner,
+            parents: &parents,
+            tests: &tests,
+            locations: &locations,
+        };
+        links.settle_tests(func, &mut nulls, &mut plan);
         plan.removed.extend(inner);
     }
     plan.removed
