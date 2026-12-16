@@ -144,6 +144,18 @@
       "sha256": "974ce66d30b25c34d941c2535419f8995e3b7fea3ff59897d1efe2fd648d1294",
       "decision": "1467-llvm-json-parse-acceptance on #1467 (2026-12-14). Owner accepted the rise: expectWord's pre-link inline cost 210 -> 235 against a threshold of 225, because the runtime string readers are opaque before the link; #1589 retires it.",
       "issue": 1467
+    },
+    {
+      "path": "benchmarks/cases/optional-chain",
+      "backend": "llvm",
+      "perOp": 600034,
+      "source": "ddda9dc61adf62469d316d6bf43d86bd140ce6627d4668b68cf91a9835dcacae",
+      "driver": "73773f455c72f3cc231774d12abc56a6823deb343413897322493ab6fd2a6e86",
+      "commit": "f45c00c0fe5a300a4f32c39e2c760f11c013532c",
+      "evidence": "~/.cache/nts-scratch/1503/evidence/count-rise-optional-chain.md",
+      "sha256": "465dacd3600d430ed91a9267ca727408e6f026026d1906f709e2f828fd24df79",
+      "decision": "optional-chain LLVM rise on #1503 (2026-12-16). Owner accepted 587527 -> 600034 (+2.13%, equal to C): reading NtsValue's fields apart changes SROA and halves the runtime unroll; follow-up #1635.",
+      "issue": 1503
     }
   ]
 }
