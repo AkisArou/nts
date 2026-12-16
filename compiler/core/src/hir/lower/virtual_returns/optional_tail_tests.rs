@@ -250,10 +250,10 @@ fn projection(fixture: &Fixture, target: &Func) -> Option<Projection> {
     interface_projection(
         &fixture.snapshot,
         &Hierarchy::default(),
-        &FxHashMap::default(),
         &through,
         target,
         &contract,
+        None,
         tail.as_ref(),
     )
 }
@@ -958,10 +958,10 @@ fn receiver_plan_uses_the_final_rebased_input_during_return_projection() {
     let projected = interface_projection(
         &fixture.snapshot,
         &Hierarchy::default(),
-        &FxHashMap::default(),
         &through,
         &target,
         &contract,
+        None,
         None,
     )
     .unwrap();
@@ -1021,10 +1021,10 @@ fn receiver_plan_uses_the_final_rebased_input_during_return_projection() {
     let same_receiver = interface_projection(
         &fixture.snapshot,
         &Hierarchy::default(),
-        &FxHashMap::default(),
         &through,
         &target,
         &contract,
+        None,
         None,
     )
     .unwrap();

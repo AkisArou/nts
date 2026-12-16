@@ -659,7 +659,7 @@ impl FuncBuilder<'_> {
 
         let args = self.lower_arguments(id, arguments)?;
         let rebound = self.snapshot.rebound_static_calls.contains(&id);
-        let expected = self.type_of(id).ok_or_else(|| {
+        let expected = self.call_result_type(id).ok_or_else(|| {
             if rebound {
                 self.unsupported_computed_static(self.call_site(id).map_or(id, |site| site.callee))
             } else {
@@ -669,9 +669,12 @@ impl FuncBuilder<'_> {
         let ty = if rebound {
             let target = &self.snapshot.call_targets[&id];
             let signature = &self.snapshot.signatures[target.signature.0 as usize];
-            self.represent(signature.return_type).ok_or_else(|| {
-                self.unsupported_computed_static(self.call_site(id).map_or(id, |site| site.callee))
-            })?
+            self.represent_result(signature.return_type)
+                .ok_or_else(|| {
+                    self.unsupported_computed_static(
+                        self.call_site(id).map_or(id, |site| site.callee),
+                    )
+                })?
         } else {
             expected.clone()
         };
@@ -1140,7 +1143,7 @@ impl FuncBuilder<'_> {
             .map(|index| HirType::Managed(ManagedType::Object(crate::hir::generator_frame(index))))
             .or(provided_result)
             .or(declared_result)
-            .or_else(|| self.type_of(id))
+            .or_else(|| self.call_result_type(id))
             .ok_or_else(|| {
                 if callee.is_some() {
                     self.unrepresentable(id, "a call result")

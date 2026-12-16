@@ -119,6 +119,19 @@ pub(in crate::hir) fn result_crosses(returns: &HirType) -> bool {
 }
 
 impl FuncBuilder<'_> {
+    /// The ABI of a signature result. A result containing only absences
+    /// still carries their tags when it needs a value. `void` and
+    /// `undefined` already have the unit representation.
+    pub(super) fn represent_result(&self, ty: TypeId) -> Option<HirType> {
+        self.represent(ty)
+            .or_else(|| self.holds_only_absences(ty).then_some(HirType::Erased))
+    }
+
+    pub(super) fn call_result_type(&self, call: NodeId) -> Option<HirType> {
+        self.type_of(call)
+            .or_else(|| self.represent_result(*self.snapshot.node_types.get(&call)?))
+    }
+
     /// What a function declaration returns.
     ///
     /// From its *signature*, not from an annotation node. Reading the annotation
@@ -221,14 +234,14 @@ impl FuncBuilder<'_> {
                 return Some(HirType::Erased);
             }
             let declared = *self.snapshot.node_types.get(&info.node)?;
-            return self.represent(signature_key(self.snapshot, declared)?.1);
+            return self.represent_result(signature_key(self.snapshot, declared)?.1);
         }
         let record = self.snapshot.types.get(ty.0 as usize)?;
         let nts_semantic_schema::TypeKind::Function(signature) = record.kind else {
             return None;
         };
         let signature = self.snapshot.signatures.get(signature.0 as usize)?;
-        self.represent(signature.return_type)
+        self.represent_result(signature.return_type)
     }
 
     /// The return type a function expression's **context** gives it, where its
@@ -242,11 +255,8 @@ impl FuncBuilder<'_> {
     /// ```
     ///
     /// has the checker answering `(_name: string) => null` for the arrow itself.
-    /// `null` has no representation of its own, so `declared_return` came back
-    /// `None` and `return_type_of` refused by name -- while the same arrow written
-    /// `(_name): Task | null =>` compiles and agrees with node. The React lane
-    /// reported it at 20 cascades; it is also what was left on the statement
-    /// `7bee3c808` was about.
+    /// A result containing only absences has its own signature representation.
+    /// Context can supply a representation when the signature has none.
     ///
     /// **The contextual signature is already decomposed**, which is why this needs
     /// no `getContextualType` and no schema change. `nts types` on the line above
@@ -269,7 +279,7 @@ impl FuncBuilder<'_> {
     /// a written annotation already makes it, and a contextual type narrower than
     /// the body returns is an assignment the checker would have rejected.
     fn contextual_return(&self, id: NodeId) -> Option<HirType> {
-        self.represent(self.contextual_return_type(id)?)
+        self.represent_result(self.contextual_return_type(id)?)
     }
 
     /// The type [`Self::contextual_return`] represents, as the checker's type:
@@ -361,7 +371,7 @@ impl FuncBuilder<'_> {
             && body == id
         {
             let signature = self.snapshot.signatures.get(contract.resolved.0 as usize)?;
-            return self.represent(signature.return_type);
+            return self.represent_result(signature.return_type);
         }
         // **A `get` accessor's node type is the property it defines**, not a
         // function type, so the signature branch below can never match one and
@@ -383,13 +393,13 @@ impl FuncBuilder<'_> {
                 .node_types
                 .get(&id)
                 .copied()
-                .and_then(|ty| self.represent(ty));
+                .and_then(|ty| self.represent_result(ty));
         }
         if let Some(ty) = self.snapshot.node_types.get(&id)
             && let Some(record) = self.snapshot.types.get(ty.0 as usize)
             && let nts_semantic_schema::TypeKind::Function(signature) = record.kind
             && let Some(signature) = self.snapshot.signatures.get(signature.0 as usize)
-            && let Some(returned) = self.represent(signature.return_type)
+            && let Some(returned) = self.represent_result(signature.return_type)
         {
             return Some(returned);
         }
@@ -1209,7 +1219,7 @@ impl FuncBuilder<'_> {
 
     /// What a method declared on a type returns, as a representation.
     pub(super) fn member_returns(&self, ty: TypeId, member: &PropertyKey) -> Option<HirType> {
-        self.represent(self.member_return_type(ty, member)?)
+        self.represent_result(self.member_return_type(ty, member)?)
     }
 
     /// What a method declared on a type returns, as the checker's type.

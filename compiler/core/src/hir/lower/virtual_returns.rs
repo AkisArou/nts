@@ -11,38 +11,14 @@
 //! `tests/programs/a-nullable-virtual-return-keeps-its-absence` and
 //! `a-virtual-return-is-erased-with-its-actual-storage` are the witnesses.
 //!
-//! The answer is Java's covariant-return **bridge**, made once in the IR rather
-//! than once per backend: where a slot's results disagree and one of them is
-//! erased, the slot's representation is `Erased`, and every entry that answers
-//! something else is replaced in the tables by `{entry}@erased` -- the same
-//! parameters, a direct call to the entry, and an `Erase` of what it returned.
-//! The JVM then writes that bridge's forwarder under the slot's member name with
-//! an `NtsValue` descriptor, which *is* an override of the root's method, so it
-//! needs no bridge of its own.
+//! A covariant-return bridge uses the root declaration's result ABI.
+//! Each entry with another representation calls its body and projects the
+//! result to the slot. A call through a narrower declaration reads the slot
+//! result back at the representation its own signature expects.
 //!
-//! # The two places a slot's signature was decided wrongly
-//!
-//! - **An interface's declaration was its first implementer's.**
-//!   `declare_interface_methods` copied a body's signature, return included, so
-//!   `interface Producer { read(): unknown }` answered `managed<str>` whenever
-//!   `Optional` happened to be lowered before `Fallback`, and the C call site
-//!   assigned an `NtsString *` to an `NtsValue`: clang refused the program. The
-//!   declaration now uses the interface's contract, and a structural adapter
-//!   reconciles parameters and results before that body enters the table.
-//! - **A class chain is one slot entered through two signatures.** `Base#read():
-//!   unknown` and `Sub#read(): string | undefined` share the root's slot, and a
-//!   call through a `Sub` names `Sub#read`. Once every entry in the slot answers
-//!   erased, that call is retargeted to the root's declaration and its result is
-//!   unerased back to what the checker said it was -- `Unerase` of an absent
-//!   value reads a zero payload, which is the null pointer `string | undefined`
-//!   is represented by.
-//!
-//! # What it leaves alone
-//!
-//! Records against records (`dispatch::check` decides those by layout prefix),
-//! two object pointers (a covariant `this` is a pointer either way), and a slot
-//! where some answer has no erased form: no bridge can be built there, and the
-//! slot keeps the representation it had.
+//! Interface declarations take their signature from the interface contract,
+//! and their adapters project inputs as well as results. The dispatch check
+//! owns layout compatibility for covariant record results.
 use std::collections::BTreeMap;
 
 use rustc_hash::FxHashMap;
@@ -50,21 +26,22 @@ use rustc_hash::FxHashMap;
 use nts_semantic_schema::{GeneratedReason, Origin, SemanticSnapshot, TypeId, TypeKind};
 
 use super::interfaces::{AbiType, abi_type};
-use super::{Hierarchy, LoweringSnapshot, without_the_raising_suffix};
+use super::{Hierarchy, LoweringSnapshot, MemberKey, MethodAccessor};
 use crate::hir::{
     Absent, Block, Callee, Func, HirType, Op, OpKind, Param, Program, Terminator, ValueId,
 };
 
-/// The suffix a bridge takes after the entry it answers for.
-const ERASED_SUFFIX: &str = "@erased";
-
-/// Bridge every member slot whose results disagree with an erased one.
+/// Bridge member slots whose overrides carry a different result.
 ///
 /// **Linear in the program, by construction.** A runtime module has tens of
 /// thousands of functions and hundreds of slots, so every lookup goes through
 /// one of two indexes built once: function by name (`index`, kept current as
 /// bridges are added) and, per slot, each entry with the layouts holding it
 /// (`slot_tables`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "plan and install each slot against the same declaration"
+)]
 pub(super) fn bridge(
     snapshot: &LoweringSnapshot<'_>,
     hierarchy: &Hierarchy,
@@ -81,10 +58,15 @@ pub(super) fn bridge(
     let calls = virtual_calls(program);
     let owners = owners_by_name(hierarchy);
     let tables = slot_tables(program);
+    let mut refused_slots = BTreeMap::new();
     // Sorted, so one compiler on one input makes its bridges in one order.
     let mut slots: Vec<_> = hierarchy.slots.iter().collect();
     slots.sort_by_key(|(_, slot)| **slot);
     for ((root, member, raising), &slot) in slots {
+        // A field-access family already supplies its own declaration and entries.
+        if program.interface_access.contains_selector(slot) {
+            continue;
+        }
         let Some(owner) = hierarchy.name.get(root) else {
             continue;
         };
@@ -96,29 +78,81 @@ pub(super) fn bridge(
         let through = calls.get(&slot).map(Vec::as_slice).unwrap_or_default();
         let empty = BTreeMap::new();
         let table = tables.get(&slot).unwrap_or(&empty);
-        if !disagrees_with_an_erased_answer(program, &index, table, through) {
+        let Some(&declaration) = index.get(&root_declaration) else {
+            continue;
+        };
+        let returns = program.funcs[declaration].return_type.clone();
+        let differs = |ty: &HirType| {
+            *ty != returns
+                && (matches!(ty, HirType::Erased | HirType::Void | HirType::Never)
+                    || returns == HirType::Erased)
+        };
+        if !table
+            .keys()
+            .filter_map(|name| index.get(name))
+            .any(|&at| differs(&program.funcs[at].return_type))
+            && !through
+                .iter()
+                .any(|&(at, value)| differs(&program.funcs[at].value(value).ty))
+        {
             continue;
         }
-        // The declarations first: an abstract one is a signature, and its result
-        // is the slot's.
-        for name in table.keys() {
-            if let Some(&at) = index.get(name)
-                && program.funcs[at].abstract_declaration
-            {
-                program.funcs[at].return_type = HirType::Erased;
-            }
+        if returns == HirType::Void
+            && through.iter().any(|&(at, value)| {
+                !matches!(
+                    program.funcs[at].value(value).ty,
+                    HirType::Void | HirType::Never
+                )
+            })
+        {
+            refuse_result_slot(
+                program,
+                &mut refused_slots,
+                slot,
+                &root_declaration,
+                format!("a call needs the result discarded by `{root_declaration}`"),
+            );
+            continue;
         }
+        let root_result = member_result(snapshot, *root, member);
+        let slot_absent = result_absent(snapshot, root_result, &returns);
         for (name, holders) in table {
             let Some(&at) = index.get(name) else { continue };
             let func = &program.funcs[at];
-            if func.abstract_declaration || func.return_type == HirType::Erased {
+            if !differs(&func.return_type) {
                 continue;
+            }
+            if func.abstract_declaration {
+                for &layout in holders {
+                    program.layouts[layout].methods[slot as usize] = Some(root_declaration.clone());
+                }
+                continue;
+            }
+            let result = entry_result(snapshot, &owners, name, member);
+            if !super::interfaces::converts_result(
+                snapshot,
+                hierarchy,
+                &func.return_type,
+                &returns,
+                result,
+                root_result,
+            ) {
+                let why = format!(
+                    "the result of `{name}` cannot be represented in the slot of `{root_declaration}`",
+                );
+                refuse_result_slot(program, &mut refused_slots, slot, &root_declaration, why);
+                break;
             }
             let projection = Projection {
                 params: func.params.clone(),
-                returns: HirType::Erased,
+                returns: returns.clone(),
                 arguments: (0..func.params.len()).map(Argument::Pass).collect(),
-                result_absent: result_absent(snapshot, &owners, name, &func.return_type),
+                result_absent: result_absent(snapshot, result, &func.return_type),
+            };
+            let bridge_name = if returns == HirType::Erased {
+                format!("{name}@erased")
+            } else {
+                format!("{name}@{owner}")
             };
             let bridge = intern_projection(
                 snapshot,
@@ -127,16 +161,31 @@ pub(super) fn bridge(
                 &mut made,
                 at,
                 &projection,
-                format!("{name}{ERASED_SUFFIX}"),
+                bridge_name,
             );
             for &layout in holders {
                 program.layouts[layout].methods[slot as usize] = Some(bridge.clone());
             }
         }
         for &(at, value) in through {
-            retarget(program, &index, at, value, &root_declaration);
+            retarget(program, &index, at, value, declaration, slot_absent);
         }
     }
+    refuse_slot_calls(program, &refused_slots);
+}
+
+fn refuse_result_slot(
+    program: &mut Program,
+    refused_slots: &mut BTreeMap<u32, String>,
+    slot: u32,
+    declaration: &str,
+    why: String,
+) {
+    let name = format!("{declaration}@result-refused");
+    program
+        .uncompiled
+        .push(crate::hir::Uncompiled::refused(name.clone(), why));
+    refused_slots.insert(slot, name);
 }
 
 /// Every `Callee::Virtual` call in the program, by slot.
@@ -178,44 +227,6 @@ fn slot_tables(program: &Program) -> FxHashMap<u32, BTreeMap<String, Vec<usize>>
     tables
 }
 
-/// Whether the answers through a slot -- what its entries return, what each
-/// call's declaration returns, and what each call's result is typed -- include
-/// an erased one and something else, every one of which can be erased.
-fn disagrees_with_an_erased_answer(
-    program: &Program,
-    index: &FxHashMap<String, usize>,
-    table: &BTreeMap<String, Vec<usize>>,
-    calls: &[(usize, ValueId)],
-) -> bool {
-    let by_name = |name: &str| index.get(name).map(|&at| &program.funcs[at]);
-    let mut answers: Vec<&HirType> = table
-        .keys()
-        .filter_map(|name| by_name(name))
-        .map(|func| &func.return_type)
-        .collect();
-    for &(at, value) in calls {
-        let op = program.funcs[at].value(value);
-        answers.push(&op.ty);
-        if let OpKind::Call {
-            callee: Callee::Virtual { declared, .. },
-            ..
-        } = &op.kind
-            && let Some(func) = by_name(declared)
-        {
-            answers.push(&func.return_type);
-        }
-    }
-    answers.contains(&&HirType::Erased)
-        && answers.iter().any(|answer| **answer != HirType::Erased)
-        && answers.iter().all(|answer| crosses(answer))
-}
-
-/// Whether an answer can be handed back erased: already erased, nothing at
-/// all, or something with an erased form.
-fn crosses(answer: &HirType) -> bool {
-    matches!(answer, HirType::Erased | HirType::Void | HirType::Never) || super::erasable(answer)
-}
-
 /// One slot's calling convention, independent of the body it reaches.
 #[derive(Debug)]
 struct Projection {
@@ -246,8 +257,13 @@ impl Projection {
             && if self.returns == HirType::Void {
                 matches!(target.return_type, HirType::Void | HirType::Never)
             } else {
-                !matches!(target.return_type, HirType::Void | HirType::Never)
-                    && (self.returns != HirType::Erased || target.return_type == HirType::Erased)
+                projected_result(
+                    ValueId(0),
+                    &target.return_type,
+                    &self.returns,
+                    self.result_absent,
+                )
+                .is_none()
             }
     }
 }
@@ -287,20 +303,18 @@ fn projected_bridge(name: String, target: &Func, projection: &Projection) -> Fun
     );
     let answer = if projection.returns == HirType::Void {
         None
-    } else if matches!(target.return_type, HirType::Void | HirType::Never) {
-        Some(push(&mut values, OpKind::ConstUndefined, HirType::Erased))
-    } else if projection.returns == HirType::Erased && target.return_type != HirType::Erased {
-        Some(push(
-            &mut values,
-            OpKind::Erase {
-                value: answered,
-                absent: projection.result_absent,
-                slots: crate::hir::Absent::Impossible,
-            },
-            HirType::Erased,
-        ))
     } else {
-        Some(answered)
+        Some(
+            projected_result(
+                answered,
+                &target.return_type,
+                &projection.returns,
+                projection.result_absent,
+            )
+            .map_or(answered, |kind| {
+                push(&mut values, kind, projection.returns.clone())
+            }),
+        )
     };
     let ops = (projection.params.len()..values.len())
         .map(|at| ValueId(u32::try_from(at).unwrap_or(u32::MAX)))
@@ -328,6 +342,28 @@ fn projected_bridge(name: String, target: &Func, projection: &Projection) -> Fun
         result_absent: crate::hir::Absent::Impossible,
         validation: None,
         written_return_elements: Vec::new(),
+    }
+}
+
+/// Convert a signature result after its semantic contract has licensed the
+/// conversion. Compatible reference layouts pass through unchanged.
+fn projected_result(
+    value: ValueId,
+    from: &HirType,
+    to: &HirType,
+    absent: Absent,
+) -> Option<OpKind> {
+    match (from, to) {
+        (from, to) if from == to => None,
+        (HirType::Void, _) => Some(OpKind::ConstUndefined),
+        (HirType::Never, _) => Some(crate::hir::zero_of(to)),
+        (_, HirType::Erased) => Some(OpKind::Erase {
+            value,
+            absent,
+            slots: Absent::Impossible,
+        }),
+        (HirType::Erased, _) => Some(OpKind::unerase(value)),
+        _ => None,
     }
 }
 
@@ -445,7 +481,9 @@ fn adapt_interfaces(
     let mut slots: Vec<_> = hierarchy
         .slots
         .iter()
-        .filter(|((root, _, _), _)| hierarchy.faces.contains(root))
+        .filter(|((root, _, _), slot)| {
+            hierarchy.faces.contains(root) && !program.interface_access.contains_selector(**slot)
+        })
         .collect();
     slots.sort_by_key(|(_, slot)| **slot);
     let probe = super::FuncBuilder::probe(snapshot);
@@ -487,10 +525,10 @@ fn adapt_interfaces(
             let Some(projection) = interface_projection(
                 snapshot,
                 hierarchy,
-                &owners,
                 through,
                 target,
                 &contract,
+                entry_result(snapshot, &owners, name, member),
                 tail.as_ref(),
             ) else {
                 if target.params.len() > through.params.len() {
@@ -573,10 +611,10 @@ fn same_signature(through: &Func, target: &Func) -> bool {
 fn interface_projection(
     snapshot: &SemanticSnapshot,
     hierarchy: &Hierarchy,
-    owners: &FxHashMap<&str, Vec<TypeId>>,
     through: &Func,
     target: &Func,
     contract: &super::interfaces::Contract,
+    result: Option<TypeId>,
     tail: Option<&super::interfaces::OptionalTail>,
 ) -> Option<Projection> {
     if target.params.is_empty()
@@ -590,11 +628,13 @@ fn interface_projection(
             .all(|(target, through)| {
                 super::interfaces::converts(snapshot, hierarchy, &through.ty, &target.ty)
             })
-        || !super::interfaces::converts(
+        || !super::interfaces::converts_result(
             snapshot,
             hierarchy,
             &target.return_type,
             &through.return_type,
+            result,
+            Some(contract.result),
         )
     {
         return None;
@@ -633,33 +673,21 @@ fn interface_projection(
         params,
         returns: through.return_type.clone(),
         arguments,
-        result_absent: result_absent(snapshot, owners, &target.name, &target.return_type),
+        result_absent: result_absent(snapshot, result, &target.return_type),
     })
 }
 
-/// Point a call through a bridged slot at a declaration that answers erased,
-/// and read its answer back as what the call was typed.
-///
-/// An interface's declaration already answers erased by now; a class chain's
-/// call through a narrower class names that class's own body, and is pointed at
-/// the slot's root -- whose parameters it must agree with, or it is left as it
-/// was. A root with a body of its own answers what the checker said, and it is
-/// its bridge, `{root}@erased`, that the root's table holds: the call names
-/// that. Naming the body left C calling the bridge through a pointer typed to
-/// return an object, and the JVM a method the class does not declare
-/// (`tests/outcomes/an-override-called-through-an-interface-returning-unknown-*`). The call keeps its value id by moving: the call goes to a fresh id typed
-/// `Erased`, and the old id becomes the `Unerase` of it, so every use of the old
-/// id reads the value it always did.
+/// Call the root declaration and project its result back to the call site's
+/// type. Keep the original value ID for uses of the projected result.
 fn retarget(
     program: &mut Program,
     index: &FxHashMap<String, usize>,
     at: usize,
     value: ValueId,
-    root: &str,
+    root: usize,
+    absent: Absent,
 ) {
-    let by_name = |name: &str| index.get(name).map(|&at| &program.funcs[at]);
-    let erased_declaration =
-        |name: &str| by_name(name).filter(|func| func.return_type == HirType::Erased);
+    let root = &program.funcs[root];
     let OpKind::Call {
         callee: Callee::Virtual { declared, .. },
         ..
@@ -667,51 +695,44 @@ fn retarget(
     else {
         return;
     };
-    let target = if erased_declaration(declared).is_some() {
-        None
-    } else {
-        let bridge = format!("{root}{ERASED_SUFFIX}");
-        let (root, root_func) = match (erased_declaration(root), erased_declaration(&bridge)) {
-            (Some(func), _) => (root.to_owned(), func),
-            (None, Some(func)) => (bridge, func),
-            (None, None) => return,
-        };
-        let Some(through) = by_name(declared) else {
-            return;
-        };
-        let agree = through.params.len() == root_func.params.len()
-            && through
-                .params
-                .iter()
-                .zip(&root_func.params)
-                .skip(1)
-                .all(|(a, b)| a.ty == b.ty);
-        if !agree {
-            return;
-        }
-        Some(root)
+    let Some(&through) = index.get(declared) else {
+        return;
     };
+    let through = &program.funcs[through];
+    if through.params.len() != root.params.len()
+        || through
+            .params
+            .iter()
+            .zip(&root.params)
+            .skip(1)
+            .any(|(a, b)| a.ty != b.ty)
+    {
+        return;
+    }
+    let target = root.name.clone();
+    let returns = root.return_type.clone();
     let func = &mut program.funcs[at];
     let op = &mut func.values[value.0 as usize];
-    if let (
-        Some(target),
-        OpKind::Call {
-            callee: Callee::Virtual { declared, .. },
-            ..
-        },
-    ) = (target, &mut op.kind)
+    if let OpKind::Call {
+        callee: Callee::Virtual { declared, .. },
+        ..
+    } = &mut op.kind
     {
         *declared = target;
     }
-    if matches!(op.ty, HirType::Erased | HirType::Void | HirType::Never) {
-        op.ty = HirType::Erased;
+    if matches!(op.ty, HirType::Void | HirType::Never) {
+        op.ty = returns;
         return;
     }
-    let mut call = op.clone();
-    call.ty = HirType::Erased;
     let moved = ValueId(u32::try_from(func.values.len()).unwrap_or(u32::MAX));
+    let op = &mut func.values[value.0 as usize];
+    let Some(kind) = projected_result(moved, &returns, &op.ty, absent) else {
+        return;
+    };
+    let mut call = op.clone();
+    call.ty = returns;
+    op.kind = kind;
     func.values.push(call);
-    func.values[value.0 as usize].kind = OpKind::unerase(moved);
     for block in &mut func.blocks {
         if let Some(position) = block.ops.iter().position(|op| *op == value) {
             block.ops.insert(position, moved);
@@ -735,51 +756,44 @@ fn owners_by_name(hierarchy: &Hierarchy) -> FxHashMap<&str, Vec<TypeId>> {
 /// What a null pointer `entry` returns means, from the checker's type for its
 /// member: the same rule `closure_result_absent` applies to a closure's
 /// signature, asked of a method's.
-fn result_absent(
-    snapshot: &SemanticSnapshot,
-    owners: &FxHashMap<&str, Vec<TypeId>>,
-    entry: &str,
-    returns: &HirType,
-) -> Absent {
+fn result_absent(snapshot: &SemanticSnapshot, result: Option<TypeId>, returns: &HirType) -> Absent {
     if !crate::hir::tags::payload_is_a_reference(returns) {
         return Absent::Impossible;
     }
-    let Some((owner, member)) = entry.split_once('#') else {
-        return Absent::Impossible;
-    };
-    let member = without_the_raising_suffix(member).0;
-    let result = owners
-        .get(owner)
-        .into_iter()
-        .flatten()
-        .find_map(|ty| member_result(snapshot, *ty, member));
     result.map_or(Absent::Impossible, |result| {
         super::absent_of_result(snapshot, result)
     })
 }
 
+fn entry_result(
+    snapshot: &SemanticSnapshot,
+    owners: &FxHashMap<&str, Vec<TypeId>>,
+    entry: &str,
+    member: &MemberKey,
+) -> Option<TypeId> {
+    let (owner, _) = entry.split_once('#')?;
+    owners
+        .get(owner)
+        .into_iter()
+        .flatten()
+        .find_map(|ty| member_result(snapshot, *ty, member))
+}
+
 /// The checker's result type for `member` of `owner`: a getter's property type,
 /// or a method's signature's return.
-fn member_result(snapshot: &SemanticSnapshot, owner: TypeId, member: &str) -> Option<TypeId> {
+fn member_result(snapshot: &SemanticSnapshot, owner: TypeId, member: &MemberKey) -> Option<TypeId> {
     let TypeKind::Object { properties } = &snapshot.types.get(owner.0 as usize)?.kind else {
         return None;
     };
-    if let Some(getter) = member.strip_prefix("get ") {
-        return properties
-            .iter()
-            .find(|property| property.name.is_name(getter.as_ref()))
-            .map(|property| property.ty);
-    }
     let property = properties
         .iter()
-        .find(|property| property.name.is_name(member.as_ref()))?;
-    let TypeKind::Function(signature) = snapshot.types.get(property.ty.0 as usize)?.kind else {
-        return None;
-    };
-    snapshot
-        .signatures
-        .get(signature.0 as usize)
-        .map(|signature| signature.return_type)
+        .find(|property| property.name == member.key)?;
+    match member.accessor {
+        MethodAccessor::Get => Some(property.ty),
+        MethodAccessor::Method => super::interfaces::signature(snapshot, property.ty)
+            .map(|signature| signature.return_type),
+        MethodAccessor::Set => None,
+    }
 }
 
 #[cfg(test)]

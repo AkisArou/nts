@@ -2454,7 +2454,13 @@ impl<'a> FuncBuilder<'a> {
             .map(|index| HirType::Managed(ManagedType::Object(super::generator_frame(index))))
             .or(native_string)
             .or(typed)
-            .or_else(|| self.type_of(id))
+            .or_else(|| {
+                if self.kind_of(id) == Some(syntax::CALL_EXPRESSION) {
+                    self.call_result_type(id)
+                } else {
+                    self.type_of(id)
+                }
+            })
             .ok_or_else(|| self.unrepresentable(id, "a call result"))?;
         // **A native handle is never the program's array or string.** A call
         // typed as the node it lowers takes the program's type, and where the

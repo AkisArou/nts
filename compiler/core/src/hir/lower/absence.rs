@@ -36,14 +36,14 @@ pub(super) fn holds_only_absences(snapshot: &SemanticSnapshot, ty: TypeId) -> bo
     let Some(record) = snapshot.types.get(ty.0 as usize) else {
         return false;
     };
-    let members: Vec<TypeId> = match &record.kind {
-        TypeKind::Union(members) => members.clone(),
+    let members = match &record.kind {
+        TypeKind::Union(members) => members.as_slice(),
         #[expect(
             clippy::match_same_arms,
             reason = "keep audited semantic type variants explicit"
         )]
-        TypeKind::NonPrimitive | TypeKind::UniqueSymbol => vec![ty],
-        _ => vec![ty],
+        TypeKind::NonPrimitive | TypeKind::UniqueSymbol => std::slice::from_ref(&ty),
+        _ => std::slice::from_ref(&ty),
     };
     !members.is_empty()
         && members

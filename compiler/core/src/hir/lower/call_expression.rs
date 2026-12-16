@@ -1060,7 +1060,7 @@ impl FuncBuilder<'_> {
         if let Some(outer) = outer {
             self.callee_signature = outer;
         }
-        let result = returns.and_then(|return_type| self.represent(return_type));
+        let result = returns.and_then(|return_type| self.represent_result(return_type));
         Ok((lowered?, result))
     }
 

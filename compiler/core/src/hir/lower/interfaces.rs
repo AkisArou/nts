@@ -111,7 +111,7 @@ pub(super) fn contract_at(
         params,
         sources,
         result: signature.return_type,
-        returns: probe.represent(signature.return_type)?,
+        returns: probe.represent_result(signature.return_type)?,
     })
 }
 
@@ -216,7 +216,14 @@ fn fits_prefix(
     inputs
         && (wanted.returns == HirType::Void
             || (widens(snapshot, hierarchy, mine.result, wanted.result, 0)
-                && converts(snapshot, hierarchy, &mine.returns, &wanted.returns)))
+                && converts_result(
+                    snapshot,
+                    hierarchy,
+                    &mine.returns,
+                    &wanted.returns,
+                    Some(mine.result),
+                    Some(wanted.result),
+                )))
 }
 
 /// Permission to fill a class implementation's missing arguments. The body
@@ -515,6 +522,30 @@ pub(super) fn converts(
         }
         _ => false,
     }
+}
+
+/// A checked signature can license a payload read where the source result is
+/// tagged and the destination has room for every value the source can return.
+pub(super) fn converts_result(
+    snapshot: &SemanticSnapshot,
+    hierarchy: &Hierarchy,
+    from: &HirType,
+    to: &HirType,
+    source: Option<TypeId>,
+    destination: Option<TypeId>,
+) -> bool {
+    converts(snapshot, hierarchy, from, to)
+        || *from == HirType::Never
+        || (source
+            .zip(destination)
+            .is_some_and(|(source, destination)| {
+                widens(snapshot, hierarchy, source, destination, 0)
+                    && ((*from == HirType::Erased && super::erasable(to))
+                        || (*from == HirType::Void
+                            && crate::hir::tags::payload_is_a_reference(to)
+                            && super::absent_of_result(snapshot, destination)
+                                == super::Absent::Undefined))
+            }))
 }
 
 /// A field write must preserve both the implementation's semantic input facts
