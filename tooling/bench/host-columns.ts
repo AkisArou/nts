@@ -424,6 +424,7 @@ export async function hostColumns(
   input: string[],
   out: string,
   sources: readonly string[],
+  scriptcDeclarations?: string,
 ): Promise<Hosts> {
   // Building and running a case's host columns: inside a reservation (a
   // benchmark session's), that one; alone, what this job held before.
@@ -435,13 +436,13 @@ export async function hostColumns(
   mkdirSync(directory, { recursive: true });
   const workspace = comparatorWorkspace(root, sources, workspacePath(out, name));
   try {
-    return await workspaceColumns(root, name, sourceHarness, input, pins, directory, workspace);
+    return await workspaceColumns(root, name, sourceHarness, input, pins, directory, workspace, scriptcDeclarations);
   } finally {
     workspace.remove();
   }
 }
 async function workspaceColumns(root: string, name: string, sourceHarness: string, input: string[], pins: Pins,
-  directory: string, workspace: ComparatorWorkspace): Promise<Hosts> {
+  directory: string, workspace: ComparatorWorkspace, scriptcDeclarations?: string): Promise<Hosts> {
   const canonical = join(root, "benchmarks/common/bench.mjs");
   const timer = workspace.write("timer.ts", projectedTimer(readFileSync(canonical, "utf8")));
   let source = readFileSync(sourceHarness, "utf8");
@@ -487,6 +488,9 @@ async function workspaceColumns(root: string, name: string, sourceHarness: strin
       cells["Bun AOT"] = "status" in aot ? aot : await measure(aot.binary, input, cwd, expected, aot.build, `${name}-bun-aot`, cold);
     }
     if (pins.scriptc && !process.env.NTS_BENCH_LANES) {
+      // Only the counted build has the elapsed guard for this type check.
+      // Node and Bun have already run with just the executable manifest.
+      if (COUNTING && scriptcDeclarations) workspace.stage(readComparatorSources(scriptcDeclarations));
       const scriptc = await buildScriptC(root, pins.scriptc, entry, workspace, directory);
       cells.ScriptC = "status" in scriptc ? scriptc
         : await measure(scriptc.binary, pins.scriptc.argvPrefix ? [entry, ...input] : input, cwd, expected, scriptc.build, `${name}-scriptc`, cold);
@@ -702,12 +706,16 @@ runAsCommand(import.meta.url,async()=>{
     }
     return;
   }
-  const [root, name, harness, out, sources, ...input] = process.argv.slice(2);
+  const [root, name, harness, out, sources, ...args] = process.argv.slice(2);
   assert.ok(
     root && name && harness && out && sources,
-    "host-columns.ts <root> <case> <harness> <output> <sources> [input]",
+    "host-columns.ts <root> <case> <harness> <output> <sources> [--scriptc-declarations <manifest>] [input]",
   );
-  try { console.log(JSON.stringify(await hostColumns(root, name, harness, input, out, readComparatorSources(sources)))); }
+  const hasDeclarations = args[0] === "--scriptc-declarations";
+  const declarations = hasDeclarations ? args[1] : undefined;
+  if (hasDeclarations) assert.ok(declarations, "--scriptc-declarations needs a manifest path");
+  const input = hasDeclarations ? args.slice(2) : args;
+  try { console.log(JSON.stringify(await hostColumns(root, name, harness, input, out, readComparatorSources(sources), declarations))); }
   catch(error) {
     if(!(error instanceof ToolingInstrumentError))throw error;
     console.error(error.message);process.exitCode=2;

@@ -29,9 +29,9 @@ test("the identity is unchanged by its move: #1420's parent and #1420 keep the i
 test("#1492 preserves the native identity for the exact ScriptC adapter blobs", () => {
   const before = countDriverListing(ROOT, "9d9e2ec127044e157036a131ae162baafc1e7f06");
   const adapters = [
-    ["tooling/bench/host-columns.ts", "25eda09968f4ca8d6edc2a9211c6cbea0fbdfcdb", "8b64b19fca5958790d87b82d6082516b223594ff"],
-    ["tooling/bench/src/capture.rs", "1a990832385860baf214702bd96f38680661180f", "b66a7c34d3367aaa578a44829e2a78058cc24165"],
-    ["tooling/bench/src/main.rs", "53b81b24109b04c24a215d8d1b55d54c624532c1", "e15e6c34470ac68a88358196e4922bd26cce96d7"],
+    ["tooling/bench/host-columns.ts", "25eda09968f4ca8d6edc2a9211c6cbea0fbdfcdb", "3ea2bb8ae889fadabb8dd5cf76e037d8017f49d8"],
+    ["tooling/bench/src/capture.rs", "1a990832385860baf214702bd96f38680661180f", "8db29b0eb3b9e0db1373bd7b7f751b71c9420c91"],
+    ["tooling/bench/src/main.rs", "53b81b24109b04c24a215d8d1b55d54c624532c1", "315d7729e89ff2b577082f0143e97754e978477b"],
   ] as const;
   const entry = (path: string, blob: string) => `100644 blob ${blob}\t${path}\n`;
   let after = before;

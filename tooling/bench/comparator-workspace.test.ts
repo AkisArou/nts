@@ -26,7 +26,8 @@ function repository(base: string): string {
   return root;
 }
 
-const SOURCES = ["benchmarks/cases/a/case.ts", "benchmarks/cases/a/input.d.ts", "benchmarks/common/shared.ts"];
+const SOURCES = ["benchmarks/cases/a/case.ts", "benchmarks/common/shared.ts"];
+const DECLARATIONS = ["benchmarks/cases/a/input.d.ts"];
 
 test("a comparator workspace holds exactly the row's sources and its fixed configuration, outside the repository", t => {
   const base = testScratch(t, "comparator-workspace"), root = repository(base), parent = join(base, "temporary");
@@ -42,7 +43,11 @@ test("a comparator workspace holds exactly the row's sources and its fixed confi
   assert.equal(workspace.directory, path);
   assert.equal(existsSync(join(path, "stale")), false, "a workspace starts fresh");
   assert.equal(relative(realpathSync(root), workspace.directory).startsWith(".."), true);
-  for (const source of SOURCES)
+  const configs = ["bunfig.toml", "package.json", "tsconfig.json"];
+  assert.deepEqual(workspace.manifest().map(file => file.path), [...SOURCES, ...configs].sort());
+  assert.equal(existsSync(join(path, DECLARATIONS[0]!)), false);
+  workspace.stage(DECLARATIONS);
+  for (const source of [...SOURCES, ...DECLARATIONS])
     assert.equal(readFileSync(join(workspace.directory, source), "utf8"), readFileSync(join(root, source), "utf8"));
   assert.equal(readFileSync(join(workspace.directory, "package.json"), "utf8"), PACKAGE_JSON);
   assert.deepEqual(readFileSync(join(workspace.directory, "tsconfig.json")), readFileSync(COMPILE_OPTIONS));
@@ -53,7 +58,7 @@ test("a comparator workspace holds exactly the row's sources and its fixed confi
   assert.equal(workspace.staged(join(root, "benchmarks/cases/a/case.ts")), join(workspace.directory, "benchmarks/cases/a/case.ts"));
   assert.throws(() => workspace.staged(join(root, "benchmarks/cases/a/README.md")), /not among the row's captured sources/);
   workspace.write("entry.ts", "");
-  const expected = [...SOURCES, "bunfig.toml", "entry.ts", "package.json", "tsconfig.json"].sort();
+  const expected = [...SOURCES, ...DECLARATIONS, ...configs, "entry.ts"].sort();
   assert.deepEqual(workspace.manifest().map(file => file.path), expected);
   const staged = readdirSync(workspace.directory, { recursive: true, withFileTypes: true })
     .filter(file => file.isFile())

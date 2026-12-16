@@ -48,12 +48,11 @@ const COUNT_ADAPTER_COMPATIBILITY = [
   // The explicit driver path reaches the same instrument.
   ["tooling/bench/src/cli.rs", "706a2349e905ae27de40c9080e0de8bceae224bb", "8a5f493b4049cb7f2b1ca8977db21a1d4ac53c2f"],
   ["tooling/bench/src/main.rs", "002ca8071b594445098ab78dabd23ebd3395d4cb", "6558d278b8f71d58bab1f6b6ea9c094237937f51"],
-  // #1492 stages declarations for ScriptC, bounds its build, and reports
-  // its timeout. The native lane filter skips the declarations and build,
-  // and the count table reports afterward.
-  ["tooling/bench/host-columns.ts", "25eda09968f4ca8d6edc2a9211c6cbea0fbdfcdb", "8b64b19fca5958790d87b82d6082516b223594ff"],
-  ["tooling/bench/src/capture.rs", "1a990832385860baf214702bd96f38680661180f", "b66a7c34d3367aaa578a44829e2a78058cc24165"],
-  ["tooling/bench/src/main.rs", "53b81b24109b04c24a215d8d1b55d54c624532c1", "e15e6c34470ac68a88358196e4922bd26cce96d7"],
+  // #1492 bounds ScriptC counts and stages declarations for that build only.
+  // The native lane filter skips that build and uses the executable manifest.
+  ["tooling/bench/host-columns.ts", "25eda09968f4ca8d6edc2a9211c6cbea0fbdfcdb", "3ea2bb8ae889fadabb8dd5cf76e037d8017f49d8"],
+  ["tooling/bench/src/capture.rs", "1a990832385860baf214702bd96f38680661180f", "8db29b0eb3b9e0db1373bd7b7f751b71c9420c91"],
+  ["tooling/bench/src/main.rs", "53b81b24109b04c24a215d8d1b55d54c624532c1", "315d7729e89ff2b577082f0143e97754e978477b"],
 ] as const;
 
 export interface HostTools { clang: string; perf: string }

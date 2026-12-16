@@ -85,6 +85,8 @@ export type ComparatorWorkspace = {
   directory: string;
   /** Where a repository file listed for the row sits in the workspace; anything else refuses. */
   staged(path: string): string;
+  /** Copy additional files from a column's capture manifest, before that column runs. */
+  stage(sources: readonly string[]): void;
   /** Write a generated file (an entry, a timer, a wrapper) into the workspace. */
   write(name: string, text: string): string;
   /** Bun's flags for running a source: no `.env`, and this workspace's config and tsconfig only. */
@@ -132,7 +134,7 @@ export function comparatorWorkspace(root: string, sources: readonly string[], pa
     files.add(relative(directory, path));
     return path;
   };
-  try {
+  const stage = (sources: readonly string[]) => {
     for (const source of sources) {
       const from = resolve(repository, source);
       if (isAbsolute(source) || !inside(repository, from) || from === repository)
@@ -141,6 +143,9 @@ export function comparatorWorkspace(root: string, sources: readonly string[], pa
       copyFileSync(from, to);
       listed.set(from, to);
     }
+  };
+  try {
+    stage(sources);
     writeFileSync(place("package.json"), PACKAGE_JSON);
     writeFileSync(place("tsconfig.json"), readFileSync(COMPILE_OPTIONS));
     writeFileSync(place("bunfig.toml"), "");
@@ -151,6 +156,7 @@ export function comparatorWorkspace(root: string, sources: readonly string[], pa
   const flags = bunFlags(directory);
   return {
     directory,
+    stage,
     staged(path) {
       const from = resolve(path), given = resolve(root);
       const copy = listed.get(inside(given, from) ? join(repository, relative(given, from)) : from);

@@ -68,15 +68,42 @@ impl Capture {
         })
     }
 
-    /// The files a comparator needs below `root`. `ScriptC` checks the staged
-    /// project, so it also needs its captured repository declarations. Bundled
-    /// libraries and installed types belong to the comparator's toolchain.
-    /// Workspace URIs are relative to the captured config's directory.
-    pub(super) fn comparator_sources(
+    /// The captured executable files shared by the host comparators.
+    pub(super) fn executed_sources(
         &self,
         project: &Utf8Path,
         root: &Utf8Path,
-        include_declarations: bool,
+    ) -> Result<Vec<Utf8PathBuf>> {
+        Self::comparator_paths(
+            project,
+            root,
+            self.workload
+                .iter()
+                .filter(|file| !is_declaration_file(&file.path)),
+        )
+    }
+
+    /// The additional captured files `ScriptC` needs to check the staged project.
+    /// Bundled libraries and installed types belong to its own toolchain.
+    pub(super) fn scriptc_declarations(
+        &self,
+        project: &Utf8Path,
+        root: &Utf8Path,
+    ) -> Result<Vec<Utf8PathBuf>> {
+        Self::comparator_paths(
+            project,
+            root,
+            self.declarations
+                .iter()
+                .filter(|file| file.repository_declaration),
+        )
+    }
+
+    /// Workspace URIs are relative to the captured config's directory.
+    fn comparator_paths<'a>(
+        project: &Utf8Path,
+        root: &Utf8Path,
+        files: impl Iterator<Item = &'a File>,
     ) -> Result<Vec<Utf8PathBuf>> {
         let project = project
             .canonicalize_utf8()
@@ -85,12 +112,7 @@ impl Capture {
             .canonicalize_utf8()
             .with_context(|| format!("resolving {root}"))?;
         let mut sources = Vec::new();
-        for file in &self.workload {
-            if is_declaration_file(&file.path)
-                && !(include_declarations && file.repository_declaration)
-            {
-                continue;
-            }
+        for file in files {
             let relative = file
                 .path
                 .strip_prefix("nts-workspace:///")
@@ -171,15 +193,11 @@ mod tests {
         let stage_root = case_path.parent().context("the case has a parent")?;
         let relative = case_path.strip_prefix(stage_root)?;
         assert_eq!(
-            before.comparator_sources(&case, stage_root, true)?,
-            [
-                relative.join("config.d.ts"),
-                relative.join("input.d.ts"),
-                relative.join("main.ts"),
-            ],
+            before.scriptc_declarations(&case, stage_root)?,
+            [relative.join("config.d.ts"), relative.join("input.d.ts")],
         );
         assert_eq!(
-            before.comparator_sources(&case, stage_root, false)?,
+            before.executed_sources(&case, stage_root)?,
             [relative.join("main.ts")],
         );
         std::fs::remove_dir_all(case)?;
@@ -187,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn comparator_sources_exclude_bundled_libraries_and_installed_types() -> Result<()> {
+    fn executed_sources_are_below_the_repository_and_deduplicated() -> Result<()> {
         let scratch = crate::scratch::ScratchDir::in_target("benchmark-executed-sources");
         let root = scratch.join("repository");
         let project = root.join("target/bench");
@@ -208,19 +226,59 @@ mod tests {
             file("nts-workspace:///../../benchmarks/cases/a/case.ts"),
             file("nts-workspace:///../../benchmarks/common/shared.ts"),
             file("nts-workspace:///../../benchmarks/cases/a/case.ts"),
-            file("nts-workspace:///../../node_modules/@types/node/index.d.ts"),
             file("nts-workspace:///lib.es5.d.ts"),
         ]);
         assert_eq!(
-            inside.comparator_sources(&project, &root, true)?,
+            inside.executed_sources(&project, &root)?,
             ["benchmarks/cases/a/case.ts", "benchmarks/common/shared.ts"]
         );
         let outside = capture(vec![file("nts-workspace:///../../../stray.ts")]);
         let refused = outside
-            .comparator_sources(&project, &root, true)
+            .executed_sources(&project, &root)
             .err()
             .context("a source outside the repository must refuse the row")?;
         assert!(refused.to_string().contains("stray.ts"), "{refused}");
+        Ok(())
+    }
+
+    #[test]
+    fn scriptc_declarations_exclude_loaded_installed_types() -> Result<()> {
+        let scratch = crate::scratch::ScratchDir::in_target("benchmark-installed-declarations");
+        let root = scratch.join("repository");
+        let types = root.join("node_modules/@types/nts-bench-installed");
+        std::fs::create_dir_all(&types)?;
+        // The frontend retains declarations from installed nts surfaces in the snapshot.
+        std::fs::write(
+            types.join("package.json"),
+            r#"{"name":"@types/nts-bench-installed","version":"1.0.0","types":"index.d.ts","nts":{"surface":"c"}}"#,
+        )?;
+        let installed = types.join("index.d.ts");
+        std::fs::write(&installed, "declare type InstalledInput = number;")?;
+        std::fs::write(root.join("local.d.ts"), "export type LocalInput = number;")?;
+        std::fs::write(
+            root.join("main.ts"),
+            "import type { LocalInput } from './local.d.ts'; export function work(n: InstalledInput): LocalInput { return n; }",
+        )?;
+        let config = root.join("tsconfig.json");
+        std::fs::write(
+            &config,
+            serde_json::json!({
+                "compilerOptions": { "strict": true, "typeRoots": ["./node_modules/@types"], "types": ["nts-bench-installed"] },
+                "files": ["main.ts"],
+            })
+            .to_string(),
+        )?;
+        let snapshot = crate::capture_snapshot(&config)?;
+        let installed = installed.canonicalize_utf8()?;
+        assert!(
+            snapshot
+                .sources
+                .iter()
+                .any(|source| source.display_path == installed.as_str()),
+            "{installed} must be present in the captured sources"
+        );
+        let capture = Capture::of(&snapshot, &root, &root)?;
+        assert_eq!(capture.scriptc_declarations(&root, &root)?, ["local.d.ts"]);
         Ok(())
     }
 }

@@ -1136,7 +1136,7 @@ fn run_workload_case(
     let rendered = out.join(format!("{name}.specialized.ll"));
     let mode = counting.map_or(MeasurementMode::Timed, |_| MeasurementMode::Counted);
     let lanes = wanted_lanes();
-    let include_declarations = lanes.is_none();
+    let count_scriptc = counting.is_some() && lanes.is_none();
     let selection = Selection::new(lanes, mode);
     let emitted = emit_row(root, case, &tsconfig, provider, selection.as_ref(), builds)?;
     let renderable = emitted.write(&specialized, &plain, &rendered)?;
@@ -1177,7 +1177,7 @@ fn run_workload_case(
         root,
         out,
         name,
-        include_declarations,
+        count_scriptc,
     )?;
     let hosts = measure_hosts(root, case, out, name, &workload, &sources, counting, builds)?;
     let node = results::host_measured(&hosts, "node")?;
@@ -1411,7 +1411,7 @@ fn run_launch_case(
         let snapshot = capture_snapshot(&tsconfig)?;
         capture::Capture::of(&snapshot, root, case)
     })?;
-    let sources = comparator_sources(&source_capture, &tsconfig, root, out, name, true)?;
+    let sources = comparator_sources(&source_capture, &tsconfig, root, out, name, false)?;
     let nts = std::env::current_exe()
         .context("benchmark executable path")?
         .with_file_name("nts");
@@ -1424,7 +1424,7 @@ fn run_launch_case(
             session_commit
                 .context("a launch row is measured in a session, which names its commit")?,
         )
-        .arg(&sources)
+        .arg(&sources.executed)
         .current_dir(root)
         .output()
         .context("running the launch row")?;
@@ -2055,7 +2055,7 @@ fn measure_hosts(
     out: &Utf8Path,
     name: &str,
     workload: &workload::Workload,
-    sources: &Utf8Path,
+    sources: &ComparatorSources,
     counting: Option<&Counting>,
     builds: &mut build::Recorder<'_>,
 ) -> Result<serde_json::Value> {
@@ -2067,27 +2067,44 @@ fn measure_hosts(
     }
 }
 
-/// The row's comparator sources, for `host-columns.ts` to stage: the captured
-/// program's executed files as paths below `root`, written beside the row's
-/// other build files. The comparators run copies of exactly these, in a
-/// directory of their own outside the repository, so nothing else in the
-/// checkout (a stray `.env`, `bunfig.toml` or `package.json`) can reach them.
+/// Separate inventories let the counted `ScriptC` arm add its captured repository
+/// declarations only when it runs, after Node and Bun used the executable set.
+struct ComparatorSources {
+    executed: Utf8PathBuf,
+    scriptc_declarations: Option<Utf8PathBuf>,
+}
+
+/// Write the host staging manifests, as paths below `root`, beside the row's
+/// other build files. The timed and filtered rows use the executable set.
 fn comparator_sources(
     capture: &capture::Capture,
     tsconfig: &Utf8Path,
     root: &Utf8Path,
     out: &Utf8Path,
     name: &str,
-    include_declarations: bool,
-) -> Result<Utf8PathBuf> {
+    count_scriptc: bool,
+) -> Result<ComparatorSources> {
     let project = tsconfig
         .parent()
         .context("a row's config sits in a directory")?;
-    let sources = capture.comparator_sources(project, root, include_declarations)?;
-    let path = out.join(format!("{name}.sources.json"));
-    std::fs::write(&path, serde_json::to_string(&sources)?)
-        .with_context(|| format!("writing {path}"))?;
-    Ok(path)
+    let write = |path: &Utf8Path, sources: Vec<Utf8PathBuf>| -> Result<()> {
+        std::fs::write(path, serde_json::to_string(&sources)?)
+            .with_context(|| format!("writing {path}"))
+    };
+    let executed = out.join(format!("{name}.sources.json"));
+    write(&executed, capture.executed_sources(project, root)?)?;
+    let scriptc_declarations = if count_scriptc {
+        let declarations = capture.scriptc_declarations(project, root)?;
+        let path = out.join(format!("{name}.scriptc-declarations.json"));
+        write(&path, declarations)?;
+        Some(path)
+    } else {
+        None
+    };
+    Ok(ComparatorSources {
+        executed,
+        scriptc_declarations,
+    })
 }
 
 /// The standing engines use one typed loop, verified pins and one input protocol.
@@ -2097,7 +2114,7 @@ fn host_columns(
     out: &Utf8Path,
     name: &str,
     workload: &workload::Workload,
-    sources: &Utf8Path,
+    sources: &ComparatorSources,
     counting: Option<&Counting>,
 ) -> Result<serde_json::Value> {
     let harness = node_harness(case, out, name, workload)?;
@@ -2115,10 +2132,12 @@ fn host_columns(
             name,
             harness.as_str(),
             out.as_str(),
-            sources.as_str(),
-        ])
-        .args(input)
-        .current_dir(root);
+            sources.executed.as_str(),
+        ]);
+    if let Some(declarations) = &sources.scriptc_declarations {
+        command.arg("--scriptc-declarations").arg(declarations);
+    }
+    command.args(input).current_dir(root);
     if let Some(counting) = counting {
         command
             .env("NTS_BENCH_COUNT", "1")
