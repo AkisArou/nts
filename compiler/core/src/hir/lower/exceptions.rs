@@ -1,5 +1,6 @@
 //! Lower try, catch, finally, and throw, including the exceptional control edges and local bindings.
 
+use super::branch_values::BindingJoin;
 use super::{
     BlockId, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Origin,
     SemanticSnapshot, Terminator, ValueId, direct_children, iterator_close, kind_at, syntax,
@@ -787,60 +788,32 @@ impl FuncBuilder<'_> {
         }
 
         let merge = self.new_block();
-        let mut merged: Vec<(u32, ValueId, ValueId)> = Vec::new();
-        let mut live = entry;
-        if body_open && handler_open {
-            for (symbol, entering) in &mut live {
-                let from_body = body_bindings.get(symbol).copied().unwrap_or(*entering);
-                let from_handler = handler_bindings.get(symbol).copied().unwrap_or(*entering);
-                if from_body == from_handler {
-                    // Both exits may agree on a value written after entry.
-                    // It needs no phi, but must still replace the entry value.
-                    *entering = from_body;
-                } else {
-                    merged.push((*symbol, from_body, from_handler));
-                }
+        let joined = match (body_open, handler_open) {
+            (true, true) => {
+                self.join_bindings(id, merge, origin, entry, &body_bindings, &handler_bindings)?
             }
-            merged.sort_unstable();
-        }
-
-        let mut params = Vec::new();
-        for (symbol, from_body, from_handler) in &merged {
-            let ty = self.merged_type(id, *symbol, *from_body, *from_handler)?;
-            params.push((*symbol, self.push_block_param(merge, ty, origin.clone())));
-        }
+            (true, false) => BindingJoin::single(body_bindings),
+            (false, true) => BindingJoin::single(handler_bindings),
+            (false, false) => unreachable!("both exits ended"),
+        };
 
         if body_open {
             self.switch_to(body_tail);
-            let args = merged.iter().map(|(_, from_body, _)| *from_body).collect();
             self.terminate(Terminator::Jump {
                 target: merge,
-                args,
+                args: joined.first_args,
             });
         }
         if handler_open {
             self.switch_to(handler_tail);
-            let args = merged
-                .iter()
-                .map(|(_, _, from_handler)| *from_handler)
-                .collect();
             self.terminate(Terminator::Jump {
                 target: merge,
-                args,
+                args: joined.second_args,
             });
         }
 
         self.switch_to(merge);
-        self.bindings = match (body_open, handler_open) {
-            (true, false) => body_bindings,
-            (false, true) => handler_bindings,
-            _ => {
-                for (symbol, param) in params {
-                    live.insert(symbol, param);
-                }
-                live
-            }
-        };
+        self.bindings = joined.live;
         Ok(())
     }
 }

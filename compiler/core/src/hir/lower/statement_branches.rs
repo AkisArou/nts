@@ -1,5 +1,6 @@
 //! Lower if and switch statements, including case chains, narrowing, and join decisions.
 
+use super::branch_values::BindingJoin;
 use super::{
     BinOp, BlockId, Breakable, Connective, Diagnostic, FuncBuilder, HirType, JumpTarget,
     LiteralValue, ManagedType, NodeData, NodeId, ObjcProperty, OpKind, Origin, Place,
@@ -860,8 +861,8 @@ impl FuncBuilder<'_> {
         let (then_block, else_block, preallocated, tests) =
             self.lower_if_test(condition, else_branch)?;
 
-        // What each name held on entry: the baseline the arms are compared
-        // against, and what the false edge carries when there is no `else`.
+        // What each name held on entry, also carried by the false edge when
+        // there is no `else`.
         let entry = self.bindings.clone();
         // `this` is per path in a constructor whose base makes the instance:
         // a `super(...)` in an arm binds it there and nowhere else.
@@ -895,48 +896,33 @@ impl FuncBuilder<'_> {
 
         let merge = preallocated.unwrap_or_else(|| self.new_block());
 
-        let mut merged: Vec<(u32, ValueId, ValueId)> = Vec::new();
-        if then_open && else_open {
-            for (symbol, entering) in &entry {
-                let from_then = then_bindings.get(symbol).copied().unwrap_or(*entering);
-                let from_else = else_bindings.get(symbol).copied().unwrap_or(*entering);
-                if from_then != from_else {
-                    merged.push((*symbol, from_then, from_else));
-                }
+        let joined = match (then_open, else_open) {
+            (true, true) => {
+                self.join_bindings(id, merge, &origin, entry, &then_bindings, &else_bindings)?
             }
-            // Sorted because the source is a hash map: without this the parameter
-            // list would vary between runs of one compiler on one input, and the
-            // snapshot digest would stop being a cache key.
-            merged.sort_unstable();
-        }
-
-        let mut params = Vec::new();
-        for (symbol, from_then, from_else) in &merged {
-            let ty = self.merged_type(id, *symbol, *from_then, *from_else)?;
-            params.push((*symbol, self.push_block_param(merge, ty, origin.clone())));
-        }
+            (true, false) => BindingJoin::single(then_bindings),
+            (false, true) => BindingJoin::single(else_bindings),
+            (false, false) => unreachable!("both arms ended"),
+        };
 
         if then_open {
             self.switch_to(then_tail);
-            let args = merged.iter().map(|(_, from_then, _)| *from_then).collect();
             self.terminate(Terminator::Jump {
                 target: merge,
-                args,
+                args: joined.first_args,
             });
         }
         if else_branch.is_some() {
             if else_open {
                 self.switch_to(else_tail);
-                let args = merged.iter().map(|(_, _, from_else)| *from_else).collect();
                 self.terminate(Terminator::Jump {
                     target: merge,
-                    args,
+                    args: joined.second_args,
                 });
             }
         } else {
             // The false edges point at the merge directly, so their arguments
             // live on the branches rather than on a jump of their own.
-            let args: Vec<ValueId> = merged.iter().map(|(_, _, from_else)| *from_else).collect();
             for test in tests {
                 if let Some(Terminator::Branch {
                     then_target,
@@ -948,7 +934,7 @@ impl FuncBuilder<'_> {
                 {
                     for (target, passed) in [(*then_target, then_args), (*else_target, else_args)] {
                         if target == merge {
-                            passed.clone_from(&args);
+                            passed.clone_from(&joined.second_args);
                         }
                     }
                 }
@@ -956,19 +942,7 @@ impl FuncBuilder<'_> {
         }
 
         self.switch_to(merge);
-        self.bindings = match (then_open, else_open) {
-            // Only one arm reaches the merge, so its bindings are the live ones
-            // outright — no parameter is needed to choose between them.
-            (true, false) => then_bindings,
-            (false, true) => else_bindings,
-            _ => {
-                let mut live = entry;
-                for (symbol, param) in params {
-                    live.insert(symbol, param);
-                }
-                live
-            }
-        };
+        self.bindings = joined.live;
         self.narrow_after_the_if(condition, then_open, else_open);
         Ok(())
     }

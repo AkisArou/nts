@@ -9,6 +9,7 @@ use super::{
     chooses, named_representation, syntax, through_parentheses,
 };
 use nts_semantic_schema::{VariableKind, walk};
+use rustc_hash::FxHashMap;
 
 /// Decide a Boolean on normal completion, asking for leaves only in
 /// evaluation order. The caller supplies the facts available at its stage.
@@ -138,12 +139,64 @@ pub(super) enum Connective {
     Not(NodeId),
 }
 
+#[derive(Default)]
+pub(super) struct BindingJoin {
+    pub(super) live: FxHashMap<u32, ValueId>,
+    pub(super) first_args: Vec<ValueId>,
+    pub(super) second_args: Vec<ValueId>,
+}
+
+impl BindingJoin {
+    pub(super) fn single(live: FxHashMap<u32, ValueId>) -> Self {
+        Self {
+            live,
+            ..Self::default()
+        }
+    }
+}
+
 impl FuncBuilder<'_> {
-    /// Add a parameter to a block and return the value it defines.
+    /// Join the local bindings visible on entry to a two-predecessor block.
     ///
-    /// A block parameter is a value like any other, but it belongs to the block
-    /// rather than to the operation list — nothing computes it, a predecessor
-    /// supplies it.
+    /// A value both predecessors carry already dominates the join, even if it
+    /// differs from the value on entry. Only disagreements need parameters.
+    pub(super) fn join_bindings(
+        &mut self,
+        id: NodeId,
+        merge: BlockId,
+        origin: &Origin,
+        mut live: FxHashMap<u32, ValueId>,
+        first: &FxHashMap<u32, ValueId>,
+        second: &FxHashMap<u32, ValueId>,
+    ) -> Result<BindingJoin, Diagnostic> {
+        let mut disagreements = Vec::new();
+        for (&symbol, entering) in &mut live {
+            let first = first.get(&symbol).copied().unwrap_or(*entering);
+            let second = second.get(&symbol).copied().unwrap_or(*entering);
+            if first == second {
+                *entering = first;
+            } else {
+                disagreements.push((symbol, first, second));
+            }
+        }
+
+        // Parameter and argument order must be independent of hash map order.
+        disagreements.sort_unstable_by_key(|&(symbol, _, _)| symbol);
+        let mut first_args = Vec::with_capacity(disagreements.len());
+        let mut second_args = Vec::with_capacity(disagreements.len());
+        for (symbol, first, second) in disagreements {
+            let ty = self.merged_type(id, symbol, first, second)?;
+            live.insert(symbol, self.push_block_param(merge, ty, origin.clone()));
+            first_args.push(first);
+            second_args.push(second);
+        }
+        Ok(BindingJoin {
+            live,
+            first_args,
+            second_args,
+        })
+    }
+
     /// What a merged binding is typed as where the two arms disagree.
     ///
     /// It used to be the *then* arm's type outright, and that is a wrong answer
@@ -705,7 +758,6 @@ impl FuncBuilder<'_> {
     /// Anchoring it to a node with the wrong type would have merged two erased
     /// values into a concrete parameter, which is the shape the arm-reconciling
     /// below exists to catch in the other direction.
-    #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
     pub(super) fn lower_branching_value_at(
         &mut self,
         id: NodeId,
@@ -831,24 +883,8 @@ impl FuncBuilder<'_> {
         let merged_value =
             carries_a_value.then(|| self.push_block_param(merge, ty.clone(), origin.clone()));
 
-        let mut merged = Vec::new();
-        for (symbol, entering) in &entry {
-            let from_then = then_bindings.get(symbol).copied().unwrap_or(*entering);
-            let from_else = else_bindings.get(symbol).copied().unwrap_or(*entering);
-            if from_then != from_else {
-                merged.push((*symbol, from_then, from_else));
-            }
-        }
-        merged.sort_unstable();
-
-        let mut params = Vec::new();
-        for (symbol, from_then, from_else) in &merged {
-            let carried = self.merged_type(id, *symbol, *from_then, *from_else)?;
-            params.push((
-                *symbol,
-                self.push_block_param(merge, carried, origin.clone()),
-            ));
-        }
+        let joined =
+            self.join_bindings(id, merge, &origin, entry, &then_bindings, &else_bindings)?;
 
         self.switch_to(then_tail);
         let mut args = Vec::new();
@@ -862,7 +898,7 @@ impl FuncBuilder<'_> {
                 else_absent,
             )?);
         }
-        args.extend(merged.iter().map(|(_, from_then, _)| *from_then));
+        args.extend(joined.first_args);
         self.terminate(Terminator::Jump {
             target: merge,
             args,
@@ -879,17 +915,14 @@ impl FuncBuilder<'_> {
                 then_absent,
             )?);
         }
-        args.extend(merged.iter().map(|(_, _, from_else)| *from_else));
+        args.extend(joined.second_args);
         self.terminate(Terminator::Jump {
             target: merge,
             args,
         });
 
         self.switch_to(merge);
-        self.bindings = entry;
-        for (symbol, param) in params {
-            self.bindings.insert(symbol, param);
-        }
+        self.bindings = joined.live;
         Ok(match merged_value {
             Some(param) => param,
             None => self.push(OpKind::ConstUndefined, ty, origin),
@@ -1341,4 +1374,114 @@ pub(crate) fn hoists_out_of(snapshot: &SemanticSnapshot, at: NodeId) -> bool {
     node.children
         .iter()
         .any(|&child| hoists_out_of(snapshot, child))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hir::lower::LoweringSnapshot;
+    use nts_diagnostics::{Location, SourceId, Span};
+
+    fn with_join_block(test: impl FnOnce(&mut FuncBuilder<'_>, BlockId, &Origin)) {
+        let snapshot = SemanticSnapshot::default();
+        let lowering = LoweringSnapshot::new(&snapshot);
+        let mut builder = FuncBuilder::probe(&lowering);
+        let block = builder.new_block();
+        let origin = Origin::source(Location {
+            file: SourceId(0),
+            span: Span::new(0, 1),
+        });
+        test(&mut builder, block, &origin);
+    }
+
+    #[test]
+    fn binding_join_installs_an_agreed_rebinding() {
+        with_join_block(|builder, block, origin| {
+            let entry = builder.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
+            let agreed = builder.push(OpKind::ConstFloat(1.0), HirType::NUMBER, origin.clone());
+            let arms = [(0, agreed)].into_iter().collect();
+            let joined = builder
+                .join_bindings(
+                    NodeId(0),
+                    block,
+                    origin,
+                    [(0, entry)].into_iter().collect(),
+                    &arms,
+                    &arms,
+                )
+                .expect("a join with no disagreements");
+            assert_eq!(joined.live[&0], agreed);
+            assert_eq!(joined.first_args, Vec::<ValueId>::new());
+            assert_eq!(joined.second_args, Vec::<ValueId>::new());
+            assert_eq!(
+                builder.blocks[block.0 as usize].params,
+                Vec::<ValueId>::new()
+            );
+        });
+    }
+
+    #[test]
+    fn binding_join_types_parameters_and_orders_arguments_by_symbol() {
+        with_join_block(|builder, block, origin| {
+            let yes = builder.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
+            let no = builder.push(OpKind::ConstBool(false), HirType::Bool, origin.clone());
+            let zero = builder.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
+            let one = builder.push(OpKind::ConstFloat(1.0), HirType::NUMBER, origin.clone());
+            let joined = builder
+                .join_bindings(
+                    NodeId(0),
+                    block,
+                    origin,
+                    [(8, yes), (2, zero)].into_iter().collect(),
+                    &[(8, no), (2, one)].into_iter().collect(),
+                    &[(8, yes), (2, zero)].into_iter().collect(),
+                )
+                .expect("both sides of each binding have the same type");
+            assert_eq!(joined.first_args, [one, no]);
+            assert_eq!(joined.second_args, [zero, yes]);
+            let params = &builder.blocks[block.0 as usize].params;
+            assert_eq!(params.as_slice(), [joined.live[&2], joined.live[&8]]);
+            assert_eq!(builder.values[params[0].0 as usize].ty, HirType::NUMBER);
+            assert_eq!(builder.values[params[1].0 as usize].ty, HirType::Bool);
+        });
+    }
+
+    #[test]
+    fn binding_join_uses_the_entry_value_when_an_arm_has_no_binding() {
+        with_join_block(|builder, block, origin| {
+            let entry = builder.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
+            let reassigned = builder.push(OpKind::ConstFloat(1.0), HirType::NUMBER, origin.clone());
+            let joined = builder
+                .join_bindings(
+                    NodeId(0),
+                    block,
+                    origin,
+                    [(0, entry)].into_iter().collect(),
+                    &FxHashMap::default(),
+                    &[(0, reassigned)].into_iter().collect(),
+                )
+                .expect("the entry and reassigned values have the same type");
+            assert_eq!(joined.first_args, [entry]);
+            assert_eq!(joined.second_args, [reassigned]);
+            assert_eq!(builder.blocks[block.0 as usize].params, [joined.live[&0]]);
+        });
+    }
+
+    #[test]
+    fn binding_join_carries_an_unchanged_binding_without_a_parameter() {
+        with_join_block(|builder, block, origin| {
+            let entry = builder.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
+            let arms: FxHashMap<_, _> = [(0, entry)].into_iter().collect();
+            let joined = builder
+                .join_bindings(NodeId(0), block, origin, arms.clone(), &arms, &arms)
+                .expect("the arms agree with entry");
+            assert_eq!(joined.live[&0], entry);
+            assert_eq!(joined.first_args, Vec::<ValueId>::new());
+            assert_eq!(joined.second_args, Vec::<ValueId>::new());
+            assert_eq!(
+                builder.blocks[block.0 as usize].params,
+                Vec::<ValueId>::new()
+            );
+        });
+    }
 }
