@@ -206,7 +206,9 @@ fn a_store_before_the_last_read_still_ends_the_borrow() {
     for (after, before, kept, copied) in [
         ("afterBranches", "beforeBranches", 5, 14),
         ("afterCall", "beforeCall", 2, 5),
-        ("afterEarlyExit", "beforeEarlyExit", 4, 10),
+        // `before`'s exit where `next.next` is null releases nothing: its
+        // own test proves the reference null on that edge.
+        ("afterEarlyExit", "beforeEarlyExit", 4, 9),
         ("afterLoop#whole", "beforeLoop#whole", 4, 10),
         ("afterCarried#whole", "beforeCarried#whole", 3, 9),
         ("afterThrow", "beforeThrow", 4, 9),

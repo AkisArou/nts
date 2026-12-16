@@ -105,7 +105,10 @@ fn a_concatenation_is_tested_by_its_answer() {
     let program = lower(
         r#"
 export function piece(out: string, piece: string): string { return out + piece; }
-export function short(flag: boolean): string { return (flag ? "ab" : "cd") + "ef"; }
+export function short(): string {
+  const head = "ab" + "cd";
+  return head + "ef";
+}
 "#,
     );
     let piece = named(&program, "piece");
@@ -124,7 +127,18 @@ export function short(flag: boolean): string { return (flag ? "ab" : "cd") + "ef
         !located(piece).any(|(_, _, op)| matches!(kind(piece, op), OpKind::Length(_))),
         "no length is measured"
     );
-    assert_eq!(refusal_tests(named(&program, "short")), Vec::new());
+    let short = named(&program, "short");
+    assert!(
+        located(short).any(|(_, _, op)| matches!(
+            kind(short, op),
+            OpKind::Binary {
+                op: BinOp::Concat,
+                ..
+            }
+        )),
+        "the control concatenates"
+    );
+    assert_eq!(refusal_tests(short), Vec::new(), "and tests nothing");
 }
 
 /// A fused chain keeps a folded link's test only where something observable

@@ -880,7 +880,7 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
     },
     Signature {
         name: "nts_concat",
-        returns: "noalias nonnull ptr",
+        returns: "noalias ptr",
         params: &["ptr", "ptr"],
         attributes: &[],
     },

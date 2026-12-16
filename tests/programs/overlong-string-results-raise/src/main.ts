@@ -152,7 +152,7 @@ export function appendOnce(over: boolean): string {
  * consumes it, and gives it back when it refuses. */
 export function appendOnceUnread(over: boolean): string {
   const part = over ? halfPlusTwo() : units(3);
-  let s = part + "!";
+  let s = part;
   try {
     s += part;
     return String(s.length);
@@ -162,14 +162,9 @@ export function appendOnceUnread(over: boolean): string {
 }
 
 /**
- * Builds nothing anyone can see but its string, so its string can be built
- * onto the caller's (`hir::destinations`), and a refusal there is the
- * caller's throw.
- */
-/**
- * The same pieces with no effect: called only to be appended, it appends onto
- * the caller's string (`hir::destinations`), and its refusal there is the
- * same `RangeError` node throws at its own second append.
+ * The pieces `ownPieces` builds, with no effect: called only to be appended,
+ * it appends onto the caller's string (`hir::destinations`), and its refusal
+ * there is the same `RangeError` node throws at its own second append.
  */
 function pieces(part: string): string {
   let out = "<";
@@ -191,10 +186,10 @@ export function intoTransparentCallee(over: boolean): string {
 }
 
 /**
- * Builds its own string onto a literal; called only to be appended, so under
- * counting the caller's string is passed in and this appends onto it
- * (`hir::destinations`). Its own string crosses the limit at the second
- * append, which throws here, before the log.
+ * Builds its own string onto a literal, then logs. The log is an effect a
+ * caller can see, so this keeps its own throw and is not built onto the
+ * caller's string (`hir::destinations`): its string crosses the limit at the
+ * second append, which throws here, before the log.
  */
 function ownPieces(part: string, events: string[]): string {
   let out = "<";

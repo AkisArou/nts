@@ -1067,7 +1067,7 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
     },
     Signature {
         name: "nts_concat",
-        returns: "noalias nonnull ptr",
+        returns: "noalias ptr",
         params: &["ptr", "ptr"],
         attributes: &[],
     },

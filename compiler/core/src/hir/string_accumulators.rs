@@ -427,6 +427,12 @@ fn uses<const LIMITED: bool>(
             Some(())
         };
         for (at, op) in block.ops.iter().enumerate() {
+            // A refusal test asks only whether the append answered null past
+            // the string limit, which a builder answers as a string does: it
+            // reads nothing the builder holds.
+            if super::string_limit::refused(func, func.value(*op)).is_some() {
+                continue;
+            }
             match &func.values[op.0 as usize].kind {
                 OpKind::Binary {
                     op: BinOp::Concat,
