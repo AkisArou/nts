@@ -1,0 +1,223 @@
+row	backend	comparator	best_commit	nightly_x	flag_x	instructions_x	verdict
+map-and-set	jvm	ScriptC	cad7d13d	1.28540	1.25107		excluded #805
+map-word-counts	jvm	ScriptC	99915c45	1.13925	1.12147		excluded #805
+symbol-keys	c	Bun AOT	5b2864d6	1.08416	1.08707	1	conditions
+json-serialize	c	Bun AOT	fded76fb	1.10872	1.24402	1.00097	below e9f11566bf88
+json-serialize	c	ScriptC	fded76fb	1.10872	1.16201	1.00097	below e9f11566bf88
+json-stringify-builtin	llvm	Bun JIT	e4f8d9a9	1.13967	1.17425	0.99905	conditions (down)
+json-stringify-builtin	llvm	Bun AOT	e4f8d9a9	1.13967	1.15692	0.99905	conditions (down)
+json-stringify-builtin	jvm	Bun JIT	312ea438	1.09077	1.15052	0.937527	conditions (timing)
+json-stringify-builtin	jvm	Bun AOT	312ea438	1.09077	1.12053	0.937527	conditions (timing)
+json-stringify-typed	c	Bun AOT	56a23201	1.09892	1.19231	1.000021	conditions
+json-stringify-typed	c	ScriptC	56a23201	1.09892	1.11198	1.000021	conditions
+objects	c	Bun AOT	fded76fb	1.09223	1.07046	1	conditions
+objects	c	ScriptC	fded76fb	1.09223	1.08438	1	conditions
+objects	llvm	Bun JIT	fded76fb	1.12167	1.08116	0.999998	conditions
+objects	llvm	Bun AOT	fded76fb	1.12167	1.09931	0.999998	conditions
+objects	llvm	ScriptC	fded76fb	1.12167	1.11360	0.999998	conditions
+objects	jvm	Bun JIT	fded76fb	1.68641	1.62551	0.991844	conditions (timing)
+objects	jvm	Bun AOT	fded76fb	1.68641	1.65280	0.991844	conditions (timing)
+objects	jvm	ScriptC	fded76fb	1.68641	1.67428	0.991844	conditions (timing)
+pipeline	llvm	Bun AOT	5b2864d6	1.07761	1.42580	1	conditions
+pipeline	llvm	ScriptC	5b2864d6	1.07761	1.10748	1	conditions
+sort-objects-runs	c	Bun JIT	4de56c30	1.12047	1.11553	1	conditions
+sort-objects-runs	llvm	Bun JIT	4de56c30	1.14819	1.14313	0.992832	conditions (down)
+tree-teardown	jvm	node	653fb523	1.16771	1.32882	0.694565	conditions (timing)
+tree-teardown	jvm	Bun JIT	653fb523	1.16771	1.39656	0.694565	conditions (timing)
+tree-teardown	jvm	Bun AOT	653fb523	1.16771	1.31890	0.694565	conditions (timing)
+tree-teardown	jvm	ScriptC	653fb523	1.16771	1.25366	0.694565	conditions (timing)
+rss-clbg-binary-trees-10	c	Bun JIT	0cd07c4b	1.42894			peak-RSS, out of count scope
+rss-clbg-binary-trees-10	llvm	Bun JIT	0cd07c4b	1.43810			peak-RSS, out of count scope
+rss-clbg-binary-trees-10	llvm	Bun AOT	927c10ee	1.05216			peak-RSS, out of count scope
+rss-clbg-binary-trees-12	c	Bun JIT	0cd07c4b	1.36291			peak-RSS, out of count scope
+rss-clbg-binary-trees-12	llvm	Bun JIT	0cd07c4b	1.35268			peak-RSS, out of count scope
+rss-clbg-binary-trees-14	c	Bun JIT	0cd07c4b	1.32178			peak-RSS, out of count scope
+rss-clbg-binary-trees-14	llvm	Bun JIT	0cd07c4b	1.32584			peak-RSS, out of count scope
+rss-clbg-fasta-8192	c	Bun JIT	0cd07c4b	1.28097			peak-RSS, out of count scope
+rss-clbg-fasta-8192	llvm	Bun JIT	0cd07c4b	1.40500			peak-RSS, out of count scope
+rss-clbg-fasta-16384	c	Bun JIT	0cd07c4b	1.34210			peak-RSS, out of count scope
+rss-clbg-fasta-16384	llvm	Bun JIT	0cd07c4b	1.36631			peak-RSS, out of count scope
+rss-clbg-fasta-32768	c	Bun JIT	0cd07c4b	1.28918			peak-RSS, out of count scope
+rss-clbg-fasta-32768	llvm	Bun JIT	0cd07c4b	1.31017			peak-RSS, out of count scope
+rss-clbg-k-nucleotide-8192	c	Bun JIT	0cd07c4b	1.19513			peak-RSS, out of count scope
+rss-clbg-k-nucleotide-8192	llvm	Bun JIT	0cd07c4b	1.21501			peak-RSS, out of count scope
+rss-clbg-k-nucleotide-16384	c	Bun JIT	0cd07c4b	1.21432			peak-RSS, out of count scope
+rss-clbg-k-nucleotide-16384	llvm	Bun JIT	0cd07c4b	1.20342			peak-RSS, out of count scope
+rss-clbg-k-nucleotide-32768	c	Bun JIT	0cd07c4b	1.15860			peak-RSS, out of count scope
+rss-clbg-k-nucleotide-32768	llvm	Bun JIT	0cd07c4b	1.15790			peak-RSS, out of count scope
+checksum	c	node	fded76fb	1.10582	1.07617		excluded #1059
+checksum	c	Bun JIT	fded76fb	1.10582	1.07651		excluded #1059
+checksum	c	Bun AOT	fded76fb	1.10582	1.08356		excluded #1059
+checksum	c	ScriptC	fded76fb	1.10582	1.07139		excluded #1059
+checksum	llvm	node	fded76fb	1.11224	1.08242		excluded #1059
+checksum	llvm	Bun JIT	fded76fb	1.11224	1.08276		excluded #1059
+checksum	llvm	Bun AOT	fded76fb	1.11224	1.08985		excluded #1059
+checksum	llvm	ScriptC	6a981d6c	1.16603	1.08330		excluded #1059
+checksum	jvm	ScriptC	6a981d6c	1.16752	1.08468		excluded #1059
+fib	c	node	6a981d6c	1.16762	1.14385	1.050011	code 77fe104820dd
+fib	c	Bun JIT	ae4898ab	1.11661	1.08214	1.049999	code 77fe104820dd
+fib	c	ScriptC	6a981d6c	1.16762	1.17270	1.050011	code 77fe104820dd
+fib	llvm	node	6a981d6c	1.14238	1.11912	1.04999	code 77fe104820dd
+fib	llvm	ScriptC	6a981d6c	1.14238	1.14735	1.04999	code 77fe104820dd
+loop	llvm	Bun AOT	312ea438	1.12732	1.10533	1	conditions
+loop	llvm	ScriptC	99915c45	1.10455	1.06748	1	conditions
+bigint	c	node	fded76fb	1.06284	1.15978		excluded #1059
+bigint	c	Bun JIT	fded76fb	1.06284	1.24833		excluded #1059
+bigint	c	Bun AOT	fded76fb	1.06284	1.26001		excluded #1059
+bigint	c	ScriptC	6a981d6c	1.10841	1.15360		excluded #1059
+bigint	llvm	node	99915c45	1.09731	1.13806	1	conditions
+bigint	llvm	Bun JIT	6a981d6c	1.10166	1.17607	1	conditions
+bigint	llvm	Bun AOT	6a981d6c	1.10166	1.18881	1	conditions
+bigint	llvm	ScriptC	6a981d6c	1.10166	1.14658	1	conditions
+number-format-double	c	ScriptC	5b2864d6	1.07164	1.06765	1	conditions
+parse-int-runtime	llvm	Bun AOT	0cd07c4b	1.05687	1.05961	1	conditions
+str-to-number	c	Bun AOT	fded76fb	1.13509	1.11709	1	conditions
+str-to-number	c	ScriptC	fded76fb	1.13509	1.12849	1	conditions
+str-to-number	llvm	ScriptC	fded76fb	1.12014	1.11363	1	conditions
+array-from	jvm	Bun JIT	6a981d6c	1.71543	2.36949		excluded #1059
+array-from	jvm	Bun AOT	6a981d6c	1.71543	2.71901		excluded #1059
+array-from	jvm	ScriptC	6a981d6c	1.71543	1.81792		excluded #1059
+array-mutations	jvm	node	e4f8d9a9	1.55376	1.48381	1.840885	code cc52e73a738b
+array-mutations	jvm	Bun JIT	1f1c6d67	1.49224	1.43421	1.514854	code cc52e73a738b
+array-mutations	jvm	Bun AOT	1f1c6d67	1.49224	1.40869	1.514854	code cc52e73a738b
+array-mutations	jvm	ScriptC	cad7d13d	1.34776	1.49345	1.61462	code cc52e73a738b
+elementwise	c	ScriptC	1f1c6d67	1.15331	1.10210	1.000014	conditions
+elementwise	llvm	ScriptC	1f1c6d67	1.13211	1.08184	0.999999	conditions
+growth-fixed	llvm	Bun JIT	d9941ea0	1.06401	1.06956	1	conditions
+growth-fixed	llvm	Bun AOT	d9941ea0	1.06401	1.06974	1	conditions
+growth-fixed	llvm	ScriptC	ae4898ab	1.15385	1.15202	0.999994	conditions
+growth-fixed	jvm	ScriptC	ae4898ab	1.08623	1.08450	0.979861	conditions (timing)
+growth-grown	c	node	a4f32328	1.11909	1.13529		excluded #1059
+growth-grown	c	Bun JIT	a4f32328	1.11909	1.14340		excluded #1059
+growth-grown	c	Bun AOT	a4f32328	1.11909	1.14360		excluded #1059
+growth-grown	c	ScriptC	a4f32328	1.11909	1.15069		excluded #1059
+growth-grown	llvm	node	ae4898ab	1.09082	1.05952		excluded #1059
+growth-grown	llvm	ScriptC	900e5e6c	1.14926	1.07366		excluded #1059
+growth-grown	jvm	ScriptC	900e5e6c	1.13341	1.05885		excluded #1059
+dispatch	c	node	fded76fb	1.09566	1.07114	0.999987	conditions
+dispatch	c	Bun AOT	fded76fb	1.09566	1.08917	0.999987	conditions
+dispatch	c	ScriptC	fded76fb	1.09566	1.12951	0.999987	conditions
+dispatch	llvm	node	99915c45	2.04555	2.03577	0.999975	conditions
+dispatch	llvm	Bun AOT	6a981d6c	2.05506	1.98130	0.99999	conditions
+dispatch	llvm	ScriptC	cad7d13d	2.02237	2.13684	0.999978	conditions
+instanceof	llvm	ScriptC	4de56c30	1.09420	1.07129	1	conditions
+module-closures	jvm	ScriptC	a4f32328	1.12515	1.13159	1.018544	conditions (timing)
+uniform-callback	llvm	ScriptC	312ea438	1.08725	1.08025		excluded #1059
+uniform-callback	jvm	Bun JIT	1f1c6d67	1.61612	1.42659		excluded #1059
+uniform-callback	jvm	Bun AOT	1f1c6d67	1.61612	1.40338		excluded #1059
+uniform-callback	jvm	ScriptC	1f1c6d67	1.61612	1.52105		excluded #1059
+uniform-callback-arguments	c	node	5b2864d6	1.11848	1.08496		excluded #1537
+uniform-callback-arguments	c	ScriptC	5b2864d6	1.11848	1.08298		excluded #1537
+uniform-callback-arguments	jvm	node	1f1c6d67	1.67535	1.47560	1.014877	conditions (timing)
+uniform-callback-arguments	jvm	Bun JIT	1f1c6d67	1.67535	1.48421	1.014877	conditions (timing)
+uniform-callback-arguments	jvm	Bun AOT	1f1c6d67	1.67535	1.48432	1.014877	conditions (timing)
+uniform-callback-arguments	jvm	ScriptC	1f1c6d67	1.67535	1.49240	1.014877	conditions (timing)
+uniform-callback-default	jvm	node	312ea438	1.77339	1.65672		excluded #1059
+uniform-callback-default	jvm	Bun JIT	e4f8d9a9	1.90476	1.61977		excluded #1059
+uniform-callback-default	jvm	Bun AOT	e4f8d9a9	1.90476	1.62344		excluded #1059
+erasure-stored-unknown	c	node	1f1c6d67	1.16730	1.18456		excluded #1059
+erasure-stored-unknown	c	Bun JIT	1f1c6d67	1.16730	1.17084		excluded #1059
+erasure-stored-unknown	c	Bun AOT	1f1c6d67	1.16730	1.19449		excluded #1059
+erasure-stored-unknown	c	ScriptC	1f1c6d67	1.16730	1.17957		excluded #1059
+erasure-unknown	llvm	ScriptC	6a981d6c	1.08862	1.07894	1.000009	conditions
+erasure-unknown	jvm	node	653fb523	1.07933	1.08344	0.986786	conditions (timing)
+erasure-unknown	jvm	Bun JIT	653fb523	1.07933	1.08274	0.986786	conditions (timing)
+erasure-unknown	jvm	Bun AOT	653fb523	1.07933	1.08218	0.986786	conditions (timing)
+erasure-unknown	jvm	ScriptC	653fb523	1.07933	1.10839	0.986786	conditions (timing)
+in-narrowing	c	Bun JIT	fded76fb	1.09821	1.83081	1	conditions
+in-narrowing	c	Bun AOT	fded76fb	1.09821	1.24664	1	conditions
+in-narrowing	c	ScriptC	fded76fb	1.09821	1.14193	1	conditions
+printer-erased	c	node	4de56c30	1.13881	1.09944	1	conditions
+printer-erased	c	Bun JIT	a4f32328	1.12822	1.16672	0.999968	conditions
+printer-erased	c	Bun AOT	a4f32328	1.12822	1.14493	0.999968	conditions
+printer-erased	c	ScriptC	a4f32328	1.12822	1.16364	0.999968	conditions
+printer-erased	llvm	Bun JIT	a4f32328	1.08301	1.11996	0.999967	conditions
+printer-erased	llvm	Bun AOT	a4f32328	1.08301	1.09905	0.999967	conditions
+printer-erased	llvm	ScriptC	a4f32328	1.08301	1.11701	0.999967	conditions
+printer-erased	jvm	Bun JIT	a4f32328	1.09233	1.12959	0.991274	conditions (timing)
+printer-erased	jvm	Bun AOT	a4f32328	1.09233	1.10850	0.991274	conditions (timing)
+printer-erased	jvm	ScriptC	a4f32328	1.09233	1.12661	0.991274	conditions (timing)
+upcast	c	node	99915c45	1.34671	1.37940	1.000002	conditions
+upcast	c	ScriptC	99915c45	1.34671	1.33061	1.000002	conditions
+user-iterable	llvm	Bun AOT	6a981d6c	1.11547	1.06872	0.999988	conditions
+str-compare	c	Bun JIT	927c10ee	1.15786	1.17183	1.009027	below e9f11566bf88
+str-compare	c	ScriptC	927c10ee	1.15786	1.11641	1.009027	below e9f11566bf88
+str-compare	llvm	Bun JIT	0cd07c4b	1.12907	1.16889	0.993657	conditions (down)
+str-compare	llvm	Bun AOT	0cd07c4b	1.12907	1.10861	0.993657	conditions (down)
+str-compare	llvm	ScriptC	99915c45	1.15964	1.11292	0.990384	conditions (down)
+str-concat-pair	c	ScriptC	1f1c6d67	1.18029	1.17394	0.999991	conditions
+str-concat-pair	llvm	ScriptC	1f1c6d67	1.16836	1.16208	1	conditions
+str-concat-pair	jvm	ScriptC	1f1c6d67	1.19307	1.18666	1.023211	conditions (timing)
+str-equal	c	Bun AOT	653fb523	1.12161	1.11289	1	conditions
+str-index-of	llvm	node	a4f32328	1.12495	1.11327	1	conditions
+str-index-of	llvm	Bun JIT	a4f32328	1.12495	1.10072	1	conditions
+str-index-of	llvm	Bun AOT	a4f32328	1.12495	1.12471	1	conditions
+str-index-of	llvm	ScriptC	a4f32328	1.12495	1.13747	1	conditions
+str-index-read	c	node	e4f8d9a9	1.25162	1.19417	1.000009	conditions
+str-index-read	c	Bun AOT	6a981d6c	1.07131	1.13747	1.000009	conditions
+str-join	c	Bun AOT	4de56c30	1.16402	1.14811	1	conditions
+str-join	llvm	Bun JIT	4de56c30	1.15276	1.12911	1	conditions
+str-join	llvm	Bun AOT	4de56c30	1.15276	1.13700	1	conditions
+str-search-defaults	c	ScriptC	4de56c30	1.10323	1.10021	1	conditions
+str-search-defaults	llvm	ScriptC	4de56c30	1.10679	1.10376	1.000001	conditions
+str-search-defaults	jvm	ScriptC	4de56c30	1.10790	1.10487	1.000241	conditions (timing)
+strings	c	Bun AOT	312ea438	1.09303	1.08119	1	conditions
+strings	llvm	Bun AOT	312ea438	1.09450	1.08265	1.000014	conditions
+case-convert	c	Bun JIT	653fb523	1.10251	1.22239		excluded #805
+case-convert	c	ScriptC	653fb523	1.10251	1.15819		excluded #805
+case-convert	llvm	Bun JIT	653fb523	1.09472	1.21376		excluded #805
+case-convert	llvm	ScriptC	653fb523	1.09472	1.15001		excluded #805
+case-convert-greek	c	Bun AOT	1f1c6d67	1.12211	1.21006	0.999287	conditions (down)
+case-convert-greek	c	ScriptC	1f1c6d67	1.12211	1.16142	0.999287	conditions (down)
+case-convert-greek	llvm	Bun AOT	1f1c6d67	1.08566	1.17076	0.999286	conditions (down)
+case-convert-greek	llvm	ScriptC	1f1c6d67	1.08566	1.12369	0.999286	conditions (down)
+case-convert-greek	jvm	Bun AOT	1f1c6d67	1.13073	1.21936	1.546002	conditions (timing)
+case-convert-greek	jvm	ScriptC	1f1c6d67	1.13073	1.17034	1.546002	conditions (timing)
+case-convert-late-change	c	ScriptC	6a981d6c	1.08708	1.12619	0.998772	conditions (down)
+case-convert-late-change	llvm	ScriptC	6a981d6c	1.07254	1.11113	0.99875	conditions (down)
+case-convert-late-change	jvm	ScriptC	6a981d6c	1.10749	1.14734	2.189209	conditions (timing)
+case-convert-latin1	llvm	ScriptC	4de56c30	1.07480	1.06292	1	conditions
+case-convert-unchanged-greek	c	Bun AOT	653fb523	1.10279	1.17491	0.997791	conditions (down)
+case-convert-unchanged-greek	c	ScriptC	653fb523	1.10279	1.11047	0.997791	conditions (down)
+case-convert-unchanged-greek	llvm	Bun AOT	653fb523	1.10590	1.17822	0.997802	conditions (down)
+case-convert-unchanged-greek	llvm	ScriptC	653fb523	1.10590	1.11360	0.997802	conditions (down)
+case-convert-unchanged-greek	jvm	Bun AOT	653fb523	1.15634	1.23196	1.017816	conditions (timing)
+case-convert-unchanged-greek	jvm	ScriptC	653fb523	1.15634	1.16439	1.017816	conditions (timing)
+event-loop-promises	c	Bun AOT	d9941ea0	1.08362	1.08421	0.981106	conditions (down)
+event-loop-promises	c	ScriptC	d9941ea0	1.08362	1.06347	0.981106	conditions (down)
+awfy-bounce	c	Bun JIT	fded76fb	1.29873	1.27793		excluded #1208, fixed after 12-06
+awfy-bounce	c	Bun AOT	6a981d6c	1.23686	1.35449		excluded #1208, fixed after 12-06
+awfy-bounce	c	ScriptC	900e5e6c	2.58976	2.48596		excluded #1208, fixed after 12-06
+awfy-bounce	llvm	Bun AOT	6a981d6c	1.17439	1.28608		excluded #1208, fixed after 12-06
+awfy-bounce	llvm	ScriptC	900e5e6c	2.41416	2.31740		excluded #1208, fixed after 12-06
+awfy-list	llvm	ScriptC	56a23201	1.05561	1.07498	1.012701	code 77fe104820dd
+awfy-nbody	c	ScriptC	6a981d6c	1.10468	1.18355	0.999997	conditions
+clbg-fasta	c	ScriptC	a4f32328	1.11657	1.08048	1	excluded #1419, conditions
+clbg-fasta	llvm	ScriptC	a4f32328	1.12221	1.08594	1	excluded #1419, conditions
+clbg-k-nucleotide	c	Bun AOT	653fb523	1.13394	1.10166	0.992001	conditions (down)
+clbg-k-nucleotide	c	ScriptC	653fb523	1.13394	1.12969	0.992001	conditions (down)
+clbg-k-nucleotide	llvm	Bun AOT	653fb523	1.13835	1.10596	0.991986	conditions (down)
+clbg-k-nucleotide	llvm	ScriptC	653fb523	1.13835	1.13409	0.991986	conditions (down)
+clbg-mandelbrot	c	node	312ea438	1.11545	1.15889		excluded #1059
+clbg-mandelbrot	c	Bun JIT	312ea438	1.11545	1.20671		excluded #1059
+clbg-mandelbrot	c	Bun AOT	312ea438	1.11545	1.19255		excluded #1059
+clbg-mandelbrot	c	ScriptC	312ea438	1.11545	1.12437		excluded #1059
+clbg-mandelbrot	llvm	node	312ea438	1.09535	1.13801		excluded #1059
+clbg-mandelbrot	llvm	Bun JIT	312ea438	1.09535	1.18497		excluded #1059
+clbg-mandelbrot	llvm	Bun AOT	312ea438	1.09535	1.17107		excluded #1059
+clbg-mandelbrot	llvm	ScriptC	312ea438	1.09535	1.10411		excluded #1059
+exceptions	llvm	Bun AOT	a4f32328	1.08201	1.12162	1	conditions
+exceptions	llvm	ScriptC	a4f32328	1.08201	1.08523	1	conditions
+exceptions	jvm	Bun AOT	a4f32328	1.07557	1.11495	0.981029	conditions (timing)
+exceptions	jvm	ScriptC	a4f32328	1.07557	1.07878	0.981029	conditions (timing)
+generator	c	Bun AOT	653fb523	1.08644	1.09235	1.000002	conditions
+generator	c	ScriptC	99915c45	1.10414	1.09572	1	conditions
+generator	jvm	Bun JIT	6a981d6c	1.09658	1.08269	0.991568	conditions (timing)
+generator	jvm	Bun AOT	6a981d6c	1.09658	1.11297	0.991568	conditions (timing)
+generator	jvm	ScriptC	6a981d6c	1.09658	1.06653	0.991568	conditions (timing)
+jetstream-gaussian-blur	c	node	ae4898ab	1.14090	1.14354		excluded #1059
+jetstream-gaussian-blur	c	Bun JIT	ae4898ab	1.14090	1.15405		excluded #1059
+jetstream-gaussian-blur	c	Bun AOT	ae4898ab	1.14090	1.12070		excluded #1059
+jetstream-gaussian-blur	c	ScriptC	fded76fb	1.14069	1.11664		excluded #1059
+logical-assignment	c	node	6a981d6c	1.06264	1.09110	1	conditions
+logical-assignment	c	Bun JIT	6a981d6c	1.06264	1.09354	1	conditions
