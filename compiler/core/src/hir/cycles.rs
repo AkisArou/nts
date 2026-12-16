@@ -44,8 +44,8 @@
 //! answers for one layout. See [`ForeignReleases`].
 
 use super::{
-    Callee, Cycles, Field, Func, HirType, ManagedType, Op, OpKind, Program, is_closure_type,
-    native, reachable, runtime, strongly_connected,
+    Callee, Cycles, Field, Func, HirType, ManagedType, Op, OpKind, Program, ValueId,
+    is_closure_type, native, reachable, runtime, strongly_connected,
     tables::{self, SlotRole},
 };
 use nts_semantic_schema::{PropertyKey, TypeId};
@@ -55,10 +55,21 @@ use rustc_hash::{FxHashMap, FxHashSet};
 pub(super) struct ErasedSources<'a> {
     pub(super) types: FxHashSet<&'a HirType>,
     pub(super) opaque: bool,
-    fulfilled: FxHashSet<&'a HirType>,
-    reads_fulfillment: bool,
+    /// Typed promise settlements, which become sources only when a
+    /// fulfilment is read erased.
+    fulfilled: Deferred<'a>,
+    /// Types erased only to be raised past every handler (`nts_uncaught`),
+    /// which become sources only when the program takes a raised value.
+    raised: Deferred<'a>,
     pub(super) boundary: FxHashSet<&'a HirType>,
     native_callbacks: bool,
+}
+
+/// Erased sources that count only once the program reads them back.
+#[derive(Default)]
+struct Deferred<'a> {
+    types: FxHashSet<&'a HirType>,
+    read: bool,
 }
 
 fn has_erased_payload(ty: &HirType) -> bool {
@@ -79,7 +90,21 @@ fn has_erased_payload(ty: &HirType) -> bool {
 }
 
 impl<'a> ErasedSources<'a> {
-    pub(super) fn record(&mut self, func: &'a Func, op: &'a Op) {
+    /// Every operation of `func`, as [`Self::record`] reads one.
+    pub(super) fn record_function(&mut self, func: &'a Func) {
+        let raised = raised_only(func);
+        for (at, op) in func.values.iter().enumerate() {
+            let id = ValueId(u32::try_from(at).unwrap_or(u32::MAX));
+            match &op.kind {
+                OpKind::Erase { value, .. } if raised.contains(&id) => {
+                    self.raised.types.insert(&func.value(*value).ty);
+                }
+                _ => self.record(func, op),
+            }
+        }
+    }
+
+    fn record(&mut self, func: &'a Func, op: &'a Op) {
         let ty = |id| &func.value(id).ty;
         match &op.kind {
             OpKind::Erase { value, .. } => {
@@ -105,7 +130,7 @@ impl<'a> ErasedSources<'a> {
                     // settlement. `all` hands its supplied array back, and
                     // `race`, adoption and rejection forwarding copy tags.
                     ("nts_promise_value", _) if op.ty == HirType::Erased => {
-                        self.reads_fulfillment = true;
+                        self.fulfilled.read = true;
                     }
                     (
                         "nts_promise_fulfill_tagged"
@@ -113,24 +138,26 @@ impl<'a> ErasedSources<'a> {
                         | "nts_promise_all",
                         [_, payload, ..],
                     ) => {
-                        self.fulfilled.insert(ty(*payload));
-                        self.reads_fulfillment |= has_erased_payload(&op.ty);
+                        self.fulfilled.types.insert(ty(*payload));
+                        self.fulfilled.read |= has_erased_payload(&op.ty);
                     }
-                    ("nts_promise_race", _) => self.reads_fulfillment |= has_erased_payload(&op.ty),
+                    ("nts_promise_race", _) => self.fulfilled.read |= has_erased_payload(&op.ty),
                     ("nts_promise_adopt", [promise, ..]) => {
-                        self.reads_fulfillment |= has_erased_payload(ty(*promise));
+                        self.fulfilled.read |= has_erased_payload(ty(*promise));
                     }
                     ("nts_promise_reject", [_, reason, ..]) => {
                         self.types.insert(ty(*reason));
                     }
+                    // A taken raise forwards the tag its raiser erased, which
+                    // makes a value erased only to be raised a source: see
+                    // `raised_only`.
+                    ("nts_raise_take" | "nts_landing_thrown", _) => self.raised.read = true,
                     // Tagged array slots and map entries already hold tags.
-                    // Throws and tagged promise reasons forward existing tags.
+                    // Tagged promise reasons forward existing tags.
                     // WinRT unboxes primitives, strings, their arrays and COM
                     // handles, which do not own compiled closure references.
                     (
-                        "nts_raise_take"
-                        | "nts_landing_thrown"
-                        | "nts_promise_reason"
+                        "nts_promise_reason"
                         | "nts_array_at_value"
                         | "nts_array_pop_value"
                         | "nts_array_shift_value"
@@ -191,8 +218,10 @@ impl<'a> ErasedSources<'a> {
     }
 
     pub(super) fn finish(mut self, program: &'a Program) -> Self {
-        if self.reads_fulfillment {
-            self.types.extend(self.fulfilled.drain());
+        for deferred in [&mut self.fulfilled, &mut self.raised] {
+            if deferred.read {
+                self.types.extend(deferred.types.drain());
+            }
         }
         if !self.opaque {
             // The C library ABI and native callbacks may accept erased values
@@ -223,6 +252,45 @@ impl<'a> ErasedSources<'a> {
         }
         self
     }
+}
+
+/// The erasures in `func` whose only use is the value an `nts_uncaught` raises
+/// past every handler, as a failed string-length check raises its
+/// `RangeError`. Counting does not use a value, so a retain or release placed
+/// later leaves the answer as it was.
+///
+/// Such a value reaches program code only where a caller takes the raise
+/// (`nts_raise_take`, `nts_landing_thrown`); a handler in the same body is a
+/// jump that carries the value, which is a use of its own. A program that never
+/// takes one can store the value nowhere, so its type is no erased source, and
+/// a provided error's erased `cause` cannot make every container of erased
+/// values cyclic on its own.
+fn raised_only(func: &Func) -> FxHashSet<ValueId> {
+    let mut raised = FxHashSet::default();
+    let mut used = FxHashSet::default();
+    for op in &func.values {
+        match &op.kind {
+            OpKind::Call {
+                callee: Callee::External(name),
+                args,
+                ..
+            } if name == "nts_uncaught" => {
+                if let Some((value, rest)) = args.split_first() {
+                    raised.insert(*value);
+                    used.extend(rest.iter().copied());
+                }
+            }
+            OpKind::Retain(_) | OpKind::Release(_) => {}
+            kind => used.extend(super::operands_of(kind)),
+        }
+    }
+    for block in &func.blocks {
+        used.extend(super::operands_of_terminator(&block.terminator));
+    }
+    raised.retain(|value| {
+        !used.contains(value) && matches!(func.value(*value).kind, OpKind::Erase { .. })
+    });
+    raised
 }
 
 #[derive(Hash, PartialEq, Eq)]

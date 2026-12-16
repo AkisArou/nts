@@ -284,8 +284,8 @@ impl Program {
         let mut erased = cycles::ErasedSources::default();
         let mut unerased: Vec<&HirType> = Vec::new();
         for func in &self.funcs {
+            erased.record_function(func);
             for op in &func.values {
-                erased.record(func, op);
                 match &op.kind {
                     OpKind::Convert(from) | OpKind::FieldView { value: from, .. } => {
                         self.cast_pairs(&func.values[from.0 as usize].ty, &op.ty, &mut pairs);

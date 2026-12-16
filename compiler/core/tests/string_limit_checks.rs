@@ -97,3 +97,38 @@ export function piece(out: string, piece: string): string { return out + piece; 
     assert_eq!(compares(piece), 1);
     assert!(!adds_bound(piece, 40));
 }
+
+/// Whether the provided `RangeError`'s layout can be in a reference cycle.
+fn range_error_is_cyclic(program: &hir::Program) -> bool {
+    let at = program
+        .layouts
+        .iter()
+        .position(|layout| layout.name == "RangeError")
+        .expect("a string-limit check provides RangeError");
+    program.cycles().cyclic[at]
+}
+
+/// A check's `RangeError` is erased only to be raised past every handler. Its
+/// layout's erased `cause` would make every container of erased values
+/// cyclic, but a program that never takes a raise can store it nowhere. The
+/// control takes the raise and stores it, which is the cycle.
+#[test]
+fn a_raised_range_error_is_an_erased_source_only_where_a_raise_is_taken() {
+    const BUILD: &str = r"
+export function build(out: string, piece: string, n: number): string {
+  const box: unknown[] = [n];
+  return out + piece + typeof box[0];
+}
+";
+    assert!(!range_error_is_cyclic(&lower(BUILD)));
+    let taken = format!(
+        "{BUILD}
+export function caught(out: string, piece: string): number {{
+  const kept: unknown[] = [];
+  try {{ kept.push(build(out, piece, 1)); }} catch (error) {{ kept.push(error); }}
+  return kept.length;
+}}
+"
+    );
+    assert!(range_error_is_cyclic(&lower(&taken)));
+}

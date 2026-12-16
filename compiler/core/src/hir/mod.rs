@@ -4470,8 +4470,8 @@ impl Program {
         let mut unerased: Vec<&HirType> = Vec::new();
         let mut reactions: rustc_hash::FxHashSet<&HirType> = rustc_hash::FxHashSet::default();
         for func in &self.funcs {
+            erasures.record_function(func);
             for op in &func.values {
-                erasures.record(func, op);
                 match &op.kind {
                     OpKind::Suspend {
                         promise: Some(_),
