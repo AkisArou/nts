@@ -9331,6 +9331,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/string_limit.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/string_storage.rs",
       "declarations": {
         "imports": [],
