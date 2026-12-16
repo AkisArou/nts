@@ -9,6 +9,8 @@ import {bindRustRuntimeDeclarations,cargoRustRuntimeTargets,readRustRuntimeManif
 import {inspectRustRepoInputs,repoInputPaths,repoInputProblems,type RawInputSite} from './rust-repo-inputs.ts';
 import {checkRustRuntimePathDebt} from './rust-runtime-path-debt.ts';
 import {selectorTrackedFiles} from './rust-selector-inputs.ts';
+import {gitArguments} from './git-arguments/main.ts';
+import {infrastructureProbe} from './infrastructure-probe.ts';
 
 const manifestFile=fileInput(new URL('./rust-runtime-inputs.json',import.meta.url));
 
@@ -34,7 +36,16 @@ export function checkRustRuntimeStructure(root:string,manifest:RustRuntimeManife
       if(!declared.has(path))missing.add(path);
     }
   }
-  if(missing.size)throw Error('Rust runtime inputs: add missing reader declarations to tooling/gate/rust-runtime-inputs.json\n'+[...missing].sort().join('\n'));
+  if(missing.size){
+    const cargoTargets=new Map(inventory.map(target=>[target.source,target]));
+    const rows=[...missing].sort().map(source=>{
+      const target=cargoTargets.get(source),declarations={imports:[],assets:[]};
+      if(!target)return '  readers: '+JSON.stringify({source,declarations});
+      const {name,kind}=target;
+      return '  targets: '+JSON.stringify({target:{source,name,kind},declarations});
+    });
+    throw Error('Rust runtime inputs: add each missing row to its array in tooling/gate/rust-runtime-inputs.json\n'+rows.join('\n'));
+  }
   const declarations=bindRustRuntimeDeclarations(manifest,inventory);
   const inspections=[...sources.keys()].sort().map(file=>inspectRustRepoInputs(file,readFileSync(join(root,file),'utf8'),
     {tracked,packages:sources.get(file)!,testMount:testMountedFiles.has(file)}));
@@ -46,13 +57,20 @@ export function checkRustRuntimeStructure(root:string,manifest:RustRuntimeManife
 
 runAsCommand(import.meta.url,()=>{
   const args=process.argv.slice(2);
-  if(args.length>1||args.length===1&&args[0]!=='--record')throw Error('usage: rust-runtime-structure.ts [--record]');
+  const record=args[0]==='--record',workingTree=args[0]==='--working-tree';
+  if(args.length>1||args.length===1&&!record&&!workingTree)throw Error('usage: rust-runtime-structure.ts [--record | --working-tree]');
   const root=fileURLToPath(new URL('../..',import.meta.url));
   const manifest=readRustRuntimeManifest(fileURLToPath(manifestFile)),metadata=cargoMetadata(root);
   const inventory=[...cargoRustRuntimeTargets(metadata,root).values()].flat();
+  const files=selectorTrackedFiles(root).map(row=>row.path);
+  if(workingTree){
+    const untracked=infrastructureProbe({purpose:'Rust runtime working-tree paths',command:'git',cwd:root,maxBuffer:64<<20,
+      args:gitArguments(['ls-files','--others','--exclude-standard','-z'])}).stdout;
+    for(const path of untracked.split('\0'))if(path)files.push(path);
+  }
   const count=checkRustRuntimeStructure(root,manifest,inventory,cargoRuntimeLinkageFromMetadata(metadata,root),{
-    tracked:repoInputPaths(selectorTrackedFiles(root).map(row=>row.path)),
-    checkDebt:(raw,packages)=>checkRustRuntimePathDebt(root,raw,packages,args[0]==='--record'),
+    tracked:repoInputPaths(files),
+    checkDebt:(raw,packages)=>checkRustRuntimePathDebt(root,raw,packages,{record,workingTree}),
   });
   console.log(`Rust runtime inputs: reader declarations checked across ${count} Cargo roots`);
 });

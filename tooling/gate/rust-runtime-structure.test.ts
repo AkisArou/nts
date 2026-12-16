@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {gitArguments} from './git-arguments/main.ts';
-import {readRustRuntimeManifest} from './rust-runtime-declarations.ts';
+import {parseRustRuntimeManifest,readRustRuntimeManifest} from './rust-runtime-declarations.ts';
 import {checkRustRuntimeStructure} from './rust-runtime-structure.ts';
 import {inspectRustRepoInputs,repoInputPaths,repoInputProblems} from './rust-repo-inputs.ts';
 import {rustRuntimeDebtProblems} from './rust-runtime-path-debt.ts';
@@ -39,11 +39,31 @@ for(const {revision,directory,entry,missing} of [
   assert.equal(manifest.targets.length,1);
   const target=manifest.targets[0]!.target,source=`${directory}/${missing}`;
   const linkage={packages:[{directory,name:target.name,targets:[target],dependencies:[]}]};
-  assert.throws(()=>checkRustRuntimeStructure(root,manifest,[target],linkage),{
-    message:`Rust runtime inputs: add missing reader declarations to ${declarations}\n${source}`,
+  assert.throws(()=>checkRustRuntimeStructure(root,manifest,[target],linkage), (error: Error)=>{
+    const row=error.message.split('\n').find(line=>line.startsWith('  readers: '));
+    assert.ok(row,error.message);
+    const reader=JSON.parse(row.slice('  readers: '.length));
+    assert.equal(reader.source,source);
+    manifest.readers!.push(reader);
+    return true;
   });
-  manifest.readers!.push({source,declarations:{imports:[],assets:[]}});
-  assert.equal(checkRustRuntimeStructure(root,manifest,[target],linkage),1);
+  assert.equal(checkRustRuntimeStructure(root,parseRustRuntimeManifest(manifest),[target],linkage),1);
+});
+
+test('a missing Cargo target row can be pasted into the manifest', t=>{
+  const root=testScratch(t,'rust-runtime-target'),directory='sample',source=directory+'/tests/integration.rs';
+  mkdirSync(join(root,directory,'tests'),{recursive:true});
+  writeFileSync(join(root,source),'#[test]\nfn sample() {}\n');
+  const target={source,name:'integration',kind:['test'],unitTests:true,doctests:false};
+  const linkage={packages:[{directory,name:'sample',targets:[target],dependencies:[]}]};
+  const manifest=parseRustRuntimeManifest({version:1,targets:[]});
+  assert.throws(()=>checkRustRuntimeStructure(root,manifest,[target],linkage),(error: Error)=>{
+    const row=error.message.split('\n').find(line=>line.startsWith('  targets: '));
+    assert.ok(row,error.message);
+    manifest.targets.push(JSON.parse(row.slice('  targets: '.length)));
+    return true;
+  });
+  assert.equal(checkRustRuntimeStructure(root,parseRustRuntimeManifest(manifest),[target],linkage),1);
 });
 
 test('the memory census project must be declared by the Rust reader that names it', t=>{

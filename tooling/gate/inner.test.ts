@@ -36,8 +36,14 @@ import { stopToolingSlice, toolingSliceArgs } from "./tooling-slice.ts";
 import { startFixtureSlice } from "./tooling-slice-fixture.ts";
 import { UserBusUnreachableError } from "./user-manager.ts";
 import { generatedJavaScript } from "./generated-javascript.ts";
+import { readRustRuntimeManifest } from "./rust-runtime-declarations.ts";
+import { inspectRustRepoInputs } from "./rust-repo-inputs.ts";
+import { DEBT_PATH } from "./rust-runtime-path-debt.ts";
 
 const TARGETS = ["compiler/sample-alpha/src/lib.rs", "tooling/sample-beta/tests/integration.rs"];
+const AUDITED_TEST = "sample/tests/integration.rs";
+const AUDITED_INPUT = "sample/data/input.txt";
+const RUNTIME_MANIFEST = "tooling/gate/rust-runtime-inputs.json";
 
 test("a selection answer is read strictly: only a written answer narrows or skips, anything else runs every target", () => {
   assert.deepEqual(readSelection(() => JSON.stringify({ base: "b", tip: "t", targets: TARGETS })), { targets: TARGETS });
@@ -175,6 +181,14 @@ function innerTree(t: TestContext, { initial = "stale", fails = false, build, ad
   writeFileSync(join(tree, ".tool-versions"), `nodejs ${process.versions.node}\n`);
   const manifest=readFileSync(new URL("../../Cargo.toml",import.meta.url),"utf8");
   writeFileSync(join(tree,"Cargo.toml"),"[workspace]\n"+manifest.split(/(?=^\[)/m).find(part=>part.startsWith("[profile.nts-dev]")));
+  const auditedTarget = { source: AUDITED_TEST, name: "integration", kind: ["test"] };
+  mkdirSync(dirname(join(tree, AUDITED_TEST)), { recursive: true });
+  writeFileSync(join(tree, AUDITED_TEST), "#[test]\nfn reads() {}\n");
+  // The audit CLI's declared inputs were staged by copyModuleClosure.
+  writeFileSync(join(tree, RUNTIME_MANIFEST), JSON.stringify({ version: 1, targets: [
+    { target: auditedTarget, declarations: { imports: [], assets: [] } },
+  ], readers: [] }));
+  writeFileSync(join(tree, DEBT_PATH), JSON.stringify({ version: 1, sites: [] }));
   mkdirSync(bin);
   const compiler = join(tree, "target/nts-dev/nts"), calls = join(root, "cargo.jsonl");
   if (pin) writeFileSync(join(tree, "tooling/conformance/pin.ts"), pin(calls));
@@ -196,7 +210,12 @@ if(args[0]==='metadata') {
   assert.ok(process.env.NTS_GATE_RUN_DIR.startsWith(${JSON.stringify(join(root,'home/.cache/nts-inner')+'/')}),'metadata inherited the outer environment');
   assert.equal(JSON.parse(process.env.NTS_GATE_ENV_CONTEXT).temporary.path,process.env.TMPDIR);
   writeFileSync(${JSON.stringify(calls+'.metadata-environment')},'canonical inner environment');
-  if(args.includes('--no-deps'))console.log(JSON.stringify({packages:[]}));
+  if(args.includes('--offline')) {
+    const target={...${JSON.stringify(auditedTarget)},src_path:process.cwd()+'/'+${JSON.stringify(AUDITED_TEST)},test:true,doctest:false};
+    const packages=[{id:fixturePackageId,name:'sample',manifest_path:process.cwd()+'/sample/Cargo.toml',targets:[target],dependencies:[]}];
+    console.log(JSON.stringify({version:1,workspace_members:[fixturePackageId],packages,resolve:{nodes:[{id:fixturePackageId,deps:[]}]}}));
+  }
+  else if(args.includes('--no-deps'))console.log(JSON.stringify({packages:[]}));
   else fixtureMetadata([testTarget]);
 }
 if(args[0]==='fmt'&&${holdFmt}) {
@@ -267,6 +286,90 @@ process.exitCode = status ?? 1;
 
 type TestsCall = { cwd: string; NTS_RUST_TARGETS: string | null; NTS_BIN: string; NTS_CHECKERS: string; context: boolean; oracle: boolean; run: string | null; compiler: boolean };
 const testsCall = (f: InnerTree): TestsCall => JSON.parse(readFileSync(f.calls + ".tests", "utf8")) as TestsCall;
+
+test("inner audits working-tree Rust readers before starting selection or a build", t => {
+  const f = innerTree(t);
+  const run = () => spawnTestUnit(f.unitArgs(["--no-agree", "--keep-going"]), {env:fixtureEnvironment(t)});
+  const source = join(f.tree, AUDITED_TEST);
+  const input = join(f.tree, AUDITED_INPUT);
+  mkdirSync(dirname(input), { recursive: true });
+  writeFileSync(input, "untracked fixture input\n");
+  const writeTest = (...expressions: string[]) => writeFileSync(source,
+    `#[test]\nfn reads() {\n${expressions.map(expression => `    let _ = ${expression};\n`).join("")}}\n`);
+  const assertRefused = (...diagnostics: RegExp[]) => {
+    const result = run();
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    for (const diagnostic of diagnostics) assert.match(result.stderr, diagnostic);
+    assert.match(result.stdout, /FAIL\s+rust-runtime-structure/);
+    assert.equal(existsSync(f.calls + ".selection"), false);
+    assert.ok(f.cargoCalls().every(args => args[0] === "metadata"), JSON.stringify(f.cargoCalls()));
+  };
+
+  writeTest('std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/input.txt")',
+    'std::fs::read_to_string("data/input.txt")');
+  assertRefused(/sample\/tests\/integration\.rs:3: use repo_input for manifest-directory/,
+    /sample\/tests\/integration\.rs:4: use repo_input for repository-path: .* -> sample\/data\/input\.txt/);
+  writeTest(`repo_input::file("${AUDITED_INPUT}")`);
+  assertRefused(/sample\/tests\/integration\.rs:3: undeclared Rust file input sample\/data\/input\.txt/);
+
+  const path = join(f.tree, RUNTIME_MANIFEST);
+  const manifest = readRustRuntimeManifest(path);
+  manifest.targets[0]!.declarations.assets.push({ kind: "file", path: "../data/input.txt" });
+  writeFileSync(path, JSON.stringify(manifest));
+  const result = run();
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /PASS\s+rust-runtime-structure/);
+  assert.equal(testsCall(f).compiler, true);
+});
+
+test("inner applies live main's ceiling and identifies debt that main retired after branching", t => {
+  const f = innerTree(t);
+  const env = fixtureEnvironment(t);
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", gitArguments(args), { cwd: f.tree, env, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const commit = (message: string) => git("-c", "user.name=inner-test", "-c", "user.email=inner@example.invalid", "commit", "-qam", message);
+  const writeDebt = (...lines: string[]) => {
+    const source = `#[test]\nfn reads() {\n${lines.join("\n")}\n}\n`;
+    const {raw} = inspectRustRepoInputs(AUDITED_TEST, source);
+    assert.equal(raw.length, lines.length);
+    const sites = raw.map(({file,kind,expression}) => ({file,kind,expression,count:1}));
+    writeFileSync(join(f.tree, AUDITED_TEST), source);
+    writeFileSync(join(f.tree, DEBT_PATH), JSON.stringify({version:1,sites}));
+  };
+  const retired = '    let retired = env!("CARGO_MANIFEST_DIR");';
+  const allowed = '    let allowed = option_env!("CARGO_MANIFEST_DIR");';
+  const added = '    let added = env!("CARGO_MANIFEST_DIR");';
+  writeDebt(retired, allowed);
+  commit("legacy debt at branch point");
+  const branchPoint = git("rev-parse", "HEAD");
+  git("branch", "worker");
+  git("update-ref", "refs/remotes/origin/main", branchPoint);
+  writeDebt(allowed);
+  commit("main retires one legacy site");
+  git("switch", "worker");
+
+  writeDebt(retired, allowed, added);
+  const run = () => spawnTestUnit(f.unitArgs(["--no-agree", "--base", branchPoint]), {env});
+  const red = run();
+  assert.equal(red.status, 1, red.stdout + red.stderr);
+  const lines = red.stderr.split("\n");
+  const mainRetired = "main retired this site after your branch point: migrate it (rebase onto main to see main's form)";
+  const retiredLine = lines.find(line => line.includes(`${AUDITED_TEST}:3: use repo_input`));
+  assert.ok(retiredLine?.includes(mainRetired), red.stderr);
+  const addedLine = lines.find(line => line.includes(`${AUDITED_TEST}:5: use repo_input`));
+  assert.ok(addedLine && !addedLine.includes(mainRetired), red.stderr);
+  assert.ok(!red.stderr.includes(`${AUDITED_TEST}:4:`), red.stderr);
+  assert.equal(existsSync(f.calls + ".selection"), false);
+
+  writeDebt(allowed);
+  const green = run();
+  assert.equal(green.status, 0, green.stdout + green.stderr);
+  assert.match(green.stdout, /PASS\s+rust-runtime-structure/);
+  assert.equal(testsCall(f).compiler, true);
+});
 
 for (const [initial, fails, keepGoing] of [["stale", false, false], ["fresh", false, false], ["stale", true, false], ["stale", true, true]] as const) {
   test(`--no-agree builds before tests: ${initial}, build fails=${fails}, keep-going=${keepGoing}`, t => {
