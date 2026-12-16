@@ -19,6 +19,8 @@ static void invoke(const char *name, NtsValue payload, NtsString *detail) {
     nts_no_arm("member");
   } else if (!strcmp(name, "nts_refused")) {
     nts_refused(detail);
+  } else if (!strcmp(name, "nts_refused_observed")) {
+    nts_refused_observed("reader");
   } else if (!strcmp(name, "nts_assertion_failed")) {
     nts_assertion_failed(detail);
   } else if (!strcmp(name, "nts_no_arm_of")) {
@@ -53,10 +55,10 @@ static void child(const char *name) {
 }
 
 int main(void) {
-  const char *names[] = {"nts_bigint_overflow", "nts_no_arm",
-                         "nts_refused",         "nts_assertion_failed",
-                         "nts_no_arm_of",       "nts_cell_unready",
-                         "nts_uncaught"};
+  const char *names[] = {"nts_bigint_overflow",  "nts_no_arm",
+                         "nts_refused",          "nts_refused_observed",
+                         "nts_assertion_failed", "nts_no_arm_of",
+                         "nts_cell_unready",     "nts_uncaught"};
   for (unsigned at = 0; at < sizeof names / sizeof *names; ++at) {
     fflush(stdout);
     pid_t pid = fork();
