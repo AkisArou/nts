@@ -53,6 +53,11 @@ const COUNT_ADAPTER_COMPATIBILITY = [
   ["tooling/bench/host-columns.ts", "25eda09968f4ca8d6edc2a9211c6cbea0fbdfcdb", "3ea2bb8ae889fadabb8dd5cf76e037d8017f49d8"],
   ["tooling/bench/src/capture.rs", "1a990832385860baf214702bd96f38680661180f", "8db29b0eb3b9e0db1373bd7b7f751b71c9420c91"],
   ["tooling/bench/src/main.rs", "53b81b24109b04c24a215d8d1b55d54c624532c1", "315d7729e89ff2b577082f0143e97754e978477b"],
+  // #1478 names the new Options field, string_limit, at its language default
+  // on top of #1492's blob; no counted code path changes. Mapped to the blob
+  // the identity was measured with, since a listing line is replaced once.
+  // #1623 replaces these exact-blob lists.
+  ["tooling/bench/src/main.rs", "53b81b24109b04c24a215d8d1b55d54c624532c1", "9dc72836e4f09b1da704abd8dd18cf8c7be69c26"],
 ] as const;
 
 export interface HostTools { clang: string; perf: string }

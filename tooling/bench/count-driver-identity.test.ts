@@ -52,6 +52,21 @@ test("#1492 preserves the native identity for the exact ScriptC adapter blobs", 
   }
 });
 
+test("#1478 preserves the native identity for nts-bench naming the string limit at its default", () => {
+  // f67f263a97 is #1478's base, counted with #1492's main.rs blob.
+  const before = countDriverListing(ROOT, "f67f263a97a54c58b6ad2c3a12a87b2be324ea8b");
+  const path = "tooling/bench/src/main.rs", old = "315d7729e89ff2b577082f0143e97754e978477b", updated = "9dc72836e4f09b1da704abd8dd18cf8c7be69c26";
+  const entry = (blob: string) => `100644 blob ${blob}\t${path}\n`;
+  assert.ok(before.includes(entry(old)));
+  const after = before.replace(entry(old), entry(updated));
+  const identity = driverIdentityOf(before, MEASURED_TOOLS);
+  assert.equal(driverIdentityOf(after, MEASURED_TOOLS), identity);
+  const bytes = execFileSync("git", gitArguments(["cat-file", "blob", updated]), { cwd: ROOT });
+  bytes[0] = bytes[0]! ^ 1;
+  const edited = execFileSync("git", gitArguments(["hash-object", "--stdin"]), { cwd: ROOT, input: bytes, encoding: "utf8" }).trim();
+  assert.notEqual(driverIdentityOf(after.replace(entry(updated), entry(edited)), MEASURED_TOOLS), identity);
+});
+
 const acceptance = (driver: string, path = "benchmarks/cases/fib"): CountAcceptance => ({
   path, backend: "c", perOp: 100, source: "a".repeat(64), driver, commit: "b".repeat(40),
   evidence: "~/.cache/nts-scratch/1/count.log", sha256: "c".repeat(64), decision: "a decision", issue: 1,
