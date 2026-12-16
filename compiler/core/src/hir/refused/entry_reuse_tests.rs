@@ -60,7 +60,9 @@ fn layout(name: &str, receiver: u32, methods: &[&str], base: Option<TypeId>) -> 
         name: name.into(),
         types: vec![TypeId(receiver)],
         fields: Vec::new(),
-        methods: methods.iter().map(|name| Some((*name).into())).collect(),
+        methods: (0..)
+            .zip(methods.iter().map(|name| (*name).into()))
+            .collect(),
         base,
         interfaces: Vec::new(),
     }
@@ -81,8 +83,8 @@ fn fixture() -> Program {
     }
 }
 
-fn entry(program: &Program, owner: usize, slot: usize) -> &Func {
-    let name = program.layouts[owner].methods[slot].as_ref().unwrap();
+fn entry(program: &Program, owner: usize, slot: u32) -> &Func {
+    let name = program.layouts[owner].methods.get(&slot).unwrap();
     program
         .funcs
         .iter()
@@ -145,7 +147,7 @@ fn the_same_receiver_original_and_contract_reuses_one_named_stop() {
 #[test]
 fn different_originals_with_the_same_contract_and_cause_keep_distinct_stops() {
     let mut program = fixture();
-    program.layouts[1].methods[1] = Some("Other#run".into());
+    program.layouts[1].methods.insert(1, "Other#run".into());
     program.uncompiled.push(crate::hir::Uncompiled::refused(
         "Other#run".into(),
         "first cause".into(),
@@ -165,7 +167,7 @@ fn different_chosen_contracts_with_equal_machine_types_are_not_reused() {
     let mut second = contract("Base#second");
     second.result_absent = Absent::Undefined;
     program.funcs.push(second);
-    program.layouts[0].methods[1] = Some("Base#second".into());
+    program.layouts[0].methods.insert(1, "Base#second".into());
     guard_slots(&mut program);
     let one = entry(&program, 1, 0);
     let two = entry(&program, 1, 1);
@@ -210,7 +212,7 @@ fn dead_renamed_and_retargeted_guard_certificates_are_removed() {
     let mut program = fixture();
     guard_slots(&mut program);
     let name = entry(&program, 1, 0).name.clone();
-    program.layouts[1].methods[1] = Some("Base#run".into());
+    program.layouts[1].methods.insert(1, "Base#run".into());
     super::retain_guarded(&mut program);
     assert_eq!(program.guarded_dispatch[&name].slots, [0].into());
     let mut renamed = program.clone();
@@ -220,7 +222,7 @@ fn dead_renamed_and_retargeted_guard_certificates_are_removed() {
         .find(|func| func.name == name)
         .unwrap()
         .name = "renamed".into();
-    renamed.layouts[1].methods[0] = Some("renamed".into());
+    renamed.layouts[1].methods.insert(0, "renamed".into());
     super::retain_guarded(&mut renamed);
     assert!(
         renamed.guarded_dispatch.is_empty(),

@@ -21,7 +21,7 @@ fn pair() -> (Program, Program) {
     abstract_class.types = vec![TypeId(9)];
     abstract_class.base = None;
     abstract_class.interfaces = vec![TypeId(2)];
-    abstract_class.methods = vec![Some("OrdinaryAbstract#step".into()), None];
+    abstract_class.methods = [(0, "OrdinaryAbstract#step".into())].into();
     abstract_class.fields[0].declared_by = Some(TypeId(9));
     control.layouts.push(abstract_class);
     let mut contract = super::body("OrdinaryAbstract#step", 9);

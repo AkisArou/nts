@@ -272,7 +272,7 @@ pub(super) fn invoked_only_directly<'a>(
 ) -> rustc_hash::FxHashSet<&'a str> {
     let mut indirect: rustc_hash::FxHashSet<&str> = layouts
         .iter()
-        .flat_map(|layout| layout.methods.iter().flatten())
+        .flat_map(|layout| layout.methods.values())
         .map(String::as_str)
         .chain(program.interface_access.defaults().map(|(_, body)| body))
         .collect();

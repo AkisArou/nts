@@ -154,7 +154,10 @@ fn layout(name: &str, ty: u32, methods: [Option<&str>; 2], base: Option<u32>) ->
                 readonly: false,
             }]
         },
-        methods: methods.map(|name| name.map(str::to_owned)).to_vec(),
+        methods: (0..)
+            .zip(methods)
+            .filter_map(|(slot, name)| name.map(|name| (slot, name.to_owned())))
+            .collect(),
         base: base.map(TypeId),
         interfaces: if ty == 0 || ty == 4 {
             vec![TypeId(2)]
@@ -475,7 +478,8 @@ fn missing_stale_renamed_and_mismatched_certificates_fail_closed() {
         .iter_mut()
         .find(|layout| layout.name == "Bad")
         .unwrap()
-        .methods[0] = Some("renamed stop".into());
+        .methods
+        .insert(0, "renamed stop".into());
     assert_bad_refused(&renamed);
     let mut contract = fixture(true);
     contract.funcs.retain(|func| func.name != "Base#step@Face");
@@ -601,8 +605,7 @@ fn a_quiet_uniform_raising_row_keeps_the_same_catalogue_entry() {
         !program
             .layouts
             .iter()
-            .flat_map(|layout| &layout.methods)
-            .flatten()
+            .flat_map(|layout| layout.methods.values())
             .any(|name| name.ends_with("@raises"))
     );
     let facts = JvmProgram::new(&program);
@@ -618,8 +621,7 @@ fn a_quiet_uniform_raising_row_keeps_the_same_catalogue_entry() {
                     .as_deref(),
                 layout
                     .methods
-                    .get(slot)
-                    .filter(|body| body.is_some())
+                    .get(&u32::try_from(slot).unwrap())
                     .map(|_| crate::generated_members::ERASED_CALL)
             );
         }
@@ -726,7 +728,10 @@ fn dropped_tail_fixture(reverse: bool) -> Program {
     if reverse {
         crate::member_identity::remap_rows(&mut program, &[(0, 1), (1, 0)]);
         for layout in &mut program.layouts {
-            layout.methods.swap(0, 1);
+            layout.methods = std::mem::take(&mut layout.methods)
+                .into_iter()
+                .map(|(slot, method)| (1 - slot, method))
+                .collect();
         }
         for proof in program.guarded_dispatch.values_mut() {
             proof.slots = proof.slots.iter().map(|slot| 1 - slot).collect();

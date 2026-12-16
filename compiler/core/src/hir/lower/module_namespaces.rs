@@ -952,7 +952,7 @@ impl FuncBuilder<'_> {
             name: format!("module{module}#namespace"),
             interfaces: Vec::new(),
             fields: Vec::new(),
-            methods: Vec::new(),
+            methods: std::collections::BTreeMap::new(),
             base: None,
         };
         self.layouts.push(layout.clone());

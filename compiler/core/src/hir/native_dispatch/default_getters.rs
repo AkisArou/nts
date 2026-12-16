@@ -18,9 +18,8 @@ pub(super) fn aliases(program: &Program, columns: &[Option<u32>]) -> BTreeMap<St
             layout
                 .methods
                 .iter()
-                .enumerate()
-                .filter(|(slot, _)| columns.get(*slot).is_some_and(Option::is_some))
-                .filter_map(|(_, name)| name.as_deref())
+                .filter(|(slot, _)| columns.get(**slot as usize).is_some_and(Option::is_some))
+                .map(|(_, name)| name.as_str())
         })
         .collect();
     let mut groups: BTreeMap<bool, Vec<&str>> = BTreeMap::new();

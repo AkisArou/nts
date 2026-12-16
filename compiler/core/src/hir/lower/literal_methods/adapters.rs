@@ -79,9 +79,9 @@ pub(in crate::hir::lower) fn declare(
                         .to_owned(),
                 ));
             for layout in layout_collector.layouts() {
-                for (slot, entry) in layout.methods.iter().enumerate() {
-                    if entry.as_ref() == Some(&name) {
-                        failed.insert(u32::try_from(slot).unwrap_or(u32::MAX), name.clone());
+                for (&slot, entry) in &layout.methods {
+                    if entry == &name {
+                        failed.insert(slot, name.clone());
                     }
                 }
             }
@@ -91,12 +91,11 @@ pub(in crate::hir::lower) fn declare(
     for at in 0..layout_collector.layouts().len() {
         if layout_collector.layouts()[at]
             .methods
-            .iter()
-            .flatten()
+            .values()
             .any(|entry| renamed.get(entry).is_some_and(|name| name != entry))
         {
             layout_collector.refine(at, |layout| {
-                for entry in layout.methods.iter_mut().flatten() {
+                for entry in layout.methods.values_mut() {
                     if let Some(name) = renamed.get(entry) {
                         entry.clone_from(name);
                     }
@@ -189,7 +188,7 @@ fn collect_requests(
                     continue;
                 };
                 let name = target.name(builder);
-                if layout.methods.get(slot as usize).and_then(Option::as_ref) == Some(&name) {
+                if layout.methods.get(&slot) == Some(&name) {
                     pending.entry(name).or_insert(target);
                 }
             }

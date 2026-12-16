@@ -67,7 +67,7 @@ pub(crate) fn of(package: &str, program: &JvmProgram<'_>, layout: &Layout) -> Op
     let typed = nts_jvm_emitter::descriptor::method(&borrowed, &returns);
     let interface = types::callback_interface(&typed)?;
     let slot = program.erased_call_slot?;
-    let name = layout.methods.get(slot as usize)?.as_ref()?;
+    let name = layout.methods.get(&slot)?;
     let func = program.funcs.iter().find(|f| &f.name == name)?;
     let erased = crate::instance_descriptor(package, program, func)?;
     let member = hierarchy::declared_member(program, layout, slot as usize)

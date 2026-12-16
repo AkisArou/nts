@@ -65,14 +65,7 @@ pub(super) fn type_signature_calls(
     let Some(slot) = hierarchy.closure_slot else {
         return;
     };
-    let typed = typed_layouts(
-        snapshot,
-        closures,
-        arrivals,
-        entries,
-        program,
-        slot as usize,
-    );
+    let typed = typed_layouts(snapshot, closures, arrivals, entries, program, slot);
     let mut called = std::collections::BTreeSet::new();
     for site in &arrivals.uniform_sites {
         if site.typed
@@ -89,11 +82,7 @@ pub(super) fn type_signature_calls(
     // one no site reads would change it for nothing.
     for at in called {
         let abi = &typed[&at];
-        if let Some(name) = program.layouts[at]
-            .methods
-            .get(slot as usize)
-            .cloned()
-            .flatten()
+        if let Some(name) = program.layouts[at].methods.get(&slot).cloned()
             && let Some(entry) = program.funcs.iter_mut().find(|func| func.name == name)
         {
             entry.return_type = abi.returns.clone();
@@ -110,7 +99,7 @@ fn typed_layouts(
     arrivals: &Arrivals,
     entries: &[SignatureEntry],
     program: &Program,
-    slot: usize,
+    slot: u32,
 ) -> rustc_hash::FxHashMap<usize, Abi> {
     let unknown = entered_without_a_record(program, arrivals, entries);
     let mut typed = rustc_hash::FxHashMap::default();
@@ -169,14 +158,14 @@ fn abi_of(snapshot: &SemanticSnapshot, ty: Option<TypeId>) -> Option<Abi> {
 /// (`relate_closures_to_signatures`), which [`agrees_everywhere`] then
 /// requires to take exactly these: so a mismatch here is a declaration made
 /// from something else, and the signature stays uniform.
-fn declared_at(program: &Program, at: usize, abi: &Abi, slot: usize) -> bool {
-    let Some(name) = program.layouts[at].methods.get(slot).cloned().flatten() else {
+fn declared_at(program: &Program, at: usize, abi: &Abi, slot: u32) -> bool {
+    let Some(name) = program.layouts[at].methods.get(&slot) else {
         return false;
     };
     program
         .funcs
         .iter()
-        .find(|func| func.name == name)
+        .find(|func| &func.name == name)
         .is_some_and(|entry| takes(entry, abi))
 }
 

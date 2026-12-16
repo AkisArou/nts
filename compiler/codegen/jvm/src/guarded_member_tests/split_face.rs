@@ -45,10 +45,15 @@ fn remap(program: &mut Program, reversed: bool) -> usize {
         ],
     );
     for layout in &mut program.layouts {
-        let old = std::mem::take(&mut layout.methods);
-        layout.methods = vec![None; 89];
-        layout.methods[interface] = old.first().cloned().flatten();
-        layout.methods[class] = old.get(1).cloned().flatten();
+        let mut old = std::mem::take(&mut layout.methods);
+        if let Some(entry) = old.remove(&0) {
+            layout
+                .methods
+                .insert(u32::try_from(interface).unwrap(), entry);
+        }
+        if let Some(entry) = old.remove(&1) {
+            layout.methods.insert(u32::try_from(class).unwrap(), entry);
+        }
     }
     for proof in program.guarded_dispatch.values_mut() {
         proof.slots = proof
@@ -250,7 +255,7 @@ fn actual_abi_fixture() -> Program {
         name: "Callback".into(),
         types: vec![TypeId(7)],
         fields: Vec::new(),
-        methods: Vec::new(),
+        methods: std::collections::BTreeMap::new(),
         base: None,
         interfaces: Vec::new(),
     });
@@ -341,7 +346,9 @@ fn an_uncovered_receiver_and_field_selector_cannot_gain_a_companion_alias() {
         func.name = format!("unproved-{slot}");
         func.params[0].ty = HirType::Managed(ManagedType::Object(TypeId(8)));
         func.values[0].ty = func.params[0].ty.clone();
-        layout.methods[slot] = Some(func.name.clone());
+        layout
+            .methods
+            .insert(u32::try_from(slot).unwrap(), func.name.clone());
         program.funcs.push(func);
     }
     program.layouts.push(layout);
@@ -577,7 +584,7 @@ fn diamond_surfaces(program: &Program, transitive: bool) {
             "normal cached split prerequisite: {name}"
         );
         assert!(!hierarchy::is_interface(&facts, face));
-        assert_eq!(face.methods[83].as_deref(), Some("Face#step"));
+        assert_eq!(face.methods.get(&83).map(String::as_str), Some("Face#step"));
         assert!(!facts.guarded_default(face, 83));
         let companion = parsed(&output, &format!("nts/gen/{name}$Face"));
         let parent = if id == 8 && transitive {

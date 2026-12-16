@@ -1503,6 +1503,7 @@ pub fn lower_within(
             &lowered.arrivals,
             &signature_entries,
             &mut lowered.program,
+            hierarchy.table_size(),
         );
         typed_signatures::type_signature_calls(
             snapshot,

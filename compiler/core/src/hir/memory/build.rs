@@ -153,7 +153,7 @@ mod tests {
             types: vec![crate::hir::TypeId(id)],
             name: name.to_owned(),
             fields: vec![field("items"), field("snapshot")],
-            methods: Vec::new(),
+            methods: BTreeMap::new(),
             interfaces: Vec::new(),
             base: None,
         };
@@ -367,7 +367,7 @@ mod tests {
                         declared_by: None,
                         readonly: false,
                     }],
-                    methods: Vec::new(),
+                    methods: BTreeMap::new(),
                     interfaces: Vec::new(),
                     base: None,
                 })
@@ -610,7 +610,7 @@ mod tests {
                     name: "held".to_owned(),
                     interfaces: Vec::new(),
                     base: None,
-                    methods: Vec::new(),
+                    methods: BTreeMap::new(),
                     fields: vec![super::super::super::Field {
                         name: super::super::super::PropertyKey::from("child"),
                         ty: object,
@@ -822,7 +822,7 @@ mod tests {
                     written: None,
                     declared_by: None,
                 }],
-                methods: Vec::new(),
+                methods: BTreeMap::new(),
                 interfaces: Vec::new(),
                 base: None,
             },
@@ -1308,7 +1308,7 @@ mod tests {
             types: vec![id],
             name: name.to_owned(),
             fields,
-            methods: Vec::new(),
+            methods: BTreeMap::new(),
             interfaces: Vec::new(),
             base: None,
         };
@@ -1576,7 +1576,7 @@ mod tests {
                             types: vec![cell_id],
                             name: "binding".to_owned(),
                             fields: vec![field("value", HirType::NUMBER, false)],
-                            methods: Vec::new(),
+                            methods: BTreeMap::new(),
                             interfaces: Vec::new(),
                             base: None,
                         },
@@ -1584,7 +1584,7 @@ mod tests {
                             types: vec![env_id],
                             name: "environment".to_owned(),
                             fields: vec![field("captured", cell.clone(), true)],
-                            methods: Vec::new(),
+                            methods: BTreeMap::new(),
                             interfaces: Vec::new(),
                             base: None,
                         },
@@ -1706,7 +1706,7 @@ mod tests {
                     written: None,
                     declared_by: None,
                 }],
-                methods: Vec::new(),
+                methods: BTreeMap::new(),
                 interfaces: Vec::new(),
                 base: None,
             }],
@@ -1875,7 +1875,7 @@ mod tests {
                     written: None,
                     declared_by: None,
                 }],
-                methods: Vec::new(),
+                methods: BTreeMap::new(),
                 interfaces: Vec::new(),
                 base: None,
             }],
@@ -2029,7 +2029,7 @@ mod tests {
                     written: None,
                     declared_by: None,
                 }],
-                methods: Vec::new(),
+                methods: BTreeMap::new(),
                 interfaces: Vec::new(),
                 base: None,
             }],
@@ -2220,7 +2220,7 @@ mod tests {
                 types: vec![super::super::super::TypeId(7)],
                 name: "edge-object".to_owned(),
                 fields: Vec::new(),
-                methods: Vec::new(),
+                methods: BTreeMap::new(),
                 interfaces: Vec::new(),
                 base: None,
             }],
@@ -2476,7 +2476,10 @@ mod tests {
                         declared_by: None,
                     })
                     .collect(),
-                methods: vec![explicit_row.then(|| "default".to_owned())],
+                methods: explicit_row
+                    .then(|| (0, "default".to_owned()))
+                    .into_iter()
+                    .collect(),
                 interfaces: Vec::new(),
                 base: None,
             }],
@@ -2490,7 +2493,7 @@ mod tests {
                 types: vec![super::super::super::TypeId(8)],
                 name: "other".to_owned(),
                 fields: Vec::new(),
-                methods: vec![Some("concrete".to_owned())],
+                methods: [(0, "concrete".to_owned())].into(),
                 interfaces: Vec::new(),
                 base: None,
             });
@@ -2640,7 +2643,7 @@ mod tests {
                     written: None,
                     declared_by: None,
                 }],
-                methods: Vec::new(),
+                methods: BTreeMap::new(),
                 interfaces: Vec::new(),
                 base: None,
             }],
@@ -2809,6 +2812,35 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_dispatch_selectors_charge_only_occupied_entries() {
+        for copies in [1, 2, 4, 8, 16, 32] {
+            let mut program = Program::default();
+            for copy in 0..copies {
+                let slot = 128 + copy * 32;
+                let name = format!("closure-{copy}#call");
+                program.funcs.push(function(name.clone(), Vec::new()));
+                program.layouts.push(Layout {
+                    types: Vec::new(),
+                    name: format!("closure-{copy}"),
+                    interfaces: Vec::new(),
+                    fields: Vec::new(),
+                    methods: [(slot, name)].into(),
+                    base: None,
+                });
+            }
+            let by_name = program
+                .funcs
+                .iter()
+                .enumerate()
+                .map(|(at, func)| (func.name.as_str(), at))
+                .collect();
+            let dispatch = DispatchTargets::of(&program, &by_name);
+            assert_eq!(dispatch.known.len(), copies as usize);
+            assert_eq!(dispatch.work, 2 * copies as usize);
+        }
+    }
+
+    #[test]
     fn a_shared_dispatch_slot_has_one_target_index_and_preserves_first_seen_order() {
         for n in [16, 64, 256] {
             for closure in [false, true] {
@@ -2853,7 +2885,7 @@ mod tests {
                                 name: format!("layout-{at}"),
                                 interfaces: Vec::new(),
                                 fields: Vec::new(),
-                                methods: vec![Some(format!("impl-{at}"))],
+                                methods: [(0, format!("impl-{at}"))].into(),
                                 base: None,
                             });
                         }
@@ -5009,12 +5041,8 @@ impl DispatchTargets {
     fn of(program: &Program, by_name: &BTreeMap<&str, usize>) -> Self {
         let mut sets: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
         let mut unsealed = BTreeSet::new();
-        // Charge the iterator's complete scan, including absent row entries.
-        let mut work = program
-            .layouts
-            .iter()
-            .map(|layout| layout.methods.len())
-            .sum();
+        // The layout walk and each occupied selector or default are visited once.
+        let mut work = program.layouts.len();
         for (slot, name) in program.dispatch_entries() {
             work += 1;
             let Some(&target) = by_name.get(name) else {
@@ -5757,8 +5785,7 @@ impl<'p> Builder<'p> {
         let layout = &self.program.layouts[*self.layouts.get(&ty)?];
         layout
             .methods
-            .iter()
-            .flatten()
+            .values()
             .any(|method| *method == body.name)
             .then_some(ty)
     }
@@ -6594,8 +6621,8 @@ impl<'p> Builder<'p> {
         let layout = self.layouts.get(ty)?;
         self.program.layouts[*layout]
             .methods
-            .get(slot as usize)?
-            .as_deref()
+            .get(&slot)
+            .map(String::as_str)
     }
 
     /// Raw helpers have a stricter ABI contract than the payload proof.

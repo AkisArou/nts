@@ -195,10 +195,7 @@ fn object_crosses(
         return Err(ObjectCrossingFailure::Shape);
     }
     let layout = &layouts[at];
-    if classes.contains(&layout.name)
-        || layout.base.is_some()
-        || layout.methods.iter().any(Option::is_some)
-    {
+    if classes.contains(&layout.name) || layout.base.is_some() || !layout.methods.is_empty() {
         return Err(ObjectCrossingFailure::Shape);
     }
     // A layout with no fields at all, which is refused for a reason the class
@@ -4595,7 +4592,7 @@ mod tests {
                     readonly: false,
                     written: None,
                 }],
-                methods: Vec::new(),
+                methods: std::collections::BTreeMap::new(),
                 interfaces: Vec::new(),
                 base: None,
             };

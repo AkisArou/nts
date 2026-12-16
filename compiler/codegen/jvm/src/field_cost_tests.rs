@@ -31,7 +31,7 @@ fn program(fields: usize) -> Program {
                 readonly: false,
             })
             .collect(),
-        methods: vec![],
+        methods: std::collections::BTreeMap::new(),
         interfaces: vec![],
         base: None,
     };
@@ -39,7 +39,7 @@ fn program(fields: usize) -> Program {
         types: vec![TypeId(1)],
         name: "WideChild".into(),
         fields: owner.fields.clone(),
-        methods: vec![],
+        methods: std::collections::BTreeMap::new(),
         interfaces: vec![],
         base: Some(TypeId(0)),
     };
@@ -186,7 +186,7 @@ fn deep_program(classes: usize, declared: bool) -> Program {
             },
             name: format!("Chain{at}"),
             fields: vec![field.clone()],
-            methods: vec![],
+            methods: std::collections::BTreeMap::new(),
             interfaces: vec![],
             base: at
                 .checked_sub(1)
@@ -201,7 +201,7 @@ fn deep_program(classes: usize, declared: bool) -> Program {
                 declared_by: Some(TypeId(1000)),
                 ..field.clone()
             }],
-            methods: vec![],
+            methods: std::collections::BTreeMap::new(),
             interfaces: vec![],
             base: None,
         });

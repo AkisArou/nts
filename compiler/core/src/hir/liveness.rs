@@ -1003,7 +1003,7 @@ pub(in crate::hir) mod tests {
                 types: vec![TypeId(0)],
                 name: "Root".into(),
                 fields: Vec::new(),
-                methods: Vec::new(),
+                methods: std::collections::BTreeMap::new(),
                 interfaces: Vec::new(),
                 base: None,
             }],

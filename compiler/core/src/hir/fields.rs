@@ -939,10 +939,7 @@ pub fn closures(program: &Program) -> FieldClosures {
                 continue;
             };
             let layout = &program.layouts[at];
-            let row = layout
-                .methods
-                .get(family.getter.slot as usize)
-                .and_then(Option::as_deref);
+            let row = layout.methods.get(&family.getter.slot).map(String::as_str);
             let access = &program.interface_access;
             held = held.join(match row {
                 Some(name) if access.default_bodies.contains_key(name) => Held::Absent,
@@ -1044,10 +1041,7 @@ fn positional_uniform_entry(program: &Program, layout: usize, slot: u32) -> Opti
     {
         return None;
     }
-    let name = target
-        .methods
-        .get(supplied.original_slot as usize)?
-        .as_ref()?;
+    let name = target.methods.get(&supplied.original_slot)?;
     let entry = program.funcs.iter().find(|func| &func.name == name)?;
     Some((supplied.original_slot, entry.params.len()))
 }
@@ -1182,8 +1176,7 @@ fn rewrites_for(
             let Some(name) = receiving.or_else(|| {
                 layouts
                     .of_class(class)
-                    .and_then(|layout| program.layouts[layout].methods.get(read as usize))
-                    .and_then(Option::as_ref)
+                    .and_then(|layout| program.layouts[layout].methods.get(&read))
             }) else {
                 continue;
             };
@@ -1210,8 +1203,8 @@ fn rewrites_for(
                 receiving.is_some(),
                 layouts
                     .of_class(class)
-                    .and_then(|at| program.layouts[at].methods.get(entry_slot as usize))
-                    .and_then(Clone::clone),
+                    .and_then(|at| program.layouts[at].methods.get(&entry_slot))
+                    .cloned(),
             );
             rewrites.push((
                 at,
@@ -1383,7 +1376,7 @@ mod tests {
                     readonly: false,
                 })
                 .collect(),
-            methods: Vec::new(),
+            methods: std::collections::BTreeMap::new(),
             interfaces: Vec::new(),
             base: None,
         }

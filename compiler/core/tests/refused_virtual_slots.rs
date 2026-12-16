@@ -54,15 +54,17 @@ fn a_refused_override_uses_its_nearest_ancestors_slot_contract() {
         let slot = narrow
             .methods
             .iter()
-            .position(|n| n.as_deref() == Some("Narrow#read"))
+            .find_map(|(&slot, name)| (name == "Narrow#read").then_some(slot))
             .unwrap();
         let refused = program
             .layouts
             .iter()
             .find(|l| l.name == "RefusedNarrow")
             .unwrap();
-        let name = refused.methods[slot]
-            .as_deref()
+        let name = refused
+            .methods
+            .get(&slot)
+            .map(String::as_str)
             .expect("refused override needs a stop");
         let entry = program.funcs.iter().find(|f| f.name == name).unwrap();
         assert!(!stops(entry).is_empty(), "the subject must reach a refusal");
@@ -76,7 +78,10 @@ fn a_refused_override_uses_its_nearest_ancestors_slot_contract() {
             .iter()
             .find(|l| l.name == "LiveNarrow")
             .unwrap();
-        assert_eq!(live.methods[slot].as_deref(), Some("LiveNarrow#read"));
+        assert_eq!(
+            live.methods.get(&slot).map(String::as_str),
+            Some("LiveNarrow#read")
+        );
         hir::verify::verify(program).unwrap();
     }
 }
@@ -164,7 +169,7 @@ fn every_refused_receiver_has_a_typed_stop_and_valid_receivers_keep_their_bodies
         let slot = base
             .methods
             .iter()
-            .position(|name| name.as_deref() == Some("Base#value"))
+            .find_map(|(&slot, name)| (name == "Base#value").then_some(slot))
             .unwrap();
         assert_refused_entries(program, declaration, slot, reason);
         for (class, method) in [
@@ -176,7 +181,7 @@ fn every_refused_receiver_has_a_typed_stop_and_valid_receivers_keep_their_bodies
                 .iter()
                 .find(|layout| layout.name == class)
                 .unwrap();
-            assert_eq!(layout.methods[slot].as_deref(), Some(method));
+            assert_eq!(layout.methods.get(&slot).map(String::as_str), Some(method));
             assert_eq!(
                 stops(
                     program
@@ -224,7 +229,7 @@ fn every_refused_receiver_has_a_typed_stop_and_valid_receivers_keep_their_bodies
 fn assert_refused_entries(
     program: &hir::Program,
     declaration: &hir::Func,
-    slot: usize,
+    slot: u32,
     reason: &str,
 ) {
     for class in ["Refused", "Inherited"] {
@@ -233,8 +238,9 @@ fn assert_refused_entries(
             .iter()
             .find(|layout| layout.name == class)
             .unwrap();
-        let entry = layout.methods[slot]
-            .as_ref()
+        let entry = layout
+            .methods
+            .get(&slot)
             .expect("a reachable refused receiver needs a real slot entry");
         let body = program
             .funcs

@@ -91,14 +91,14 @@ fn an_optional_interface_method_uses_the_declared_dispatch_contract() {
             hir::OpKind::Call {
                 callee: hir::Callee::Virtual { slot, declared },
                 ..
-            } if declared == &declaration.name => Some(*slot as usize),
+            } if declared == &declaration.name => Some(*slot),
             _ => None,
         })
         .expect("the interface call's actual virtual slot");
     let entry = cursor
         .methods
-        .get(slot)
-        .and_then(Option::as_deref)
+        .get(&slot)
+        .map(String::as_str)
         .expect("the concrete receiver fills that slot");
     let adapter = program
         .funcs

@@ -107,7 +107,7 @@ fn a_signature_with_no_closure_still_declares_its_call() {
         signatures.iter().map(|l| &l.name).collect::<Vec<_>>(),
     );
     for layout in signatures {
-        let declared = layout.methods.iter().flatten().next().unwrap_or_else(|| {
+        let declared = layout.methods.values().next().unwrap_or_else(|| {
             panic!(
                 "`{}` declares nothing, so a call through it reaches no method",
                 layout.name,
@@ -153,8 +153,7 @@ fn the_declaration_and_the_entries_that_override_it_are_one_shape() {
         .find_map(|layout| {
             let declared = layout
                 .methods
-                .iter()
-                .flatten()
+                .values()
                 .find(|name| name.ends_with("#erased_call"))?;
             (layout.name == "Fn2_2_2__2").then_some((layout, declared))
         })

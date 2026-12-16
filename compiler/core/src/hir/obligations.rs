@@ -813,13 +813,10 @@ impl<'a> Slots<'a> {
                         .chain(ancestor.interfaces.iter().copied()),
                 );
             }
-            for (slot, method) in layout.methods.iter().enumerate() {
-                let Some(method) = method.as_deref() else {
-                    continue;
-                };
+            for (slot, method) in &layout.methods {
+                let method = method.as_str();
                 for ancestor in &above {
-                    let Some(overridden) = ancestor.methods.get(slot).and_then(|m| m.as_deref())
-                    else {
+                    let Some(overridden) = ancestor.methods.get(slot).map(String::as_str) else {
                         continue;
                     };
                     if overridden == method

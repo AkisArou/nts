@@ -819,7 +819,7 @@ fn declare_erased_entries(
     hierarchy: &Hierarchy,
     program: &mut Program,
 ) {
-    let Some(slot) = hierarchy.erased_call_slot.map(|slot| slot as usize) else {
+    let Some(slot) = hierarchy.erased_call_slot else {
         return;
     };
     // **A signature is a function type, asked of the checker.** Not re-derived
@@ -859,7 +859,7 @@ fn declare_erased_entries(
     let mut faces: std::collections::BTreeMap<TypeId, crate::hir::SignatureFace> =
         std::collections::BTreeMap::new();
     for (at, layout) in program.layouts.iter().enumerate() {
-        if !is_signature(layout) || layout.methods.get(slot).is_some_and(Option::is_some) {
+        if !is_signature(layout) || layout.methods.contains_key(&slot) {
             continue;
         }
         // The layout's own id, not a caller's. A signature the program wrote and
@@ -959,11 +959,9 @@ fn declare_erased_entries(
     // Sorted, so one compiler on one input emits them in one order.
     found.sort_by(|a, b| a.1.name.cmp(&b.1.name));
     for (layout, shell) in found {
-        let table = hierarchy.table_size();
-        if program.layouts[layout].methods.len() < table {
-            program.layouts[layout].methods.resize(table, None);
-        }
-        program.layouts[layout].methods[slot] = Some(shell.name.clone());
+        program.layouts[layout]
+            .methods
+            .insert(slot, shell.name.clone());
         program.funcs.push(shell);
     }
     program.signature_faces = faces;
@@ -994,10 +992,8 @@ fn declare_erased_entries(
 /// `declare_erased_entries` established — and a signature layout, whose ordinary
 /// entry is a named abort, gets that same abort here for the same reason.
 fn declare_raising_entries(hierarchy: &Hierarchy, program: &mut Program) {
-    let (Some(erased), Some(raising)) = (
-        hierarchy.erased_call_slot.map(|slot| slot as usize),
-        hierarchy.raising_call_slot.map(|slot| slot as usize),
-    ) else {
+    let (Some(erased), Some(raising)) = (hierarchy.erased_call_slot, hierarchy.raising_call_slot)
+    else {
         return;
     };
     let made: rustc_hash::FxHashMap<&str, bool> = program
@@ -1005,11 +1001,10 @@ fn declare_raising_entries(hierarchy: &Hierarchy, program: &mut Program) {
         .iter()
         .map(|func| (func.name.as_str(), func.abstract_declaration))
         .collect();
-    let table = hierarchy.table_size();
     let mut fill: Vec<(usize, String)> = Vec::new();
     let mut declare: Vec<String> = Vec::new();
     for (at, layout) in program.layouts.iter().enumerate() {
-        let Some(Some(ordinary)) = layout.methods.get(erased) else {
+        let Some(ordinary) = layout.methods.get(&erased) else {
             continue;
         };
         let with_suffix = format!("{ordinary}{RAISING_SUFFIX}");
@@ -1052,10 +1047,7 @@ fn declare_raising_entries(hierarchy: &Hierarchy, program: &mut Program) {
         program.funcs.push(second);
     }
     for (at, name) in fill {
-        if program.layouts[at].methods.len() < table {
-            program.layouts[at].methods.resize(table, None);
-        }
-        program.layouts[at].methods[raising] = Some(name);
+        program.layouts[at].methods.insert(raising, name);
     }
 }
 
@@ -1065,7 +1057,7 @@ pub(super) fn relate_closures_to_signatures(
     hierarchy: &Hierarchy,
     program: &mut Program,
 ) {
-    let Some(slot) = hierarchy.closure_slot.map(|slot| slot as usize) else {
+    let Some(slot) = hierarchy.closure_slot else {
         return;
     };
     // Collected first and applied after, because deciding needs the funcs and
@@ -1187,11 +1179,7 @@ pub(super) fn relate_closures_to_signatures(
             continue;
         };
         let declared = format!("{}#call", program.layouts[signature].name);
-        if declared_for.insert(signature)
-            && program.layouts[signature]
-                .methods
-                .get(slot)
-                .is_none_or(Option::is_none)
+        if declared_for.insert(signature) && !program.layouts[signature].methods.contains_key(&slot)
         {
             declare.push((
                 signature,
@@ -1212,11 +1200,9 @@ pub(super) fn relate_closures_to_signatures(
         {
             shell.return_type = shared;
         }
-        let table = hierarchy.table_size();
-        if program.layouts[signature].methods.len() < table {
-            program.layouts[signature].methods.resize(table, None);
-        }
-        program.layouts[signature].methods[slot] = Some(shell.name.clone());
+        program.layouts[signature]
+            .methods
+            .insert(slot, shell.name.clone());
         program.funcs.push(shell);
     }
     for (at, ty, _) in relate {
@@ -1281,7 +1267,7 @@ pub(super) fn signature_layout(snapshot: &SemanticSnapshot, ty: TypeId) -> Layou
         name: signature_name(snapshot, ty),
         interfaces: Vec::new(),
         fields: Vec::new(),
-        methods: Vec::new(),
+        methods: std::collections::BTreeMap::new(),
         // A function type is a signature, not a class.
         base: None,
     }
@@ -1330,11 +1316,7 @@ impl FuncBuilder<'_> {
         {
             Some(layout) => {
                 !is_signature_name(&layout.name)
-                    && layout
-                        .methods
-                        .iter()
-                        .flatten()
-                        .any(|m| m.ends_with("#call"))
+                    && layout.methods.values().any(|m| m.ends_with("#call"))
             }
             None => crate::hir::has_a_closure_body(*from),
         };

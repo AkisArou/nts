@@ -27,7 +27,7 @@ fn accessor_rows_preserve_record_inheritance_and_real_methods_still_block_it() {
         .iter()
         .position(|layout| layout.types.contains(&parent))
         .unwrap();
-    assert!(program.layouts[child].methods.iter().any(Option::is_some));
+    assert!(!program.layouts[child].methods.is_empty());
     assert_eq!(
         nts_codegen_jvm::hierarchy::jvm_base(
             &nts_codegen_jvm::JvmProgram::new(&program),
@@ -49,15 +49,19 @@ fn accessor_rows_preserve_record_inheritance_and_real_methods_still_block_it() {
         "Native field families must not manufacture JVM dispatch conflicts: {:?}",
         emitted.diagnostics
     );
-    let at = program.layouts[child].methods.len();
-    assert!(
-        !program
-            .interface_access
-            .contains_selector(u32::try_from(at).unwrap())
-    );
+    // A fresh slot past every row, which no interface field family reads.
+    let span = program
+        .layouts
+        .iter()
+        .map(nts_core::hir::Layout::raw_method_span)
+        .max()
+        .unwrap_or(0);
+    let at = (u32::try_from(span).unwrap()..=u32::MAX)
+        .find(|slot| !program.interface_access.contains_selector(*slot))
+        .unwrap();
     program.layouts[child]
         .methods
-        .push(Some("real_method".to_owned()));
+        .insert(at, "real_method".to_owned());
     assert_eq!(
         nts_codegen_jvm::hierarchy::jvm_base(
             &nts_codegen_jvm::JvmProgram::new(&program),

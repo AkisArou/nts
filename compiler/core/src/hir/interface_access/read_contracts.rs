@@ -104,10 +104,7 @@ fn calls(
         let at = index.layouts.of_class(*owner)?;
         licensed_layouts.insert(at);
         let layout = &program.layouts[at];
-        let row = layout
-            .methods
-            .get(family.getter.slot as usize)
-            .and_then(Option::as_deref);
+        let row = layout.methods.get(&family.getter.slot).map(String::as_str);
         if !*field_prefix {
             let row = row?;
             if row == answer.default

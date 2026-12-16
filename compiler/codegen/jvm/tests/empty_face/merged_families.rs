@@ -134,7 +134,7 @@ fn layout(name: &str, types: Vec<TypeId>, fields: Vec<Field>) -> Layout {
         name: name.into(),
         types,
         fields,
-        methods: Vec::new(),
+        methods: std::collections::BTreeMap::new(),
         interfaces: Vec::new(),
         base: None,
     }
@@ -182,7 +182,7 @@ fn access_plan() -> interface_access::Plan {
 
 fn fixture() -> Program {
     let mut merged = layout("Merged", vec![OPAQUE, NOMINAL, SPECIALIZED], Vec::new());
-    merged.methods.push(Some("Other#get n@Merged".into()));
+    merged.methods.insert(0, "Other#get n@Merged".into());
     Program {
         funcs: vec![
             declared(),
@@ -322,7 +322,7 @@ fn cached_selectors_keep_each_family_when_one_default_body_is_shared() {
     program.interface_access.families.push(other);
     program.layouts[1]
         .methods
-        .push(Some("Other#get n@Merged".into()));
+        .insert(1, "Other#get n@Merged".into());
     let facts = JvmProgram::new(&program);
     assert_eq!(facts.selector(0), Some("Other#get n"));
     assert_eq!(facts.selector(1), Some("Source#get other"));
@@ -341,7 +341,7 @@ fn unknown_ordinary_and_outside_layout_slots_keep_the_conservative_boundary() {
     unpublished.interface_access.default_bodies.clear();
     assert_not_root(&unpublished, OPAQUE, "no published missing-field default");
     let mut ordinary = base.clone();
-    ordinary.layouts[1].methods.push(Some("ordinary".into()));
+    ordinary.layouts[1].methods.insert(1, "ordinary".into());
     assert_not_root(&ordinary, OPAQUE, "ordinary populated slot");
     let mut outside = base.clone();
     let row = outside
@@ -360,7 +360,7 @@ fn unknown_ordinary_and_outside_layout_slots_keep_the_conservative_boundary() {
     missing_owner.interface_access.families[0].face = TypeId(999);
     assert_not_root(&missing_owner, OPAQUE, "unknown selector owner");
     let mut missing_body = base.clone();
-    missing_body.layouts[1].methods[0] = Some("gone".into());
+    missing_body.layouts[1].methods.insert(0_u32, "gone".into());
     assert_not_root(&missing_body, OPAQUE, "missing row body");
     let mut own_receiver = base.clone();
     let row = own_receiver

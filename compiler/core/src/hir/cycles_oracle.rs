@@ -459,7 +459,7 @@ fn layout(id: u32, fields: Vec<Field>) -> Layout {
         types: vec![TypeId(id)],
         name: format!("L{id}"),
         fields,
-        methods: Vec::new(),
+        methods: std::collections::BTreeMap::new(),
         interfaces: Vec::new(),
         base: None,
     }
