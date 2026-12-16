@@ -135,3 +135,45 @@ export function appendInLoop(over: boolean): string {
     return describe(error) + ":" + result.length;
   }
 }
+
+/**
+ * Builds its own string onto a literal; called only to be appended, so under
+ * counting the caller's string is passed in and this appends onto it
+ * (`hir::destinations`). Its own string crosses the limit at the second
+ * append, which throws here, before the log.
+ */
+function ownPieces(part: string, events: string[]): string {
+  let out = "<";
+  out += part;
+  out += part;
+  events.push("built");
+  return out;
+}
+
+/** The callee's own string crosses; the handler reads the caller's string. */
+export function intoCalleeCrosses(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  const events: string[] = [];
+  let result = "[";
+  try {
+    result += ownPieces(part, events);
+    events.push(String(result.length));
+  } catch (error) {
+    events.push(describe(error) + ":" + result.length);
+  }
+  return events.join(",");
+}
+
+/** The same, with nothing reading the caller's string after the throw. */
+export function intoCalleeCrossesUnread(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  const events: string[] = [];
+  let result = "[";
+  try {
+    result += ownPieces(part, events);
+    events.push(String(result.length));
+  } catch (error) {
+    events.push(describe(error));
+  }
+  return events.join(",");
+}

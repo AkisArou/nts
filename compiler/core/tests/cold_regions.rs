@@ -124,7 +124,13 @@ fn message_building_that_feeds_two_throws_leaves_its_function() {
         .find(|f| &f.name == outlined)
         .expect("the outlined function is in the program");
     assert_eq!(calls(finish, throws), 0, "no throw stays in finish");
-    assert_eq!(calls(cold, throws), 2, "both throws moved together");
+    // Each message's concatenation checks the string limit, and its
+    // RangeError moves with the TypeError it builds the message for.
+    assert_eq!(
+        calls(cold, throws),
+        4,
+        "both throws and their message length checks moved together"
+    );
     assert_eq!(
         calls(
             finish,

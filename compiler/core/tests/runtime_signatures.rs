@@ -309,6 +309,27 @@ fn table_entry_readers_only_retain_their_result() {
     }
 }
 
+/// A leaf string's maker allocates and returns; it releases nothing, so no
+/// path through it reaches `nts_maybe_collect`, and it runs no program code.
+/// Not pure: each call makes a new string.
+#[test]
+fn a_leaf_string_maker_keeps_every_borrow_without_becoming_pure() {
+    let source = include_str!("../../../runtime/c/nts_runtime.c");
+    for name in runtime::MAKES_A_LEAF_STRING {
+        assert!(runtime::stores_nothing(name), "{name} keeps every borrow");
+        assert!(!runtime::reads_only(name), "{name} makes a new string");
+        assert!(
+            runtime::declared_names().any(|declared| declared == *name)
+                || runtime::helper_names().any(|declared| declared == *name),
+            "{name} is a runtime helper"
+        );
+        assert!(
+            source.contains(&format!("NtsString *{name}(")),
+            "{name} is defined in the C runtime"
+        );
+    }
+}
+
 #[test]
 fn clearing_a_failed_output_writes_but_does_not_keep_the_slot() {
     assert_eq!(runtime::keeps("nts_hresult_clear"), Some(&[][..]));

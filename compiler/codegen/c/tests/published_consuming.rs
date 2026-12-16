@@ -110,9 +110,10 @@ fn towers_at_the_memory_minimum(closed: bool) {
             })
             .unwrap()
     };
-    // Closed roots prove disk.next null at all 8,205 calls. The identical
-    // source with open roots retains its borrowed entry and cannot promise
-    // that an unknown external caller supplied an empty disk.next.
+    // Both prove disk.next null at all 8,205 internal calls, which take the
+    // slot version. Open roots also publish pushDisk, and that entry runs the
+    // generic consuming body, which keeps the old field's release because an
+    // unknown external caller need not supply an empty disk.next.
     if closed {
         // #902's guard: the closed roots select pushDisk's consuming entry.
         assert!(
@@ -122,18 +123,14 @@ fn towers_at_the_memory_minimum(closed: bool) {
             }),
             "{entry_decisions:?}"
         );
-        assert_eq!(value("retains="), 3, "{output}");
-        assert_eq!(value("releases="), 19, "{output}");
-        assert_eq!(value("null-releases="), 4, "{output}");
     } else {
-        assert!(value("releases=") >= 8224, "{output}");
-        assert_eq!(value("null-releases="), 8195, "{output}");
         assert_open_push_cleanup(&prepared);
     }
+    assert_eq!(value("retains="), 3, "{output}");
+    assert_eq!(value("releases="), 19, "{output}");
+    assert_eq!(value("null-releases="), 4, "{output}");
     assert_eq!(value("null-retains="), 3, "{output}");
-    if closed {
-        assert_eq!(value("effective-releases="), 15, "{output}");
-    }
+    assert_eq!(value("effective-releases="), 15, "{output}");
     assert_eq!(value("allocated="), 15, "{output}");
     assert_eq!(value("leaked="), 0, "{output}");
     assert_eq!(value("answer="), 1, "{output}");

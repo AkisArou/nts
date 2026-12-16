@@ -1585,7 +1585,7 @@ struct FuncBuilder<'a> {
     foreign: &'a super::runtime::ForeignTable,
     /// Every value the function defines.
     values: Vec<Op>,
-    concat_lengths: rustc_hash::FxHashMap<ValueId, ValueId>,
+    concat_lengths: rustc_hash::FxHashMap<ValueId, string_lengths::ConcatLength>,
     blocks: Vec<PartialBlock>,
     current: BlockId,
     /// Where a value must fit a written scalar kind, in this function (see

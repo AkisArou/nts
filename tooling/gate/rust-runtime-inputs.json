@@ -20620,6 +20620,20 @@
           }
         ]
       }
+    },
+    {
+      "source": "compiler/core/src/hir/lower/string_lengths.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/tests/string_limit_checks.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
     }
   ]
 }

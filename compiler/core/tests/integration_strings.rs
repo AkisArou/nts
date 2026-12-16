@@ -22,6 +22,9 @@ mod repeat_count;
 #[path = "settled_string_reads.rs"]
 mod settled_string_reads;
 
+#[path = "string_limit_checks.rs"]
+mod string_limit_checks;
+
 #[path = "string_views.rs"]
 mod string_views;
 

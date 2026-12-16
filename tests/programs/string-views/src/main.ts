@@ -133,9 +133,10 @@ async function absentAwaited(text: Promise<string>, limit: number): Promise<numb
   return total;
 }
 
-// A runtime helper's result outside the allowlist.
+// A runtime helper's result outside the allowlist. (A join's own result is
+// tested for null against the string limit, which proves it present.)
 function absentHelper(parts: string[], limit: number): number {
-  const s = parts.join("-");
+  const s = parts.join("-").trimStart();
   let total = 0;
   for (let i = 0; i < limit; i++) total += keep(s.charCodeAt(i % s.length));
   return total;

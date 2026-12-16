@@ -443,7 +443,78 @@ fn variant(
             ReturnedString::Value(_) => append_at_returns(&mut variant, returned, into),
         }
     }
+    let accumulated: BTreeSet<ValueId> = answers
+        .iter()
+        .filter(|(_, answer)| matches!(answer, ReturnedString::Accumulated(_)))
+        .flat_map(|(&returned, _)| super::appended_results::location_of(&variant, returned))
+        .collect();
+    measure_from_entry(&mut variant, into, &accumulated);
     variant
+}
+
+/// Each length the variant reads of its accumulation, measured from where the
+/// caller's string `into` ended on entry: what the original's own string
+/// would have measured. The string-limit checks inside the variant then fail
+/// exactly where the original's did; the caller checks the whole string after
+/// the call returns (`send_appends`).
+fn measure_from_entry(func: &mut Func, into: ValueId, accumulated: &BTreeSet<ValueId>) {
+    let mut starts: Vec<(HirType, ValueId)> = Vec::new();
+    for at in 0..func.blocks.len() {
+        let mut position = 0;
+        while position < func.blocks[at].ops.len() {
+            let id = func.blocks[at].ops[position];
+            let OpKind::Length(of) = func.values[id.0 as usize].kind else {
+                position += 1;
+                continue;
+            };
+            if of == into || !accumulated.contains(&of) {
+                position += 1;
+                continue;
+            }
+            let ty = func.values[id.0 as usize].ty.clone();
+            let origin = func.values[id.0 as usize].origin.clone();
+            let start = if let Some((_, start)) = starts.iter().find(|(known, _)| *known == ty) {
+                *start
+            } else {
+                let start = push_typed(func, OpKind::Length(into), ty.clone(), &origin);
+                let entry = &mut func.blocks[0].ops;
+                let after = entry
+                    .iter()
+                    .position(|op| *op == into)
+                    .map_or(0, |at| at + 1);
+                entry.insert(after, start);
+                if at == 0 && after <= position {
+                    position += 1;
+                }
+                starts.push((ty.clone(), start));
+                start
+            };
+            let total = push_typed(func, OpKind::Length(of), ty, &origin);
+            func.values[id.0 as usize].kind = OpKind::Binary {
+                op: BinOp::Sub,
+                lhs: total,
+                rhs: start,
+            };
+            func.blocks[at].ops.insert(position, total);
+            position += 2;
+        }
+    }
+}
+
+/// A new value of type `ty` in `func`, not yet in any block.
+fn push_typed(
+    func: &mut Func,
+    kind: OpKind,
+    ty: HirType,
+    origin: &nts_semantic_schema::Origin,
+) -> ValueId {
+    let id = ValueId(u32::try_from(func.values.len()).unwrap_or(u32::MAX));
+    func.values.push(Op {
+        kind,
+        ty,
+        origin: origin.clone(),
+    });
+    id
 }
 
 /// Every value some block evaluates.
@@ -546,6 +617,7 @@ fn send_appends(
         let OpKind::Call { args, frame, .. } = func.values[call.0 as usize].kind.clone() else {
             continue;
         };
+        measure_around_call(func, call, block, appended, lhs);
         let mut args = args;
         args.push(lhs);
         func.values[call.0 as usize].kind = OpKind::Call {
@@ -564,6 +636,75 @@ fn send_appends(
         rewritten += 1;
     }
     rewritten
+}
+
+/// The string-limit check between `call` and the concatenation `appended`
+/// once the call appends its answer onto `lhs` itself: `lhs` is measured
+/// before the call takes it, and the answer's length is what the returned
+/// string gained. The check then reads the whole string, as node's does after
+/// the callee returns.
+fn measure_around_call(
+    func: &mut Func,
+    call: ValueId,
+    block: usize,
+    appended: ValueId,
+    lhs: ValueId,
+) {
+    let Some(between) = between(func, call, block, appended) else {
+        return;
+    };
+    let Some(called) = func.blocks.iter().position(|it| it.ops.contains(&call)) else {
+        return;
+    };
+    let mut before: Vec<(HirType, ValueId)> = Vec::new();
+    let mut pre = |func: &mut Func, ty: HirType, origin: &nts_semantic_schema::Origin| {
+        if let Some((_, value)) = before.iter().find(|(known, _)| *known == ty) {
+            return *value;
+        }
+        let value = push_typed(func, OpKind::Length(lhs), ty.clone(), origin);
+        let ops = &mut func.blocks[called].ops;
+        let at = ops.iter().position(|op| *op == call).unwrap_or(0);
+        ops.insert(at, value);
+        before.push((ty, value));
+        value
+    };
+    let mut renamed: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    for op in between {
+        let OpKind::Length(of) = func.values[op.0 as usize].kind else {
+            continue;
+        };
+        let ty = func.values[op.0 as usize].ty.clone();
+        let origin = func.values[op.0 as usize].origin.clone();
+        if of == lhs {
+            let value = pre(func, ty, &origin);
+            renamed.insert(op, value);
+        } else if of == call {
+            let start = pre(func, ty.clone(), &origin);
+            let total = push_typed(func, OpKind::Length(call), ty, &origin);
+            func.values[op.0 as usize].kind = OpKind::Binary {
+                op: BinOp::Sub,
+                lhs: total,
+                rhs: start,
+            };
+            for it in &mut func.blocks {
+                if let Some(at) = it.ops.iter().position(|value| *value == op) {
+                    it.ops.insert(at, total);
+                    break;
+                }
+            }
+        }
+    }
+    if renamed.is_empty() {
+        return;
+    }
+    let rename = |value: ValueId| renamed.get(&value).copied().unwrap_or(value);
+    for it in &mut func.blocks {
+        for &op in &it.ops {
+            super::simplify::substitute(&mut func.values[op.0 as usize].kind, rename);
+        }
+        super::simplify::substitute_terminator(&mut it.terminator, rename);
+        it.ops.retain(|op| !renamed.contains_key(op));
+    }
 }
 
 fn eligible_appending(func: &Func, call: ValueId) -> Option<(usize, ValueId, ValueId)> {
@@ -591,8 +732,8 @@ fn fused(helper: &str) -> Option<&'static str> {
 
 /// Send each runtime-helper call in `func` whose answer is only appended to
 /// the helper that appends it: `lhs + nts_number_to_string(n)` becomes
-/// `nts_str_append_number(lhs, n)` where the call stands, and the
-/// concatenation goes.
+/// `nts_str_append_number(lhs, n)` where the concatenation stands, and the
+/// call goes.
 fn send_helper_appends(func: &mut Func) -> usize {
     let mut rewritten = 0;
     for call in appended_runtime_calls(func) {
@@ -607,27 +748,24 @@ fn send_helper_appends(func: &mut Func) -> usize {
         let Some(writer) = fused(&helper) else {
             continue;
         };
-        let Some((block, appended, lhs)) = appending(func, call) else {
+        let Some((_, appended, lhs)) = appending(func, call) else {
             continue;
         };
         if !defined_before(func, lhs, call) {
             continue;
         }
+        // Where the concatenation stood, after the string-limit check that
+        // precedes it: the helper is pure, and its answer is read nowhere else.
         let mut arguments = vec![lhs];
         arguments.extend(args);
-        func.values[call.0 as usize].kind = OpKind::Call {
+        func.values[appended.0 as usize].kind = OpKind::Call {
             callee: Callee::External(writer.to_owned()),
             args: arguments,
             frame: None,
         };
-        let rename = |value: ValueId| if value == appended { call } else { value };
         for block in &mut func.blocks {
-            for &op in &block.ops {
-                super::simplify::substitute(&mut func.values[op.0 as usize].kind, rename);
-            }
-            super::simplify::substitute_terminator(&mut block.terminator, rename);
+            block.ops.retain(|op| *op != call);
         }
-        func.blocks[block].ops.retain(|op| *op != appended);
         rewritten += 1;
     }
     rewritten
@@ -635,11 +773,12 @@ fn send_helper_appends(func: &mut Func) -> usize {
 
 /// Whether the left side of the concatenation `appended`, onto which `call`'s
 /// answer is appended, is a string its function gives away there: one it made
-/// (or a literal), read by nothing between the call and the concatenation and
-/// by nothing after. Sent to a variant, it is handed over at the call; a left
-/// side that survives would have the variant borrow its string and copy all of
-/// it at the first append, so such a call keeps calling the original. A
-/// parameter is left out, since which ones are taken over is not known here.
+/// (or a literal), read by nothing between the call and the concatenation but
+/// the string-limit check's measure of it, and by nothing after. Sent to a
+/// variant, it is handed over at the call; a left side that survives would
+/// have the variant borrow its string and copy all of it at the first append,
+/// so such a call keeps calling the original. A parameter is left out, since
+/// which ones are taken over is not known here.
 fn gives_itself_away(
     func: &Func,
     block: usize,
@@ -647,24 +786,114 @@ fn gives_itself_away(
     appended: ValueId,
     lhs: ValueId,
 ) -> bool {
-    let ops = &func.blocks[block].ops;
-    let position = |wanted: ValueId| ops.iter().position(|op| *op == wanted);
-    let (Some(at_call), Some(at_concat)) = (position(call), position(appended)) else {
+    let Some(between) = between(func, call, block, appended) else {
         return false;
     };
-    if at_call > at_concat
-        || ops[at_call + 1..at_concat]
-            .iter()
-            .any(|op| super::operands_of(&func.values[op.0 as usize].kind).contains(&lhs))
-    {
+    let read_between = between.iter().any(|&op| {
+        !matches!(func.values[op.0 as usize].kind, OpKind::Length(of) if of == lhs)
+            && super::operands_of(&func.values[op.0 as usize].kind).contains(&lhs)
+    });
+    if read_between {
         return false;
     }
+    let Some(at_concat) = func.blocks[block].ops.iter().position(|op| *op == appended) else {
+        return false;
+    };
     let Ok(live) = super::liveness::analyze(func).map_err(super::liveness::Failure::for_optional)
     else {
         return false;
     };
     super::own::dies_at(func, &live, block, at_concat, lhs)
         && super::own::fresh(func, lhs, &FxHashMap::default(), &mut FxHashSet::default())
+}
+
+/// The operations from just after `call` to just before the concatenation
+/// `appended` in block `block`: the rest of the call's block, every block on a
+/// path between the two, and the concatenation's block up to it. `None` where
+/// no such path is the only way between them -- the concatenation comes
+/// first, a block on the way also leaves for another, or the way loops.
+///
+/// The way is the call's block alone, or that block's string-limit check: a
+/// branch whose other arm throws, and the arms that measure a bounded side.
+fn between(func: &Func, call: ValueId, block: usize, appended: ValueId) -> Option<Vec<ValueId>> {
+    let called = func.blocks.iter().position(|it| it.ops.contains(&call))?;
+    let at_call = func.blocks[called].ops.iter().position(|op| *op == call)?;
+    let at_concat = func.blocks[block]
+        .ops
+        .iter()
+        .position(|op| *op == appended)?;
+    if called == block {
+        return (at_call < at_concat)
+            .then(|| func.blocks[block].ops[at_call + 1..at_concat].to_vec());
+    }
+    // Blocks reachable from the call's without passing the concatenation's,
+    // which reach it: the way between. Any other block reached leaves the
+    // function without the concatenation (a throw) and reads nothing here.
+    let mut ops = func.blocks[called].ops[at_call + 1..].to_vec();
+    let reaching = |from: usize| -> bool {
+        let mut seen = FxHashSet::default();
+        let mut front = vec![from];
+        while let Some(at) = front.pop() {
+            if at == block {
+                return true;
+            }
+            if at == called || !seen.insert(at) {
+                continue;
+            }
+            front.extend(
+                func.blocks[at]
+                    .terminator
+                    .successors()
+                    .into_iter()
+                    .map(|next| next.0 as usize),
+            );
+        }
+        false
+    };
+    let mut seen = FxHashSet::default();
+    let mut front: Vec<usize> = func.blocks[called]
+        .terminator
+        .successors()
+        .into_iter()
+        .map(|next| next.0 as usize)
+        .collect();
+    while let Some(at) = front.pop() {
+        if at == called {
+            return None;
+        }
+        if at == block || !reaching(at) || !seen.insert(at) {
+            continue;
+        }
+        if !func.blocks[at].params.is_empty() {
+            return None;
+        }
+        ops.extend(func.blocks[at].ops.iter().copied());
+        front.extend(
+            func.blocks[at]
+                .terminator
+                .successors()
+                .into_iter()
+                .map(|next| next.0 as usize),
+        );
+    }
+    if !reaching_only_through(func, called, block, &seen) || !func.blocks[block].params.is_empty() {
+        return None;
+    }
+    ops.extend(func.blocks[block].ops[..at_concat].iter().copied());
+    Some(ops)
+}
+
+/// Whether every predecessor of `block` is `called` or one of `way`, so the
+/// concatenation runs only after the call.
+fn reaching_only_through(func: &Func, called: usize, block: usize, way: &FxHashSet<usize>) -> bool {
+    func.blocks.iter().enumerate().all(|(at, it)| {
+        !it.terminator
+            .successors()
+            .iter()
+            .any(|next| next.0 as usize == block)
+            || at == called
+            || way.contains(&at)
+    })
 }
 
 /// The concatenation that appends `call`'s answer: its block, itself, and

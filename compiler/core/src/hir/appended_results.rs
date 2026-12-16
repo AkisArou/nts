@@ -37,8 +37,11 @@
 //!   between members; one started by a call has at least one concatenation,
 //!   so that `return g(x)` stays a [`ReturnedString::Call`];
 //! - nothing reads a member but the left operand of a concatenation onto it,
-//!   an edge to a member, or a return. A `.length` would count the caller's
-//!   characters as well, and any other read needs a string;
+//!   an edge to a member, a return, or a length. Any other read needs a
+//!   string. A length would count the caller's characters as well, so a
+//!   variant measures from where the caller's string ended on entry
+//!   (`destinations`), and the string-limit check inside it fails where the
+//!   original's did;
 //! - no concatenation reads a member as its right operand: a prepend;
 //! - the members are **one storage**, by core's liveness: none is dropped --
 //!   each dies where it is read. That also keeps two from being live at once:
@@ -80,7 +83,7 @@ pub enum ReturnedString {
 /// operand of a concatenation: the calls whose answer is only appended.
 #[must_use]
 pub fn appended_calls(func: &Func) -> BTreeSet<ValueId> {
-    let reads = reads(func);
+    let reads = reads_beside_measures(func);
     let live: BTreeSet<ValueId> = func
         .blocks
         .iter()
@@ -190,9 +193,94 @@ pub(super) fn consumed_left_sides(func: &Func) -> BTreeSet<ValueId> {
         .collect()
 }
 
+/// Where an op stands: its block's index and its position in that block.
+type Place = (usize, usize);
+
+/// [`reads`], less the length reads that come before the one concatenation
+/// that appends the value: a variant measures those on the caller's string
+/// (`destinations`), which by then holds the answer after what it held
+/// before the call.
+fn reads_beside_measures(func: &Func) -> BTreeMap<ValueId, (usize, bool)> {
+    let mut measures: BTreeMap<ValueId, Vec<(ValueId, Place)>> = BTreeMap::new();
+    let mut appended_at: BTreeMap<ValueId, Place> = BTreeMap::new();
+    for (index, block) in func.blocks.iter().enumerate() {
+        for (position, &id) in block.ops.iter().enumerate() {
+            match func.value(id).kind {
+                OpKind::Length(of) if is_string(&func.value(of).ty) => {
+                    measures
+                        .entry(of)
+                        .or_default()
+                        .push((id, (index, position)));
+                }
+                OpKind::Binary {
+                    op: BinOp::Concat,
+                    rhs,
+                    ..
+                } => {
+                    appended_at.insert(rhs, (index, position));
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut excused = BTreeSet::new();
+    for (value, at) in measures {
+        let Some(&appended) = appended_at.get(&value) else {
+            continue;
+        };
+        if at
+            .iter()
+            .all(|&(_, read)| measured_before(func, value, read, appended))
+        {
+            excused.extend(at.into_iter().map(|(id, _)| id));
+        }
+    }
+    reads_skipping(func, &excused)
+}
+
+/// Whether the operation at `read` measures the same instance of `value` that
+/// the operation at `at` appends, before it: earlier in its block, or in a
+/// block `at`'s reaches only through `value`'s definition, which makes a new
+/// instance (the next round of a loop).
+pub(super) fn measured_before(func: &Func, value: ValueId, read: Place, at: Place) -> bool {
+    let defined = func
+        .blocks
+        .iter()
+        .position(|block| block.params.contains(&value) || block.ops.contains(&value));
+    if read.0 == at.0 && read.1 >= at.1 {
+        return false;
+    }
+    !reaches_avoiding(func, at.0, read.0, defined)
+}
+
+/// Whether a path of one edge or more leads from block `from` to block `to`
+/// without entering block `avoided`.
+fn reaches_avoiding(func: &Func, from: usize, to: usize, avoided: Option<usize>) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut front: Vec<BlockId> = func.blocks[from].terminator.successors();
+    while let Some(at) = front.pop() {
+        let index = at.0 as usize;
+        if Some(index) == avoided {
+            continue;
+        }
+        if index == to {
+            return true;
+        }
+        if seen.insert(at) {
+            front.extend(func.blocks[index].terminator.successors());
+        }
+    }
+    false
+}
+
 /// How many live reads each value has, and whether every one is the right
 /// operand of a concatenation.
 fn reads(func: &Func) -> BTreeMap<ValueId, (usize, bool)> {
+    reads_skipping(func, &BTreeSet::new())
+}
+
+/// [`reads`], not counting the operations in `skipped`.
+fn reads_skipping(func: &Func, skipped: &BTreeSet<ValueId>) -> BTreeMap<ValueId, (usize, bool)> {
     let mut reads: BTreeMap<ValueId, (usize, bool)> = BTreeMap::new();
     let mut note = |value: ValueId, appended: bool| {
         let entry = reads.entry(value).or_insert((0, true));
@@ -200,7 +288,7 @@ fn reads(func: &Func) -> BTreeMap<ValueId, (usize, bool)> {
         entry.1 &= appended;
     };
     for block in &func.blocks {
-        for &id in &block.ops {
+        for &id in block.ops.iter().filter(|id| !skipped.contains(id)) {
             match &func.value(id).kind {
                 OpKind::Binary {
                     op: BinOp::Concat,
@@ -261,6 +349,12 @@ pub fn returned_strings(func: &Func) -> Option<BTreeMap<ValueId, ReturnedString>
         answers.insert(value, answer);
     }
     Some(answers)
+}
+
+/// The storage location `value` belongs to: the values block-parameter edges
+/// and concatenations' left operands join to it.
+pub(super) fn location_of(func: &Func, value: ValueId) -> BTreeSet<ValueId> {
+    Classes::of(func).members(value)
 }
 
 fn is_string(ty: &HirType) -> bool {
@@ -421,6 +515,9 @@ fn read_as_an_accumulation(func: &Func, members: &BTreeSet<ValueId>) -> bool {
                 rhs,
                 ..
             } => !members.contains(rhs),
+            // A measure: the string-limit check, or the program's `.length`.
+            // A variant measures from where the caller's string began.
+            OpKind::Length(_) => true,
             other => !super::operands_of(other)
                 .iter()
                 .any(|operand| members.contains(operand)),
@@ -741,21 +838,31 @@ mod tests {
         );
     }
 
-    /// A `.length` of the accumulation would count the caller's characters
-    /// too, so the return falls back to a value of its own.
+    /// A `.length` of the accumulation is a scalar the string-limit check
+    /// takes; the variant measures it from where the caller's string ended
+    /// (`destinations::measure_from_entry`), so the return stays accumulated.
+    /// Any other read of a member would see the caller's characters too, so
+    /// that return falls back to a value of its own.
     #[test]
-    fn a_measured_accumulation_is_a_value() {
+    fn a_measured_accumulation_stays_accumulated_and_a_read_one_is_a_value() {
         let mut measured = row();
         measured.values.push(op(
             OpKind::Length(ValueId(2)),
             HirType::Int {
-                bits: 32,
+                bits: 64,
                 signed: true,
             },
         ));
         measured.blocks[0].ops.insert(3, ValueId(5));
-        assert_eq!(
+        assert!(matches!(
             returned_strings(&measured).unwrap().get(&ValueId(4)),
+            Some(ReturnedString::Accumulated(_))
+        ));
+        let mut read = row();
+        read.values.push(op(call("h", &[2]), STR));
+        read.blocks[0].ops.insert(3, ValueId(5));
+        assert_eq!(
+            returned_strings(&read).unwrap().get(&ValueId(4)),
             Some(&ReturnedString::Value(ValueId(4)))
         );
     }

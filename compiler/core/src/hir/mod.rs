@@ -5330,6 +5330,10 @@ const KEEPS_FIELD_BORROWS: &[&str] = &[
     "nts_array_concat_value",
     "nts_array_new",
     "nts_array_new_uninitialized",
+    // Join string or number elements into a new string, or answer null past
+    // the string limit. No element is converted by program code or released.
+    "nts_array_join_num_bounded",
+    "nts_array_join_str_bounded",
     // Writes into the element storage of the array they are given, releasing
     // what they replace or remove.
     "nts_array_push",
@@ -9975,6 +9979,10 @@ mod tests {
             "nts_array_includes_str",
             "nts_array_includes_str_value",
             "nts_array_join",
+            // Read string or number elements into a new string, or answer null
+            // past the string limit.
+            "nts_array_join_num_bounded",
+            "nts_array_join_str_bounded",
             // Whole-array producers: the *result* is new, the receiver is not
             // resized.
             "nts_array_concat",

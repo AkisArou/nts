@@ -143,6 +143,17 @@ Concatenation, repeat, padding and join raise `RangeError` with the message
 `Invalid string length` when the result would exceed the string length limit.
 Fused concatenations keep the length check for each original operation at its
 evaluation point. A failed append leaves the value being assigned intact.
+The checks never cost a string-building optimization:
+
+- A runtime helper's answer that is only appended (`out + String(n)`, a
+  character, a slice, a quoted string) is checked against its known bound
+  first, and only when that check fails is the answer made and measured
+  exactly, on the cold path; the append itself stays fused into the helper.
+- A function's `#into` variant, which appends onto its caller's string,
+  checks the lengths its own string would have had: each is measured from
+  where the caller's string ended on entry. The caller checks the whole
+  string after the call returns, so the string can hold up to twice the limit
+  until that check throws.
 
 ## What not to do
 

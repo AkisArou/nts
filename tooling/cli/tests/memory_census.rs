@@ -361,7 +361,7 @@ int main(void) {
 }
 
 #[test]
-fn repeat_counts_unattributed_scratch_separately_from_its_results() {
+fn repeat_allocates_only_its_results() {
     let scratch = crate::scratch::ScratchDir::in_target("census-repeat");
     let project = source_project(
         &scratch,
@@ -384,14 +384,15 @@ int main(void) {
             &answer,
         );
         // The two results, `"ab".repeat(3)` and `"ab".repeat(0)`, are each a
-        // string header with its units inline and one terminator unit; the
-        // 12-byte scratch is not a string.
+        // string header with its units inline and one terminator unit. The
+        // repeat writes its copies into the result itself, so nothing else is
+        // allocated: no scratch buffer of units copied once more.
         let string = |units: u32| nts_core::hir::layout::STRING_UNITS + units + 1;
         let results = string(6) + string(0);
-        assert_eq!(stats["total"]["allocations"], "3", "{backend}");
+        assert_eq!(stats["total"]["allocations"], "2", "{backend}");
         assert_eq!(
             stats["total"]["allocated_bytes"],
-            (results + 12).to_string(),
+            results.to_string(),
             "{backend}"
         );
         let manifest = read_json(&dir.join("memory-census.json"));
@@ -402,11 +403,8 @@ int main(void) {
         assert_eq!(result["allocations"], "2", "{backend}");
         assert_eq!(result["allocated_bytes"], results.to_string(), "{backend}");
         let scratch = &stats["unattributed"];
-        assert_eq!(scratch["allocations"], "1", "{backend}");
-        assert_eq!(scratch["allocated_bytes"], "12", "{backend}");
-        assert_eq!(scratch["peak_live_bytes"], "12", "{backend}");
-        assert_eq!(scratch["live_bytes"], "0", "{backend}");
-        assert_eq!(scratch["reserved_bytes"], "0", "{backend}");
+        assert_eq!(scratch["allocations"], "0", "{backend}");
+        assert_eq!(scratch["peak_live_bytes"], "0", "{backend}");
     }
 }
 

@@ -1,8 +1,10 @@
 //! Until error edges have an ownership adapter, only complete quiet call closures
 //! can change representation. This uses the helper catalog, not source spelling.
+//! An uncaught throw of a constant provided error is quiet: no frame survives
+//! it, and its value holds no carrier.
 
 use super::GraphBudget;
-use crate::hir::{Callee, OpKind, Program, runtime};
+use crate::hir::{Callee, Func, OpKind, Program, ValueId, operands_of, runtime};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 
@@ -42,6 +44,11 @@ pub(super) fn quiet<'a>(
                     continue;
                 };
                 match effect(&op.kind) {
+                    Effect::Uncaught(payload) => {
+                        if !exposes_nothing(func, payload) {
+                            states[index].blocked = true;
+                        }
+                    }
                     Effect::Direct(name) => {
                         if let Some(&target) = names.get(name) {
                             states[index].pending += 1;
@@ -77,7 +84,42 @@ pub(super) fn quiet<'a>(
     Some(found)
 }
 
+/// An uncaught throw leaves every frame of the program, so past it only the
+/// thrown value can still reach a carrier. A provided error built here from
+/// constants, such as the `RangeError` past the string limit, reaches none.
+fn exposes_nothing(func: &Func, payload: Option<ValueId>) -> bool {
+    let Some(OpKind::Erase { value: error, .. }) =
+        payload.and_then(|payload| func.values.get(payload.0 as usize).map(|op| &op.kind))
+    else {
+        return false;
+    };
+    let error = *error;
+    if !matches!(
+        func.values.get(error.0 as usize).map(|op| &op.kind),
+        Some(OpKind::ObjectNew { .. })
+    ) {
+        return false;
+    }
+    func.values.iter().all(|op| match &op.kind {
+        OpKind::FieldSet { object, value, .. } if *object == error => matches!(
+            func.values.get(value.0 as usize).map(|op| &op.kind),
+            Some(
+                OpKind::ConstString(_)
+                    | OpKind::ConstInt(_)
+                    | OpKind::ConstFloat(_)
+                    | OpKind::ConstBool(_)
+                    | OpKind::ConstNull
+                    | OpKind::ConstUndefined
+            )
+        ),
+        OpKind::Erase { value, .. } if *value == error => true,
+        kind => !operands_of(kind).contains(&error),
+    })
+}
+
 enum Effect<'a> {
+    /// `nts_uncaught`, with the value it throws.
+    Uncaught(Option<ValueId>),
     Direct(&'a str),
     Quiet,
     Unsupported,
@@ -86,6 +128,11 @@ enum Effect<'a> {
 // Exhaustive: new operations require a decision at the continuation boundary.
 fn effect(op: &OpKind) -> Effect<'_> {
     match op {
+        OpKind::Call {
+            callee: Callee::External(name),
+            args,
+            ..
+        } if name == "nts_uncaught" => Effect::Uncaught(args.first().copied()),
         OpKind::Call {
             callee: Callee::Direct(name),
             ..

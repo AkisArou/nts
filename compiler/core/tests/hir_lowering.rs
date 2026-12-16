@@ -77,14 +77,19 @@ fn plus_on_strings_is_not_the_same_operator_as_plus_on_numbers() {
     // The same `+` token. On numbers it is arithmetic; on strings it is
     // concatenation, and the two lower to nothing alike. Resolving it here means
     // no backend has to ask again.
+    // The operator whose value is returned: a concatenation also sums its
+    // operands' lengths against the string limit first.
     let op_of = |f: &Func| {
-        f.values
+        f.blocks
             .iter()
-            .find_map(|op| match &op.kind {
-                OpKind::Binary { op, .. } => Some(*op),
+            .find_map(|block| match block.terminator {
+                Terminator::Return(Some(value)) => match &f.value(value).kind {
+                    OpKind::Binary { op, .. } => Some(*op),
+                    _ => None,
+                },
                 _ => None,
             })
-            .expect("a binary op")
+            .expect("a returned binary op")
     };
 
     assert_eq!(op_of(func(&lowered, "add")), BinOp::Add);
@@ -114,8 +119,10 @@ fn every_operation_carries_an_origin() {
     let lowered = lowered("arith");
     // Not conditional and not debug-only: once a lowering has run without it
     // the mapping back to source is gone for good.
+    // An operation the compiler writes itself, such as the provided error's
+    // `toString`, says so instead of naming a span.
     for f in &lowered.program.funcs {
-        for op in &f.values {
+        for op in f.values.iter().filter(|op| op.origin.generated.is_none()) {
             let span = op.origin.location.span;
             assert!(
                 span.start < span.end,
@@ -129,7 +136,16 @@ fn every_operation_carries_an_origin() {
 #[test]
 fn exported_functions_are_marked_as_roots() {
     let lowered = lowered("arith");
-    assert!(lowered.program.funcs.iter().all(|f| f.exported));
+    // `cat` can throw the provided RangeError, whose generated `toString` is
+    // not a source function.
+    assert!(
+        lowered
+            .program
+            .funcs
+            .iter()
+            .filter(|f| f.origin.generated.is_none())
+            .all(|f| f.exported)
+    );
 }
 
 #[test]
@@ -390,10 +406,20 @@ fn every_block_ends_in_exactly_one_terminator() {
     // Guaranteed by construction rather than checked at the end: a block is
     // terminated once and later terminations are ignored, so a `return` inside a
     // branch cannot be followed by the jump that would otherwise be appended.
+    // The one block that legitimately ends in `Unreachable` follows an uncaught
+    // throw, such as a concatenation's RangeError past the string limit.
+    let throws = |f: &Func, block: &hir::Block| {
+        block.ops.last().is_some_and(|&last| {
+            matches!(
+                &f.value(last).kind,
+                OpKind::Call { callee: Callee::External(name), .. } if name == "nts_uncaught"
+            )
+        })
+    };
     for f in &lowered.program.funcs {
         for (index, block) in f.blocks.iter().enumerate() {
             assert!(
-                !matches!(block.terminator, Terminator::Unreachable),
+                !matches!(block.terminator, Terminator::Unreachable) || throws(f, block),
                 "{} block {index} was left unterminated",
                 f.name,
             );

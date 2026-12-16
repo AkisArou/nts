@@ -278,12 +278,22 @@ export function work(n: number): number {
 "#,
     );
     let plan = Plan::new(&program);
-    for name in ["writer", "outer"] {
+    // The copies `work`'s handler catches through keep the string convention.
+    for name in ["writer@raises", "outer@raises"] {
         assert_eq!(parameter(&plan, &program, name), None, "{name}: {plan:?}");
         assert!(
             plan.rejected().any(|(found, why)| found == name
                 && why == hir::string_accumulators::chains::Rejection::UnsupportedContinuation),
             "{plan:?}"
+        );
+    }
+    // The control: in the copies whose throw nothing catches, the throw leaves
+    // every frame, and its error, built from constants, holds no carrier.
+    for name in ["writer", "outer"] {
+        assert_eq!(
+            parameter(&plan, &program, name),
+            Some(0),
+            "{name}: {plan:?}"
         );
     }
 }

@@ -4158,6 +4158,7 @@ pub fn stores_nothing(name: &str) -> bool {
         || reads_only(name)
         || records_string_facts(name)
         || CONSUMES_STRING.contains(&name)
+        || MAKES_A_LEAF_STRING.contains(&name)
         || RETAINS_ONLY_ITS_RESULT.contains(&name)
         || READS_A_SETTLEMENT.contains(&name)
         || REGION_CALLS.contains(&name)
@@ -4243,6 +4244,26 @@ pub const CONSUMES_STRING: &[&str] = &[
     "nts_str_append_json_quoted",
     "nts_str_append_number",
     "nts_str_append_slice",
+];
+
+/// Makes a fresh string from scalars or another string's units, and cannot
+/// modify a field or element slot, release a reference or run program code:
+/// the non-appending siblings of [`CONSUMES_STRING`]'s writers, each answering
+/// what its sibling appends. A string's payload holds no references, and
+/// allocation polls no collector. A string-limit check measures one of these
+/// again on its cold path (`lower::string_lengths`), between a borrowed left
+/// side's load and its append, so a borrow must survive the call as it
+/// survives the append itself.
+pub const MAKES_A_LEAF_STRING: &[&str] = &[
+    "nts_bigint_to_string",
+    "nts_bool_to_string",
+    "nts_json_quote",
+    "nts_number_to_string",
+    "nts_str_at",
+    "nts_str_char_at",
+    "nts_str_slice",
+    "nts_string_from_char_code",
+    "nts_string_from_code_point",
 ];
 
 /// Helpers whose own slot writes affect only the table they are handed first.

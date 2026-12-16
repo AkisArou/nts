@@ -672,4 +672,57 @@ mod tests {
         );
         assert!(super::super::outgoing(&Terminator::FellThrough).is_none());
     }
+
+    /// No frame survives an uncaught throw, so only its value can reach a
+    /// carrier: a provided error of constants is quiet, one holding a string
+    /// the function was given is not.
+    #[test]
+    fn an_uncaught_constant_error_is_quiet_and_one_holding_a_string_is_not() {
+        let thrower = |field: ValueId| {
+            let parameter = Param {
+                name: "out".into(),
+                ty: HirType::Managed(ManagedType::String),
+                origin: origin(),
+                shape: ParamShape::Ordinary,
+                known: hir::facts::Facts::TOP,
+                written: None,
+            };
+            let mut func = function(
+                "thrower",
+                vec![parameter],
+                vec![
+                    OpKind::Param(0),
+                    OpKind::ConstString("Invalid string length".into()),
+                    OpKind::ObjectNew { frame: false },
+                    OpKind::FieldSet {
+                        object: ValueId(2),
+                        field: 0,
+                        value: field,
+                    },
+                    OpKind::Erase {
+                        value: ValueId(2),
+                        absent: hir::Absent::Impossible,
+                        slots: hir::Absent::Impossible,
+                    },
+                    OpKind::ConstNull,
+                    OpKind::Call {
+                        callee: Callee::External("nts_uncaught".into()),
+                        args: vec![ValueId(4), ValueId(5)],
+                        frame: None,
+                    },
+                ],
+                false,
+            );
+            func.blocks[0].terminator = Terminator::Unreachable;
+            func
+        };
+        for (field, quiet) in [(ValueId(1), true), (ValueId(0), false)] {
+            let program = Program {
+                funcs: vec![thrower(field)],
+                ..Program::default()
+            };
+            let found = continuations::quiet(&program, &mut GraphBudget::new(&program)).unwrap();
+            assert_eq!(found.contains("thrower"), quiet, "field {field:?}");
+        }
+    }
 }

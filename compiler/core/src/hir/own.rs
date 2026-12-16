@@ -485,14 +485,153 @@ fn reference_consumption_with(
         // Open entries and unknown products can skip the frame
         // before it stores an incoming reference. Keep the caller's
         // reference borrowed when a call can skip that handoff.
+        // A function dropped here no longer takes over what its callers give
+        // it, so a caller whose raising call was that give loses its excuse:
+        // repeat until nothing more is dropped.
         let effects = DirectEffects::of(program);
-        for func in &program.funcs {
-            if consumes.contains_key(&func.name) && can_raise_past_frame(func, &effects) {
-                consumes.remove(&func.name);
+        loop {
+            let dropped: Vec<String> = program
+                .funcs
+                .iter()
+                .filter(|func| {
+                    consumes.contains_key(&func.name)
+                        && raises_holding_a_given_parameter(func, &effects, &consumes)
+                })
+                .map(|func| func.name.clone())
+                .collect();
+            if dropped.is_empty() {
+                break;
+            }
+            for name in dropped {
+                consumes.remove(&name);
             }
         }
     }
     consumes
+}
+
+/// Whether an operation of `func` can raise past its frame while the frame
+/// still holds a parameter it takes over, which the skipped rest of the body
+/// would have given away or released.
+///
+/// [`can_raise_past_frame`] asks this of every operation. An operation is
+/// excused when every parameter `func` takes over is already given away by
+/// then, to a concatenation, a runtime helper or a callee that takes it over:
+/// at the operation itself or before it in its block, or in a block that
+/// dominates its block. `leaf(out, n) + "!"` gives `out` to `leaf` at the call
+/// that may raise, and if it does, `leaf`'s own frame holds the string, not
+/// this one; `tree#into` gives its caller's string to its first append, before
+/// the recursive calls that may raise.
+fn raises_holding_a_given_parameter(
+    func: &Func,
+    effects: &DirectEffects<'_>,
+    consumes: &rustc_hash::FxHashMap<String, rustc_hash::FxHashSet<u32>>,
+) -> bool {
+    let parameters = func.parameter_values().unwrap_or_default();
+    let taken: Vec<ValueId> = consumes
+        .get(&func.name)
+        .into_iter()
+        .flatten()
+        .filter_map(|slot| parameters.get(*slot as usize).copied().flatten())
+        .collect();
+    let giving: Vec<Vec<usize>> = func
+        .blocks
+        .iter()
+        .map(|block| {
+            taken
+                .iter()
+                .map(|parameter| {
+                    block
+                        .ops
+                        .iter()
+                        .position(|op| gives(&func.value(*op).kind, *parameter, consumes))
+                        .unwrap_or(usize::MAX)
+                })
+                .collect()
+        })
+        .collect();
+    let mut dominators: Option<Vec<Option<BlockId>>> = None;
+    func.blocks.iter().enumerate().any(|(index, block)| {
+        block.ops.iter().enumerate().any(|(at, id)| {
+            let op = func.value(*id);
+            let local_throw = matches!(block.terminator, super::Terminator::Unreachable)
+                && outcomes::is_uncaught(&op.kind)
+                && block.ops[at + 1..].iter().all(|tail| {
+                    matches!(
+                        func.value(*tail).kind,
+                        OpKind::Retain(_) | OpKind::Release(_)
+                    )
+                });
+            if local_throw || !effects.may_skip_handoff(op) {
+                return false;
+            }
+            let idom = dominators.get_or_insert_with(|| {
+                super::verify::dominators(func, &super::verify::reachable_blocks(func))
+            });
+            !(0..taken.len()).all(|parameter| {
+                giving[index][parameter] <= at
+                    || strict_dominators(idom, index)
+                        .any(|above| giving[above][parameter] != usize::MAX)
+            })
+        })
+    })
+}
+
+/// The blocks that strictly dominate block `index`, nearest first.
+fn strict_dominators(idom: &[Option<BlockId>], index: usize) -> impl Iterator<Item = usize> + '_ {
+    std::iter::successors(idom.get(index).copied().flatten(), |above| {
+        idom.get(above.0 as usize)
+            .copied()
+            .flatten()
+            .filter(|next| next != above)
+    })
+    .map(|block| block.0 as usize)
+}
+
+/// Whether `kind` gives `parameter` away: the left side of a concatenation, an
+/// argument in a slot its runtime helper or callee takes over, or, in a body
+/// counting has already placed, its release. A throw's cold region
+/// (`cold_regions`) releases the string its function took over before the
+/// throw, so the call into it hands the string over as the throw did in place.
+fn gives(
+    kind: &OpKind,
+    parameter: ValueId,
+    consumes: &rustc_hash::FxHashMap<String, rustc_hash::FxHashSet<u32>>,
+) -> bool {
+    match kind {
+        OpKind::Release(released) => *released == parameter,
+        OpKind::Binary {
+            op: super::BinOp::Concat,
+            lhs,
+            rhs,
+        } => *lhs == parameter && *rhs != parameter,
+        OpKind::Call {
+            callee: super::Callee::Direct(callee),
+            args,
+            ..
+        } => {
+            args.iter().filter(|arg| **arg == parameter).count() == 1
+                && args
+                    .iter()
+                    .position(|arg| *arg == parameter)
+                    .is_some_and(|at| {
+                        u32::try_from(at).is_ok_and(|at| {
+                            consumes
+                                .get(callee)
+                                .is_some_and(|slots| slots.contains(&at))
+                        })
+                    })
+        }
+        OpKind::Call {
+            callee: super::Callee::External(helper),
+            args,
+            ..
+        } => {
+            args.iter().filter(|arg| **arg == parameter).count() == 1
+                && self::consumes(helper).and_then(|slot| args.get(slot)) == Some(&parameter)
+        }
+        _ => false,
+    }
 }
 
 fn can_raise_past_frame(func: &Func, effects: &DirectEffects<'_>) -> bool {
@@ -857,7 +996,8 @@ pub fn analyze(
         .flatten()
         .filter_map(|slot| parameters.get(*slot as usize).copied().flatten())
         .collect();
-    let held = entry_owned(func, layouts);
+    let mut regions = CallRegions::of(func);
+    let held = owned_for_the_call(func, layouts, &mut regions);
     let vouched = summaries
         .slots
         .parameters
@@ -887,7 +1027,7 @@ pub fn analyze(
     // reason *no* analysis here can see. See `held_to_the_end`. Stretched
     // first, because a borrow's window is read from liveness and has to see
     // every value at its full length.
-    for (handle, through) in held_to_the_end(func) {
+    for (handle, through) in held_to_the_end(func, &mut regions) {
         live.hold_through(func, handle, |block| through.contains(&block));
     }
     let SlotOwnership {
@@ -895,7 +1035,12 @@ pub fn analyze(
         take_pairs,
     } = slot_ownership(func, layouts, summaries, &held, &initializing, &owns, live);
     for anchor in anchors(func, &borrows, &held) {
-        live.hold_to_every_exit(func, anchor);
+        match regions.value_held_through(anchor) {
+            Some(through) if !func.blocks[0].ops.contains(&anchor) => {
+                live.hold_through(func, anchor, |block| through.contains(&block));
+            }
+            _ => live.hold_to_every_exit(func, anchor),
+        }
     }
 
     let live = &*live;
@@ -1053,7 +1198,7 @@ fn field_name<'a>(
 /// never releases one.
 ///
 /// A value the function allocated is not, for free -- it can die here, and the
-/// borrow with it. It can be *made* to be, which is what [`entry_owned`] and
+/// borrow with it. It can be *made* to be, which is what [`owned_for_the_call`] and
 /// `hold_to_every_exit` are between them. That is not a detail: refusing it
 /// meant every walk over a list a function built itself paid full price, which
 /// `local-anchor` measures at 0 of 85 against `traversal`'s 40% for the same
@@ -1185,17 +1330,10 @@ fn control_flow(func: &Func) -> (Vec<Option<usize>>, Vec<rustc_hash::FxHashSet<u
 /// `panel.children.size` released the panel between `get_Children` and
 /// `get_Size`: XAML clears a destroyed panel's children, and the size read 0
 /// (winui-hello's `replaced` arm, under rc only).
-fn held_to_the_end(func: &Func) -> Vec<(ValueId, rustc_hash::FxHashSet<usize>)> {
-    let exits: Vec<BlockId> = func
-        .blocks
-        .iter()
-        .enumerate()
-        .filter(|(_, block)| block.terminator.successors().is_empty())
-        .map(|(at, _)| BlockId(u32::try_from(at).unwrap_or(0)))
-        .collect();
-    if exits.is_empty() {
-        return Vec::new();
-    }
+fn held_to_the_end(
+    func: &Func,
+    regions: &mut CallRegions<'_>,
+) -> Vec<(ValueId, rustc_hash::FxHashSet<usize>)> {
     let held_by_something: rustc_hash::FxHashSet<ValueId> = func
         .values
         .iter()
@@ -1268,27 +1406,6 @@ fn held_to_the_end(func: &Func) -> Vec<(ValueId, rustc_hash::FxHashSet<usize>)> 
             _ => Vec::new(),
         })
         .collect();
-    let mut defined_in: Vec<Option<BlockId>> = vec![None; func.values.len()];
-    for (index, block) in func.blocks.iter().enumerate() {
-        let at = BlockId(u32::try_from(index).unwrap_or(0));
-        for value in block.ops.iter().chain(&block.params) {
-            if let Some(slot) = defined_in.get_mut(value.0 as usize) {
-                *slot = Some(at);
-            }
-        }
-    }
-    let reachable = super::verify::reachable_blocks(func);
-    let idom = super::verify::dominators(func, &reachable);
-    let dominates = |over: BlockId, under: BlockId| {
-        let mut at = Some(under);
-        while let Some(block) = at {
-            if block == over {
-                return true;
-            }
-            at = idom[block.0 as usize];
-        }
-        false
-    };
     let mut found = Vec::new();
     for (at, op) in func.values.iter().enumerate() {
         if op.ty.counting().is_none() {
@@ -1298,31 +1415,106 @@ fn held_to_the_end(func: &Func) -> Vec<(ValueId, rustc_hash::FxHashSet<usize>)> 
         if held_by_something.contains(&value) {
             continue;
         }
-        let Some(Some(block)) = defined_in.get(value.0 as usize).copied() else {
-            continue;
-        };
-        if super::loops::in_a_cycle(func, block) {
-            continue;
+        if let Some(through) = regions.value_held_through(value) {
+            found.push((value, through.clone()));
         }
-        // The blocks the definition reaches, and of those the ones it
-        // dominates, which are where the value is held.
+    }
+    found
+}
+
+/// Where a value made once per call can be held until the call ends.
+///
+/// A value defined in a block outside every cycle names one object for the
+/// whole call. When that block dominates every exit it reaches, the value is
+/// available at each of them, so its live range can be stretched through the
+/// blocks it reaches and dominates ([`liveness::Liveness::hold_through`]) and
+/// released at those exits. The entry block is the plain case, reaching and
+/// dominating everything; a block behind the entry's first branch, such as the
+/// generic body behind a `#whole` guard or anything past an early return, is
+/// the same case one step in.
+struct CallRegions<'a> {
+    func: &'a Func,
+    exits: Vec<BlockId>,
+    idom: Vec<Option<BlockId>>,
+    defined_in: Vec<Option<BlockId>>,
+    /// Per block, once asked: the blocks a value it defines is held through.
+    held: rustc_hash::FxHashMap<BlockId, Option<rustc_hash::FxHashSet<usize>>>,
+}
+
+impl<'a> CallRegions<'a> {
+    fn of(func: &'a Func) -> Self {
+        let exits = func
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| block.terminator.successors().is_empty())
+            .map(|(at, _)| BlockId(u32::try_from(at).unwrap_or(0)))
+            .collect();
+        let mut defined_in: Vec<Option<BlockId>> = vec![None; func.values.len()];
+        for (index, block) in func.blocks.iter().enumerate() {
+            let at = BlockId(u32::try_from(index).unwrap_or(0));
+            for value in block.ops.iter().chain(&block.params) {
+                if let Some(slot) = defined_in.get_mut(value.0 as usize) {
+                    *slot = Some(at);
+                }
+            }
+        }
+        let reachable = super::verify::reachable_blocks(func);
+        let idom = super::verify::dominators(func, &reachable);
+        Self {
+            func,
+            exits,
+            idom,
+            defined_in,
+            held: rustc_hash::FxHashMap::default(),
+        }
+    }
+
+    fn dominates(&self, over: BlockId, under: BlockId) -> bool {
+        let mut at = Some(under);
+        while let Some(block) = at {
+            if block == over {
+                return true;
+            }
+            at = self.idom[block.0 as usize];
+        }
+        false
+    }
+
+    /// The blocks a value is held through, or `None` when it may name more
+    /// than one object in a call or an exit it reaches can be entered
+    /// without it.
+    fn value_held_through(&mut self, value: ValueId) -> Option<&rustc_hash::FxHashSet<usize>> {
+        let block = self.defined_in.get(value.0 as usize).copied().flatten()?;
+        if !self.held.contains_key(&block) {
+            let through = self.held_from(block);
+            self.held.insert(block, through);
+        }
+        self.held.get(&block).and_then(Option::as_ref)
+    }
+
+    fn held_from(&self, block: BlockId) -> Option<rustc_hash::FxHashSet<usize>> {
+        if self.exits.is_empty() || super::loops::in_a_cycle(self.func, block) {
+            return None;
+        }
         let mut reached = rustc_hash::FxHashSet::default();
         let mut queue = vec![block];
         while let Some(at) = queue.pop() {
             if reached.insert(at.0 as usize) {
-                queue.extend(func.blocks[at.0 as usize].terminator.successors());
+                queue.extend(self.func.blocks[at.0 as usize].terminator.successors());
             }
         }
-        if exits
+        if !self
+            .exits
             .iter()
             .filter(|exit| reached.contains(&(exit.0 as usize)))
-            .all(|exit| dominates(block, *exit))
+            .all(|exit| self.dominates(block, *exit))
         {
-            reached.retain(|at| dominates(block, BlockId(u32::try_from(*at).unwrap_or(0))));
-            found.push((value, reached));
+            return None;
         }
+        reached.retain(|at| self.dominates(block, BlockId(u32::try_from(*at).unwrap_or(0))));
+        Some(reached)
     }
-    found
 }
 
 /// Whether a container is alive for a reason nothing here can affect.
@@ -1331,7 +1523,7 @@ fn held_to_the_end(func: &Func) -> Vec<(ValueId, rustc_hash::FxHashSet<usize>)> 
 /// borrow is, one step up, and the chain ends at a parameter -- so `bodies[i]`
 /// qualifies once `bodies` does, which is the shape `NBodySystem#advance` is
 /// made of. An owned local is, because this pass stretches its live range to
-/// every exit; see [`entry_owned`].
+/// every exit; see [`owned_for_the_call`].
 fn anchored(func: &Func, standing: &Standing<'_>, container: ValueId) -> bool {
     matches!(func.values[container.0 as usize].kind, OpKind::Param(_))
         || standing.settled.contains(&container)
@@ -2196,14 +2388,17 @@ fn initializing_stores(
     (settled, still_zero)
 }
 
-/// Owned values the entry block defines.
+/// Owned values made once per call, which borrows can anchor to.
 ///
-/// The entry block runs exactly once per call, so a value defined there names
-/// exactly one object for the whole call -- which is what makes it safe to
-/// stretch its live range to every exit and let borrows anchor to it. A value
-/// defined in a loop names a different object each time round and cannot: one
-/// release at one exit would give back one reference for however many objects
-/// the loop made.
+/// A value defined where [`CallRegions`] holds it names exactly one object for
+/// the whole call -- which is what makes it safe to stretch its live range to
+/// the exits and let borrows anchor to it. The entry block is the common case.
+/// A block behind the entry's first branch is the same: the generic body
+/// behind a `#whole` guard makes its frame cells there, and reading only the
+/// entry block left every load out of such a cell unanchored. A value defined
+/// in a loop names a different object each time round and cannot: one release
+/// at one exit would give back one reference for however many objects the loop
+/// made.
 ///
 /// A value a `Return` hands back is here too. It is alive until the return, so
 /// it anchors perfectly well; what it must *not* get is the live-range stretch,
@@ -2215,16 +2410,16 @@ fn initializing_stores(
 ///
 /// Excludes loads, which are borrow candidates and are anchored by `settled`
 /// one step further up instead.
-fn entry_owned(func: &Func, layouts: &[Layout]) -> rustc_hash::FxHashSet<ValueId> {
-    let Some(entry) = func.blocks.first() else {
-        return rustc_hash::FxHashSet::default();
-    };
-    entry
-        .ops
-        .iter()
-        .copied()
-        .filter(|value| {
-            counted(func, layouts, *value)
+fn owned_for_the_call(
+    func: &Func,
+    layouts: &[Layout],
+    regions: &mut CallRegions<'_>,
+) -> rustc_hash::FxHashSet<ValueId> {
+    let mut held = rustc_hash::FxHashSet::default();
+    for (at, block) in func.blocks.iter().enumerate() {
+        let entry = at == 0;
+        for value in block.ops.iter().copied() {
+            if counted(func, layouts, value)
                 && !is_load(&func.values[value.0 as usize].kind)
                 // A function parameter is an op in the entry block like any
                 // other, and it is the one thing here that must never be
@@ -2237,8 +2432,13 @@ fn entry_owned(func: &Func, layouts: &[Layout]) -> rustc_hash::FxHashSet<ValueId
                 // They need no help from this set: `anchored` recognises a
                 // parameter by name, before it asks about `owned` at all.
                 && !matches!(func.values[value.0 as usize].kind, OpKind::Param(_))
-        })
-        .collect()
+                && (entry || regions.value_held_through(value).is_some())
+            {
+                held.insert(value);
+            }
+        }
+    }
+    held
 }
 
 /// The owned values that borrows actually depend on, and so have to be kept.
@@ -3945,15 +4145,23 @@ fn gives_away(
     parameter: ValueId,
     consumes: &rustc_hash::FxHashMap<String, rustc_hash::FxHashSet<u32>>,
 ) -> bool {
-    // Where it is read, each read one that gives it away.
+    // Where it is read, each read one that gives it away. A length read is a
+    // scalar the string-limit check takes before the concatenation; it keeps
+    // nothing, so it is allowed wherever the string has not been given yet.
     let mut reads: Vec<BlockId> = Vec::new();
+    let mut lengths: Vec<(BlockId, usize)> = Vec::new();
+    let mut given_at: rustc_hash::FxHashMap<BlockId, usize> = rustc_hash::FxHashMap::default();
     for (at, block) in func.blocks.iter().enumerate() {
         let here = BlockId(u32::try_from(at).unwrap_or(u32::MAX));
         if !reachable.contains(&here) {
             continue;
         }
-        for value in &block.ops {
+        for (position, value) in block.ops.iter().enumerate() {
             let kind = &func.values[value.0 as usize].kind;
+            if matches!(kind, OpKind::Length(read) if *read == parameter) {
+                lengths.push((here, position));
+                continue;
+            }
             let uses = super::operands_of(kind)
                 .iter()
                 .filter(|operand| **operand == parameter)
@@ -3961,54 +4169,52 @@ fn gives_away(
             if uses == 0 {
                 continue;
             }
-            let handed = match kind {
-                OpKind::Binary {
-                    op: super::BinOp::Concat,
-                    lhs,
-                    rhs,
-                } => *lhs == parameter && *rhs != parameter,
-                OpKind::Call {
-                    callee: super::Callee::Direct(callee),
-                    args,
-                    ..
-                } => {
-                    uses == 1
-                        && args
-                            .iter()
-                            .position(|arg| *arg == parameter)
-                            .is_some_and(|at| {
-                                u32::try_from(at).is_ok_and(|at| {
-                                    consumes
-                                        .get(callee)
-                                        .is_some_and(|slots| slots.contains(&at))
-                                })
-                            })
-                }
-                // A runtime helper's slot, by its declared contract
-                // ([`consumes`], the one table): `out + String(n)` sent to
-                // `nts_str_append_number(out, n)` gives `out` away as the
-                // concatenation did.
-                OpKind::Call {
-                    callee: super::Callee::External(helper),
-                    args,
-                    ..
-                } => {
-                    uses == 1
-                        && self::consumes(helper).and_then(|slot| args.get(slot))
-                            == Some(&parameter)
-                }
-                _ => false,
-            };
+            // Each read gives it away (see [`gives`]): `out + String(n)` sent
+            // to `nts_str_append_number(out, n)` gives `out` away as the
+            // concatenation did.
+            let handed = uses == 1 && gives(kind, parameter, consumes);
             if !handed {
                 return false;
             }
             reads.push(here);
+            given_at.insert(here, position);
         }
         if super::operands_of_terminator(&block.terminator).contains(&parameter) {
             return false;
         }
     }
     once_on_every_path(func, &reads)
+        && lengths
+            .iter()
+            .all(|&(block, position)| read_before_given(func, &given_at, block, position))
+}
+
+/// Whether a read at `position` in `block` comes before every op that gives
+/// the string away: none earlier in its own block, and none in a block that
+/// reaches it.
+fn read_before_given(
+    func: &Func,
+    given_at: &rustc_hash::FxHashMap<BlockId, usize>,
+    block: BlockId,
+    position: usize,
+) -> bool {
+    if given_at.get(&block).is_some_and(|&given| given < position) {
+        return false;
+    }
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut front: Vec<BlockId> = given_at
+        .keys()
+        .flat_map(|from| func.blocks[from.0 as usize].terminator.successors())
+        .collect();
+    while let Some(at) = front.pop() {
+        if at == block {
+            return false;
+        }
+        if seen.insert(at) {
+            front.extend(func.blocks[at.0 as usize].terminator.successors());
+        }
+    }
+    true
 }
 
 /// Of the slots [`appended_parameters`] found, the ones every direct caller
@@ -4774,6 +4980,95 @@ pub(super) fn reference_fields(func: &Func, layouts: &[Layout], value: ValueId) 
 
 #[cfg(test)]
 mod tests {
+    /// A string's length read before it is appended onto still lets the
+    /// function take the string over: the string-limit check measures it
+    /// there. The control reads the length after the concatenation took the
+    /// string, which keeps it borrowed.
+    #[test]
+    fn a_length_read_before_the_append_still_gives_the_string_away() {
+        use crate::hir::{
+            Absent, BinOp, Block, ExactArithmetic, Func, HirType, ManagedType, Op, OpKind, Param,
+            ParamShape, Terminator, ValueId, facts::Facts,
+        };
+        let origin = nts_semantic_schema::Origin::source(nts_diagnostics::Location {
+            file: nts_diagnostics::SourceId(0),
+            span: nts_diagnostics::Span::new(0, 1),
+        });
+        let string = HirType::Managed(ManagedType::String);
+        let length = HirType::Int {
+            bits: 64,
+            signed: true,
+        };
+        let op = |kind, ty| Op {
+            kind,
+            ty,
+            origin: origin.clone(),
+        };
+        let param = |name: &str| Param {
+            name: name.to_owned(),
+            ty: string.clone(),
+            origin: origin.clone(),
+            shape: ParamShape::Ordinary,
+            known: Facts::TOP,
+            written: None,
+        };
+        for (measured_after, given) in [(false, true), (true, false)] {
+            let values = vec![
+                op(OpKind::Param(0), string.clone()),
+                op(OpKind::Param(1), string.clone()),
+                op(OpKind::Length(ValueId(0)), length.clone()),
+                op(
+                    OpKind::Binary {
+                        op: BinOp::Concat,
+                        lhs: ValueId(0),
+                        rhs: ValueId(1),
+                    },
+                    string.clone(),
+                ),
+            ];
+            let ops = if measured_after {
+                vec![ValueId(0), ValueId(1), ValueId(3), ValueId(2)]
+            } else {
+                vec![ValueId(0), ValueId(1), ValueId(2), ValueId(3)]
+            };
+            let func = Func {
+                name: "add".to_owned(),
+                params: vec![param("out"), param("piece")],
+                return_type: string.clone(),
+                written_return: None,
+                validation: None,
+                written_return_elements: Vec::new(),
+                result_absent: Absent::Impossible,
+                values,
+                blocks: vec![Block {
+                    params: Vec::new(),
+                    ops,
+                    terminator: Terminator::Return(Some(ValueId(3))),
+                }],
+                origin: origin.clone(),
+                exported: false,
+                raises: false,
+                initializes_receiver: false,
+                abstract_declaration: false,
+                async_result: None,
+                frame: None,
+                obligations: Vec::new(),
+                exact: ExactArithmetic::default(),
+            };
+            let reachable = super::super::verify::reachable_blocks(&func);
+            assert_eq!(
+                super::gives_away(
+                    &func,
+                    &reachable,
+                    ValueId(0),
+                    &rustc_hash::FxHashMap::default()
+                ),
+                given,
+                "length read after the append: {measured_after}"
+            );
+        }
+    }
+
     #[test]
     fn a_sole_arrival_moves_a_dead_local_into_a_store() {
         let (mut program, crossing) = edge_store(EdgeStore::LastUse);
