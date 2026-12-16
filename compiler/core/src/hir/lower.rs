@@ -1094,11 +1094,28 @@ fn hierarchy_and_naming(
 /// using only `include` does. See [`public_api`](module_exports::public_api) for what it decides and why
 /// there is no way to decide it without being told.
 #[must_use]
-#[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
 pub fn lower_with(
     snapshot: &SemanticSnapshot,
     entry: &[String],
     foreign: &super::runtime::ForeignTable,
+) -> Lowered {
+    lower_within(
+        snapshot,
+        entry,
+        foreign,
+        super::string_limit::StringLimit::default(),
+    )
+}
+
+/// As [`lower_with`], for a program built for `limit`
+/// ([`super::Options::string_limit`]).
+#[must_use]
+#[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
+pub fn lower_within(
+    snapshot: &SemanticSnapshot,
+    entry: &[String],
+    foreign: &super::runtime::ForeignTable,
+    limit: super::string_limit::StringLimit,
 ) -> Lowered {
     let rejected = project_semantics::rejections(snapshot);
     if !rejected.is_empty() {
@@ -1136,8 +1153,10 @@ pub fn lower_with(
     let materialised = super::instantiate::materialise(snapshot);
     let mut indexed = LoweringSnapshot::new(materialised.as_ref().unwrap_or(snapshot));
     indexed.rebound_static_calls = rebound_sites;
+    indexed.string_limit = limit;
     let snapshot = &indexed;
     let mut lowered = Lowered::default();
+    lowered.program.string_limit = limit;
     let mut layout_collector = LayoutCollector::default();
     // Closures first, because a module-scope `const f = () => ...` is typed by
     // the *closure* the arrow becomes rather than by its function type, and the

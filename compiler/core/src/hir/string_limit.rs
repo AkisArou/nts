@@ -1,7 +1,7 @@
 //! The language's limit on a string's length, and how a program asks whether
 //! an operation that builds a string passed it.
 //!
-//! An operation that would build a string longer than [`MAX_STRING_LENGTH`]
+//! An operation that would build a string longer than the limit ([`StringLimit`])
 //! throws `RangeError: Invalid string length` in node, before it allocates and
 //! before anything evaluated after it. Here the operation refuses instead: a
 //! concatenation, an append (`nts_str_append` and its siblings), a fused copy
@@ -22,8 +22,45 @@
 use super::{BinOp, Func, Op, OpKind, ValueId};
 
 /// Maximum string length in UTF-16 code units: node's limit on 64-bit hosts,
-/// and the runtime's `NTS_STRING_LIMIT`.
+/// and the only default of a program's [`StringLimit`]. The C runtime's
+/// `NTS_STRING_LIMIT` falls back to the same number, which its crate's tests
+/// check.
 pub const MAX_STRING_LENGTH: u32 = 536_870_888;
+
+/// The limit a program is built for: [`MAX_STRING_LENGTH`], except in a test
+/// that builds a program for a smaller one to reach it cheaply
+/// ([`super::Options::string_limit`]). Lowering reads it once and records it
+/// on [`super::Program::string_limit`], where every pass and backend reads it:
+/// the native runtime is compiled for the same limit (`NTS_STRING_LIMIT`), and
+/// a program links only against a runtime compiled for its own
+/// (`NTS_STRING_LIMIT_IS`); the JVM passes it to each refusing helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StringLimit(u32);
+
+impl StringLimit {
+    /// A limit of `units` UTF-16 code units, at most [`MAX_STRING_LENGTH`]: a
+    /// larger one would build strings node refuses.
+    #[must_use]
+    pub fn new(units: u32) -> Self {
+        assert!(
+            units <= MAX_STRING_LENGTH,
+            "a string limit of {units} passes the language's {MAX_STRING_LENGTH}"
+        );
+        Self(units)
+    }
+
+    /// The limit, in UTF-16 code units.
+    #[must_use]
+    pub fn units(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for StringLimit {
+    fn default() -> Self {
+        Self(MAX_STRING_LENGTH)
+    }
+}
 
 /// The string-building operation whose refusal `op` tests, if `op` is such a
 /// test: `eq %built, refused`.
@@ -59,9 +96,9 @@ pub fn tested_for_refusal(func: &Func, value: ValueId) -> bool {
 /// the limit. A backend builds such an operation with its runtime's refusing
 /// helper; one whose lengths are known needs no test and builds without it.
 #[must_use]
-pub fn may_refuse(func: &Func, value: ValueId) -> bool {
+pub fn may_refuse(limit: StringLimit, func: &Func, value: ValueId) -> bool {
     super::memory::storage::string_span(func, value)
-        .is_none_or(|span| !(span.hi <= f64::from(MAX_STRING_LENGTH)))
+        .is_none_or(|span| !(span.hi <= f64::from(limit.units())))
 }
 
 /// Whether `op`, handed the refused string in each of the operand positions

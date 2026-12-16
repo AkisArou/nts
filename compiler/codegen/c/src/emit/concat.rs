@@ -1,5 +1,5 @@
 use nts_codegen_common::string_concat::{self, ColdCopies, ColdNumber, Step};
-use nts_core::hir::{Func, OpKind, StringFormat, ValueId};
+use nts_core::hir::{Func, OpKind, StringFormat, ValueId, string_limit::StringLimit};
 
 use super::{CodeWriter, Context, FrameSlots, value_name};
 
@@ -62,13 +62,21 @@ pub(super) fn emit_wrappers(
                     );
                 }
             }
-            emit_copy(writer, func, value, parts, "result", |part| {
-                if cold_copies.number(part.source).is_some() {
-                    format!("&fragment_{}", part.index)
-                } else {
-                    format!("input_{}", part.index)
-                }
-            });
+            emit_copy(
+                writer,
+                func,
+                context.program.source.string_limit,
+                value,
+                parts,
+                "result",
+                |part| {
+                    if cold_copies.number(part.source).is_some() {
+                        format!("&fragment_{}", part.index)
+                    } else {
+                        format!("input_{}", part.index)
+                    }
+                },
+            );
             frames.release(writer);
             writer.line(&op.origin, "return result;");
             writer.dedent();
@@ -97,9 +105,15 @@ pub(super) fn emit_site(
     } else {
         writer.line(origin, "{");
         writer.indent();
-        emit_copy(writer, func, value, parts, &out, |part| {
-            value_name(part.source)
-        });
+        emit_copy(
+            writer,
+            func,
+            context.program.source.string_limit,
+            value,
+            parts,
+            &out,
+            |part| value_name(part.source),
+        );
         writer.dedent();
         writer.line(origin, "}");
     }
@@ -108,6 +122,7 @@ pub(super) fn emit_site(
 fn emit_copy(
     writer: &mut CodeWriter,
     func: &Func,
+    limit: StringLimit,
     value: ValueId,
     parts: &[ValueId],
     out: &str,
@@ -116,7 +131,7 @@ fn emit_copy(
     let origin = &func.value(value).origin;
     // Past the language's limit the copy is refused, as `nts_concat` refuses
     // it, wherever the parts' lengths could pass it (`hir::string_limit`).
-    let refusable = nts_core::hir::string_limit::may_refuse(func, value);
+    let refusable = nts_core::hir::string_limit::may_refuse(limit, func, value);
     writer.line(origin, "uint64_t total = 0;");
     writer.line(origin, "unsigned kind = 0;");
     for step in string_concat::steps(func, parts) {

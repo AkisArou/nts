@@ -5,8 +5,6 @@ use super::{
 };
 use crate::hir::{Origin, UnOp, ValueId};
 
-use crate::hir::string_limit::MAX_STRING_LENGTH;
-
 const STRING: HirType = HirType::Managed(ManagedType::String);
 const LENGTH: HirType = HirType::Int {
     bits: 64,
@@ -42,7 +40,7 @@ pub(super) fn an_operator_can_exceed_length(probe: &FuncBuilder<'_>, at: NodeId)
                 })
             };
             match (literal_length(*left), literal_length(*right)) {
-                (Some(left), Some(right)) => left + right > MAX_STRING_LENGTH as usize,
+                (Some(left), Some(right)) => left + right > probe.string_limit().units() as usize,
                 _ => true,
             }
         }
@@ -72,6 +70,11 @@ pub(super) fn a_method_can_exceed_length(probe: &FuncBuilder<'_>, at: NodeId) ->
 }
 
 impl FuncBuilder<'_> {
+    /// The longest string the program may build (`Options::string_limit`).
+    pub(super) fn string_limit(&self) -> crate::hir::string_limit::StringLimit {
+        self.snapshot.string_limit
+    }
+
     pub(super) fn checked_array_join(
         &mut self,
         at: NodeId,
@@ -81,7 +84,7 @@ impl FuncBuilder<'_> {
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(at);
         let limit = self.push(
-            OpKind::ConstInt(i128::from(MAX_STRING_LENGTH)),
+            OpKind::ConstInt(i128::from(self.string_limit().units())),
             crate::hir::runtime::STRING_JOIN_LIMIT_TYPE,
             origin.clone(),
         );
@@ -115,7 +118,7 @@ impl FuncBuilder<'_> {
             origin,
         );
         if self.string_length_bound(lhs) + self.string_length_bound(rhs)
-            > f64::from(MAX_STRING_LENGTH)
+            > f64::from(self.string_limit().units())
         {
             self.guard_refusal(at, string)?;
         }
@@ -133,7 +136,7 @@ impl FuncBuilder<'_> {
 
     fn string_length_bound(&self, value: ValueId) -> f64 {
         crate::hir::memory::storage::string_span_of(&self.values, value)
-            .map_or(f64::from(MAX_STRING_LENGTH), |span| span.hi)
+            .map_or(f64::from(self.string_limit().units()), |span| span.hi)
     }
 
     pub(super) fn guard_repeat_length(
@@ -143,7 +146,7 @@ impl FuncBuilder<'_> {
         count: ValueId,
     ) -> Result<(), Diagnostic> {
         let origin = self.origin(at);
-        let limit = f64::from(MAX_STRING_LENGTH);
+        let limit = f64::from(self.string_limit().units());
         if let OpKind::ConstFloat(count) = self.values[count.0 as usize].kind {
             let times = count.trunc();
             if times.is_nan() || times <= 0.0 || self.string_length_bound(string) * times <= limit {
@@ -163,7 +166,7 @@ impl FuncBuilder<'_> {
             if units == 0 {
                 return Ok(());
             }
-            let first_invalid = MAX_STRING_LENGTH as usize / units + 1;
+            let first_invalid = self.string_limit().units() as usize / units + 1;
             let threshold = self.push(
                 OpKind::ConstFloat(f64::from(u32::try_from(first_invalid).unwrap_or(u32::MAX))),
                 HirType::NUMBER,
@@ -202,7 +205,7 @@ impl FuncBuilder<'_> {
         pad: ValueId,
     ) -> Result<(), Diagnostic> {
         let origin = self.origin(at);
-        let first_invalid = f64::from(MAX_STRING_LENGTH) + 1.0;
+        let first_invalid = f64::from(self.string_limit().units()) + 1.0;
         if let OpKind::ConstFloat(target) = self.values[target.0 as usize].kind
             && target < first_invalid
         {

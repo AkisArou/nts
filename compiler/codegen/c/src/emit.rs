@@ -1425,6 +1425,13 @@ pub fn emit_planned_for_census<'p>(
     // not <stdlib.h>, which declares `div`, a name a TypeScript program is
     // entitled to use.
     writer.line(&origin, format!("#include \"{RUNTIME_HEADER_NAME}\""));
+    // The limit the program is built for, which the runtime it links against
+    // must be built for too: a compile-time check of this unit's header and a
+    // link-time one of the runtime's (`NTS_STRING_LIMIT_IS`).
+    writer.line(
+        &origin,
+        format!("NTS_STRING_LIMIT_IS({});", program.string_limit.units()),
+    );
     for line in regexp::emit(&program.regexps).lines() {
         writer.line(&origin, line);
     }
@@ -8010,6 +8017,23 @@ mod tests {
             std::mem::size_of::<f64>(),
             std::mem::size_of::<i64>(),
             "if these ever differ, the field is answering a question nobody asks",
+        );
+    }
+
+    /// The runtime header's string limit, where a build passes none, is the
+    /// compiler's only default: a program built by default and the runtime
+    /// compiled by default agree on it.
+    #[test]
+    fn the_runtime_header_falls_back_to_the_compilers_string_limit() {
+        let fallback = RUNTIME_HEADER
+            .lines()
+            .skip_while(|line| *line != "#ifndef NTS_STRING_LIMIT")
+            .nth(1)
+            .and_then(|line| line.strip_prefix("#define NTS_STRING_LIMIT "))
+            .expect("nts_runtime.h falls back to a string limit");
+        assert_eq!(
+            fallback.parse::<u32>(),
+            Ok(nts_core::hir::string_limit::MAX_STRING_LENGTH)
         );
     }
 

@@ -25,6 +25,12 @@ mod c_cold_regions;
 #[path = "agrees_with_c.rs"]
 mod agrees_with_c;
 
+#[path = "../../../test-support/string_limit_escapes.rs"]
+mod string_limit_escapes;
+
+#[path = "string_limit.rs"]
+mod string_limit;
+
 #[path = "by_value.rs"]
 mod by_value;
 

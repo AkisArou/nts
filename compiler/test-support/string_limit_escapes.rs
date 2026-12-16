@@ -1,0 +1,121 @@
+//! The over-long string fixture's cases at a string limit a test can reach.
+//!
+//! `tests/programs/overlong-string-results-raise` builds strings past the
+//! language's limit, half a gigabyte, so a JVM run of its cases that build onto
+//! a builder needs more heap than a test may take. Built for [`LIMIT`] units
+//! instead ([`nts_core::hir::Options::string_limit`]), the same cases cross it
+//! in kilobytes, on every backend. Node cannot lower its limit, so
+//! [`EXPECTED`] is node's answer for the fixture with each length that
+//! depends on the limit derived for this one by hand.
+
+/// The limit the cases are built for: a multiple of eight, so that the
+/// fixture's quarter and eighth of it are whole.
+pub(crate) const LIMIT: u32 = 4096;
+
+const FIXTURE: &str =
+    include_str!("../../tests/programs/overlong-string-results-raise/src/main.ts");
+
+/// The fixture's source with its limit replaced by [`LIMIT`], and an
+/// `escapes()` export that answers every case on both inputs, one per line,
+/// as `name input result`.
+pub(crate) fn source() -> String {
+    const SPELLED: &str = "const limit = 536870888;";
+    assert_eq!(
+        FIXTURE.matches(SPELLED).count(),
+        1,
+        "the fixture spells its limit once"
+    );
+    let mut source = FIXTURE.replace(SPELLED, &format!("const limit = {LIMIT};"));
+    let cases: Vec<&str> = FIXTURE
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("export function ")?
+                .strip_suffix("(over: boolean): string {")
+        })
+        .collect();
+    assert!(cases.len() > 20, "the fixture's cases: {cases:?}");
+    source.push_str("\nexport function escapes(): string {\n  const lines: string[] = [];\n");
+    for case in cases {
+        for over in ["false", "true"] {
+            source.push_str(&format!(
+                "  lines.push(\"{case} {over} \" + {case}({over}));\n"
+            ));
+        }
+    }
+    source.push_str("  return lines.join(\"\\n\");\n}\n");
+    source
+}
+
+/// What `escapes()` answers. Node's lines for the fixture, where the one
+/// length that depends on the limit, the shared part's
+/// (`2 * ((limit + 4) / 4)`, 268,435,446 at the language's), is 2,050.
+pub(crate) const EXPECTED: &str = "\
+repeat false xyxyxy
+repeat true Invalid string length
+repeatOneOver false xxx
+repeatOneOver true Invalid string length
+padStart false zzzxy
+padStart true Invalid string length
+padEnd false xyzzz
+padEnd true Invalid string length
+join false 25
+join true Invalid string length
+concat false 6
+concat true Invalid string length
+fusedGetterOrder false first,later,27
+fusedGetterOrder true first,Invalid string length
+appendInLoop false 9
+appendInLoop true Invalid string length:2050
+appendOnce false 6
+appendOnce true 2050 true
+appendOnceUnread false 6
+appendOnceUnread true true
+intoTransparentCallee false 8
+intoTransparentCallee true Invalid string length
+intoCalleeCrosses false built,8
+intoCalleeCrosses true Invalid string length:1
+intoCalleeCrossesUnread false built,8
+intoCalleeCrossesUnread true Invalid string length
+refusedBeforeAnEffect false effect,6
+refusedBeforeAnEffect true true Invalid string length
+refusedBeforeAStore false 6
+refusedBeforeAStore true true Invalid string length:0
+refusedBeforeACall false 6
+refusedBeforeACall true true Invalid string length
+refusedBeforeAReturn false 6
+refusedBeforeAReturn true true Invalid string length
+refusedBeforeAThrow false 6
+refusedBeforeAThrow true true Invalid string length
+refusedBeforeItsLength false 6
+refusedBeforeItsLength true true Invalid string length
+refusedBeforeAnIndex false 120
+refusedBeforeAnIndex true true Invalid string length
+refusedBeforeAComparison false true
+refusedBeforeAComparison true true Invalid string length
+refusedBeforeASwitch false six
+refusedBeforeASwitch true true Invalid string length
+refusedBeforeAKey false 1
+refusedBeforeAKey true true Invalid string length:0
+refusedInALoopWithAnEffect false 0,1,2,12
+refusedInALoopWithAnEffect true true Invalid string length:2050
+refusedAtTheEnd false built
+refusedAtTheEnd true true Invalid string length
+refusedThroughARun false 8
+refusedThroughARun true true Invalid string length";
+
+/// A project whose one source is `source`, in `dir`: the fixture's options.
+pub(crate) fn write_project(dir: &std::path::Path, source: &str) -> camino::Utf8PathBuf {
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).expect("a work directory");
+    std::fs::write(src.join("main.ts"), source).expect("write the program");
+    std::fs::write(
+        dir.join("tsconfig.json"),
+        r#"{ "compilerOptions": { "target": "ESNext", "module": "ESNext",
+             "moduleResolution": "bundler", "strict": true, "noEmit": true },
+             "include": ["src"] }"#,
+    )
+    .expect("write the tsconfig");
+    camino::Utf8Path::from_path(dir)
+        .expect("utf-8 path")
+        .join("tsconfig.json")
+}

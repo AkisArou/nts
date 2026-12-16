@@ -6365,3 +6365,14 @@ LLVM, N-API, the JVM and the rebuilt Wasm backend in #1478. One compiler
 constant governs the language limit across those backends. Runtime storage
 keeps its own bound. A length check stays at its original operation even
 when a concat chain allocates and copies only at its final link. [Strings](../../foundations/strings.md#decisions)
+
+## A refusal is one immortal string (12-16)
+
+The coordinator decided in #1478 that a native string-building helper past the
+limit answers one immortal refused string rather than null. Its length past
+the limit makes each later append or concatenation refuse on the path it
+already takes past the limit, so the path with room gains no instruction, and
+the compiler tests once where a run's string is first seen
+(`hir::refusal_spans`). Lowering `s === ""` to a length test was rejected. The
+limit is a program's, threaded to the runtimes, so a backend's tests reach it
+in kilobytes. [Strings](../../foundations/strings.md#decisions)

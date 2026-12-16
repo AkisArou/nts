@@ -145,15 +145,26 @@ Fused concatenations keep the length check for each original operation at its
 evaluation point. A failed append leaves the value being assigned intact.
 The checks never cost a string-building optimization:
 
+- Past the limit a native string-building helper answers one immortal
+  refused string instead of building one. Its length is past the limit, so
+  every append or concatenation it reaches refuses in turn on the path it
+  already takes past the limit, and the path with room gains nothing.
+- The compiler tests for the refused string once for a run of
+  string-building operations whose only effects are their appends: where the
+  run's string is first seen. That is before the first effect, escape (a
+  store, a call argument, a return, a throw or a yield), observation (a
+  length, an index, a comparison, a switch, a hash or a key), loop back-edge
+  whose body has an effect, or the end of the function.
+- A function's `#into` variant, which appends onto its caller's string,
+  answers the refused string and carries no test; its caller's run covers it.
+- In checked builds every runtime entry that reads a string's units or length
+  asserts that it was not handed the refused string.
 - A runtime helper's answer that is only appended (`out + String(n)`, a
   character, a slice, a quoted string) is checked against its known bound
   first, and only when that check fails is the answer made and measured
   exactly, on the cold path; the append itself stays fused into the helper.
-- A function's `#into` variant, which appends onto its caller's string,
-  checks the lengths its own string would have had: each is measured from
-  where the caller's string ended on entry. The caller checks the whole
-  string after the call returns, so the string can hold up to twice the limit
-  until that check throws.
+- The JVM answers null past the limit, and its refusing helpers carry a null
+  as the native helpers carry the refused string.
 
 ## What not to do
 
@@ -211,8 +222,19 @@ the code.
   [Evidence](../records/1581-k-nucleotide-peak-rss.md)
 - The compiler uses Node's maximum string length of 536,870,888 UTF-16 code
   units for C, LLVM, N-API, the JVM and the rebuilt Wasm backend. One compiler
-  constant sets this language limit. `NTS_MAX_LENGTH` bounds runtime storage.
+  constant sets this language limit. A program records the limit it is built
+  for, which only a backend's tests lower, to reach it in kilobytes. The native
+  runtime is compiled for the same limit, and a program links only against a
+  runtime compiled for its own. The JVM runtime holds no limit: the program
+  passes its own to each refusing helper. `NTS_MAX_LENGTH` bounds runtime
+  storage.
   [Decision record](../records/notebooks/decisions-log.md#share-nodes-maximum-string-length-across-backends-12-15)
+- A native refusal is one immortal refused string, not null: it carries
+  through every later append at no cost to the path with room, and the
+  compiler tests for it once per run of string-building operations, where the
+  string is first seen. Lowering an empty-string test to a length test is
+  rejected
+  ([log](../records/notebooks/decisions-log.md#a-refusal-is-one-immortal-string-12-16)).
 
 ## Rows
 

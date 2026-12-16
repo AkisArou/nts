@@ -16,6 +16,9 @@ mod uncaught_text;
 #[path = "../../../test-support/runtime_jar.rs"]
 mod runtime_jar_support;
 
+#[path = "../../../test-support/string_limit_escapes.rs"]
+mod string_limit_escapes;
+
 #[path = "common/mod.rs"]
 mod common;
 
@@ -168,6 +171,9 @@ mod string_chains;
 
 #[path = "string_keys.rs"]
 mod string_keys;
+
+#[path = "string_limit.rs"]
+mod string_limit;
 
 #[path = "structural_adapters.rs"]
 mod structural_adapters;

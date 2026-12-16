@@ -1141,9 +1141,18 @@ fn literals(
     );
     // What a string-building helper answers past the language's limit: a
     // string's header, data pointer and hash, which a part's measure reads.
+    // Named by the limit the program is built for, and referenced from a
+    // retained constant, so that only a runtime compiled for the same limit
+    // links (`NTS_STRING_LIMIT_IS`); the reference costs no instruction.
+    let refused = concat::refused_string(program.string_limit);
     let _ = writeln!(
         out,
-        "@nts_string_refused = external constant {{ %NtsHeader, ptr, i32 }}"
+        "{refused} = external constant {{ %NtsHeader, ptr, i32 }}"
+    );
+    let _ = writeln!(
+        out,
+        "@nts_string_limit_witness = internal constant ptr {refused}\n\
+         @llvm.used = appending global [1 x ptr] [ptr @nts_string_limit_witness], section \"llvm.metadata\""
     );
     let templates = template_data(program, pool, &pool.templates(kept));
     for (index, text) in pool.definitions(kept) {
@@ -4810,6 +4819,7 @@ fn function(
     concat::emit_wrappers(
         &mut out,
         func,
+        program.source.string_limit,
         &source,
         platform,
         &cold_copies,
@@ -5280,7 +5290,14 @@ fn operation(
             *format,
             platform,
         )?,
-        OpKind::ConcatParts(parts) => concat::copy(func, value, &out, parts, platform)?,
+        OpKind::ConcatParts(parts) => concat::copy(
+            func,
+            program.source.string_limit,
+            value,
+            &out,
+            parts,
+            platform,
+        )?,
         OpKind::Optional { .. } | OpKind::OptionalDefined(_) | OpKind::OptionalPayload(_) => {
             optional::operation(func, value)?
         }
@@ -5445,7 +5462,10 @@ fn operation(
         // What a string-building helper answers past the language's limit
         // (`hir::string_limit`): the runtime's immortal refused string.
         OpKind::RefusedString => {
-            format!("{out} = getelementptr i8, ptr @nts_string_refused, i64 0")
+            format!(
+                "{out} = getelementptr i8, ptr {}, i64 0",
+                concat::refused_string(program.source.string_limit)
+            )
         }
         // Where there are *two* absences the value is erased and each has a tag
         // of its own, which is the whole reason that union is not a pointer.

@@ -75,7 +75,6 @@ name instead, whether or not a `catch` surrounds the site:
 | `BigInt(1.5)` | `RangeError` | `nts: refused: 1.5 is not an integer, so it has no bigint` |
 | an index past the end, where the type says the element exists | `undefined` | `nts: refused: index 5 is outside [0, 3)` ([types.md](types.md#when-a-types-claim-is-false-at-run-time)) |
 | a `this` that is not the declared `this:` type | reads on, or throws later | stops by name ([functions.md](functions.md#this)) |
-| `"ab".repeat(1e30)` | `RangeError: Invalid string length` | `nts: refused: repeat produces a string longer than 2^32-1` |
 
 These stops end the process with `abort` (status 134), as do the run-time
 refusals the compiler emits where it cannot carry a construct further

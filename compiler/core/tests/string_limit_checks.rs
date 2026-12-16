@@ -323,25 +323,31 @@ export function read(part: string): string {
 
 /// A run of appends whose only effects are the appends is tested once, where
 /// its string is first seen: each append handed a refusal answers one, so the
-/// test at the run's end throws for any of them. The control logs between its
-/// appends, an effect node runs before the second append throws, so its first
-/// append keeps its own test.
+/// test at the run's end throws for any of them, whichever branch appended.
+/// The control logs after one branch's append, an effect node runs only if
+/// that append did not throw, so that append keeps its own test.
 #[test]
 fn a_run_of_appends_is_tested_where_its_string_is_seen() {
     let program = prepared(
         r#"
-export function run(a: string, b: string, c: string): number {
+export function run(a: string, b: string, c: string, k: number): number {
   let s = a;
-  s += b;
-  s += c;
+  if (k > 0) {
+    s += b;
+  } else {
+    s += c;
+  }
   s += a;
   return s.length;
 }
-export function logged(a: string, b: string, c: string, log: string[]): number {
+export function logged(a: string, b: string, c: string, k: number, log: string[]): number {
   let s = a;
-  s += b;
-  log.push("between");
-  s += c;
+  if (k > 0) {
+    s += b;
+    log.push("b");
+  } else {
+    s += c;
+  }
   s += a;
   return s.length;
 }
@@ -353,7 +359,7 @@ export function logged(a: string, b: string, c: string, log: string[]): number {
     assert_eq!(
         refusal_tests(logged).len(),
         2,
-        "the effect splits the run in two"
+        "the effect keeps its branch's test"
     );
 }
 

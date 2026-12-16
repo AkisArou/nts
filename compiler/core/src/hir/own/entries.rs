@@ -150,6 +150,7 @@ pub(in crate::hir) fn materialize(program: &mut Program) -> Vec<EntryDecision> {
 /// | `NativeBridge/NativeCallback targets in ops` | Keep borrowed targets; only Direct calls are rewritten. |
 /// | `native_dispatch; inline_strings; string_views; ownership/bounds/backend name indexes` | Not built yet; rebuilt from final functions. |
 /// | `can_overflow` | Lowering's verdict on the whole program's cycles; an entry adds none. |
+/// | `string_limit` | The program's, not a function's; unchanged. |
 /// | `remaining Program type/layout/global/module tables` | Not keyed by executable function identity; unchanged. |
 /// | `detached memory::Report (outside Program)` | Keep source sites/contexts; `compare_legacy` uses our decisions to resolve moved bodies. |
 /// | `region_lineage (outside Program)` | Keep region identities; consuming bodies are not region clones. |
@@ -168,6 +169,7 @@ fn move_metadata(program: &mut Program, entries: &FxHashMap<String, String>) {
         constructed_as,
         generators,
         outlined: _,
+        string_limit: _,
         member_origins: _,
         closure_slot: _,
         erased_call_slot: _,

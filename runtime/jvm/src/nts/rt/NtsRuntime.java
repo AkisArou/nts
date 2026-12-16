@@ -780,37 +780,33 @@ public final class NtsRuntime {
     }
 
     /**
-     * The longest string a program may build, in UTF-16 code units: node's
-     * limit on a 64-bit host, and the native runtime's {@code NTS_STRING_LIMIT}.
-     * Java's own is larger, so the helpers below enforce this one.
-     */
-    public static final int STRING_LIMIT = 536870888;
-
-    /**
-     * {@code a + b}, or null where it would pass {@link #STRING_LIMIT}. The
-     * backend calls this where the lengths could pass it, and the program
+     * {@code a + b}, or null where it would be longer than {@code limit}, the
+     * longest string the program may build: the compiler passes the limit it
+     * built the program for, a constant at each call, so there is no second
+     * copy of it here. Java's own limit is larger, so these enforce this one.
+     * The backend calls this where the lengths could pass it, and the program
      * throws {@code RangeError} on null where it tests the answer; nothing is
      * built past the limit. A refusal carries: handed a null, this answers
      * null, so one test can stand for a run of these.
      */
-    public static String concatWithin(String a, String b) {
-        if (a == null || b == null || (long) a.length() + b.length() > STRING_LIMIT) {
+    public static String concatWithin(String a, String b, int limit) {
+        if (a == null || b == null || (long) a.length() + b.length() > limit) {
             return null;
         }
         return a.concat(b);
     }
 
     /** {@code into += s} on a builder, by {@link #concatWithin}'s rule. */
-    public static StringBuilder appendWithin(StringBuilder into, String s) {
-        if (into == null || s == null || (long) into.length() + s.length() > STRING_LIMIT) {
+    public static StringBuilder appendWithin(StringBuilder into, String s, int limit) {
+        if (into == null || s == null || (long) into.length() + s.length() > limit) {
             return null;
         }
         return into.append(s);
     }
 
     /** {@link #appendCharCode}, by {@link #concatWithin}'s rule. */
-    public static StringBuilder appendCharCodeWithin(StringBuilder into, double code) {
-        if (into == null || into.length() >= STRING_LIMIT) { return null; }
+    public static StringBuilder appendCharCodeWithin(StringBuilder into, double code, int limit) {
+        if (into == null || into.length() >= limit) { return null; }
         return into.append((char) toUint16(code));
     }
     public static String stringFromCodePoint(double code) { return new String(Character.toChars((int) toInteger(code))); }

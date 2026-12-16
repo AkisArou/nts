@@ -80,10 +80,11 @@ pub(super) fn pass(
         backend,
         super::backend::Backend::C | super::backend::Backend::Llvm
     );
+    let limit = program.string_limit;
     if provider != Memory::ReferenceCounting {
         if exact {
             for func in &mut program.funcs {
-                super::concat::plan(func, None).apply(func);
+                super::concat::plan(func, None).apply(func, limit);
             }
         }
         return FxHashSet::default();
@@ -124,7 +125,7 @@ pub(super) fn pass(
             trial.funcs.push(variant);
         }
         for (func, fold) in trial.funcs.iter_mut().zip(&folds) {
-            fold.apply(func);
+            fold.apply(func, limit);
         }
         // The runtime helpers' appends, in the variants as everywhere else: a
         // variant's first append may become one, and whether it takes its

@@ -541,6 +541,9 @@ const BIGINT_BINARY: &str = "(Lnts/rt/NtsBigInt;Lnts/rt/NtsBigInt;)Lnts/rt/NtsBi
 const BIGINT_BITS: &str = "(DLnts/rt/NtsBigInt;)Lnts/rt/NtsBigInt;";
 const STRING_STRING_TO_D: &str = "(Ljava/lang/String;Ljava/lang/String;)D";
 const STRING_STRING_TO_STRING: &str = "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;";
+/// `concatWithin`'s: the two strings, and the limit the program is built for.
+const STRING_STRING_LIMIT_TO_STRING: &str =
+    "(Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;";
 const STRING_STRING_TO_Z: &str = "(Ljava/lang/String;Ljava/lang/String;)Z";
 const STRING_DD_TO_STRING: &str = "(Ljava/lang/String;DD)Ljava/lang/String;";
 const STRING_STRING_STRING_TO_STRING: &str =
@@ -4222,11 +4225,6 @@ impl Emitter<'_> {
         // promises first and the values second, and it is the values
         // that carry the payload representation. A table fill takes the
         // table first and the array it fills second.
-        // `a.concat(b)` refuses past the language's limit as `a + b` does,
-        // with the null the program tests for (`hir::string_limit`).
-        if name == "nts_concat" && nts_core::hir::string_limit::may_refuse(self.func, value) {
-            return Some((RUNTIME, "concatWithin", STRING_STRING_TO_STRING.to_owned()));
-        }
         let fill = matches!(name, "nts_map_keys_into" | "nts_map_values_into");
         let which = usize::from(name == "nts_promise_all" || fill);
         let subject = args.get(which).map(|&first| self.ty(first).clone());
@@ -6158,7 +6156,11 @@ impl Emitter<'_> {
                 // Where the lengths could pass the string limit, the helpers
                 // that answer null there instead of building it, and answer
                 // null again when handed one (`hir::refusal_spans`).
-                let within = nts_core::hir::string_limit::may_refuse(self.func, value);
+                let within = nts_core::hir::string_limit::may_refuse(
+                    self.program.string_limit,
+                    self.func,
+                    value,
+                );
                 // An accumulator is already a builder, and `append` returns the
                 // same builder -- so the result of the concatenation is the
                 // receiver and the store that follows writes the reference back
@@ -6179,28 +6181,34 @@ impl Emitter<'_> {
                         let unit = *unit;
                         self.load_held(code, pool, lhs)?;
                         self.push_as(code, pool, unit, Kind::Double, &origin)?;
-                        code.invoke_static(
-                            &origin,
-                            pool,
-                            RUNTIME,
-                            if within {
-                                "appendCharCodeWithin"
-                            } else {
-                                "appendCharCode"
-                            },
-                            "(Ljava/lang/StringBuilder;D)Ljava/lang/StringBuilder;",
-                        );
+                        if within {
+                            self.within(
+                                code,
+                                pool,
+                                &origin,
+                                "appendCharCodeWithin",
+                                "(Ljava/lang/StringBuilder;DI)Ljava/lang/StringBuilder;",
+                            );
+                        } else {
+                            code.invoke_static(
+                                &origin,
+                                pool,
+                                RUNTIME,
+                                "appendCharCode",
+                                "(Ljava/lang/StringBuilder;D)Ljava/lang/StringBuilder;",
+                            );
+                        }
                         return Ok(Some(Placed::OnStack));
                     }
                     self.load_held(code, pool, lhs)?;
                     self.load(code, pool, rhs)?;
                     if within {
-                        code.invoke_static(
-                            &origin,
+                        self.within(
+                            code,
                             pool,
-                            RUNTIME,
+                            &origin,
                             "appendWithin",
-                            "(Ljava/lang/StringBuilder;Ljava/lang/String;)Ljava/lang/StringBuilder;",
+                            "(Ljava/lang/StringBuilder;Ljava/lang/String;I)Ljava/lang/StringBuilder;",
                         );
                     } else {
                         code.invoke_virtual(
@@ -6216,12 +6224,12 @@ impl Emitter<'_> {
                 self.load(code, pool, lhs)?;
                 self.load(code, pool, rhs)?;
                 if within {
-                    code.invoke_static(
-                        &origin,
+                    self.within(
+                        code,
                         pool,
-                        RUNTIME,
+                        &origin,
                         "concatWithin",
-                        "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                        STRING_STRING_LIMIT_TO_STRING,
                     );
                 } else {
                     code.invoke_virtual(
@@ -8206,6 +8214,23 @@ impl Emitter<'_> {
         self.direct_call(code, pool, value, name, args)
     }
 
+    /// A refusing string helper of the runtime (`concatWithin` and its
+    /// siblings), its operands on the stack: given the limit the program is
+    /// built for, last, as a constant the JIT folds into the inlined check.
+    fn within(
+        &self,
+        code: &mut Code,
+        pool: &mut Pool,
+        origin: &nts_semantic_schema::Origin,
+        member: &'static str,
+        descriptor: &'static str,
+    ) {
+        let limit = i32::try_from(self.program.string_limit.units())
+            .expect("a string limit fits an int: it is at most the language's");
+        code.const_int(origin, pool, limit);
+        code.invoke_static(origin, pool, RUNTIME, member, descriptor);
+    }
+
     fn runtime_call(
         &mut self,
         code: &mut Code,
@@ -8216,6 +8241,23 @@ impl Emitter<'_> {
         array: Option<(ValueId, ArrayGrowth)>,
     ) -> Result<Placed, Diagnostic> {
         let origin = &self.func.value(value).origin.clone();
+        // `a.concat(b)` refuses past the limit as `a + b` does, with the null
+        // the program tests for (`hir::string_limit`).
+        if name == "nts_concat"
+            && let [a, b] = args
+            && nts_core::hir::string_limit::may_refuse(self.program.string_limit, self.func, value)
+        {
+            self.load(code, pool, *a)?;
+            self.load(code, pool, *b)?;
+            self.within(
+                code,
+                pool,
+                origin,
+                "concatWithin",
+                STRING_STRING_LIMIT_TO_STRING,
+            );
+            return Ok(Placed::OnStack);
+        }
         let result = &self.ty(value).clone();
         let growth = array.map_or(self.shape.array_growth, |(_, growth)| growth);
         let found = self.runtime_method(name, args, value, growth);

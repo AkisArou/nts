@@ -3132,6 +3132,8 @@ fn prepare_snapshot(
             // callback returns to.
             callbacks_checkpoint: false,
             targets: nts_core::hir::native::Targets::only(hir::HOST),
+            // The language's: a benchmark builds what a program builds.
+            string_limit: hir::string_limit::StringLimit::default(),
 
             // What the backend provides, for a `typeof` of an intrinsic
             // (`hir::features`): C's and LLVM's runtime header, each other

@@ -93,7 +93,7 @@ pub(super) struct Fold {
 impl Fold {
     /// Apply to a fresh copy of the original, after destination variants have
     /// taken what they need from the unchanged body.
-    pub(super) fn apply(&self, func: &mut Func) {
+    pub(super) fn apply(&self, func: &mut Func, limit: super::string_limit::StringLimit) {
         if self.copies.is_empty() {
             return;
         }
@@ -109,7 +109,7 @@ impl Fold {
             func.values[test.0 as usize].kind = OpKind::ConstBool(false);
         }
         for (test, parts) in &self.measured {
-            measure_refusal(func, *test, parts);
+            measure_refusal(func, *test, parts, limit);
         }
         for block in &mut func.blocks {
             block.ops.retain(|id| !self.removed.contains(id));
@@ -120,7 +120,12 @@ impl Fold {
 /// The test `test` of a folded link's refusal, as the sum of the lengths of
 /// `parts`, the link's parts, past the limit: the copy it stood for is gone,
 /// and the test stays before what follows it.
-fn measure_refusal(func: &mut Func, test: ValueId, parts: &[ValueId]) {
+fn measure_refusal(
+    func: &mut Func,
+    test: ValueId,
+    parts: &[ValueId],
+    limit: super::string_limit::StringLimit,
+) {
     const LENGTH: HirType = HirType::Int {
         bits: 64,
         signed: true,
@@ -157,11 +162,7 @@ fn measure_refusal(func: &mut Func, test: ValueId, parts: &[ValueId]) {
         func.values[test.0 as usize].kind = OpKind::ConstBool(false);
         return;
     };
-    let limit = push(
-        func,
-        OpKind::ConstInt(i128::from(super::string_limit::MAX_STRING_LENGTH)),
-        LENGTH,
-    );
+    let limit = push(func, OpKind::ConstInt(i128::from(limit.units())), LENGTH);
     func.values[test.0 as usize].kind = OpKind::Binary {
         op: BinOp::Gt,
         lhs: total,

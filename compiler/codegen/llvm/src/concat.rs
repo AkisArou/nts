@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use nts_codegen_common::string_concat::{self, ColdCopies, ColdNumber, Step};
-use nts_core::hir::{HirType, OpKind, StringFormat, ValueId, layout};
+use nts_core::hir::{HirType, OpKind, StringFormat, ValueId, layout, string_limit::StringLimit};
 
 use super::{
     Diagnostic, Func, Operand, Platform, Site, conversion, frames, global, name, runtime_call,
@@ -64,6 +64,7 @@ pub(super) fn fragment(
 pub(super) fn emit_wrappers(
     code: &mut String,
     func: &Func,
+    limit: StringLimit,
     source: &str,
     platform: Platform,
     cold_copies: &ColdCopies,
@@ -115,6 +116,7 @@ pub(super) fn emit_wrappers(
             }
             code.push_str(&copy_with(
                 func,
+                limit,
                 value,
                 "%result",
                 parts,
@@ -173,16 +175,20 @@ fn cold_name(source: &str, value: ValueId) -> String {
 
 pub(super) fn copy(
     func: &Func,
+    limit: StringLimit,
     value: ValueId,
     out: &str,
     parts: &[ValueId],
     platform: Platform,
 ) -> Result<String, Diagnostic> {
-    copy_with(func, value, out, parts, platform, |part| name(part.source))
+    copy_with(func, limit, value, out, parts, platform, |part| {
+        name(part.source)
+    })
 }
 
 fn copy_with(
     func: &Func,
+    limit: StringLimit,
     value: ValueId,
     out: &str,
     parts: &[ValueId],
@@ -196,7 +202,7 @@ fn copy_with(
     // Past the language's limit the copy is refused, as `nts_concat` refuses
     // it, wherever the parts' lengths could pass it (`hir::string_limit`). The
     // result is then the refused string and nothing is allocated or written.
-    let refusable = nts_core::hir::string_limit::may_refuse(func, value);
+    let refusable = nts_core::hir::string_limit::may_refuse(limit, func, value);
     let label = out.trim_start_matches('%');
     let made = if refusable {
         format!("{out}.made")
@@ -231,7 +237,7 @@ fn copy_with(
                     let _ = writeln!(
                         code,
                         "%{label}.over = icmp ugt i64 {total}, {}\n  br i1 %{label}.over, label %{label}.refused, label %{label}.copy\n{label}.copy:",
-                        nts_core::hir::string_limit::MAX_STRING_LENGTH
+                        limit.units()
                     );
                 }
                 let _ = writeln!(code, "{out}.flag = and i8 {kind}, {}", layout::STRING_WIDE);
@@ -273,12 +279,19 @@ fn copy_with(
         }
     }
     if refusable {
+        let refused = refused_string(limit);
         let _ = writeln!(
             code,
-            "br label %{label}.done\n{label}.refused:\n  br label %{label}.done\n{label}.done:\n  %{label} = phi ptr [ {out}, %{label}.copy ], [ @nts_string_refused, %{label}.refused ]"
+            "br label %{label}.done\n{label}.refused:\n  br label %{label}.done\n{label}.done:\n  %{label} = phi ptr [ {out}, %{label}.copy ], [ {refused}, %{label}.refused ]"
         );
     }
     Ok(code)
+}
+
+/// The runtime's refused string for a program built for `limit`: only the
+/// runtime compiled for the same limit defines it (`NTS_STRING_LIMIT_IS`).
+pub(super) fn refused_string(limit: StringLimit) -> String {
+    format!("@nts_string_refused_{}", limit.units())
 }
 
 fn string_part(code: &mut String, slot: &str, input: &str) {

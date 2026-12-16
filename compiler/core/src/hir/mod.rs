@@ -3401,6 +3401,9 @@ pub struct SuppliedCall {
 /// A lowered program.
 #[derive(Debug, Clone, Default)]
 pub struct Program {
+    /// The longest string the program may build ([`string_limit::StringLimit`]),
+    /// read by every pass and backend that tests for or builds within it.
+    pub string_limit: string_limit::StringLimit,
     /// Source identities published by the semantic member/site producers.
     pub member_origins: MemberOrigins,
     pub funcs: Vec<Func>,
@@ -6491,6 +6494,10 @@ pub struct Options<'a> {
     /// Which runtime helpers the backend provides, for a `typeof` of an
     /// intrinsic ([`features::Provided`]). Nothing, unless the driver says.
     pub provided: features::Provided,
+    /// The longest string the program may build. Always the language's
+    /// ([`string_limit::MAX_STRING_LENGTH`]) except in a backend's tests, which
+    /// lower it to reach it in kilobytes; no build input sets it.
+    pub string_limit: string_limit::StringLimit,
 }
 
 impl Options<'_> {
@@ -6532,6 +6539,7 @@ impl Options<'_> {
             // The host, until a build names its targets.
             targets: native::Targets::only(HOST),
             provided: features::Provided::Nothing,
+            string_limit: string_limit::StringLimit::default(),
         }
     }
 }
@@ -6629,8 +6637,25 @@ impl RawProgram {
         entry_files: &[String],
         foreign: &runtime::ForeignTable,
     ) -> Self {
+        Self::lower_within(
+            snapshot,
+            entry_files,
+            foreign,
+            string_limit::StringLimit::default(),
+        )
+    }
+
+    /// As [`Self::lower`], for a program built for `limit`
+    /// ([`Options::string_limit`]).
+    #[must_use]
+    pub fn lower_within(
+        snapshot: &SemanticSnapshot,
+        entry_files: &[String],
+        foreign: &runtime::ForeignTable,
+        limit: string_limit::StringLimit,
+    ) -> Self {
         Self {
-            lowered: lower::lower_with(snapshot, entry_files, foreign),
+            lowered: lower::lower_within(snapshot, entry_files, foreign, limit),
             foreign: foreign
                 .values()
                 .map(|bound| (bound.key.clone(), bound.clone()))
@@ -6723,8 +6748,13 @@ pub fn prepare_with(
     snapshot: &SemanticSnapshot,
     options: &Options<'_>,
 ) -> Result<Prepared, Unprepared> {
-    RawProgram::lower(snapshot, options.entry_files, options.foreign)
-        .into_prepared(&PreparationOptions::from(options))
+    RawProgram::lower_within(
+        snapshot,
+        options.entry_files,
+        options.foreign,
+        options.string_limit,
+    )
+    .into_prepared(&PreparationOptions::from(options))
 }
 
 impl Prepared {

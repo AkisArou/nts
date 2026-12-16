@@ -1545,8 +1545,20 @@ void nts_template_reflection(NtsValue value);
  * on the path where the string has room: a grown string's capacity never
  * passes this limit (`nts_round_up_pow2`), so only growth can refuse, and once
  * the append is inlined the compiler sees the answer is `a` on every other
- * path. */
-#define NTS_STRING_LIMIT 536870888u
+ * path.
+ *
+ * A program is built for one limit (the compiler's `StringLimit`), and its
+ * runtime is compiled for the same one: the language's, unless a backend's
+ * tests build both for a smaller limit with `-DNTS_STRING_LIMIT=<units>`, to
+ * reach it in kilobytes. The compiler's tests check this fallback against its
+ * own (`MAX_STRING_LENGTH`), and a program cannot link against a runtime
+ * compiled for another limit (`NTS_STRING_LIMIT_IS`). Unsuffixed, so that it
+ * can name a symbol. */
+#ifndef NTS_STRING_LIMIT
+#define NTS_STRING_LIMIT 536870888
+#endif
+#define NTS_PASTE_(a, b) a##b
+#define NTS_PASTE(a, b) NTS_PASTE_(a, b)
 
 /* The refused string: what a string-building helper answers where the string
  * would pass `NTS_STRING_LIMIT`, in place of building it.
@@ -1560,8 +1572,31 @@ void nts_template_reflection(NtsValue value);
  * compiler tests for it before anything observes the string
  * (`hir::refusal_spans`), and the checked builds assert that every reader of a
  * string's units or length is never handed it (`NTS_NOT_REFUSED`). */
+#define nts_string_refused NTS_PASTE(nts_string_refused_, NTS_STRING_LIMIT)
 extern const NtsInlineString nts_string_refused;
 #define NTS_REFUSED_STRING ((NtsString *)&nts_string_refused)
+
+/* What a generated program says first: the limit it was built for. A
+ * different header limit in its own unit fails to compile, and a runtime
+ * compiled for a different one fails to link, since only the runtime built
+ * for `units` defines the refused string under that name
+ * (`nts_string_refused_<units>`). The reference is kept from every
+ * dead-stripping pass (`used`, `retain`), so it holds in a program that never
+ * builds a string, and it costs no instruction. */
+#if defined(__has_attribute)
+#if __has_attribute(retain)
+#define NTS_RETAIN __attribute__((used, retain))
+#endif
+#endif
+#ifndef NTS_RETAIN
+#define NTS_RETAIN __attribute__((used))
+#endif
+#define NTS_STRING_LIMIT_IS(units)                                             \
+  _Static_assert(NTS_STRING_LIMIT == units,                                    \
+                 "the runtime header is built for another string limit");      \
+  extern const NtsInlineString NTS_PASTE(nts_string_refused_, units);          \
+  NTS_RETAIN static const void *const nts_string_limit_witness =               \
+      &NTS_PASTE(nts_string_refused_, units)
 
 /* Stops the program, naming `where`: a reader was handed the refused string,
  * which the compiler's test should have thrown on first. */
