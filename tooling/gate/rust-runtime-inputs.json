@@ -14871,6 +14871,13 @@
       }
     },
     {
+      "source": "tooling/cli/src/elf_relocations.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "tooling/cli/src/emission.rs",
       "declarations": {
         "imports": [],

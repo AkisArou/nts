@@ -17,6 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "../src/elf_relocations.rs"]
+mod elf_relocations;
+
 const ENTRY: &str = r"
 import { helper } from './internal.js';
 
@@ -1663,6 +1666,212 @@ export default defineConfig({ products: { runner: app.cli({ entry: "./src/main.t
     );
 }
 
+fn elf_with_relative_relocations(packed: bool, requirements: &[&str]) -> Vec<u8> {
+    let dynamic = 64 + 4 * 64;
+    let needs = dynamic + 32;
+    let names = needs + 16 * (1 + requirements.len());
+    let mut elf = vec![0; names];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    let put = |bytes: &mut [u8], at: usize, width: usize, value: u64| {
+        bytes[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
+    };
+    put(&mut elf, 18, 2, 62);
+    put(&mut elf, 40, 8, 64);
+    put(&mut elf, 58, 2, 64);
+    put(&mut elf, 60, 2, 4);
+    put(&mut elf, 128 + 4, 4, 6);
+    put(&mut elf, 128 + 24, 8, dynamic as u64);
+    put(&mut elf, 128 + 32, 8, 32);
+    if packed {
+        put(&mut elf, dynamic, 8, 36);
+    }
+    if !requirements.is_empty() {
+        put(&mut elf, 192 + 4, 4, 0x6fff_fffe);
+        put(&mut elf, 192 + 24, 8, needs as u64);
+        put(&mut elf, 192 + 32, 8, (names - needs) as u64);
+        put(&mut elf, 192 + 40, 4, 3);
+        put(&mut elf, 256 + 4, 4, 3);
+        put(&mut elf, 256 + 24, 8, names as u64);
+        put(&mut elf, needs, 2, 1);
+        put(&mut elf, needs + 2, 2, requirements.len() as u64);
+        put(&mut elf, needs + 4, 4, 1);
+        put(&mut elf, needs + 8, 4, 16);
+        elf.extend_from_slice(b"\0libc.so.6\0");
+        for (index, requirement) in requirements.iter().enumerate() {
+            let auxiliary = needs + 16 * (index + 1);
+            let name_at = (elf.len() - names) as u64;
+            put(&mut elf, auxiliary + 8, 4, name_at);
+            if index + 1 < requirements.len() {
+                put(&mut elf, auxiliary + 12, 4, 16);
+            }
+            elf.extend_from_slice(requirement.as_bytes());
+            elf.push(0);
+        }
+        let names_size = (elf.len() - names) as u64;
+        put(&mut elf, 256 + 32, 8, names_size);
+    }
+    elf
+}
+
+#[test]
+fn packed_relocations_keep_the_existing_glibc_floor() {
+    let elf = |requirements: &[&str]| elf_with_relative_relocations(true, requirements);
+    let keep = |bytes: &[u8]| elf_relocations::keep_link(std::io::Cursor::new(bytes));
+    for version in ["GLIBC_2.36", "GLIBC_2.38", "GLIBC_2.40"] {
+        assert!(keep(&elf(&[version, "GLIBC_ABI_DT_RELR"])));
+    }
+    for requirements in [
+        &["GLIBC_2.9", "GLIBC_2.35", "GLIBC_ABI_DT_RELR"][..],
+        &["GLIBC_ABI_DT_RELR"][..],
+        &["GLIBC_2.38"][..],
+        &[][..],
+    ] {
+        assert!(!keep(&elf(requirements)), "{requirements:?}");
+    }
+    assert!(keep(&elf_with_relative_relocations(false, &[])));
+    let mut weak_floor = elf(&["GLIBC_2.38", "GLIBC_ABI_DT_RELR"]);
+    let first_version_flags = 64 + 4 * 64 + 32 + 16 + 4;
+    weak_floor[first_version_flags] = 2;
+    assert!(!keep(&weak_floor));
+    assert!(!keep(&elf_with_relative_relocations(
+        false,
+        &["GLIBC_2.34", "GLIBC_ABI_DT_RELR"]
+    )));
+}
+
+#[test]
+fn packed_relocations_only_augment_gnu_x86_64_pie_executable_links() {
+    let mut link = Command::new("driver");
+    link.args(["main.o", "-Wl,--gc-sections", "-lm"]);
+    assert!(elf_relocations::eligible(
+        "linux-gnu",
+        true,
+        false,
+        true,
+        &[]
+    ));
+    for (platform, x86_64, shared) in [
+        ("macos-11.0", true, false),
+        ("windows", true, false),
+        ("linux-gnu", false, false),
+        ("linux-musl", true, false),
+        ("wasm", false, false),
+        ("linux-gnu", true, true),
+    ] {
+        assert!(!elf_relocations::eligible(
+            platform,
+            x86_64,
+            shared,
+            true,
+            &[]
+        ));
+        assert!(link.get_args().eq(["main.o", "-Wl,--gc-sections", "-lm"]));
+    }
+    assert!(!elf_relocations::eligible(
+        "linux-gnu",
+        true,
+        false,
+        false,
+        &[]
+    ));
+}
+
+#[test]
+fn packed_relocations_defer_to_resolved_dependency_arguments() {
+    for options in [
+        &["-Wl,-z,nopack-relative-relocs"][..],
+        &["-Wl,@/absolute/ld.rsp"],
+        &["-Xlinker", "@/absolute/ld.rsp"],
+        &["@driver.rsp"],
+        &["--config=/absolute/policy.cfg"],
+        &["--config", "/absolute/policy.cfg"],
+        &["-Wl,-Map=%"],
+        &["-Xlinker", "--dependency-file=/absolute/link.d"],
+        &["-static-pie"],
+    ] {
+        let flags: Vec<_> = options.iter().map(|option| (*option).to_owned()).collect();
+        assert!(
+            !elf_relocations::eligible("linux-gnu", true, false, true, &flags),
+            "{options:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn packed_relocations_defer_to_the_driver_plan() {
+    let scratch = scratch::StdScratchDir::in_std_target("link-driver-policy");
+    let artifact = scratch.join("program");
+    for (diagnostic, eligible) in [
+        ("clang version 23\n", true),
+        ("clang version 23\nConfiguration file: host.cfg\n", false),
+        ("Using built-in specs.\n", true),
+        (
+            "Using built-in specs.\nReading specs from host.specs\n",
+            false,
+        ),
+        ("unrecognized driver\n", false),
+    ] {
+        let mut driver = Command::new("sh");
+        driver
+            .args([
+                "-c",
+                "test \"$3\" = '-###' || exit 1; printf '%s' \"$PLAN\" >&2",
+                "link",
+            ])
+            .env("PLAN", diagnostic);
+        assert_eq!(
+            elf_relocations::uses_builtin_driver_policy(&driver, &artifact),
+            eligible,
+            "{diagnostic:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn packed_relocations_publish_the_selected_link() {
+    let scratch = scratch::StdScratchDir::in_std_target("packed-elf-link");
+    let packed = elf_with_relative_relocations(true, &["GLIBC_2.36", "GLIBC_ABI_DT_RELR"]);
+    let fixture = scratch.join("packed.elf");
+    std::fs::write(&fixture, &packed).expect("writing the packed ELF fixture");
+    let script = r#"
+mode=ordinary
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) output=$2; shift ;;
+        -Wl,-z,pack-relative-relocs) mode=packed ;;
+    esac
+    shift
+done
+printf '%s\n' "$mode" >> "$LINK_TRACE"
+if [ "$mode" = ordinary ]; then
+    printf ordinary > "$output"
+else
+    [ "$LINK_SUPPORT" = supported ] && cp "$LINK_FIXTURE" "$output"
+fi
+"#;
+    for (support, attempts, expected) in [
+        ("supported", "packed\n", packed.as_slice()),
+        ("unsupported", "packed\nordinary\n", &b"ordinary"[..]),
+    ] {
+        let artifact = scratch.join(support);
+        let trace = scratch.join(format!("{support}.log"));
+        let mut driver = Command::new("sh");
+        driver
+            .args(["-c", script, "link"])
+            .env("LINK_TRACE", &trace)
+            .env("LINK_SUPPORT", support)
+            .env("LINK_FIXTURE", &fixture);
+        elf_relocations::link(&driver, &artifact).expect("linking the product");
+        assert_eq!(
+            std::fs::read_to_string(trace).expect("link trace"),
+            attempts
+        );
+        assert_eq!(std::fs::read(artifact).expect("linked product"), expected);
+    }
+}
+
 #[test]
 fn elf_products_load_libm_only_when_live_math_needs_it() {
     if !cfg!(target_os = "linux") || !available() {
@@ -2035,6 +2244,198 @@ export default defineConfig({products: {
         assert!(ran.status.success(), "{ran:?}");
         assert_eq!(ran.stdout, oracle.stdout, "flags {flags:?}");
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn artifact_has_relr(artifact: &Path) -> bool {
+    let output = Command::new("readelf")
+        .arg("-dW")
+        .arg(artifact)
+        .output()
+        .expect("reading the dynamic table");
+    assert!(
+        output.status.success(),
+        "{}: {output:?}",
+        artifact.display()
+    );
+    String::from_utf8_lossy(&output.stdout).contains("(RELR)")
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn host_supports_relr_and_map(project: &Path) -> bool {
+    let probe_dir = project.join("probe");
+    std::fs::create_dir(&probe_dir).expect("driver capability scratch");
+    std::fs::write(
+        probe_dir.join("probe.c"),
+        "#include <stdlib.h>\nint main(void) { return arc4random() == 0; }\n",
+    )
+    .expect("glibc 2.36 capability source");
+    let probe = Command::new("clang")
+        .current_dir(&probe_dir)
+        .args([
+            "probe.c",
+            "-Wl,-z,pack-relative-relocs,-Map=%",
+            "-o",
+            "probe",
+        ])
+        .output()
+        .expect("probing the host linker");
+    probe.status.success()
+        && probe_dir.join("probe.map").is_file()
+        && artifact_has_relr(&probe_dir.join("probe"))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn clang_with_implicit_config(project: &Path) -> PathBuf {
+    let cc = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+        .map(|dir| dir.join("clang"))
+        .find(|candidate| candidate.is_file())
+        .expect("located clang");
+    let resource_dir = |driver: &Path| {
+        let output = Command::new(driver)
+            .arg("-print-resource-dir")
+            .output()
+            .expect("locating the Clang resource directory");
+        assert!(output.status.success(), "{}: {output:?}", driver.display());
+        PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
+    };
+    // A real driver with a private implicit config. The bundled archive owner
+    // admits this scalar option. Its presence still opts the link out of staging.
+    let bin = project.join("driver/bin");
+    std::fs::create_dir_all(&bin).expect("private Clang installation");
+    // The cc spelling keeps ThinLTO off, so the copy needs no LLVMgold plugin.
+    let private_cc = bin.join("cc");
+    std::fs::copy(&cc, &private_cc).expect("copying the compiler driver");
+    let private_resources = resource_dir(&private_cc);
+    if !private_resources.is_dir() {
+        assert!(private_resources.starts_with(project.join("driver")));
+        std::fs::create_dir_all(
+            private_resources
+                .parent()
+                .expect("resource directory parent"),
+        )
+        .expect("private resource directory parent");
+        std::os::unix::fs::symlink(resource_dir(&cc), &private_resources)
+            .expect("linking the installed Clang resources");
+    }
+    std::fs::write(bin.join("clang.cfg"), "-O2\n").expect("implicit Clang config");
+    private_cc
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn write_relr_floor_fixture(project: &Path) {
+    let tsconfig = project.join("tsconfig.json");
+    let mut options: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&tsconfig).expect("typescript config"))
+            .expect("parse the fixture project");
+    options["include"] = serde_json::json!(["src", "types"]);
+    std::fs::write(&tsconfig, options.to_string()).expect("include generated bindings");
+    let native = project.join("native");
+    std::fs::create_dir(&native).expect("native sources");
+    std::fs::write(native.join("floor.h"), "void require_glibc_floor(void);\n")
+        .expect("native header");
+    std::fs::write(
+        native.join("floor.c"),
+        "#define _DEFAULT_SOURCE\n#include <stdlib.h>\nvoid require_glibc_floor(void) { (void)arc4random(); }\n",
+    )
+    .expect("giving both link paths an independent hard glibc 2.36 need");
+    std::fs::write(
+        project.join("src/main.ts"),
+        "import { require_glibc_floor } from 'c:floor';\nrequire_glibc_floor();\nconsole.log('ready');\n",
+    )
+    .expect("calling the native floor witness");
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[test]
+fn packed_relocations_cover_the_executable_link() {
+    if !available()
+        || !["pkg-config", "readelf"].iter().all(|tool| {
+            Command::new(tool)
+                .arg("--version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+        })
+    {
+        skip("node, clang, nm, pkg-config and readelf");
+        return;
+    }
+
+    let config = r#"
+import { defineConfig, app, sources } from "@nts/config";
+export default defineConfig({
+    products: { program: app.cli({ entry: "./src/main.ts" }) },
+    native: [sources({ dir: "native", header: "native/floor.h" })],
+    DEPENDENCY
+});
+"#;
+    let project = fixture("packed-executable-link", &config.replace("DEPENDENCY", ""));
+    if !host_supports_relr_and_map(&project) {
+        skip("glibc 2.36 and a linker supporting RELR and -Map=%");
+        return;
+    }
+
+    write_relr_floor_fixture(&project);
+    let private_cc = clang_with_implicit_config(&project);
+    let private_cc = private_cc.to_str().expect("UTF-8 compiler path");
+
+    let pc = project.join("pc");
+    std::fs::create_dir(&pc).expect("pkg-config directory");
+    let policy = project.join("policy.cfg");
+    std::fs::write(&policy, "-Wl,-z,nopack-relative-relocs\n").expect("explicit Clang opt-out");
+    let config_flag = format!("--config={}", policy.display());
+    let mut failures = Vec::new();
+    for (name, compiler, flags, packed, map) in [
+        ("default", "clang", None, true, false),
+        ("map", "clang", Some("-Wl,-Map=%"), false, true),
+        ("config", "clang", Some(config_flag.as_str()), false, false),
+        ("driver-option", "clang -pthread", None, false, false),
+        ("implicit-config", private_cc, None, false, false),
+    ] {
+        let dependency = if let Some(flags) = flags {
+            std::fs::write(
+                pc.join("link-policy.pc"),
+                format!("Name: link-policy\nDescription: fixture link arguments\nVersion: 1\nLibs: {flags}\n"),
+            )
+            .expect("dependency flags");
+            r#"dependencies: { "linux-gnu": { from: "pkg-config", packages: ["link-policy"] } },"#
+        } else {
+            ""
+        };
+        std::fs::write(
+            project.join("nts.config.ts"),
+            config.replace("DEPENDENCY", dependency),
+        )
+        .expect("product config");
+        let out = project.join(name);
+        let built = output_of(
+            Command::new(env!("CARGO_BIN_EXE_nts"))
+                .arg("build")
+                .arg(project.join("tsconfig.json"))
+                .arg("--out")
+                .arg(&out)
+                .env("CC", compiler)
+                .env("PKG_CONFIG_PATH", &pc),
+        )
+        .expect("building the executable control");
+        assert!(built.status.success(), "{name}: {built:?}");
+        let product = out.join("program/linux-gnu-x86_64");
+        let artifact = product.join("program");
+        if artifact_has_relr(&artifact) != packed {
+            failures.push(format!("{name}: expected packed relocations = {packed}"));
+        }
+        let has_map = std::fs::read_dir(&product)
+            .expect("listing link outputs")
+            .any(|entry| {
+                let entry = entry.expect("link output");
+                entry.file_name().to_string_lossy().ends_with("program.map")
+                    && entry.metadata().expect("map metadata").len() > 0
+            });
+        if has_map != map {
+            failures.push(format!("{name}: expected a link map = {map}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// A bigint through an erased slot at the top level builds.
