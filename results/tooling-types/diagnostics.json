@@ -137,7 +137,7 @@
       "counts": {
         "runtime/web-platform/test/wpt/harness.ts": 38
       },
-      "source": "sha256:b7852098a911d71d4b0b3e885bdac4ee8acbc48d1e6efc3f607ff34d035be6f6"
+      "source": "sha256:1bafac1fc999e22504fa4a49303ad9215b6a8dc2fef60de2a2931134fe2ffb3c"
     },
     "tooling/conformance/ecmascript/icu-compiled/tsconfig.c.json": {
       "modules": [
@@ -953,6 +953,7 @@
         "tooling/gate/native-loop-control.test.ts",
         "tooling/gate/node-deps-elf.test.ts",
         "tooling/gate/node-deps-elf.ts",
+        "tooling/gate/non-dumpable-fixture.ts",
         "tooling/gate/optional-module.test.ts",
         "tooling/gate/oracle-entry-audit.test.ts",
         "tooling/gate/oracle-entry-audit.ts",
@@ -1568,7 +1569,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:4e1738f5ba86843957c773ff4942ea9bed8c23e1c94580d4b9ae0611b1b9aa58"
+      "source": "sha256:23f24e2d5bb3c60a8f17c5803026505234ad7b642fe3f193d4f92673331b6fd1"
     }
   }
 }
