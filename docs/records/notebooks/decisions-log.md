@@ -6316,3 +6316,19 @@ The locked timing summary is
 `~/.cache/nts-scratch/1178/rebased-timing-summary.tsv` (SHA-256
 `a6a72a048712fe172b8790983a000490649fa6b4ea523f062dbdc3917426679d`).
 The object-key control still varies with allocation placement (#1583).
+
+## Reclaim tagless Cargo output (12-16)
+
+The 02:00 UTC hourly upkeep in #1619 rejected Cargo profiles in the ten
+pool slots that the coordinator later cleared. Cargo writes `CACHEDIR.TAG`
+when it creates `target/`. Tooling can create that directory first, so the
+absence of a tag cannot decide whether its profiles are Cargo output.
+
+The collector verifies a physical `.cargo-lock`, Cargo fingerprint receipts
+and the recognized layout of individual profiles, then repeats the checks
+before detach. A markerless Clippy cache uses its nested tag and the same
+profile checks for `debug`. Clippy's scheduling history in the cache wrapper
+survives an independent reclaim of that debug profile. Unknown target
+siblings keep their own paths.
+Pressure now retains two compatible free targets, as hourly upkeep does,
+and then offers build output from held trees with explicitly detached workers.

@@ -12,6 +12,7 @@ import {ownMemory} from './test-memory.ts';
 import {buildGeneration,completeBuild} from './build-completion.ts';
 import {DiskCapacity} from './disk-capacity.ts';
 import {TemporaryAdmission} from './admission.ts';
+import {COST_HISTORY_NAME,writeCostHistory} from './step-scheduling.ts';
 import {reclaimDisk,profileMarker,ProfileMarkerError,targetProfiles,diskTrash,DISK_TRASH,assertNoUnitUsers,assertUnitTreeUnused,parseUnitTreeOwnership,type UnitTreeOwnership,type ReclaimOwnership,type ReclaimTarget} from './disk-reclamation.ts';
 import {GateResource} from './gate-resource.ts';
 import {acquire,processIdentity,withLock} from '../landing/lock.ts';
@@ -55,13 +56,13 @@ test('a declared pin target takes its writer mutex outside the pool lock, or kee
   assert.equal(existsSync(declared.lock!.path),false);
 });
 
-test('pressure keeps one compatible free target; ordinary idle upkeep keeps two',t=>{
+test('pressure and ordinary idle upkeep keep two compatible free targets',t=>{
   for(const pressure of [true,false]){
     const f=fixture(t),trees=['1','2','3'].map(f.tree);trees.forEach(tree=>f.output(tree));
     if(!pressure)f.setFree(100*GiB);
     const report=reclaimDisk({...f.options,maintenance:{before:Infinity,keep:2}});
-    assert.equal(trees.filter(tree=>existsSync(join(tree,'target'))).length,pressure?1:2,JSON.stringify(report));
-    assert.equal(report.removed.filter(row=>row.kind==='free-build-output').length,pressure?2:1);
+    assert.equal(trees.filter(tree=>existsSync(join(tree,'target'))).length,2,JSON.stringify(report));
+    assert.equal(report.removed.filter(row=>row.kind==='free-build-output').length,1);
   }
 });
 
@@ -168,6 +169,136 @@ function fixture(t:TestContext){
   const options={pool:{dir,git:{root:s.root,env:s.env}},host,watermarks:{lowBytes:47*GiB,highBytes:54*GiB},
     freeBytes:free,protectedRoots:()=>[],services:[] as ReclaimTarget[],ownership:((_tree,_target)=>{}) as ReclaimOwnership};
   return {s,dir,env,host,tree,output,options,outputs,setFree:(bytes:number)=>{initialFree=bytes;}};
+}
+
+const fingerprintName='collector-fixture-0123456789abcdef';
+const receiptName='bin-collector-fixture';
+function taglessProfile(f:ReturnType<typeof fixture>,profile:string,bytes:number,
+  locks:readonly string[]=['.cargo-lock','.cargo-build-lock','.cargo-artifact-lock']):string{
+  const fingerprint=join(profile,'.fingerprint',fingerprintName);
+  mkdirSync(fingerprint,{recursive:true});
+  writeFileSync(join(fingerprint,receiptName),'da1dbf7a86cfed4b');
+  writeFileSync(join(fingerprint,receiptName+'.json'),' {"rustc":1,"target":2,"profile":3,"deps":[]}');
+  for(const lock of locks)writeFileSync(join(profile,lock),'');
+  writeFileSync(join(profile,'collector-fixture'),'built executable');
+  writeFileSync(join(profile,'collector-fixture.d'),'Cargo dep-info');
+  f.outputs.set(profile,bytes);
+  return profile;
+}
+
+test('below-floor proof reclaims tagless free and detached held Cargo output before waiting',t=>{
+  const f=fixture(t),warm=[f.tree('1'),f.tree('2')],free=f.tree('3'),newer=f.tree('4'),older=f.tree('5'),attached=f.tree('6');
+  warm.forEach(tree=>f.output(tree));
+  taglessProfile(f,join(free,'target/release'),4*GiB,['.cargo-lock']);
+  taglessProfile(f,join(newer,'target/nts-dev'),11*GiB);
+  const oldProfile=taglessProfile(f,join(older,'target/release'),14*GiB);
+  const attachedProfile=taglessProfile(f,join(attached,'target/release'),20*GiB);
+  const history=join(older,'target/gate-costs'),memory=join(older,'target/memory');
+  for(const root of [history,memory]){mkdirSync(root);writeFileSync(join(root,'keep'),'machine evidence');}
+  for(const [tree,branch,at] of [[newer,'1612',20],[older,'1616',10],[attached,'1618',0]] as const){
+    f.s.git(['switch','-q','-c',branch],tree);
+    writeWorkerPresence(tree,branch,at?'detached':'attached',at);
+  }
+  f.setFree(35*GiB);
+  const capacity=new DiskCapacity({env:f.s.env,host:f.host,pool:f.options.pool,reclamation:{services:[],ownership:f.options.ownership}});
+  const admission=new TemporaryAdmission({path:join(f.s.dir,'capture'),context:{kind:'standalone'},host:f.host,capacity});
+  const waits:string[]=[];
+  try{
+    const admitted=admission.attempt({what:'worker proof',report:line=>waits.push(line)});
+    assert.ok(admitted,JSON.stringify({waits,recorded:capacity.diskWaits().map(row=>row.what)}));
+    admitted.lease.release();
+    assert.deepEqual(waits,[]);
+    assert.deepEqual(capacity.diskWaits(),[]);
+  }finally{admission.endWait();}
+  const log=readFileSync(join(f.dir,'.disk-reclaim.log'),'utf8').trim().split('\n').map(line=>JSON.parse(line));
+  assert.deepEqual(log.map(row=>[row.root,row.kind]),[[join(free,'target'),'free-build-output'],
+    [oldProfile,'detached-build-output'],[join(newer,'target'),'detached-build-output']]);
+  assert.equal(capacity.reading(f.dir).freeBytes,64*GiB);
+  for(const tree of warm)assert.ok(existsSync(join(tree,'target/nts-dev')));
+  assert.ok(existsSync(attachedProfile));
+  for(const root of [history,memory])assert.equal(readFileSync(join(root,'keep'),'utf8'),'machine evidence');
+  assert.equal(f.s.git(['branch','--show-current'],older),'1616');
+  assert.equal(f.s.git(['branch','--show-current'],newer),'1612');
+});
+
+for(const guard of ['missing lock','linked lock','linked fingerprint','mounted fingerprint','empty fingerprint','missing receipt','unknown profile file','changed profile','lock removed before detach'] as const){
+  test('tagless Cargo profile is retained with '+guard,t=>{
+    const f=fixture(t),tree=f.tree('1'),profile=taglessProfile(f,join(tree,'target/release'),16*GiB,
+      guard==='missing lock'?[]:undefined);
+    const fingerprint=join(profile,'.fingerprint'),receipt=join(fingerprint,fingerprintName,receiptName),lock=join(profile,'.cargo-lock');
+    if(guard==='linked lock'){
+      const outside=join(f.s.dir,'outside-lock');writeFileSync(outside,'');rmSync(lock);symlinkSync(outside,lock);
+    }
+    if(guard==='linked fingerprint'){
+      const outside=join(f.s.dir,'outside-fingerprint');renameSync(fingerprint,outside);symlinkSync(outside,fingerprint);
+    }
+    if(guard==='empty fingerprint')rmSync(join(fingerprint,fingerprintName),{recursive:true});
+    if(guard==='missing receipt')rmSync(receipt);
+    if(guard==='unknown profile file')writeFileSync(join(profile,'evidence.hir'),'keep this');
+    const host=guard==='mounted fingerprint'?{...f.host,disk:(path:string)=>{
+      const disk=f.host.disk(path),inside=path===fingerprint||path.startsWith(fingerprint+'/');
+      return {...disk,mountIdentity:{device:inside?'2':'1',id:inside?'2':'1',aliases:[disk.mount],
+        descendants:fingerprint.startsWith(path+'/')?[fingerprint]:[]}};
+    }}:f.host;
+    const report=reclaimDisk({...f.options,host,ownership:()=>{
+      if(guard==='changed profile')writeFileSync(join(profile,'evidence.hir'),'appeared while observing owners');
+      if(guard==='lock removed before detach')rmSync(lock);
+    }});
+    assert.deepEqual(report.removed,[],JSON.stringify(report));
+    assert.ok(existsSync(profile));
+    if(guard==='changed profile')assert.equal(readFileSync(join(profile,'evidence.hir'),'utf8'),'appeared while observing owners');
+    if(guard==='lock removed before detach')assert.equal(existsSync(lock),false);
+  });
+}
+
+for(const [layout,removal] of [
+  ['Cargo metadata only','cache'],
+  ['nested history','debug'],
+  ['nested history on a mounted target','debug'],
+  ['unknown wrapper file','debug'],
+  ['missing nested tag',null],
+  ['missing debug lock',null],
+  ['history appears before detach',null],
+] as const){
+  test(`markerless Clippy cache with ${layout} ${removal?'offers '+removal+' output':'is retained'}`,t=>{
+    const f=fixture(t),tree=f.tree('1'),target=join(tree,'target'),cache=join(target,'clippy');
+    f.s.git(['switch','-q','-c','1619'],tree);
+    writeWorkerPresence(tree,'1619','detached',10);
+    const debug=taglessProfile(f,join(cache,'debug'),16*GiB,
+      layout==='missing debug lock'?['.cargo-build-lock']:['.cargo-lock','.cargo-build-lock']);
+    if(layout!=='missing nested tag')writeFileSync(join(cache,'CACHEDIR.TAG'),cargoTag);
+    const history=join(cache,'gate-costs',COST_HISTORY_NAME);
+    let historyBytes:string|undefined;
+    const recordHistory=()=>{
+      assert.equal(writeCostHistory(history,{jobs:[{key:'inner-clippy',peak:4096}]}),undefined);
+      historyBytes=readFileSync(history,'utf8');
+    };
+    if(layout.startsWith('nested history'))recordHistory();
+    if(layout==='unknown wrapper file')writeFileSync(join(cache,'evidence.hir'),'keep this');
+    const outer=join(tree,'target/gate-costs');mkdirSync(outer);writeFileSync(join(outer,'keep'),'machine evidence');
+    assert.equal(existsSync(join(tree,'target/CACHEDIR.TAG')),false);
+    assert.equal(existsSync(join(cache,'.nts-complete.json')),false);
+    f.setFree(35*GiB);
+    const host=layout==='nested history on a mounted target'?{...f.host,disk:(path:string)=>{
+      const disk=f.host.disk(path),inside=path===target||path.startsWith(target+'/');
+      const mount=inside?target:disk.mount;
+      return {...disk,mount,mountIdentity:{device:inside?'2':'1',id:inside?'2':'1',aliases:[mount],
+        descendants:target.startsWith(path+'/')?[target]:[]}};
+    }}:f.host;
+    const report=reclaimDisk({...f.options,host,disk:host.disk(cache),ownership:()=>{if(layout==='history appears before detach')recordHistory();}});
+    const root=removal==='cache'?cache:debug;
+    assert.deepEqual(report.removed.map(row=>[row.root,row.kind,row.task]),removal?[[root,'detached-build-output','1619']]:[],JSON.stringify(report));
+    assert.equal(existsSync(debug),removal===null);
+    assert.equal(existsSync(cache),removal!=='cache');
+    if(layout.startsWith('nested history')||layout==='history appears before detach'){
+      assert.ok(historyBytes);
+      assert.equal(readFileSync(history,'utf8'),historyBytes);
+      assert.ok(lstatSync(history+'.lock').isFile());
+    }
+    if(layout==='unknown wrapper file')assert.equal(readFileSync(join(cache,'evidence.hir'),'utf8'),'keep this');
+    assert.equal(readFileSync(join(outer,'keep'),'utf8'),'machine evidence');
+    assert.equal(f.s.git(['branch','--show-current'],tree),'1619');
+  });
 }
 
 test('pressure and trash recovery use the requested device and the actual bind mount', {skip:process.platform!=='linux'},t=>{
@@ -508,7 +639,7 @@ for(const cacheTag of [true,false])test('detached held profiles are reclaimed be
   assert.deepEqual(log.map(row=>row.root).sort(),profiles);
 });
 
-test('a reclaimed held profile rebuilds after task resume while its stray sibling survives',t=>{
+test('a tagless Cargo build is reclaimed and rebuilt after task resume while its stray sibling survives',t=>{
   const f=fixture(t),tree=f.tree('1');f.s.git(['switch','-q','-c','938'],tree);
   f.s.commit({'Cargo.toml':'[package]\nname="resume-fixture"\nversion="0.0.0"\nedition="2021"\n[profile.nts-dev]\ninherits="dev"\ndebug=0\n',
     'src/main.rs':'fn main() { println!("task 938"); }\n'},'task source',tree);
@@ -518,7 +649,9 @@ test('a reclaimed held profile rebuilds after task resume while its stray siblin
     p.capacity.admitSync(join(tree,'target'),'the resumed build');
     const result=cargoSync(['build','--offline','--profile','nts-dev'],{cwd:tree,env:f.s.env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);
   };
+  mkdirSync(join(tree,'target'));
   f.setFree(100*GiB);build();f.outputs.set(profile,16*GiB);
+  assert.equal(existsSync(join(tree,'target/CACHEDIR.TAG')),false,'Cargo did not create the target directory');
   const stray=join(tree,'target/experiment');writeFileSync(stray,'retained');
   p.detach('938');f.setFree(44*GiB);
   const report=p.capacity.reclaim(f.dir)!;
@@ -530,8 +663,8 @@ test('a reclaimed held profile rebuilds after task resume while its stray siblin
   assert.equal(readFileSync(stray,'utf8'),'retained');
 });
 
-test('free targets precede detached targets, keeping one warm, then oldest detached first',t=>{
-  const f=fixture(t),free=['1','2','3'].map(f.tree),newer=f.tree('4'),older=f.tree('5');
+test('free targets precede detached targets, keeping two warm, then oldest detached first',t=>{
+  const f=fixture(t),free=['1','2','3','4'].map(f.tree),newer=f.tree('5'),older=f.tree('6');
   free.forEach(tree=>f.output(tree));
   for(const [tree,branch,at] of [[newer,'884',20],[older,'885',10]] as const){
     f.s.git(['switch','-q','-c',branch],tree);f.output(tree);writeWorkerPresence(tree,branch,'detached',at);
@@ -539,7 +672,7 @@ test('free targets precede detached targets, keeping one warm, then oldest detac
   const report=reclaimDisk(f.options),kinds=report.removed.map(row=>row.kind);
   assert.deepEqual(kinds,['free-build-output','free-build-output','detached-build-output'],JSON.stringify(report));
   assert.deepEqual(report.removed.slice(2).map(row=>row.tree),[older]);
-  assert.equal(free.filter(tree=>existsSync(join(tree,'target'))).length,1);
+  assert.equal(free.filter(tree=>existsSync(join(tree,'target'))).length,2);
 });
 
 test('attached, absent, corrupt, future and mismatched presence records retain task targets by name',t=>{
@@ -605,16 +738,16 @@ test('detached targets recheck attachment and build claims after measuring',t=>{
   }
 });
 
-test('free build output keeps the checkout and one warm target; unbuilt removal uses Git',t=>{
+test('free build output keeps the checkout and two warm targets; unbuilt removal uses Git',t=>{
   const f=fixture(t),trees=['1','2','3'].map(f.tree),unbuilt=f.tree('4');
   for(const tree of trees)f.output(tree);
   const report=reclaimDisk(f.options);
   assert.equal(report.removed.filter(row=>row.kind==='unbuilt-checkout').length,1,JSON.stringify(report?.kept));
   assert.equal(existsSync(unbuilt),false,JSON.stringify(report?.kept));
   assert.ok(!f.s.git(['worktree','list','--porcelain']).includes(unbuilt),JSON.stringify(report?.kept));
-  assert.equal(report.removed.filter(row=>row.kind==='free-build-output').length,2,JSON.stringify(report?.kept));
+  assert.equal(report.removed.filter(row=>row.kind==='free-build-output').length,1,JSON.stringify(report?.kept));
   assert.ok(trees.every(path=>existsSync(path)),( 'built checkouts remain registered')+'; kept='+JSON.stringify(report?.kept));
-  assert.equal(trees.filter(path=>existsSync(join(path,'target'))).length,1,JSON.stringify(report?.kept));
+  assert.equal(trees.filter(path=>existsSync(join(path,'target'))).length,2,JSON.stringify(report?.kept));
 });
 
 test('unbuilt checkout removal clears detached presence and keeps a future record and its tree',t=>{
@@ -1110,7 +1243,7 @@ test('a unit argument past PATH_MAX through existing components and a symlink in
 for(const cacheTag of [true,false])test('build admission reclaims surplus proven profiles beside unknown siblings; cache tag '+cacheTag,t=>{
   const f=fixture(t),old=f.tree('1'),newer=f.tree('2'),newest=f.tree('3');
   for(const tree of [old,newer,newest]){
-    f.output(tree,'nts-dev',8*GiB);f.output(tree,'clippy',GiB);
+    f.output(tree,'nts-dev',26*GiB);f.output(tree,'clippy',GiB);
   }
   // Explicit order, independent of the machine's clock or filesystem times.
   for(const [index,tree] of [old,newer,newest].entries()){
@@ -1125,11 +1258,11 @@ for(const cacheTag of [true,false])test('build admission reclaims surplus proven
   capacity.admitSync(join(root,'target'),'a build',{report:line=>assert.fail('reclamation readmits it: '+line)});
   assert.equal(existsSync(join(old,'target/nts-dev')),false);
   assert.ok(existsSync(join(newest,'target/nts-dev')));
-  assert.equal(existsSync(join(newer,'target')),false,'pressure reclaims toward the high watermark while keeping one warm target');
+  assert.ok(existsSync(join(newer,'target/nts-dev')),'pressure reclaims toward the high watermark while keeping two warm targets');
   assert.equal(readFileSync(evidence,'utf8'),'preserve this evidence');
   assert.ok(capacity.reading(f.dir).admitted);
   const log=readFileSync(join(f.dir,'.disk-reclaim.log'),'utf8').trim().split('\n').map(line=>JSON.parse(line));
-  assert.deepEqual(log.map(row=>row.root),[join(old,'target/clippy'),join(old,'target/nts-dev'),join(newer,'target')]);assert.ok(log.every(row=>row.kind==='free-build-output'));
+  assert.deepEqual(log.map(row=>row.root),[join(old,'target/clippy'),join(old,'target/nts-dev')]);assert.ok(log.every(row=>row.kind==='free-build-output'));
 });
 
 test('a disk wait names every retained warm target, unknown sibling and ownership guard',t=>{
@@ -1144,7 +1277,7 @@ test('a disk wait names every retained warm target, unknown sibling and ownershi
   const first=lines[0]!;
   assert.match(first,/^disk: a build waits for disk: 40\.0 GiB free, below the 40\.0 GiB floor\nDisk reclamation:/);
   for(const tree of trees)assert.ok(first.includes(tree),first);
-  assert.match(first,/one warm free target retained under pressure/);
+  assert.match(first,/two warm free targets retained/);
   assert.match(first,/unowned-scratch: unrecognized target content; writer: unknown/);
   assert.match(first,/protected-build.service owns WorkingDirectory/);
   assert.match(lines[1]!,/^disk: a build admitted after/);

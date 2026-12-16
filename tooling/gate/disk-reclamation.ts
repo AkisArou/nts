@@ -6,7 +6,7 @@ import type {TreePin} from '../landing/tree-pin.ts';
 // Reclaim only rebuildable outputs and clean, unbuilt pool worktrees. The
 // owner prepares outside the pool lock, commits a bounded detach under it,
 // then drains the detached payload outside it.
-import {appendFileSync,chmodSync,existsSync,lstatSync,readFileSync,readdirSync,realpathSync,rmSync,mkdirSync,renameSync,rmdirSync,unlinkSync} from 'node:fs';
+import {appendFileSync,chmodSync,closeSync,constants,existsSync,fstatSync,lstatSync,openSync,readFileSync,readdirSync,readSync,realpathSync,rmSync,mkdirSync,renameSync,rmdirSync,unlinkSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {durableRecord} from './durable-record.ts';
 import {ToolingInstrumentError} from '../differential/command-entry/instrument.ts';
@@ -48,13 +48,13 @@ type Identity={path:string;dev:number;ino:number;uid:number};
 type Candidate={tree:string;root:string;kind:ReclaimKind;identity:Identity[];service:boolean;target:string;movedAt:number;branch?:string;lock?:TargetLock};
 type ReclaimOrder = Pick<Candidate,'root'|'target'|'kind'|'movedAt'>;
 /** Order candidates and retain the current warm targets from one inventory. */
-export function orderReclamation(candidates:ReclaimOrder[],poolTargets:ReclaimTarget[],warmth:(target:ReclaimTarget)=>number,triggered:boolean,keep?:number){
-  // Keep one useful free target under pressure, two during idle upkeep. Stale markers and mere empty folders cannot
-  // displace a current completed generation; recent use breaks equal warmth.
+export function orderReclamation(candidates:ReclaimOrder[],poolTargets:ReclaimTarget[],warmth:(target:ReclaimTarget)=>number,keep=2){
+  // Stale markers and empty folders cannot displace a current completed generation.
+  // Recent use breaks equal warmth.
   const warmTargets=poolTargets.filter(target=>candidates.some(row=>row.target===target.target&&row.kind==='free-build-output'));
   warmTargets.sort((a,b)=>warmth(b)-warmth(a)||(candidates.find(row=>row.target===b.target)?.movedAt??0)-(candidates.find(row=>row.target===a.target)?.movedAt??0)||a.tree.localeCompare(b.tree));
-  const warmMinimum=triggered?1:Math.max(2,keep??2);
-  const warmReason=warmMinimum===1?'one warm free target retained under pressure':'two warm free targets retained';
+  const warmMinimum=Math.max(2,keep);
+  const warmReason=warmMinimum===2?'two warm free targets retained':`${warmMinimum} warm free targets retained`;
   const retained=new Set(warmTargets.filter(target=>warmth(target)>0).slice(0,warmMinimum).map(row=>row.target));
   const rank:Record<ReclaimKind,number>={'obsolete-profile':0,'test-scratch':1,'legacy-scratch':1,'unbuilt-checkout':2,'free-build-output':3,'detached-build-output':4};
   candidates.sort((a,b)=>rank[a.kind]-rank[b.kind]||a.movedAt-b.movedAt||a.root.localeCompare(b.root));
@@ -81,25 +81,33 @@ export function poolReclaimTargets(pool:ReclaimOptions['pool']):ReclaimTarget[]{
 }
 
 function physical(path:string):Identity[]{
-  const parts:Identity[]=[];
-  for(let current=resolve(path);;current=dirname(current)){
+  path=resolve(path);
+  const ancestors=[path];
+  while(dirname(ancestors[0]!)!==ancestors[0])ancestors.unshift(dirname(ancestors[0]!));
+  return ancestors.map(current=>{
     const info=lstatSync(current);
-    if(!info.isDirectory()||info.isSymbolicLink())throw Error('non-directory or aliased root: '+current);
-    if(current===resolve(path)&&info.uid!==process.getuid?.())throw Error('foreign root owner: '+current);
-    parts.push({path:current,dev:info.dev,ino:info.ino,uid:info.uid});
-    if(dirname(current)===current)return parts;
-  }
+    if(!info.isDirectory())throw Error('non-directory or aliased root: '+current);
+    if(current===path&&info.uid!==process.getuid?.())throw Error('foreign root owner: '+current);
+    return {path:current,dev:info.dev,ino:info.ino,uid:info.uid};
+  }).reverse();
 }
 function sameRoot(expected:Identity[]):void{
   const actual=physical(expected[0]!.path);
   if(JSON.stringify(actual)!==JSON.stringify(expected))throw Error('root or ancestor identity changed: '+expected[0]!.path);
 }
+/** Read one level without descending through links. The drainer uses the
+ * same directory check before chmod or walking a child. */
+function outputEntries(path:string,makeWritable=false){
+  const info=lstatSync(path,{throwIfNoEntry:false});
+  if(!info?.isDirectory())return [];
+  if(makeWritable){
+    if(info.uid!==process.getuid?.())throw Error('foreign output owner: '+path);
+    if((info.mode&0o700)!==0o700)chmodSync(path,(info.mode&0o7777)|0o700);
+  }
+  return readdirSync(path,{withFileTypes:true});
+}
 function writable(path:string):void{
-  const info=lstatSync(path);
-  if(!info.isDirectory()||info.isSymbolicLink())return;
-  if(info.uid!==process.getuid?.())throw Error('foreign output owner: '+path);
-  if((info.mode&0o700)!==0o700)chmodSync(path,(info.mode&0o7777)|0o700);
-  for(const entry of readdirSync(path,{withFileTypes:true}))if(entry.isDirectory())writable(join(path,entry.name));
+  for(const entry of outputEntries(path,true))if(entry.isDirectory())writable(join(path,entry.name));
 }
 function gitRead(git:Git,args:readonly string[],cwd=git.root):string{
   return infrastructureProbe({purpose:'disk reclamation Git ownership',command:'git',args:gitArguments(args),cwd,
@@ -228,6 +236,13 @@ function scratchKind(policy:ReturnType<typeof scratchPolicy>,name:string):'test-
   return policy.names[name]?'test-scratch':policy.legacy.includes(name)||/^interop-[a-zA-Z0-9_-]+$/.test(name)?'legacy-scratch':null;
 }
 const cargoProfiles=['nts-dev','clippy','debug','release'] as const;
+type CargoProfile=typeof cargoProfiles[number];
+const isCargoProfile=(name:string):name is CargoProfile=>cargoProfiles.some(profile=>profile===name);
+function buildProfilePath(target:string,root:string):CargoProfile|'clippy/debug'|null{
+  const name=basename(root);
+  if(dirname(root)===target&&isCargoProfile(name))return name;
+  return root===join(target,'clippy','debug')?'clippy/debug':null;
+}
 const cargoMetadata=/^(?:tmp|CACHEDIR\.TAG|\.rustc_info(?:[^/]*)\.json|\.rustdoc_fingerprint\.json)$/;
 /** Inventory only. Writer attribution alone grants no deletion; the scratch
  * owner separately checks declared namespaces and free-tree ownership. */
@@ -259,8 +274,9 @@ export class ProfileMarkerError extends Error{
  * missing marker or an unknown generation is 'unknown', which protects it. */
 export function profileMarker(output:string,current:string|null):'current'|'obsolete'|'unknown'{
   const file=join(output,'.nts-complete.json');
-  if(!existsSync(file))return 'unknown';
-  const text=readFileSync(file,'utf8');
+  if(!lstatSync(file,{throwIfNoEntry:false}))return 'unknown';
+  const text=readOutputFile(file,1024*1024);
+  if(text===undefined)throw new ProfileMarkerError(file,'invalid profile marker '+file);
   let record:{version:number;generation:unknown};
   try{record=JSON.parse(text) as typeof record;}catch(error){throw new ProfileMarkerError(file,errorText(error),error);}
   try{assertStateVersion(record,1,file);}catch(error){throw new ProfileMarkerError(file,errorText(error),error);}
@@ -298,8 +314,88 @@ export function* targetProfiles(target:string,generation:(name:BuildOutputName)=
 }
 function cargoCache(target:string):boolean{
   const file=join(target,'CACHEDIR.TAG');
-  try{return lstatSync(file).isFile()&&!lstatSync(file).isSymbolicLink()&&readFileSync(file,'utf8').startsWith('Signature: 8a477f597d28d172789f06886806bc55');}
-  catch(error){if(missing(error))return false;throw error;}
+  return readOutputFile(file,64*1024)?.startsWith('Signature: 8a477f597d28d172789f06886806bc55')??false;
+}
+
+const cargoProfileDirectories=new Set(['.fingerprint','build','deps','examples','incremental']);
+const cargoProfileLock=/^\.cargo-(?:[a-z]+-)*lock$/;
+const cargoFingerprint=/^.+-[a-f0-9]{16}$/;
+const cargoReceipt=/^(?:bin|lib|test-bin|test-lib|build-script|run-build-script)-[\w-]+$/;
+
+function readOutputFile(path:string,maxBytes:number):string|undefined{
+  const info=lstatSync(path,{throwIfNoEntry:false});
+  if(!info?.isFile()||info.size>maxBytes)return;
+  const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  try{
+    const opened=fstatSync(fd);
+    if(!opened.isFile()||opened.dev!==info.dev||opened.ino!==info.ino||opened.size!==info.size)return;
+    const bytes=Buffer.alloc(opened.size);
+    if(readSync(fd,bytes)!==bytes.length)return;
+    return bytes.toString('utf8');
+  }finally{closeSync(fd);}
+}
+
+/** Cargo can reuse a target directory nts created before it could tag it.
+ * Require its physical profile lock and fingerprint receipts. */
+function cargoProfileLayout(host:HostObservations,path:string):boolean{
+  removableDisk(host,path);
+  const entries=outputEntries(path);
+  if(!entries.some(entry=>entry.name==='.cargo-lock'&&entry.isFile())||
+    !entries.some(entry=>entry.name==='.fingerprint'&&entry.isDirectory()))return false;
+  const fingerprint=join(path,'.fingerprint'),artifacts=new Set<string>();
+  let proven=false;
+  for(const entry of outputEntries(fingerprint)){
+    if(!entry.isDirectory()||!cargoFingerprint.test(entry.name))continue;
+    const directory=join(fingerprint,entry.name);
+    for(const receipt of outputEntries(directory)){
+      if(!receipt.isFile()||!cargoReceipt.test(receipt.name))continue;
+      const digest=readOutputFile(join(directory,receipt.name),16);
+      if(!digest||!/^[a-f0-9]{16}$/.test(digest))continue;
+      const metadata=readOutputFile(join(directory,receipt.name+'.json'),1024*1024);
+      if(!metadata)continue;
+      let parsed:unknown;
+      try{parsed=JSON.parse(metadata);}catch{continue;}
+      if(!parsed||typeof parsed!=='object'||!('rustc' in parsed)||typeof parsed.rustc!=='number'||
+        !('target' in parsed)||typeof parsed.target!=='number'||!('profile' in parsed)||typeof parsed.profile!=='number')continue;
+      proven=true;
+      if(receipt.name.startsWith('bin-')){
+        const binary=receipt.name.slice(4);
+        artifacts.add(binary);artifacts.add(binary+'.d');
+      }else if(receipt.name.startsWith('lib-')){
+        const library='lib'+receipt.name.slice(4);
+        for(const extension of ['.d','.rlib','.so','.a'])artifacts.add(library+extension);
+      }
+    }
+  }
+  return proven&&entries.every(entry=>{
+    if(entry.isDirectory())return cargoProfileDirectories.has(entry.name);
+    if(!entry.isFile())return false;
+    if(artifacts.has(entry.name))return true;
+    if(!cargoProfileLock.test(entry.name))return false;
+    const lock=lstatSync(join(path,entry.name),{throwIfNoEntry:false});
+    return lock?.isFile()&&lock.size===0;
+  });
+}
+
+function cargoTargetLayout(target:string,tagged:boolean,proven:readonly string[]):boolean{
+  return (tagged||proven.length>0)&&outputEntries(target).every(entry=>{
+    if(isCargoProfile(entry.name))return tagged||entry.isDirectory()&&proven.includes(join(target,entry.name));
+    if(!cargoMetadata.test(entry.name))return false;
+    return tagged||(entry.name==='tmp'?entry.isDirectory():entry.isFile());
+  });
+}
+
+function clippyDebugLayout(host:HostObservations,debug:string):boolean{
+  return cargoCache(dirname(debug))&&isDirectory(debug)&&cargoProfileLayout(host,debug);
+}
+
+/** A failed Clippy run can leave scheduling history in its Cargo target.
+ * Its proven debug profile can be detached on its own. */
+function cargoOutputRoot(host:HostObservations,path:string,name:CargoProfile):string|null{
+  if(name!=='clippy')return cargoProfileLayout(host,path)?path:null;
+  const debug=join(path,'debug');
+  if(!clippyDebugLayout(host,debug))return null;
+  return cargoTargetLayout(path,false,[debug])?path:debug;
 }
 /** Include routine warmth/branch decisions too when admission actually refuses. */
 export function describeReclamation(...reports:(ReclaimReport|null|undefined)[]):string{
@@ -372,11 +468,11 @@ function present(path:string):boolean{try{lstatSync(path);return true;}catch(err
 function assertTargetTrash(location:TrashLocation,row:TrashManifest,entry:string):void{
   const target=location.target;
   if(!target)return;
-  const {root,kind}=row.removal,name=basename(root);
-  const allowed=kind==='obsolete-profile'?['debug','nts-dev','clippy'].includes(name):!target.service&&(
-    kind==='free-build-output'||kind==='detached-build-output'?cargoProfiles.some(profile=>profile===name):
-      scratchKind(scratchPolicy(),name)===kind);
-  if(dirname(root)!==target.target||!allowed)throw Error('disk trash manifest does not name '+
+  const {root,kind}=row.removal,name=basename(root),direct=dirname(root)===target.target;
+  const allowed=kind==='obsolete-profile'?direct&&['debug','nts-dev','clippy'].includes(name):!target.service&&(
+    kind==='free-build-output'||kind==='detached-build-output'?buildProfilePath(target.target,root)!==null:
+      direct&&scratchKind(scratchPolicy(),name)===kind);
+  if(!allowed)throw Error('disk trash manifest does not name '+
     (target.service?'an obsolete profile':'approved output')+' in its declared target: '+entry);
 }
 /** Each drainer acquires under the pool lock, but keeps only its entry owner
@@ -546,6 +642,8 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
     return presence.detachedAt!;
   };
   const marker=(path:string,name:BuildOutputName,tree?:string)=>profileMarker(path,tree?(existsSync(join(tree,'Cargo.toml'))?buildGeneration(tree,name):null):generations[name]);
+  const completed=(path:string,name:CargoProfile)=>(name==='nts-dev'||name==='clippy')&&marker(path,name)!=='unknown';
+  const unprovenProfile='profile has neither Cargo cache identity nor a completion marker, and no proven Cargo profile layout';
   const scratch=scratchPolicy();
   const assertUnclaimed=(root:string):void=>{
     const owner=options.protectedRoots().flatMap(owner=>[owner.root,owner.target]).find(path=>under(resolve(path),root)||under(root,resolve(path)));
@@ -568,17 +666,19 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
     }
     const whole=sameMount(disk,poolDisk)&&
       sameMount(disk,host.disk(dirname(target.target)))&&!disk.mountIdentity?.descendants.length;
-    if(!leftovers.length&&cache&&whole)add(target,target.target,kind,movedAt,branch);
-    else for(const name of cargoProfiles){
-      if(name==='debug'&&kind==='free-build-output')continue; // The obsolete-profile owner already offered it.
+    const proven:string[]=[];
+    for(const name of cargoProfiles){
+      const offered=name!=='debug'||kind==='detached-build-output'; // Free debug is already an obsolete-profile candidate.
       const output=join(target.target,name);
       if(!isDirectory(output))continue;
-      // A successful owner marker proves the profile even where older
-      // writers omitted the top-level Cargo tag. Unknown siblings survive.
-      const proven=cache||((name==='nts-dev'||name==='clippy')&&marker(output,name)!=='unknown');
-      if(proven)add(target,output,kind,movedAt,branch);
-      else keep(output,'profile has neither Cargo cache identity nor a completion marker');
+      try{
+        const root=cache||completed(output,name)?output:cargoOutputRoot(host,output,name);
+        if(root)proven.push(root);
+        else if(offered)keep(output,unprovenProfile);
+      }catch(error){if(offered&&!missing(error))keep(output,error);}
     }
+    if(!leftovers.length&&whole&&cargoTargetLayout(target.target,cache,proven))add(target,target.target,kind,movedAt,branch);
+    else for(const root of proven)if(root!==join(target.target,'debug')||kind==='detached-build-output')add(target,root,kind,movedAt,branch);
   };
   for(const target of [...poolTargets,...options.services]){
     const start=candidates.length;
@@ -611,7 +711,7 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
     }catch(error){candidates.length=start;if(!missing(error))keep(target.tree,error);}
   }
   const warmth=(target:ReclaimTarget)=>['nts-dev','clippy'].filter(name=>isDirectory(join(target.target,name))&&marker(join(target.target,name),name as BuildOutputName)==='current').length;
-  const {retained,warmReason}=orderReclamation(candidates,poolTargets,warmth,report.triggered,options.maintenance?.keep);
+  const {retained,warmReason}=orderReclamation(candidates,poolTargets,warmth,options.maintenance?.keep);
   for(const candidate of candidates){
     const {root,tree,kind}=candidate;
     const freeBytes=options.freeBytes();report.after=freeBytes;
@@ -649,17 +749,21 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
           if(candidate.service||candidate.branch||dirname(root)!==candidate.target||scratchKind(scratch,basename(root))!==kind)throw Error('scratch is not in a free tree or declared namespace');
           if(gitRead(pool.git,['ls-files','--','target/'+basename(root)],tree))throw Error('tracked target scratch');
         }else if((kind==='free-build-output'||kind==='detached-build-output')&&root!==candidate.target){
-          const name=basename(root);
-          if(dirname(root)!==candidate.target||!cargoProfiles.some(profile=>profile===name))throw Error('unrecognized Cargo profile');
+          const name=buildProfilePath(candidate.target,root);
+          if(!name)throw Error('unrecognized Cargo profile');
           if(gitRead(pool.git,['ls-files','--','target/'+name],tree))throw Error('tracked target content');
-          const completed=(name==='nts-dev'||name==='clippy')&&marker(root,name)!=='unknown';
-          if(!cargoCache(candidate.target)&&!completed)throw Error('profile has neither Cargo cache identity nor a completion marker');
+          const proven=name==='clippy/debug'?clippyDebugLayout(host,root):
+            completed(root,name)||cargoCache(candidate.target)||cargoOutputRoot(host,root,name)===root;
+          if(!proven)throw Error(unprovenProfile);
         }else if(kind==='free-build-output'||kind==='detached-build-output'){
           if(gitRead(pool.git,['ls-files','--','target'],tree))throw Error('tracked target content');
-          for(const name of ['nts-dev','clippy'] as const)if(isDirectory(join(root,name)))marker(join(root,name),name);
-          const allowed=(name:string)=>cargoProfiles.some(profile=>profile===name)||cargoMetadata.test(name);
-          for(const name of readdirSync(root))if(!allowed(name))throw Error('unrecognized target content: '+name);
-          if(!cargoCache(root))throw Error('target lacks Cargo cache identity');
+          const cache=cargoCache(root),proven:string[]=[];
+          for(const name of cargoProfiles){
+            const profile=join(root,name);
+            if(!isDirectory(profile))continue;
+            if(completed(profile,name)||cache||cargoOutputRoot(host,profile,name)===profile)proven.push(profile);
+          }
+          if(!cargoTargetLayout(root,cache,proven))throw Error('target contents lack Cargo provenance: '+root);
         }else if(basename(root)!=='debug'&&marker(root,basename(root) as BuildOutputName,candidate.service?tree:undefined)!=='obsolete')throw Error('profile is no longer obsolete');
       };
       const location:TrashLocation=sameMount(disk,host.disk(pool.dir))?{parent:pool.dir}:

@@ -2112,12 +2112,17 @@ the tooling strict checker owns the source's type checking.
   filesystem's low watermark, it removes in cost order until free reaches its
   high watermark: obsolete
   whole profile generations, clean unbuilt pool checkouts, then free pool build
-  output while keeping one compatible warm target under pressure (two at idle), then held trees' Cargo `target/`
+  output while keeping two compatible warm targets, then held trees' Cargo `target/`
   whose workers are explicitly detached, oldest detachment first. This last
   kind runs only under pressure, never from elapsed idleness. Free and
   detached held targets containing unknown siblings offer their recognized
-  Cargo profiles separately:
-  a Cargo cache tag or a validated owner completion marker proves the profile.
+  Cargo profiles separately. A Cargo cache tag or a validated owner completion
+  marker proves ordinary profile ownership. A profile fallback requires a
+  regular `.cargo-lock`, Cargo fingerprint receipts and recognized output
+  names. A markerless Clippy cache with its own `CACHEDIR.TAG` and paired
+  evidence in `clippy/debug` offers the whole cache if its wrapper contains
+  only Cargo output and metadata. When the wrapper also holds scheduling
+  history or other unrecognized entries, it offers `clippy/debug` separately.
   Unknown siblings remain by path, with their writer where known; they cannot
   veto removal of an independently proven profile. Each profile removal holds
   its intent and tree resource fence through detachment and repeats the
@@ -2127,9 +2132,10 @@ the tooling strict checker owns the source's type checking.
   including the warm minimum. The hourly count reports retained target siblings by path and
   known writer without granting deletion. Held target removal preserves
   branches, commits and uncommitted work outside `target/`. Its whole-target
-  grant requires Cargo cache identity, recognized build contents and no tracked
-  target files; each independent profile grant requires its own provenance
-  and no tracked files inside that profile.
+  grant requires recognized build contents and no tracked target files. A
+  target without a Cargo cache tag also requires independent provenance for
+  every profile. Each independent profile grant requires provenance and no
+  tracked files inside that profile.
   The landing and full-check trees offer
   only obsolete generations, never their current build output. Pins, hand gates,
   records and benchmark targets declared by `keep.json` use the same rule, judged
@@ -3109,8 +3115,8 @@ the first node task.
   `DiskCapacity`. Cargo
   `target/tmp` is metadata, outside legacy scratch retirement. Pin waits and
   pidless-lock grace use the shared monotonic clock capability. Every declared target uses its own generation for obsolete profiles;
-  current output stays. Pressure keeps one compatible warm free tree, idle
-  upkeep two. Compiler tests and interop write into explicit scratch roots;
+  current output stays. Pressure and idle upkeep keep two compatible warm
+  free trees. Compiler tests and interop write into explicit scratch roots;
   only clean free trees offer those roots and the bounded legacy migration
   ([reclamation decision](records/notebooks/decisions-log.md#gate-disk-deletion-policies-11-25),
   [hourly admission decision](records/notebooks/decisions-log.md#hourly-upkeep-precedes-count-admission-12-06)).
@@ -3489,9 +3495,16 @@ death; an absent timestamp remains explicit after forced termination.
   live ownership remain protected under both locks. Admission refusals retain
   the decisions that prevented reclaiming enough space.
 
+- **A tagless Cargo target can prove its profiles independently.** A regular
+  `.cargo-lock`, Cargo fingerprint receipts and the recognized profile layout supply provenance
+  when the target directory was created before Cargo wrote to it. A whole
+  target needs provenance for every profile and only approved top-level
+  entries. Pressure and hourly upkeep retain two compatible warm free targets.
+  [Decision log](records/notebooks/decisions-log.md#reclaim-tagless-cargo-output-12-16)
+
 - **Pressure reclamation uses ownership provenance**: only approved rebuildable
   outputs and clean unbuilt pool checkouts may be removed under the capacity
-  lock. Current service builds remain; one warm free target remains under pressure and two at idle. Non-dumpable
+  lock. Current service builds remain, and two compatible free targets stay warm. Non-dumpable
   processes outside nts are recorded by cgroup provenance; unreadable tool
   processes or cgroups refuse
   ([log](records/notebooks/decisions-log.md#pressure-reclamation-uses-ownership-provenance-11-14)).

@@ -149,7 +149,7 @@ export function observedPool(size = 2, options: PoolOptions = {}, dir = "/observ
           else for (const name of ["nts-dev", "clippy"]) if (completed(path, name) || cache && files.existsSync(join(target, name))) add(join(target, name), kind);
         }
         const { retained, warmReason } = orderReclamation(candidates, inventory,
-          target => ["nts-dev", "clippy"].filter(name => completed(target.tree, name)).length, triggered, maintenance?.keep);
+          target => ["nts-dev", "clippy"].filter(name => completed(target.tree, name)).length, maintenance?.keep);
         for (const candidate of candidates) {
           if (triggered && report.after >= before.highBytes) break;
           if (!triggered && maintenance && candidate.movedAt >= maintenance.before) continue;
