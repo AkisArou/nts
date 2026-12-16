@@ -2850,14 +2850,31 @@ fn reference_comparison(
     ))
 }
 
-/// `x === null` and `x !== null`, as a comparison of addresses.
+/// A string-building operation's refusal test (`hir::string_limit`), which
+/// asks its answer's length rather than its address. The refused string is
+/// the one string longer than the limit, so the two answers agree, and the
+/// length is in the header the operation wrote. Comparing with the refused
+/// string's address kept that address in a register across the whole run
+/// (`str-concat-pair`).
+fn refusal_test(func: &Func, op: &nts_core::hir::Op, name: &str) -> Option<String> {
+    let built = nts_core::hir::string_limit::refused(func, op)?;
+    Some(format!(
+        "{name} = {}->length > NTS_STRING_LIMIT;",
+        value_name(built)
+    ))
+}
+
+/// `x === null` and `x !== null`, as a comparison of addresses, and a
+/// refusal test, which is not one ([`refusal_test`]).
 fn null_comparison(
     func: &Func,
+    op: &nts_core::hir::Op,
     name: &str,
-    bin: BinOp,
-    lhs: ValueId,
-    rhs: ValueId,
+    (bin, lhs, rhs): (BinOp, ValueId, ValueId),
 ) -> Option<String> {
+    if let Some(text) = refusal_test(func, op, name) {
+        return Some(text);
+    }
     // The refused string is an address too: the runtime's one immortal string
     // (`nts_string_refused`), which no string the program built can be.
     let absent = |value: ValueId| {
@@ -6296,21 +6313,11 @@ fn binary_text(
         return text;
     }
 
-    // A string-building operation's refusal test (`hir::string_limit`) asks
-    // its result's length, not its address. The refused string is the one
-    // string longer than the limit, so the two answers agree; the length is
-    // already in the header the operation just wrote, where comparing with the
-    // sentinel's address kept that address in a register across the whole
-    // span (`str-concat-pair`).
-    if let Some(built) = nts_core::hir::string_limit::refused(func, op) {
-        return format!("{name} = {}->length > NTS_STRING_LIMIT;", value_name(built));
-    }
-
     // A comparison against the absent reference is a comparison of addresses,
     // whatever the other side is. It has to come before the string rule below:
     // `s === null` is a question about the pointer, and answering it by reading
     // through the pointer would read through the null one.
-    if let Some(text) = null_comparison(func, name, bin, lhs, rhs) {
+    if let Some(text) = null_comparison(func, op, name, (bin, lhs, rhs)) {
         return text;
     }
 
@@ -7188,12 +7195,6 @@ fn emit_op(
             let ty = c_type_of(context.program, &op.ty, &op.origin)?;
             format!("{name} = ({ty})0;")
         }
-        // What a string-building helper answers past the language's limit
-        // (`hir::string_limit`). A refusal test reads its built string's
-        // length rather than the refused string (`operands_in_c`), so one
-        // only tests read is not emitted.
-        OpKind::RefusedString if !context.read.contains(&value) => return Ok(()),
-        OpKind::RefusedString => format!("{name} = NTS_REFUSED_STRING;"),
         // Enough digits to round-trip an f64 exactly. Fewer would change the
         // program's arithmetic.
         OpKind::ConstFloat(v) => format!("{name} = {};", float_literal(*v)),
@@ -7461,10 +7462,17 @@ fn emit_op(
         }
         // A cast has no effect, so one nothing reads in C is not emitted: the
         // remainder `float_remainder` answers from the integers beneath its
-        // operands leaves exactly that behind (`operands_in_c`).
-        OpKind::Convert(_) | OpKind::NativeStringView { .. } if !context.read.contains(&value) => {
+        // operands leaves exactly that behind (`operands_in_c`). So does a
+        // refusal test, which reads its built string's length and not the
+        // refused string.
+        OpKind::Convert(_) | OpKind::NativeStringView { .. } | OpKind::RefusedString
+            if !context.read.contains(&value) =>
+        {
             return Ok(());
         }
+        // What a string-building helper answers past the language's limit
+        // (`hir::string_limit`).
+        OpKind::RefusedString => format!("{name} = NTS_REFUSED_STRING;"),
         // The string itself, as the opaque type C reads it through.
         OpKind::NativeStringView { string } => {
             let target = match &op.ty {
