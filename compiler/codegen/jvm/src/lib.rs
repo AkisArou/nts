@@ -3747,25 +3747,38 @@ fn dispatch_forwarders(
                     Some(default),
                 );
             } else {
+                // **An abstract override still answers what it overrides.**
+                // `abstract choose(): string` over `choose(mark): string` is a
+                // second method on the JVM, and a concrete subclass agreeing
+                // with its abstract parent gets no bridge of its own: without
+                // this one, a call through the root was an
+                // `AbstractMethodError` on every implementation below it.
+                if let Some(bridge) = bridge {
+                    let mut locals = dispatch_locals(package, program, layout, target, &origin)?;
+                    locals.extend(bridge.dropped);
+                    let class = types::class_name(package, layout);
+                    let body = forwarding_bridge(
+                        pool,
+                        &class,
+                        target,
+                        &member,
+                        &descriptor,
+                        locals,
+                        &origin,
+                    )?;
+                    builder.method(
+                        access::PUBLIC | access::BRIDGE | access::SYNTHETIC,
+                        member.clone(),
+                        bridge.descriptor,
+                        Some(body),
+                    );
+                }
                 builder.method(access::PUBLIC | access::ABSTRACT, member, descriptor, None);
             }
             continue;
         }
 
-        let mut locals = vec![VType::Object(types::class_name(package, layout))];
-        for (index, param) in target.params.iter().enumerate().skip(1) {
-            let Some(vtype) = types::vtype(
-                types::Shape::packaged(program, package).parameter(target, index),
-                &param.ty,
-            ) else {
-                return Err(Diagnostic::error(
-                    "NTS4008",
-                    format!("`{func_name}` takes a parameter with no representation"),
-                    origin.location,
-                ));
-            };
-            locals.push(vtype);
-        }
+        let locals = dispatch_locals(package, program, layout, target, &origin)?;
         let code_locals = locals.clone();
         let slots: u16 = locals.iter().map(VType::slots).sum();
         let mut code = Code::new(locals, slots);
@@ -3837,6 +3850,32 @@ fn dispatch_forwarders(
         builder.method(access::PUBLIC, member, descriptor, Some(rendered));
     }
     Ok(())
+}
+
+/// A dispatch method's frame: the receiver as this layout's class, then the
+/// target's own parameters.
+fn dispatch_locals(
+    package: &str,
+    program: &JvmProgram<'_>,
+    layout: &nts_core::hir::Layout,
+    target: &nts_core::hir::Func,
+    origin: &nts_semantic_schema::Origin,
+) -> Result<Vec<VType>, Diagnostic> {
+    let mut locals = vec![VType::Object(types::class_name(package, layout))];
+    for (index, param) in target.params.iter().enumerate().skip(1) {
+        let Some(vtype) = types::vtype(
+            types::Shape::packaged(program, package).parameter(target, index),
+            &param.ty,
+        ) else {
+            return Err(Diagnostic::error(
+                "NTS4008",
+                format!("`{}` takes a parameter with no representation", target.name),
+                origin.location,
+            ));
+        };
+        locals.push(vtype);
+    }
+    Ok(locals)
 }
 
 fn dispatch_conflict(

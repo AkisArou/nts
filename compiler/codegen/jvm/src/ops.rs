@@ -7257,8 +7257,25 @@ impl Emitter<'_> {
         for &arg in args {
             self.load(code, pool, arg)?;
         }
-        let member = crate::hierarchy::slot_member(self.program, slot as usize, declared)
+        // **The name the receiver's class declares the slot under**, by the
+        // derivation its forwarders are named with (`declared_member`), not
+        // a second one from the declaration's own name: a call through an
+        // override whose result the slot bridges names that override's
+        // projection, while the class publishes the slot under its root's.
+        let declaring = match self.ty(receiver) {
+            HirType::Managed(ManagedType::Object(id)) => self.program.layout(*id),
+            _ => None,
+        };
+        let member = declaring
+            .map(|layout| crate::hierarchy::declared_member(self.program, layout, slot as usize))
+            .transpose()
+            .map(Option::flatten)
             .map_err(|reason| crate::name_refusal(self.program, reason))?;
+        let member = match member {
+            Some(member) => member,
+            None => crate::hierarchy::slot_member(self.program, slot as usize, declared)
+                .map_err(|reason| crate::name_refusal(self.program, reason))?,
+        };
         // Which instruction, decided by what the receiver's static type
         // is emitted as. The two are not interchangeable: they resolve
         // through different constant-pool tags, and the wrong one is an
