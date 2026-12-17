@@ -231,7 +231,8 @@ export class AbortSignal extends EventTarget implements AbortSignalOperations {
           algorithm.active = false;
           this.#abortAlgorithmCount--;
           try {
-            algorithm.callback();
+            const callback = algorithm.callback;
+            callback();
           } catch (error) {
             this[eventTargetReportError](error);
           }

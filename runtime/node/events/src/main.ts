@@ -41,8 +41,11 @@ import {
 import { emitProcessWarning } from "../../internal/process-warning.ts";
 import { inspect } from "../../util/src/inspect.ts";
 import {
+  Event as WebEvent,
   EventTarget as WebEventTarget,
   addInternalEventListener,
+  eventBegin,
+  eventEnd,
 } from "../../../web-platform/src/core/events.ts";
 
 /** @ntsAbi managed */
@@ -1404,8 +1407,18 @@ export function addAbortListener(signal: unknown, listener: unknown): Disposable
   }
 
   if (signal.aborted) {
-    nts_node_enqueue_microtask(listener);
-    return new AbortListenerDisposable();
+    let active = true;
+    nts_node_enqueue_microtask(() => {
+      if (!active) return;
+      const event = new WebEvent("abort");
+      event[eventBegin](signal as unknown as WebEventTarget, true);
+      try {
+        listener(event);
+      } finally {
+        event[eventEnd]();
+      }
+    });
+    return new AbortListenerDisposable(() => { active = false; });
   }
 
   // Node registers this one so that it runs even after another listener has
