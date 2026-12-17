@@ -6,6 +6,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 mod host_reach;
 mod promises;
 mod reachable;
+mod region;
+mod source_facts;
 use reachable::{Literal, Reachable};
 
 use super::capture_discovery::ClosureSource;
@@ -22,6 +24,7 @@ use crate::hir::{Op, ValueId, is_closure_type, runtime};
 pub(super) enum CutProbe {
     Ordinary,
     Collect,
+    Opaque(NodeId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -33,6 +36,7 @@ pub(super) struct RegisteredCallback {
 pub(super) enum CutEffect {
     Write(u32),
     Register(RegisteredCallback),
+    Region(NodeId),
 }
 
 pub(super) struct FinalizerInput {
@@ -48,6 +52,26 @@ enum AuthoredBody {
         member: NodeId,
         instance: Option<TypeId>,
     },
+}
+
+impl AuthoredBody {
+    fn declaration(self) -> NodeId {
+        match self {
+            Self::Function(declaration) => declaration,
+            Self::Member { member, .. } => member,
+        }
+    }
+
+    fn lower(self, probe: &mut FuncBuilder) -> Result<Func, Diagnostic> {
+        match self {
+            Self::Function(declaration) => probe.lower_function(declaration),
+            Self::Member {
+                owner,
+                member,
+                instance,
+            } => probe.lower_method_of(owner, member, instance),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -125,16 +149,21 @@ impl Lowered {
 
 /// A partial lowering never certifies a write set. Any edge whose effects we
 /// cannot prove must keep the program's conservative set of possible writes.
-pub(super) enum CutWrites {
-    Resolved(FxHashSet<u32>),
-    Unresolved,
+pub(super) struct CutWrites {
+    written: Option<FxHashSet<u32>>,
+    labels: Vec<nts_diagnostics::Label>,
 }
 
 impl CutWrites {
-    pub(super) fn include(self, shared: &Shared, probe: &FuncBuilder, into: &mut Vec<u32>) {
-        match self {
-            Self::Resolved(written) => into.extend(written),
-            Self::Unresolved => into.extend(probe.module.possible_cut_writes.get_or_init(|| {
+    pub(super) fn include(
+        self,
+        shared: &Shared,
+        probe: &FuncBuilder,
+        into: &mut Vec<u32>,
+    ) -> Vec<nts_diagnostics::Label> {
+        match self.written {
+            Some(written) => into.extend(written),
+            None => into.extend(probe.module.possible_cut_writes.get_or_init(|| {
                 // This census belongs to the whole program. In particular it
                 // cannot depend on the locals of the first cut that asks.
                 shared
@@ -142,6 +171,7 @@ impl CutWrites {
                     .all_cut_writes()
             })),
         }
+        self.labels
     }
 }
 
@@ -152,9 +182,104 @@ struct Effects<'a> {
     refused_bodies: FxHashSet<String>,
     closures: FxHashSet<(RegisteredCallback, bool)>,
     written: FxHashSet<u32>,
+    labels: Vec<nts_diagnostics::Label>,
+    fallback: bool,
+    regions: FxHashSet<(NodeId, String)>,
+    foreign_counts: Option<bool>,
 }
 
-impl Effects<'_> {
+impl<'a> Effects<'a> {
+    fn new(shared: &'a Shared, lowered: &'a Lowered) -> Self {
+        Self {
+            shared,
+            lowered,
+            calls: FxHashMap::default(),
+            refused_bodies: FxHashSet::default(),
+            closures: FxHashSet::default(),
+            written: FxHashSet::default(),
+            labels: Vec::new(),
+            fallback: false,
+            regions: FxHashSet::default(),
+            foreign_counts: None,
+        }
+    }
+
+    fn finish(self, result: Option<()>) -> CutWrites {
+        CutWrites {
+            written: result.map(|()| self.written),
+            labels: self.labels,
+        }
+    }
+
+    fn write(&mut self, global: u32, _at: nts_diagnostics::Location) {
+        self.written.insert(global);
+    }
+
+    fn call_from_region(&mut self, probe: &FuncBuilder, at: NodeId, callee: &Callee) -> Option<()> {
+        // A placed body still uses the call graph. A refused direct body
+        // reached with opaque inputs can be walked as source immediately.
+        if let Callee::Direct(name) = callee
+            && let Some(Some(source)) = self.lowered.refused_bodies.get(name)
+            && !self
+                .lowered
+                .program
+                .funcs
+                .iter()
+                .any(|function| function.name == *name)
+        {
+            let context = Self::refused_probe(self.shared, probe, source, CutProbe::Collect);
+            let declaration = source.body.declaration();
+            if self
+                .regions
+                .contains(&(declaration, context.suffix.clone()))
+            {
+                return Some(());
+            }
+            self.label(
+                probe.location(declaration),
+                format!("opaque replay reached refused authored body {name}"),
+            );
+            return self.visit_authored_region(&context, declaration);
+        }
+        if self.call(probe, callee, None, std::iter::empty()).is_some() {
+            Some(())
+        } else {
+            self.unresolved(
+                probe.location(at),
+                format_args!("unresolved call to {callee:?}"),
+            )
+        }
+    }
+
+    fn label(&mut self, location: nts_diagnostics::Location, message: impl Into<String>) {
+        self.labels.push(nts_diagnostics::Label {
+            location,
+            message: message.into(),
+        });
+    }
+
+    fn unresolved(
+        &mut self,
+        at: nts_diagnostics::Location,
+        reason: impl std::fmt::Display,
+    ) -> Option<()> {
+        if !self.fallback {
+            self.fallback = true;
+            self.label(at, format!("full binding-write set: {reason}"));
+        }
+        None
+    }
+
+    fn writes_only_array_storage(&mut self, probe: &FuncBuilder, name: &str) -> bool {
+        // The same helper contract used by field borrows. With no counted
+        // foreign handles, releasing a removed element cannot re-enter source.
+        crate::hir::keeps_field_borrows(name)
+            && probe.foreign.is_empty()
+            && !*self
+                .foreign_counts
+                .get_or_insert_with(|| crate::hir::own::holds_foreign_counts(&self.lowered.program))
+    }
+
     fn body(
         &mut self,
         probe: &FuncBuilder,
@@ -173,6 +298,7 @@ impl Effects<'_> {
                             self.written.insert(global);
                         }
                         CutEffect::Register(callback) => self.closure(probe, callback, false)?,
+                        CutEffect::Region(statement) => self.visit_opaque(probe, statement)?,
                     }
                 }
             }
@@ -190,17 +316,21 @@ impl Effects<'_> {
                         .first()
                         .is_some_and(|result| private_promises.contains(result)) => {}
                 OpKind::Call { callee, args, .. } => {
-                    self.call(
+                    if self.call(
                         probe,
                         callee,
                         args.first().map(|arg| &values[arg.0 as usize].ty),
                         args.iter().map(|&arg| reachable.value(arg)),
-                    )?;
+                    ).is_none() {
+                        return self.unresolved(op.origin.location, format_args!("unresolved call to {callee:?}"));
+                    }
                 }
                 OpKind::Yield { .. }
                 | OpKind::Suspend { .. }
                 | OpKind::PromiseSubscribe { .. }
-                | OpKind::DelegateInvoke { .. } => return None,
+                | OpKind::DelegateInvoke { .. } => {
+                    return self.unresolved(op.origin.location, "an invocation that can suspend or delegate");
+                }
                 // The driver observes the module after microtasks have run.
                 // The unsplit HIR keeps await success in this block and
                 // reachability follows the rejection into its handler.
@@ -215,7 +345,7 @@ impl Effects<'_> {
                 | OpKind::ViewOfClass { .. }
                 | OpKind::CellReady { .. } => {}
                 _ if !crate::hir::dce::has_effects(op) => {}
-                _ => return None,
+                _ => return self.unresolved(op.origin.location, format_args!("unclassified operation {:?}", op.kind)),
             }
         }
         Some(())
@@ -296,7 +426,8 @@ impl Effects<'_> {
             // the handler that would receive the throw from the ordinary call.
             Callee::External(name)
                 if runtime::cannot_write_authored_bindings(name)
-                    || crate::hir::dce::unused_runtime_result_is_inert(name) =>
+                    || crate::hir::dce::unused_runtime_result_is_inert(name)
+                    || self.writes_only_array_storage(probe, name) =>
             {
                 Some(())
             }
@@ -355,22 +486,26 @@ impl Effects<'_> {
     }
 
     fn refused_body(&mut self, caller: &FuncBuilder, source: &RefusedBody) -> Option<()> {
-        let mut probe = self
-            .shared
-            .builder(caller.snapshot, caller.foreign, source.copy.clone());
-        probe.cut_probe = CutProbe::Collect;
+        let declaration = source.body.declaration();
+        let shared = self.shared;
+        self.replay_authored(
+            declaration,
+            |mode| Self::refused_probe(shared, caller, source, mode),
+            |probe| source.body.lower(probe),
+        )
+    }
+
+    fn refused_probe<'b>(
+        shared: &'b Shared,
+        caller: &FuncBuilder<'b>,
+        source: &RefusedBody,
+        mode: CutProbe,
+    ) -> FuncBuilder<'b> {
+        let mut probe = shared.builder(caller.snapshot, caller.foreign, source.copy.clone());
+        probe.cut_probe = mode;
         probe.retyped_symbols.clone_from(&source.retyped_symbols);
         probe.member_retyped.clone_from(&source.member_retyped);
-        let func = match source.body {
-            AuthoredBody::Function(declaration) => probe.lower_function(declaration),
-            AuthoredBody::Member {
-                owner,
-                member,
-                instance,
-            } => probe.lower_method_of(owner, member, instance),
-        }
-        .ok()?;
-        self.function(&probe, &func, &[], Some(&probe.probed_cut_effects))
+        probe
     }
 
     fn closure(
@@ -390,15 +525,66 @@ impl Effects<'_> {
         if !(info.source.has_authored_captures() || info.source.wraps()) {
             return None;
         }
-        let mut probe =
-            self.shared
-                .builder(caller.snapshot, caller.foreign, closure_copy(info, raises));
+        let shared = self.shared;
+        if info.source.has_authored_captures() {
+            return self.replay_authored(
+                info.node,
+                |mode| {
+                    let mut probe =
+                        shared.builder(caller.snapshot, caller.foreign, closure_copy(info, raises));
+                    probe.cut_probe = mode;
+                    probe.probed_finalizer_input =
+                        registry.and_then(|site| probe.cut_finalizer_input(site, info.node));
+                    probe.retyped_symbols =
+                        closure_aliases(caller.snapshot, &shared.closures, index);
+                    probe
+                },
+                |probe| probe.lower_closure(index, info),
+            );
+        }
+        let mut probe = shared.builder(caller.snapshot, caller.foreign, closure_copy(info, raises));
         probe.cut_probe = CutProbe::Collect;
-        probe.probed_finalizer_input =
-            registry.and_then(|site| probe.cut_finalizer_input(site, info.node));
-        probe.retyped_symbols = closure_aliases(caller.snapshot, &self.shared.closures, index);
-        let func = probe.lower_closure(index, info).ok()?;
-        self.function(&probe, &func, &[], Some(&probe.probed_cut_effects))
+        match probe.lower_closure(index, info) {
+            Ok(function) => self.function(&probe, &function, &[], Some(&probe.probed_cut_effects)),
+            Err(error) => self.unresolved(error.primary, error.message),
+        }
+    }
+
+    /// Retry a terminal statement in a fresh builder. Since there is no
+    /// continuation in the body, it cannot observe locals from the region.
+    /// Other refusals widen to the body, including parameter defaults.
+    fn replay_authored<'b>(
+        &mut self,
+        declaration: NodeId,
+        build: impl Fn(CutProbe) -> FuncBuilder<'b>,
+        lower: impl Fn(&mut FuncBuilder<'b>) -> Result<Func, Diagnostic>,
+    ) -> Option<()> {
+        let mut probe = build(CutProbe::Collect);
+        let error = match lower(&mut probe) {
+            Ok(function) => {
+                return self.function(&probe, &function, &[], Some(&probe.probed_cut_effects));
+            }
+            Err(error) => error,
+        };
+        if let Some(statement) = probe.terminal_cut_statement(declaration) {
+            let mut retry = build(CutProbe::Opaque(statement));
+            if let Ok(function) = lower(&mut retry) {
+                self.label(
+                    probe.location(statement),
+                    format!("opaque replay statement: {}", error.message),
+                );
+                return self.function(&retry, &function, &[], Some(&retry.probed_cut_effects));
+            }
+        }
+        self.label(
+            probe.location(declaration),
+            format!(
+                "opaque replay widened to enclosing authored body: {}",
+                error.message
+            ),
+        );
+        let region = build(CutProbe::Collect);
+        self.visit_authored_region(&region, declaration)
     }
 }
 
@@ -489,7 +675,32 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn probing_cut_writes(&self) -> bool {
-        self.cut_probe == CutProbe::Collect
+        self.cut_probe != CutProbe::Ordinary
+    }
+
+    pub(super) fn place_opaque_cut_statement(&mut self, statement: NodeId) -> bool {
+        if self.cut_probe != CutProbe::Opaque(statement) {
+            return false;
+        }
+        self.place_cut_effects(statement, vec![CutEffect::Region(statement)]);
+        true
+    }
+
+    fn terminal_cut_statement(&self, declaration: NodeId) -> Option<NodeId> {
+        let statement = self.cut_failed_statement?;
+        if !matches!(
+            self.kind_of(statement),
+            Some(
+                syntax::EXPRESSION_STATEMENT | syntax::FOR_OF_STATEMENT | syntax::FOR_IN_STATEMENT
+            )
+        ) {
+            return None;
+        }
+        let block = self.syntactic_parent(statement)?;
+        (self.kind_of(block) == Some(syntax::BLOCK)
+            && self.syntactic_parent(block) == Some(declaration)
+            && self.children(block).last() == Some(&statement))
+        .then_some(statement)
     }
 
     /// An abstract input to the isolated replay. It contributes no literal
@@ -857,14 +1068,7 @@ impl FuncBuilder<'_> {
 
     pub(super) fn resolved_cut_writes(&self, shared: &Shared, lowered: &Lowered) -> CutWrites {
         debug_assert!(self.probing_cut_writes());
-        let mut effects = Effects {
-            shared,
-            lowered,
-            calls: FxHashMap::default(),
-            refused_bodies: FxHashSet::default(),
-            closures: FxHashSet::default(),
-            written: FxHashSet::default(),
-        };
+        let mut effects = Effects::new(shared, lowered);
         let blocks: Vec<_> = self
             .blocks
             .iter()
@@ -877,16 +1081,30 @@ impl FuncBuilder<'_> {
                     .unwrap_or(crate::hir::Terminator::Unreachable),
             })
             .collect();
-        match effects.body(
+        let result = effects.body(
             self,
             &self.values,
             &blocks,
             &[],
             Some(&self.probed_cut_effects),
-        ) {
-            Some(()) => CutWrites::Resolved(effects.written),
-            None => CutWrites::Unresolved,
-        }
+        );
+        effects.finish(result)
+    }
+
+    pub(super) fn opaque_module_cut_writes(
+        &self,
+        shared: &Shared,
+        lowered: &Lowered,
+        statement: NodeId,
+        error: &Diagnostic,
+    ) -> CutWrites {
+        let mut effects = Effects::new(shared, lowered);
+        effects.label(
+            self.location(statement),
+            format!("opaque replay module statement: {}", error.message),
+        );
+        let result = effects.visit_opaque(self, statement);
+        effects.finish(result)
     }
 
     /// A discarded comma has two effect operands. The builtin owners decide

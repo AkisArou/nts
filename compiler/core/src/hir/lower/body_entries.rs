@@ -951,6 +951,17 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn lower_statement(&mut self, id: NodeId) -> Result<(), Diagnostic> {
+        if self.place_opaque_cut_statement(id) {
+            return Ok(());
+        }
+        let result = self.lower_statement_kind(id);
+        if self.probing_cut_writes() && result.is_err() {
+            self.cut_failed_statement.get_or_insert(id);
+        }
+        result
+    }
+
+    fn lower_statement_kind(&mut self, id: NodeId) -> Result<(), Diagnostic> {
         match self.kind_of(id) {
             Some(syntax::IMPORT_DECLARATION) if self.is_source_import(id) => {
                 Err(self.unsupported(

@@ -1955,6 +1955,309 @@ fn selected_callees_keep_their_writes_in_module_cut_replay() {
 }
 
 #[test]
+fn a_private_data_store_in_a_cut_needs_no_owner_layout() {
+    let cases = [
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut"),
+            true,
+            Some(true),
+            true,
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-module-write"),
+            false,
+            Some(true),
+            false,
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-closure-call"),
+            false,
+            Some(false),
+            false,
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-setter"),
+            false,
+            None,
+            false,
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-loop-closure"),
+            false,
+            Some(true),
+            true,
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-recursive"),
+            true,
+            Some(true),
+            true,
+        ),
+    ];
+    for (project, keeps_count, keeps_unrelated, resolves_region) in cases {
+        let config = Utf8PathBuf::from_path_buf(project.join("tsconfig.json")).unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            let context = || format!("{backend:?} {config}: {:?}", prepared.diagnostics);
+            assert_eq!(
+                prepared.program.module_evaluation_cuts.len(),
+                1,
+                "{}",
+                context()
+            );
+            assert!(
+                prepared.diagnostics.iter().any(|d| {
+                    d.code == "NTS1001" && d.message.contains("an array of `WeakRef`")
+                }),
+                "{}",
+                context()
+            );
+            assert_eq!(has(&prepared, "readCount"), keeps_count, "{}", context());
+            assert_eq!(
+                prepared
+                    .diagnostics
+                    .iter()
+                    .any(|d| { d.code == "NTS1003" && d.message.contains("reads `count`") }),
+                !keeps_count,
+                "{}",
+                context()
+            );
+            if let Some(keeps_unrelated) = keeps_unrelated {
+                assert_eq!(
+                    has(&prepared, "readUnrelated"),
+                    keeps_unrelated,
+                    "{}",
+                    context()
+                );
+            }
+            if resolves_region {
+                let cut = prepared
+                    .diagnostics
+                    .iter()
+                    .find(|d| d.code == "NTS1005")
+                    .unwrap();
+                assert_eq!(
+                    cut.labels
+                        .iter()
+                        .filter(|label| label.message.starts_with("opaque replay"))
+                        .count(),
+                    1,
+                    "{}",
+                    context()
+                );
+                assert!(
+                    cut.labels
+                        .iter()
+                        .all(|label| !label.message.starts_with("full binding-write set")),
+                    "{}",
+                    context()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn opaque_operations_use_value_sources_for_implicit_dispatch() {
+    let cases = [
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-coercion"),
+            Some("an unresolved binary operator dispatch"),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-coercion-alias"),
+            Some("an unresolved binary operator dispatch"),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-casted-receiver"),
+            None,
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-parameter"),
+            Some("an unresolved receiver for method `write`"),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-dispatch"),
+            None,
+        ),
+    ];
+    for (project, fallback) in cases {
+        let config = Utf8PathBuf::from_path_buf(project.join("tsconfig.json")).unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            let context = || format!("{backend:?} {config}: {:?}", prepared.diagnostics);
+            assert!(!has(&prepared, "readCount"), "{}", context());
+            assert_eq!(
+                has(&prepared, "readUnrelated"),
+                fallback.is_none(),
+                "{}",
+                context()
+            );
+            let read_was_tainted = |binding: &str| {
+                prepared.diagnostics.iter().any(|d| {
+                    d.code == "NTS1003" && d.message.contains(&format!("reads `{binding}`"))
+                })
+            };
+            assert!(read_was_tainted("count"), "{}", context());
+            if project.ends_with("a-private-store-in-a-cut-dispatch") {
+                assert!(read_was_tainted("alternate"), "{}", context());
+            }
+            assert_eq!(
+                prepared.program.module_evaluation_cuts.len(),
+                1,
+                "{}",
+                context()
+            );
+            let cut = prepared
+                .diagnostics
+                .iter()
+                .find(|d| d.code == "NTS1005")
+                .unwrap();
+            assert!(
+                cut.labels
+                    .iter()
+                    .any(|label| label.message.starts_with("opaque replay")),
+                "{}",
+                context()
+            );
+            assert_eq!(
+                cut.labels
+                    .iter()
+                    .find_map(|label| { label.message.strip_prefix("full binding-write set: ") }),
+                fallback,
+                "{}",
+                context()
+            );
+        }
+    }
+}
+
+#[test]
+fn opaque_module_regions_account_for_implicit_operations() {
+    let subjects = [
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-review-getter"),
+            Some("an unresolved receiver for property"),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-review-setter"),
+            Some("an unresolved receiver for property"),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-review-literal-getter"),
+            Some("an unresolved receiver for property"),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-review-mutable-getter"),
+            Some("an unresolved receiver for property"),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-review-loop-call"),
+            None,
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-review-catch-call"),
+            Some("an unresolved callable supplier"),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-review-array-includes"),
+            Some("an unresolved array includes fromIndex conversion"),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-review-array-indexof"),
+            Some("an unresolved array indexOf fromIndex conversion"),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-review-array-length"),
+            Some("an unresolved array length conversion"),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-review-using"),
+            Some("unresolved scope-exit disposal"),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-review-await-using"),
+            Some("unresolved scope-exit disposal"),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-review-async-return"),
+            Some("an unresolved thenable adoption at async completion"),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-review-async-arrow"),
+            Some("an unresolved thenable adoption at async completion"),
+        ),
+    ];
+    let controls = [
+        repo_input::project("tests/programs/a-private-store-in-a-cut-review-getter-control"),
+        repo_input::project("tests/programs/a-private-store-in-a-cut-review-setter-control"),
+        repo_input::project(
+            "tests/programs/a-private-store-in-a-cut-review-literal-getter-control",
+        ),
+        repo_input::project(
+            "tests/programs/a-private-store-in-a-cut-review-mutable-getter-control",
+        ),
+        repo_input::project("tests/programs/a-private-store-in-a-cut-review-loop-call-control"),
+        repo_input::project("tests/programs/a-private-store-in-a-cut-review-catch-call-control"),
+        repo_input::project(
+            "tests/programs/a-private-store-in-a-cut-review-array-includes-control",
+        ),
+        repo_input::project("tests/programs/a-private-store-in-a-cut-review-array-indexof-control"),
+        repo_input::project("tests/programs/a-private-store-in-a-cut-review-array-length-control"),
+        repo_input::project("tests/programs/a-private-store-in-a-cut-review-async-return-control"),
+        repo_input::project("tests/programs/a-private-store-in-a-cut-review-async-arrow-control"),
+    ];
+    let cases = subjects
+        .into_iter()
+        .map(|(project, fallback)| (project, false, fallback))
+        .chain(controls.into_iter().map(|project| (project, true, None)));
+    for (project, keeps_count, fallback) in cases {
+        let config = Utf8PathBuf::from_path_buf(project.join("tsconfig.json")).unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            let context = || format!("{backend:?} {config}: {:?}", prepared.diagnostics);
+            assert_eq!(
+                prepared.program.module_evaluation_cuts.len(),
+                1,
+                "{}",
+                context()
+            );
+            assert_eq!(has(&prepared, "readCount"), keeps_count, "{}", context());
+            assert_eq!(
+                has(&prepared, "readUnrelated"),
+                fallback.is_none(),
+                "{}",
+                context()
+            );
+            let cut = prepared
+                .diagnostics
+                .iter()
+                .find(|d| d.code == "NTS1005")
+                .unwrap();
+            assert!(
+                cut.labels
+                    .iter()
+                    .any(|label| label.message.starts_with("opaque replay")),
+                "{}",
+                context()
+            );
+            let reason = cut
+                .labels
+                .iter()
+                .find_map(|label| label.message.strip_prefix("full binding-write set: "));
+            assert_eq!(reason.is_some(), fallback.is_some(), "{}", context());
+            if let Some(expected) = fallback {
+                assert!(
+                    reason.is_some_and(|reason| reason.starts_with(expected)),
+                    "{}",
+                    context()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn unresolved_replay_keeps_reflected_writes_in_the_census() {
     let root = crate::scratch::ScratchDir::in_target("module-cut-census-reflection");
     let config = root.join("tsconfig.json");

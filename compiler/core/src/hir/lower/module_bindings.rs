@@ -5,10 +5,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     ClosureInfo, Diagnostic, FuncBuilder, Hierarchy, HirType, Layout, LazyModule, LoweringSnapshot,
-    ModuleRoles, Naming, NodeId, NodeKind, SemanticSnapshot, SymbolId, TypeKind, add_lazy_modules,
-    ambient_handle, closure_typed_global, declaration_is_exported, declared_literal,
-    declared_string_literal, global_object, instance_type_of, no_initializer_for_an_erased_slot,
-    nominal_or_stand_in, settle_by_binding, settled_global_type, storable, syntax, unshared_name,
+    ModuleRoles, Naming, NodeId, NodeKind, SemanticSnapshot, SymbolId, TypeId, TypeKind,
+    add_lazy_modules, ambient_handle, closure_typed_global, declaration_is_exported,
+    declared_literal, declared_string_literal, global_object, instance_type_of,
+    no_initializer_for_an_erased_slot, nominal_or_stand_in, settle_by_binding, settled_global_type,
+    storable, syntax, unshared_name,
 };
 
 /// A binding's constant outside JavaScript's floating-point evaluator.
@@ -106,6 +107,10 @@ pub(super) struct ModuleScope {
     pub(super) initializers: FxHashMap<NodeId, InitializerDisposition>,
     /// Source writes available to a module cut whose effects cannot be resolved.
     pub(super) possible_cut_writes: std::cell::OnceCell<Vec<u32>>,
+    // Opaque regions in different cuts ask about the same source reflection.
+    // The query is made from the unspecialized program context.
+    pub(super) cut_data_storage: std::cell::RefCell<FxHashMap<(TypeId, PropertyKey), bool>>,
+    pub(super) cut_array_intrinsics: std::cell::OnceCell<bool>,
     /// Symbols this declares but cannot represent, and why.
     ///
     /// This is the reason a *read* cannot lower. A declaration with an

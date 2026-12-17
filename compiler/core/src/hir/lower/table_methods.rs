@@ -290,7 +290,7 @@ impl FuncBuilder<'_> {
         })())
     }
 
-    fn cut_weak_ref_allocation(&self, value: NodeId) -> bool {
+    pub(super) fn cut_weak_ref_allocation(&self, value: NodeId) -> bool {
         self.invocation(self.through_assertions(value))
             .filter(|allocation| allocation.construct)
             .and_then(|allocation| self.cut_unpublished_intrinsic(allocation.callee))

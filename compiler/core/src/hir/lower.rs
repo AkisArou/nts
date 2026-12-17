@@ -1655,6 +1655,7 @@ struct FuncBuilder<'a> {
     catch: catch_calls::Context,
     /// Only an isolated module-cut probe may lower a discarded value this way.
     cut_probe: module_cut_writes::CutProbe,
+    cut_failed_statement: Option<NodeId>,
     probed_descriptors: rustc_hash::FxHashSet<NodeId>,
     probed_cut_effects: rustc_hash::FxHashMap<ValueId, Vec<module_cut_writes::CutEffect>>,
     probed_finalizer_input: Option<module_cut_writes::FinalizerInput>,
@@ -2060,6 +2061,7 @@ impl<'a> FuncBuilder<'a> {
             exits: Vec::new(),
             catch: catch_calls::Context::default(),
             cut_probe: module_cut_writes::CutProbe::Ordinary,
+            cut_failed_statement: None,
             probed_descriptors: rustc_hash::FxHashSet::default(),
             probed_cut_effects: rustc_hash::FxHashMap::default(),
             probed_finalizer_input: None,

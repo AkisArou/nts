@@ -3490,6 +3490,15 @@ fn dump_hir(tsconfig: &CompilationProject) -> Result<()> {
             diagnostic.code,
             diagnostic.message
         );
+        if diagnostic.code == "NTS1005" {
+            for label in &diagnostic.labels {
+                println!(
+                    "      {}: {}",
+                    locations.where_it_is(&label.location),
+                    label.message
+                );
+            }
+        }
     }
     println!(
         "\n{} function(s), {}",

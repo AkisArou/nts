@@ -959,6 +959,7 @@ pub(super) struct StatementCut {
     names: Vec<String>,
     assigned: Vec<u32>,
     raising_sites: Vec<nts_diagnostics::Location>,
+    write_labels: Vec<nts_diagnostics::Label>,
 }
 
 impl StatementCut {
@@ -987,7 +988,7 @@ impl StatementCut {
         } else {
             format!(". The cut includes calls to `{}`.", calls.join("`, `"))
         };
-        lowered.cut_module_evaluation(Diagnostic::error(
+        let mut cut = Diagnostic::error(
             "NTS1005",
             format!(
                 "this statement, which module evaluation therefore skips{leaving}; the \
@@ -995,7 +996,9 @@ impl StatementCut {
                  would have computed keeps whatever it held before it{calls}"
             ),
             self.location,
-        ));
+        );
+        cut.labels.clone_from(&self.write_labels);
+        lowered.cut_module_evaluation(cut);
     }
 }
 
@@ -1097,8 +1100,8 @@ impl FuncBuilder<'_> {
     ) -> CutWrites {
         let mut probe = shared.builder(self.snapshot, self.foreign, Copy::default());
         probe.cut_probe = CutProbe::Collect;
-        if probe.lower_module_statement(statement, refused).is_err() {
-            return CutWrites::Unresolved;
+        if let Err(error) = probe.lower_module_statement(statement, refused) {
+            return probe.opaque_module_cut_writes(shared, lowered, statement, &error);
         }
         probe.resolved_cut_writes(shared, lowered)
     }
@@ -1192,7 +1195,7 @@ impl FuncBuilder<'_> {
                 evaluation.extend(self.cut_children(at, &mut assigned).into_iter().rev());
             }
         }
-        writes.include(shared, self, &mut assigned);
+        let write_labels = writes.include(shared, self, &mut assigned);
         let mut bindings = Vec::new();
         for at in declarations {
             if self.kind_of(at) == Some(syntax::VARIABLE_DECLARATION)
@@ -1250,6 +1253,7 @@ impl FuncBuilder<'_> {
             names,
             assigned,
             raising_sites,
+            write_labels,
         }
     }
 

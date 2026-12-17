@@ -1743,6 +1743,41 @@ tests/programs/a-cut-static-block-keeps-its-class	top-level-cut	a statement at s
 tests/programs/a-module-read-of-a-cut-binding	top-level-cut	the initializer of label	the example's subject: a module read of a cut binding is cut with it (641b21042)
 tests/programs/a-module-read-of-a-cut-binding	top-level-cut	the initializer of made	the example's subject: `make` is refused on purpose
 tests/programs/a-module-read-of-a-cut-binding	top-level-cut	the initializer of size	the example's subject: the cut goes on through `label`
+tests/programs/a-private-store-in-a-cut	top-level-cut	a statement at src/main.ts:16:1	#1661 exercises replay of a private data store after the allocation's WeakRef array refuses its layout
+tests/programs/a-private-store-in-a-cut-casted-receiver	top-level-cut	a statement at src/main.ts:20:1	#1661 resolves a method from the asserted receiver's actual construction
+tests/programs/a-private-store-in-a-cut-closure-call	top-level-cut	a statement at src/main.ts:17:1	#1661 control keeps possible writes when replay cannot resolve the callable held by a private field
+tests/programs/a-private-store-in-a-cut-coercion	top-level-cut	a statement at src/main.ts:18:1	#1661 keeps possible writes from an object used for numeric coercion through an assertion
+tests/programs/a-private-store-in-a-cut-coercion-alias	top-level-cut	a statement at src/main.ts:19:1	#1661 keeps possible writes when a const alias hides an asserted object
+tests/programs/a-private-store-in-a-cut-dispatch	top-level-cut	a statement at src/main.ts:22:1	#1661 accounts for both method targets supplied to an opaque call
+tests/programs/a-private-store-in-a-cut-loop-closure	top-level-cut	a statement at src/main.ts:22:1	#1661 control accounts for a closure made in an unsupported iteration and invoked afterward
+tests/programs/a-private-store-in-a-cut-module-write	top-level-cut	a statement at src/main.ts:16:1	#1661 control keeps the module store of an authored method reached through a refused allocation
+tests/programs/a-private-store-in-a-cut-parameter	top-level-cut	a statement at src/main.ts:19:1	#1661 falls back when an opaque call has no source fact for its receiver
+tests/programs/a-private-store-in-a-cut-recursive	top-level-cut	a statement at src/main.ts:17:1	#1661 exercises cyclic reachability in the replay of a refused authored region
+tests/programs/a-private-store-in-a-cut-review-array-includes	top-level-cut	a statement at src/main.ts:16:1	#1661 accounts for array search fromIndex coercion
+tests/programs/a-private-store-in-a-cut-review-array-includes-control	top-level-cut	a statement at src/main.ts:16:1	#1661 precision control for array search fromIndex coercion
+tests/programs/a-private-store-in-a-cut-review-array-indexof	top-level-cut	a statement at src/main.ts:16:1	#1661 accounts for array search fromIndex coercion
+tests/programs/a-private-store-in-a-cut-review-array-indexof-control	top-level-cut	a statement at src/main.ts:16:1	#1661 precision control for array search fromIndex coercion
+tests/programs/a-private-store-in-a-cut-review-array-length	top-level-cut	a statement at src/main.ts:16:1	#1661 accounts for array length coercion
+tests/programs/a-private-store-in-a-cut-review-array-length-control	top-level-cut	a statement at src/main.ts:16:1	#1661 precision control for array length coercion
+tests/programs/a-private-store-in-a-cut-review-async-arrow	top-level-cut	a statement at src/main.ts:16:1	#1661 accounts for thenable adoption at an async arrow completion
+tests/programs/a-private-store-in-a-cut-review-async-arrow-control	top-level-cut	a statement at src/main.ts:16:1	#1661 precision control for thenable adoption at an async arrow completion
+tests/programs/a-private-store-in-a-cut-review-async-return	top-level-cut	a statement at src/main.ts:15:1	#1661 accounts for thenable adoption at an async return
+tests/programs/a-private-store-in-a-cut-review-async-return-control	top-level-cut	a statement at src/main.ts:15:1	#1661 precision control for thenable adoption at an async return
+tests/programs/a-private-store-in-a-cut-review-await-using	top-level-cut	a statement at src/main.ts:16:1	#1661 accounts for awaited scope-exit disposal
+tests/programs/a-private-store-in-a-cut-review-catch-call	top-level-cut	a statement at src/main.ts:15:1	#1661 accounts for an optional callback taken from a catch binding
+tests/programs/a-private-store-in-a-cut-review-catch-call-control	top-level-cut	a statement at src/main.ts:15:1	#1661 precision control for an optional callback taken from a catch binding
+tests/programs/a-private-store-in-a-cut-review-getter	top-level-cut	a statement at src/main.ts:16:1	#1661 accounts for getter dispatch from an open receiver
+tests/programs/a-private-store-in-a-cut-review-getter-control	top-level-cut	a statement at src/main.ts:17:1	#1661 precision control for getter dispatch from an open receiver
+tests/programs/a-private-store-in-a-cut-review-literal-getter	top-level-cut	a statement at src/main.ts:15:1	#1661 accounts for a getter reached through a structural literal supplier
+tests/programs/a-private-store-in-a-cut-review-literal-getter-control	top-level-cut	a statement at src/main.ts:16:1	#1661 precision control for a getter reached through a structural literal supplier
+tests/programs/a-private-store-in-a-cut-review-loop-call	top-level-cut	a statement at src/main.ts:16:1	#1661 accounts for an optional callback reached through a closed iteration supplier
+tests/programs/a-private-store-in-a-cut-review-loop-call-control	top-level-cut	a statement at src/main.ts:16:1	#1661 precision control for an optional callback reached through a closed iteration supplier
+tests/programs/a-private-store-in-a-cut-review-mutable-getter	top-level-cut	a statement at src/main.ts:16:1	#1661 accounts for a getter reached through a mutable asserted binding
+tests/programs/a-private-store-in-a-cut-review-mutable-getter-control	top-level-cut	a statement at src/main.ts:16:1	#1661 precision control for a getter reached through a mutable asserted binding
+tests/programs/a-private-store-in-a-cut-review-setter	top-level-cut	a statement at src/main.ts:15:1	#1661 accounts for setter dispatch from an open receiver
+tests/programs/a-private-store-in-a-cut-review-setter-control	top-level-cut	a statement at src/main.ts:16:1	#1661 precision control for setter dispatch from an open receiver
+tests/programs/a-private-store-in-a-cut-review-using	top-level-cut	a statement at src/main.ts:16:1	#1661 accounts for scope-exit disposal
+tests/programs/a-private-store-in-a-cut-setter	top-level-cut	a statement at src/main.ts:17:1	#1661 control keeps possible writes from the private setter of a class whose layout refuses
 tests/programs/a-raising-check-in-a-catch-keeps-its-source-owner	top-level-cut	a statement at src/late.ts:7:1	fixture exercises the lazy module statement cut of a present callee whose raising entry is unavailable
 tests/programs/a-raising-check-in-a-catch-keeps-its-source-owner	top-level-cut	a statement at src/main.ts:12:1	fixture exercises the eager whole-statement cut before prefix effects and hoisted assignments
 tests/programs/a-raising-check-in-a-catch-keeps-its-source-owner	top-level-cut	a statement at src/main.ts:28:1	fixture exercises the eager whole-statement cut of an assignment whose right operand cannot carry a throw

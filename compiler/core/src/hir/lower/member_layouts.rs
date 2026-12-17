@@ -1084,11 +1084,7 @@ impl FuncBuilder<'_> {
         if let HirType::Managed(ManagedType::Object(type_id)) =
             self.values[value.0 as usize].ty.clone()
         {
-            if self.probing_cut_writes()
-                && let key @ PropertyKey::Private(_) = self.required_access_key(id, member_name)?
-                && let Some(field) = self.member_declaration(type_id, &key)
-                && self.kind_of(field) == Some(syntax::PROPERTY_DECLARATION)
-            {
+            if self.cut_private_field_type(id, type_id).is_some() {
                 // This member selection is a private data read. Its brand
                 // check may throw, but cannot run a getter or a Proxy trap.
                 // Represent the result as unknown without laying out the
@@ -1239,6 +1235,41 @@ impl FuncBuilder<'_> {
         }
         let origin = self.origin(id);
         Ok(self.push(OpKind::Length(value), HirType::NUMBER, origin))
+    }
+
+    /// Certify private instance storage from its declaration, before asking
+    /// for a layout. Accessors can call authored code and static fields can
+    /// write module globals.
+    pub(super) fn cut_private_field_type(&self, at: NodeId, face: TypeId) -> Option<TypeId> {
+        if !self.probing_cut_writes() {
+            return None;
+        }
+        let access = self.member_reference(at)?;
+        let key = self.property_key(access.key)?;
+        if access.indexed || !matches!(key, PropertyKey::Private(_)) {
+            return None;
+        }
+        // A base and a subclass can both declare the same private spelling.
+        // Select the instantiated property using the declaration this use denotes.
+        let symbol = self
+            .access_member_symbol(at, access.key)
+            .or(self.node(at).symbol)?;
+        let [field] = self.snapshot.symbols[symbol.0 as usize].declarations[..] else {
+            return None;
+        };
+        if self.kind_of(field) != Some(syntax::PROPERTY_DECLARATION)
+            || super::is_static_member(self.snapshot, field)
+        {
+            return None;
+        }
+        let TypeKind::Object { properties } = &self.snapshot.types.get(face.0 as usize)?.kind
+        else {
+            return None;
+        };
+        properties
+            .iter()
+            .find(|property| property.name == key && property.declaration == Some(field))
+            .map(|property| property.ty)
     }
 
     /// The declared type of the field an object literal's property fills.
