@@ -1,7 +1,9 @@
 // The numeric column carries f64 values. The one erasure tests the callback's class.
-// expect-ir: all: count erase in scalar#whole == 1
-// expect-ir: all: call Closure0#call in scalar#whole takes 1 f64 array.get
-// expect-ir: all: call Closure1#call in scalar#whole takes 1 f64 array.get
+// `scalar` has no cycle, so it gets no whole-number copy
+// (`guards::worth_guarding`); the facts hold in its own body.
+// expect-ir: all: count erase in scalar == 1
+// expect-ir: all: call Closure0#call in scalar takes 1 f64 array.get
+// expect-ir: all: call Closure1#call in scalar takes 1 f64 array.get
 // expect-ir: all: no erase in choose<f64>#Closure7
 // expect-ir: all: call Closure7#call in choose<f64>#Closure7 takes 1 f64 array.get
 // expect-ir: all: count erase in choose<str>#Closure8 == 2
