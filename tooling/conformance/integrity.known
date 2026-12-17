@@ -1776,7 +1776,42 @@ tests/programs/a-private-store-in-a-cut-review-mutable-getter	top-level-cut	a st
 tests/programs/a-private-store-in-a-cut-review-mutable-getter-control	top-level-cut	a statement at src/main.ts:16:1	#1661 precision control for a getter reached through a mutable asserted binding
 tests/programs/a-private-store-in-a-cut-review-setter	top-level-cut	a statement at src/main.ts:15:1	#1661 accounts for setter dispatch from an open receiver
 tests/programs/a-private-store-in-a-cut-review-setter-control	top-level-cut	a statement at src/main.ts:16:1	#1661 precision control for setter dispatch from an open receiver
+tests/programs/a-private-store-in-a-cut-review-supplier-argument-escape	top-level-cut	a statement at src/main.ts:42:1	#1661 an open private-method supplier needs a conservative write set
+tests/programs/a-private-store-in-a-cut-review-supplier-arguments	top-level-cut	a statement at src/main.ts:43:1	#1661 a private method's arguments object can expose the supplier
+tests/programs/a-private-store-in-a-cut-review-supplier-closed	top-level-cut	a statement at src/main.ts:41:1	#1661 a closed private-method supplier keeps its own data
+tests/programs/a-private-store-in-a-cut-review-supplier-define-property	top-level-cut	a statement at src/main.ts:41:1	#1661 an open private-method supplier needs a conservative write set
+tests/programs/a-private-store-in-a-cut-review-supplier-delete	top-level-cut	a statement at src/main.ts:41:1	#1661 an open private-method supplier needs a conservative write set
+tests/programs/a-private-store-in-a-cut-review-supplier-getter	top-level-cut	a statement at src/main.ts:40:1	#1661 an open private-method supplier needs a conservative write set
+tests/programs/a-private-store-in-a-cut-review-supplier-linked	top-level-cut	a statement at src/main.ts:27:1	#1661 a closed private-method supplier proves linked own data
+tests/programs/a-private-store-in-a-cut-review-supplier-method-callback	top-level-cut	a statement at src/main.ts:41:1	#1661 an open private-method supplier needs a conservative write set
+tests/programs/a-private-store-in-a-cut-review-supplier-method-value	top-level-cut	a statement at src/main.ts:42:1	#1661 an open private-method supplier needs a conservative write set
+tests/programs/a-private-store-in-a-cut-review-supplier-prototype	top-level-cut	a statement at src/main.ts:41:1	#1661 an open private-method supplier needs a conservative write set
+tests/programs/a-private-store-in-a-cut-review-supplier-spread	top-level-cut	a statement at src/main.ts:41:1	#1661 an open private-method supplier needs a conservative write set
+tests/programs/a-private-store-in-a-cut-review-supplier-this-parameter	top-level-cut	a statement at src/main.ts:46:1	#1661 a receiver annotation consumes no private method argument slot
+tests/programs/a-private-store-in-a-cut-review-supplier-this-parameter-control	top-level-cut	a statement at src/main.ts:46:1	#1661 the first runtime argument is the closed literal supplier
+tests/programs/a-private-store-in-a-cut-review-supplier-unknown-argument	top-level-cut	a statement at src/main.ts:42:1	#1661 an open private-method supplier needs a conservative write set
 tests/programs/a-private-store-in-a-cut-review-using	top-level-cut	a statement at src/main.ts:16:1	#1661 accounts for scope-exit disposal
+tests/programs/a-private-store-in-a-cut-round2-array-destructured	top-level-cut	a statement at src/main.ts:22:1	#1661 review guard for array destructured
+tests/programs/a-private-store-in-a-cut-round2-array-for-head	top-level-cut	a statement at src/main.ts:22:1	#1661 review guard for array for head
+tests/programs/a-private-store-in-a-cut-round2-array-logical	top-level-cut	a statement at src/main.ts:22:1	#1661 review guard for array logical
+tests/programs/a-private-store-in-a-cut-round2-array-object-target	top-level-cut	a statement at src/main.ts:22:1	#1661 review guard for array object target
+tests/programs/a-private-store-in-a-cut-round2-array-pattern	top-level-cut	a statement at src/main.ts:24:1	#1661 review guard for array pattern
+tests/programs/a-private-store-in-a-cut-round2-array-pattern-control	top-level-cut	a statement at src/main.ts:20:1	#1661 review guard for array pattern control
+tests/programs/a-private-store-in-a-cut-round2-array-plain-control	top-level-cut	a statement at src/main.ts:22:1	#1661 review guard for array plain control
+tests/programs/a-private-store-in-a-cut-round2-array-weakref	top-level-cut	a statement at src/main.ts:23:1	#1661 review guard for array weakref
+tests/programs/a-private-store-in-a-cut-round2-array-weakref-control	top-level-cut	a statement at src/main.ts:19:1	#1661 review guard for array weakref control
+tests/programs/a-private-store-in-a-cut-round2-computed-declaration	top-level-cut	a statement at src/main.ts:21:1	#1661 review guard for computed declaration
+tests/programs/a-private-store-in-a-cut-round2-computed-head	top-level-cut	a statement at src/main.ts:23:1	#1661 review guard for computed head
+tests/programs/a-private-store-in-a-cut-round2-computed-key	top-level-cut	a statement at src/main.ts:22:1	#1661 review guard for computed key
+tests/programs/a-private-store-in-a-cut-round2-computed-key-control	top-level-cut	a statement at src/main.ts:22:1	#1661 review guard for computed key control
+tests/programs/a-private-store-in-a-cut-round2-computed-name	top-level-cut	a statement at src/main.ts:24:1	#1661 review guard for computed name
+tests/programs/a-private-store-in-a-cut-round2-computed-name-control	top-level-cut	a statement at src/main.ts:24:1	#1661 review guard for computed name control
+tests/programs/a-private-store-in-a-cut-round2-instantiation-arguments	top-level-cut	a statement at src/main.ts:22:1	#1661 review guard for instantiation arguments
+tests/programs/a-private-store-in-a-cut-round2-instantiation-arguments-control	top-level-cut	a statement at src/main.ts:22:1	#1661 review guard for instantiation arguments control
+tests/programs/a-private-store-in-a-cut-round2-instantiation-assignment	top-level-cut	a statement at src/main.ts:20:1	#1661 review guard for instantiation assignment
+tests/programs/a-private-store-in-a-cut-round2-instantiation-assignment-control	top-level-cut	a statement at src/main.ts:20:1	#1661 review guard for instantiation assignment control
+tests/programs/a-private-store-in-a-cut-round2-instantiation-getter	top-level-cut	a statement at src/main.ts:23:1	#1661 review guard for instantiation getter
+tests/programs/a-private-store-in-a-cut-round2-instantiation-getter-control	top-level-cut	a statement at src/main.ts:23:1	#1661 review guard for instantiation getter control
 tests/programs/a-private-store-in-a-cut-setter	top-level-cut	a statement at src/main.ts:17:1	#1661 control keeps possible writes from the private setter of a class whose layout refuses
 tests/programs/a-raising-check-in-a-catch-keeps-its-source-owner	top-level-cut	a statement at src/late.ts:7:1	fixture exercises the lazy module statement cut of a present callee whose raising entry is unavailable
 tests/programs/a-raising-check-in-a-catch-keeps-its-source-owner	top-level-cut	a statement at src/main.ts:12:1	fixture exercises the eager whole-statement cut before prefix effects and hoisted assignments

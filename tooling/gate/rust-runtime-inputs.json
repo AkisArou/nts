@@ -11473,6 +11473,111 @@
           {
             "kind": "project-config",
             "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-array-destructured/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-array-for-head/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-array-logical/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-array-object-target/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-array-pattern/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-array-pattern-control/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-array-plain-control/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-array-weakref/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-array-weakref-control/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-computed-declaration/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-computed-head/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-computed-key/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-computed-key-control/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-computed-name/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-computed-name-control/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-instantiation-arguments/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-instantiation-arguments-control/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-instantiation-assignment/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-instantiation-assignment-control/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-instantiation-getter/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-round2-instantiation-getter-control/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
             "path": "../../../tests/programs/a-private-store-in-a-cut-setter/tsconfig.json"
           },
           {
@@ -11624,6 +11729,76 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../tests/programs/a-private-store-in-a-cut-review-setter-control/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-review-supplier-argument-escape/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-review-supplier-arguments/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-review-supplier-closed/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-review-supplier-define-property/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-review-supplier-delete/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-review-supplier-getter/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-review-supplier-linked/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-review-supplier-method-callback/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-review-supplier-method-value/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-review-supplier-prototype/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-review-supplier-spread/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-review-supplier-this-parameter/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-review-supplier-this-parameter-control/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-private-store-in-a-cut-review-supplier-unknown-argument/tsconfig.json"
           },
           {
             "kind": "project-config",

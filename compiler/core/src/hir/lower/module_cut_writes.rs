@@ -9,6 +9,7 @@ mod reachable;
 mod region;
 mod source_facts;
 use reachable::{Literal, Reachable};
+pub(super) use source_facts::{ReferenceUse, replay_type_only};
 
 use super::capture_discovery::ClosureSource;
 use super::closure_bodies::{

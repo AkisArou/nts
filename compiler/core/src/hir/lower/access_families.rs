@@ -7,12 +7,13 @@
 
 use std::{borrow::Cow, collections::BTreeMap};
 
+use nts_semantic_schema::{SymbolId, VariableKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    Absent, FuncBuilder, Hierarchy, HirType, MemberKind, NodeId, PropertyRecord, Representation,
-    Substitution, TypeId, TypeKind, absent_of_result, field_initialization, interfaces,
-    result_crosses, slot_for, syntax,
+    Absent, FuncBuilder, Hierarchy, HirType, MemberKind, NodeId, PropertyKey, PropertyRecord,
+    Representation, Substitution, TypeId, TypeKind, absent_of_result, field_initialization,
+    interfaces, result_crosses, slot_for, syntax,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -199,6 +200,28 @@ impl FuncBuilder<'_> {
             .data_before_layout
             .contains(&(face, key.clone()))
             && !self.cut_data_can_dispatch(face, key)
+    }
+
+    /// Opaque effects need the actual receiver's own data, irrespective of
+    /// whether that data can be laid out by a backend.
+    pub(super) fn region_own_data(&self, receiver: NodeId, key: &PropertyKey) -> bool {
+        let receiver = self.through_assertions(receiver);
+        if self.kind_of(receiver) == Some(syntax::OBJECT_LITERAL_EXPRESSION) {
+            return closed_data_literal(self, receiver) && own_literal_data(self, receiver, key);
+        }
+        let Some(class) = self.enclosing_class(receiver) else {
+            return false;
+        };
+        *self
+            .module
+            .cut_data_storage
+            .borrow_mut()
+            .entry((receiver, key.clone()))
+            .or_insert_with(|| {
+                OwnDataSuppliers::new(self, class, key)
+                    .prove(receiver)
+                    .is_some()
+            })
     }
 
     /// A const alias still holds the family's complete tagged result. Its
@@ -1639,6 +1662,520 @@ fn own_literal_data(probe: &FuncBuilder<'_>, literal: NodeId, key: &super::Prope
         }
     }
     supplied
+}
+
+fn closed_data_literal(probe: &FuncBuilder<'_>, literal: NodeId) -> bool {
+    probe.children(literal).into_iter().all(|member| {
+        matches!(
+            probe.kind_of(member),
+            Some(syntax::PROPERTY_ASSIGNMENT | syntax::SHORTHAND_PROPERTY_ASSIGNMENT)
+        ) && probe
+            .name_node(member)
+            .is_some_and(|name| probe.kind_of(name) != Some(syntax::COMPUTED_PROPERTY_NAME))
+    })
+}
+
+fn decorated(probe: &FuncBuilder<'_>, node: NodeId) -> bool {
+    probe
+        .children(node)
+        .into_iter()
+        .any(|child| probe.kind_of(child) == Some(syntax::DECORATOR))
+}
+
+/// Follow producers back to literal allocations and all their uses forward.
+/// Private fields and locals can transport these objects. Following an own
+/// property joins its payload to the same group, so even cyclic chains must
+/// prove every producer, every receiver use and every accessed key.
+struct OwnDataSuppliers<'a, 's> {
+    probe: &'a FuncBuilder<'s>,
+    class: NodeId,
+    sources: Vec<NodeId>,
+    uses: Vec<NodeId>,
+    seen_sources: FxHashSet<NodeId>,
+    seen_uses: FxHashSet<NodeId>,
+    bindings: FxHashSet<SymbolId>,
+    private_methods: FxHashSet<NodeId>,
+    private_fields: FxHashSet<NodeId>,
+    literals: FxHashSet<NodeId>,
+    accesses: FxHashMap<NodeId, PropertyKey>,
+    keys: FxHashSet<PropertyKey>,
+    links: FxHashSet<PropertyKey>,
+}
+
+impl<'a, 's> OwnDataSuppliers<'a, 's> {
+    fn new(probe: &'a FuncBuilder<'s>, class: NodeId, key: &PropertyKey) -> Self {
+        Self {
+            probe,
+            class,
+            sources: Vec::new(),
+            uses: Vec::new(),
+            seen_sources: FxHashSet::default(),
+            seen_uses: FxHashSet::default(),
+            bindings: FxHashSet::default(),
+            private_methods: FxHashSet::default(),
+            private_fields: FxHashSet::default(),
+            literals: FxHashSet::default(),
+            accesses: FxHashMap::default(),
+            keys: [key.clone()].into_iter().collect(),
+            links: FxHashSet::default(),
+        }
+    }
+
+    fn prove(mut self, receiver: NodeId) -> Option<()> {
+        self.sources.push(receiver);
+        loop {
+            if let Some(at) = self.sources.pop() {
+                if self.seen_sources.insert(at) {
+                    self.source(at)?;
+                }
+            } else if let Some(at) = self.uses.pop() {
+                if self.seen_uses.insert(at) {
+                    self.usage(at)?;
+                }
+            } else {
+                break;
+            }
+        }
+        if self.literals.is_empty()
+            || self.literals.iter().any(|&literal| {
+                self.keys
+                    .iter()
+                    .any(|key| !own_literal_data(self.probe, literal, key))
+            })
+        {
+            return None;
+        }
+        self.no_hidden_uses()
+    }
+
+    fn source(&mut self, at: NodeId) -> Option<()> {
+        let probe = self.probe;
+        let source = probe.through_assertions(at);
+        if probe.kind_of(source) == Some(syntax::NULL_KEYWORD)
+            || probe.is_the_undefined_literal(source)
+        {
+            return Some(());
+        }
+        self.uses.push(source);
+        match probe.kind_of(source)? {
+            syntax::OBJECT_LITERAL_EXPRESSION => {
+                if !closed_data_literal(probe, source) {
+                    return None;
+                }
+                self.literals.insert(source);
+                for key in &self.links {
+                    self.sources.push(literal_link(probe, source, key)?);
+                }
+            }
+            syntax::IDENTIFIER => self.binding(probe.node(source).symbol?)?,
+            syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION => {
+                self.storage(source)?;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn binding(&mut self, symbol: SymbolId) -> Option<()> {
+        if !self.bindings.insert(symbol) {
+            return Some(());
+        }
+        let probe = self.probe;
+        let [declaration] = probe.snapshot.symbols.get(symbol.0 as usize)?.declarations[..] else {
+            return None;
+        };
+        let name = probe.name_node(declaration)?;
+        if probe.node(name).symbol != Some(symbol)
+            || probe.kind_of(name) != Some(syntax::IDENTIFIER)
+            || probe.enclosing_class(declaration) != Some(self.class)
+        {
+            return None;
+        }
+        let parameter = probe.kind_of(declaration) == Some(syntax::PARAMETER);
+        if parameter {
+            self.private_arguments(declaration)?;
+        } else {
+            let list = probe.syntactic_parent(declaration)?;
+            if probe.kind_of(declaration) != Some(syntax::VARIABLE_DECLARATION)
+                || probe.kind_of(probe.syntactic_parent(list)?) != Some(syntax::VARIABLE_STATEMENT)
+                || !matches!(
+                    probe.variable_kind(declaration),
+                    Some(VariableKind::Const | VariableKind::Let | VariableKind::Var)
+                )
+                || super::closed_calls::enclosing_function(probe, declaration).is_none()
+            {
+                return None;
+            }
+            self.sources.extend(probe.child_slots::<4>(declaration)?[3]);
+        }
+        for &reference in probe.snapshot.mentions_of(symbol) {
+            if reference == name {
+                continue;
+            }
+            track_supplier_use(
+                probe,
+                reference,
+                !parameter,
+                &mut self.sources,
+                &mut self.uses,
+            )?;
+        }
+        Some(())
+    }
+
+    fn private_arguments(&mut self, parameter: NodeId) -> Option<()> {
+        let probe = self.probe;
+        let method = probe.syntactic_parent(parameter)?;
+        let name = probe.name_node(method)?;
+        let params = private_value_parameters(probe, method)?;
+        let position = params.iter().position(|&at| at == parameter)?;
+        if probe.kind_of(method) != Some(syntax::METHOD_DECLARATION)
+            || probe.kind_of(name) != Some(syntax::PRIVATE_IDENTIFIER)
+            || decorated(probe, method)
+            || probe.default_of(parameter).is_some()
+            || probe.children(parameter).into_iter().any(|child| {
+                matches!(
+                    probe.kind_of(child),
+                    Some(syntax::DOT_DOT_DOT_TOKEN | syntax::QUESTION_TOKEN)
+                )
+            })
+        {
+            return None;
+        }
+        let symbol = probe.node(name).symbol?;
+        if probe
+            .snapshot
+            .symbols
+            .get(symbol.0 as usize)?
+            .declarations
+            .as_slice()
+            != [method]
+        {
+            return None;
+        }
+        let mut found = false;
+        for &reference in probe.snapshot.mentions_of(symbol) {
+            if reference == name || reference == method {
+                continue;
+            }
+            let member = private_reference(probe, reference)?;
+            if probe.enclosing_class(member.access) != Some(self.class) {
+                return None;
+            }
+            let call = probe.invocation(probe.syntactic_parent(member.access)?)?;
+            if call.callee != member.access
+                || probe.kind_of(call.id) != Some(syntax::CALL_EXPRESSION)
+                || call.optional
+                || member.optional
+            {
+                return None;
+            }
+            let arguments = call.arguments(probe);
+            if arguments
+                .iter()
+                .any(|&at| probe.kind_of(at) == Some(syntax::SPREAD_ELEMENT))
+            {
+                return None;
+            }
+            let argument = *arguments.get(position)?;
+            // A closed caller can pass a literal, or a const whose origin is
+            // a literal. The forward walk checks every use of that allocation.
+            if probe.kind_of(probe.region_value_source(argument)?)
+                != Some(syntax::OBJECT_LITERAL_EXPRESSION)
+            {
+                return None;
+            }
+            found = true;
+            self.sources.push(argument);
+        }
+        if found {
+            self.private_methods.insert(method);
+        }
+        found.then_some(())
+    }
+
+    fn storage(&mut self, at: NodeId) -> Option<()> {
+        let probe = self.probe;
+        let member = probe.member_reference(at)?;
+        if probe.kind_of(member.key) == Some(syntax::PRIVATE_IDENTIFIER) {
+            let symbol = probe.access_member_symbol(at, member.key)?;
+            let [field] = probe.snapshot.symbols.get(symbol.0 as usize)?.declarations[..] else {
+                return None;
+            };
+            if probe.kind_of(field) != Some(syntax::PROPERTY_DECLARATION)
+                || probe.enclosing_class(field) != Some(self.class)
+                || super::is_static_member(probe.snapshot, field)
+                || decorated(probe, field)
+            {
+                return None;
+            }
+            if self.private_fields.insert(field) {
+                let name = probe.name_node(field)?;
+                self.sources
+                    .extend(super::class_members::instance_initializer(probe, field));
+                for &reference in probe.snapshot.mentions_of(symbol) {
+                    if reference == name || reference == field {
+                        continue;
+                    }
+                    let access = private_reference(probe, reference)?.access;
+                    track_supplier_use(probe, access, true, &mut self.sources, &mut self.uses)?;
+                }
+            }
+        } else {
+            let key = self.data_access(member)?;
+            self.sources.push(member.receiver);
+            self.link(key)?;
+        }
+        Some(())
+    }
+
+    fn link(&mut self, key: PropertyKey) -> Option<()> {
+        if self.links.insert(key.clone()) {
+            for &literal in &self.literals {
+                self.sources.push(literal_link(self.probe, literal, &key)?);
+            }
+            for (&access, _) in self
+                .accesses
+                .iter()
+                .filter(|(_, access_key)| **access_key == key)
+            {
+                track_supplier_use(self.probe, access, true, &mut self.sources, &mut self.uses)?;
+            }
+            self.keys.insert(key);
+        }
+        Some(())
+    }
+
+    fn data_access(&mut self, member: super::call_site::MemberReference) -> Option<PropertyKey> {
+        let probe = self.probe;
+        if member.indexed
+            && !matches!(
+                probe.kind_of(member.key),
+                Some(syntax::STRING_LITERAL | syntax::NUMERIC_LITERAL)
+            )
+        {
+            return None;
+        }
+        let key = PropertyKey::Name(probe.literal_name(member.key)?);
+        if key.is_name("__proto__") {
+            return None;
+        }
+        // A call through the property passes the actual record as JavaScript
+        // this. A deletion can remove the storage the literal established.
+        let use_site = probe.replay_outer_value(member.access);
+        let parent = probe.syntactic_parent(use_site)?;
+        if probe.kind_of(parent) == Some(syntax::DELETE_EXPRESSION)
+            || probe
+                .invocation(parent)
+                .is_some_and(|call| call.callee == use_site)
+        {
+            return None;
+        }
+        self.keys.insert(key.clone());
+        if self.accesses.insert(member.access, key.clone()).is_none() && self.links.contains(&key) {
+            track_supplier_use(
+                probe,
+                member.access,
+                true,
+                &mut self.sources,
+                &mut self.uses,
+            )?;
+        }
+        Some(key)
+    }
+
+    fn usage(&mut self, at: NodeId) -> Option<()> {
+        let probe = self.probe;
+        let at = probe.replay_outer_value(at);
+        let parent = probe.syntactic_parent(at)?;
+        if let Some(member) = probe
+            .member_reference(parent)
+            .filter(|member| member.receiver == at)
+        {
+            self.data_access(member)?;
+            return Some(());
+        }
+        match probe.kind_of(parent)? {
+            syntax::VARIABLE_DECLARATION if probe.child_slots::<4>(parent)?[3] == Some(at) => {
+                self.binding(probe.node(probe.name_node(parent)?).symbol?)?;
+            }
+            syntax::BINARY_EXPRESSION => {
+                let [left, operator, right] = probe.syntax_children_of(parent)[..] else {
+                    return None;
+                };
+                match probe.kind_of(operator)? {
+                    syntax::EQUALS_EQUALS_EQUALS_TOKEN
+                    | syntax::EXCLAMATION_EQUALS_EQUALS_TOKEN => {}
+                    syntax::EQUALS_TOKEN if right == at => {
+                        if let Some(symbol) = probe.reference_start(left) {
+                            self.binding(symbol)?;
+                        } else {
+                            self.storage(left)?;
+                        }
+                        self.uses.push(parent);
+                    }
+                    _ => return None,
+                }
+            }
+            syntax::PROPERTY_ASSIGNMENT => {
+                let literal = probe.syntactic_parent(parent)?;
+                if probe.kind_of(literal) != Some(syntax::OBJECT_LITERAL_EXPRESSION)
+                    || probe.children(parent).last() != Some(&at)
+                {
+                    return None;
+                }
+                let key = probe.member_key(parent)?;
+                self.sources.push(literal);
+                self.link(key)?;
+            }
+            syntax::CALL_EXPRESSION => {
+                let call = probe.invocation(parent)?;
+                let member = call.member(probe)?;
+                if probe.kind_of(member.key) != Some(syntax::PRIVATE_IDENTIFIER) {
+                    return None;
+                }
+                let symbol = probe.access_member_symbol(member.access, member.key)?;
+                let [method] = probe.snapshot.symbols.get(symbol.0 as usize)?.declarations[..]
+                else {
+                    return None;
+                };
+                let position = call
+                    .arguments(probe)
+                    .iter()
+                    .position(|&argument| argument == at)?;
+                let parameter = *private_value_parameters(probe, method)?.get(position)?;
+                self.binding(probe.node(probe.name_node(parameter)?).symbol?)?;
+            }
+            syntax::EXPRESSION_STATEMENT | syntax::VOID_EXPRESSION | syntax::TYPE_OF_EXPRESSION => {
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// A shorthand name is captured as a property symbol as well as being a
+    /// value read. Until it has a value-reference index, exclude spelling
+    /// matches. Direct eval can access bindings without a symbol use, and
+    /// a private method's arguments object also holds its record arguments.
+    fn no_hidden_uses(&self) -> Option<()> {
+        let probe = self.probe;
+        let names: FxHashSet<_> = self
+            .bindings
+            .iter()
+            .filter_map(|&symbol| {
+                let declaration = *probe
+                    .snapshot
+                    .symbols
+                    .get(symbol.0 as usize)?
+                    .declarations
+                    .first()?;
+                probe.literal_name(probe.name_node(declaration)?)
+            })
+            .collect();
+        let mut pending = vec![self.class];
+        while let Some(at) = pending.pop() {
+            match probe.kind_of(at) {
+                Some(syntax::EXPRESSION_WITH_TYPE_ARGUMENTS) => {
+                    pending.push(probe.replay_instantiation_operand(at)?);
+                    continue;
+                }
+                Some(syntax::IDENTIFIER)
+                    if probe.literal_name(at).as_deref() == Some("arguments")
+                        && std::iter::successors(
+                            super::closed_calls::enclosing_function(probe, at),
+                            |&function| super::closed_calls::enclosing_function(probe, function),
+                        )
+                        .find(|&function| probe.kind_of(function) != Some(syntax::ARROW_FUNCTION))
+                        .is_some_and(|function| self.private_methods.contains(&function)) =>
+                {
+                    return None;
+                }
+                Some(syntax::CALL_EXPRESSION)
+                    if probe.invocation(at).is_some_and(|call| {
+                        probe
+                            .region_value_source(call.callee)
+                            .and_then(|value| probe.literal_name(value))
+                            .as_deref()
+                            == Some("eval")
+                    }) =>
+                {
+                    return None;
+                }
+                Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT)
+                    if probe
+                        .name_node(at)
+                        .and_then(|name| probe.literal_name(name))
+                        .is_some_and(|name| names.contains(&name)) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+            pending.extend(probe.children(at).into_iter().filter(|&node| {
+                probe
+                    .kind_of(node)
+                    .is_some_and(|kind| !super::module_cut_writes::replay_type_only(kind))
+            }));
+        }
+        Some(())
+    }
+}
+
+/// TypeScript's receiver annotation occupies a syntax parameter but never a
+/// JavaScript argument. Both directions of the supplier walk use value slots.
+fn private_value_parameters(probe: &FuncBuilder<'_>, method: NodeId) -> Option<Vec<NodeId>> {
+    let mut value_parameters = Vec::new();
+    for parameter in super::parameters_of(probe, method) {
+        let [_, _, Some(name), _, _, _] = probe.child_slots::<6>(parameter)? else {
+            return None;
+        };
+        if probe.kind_of(name) != Some(syntax::THIS_KEYWORD)
+            && probe.literal_name(name).as_deref() != Some("this")
+        {
+            value_parameters.push(parameter);
+        }
+    }
+    Some(value_parameters)
+}
+
+fn private_reference(
+    probe: &FuncBuilder<'_>,
+    at: NodeId,
+) -> Option<super::call_site::MemberReference> {
+    let member = probe.member_reference(at).or_else(|| {
+        probe
+            .member_reference(probe.syntactic_parent(at)?)
+            .filter(|member| member.key == at)
+    })?;
+    (probe.kind_of(member.key) == Some(syntax::PRIVATE_IDENTIFIER)).then_some(member)
+}
+
+fn literal_link(probe: &FuncBuilder<'_>, literal: NodeId, key: &PropertyKey) -> Option<NodeId> {
+    let property = probe
+        .children(literal)
+        .into_iter()
+        .rev()
+        .find(|&at| probe.member_key(at).as_ref() == Some(key))?;
+    (probe.kind_of(property) == Some(syntax::PROPERTY_ASSIGNMENT))
+        .then(|| probe.children(property).last().copied())
+        .flatten()
+}
+
+fn track_supplier_use(
+    probe: &FuncBuilder<'_>,
+    access: NodeId,
+    allows_store: bool,
+    sources: &mut Vec<NodeId>,
+    uses: &mut Vec<NodeId>,
+) -> Option<()> {
+    use super::module_cut_writes::ReferenceUse;
+    match probe.replay_reference_use(access) {
+        ReferenceUse::Store(value) if allows_store => sources.push(value),
+        // The lifetime walk must authenticate the consumer of a listed read.
+        ReferenceUse::Read => uses.push(access),
+        ReferenceUse::Store(_) | ReferenceUse::OtherWrite | ReferenceUse::Escape => return None,
+    }
+    Some(())
 }
 
 fn family(

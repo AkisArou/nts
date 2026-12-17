@@ -6,9 +6,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::source_facts::{
     actual_construction, array_items, conditional_parts, is_async, iteration_suppliers,
     lexical_supplier, literal_index, literal_supplier, nullish, numeric_key, ordinary_array,
-    private_brand, region_primitive, source_receivers, storage_face, value_source, weak_ref_value,
+    pattern_key, private_brand, region_primitive, source_receivers, weak_ref_value,
 };
-use super::{ClosureSource, CutProbe, Effects, RegisteredCallback};
+use super::{ClosureSource, CutProbe, Effects, ReferenceUse, RegisteredCallback, replay_type_only};
 use crate::hir::lower::{
     Callee, Copy, FuncBuilder, MethodAccessor, NodeId, PropertyKey, TypeId, is_static_member,
     reassigned_anywhere, syntax,
@@ -122,10 +122,13 @@ impl<'shared> Effects<'shared> {
         pending: &mut Vec<NodeId>,
     ) -> Option<()> {
         let kind = probe.kind_of(at)?;
-        if syntax::is_type_node(kind) {
+        if replay_type_only(kind) {
             return Some(());
         }
         match kind {
+            syntax::EXPRESSION_WITH_TYPE_ARGUMENTS => {
+                pending.push(probe.replay_instantiation_operand(at)?);
+            }
             syntax::FUNCTION_DECLARATION
             | syntax::ARROW_FUNCTION
             | syntax::FUNCTION_EXPRESSION
@@ -156,9 +159,7 @@ impl<'shared> Effects<'shared> {
                     pending.push(head);
                 } else {
                     if assignment_pattern(probe, head) {
-                        for item in array_items(probe, source)? {
-                            check_pattern(probe, head, Some(item), pending)?;
-                        }
+                        self.check_iteration_pattern(probe, head, source, pending)?;
                     }
                     self.region_assignment(probe, head, false, WrittenValue::Unknown, pending)?;
                 }
@@ -199,7 +200,7 @@ impl<'shared> Effects<'shared> {
                         );
                     }
                     if assignment_pattern(probe, target) {
-                        check_pattern(probe, target, Some(right), pending)?;
+                        self.check_pattern(probe, target, Some(right), pending)?;
                     }
                     let written = if read && !logical {
                         WrittenValue::Primitive
@@ -246,16 +247,21 @@ impl<'shared> Effects<'shared> {
                 }
             }
             syntax::VARIABLE_DECLARATION | syntax::PARAMETER => {
-                let name = probe.name_node(at)?;
-                let initializer = if kind == syntax::PARAMETER {
-                    probe.default_of(at)
+                let (name, initializer) = if kind == syntax::PARAMETER {
+                    let [_, _, Some(name), _, _, initializer] = probe.child_slots::<6>(at)? else {
+                        return None;
+                    };
+                    (name, initializer)
                 } else {
-                    probe.child_slots::<4>(at)?[3]
+                    let [Some(name), _, _, initializer] = probe.child_slots::<4>(at)? else {
+                        return None;
+                    };
+                    (name, initializer)
                 };
                 let mut names = Vec::new();
                 if assignment_pattern(probe, name) {
                     // A default is only one possible supply for a parameter.
-                    check_pattern(
+                    self.check_pattern(
                         probe,
                         name,
                         (kind != syntax::PARAMETER).then_some(initializer).flatten(),
@@ -426,9 +432,7 @@ impl<'shared> Effects<'shared> {
             }
             return self.unknown_region(probe, site, "an unresolved array length conversion");
         }
-        if let Some(face) = storage_face(probe, access.receiver)
-            && self.closed_data_member(probe, face, &key)
-        {
+        if probe.region_own_data(access.receiver, &key) {
             return Some(());
         }
         let Some(types) = source_receivers(probe, access.receiver) else {
@@ -454,19 +458,6 @@ impl<'shared> Effects<'shared> {
             self.region_accessor(probe, site, ty, &key, operation.accessor())?;
         }
         Some(())
-    }
-
-    fn closed_data_member(&self, probe: &FuncBuilder, ty: TypeId, key: &PropertyKey) -> bool {
-        *probe
-            .module
-            .cut_data_storage
-            .borrow_mut()
-            .entry((ty, key.clone()))
-            .or_insert_with(|| {
-                self.shared
-                    .builder(probe.snapshot, probe.foreign, Copy::default())
-                    .cut_data_property(ty, key)
-            })
     }
 
     fn region_accessor(
@@ -501,9 +492,6 @@ impl<'shared> Effects<'shared> {
             };
             return self.call_from_region(probe, site, &callee);
         }
-        if self.closed_data_member(probe, ty, key) {
-            return Some(());
-        }
         self.unknown_region(
             probe,
             site,
@@ -530,6 +518,29 @@ impl<'shared> Effects<'shared> {
         )
     }
 
+    fn region_construct(
+        &mut self,
+        probe: &FuncBuilder,
+        at: NodeId,
+        pending: &mut Vec<NodeId>,
+    ) -> Option<()> {
+        if probe.cut_weak_ref_allocation(at) {
+            return Some(());
+        }
+        let Some(construction) = actual_construction(probe, at) else {
+            return self.unknown_region(probe, at, "an unresolved constructor");
+        };
+        for owner in construction.chain {
+            pending.extend(
+                probe
+                    .children(owner)
+                    .into_iter()
+                    .filter_map(|field| crate::hir::lower::instance_initializer(probe, field)),
+            );
+        }
+        Some(())
+    }
+
     fn region_call(
         &mut self,
         probe: &mut FuncBuilder,
@@ -538,23 +549,10 @@ impl<'shared> Effects<'shared> {
         pending: &mut Vec<NodeId>,
     ) -> Option<()> {
         let at = site.id;
-        let expression = probe.through_assertions(site.callee);
         if site.construct {
-            if probe.cut_weak_ref_allocation(at) {
-                return Some(());
-            }
-            if let Some(construction) = actual_construction(probe, at) {
-                for owner in construction.chain {
-                    pending.extend(
-                        probe.children(owner).into_iter().filter_map(|field| {
-                            crate::hir::lower::instance_initializer(probe, field)
-                        }),
-                    );
-                }
-                return Some(());
-            }
-            return self.unknown_region(probe, at, "an unresolved constructor");
+            return self.region_construct(probe, at, pending);
         }
+        let expression = probe.through_assertions(site.callee);
         if let Some(index) = probe.capture_index(expression, ClosureSource::has_authored_captures) {
             return self.region_closure(probe, index);
         }
@@ -715,114 +713,162 @@ fn computed_key(probe: &FuncBuilder, member: NodeId) -> Option<NodeId> {
         .flatten()
 }
 
-/// A literal supplier has no callable iteration or property access to
-/// account for. Require that proof at each nested pattern and still visit
-/// every default, including defaults a literal would never take.
-fn check_pattern(
-    probe: &FuncBuilder,
-    pattern: NodeId,
-    source: Option<NodeId>,
-    pending: &mut Vec<NodeId>,
-) -> Option<()> {
-    let pattern = probe.through_parentheses(pattern);
-    let source = source.and_then(|source| literal_supplier(probe, source));
-    match probe.kind_of(pattern)? {
-        syntax::ARRAY_LITERAL_EXPRESSION | syntax::ARRAY_BINDING_PATTERN => {
-            let source = source?;
-            if probe.kind_of(source) != Some(syntax::ARRAY_LITERAL_EXPRESSION) {
-                return None;
-            }
-            let values = array_items(probe, source)?;
-            for (index, item) in probe.children(pattern).into_iter().enumerate() {
-                check_pattern(probe, item, values.get(index).copied(), pending)?;
-            }
-        }
-        syntax::OBJECT_LITERAL_EXPRESSION | syntax::OBJECT_BINDING_PATTERN => {
-            let source = source?;
-            if probe.kind_of(source) != Some(syntax::OBJECT_LITERAL_EXPRESSION) {
-                return None;
-            }
-            let mut fields = FxHashMap::default();
-            for field in probe.children(source) {
-                let key = probe.member_key(field)?;
-                if key.is_name("__proto__") {
+impl Effects<'_> {
+    /// A literal supplier has no callable iteration or property access to
+    /// account for. Require that proof at each nested pattern and still visit
+    /// every default, including defaults a literal would never take.
+    fn check_pattern(
+        &mut self,
+        probe: &FuncBuilder,
+        pattern: NodeId,
+        source: Option<NodeId>,
+        pending: &mut Vec<NodeId>,
+    ) -> Option<()> {
+        let pattern = probe.through_parentheses(pattern);
+        let source = source.and_then(|source| literal_supplier(probe, source));
+        match probe.kind_of(pattern)? {
+            syntax::ARRAY_LITERAL_EXPRESSION | syntax::ARRAY_BINDING_PATTERN => {
+                let source = source?;
+                if probe.kind_of(source) != Some(syntax::ARRAY_LITERAL_EXPRESSION) {
                     return None;
                 }
-                let initializer = match probe.kind_of(field)? {
-                    syntax::PROPERTY_ASSIGNMENT => *probe.children(field).last()?,
-                    syntax::SHORTHAND_PROPERTY_ASSIGNMENT => probe.name_node(field)?,
-                    _ => return None,
-                };
-                fields.insert(key, initializer);
-            }
-            for item in probe.children(pattern) {
-                if let Some(key) = computed_key(probe, item) {
-                    pending.push(key);
+                let values = array_items(probe, source)?;
+                for (index, item) in probe.children(pattern).into_iter().enumerate() {
+                    self.check_pattern(probe, item, values.get(index).copied(), pending)?;
                 }
-                if probe.kind_of(item) == Some(syntax::SPREAD_ASSIGNMENT) {
-                    let target = *probe.children(item).first()?;
-                    if assignment_pattern(probe, target) {
-                        return None;
-                    }
-                    continue;
-                }
-                let name = match probe.kind_of(item)? {
-                    syntax::BINDING_ELEMENT => {
-                        let [None, property, Some(name), _] = probe.child_slots::<4>(item)? else {
-                            return None;
-                        };
-                        property.unwrap_or(name)
-                    }
-                    _ => probe.name_node(item)?,
+            }
+            syntax::OBJECT_LITERAL_EXPRESSION | syntax::OBJECT_BINDING_PATTERN => {
+                self.check_object_pattern(probe, pattern, source?, pending)?;
+            }
+            syntax::BINDING_ELEMENT => {
+                let [rest, _, Some(name), default] = probe.child_slots::<4>(pattern)? else {
+                    return None;
                 };
-                let source = fields.get(&probe.property_key(name)?).copied()?;
-                check_pattern(probe, item, Some(source), pending)?;
+                if rest.is_some() && assignment_pattern(probe, name) {
+                    return None;
+                }
+                if let Some(default) = default {
+                    pending.push(default);
+                    self.check_pattern(probe, name, Some(default), pending)?;
+                }
+                self.check_pattern(probe, name, source, pending)?;
             }
-        }
-        syntax::BINDING_ELEMENT => {
-            let [rest, _, Some(name), default] = probe.child_slots::<4>(pattern)? else {
-                return None;
-            };
-            if rest.is_some() && assignment_pattern(probe, name) {
-                return None;
+            syntax::PROPERTY_ASSIGNMENT => {
+                let children = probe.children(pattern);
+                self.check_pattern(probe, *children.last()?, source, pending)?;
             }
-            if let Some(default) = default {
+            syntax::BINARY_EXPRESSION => {
+                let [target, op, default] = probe.children(pattern)[..] else {
+                    return None;
+                };
+                if probe.kind_of(op) != Some(syntax::EQUALS_TOKEN) {
+                    return None;
+                }
                 pending.push(default);
-                check_pattern(probe, name, Some(default), pending)?;
+                self.check_pattern(probe, target, Some(default), pending)?;
+                self.check_pattern(probe, target, source, pending)?;
             }
-            check_pattern(probe, name, source, pending)?;
-        }
-        syntax::PROPERTY_ASSIGNMENT => {
-            let children = probe.children(pattern);
-            check_pattern(probe, *children.last()?, source, pending)?;
-        }
-        syntax::BINARY_EXPRESSION => {
-            let [target, op, default] = probe.children(pattern)[..] else {
-                return None;
-            };
-            if probe.kind_of(op) != Some(syntax::EQUALS_TOKEN) {
-                return None;
+            syntax::SHORTHAND_PROPERTY_ASSIGNMENT => {
+                pending.extend(probe.children(pattern).into_iter().skip(1));
             }
-            pending.push(default);
-            check_pattern(probe, target, Some(default), pending)?;
-            check_pattern(probe, target, source, pending)?;
-        }
-        syntax::SHORTHAND_PROPERTY_ASSIGNMENT => {
-            pending.extend(probe.children(pattern).into_iter().skip(1));
-        }
-        syntax::SPREAD_ELEMENT => {
-            let target = *probe.children(pattern).first()?;
-            if assignment_pattern(probe, target) {
-                return None;
+            syntax::SPREAD_ELEMENT => {
+                let target = *probe.children(pattern).first()?;
+                if assignment_pattern(probe, target) {
+                    return None;
+                }
             }
+            syntax::IDENTIFIER
+            | syntax::OMITTED_EXPRESSION
+            | syntax::PROPERTY_ACCESS_EXPRESSION
+            | syntax::ELEMENT_ACCESS_EXPRESSION => {}
+            _ => return None,
         }
-        syntax::IDENTIFIER
-        | syntax::OMITTED_EXPRESSION
-        | syntax::PROPERTY_ACCESS_EXPRESSION
-        | syntax::ELEMENT_ACCESS_EXPRESSION => {}
-        _ => return None,
+        Some(())
     }
-    Some(())
+
+    fn check_iteration_pattern(
+        &mut self,
+        probe: &FuncBuilder,
+        head: NodeId,
+        source: NodeId,
+        pending: &mut Vec<NodeId>,
+    ) -> Option<()> {
+        // A stored array can supply iteration values, but references to
+        // those values can have changed their properties since construction.
+        let Some(literal) = literal_supplier(probe, source)
+            .filter(|&literal| probe.kind_of(literal) == Some(syntax::ARRAY_LITERAL_EXPRESSION))
+        else {
+            return self.unknown_region(probe, source, "an unresolved iteration pattern supplier");
+        };
+        for item in array_items(probe, literal)? {
+            self.check_pattern(probe, head, Some(item), pending)?;
+        }
+        Some(())
+    }
+
+    fn check_object_pattern(
+        &mut self,
+        probe: &FuncBuilder,
+        pattern: NodeId,
+        source: NodeId,
+        pending: &mut Vec<NodeId>,
+    ) -> Option<()> {
+        if probe.kind_of(source) != Some(syntax::OBJECT_LITERAL_EXPRESSION) {
+            return None;
+        }
+        let mut fields = FxHashMap::default();
+        for field in probe.children(source) {
+            // The initializer expression is visited separately by the region.
+            let (key, _) = self.pattern_property_key(probe, probe.name_node(field)?)?;
+            if key.is_name("__proto__") {
+                return None;
+            }
+            let initializer = match probe.kind_of(field)? {
+                syntax::PROPERTY_ASSIGNMENT => *probe.children(field).last()?,
+                syntax::SHORTHAND_PROPERTY_ASSIGNMENT => probe.name_node(field)?,
+                _ => return None,
+            };
+            fields.insert(key, initializer);
+        }
+        for item in probe.children(pattern) {
+            if probe.kind_of(item) == Some(syntax::SPREAD_ASSIGNMENT) {
+                let target = *probe.children(item).first()?;
+                if assignment_pattern(probe, target) {
+                    return None;
+                }
+                continue;
+            }
+            let name = match probe.kind_of(item)? {
+                syntax::BINDING_ELEMENT => {
+                    let [None, property, Some(name), _] = probe.child_slots::<4>(item)? else {
+                        return None;
+                    };
+                    property.unwrap_or(name)
+                }
+                _ => probe.name_node(item)?,
+            };
+            let (key, computed) = self.pattern_property_key(probe, name)?;
+            pending.extend(computed);
+            self.check_pattern(probe, item, Some(*fields.get(&key)?), pending)?;
+        }
+        Some(())
+    }
+
+    fn pattern_property_key(
+        &mut self,
+        probe: &FuncBuilder,
+        name: NodeId,
+    ) -> Option<(PropertyKey, Option<NodeId>)> {
+        if probe.kind_of(name) != Some(syntax::COMPUTED_PROPERTY_NAME) {
+            return Some((probe.property_key(name)?, None));
+        }
+        let expression = *probe.children(name).first()?;
+        let Some(key) = pattern_key(probe, expression) else {
+            let _ = self.unknown_region(probe, expression, "an unresolved property key conversion");
+            return None;
+        };
+        Some((key, Some(expression)))
+    }
 }
 
 /// An opaque statement may have written a local used by a later call. A
@@ -847,8 +893,13 @@ fn lexical_callables(probe: &FuncBuilder, at: NodeId, optional: bool) -> Option<
         None => iteration_suppliers(probe, declaration)?,
     };
     for &usage in probe.snapshot.mentions_of(symbol) {
-        if usage != name && probe.writes_value_at(usage) {
-            suppliers.push(probe.assigned_value(usage)?);
+        if usage == name {
+            continue;
+        }
+        match probe.replay_reference_use(usage) {
+            ReferenceUse::Read => {}
+            ReferenceUse::Store(value) => suppliers.push(value),
+            ReferenceUse::OtherWrite | ReferenceUse::Escape => return None,
         }
     }
     let mut callables = FxHashSet::default();
@@ -856,7 +907,7 @@ fn lexical_callables(probe: &FuncBuilder, at: NodeId, optional: bool) -> Option<
         if optional && nullish(probe, supplier) {
             continue;
         }
-        let supplier = value_source(probe, supplier)?;
+        let supplier = probe.region_value_source(supplier)?;
         callables.insert(probe.capture_index(supplier, ClosureSource::has_authored_captures)?);
     }
     Some(callables)

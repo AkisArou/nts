@@ -27,6 +27,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use nts_core::hir;
 use nts_core::hir::backend::Backend;
 use nts_frontend_ts::Frontend;
+use std::path::PathBuf;
 
 fn prepared() -> hir::Prepared {
     prepared_program("module-evaluation")
@@ -2132,8 +2133,129 @@ fn opaque_operations_use_value_sources_for_implicit_dispatch() {
     }
 }
 
+fn own_data_supplier_projects() -> [(PathBuf, bool); 14] {
+    [
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-review-supplier-argument-escape",
+            ),
+            false,
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-review-supplier-arguments",
+            ),
+            false,
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-review-supplier-closed"),
+            true,
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-review-supplier-define-property",
+            ),
+            false,
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-review-supplier-delete"),
+            false,
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-review-supplier-getter"),
+            false,
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-review-supplier-linked"),
+            true,
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-review-supplier-method-callback",
+            ),
+            false,
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-review-supplier-method-value",
+            ),
+            false,
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-review-supplier-prototype",
+            ),
+            false,
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-review-supplier-spread"),
+            false,
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-review-supplier-this-parameter",
+            ),
+            false,
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-review-supplier-this-parameter-control",
+            ),
+            true,
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-review-supplier-unknown-argument",
+            ),
+            false,
+        ),
+    ]
+}
+
 #[test]
-fn opaque_module_regions_account_for_implicit_operations() {
+fn opaque_module_regions_require_closed_own_data_suppliers() {
+    for (project, resolved) in own_data_supplier_projects() {
+        let config = Utf8PathBuf::from_path_buf(project.join("tsconfig.json")).unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            let context = || format!("{backend:?} {config}: {:?}", prepared.diagnostics);
+            assert_eq!(
+                prepared.program.module_evaluation_cuts.len(),
+                1,
+                "{}",
+                context()
+            );
+            assert_eq!(has(&prepared, "readCount"), resolved, "{}", context());
+            assert_eq!(has(&prepared, "readUnrelated"), resolved, "{}", context());
+            let cut = prepared
+                .diagnostics
+                .iter()
+                .find(|notice| notice.code == "NTS1005")
+                .unwrap();
+            assert!(
+                cut.labels.iter().any(|label| {
+                    label
+                        .message
+                        .starts_with("opaque replay reached refused authored body Owner#")
+                }),
+                "{}",
+                context()
+            );
+            let fallback = cut
+                .labels
+                .iter()
+                .find_map(|label| label.message.strip_prefix("full binding-write set: "));
+            assert_eq!(
+                fallback,
+                (!resolved).then_some("an unresolved receiver for property active"),
+                "{}",
+                context()
+            );
+        }
+    }
+}
+
+fn implicit_operation_projects() -> impl Iterator<Item = (PathBuf, bool, Option<&'static str>)> {
     let subjects = [
         (
             repo_input::project("tests/programs/a-private-store-in-a-cut-review-getter"),
@@ -2207,11 +2329,15 @@ fn opaque_module_regions_account_for_implicit_operations() {
         repo_input::project("tests/programs/a-private-store-in-a-cut-review-async-return-control"),
         repo_input::project("tests/programs/a-private-store-in-a-cut-review-async-arrow-control"),
     ];
-    let cases = subjects
+    subjects
         .into_iter()
         .map(|(project, fallback)| (project, false, fallback))
-        .chain(controls.into_iter().map(|project| (project, true, None)));
-    for (project, keeps_count, fallback) in cases {
+        .chain(controls.into_iter().map(|project| (project, true, None)))
+}
+
+#[test]
+fn opaque_module_regions_account_for_implicit_operations() {
+    for (project, keeps_count, fallback) in implicit_operation_projects() {
         let config = Utf8PathBuf::from_path_buf(project.join("tsconfig.json")).unwrap();
         for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
             let prepared = prepare_config_for(&config, backend);
@@ -2252,6 +2378,202 @@ fn opaque_module_regions_account_for_implicit_operations() {
                     "{}",
                     context()
                 );
+            }
+        }
+    }
+}
+
+fn reviewed_array_reference_cases() -> [(PathBuf, bool, Option<&'static str>); 9] {
+    [
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-round2-array-destructured",
+            ),
+            false,
+            Some(""),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-round2-array-for-head"),
+            false,
+            Some(""),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-round2-array-logical"),
+            false,
+            Some(""),
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-round2-array-object-target",
+            ),
+            false,
+            Some(""),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-round2-array-pattern"),
+            false,
+            Some(""),
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-round2-array-pattern-control",
+            ),
+            true,
+            None,
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-round2-array-plain-control",
+            ),
+            false,
+            None,
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-round2-array-weakref"),
+            false,
+            Some(""),
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-round2-array-weakref-control",
+            ),
+            true,
+            None,
+        ),
+    ]
+}
+
+fn reviewed_key_and_wrapper_cases() -> [(PathBuf, bool, Option<&'static str>); 12] {
+    [
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-round2-computed-declaration",
+            ),
+            false,
+            Some("an unresolved property key conversion"),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-round2-computed-head"),
+            false,
+            Some("an unresolved property key conversion"),
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-round2-computed-key"),
+            false,
+            Some("an unresolved property key conversion"),
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-round2-computed-key-control",
+            ),
+            true,
+            None,
+        ),
+        (
+            repo_input::project("tests/programs/a-private-store-in-a-cut-round2-computed-name"),
+            false,
+            Some(""),
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-round2-computed-name-control",
+            ),
+            true,
+            None,
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-round2-instantiation-arguments",
+            ),
+            false,
+            Some("an unresolved receiver for property active"),
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-round2-instantiation-arguments-control",
+            ),
+            true,
+            None,
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-round2-instantiation-assignment",
+            ),
+            false,
+            None,
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-round2-instantiation-assignment-control",
+            ),
+            false,
+            None,
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-round2-instantiation-getter",
+            ),
+            false,
+            None,
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-private-store-in-a-cut-round2-instantiation-getter-control",
+            ),
+            false,
+            None,
+        ),
+    ]
+}
+
+#[test]
+fn opaque_module_regions_classify_reference_uses_and_computed_keys() {
+    for (project, keeps_count, fallback) in reviewed_array_reference_cases()
+        .into_iter()
+        .chain(reviewed_key_and_wrapper_cases())
+    {
+        let config = Utf8PathBuf::from_path_buf(project.join("tsconfig.json")).unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            let context = || format!("{backend:?} {config}: {:?}", prepared.diagnostics);
+            assert_eq!(
+                prepared.program.module_evaluation_cuts.len(),
+                1,
+                "{}",
+                context()
+            );
+            assert_eq!(has(&prepared, "readCount"), keeps_count, "{}", context());
+            assert_eq!(
+                has(&prepared, "readUnrelated"),
+                fallback.is_none(),
+                "{}",
+                context()
+            );
+
+            let cut = prepared
+                .diagnostics
+                .iter()
+                .find(|notice| notice.code == "NTS1005")
+                .unwrap();
+            assert!(
+                cut.labels
+                    .iter()
+                    .any(|label| label.message.starts_with("opaque replay")),
+                "{}",
+                context()
+            );
+            let mut reasons = cut
+                .labels
+                .iter()
+                .filter_map(|label| label.message.strip_prefix("full binding-write set: "));
+            if let Some(expected) = fallback {
+                assert!(
+                    reasons.any(|reason| reason.starts_with(expected)),
+                    "{}",
+                    context()
+                );
+            } else {
+                assert!(reasons.next().is_none(), "{}", context());
             }
         }
     }

@@ -4,6 +4,7 @@ use nts_semantic_schema::{Library, PropertyKey, SymbolId, VariableKind};
 use rustc_hash::FxHashSet;
 
 use super::construction::CheckedGlobalReference;
+use super::module_cut_writes::ReferenceUse;
 
 use super::{
     Absent, BinOp, Binds, CallbackResult, CallbackReturn, Callee, Counts, Diagnostic, FuncBuilder,
@@ -327,18 +328,22 @@ impl FuncBuilder<'_> {
             }
             let parent = self.syntactic_parent(usage)?;
             let kind = self.kind_of(parent);
-            if kind.is_some_and(syntax::is_type_node)
-                || kind == Some(syntax::TYPE_OF_EXPRESSION)
+            if kind.is_some_and(super::module_cut_writes::replay_type_only)
                 || (self.snapshot.symbols[global.symbol.0 as usize]
                     .declarations
                     .contains(&parent)
                     && self.name_node(parent) == Some(usage))
-                || self
-                    .invocation(parent)
-                    .is_some_and(|site| site.construct && site.callee == usage)
-                || (self.kind_of(parent) == Some(syntax::BINARY_EXPRESSION)
-                    && matches!(self.children(parent).as_slice(), [_, op, value]
-                        if *value == usage && self.kind_of(*op) == Some(syntax::INSTANCEOF_KEYWORD)))
+            {
+                continue;
+            }
+            if matches!(self.replay_reference_use(usage), ReferenceUse::Read)
+                && (kind == Some(syntax::TYPE_OF_EXPRESSION)
+                    || self
+                        .invocation(parent)
+                        .is_some_and(|site| site.construct && site.callee == usage)
+                    || (self.kind_of(parent) == Some(syntax::BINARY_EXPRESSION)
+                        && matches!(self.children(parent).as_slice(), [_, op, value]
+                        if *value == usage && self.kind_of(*op) == Some(syntax::INSTANCEOF_KEYWORD))))
             {
                 continue;
             }

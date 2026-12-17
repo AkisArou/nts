@@ -1,27 +1,143 @@
 //! Value origins for effects that depend on the source's runtime value.
 
-use nts_semantic_schema::{DeclarationModifiers, Library, SymbolId, VariableKind};
+use nts_semantic_schema::{DeclarationModifiers, Library, SymbolId, VariableKind, walk};
 use rustc_hash::FxHashSet;
 
 use super::super::{
-    FuncBuilder, HirType, ManagedType, MemberKey, NodeId, PropertyKey, TypeId,
-    class_members::InlinedConstruction, is_static_member, reassigned_anywhere, syntax,
-    the_inlined_chain,
+    FuncBuilder, MemberKey, NodeId, PropertyKey, TypeId, class_members::InlinedConstruction,
+    is_static_member, reassigned_anywhere, syntax, the_inlined_chain,
 };
 
-/// Follow erased assertions and stable bindings. A parameter or a mutable
-/// binding is still a reference when its value has no single source.
-pub(super) fn value_source(probe: &FuncBuilder, mut at: NodeId) -> Option<NodeId> {
-    let mut aliases = FxHashSet::default();
-    loop {
-        at = probe.through_assertions(at);
-        let Some(initializer) = probe.cut_const_initializer(at) else {
-            return Some(at);
-        };
-        if !aliases.insert(at) {
-            return None;
+#[derive(Clone, Copy)]
+pub(in crate::hir::lower) enum ReferenceUse {
+    Read,
+    Store(NodeId),
+    OtherWrite,
+    Escape,
+}
+
+/// A value instantiation erases its type arguments, but evaluates its operand.
+pub(in crate::hir::lower) fn replay_type_only(kind: u16) -> bool {
+    kind != syntax::EXPRESSION_WITH_TYPE_ARGUMENTS && syntax::is_type_node(kind)
+}
+
+impl FuncBuilder<'_> {
+    pub(in crate::hir::lower) fn replay_instantiation_operand(&self, at: NodeId) -> Option<NodeId> {
+        walk::child(self.snapshot, at, "expression")
+    }
+
+    /// Find what uses the value after all transparent wrappers.
+    pub(in crate::hir::lower) fn replay_outer_value(&self, mut at: NodeId) -> NodeId {
+        while let Some(parent) = self.syntactic_parent(at) {
+            let operand = match self.kind_of(parent) {
+                Some(syntax::EXPRESSION_WITH_TYPE_ARGUMENTS) => {
+                    self.replay_instantiation_operand(parent)
+                }
+                Some(
+                    syntax::PARENTHESIZED_EXPRESSION
+                    | syntax::AS_EXPRESSION
+                    | syntax::TYPE_ASSERTION_EXPRESSION
+                    | syntax::NON_NULL_EXPRESSION
+                    | syntax::SATISFIES_EXPRESSION,
+                ) => walk::child(self.snapshot, parent, "expression"),
+                _ => None,
+            };
+            if operand != Some(at) {
+                break;
+            }
+            at = parent;
         }
-        at = initializer;
+        at
+    }
+
+    /// Classify storage uses before a supplier proof interprets their values.
+    /// An owner can prove a specific transfer closed. An unlisted parent has
+    /// no such proof, even when the assignment census finds no write there.
+    pub(in crate::hir::lower) fn replay_reference_use(&self, at: NodeId) -> ReferenceUse {
+        use ReferenceUse::{Escape, OtherWrite, Read, Store};
+        let at = self.replay_outer_value(at);
+        let Some(parent) = self.syntactic_parent(at) else {
+            return Escape;
+        };
+        if let Some(value) = self.assigned_value(at) {
+            return Store(value);
+        }
+        if self.writes_value_at(at) || self.kind_of(parent) == Some(syntax::DELETE_EXPRESSION) {
+            return OtherWrite;
+        }
+        match self.kind_of(parent) {
+            Some(
+                syntax::VARIABLE_DECLARATION | syntax::PARAMETER | syntax::PROPERTY_ASSIGNMENT,
+            ) if walk::child(self.snapshot, parent, "initializer") == Some(at) => Read,
+            Some(
+                syntax::BINARY_EXPRESSION
+                | syntax::PREFIX_UNARY_EXPRESSION
+                | syntax::POSTFIX_UNARY_EXPRESSION
+                | syntax::PROPERTY_ACCESS_EXPRESSION
+                | syntax::ELEMENT_ACCESS_EXPRESSION
+                | syntax::EXPRESSION_STATEMENT
+                | syntax::VOID_EXPRESSION
+                | syntax::TYPE_OF_EXPRESSION
+                | syntax::COMPUTED_PROPERTY_NAME
+                | syntax::SWITCH_STATEMENT
+                | syntax::CASE_CLAUSE
+                | syntax::RETURN_STATEMENT
+                | syntax::IF_STATEMENT
+                | syntax::WHILE_STATEMENT
+                | syntax::DO_STATEMENT
+                | syntax::FOR_STATEMENT
+                | syntax::CONDITIONAL_EXPRESSION,
+            ) => Read,
+            Some(syntax::FOR_IN_STATEMENT | syntax::FOR_OF_STATEMENT)
+                if crate::hir::lower::for_each_parts(self, parent)
+                    .is_some_and(|(_, [_, source, _])| source == at) =>
+            {
+                Read
+            }
+            Some(
+                syntax::CALL_EXPRESSION
+                | syntax::NEW_EXPRESSION
+                | syntax::TAGGED_TEMPLATE_EXPRESSION,
+            ) if self
+                .invocation(parent)
+                .is_some_and(|site| site.callee == at) =>
+            {
+                Read
+            }
+            // A private call can transfer a value within the authored class.
+            // A lifetime proof still has to follow that argument's consumers.
+            Some(syntax::CALL_EXPRESSION)
+                if self
+                    .invocation(parent)
+                    .and_then(|site| site.member(self))
+                    .is_some_and(|member| {
+                        self.kind_of(member.key) == Some(syntax::PRIVATE_IDENTIFIER)
+                    }) =>
+            {
+                Read
+            }
+            _ => Escape,
+        }
+    }
+
+    /// Follow erased assertions and stable bindings. A parameter or a mutable
+    /// binding is still a reference when its value has no single source.
+    pub(in crate::hir::lower) fn region_value_source(&self, mut at: NodeId) -> Option<NodeId> {
+        let mut aliases = FxHashSet::default();
+        loop {
+            at = self.through_assertions(at);
+            if self.kind_of(at) == Some(syntax::EXPRESSION_WITH_TYPE_ARGUMENTS) {
+                at = self.replay_instantiation_operand(at)?;
+                continue;
+            }
+            let Some(initializer) = self.cut_const_initializer(at) else {
+                return Some(at);
+            };
+            if !aliases.insert(at) {
+                return None;
+            }
+            at = initializer;
+        }
     }
 }
 
@@ -51,7 +167,7 @@ pub(super) fn literal_supplier(probe: &FuncBuilder, at: NodeId) -> Option<NodeId
 }
 
 pub(super) fn nullish(probe: &FuncBuilder, at: NodeId) -> bool {
-    value_source(probe, at).is_some_and(|source| {
+    probe.region_value_source(at).is_some_and(|source| {
         matches!(
             probe.kind_of(source),
             Some(syntax::NULL_KEYWORD | syntax::VOID_EXPRESSION)
@@ -100,7 +216,7 @@ pub(super) fn iteration_suppliers(probe: &FuncBuilder, declaration: NodeId) -> O
 /// whose constructor chain cannot substitute another object.
 pub(super) fn actual_construction(probe: &FuncBuilder, at: NodeId) -> Option<InlinedConstruction> {
     let site = probe.invocation(at).filter(|site| site.construct)?;
-    let constructor = value_source(probe, site.callee)?;
+    let constructor = probe.region_value_source(site.callee)?;
     let declaration = probe.referenced_declaration(probe.referenced_value(constructor)?.symbol)?;
     if probe
         .name_node(declaration)
@@ -122,7 +238,7 @@ fn lexical_values(probe: &FuncBuilder, at: NodeId, pending: &mut Vec<NodeId>) ->
     let (name, initializer) = lexical_supplier(probe, declaration)?;
     pending.push(initializer?);
     for &mention in probe.snapshot.mentions_of(symbol) {
-        if mention != name && probe.writes_value_at(mention) {
+        if mention != name {
             note_stored_value(probe, mention, pending)?;
         }
     }
@@ -132,16 +248,23 @@ fn lexical_values(probe: &FuncBuilder, at: NodeId, pending: &mut Vec<NodeId>) ->
 /// Record the supplier of a store. An increment or decrement contributes
 /// a primitive directly; a store whose value cannot be proven is open.
 fn note_stored_value(probe: &FuncBuilder, at: NodeId, pending: &mut Vec<NodeId>) -> Option<()> {
-    if let Some(value) = probe.assigned_value(at) {
-        pending.push(value);
-        return Some(());
+    match probe.replay_reference_use(at) {
+        ReferenceUse::Read => Some(()),
+        ReferenceUse::Store(value) => {
+            pending.push(value);
+            Some(())
+        }
+        ReferenceUse::OtherWrite => {
+            let at = probe.replay_outer_value(at);
+            let update = probe.syntactic_parent(at)?;
+            (matches!(
+                probe.kind_of(update),
+                Some(syntax::PREFIX_UNARY_EXPRESSION | syntax::POSTFIX_UNARY_EXPRESSION)
+            ) && probe.written_target(update) == Some(at))
+            .then_some(())
+        }
+        ReferenceUse::Escape => None,
     }
-    let update = probe.syntactic_parent(at)?;
-    (matches!(
-        probe.kind_of(update),
-        Some(syntax::PREFIX_UNARY_EXPRESSION | syntax::POSTFIX_UNARY_EXPRESSION)
-    ) && probe.written_target(update) == Some(at))
-    .then_some(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -161,7 +284,7 @@ fn result_kind(
     let mut pending = vec![at];
     let mut seen = FxHashSet::default();
     while let Some(at) = pending.pop() {
-        let Some(at) = value_source(probe, at) else {
+        let Some(at) = probe.region_value_source(at) else {
             return false;
         };
         if seen.insert(at)
@@ -261,7 +384,7 @@ pub(super) fn numeric_key(probe: &FuncBuilder, key: NodeId) -> bool {
 }
 
 pub(super) fn literal_index(probe: &FuncBuilder, at: NodeId) -> bool {
-    let Some(source) = value_source(probe, at) else {
+    let Some(source) = probe.region_value_source(at) else {
         return false;
     };
     matches!(
@@ -274,6 +397,14 @@ pub(super) fn literal_index(probe: &FuncBuilder, at: NodeId) -> bool {
 
 pub(super) fn region_primitive(probe: &FuncBuilder, at: NodeId) -> bool {
     result_kind(probe, at, ResultKind::Primitive, None)
+}
+
+pub(super) fn pattern_key(probe: &FuncBuilder, at: NodeId) -> Option<PropertyKey> {
+    let literal = probe.region_value_source(at)?;
+    // The source walk already checked the lexical suppliers. The key owner
+    // now needs only the spelling of the actual literal, with JS conversion.
+    super::super::property_keys::proven_member_name(probe.snapshot, literal, |_, _| false)
+        .map(PropertyKey::Name)
 }
 
 fn array_supplier(probe: &FuncBuilder, at: NodeId) -> Option<SymbolId> {
@@ -302,9 +433,7 @@ fn member_result(
     if let Some((symbol, declaration)) = private_field(probe, value) {
         pending.push(crate::hir::lower::instance_initializer(probe, declaration)?);
         for write in field_references(probe, symbol, declaration)? {
-            if probe.writes_value_at(write) {
-                note_stored_value(probe, write, pending)?;
-            }
+            note_stored_value(probe, write, pending)?;
         }
         return Some(());
     }
@@ -334,15 +463,6 @@ fn member_result(
     .then_some(())
 }
 
-pub(super) fn storage_face(probe: &FuncBuilder, at: NodeId) -> Option<TypeId> {
-    let at = value_source(probe, at)?;
-    if let Some(HirType::Managed(ManagedType::Object(ty))) = probe.type_of(at) {
-        return Some(ty);
-    }
-    let ty = probe.read_type(at)?;
-    Some(probe.present_part(ty).unwrap_or(ty))
-}
-
 pub(super) fn private_brand(probe: &FuncBuilder, access: NodeId, key: NodeId) -> Option<TypeId> {
     let symbol = probe
         .access_member_symbol(access, key)
@@ -361,7 +481,7 @@ pub(super) fn source_receivers(probe: &FuncBuilder, at: NodeId) -> Option<Vec<Ty
     let mut seen = FxHashSet::default();
     let mut types = Vec::new();
     while let Some(at) = pending.pop() {
-        let at = value_source(probe, at)?;
+        let at = probe.region_value_source(at)?;
         if !seen.insert(at) {
             continue;
         }
@@ -493,6 +613,9 @@ pub(super) fn array_items(probe: &FuncBuilder, at: NodeId) -> Option<Vec<NodeId>
     }
     let mut items = array_items(probe, initializer)?;
     for reference in references {
+        if !matches!(probe.replay_reference_use(reference), ReferenceUse::Read) {
+            return None;
+        }
         let parent = probe.syntactic_parent(reference)?;
         if crate::hir::lower::for_each_parts(probe, parent)
             .is_some_and(|(awaiting, [_, source, _])| !awaiting && source == reference)
@@ -507,8 +630,10 @@ pub(super) fn array_items(probe: &FuncBuilder, at: NodeId) -> Option<Vec<NodeId>
             if !result_kind(probe, member.key, ResultKind::Number, Some(symbol)) {
                 return None;
             }
-            if let Some(value) = probe.assigned_value(parent) {
-                items.push(value);
+            match probe.replay_reference_use(parent) {
+                ReferenceUse::Read => {}
+                ReferenceUse::Store(value) => items.push(value),
+                ReferenceUse::OtherWrite | ReferenceUse::Escape => return None,
             }
             continue;
         }
@@ -560,10 +685,16 @@ fn array_intrinsics_are_closed(probe: &FuncBuilder) -> bool {
                         return false;
                     };
                     if !crate::hir::lower::reads_a_name(probe, use_site)
-                        || probe.kind_of(parent).is_some_and(syntax::is_type_node)
-                        || probe
-                            .invocation(parent)
-                            .is_some_and(|call| call.callee == use_site)
+                        || probe.kind_of(parent).is_some_and(replay_type_only)
+                    {
+                        return true;
+                    }
+                    if !matches!(probe.replay_reference_use(use_site), ReferenceUse::Read) {
+                        return false;
+                    }
+                    if probe
+                        .invocation(parent)
+                        .is_some_and(|call| call.callee == use_site)
                     {
                         return true;
                     }
@@ -609,12 +740,12 @@ fn weak_ref_source(probe: &FuncBuilder, at: NodeId, seen: &mut FxHashSet<NodeId>
             return None;
         }
         for write in field_references(probe, symbol, field)? {
-            if probe.writes_value_at(write)
-                && !probe
-                    .assigned_value(write)
-                    .is_some_and(|value| weak_ref_value(probe, value, seen))
-            {
-                return None;
+            match probe.replay_reference_use(write) {
+                ReferenceUse::Read => {}
+                ReferenceUse::Store(value) if weak_ref_value(probe, value, seen) => {}
+                ReferenceUse::Store(_) | ReferenceUse::OtherWrite | ReferenceUse::Escape => {
+                    return None;
+                }
             }
         }
         // The only non-null values in the private storage are genuine weak
@@ -661,7 +792,15 @@ fn weak_ref_source(probe: &FuncBuilder, at: NodeId, seen: &mut FxHashSet<NodeId>
         return None;
     };
     let name = probe.name_node(declaration)?;
-    if reassigned_anywhere(probe, name) {
+    if probe
+        .snapshot
+        .mentions_of(symbol)
+        .iter()
+        .copied()
+        .any(|usage| {
+            usage != name && !matches!(probe.replay_reference_use(usage), ReferenceUse::Read)
+        })
+    {
         return None;
     }
     iteration_suppliers(probe, declaration)?
