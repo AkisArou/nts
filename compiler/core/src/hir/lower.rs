@@ -1486,8 +1486,7 @@ pub fn lower_within(
     printed::devirtualize(snapshot, hierarchy, &mut lowered.program);
     // A conversion that became a direct call or a constant, or whose printer
     // cannot answer a refusal, keeps no test of one.
-    let printers_refuse = printed::errors_can_refuse(&lowered.program);
-    crate::hir::string_limit::settle(&mut lowered.program, printers_refuse);
+    crate::hir::string_limit::settle(&mut lowered.program);
     function_names::decide(snapshot, &closures, &mut lowered.program);
     // After every step that makes a function or publishes one: the interface
     // adapters and bridges `finish_dispatch_tables` writes move values across
@@ -2720,6 +2719,7 @@ mod parameters;
 mod places;
 mod primitive_conversion;
 mod printed;
+pub(in crate::hir) use printed::errors_can_refuse;
 mod project_semantics;
 mod promise_reactions;
 mod promise_settlement;

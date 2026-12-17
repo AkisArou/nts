@@ -568,3 +568,32 @@ export function own(): string { return String(new Quiet()); }
     );
     assert_eq!(forwarded(&prepared(source)), 0, "short errors only");
 }
+
+/// A conversion of an error that became a direct call of its printer keeps a
+/// test only where the error's `name: message` can pass the limit: dropping
+/// the test and accepting the untested answer are one proof
+/// (`errors_can_refuse`), and the checked program agrees with it.
+#[test]
+fn an_error_printer_called_directly_is_tested_only_where_it_can_refuse() {
+    let source = r#"
+const none: unknown[] = [];
+const failure = new AggregateError(none, "many");
+export function text(): string { return String(failure); }
+"#;
+    let short = prepared(source);
+    assert_eq!(hir::string_limit::untested(&short), Vec::new());
+    assert_eq!(
+        refusal_tests(named(&short, "text")),
+        Vec::new(),
+        "short errors only"
+    );
+    let long = prepared(&format!(
+        "{source}export function failed(message: string): string {{ return new AggregateError(none, message).message; }}\n"
+    ));
+    assert_eq!(hir::string_limit::untested(&long), Vec::new());
+    assert_eq!(
+        refusal_tests(named(&long, "text")).len(),
+        1,
+        "a message of any length"
+    );
+}

@@ -72,6 +72,8 @@ answers no refusal (a class's own `toString`) or a constant, or no error's
 last from every write of an error's `name` and `message` (a `FieldSet` or an
 `OpenFieldSet` arm; a write through an erased object is refused), so a
 program whose only errors are the compiler's own short ones keeps no test.
+`untested` reads the same proof, so a printer's answer it accepts untested is
+the one whose test `settle` dropped.
 The other compiled call, a property key's conversion, formats only primitives.
 A conversion reached through `String(x)`, an error's message, a template or
 `+` is predicted to throw, as a printer's own raise is. A conversion reached

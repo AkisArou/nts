@@ -214,13 +214,9 @@ pub fn untested(program: &super::Program) -> Vec<(usize, ValueId)> {
 ///
 /// What may be refused is [`untested`]'s search, which here also follows a
 /// printer's answer through the runtime to every conversion that forwards it.
-/// Where `printers_refuse` is false, no error's `name: message` can pass the
-/// limit (`printed::errors_can_refuse`), and an error's printer answers no
-/// refusal.
-pub(super) fn settle(program: &mut super::Program, printers_refuse: bool) {
+pub(super) fn settle(program: &mut super::Program) {
     let refusable = {
         let mut search = Untested::new(program, true);
-        search.printers_refuse = printers_refuse;
         search.run();
         search.refusable
     };
@@ -294,8 +290,10 @@ struct Untested<'a> {
     /// Whether a printer's answer reaches the conversions the runtime
     /// forwards it to; once one does, it has.
     forwarded: Option<bool>,
-    /// Whether a printer's own text can pass the limit; where it cannot,
-    /// what it builds is not followed.
+    /// Whether an error's printer can build `name: message` past the limit
+    /// ([`super::lower::errors_can_refuse`]); where it cannot, what a printer
+    /// builds is not followed. The proof is the program's own, so the test
+    /// [`settle`] drops and the use [`untested`] accepts are the same.
     printers_refuse: bool,
 }
 
@@ -316,7 +314,7 @@ impl<'a> Untested<'a> {
             pending: Vec::new(),
             found: Vec::new(),
             forwarded: forwarded.then_some(false),
-            printers_refuse: true,
+            printers_refuse: super::lower::errors_can_refuse(program),
         }
     }
 

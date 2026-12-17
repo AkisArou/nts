@@ -6772,10 +6772,14 @@ impl Prepared {
         if !self.rejected.is_empty() {
             return Err(Unprepared::Rejected(self.rejected.clone()));
         }
-        if !self.untested.is_empty() {
-            return Err(Unprepared::Invalid(self.untested.clone()));
+        // A malformed program is named for its shape first: an untested
+        // refusal in it may be a consequence.
+        verify::verify(&self.program).map_err(Unprepared::Invalid)?;
+        if self.untested.is_empty() {
+            Ok(())
+        } else {
+            Err(Unprepared::Invalid(self.untested.clone()))
         }
-        verify::verify(&self.program).map_err(Unprepared::Invalid)
     }
 }
 
