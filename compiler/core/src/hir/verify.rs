@@ -11,6 +11,14 @@
 //!
 //! Every check here is cheap and runs over the whole program. A backend that
 //! trusts its input is entitled to; something has to earn that trust first.
+//!
+//! # Where a value is defined
+//!
+//! A `Param` value is defined at function entry whether or not a block lists
+//! it; every other operand must be defined by a block op or a block parameter.
+//! A `Param` read from anywhere must name one of the function's parameters at
+//! that parameter's type ([`Invalid::ParameterType`]); a use of anything else
+//! no block defines is [`Invalid::Undefined`].
 
 use rustc_hash::FxHashSet;
 
@@ -294,6 +302,23 @@ pub enum Invalid {
         func: String,
         value: ValueId,
         used_in: BlockId,
+    },
+    /// A value was used that no block of its function defines.
+    ///
+    /// `used_by` is the operation that reads it, or `None` for `used_in`'s
+    /// terminator. A parameter is defined by the function's entry, scheduled
+    /// or not; any other value is defined only where a block lists it.
+    ///
+    /// Cold-region outlining once dropped a string fragment's producer from
+    /// the caller while a block both cold entries shared still concatenated
+    /// it. The backends format a fragment from its input at the concat, so
+    /// the program still answered right, and this check skipped the operand
+    /// as having no definer to dominate anything.
+    Undefined {
+        func: String,
+        value: ValueId,
+        used_in: BlockId,
+        used_by: Option<ValueId>,
     },
     /// The entry block declares parameters.
     ///
@@ -2252,25 +2277,28 @@ fn check_string_fragments(func: &Func, problems: &mut Vec<Invalid>) {
     }
 }
 
+/// Every scheduled `Param`; `check_dominance` checks the unscheduled ones it
+/// reads, so each `Param` read anywhere is checked once per place.
 fn check_parameters(func: &Func, problems: &mut Vec<Invalid>) {
-    for value in func.blocks.iter().flat_map(|block| &block.ops) {
-        let Some(op) = func.values.get(value.0 as usize) else {
-            continue;
-        };
-        let OpKind::Param(position) = op.kind else {
-            continue;
-        };
-        let expected = func.params.get(position as usize).map(|param| &param.ty);
-        if expected != Some(&op.ty) {
-            problems.push(Invalid::ParameterType {
-                func: func.name.clone(),
-                value: *value,
-                position,
-                expected: expected.cloned(),
-                found: op.ty.clone(),
-            });
-        }
+    for &value in func.blocks.iter().flat_map(|block| &block.ops) {
+        problems.extend(parameter_problem(func, value));
     }
+}
+
+/// `value` is a `Param` that names no parameter of `func` at its type.
+fn parameter_problem(func: &Func, value: ValueId) -> Option<Invalid> {
+    let op = func.values.get(value.0 as usize)?;
+    let OpKind::Param(position) = op.kind else {
+        return None;
+    };
+    let expected = func.params.get(position as usize).map(|param| &param.ty);
+    (expected != Some(&op.ty)).then(|| Invalid::ParameterType {
+        func: func.name.clone(),
+        value,
+        position,
+        expected: expected.cloned(),
+        found: op.ty.clone(),
+    })
 }
 
 /// An operator's operands must be things it can be applied to.
@@ -2841,8 +2869,22 @@ fn check_dominance(func: &Func, reachable: &FxHashSet<BlockId>, problems: &mut V
         false
     };
 
-    let report = |value: ValueId, used_in: BlockId, problems: &mut Vec<Invalid>| {
+    let report = |value: ValueId,
+                  used_in: BlockId,
+                  used_by: Option<ValueId>,
+                  problems: &mut Vec<Invalid>| {
         let Some(definer) = defined_in[value.0 as usize] else {
+            // The entry defines a parameter no block lists, if it is one.
+            if matches!(func.values[value.0 as usize].kind, OpKind::Param(_)) {
+                problems.extend(parameter_problem(func, value));
+            } else {
+                problems.push(Invalid::Undefined {
+                    func: func.name.clone(),
+                    value,
+                    used_in,
+                    used_by,
+                });
+            }
             return;
         };
         if !dominates(definer, used_in) {
@@ -2862,14 +2904,14 @@ fn check_dominance(func: &Func, reachable: &FxHashSet<BlockId>, problems: &mut V
 
         for value in &block.ops {
             for operand in operands(&func.values[value.0 as usize].kind) {
-                report(operand, id, problems);
+                report(operand, id, Some(*value), problems);
             }
         }
 
         // A terminator's operands are used in *this* block, including the
         // arguments it passes onward — they are evaluated here, not there.
         for operand in terminator_operands(&block.terminator) {
-            report(operand, id, problems);
+            report(operand, id, None, problems);
         }
     }
 }
@@ -4450,6 +4492,78 @@ mod tests {
                 .iter()
                 .any(|p| matches!(p, Invalid::NotDominated { .. })),
             "{problems:?}",
+        );
+    }
+
+    /// `f(a) { b0: %1 = neg %0; ret %1 }`, where no block schedules `%0`:
+    /// `kind` is `param 0` in the control.
+    fn reads_an_unscheduled(kind: OpKind) -> Program {
+        let mut program = func(
+            vec![
+                op(OpKind::Param(0)),
+                op(OpKind::Unary {
+                    op: UnOp::Neg,
+                    operand: ValueId(0),
+                }),
+            ],
+            vec![block(
+                Vec::new(),
+                vec![ValueId(1)],
+                Terminator::Return(Some(ValueId(1))),
+            )],
+        );
+        program.funcs[0].values[0].kind = kind;
+        program
+    }
+
+    #[test]
+    fn an_unscheduled_parameter_is_defined_by_the_entry() {
+        // Synthesized entries keep their parameters in `values` without a
+        // block listing them; the function's entry defines them.
+        assert_eq!(verify(&reads_an_unscheduled(OpKind::Param(0))), Ok(()));
+    }
+
+    #[test]
+    fn an_unscheduled_parameter_names_one_of_its_function_at_its_type() {
+        let program = reads_an_unscheduled(OpKind::Param(1));
+        assert_eq!(
+            verify(&program),
+            Err(vec![Invalid::ParameterType {
+                func: program.funcs[0].name.clone(),
+                value: ValueId(0),
+                position: 1,
+                expected: None,
+                found: HirType::Float { bits: 64 },
+            }]),
+        );
+
+        let mut program = reads_an_unscheduled(OpKind::Param(0));
+        program.funcs[0].values[0].ty = HirType::Float { bits: 32 };
+        assert_eq!(
+            verify(&program),
+            Err(vec![Invalid::ParameterType {
+                func: program.funcs[0].name.clone(),
+                value: ValueId(0),
+                position: 0,
+                expected: Some(HirType::Float { bits: 64 }),
+                found: HirType::Float { bits: 32 },
+            }]),
+        );
+    }
+
+    #[test]
+    fn a_value_no_block_defines_is_caught() {
+        // One difference from the control above: the read operand is an
+        // operation, which only a block can define.
+        let program = reads_an_unscheduled(OpKind::ConstFloat(1.0));
+        assert_eq!(
+            verify(&program),
+            Err(vec![Invalid::Undefined {
+                func: program.funcs[0].name.clone(),
+                value: ValueId(0),
+                used_in: BlockId(0),
+                used_by: Some(ValueId(1)),
+            }]),
         );
     }
 
