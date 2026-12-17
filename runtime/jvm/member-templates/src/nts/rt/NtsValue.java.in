@@ -262,7 +262,9 @@ public final class NtsValue {
      * Forward a printer's string, or its null placeholder and pending language
      * raise, unchanged. No raise may be pending on entry. The compiled caller
      * tests the flag before consuming the string and takes the payload once;
-     * this runtime path never takes or clears it.
+     * this runtime path never takes or clears it. A null with no raise pending
+     * is a printer's refusal of a text past the string limit, which the
+     * compiled caller tests for next.
      */
     public static String valueToString(NtsValue value) {
         if (value == null) {
@@ -524,7 +526,10 @@ public final class NtsValue {
             StringBuilder text = new StringBuilder();
             for (int at = 0; at < count; at++) {
                 String piece = elementText(joinedElement(ref, at));
-                if (NtsRuntime.raising() != 0) {
+                // A raise pending, or an element whose printer refused a text
+                // past the string limit: null either way, which the compiled
+                // conversion tells apart by the raise flag.
+                if (NtsRuntime.raising() != 0 || piece == null) {
                     return null;
                 }
                 if (at > 0) {
