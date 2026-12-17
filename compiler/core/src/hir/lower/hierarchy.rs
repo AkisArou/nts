@@ -496,6 +496,98 @@ impl Hierarchy {
         program.raising_call_slot = self.raising_call_slot;
     }
 
+    /// The dispatch slot of `key`: the index it already has, or the next one.
+    ///
+    /// **The one place a member's index is decided.** Three passes number
+    /// members -- [`number_slots`] for overridden methods, the access families
+    /// for interface fields, `raising_member_slots` for raising copies -- and a
+    /// key two of them reach is one slot, because every reader resolves it by
+    /// key. Each pass used to compute the index itself and `insert` it. A key
+    /// already present was then overwritten with the map's length, which the
+    /// overwrite does not grow, so the next key inserted got the same index:
+    /// on the `jetstream-wsl` benchmark, `Func#get origin` and
+    /// `Func#get shaderType@interface11` shared slot 140, and a class merged
+    /// with an interface of its own name
+    /// read one getter through another's entry
+    /// (`tests/programs/a-merged-face-getter-keeps-its-own-slot`).
+    pub(super) fn slot(&mut self, key: (TypeId, MemberKey, bool)) -> u32 {
+        let next = self.next_slot();
+        *self.slots.entry(key).or_insert(next)
+    }
+
+    /// The index for one of the uniform entries (closure, erased call, raising
+    /// call, generator): the end of the table, which its caller stores at once
+    /// so the next index is past it.
+    fn uniform_slot(&self) -> u32 {
+        self.next_slot()
+    }
+
+    fn next_slot(&self) -> u32 {
+        u32::try_from(self.table_size()).expect("a dispatch table fits u32 indices")
+    }
+
+    /// Every dispatch index, member and uniform, is `0..table_size()` once:
+    /// no two entries share one and no index is left empty.
+    ///
+    /// Checked in every build, not only debug: a shared slot is a silent wrong
+    /// answer, the entry one member's call reaches is another member's body,
+    /// and a hole is the mark an overwrite leaves. It costs one pass over the
+    /// slots, holding references to the keys: an owner's name is spelled only
+    /// for the panic. A violation is a compiler defect, named by the keys it
+    /// involves.
+    pub(super) fn check_slots(&self) {
+        /// Who holds a slot: a member's key, or one of the uniform entries.
+        #[derive(Clone, Copy)]
+        enum Owner<'a> {
+            Member(&'a (TypeId, MemberKey, bool)),
+            Uniform(&'static str),
+        }
+        let named = |owner: Owner<'_>| match owner {
+            Owner::Member((root, member, raising)) => format!(
+                "{}#{}{}",
+                self.name.get(root).map_or("?", String::as_str),
+                member.emitted_name(),
+                if *raising { " (raising)" } else { "" }
+            ),
+            Owner::Uniform(name) => format!("the {name} entry"),
+        };
+        let size = self.table_size();
+        let mut owners: Vec<Option<Owner<'_>>> = vec![None; size];
+        let uniform = [
+            ("closure", self.closure_slot),
+            ("erased call", self.erased_call_slot),
+            ("raising call", self.raising_call_slot),
+            ("generator", self.generator_slot),
+        ];
+        let entries = self
+            .slots
+            .iter()
+            .map(|(key, slot)| (*slot, Owner::Member(key)))
+            .chain(
+                uniform
+                    .iter()
+                    .filter_map(|(name, slot)| slot.map(|slot| (slot, Owner::Uniform(name)))),
+            );
+        for (slot, owner) in entries {
+            let Some(place) = owners.get_mut(slot as usize) else {
+                panic!(
+                    "dispatch slot {slot} of {} is past the table's {size} entries",
+                    named(owner)
+                );
+            };
+            if let Some(other) = *place {
+                panic!(
+                    "dispatch slot {slot} is given to both {} and {}",
+                    named(other),
+                    named(owner)
+                );
+            }
+            *place = Some(owner);
+        }
+        // `table_size()` counts exactly these entries, so distinct indices below
+        // it fill every index: no hole is left either.
+    }
+
     /// How many slots a dispatch table has.
     pub(super) fn table_size(&self) -> usize {
         self.slots.len()
@@ -833,10 +925,8 @@ fn number_slots(hierarchy: &mut Hierarchy) {
     }
     // Sorted, so one compiler on one input numbers the slots one way.
     roots.sort_by(|a, b| a.0.0.cmp(&b.0.0).then_with(|| a.1.cmp(&b.1)));
-    for (at, key) in roots.into_iter().enumerate() {
-        hierarchy
-            .slots
-            .insert((key.0, key.1, false), u32::try_from(at).unwrap_or(u32::MAX));
+    for (root, member) in roots {
+        hierarchy.slot((root, member, false));
     }
 }
 
@@ -1274,11 +1364,10 @@ pub(super) fn collect_hierarchy(
     // One more slot on the end, if anything in the program can be a function
     // value: see [`needs_closure_slots`].
     if needs_closure_slots(snapshot, closures, &hierarchy) {
-        hierarchy.closure_slot = Some(u32::try_from(hierarchy.slots.len()).unwrap_or(u32::MAX));
+        hierarchy.closure_slot = Some(hierarchy.uniform_slot());
         // And the erased entry beside it, on exactly the same terms: a program
         // with no closures carries neither.
-        hierarchy.erased_call_slot =
-            Some(u32::try_from(hierarchy.table_size()).unwrap_or(u32::MAX));
+        hierarchy.erased_call_slot = Some(hierarchy.uniform_slot());
         hierarchy.erased_call_arity = widest_closure(snapshot, closures);
         // And the raising entry beside it, on exactly the same terms. **After
         // it**, so a program with both gives each a distinct index -- and this is
@@ -1299,16 +1388,16 @@ pub(super) fn collect_hierarchy(
         // one null word in a static vtable, which is what A6's benchmark measured
         // the first of these two slots at -- `awfy-nbody`, `closures` and
         // `module-closures` each differed by exactly that and timed flat.
-        hierarchy.raising_call_slot =
-            Some(u32::try_from(hierarchy.table_size()).unwrap_or(u32::MAX));
+        hierarchy.raising_call_slot = Some(hierarchy.uniform_slot());
     }
     // And one for the resumption, on the same terms: a program with no
     // generators carries no slot for one. After the closure slot, so that a
     // program with both gives each a distinct index.
     if !generator_indices(snapshot).is_empty() {
-        hierarchy.generator_slot = Some(u32::try_from(hierarchy.table_size()).unwrap_or(u32::MAX));
+        hierarchy.generator_slot = Some(hierarchy.uniform_slot());
     }
     hierarchy.com_iids = com_interface_ids(snapshot);
+    hierarchy.check_slots();
     hierarchy
 }
 

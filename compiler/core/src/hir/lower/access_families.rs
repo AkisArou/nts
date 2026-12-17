@@ -983,10 +983,9 @@ impl Families {
                 if writes && family.writes.is_none() {
                     continue;
                 }
-                let slot = u32::try_from(hierarchy.slots.len()).unwrap_or(u32::MAX);
-                hierarchy
-                    .slots
-                    .insert((family.face, family.key(writes), false), slot);
+                // A key `number_slots` already gave the face keeps that slot:
+                // every reader resolves a family's entry by this key.
+                hierarchy.slot((family.face, family.key(writes), false));
             }
         }
     }
@@ -2169,5 +2168,69 @@ mod tests {
                 .at(binding)
                 .any(|family| family.face == face && family.member.is_name("value"))
         );
+    }
+
+    /// A class merged with an interface of its own name is a hierarchy root and an
+    /// access-family face at once, so `number_slots` and the families both number
+    /// `Shape#get a`. Every key keeps one index of its own, and the indices fill
+    /// the table exactly. Before [`Hierarchy::slot`], the families re-inserted the
+    /// key at the map's length, so `get a`, `get b` and `get c` shared one index.
+    #[test]
+    fn a_face_numbered_by_both_passes_keeps_one_slot_per_key() {
+        let project = camino::Utf8PathBuf::try_from(crate::repo_input::project(
+            "tests/programs/a-merged-face-getter-keeps-its-own-slot",
+        ))
+        .unwrap_or_else(|error| panic!("a UTF-8 fixture path: {error}"));
+        let config = project.join("tsconfig.json");
+        let snapshot = Frontend::new(project)
+            .with_checkers(std::num::NonZeroU16::MIN)
+            .snapshot(&config)
+            .unwrap_or_else(|error| panic!("snapshot failed: {error:?}"));
+        let snapshot = super::super::LoweringSnapshot::new(&snapshot);
+        let hierarchy = super::super::collect_hierarchy(
+            &snapshot,
+            &FxHashMap::default(),
+            &[],
+            &super::super::qualified_names(&snapshot).0,
+        );
+        let face = hierarchy
+            .name
+            .iter()
+            .find(|(_, name)| name.as_str() == "Shape")
+            .map_or_else(|| panic!("missing Shape"), |(face, _)| *face);
+        let mut getters = Vec::new();
+        for member in ["a", "b", "c"] {
+            assert!(
+                hierarchy
+                    .access_families
+                    .get(face, &member.into())
+                    .is_some(),
+                "Shape.{member} has no family: {:?}",
+                hierarchy.access_families.declined
+            );
+            let key = super::super::MemberKey::get(member.into());
+            let slot = hierarchy
+                .slots
+                .get(&(face, key, false))
+                .copied()
+                .unwrap_or_else(|| panic!("Shape#get {member} has no slot"));
+            getters.push(slot);
+        }
+        let mut distinct = getters.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(
+            distinct.len(),
+            getters.len(),
+            "shared getter slots: {getters:?}"
+        );
+        let mut every: Vec<u32> = hierarchy.slots.values().copied().collect();
+        every.sort_unstable();
+        assert_eq!(
+            every,
+            (0..u32::try_from(hierarchy.slots.len()).unwrap_or(u32::MAX)).collect::<Vec<_>>(),
+            "member slots are not one index each from 0"
+        );
+        hierarchy.check_slots();
     }
 }

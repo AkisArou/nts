@@ -76,8 +76,9 @@ impl RaisingSelection {
 /// `raising_call_slot` and `generator_slot` from `table_size()`; inserting a key in the
 /// middle would move every index after it and the four uniform slots with them, which is
 /// the renumbering the JVM lane asked to be warned about when `raising_call_slot` moved
-/// `generator_slot`. Numbering from the current `table_size()` upward moves nothing, and
-/// `table_size()` stays correct because the new keys occupy the indices above the four.
+/// `generator_slot`. [`Hierarchy::slot`] numbers from the current `table_size()` upward,
+/// which moves nothing, and `table_size()` stays correct because the new keys occupy the
+/// indices above the four.
 ///
 /// The initial copy selection decides eligibility and the closure gate. This
 /// selection adds the dispatch families and their concrete fillers once the
@@ -177,9 +178,9 @@ pub(super) fn raising_member_slots(
     naming.raising = selection.copies;
     numbered.sort_unstable();
     for (root, key) in numbered {
-        let at = u32::try_from(hierarchy.table_size()).unwrap_or(u32::MAX);
-        hierarchy.slots.insert((root, key, true), at);
+        hierarchy.slot((root, key, true));
     }
+    hierarchy.check_slots();
 }
 
 fn request_overridden_copy(

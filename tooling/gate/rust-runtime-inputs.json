@@ -7430,6 +7430,11 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../tests/programs/accessor-families/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../../tests/programs/a-merged-face-getter-keeps-its-own-slot/tsconfig.json"
           }
         ]
       }
