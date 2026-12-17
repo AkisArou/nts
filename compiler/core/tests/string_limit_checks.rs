@@ -510,6 +510,39 @@ export function measured(a: string, b: string): number { return (a + b).length; 
     assert_eq!(hir::string_limit::untested(&program), vec![(at, built)]);
 }
 
+/// A many-argument `String.fromCharCode` is one concatenation per argument,
+/// each of a single unit, and lowering tests none of them: the whole chain is
+/// as long as the call has arguments. The check follows that bound through
+/// a chain longer than a point query follows. The control loses the bound at
+/// the chain's head, and the same chain is then a refusal its exported
+/// answer hands the host untested.
+#[test]
+fn a_bounded_chain_of_concatenations_needs_no_test() {
+    let mut program = prepared(
+        r"
+export function units(a: number): string { return String.fromCharCode(a, a, a, a, a, a, a, a, a, a, a, a); }
+",
+    );
+    assert_eq!(hir::string_limit::untested(&program), Vec::new());
+    let at = program
+        .funcs
+        .iter()
+        .position(|func| func.name == "units")
+        .unwrap();
+    assert_eq!(refusal_tests(&program.funcs[at]), Vec::new(), "no test");
+    let func = &mut program.funcs[at];
+    let head = func
+        .values
+        .iter()
+        .position(|op| matches!(&op.kind, OpKind::Call { callee: Callee::External(name), .. } if name == "nts_string_from_char_code"))
+        .unwrap();
+    func.values[head].kind = OpKind::Param(0);
+    assert!(
+        !hir::string_limit::untested(&program).is_empty(),
+        "an unbounded head"
+    );
+}
+
 /// `JSON.stringify` tests the one string it answers, and its writers, which
 /// build onto their `out` without a test, pass the verifier: each string they
 /// build goes only to another concatenation, the next writer or the answer.

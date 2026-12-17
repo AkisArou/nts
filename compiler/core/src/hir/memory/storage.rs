@@ -88,6 +88,7 @@ pub(in crate::hir) fn string_span_of(values: &[Op], value: ValueId) -> Option<Fa
     span_at(values, value, 0)
 }
 
+/// A point query: one value's span, following its operands a few levels.
 fn span_at(values: &[Op], value: ValueId, depth: u32) -> Option<Facts> {
     /// A slice of a slice of a slice is worth following; an unbounded chain is
     /// not, and a cheap cap means this needs no reasoning about cycles.
@@ -96,7 +97,71 @@ fn span_at(values: &[Op], value: ValueId, depth: u32) -> Option<Facts> {
     if depth > MAX_DEPTH {
         return None;
     }
-    let span = |of: ValueId| Some(span_at(values, of, depth + 1)?.hi);
+    span_rule(values, value, |of| Some(span_at(values, of, depth + 1)?.hi))
+}
+
+/// Every span of one function's strings, each computed once and following
+/// operands as far as they go: a chain a point query ([`string_span`]) gives
+/// up on, such as the one concatenation per argument of a many-argument
+/// `String.fromCharCode`, keeps its bound. Linear in the values a function
+/// reads, with no recursion.
+pub(in crate::hir) struct StringSpans<'a> {
+    values: &'a [Op],
+    known: rustc_hash::FxHashMap<ValueId, Option<Facts>>,
+}
+
+impl<'a> StringSpans<'a> {
+    pub(in crate::hir) fn new(func: &'a Func) -> Self {
+        Self {
+            values: &func.values,
+            known: rustc_hash::FxHashMap::default(),
+        }
+    }
+
+    pub(in crate::hir) fn of(&mut self, value: ValueId) -> Option<Facts> {
+        let mut open = rustc_hash::FxHashSet::default();
+        let mut stack = vec![value];
+        while let Some(&top) = stack.last() {
+            if self.known.contains_key(&top) {
+                stack.pop();
+                continue;
+            }
+            open.insert(top);
+            let mut wanted = None;
+            let known = &self.known;
+            let span = span_rule(self.values, top, |of| {
+                if let Some(span) = known.get(&of) {
+                    Some(span.as_ref()?.hi)
+                } else {
+                    wanted.get_or_insert(of);
+                    None
+                }
+            });
+            match wanted {
+                // An operand still being computed is a cycle no operation can
+                // make; it bounds nothing.
+                Some(of) if open.contains(&of) => {
+                    self.known.insert(of, None);
+                }
+                Some(of) => stack.push(of),
+                None => {
+                    self.known.insert(top, span);
+                    stack.pop();
+                }
+            }
+        }
+        self.known[&value]
+    }
+}
+
+/// What one operation's string can be, from the longest its operands can be
+/// (`span`, which answers `None` where nothing bounds one).
+fn span_rule(
+    values: &[Op],
+    value: ValueId,
+    span: impl FnMut(ValueId) -> Option<f64>,
+) -> Option<Facts> {
+    let mut span = span;
     Some(match &values.get(value.0 as usize)?.kind {
         // A literal's length is written down in the literal. It is the count of
         // UTF-16 code units and not of characters, which is what

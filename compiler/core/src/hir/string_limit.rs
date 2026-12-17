@@ -329,41 +329,44 @@ impl<'a> Untested<'a> {
             if printers.contains(func.name.as_str()) {
                 continue;
             }
+            // Every bound lowering could rely on, however long the chain
+            // that carries it; a length nothing bounds is unbounded.
+            let mut spans = super::memory::storage::StringSpans::new(func);
+            let units = f64::from(limit.units());
+            let mut longest = |part: ValueId| {
+                spans.of(part).map_or(f64::INFINITY, |span| {
+                    if span.hi.is_nan() {
+                        f64::INFINITY
+                    } else {
+                        span.hi
+                    }
+                })
+            };
             for &id in func.blocks.iter().flat_map(|block| &block.ops) {
                 let op = func.value(id);
                 // A string that is not refused is within the limit, so a
                 // concatenation refuses only where its operands' bounds can
                 // pass it together: `"" + s` cannot.
-                let bounded = |parts: &[ValueId]| {
-                    let units = f64::from(limit.units());
-                    parts
-                        .iter()
-                        .map(|&part| {
-                            super::memory::storage::string_span(func, part).map_or(units, |span| {
-                                if span.hi.is_nan() {
-                                    units
-                                } else {
-                                    span.hi.min(units)
-                                }
-                            })
-                        })
-                        .sum::<f64>()
-                        > units
-                };
                 let builds = match &op.kind {
                     OpKind::Binary {
                         op: BinOp::Concat,
                         lhs,
                         rhs,
-                    } => bounded(&[*lhs, *rhs]),
-                    OpKind::ConcatParts(parts) => bounded(parts),
+                    } => longest(*lhs).min(units) + longest(*rhs).min(units) > units,
+                    OpKind::ConcatParts(parts) => {
+                        parts
+                            .iter()
+                            .map(|&part| longest(part).min(units))
+                            .sum::<f64>()
+                            > units
+                    }
                     OpKind::Call {
                         callee: super::Callee::External(name),
                         ..
                     } => refuses(name),
                     _ => false,
                 };
-                if builds && may_refuse(limit, func, id) {
+                if builds && longest(id) > units {
                     self.reach(at, id);
                 }
             }

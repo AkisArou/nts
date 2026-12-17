@@ -52,7 +52,11 @@ string goes only to a carrier: a JSON writer's `out` and answer, and an error
 printer's answer. A runtime helper the program calls by name (`@ntsAbi
 intrinsic`) is tested as the compiler's own calls are. `string_limit::untested`
 checks what lowering produced, before any pass, and preparation refuses a
-program it rejects. It follows every string that may be refused through
+program it rejects. A string may be refused where nothing bounds it below the
+limit: its bounds are `storage::StringSpans`, which follows a chain of
+concatenations to its end (a many-argument `String.fromCharCode` is one call
+per argument), where a point query (`string_span`) stops after eight. It
+follows every string that may be refused through
 carriers, block arguments, call arguments and the answers of the functions
 that return it. A read the string's passing test dominates is not followed;
 any other use is rejected. An exported function's answer is rejected too,
