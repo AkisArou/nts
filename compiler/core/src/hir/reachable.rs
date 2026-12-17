@@ -190,51 +190,9 @@ fn outside_callers_with<'p>(
     }
 }
 
-/// Names in a declared surface that the program does not export.
-#[must_use]
-/// The functions the *runtime* can call because a closure was handed to an
-/// external: the methods of whatever was passed, and of everything that
-/// derives from it.
-///
-/// Two passes need exactly this set and had neither. `prune` needs it or the
-/// bodies go and the table is emitted as a null pointer -- the note this rule
-/// carried said that had "no case that executes it", and it does now.
-/// `interprocedural::analyze_program` needs it as an **edge**: a function whose
-/// only caller is the runtime has no call site in the program, so the join over
-/// its callers is BOTTOM, and BOTTOM is the identity for join.
-///
-/// That second one is a miscompilation rather than a missing optimisation. A
-/// module-level `let handle = -1` assigned only inside such a callback keeps
-/// the facts `[-1, -1]`, so every read of it folds to `-1` -- on **all three
-/// backends**, with node printing the real value. It was found by a TypeScript
-/// program calling a networking intrinsic, which is the first thing in this
-/// repository to hand a closure across the boundary and then read what it
-/// stored.
-///
-/// The declared type at the call site is the *base* whenever the closure
-/// reached the intrinsic through a function of its own -- `send(cb)` where
-/// `send` forwards `cb` on -- and that base is abstract, so its own methods are
-/// declarations with no bodies. Hence the implementations, not just the layout.
-fn callback_targets<'p>(
-    program: &'p Program,
-    hierarchy: &Hierarchy,
-    func: &'p Func,
-    args: &[super::ValueId],
-) -> Vec<&'p str> {
-    callback_layouts(program, hierarchy, func, args)
-        .into_iter()
-        .flat_map(|at| {
-            let layout = &program.layouts[at];
-            // And how it and its classes print, which the runtime calls off
-            // their descriptors when it converts one to a string
-            // (`Program::printing`).
-            methods_of(layout).chain(program.printing_functions_of(layout))
-        })
-        .collect()
-}
-
-/// The layouts [`callback_targets`] reaches the methods and printers of: those
-/// the arguments can be, and everything deriving from them.
+/// The layouts the arguments can be, and everything deriving from them.
+/// The declared argument type can be an abstract base whose own methods
+/// have no bodies. The runtime can call the implementations off its table.
 fn callback_layouts(
     program: &Program,
     hierarchy: &Hierarchy,
@@ -259,7 +217,7 @@ fn methods_of(layout: &super::Layout) -> impl Iterator<Item = &str> {
 /// Whether an operation hands the runtime an erased value to print, which can
 /// call the `toString` of every layout ([`super::Printed::By`]).
 ///
-/// [`callback_targets`] follows an argument back through its erasure to the
+/// [`callback_layouts`] follows an argument back through its erasure to the
 /// layouts it can be, which is how `String(o)` on a typed object keeps that
 /// class's `toString`. A value that was never anything else -- an `unknown`
 /// parameter -- names no layout, and what it holds at run time can be any
@@ -487,31 +445,39 @@ impl Hierarchy {
 
 /// Every function the runtime can call, across the whole program.
 ///
-/// The program-wide union of [`callback_targets`]. `analyze_program` joins this
-/// into its `outward` set, which is the "callers are outside the compiled set"
-/// wall the module's own documentation describes -- and a closure the runtime
-/// invokes is exactly on the far side of it.
+/// The program-wide union of the methods and printers of the layouts handed
+/// to the runtime, in first-seen order. The interprocedural analysis adds
+/// these entries to its outward set because the runtime supplies arguments
+/// at call sites the compiler cannot see.
 #[must_use]
 pub fn callback_names(program: &Program) -> Vec<&str> {
     let hierarchy = Hierarchy::build(program);
+    let mut seen_layouts = FxHashSet::default();
+    let mut seen_names = FxHashSet::default();
+    let mut printed_everything = false;
     let mut found = Vec::new();
+    let mut add = |name| {
+        if seen_names.insert(name) {
+            found.push(name);
+        }
+    };
     for func in &program.funcs {
         for op in &func.values {
             let handed = called_back(&op.kind);
             if handed.is_empty() {
                 continue;
             }
-            let printed = prints_through_an_erasure(func, &op.kind)
-                .then(|| program.printing_functions())
-                .into_iter()
-                .flatten();
-            for name in callback_targets(program, &hierarchy, func, handed)
-                .into_iter()
-                .chain(printed)
-            {
-                if !found.contains(&name) {
-                    found.push(name);
+            for at in callback_layouts(program, &hierarchy, func, handed) {
+                if seen_layouts.insert(at) {
+                    let layout = &program.layouts[at];
+                    methods_of(layout)
+                        .chain(program.printing_functions_of(layout))
+                        .for_each(&mut add);
                 }
+            }
+            if !printed_everything && prints_through_an_erasure(func, &op.kind) {
+                printed_everything = true;
+                program.printing_functions().for_each(&mut add);
             }
         }
     }

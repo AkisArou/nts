@@ -6,7 +6,10 @@
 
 use camino::Utf8Path;
 use nts_core::hir;
+use nts_diagnostics::{Location, SourceId, Span};
 use nts_frontend_ts::Frontend;
+use nts_semantic_schema::{Origin, TypeId};
+use rustc_hash::FxHashMap;
 
 fn prepared(fixture: &str) -> hir::Prepared {
     let tsconfig = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -68,6 +71,115 @@ fn pruning_happens_before_the_analysis_pays_for_it() {
             .iter()
             .all(|func| func.name != "neverCalled"),
         "the analysis should never have seen it",
+    );
+}
+
+fn callback_layout(name: &str, ty: TypeId, base: Option<TypeId>, methods: &[&str]) -> hir::Layout {
+    hir::Layout {
+        types: vec![ty],
+        name: name.to_owned(),
+        fields: Vec::new(),
+        methods: methods
+            .iter()
+            .map(|name| Some((*name).to_owned()))
+            .collect(),
+        interfaces: Vec::new(),
+        base,
+    }
+}
+
+#[test]
+fn callback_names_keep_first_exposure_order_across_calls_and_printers() {
+    let origin = Origin::source(Location {
+        file: SourceId(0),
+        span: Span::new(0, 0),
+    });
+    let op = |kind, ty| hir::Op {
+        kind,
+        ty,
+        origin: origin.clone(),
+    };
+    let object = |ty| hir::HirType::Managed(hir::ManagedType::Object(ty));
+    let external = |name: &str, value| {
+        op(
+            hir::OpKind::Call {
+                callee: hir::Callee::External(name.to_owned()),
+                args: vec![hir::ValueId(value)],
+                frame: None,
+            },
+            hir::HirType::Void,
+        )
+    };
+    let base = TypeId(1);
+    let derived = TypeId(2);
+    let late = TypeId(3);
+    let mut values = vec![
+        op(hir::OpKind::ConstNull, object(base)),
+        op(hir::OpKind::ConstUndefined, hir::HirType::Erased),
+        op(hir::OpKind::ConstNull, object(late)),
+    ];
+    for _ in 0..64 {
+        values.push(external("runtime_exposes_callback", 0));
+        values.push(external("nts_value_to_string", 1));
+    }
+    values.push(external("runtime_exposes_callback", 2));
+    let entry = hir::Func {
+        name: "expose".to_owned(),
+        params: Vec::new(),
+        return_type: hir::HirType::Void,
+        written_return: None,
+        written_return_elements: Vec::new(),
+        validation: None,
+        result_absent: hir::Absent::Impossible,
+        blocks: vec![hir::Block {
+            params: Vec::new(),
+            ops: (0..u32::try_from(values.len()).unwrap())
+                .map(hir::ValueId)
+                .collect(),
+            terminator: hir::Terminator::Return(None),
+        }],
+        values,
+        origin,
+        exported: false,
+        initializes_receiver: false,
+        raises: false,
+        abstract_declaration: false,
+        async_result: None,
+        frame: None,
+        obligations: Vec::new(),
+        exact: FxHashMap::default(),
+    };
+    let program = hir::Program {
+        funcs: vec![entry],
+        layouts: vec![
+            callback_layout("Base", base, None, &["z_base"]),
+            callback_layout("Derived", derived, Some(base), &["z_base", "a_derived"]),
+            callback_layout("Late", late, None, &["late_method"]),
+        ],
+        printed: [
+            ("Base".to_owned(), hir::Printed::By("base_print".to_owned())),
+            (
+                "Derived".to_owned(),
+                hir::Printed::By("shared_print".to_owned()),
+            ),
+            (
+                "Late".to_owned(),
+                hir::Printed::By("erased_print".to_owned()),
+            ),
+        ]
+        .into(),
+        ..hir::Program::default()
+    };
+    assert_eq!(
+        hir::reachable::callback_names(&program),
+        [
+            "z_base",
+            "base_print",
+            "a_derived",
+            "shared_print",
+            "erased_print",
+            "late_method"
+        ],
     );
 }
 
