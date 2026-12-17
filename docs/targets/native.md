@@ -269,16 +269,6 @@ int main(void) {
   GCC receives `-fno-semantic-interposition`, including through compiler wrappers;
   clang's arguments stay unchanged
   ([log](../records/notebooks/decisions-log.md#native-pic-interposition-11-21)).
-- Automatic packed relative relocations use the unchanged driver validated
-  by the bundled archive build for x86-64 GNU/Linux executables. The actual
-  driver must report a link plan with its built-in policy. The packed
-  PIE must supply `GLIBC_ABI_DT_RELR` and independently require glibc 2.36
-  or later. A weak version need establishes no deployment floor. An older
-  or unknown floor and a linker lacking the packed form use ordinary
-  relocations. Forwarded dependency link arguments and custom driver
-  options retain the original link and output path, including any
-  relocation policy and auxiliary outputs they request.
-  [Decision log](../records/notebooks/decisions-log.md#pack-relative-relocations-within-the-existing-glibc-floor-12-17)
 - The runtime's symbols are hidden at compile time, so each product keeps its
   own runtime. `nts_runtime.h` defines `NTS_RUNTIME_SYMBOLS_BEGIN` and `_END`
   once. They are `#pragma GCC visibility push(hidden)` and `pop` on ELF and
