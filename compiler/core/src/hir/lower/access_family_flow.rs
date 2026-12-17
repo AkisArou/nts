@@ -31,6 +31,21 @@ pub(super) struct Bound {
     actual: FxHashSet<TypeId>,
     /// Indexed by [`Graph::index`]: the owners whose values reach that type.
     suppliers: Vec<FxHashSet<TypeId>>,
+    transfers: Transfers,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TransferSource {
+    pub(super) ty: Option<TypeId>,
+    pub(super) site: NodeId,
+}
+
+/// Distinct sources of a checked transfer, with one witnessing site per pair.
+/// This retains relationships and their provenance without a per-node log.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Transfers {
+    pub(super) into: FxHashMap<TypeId, Vec<TransferSource>>,
+    pub(super) thrown: FxHashMap<Option<TypeId>, NodeId>,
 }
 
 impl Bound {
@@ -92,13 +107,26 @@ impl Bound {
             };
             let at = NodeId(index);
             if reached.contains(at) {
+                graph.site = Some(at);
                 graph.site(at, &literal_owner);
+                if probe.kind_of(at) == Some(syntax::THROW_STATEMENT)
+                    && let Some(&value) = probe.node(at).children.first()
+                {
+                    let source = graph.expression(value, &literal_owner);
+                    graph.transfers.thrown.entry(source).or_insert(at);
+                }
             }
         }
+        let transfers = std::mem::take(&mut graph.transfers);
         Self {
             actual,
             suppliers: graph.finish(),
+            transfers,
         }
+    }
+
+    pub(super) fn transfers(&self) -> &Transfers {
+        &self.transfers
     }
 
     /// Whether an actual owner was seen to reach `face`. Unlike
@@ -155,6 +183,10 @@ struct Graph<'p, 's> {
     edges: Vec<FxHashSet<usize>>,
     facts: Vec<FxHashSet<TypeId>>,
     pairs: FxHashSet<(TypeId, TypeId)>,
+    site: Option<NodeId>,
+    transfers: Transfers,
+    missing_sources: FxHashSet<TypeId>,
+    container_pairs: FxHashSet<(TypeId, TypeId)>,
 }
 
 impl<'p, 's> Graph<'p, 's> {
@@ -165,6 +197,10 @@ impl<'p, 's> Graph<'p, 's> {
             edges: vec![FxHashSet::default(); count],
             facts: vec![FxHashSet::default(); count],
             pairs: FxHashSet::default(),
+            site: None,
+            transfers: Transfers::default(),
+            missing_sources: FxHashSet::default(),
+            container_pairs: FxHashSet::default(),
         }
     }
 
@@ -191,8 +227,18 @@ impl<'p, 's> Graph<'p, 's> {
     }
 
     fn transfer(&mut self, source: Option<TypeId>, target: Option<TypeId>) {
-        if let (Some(source), Some(target)) = (source, target) {
-            self.connect(source, target);
+        if let Some(target) = target {
+            if let Some(source) = source {
+                self.connect(source, target);
+            } else if let Some(site) = self.site
+                && self.missing_sources.insert(target)
+            {
+                self.transfers
+                    .into
+                    .entry(target)
+                    .or_default()
+                    .push(TransferSource { ty: None, site });
+            }
         }
     }
 
@@ -201,6 +247,18 @@ impl<'p, 's> Graph<'p, 's> {
         while let Some((source, target)) = pending.pop() {
             if !self.pairs.insert((source, target)) {
                 continue;
+            }
+            if source != target
+                && let Some(site) = self.site
+            {
+                self.transfers
+                    .into
+                    .entry(target)
+                    .or_default()
+                    .push(TransferSource {
+                        ty: Some(source),
+                        site,
+                    });
             }
             let (Some(source_kind), Some(target_kind)) = (
                 self.probe.snapshot.types.get(source.0 as usize),
@@ -305,12 +363,16 @@ impl<'p, 's> Graph<'p, 's> {
         let type_at = |at: NodeId| probe.snapshot.node_types.get(&at).copied();
         match probe.kind_of(at) {
             Some(
-                syntax::VARIABLE_DECLARATION | syntax::PROPERTY_DECLARATION | syntax::PARAMETER,
+                kind @ (syntax::VARIABLE_DECLARATION
+                | syntax::PROPERTY_DECLARATION
+                | syntax::PARAMETER),
             ) => {
-                let initializer = if probe.kind_of(at) == Some(syntax::PROPERTY_DECLARATION) {
-                    probe.child_slots::<5>(at).and_then(|slots| slots[4])
-                } else {
-                    probe.child_slots::<4>(at).and_then(|slots| slots[3])
+                let initializer = match kind {
+                    syntax::PARAMETER => probe.child_slots::<6>(at).and_then(|slots| slots[5]),
+                    syntax::PROPERTY_DECLARATION => {
+                        probe.child_slots::<5>(at).and_then(|slots| slots[4])
+                    }
+                    _ => probe.child_slots::<4>(at).and_then(|slots| slots[3]),
                 };
                 if let Some(initializer) = initializer {
                     self.transfer(self.expression(initializer, literals), self.declared(at));
@@ -356,22 +418,7 @@ impl<'p, 's> Graph<'p, 's> {
                 }
             }
             Some(syntax::OBJECT_LITERAL_EXPRESSION) => self.object_literal(at, literals),
-            Some(syntax::ARRAY_LITERAL_EXPRESSION) => {
-                let element = type_at(at).and_then(|ty| {
-                    match &probe.snapshot.types.get(ty.0 as usize)?.kind {
-                        TypeKind::Array(element) => Some(*element),
-                        #[expect(
-                            clippy::match_same_arms,
-                            reason = "keep audited semantic type variants explicit"
-                        )]
-                        TypeKind::NonPrimitive | TypeKind::UniqueSymbol => None,
-                        _ => None,
-                    }
-                });
-                for value in probe.children(at) {
-                    self.transfer(self.expression(value, literals), element);
-                }
-            }
+            Some(syntax::ARRAY_LITERAL_EXPRESSION) => self.array_literal(at, literals),
             Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION) => {
                 self.transfer(self.stored_type(at), type_at(at));
             }
@@ -394,6 +441,25 @@ impl<'p, 's> Graph<'p, 's> {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn array_literal(&mut self, at: NodeId, literals: &FxHashMap<NodeId, TypeId>) {
+        let probe = self.probe;
+        let element = probe
+            .snapshot
+            .node_types
+            .get(&at)
+            .and_then(|&ty| self.array_element(ty));
+        for value in probe.children(at) {
+            self.transfer(self.expression(value, literals), element);
+            if let Some(target) = element
+                && probe.kind_of(value) == Some(syntax::SPREAD_ELEMENT)
+                && let Some(&operand) = probe.node(value).children.first()
+                && let Some(source) = self.expression(operand, literals)
+            {
+                self.container_spread(value, source, target);
+            }
         }
     }
 
@@ -435,7 +501,42 @@ impl<'p, 's> Graph<'p, 's> {
                 return;
             }
             let wanted = self.stored_type(*left).or_else(|| type_at(*left));
-            self.transfer(self.expression(*right, literals), wanted);
+            let source = self.expression(*right, literals);
+            self.transfer(source, wanted);
+            if let Some(member) = probe.member_reference(*left)
+                && member.indexed
+                && let Some(target) = type_at(member.receiver).and_then(|ty| self.array_element(ty))
+                && let Some(source) = source
+            {
+                self.container_transfer(at, source, target);
+            }
+        }
+    }
+
+    fn container_spread(&mut self, site: NodeId, source: TypeId, target: TypeId) {
+        match &self.probe.snapshot.types[source.0 as usize].kind {
+            TypeKind::Array(element) => self.container_transfer(site, *element, target),
+            TypeKind::Tuple(tuple) => {
+                for &element in &tuple.elements {
+                    self.container_transfer(site, element, target);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn container_transfer(&mut self, site: NodeId, source: TypeId, target: TypeId) {
+        // Host reach needs the source payload even where the field-family
+        // proof walks the container's erased storage contract.
+        if source != target && self.container_pairs.insert((source, target)) {
+            self.transfers
+                .into
+                .entry(target)
+                .or_default()
+                .push(TransferSource {
+                    ty: Some(source),
+                    site,
+                });
         }
     }
 

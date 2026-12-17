@@ -104,6 +104,23 @@ pub(super) fn table_entry(table: &HirType) -> Option<&HirType> {
     }
 }
 
+/// The checked contents of a provided table or its iterator. An empty
+/// slice means the checker could not supply all of its payload contracts.
+pub(super) fn table_payload_types(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<&[TypeId]> {
+    let payloads = match super::provided(snapshot, ty)? {
+        "Map" | "ReadonlyMap" => 2,
+        "Set" | "ReadonlySet" | "MapIterator" | "SetIterator" => 1,
+        _ => return None,
+    };
+    Some(
+        snapshot
+            .type_arguments
+            .get(&ty)
+            .and_then(|arguments| arguments.get(..payloads))
+            .unwrap_or_default(),
+    )
+}
+
 /// The helper that copies a table's keys (`nts_map_key_at`'s walk) or values
 /// (`nts_map_value_at`'s) into an array whose element is the type the table
 /// stores them as, or none where the element is any other type. A Set's
@@ -126,6 +143,50 @@ pub(super) fn table_fill(table: &HirType, read: &str, element: &HirType) -> Opti
 }
 
 impl FuncBuilder<'_> {
+    /// A provided table's synchronous operation can keep an operand in the
+    /// table, but it does not hand the value to a host. Its placed operations
+    /// still account for any callbacks that run during the call.
+    pub(super) fn table_call_does_not_publish(
+        &self,
+        receiver: NodeId,
+        member: NodeId,
+        arguments: &[NodeId],
+    ) -> bool {
+        let Some(&checked) = self.snapshot.node_types.get(&receiver) else {
+            return false;
+        };
+        let Some(map) = super::provided(self.snapshot, checked).and_then(|name| match name {
+            "Map" | "ReadonlyMap" => Some(true),
+            "Set" | "ReadonlySet" => Some(false),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let Some(table) = self.type_of(receiver) else {
+            return false;
+        };
+        if !matches!(
+            (&table, map),
+            (HirType::Managed(ManagedType::Map(_, _)), true)
+                | (HirType::Managed(ManagedType::Set(_)), false)
+        ) {
+            return false;
+        }
+        let Some(name) = self.literal_name(member) else {
+            return false;
+        };
+        self.inline_table_callback(&name, arguments).is_some()
+            || TableMethod::select(&name, map)
+                .is_some_and(|method| arguments.len() == method.runtime(&table).1)
+    }
+
+    fn inline_table_callback(&self, name: &str, arguments: &[NodeId]) -> Option<NodeId> {
+        let [callback] = arguments else {
+            return None;
+        };
+        (name == "forEach" && self.inlines_as_a_callback(*callback)).then_some(*callback)
+    }
+
     fn cut_private_table(&self, receiver: NodeId) -> Option<PrivateTable> {
         let receiver = self.through_assertions(receiver);
         let access = self.member_reference(receiver)?;
@@ -304,8 +365,12 @@ impl FuncBuilder<'_> {
     /// can use its identity without publishing it.
     pub(super) fn cut_unpublished_intrinsic(&self, at: NodeId) -> Option<String> {
         let global = self.checked_global_reference(at)?;
-        self.cut_intrinsic_uses_are_closed(&global, &mut FxHashSet::default())?;
-        Some(global.name)
+        self.cut_unpublished_global(&global).then_some(global.name)
+    }
+
+    pub(super) fn cut_unpublished_global(&self, global: &CheckedGlobalReference) -> bool {
+        self.cut_intrinsic_uses_are_closed(global, &mut FxHashSet::default())
+            .is_some()
     }
 
     fn cut_intrinsic_uses_are_closed(
@@ -338,12 +403,26 @@ impl FuncBuilder<'_> {
             }
             if matches!(self.replay_reference_use(usage), ReferenceUse::Read)
                 && (kind == Some(syntax::TYPE_OF_EXPRESSION)
-                    || self
-                        .invocation(parent)
-                        .is_some_and(|site| site.construct && site.callee == usage)
+                    || self.invocation(parent).is_some_and(|site| {
+                        site.callee == usage && (site.construct || global.name == "Array")
+                    })
                     || (self.kind_of(parent) == Some(syntax::BINARY_EXPRESSION)
                         && matches!(self.children(parent).as_slice(), [_, op, value]
                         if *value == usage && self.kind_of(*op) == Some(syntax::INSTANCEOF_KEYWORD))))
+            {
+                continue;
+            }
+            if global.name == "Array"
+                && self
+                    .member_access_key(parent)
+                    .is_some_and(|(receiver, key)| {
+                        receiver == usage
+                            && matches!(
+                                key.public_name(),
+                                Some("isArray" | "from" | "fromAsync" | "of")
+                            )
+                    })
+                && matches!(self.replay_reference_use(parent), ReferenceUse::Read)
             {
                 continue;
             }
@@ -1206,11 +1285,8 @@ impl FuncBuilder<'_> {
         let is_a_map = matches!(table, HirType::Managed(ManagedType::Map(_, _)));
         let what = if is_a_map { "Map" } else { "Set" };
 
-        if name == "forEach"
-            && let [callback] = arguments
-            && self.inlines_as_a_callback(*callback)
-        {
-            return self.lower_table_for_each(id, receiver, table, *callback);
+        if let Some(callback) = self.inline_table_callback(&name, arguments) {
+            return self.lower_table_for_each(id, receiver, table, callback);
         }
         if matches!(name.as_str(), "keys" | "values" | "entries" | "forEach") {
             return Err(self.unsupported(

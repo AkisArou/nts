@@ -67,6 +67,246 @@ fn has(prepared: &hir::Prepared, name: &str) -> bool {
     prepared.program.funcs.iter().any(|func| func.name == name)
 }
 
+const HOST_REACH_CASES: [(&str, &str, bool); 12] = [
+    ("data", "host({ data: 2 });", true),
+    (
+        "array brand test",
+        "const flags = { isArray: false }; flags.isArray = true;
+         Array.isArray(writeCounter); host({ data: 2 });",
+        true,
+    ),
+    (
+        "registered",
+        "setTimeout(writeCounter, 0); host({ data: 2 });",
+        false,
+    ),
+    (
+        "toJSON",
+        "host({ toJSON() { writeCounter(); return 2; } });",
+        false,
+    ),
+    (
+        "getter",
+        "host({ get data() { writeCounter(); return 2; } });",
+        false,
+    ),
+    (
+        "widened",
+        "const payload: unknown = () => writeCounter(); host(payload);",
+        false,
+    ),
+    (
+        "widened parameter default",
+        "function payload(value: unknown = () => writeCounter()): unknown { return value; }
+             host(payload());",
+        false,
+    ),
+    (
+        "data parameter default",
+        "function payload(value: unknown = 2): unknown { return value; }
+             host(payload());",
+        true,
+    ),
+    (
+        "array element",
+        "const payload: Array<() => void> = []; payload.push(writeCounter); host(payload);",
+        false,
+    ),
+    (
+        "local array element",
+        "const payload: Array<() => void> = []; payload.push(writeCounter); host({ data: 2 });",
+        true,
+    ),
+    (
+        "array index store",
+        "const payload: Array<() => void> = []; payload[0] = writeCounter; host(payload);",
+        false,
+    ),
+    (
+        "array spread",
+        "const payload: Array<() => void> = []; payload.push(writeCounter); host([...payload]);",
+        false,
+    ),
+];
+
+const HOST_REACH_PRELUDE: &str = r"
+    declare function host(value: unknown): void;
+    let counter = 0;
+    let unrelated = 0;
+    export function readCounter(): number { return counter; }
+    export function readUnrelated(): number { return unrelated; }
+    export function writeCounter(): void { counter = 1; }
+    export function writeUnrelated(value: number): void { unrelated = value; }
+";
+
+fn host_reach_config(root: &crate::scratch::ScratchDir) -> Utf8PathBuf {
+    let config = root.join("tsconfig.json");
+    let base = repo_input::file("tsconfig.fixtures.json");
+    std::fs::write(
+        &config,
+        format!(
+            r#"{{"extends":"{}","files":["subject.ts"]}}"#,
+            base.display()
+        ),
+    )
+    .unwrap();
+    config
+}
+
+#[test]
+fn a_host_call_cut_follows_authored_writers() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-host");
+    let config = host_reach_config(&root);
+    let source = root.join("subject.ts");
+    for (name, body, keeps_reader) in HOST_REACH_CASES {
+        std::fs::write(&source, format!("{HOST_REACH_PRELUDE}\n{body}")).unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            assert_eq!(
+                has(&prepared, "readCounter"),
+                keeps_reader,
+                "{backend:?} {name}: {:?}",
+                prepared.diagnostics,
+            );
+            assert!(
+                has(&prepared, "readUnrelated"),
+                "{backend:?} {name}: {:?}",
+                prepared.diagnostics,
+            );
+            let cut = prepared
+                .diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.code == "NTS1005")
+                .expect("the declaration has no native ABI, so its call is cut");
+            assert!(
+                !cut.labels
+                    .iter()
+                    .any(|label| label.message.contains("full binding-write set")),
+                "{backend:?} {name}: {cut:?}"
+            );
+            assert_eq!(
+                cut.labels
+                    .iter()
+                    .any(|label| label.message == "writes `counter`"),
+                !keeps_reader,
+                "{backend:?} {name}: {cut:?}"
+            );
+        }
+    }
+}
+
+fn check_table_host_cuts(cases: &[(&str, &str, bool, Option<&str>)]) {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-table");
+    let config = host_reach_config(&root);
+    let source = root.join("subject.ts");
+    for &(name, body, keeps_counter, fallback) in cases {
+        std::fs::write(&source, format!("{HOST_REACH_PRELUDE}\n{body}")).unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            let context = || format!("{backend:?} {name}: {:?}", prepared.diagnostics);
+            assert_eq!(
+                has(&prepared, "readCounter"),
+                keeps_counter,
+                "{}",
+                context()
+            );
+            assert_eq!(
+                has(&prepared, "readUnrelated"),
+                fallback.is_none(),
+                "{}",
+                context()
+            );
+            let reasons: Vec<_> = prepared
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code == "NTS1005")
+                .flat_map(|diagnostic| &diagnostic.labels)
+                .filter_map(|label| label.message.strip_prefix("full binding-write set: "))
+                .collect();
+            if let Some(expected) = fallback {
+                assert!(
+                    reasons.iter().any(|reason| reason.contains(expected)),
+                    "{}",
+                    context()
+                );
+            } else {
+                assert!(reasons.is_empty(), "{}", context());
+            }
+        }
+    }
+}
+
+#[test]
+fn table_lookups_and_stores_publish_only_through_a_host_edge() {
+    check_table_host_cuts(&[
+        (
+            "lookup",
+            "const table = new Set<() => void>(); table.has(writeCounter); host({ data: 2 });",
+            true,
+            None,
+        ),
+        (
+            "local",
+            "const table = new Set<() => void>(); table.add(writeCounter); host({ data: 2 });",
+            true,
+            None,
+        ),
+        (
+            "passed",
+            "const table = new Set<() => void>(); table.add(writeCounter); host(table);",
+            false,
+            None,
+        ),
+        (
+            "erased payload",
+            "const table = new Set<unknown>(); table.add(writeCounter); host(table);",
+            false,
+            Some("host reach cannot resolve a table's payload types"),
+        ),
+    ]);
+}
+
+#[test]
+fn a_host_cut_keeps_table_overrides_and_iterators_in_the_effect_walk() {
+    check_table_host_cuts(&[
+        (
+            "overridden lookup",
+            "class CustomSet extends Set<() => void> {
+                 override has(value: () => void): boolean { value(); return false; }
+             }
+             const table = new CustomSet(); table.has(writeCounter); host({ data: 2 });",
+            false,
+            Some("an unresolved receiver for method `has`"),
+        ),
+        (
+            "data callback",
+            "const table = new Set([1]); host((table.forEach((_value: number) => {}), { data: 2 }));",
+            true,
+            None,
+        ),
+        (
+            "writing callback",
+            "const table = new Set([1]);
+             host((table.forEach((_value: number) => writeCounter()), { data: 2 }));",
+            false,
+            None,
+        ),
+        (
+            "array iterable",
+            "const table = new Set([1]); host({ data: 2 });",
+            true,
+            None,
+        ),
+        (
+            "authored iterator",
+            "const input = { *[Symbol.iterator]() { writeCounter(); yield 1; } };
+             const table = new Set(input); host({ data: 2 });",
+            false,
+            Some("an invocation that can suspend or delegate"),
+        ),
+    ]);
+}
+
 #[test]
 fn a_deferred_cut_includes_unresolved_calls_and_reached_handler_writes() {
     let fixture =
@@ -1301,8 +1541,18 @@ fn a_host_call_cut_keeps_only_the_writes_visible_to_module_evaluation() {
             prepared.diagnostics
         );
         assert!(!has(&prepared, "readWritten"), "{backend:?}");
-        // #1590 owns the write through the callback passed to the host.
-        assert!(has(&prepared, "readEscaped"), "{backend:?}: {cuts:?}");
+        assert!(!has(&prepared, "readEscaped"), "{backend:?}: {cuts:?}");
+        assert!(
+            prepared.diagnostics.iter().any(|d| {
+                d.code == "NTS1005"
+                    && d.primary == cuts[0]
+                    && d.labels
+                        .iter()
+                        .any(|label| label.message == "writes `escaped`")
+            }),
+            "{backend:?}: {:?}",
+            prepared.diagnostics
+        );
     }
 }
 

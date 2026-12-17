@@ -917,6 +917,10 @@ pub(super) struct Families {
 }
 
 impl Families {
+    pub(super) fn transfers(&self) -> &super::access_family_flow::Transfers {
+        self.flow.transfers()
+    }
+
     /// The owners the source flow proves reach `face`, in no particular order.
     pub(super) fn reaching(&self, face: TypeId) -> impl Iterator<Item = TypeId> + '_ {
         self.flow.reaching(face)

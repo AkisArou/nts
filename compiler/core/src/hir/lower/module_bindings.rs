@@ -109,6 +109,8 @@ pub(super) struct ModuleScope {
     // Opaque regions in different cuts can ask about the same source value.
     pub(super) cut_data_storage: std::cell::RefCell<FxHashMap<(NodeId, PropertyKey), bool>>,
     pub(super) cut_array_intrinsics: std::cell::OnceCell<bool>,
+    /// Host reach is independent of the body whose module cut first needs it.
+    pub(super) host_reach: std::cell::OnceCell<super::module_cut_writes::host_reach::Summary>,
     /// Symbols this declares but cannot represent, and why.
     ///
     /// This is the reason a *read* cannot lower. A declaration with an
