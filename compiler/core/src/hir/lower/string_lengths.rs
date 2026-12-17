@@ -1,7 +1,8 @@
 //! String length checks belong to the operation that could create the string.
 
 use super::{
-    BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Terminator, syntax,
+    BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Terminator, TypeKind,
+    syntax,
 };
 use crate::hir::{Origin, UnOp, ValueId};
 
@@ -48,11 +49,24 @@ pub(super) fn an_operator_can_exceed_length(probe: &FuncBuilder<'_>, at: NodeId)
     }
 }
 
-pub(super) fn a_method_can_exceed_length(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
-    let Some(member) = probe
-        .invocation(at)
-        .and_then(|site| site.method_member(probe))
-    else {
+/// Whether call `at` can build a string past the limit and throw there: a
+/// string method that builds one, an array's `join`, `JSON.stringify` (its
+/// writers carry a refusal to the call, which tests it), a console call that
+/// joins its arguments into one line, or a conversion of a value that may be
+/// an object, whose printer can answer the refused string to the conversion
+/// (an error's `name: message`).
+pub(super) fn a_call_can_exceed_length(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
+    let Some(site) = probe.invocation(at) else {
+        return false;
+    };
+    if probe.is_json_stringify(site.callee)
+        || (probe.console_method(site.callee).is_some() && probe.arguments_of(at).len() > 1)
+        || a_conversion_can_exceed_length(probe, at)
+        || a_refusing_intrinsic(probe, at)
+    {
+        return true;
+    }
+    let Some(member) = site.method_member(probe) else {
         return false;
     };
     let name = probe
@@ -67,6 +81,73 @@ pub(super) fn a_method_can_exceed_length(probe: &FuncBuilder<'_>, at: NodeId) ->
         }
         _ => false,
     }
+}
+
+/// Whether call `at` names a runtime helper that refuses past the limit, as
+/// an `@ntsAbi intrinsic` declaration.
+fn a_refusing_intrinsic(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
+    probe
+        .snapshot
+        .call_targets
+        .get(&at)
+        .and_then(|target| target.callee)
+        .filter(|&declaration| {
+            probe
+                .node(declaration)
+                .native
+                .as_ref()
+                .is_some_and(|native| native.abi.as_deref() == Some("intrinsic"))
+        })
+        .and_then(|declaration| probe.declared_name(declaration))
+        .is_some_and(|name| crate::hir::string_limit::refuses(&name))
+}
+
+/// Whether `at` converts a value that may be an object to a string where no
+/// concatenation follows to test it: `String(x)` and an error constructor's
+/// message (`printed::edges`'s conversion sites). The conversion tests its
+/// answer ([`FuncBuilder::printer_text`]).
+fn a_conversion_can_exceed_length(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
+    super::printed::conversion_inputs(probe, at)
+        .into_iter()
+        .any(|input| may_be_an_object(probe, input))
+}
+
+/// Whether the value at `node` may be an object, as its checker type says.
+fn may_be_an_object(probe: &FuncBuilder<'_>, node: NodeId) -> bool {
+    let Some(ty) = probe.snapshot.node_types.get(&node) else {
+        return true;
+    };
+    let mut pending = vec![*ty];
+    let mut seen = Vec::new();
+    while let Some(ty) = pending.pop() {
+        if seen.contains(&ty) {
+            continue;
+        }
+        seen.push(ty);
+        match probe
+            .snapshot
+            .types
+            .get(ty.0 as usize)
+            .map(|record| &record.kind)
+        {
+            Some(
+                TypeKind::Void
+                | TypeKind::Undefined
+                | TypeKind::Null
+                | TypeKind::Never
+                | TypeKind::Boolean
+                | TypeKind::Number
+                | TypeKind::BigInt
+                | TypeKind::String
+                | TypeKind::Symbol
+                | TypeKind::UniqueSymbol
+                | TypeKind::Literal(_),
+            ) => {}
+            Some(TypeKind::Union(members)) => pending.extend(members),
+            _ => return true,
+        }
+    }
+    false
 }
 
 impl FuncBuilder<'_> {
@@ -127,7 +208,7 @@ impl FuncBuilder<'_> {
 
     /// Throw where `built`, a string-building operation's answer, is the
     /// refusal past the limit.
-    fn guard_refusal(&mut self, at: NodeId, built: ValueId) -> Result<(), Diagnostic> {
+    pub(super) fn guard_refusal(&mut self, at: NodeId, built: ValueId) -> Result<(), Diagnostic> {
         let origin = self.origin(at);
         let none = self.push(OpKind::RefusedString, STRING, origin.clone());
         let refused = self.length_test(BinOp::Eq, built, none, &origin);
@@ -268,7 +349,11 @@ impl FuncBuilder<'_> {
         let done = self.new_block();
         self.branch_on_string_length(exceeds, throwing, done);
         self.switch_to(throwing);
-        self.throw_provided_error(at, "RangeError", "Invalid string length")?;
+        // An arm of its own: a `finally` the throw runs on its way out
+        // assigns only on this arm, never on the path that carries on.
+        self.lower_arm(|this| {
+            this.throw_provided_error(at, "RangeError", "Invalid string length")
+        })?;
         self.switch_to(done);
         Ok(())
     }

@@ -162,17 +162,425 @@ fn builds_a_string(op: &Op) -> bool {
             op: BinOp::Concat, ..
         }
         | OpKind::ConcatParts(_) => true,
+        // The runtime forwards a printer's refusal to the conversion that
+        // called it, unread (`nts_value_to_string`): an error's printer
+        // builds `name: message` untested ([`untested`]).
+        OpKind::Call {
+            callee: super::Callee::External(name),
+            ..
+        } if name == "nts_value_to_string" => true,
         OpKind::Call {
             callee: super::Callee::External(name),
             ..
         } => refuses(name),
-        // A destination variant answers the refused string where an append
-        // it makes for its caller refuses (`destinations`).
+        // A function that answers its own refusal untested: a destination
+        // variant, where an append it makes for its caller refuses
+        // (`destinations`), a JSON writer or an error's printer.
         OpKind::Call {
             callee: super::Callee::Direct(_),
             ..
         } => op.ty == super::HirType::Managed(super::ManagedType::String),
         _ => false,
+    }
+}
+
+/// Where a value that may be the refused string reaches anything but a test
+/// of it, an operation that carries it ([`carries`]) or a function's answer,
+/// as `(function, value)`: an untested refusal, which a later operation would
+/// read as a string with no units behind it.
+///
+/// A string-building operation's answer may be the refused string where its
+/// lengths are not known to stay within the limit ([`may_refuse`]). So may
+/// what carries it, a block parameter it is passed to, a parameter of the
+/// function a call passes it to, and the answer of every call to a function
+/// that returns it. Lowering tests each string it builds where it builds it
+/// unless that string goes only where it is carried: a JSON writer's `out`
+/// and answer, the error printer's answer, which the runtime forwards to the
+/// conversion that tests it, and a destination variant's. An exported
+/// function's answer goes to the host, which tests nothing.
+#[must_use]
+pub fn untested(program: &super::Program) -> Vec<(usize, ValueId)> {
+    let mut search = Untested::new(program, false);
+    search.run();
+    search.finish()
+}
+
+/// Drop each refusal test of a value nothing can refuse: a call of a
+/// function that never answers a refusal (a class's own `toString`, once a
+/// conversion is a direct call of it), a conversion's text where no printer
+/// answers one (`nts_value_to_string`), or a constant a conversion folded to.
+/// The test throws on a branch that is then never taken, and simplification
+/// removes it.
+///
+/// What may be refused is [`untested`]'s search, which here also follows a
+/// printer's answer through the runtime to every conversion that forwards it.
+/// Where `printers_refuse` is false, no error's `name: message` can pass the
+/// limit (`printed::errors_can_refuse`), and an error's printer answers no
+/// refusal.
+pub(super) fn settle(program: &mut super::Program, printers_refuse: bool) {
+    let refusable = {
+        let mut search = Untested::new(program, true);
+        search.printers_refuse = printers_refuse;
+        search.run();
+        search.refusable
+    };
+    for (at, func) in program.funcs.iter_mut().enumerate() {
+        let dead: Vec<ValueId> = func
+            .blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .copied()
+            .filter(|&id| match func.value(id).kind {
+                OpKind::Binary {
+                    op: BinOp::Eq,
+                    lhs,
+                    rhs,
+                } => {
+                    matches!(func.value(rhs).kind, OpKind::RefusedString)
+                        && !refusable[at].contains(&lhs)
+                        && match &func.value(lhs).kind {
+                            OpKind::Call {
+                                callee: super::Callee::External(name),
+                                ..
+                            } => !refuses(name),
+                            OpKind::Binary {
+                                op: BinOp::Concat, ..
+                            }
+                            | OpKind::ConcatParts(_) => false,
+                            _ => true,
+                        }
+                }
+                _ => false,
+            })
+            .collect();
+        for test in dead {
+            func.values[test.0 as usize].kind = OpKind::ConstBool(false);
+        }
+    }
+}
+
+/// Where a value is read: by a placed operation, in its block, or by a
+/// block's terminator.
+#[derive(Clone, Copy)]
+enum Use {
+    Op(ValueId, usize),
+    Ends(usize),
+}
+
+impl Use {
+    const fn block(self) -> usize {
+        match self {
+            Self::Op(_, block) | Self::Ends(block) => block,
+        }
+    }
+}
+
+/// What a function's reads of a value are checked against: each block's
+/// immediate dominator, and how many edges enter each block.
+struct Shape {
+    uses: rustc_hash::FxHashMap<ValueId, Vec<Use>>,
+    dominators: Vec<Option<BlockId>>,
+    entries: Vec<usize>,
+}
+
+struct Untested<'a> {
+    program: &'a super::Program,
+    functions: rustc_hash::FxHashMap<&'a str, usize>,
+    shapes: Vec<Option<Shape>>,
+    refusable: Vec<rustc_hash::FxHashSet<ValueId>>,
+    answers: Vec<bool>,
+    pending: Vec<(usize, ValueId)>,
+    found: Vec<(usize, ValueId)>,
+    /// Whether a printer's answer reaches the conversions the runtime
+    /// forwards it to; once one does, it has.
+    forwarded: Option<bool>,
+    /// Whether a printer's own text can pass the limit; where it cannot,
+    /// what it builds is not followed.
+    printers_refuse: bool,
+}
+
+impl<'a> Untested<'a> {
+    fn new(program: &'a super::Program, forwarded: bool) -> Self {
+        let count = program.funcs.len();
+        Self {
+            program,
+            functions: program
+                .funcs
+                .iter()
+                .enumerate()
+                .map(|(at, func)| (func.name.as_str(), at))
+                .collect(),
+            shapes: std::iter::repeat_with(|| None).take(count).collect(),
+            refusable: vec![rustc_hash::FxHashSet::default(); count],
+            answers: vec![false; count],
+            pending: Vec::new(),
+            found: Vec::new(),
+            forwarded: forwarded.then_some(false),
+            printers_refuse: true,
+        }
+    }
+
+    fn run(&mut self) {
+        let limit = self.program.string_limit;
+        let printers: rustc_hash::FxHashSet<&str> = if self.printers_refuse {
+            rustc_hash::FxHashSet::default()
+        } else {
+            self.program.printing_functions().collect()
+        };
+        for (at, func) in self.program.funcs.iter().enumerate() {
+            if printers.contains(func.name.as_str()) {
+                continue;
+            }
+            for &id in func.blocks.iter().flat_map(|block| &block.ops) {
+                let op = func.value(id);
+                // A string that is not refused is within the limit, so a
+                // concatenation refuses only where its operands' bounds can
+                // pass it together: `"" + s` cannot.
+                let bounded = |parts: &[ValueId]| {
+                    let units = f64::from(limit.units());
+                    parts
+                        .iter()
+                        .map(|&part| {
+                            super::memory::storage::string_span(func, part).map_or(units, |span| {
+                                if span.hi.is_nan() {
+                                    units
+                                } else {
+                                    span.hi.min(units)
+                                }
+                            })
+                        })
+                        .sum::<f64>()
+                        > units
+                };
+                let builds = match &op.kind {
+                    OpKind::Binary {
+                        op: BinOp::Concat,
+                        lhs,
+                        rhs,
+                    } => bounded(&[*lhs, *rhs]),
+                    OpKind::ConcatParts(parts) => bounded(parts),
+                    OpKind::Call {
+                        callee: super::Callee::External(name),
+                        ..
+                    } => refuses(name),
+                    _ => false,
+                };
+                if builds && may_refuse(limit, func, id) {
+                    self.reach(at, id);
+                }
+            }
+        }
+        while let Some((at, value)) = self.pending.pop() {
+            self.follow(at, value);
+        }
+    }
+
+    fn finish(mut self) -> Vec<(usize, ValueId)> {
+        self.found
+            .sort_unstable_by_key(|&(at, value)| (at, value.0));
+        self.found.dedup_by_key(|&mut (at, value)| (at, value.0));
+        self.found
+    }
+
+    fn reach(&mut self, at: usize, value: ValueId) {
+        if self.refusable[at].insert(value) {
+            self.pending.push((at, value));
+        }
+    }
+
+    fn shape(&mut self, at: usize) -> &Shape {
+        let program = self.program;
+        let func = &program.funcs[at];
+        self.shapes[at].get_or_insert_with(|| {
+            let mut uses: rustc_hash::FxHashMap<ValueId, Vec<Use>> =
+                rustc_hash::FxHashMap::default();
+            let mut entries = vec![0; func.blocks.len()];
+            for (index, block) in func.blocks.iter().enumerate() {
+                for &id in &block.ops {
+                    for operand in super::operands_of(&func.value(id).kind) {
+                        uses.entry(operand).or_default().push(Use::Op(id, index));
+                    }
+                }
+                for operand in super::operands_of_terminator(&block.terminator) {
+                    uses.entry(operand).or_default().push(Use::Ends(index));
+                }
+                for target in block.terminator.successors() {
+                    if let Some(entered) = entries.get_mut(target.0 as usize) {
+                        *entered += 1;
+                    }
+                }
+            }
+            let reachable = super::verify::reachable_blocks(func);
+            Shape {
+                uses,
+                dominators: super::verify::dominators(func, &reachable),
+                entries,
+            }
+        })
+    }
+
+    /// The reads of `value` in function `at` that a test of it does not
+    /// precede: a read on the edge a test passes, or in a block that edge
+    /// alone enters and that block's dominance, has seen a string that is not
+    /// the refused one.
+    fn untested_uses(&mut self, at: usize, value: ValueId) -> Vec<Use> {
+        let program = self.program;
+        let func = &program.funcs[at];
+        let shape = self.shape(at);
+        let passed: Vec<usize> = func
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.terminator {
+                super::Terminator::Branch {
+                    cond, else_target, ..
+                } if refused(func, func.value(*cond)) == Some(value)
+                    && shape.entries.get(else_target.0 as usize) == Some(&1) =>
+                {
+                    Some(else_target.0 as usize)
+                }
+                _ => None,
+            })
+            .collect();
+        let dominated = |mut block: usize| loop {
+            if passed.contains(&block) {
+                return true;
+            }
+            match shape.dominators.get(block).copied().flatten() {
+                Some(parent) => block = parent.0 as usize,
+                None => return false,
+            }
+        };
+        shape
+            .uses
+            .get(&value)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|read| !dominated(read.block()))
+            .collect()
+    }
+
+    fn follow(&mut self, at: usize, value: ValueId) {
+        let program = self.program;
+        let func = &program.funcs[at];
+        for read in self.untested_uses(at, value) {
+            match read {
+                Use::Op(id, _) => {
+                    let op = func.value(id);
+                    match &op.kind {
+                        _ if refused(func, op) == Some(value) => {}
+                        OpKind::Retain(_) | OpKind::Release(_) => {}
+                        OpKind::Return(_) => self.answer(at, value),
+                        _ if carries(op, |operand| operand == value) => self.reach(at, id),
+                        OpKind::Call {
+                            callee: super::Callee::Direct(name),
+                            args,
+                            ..
+                        } if let Some(&callee) = self.functions.get(name.as_str()) => {
+                            for (position, _) in
+                                args.iter().enumerate().filter(|(_, arg)| **arg == value)
+                            {
+                                self.reach_parameter(callee, position);
+                            }
+                        }
+                        _ => self.found.push((at, value)),
+                    }
+                }
+                Use::Ends(index) => match &func.blocks[index].terminator {
+                    super::Terminator::Return(_) => self.answer(at, value),
+                    super::Terminator::Jump { target, args } => {
+                        self.reach_block_params(at, *target, args, value);
+                    }
+                    super::Terminator::Branch {
+                        cond,
+                        then_target,
+                        then_args,
+                        else_target,
+                        else_args,
+                    } => {
+                        if *cond == value {
+                            self.found.push((at, value));
+                        }
+                        // The test's own branch throws on one edge and has
+                        // passed it on the other.
+                        if refused(func, func.value(*cond)) != Some(value) {
+                            self.reach_block_params(at, *then_target, then_args, value);
+                            self.reach_block_params(at, *else_target, else_args, value);
+                        }
+                    }
+                    _ => self.found.push((at, value)),
+                },
+            }
+        }
+    }
+
+    fn reach_block_params(&mut self, at: usize, target: BlockId, args: &[ValueId], value: ValueId) {
+        let params = &self.program.funcs[at].blocks[target.0 as usize].params;
+        let reached: Vec<ValueId> = args
+            .iter()
+            .zip(params)
+            .filter(|(arg, _)| **arg == value)
+            .map(|(_, &param)| param)
+            .collect();
+        for param in reached {
+            self.reach(at, param);
+        }
+    }
+
+    fn reach_parameter(&mut self, callee: usize, position: usize) {
+        let func = &self.program.funcs[callee];
+        let parameters: Vec<ValueId> = func
+            .values
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| matches!(op.kind, OpKind::Param(p) if p as usize == position))
+            .filter_map(|(id, _)| u32::try_from(id).ok().map(ValueId))
+            .collect();
+        for parameter in parameters {
+            self.reach(callee, parameter);
+        }
+    }
+
+    /// `value` is function `at`'s answer: so is every call's to it.
+    fn answer(&mut self, at: usize, value: ValueId) {
+        let func = &self.program.funcs[at];
+        if func.exported {
+            self.found.push((at, value));
+        }
+        if std::mem::replace(&mut self.answers[at], true) {
+            return;
+        }
+        let program = self.program;
+        if self.forwarded == Some(false)
+            && program
+                .printing_functions()
+                .any(|printer| printer == program.funcs[at].name)
+        {
+            self.forwarded = Some(true);
+            for (caller, func) in program.funcs.iter().enumerate() {
+                for &id in func.blocks.iter().flat_map(|block| &block.ops) {
+                    if matches!(&func.value(id).kind, OpKind::Call {
+                        callee: super::Callee::External(name),
+                        ..
+                    } if name == "nts_value_to_string")
+                    {
+                        self.reach(caller, id);
+                    }
+                }
+            }
+        }
+        for (caller, func) in program.funcs.iter().enumerate() {
+            for &id in func.blocks.iter().flat_map(|block| &block.ops) {
+                if let OpKind::Call {
+                    callee: super::Callee::Direct(name),
+                    ..
+                } = &func.value(id).kind
+                    && name == &program.funcs[at].name
+                {
+                    self.reach(caller, id);
+                }
+            }
+        }
     }
 }
 

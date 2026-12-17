@@ -831,24 +831,8 @@ impl FuncBuilder<'_> {
             TEXT,
             origin.clone(),
         );
-        let message = self.push(
-            OpKind::Binary {
-                op: BinOp::Concat,
-                lhs: prefix,
-                rhs: description,
-            },
-            TEXT,
-            origin.clone(),
-        );
-        let message = self.push(
-            OpKind::Binary {
-                op: BinOp::Concat,
-                lhs: message,
-                rhs: suffix,
-            },
-            TEXT,
-            origin,
-        );
+        let message = self.checked_concat(at, prefix, description)?;
+        let message = self.checked_concat(at, message, suffix)?;
         self.throw_provided_error_text(at, "TypeError", message)?;
         self.switch_to(valid);
         Ok(())
@@ -886,24 +870,8 @@ impl FuncBuilder<'_> {
                 );
                 let prefix = this.push(OpKind::ConstString(prefix.into()), TEXT, origin.clone());
                 let suffix = this.push(OpKind::ConstString(suffix.into()), TEXT, origin.clone());
-                let message = this.push(
-                    OpKind::Binary {
-                        op: BinOp::Concat,
-                        lhs: prefix,
-                        rhs: description,
-                    },
-                    TEXT,
-                    origin.clone(),
-                );
-                let message = this.push(
-                    OpKind::Binary {
-                        op: BinOp::Concat,
-                        lhs: message,
-                        rhs: suffix,
-                    },
-                    TEXT,
-                    origin.clone(),
-                );
+                let message = this.checked_concat(at, prefix, description)?;
+                let message = this.checked_concat(at, message, suffix)?;
                 this.throw_provided_error_text(at, "TypeError", message)
             })?;
             self.switch_to(no);

@@ -108,7 +108,15 @@ refusedBeforeAnAssignment true true Invalid string length:0
 refusedIntoAHandlersLocal false 7
 refusedIntoAHandlersLocal true true Invalid string length:0
 refusedInAnInnerTry false 7
-refusedInAnInnerTry true inner true Invalid string length,2";
+refusedInAnInnerTry true inner true Invalid string length,2
+stringified false 13
+stringified true Invalid string length
+errorText false 8
+errorText true Invalid string length
+errorInAnArrayText false 8
+errorInAnArrayText true Invalid string length
+consoleLine false written
+consoleLine true Invalid string length";
 
 /// A project whose one source is `source`, in `dir`: the fixture's options.
 /// Its names are the scratch project's own, never a package's tracked files.

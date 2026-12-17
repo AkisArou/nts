@@ -311,7 +311,11 @@ impl FuncBuilder<'_> {
             .map_err(|why| self.unsupported(id, &format!("`JSON.stringify` of {why}")))?;
         let origin = self.origin(id);
         let empty = self.push(OpKind::ConstString("".into()), STRING, origin.clone());
-        Ok(self.json_write_held(empty, value, &plan, Undefined::WritesNull, &origin))
+        let written = self.json_write_held(empty, value, &plan, Undefined::WritesNull, &origin);
+        // The writers carry a refusal past the string limit to their answer
+        // without reading it (`json_concat`), and the call throws here.
+        self.guard_refusal(id, written)?;
+        Ok(written)
     }
 
     /// How a value of checker type `ty`, held as `have`, is written, naming
@@ -1012,6 +1016,10 @@ impl FuncBuilder<'_> {
         )
     }
 
+    /// `lhs + rhs` in a writer, untested: a writer's string goes only into
+    /// another concatenation, a writer's `out` or its answer, each of which
+    /// carries a refusal past the limit on ([`crate::hir::string_limit`]), so
+    /// `JSON.stringify` tests the one string it answers.
     fn json_concat(&mut self, lhs: ValueId, rhs: ValueId, origin: &Origin) -> ValueId {
         self.push(
             OpKind::Binary {

@@ -71,9 +71,11 @@ fn a_printer_callback_raises_even_without_a_source_try() {
             .expect("ordinary exported conversion");
         assert_eq!(calls(ordinary, "nts_raising"), 1, "{name}");
         assert_eq!(calls(ordinary, "nts_raise_take"), 1, "{name}");
+        // The printer's raise, and its text past the string limit, which an
+        // error's printer would answer as the refused string: each throws.
         assert_eq!(
             calls(ordinary, "nts_uncaught"),
-            1,
+            2,
             "{name}: an ordinary caller must throw, never return the null placeholder"
         );
     }
@@ -306,8 +308,8 @@ fn a_conversion_the_type_settles_is_direct() {
     for direct in [
         "Labelled#toString",
         "Failure@toString",
-        "nts_array_join_num",
-        "nts_array_join_str",
+        "nts_array_join_num_bounded",
+        "nts_array_join_str_bounded",
     ] {
         assert!(
             calls.iter().any(|call| call == direct),

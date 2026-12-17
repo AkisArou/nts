@@ -6026,6 +6026,11 @@ pub struct Prepared {
     /// `docs/records/notebooks/scalar-numbers.md`). **Fatal**: the program's to fix, and
     /// [`prepare_with`] refuses it.
     pub rejected: Vec<nts_diagnostics::Diagnostic>,
+    /// Strings lowering built that may be refused past the string limit and
+    /// reach a reader untested ([`string_limit::untested`]), checked on what
+    /// lowering produced: later passes keep their tests by their own rules,
+    /// and one can hide a bound lowering knew (an async frame's field).
+    pub untested: Vec<verify::Invalid>,
     pub specialized: usize,
     pub conversions: usize,
     /// Bounds checks the range analysis proved unnecessary.
@@ -6766,6 +6771,9 @@ impl Prepared {
     pub fn check(&self) -> Result<(), Unprepared> {
         if !self.rejected.is_empty() {
             return Err(Unprepared::Rejected(self.rejected.clone()));
+        }
+        if !self.untested.is_empty() {
+            return Err(Unprepared::Invalid(self.untested.clone()));
         }
         verify::verify(&self.program).map_err(Unprepared::Invalid)
     }
@@ -9061,6 +9069,13 @@ fn prepare_lowered(
     // so that the comparison, its branch and the arm the backend cannot run
     // fold away before anything reads them (`features`).
     features::fold_provided(&mut lowered.program, options.provided);
+    let untested = string_limit::untested(&lowered.program)
+        .into_iter()
+        .map(|(at, value)| verify::Invalid::UntestedRefusal {
+            func: lowered.program.funcs[at].name.clone(),
+            value,
+        })
+        .collect();
     // Before the check, and every analysis after it, reads them.
     lowered.program.targets = options.targets;
     lowered.program.roots = Some(options.roots.to_owned());
@@ -9450,6 +9465,7 @@ fn prepare_lowered(
     }
 
     Prepared {
+        untested,
         slot_versions,
         entry_decisions,
         memory,

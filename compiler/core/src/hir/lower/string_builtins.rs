@@ -85,14 +85,14 @@ impl FuncBuilder<'_> {
                     };
                     let value = self.lower_expression(*expression)?;
                     let value = self.as_string(*expression, value)?;
-                    result = Some(self.checked_template_part(part, result, value)?);
+                    result = Some(self.checked_join(part, result, value)?);
 
                     let literal_text = self.node(*literal).text.clone().unwrap_or_default();
                     if !literal_text.is_empty() {
                         let origin = self.origin(*literal);
                         let piece =
                             self.push(OpKind::ConstString(literal_text), text.clone(), origin);
-                        result = Some(self.checked_template_part(part, result, piece)?);
+                        result = Some(self.checked_join(part, result, piece)?);
                     }
                 }
                 _ => return Err(self.unsupported(part, "a template part of unexpected shape")),
@@ -108,7 +108,9 @@ impl FuncBuilder<'_> {
         Ok(self.push(OpKind::ConstString("".into()), text, origin))
     }
 
-    fn checked_template_part(
+    /// Concatenate onto what a template or a console line has built so far,
+    /// or start it, throwing where the string would pass the limit.
+    pub(super) fn checked_join(
         &mut self,
         at: NodeId,
         left: Option<ValueId>,
@@ -118,29 +120,6 @@ impl FuncBuilder<'_> {
             Some(left) => self.checked_concat(at, left, right),
             None => Ok(right),
         }
-    }
-
-    /// Concatenate onto what a template has built so far, or start it.
-    pub(super) fn join(
-        &mut self,
-        at: NodeId,
-        left: Option<ValueId>,
-        right: ValueId,
-        text: &HirType,
-    ) -> ValueId {
-        let Some(left) = left else {
-            return right;
-        };
-        let origin = self.origin(at);
-        self.push(
-            OpKind::Binary {
-                op: BinOp::Concat,
-                lhs: left,
-                rhs: right,
-            },
-            text.clone(),
-            origin,
-        )
     }
 
     pub(super) fn implicit_printer_callees(&self, node: NodeId) -> Vec<NodeId> {
@@ -156,7 +135,8 @@ impl FuncBuilder<'_> {
             .collect()
     }
 
-    /// A descriptor callback returns NULL with the original payload pending.
+    /// A descriptor callback returns NULL with the original payload pending,
+    /// or the refused string where the text it builds passes the limit.
     /// This language boundary takes it exactly once and uses the ordinary
     /// throw path, including finally and an uncaught ordinary caller. Runtime
     /// forwarders never take it; `emit_the_raise_test`'s no-handler return is
@@ -222,6 +202,21 @@ impl FuncBuilder<'_> {
                 this.throw_erased(from, thrown)
             })?;
             self.switch_to(carry_on);
+        }
+        // A printer that builds its text (an error's `name: message`) answers
+        // the refused string past the limit, and the runtime forwards it here
+        // unread, so the conversion throws as node's printer would. A
+        // primitive runs no printer; a test no printer of the program can
+        // reach goes once printers are decided (`string_limit::settle`).
+        if !matches!(
+            self.values[represented.0 as usize].ty,
+            HirType::Float { .. }
+                | HirType::Int { .. }
+                | HirType::Bool
+                | HirType::BigInt
+                | HirType::Managed(ManagedType::String | ManagedType::Symbol)
+        ) {
+            self.guard_refusal(from, text)?;
         }
         Ok(text)
     }

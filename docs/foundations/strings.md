@@ -162,6 +162,13 @@ The checks never cost a string-building optimization:
   comparing its address, which would hold a register across the run.
 - A function's `#into` variant, which appends onto its caller's string,
   answers the refused string and carries no test; its caller's run covers it.
+  So do the JSON writers, which `JSON.stringify` tests once, and an error's
+  printer (`name: message`). The runtime forwards a printer's refusal to the
+  conversion that called it, which tests it, and an array's text carries an
+  element's.
+- Preparation rejects a program whose lowering lets a string that may be
+  refused reach anything but its test, a carrier, or the answer of a function
+  whose callers test it.
 - In checked builds every runtime entry that reads a string's units or length
   asserts that it was not handed the refused string.
 - A runtime helper's answer that is only appended (`out + String(n)`, a
@@ -241,6 +248,10 @@ the code.
   string is first seen. Lowering an empty-string test to a length test is
   rejected
   ([log](../records/notebooks/decisions-log.md#a-refusal-is-one-immortal-string-12-16)).
+- A string the compiler builds itself (a JSON writer's, an error's text, a
+  console line) is tested as a program's is: once, where it is answered, and
+  the verifier rejects one that escapes untested
+  ([log](../records/notebooks/decisions-log.md#synthesized-strings-carry-their-refusal-to-one-test-12-17)).
 
 ## Rows
 

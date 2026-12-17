@@ -6381,3 +6381,15 @@ found an inner `catch` skipped and a handler reading a local as it was after
 the refusing operation. Lowering `s === ""` to a length test was rejected. The
 limit is a program's, threaded to the runtimes, so a backend's tests reach it
 in kilobytes. [Strings](../../foundations/strings.md#decisions)
+
+## Synthesized strings carry their refusal to one test (12-17)
+
+Review of #1478 found strings the compiler builds itself never tested: the
+JSON writers' text, an error's `name: message` and a console line. Past the
+limit they crashed natively and threw `NullPointerException` on the JVM. The
+JSON writers and the error printer now carry the refusal to their answer, and
+`JSON.stringify` and the conversion of an object test it once. A console
+line joins with tests, and a program's own call of a refusing runtime helper is tested.
+`string_limit::untested` rejects a lowered program in which a string that may
+be refused reaches anything but a test, a carrier or a tested answer.
+[Strings](../../foundations/strings.md#decisions)

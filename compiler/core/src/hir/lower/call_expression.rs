@@ -726,7 +726,16 @@ impl FuncBuilder<'_> {
             let slot = self.push(OpKind::DispatchSlot(slot), HirType::NUMBER, self.origin(id));
             args.insert(1, slot);
         }
-        self.finish_call_typed(id, callee, args, lent, declaration, None)
+        // A runtime helper the program calls by name (`@ntsAbi intrinsic`)
+        // answers the refused string past the limit, as it does where the
+        // compiler calls it, and the call throws there.
+        let refusing = matches!(&callee, Callee::External(name)
+            if crate::hir::string_limit::refuses(name));
+        let answer = self.finish_call_typed(id, callee, args, lent, declaration, None)?;
+        if refusing {
+            self.guard_refusal(id, answer)?;
+        }
+        Ok(answer)
     }
 
     /// [`Self::finish_call`] for a call that is not the node at `id` -- one a

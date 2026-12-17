@@ -3611,8 +3611,10 @@ static NTS_NOINLINE NtsString *nts_boxed_bigint_to_string(NtsValue value) {
 
 /* `String(v)` where `v` carries its own tag. Primitives spell themselves;
  * objects ask their descriptor, whose selected printer can return a null
- * string placeholder with a language raise pending. Forward both unchanged:
- * only the compiled conversion boundary takes and throws that payload.
+ * string placeholder with a language raise pending, or the refused string
+ * where the text it builds would pass the limit. Forward both unchanged:
+ * only the compiled conversion boundary takes and throws that payload, and
+ * tests for the refusal.
  *
  * A successful result is owned. A string already in the value is retained
  * rather than copied, which makes `String(s)` free when s was already text. */
@@ -6994,9 +6996,10 @@ NtsString *nts_array_join_str(const NtsArray *a, const NtsString *sep) {
 
 /* `Array.prototype.toString`: the elements joined by `","`, `null` and
  * `undefined` contributing nothing and everything else its own text, so an
- * array inside an array is joined in turn. Each element is read as an erased
- * value (`nts_array_element`), the one reader that knows every element kind
- * and refuses one it does not.
+ * array inside an array is joined in turn. An element's refused text (its
+ * printer's past the limit) makes the array's text the refused string. Each
+ * element is read as an erased value (`nts_array_element`), the one reader that
+ * knows every element kind and refuses one it does not.
  *
  * **An array that contains itself prints the inner occurrence as empty**, as
  * node does: its join keeps the arrays it is inside of on a stack, and this
@@ -7049,6 +7052,17 @@ NtsString *nts_array_to_string(NtsHeader *object) {
       nts_heap_free(parts);
       nts_joining[--nts_joining_depth] = NULL;
       return NULL;
+    }
+    /* An element whose printer built a text past the limit answered the
+     * refused string: the array's text is refused too, and the conversion
+     * that asked for it throws. */
+    if (parts[at] == NTS_REFUSED_STRING) {
+      for (uint32_t done = 0; done < at; done++) {
+        nts_release((NtsHeader *)parts[done]);
+      }
+      nts_heap_free(parts);
+      nts_joining[--nts_joining_depth] = NULL;
+      return NTS_REFUSED_STRING;
     }
     total += parts[at]->length;
     wide |= (parts[at]->flags & NTS_TWO_BYTE) != 0;

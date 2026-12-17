@@ -3607,8 +3607,9 @@ NtsString *nts_string_from_code_point(double point);
 NtsString *nts_string_from_code_point_into(NtsHeader *into, double point);
 /* `String(v)` on a value carrying its own tag. Primitives spell themselves;
  * objects and functions use their descriptor's printer. A successful string
- * is owned; a throwing printer's NULL/pending-raise result is forwarded for
- * the compiled language conversion boundary to take and throw. */
+ * is owned; a throwing printer's NULL/pending-raise result, and the refused
+ * string (`nts_string_refused`) of a printer whose text would pass the limit,
+ * are forwarded for the compiled language conversion boundary to throw. */
 NtsString *nts_value_to_string(NtsValue value);
 /* A property key in a null/undefined access's TypeError. Primitives describe
  * themselves without running program code; long symbol descriptions use V8's
@@ -3618,7 +3619,8 @@ NtsString *nts_value_to_string(NtsValue value);
 NtsString *nts_access_key_description(NtsValue key);
 /* What a descriptor's `to_string` points at, for the kinds the compiler emits:
  * an object whose prototype chain adds nothing, a closure or a class token, a
- * bound function, and an array. */
+ * bound function, and an array. An array holding an element whose text is the
+ * refused string prints as the refused string. */
 NtsString *nts_object_to_string(NtsHeader *object);
 NtsString *nts_function_to_string(NtsHeader *object);
 NtsString *nts_bound_function_to_string(NtsHeader *object);

@@ -81,9 +81,9 @@ impl FuncBuilder<'_> {
             if at > 0 {
                 let origin = self.origin(*argument);
                 let space = self.push(OpKind::ConstString(" ".into()), text.clone(), origin);
-                line = Some(self.join(*argument, line, space, &text));
+                line = Some(self.checked_join(*argument, line, space)?);
             }
-            line = Some(self.join(*argument, line, spelled, &text));
+            line = Some(self.checked_join(*argument, line, spelled)?);
         }
         let origin = self.origin(id);
         let line = match line {
@@ -245,7 +245,7 @@ impl FuncBuilder<'_> {
                 let spelled = self.as_string(from, value)?;
                 let origin = self.origin(from);
                 let suffix = self.push(OpKind::ConstString("n".into()), text.clone(), origin);
-                Ok(self.join(from, Some(spelled), suffix, &text))
+                self.checked_join(from, Some(spelled), suffix)
             }
             HirType::Erased if self.spells_itself(from) => {
                 let origin = self.origin(from);

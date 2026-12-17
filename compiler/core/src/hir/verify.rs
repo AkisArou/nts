@@ -77,6 +77,10 @@ pub enum Invalid {
     TypedSignatureCall { func: String, entry: String },
     /// Native local storage escaped or could be reused while an alias survives.
     NativeStorage { func: String, reason: &'static str },
+    /// A value lowering built that may be the refused string past the string
+    /// limit reaches an operation that reads it, untested
+    /// ([`super::string_limit::untested`], [`super::Prepared::untested`]).
+    UntestedRefusal { func: String, value: ValueId },
     /// A live parameter definition differs from the actual incoming ABI.
     /// C may silently convert such a mismatch; LLVM/JVM must reject it.
     ParameterType {

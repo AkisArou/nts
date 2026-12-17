@@ -460,3 +460,51 @@ export function refusedInAnInnerTry(over: boolean): string {
   }
   return events.join(",");
 }
+
+/** `JSON.stringify` of two parts and seven units of punctuation: its writers
+ * build the text without a test, and the call tests what they answer. */
+export function stringified(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  try {
+    return String(JSON.stringify([part, part]).length);
+  } catch (error) {
+    return describe(error);
+  }
+}
+
+/** An error's text, `name: message`: its printer answers the refusal, and the
+ * conversion throws. */
+export function errorText(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  const error = new Error(part);
+  error.name = part;
+  try {
+    return String(String(error).length);
+  } catch (caught) {
+    return describe(caught);
+  }
+}
+
+/** The same text as an array's element: the runtime joins what the printer
+ * answers, carries its refusal, and the conversion throws. */
+export function errorInAnArrayText(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  const error = new Error(part);
+  error.name = part;
+  try {
+    return String(String([error]).length);
+  } catch (caught) {
+    return describe(caught);
+  }
+}
+
+/** A console line, which joins its arguments before it writes them. */
+export function consoleLine(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  try {
+    console.error("parts", part, part);
+    return "written";
+  } catch (error) {
+    return describe(error);
+  }
+}

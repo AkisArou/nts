@@ -40,7 +40,7 @@ use super::{
 use crate::hir::Printed;
 
 mod edges;
-pub(super) use edges::Plan;
+pub(super) use edges::{Plan, conversion_inputs};
 
 /// A potential poll, kept only while its descriptor can call one of these
 /// raising entries. Names and `ValueIds` follow the same entry/body split as
@@ -156,6 +156,90 @@ pub(super) fn decide(
 /// The compiler's `Error.prototype.toString` for one error layout.
 fn error_rule_name(layout: &Layout) -> String {
     format!("{}@toString", layout.name)
+}
+
+/// Whether an error's printer can build `name: message` past the string
+/// limit, and so answer the refused string ([`error_to_string`]): whether the
+/// longest `name` and `message` the program can write into an error that
+/// prints by its rule, with the `": "` between them, can pass it.
+///
+/// Every write of an error's field is a [`OpKind::FieldSet`] or an
+/// [`OpKind::OpenFieldSet`] arm: the constructor's, a subclass's `super`
+/// call's and the program's own. A write through an erased object is
+/// refused. A length nothing bounds is the limit itself.
+pub(in crate::hir) fn errors_can_refuse(program: &Program) -> bool {
+    let units = f64::from(program.string_limit.units());
+    let string = HirType::Managed(ManagedType::String);
+    // Each type of a layout that prints by its error rule, with the indices
+    // of its `name` and `message`.
+    let mut printed: rustc_hash::FxHashMap<TypeId, [Option<u32>; 2]> =
+        rustc_hash::FxHashMap::default();
+    for layout in &program.layouts {
+        let rule = error_rule_name(layout);
+        if !program
+            .printing_functions_of(layout)
+            .any(|name| name == rule)
+        {
+            continue;
+        }
+        let field = |named: &str| {
+            layout
+                .fields
+                .iter()
+                .position(|field| field.name.is_name(named) && field.ty == string)
+                .and_then(|at| u32::try_from(at).ok())
+        };
+        let fields = [field("name"), field("message")];
+        for ty in &layout.types {
+            printed.insert(*ty, fields);
+        }
+    }
+    if printed.is_empty() {
+        return false;
+    }
+    let mut longest = [0.0_f64; 2];
+    for func in &program.funcs {
+        let mut write = |ty: TypeId, field: u32, value: ValueId| {
+            let Some(fields) = printed.get(&ty) else {
+                return;
+            };
+            for (at, named) in fields.iter().enumerate() {
+                if *named == Some(field) {
+                    let hi = crate::hir::memory::storage::string_span(func, value).map_or(
+                        units,
+                        |span| {
+                            if span.hi.is_nan() {
+                                units
+                            } else {
+                                span.hi.min(units)
+                            }
+                        },
+                    );
+                    longest[at] = longest[at].max(hi);
+                }
+            }
+        };
+        for &id in func.blocks.iter().flat_map(|block| &block.ops) {
+            match &func.value(id).kind {
+                OpKind::FieldSet {
+                    object,
+                    field,
+                    value,
+                } => {
+                    if let HirType::Managed(ManagedType::Object(ty)) = func.value(*object).ty {
+                        write(ty, *field, *value);
+                    }
+                }
+                OpKind::OpenFieldSet { arms, value, .. } => {
+                    for arm in arms {
+                        write(arm.ty, arm.field, *value);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    longest[0] + 2.0 + longest[1] > units
 }
 
 /// How the objects of `types`, some of `layout`'s, print: the answer every
@@ -464,6 +548,7 @@ pub(super) fn devirtualize(
     let functions: rustc_hash::FxHashSet<String> =
         program.printing_functions().map(str::to_owned).collect();
     let layouts = program.layouts.clone();
+    let string_limit = program.string_limit;
     let printing = Printing {
         layouts: &layouts,
         by_type: &by_type,
@@ -490,12 +575,20 @@ pub(super) fn devirtualize(
                 Direct::Text(text) => {
                     func.values[at].kind = OpKind::ConstString(text.to_owned().into());
                 }
+                // The bounded join, as `join` is: the conversion tests its
+                // answer for the refusal past the limit (`printer_text`).
                 Direct::Join(helper, array) => {
                     let comma = ValueId(u32::try_from(func.values.len()).unwrap_or(u32::MAX));
+                    let limit = ValueId(comma.0 + 1);
                     let origin = func.values[at].origin.clone();
                     func.values.push(Op {
                         kind: OpKind::ConstString(",".into()),
                         ty: HirType::Managed(ManagedType::String),
+                        origin: origin.clone(),
+                    });
+                    func.values.push(Op {
+                        kind: OpKind::ConstInt(i128::from(string_limit.units())),
+                        ty: crate::hir::runtime::STRING_JOIN_LIMIT_TYPE,
                         origin,
                     });
                     let call = ValueId(u32::try_from(at).unwrap_or(u32::MAX));
@@ -505,11 +598,11 @@ pub(super) fn devirtualize(
                         .find(|block| block.ops.contains(&call))
                     {
                         let position = block.ops.iter().position(|op| *op == call).unwrap_or(0);
-                        block.ops.insert(position, comma);
+                        block.ops.splice(position..position, [comma, limit]);
                     }
                     func.values[at].kind = OpKind::Call {
                         callee: super::Callee::External(helper.to_owned()),
-                        args: vec![array, comma],
+                        args: vec![array, comma, limit],
                         frame: None,
                     };
                 }
@@ -606,9 +699,9 @@ fn direct_form(
                 .then_some(Direct::Call(own, value))
         }
         HirType::Managed(ManagedType::Array(element)) => match element.as_ref() {
-            HirType::Float { bits: 64 } => Some(Direct::Join("nts_array_join_num", value)),
+            HirType::Float { bits: 64 } => Some(Direct::Join("nts_array_join_num_bounded", value)),
             HirType::Managed(ManagedType::String) => {
-                Some(Direct::Join("nts_array_join_str", value))
+                Some(Direct::Join("nts_array_join_str_bounded", value))
             }
             _ => None,
         },

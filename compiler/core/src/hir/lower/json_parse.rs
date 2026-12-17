@@ -841,15 +841,7 @@ impl FuncBuilder<'_> {
             STRING,
             origin.clone(),
         );
-        let message = self.push(
-            OpKind::Binary {
-                op: BinOp::Concat,
-                lhs: prefix,
-                rhs: detail,
-            },
-            STRING,
-            origin.clone(),
-        );
+        let message = self.checked_concat(id, prefix, detail)?;
         self.throw_provided_error_text(id, "TypeError", message)?;
 
         self.switch_to(matched);

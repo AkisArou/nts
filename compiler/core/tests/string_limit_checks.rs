@@ -480,3 +480,91 @@ export function caught(out: string, piece: string): number {{
     );
     assert!(range_error_is_cyclic(&lower(&taken)));
 }
+
+/// The verifier rejects a string that may be refused reaching anything but a
+/// test, a carrier or an answer (`string_limit::untested`): with its test
+/// gone, a concatenation's answer reaches its length. The control is the same
+/// program with its test.
+#[test]
+fn an_untested_refusal_that_reaches_a_reader_is_rejected() {
+    let mut program = prepared(
+        r"
+export function measured(a: string, b: string): number { return (a + b).length; }
+",
+    );
+    assert_eq!(
+        hir::string_limit::untested(&program),
+        Vec::new(),
+        "the control"
+    );
+    let at = program
+        .funcs
+        .iter()
+        .position(|func| func.name == "measured")
+        .unwrap();
+    let func = &program.funcs[at];
+    let tests = refusal_tests(func);
+    assert_eq!(tests.len(), 1, "one test of the concatenation");
+    let built = hir::string_limit::refused(func, &func.values[tests[0].0 as usize]).unwrap();
+    program.funcs[at].values[tests[0].0 as usize].kind = OpKind::ConstBool(false);
+    assert_eq!(hir::string_limit::untested(&program), vec![(at, built)]);
+}
+
+/// `JSON.stringify` tests the one string it answers, and its writers, which
+/// build onto their `out` without a test, pass the verifier: each string they
+/// build goes only to another concatenation, the next writer or the answer.
+#[test]
+fn json_stringify_tests_what_its_writers_answer() {
+    let program = prepared(
+        r"
+export function written(parts: string[]): string { return JSON.stringify(parts); }
+",
+    );
+    assert_eq!(hir::string_limit::untested(&program), Vec::new());
+    let written = named(&program, "written");
+    assert_eq!(refusal_tests(written).len(), 1, "the answer's test");
+}
+
+/// A conversion tests what the runtime forwards from a printer where an
+/// error's printer can build `name: message` past the limit: here an error's
+/// message is the caller's string. The controls convert a number, which no
+/// printer formats, a class whose own printer is called directly and answers
+/// no refusal, and the same conversion in a program whose only errors carry
+/// the compiler's own short messages (`printed::errors_can_refuse`).
+#[test]
+fn a_conversion_tests_what_a_printer_answers() {
+    let source = r#"
+class Quiet { toString(): string { return "quiet"; } }
+export function converted(value: unknown): string { return String(value); }
+export function counted(value: number): string { return String(value); }
+export function own(): string { return String(new Quiet()); }
+"#;
+    let forwarded = |program: &hir::Program| {
+        assert_eq!(hir::string_limit::untested(program), Vec::new());
+        let func = named(program, "converted");
+        refusal_tests(func)
+            .into_iter()
+            .filter(|test| {
+                let built = hir::string_limit::refused(func, &func.values[test.0 as usize]).unwrap();
+                matches!(kind(func, built), OpKind::Call { callee: Callee::External(name), .. } if name == "nts_value_to_string")
+            })
+            .count()
+    };
+    let errors = prepared(&format!(
+        "{source}export function failed(message: string): string {{ return new Error(message).message; }}\n"
+    ));
+    assert_eq!(forwarded(&errors), 1, "the printer's answer");
+    assert_eq!(
+        refusal_tests(named(&errors, "counted")),
+        Vec::new(),
+        "a number"
+    );
+    // A conversion that became a direct call of a class's own `toString`,
+    // which never answers a refusal, keeps no test (`string_limit::settle`).
+    assert_eq!(
+        refusal_tests(named(&errors, "own")),
+        Vec::new(),
+        "a direct call"
+    );
+    assert_eq!(forwarded(&prepared(source)), 0, "short errors only");
+}

@@ -302,7 +302,10 @@ impl Plan {
 
 /// Only the existing language conversion points, not generic coercion,
 /// inspection, property-key primitive formatting or future `ToPrimitive` work.
-fn conversion_inputs(probe: &FuncBuilder<'_>, node: NodeId) -> Vec<NodeId> {
+pub(in crate::hir::lower) fn conversion_inputs(
+    probe: &FuncBuilder<'_>,
+    node: NodeId,
+) -> Vec<NodeId> {
     match probe.kind_of(node) {
         _ if probe.invocation(node).is_some() => {
             let Some(site) = probe.invocation(node) else {

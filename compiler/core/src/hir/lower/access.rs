@@ -400,29 +400,13 @@ fn throw_index(
         text.clone(),
         origin.clone(),
     );
-    let message = builder.push(
-        OpKind::Binary {
-            op: BinOp::Concat,
-            lhs: prefix,
-            rhs: key,
-        },
-        text.clone(),
-        origin.clone(),
-    );
+    let message = builder.checked_concat(at, prefix, key)?;
     let suffix = builder.push(
         OpKind::ConstString("')".into()),
         text.clone(),
         origin.clone(),
     );
-    let message = builder.push(
-        OpKind::Binary {
-            op: BinOp::Concat,
-            lhs: message,
-            rhs: suffix,
-        },
-        text,
-        origin,
-    );
+    let message = builder.checked_concat(at, message, suffix)?;
     builder.throw_provided_error_text(at, "TypeError", message)
 }
 
