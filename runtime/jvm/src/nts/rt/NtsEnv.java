@@ -106,6 +106,8 @@ public final class NtsEnv {
     private int idThreshold;
     private double now;
     private long sequence;
+    private double timerPhaseDue;
+    private long timerPhaseSequenceLimit;
     private double nextId = 1.0;
     private double nodeTimer;
     private boolean nodeTimerReferenced;
@@ -277,7 +279,10 @@ public final class NtsEnv {
     public static double deliver(NtsEnv env) {
         int ran = NtsInbox.drain(env.inbox);
         env.outstanding -= ran;
-        if (ran > 0) { checkpoint(env); }
+        if (ran > 0) {
+            env.timerPhaseSequenceLimit = 0;
+            checkpoint(env);
+        }
         return ran;
     }
 
@@ -462,11 +467,26 @@ public final class NtsEnv {
     private boolean fireEarliest() {
         if (!hasTimerWork()) { return false; }
         Timer timer = heap[0];
-        if (!monotonic) {
-            if (timer.due > now) { now = timer.due; }
-        } else if (timer.due > now(this)) {
-            return false;
+        if (!inTimerPhase(timer)) {
+            double due = now(this);
+            if (timer.due > due) {
+                if (monotonic) { return false; }
+                now = due = timer.due;
+            }
+            // Snapshot before invoking any callback. Timers armed by this
+            // phase wait for a later one, even at the same clock reading.
+            timerPhaseDue = due;
+            timerPhaseSequenceLimit = sequence;
         }
+        fireTimer(timer);
+        return true;
+    }
+
+    private boolean inTimerPhase(Timer timer) {
+        return timer.due <= timerPhaseDue && timer.seq < timerPhaseSequenceLimit;
+    }
+
+    private void fireTimer(Timer timer) {
         if (timer.repeating) {
             // Re-arm before the callback, so `clearInterval` inside it cancels
             // the next occurrence. The same Timer is reused rather than
@@ -481,7 +501,6 @@ public final class NtsEnv {
             removeHeap(0);
         }
         timer.callback.call();
-        return true;
     }
 
     /** Milliseconds until the earliest timer, or -1 when there is none. */
@@ -559,6 +578,8 @@ public final class NtsEnv {
         NtsResumable next = env.ticks.pollFirst();
         if (next == null) { next = env.microtasks.pollFirst(); }
         if (next != null) { next.¢nts$resume(); return true; }
+        // Waiting for a case to settle is about to cross into a host turn.
+        checkpoint(env);
         // `deliver` and not `NtsInbox.drain`, which is what this used to call
         // and which skipped **both** of the things delivery does besides
         // running the work: the liveness count is decremented there, and the
@@ -577,6 +598,17 @@ public final class NtsEnv {
         // with an empty inbox both spellings do nothing, identically.
         if (deliver(env) > 0) { return true; }
         return env.fireEarliest();
+    }
+
+    /** Finish a case run at the differential driver's setImmediate boundary. */
+    static void finishTurn(NtsEnv env) {
+        checkpoint(env);
+        // A case can settle inside a timer callback. Finish that phase
+        // without admitting work from the next host turn.
+        while (env.size != 0 && env.inTimerPhase(env.heap[0])) {
+            env.fireTimer(env.heap[0]);
+            checkpoint(env);
+        }
     }
 
     /**

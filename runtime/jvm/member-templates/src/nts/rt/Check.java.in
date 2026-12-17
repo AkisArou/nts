@@ -142,6 +142,7 @@ public final class Check {
                 }
             }
         }
+        NtsEnv.finishTurn(NtsEnv.current());
         // **The marker, and it is what makes truncation visible.** A run that
         // aborts after three cases leaves a file with three good lines and
         // nothing saying it ended early -- which is exactly what a passing
@@ -189,6 +190,8 @@ public final class Check {
         else { show(name, at, widen(returns, result)); }
     }
     private static void showSettled(String name, int at, NtsPromise promise) {
+        // Polling observes the rejection just as the node driver's await does.
+        NtsPromise.markHandled(promise);
         int budget = 1000000;
         while (!NtsPromise.isSettled(promise) && budget > 0) {
             if (!NtsEnv.step(NtsEnv.current())) { break; }

@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::process::Output;
+use std::process::{Command, Output};
 
 use crate::common;
 
@@ -42,7 +42,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(label: &str) -> Option<Self> {
+    fn new(label: &str, program: &str) -> Option<Self> {
         let (Some(javac), Some(java)) = (common::tool("javac"), common::tool("java")) else {
             eprintln!("SKIP JVM check protocol: no JDK");
             return None;
@@ -56,7 +56,7 @@ impl Fixture {
         // Exercise the tracked/embedded artifact, including its Check class.
         std::fs::write(&jar, nts_codegen_jvm::RUNTIME_JAR).unwrap();
         let source = dir.join("Program.java");
-        std::fs::write(&source, PROGRAM).unwrap();
+        std::fs::write(&source, common::java_members(program)).unwrap();
         let classpath = std::env::join_paths([&dir, &jar]).unwrap();
         let built = nts_codegen_jvm::toolchain::command(javac)
             .args([
@@ -232,7 +232,7 @@ const CASES: &[Case] = &[
 
 #[test]
 fn result_labels_are_independent_of_the_invocation_cache() {
-    let Some(fixture) = Fixture::new("labels") else {
+    let Some(fixture) = Fixture::new("labels", PROGRAM) else {
         return;
     };
     // Same target/different descriptors and same source/different targets
@@ -270,7 +270,7 @@ fn result_labels_are_independent_of_the_invocation_cache() {
 
 #[test]
 fn an_old_case_header_is_rejected_without_a_result_or_done_marker() {
-    let Some(fixture) = Fixture::new("old-header") else {
+    let Some(fixture) = Fixture::new("old-header", PROGRAM) else {
         return;
     };
     let (ran, results) = fixture.run("number 0 D - D 0000000000000000\n", None);
@@ -281,4 +281,100 @@ fn an_old_case_header_is_rejected_without_a_result_or_done_marker() {
         String::from_utf8_lossy(&ran.stderr)
             .contains("incompatible JVM check case protocol: expected nts-check v2")
     );
+}
+
+#[test]
+fn the_final_case_turn_reports_only_unhandled_rejections() {
+    let Some(node) = common::tool("node") else {
+        eprintln!("SKIP JVM check rejection: no node");
+        return;
+    };
+    let Some(fixture) = Fixture::new(
+        "final-turn",
+        r#"package nts.gen;
+import nts.rt.NtsEnv;
+import nts.rt.NtsPromise;
+public final class Program {
+  private static NtsPromise rejected;
+  public static void main(String[] args) { nts.rt.Check.main(args); }
+  public static void @@MODULE_INIT@@() {
+    rejected = NtsPromise.newPromise();
+    NtsPromise.reject(rejected, "final turn rejection");
+  }
+  public static double answer(boolean handled) {
+    System.out.println("case");
+    NtsEnv.microtask(NtsEnv.current(), () -> {
+      if (handled) NtsPromise.subscribe(rejected, () -> {});
+    });
+    return 7;
+  }
+}
+"#,
+    ) else {
+        return;
+    };
+    std::fs::write(
+        fixture.dir.join("program.mjs"),
+        r"const rejected = Promise.reject(new Error('final turn rejection'));
+export function answer(handled) {
+  console.log('case');
+  queueMicrotask(() => {
+    if (handled) rejected.catch(() => {});
+  });
+  return 7;
+}
+",
+    )
+    .unwrap();
+    let driver = fixture.dir.join("driver.mjs");
+    std::fs::write(
+        &driver,
+        r"import { openSync, writeSync } from 'node:fs';
+const out = openSync(process.argv[2], 'w');
+const {answer} = await import('./program.mjs');
+const bits = new DataView(new ArrayBuffer(8));
+bits.setFloat64(0, answer(process.argv[3] === 'true'));
+writeSync(out, `answer 0 ${bits.getBigUint64(0).toString(16)}\n`);
+await new Promise(resolve => setImmediate(resolve));
+writeSync(out, 'done 1\n');
+",
+    )
+    .unwrap();
+    let node_results = fixture.dir.join("node-results.txt");
+    for (handled, bits, status, results) in [
+        (false, "0000000000000000", 1, "answer 0 401c000000000000\n"),
+        (
+            true,
+            "3ff0000000000000",
+            0,
+            "answer 0 401c000000000000\ndone 1\n",
+        ),
+    ] {
+        let oracle = Command::new(&node)
+            .arg("--unhandled-rejections=strict")
+            .arg(&driver)
+            .arg(&node_results)
+            .arg(handled.to_string())
+            .output()
+            .unwrap();
+        let (compiled, compiled_results) = fixture.run(
+            &format!("nts-check v2 answer answer 0 D - Z {bits}\n"),
+            None,
+        );
+        assert_eq!(oracle.status.code(), Some(status), "{oracle:?}");
+        assert_eq!(compiled.status.code(), Some(status), "{compiled:?}");
+        assert_eq!(oracle.stdout, b"case\n");
+        assert_eq!(compiled.stdout, oracle.stdout);
+        assert_eq!(std::fs::read_to_string(&node_results).unwrap(), results);
+        assert_eq!(compiled_results, results);
+        if handled {
+            assert_eq!(oracle.stderr, b"");
+            assert_eq!(compiled.stderr, b"");
+        } else {
+            assert!(
+                String::from_utf8_lossy(&oracle.stderr).contains("Error: final turn rejection")
+            );
+            assert_eq!(compiled.stderr, b"nts: uncaught final turn rejection\n");
+        }
+    }
 }
