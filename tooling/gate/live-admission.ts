@@ -155,7 +155,11 @@ export type AdmissionObservation = {
   /** What the landing's slice holds (RUN_PEAK_BASIS) while it holds any process; null while it holds none. */
   landingChargeBytes: number | null;
   landingP90Bytes: number;
-  /** How many whole-landing peaks that p90 is taken over (`landingEnvelope`): below LANDING_MIN_SAMPLES it is no envelope. */
+  /**
+   * How many landing peaks that p90 is taken over (`landingEnvelope`): the
+   * whole landings', and the legacy rows' while they supply its transition
+   * floor. Below LANDING_MIN_SAMPLES it is no envelope.
+   */
   landingPeakSamples: number;
   /** The landing slice's memory.low: the landing p90 while a landing is checking, zero otherwise (rank-slices.ts). */
   landingProtectionBytes: number;
@@ -185,8 +189,8 @@ export type StartDecision = {
  * The envelope is the landing's protection, the one figure every other rank
  * keeps for it (`landingHeadroom`). A sum of each step's largest peak is not
  * the joint peak of steps that never peak together; the envelope is that joint
- * peak, measured. Without enough whole-landing peaks to take a p90 over, or
- * once the slice holds more than the envelope (refuted, as `jobGrowth`
+ * peak, measured. Without enough landing peaks behind the protection, without
+ * any protection, or once the slice holds more than the envelope (refuted, as `jobGrowth`
  * counts a job past its peak), the sum counts alone.
  */
 export type LandingForecast = {
@@ -194,13 +198,15 @@ export type LandingForecast = {
   sumBytes: number;
   /** The envelope the sum is bounded by, or null when there is none, and why. */
   envelopeBytes: number | null; noEnvelope: string | null;
+  /** Its two readings: the landing slice's memory.low and the line's log p90; the larger is the envelope, and `source` names it. */
+  kernelBytes: number; logBytes: number; source: "kernel" | "log";
   /** What the landing's slice holds now. */
   chargeBytes: number;
   /** The growth counted: the sum, or the envelope less the charge where that is smaller. */
   countedBytes: number;
   /** Which figure decided `countedBytes`. */
   decided: "sum" | "envelope";
-  /** Whole-landing peaks behind the envelope. */
+  /** Landing peaks behind the log's p90 (`landingPeakSamples`). */
   samples: number;
 };
 
@@ -252,24 +258,34 @@ export function landingForecast(observation: AdmissionObservation): LandingForec
   const sumBytes = countedGrowth("landing", observation.growth).filter(job => job.rank === "landing").reduce((sum, job) => sum + job.bytes, 0);
   const chargeBytes = observation.landingChargeBytes ?? 0, samples = observation.landingPeakSamples;
   // A landing start is a landing the line sees: the log's p90 counts beside the kernel's.
-  const envelope = Math.max(observation.landingProtectionBytes, observation.landingP90Bytes);
-  const noEnvelope = samples < LANDING_MIN_SAMPLES ? `${samples} whole-landing peak${samples === 1 ? "" : "s"}, fewer than the ${LANDING_MIN_SAMPLES} an envelope needs`
+  const kernelBytes = observation.landingProtectionBytes, logBytes = observation.landingP90Bytes;
+  const envelope = Math.max(kernelBytes, logBytes), source = kernelBytes > logBytes ? "kernel" as const : "log" as const;
+  const readings = { kernelBytes, logBytes, source, samples };
+  const noEnvelope = samples < LANDING_MIN_SAMPLES ? `${samples} landing peak${samples === 1 ? "" : "s"} in the log, fewer than the ${LANDING_MIN_SAMPLES} an envelope needs`
     : envelope <= 0 ? "no landing protection"
     : chargeBytes > envelope ? `the landing holds ${gib(chargeBytes)}, past its ${gib(envelope)} envelope`
     : null;
-  if (noEnvelope !== null) return { sumBytes, envelopeBytes: null, noEnvelope, chargeBytes, countedBytes: sumBytes, decided: "sum", samples };
+  if (noEnvelope !== null) return { sumBytes, envelopeBytes: null, noEnvelope, chargeBytes, countedBytes: sumBytes, decided: "sum", ...readings };
   const remaining = Math.max(0, envelope - chargeBytes);
   return { sumBytes, envelopeBytes: envelope, noEnvelope: null, chargeBytes, countedBytes: Math.min(sumBytes, remaining),
-    decided: remaining < sumBytes ? "envelope" : "sum", samples };
+    decided: remaining < sumBytes ? "envelope" : "sum", ...readings };
+}
+
+/** A landing envelope as people read it: its size, which reading it is, and the other reading where it differs. */
+function describeEnvelope(forecast: LandingForecast): string {
+  if (forecast.envelopeBytes === null) return `no envelope (${forecast.noEnvelope})`;
+  const log = `the log's p90 of ${forecast.samples} landing peaks`;
+  const which = forecast.kernelBytes === forecast.logBytes ? `${log} and the landing slice's memory.low`
+    : forecast.source === "kernel" ? `the landing slice's memory.low; ${log} is ${gib(forecast.logBytes)}`
+    : `${log}${forecast.kernelBytes > 0 ? `; the landing slice's memory.low is ${gib(forecast.kernelBytes)}` : ""}`;
+  return `its envelope ${gib(forecast.envelopeBytes)} (${which}) less the ${gib(forecast.chargeBytes)} it holds`;
 }
 
 /** A landing forecast as people read it. */
 export function describeLandingForecast(forecast: LandingForecast): string {
-  const envelope = forecast.envelopeBytes === null ? `no envelope (${forecast.noEnvelope})`
-    : `its envelope ${gib(forecast.envelopeBytes)} (p90 of ${forecast.samples} whole landings) less the ${gib(forecast.chargeBytes)} it holds`;
   return forecast.decided === "envelope"
-    ? `${gib(forecast.countedBytes)} to come by ${envelope}, below the ${gib(forecast.sumBytes)} its started jobs' forecasts sum to`
-    : `${gib(forecast.countedBytes)} to come by the sum of its started jobs' forecasts; ${envelope}`;
+    ? `${gib(forecast.countedBytes)} to come by ${describeEnvelope(forecast)}, below the ${gib(forecast.sumBytes)} its started jobs' forecasts sum to`
+    : `${gib(forecast.countedBytes)} to come by the sum of its started jobs' forecasts; ${describeEnvelope(forecast)}`;
 }
 
 /**
@@ -291,8 +307,8 @@ export function decideStart(self: Waiter, waiters: readonly Waiter[], observatio
   if (roomBytes < START_FLOOR_BYTES) {
     const jobs = `${counted.length} started job${counted.length === 1 ? "" : "s"}`;
     const growing = largestGrowth === null ? ""
-      : landing?.decided === "envelope" ? `, ${gib(growthBytes)} still to come for the landing by its envelope ${gib(landing.envelopeBytes!)} less the ${gib(landing.chargeBytes)} it holds, below the ${gib(landing.sumBytes)} its ${jobs} forecast, most for ${largestGrowth.what} (${gib(largestGrowth.bytes)})`
-      : `, ${gib(growthBytes)} still to come for ${jobs}, most for ${largestGrowth.what} (${gib(largestGrowth.bytes)})${landing === null ? "" : landing.envelopeBytes === null ? `; no landing envelope (${landing.noEnvelope})` : `, within the landing's envelope ${gib(landing.envelopeBytes)} less the ${gib(landing.chargeBytes)} it holds`}`;
+      : landing?.decided === "envelope" ? `, ${gib(growthBytes)} still to come for the landing by ${describeEnvelope(landing)}, below the ${gib(landing.sumBytes)} its ${jobs} forecast, most for ${largestGrowth.what} (${gib(largestGrowth.bytes)})`
+      : `, ${gib(growthBytes)} still to come for ${jobs}, most for ${largestGrowth.what} (${gib(largestGrowth.bytes)})${landing === null ? "" : landing.envelopeBytes === null ? `; no landing envelope (${landing.noEnvelope})` : `; within the landing's ${describeEnvelope(landing).replace(/^its /, "")}`}`;
     return { start: false, reason: `${gib(roomBytes)} of room (${gib(observation.availableBytes)} available${headroomBytes ? `, ${gib(headroomBytes)} kept for the landing` : ""}${growing}) is below the ${gib(START_FLOOR_BYTES)} start floor`, ...common };
   }
   if (observation.memoryFullAvg10 >= PRESSURE_FULL_MAX) {
@@ -654,11 +670,16 @@ export function landingProtection(dir: string): number {
   return landingEnvelope(dir).bytes;
 }
 
-/** The landing's protection, and how many whole-landing peaks it is a p90 of: fewer than LANDING_MIN_SAMPLES make no envelope (`landingForecast`). */
+/**
+ * The landing's protection, and how many landing peaks it is a p90 of: the
+ * whole landings', with the legacy rows that supply its transition floor
+ * while there are fewer than LANDING_MIN_SAMPLES of them. Fewer peaks than
+ * that in all make no envelope (`landingForecast`).
+ */
 export function landingEnvelope(dir: string): { bytes: number; samples: number } {
   const { whole, legacy } = landingPeakHistory(dir), p90 = landingP90(whole);
   // Switch when the whole sample set first meets the existing p90 minimum.
-  return { bytes: whole.length < LANDING_MIN_SAMPLES ? Math.max(p90, landingP90(legacy)) : p90, samples: whole.length };
+  return whole.length < LANDING_MIN_SAMPLES ? { bytes: Math.max(p90, landingP90(legacy)), samples: whole.length + legacy.length } : { bytes: p90, samples: whole.length };
 }
 
 /** The OOM retries in `dir`'s log since `sinceMs` (wall clock), newest first: `admit.ts --status` shows them. */
@@ -943,7 +964,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
         waited_s: waitedMs / 1000, room_bytes: decision.roomBytes, headroom_bytes: decision.headroomBytes,
         growth_bytes: decision.growthBytes, ...(decision.landing ? { landing_forecast: { sum_bytes: decision.landing.sumBytes, envelope_bytes: decision.landing.envelopeBytes,
           no_envelope: decision.landing.noEnvelope, charge_bytes: decision.landing.chargeBytes, counted_bytes: decision.landing.countedBytes, decided: decision.landing.decided,
-          samples: decision.landing.samples } } : {}),
+          kernel_bytes: decision.landing.kernelBytes, log_bytes: decision.landing.logBytes, source: decision.landing.source, samples: decision.landing.samples } } : {}),
         growth: countedGrowth(rank, observation.growth).map(job => ({ id: job.id, what: job.what, rank: job.rank, bytes: job.bytes, ...(job.borrowed ? { borrowed: job.borrowed } : {}) })),
         available_bytes: observation.availableBytes, memory_full_avg10: observation.memoryFullAvg10, landing_charge_bytes: observation.landingChargeBytes,
         landing_p90_bytes: observation.landingP90Bytes, landing_protection_bytes: observation.landingProtectionBytes, ...(observation.landingUnread ? { landing_unread: observation.landingUnread } : {}),

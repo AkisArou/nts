@@ -2936,16 +2936,18 @@ the tooling strict checker owns the source's type checking.
     lower ranks first.
   - A landing start counts the forecast growth of started landing jobs,
     bounded by the headroom's figure: the landing is forecast by its
-    measured envelope, the p90 of its whole-landing peaks, less what its
+    measured envelope, the larger reading of its protection, less what its
     slice holds. A sum of each step's own peak is no forecast of the joint
     peak of steps that do not peak together, so the envelope bounds it. The
-    sum counts whole when it is the smaller, when the log holds fewer
-    whole-landing peaks than a p90 needs, and once the slice holds more than
-    the envelope, which refutes it. A landing that grows past its envelope
+    sum counts whole when it is the smaller, when there is no protection,
+    when the log holds fewer landing peaks than a p90 needs (whole landings',
+    with the legacy rows that floor a short history), and once the slice
+    holds more than the envelope, which refutes it. A landing that grows past its envelope
     takes its memory from lower ranks, in their reclaim and OOM order: that
     overrun falls on them, never on the landing's bound. The start record,
     the wait reason and `admit.ts --status` (`landing_forecast`) name the
-    sum, the envelope and which decided.
+    sum, the envelope, which reading of the protection it is, and which
+    decided.
   - A started job is registered in the line's `started/` folder until it
     ends; a dead owner's entry is dropped. The start is decided again under
     the line's lock, and the job's entry is written before its waiter leaves

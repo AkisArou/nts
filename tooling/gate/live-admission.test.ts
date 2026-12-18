@@ -556,13 +556,13 @@ test("the December 17 snapshot: the landing's records step starts within its env
   assert.equal(started.roomBytes, at.availableBytes - (at.protection - at.landingSlice));
   assert.equal(gib(started.roomBytes), "9.1 GiB");
   assert.deepEqual(started.landing, { sumBytes: at.landingRun, envelopeBytes: at.protection, noEnvelope: null, chargeBytes: at.landingSlice,
-    countedBytes: at.protection - at.landingSlice, decided: "envelope", samples: LANDING_PEAK_SAMPLES });
+    countedBytes: at.protection - at.landingSlice, decided: "envelope", kernelBytes: at.protection, logBytes: at.protection, source: "log", samples: LANDING_PEAK_SAMPLES });
   // The counterfactual: the same reading without an envelope is the 541 s wait.
   const unbounded = { ...observation, landingPeakSamples: 0 };
   const waited = decideStart(records, waiting, unbounded);
   assert.equal(waited.start, false);
   assert.equal(gib(waited.roomBytes), "921.6 MiB");
-  assert.match(waited.reason!, /20\.8 GiB still to come for 1 started job, most for gate run c22990477936-1797509016699 \(20\.8 GiB\); no landing envelope \(0 whole-landing peaks, fewer than the 5 an envelope needs\)\) is below the 4\.0 GiB start floor/);
+  assert.match(waited.reason!, /20\.8 GiB still to come for 1 started job, most for gate run c22990477936-1797509016699 \(20\.8 GiB\); no landing envelope \(0 landing peaks in the log, fewer than the 5 an envelope needs\)\) is below the 4\.0 GiB start floor/);
   // Every lower-rank waiter decides exactly as it did: the envelope is a landing start's alone.
   for (const self of waiting.slice(1)) {
     assert.deepEqual(decideStart(self, waiting, observation), decideStart(self, waiting, unbounded), self.what);
@@ -581,13 +581,13 @@ test("the December 17 snapshot: the landing's records step starts within its env
   for (const self of behind) assert.deepEqual(decideStart(self, behind, after), decideStart(self, behind, { ...after, landingPeakSamples: 0 }), self.what);
 });
 
-test("a landing start counts no envelope until the log holds enough whole-landing peaks for a p90", () => {
+test("a landing start counts no envelope until the log holds enough landing peaks for a p90", () => {
   const { observation, records, waiting } = snapshot1217();
   const short = decideStart(records, waiting, { ...observation, landingPeakSamples: LANDING_MIN_SAMPLES - 1 });
   assert.equal(short.start, false);
   assert.equal(short.growthBytes, SNAPSHOT_1217.landingRun, "one peak short of the minimum: the full sum");
   assert.equal(short.landing?.decided, "sum");
-  assert.match(short.landing!.noEnvelope!, /^4 whole-landing peaks, fewer than the 5 an envelope needs$/);
+  assert.match(short.landing!.noEnvelope!, /^4 landing peaks in the log, fewer than the 5 an envelope needs$/);
   const enough = decideStart(records, waiting, { ...observation, landingPeakSamples: LANDING_MIN_SAMPLES });
   assert.deepEqual([enough.start, enough.landing?.decided], [true, "envelope"]);
   const unprotected = decideStart(records, waiting, { ...observation, landingP90Bytes: 0, landingProtectionBytes: 0 });
@@ -607,8 +607,23 @@ test("a landing start's envelope bounds only growth still to come: never below n
   assert.match(past.landing!.noEnvelope!, /^the landing holds 14\.0 GiB, past its 14\.0 GiB envelope$/);
   const within = at(GiB, 3 * GiB);
   assert.deepEqual([within.growthBytes, within.landing?.decided], [3 * GiB, "sum"], "a sum inside the envelope counts whole: the same rank's forecast is never dropped");
-  assert.equal(describeLandingForecast(within.landing!), "3.0 GiB to come by the sum of its started jobs' forecasts; its envelope 14.0 GiB (p90 of 20 whole landings) less the 1.0 GiB it holds");
-  assert.equal(describeLandingForecast(near.landing!), "512.0 MiB to come by its envelope 14.0 GiB (p90 of 20 whole landings) less the 13.5 GiB it holds, below the 6.0 GiB its started jobs' forecasts sum to");
+  assert.equal(describeLandingForecast(within.landing!), "3.0 GiB to come by the sum of its started jobs' forecasts; its envelope 14.0 GiB (the log's p90 of 20 landing peaks and the landing slice's memory.low) less the 1.0 GiB it holds");
+  assert.equal(describeLandingForecast(near.landing!), "512.0 MiB to come by its envelope 14.0 GiB (the log's p90 of 20 landing peaks and the landing slice's memory.low) less the 13.5 GiB it holds, below the 6.0 GiB its started jobs' forecasts sum to");
+});
+
+test("a landing forecast names which reading of the protection is its envelope, and the other where it differs", () => {
+  // The machine line's 2026-12-04T05:41:49.767Z landing start (live/2026-12-04.jsonl): the kernel's
+  // memory.low 17,663,262,720 bytes beside the log's p90 of 17,663,004,672.
+  const kernel = 17_663_262_720, log = 17_663_004_672;
+  const forecast = (kernelBytes: number, logBytes: number) => landingForecast(machine({ landingChargeBytes: 135_618_560,
+    landingProtectionBytes: kernelBytes, landingP90Bytes: logBytes, growth: [growing("landing-run", "landing", 20 * GiB)] }));
+  const byKernel = forecast(kernel, log);
+  assert.deepEqual([byKernel.envelopeBytes, byKernel.source, byKernel.kernelBytes, byKernel.logBytes], [kernel, "kernel", kernel, log]);
+  assert.match(describeLandingForecast(byKernel), /by its envelope 16\.5 GiB \(the landing slice's memory\.low; the log's p90 of 20 landing peaks is 16\.4 GiB\) less the 129\.3 MiB it holds/);
+  const byLog = forecast(log, kernel);
+  assert.deepEqual([byLog.envelopeBytes, byLog.source], [kernel, "log"]);
+  assert.match(describeLandingForecast(byLog), /by its envelope 16\.5 GiB \(the log's p90 of 20 landing peaks; the landing slice's memory\.low is 16\.4 GiB\)/);
+  assert.match(describeLandingForecast(forecast(0, log)), /by its envelope 16\.4 GiB \(the log's p90 of 20 landing peaks\) less/, "no kernel reading to name");
 });
 
 test("a landing within its envelope still waits while what is available is below the floor", () => {
@@ -618,7 +633,7 @@ test("a landing within its envelope still waits while what is available is below
   assert.equal(below.start, false);
   assert.equal(below.landing?.decided, "envelope");
   assert.equal(below.roomBytes, START_FLOOR_BYTES - 1);
-  assert.match(below.reason!, /still to come for the landing by its envelope 14\.3 GiB less the 1\.7 GiB it holds, below the 20\.8 GiB its 1 started job forecast, most for gate run c22990477936-1797509016699 \(20\.8 GiB\)\) is below the 4\.0 GiB start floor$/);
+  assert.match(below.reason!, /still to come for the landing by its envelope 14\.3 GiB \(the log's p90 of 20 landing peaks and the landing slice's memory\.low\) less the 1\.7 GiB it holds, below the 20\.8 GiB its 1 started job forecast, most for gate run c22990477936-1797509016699 \(20\.8 GiB\)\) is below the 4\.0 GiB start floor$/);
   assert.equal(decideStart(records, waiting, { ...observation, availableBytes: counted + START_FLOOR_BYTES }).start, true, "exactly the floor starts");
   assert.equal(decideStart(records, waiting, { ...observation, memoryFullAvg10: PRESSURE_FULL_MAX }).start, false, "pressure still holds it");
 });
@@ -632,6 +647,30 @@ test("a landing forecast reads its envelope's samples from the line's log", t =>
   recordRunPeak(dir, "landing", "a partial run", 30 * GiB, null, () => {}, false);
   assert.equal(observe().landingPeakSamples, LANDING_MIN_SAMPLES, "only whole landings are samples");
   assert.deepEqual([landingForecast(observe()).envelopeBytes, landingForecast(observe()).decided], [14 * GiB, "envelope"]);
+});
+
+test("the legacy rows that floor a short whole-landing history count as the envelope's peaks: the December 17 step starts on four whole landings", t => {
+  const dir = testScratch(t, "landing-envelope-legacy"), log = join(dir, LOG_DIR);
+  const at = SNAPSHOT_1217;
+  mkdirSync(log, { recursive: true });
+  // Unmarked rows, as landings before the whole-landing mark wrote them.
+  writeFileSync(join(log, "2026-11-28.jsonl"), [14.3, 12, 11].map(size => JSON.stringify({
+    version: 1, kind: "run-peak", rank: "landing", basis: RUN_PEAK_BASIS, peak_bytes: Math.round(size * GiB), at: "2026-11-28T13:22:54.000Z",
+  })).join("\n") + "\n");
+  for (const size of [9, 10, 11, 12]) recordRunPeak(dir, "landing", "landing run", size * GiB, null, () => {}, true);
+  const host = hostObservations(ownMemory(join(dir, "memory")));
+  const read = liveObservation(host, dir, () => []);
+  assert.deepEqual([read.landingP90Bytes, read.landingPeakSamples], [Math.round(14.3 * GiB), 4 + 3], "the transition floor and the peaks behind it");
+  const { observation, records, waiting } = snapshot1217({ landingP90Bytes: read.landingP90Bytes, landingPeakSamples: read.landingPeakSamples });
+  const started = decideStart(records, waiting, observation);
+  assert.deepEqual([started.start, gib(started.roomBytes), started.landing?.decided], [true, "9.1 GiB", "envelope"]);
+  assert.equal(at.protection, read.landingP90Bytes);
+  // Control: four whole landings and nothing else are fewer peaks than a p90 needs.
+  const bare = testScratch(t, "landing-envelope-four");
+  for (const size of [9, 10, 11, 12]) recordRunPeak(bare, "landing", "landing run", size * GiB, null, () => {}, true);
+  const four = liveObservation(hostObservations(ownMemory(join(bare, "memory"))), bare, () => []);
+  assert.equal(four.landingPeakSamples, 4);
+  assert.equal(decideStart(records, waiting, { ...observation, landingPeakSamples: four.landingPeakSamples }).start, false);
 });
 
 test("the machine line counts Rust forecast misses over the last day", t => {
@@ -1538,12 +1577,12 @@ test("the December 5 tooling start, replayed with the full check's history: its 
   assert.equal(next.landing?.sumBytes, DECEMBER_5.runToCome + forecast.peakBytes!);
   assert.equal(next.growthBytes, DECEMBER_5.protection - DECEMBER_5.next.landingChargeBytes, "the sum passes the landing's envelope, which bounds it");
   assert.equal(next.start, false, "example-refusals waits for tooling's growth");
-  assert.match(next.reason!, /still to come for the landing by its envelope 17\.0 GiB less the 892\.7 MiB it holds, below the 21\.6 GiB its 1 started job forecast, most for gate run e01ce058d5eb-1796462948491 .* below the 4\.0 GiB start floor/);
+  assert.match(next.reason!, /still to come for the landing by its envelope 17\.0 GiB \(the landing slice's memory\.low; the log's p90 of 20 landing peaks is 17\.0 GiB\) less the 892\.7 MiB it holds, below the 21\.6 GiB its 1 started job forecast, most for gate run e01ce058d5eb-1796462948491 .* below the 4\.0 GiB start floor/);
   assert.deepEqual(next.largestGrowth?.borrowed, { tooling: [fullCheck] }, "what holds it names the history");
   assert.deepEqual(status.started.map(row => [row.what, row.borrowed]), [["gate run e01ce058d5eb-1796462948491", { tooling: [fullCheck] }]], "--status names it");
   assert.ok(!("unavailable" in status.landing_forecast), JSON.stringify(status.landing_forecast));
   assert.deepEqual([status.landing_forecast.sumBytes, status.landing_forecast.decided, status.landing_forecast.noEnvelope],
-    [DECEMBER_5.runToCome + forecast.peakBytes!, "sum", "0 whole-landing peaks, fewer than the 5 an envelope needs"], "--status names the landing's forecast and what decided it");
+    [DECEMBER_5.runToCome + forecast.peakBytes!, "sum", "0 landing peaks in the log, fewer than the 5 an envelope needs"], "--status names the landing's forecast and what decided it");
 });
 
 test("the December 5 tooling start, replayed with no history anywhere: the quarter rule, as the ledger recorded it", async t => {
