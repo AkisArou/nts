@@ -8,7 +8,7 @@ use nts_semantic_schema::{
     PropertyKey, SnapshotError, SymbolFlags, SymbolId, SymbolRecord, ValueDeclaration,
     ValueProvenance, syntax,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{Capture, PathRole, arena_index};
 
@@ -167,10 +167,11 @@ impl<'p> Capture<'p, '_> {
         Ok((AmbientAccess::Read(supplier_id), Some(supplier.symbol)))
     }
 
-    pub(super) fn resolve_symbols(&mut self) -> Result<(), SnapshotError> {
+    pub(super) fn resolve_symbols(&mut self) -> Result<FxHashMap<NodeId, NodeId>, SnapshotError> {
         // The vector is arena/visitor order. The identity map is never iterated
         // to choose which symbol gets the next serialized ID.
         let mut members = Vec::new();
+        let mut shorthand_sources = FxHashMap::default();
         for index in 0..self.native_nodes.len() {
             if !self.queries[index].symbols {
                 continue;
@@ -180,7 +181,17 @@ impl<'p> Capture<'p, '_> {
             {
                 let resolved = self.intern_symbol(symbol)?;
                 self.snapshot.nodes[index].symbol = Some(resolved);
-                let ambient = node.shorthand_ambient_symbol().unwrap_or(symbol);
+                let shorthand = node.shorthand_ambient_symbol();
+                if let Some(value) = shorthand
+                    && let Some(declaration) = value
+                        .alias_target()
+                        .unwrap_or(value)
+                        .declarations()
+                        .find_map(|declaration| self.nodes.get(&declaration).copied())
+                {
+                    shorthand_sources.insert(NodeId(arena_index(index)?), declaration);
+                }
+                let ambient = shorthand.unwrap_or(symbol);
                 let Some(reference) = node.ambient_reference(ambient) else {
                     continue;
                 };
@@ -257,7 +268,8 @@ impl<'p> Capture<'p, '_> {
                 self.snapshot.modules[index].exports = exports;
             }
         }
-        self.resolve_symbol_edges()
+        self.resolve_symbol_edges()?;
+        Ok(shorthand_sources)
     }
 
     /// An ambient read in a key still belongs to that expression. Record the

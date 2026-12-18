@@ -912,16 +912,11 @@ pub(super) struct Families {
     transports: FxHashSet<(TypeId, TypeId)>,
     transport_faces: FxHashSet<TypeId>,
     spread_safe: FxHashSet<TypeId>,
-    flow: super::access_family_flow::Bound,
+    flow: super::access_family_flow::LayoutCompatibility,
     owners: Owners,
 }
 
 impl Families {
-    pub(super) fn transfers(&self) -> &super::access_family_flow::Transfers {
-        self.flow.transfers()
-    }
-
-    /// The owners the source flow proves reach `face`, in no particular order.
     pub(super) fn reaching(&self, face: TypeId) -> impl Iterator<Item = TypeId> + '_ {
         self.flow.reaching(face)
     }
@@ -1031,8 +1026,12 @@ impl Families {
         let owners = Owners::collect(probe, hierarchy, &literals);
         // Asked of an interface whose field is read, of a union's arm, and of
         // whatever storage a backend gives a face: every type is answered.
-        let flow =
-            super::access_family_flow::Bound::collect(probe, hierarchy, &owners.all, &literals);
+        let flow = super::access_family_flow::LayoutCompatibility::collect(
+            probe,
+            hierarchy,
+            &owners.all,
+            &literals,
+        );
         let before_read = add_supplied_callables(probe, hierarchy, &flow, &mut used);
         if used.is_empty() {
             return Self {
@@ -1211,7 +1210,7 @@ impl Families {
 fn add_supplied_callables(
     probe: &FuncBuilder<'_>,
     hierarchy: &Hierarchy,
-    flow: &super::access_family_flow::Bound,
+    flow: &super::access_family_flow::LayoutCompatibility,
     used: &mut BTreeMap<TypeId, Vec<super::PropertyKey>>,
 ) -> FxHashSet<(TypeId, super::PropertyKey)> {
     let mut before_read = FxHashSet::default();
@@ -1399,7 +1398,7 @@ fn planning_properties<'a>(
 fn candidate_satisfies(
     probe: &FuncBuilder<'_>,
     hierarchy: &Hierarchy,
-    flow: &super::access_family_flow::Bound,
+    flow: &super::access_family_flow::LayoutCompatibility,
     face: TypeId,
     owner: TypeId,
     properties: &[PropertyRecord],

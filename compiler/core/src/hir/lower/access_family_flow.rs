@@ -1,9 +1,8 @@
-//! Concrete suppliers follow value transfers, not coincident member names.
+//! Concrete layout suppliers follow checked transfer sites.
 //!
-//! This graph carries source layout identities through coercion contexts.
+//! The compatibility graph retains the layouts a coercion could encounter.
 //! Nested contracts transfer their payloads separately from their containers.
-//! Erased source contracts retain all incoming layouts; an assertion cannot discard
-//! a supplier's actual representation or absence. Each owner fact crosses an
+//! Erased source contracts and whole unions retain all incoming layouts. Each owner fact crosses an
 //! edge once, using a worklist rather than rescanning the graph to convergence.
 //!
 //! The native JS boundary does not inject managed records: object and
@@ -28,28 +27,13 @@ use super::{FuncBuilder, Hierarchy, NodeId, TypeId, TypeKind, interfaces, syntax
 /// a lookup, so no caller has to know in advance which types it will ask about
 /// -- an instantiation such as `Box<number>` is its own type and its own entry.
 #[derive(Debug, Clone, Default)]
-pub(super) struct Bound {
+pub(super) struct LayoutCompatibility {
     actual: FxHashSet<TypeId>,
     /// Indexed by [`Graph::index`]: the owners whose values reach that type.
     suppliers: Vec<FxHashSet<TypeId>>,
-    transfers: Transfers,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct TransferSource {
-    pub(super) ty: Option<TypeId>,
-    pub(super) site: NodeId,
-}
-
-/// Distinct sources of a checked transfer, with one witnessing site per pair.
-/// This retains relationships and their provenance without a per-node log.
-#[derive(Debug, Clone, Default)]
-pub(super) struct Transfers {
-    pub(super) into: FxHashMap<TypeId, Vec<TransferSource>>,
-    pub(super) thrown: FxHashMap<Option<TypeId>, NodeId>,
-}
-
-impl Bound {
+impl LayoutCompatibility {
     pub(super) fn collect(
         probe: &FuncBuilder<'_>,
         hierarchy: &Hierarchy,
@@ -110,35 +94,23 @@ impl Bound {
         for (index, _) in (0..=u32::MAX).zip(&probe.snapshot.nodes) {
             let at = NodeId(index);
             if reached.contains(at) {
-                graph.site = Some(at);
                 value_transfers::at_site(probe.snapshot, &context, at, &mut raw);
                 for transfer in raw.drain(..) {
-                    match transfer {
-                        Transfer::Value { source, target } => graph.transfer(source, Some(target)),
-                        Transfer::Payload {
-                            source,
-                            target,
-                            site,
-                        } => {
-                            graph.container_transfer(site, source, target);
-                        }
-                        Transfer::Throw(source) => {
-                            graph.transfers.thrown.entry(source).or_insert(at);
-                        }
+                    if let Transfer::Value {
+                        source: Some(source),
+                        target,
+                        ..
+                    } = transfer
+                    {
+                        graph.connect(source, target);
                     }
                 }
             }
         }
-        let transfers = std::mem::take(&mut graph.transfers);
         Self {
             actual,
             suppliers: graph.finish(),
-            transfers,
         }
-    }
-
-    pub(super) fn transfers(&self) -> &Transfers {
-        &self.transfers
     }
 
     /// Whether an actual owner was seen to reach `face`. Unlike
@@ -197,6 +169,10 @@ struct LayoutSite<'p, 's, 'l> {
 }
 
 impl TransferContext for LayoutSite<'_, '_, '_> {
+    fn snapshot(&self) -> &super::SemanticSnapshot {
+        self.probe.snapshot
+    }
+
     fn literal_type(&self, at: NodeId) -> Option<TypeId> {
         self.literals.get(&at).copied()
     }
@@ -204,18 +180,6 @@ impl TransferContext for LayoutSite<'_, '_, '_> {
     fn declared_result(&self, callable: NodeId) -> Option<TypeId> {
         super::super::generics::declared_signature(self.probe.snapshot, callable)
             .map(|signature| signature.return_type)
-    }
-
-    fn names_a_member(&self, at: NodeId) -> bool {
-        super::snapshot_queries::names_a_member(self.probe.snapshot, at)
-    }
-
-    fn enclosing_callable(&self, at: NodeId) -> Option<NodeId> {
-        self.probe.enclosing_callable(at)
-    }
-
-    fn child_slots<const N: usize>(&self, at: NodeId) -> Option<[Option<NodeId>; N]> {
-        self.probe.child_slots(at)
     }
 
     fn is_invocation(&self, at: NodeId) -> bool {
@@ -295,10 +259,6 @@ struct Graph<'p, 's> {
     edges: Vec<FxHashSet<usize>>,
     facts: Vec<FxHashSet<TypeId>>,
     pairs: FxHashSet<(TypeId, TypeId)>,
-    site: Option<NodeId>,
-    transfers: Transfers,
-    missing_sources: FxHashSet<TypeId>,
-    container_pairs: FxHashSet<(TypeId, TypeId)>,
 }
 
 impl<'p, 's> Graph<'p, 's> {
@@ -309,10 +269,6 @@ impl<'p, 's> Graph<'p, 's> {
             edges: vec![FxHashSet::default(); count],
             facts: vec![FxHashSet::default(); count],
             pairs: FxHashSet::default(),
-            site: None,
-            transfers: Transfers::default(),
-            missing_sources: FxHashSet::default(),
-            container_pairs: FxHashSet::default(),
         }
     }
 
@@ -331,39 +287,11 @@ impl<'p, 's> Graph<'p, 's> {
         }
     }
 
-    fn transfer(&mut self, source: Option<TypeId>, target: Option<TypeId>) {
-        if let Some(target) = target {
-            if let Some(source) = source {
-                self.connect(source, target);
-            } else if let Some(site) = self.site
-                && self.missing_sources.insert(target)
-            {
-                self.transfers
-                    .into
-                    .entry(target)
-                    .or_default()
-                    .push(TransferSource { ty: None, site });
-            }
-        }
-    }
-
     fn connect(&mut self, source: TypeId, target: TypeId) {
         let mut pending = vec![(source, target)];
         while let Some((source, target)) = pending.pop() {
             if !self.pairs.insert((source, target)) {
                 continue;
-            }
-            if source != target
-                && let Some(site) = self.site
-            {
-                self.transfers
-                    .into
-                    .entry(target)
-                    .or_default()
-                    .push(TransferSource {
-                        ty: Some(source),
-                        site,
-                    });
             }
             let (Some(source_kind), Some(target_kind)) = (
                 self.probe.snapshot.types.get(source.0 as usize),
@@ -371,6 +299,11 @@ impl<'p, 's> Graph<'p, 's> {
             ) else {
                 continue;
             };
+            if value_transfers::is_absence(&source_kind.kind)
+                || value_transfers::is_absence(&target_kind.kind)
+            {
+                continue;
+            }
             // Scalar payload conversion cannot transport an object identity.
             // Erased storage can: its tag still says which layout it holds.
             //
@@ -394,63 +327,13 @@ impl<'p, 's> Graph<'p, 's> {
                 (_, TypeKind::Union(items) | TypeKind::Intersection(items)) => {
                     pending.extend(items.iter().map(|item| (source, *item)));
                 }
-                (TypeKind::Array(one), TypeKind::Array(other)) => {
-                    pending.push((*one, *other));
-                }
-                (TypeKind::Tuple(one), TypeKind::Tuple(other)) => {
-                    pending.extend(
-                        one.elements
-                            .iter()
-                            .copied()
-                            .zip(other.elements.iter().copied()),
-                    );
-                }
-                (TypeKind::Tuple(items), TypeKind::Array(element)) => {
-                    pending.extend(items.elements.iter().map(|item| (*item, *element)));
-                }
-                (TypeKind::Array(element), TypeKind::Tuple(items)) => {
-                    pending.extend(items.elements.iter().map(|item| (*element, *item)));
-                }
-                (TypeKind::Object { properties: one }, TypeKind::Object { properties: other }) => {
-                    for wanted in other {
-                        if let Some(found) = one.iter().find(|found| found.name == wanted.name) {
-                            pending.push((found.ty, wanted.ty));
-                        }
-                    }
-                }
-                (TypeKind::Function(one), TypeKind::Function(other)) => {
-                    let one = &self.probe.snapshot.signatures[one.0 as usize];
-                    let other = &self.probe.snapshot.signatures[other.0 as usize];
-                    pending.push((one.return_type, other.return_type));
-                    // Arguments arrive from the receiving callable contract.
-                    if let (Some(contract), Some(implementation)) = (other.this_type, one.this_type)
-                    {
-                        pending.push((contract, implementation));
-                    }
-                    pending.extend(
-                        one.parameters
-                            .iter()
-                            .zip(&other.parameters)
-                            .map(|(implementation, contract)| (contract.ty, implementation.ty)),
-                    );
-                }
-                _ => {}
+                _ => value_transfers::nested_contracts(
+                    self.probe.snapshot,
+                    source,
+                    target,
+                    &mut pending,
+                ),
             }
-        }
-    }
-
-    fn container_transfer(&mut self, site: NodeId, source: TypeId, target: TypeId) {
-        // Host reach needs the source payload even where the field-family
-        // proof walks the container's erased storage contract.
-        if source != target && self.container_pairs.insert((source, target)) {
-            self.transfers
-                .into
-                .entry(target)
-                .or_default()
-                .push(TransferSource {
-                    ty: Some(source),
-                    site,
-                });
         }
     }
 
@@ -524,7 +407,7 @@ mod tests {
             for child in 1..=depth {
                 hierarchy.base.insert(TypeId(child), TypeId(child - 1));
             }
-            let bound = Bound::collect(
+            let bound = LayoutCompatibility::collect(
                 &probe,
                 &hierarchy,
                 &[TypeId(depth)],
