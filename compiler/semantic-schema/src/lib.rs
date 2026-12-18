@@ -31,6 +31,7 @@ pub mod reachability;
 pub mod schema;
 pub mod syntax;
 pub mod text;
+pub mod value_transfers;
 /// Navigating a snapshot's nodes -- pure queries several passes want the same
 /// answers to, and two of them had their own copy before this.
 pub mod walk;

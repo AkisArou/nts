@@ -14511,6 +14511,13 @@
       }
     },
     {
+      "source": "compiler/semantic-schema/src/value_transfers.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/semantic-schema/src/walk.rs",
       "declarations": {
         "imports": [],
