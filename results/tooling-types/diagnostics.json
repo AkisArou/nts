@@ -869,6 +869,7 @@
         "tooling/gate/environment-values.ts",
         "tooling/gate/environment.test.ts",
         "tooling/gate/environment.ts",
+        "tooling/gate/example-refusals-step.ts",
         "tooling/gate/example-refusals.ts",
         "tooling/gate/exit.test.ts",
         "tooling/gate/fail-fast.ts",
@@ -1569,7 +1570,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:70e8d6c3f88ec92f6632cfaca33f426567e446dd83ddc19e33c3d514fe695838"
+      "source": "sha256:34181595b981ef53acc503fa38de3dfdc602494ac654ed08dc401ad940a364c6"
     }
   }
 }
