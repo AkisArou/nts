@@ -24,7 +24,7 @@ import {spawnTestUnit} from "./test-unit.ts";
 import {createHash, randomUUID} from "node:crypto";
 import {startFixtureSlice} from "./tooling-slice-fixture.ts";
 import {admissionPeaks,COST_HISTORY_NAME,COST_HISTORY_VERSION,HISTORIES_DIR,LEGACY_HISTORIES_DIR,historyFile as schedulingHistoryFile, inheritedStepWork, jobPeak, KEPT_PEAKS, machinePeaks, measuredPeak, orderStepStarts, readCostHistory, readPreviousStepCpu, registerLock, stepCpu,
-  runawayBound, shareHistory, sharedHistories, snapshotCostHistory, stepForecast, stepPeak, rustTestAdmissionPeak, rustTestChargePad, rustTestForecast, unmeasuredLimit, usableWidth, writeCostHistory, type RustTestCharge} from "./step-scheduling.ts";
+  nextPeakSample, runawayBound, shareHistory, sharedHistories, snapshotCostHistory, stepForecast, stepPeak, rustTestAdmissionPeak, rustTestChargePad, rustTestForecast, tokenPeakObservation, unmeasuredLimit, usableWidth, writeCostHistory, type RustTestCharge} from "./step-scheduling.ts";
 import {admitJob, keyForecast, keyPeak, recordJobPeak, startedEntry} from "./job-admission.ts";
 import {spawn} from "node:child_process";
 import {testScratch, newTestScratch} from "./test-scratch.ts";
@@ -136,6 +136,25 @@ test("an elastic step forecasts its largest whole peak once a kept run held its 
   assert.equal(runawayBound(20 * GiB, 30 * GiB), 30 * GiB, "never past what the machine could give");
 });
 
+test("an elastic step's peak keeps the tokens of its own sample, not the most it held later, and qualifies as full width only at that sample", t => {
+  const file = join(testScratch(t, "peak-tokens"), COST_HISTORY_NAME), MiB = 2 ** 20, width = 8;
+  // A test262-jvm run peaks at 3 GiB holding three tokens; the pool grants it eight later, when it holds 2 GiB.
+  let mark: ReturnType<typeof nextPeakSample> | undefined, mostTokens = 0;
+  for (const [bytes, tokens] of [[GiBish(1), 2], [GiBish(3), 3], [GiBish(2.5), 5], [GiBish(2), 8], [GiBish(3), 8], [GiBish(0.5), 1]] as const) {
+    mark = nextPeakSample(mark, bytes, tokens); mostTokens = Math.max(mostTokens, tokens);
+  }
+  assert.deepEqual(mark, { bytes: GiBish(3), tokens: 3 }, "the mark's tokens are its own sample's; an equal later sample at eight does not replace it");
+  assert.equal(mostTokens, 8, "the most it ever held, kept apart as telemetry");
+  const observed = tokenPeakObservation(mark!);
+  assert.deepEqual(observed, { unit: "token", peak: GiBish(1), tokens: 3 });
+  assert.equal(writeCostHistory(file, { steps: [{ name: "test262-jvm", memory: observed }] }), undefined);
+  assert.equal(stepForecast(readCostHistory(file), "test262-jvm", { unit: "token", width }), GiBish(8), "no full-width evidence: per token times eight");
+  // Paired with the most tokens instead, the same run would have qualified at eight and forecast 3 GiB.
+  assert.equal(writeCostHistory(file, { steps: [{ name: "test262-jvm", memory: tokenPeakObservation({ bytes: GiBish(2), tokens: 8 }) }] }), undefined);
+  assert.equal(stepForecast(readCostHistory(file), "test262-jvm", { unit: "token", width }), GiBish(3), "a later run at eight at its own peak: the largest whole peak, the three-token run's included");
+  assert.deepEqual(tokenPeakObservation({ bytes: 100 * MiB, tokens: 0 }), { unit: "token", peak: 100 * MiB, tokens: 1 }, "a last sample after its tokens went back counts one");
+});
+
 test("a v9 history reads as v10's predecessor and forecasts exactly as before; its file stays the older runners'", t => {
   const dir = testScratch(t, "v9-history"), MiB = 2 ** 20, width = 8;
   const v9 = join(dir, "steps-v9.json"), current = join(dir, COST_HISTORY_NAME);
@@ -146,11 +165,12 @@ test("a v9 history reads as v10's predecessor and forecasts exactly as before; i
   assert.equal(stepForecast(before, "test262-jvm", { unit: "token", width }), stepPeak(before, "test262-jvm", "token")! * width,
     "tokens it never kept: today's per-token peak times the width, exactly");
   assert.equal(stepForecast(before, "format", { unit: "step" }), GiBish(1));
-  // One full-width run joins it: the older peaks, whose tokens are unknown, still scale by the width.
+  // One full-width run joins it: from then on the whole peaks observed are the evidence, and the older peaks, whose tokens are unknown, are not scaled again.
   assert.equal(writeCostHistory(current, { steps: [{ name: "test262-jvm", memory: { unit: "token", peak: 100 * MiB, tokens: 8 } }] }), undefined);
   const after = readCostHistory(current);
   assert.deepEqual(after.steps.get("test262-jvm")?.memory?.tokens, [null, null, 8]);
-  assert.equal(stepForecast(after, "test262-jvm", { unit: "token", width }), 235 * MiB * width, "an older peak without its tokens is not shrunk");
+  assert.equal(stepForecast(after, "test262-jvm", { unit: "token", width }), 800 * MiB, "the full-width run's 800 MiB, not the v9 extrapolation's 1,880 MiB");
+  assert.equal(stepForecast(after, "test262-jvm", { unit: "token", width: 12 }), 235 * MiB * 12, "no run held twelve: the largest per-token peak, the v9 rows' included, times twelve");
   assert.equal(JSON.parse(readFileSync(current, "utf8")).version, 10);
   assert.equal(readFileSync(v9, "utf8"), legacy, "the v9 file is left to the runners that still write it");
   // A v10 token row's tokens must stand beside its peaks, one each.
@@ -461,7 +481,7 @@ function memoryRun(t: { after: (fn: () => void | Promise<void>) => void }, { ste
         }
       }
       if (acknowledgeCharge !== undefined) {
-        const observation = "r.peakCharge = Math.max(r.peakCharge ?? 0, r.charge);";
+        const observation = "r.peak = nextPeakSample(r.peak, r.charge, r.elastic ? tok.held.get(name) ?? 0 : r.slots);";
         assert.ok(source.includes(observation), "the barrier follows the real charge observation");
         source = source.replace(observation, observation
           + ` if (!r.chargeAcknowledged && r.charge >= ${acknowledgeCharge}) { r.chargeAcknowledged = true; writeFileSync(${JSON.stringify(join(own, "charge-observed"))}, "observed"); }`);

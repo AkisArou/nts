@@ -4,88 +4,193 @@
 // forecast by `stepForecast` from the runs before it, beside the figure the
 // line counted then.
 //
-// A run's summary gives each step's interval, the most it held, the forecast
-// the line counted and, for an elastic step, the tokens it held at most; its
-// log gives each wait's states (`waits`, `still waits after N s`: available,
-// kept for the landing, growth counted); its line's log gives each start and
-// how long it waited. What the run held at a wait is that counted level less
-// the growth the log reports. A step's history rows come from the runs
-// replayed before it, so a run is forecast only from what came before it; a
-// step with none keeps the figure the line counted.
+// A run's summary gives each step's interval and the most it held; its line's
+// log gives each start, how long it waited and the forecast admission counted
+// for it (the summary's `measured_peak_bytes` is the runaway bound's, which
+// differs for the Rust tests); its run log gives each wait's states
+// (`waits`, `still waits after N s`: room, available, kept for the landing,
+// growth counted and the gate run's own share of it).
 //
-// No joint charge is recorded before #1678's timeline, so a run's joint peak
-// after a start is bounded only by its running steps' recorded peaks summed:
-// the report sets each forecast's level against that bound beside the
-// current rule's, and counts the admitted waits that the bound (capped by
-// the run's own peak) would have taken below the system's 2 GiB.
+// The logged growth is the baseline both arms keep. The gate run's share was
+// its running steps' `jobGrowth` at charges no log recorded, so the replay
+// searches every split of charges each step could have held (up to its
+// recorded peak) that gives that share, and counts what the current forecast
+// gives at the worst and best of them. The control arm is the logged state
+// itself through `decideStart`: it must refuse what the line refused. A wait
+// the current forecast starts at every split is started; at some splits
+// only, unclassifiable. A state with room above the floor waited for pressure
+// or a higher rank and is not replayed; one whose share no split reaches, or
+// that names no gate run's share, is unclassifiable.
+//
+// Before #1678 a summary kept only the most tokens an elastic step held at
+// any time, not those it held at its peak: the replay qualifies those runs'
+// rows by it, which reads the forecast's evidence at its most favourable.
 //
 //   node tooling/gate/admission-replay.ts [--runs <dir>] [--since YYYYMMDD] [--until YYYYMMDD]
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { runAsCommand } from "../differential/command-entry/main.ts";
-import { decideStart, gib, START_FLOOR_BYTES, type AdmissionObservation, type Waiter } from "./live-admission.ts";
+import { decideStart, gib, jobGrowth, START_FLOOR_BYTES, type AdmissionObservation, type Waiter } from "./live-admission.ts";
 import { PRIORITIES, type Priority } from "./ranks.ts";
 import { KEPT_PEAKS, stepForecast, usableWidth, type CostHistory, type StepCosts } from "./step-scheduling.ts";
 
-export type ReplayStep = { name: string; start: number; wall: number; slots: number; peak: number | null; forecast: number | null; elastic: boolean; peakTokens: number | null };
+/**
+ * A step of a replayed run. `forecast` is what admission counted for it (null:
+ * never measured), from the line's start record (`forecastFromLine`) or else
+ * the summary; `peak` is the most it held, `peakTokens` the tokens it held at
+ * that peak or, for a summary from before #1678, the most it held at any time.
+ */
+export type ReplayStep = { name: string; start: number; wall: number; slots: number; peak: number | null; forecast: number | null; forecastFromLine?: boolean;
+  elastic: boolean; peakTokens: number | null };
 export type ReplayStart = { step: string; at: number; waited: number };
-/** One state of a wait, as the run's log reports it, `after` seconds into it. */
-export type ReplayState = { step: string; after: number; availableBytes: number; keptBytes: number; growthBytes: number };
+/**
+ * One state of a wait, as the run's log reports it, `after` seconds into it:
+ * the room, available memory, the landing's kept headroom and the growth the
+ * line counted, the gate run's share of that growth (null when the log does
+ * not name it), how far the logged share may be off by its rounding, and how
+ * far room worked out from the other logged figures may be off by theirs.
+ */
+export type ReplayState = { step: string; after: number; roomBytes: number; availableBytes: number; keptBytes: number; growthBytes: number;
+  gateGrowthBytes: number | null; roundingBytes: number; figuresRoundingBytes: number };
 export type ReplayRun = { run: string; started: number; rank: Priority; slots: number; frontends: number; peakBytes: number | null;
   steps: readonly ReplayStep[]; starts: readonly ReplayStart[]; states: readonly ReplayState[] };
 
 export type ReplayReport = {
   runs: number; starts: number; waits: number; waitedS: number;
-  /** Waits the line's own decision admits at a reported state, by the figure it counted then (a check of the reconstruction) and by the current forecast. */
-  admitted: { counted: number; forecast: number }; savedS: { counted: number; forecast: number };
+  /** Wait states, and why those not replayed were not. */
+  states: { replayed: number; notRoom: number; unattributed: number; unexplained: number; searchExceeded: number };
+  /**
+   * The logged state through the line's decision: the waits and replayed
+   * states it would have started (both should be none), and of those states
+   * the ones whose room from the logged figures is within their rounding of
+   * the logged room.
+   */
+  control: { waits: number; states: number; rounding: number };
+  /** Waits the current forecast starts at every charge split, the seconds they would have saved, and those it starts at some splits only. */
+  forecast: { waits: number; savedS: number; unclassifiable: number };
   /** Starts whose running steps' level is below the sum of their recorded peaks, by each figure, and by the forecast where the counted figure was not. */
   below: { counted: number; forecast: number; forecastOnly: number };
-  /** Admitted waits where the running steps and the starter at their recorded peaks at once (capped by the run's peak) would have left under 2 GiB. */
-  bounded: { counted: number; forecast: number };
+  /** Started waits after which the run reaching its running steps' and the starter's recorded peaks at once (capped by its own peak) could have left under 2 GiB. */
+  bounded: number;
+  /** Steps whose counted forecast came from the line's start record, and those that fell back to the summary's. */
+  forecastFrom: { line: number; summary: number };
 };
 
-const GiB = 2 ** 30, SYSTEM_BYTES = 2 * GiB;
+const GiB = 2 ** 30, MiB = 2 ** 20, SYSTEM_BYTES = 2 * GiB, PUBLISH_STEP = 64 * MiB, MOST_SPLITS = 50_000;
 const sum = (values: readonly number[]) => values.reduce((total, value) => total + value, 0);
+
+/** A step's growth still to come as a gate run counts it (step-scheduling.ts's partsToCome). */
+const growthAt = (forecast: number | null, charge: number) => jobGrowth({ peakBytes: forecast, toCome: null }, charge);
+
+/** One linear piece of a step's charge range: its counted growth spans [lo, hi], and the current forecast's is `at + ratio × (growth − from)`. */
+type Piece = { lo: number; hi: number; from: number; at: number; ratio: number };
+
+/** The pieces of charge 0..most over which both growths are linear in the charge (each forecast breaks them). */
+function piecesOf(counted: number | null, current: number | null, most: number): Piece[] {
+  const breaks = [...new Set([0, most, ...[counted, current].filter((bytes): bytes is number => bytes !== null && bytes > 0 && bytes < most)])].sort((a, b) => a - b);
+  if (breaks.length === 1) { const v = growthAt(counted, 0); return [{ lo: v, hi: v, from: v, at: growthAt(current, 0), ratio: 0 }]; }
+  const pieces: Piece[] = [];
+  for (let index = 0; index + 1 < breaks.length; index++) {
+    const a = breaks[index]!, b = breaks[index + 1]!, m1 = a + (b - a) / 4, m2 = b - (b - a) / 4;
+    const v1 = growthAt(counted, m1), v2 = growthAt(counted, m2), w1 = growthAt(current, m1), w2 = growthAt(current, m2);
+    const slope = (v2 - v1) / (m2 - m1), wSlope = (w2 - w1) / (m2 - m1);
+    const va = v1 + slope * (a - m1), vb = v1 + slope * (b - m1), wa = w1 + wSlope * (a - m1);
+    pieces.push({ lo: Math.min(va, vb), hi: Math.max(va, vb), from: va, at: wa, ratio: slope === 0 ? 0 : wSlope / slope });
+  }
+  return pieces;
+}
+
+/**
+ * The least and most growth the current forecast gives a gate run's running
+ * steps over every split of charges (each at most its recorded peak) whose
+ * counted growth is `share` within `tolerance`; null when no split reaches it,
+ * undefined when the splits are too many to search.
+ */
+export function growthBounds(steps: readonly { counted: number | null; current: number | null; most: number }[], share: number,
+  tolerance: number): { min: number; max: number } | null | undefined {
+  const options = steps.map(step => piecesOf(step.counted, step.current, step.most));
+  if (options.reduce((count, pieces) => count * pieces.length, 1) > MOST_SPLITS) return undefined;
+  let min = Infinity, max = -Infinity;
+  const choice: Piece[] = [];
+  type Item = { lo: number; hi: number; ratio: number };
+  const visit = (index: number) => {
+    if (index < options.length) { for (const piece of options[index]!) { choice[index] = piece; visit(index + 1); } return; }
+    // One coupling constraint over boxes: from each piece's least growth, fill by ratio; the rounding slack has ratio zero.
+    const items: Item[] = [...choice.map(piece => ({ lo: piece.lo, hi: piece.hi, ratio: piece.ratio })), { lo: -tolerance, hi: tolerance, ratio: 0 }];
+    const least = sum(items.map(item => item.lo)), most = sum(items.map(item => item.hi));
+    if (share < least || share > most) return;
+    const base = sum(choice.map(piece => piece.at + piece.ratio * (piece.lo - piece.from)));
+    const fill = (order: (a: Item, b: Item) => number) => {
+      let left = share - least, value = base;
+      for (const item of [...items].sort(order)) { const take = Math.min(left, item.hi - item.lo); value += take * item.ratio; left -= take; }
+      return value;
+    };
+    max = Math.max(max, fill((a, b) => b.ratio - a.ratio));
+    min = Math.min(min, fill((a, b) => a.ratio - b.ratio));
+  };
+  visit(0);
+  return min === Infinity ? null : { min, max };
+}
 
 /** The replay of `runs` (any order): each run forecast from the runs that started before it. */
 export function replayWaits(runs: readonly ReplayRun[]): ReplayReport {
-  const report: ReplayReport = { runs: runs.length, starts: 0, waits: 0, waitedS: 0, admitted: { counted: 0, forecast: 0 }, savedS: { counted: 0, forecast: 0 },
-    below: { counted: 0, forecast: 0, forecastOnly: 0 }, bounded: { counted: 0, forecast: 0 } };
+  const report: ReplayReport = { runs: runs.length, starts: 0, waits: 0, waitedS: 0, states: { replayed: 0, notRoom: 0, unattributed: 0, unexplained: 0, searchExceeded: 0 },
+    control: { waits: 0, states: 0, rounding: 0 }, forecast: { waits: 0, savedS: 0, unclassifiable: 0 }, below: { counted: 0, forecast: 0, forecastOnly: 0 }, bounded: 0,
+    forecastFrom: { line: 0, summary: 0 } };
   const rows = new Map<string, { peaks: number[]; tokens: number[] }>();
   for (const run of [...runs].sort((a, b) => a.started - b.started)) {
     const history: CostHistory = { jobs: new Map(), steps: new Map([...rows].map(([name, row]): [string, StepCosts] =>
       [name, { memory: { unit: "token", peaks: row.peaks.slice(-KEPT_PEAKS), tokens: row.tokens.slice(-KEPT_PEAKS) } }])) };
-    const forecast = (step: ReplayStep): number => {
-      if (!step.elastic) return step.forecast ?? 0;
+    const current = (step: ReplayStep): number | null => {
+      if (!step.elastic) return step.forecast;
       const width = usableWidth({ slots: step.slots, fe: true }, { slots: run.slots, frontends: run.frontends });
-      return stepForecast(history, step.name, { unit: "token", width }) ?? step.forecast ?? 0;
+      return stepForecast(history, step.name, { unit: "token", width }) ?? step.forecast;
     };
     const running = (at: number, except: string) => run.steps.filter(step => step.name !== except && step.start <= at && at < step.start + step.wall * 1000);
     for (const start of run.starts) {
       report.starts++;
       const S = running(start.at, start.step), recorded = sum(S.map(step => step.peak ?? 0));
-      const counted = sum(S.map(step => step.forecast ?? 0)), level = sum(S.map(forecast));
+      const counted = sum(S.map(step => step.forecast ?? 0)), level = sum(S.map(step => current(step) ?? 0));
       if (counted + 1 < recorded) report.below.counted++;
       if (level + 1 < recorded) { report.below.forecast++; if (!(counted + 1 < recorded)) report.below.forecastOnly++; }
       if (!(start.waited >= 1)) continue;
       report.waits++; report.waitedS += start.waited;
       const from = start.at - start.waited * 1000, starter = run.steps.find(step => step.name === start.step);
       const states = run.states.filter(state => state.step === start.step && state.after <= start.waited + 1).sort((a, b) => a.after - b.after);
-      for (const [kind, figure] of [["counted", (steps: readonly ReplayStep[]) => sum(steps.map(step => step.forecast ?? 0))], ["forecast", (steps: readonly ReplayStep[]) => sum(steps.map(forecast))]] as const) {
-        for (const state of states) {
-          const at = from + state.after * 1000, steps = running(at, start.step);
-          const held = Math.max(0, sum(steps.map(step => step.forecast ?? 0)) - state.growthBytes);
-          const toCome = Math.max(0, figure(steps) - held);
-          if (!startsAt(run.rank, state, toCome)) continue;
-          report.admitted[kind]++; report.savedS[kind] += start.waited - state.after;
-          const joint = Math.min(run.peakBytes ?? Infinity, sum(steps.map(step => step.peak ?? 0)) + (starter?.peak ?? 0));
-          if (state.availableBytes - state.keptBytes - Math.max(0, joint - held) < SYSTEM_BYTES) report.bounded[kind]++;
-          break;
+      let controlStarted = false, admitted = false, possible = false;
+      for (const state of states) {
+        if (state.roomBytes >= START_FLOOR_BYTES) { report.states.notRoom++; continue; }
+        if (state.gateGrowthBytes === null) { report.states.unattributed++; continue; }
+        const steps = running(from + state.after * 1000, start.step), tolerance = state.roundingBytes + PUBLISH_STEP;
+        const bounds = growthBounds(steps.map(step => ({ counted: step.forecast, current: current(step), most: step.peak ?? run.peakBytes ?? 32 * GiB })),
+          state.gateGrowthBytes, tolerance);
+        if (bounds === undefined) { report.states.searchExceeded++; continue; }
+        if (bounds === null) { report.states.unexplained++; continue; }
+        report.states.replayed++;
+        // The control: the logged figures as they are, through the line's decision.
+        const logged = state.availableBytes - state.keptBytes - state.growthBytes;
+        if (startsAt(run.rank, state, state.growthBytes, logged)) {
+          report.control.states++; controlStarted = true;
+          if (Math.abs(logged - state.roomBytes) <= state.figuresRoundingBytes) report.control.rounding++;
         }
+        // The current forecast keeps every other job's logged growth and changes the gate run's share alone.
+        const others = state.growthBytes - state.gateGrowthBytes;
+        const at = (toCome: number) => startsAt(run.rank, state, toCome, state.roomBytes + state.growthBytes - toCome);
+        if (!admitted && at(others + bounds.max)) {
+          admitted = true; report.forecast.waits++; report.forecast.savedS += start.waited - state.after;
+          // What the run held then is at least its steps' counted forecasts less their share: each step's charge is at least its forecast less its growth.
+          const held = Math.max(0, sum(steps.map(step => step.forecast ?? 0)) - state.gateGrowthBytes - tolerance);
+          const joint = Math.min(run.peakBytes ?? Infinity, sum(steps.map(step => step.peak ?? 0)) + (starter?.peak ?? 0));
+          if (state.roomBytes + state.growthBytes - Math.max(0, joint - held) < SYSTEM_BYTES) report.bounded++;
+        }
+        if (at(others + bounds.min)) possible = true;
       }
+      if (controlStarted) report.control.waits++;
+      if (!admitted && possible) report.forecast.unclassifiable++;
     }
     for (const step of run.steps) {
+      if (step.forecastFromLine) report.forecastFrom.line++; else report.forecastFrom.summary++;
       if (!step.elastic || !step.peak || !step.peakTokens) continue;
       const row = rows.get(step.name) ?? { peaks: [], tokens: [] };
       row.peaks.push(Math.ceil(step.peak / step.peakTokens)); row.tokens.push(step.peakTokens);
@@ -95,18 +200,20 @@ export function replayWaits(runs: readonly ReplayRun[]): ReplayReport {
   return report;
 }
 
-/** Whether the line's decision starts a step of `rank` at `state`, its run counting `toCome` still to come. */
-function startsAt(rank: Priority, state: ReplayState, toCome: number): boolean {
+/** Whether the line's decision starts a step of `rank` at `state`'s kept memory with its run counting `toCome`, leaving `room`. */
+function startsAt(rank: Priority, state: ReplayState, toCome: number, room: number): boolean {
   const self: Waiter = { id: "replayed", rank, arrived: 0, pid: 1, boot: "", start: "", what: "replayed" };
-  const observation: AdmissionObservation = { availableBytes: state.availableBytes, memoryFullAvg10: 0, landingChargeBytes: null, landingP90Bytes: 0,
+  const observation: AdmissionObservation = { availableBytes: room + state.keptBytes + toCome, memoryFullAvg10: 0, landingChargeBytes: null, landingP90Bytes: 0,
     landingPeaks: { whole: 0, legacy: 0, wholeBytes: 0, legacyBytes: 0 }, landingProtectionBytes: state.keptBytes,
     growth: [{ id: "run", what: "the replayed run", rank, bytes: toCome }] };
   return decideStart(self, [self], observation).start;
 }
 
 const SIZE = /(-?[\d.]+) ([MG])iB/;
-const bytesOf = (text: string) => { const match = SIZE.exec(text)!; return Math.round(Number(match[1]) * (match[2] === "G" ? GiB : 2 ** 20)); };
-const WAIT = /memory: (\S+) of gate run \S+ (?:waits|still waits after (\d+) s) \(([a-z-]+)\): (-?[\d.]+ [MG]iB) of room \(([\d.]+ [MG]iB) available(?:, ([\d.]+ [MG]iB) kept for the landing)?(?:, ([\d.]+ [MG]iB) still to come)?/;
+const bytesOf = (text: string) => { const match = SIZE.exec(text)!; return Math.round(Number(match[1]) * (match[2] === "G" ? GiB : MiB)); };
+/** Half the last printed digit of a logged size. */
+const roundingOf = (text: string) => { const match = SIZE.exec(text)!; const decimals = match[1]!.split(".")[1]?.length ?? 0; return (match[2] === "G" ? GiB : MiB) * 0.5 * 10 ** -decimals; };
+const WAIT = /memory: (\S+) of gate run (\S+) (?:waits|still waits after (\d+) s) \(([a-z-]+)\): (-?[\d.]+ [MG]iB) of room \(([\d.]+ [MG]iB) available(?:, ([\d.]+ [MG]iB) kept for the landing)?(?:, ([\d.]+ [MG]iB) still to come for (\d+) started jobs?, most for (.+?) \(([\d.]+ [MG]iB)\))?/;
 
 /** A measured run folder as the replay reads it; null without its summary or line log. Without its run log its waits report no state. */
 export function readRun(dir: string, run: string): ReplayRun | null {
@@ -114,38 +221,53 @@ export function readRun(dir: string, run: string): ReplayRun | null {
   if (!existsSync(summaryFile) || !existsSync(live)) return null;
   const summary = JSON.parse(readFileSync(summaryFile, "utf8")) as {
     started: string; budget?: { slots: number; frontends: number }; memory?: { priority?: string; peak_bytes?: number };
-    steps: { name: string; started_at?: string; wall: number; slots: number; elastic?: boolean; peak_tokens?: number; memory?: { peak_bytes: number | null; measured_peak_bytes: number | null } }[] };
+    steps: { name: string; started_at?: string; wall: number; slots: number; elastic?: boolean; peak_tokens?: number;
+      memory?: { peak_bytes: number | null; peak_tokens?: number | null; measured_peak_bytes: number | null } }[] };
   const rank = summary.memory?.priority as Priority | undefined;
   if (rank === undefined || !PRIORITIES.includes(rank)) return null;
-  const steps = summary.steps.filter(step => step.started_at).map(step => ({ name: step.name, start: Date.parse(step.started_at!), wall: step.wall, slots: step.slots,
-    peak: step.memory?.peak_bytes ?? null, forecast: step.memory?.measured_peak_bytes ?? null, elastic: step.elastic ?? false, peakTokens: step.peak_tokens ?? null }));
-  const starts: ReplayStart[] = [];
+  const starts: ReplayStart[] = [], admitted = new Map<string, number | null>();
   for (const day of readdirSync(live).sort()) for (const line of readFileSync(join(live, day), "utf8").split("\n")) {
     if (!line.includes('"start"')) continue;
-    let record: { kind?: string; what?: string; at?: string; waited_s?: number };
+    let record: { kind?: string; what?: string; at?: string; waited_s?: number; forecast?: { peak_bytes?: number | null } };
     try { record = JSON.parse(line); } catch { continue; }
     if (record.kind !== "start" || !record.what?.includes(" of gate run ")) continue;
-    starts.push({ step: record.what.split(" of gate run ")[0]!, at: Date.parse(record.at!), waited: record.waited_s ?? 0 });
+    const step = record.what.split(" of gate run ")[0]!;
+    starts.push({ step, at: Date.parse(record.at!), waited: record.waited_s ?? 0 });
+    if (record.forecast && "peak_bytes" in record.forecast) admitted.set(step, record.forecast.peak_bytes ?? null);
   }
+  const steps: ReplayStep[] = summary.steps.filter(step => step.started_at).map(step => ({ name: step.name, start: Date.parse(step.started_at!), wall: step.wall,
+    slots: step.slots, peak: step.memory?.peak_bytes ?? null, forecast: admitted.has(step.name) ? admitted.get(step.name)! : step.memory?.measured_peak_bytes ?? null,
+    forecastFromLine: admitted.has(step.name), elastic: step.elastic ?? false, peakTokens: step.memory?.peak_tokens ?? step.peak_tokens ?? null }));
   const states: ReplayState[] = [];
   for (const line of existsSync(log) ? readFileSync(log, "utf8").split("\n") : []) {
     const match = WAIT.exec(line);
     if (!match) continue;
-    states.push({ step: match[1]!, after: match[2] ? Number(match[2]) : 0, availableBytes: bytesOf(match[5]!), keptBytes: match[6] ? bytesOf(match[6]) : 0,
-      growthBytes: match[7] ? bytesOf(match[7]) : 0 });
+    const growth = match[8] ? bytesOf(match[8]) : 0, jobs = match[9] ? Number(match[9]) : 0;
+    // The gate run's share: all of it when it is the only started job, its own figure when the log names it as the most.
+    const gateGrowthBytes = jobs === 0 ? 0 : jobs === 1 ? growth : match[10] === `gate run ${match[2]}` ? bytesOf(match[11]!) : null;
+    states.push({ step: match[1]!, after: match[3] ? Number(match[3]) : 0, roomBytes: bytesOf(match[5]!), availableBytes: bytesOf(match[6]!),
+      keptBytes: match[7] ? bytesOf(match[7]) : 0, growthBytes: growth, gateGrowthBytes,
+      roundingBytes: match[8] ? (jobs > 1 && match[11] ? roundingOf(match[11]) : roundingOf(match[8])) : 0,
+      figuresRoundingBytes: sum([match[5], match[6], match[7], match[8]].map(text => text ? roundingOf(text) : 0)) });
   }
   return { run, started: Date.parse(summary.started), rank, slots: summary.budget?.slots ?? 24, frontends: summary.budget?.frontends ?? 24,
     peakBytes: summary.memory?.peak_bytes ?? null, steps, starts, states };
 }
 
-/** The report as a Markdown table. */
+/** The report as Markdown. */
 export function describeReplay(report: ReplayReport): string {
+  const s = report.states;
   return [`${report.runs} runs, ${report.starts} step starts, ${report.waits} waits for memory (${Math.round(report.waitedS)} s).`, "",
-    "| figure | waits admitted | seconds saved | starts below recorded peaks | admitted waits under 2 GiB by recorded peaks |",
+    "| figure | waits started | seconds saved | waits started at some charge splits only | starts below recorded peaks |",
     "| --- | ---: | ---: | ---: | ---: |",
-    `| counted then (reconstruction check) | ${report.admitted.counted} | ${Math.round(report.savedS.counted)} | ${report.below.counted} | ${report.bounded.counted} |`,
-    `| stepForecast | ${report.admitted.forecast} | ${Math.round(report.savedS.forecast)} | ${report.below.forecast} (${report.below.forecastOnly} where the counted figure was not) | ${report.bounded.forecast} |`,
-    "", `A state is admitted when the line's decision leaves at least ${gib(START_FLOOR_BYTES)} of room.`].join("\n") + "\n";
+    `| counted then (logged control) | ${report.control.waits} | – | – | ${report.below.counted} |`,
+    `| stepForecast | ${report.forecast.waits} | ${Math.round(report.forecast.savedS)} | ${report.forecast.unclassifiable} | ${report.below.forecast} (${report.below.forecastOnly} where the counted figure was not) |`,
+    "",
+    `Wait states replayed: ${s.replayed}. Not replayed: ${s.notRoom} with room above the floor (pressure or a higher rank held them), ${s.unattributed} naming no gate run's share, ` +
+    `${s.unexplained} whose share no split of charges up to the steps' recorded peaks reaches, ${s.searchExceeded} with too many splits to search. ` +
+    `The control started ${report.control.states} replayed state(s), ${report.control.rounding} of them where the room the logged figures give is within their rounding of the logged room. Of the waits started, ${report.bounded} could have left under ${gib(SYSTEM_BYTES)} had the run then reached its recorded peaks at once. ` +
+    `Counted forecasts: ${report.forecastFrom.line} step(s) from the line's start records, ${report.forecastFrom.summary} from the summary. ` +
+    `A state is started when the line's decision leaves at least ${gib(START_FLOOR_BYTES)} of room.`].join("\n") + "\n";
 }
 
 function main(argv: readonly string[]): number {

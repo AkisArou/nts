@@ -351,10 +351,11 @@ export type StepShape = { readonly unit: "step" } | { readonly unit: "token"; re
 /**
  * A step's whole forecast peak, as admission and its runaway bound read it;
  * undefined when never measured on its unit. A fixed step's is its measured
- * peak. An elastic step's, when any kept run held its full `width` of tokens,
- * is the largest whole peak its kept runs held (per-token peak times the
- * tokens held then; a peak kept without its tokens scales by the width);
- * without such a run, its per-token peak times the width.
+ * peak. An elastic step's, when any kept run held its full `width` of tokens
+ * at its memory peak, is the largest whole peak its kept runs held (per-token
+ * peak times the tokens held at that peak); a peak an older history kept
+ * without its tokens is no evidence then. Without such a run, its largest
+ * per-token peak times the width.
  */
 export function stepForecast(history: CostHistory, step: string, shape: StepShape): number | undefined {
   const own = history.steps.get(step)?.memory;
@@ -362,7 +363,7 @@ export function stepForecast(history: CostHistory, step: string, shape: StepShap
   if (shape.unit === "step") return measuredPeak(own.peaks);
   const { width } = shape, tokens = own.tokens ?? own.peaks.map(() => null);
   if (!tokens.some(count => count !== null && count >= width)) return measuredPeak(own.peaks) * width;
-  return Math.max(...own.peaks.map((peak, index) => peak * (tokens[index] ?? width)));
+  return Math.max(...own.peaks.flatMap((peak, index) => { const held = tokens[index]; return held === null || held === undefined ? [] : [peak * held]; }));
 }
 
 /** A block: the least runaway bound a measured step gets. */
@@ -679,9 +680,28 @@ export function snapshotCostHistory(source:string,destination:string):void{
   }finally{try{rmSync(pending,{force:true});}finally{unlock();}}
 }
 
+/** A step's memory high-water mark, with the tokens it held when that sample was taken. */
+export type PeakSample = { readonly bytes: number; readonly tokens: number };
+
+/**
+ * The high-water mark after a sample of `bytes` while the step held `tokens`.
+ * A token pool grants and releases tokens throughout an elastic step, so the
+ * most it held and the most tokens it held can fall at different times: the
+ * mark keeps the tokens of its own sample. A sample no higher keeps the mark.
+ */
+export function nextPeakSample(mark: PeakSample | undefined, bytes: number, tokens: number): PeakSample {
+  return mark !== undefined && mark.bytes >= bytes ? mark : { bytes, tokens };
+}
+
+/** An elastic step's history row from its high-water mark: per token of the tokens held at that sample, at least one. */
+export function tokenPeakObservation(mark: PeakSample): { unit: "token"; peak: number; tokens: number } {
+  const tokens = Math.max(1, mark.tokens);
+  return { unit: "token", peak: Math.ceil(mark.bytes / tokens), tokens };
+}
+
 export type StepObservation = {
   name: string; verdict?: string; cpu?: number;cpu_measure?:string;
-  /** The most it held, per unit, and for a token row the tokens it held at most: present only for a step that ran to its own end. */
+  /** The most it held, per unit, and for a token row the tokens it held at that peak: present only for a step that ran to its own end. */
   memory?: { unit: "step" | "token"; peak: number; tokens?: number };
 };
 /** A job's whole peak, from one run. */

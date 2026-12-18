@@ -1738,6 +1738,14 @@ test("a full-check run in the machine's line counts the smaller of its key's pea
     { toCome: keyPeak - held, sumBytes: 21 * GiB, envelopeBytes: keyPeak - held, decided: "envelope", why: "its key's peak less what it holds is the smaller" });
   assert.equal(nestedRunForecast([{ growth: 3 * GiB, run: true, waiting: 0 }], keyPeak, 22 * GiB).toCome, 3 * GiB, "past its key's peak: its own line's figure");
   assert.equal(nestedRunForecast([{ growth: 3 * GiB, run: true, waiting: 0 }], null, 2 * GiB).toCome, 3 * GiB, "a key never measured: its own line's figure");
+  // A run that overran its key and fell back stays refuted: a 22 GiB key, a 24 GiB high-water mark, 18 GiB held now and 8 GiB due in its own line.
+  const fellBack = nestedRunForecast([{ growth: 7 * GiB, run: true, waiting: GiB }], 22 * GiB, 18 * GiB, 24 * GiB);
+  assert.deepEqual([fellBack.toCome, fellBack.decided, fellBack.why], [8 * GiB, "sum", "it has held more than its key's peak"]);
+  const overran = (toCome: number) => machine({ availableBytes: 10 * GiB, landingP90Bytes: 0, landingPeaks: logPeaks(0, 0),
+    growth: [{ id: "core", what: "full check run core-4ae5dfd9518b", rank: "culprit-search", bytes: jobGrowth({ peakBytes: 22 * GiB, toCome, sampledPeak: 24 * GiB }, 18 * GiB) }] });
+  assert.equal(decideStart(agent, [agent], overran(fellBack.toCome!)).start, false, "8 GiB still to come leaves 2 GiB of 10: the agent waits");
+  assert.equal(decideStart(agent, [agent], overran(nestedRunForecast([{ growth: 7 * GiB, run: true, waiting: GiB }], 22 * GiB, 18 * GiB).toCome!)).start, true,
+    "the control: refuted by what it holds now alone, the stale 4 GiB envelope would have let the agent start");
   // Without what its gate run waits to start, its key's figure stands: a step waiting unseen would let lower ranks take its room.
   for (const [jobs, why] of [[[], "no gate run is registered in its own line"], [[{ growth: GiB, run: true, waiting: undefined }], "its gate run publishes no waiting step"],
     [[{ growth: GiB, run: true, waiting: null }], "its gate run waits to start a step never measured"]] as const) {

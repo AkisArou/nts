@@ -366,7 +366,9 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
         try { charge = jobCharge(job.measure, host); } catch { /* gone as it was read: its whole forecast counts */ }
         return { growth: jobGrowth(job, charge), run: job.key === null, waiting: job.waiting };
       });
-      next = nestedRunForecast(inner, entry.peakBytes, host.cgroupCharge(group));
+      // Refuted by the most it has held (its sampler's high-water mark), not only by what it holds now.
+      const charge = host.cgroupCharge(group);
+      next = nestedRunForecast(inner, entry.peakBytes, charge, Math.max(charge, sampler?.current() ?? 0));
     } catch (error) { next = { toCome: null, sumBytes: null, envelopeBytes: null, decided: "key", why: `its own line or slice cannot be read: ${String(error)}` }; }
     const moved = nested === undefined || next.decided !== nested.decided || (next.toCome !== null && nested.toCome !== null && Math.abs(next.toCome - nested.toCome) >= 64 * 2 ** 20);
     if (!moved) return;

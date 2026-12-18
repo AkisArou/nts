@@ -102,7 +102,7 @@ import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
 import {ownUserManagerPeer} from "./user-manager.ts";
 import {admitLive,appendLog,gib,JOB_ENV,leaveStarted,lineDir,processIdentity,publishRunGrowth,recordRunPeak,RunPeakSampler,STARTED_VERSION,writeStarted} from "./live-admission.ts";
 import {rustTestSelection,wholeSteps} from "./narrowed-steps.ts";
-import {partsToCome, historyFile, inheritedStepWork, machinePeaks, orderStepStarts, readCostHistory, readPreviousStepCpu, runawayBound as runawayLimit, rustTestAdmissionPeak, rustTestForecast, shareHistory, stepCpu, stepForecast, usableWidth, writeCostHistory} from "./step-scheduling.ts";
+import {partsToCome, historyFile, inheritedStepWork, machinePeaks, orderStepStarts, readCostHistory, readPreviousStepCpu, runawayBound as runawayLimit, rustTestAdmissionPeak, rustTestForecast, shareHistory, nextPeakSample, tokenPeakObservation, stepCpu, stepForecast, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {readRustTestObservations,RUST_TEST_PEAK_MEASURE} from './rust-test-measurement.ts';
 import {cargoRuntimeTargets} from './cargo-inputs.ts';
 import {readWorkspaceTestPin, workspaceTestCompiler, workspaceTestStep} from './test-profile.ts';
@@ -1143,10 +1143,14 @@ const unmeasured = () => plan.filter(name => forecast(BY_NAME.get(name)) === und
 function chargeOf(scope) {
   return sampleCgroup(scope.group,()=>host.cgroupCharge(scope.group),0);
 }
-function sampleStep(r) {
+// The step's high-water mark keeps the tokens it held at that sample
+// (step-scheduling.ts's nextPeakSample); a step outside the token pool holds
+// its fixed slots.
+/** @param {string} name @param {any} r */
+function sampleStep(name, r) {
   try {
     r.charge = chargeOf(r.scope);
-    r.peakCharge = Math.max(r.peakCharge ?? 0, r.charge);
+    r.peak = nextPeakSample(r.peak, r.charge, r.elastic ? tok.held.get(name) ?? 0 : r.slots);
   }
   catch(error) {if(isCommandExit(error))throw error; if(error instanceof HostObservationError)throw error; /* the slice went as it was read */ }
 }
@@ -1161,7 +1165,7 @@ function watchMemory() {
   account();
   for (const [name, r] of running) {
     if (r.draining) continue;
-    sampleStep(r);
+    sampleStep(name, r);
     // A worker boundary follows the caps its cases registered, and is lowered
     // only once its charge is clear of the lower figure.
     void r.scope.caseLimit(Math.max(caseMemory.caps(name), Math.min(r.scope.workerLimit, Math.ceil((r.charge ?? 0) * 1.25))))
@@ -1381,7 +1385,7 @@ function start(step, slots, rider = false) {
   closeSync(fd);
   const started = Date.now();
   const { peak: chargeForecast, borrowed } = admissionForecast(step, slots);
-  const owned = { child, slots, started, rider, elastic, scope, draining: false, overBound: false, peakCharge: undefined, charge: 0, chargeForecast, borrowed };
+  const owned = { child, slots, started, rider, elastic, scope, draining: false, overBound: false, peak: undefined, charge: 0, chargeForecast, borrowed };
   running.set(step.name, owned);
   markTimeline(step.name, "start");
   lifecycle?.started(step.name);
@@ -1492,7 +1496,7 @@ function start(step, slots, rider = false) {
     boundState = last ? boundClock.observe(last.atMs, undefined, last.cpu) : boundClock.observe(host.now());
     // A last sample, of whatever of the step still runs: a step shorter than
     // the sampling interval is measured by it.
-    sampleStep(owned);
+    sampleStep(step.name, owned);
     let drained, cleanupError, entered, entryError;
     try { entered = scope.entry(); } catch (error) {if(isCommandExit(error))throw error; entryError = `step scope entry was not proved: ${error.message}`; }
     try { drained = await scope.drain(); }
@@ -1555,16 +1559,17 @@ function start(step, slots, rider = false) {
     for(const line of text.split('\n'))if(line.startsWith('check telemetry:'))caseCosts?.errors.push(`${step.name}: ${line}`);
     account();
     // What the step held at most, sampled on the history's basis, per unit:
-    // the step, or one token of the most it held at once. `memory_peak_bytes`,
+    // the step, or one token of those it held at that sample (`memory`'s
+    // `peak_tokens`; the step's own `peak_tokens` is the most it held at any
+    // time, telemetry). `memory_peak_bytes`,
     // the slice's own memory.peak read once its last process had exited, is
     // the exact figure, page cache included.
-    const units = step.elastic ? Math.max(1, elastic ? tok.peak.get(step.name) ?? 0 : slots) : 1;
-    const peak = owned.peakCharge ?? null, measuredPeak = forecast(step, slots);
+    const peak = owned.peak?.bytes ?? null, measuredPeak = forecast(step, slots);
     // Its measured peak, its runaway bound, and the processes the kernel
     // killed there (`memory.events`, read as its slice emptied).
     let events = null;
     try { events = scope.memoryEvents(); } catch(__ntsCommandExit) {if(isCommandExit(__ntsCommandExit))throw __ntsCommandExit; /* the slice was never read */ }
-    const memory = { peak_bytes: peak, measured_peak_bytes: measuredPeak ?? null, bound_bytes: scope.workerLimit, supervisor_bound_bytes: scope.limits.max,
+    const memory = { peak_bytes: peak, ...(step.elastic ? { peak_tokens: owned.peak?.tokens ?? null } : {}), measured_peak_bytes: measuredPeak ?? null, bound_bytes: scope.workerLimit, supervisor_bound_bytes: scope.limits.max,
       killed: events === null ? null : events.own_oom > 0 ? events.oom_kill : 0,
       // Why the kernel killed any of its processes (step-scope.ts's killCause).
       kill_cause: events === null ? null : killCause(events, ancestorsAtStart, ancestorOoms(host, scope.group)) };
@@ -1626,7 +1631,7 @@ function start(step, slots, rider = false) {
     // holds; one stopped at its bound or with the run measured only a part.
     // A departed scope's peak is a part, its final counters unread: it adds nothing.
     if (peak > 0 && !owned.overBound && !cleanupError && !spawnError && !drained?.departed && results.get(step.name).verdict !== "NOT RUN") {
-      observations.set(step.name, step.elastic ? { unit: "token", peak: Math.ceil(peak / units), tokens: units } : { unit: "step", peak });
+      observations.set(step.name, step.elastic ? tokenPeakObservation(owned.peak) : { unit: "step", peak });
     }
     report(step.name);
     if (step.name === "build" && results.get("build").verdict === "PASS") identify();

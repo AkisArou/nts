@@ -2505,8 +2505,9 @@ the tooling strict checker owns the source's type checking.
 - **A key keeps its last few peaks.** A job's or step's row in the
   scheduling history keeps its last few measured peaks; its measured peak is
   the largest of them. An elastic step's row keeps each peak per token with
-  the tokens the step held at most beside it, null for a peak an older
-  history kept without them. `steps-v10.json` imports its newest available
+  the tokens the step held when that peak was sampled beside it, null for a
+  peak an older history kept without them. The most tokens the step held at
+  any time is the summary's telemetry, not the peak's width. `steps-v10.json` imports its newest available
   predecessor (`steps-v9.json`, `steps-v8.json`, `steps-v7.json`, `steps-v6.json`, `steps-v5.json` or
   `steps.json`) only while absent. Legacy `tests` and `tooling` aggregate rows
   lack selection provenance and are discarded. The previous-summary bootstrap
@@ -2518,9 +2519,9 @@ the tooling strict checker owns the source's type checking.
   (`stepForecast`). A fixed step's forecast is its measured peak. An elastic
   step's workers all start at once, so most of what it holds does not grow
   with the tokens it is granted: its forecast is the largest whole peak of
-  its kept runs once any of them held its full width, and its per-token
-  peak times the width only without such a run. A kept peak without its
-  tokens scales by the width. Admission's growth still to come and the
+  its kept runs once any of them held its full width at its peak, and its
+  per-token peak times the width only without such a run. A kept peak
+  without its tokens is evidence only for that extrapolation. Admission's growth still to come and the
   step's runaway bound (twice the forecast, at least a block,
   `runawayBound`) read the same forecast.
 - **Rust tests are sized by the units they run.** The workspace build and
@@ -3074,7 +3075,9 @@ the tooling strict checker owns the source's type checking.
     run's own line counts (`nestedRunForecast`): its started jobs' growth and
     the step its gate run waits to start, bounded by the key's peak less what
     the run holds, the same smaller-of-sum-and-envelope as a landing's. The
-    key's peak is refuted once the run holds more. The key's figure stands
+    key's peak is refuted once the run has held more at any sample (its
+    sampler's high-water mark), and stays refuted when its charge falls
+    back. The key's figure stands
     alone while no gate run is registered in the run's line, while its gate
     run publishes no waiting step (a runner from before it), and while that
     step was never measured: a step waiting unseen in the run's line would

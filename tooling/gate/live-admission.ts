@@ -624,7 +624,9 @@ export function jobGrowth(job: Pick<StartedJob, "peakBytes" | "toCome" | "sample
  * growth still to come, and a gate run's `waiting`): the same min(sum,
  * envelope) as a landing's (`landingForecast`). The sum is the inner jobs'
  * growth and the step a gate run waits to start; the envelope is the job's
- * key peak less what it holds (`charge`), and is refuted once it holds more.
+ * key peak less what it holds (`charge`), and is refuted once it has held
+ * more at any sample (`mostHeld`, its sampler's high-water mark): a run that
+ * overran its key and then fell back below it is not capped by it again.
  * The key's figure stands alone (`toCome` null: `jobGrowth` counts it) while
  * no gate run is registered there, or one is from a runner that publishes no
  * `waiting`, or waits to start a step never measured: a step waiting unseen
@@ -632,15 +634,15 @@ export function jobGrowth(job: Pick<StartedJob, "peakBytes" | "toCome" | "sample
  */
 export type NestedForecast = { toCome: number | null; sumBytes: number | null; envelopeBytes: number | null; decided: "key" | "sum" | "envelope"; why: string };
 export function nestedRunForecast(inner: readonly { growth: number; run: boolean; waiting: number | null | undefined }[],
-  peakBytes: number | null, charge: number): NestedForecast {
+  peakBytes: number | null, charge: number, mostHeld: number = charge): NestedForecast {
   const runs = inner.filter(job => job.run);
-  const envelopeBytes = peakBytes !== null && charge <= peakBytes ? peakBytes - charge : null;
+  const envelopeBytes = peakBytes !== null && Math.max(charge, mostHeld) <= peakBytes ? peakBytes - charge : null;
   const key = (why: string): NestedForecast => ({ toCome: null, sumBytes: null, envelopeBytes, decided: "key", why });
   if (runs.length === 0) return key("no gate run is registered in its own line");
   if (runs.some(job => job.waiting === undefined)) return key("its gate run publishes no waiting step");
   if (runs.some(job => job.waiting === null)) return key("its gate run waits to start a step never measured");
   const sumBytes = inner.reduce((sum, job) => sum + job.growth + (job.run ? job.waiting! : 0), 0);
-  if (envelopeBytes === null) return { toCome: sumBytes, sumBytes, envelopeBytes, decided: "sum", why: peakBytes === null ? "its key was never measured" : "it holds more than its key's peak" };
+  if (envelopeBytes === null) return { toCome: sumBytes, sumBytes, envelopeBytes, decided: "sum", why: peakBytes === null ? "its key was never measured" : "it has held more than its key's peak" };
   return envelopeBytes < sumBytes ? { toCome: envelopeBytes, sumBytes, envelopeBytes, decided: "envelope", why: "its key's peak less what it holds is the smaller" }
     : { toCome: sumBytes, sumBytes, envelopeBytes, decided: "sum", why: "what its own line counts is the smaller" };
 }
