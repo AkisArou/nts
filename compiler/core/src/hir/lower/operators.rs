@@ -337,6 +337,7 @@ impl FuncBuilder<'_> {
         // `~3.7` is `-4` for that reason rather than by rounding.
         if small & syntax::prefix_operator::MASK == syntax::prefix_operator::TILDE {
             let value = self.lower_expression(*operand)?;
+            self.record_cut_native_primitive(id, *operand, value);
             let origin = self.origin(id);
             let ones = self.push(OpKind::ConstFloat(-1.0), HirType::NUMBER, origin.clone());
             return self.push_bitwise(id, BinOp::BitXor, value, ones, HirType::NUMBER, &origin);
@@ -359,6 +360,7 @@ impl FuncBuilder<'_> {
         // string, and the backend then emitted `(double)v1` on a pointer.
         let Some(op) = op else {
             if self.plus_of_a_bigint(id) {
+                self.record_cut_native_primitive(id, *operand, value);
                 return self.throw_to_number_of_a_bigint(id);
             }
             return self.coerce_to_number(id, *operand, value);
@@ -403,6 +405,7 @@ impl FuncBuilder<'_> {
                 None => self.coerce_to_number(id, *operand, value)?,
             }
         } else {
+            self.record_cut_native_primitive(id, *operand, value);
             value
         };
         let origin = self.origin(id);
@@ -509,6 +512,7 @@ impl FuncBuilder<'_> {
         &mut self,
         id: NodeId,
         op: BinOp,
+        [left, right]: [NodeId; 2],
         lhs: ValueId,
         rhs: ValueId,
     ) -> Result<(ValueId, ValueId), Diagnostic> {
@@ -532,16 +536,18 @@ impl FuncBuilder<'_> {
         {
             return Ok((lhs, rhs));
         }
-        let numeric = |builder: &mut Self, value: ValueId| match builder.values[value.0 as usize].ty
+        let numeric = |builder: &mut Self, operand: NodeId, value: ValueId| match builder.values
+            [value.0 as usize]
+            .ty
         {
             HirType::Erased => builder.coerce(value, &HirType::NUMBER, id),
             // A scalar source copy can expose a string at an arithmetic
             // operand. Use the same ToNumber as Number() and unary +.
-            HirType::Managed(ManagedType::String) => builder.coerce_to_number(id, id, value),
+            HirType::Managed(ManagedType::String) => builder.coerce_to_number(id, operand, value),
             _ => Ok(value),
         };
-        let lhs = numeric(self, lhs)?;
-        let rhs = numeric(self, rhs)?;
+        let lhs = numeric(self, left, lhs)?;
+        let rhs = numeric(self, right, rhs)?;
         Ok((lhs, rhs))
     }
 
@@ -739,9 +745,12 @@ impl FuncBuilder<'_> {
         // ones this function was written for. `Eq` took the early return and was
         // the case that broke.
         let (lhs, rhs) = self.agree_on_one_integer_width(id, lhs, rhs);
-        if !matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
-            || !self.compares_objects(lhs, rhs)
-        {
+        if !matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+            return Ok((lhs, rhs));
+        }
+        if !self.compares_objects(lhs, rhs) {
+            self.record_cut_conversion(id, lhs_node, lhs);
+            self.record_cut_conversion(id, rhs_node, rhs);
             return Ok((lhs, rhs));
         }
         let converted = (
@@ -984,6 +993,25 @@ impl FuncBuilder<'_> {
             .kind_of(operator)
             .ok_or_else(|| self.unsupported(id, "a binary expression with no operator"))?;
 
+        // The native paths for these operators use the operands as scalars.
+        // If a source assertion only claimed that representation, replay
+        // still owes the conversion of the actual operands.
+        if bitwise_operator(token).is_some()
+            || matches!(
+                token,
+                syntax::MINUS_TOKEN
+                    | syntax::ASTERISK_TOKEN
+                    | syntax::SLASH_TOKEN
+                    | syntax::PERCENT_TOKEN
+                    | syntax::ASTERISK_ASTERISK_TOKEN
+                    | syntax::EQUALS_EQUALS_TOKEN
+                    | syntax::EXCLAMATION_EQUALS_TOKEN
+            )
+        {
+            self.record_cut_native_primitive(id, lhs_node, lhs);
+            self.record_cut_native_primitive(id, rhs_node, rhs);
+        }
+
         // **ToPrimitive before anything asks what the operands are**, and
         // after both are evaluated, which is the specification's order (13.15.3).
         // `m + ""` where `Money`'s `valueOf` answers `5` is `"5"`: the string
@@ -1052,7 +1080,7 @@ impl FuncBuilder<'_> {
             return Ok(comparison);
         }
 
-        let (lhs, rhs) = self.numeric_operands(id, op, lhs, rhs)?;
+        let (lhs, rhs) = self.numeric_operands(id, op, [lhs_node, rhs_node], lhs, rhs)?;
 
         self.require_bigint_divisor(id, op, lhs, rhs)?;
 

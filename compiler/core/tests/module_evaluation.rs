@@ -2059,6 +2059,444 @@ fn a_private_data_store_in_a_cut_needs_no_owner_layout() {
 }
 
 #[test]
+fn ordinary_cut_replay_recovers_a_coercion_operand_through_an_asserted_alias() {
+    let cases = [
+        (
+            repo_input::project("tests/programs/a-cut-coercion-through-an-asserted-alias"),
+            true,
+        ),
+        (
+            repo_input::project("tests/programs/a-cut-coercion-through-an-asserted-alias-control"),
+            false,
+        ),
+        (
+            repo_input::project(
+                "tests/programs/a-cut-coercion-through-an-asserted-alias-primitive-control",
+            ),
+            false,
+        ),
+    ];
+    for (project, writes_count) in cases {
+        let config = Utf8PathBuf::from_path_buf(project.join("tsconfig.json")).unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            let context = || format!("{backend:?} {config}: {:?}", prepared.diagnostics);
+            assert_eq!(has(&prepared, "readCount"), !writes_count, "{}", context());
+            assert!(has(&prepared, "readUnrelated"), "{}", context());
+            assert_eq!(
+                prepared.program.module_evaluation_cuts.len(),
+                1,
+                "{}",
+                context()
+            );
+            let cut = prepared
+                .diagnostics
+                .iter()
+                .find(|d| d.code == "NTS1005")
+                .unwrap();
+            assert_eq!(
+                cut.message.contains("leaving `count` as it was"),
+                writes_count,
+                "{}",
+                context()
+            );
+            assert!(
+                cut.labels
+                    .iter()
+                    .all(|label| !label.message.starts_with("full binding-write set")),
+                "{}",
+                context()
+            );
+        }
+    }
+}
+
+#[test]
+fn cut_replay_checks_the_source_at_type_based_conversions() {
+    let subject = repo_input::project("tests/programs/a-cut-coercion-through-an-asserted-alias");
+    let control = repo_input::project(
+        "tests/programs/a-cut-coercion-through-an-asserted-alias-primitive-control",
+    );
+    let fixture_config = repo_input::file("tsconfig.fixtures.json");
+    let root = crate::scratch::ScratchDir::in_target("cut-conversion");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        format!(
+            r#"{{"extends":"{}","files":["main.ts"]}}"#,
+            fixture_config.display()
+        ),
+    )
+    .unwrap();
+    let numeric = [
+        ("{ void +typed; }", false),
+        ("{ let value = typed; value++; }", true),
+        ("{ void Number(typed); }", false),
+        ("{ void Math.max(typed); }", false),
+        ("{ void (typed < 4); }", false),
+        ("{ void (typed - 1); }", false),
+        ("{ void (typed ** 2); }", false),
+        ("{ void (typed | 1); }", false),
+        ("{ void ~typed; }", false),
+        ("{ let value = typed; value -= 1; }", true),
+        ("{ void (typed == 7); }", false),
+    ];
+    let string = ["{ void (`${typed}`); }", "{ void String(typed); }"];
+    let cases = numeric
+        .into_iter()
+        .map(|(replacement, fallback)| (replacement, fallback, "valueOf"))
+        .chain(
+            string
+                .into_iter()
+                .map(|replacement| (replacement, false, "toString")),
+        );
+    for (fixture, writes_count) in [(subject, true), (control, false)] {
+        let source = std::fs::read_to_string(fixture.join("src/main.ts")).unwrap();
+        for (replacement, needs_fallback, hook) in cases.clone() {
+            let program = source
+                .replace("valueOf(): number", &format!("{hook}(): number"))
+                .replace("void (typed + 1);", replacement);
+            std::fs::write(root.join("main.ts"), program).unwrap();
+            for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+                let prepared = prepare_config_for(&config, backend);
+                let context = || format!("{backend:?} {replacement}: {:?}", prepared.diagnostics);
+                let fallback = writes_count && needs_fallback;
+                assert_eq!(has(&prepared, "readCount"), !writes_count, "{}", context());
+                assert_eq!(has(&prepared, "readUnrelated"), !fallback, "{}", context());
+                let cut = prepared
+                    .diagnostics
+                    .iter()
+                    .find(|d| d.code == "NTS1005")
+                    .unwrap();
+                if !fallback {
+                    assert_eq!(
+                        cut.message.contains("leaving `count` as it was"),
+                        writes_count,
+                        "{}",
+                        context()
+                    );
+                }
+                assert_eq!(
+                    cut.labels.iter().any(|label| label.message
+                        == "full binding-write set: an unresolved conversion to a primitive"),
+                    fallback,
+                    "{}",
+                    context()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_raising_copy_keeps_its_cut_replay_conversion() {
+    let fixture = repo_input::project("tests/programs/a-cut-coercion-through-an-asserted-alias");
+    let fixture_config = repo_input::file("tsconfig.fixtures.json");
+    let root = crate::scratch::ScratchDir::in_target("raising-cut-conversion");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        format!(
+            r#"{{"extends":"{}","files":["main.ts"]}}"#,
+            fixture_config.display()
+        ),
+    )
+    .unwrap();
+    let source = std::fs::read_to_string(fixture.join("src/main.ts"))
+        .unwrap()
+        .replace("class Owner", "export class Owner")
+        .replace("run(): void", "run(fail: boolean): void")
+        .replace(
+            "void (typed + 1);",
+            "void (typed + 1);\n    if (fail) throw new RangeError('raised');",
+        );
+    let subject = source.replace(
+        "new Owner().run(), new WeakRef({});",
+        "try { new Owner().run(false), new WeakRef({}); } catch {}",
+    );
+    let control = subject.replace(", new WeakRef({})", "");
+    std::fs::write(root.join("main.ts"), control).unwrap();
+    let prepared = prepare_config(&config);
+    assert!(prepared.program.funcs.iter().any(|f| {
+        f.name == "module#init"
+            && f.values.iter().any(|op| {
+                matches!(&op.kind, hir::OpKind::Call { callee: hir::Callee::Direct(name), .. }
+            if name == "Owner#run@raises")
+            })
+    }));
+
+    std::fs::write(root.join("main.ts"), subject).unwrap();
+    for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+        let prepared = prepare_config_for(&config, backend);
+        assert!(has(&prepared, "Owner#run@raises"));
+        assert!(!has(&prepared, "readCount"), "{:?}", prepared.diagnostics);
+        assert!(
+            has(&prepared, "readUnrelated"),
+            "{:?}",
+            prepared.diagnostics
+        );
+    }
+}
+
+#[test]
+fn conversion_sources_follow_the_replayed_call_entries_and_returns() {
+    let root = crate::scratch::ScratchDir::in_target("conversion-source-calls");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    let cases = [
+        (
+            "parameter",
+            "export function present(n: number) { void (n > 20); }",
+            "present(INPUT), new WeakRef({});",
+            ["1", "asserted"],
+        ),
+        (
+            "return",
+            "function prefix(): number { if (asserted !== undefined) return INPUT; return 0; }",
+            "void (prefix() + 1), new WeakRef({});",
+            ["11", "asserted"],
+        ),
+        (
+            "recursive return",
+            "function prefix(again: boolean): number { if (again) return prefix(again); return 11; }",
+            "void (prefix(INPUT) + 1), new WeakRef({});",
+            ["false", "true"],
+        ),
+        (
+            "recursive return with a normal producer",
+            "function prefix(again: boolean): number {
+                if (again) return prefix(again);
+                if (asserted !== undefined) return INPUT;
+                return 0;
+             }",
+            "void (prefix(1 < 0) + 1), new WeakRef({});",
+            ["11", "asserted"],
+        ),
+        (
+            "callback entry",
+            "export function present(n: number) { void (n > 20); }",
+            "present(1), new FinalizationRegistry<number>(INPUT), new WeakRef({});",
+            ["() => {}", "present"],
+        ),
+    ];
+    for (name, declaration, statement, inputs) in cases {
+        for (imprecise, input) in [(false, inputs[0]), (true, inputs[1])] {
+            let source = format!(
+                "let count = 10;
+                 const object = {{ toString(): string {{ count = 7; return '3'; }} }};
+                 const asserted = object as unknown as number | undefined;
+                 {declaration}
+                 if (asserted !== undefined) {{ {statement} }}
+                 export function readCount(): number {{ return count; }}
+                 export function writeCount(n: number) {{ count = n; }}"
+            )
+            .replace("INPUT", input);
+            std::fs::write(root.join("main.ts"), source).unwrap();
+            let prepared = prepare_config(&config);
+            let context = || format!("{name} / {input}: {:?}", prepared.diagnostics);
+            assert_eq!(has(&prepared, "readCount"), !imprecise, "{}", context());
+            let cut = prepared
+                .diagnostics
+                .iter()
+                .find(|d| d.code == "NTS1005")
+                .unwrap();
+            assert_eq!(
+                cut.labels.iter().any(|label| label.message
+                    == "full binding-write set: an unresolved conversion to a primitive"),
+                imprecise,
+                "{}",
+                context()
+            );
+        }
+    }
+}
+
+#[test]
+fn conversion_sources_allow_primitive_loop_arguments_without_escaping_the_binding() {
+    let root = crate::scratch::ScratchDir::in_target("conversion-source-arguments");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    for (before, argument, preserved) in [
+        ("", "i", true),
+        (
+            "invoke(() => { if (asserted !== undefined) i = asserted; });",
+            "i",
+            false,
+        ),
+        ("if (asserted !== undefined) i = asserted;", "i", false),
+        ("", "indexed.index", false),
+    ] {
+        std::fs::write(
+            root.join("main.ts"),
+            format!(
+                "let count = 10;
+                 const object = {{ valueOf(): number {{ count = 7; return 3; }} }};
+                 const asserted = object as unknown as number | undefined;
+                 const indexed = {{ get index(): number {{ count = 7; return 0; }} }};
+                 function invoke(callback: () => void): void {{ callback(); }}
+                 const text = 'AB';
+                 const lookup = new Uint8Array(256);
+                 {{
+                     let i = 0;
+                     for (; i < text.length; i++) {{
+                         {before}
+                         lookup[text.charCodeAt({argument})]! |= 1;
+                     }}
+                     new WeakRef({{}});
+                 }}
+                 export function readCount(): number {{ return count; }}
+                 export function writeCount(n: number) {{ count = n; }}"
+            ),
+        )
+        .unwrap();
+        let prepared = prepare_config(&config);
+        assert_eq!(
+            has(&prepared, "readCount"),
+            preserved,
+            "{before} {argument}: {:?}",
+            prepared.diagnostics
+        );
+    }
+}
+
+#[test]
+fn conversion_sources_use_the_earlier_initializers_selected_body_and_inputs() {
+    let root = crate::scratch::ScratchDir::in_target("conversion-source-initializers");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    for (declaration, initializer, reassignment, preserved) in [
+        (
+            "/** @ntsAbi managed */ declare function supply(): string;",
+            "const result = earlier(true);",
+            "",
+            true,
+        ),
+        (
+            "/** @ntsAbi managed */ declare function supply(): { valueOf(): number };",
+            "const result = earlier(true);",
+            "",
+            false,
+        ),
+        (
+            "/** @ntsAbi managed */ declare function supply(): string;",
+            "let result = earlier(true);",
+            "result = asserted;",
+            false,
+        ),
+        (
+            "/** @ntsAbi managed */ declare function supply(): string;",
+            "const result = earlier(false);",
+            "",
+            false,
+        ),
+    ] {
+        std::fs::write(
+            root.join("main.ts"),
+            format!(
+                "let count = 10;
+                 const object = {{ valueOf(): number {{ count = 7; return 3; }} }};
+                 const asserted = object as unknown as string | undefined;
+                 {declaration}
+                 function earlier(flag: true): string | undefined;
+                 function earlier(flag: false): string | undefined;
+                 function earlier(flag: boolean): string | undefined {{
+                     return flag ? supply() as unknown as string | undefined : asserted;
+                 }}
+                 {initializer}
+                 {reassignment}
+                 if (result !== undefined) {{
+                     void Number(result);
+                     new WeakRef({{}});
+                 }}
+                 export function readCount(): number {{ return count; }}
+                 export function writeCount(n: number) {{ count = n; }}"
+            ),
+        )
+        .unwrap();
+        let prepared = prepare_config(&config);
+        assert_eq!(
+            has(&prepared, "readCount"),
+            preserved,
+            "{declaration} {initializer} {reassignment}: {:?}",
+            prepared.diagnostics
+        );
+    }
+}
+
+#[test]
+fn conversion_sources_prove_own_lengths_from_the_value() {
+    let root = crate::scratch::ScratchDir::in_target("conversion-source-lengths");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    let cases = [
+        ("number[]", "[]", "", true),
+        ("number[]", "new Array<number>()", "", true),
+        ("number[]", "Array<number>()", "", true),
+        ("number[]", "Array.from([1])", "", true),
+        ("number[]", "Array.of(1)", "", true),
+        ("number[]", "[1].slice(0)", "", true),
+        (
+            "number[]",
+            "[]",
+            "this.#listeners = impostor as unknown as number[];",
+            false,
+        ),
+        ("string", "'abc'", "", true),
+    ];
+    for (ty, initializer, write, precise) in cases {
+        let source = format!(
+            "let count = 10;
+             const impostor = {{ get length(): number {{ count = 7; return 0; }} }};
+             class Owner {{
+                 readonly #listeners: {ty} = {initializer};
+                 constructor() {{ {write} }}
+                 run(): void {{
+                     const alias = this.#listeners;
+                     for (let i = 0; i < this.#listeners.length; i++) {{
+                         void alias.length;
+                     }}
+                 }}
+             }}
+             new Owner().run(), new WeakRef({{}});
+             export function readCount(): number {{ return count; }}
+             export function writeCount(n: number) {{ count = n; }}"
+        );
+        std::fs::write(root.join("main.ts"), source).unwrap();
+        let prepared = prepare_config(&config);
+        assert_eq!(
+            has(&prepared, "readCount"),
+            precise,
+            "{initializer} / {write}: {:?}",
+            prepared.diagnostics
+        );
+        assert_eq!(
+            prepared.diagnostics.iter().any(|d| d.code == "NTS1005"
+                && d.labels.iter().any(|label| label.message
+                    == "full binding-write set: an unresolved conversion to a primitive")),
+            !precise,
+            "{initializer} / {write}: {:?}",
+            prepared.diagnostics
+        );
+    }
+}
+
+#[test]
 fn opaque_operations_use_value_sources_for_implicit_dispatch() {
     let cases = [
         (

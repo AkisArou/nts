@@ -1,5 +1,8 @@
 //! Value origins for effects that depend on the source's runtime value.
 
+mod placed;
+pub(super) use placed::{PlacedBody, PlacedSources};
+
 use nts_semantic_schema::{DeclarationModifiers, Library, SymbolId, VariableKind, walk};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -345,25 +348,104 @@ pub(super) fn actual_construction(probe: &FuncBuilder, at: NodeId) -> Option<Inl
 
 /// All producers of a mutable lexical value must preserve its primitive
 /// representation. An update always writes a numeric value if it returns.
-fn lexical_values(probe: &FuncBuilder, at: NodeId, pending: &mut Vec<NodeId>) -> Option<()> {
+fn lexical_values(
+    probe: &FuncBuilder,
+    at: NodeId,
+    expected: ResultKind,
+    pending: &mut Vec<NodeId>,
+) -> Option<()> {
     let symbol = probe.referenced_value(at)?.symbol;
     let [declaration] = probe.snapshot.symbols[symbol.0 as usize].declarations[..] else {
         return None;
     };
     let (name, initializer) = lexical_supplier(probe, declaration)?;
     pending.push(initializer?);
+    let enclosing = super::super::closed_calls::enclosing_function(probe, declaration);
+    let mut passed_by_value = false;
+    let mut written_by_capture = false;
     for &mention in probe.snapshot.mentions_of(symbol) {
-        if mention != name {
-            note_stored_value(probe, mention, pending)?;
+        if mention == name {
+            continue;
+        }
+        match probe.replay_reference_use(mention) {
+            ReferenceUse::Escape
+                if expected != ResultKind::Array && primitive_argument_read(probe, mention) =>
+            {
+                passed_by_value = true;
+            }
+            usage => {
+                written_by_capture |= captured_write(probe, enclosing, mention, usage);
+                note_stored_value(probe, mention, usage, expected, pending)?;
+            }
         }
     }
-    Some(())
+    (!passed_by_value || !written_by_capture).then_some(())
 }
 
-/// Record the supplier of a store. An increment or decrement contributes
-/// a primitive directly; a store whose value cannot be proven is open.
-fn note_stored_value(probe: &FuncBuilder, at: NodeId, pending: &mut Vec<NodeId>) -> Option<()> {
-    match probe.replay_reference_use(at) {
+/// A call argument reads a lexical value. Its suppliers still have to prove
+/// the primitive representation, and a closure must not write the binding.
+fn primitive_argument_read(probe: &FuncBuilder, at: NodeId) -> bool {
+    let argument = probe.replay_outer_value(at);
+    probe
+        .syntactic_parent(argument)
+        .and_then(|call| probe.invocation(call))
+        .is_some_and(|call| call.arguments(probe).contains(&argument))
+        && probe
+            .type_of(at)
+            .as_ref()
+            .is_some_and(primitive_representation)
+}
+
+fn captured_write(
+    probe: &FuncBuilder,
+    enclosing: Option<NodeId>,
+    at: NodeId,
+    usage: ReferenceUse,
+) -> bool {
+    matches!(usage, ReferenceUse::Store(_) | ReferenceUse::OtherWrite)
+        && super::super::closed_calls::enclosing_function(probe, at) != enclosing
+}
+
+/// Re-entry can replace a captured argument between its ordinary placed
+/// definitions and this conversion. The placed graph does not model writes
+/// through a captured binding as SSA inputs.
+pub(super) fn written_capture_argument(probe: &FuncBuilder, at: NodeId) -> bool {
+    if !primitive_argument_read(probe, at) {
+        return false;
+    }
+    let Some(symbol) = probe.referenced_value(at).map(|reference| reference.symbol) else {
+        return false;
+    };
+    let [declaration] = probe.snapshot.symbols[symbol.0 as usize].declarations[..] else {
+        return false;
+    };
+    if lexical_supplier(probe, declaration).is_none() {
+        return false;
+    }
+    let enclosing = super::super::closed_calls::enclosing_function(probe, declaration);
+    probe
+        .snapshot
+        .mentions_of(symbol)
+        .iter()
+        .copied()
+        .any(|at| captured_write(probe, enclosing, at, probe.replay_reference_use(at)))
+}
+
+pub(super) fn primitive_native_result(target: &crate::hir::native::Function, ty: &HirType) -> bool {
+    *ty != HirType::Void && primitive_representation(ty) && target.result.representation() == *ty
+}
+
+/// An arithmetic update supplies a primitive after converting both operands.
+/// For a number proof the other suppliers establish the old value and the
+/// right operand must also be a number.
+fn note_stored_value(
+    probe: &FuncBuilder,
+    at: NodeId,
+    usage: ReferenceUse,
+    expected: ResultKind,
+    pending: &mut Vec<NodeId>,
+) -> Option<()> {
+    match usage {
         ReferenceUse::Read => Some(()),
         ReferenceUse::Store(value) => {
             pending.push(value);
@@ -372,11 +454,31 @@ fn note_stored_value(probe: &FuncBuilder, at: NodeId, pending: &mut Vec<NodeId>)
         ReferenceUse::OtherWrite => {
             let at = probe.replay_outer_value(at);
             let update = probe.syntactic_parent(at)?;
-            (matches!(
-                probe.kind_of(update),
-                Some(syntax::PREFIX_UNARY_EXPRESSION | syntax::POSTFIX_UNARY_EXPRESSION)
-            ) && probe.written_target(update) == Some(at))
-            .then_some(())
+            if probe.written_target(update) != Some(at) {
+                return None;
+            }
+            match probe.kind_of(update)? {
+                syntax::PREFIX_UNARY_EXPRESSION | syntax::POSTFIX_UNARY_EXPRESSION
+                    if matches!(expected, ResultKind::Primitive | ResultKind::Number) =>
+                {
+                    Some(())
+                }
+                syntax::BINARY_EXPRESSION => {
+                    let [_, token, right] = probe.children(update)[..] else {
+                        return None;
+                    };
+                    let token = probe.kind_of(token)?;
+                    super::super::assignments::compound_operator(token)?;
+                    match expected {
+                        ResultKind::Number => pending.push(right),
+                        ResultKind::Primitive => {}
+                        ResultKind::String if token == syntax::PLUS_EQUALS_TOKEN => {}
+                        ResultKind::String | ResultKind::Array => return None,
+                    }
+                    Some(())
+                }
+                _ => None,
+            }
         }
         ReferenceUse::Escape => None,
     }
@@ -386,6 +488,8 @@ fn note_stored_value(probe: &FuncBuilder, at: NodeId, pending: &mut Vec<NodeId>)
 enum ResultKind {
     Primitive,
     Number,
+    String,
+    Array,
 }
 
 /// Prove the result's representation independently of the effects of producing
@@ -419,19 +523,32 @@ fn result_source(
     pending: &mut Vec<NodeId>,
 ) -> Option<()> {
     match probe.kind_of(at)? {
-        syntax::NUMERIC_LITERAL => Some(()),
-        syntax::STRING_LITERAL
-        | syntax::BIGINT_LITERAL
+        syntax::NUMERIC_LITERAL
+            if matches!(expected, ResultKind::Primitive | ResultKind::Number) =>
+        {
+            Some(())
+        }
+        kind if matches!(expected, ResultKind::Primitive | ResultKind::String)
+            && string_producer(kind) =>
+        {
+            Some(())
+        }
+        syntax::ARRAY_LITERAL_EXPRESSION if expected == ResultKind::Array => Some(()),
+        syntax::CALL_EXPRESSION | syntax::NEW_EXPRESSION if expected == ResultKind::Array => {
+            array_identity_call(probe, at, pending)
+        }
+        syntax::BIGINT_LITERAL
         | syntax::TRUE_KEYWORD
         | syntax::FALSE_KEYWORD
         | syntax::NULL_KEYWORD
         | syntax::VOID_EXPRESSION
-        | syntax::TYPE_OF_EXPRESSION
             if expected == ResultKind::Primitive =>
         {
             Some(())
         }
-        syntax::PREFIX_UNARY_EXPRESSION | syntax::POSTFIX_UNARY_EXPRESSION => {
+        syntax::PREFIX_UNARY_EXPRESSION | syntax::POSTFIX_UNARY_EXPRESSION
+            if matches!(expected, ResultKind::Primitive | ResultKind::Number) =>
+        {
             if expected == ResultKind::Number {
                 if matches!(probe.node(at).data,
                     nts_semantic_schema::NodeData::Children { small, .. }
@@ -448,7 +565,7 @@ fn result_source(
         {
             Some(())
         }
-        syntax::IDENTIFIER => lexical_values(probe, at, pending),
+        syntax::IDENTIFIER => lexical_values(probe, at, expected, pending),
         syntax::CONDITIONAL_EXPRESSION => {
             let [_, yes, no] = conditional_parts(probe, at)?;
             pending.extend([yes, no]);
@@ -486,12 +603,91 @@ fn result_source(
                     }
                     pending.extend([left, right]);
                 }
-                _ => {}
+                syntax::PLUS_TOKEN if expected == ResultKind::String => {
+                    if ![left, right].into_iter().any(|operand| {
+                        probe
+                            .region_value_source(operand)
+                            .and_then(|source| probe.kind_of(source))
+                            .is_some_and(string_producer)
+                    }) {
+                        pending.extend([left, right]);
+                    }
+                }
+                _ if expected == ResultKind::Primitive => {}
+                _ => return None,
             }
             Some(())
         }
         _ => member_result(probe, at, expected, inspecting_array, pending),
     }
+}
+
+fn string_producer(kind: u16) -> bool {
+    matches!(
+        kind,
+        syntax::STRING_LITERAL
+            | syntax::NO_SUBSTITUTION_TEMPLATE_LITERAL
+            | syntax::TEMPLATE_EXPRESSION
+            | syntax::TYPE_OF_EXPRESSION
+    )
+}
+
+/// A genuine Array owns a nonconfigurable numeric `length`. Its elements,
+/// aliases, and prototype do not participate in the read.
+fn array_exotic(probe: &FuncBuilder, at: NodeId) -> bool {
+    result_kind(probe, at, ResultKind::Array, None)
+}
+
+fn array_identity_call(probe: &FuncBuilder, at: NodeId, pending: &mut Vec<NodeId>) -> Option<()> {
+    let site = probe.invocation(at)?;
+    if site.optional || !array_intrinsics_closed(probe) || !ordinary_object_prototype(probe) {
+        return None;
+    }
+    if probe.is_array_construction(at) {
+        return Some(());
+    }
+    let member = site.member(probe)?;
+    if site.construct || member.optional {
+        return None;
+    }
+    let (_, key) = probe.member_access_key(member.access)?;
+    if probe.is_standard_array_constructor(member.receiver)
+        && matches!(key.public_name(), Some("from" | "of"))
+    {
+        return Some(());
+    }
+    if !matches!(
+        key.public_name(),
+        Some(
+            "concat"
+                | "filter"
+                | "flat"
+                | "flatMap"
+                | "map"
+                | "slice"
+                | "splice"
+                | "toReversed"
+                | "toSorted"
+                | "toSpliced"
+                | "with"
+        )
+    ) || member_may_be_replaced(probe, &key)
+    {
+        return None;
+    }
+    pending.push(member.receiver);
+    Some(())
+}
+
+fn member_may_be_replaced(probe: &FuncBuilder, key: &PropertyKey) -> bool {
+    (0..=u32::MAX).zip(&probe.snapshot.nodes).any(|(index, _)| {
+        let at = NodeId(index);
+        probe.declared_in_program_source(at)
+            && probe
+                .member_access_key(at)
+                .is_some_and(|(_, member)| member == *key)
+            && !matches!(probe.replay_reference_use(at), ReferenceUse::Read)
+    })
 }
 
 pub(super) fn numeric_key(probe: &FuncBuilder, key: NodeId) -> bool {
@@ -512,6 +708,261 @@ pub(super) fn literal_index(probe: &FuncBuilder, at: NodeId) -> bool {
 
 pub(super) fn region_primitive(probe: &FuncBuilder, at: NodeId) -> bool {
     result_kind(probe, at, ResultKind::Primitive, None)
+}
+
+fn primitive_suppliers(probe: &FuncBuilder, at: NodeId) -> Option<Vec<NodeId>> {
+    let mut pending = Vec::new();
+    result_source(
+        probe,
+        probe.region_value_source(at)?,
+        ResultKind::Primitive,
+        None,
+        &mut pending,
+    )?;
+    Some(pending)
+}
+
+fn source_direct_call(
+    probe: &FuncBuilder,
+    at: NodeId,
+) -> Option<(crate::hir::lower::CallSite, NodeId, String)> {
+    let site = probe.invocation(at)?;
+    let declaration = probe.implementation_of(probe.snapshot.call_targets.get(&at)?.callee?);
+    if site.construct
+        || site.optional
+        || probe.kind_of(declaration) != Some(syntax::FUNCTION_DECLARATION)
+    {
+        return None;
+    }
+    let name = probe
+        .emitted_callee_name(Some(declaration), site.callee)
+        .ok()?;
+    Some((site, declaration, name))
+}
+
+fn stable_direct_call(
+    probe: &FuncBuilder,
+    at: NodeId,
+) -> Option<(crate::hir::lower::CallSite, NodeId, String)> {
+    let (site, declaration, name) = source_direct_call(probe, at)?;
+    let reference = probe.referenced_value(site.callee)?;
+    let referenced = probe.referenced_declaration(reference.symbol)?;
+    (probe.implementation_of(referenced) == declaration
+        && !reassigned_anywhere(probe, probe.name_node(declaration)?))
+    .then_some((site, declaration, name))
+}
+
+fn source_zero_argument_call(probe: &FuncBuilder, at: NodeId) -> Option<String> {
+    let (site, declaration, name) = stable_direct_call(probe, probe.region_value_source(at)?)?;
+    (super::super::parameters_of(probe, declaration).is_empty() && site.arguments(probe).is_empty())
+        .then_some(name)
+}
+
+/// An earlier module initializer can be placed with its own call operands,
+/// independently of the calls reached by the cut.
+pub(super) fn module_call_initializer(probe: &FuncBuilder, at: NodeId) -> Option<NodeId> {
+    probe.cut_const_initializer(probe.through_assertions(at))?;
+    let call = probe.region_value_source(at)?;
+    if !probe.is_module_scope(call) {
+        return None;
+    }
+    stable_direct_call(probe, call)?;
+    Some(call)
+}
+
+/// A selected ordinary function call from an opaque region has no SSA
+/// operands. Keep its explicit source arguments when they match its ABI.
+pub(super) fn source_call_arguments(
+    probe: &FuncBuilder,
+    at: NodeId,
+    name: &str,
+    arity: usize,
+) -> Option<Vec<NodeId>> {
+    let (site, target, emitted) = source_direct_call(probe, at)?;
+    if emitted != name {
+        return None;
+    }
+    let parameters = super::super::parameters_of(probe, target);
+    if parameters.len() != arity
+        || parameters.into_iter().any(|parameter| {
+            probe.default_of(parameter).is_some()
+                || probe
+                    .children(parameter)
+                    .into_iter()
+                    .any(|child| probe.kind_of(child) == Some(syntax::DOT_DOT_DOT_TOKEN))
+        })
+    {
+        return None;
+    }
+    let args = site.arguments(probe);
+    (args.len() == arity
+        && args
+            .iter()
+            .all(|&arg| probe.kind_of(arg) != Some(syntax::SPREAD_ELEMENT)))
+    .then_some(args)
+}
+
+/// Authored hooks reached when a coercing operator sees the source value.
+/// A const fixes the binding's value. Prove the literal's hooks separately,
+/// since the value may have escaped or had its properties replaced.
+pub(super) fn primitive_conversion(probe: &FuncBuilder, at: NodeId) -> Option<Vec<NodeId>> {
+    if region_primitive(probe, at) {
+        return Some(Vec::new());
+    }
+    let literal = probe.region_value_source(at)?;
+    if probe.kind_of(literal) != Some(syntax::OBJECT_LITERAL_EXPRESSION)
+        || !coercion_alias_is_closed(probe, at, literal)
+        || !ordinary_object_prototype(probe)
+    {
+        return None;
+    }
+
+    let [mut value_of, mut to_string] = [None, None];
+    for member in probe.children(literal) {
+        let name = probe.name_node(member)?;
+        if probe.kind_of(name) == Some(syntax::COMPUTED_PROPERTY_NAME) {
+            return None;
+        }
+        let key = probe.property_key(name)?;
+        let hook = match key.public_name()? {
+            "__proto__" => return None,
+            "valueOf" => &mut value_of,
+            "toString" => &mut to_string,
+            _ => continue,
+        };
+        if probe.kind_of(member) != Some(syntax::METHOD_DECLARATION)
+            || hook.replace(member).is_some()
+        {
+            return None;
+        }
+        // A hook that uses its receiver can expose or alter it before the
+        // next lookup. This proof supplies only closed method identities.
+        let mut pending = vec![member];
+        while let Some(at) = pending.pop() {
+            if matches!(
+                probe.kind_of(at),
+                Some(syntax::THIS_KEYWORD | syntax::SUPER_KEYWORD)
+            ) {
+                return None;
+            }
+            pending.extend(probe.children(at));
+        }
+    }
+    Some([value_of, to_string].into_iter().flatten().collect())
+}
+
+fn coercion_alias_is_closed(probe: &FuncBuilder, at: NodeId, literal: NodeId) -> bool {
+    if probe.through_assertions(at) == literal {
+        return true;
+    }
+    let Some(reference) = probe.referenced_value(at) else {
+        return false;
+    };
+    let conversion = probe.replay_outer_value(at);
+    reference
+        .bindings
+        .into_iter()
+        .map(SymbolId)
+        .chain([reference.symbol])
+        .all(|symbol| single_coercion_alias_use(probe, symbol, conversion))
+}
+
+fn single_coercion_alias_use(probe: &FuncBuilder, symbol: SymbolId, conversion: NodeId) -> bool {
+    let [declaration] = probe.snapshot.symbols[symbol.0 as usize].declarations[..] else {
+        return false;
+    };
+    let Some((name, Some(_))) = lexical_supplier(probe, declaration) else {
+        return false;
+    };
+    if probe.declaration_kind(declaration) != VariableKind::Const
+        || probe.snapshot.modules.iter().any(|module| {
+            module
+                .exports
+                .iter()
+                .any(|(_, id)| probe.denoted_symbol(*id) == symbol)
+        })
+    {
+        return false;
+    }
+    let mut uses = probe
+        .snapshot
+        .mentions_of(symbol)
+        .iter()
+        .copied()
+        .filter(|&at| {
+            at != name
+                && at != declaration
+                && super::super::reads_a_name(probe, at)
+                && !strict_comparison_operand(probe, at)
+        });
+    uses.next().is_some_and(|at| {
+        // The conversion owner identified this particular argument as a
+        // coercion. Unrelated call arguments can still publish the object.
+        (probe.replay_outer_value(at) == conversion
+            || matches!(probe.replay_reference_use(at), ReferenceUse::Read))
+            && uses.next().is_none()
+    })
+}
+
+fn strict_comparison_operand(probe: &FuncBuilder, at: NodeId) -> bool {
+    let at = probe.replay_outer_value(at);
+    let Some(parent) = probe.syntactic_parent(at) else {
+        return false;
+    };
+    probe.kind_of(parent) == Some(syntax::BINARY_EXPRESSION)
+        && matches!(probe.children(parent).as_slice(), [left, token, right]
+            if (*left == at || *right == at) && matches!(probe.kind_of(*token),
+                Some(syntax::EQUALS_EQUALS_EQUALS_TOKEN | syntax::EXCLAMATION_EQUALS_EQUALS_TOKEN)))
+}
+
+/// A literal's inherited conversion hooks are the ordinary ones only when
+/// the program has no way to acquire or replace its prototype.
+fn ordinary_object_prototype(probe: &FuncBuilder) -> bool {
+    (0..=u32::MAX).zip(&probe.snapshot.nodes).all(|(index, _)| {
+        let at = NodeId(index);
+        if !probe.declared_in_program_source(at) {
+            return true;
+        }
+        match probe.kind_of(at) {
+            Some(syntax::BINDING_ELEMENT | syntax::PROPERTY_ASSIGNMENT) => {
+                // Destructuring and literal names can extract or install a
+                // prototype without spelling a member access.
+                walk::child(probe.snapshot, at, "propertyName")
+                    .or_else(|| probe.name_node(at))
+                    .and_then(|name| probe.property_key(name))
+                    .is_some_and(|key| {
+                        !matches!(
+                            key.public_name(),
+                            Some("constructor" | "prototype" | "__proto__")
+                        )
+                    })
+            }
+            Some(syntax::IDENTIFIER) if super::super::reads_a_name(probe, at) => {
+                probe.checked_global_reference(at).is_none_or(|global| {
+                    !matches!(
+                        global.name.as_str(),
+                        "Object"
+                            | "Reflect"
+                            | "Function"
+                            | "eval"
+                            | "globalThis"
+                            | "global"
+                            | "window"
+                            | "self"
+                    )
+                })
+            }
+            Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION) => {
+                probe.member_access_key(at).is_some_and(|(_, key)| {
+                    !matches!(
+                        key.public_name(),
+                        Some("constructor" | "prototype" | "__proto__")
+                    )
+                })
+            }
+            _ => true,
+        }
+    })
 }
 
 pub(super) fn pattern_key(probe: &FuncBuilder, at: NodeId) -> Option<PropertyKey> {
@@ -548,13 +999,25 @@ fn member_result(
     if let Some((symbol, declaration)) = private_field(probe, value) {
         pending.push(crate::hir::lower::instance_initializer(probe, declaration)?);
         for write in field_references(probe, symbol, declaration)? {
-            note_stored_value(probe, write, pending)?;
+            note_stored_value(
+                probe,
+                write,
+                probe.replay_reference_use(write),
+                expected,
+                pending,
+            )?;
         }
         return Some(());
     }
     if let Some(reference) = probe.member_reference(value) {
         let (_, key) = probe.member_access_key(value)?;
-        if key.is_name("length") && known_array(probe, reference.receiver, inspecting_array) {
+        if key.is_name("length")
+            && matches!(expected, ResultKind::Primitive | ResultKind::Number)
+            && (inspecting_array
+                .is_some_and(|symbol| array_supplier(probe, reference.receiver) == Some(symbol))
+                || array_exotic(probe, reference.receiver)
+                || result_kind(probe, reference.receiver, ResultKind::String, None))
+        {
             return Some(());
         }
         if matches!(key, PropertyKey::Private(_)) {
@@ -573,7 +1036,8 @@ fn member_result(
     let call = probe.invocation(value)?;
     let member = call.member(probe)?;
     let name = probe.called_member_name(member.key)?;
-    ((name == "indexOf" || (expected == ResultKind::Primitive && name == "includes"))
+    ((matches!(expected, ResultKind::Primitive | ResultKind::Number) && name == "indexOf"
+        || (expected == ResultKind::Primitive && name == "includes"))
         && known_array(probe, member.receiver, inspecting_array))
     .then_some(())
 }
@@ -663,6 +1127,15 @@ fn field_references(probe: &FuncBuilder, symbol: SymbolId, field: NodeId) -> Opt
         if mention == name || mention == field {
             continue;
         }
+        if let Some(parent) = probe.syntactic_parent(mention)
+            && probe.kind_of(parent) == Some(syntax::BINARY_EXPRESSION)
+            && matches!(probe.children(parent).as_slice(), [name, token, _]
+                if *name == mention && probe.kind_of(*token) == Some(syntax::IN_KEYWORD))
+        {
+            // A private brand test refers to the declaration without
+            // reading or writing its per-instance storage.
+            continue;
+        }
         let access = probe
             .member_reference(mention)
             .or_else(|| probe.member_reference(probe.syntactic_parent(mention)?))?;
@@ -677,11 +1150,7 @@ fn field_references(probe: &FuncBuilder, symbol: SymbolId, field: NodeId) -> Opt
 }
 
 pub(super) fn array_items(probe: &FuncBuilder, at: NodeId) -> Option<Vec<NodeId>> {
-    if !*probe
-        .module
-        .cut_array_intrinsics
-        .get_or_init(|| array_intrinsics_are_closed(probe))
-    {
+    if !array_intrinsics_closed(probe) {
         return None;
     }
     let at = probe.through_assertions(at);
@@ -776,6 +1245,13 @@ pub(super) fn ordinary_array(probe: &FuncBuilder, at: NodeId) -> bool {
     array_items(probe, at).is_some()
 }
 
+fn array_intrinsics_closed(probe: &FuncBuilder) -> bool {
+    *probe
+        .module
+        .cut_array_intrinsics
+        .get_or_init(|| array_intrinsics_are_closed(probe))
+}
+
 /// A fresh array cannot acquire an observable iterator through an escaped
 /// constructor. Uses of Array's own static operations do not publish it.
 fn array_intrinsics_are_closed(probe: &FuncBuilder) -> bool {
@@ -813,15 +1289,16 @@ fn array_intrinsics_are_closed(probe: &FuncBuilder) -> bool {
                     {
                         return true;
                     }
-                    probe
-                        .member_access_key(parent)
-                        .is_some_and(|(receiver, key)| {
-                            receiver == use_site
-                                && matches!(
-                                    key.public_name(),
-                                    Some("isArray" | "from" | "fromAsync" | "of")
-                                )
-                        })
+                    matches!(probe.replay_reference_use(parent), ReferenceUse::Read)
+                        && probe
+                            .member_access_key(parent)
+                            .is_some_and(|(receiver, key)| {
+                                receiver == use_site
+                                    && matches!(
+                                        key.public_name(),
+                                        Some("isArray" | "from" | "fromAsync" | "of")
+                                    )
+                            })
                 })
         })
 }

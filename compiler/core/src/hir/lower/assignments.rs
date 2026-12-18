@@ -235,6 +235,7 @@ impl FuncBuilder<'_> {
             self.erased_to_number(id, current, NumberHint::Numeric)?
                 .unwrap_or(current)
         } else {
+            self.record_cut_native_primitive(id, target, current);
             current
         };
         // The `1` is one of the operand's own kind, which is the same rule the
@@ -303,6 +304,8 @@ impl FuncBuilder<'_> {
             let addend = self.ordinary_to_primitive(id, rhs_node, addend)?;
             self.booleans_as_numbers(id, current, addend)
         } else {
+            self.record_cut_native_primitive(id, lhs_node, current);
+            self.record_cut_native_primitive(id, rhs_node, addend);
             (current, addend)
         };
         if matches!(compound, Compound::Op(BinOp::Add)) && ty == HirType::Erased {

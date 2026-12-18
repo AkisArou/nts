@@ -596,10 +596,7 @@ impl FuncBuilder<'_> {
         // number only -- `String(unknown)` is a general renderer and
         // `String({})` walks a prototype chain.
         if primitive == Some(PrimitiveBuiltin::String) {
-            return Some(
-                self.lower_expression(*argument)
-                    .and_then(|value| self.as_string(*argument, value)),
-            );
+            return Some(self.lower_string_conversion(*argument));
         }
         // `Boolean(x)` is `ToBoolean`, and `ToBoolean` is the test `if (x)`
         // already performs -- so it is that operation rather than a conversion

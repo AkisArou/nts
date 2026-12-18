@@ -255,6 +255,7 @@ impl FuncBuilder<'_> {
         value: ValueId,
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(id);
+        self.record_cut_native_primitive(id, argument, value);
         match self.values[value.0 as usize].ty {
             HirType::Float { .. } | HirType::Int { .. } => Ok(value),
             // ToNumber of a boolean is 1 or 0. Explicit Number's BigInt
@@ -272,6 +273,7 @@ impl FuncBuilder<'_> {
             // `Number([5])` is 5. Nothing here can produce that, so a value
             // that might be one is refused instead of answered wrongly.
             HirType::Erased if self.only_primitives(argument) => {
+                self.record_cut_conversion(id, argument, value);
                 Ok(self.call_runtime("nts_value_to_number", vec![value], HirType::NUMBER, &origin))
             }
             // One whose type admits an object: by its tag, where the program
@@ -307,13 +309,19 @@ impl FuncBuilder<'_> {
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(id);
         match self.values[value.0 as usize].ty {
-            HirType::BigInt => Ok(self.push(OpKind::Convert(value), HirType::NUMBER, origin)),
-            HirType::Erased if self.numeric_primitives(argument, true) => Ok(self.call_runtime(
-                "nts_value_to_number_explicit",
-                vec![value],
-                HirType::NUMBER,
-                &origin,
-            )),
+            HirType::BigInt => {
+                self.record_cut_conversion(id, argument, value);
+                Ok(self.push(OpKind::Convert(value), HirType::NUMBER, origin))
+            }
+            HirType::Erased if self.numeric_primitives(argument, true) => {
+                self.record_cut_conversion(id, argument, value);
+                Ok(self.call_runtime(
+                    "nts_value_to_number_explicit",
+                    vec![value],
+                    HirType::NUMBER,
+                    &origin,
+                ))
+            }
             HirType::Erased => match self.erased_to_number(id, value, NumberHint::Explicit)? {
                 Some(number) => Ok(number),
                 None => self.coerce_to_number(id, argument, value),
@@ -431,6 +439,7 @@ impl FuncBuilder<'_> {
         let HirType::Managed(ManagedType::Object(type_id)) =
             self.values[value.0 as usize].ty.clone()
         else {
+            self.record_cut_conversion(site, operand, value);
             return Ok(value);
         };
         self.require_ordinary_primitive_conversion(operand, type_id)?;

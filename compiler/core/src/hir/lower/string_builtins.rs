@@ -83,8 +83,7 @@ impl FuncBuilder<'_> {
                     let [expression, literal] = pieces.as_slice() else {
                         return Err(self.unsupported(part, "a template span of unexpected shape"));
                     };
-                    let value = self.lower_expression(*expression)?;
-                    let value = self.as_string(*expression, value)?;
+                    let value = self.lower_string_conversion(*expression)?;
                     result = Some(self.checked_join(part, result, value)?);
 
                     let literal_text = self.node(*literal).text.clone().unwrap_or_default();
@@ -219,6 +218,14 @@ impl FuncBuilder<'_> {
             self.guard_refusal(from, text)?;
         }
         Ok(text)
+    }
+
+    /// String conversion of a source operand may reach authored hooks even
+    /// when its lowered representation selects a primitive formatter.
+    pub(super) fn lower_string_conversion(&mut self, from: NodeId) -> Result<ValueId, Diagnostic> {
+        let value = self.lower_expression(from)?;
+        self.record_cut_native_primitive(from, from, value);
+        self.as_string(from, value)
     }
 
     pub(super) fn as_string(

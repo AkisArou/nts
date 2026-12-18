@@ -9,7 +9,7 @@ mod reachable;
 mod region;
 mod source_facts;
 use reachable::{Fact, Reachable};
-use source_facts::is_generator;
+use source_facts::{PlacedBody, PlacedSources, is_generator};
 pub(super) use source_facts::{ReferenceUse, replay_type_only};
 
 use super::capture_discovery::ClosureSource;
@@ -20,7 +20,9 @@ use super::{
     Callee, Copy, Diagnostic, Func, FuncBuilder, HirType, Lowered, ManagedType, NodeId, OpKind,
     Shared, TypeId, closure_index, closure_names, initialization, is_static_member_symbol, syntax,
 };
-use crate::hir::{Block, Op, UNIFORM_THIS, ValueId, is_closure_type, runtime, written_arguments};
+use crate::hir::{
+    Block, BlockId, Op, UNIFORM_THIS, ValueId, is_closure_type, runtime, written_arguments,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CutProbe {
@@ -39,6 +41,26 @@ pub(super) enum CutEffect {
     Write(u32),
     Register(RegisteredCallback),
     Region(NodeId),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PrimitiveConversion {
+    block: BlockId,
+    site: NodeId,
+    operand: NodeId,
+    value: ValueId,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct ReplayFacts {
+    conversions: Vec<PrimitiveConversion>,
+    raising_exits: Vec<BlockId>,
+}
+
+impl ReplayFacts {
+    pub(super) fn is_empty(&self) -> bool {
+        self.conversions.is_empty() && self.raising_exits.is_empty()
+    }
 }
 
 pub(super) struct FinalizerInput {
@@ -188,10 +210,12 @@ struct Effects<'a> {
     regions: FxHashSet<(NodeId, String)>,
     generator_entries: FxHashSet<(NodeId, String)>,
     foreign_counts: Option<bool>,
+    sources: PlacedSources,
 }
 
 #[derive(Clone, Copy)]
 struct ReplayBody<'a> {
+    placed: PlacedBody,
     name: Option<&'a str>,
     values: &'a [Op],
     blocks: &'a [Block],
@@ -256,14 +280,71 @@ impl<'a> Effects<'a> {
             regions: FxHashSet::default(),
             generator_entries: FxHashSet::default(),
             foreign_counts: None,
+            sources: PlacedSources::default(),
         }
     }
 
-    fn finish(self, result: Option<()>) -> CutWrites {
+    fn finish(mut self, probe: &FuncBuilder, mut result: Option<()>) -> CutWrites {
+        if result.is_some() {
+            let mut initializers = FxHashMap::default();
+            if let Some(site) = self.sources.first_unproved(probe, |source| {
+                source_facts::module_call_initializer(probe, source).is_some_and(|call| {
+                    *initializers
+                        .entry(call)
+                        .or_insert_with(|| self.primitive_initializer(probe, call))
+                })
+            }) {
+                result = self.unresolved(site, "an unresolved conversion to a primitive");
+            }
+        }
         CutWrites {
             written: result.map(|()| self.written),
             labels: self.labels,
         }
+    }
+
+    fn primitive_initializer(&self, caller: &FuncBuilder, initializer: NodeId) -> bool {
+        let mut probe = self
+            .shared
+            .builder(caller.snapshot, caller.foreign, Copy::default());
+        let Ok(value) = probe.lower_expression(initializer) else {
+            return false;
+        };
+        // Earlier module expressions have their own placed inputs. Keep their
+        // callers out of the replay's entry census, which can select different
+        // paths through the same function.
+        let mut effects = Self::new(self.shared, self.lowered);
+        let (body, result) = effects.probe_body(&probe);
+        result.is_some() && effects.sources.proves_value(&probe, body, value)
+    }
+
+    fn probe_body(&mut self, probe: &FuncBuilder) -> (PlacedBody, Option<()>) {
+        let placed = self.sources.anonymous();
+        let blocks: Vec<_> = probe
+            .blocks
+            .iter()
+            .map(|block| Block {
+                params: block.params.clone(),
+                ops: block.ops.clone(),
+                terminator: block
+                    .terminator
+                    .clone()
+                    .unwrap_or(crate::hir::Terminator::Unreachable),
+            })
+            .collect();
+        let result = self.body(
+            probe,
+            ReplayBody {
+                placed,
+                name: None,
+                values: &probe.values,
+                blocks: &blocks,
+            },
+            &[],
+            Some(&probe.probed_cut_effects),
+            None,
+        );
+        (placed, result)
     }
 
     fn write(&mut self, global: u32, _at: nts_diagnostics::Location) {
@@ -271,6 +352,22 @@ impl<'a> Effects<'a> {
     }
 
     fn call_from_region(&mut self, probe: &FuncBuilder, at: NodeId, callee: &Callee) -> Option<()> {
+        if let Callee::Direct(name) = callee {
+            let arguments = self
+                .lowered
+                .program
+                .funcs
+                .iter()
+                .find(|func| &func.name == name)
+                .and_then(|func| {
+                    source_facts::source_call_arguments(probe, at, name, func.params.len())
+                });
+            if let Some(arguments) = arguments {
+                self.sources.source_entry(name, &arguments);
+            } else {
+                self.sources.opaque_entry(name);
+            }
+        }
         // A placed body still uses the call graph. A refused direct body
         // reached with opaque inputs can be walked as source immediately.
         if let Callee::Direct(name) = callee
@@ -339,15 +436,37 @@ impl<'a> Effects<'a> {
                 .get_or_insert_with(|| crate::hir::own::holds_foreign_counts(&self.lowered.program))
     }
 
+    fn replay_conversion(
+        &mut self,
+        probe: &FuncBuilder,
+        placed: PlacedBody,
+        conversion: &PrimitiveConversion,
+    ) -> Option<()> {
+        let site = probe.location(conversion.site);
+        if source_facts::written_capture_argument(probe, conversion.operand) {
+            return self.unresolved(site, "an unresolved conversion to a primitive");
+        }
+        if let Some(methods) = source_facts::primitive_conversion(probe, conversion.operand) {
+            for method in methods {
+                self.visit_authored_region(probe, method)?;
+            }
+        } else {
+            self.sources
+                .defer(site, placed, conversion.value, conversion.operand);
+        }
+        Some(())
+    }
+
     fn body(
         &mut self,
         probe: &FuncBuilder,
         body: ReplayBody<'_>,
         arguments: &[Fact],
         placed_effects: Option<&FxHashMap<ValueId, Vec<CutEffect>>>,
-        stop_at: Option<crate::hir::BlockId>,
+        stop_at: Option<BlockId>,
     ) -> Option<()> {
         let ReplayBody {
+            placed,
             name,
             values,
             blocks,
@@ -364,6 +483,20 @@ impl<'a> Effects<'a> {
         };
         let promises = promises::analyze(values, blocks);
         let reachable = Reachable::analyze(values, blocks, arguments, &promises, stop_at);
+        let facts = match name {
+            Some(name) => arrivals.cut_replay_facts.get(name),
+            None => Some(&arrivals.pending_cut_replay_facts),
+        };
+        let raising_exits = facts.map_or(&[][..], |facts| facts.raising_exits.as_slice());
+        self.sources
+            .observe(placed, values, blocks, &reachable, raising_exits);
+        for conversion in facts
+            .into_iter()
+            .flat_map(|facts| &facts.conversions)
+            .filter(|entry| reachable.reaches(entry.block))
+        {
+            self.replay_conversion(probe, placed, conversion)?;
+        }
         for value in reachable.placed(blocks) {
             if let Some(effects) = placed_effects.and_then(|effects| effects.get(&value)) {
                 for effect in effects {
@@ -442,6 +575,7 @@ impl<'a> Effects<'a> {
             _ => None,
         };
         if host_reach::unresolved_dispatch(callee, closure) {
+            self.sources.open_entry();
             return Some(());
         }
         match callee {
@@ -580,9 +714,16 @@ impl<'a> Effects<'a> {
         } else {
             &[]
         };
+        let placed = if placed_effects.is_some() {
+            self.sources.opaque_entry(&func.name);
+            self.sources.anonymous()
+        } else {
+            self.sources.named(&func.name)
+        };
         self.body(
             probe,
             ReplayBody {
+                placed,
                 name: Some(&func.name),
                 values: &func.values,
                 blocks: &func.blocks,
@@ -835,6 +976,43 @@ impl FuncBuilder<'_> {
 
     pub(super) fn probing_cut_writes(&self) -> bool {
         self.cut_probe != CutProbe::Ordinary
+    }
+
+    pub(super) fn record_cut_conversion(&mut self, site: NodeId, operand: NodeId, value: ValueId) {
+        self.arrivals
+            .pending_cut_replay_facts
+            .conversions
+            .push(PrimitiveConversion {
+                block: self.current,
+                site,
+                operand,
+                value,
+            });
+    }
+
+    pub(super) fn record_cut_raising_exit(&mut self) {
+        self.arrivals
+            .pending_cut_replay_facts
+            .raising_exits
+            .push(self.current);
+    }
+
+    pub(super) fn record_cut_native_primitive(
+        &mut self,
+        site: NodeId,
+        operand: NodeId,
+        value: ValueId,
+    ) {
+        if matches!(
+            self.values[value.0 as usize].ty,
+            HirType::Float { .. }
+                | HirType::Int { .. }
+                | HirType::Bool
+                | HirType::BigInt
+                | HirType::Managed(ManagedType::String | ManagedType::Symbol)
+        ) {
+            self.record_cut_conversion(site, operand, value);
+        }
     }
 
     pub(super) fn place_opaque_cut_statement(&mut self, statement: NodeId) -> bool {
@@ -1228,30 +1406,8 @@ impl FuncBuilder<'_> {
     pub(super) fn resolved_cut_writes(&self, shared: &Shared, lowered: &Lowered) -> CutWrites {
         debug_assert!(self.probing_cut_writes());
         let mut effects = Effects::new(shared, lowered);
-        let blocks: Vec<_> = self
-            .blocks
-            .iter()
-            .map(|block| crate::hir::Block {
-                params: block.params.clone(),
-                ops: block.ops.clone(),
-                terminator: block
-                    .terminator
-                    .clone()
-                    .unwrap_or(crate::hir::Terminator::Unreachable),
-            })
-            .collect();
-        let result = effects.body(
-            self,
-            ReplayBody {
-                name: None,
-                values: &self.values,
-                blocks: &blocks,
-            },
-            &[],
-            Some(&self.probed_cut_effects),
-            None,
-        );
-        effects.finish(result)
+        let (_, result) = effects.probe_body(self);
+        effects.finish(self, result)
     }
 
     pub(super) fn opaque_module_cut_writes(
@@ -1267,7 +1423,7 @@ impl FuncBuilder<'_> {
             format!("opaque replay module statement: {}", error.message),
         );
         let result = effects.visit_opaque(self, statement);
-        effects.finish(result)
+        effects.finish(self, result)
     }
 
     /// A discarded comma has two effect operands. The builtin owners decide

@@ -1749,6 +1749,7 @@ impl FuncBuilder<'_> {
     /// its raised path -- `ReturnType { found: None }`, invalid HIR in 56 of
     /// the corpus's 59 programs.
     pub(super) fn raised_return(&mut self, origin: &Origin) -> Option<ValueId> {
+        self.record_cut_raising_exit();
         let returns = self.returns.clone();
         let kind = match &returns {
             HirType::Bool => OpKind::ConstBool(false),

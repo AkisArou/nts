@@ -394,9 +394,18 @@ impl FuncBuilder<'_> {
         let native = match self.values[value.0 as usize].ty {
             // An i32 is already a JavaScript number. Keep its width, as a
             // StringUnitAt index does, instead of pinning its loop to f64.
-            HirType::Int { .. } | HirType::Float { .. } => Some(value),
-            HirType::Bool => Some(self.push(OpKind::Convert(value), HirType::NUMBER, origin)),
-            HirType::BigInt => Some(self.numeric_type_error(at, "BigInt")?),
+            HirType::Int { .. } | HirType::Float { .. } => {
+                self.record_cut_conversion(at, source, value);
+                Some(value)
+            }
+            HirType::Bool => {
+                self.record_cut_conversion(at, source, value);
+                Some(self.push(OpKind::Convert(value), HirType::NUMBER, origin))
+            }
+            HirType::BigInt => {
+                self.record_cut_conversion(at, source, value);
+                Some(self.numeric_type_error(at, "BigInt")?)
+            }
             // A nullable managed symbol has the same pointer representation.
             // Only the source can prove the pointer cannot be an absence;
             // otherwise erasure below preserves its null/undefined tag.
@@ -405,6 +414,7 @@ impl FuncBuilder<'_> {
                     .absences_of(source)
                     .is_some_and(|absent| absent.is_empty()) =>
             {
+                self.record_cut_conversion(at, source, value);
                 Some(self.numeric_type_error(at, "Symbol")?)
             }
             _ => None,

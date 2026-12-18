@@ -294,6 +294,9 @@ impl FuncBuilder<'_> {
         arrivals
             .indexed_absence
             .extend(self.arrivals.indexed_absence.drain());
+        arrivals
+            .cut_replay_facts
+            .extend(self.arrivals.cut_replay_facts.drain());
     }
 
     /// The records this builder keeps by its function's name, moved to `to`:
@@ -305,6 +308,9 @@ impl FuncBuilder<'_> {
         }
         if let Some(values) = self.arrivals.indexed_absence.remove(from) {
             self.arrivals.indexed_absence.insert(to.to_owned(), values);
+        }
+        if let Some(facts) = self.arrivals.cut_replay_facts.remove(from) {
+            self.arrivals.cut_replay_facts.insert(to.to_owned(), facts);
         }
         for site in &mut self.arrivals.uniform_sites {
             if site.function == from {
@@ -329,6 +335,9 @@ pub struct Arrivals {
     /// Values tested for undefined before representation-based folding.
     indexed_absence: rustc_hash::FxHashMap<String, Vec<ValueId>>,
     pending_indexed_absence: Vec<ValueId>,
+    /// Conversions elided by ordinary lowering and synthetic raising exits.
+    cut_replay_facts: rustc_hash::FxHashMap<String, module_cut_writes::ReplayFacts>,
+    pending_cut_replay_facts: module_cut_writes::ReplayFacts,
     /// Placed direct calls owned by a source catch. See `catch_calls`.
     pub(super) catch_calls: rustc_hash::FxHashMap<String, catch_calls::Sites>,
     pub(super) module_statements: rustc_hash::FxHashMap<String, Vec<catch_calls::ModuleStatement>>,
@@ -1581,6 +1590,7 @@ pub fn lower_within(
             .diagnostics
             .extract_if(.., |error| error.code == super::regexp::SYNTAX_DIAGNOSTIC),
     );
+    lowered.arrivals.cut_replay_facts = rustc_hash::FxHashMap::default();
     lowered
 }
 
@@ -2356,6 +2366,12 @@ impl<'a> FuncBuilder<'a> {
             self.arrivals
                 .catch_calls
                 .insert(name.clone(), std::mem::take(&mut self.catch.sites));
+        }
+        if !self.arrivals.pending_cut_replay_facts.is_empty() {
+            self.arrivals.cut_replay_facts.insert(
+                name.clone(),
+                std::mem::take(&mut self.arrivals.pending_cut_replay_facts),
+            );
         }
         if !self.catch.module_statements.is_empty() {
             self.arrivals.module_statements.insert(

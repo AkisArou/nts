@@ -81,6 +81,11 @@ array-from-unsupported 1 the constructs the name promises
 # this example tests anything.
 a-member-read-through-a-bracket 1 a variable key, which is a member decided at run time
 
+# #1663 deliberately cuts a statement after a coercing call.
+a-cut-coercion-through-an-asserted-alias 2 WeakRef allocation and module cut (taints `readCount`)
+a-cut-coercion-through-an-asserted-alias-control 2 WeakRef allocation and module cut (keeps both readers)
+a-cut-coercion-through-an-asserted-alias-primitive-control 2 WeakRef allocation and module cut (keeps both readers)
+
 # #1661 deliberately cuts a statement around a refused WeakRef array layout.
 # Prepared HIR tests assert which readers survive on C, LLVM and the JVM.
 a-private-store-in-a-cut 3 WeakRef array layout and module cut (keeps `readCount` and `readUnrelated`)

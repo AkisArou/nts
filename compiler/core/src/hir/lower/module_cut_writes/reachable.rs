@@ -209,4 +209,8 @@ impl Reachable {
             fact => fact,
         }
     }
+
+    pub(super) fn reaches(&self, block: BlockId) -> bool {
+        self.blocks[block.0 as usize]
+    }
 }
