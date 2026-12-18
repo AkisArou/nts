@@ -2144,7 +2144,11 @@ pub fn verifies(program: &hir::Program, dir: &Utf8Path) -> Result<(), NotC> {
         .map_or_else(|_| "java".to_owned(), |home| format!("{home}/bin/java"));
     let mut command = nts_codegen_jvm::toolchain::command(java);
     command
-        .arg("-Xmx256m")
+        // The verifier loads exactly the classes the program's child then
+        // runs, so it is a JVM child of this harness like that one, under
+        // the same bound: a lower one could refuse to verify a program the
+        // lane would run, and a higher one would bound nothing.
+        .arg(jvm_heap_flag())
         .arg("-cp")
         .arg(format!("{dir}:{jar}"))
         .arg("nts.rt.Verify")
@@ -3205,12 +3209,32 @@ fn bounded_jvm() -> std::process::Command {
     let java = std::env::var("JAVA_HOME")
         .map_or_else(|_| "java".to_owned(), |home| format!("{home}/bin/java"));
     let mut command = std::process::Command::new(java);
+    command.args(bounded_jvm_flags());
     command
-        .arg("-Xmx512m")
-        .arg("-XX:MaxMetaspaceSize=128m")
-        .arg("-XX:TieredStopAtLevel=1")
-        .args(nts_codegen_jvm::toolchain::vm_flags());
-    command
+}
+
+/// The heap a JVM child may use: [`MEMORY_MB`], the bound a native child has.
+///
+/// One bound for every lane, because a program's legitimate working set does
+/// not depend on its backend. The JVM's was a quarter of the native one, and
+/// `tests/programs/overlong-string-results-raise` ran out of it building
+/// strings still inside the language's limit, beside the shared 256 MiB
+/// operand: node holds those as ropes and C builds them inside its two
+/// gigabytes, so the JVM lane declined seven cases the others compared.
+fn jvm_heap_flag() -> String {
+    format!("-Xmx{MEMORY_MB}m")
+}
+
+/// [`bounded_jvm`]'s flags, which the artifact shadow records as they are.
+pub(crate) fn bounded_jvm_flags() -> Vec<String> {
+    [
+        jvm_heap_flag(),
+        "-XX:MaxMetaspaceSize=128m".to_owned(),
+        "-XX:TieredStopAtLevel=1".to_owned(),
+    ]
+    .into_iter()
+    .chain(nts_codegen_jvm::toolchain::vm_flags().map(str::to_owned))
+    .collect()
 }
 
 /// One case's arguments: what to build, what to pass, what to give back.

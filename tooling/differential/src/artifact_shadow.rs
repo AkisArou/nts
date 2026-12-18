@@ -83,7 +83,7 @@ pub(crate) fn jvm(
         files,
         Vec::new(),
         vec![java],
-        json!({"call_cpu_profile":super::CALL_BUDGETS,"supervisor":include_str!("call_activity.rs"),"flags":(["-Xmx512m","-XX:MaxMetaspaceSize=128m","-XX:TieredStopAtLevel=1"].into_iter().chain(nts_codegen_jvm::toolchain::vm_flags()).collect::<Vec<_>>())}),
+        json!({"call_cpu_profile":super::CALL_BUDGETS,"supervisor":include_str!("call_activity.rs"),"flags":super::bounded_jvm_flags()}),
     )
 }
 
