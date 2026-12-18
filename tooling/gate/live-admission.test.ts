@@ -1769,7 +1769,7 @@ test("a gate run says nothing waits until it has prepared: an oracle capture blo
   assert.equal(gateRunWaiting(false, { forecast: 587_333_632 }), 587_333_632);
   assert.equal(gateRunWaiting(false, { forecast: undefined }), null);
   const keyPeak = Math.round(21.6 * GiB), held = Math.round(0.6 * GiB);
-  const probe = (waiting: number | undefined) => nestedRunForecast([{ growth: 0, run: true, waiting }], keyPeak, held);
+  const probe = (waiting: number | null | undefined) => nestedRunForecast([{ growth: 0, run: true, waiting }], keyPeak, held);
   assert.deepEqual([probe(gateRunWaiting(true, null)).toCome, probe(gateRunWaiting(true, null)).decided], [null, "key"]);
   // At 18.65 GiB available with 14.4 GiB kept for the landing, an agent behind the probe:
   const agent = waiter("hir-compare runtime/node/stream", "agent", 2);
