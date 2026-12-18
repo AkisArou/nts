@@ -81,3 +81,27 @@ export function noLaterElementPrinted(): string {
     return describe(error) + ":" + events.join(",");
   }
 }
+
+/** One element: its text is the array's. */
+export function oneHalf(): string {
+  const part = small();
+  const parts: unknown[] = [part];
+  return String(String(parts).length);
+}
+
+/** One number: its text is built. */
+export function oneNumber(): string {
+  const parts: unknown[] = [7.5];
+  return String(parts);
+}
+
+/** One array of two parts. */
+export function oneNestedPair(): string {
+  const part = small();
+  const parts: string[][] = [[part, part]];
+  try {
+    return String(String(parts).length);
+  } catch (error) {
+    return describe(error);
+  }
+}

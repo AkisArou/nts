@@ -96,3 +96,27 @@ export function noLaterElementPrinted(): string {
     return describe(error) + ":" + events.join(",");
   }
 }
+
+/** One element: its text is the array's, uncopied, and fits. */
+export function oneHalf(): string {
+  const part = half();
+  const parts: unknown[] = [part];
+  return String(String(parts).length);
+}
+
+/** One number: its text is built. */
+export function oneNumber(): string {
+  const parts: unknown[] = [7.5];
+  return String(parts);
+}
+
+/** One array of two halves: the inner text passes the limit. */
+export function oneNestedPair(): string {
+  const part = half();
+  const parts: string[][] = [[part, part]];
+  try {
+    return String(String(parts).length);
+  } catch (error) {
+    return describe(error);
+  }
+}

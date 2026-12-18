@@ -494,6 +494,17 @@ static const NtsDescriptor printing_nothing = {
     .to_string = print_nothing,
 };
 
+/* An array of erased values, for elements whose text is computed. */
+static const NtsDescriptor value_array = {
+    .kind = NTS_KIND_ARRAY,
+    .size = sizeof(NtsValue),
+    .name = "any[]",
+    .erased = 1,
+    .element = NTS_ARRAY_VALUE,
+    .to_string = nts_array_to_string,
+    .release_foreign = nts_release_foreign,
+};
+
 static NtsInlineString claiming(uint32_t length) {
   return (NtsInlineString){
       {&nts_desc_string1, NTS_IMMORTAL, NTS_STRING_STATIC, length},
@@ -561,10 +572,36 @@ static void array_text_past_the_limit(void) {
   check("an array within the limit prints every part and separator",
         says(text, "ab,,,c") && printed == 1u);
   nts_release((NtsHeader *)text);
+
+  /* One element's text is the array's: a string element's own, retained for
+   * the caller, and a computed one built as before. */
+  NtsHeader *const one_string[] = {(NtsHeader *)ab};
+  text = array_text(one_string, 1u);
+  check("a one-string array's text is that string, retained for the caller",
+        text == ab && ((NtsHeader *)ab)->reserved == 2u);
+  nts_release((NtsHeader *)text);
+  NtsArray *numbers = nts_array_new(&value_array, 1);
+  NTS_ITEMS(numbers, NtsValue)[0] = nts_value_of_number(1.5);
+  text = nts_array_to_string((NtsHeader *)numbers);
+  check("a one-number array's text is the number's", says(text, "1.5"));
+  nts_release((NtsHeader *)text);
+  nts_release((NtsHeader *)numbers);
+  NtsHeader *const pair_of_texts[] = {(NtsHeader *)ab, (NtsHeader *)c};
+  NtsArray *inner = nts_array_new(&nts_desc_ref, 2);
+  for (uint32_t at = 0; at < 2u; at++) {
+    nts_retain(pair_of_texts[at]);
+    NTS_ITEMS(inner, NtsHeader *)[at] = pair_of_texts[at];
+  }
+  NtsHeader *const nested[] = {(NtsHeader *)inner};
+  text = array_text(nested, 1u);
+  check("a one-array array's text is the inner array's, built",
+        says(text, "ab,c") && text != ab && text != c);
+  nts_release((NtsHeader *)text);
+  nts_release((NtsHeader *)inner);
   nts_release((NtsHeader *)ab);
   nts_release((NtsHeader *)c);
   nts_release(nothing);
-  check("an array's refused text leaves nothing alive",
+  check("an array's text, refused or not, leaves nothing alive",
         nts_live_count() == live);
 }
 
