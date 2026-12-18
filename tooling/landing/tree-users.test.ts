@@ -15,6 +15,7 @@ import { assertNoProcessUsers, describeUsers, observedFailure, observeExecutable
 import {treeProcessFixture} from './tree-users-fixture.ts';
 import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
 import {testScratch} from '../gate/test-scratch.ts';
+import {waitFor} from '../gate/test-wait.ts';
 import {replaceOnce} from './lock-fixture.ts';
 import {pathToFileURL} from 'node:url';
 
@@ -45,15 +46,38 @@ test('non-ENOENT process failures retain strict cgroup provenance',t=>{
 
 /**
  * A `cat` that runs until its input closes, started from `binary` in `cwd`.
- * With `open`, a shell opens that file on descriptor 3, says so, and becomes
- * the `cat`, which keeps it open.
+ * With `open`, a shell opens the file on descriptor 3 before it execs `cat`.
  */
-async function waiting(binary: string, cwd: string, open?: string) {
+async function waiting(binary: string, cwd: string, closeHolders: Array<() => Promise<void>>, open?: string) {
   const child = open === undefined ? spawn(binary, [], {env:testEnvironment(), cwd, stdio: ["pipe", "pipe", "ignore"] })
-    : spawn("sh", ["-c", 'exec 3<"$1"; echo open; exec cat', "sh", open], {env:testEnvironment(), cwd, stdio: ["pipe", "pipe", "ignore"] });
+    : spawn("sh", ["-c", 'exec 3<"$1"; exec cat', "sh", open], {env:testEnvironment(), cwd, stdio: ["pipe", "pipe", "ignore"] });
   await once(child, "spawn");
-  if (open !== undefined) await once(child.stdout, "data");
-  return { pid: child.pid!, end: async () => { child.stdin.end(); await once(child, "exit"); } };
+  const pid = child.pid!;
+  const exited = once(child, "exit");
+  closeHolders.push(async () => { child.stdin.end(); await exited; });
+  if (open !== undefined) {
+    let command: string | undefined;
+    try {
+      await waitFor(`cat to hold ${open} as pid ${pid}`, () => {
+        try {
+          const owner = treeUsers(open, {pids: [pid]})[0];
+          if (owner) command = owner.command;
+          return owner?.command === "cat";
+        } catch (error) {
+          // A proc read can fail while the shell execs cat.
+          if (error instanceof TreeOwnershipUnavailable) return false;
+          throw error;
+        }
+      }, {
+        stopped: () => child.exitCode !== null || child.signalCode !== null
+          ? `pid ${pid} exited (${child.signalCode ?? child.exitCode})`
+          : undefined,
+      });
+    } catch (error) {
+      throw new Error(`Open-file holder ${pid} did not exec cat (last comm: ${JSON.stringify(command)})`, {cause: error});
+    }
+  }
+  return pid;
 }
 
 test("a process uses a tree by its working directory, its executable or an open file there, and no other way", async t => {
@@ -64,25 +88,26 @@ test("a process uses a tree by its working directory, its executable or an open 
   writeFileSync(join(tree, "held.txt"), "held\n");
   copyFileSync("/usr/bin/cat", join(tree, "target/release/cat"));
   assert.deepEqual(treeUsers(tree,{pids:[]}), [], "nothing uses a new tree");
-  const inside = await waiting("cat", tree);
-  const reading = await waiting("cat", outside, join(tree, "held.txt"));
-  const running = await waiting(join(tree, "target/release/cat"), outside);
-  const elsewhere = await waiting("cat", outside);
+  const closeHolders: Array<() => Promise<void>> = [];
   try {
-    const pids=[inside.pid,reading.pid,running.pid,elsewhere.pid];
+    const inside = await waiting("cat", tree, closeHolders);
+    const reading = await waiting("cat", outside, closeHolders, join(tree, "held.txt"));
+    const running = await waiting(join(tree, "target/release/cat"), outside, closeHolders);
+    const elsewhere = await waiting("cat", outside, closeHolders);
+    const pids=[inside,reading,running,elsewhere];
     const users = treeUsers(tree,{pids});
     assert.deepEqual(users.map(user => `${user.pid} ${user.where}`).sort(), [
-      `${inside.pid} its working directory`,
-      `${reading.pid} an open file held.txt`,
-      `${running.pid} its executable target/release/cat`,
+      `${inside} its working directory`,
+      `${reading} an open file held.txt`,
+      `${running} its executable target/release/cat`,
     ].sort(), JSON.stringify(users));
     assert.ok(users.every(user => user.command === "cat"), JSON.stringify(users));
-    assert.equal(users.some(user => user.pid === elsewhere.pid), false, "a process outside the tree does not use it");
-    assert.equal(treeUsers(tree, { self: inside.pid,pids }).some(user => user.pid === inside.pid), false, "the process that asks is never its own user");
-    assert.deepEqual(treeUsers(join(tree, "target"),{pids}).map(user => user.pid), [running.pid], "a folder in the tree is a tree of its own");
+    assert.equal(users.some(user => user.pid === elsewhere), false, "a process outside the tree does not use it");
+    assert.equal(treeUsers(tree, { self: inside,pids }).some(user => user.pid === inside), false, "the process that asks is never its own user");
+    assert.deepEqual(treeUsers(join(tree, "target"),{pids}).map(user => user.pid), [running], "a folder in the tree is a tree of its own");
     assert.match(describeUsers(users, 2), /^pid \d+ cat \([^)]+\), pid \d+ cat \([^)]+\) and 1 more$/);
   } finally {
-    for (const one of [inside, reading, running, elsewhere]) await one.end();
+    await Promise.all(closeHolders.map(close => close()));
   }
   assert.deepEqual(treeUsers(tree,{pids:[]}), [], "once they end, nothing uses it");
   assert.deepEqual(treeUsers(join(dir, "gone")), [], "a tree that is not there has no users");
