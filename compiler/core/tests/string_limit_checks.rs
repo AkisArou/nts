@@ -672,3 +672,76 @@ export function made(derived: boolean): string { return instance(derived ? new D
         "a class's instance"
     );
 }
+
+/// An erased value is an array only in a program that can make an erased
+/// array (`lower::printed::may_erase_an_array`): one that erases a value that
+/// may be an array, calls outside the program for an erased value, or has a
+/// host fill an erased parameter. Where it cannot, `String(value)` of an
+/// erased value keeps no test, and an array's own conversion keeps its test.
+#[test]
+fn an_erased_conversion_keeps_its_test_only_where_an_erased_array_can_be_made() {
+    let shape = |extra: &str| {
+        format!(
+            r#"
+class Left {{
+  n: number;
+  constructor(n: number) {{ this.n = n; }}
+  toString(): string {{ if (this.n === 13) throw 22; return "left"; }}
+}}
+export function work(n: number): number {{
+  const values: any[] = [new Left(n), n + 17, "plain"];
+  {extra}
+  let total = 0;
+  for (let i = 0; i < n; i++) total += String(values[i % 3]).length;
+  return total;
+}}
+"#
+        )
+    };
+    // `work` and the bodies preparation splits it into (`work#whole`).
+    let work_tests = |program: &hir::Program| -> usize {
+        program
+            .funcs
+            .iter()
+            .filter(|func| func.name == "work" || func.name.starts_with("work#"))
+            .map(|func| conversion_tests(program, &func.name))
+            .sum()
+    };
+    let closed = prepared(&shape(""));
+    assert_eq!(hir::string_limit::untested(&closed), Vec::new());
+    // Every placed conversion through the runtime in `work`'s bodies.
+    let conversions = |program: &hir::Program| -> usize {
+        program
+            .funcs
+            .iter()
+            .filter(|func| func.name == "work" || func.name.starts_with("work#"))
+            .map(|func| {
+                located(func)
+                    .filter(|(_, _, op)| matches!(kind(func, *op), OpKind::Call { callee: Callee::External(name), .. } if name == "nts_value_to_string"))
+                    .count()
+            })
+            .sum()
+    };
+    assert!(
+        conversions(&closed) > 0,
+        "work converts through the runtime"
+    );
+    assert_eq!(work_tests(&closed), 0, "no erased value can be an array");
+    // An array's conversion erases it into the runtime's, so a program that
+    // converts one can make an erased array; its own test stays.
+    let nested =
+        prepared("export function nested(parts: string[][]): string { return String(parts); }\n");
+    assert_eq!(conversion_tests(&nested, "nested"), 1, "an array's text");
+    for (extra, what) in [
+        (
+            r#"values.push((JSON.parse('{"rows": [1, 2]}') as { rows: number[] }).rows);"#,
+            "a parsed array",
+        ),
+        ("values.push([n]);", "an erased array literal"),
+    ] {
+        let open = prepared(&shape(extra));
+        assert_eq!(hir::string_limit::untested(&open), Vec::new(), "{what}");
+        assert!(conversions(&open) > 0, "{what}");
+        assert_eq!(work_tests(&open), conversions(&open), "{what}");
+    }
+}

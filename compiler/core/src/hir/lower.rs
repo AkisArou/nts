@@ -1486,9 +1486,11 @@ pub fn lower_within(
     printed::devirtualize(snapshot, hierarchy, &mut lowered.program);
     // A conversion that became a direct call or a constant, or whose printer
     // cannot answer a refusal and that cannot print an array, keeps no test
-    // of one.
+    // of one. Whether an erased value may be an array is one answer for the
+    // whole program.
+    let erased_arrays = printed::may_erase_an_array(snapshot, hierarchy, &lowered.program);
     crate::hir::string_limit::settle(&mut lowered.program, |func, operand| {
-        printed::may_print_an_array(snapshot, hierarchy, func, operand)
+        printed::may_print_an_array(snapshot, hierarchy, erased_arrays, func, operand)
     });
     function_names::decide(snapshot, &closures, &mut lowered.program);
     // After every step that makes a function or publishes one: the interface

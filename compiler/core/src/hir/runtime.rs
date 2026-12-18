@@ -3461,6 +3461,68 @@ pub fn helper_names() -> impl Iterator<Item = &'static str> {
     SIGNATURES.iter().map(|it| it.0)
 }
 
+/// Whether a helper whose answer is an erased value (C's `NtsValue`) can hand
+/// the program an erased array it did not erase itself
+/// (`lower::printed::may_erase_an_array`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErasedArrays {
+    /// It can: a value it makes, or one that arrives from a host or a
+    /// promise the runtime settled (`Promise.all`'s array).
+    MayMake,
+    /// It answers only what the program stored or erased itself: an element
+    /// read back, a map entry, a primitive wrapped.
+    NeverMakes,
+}
+
+/// Every helper whose answer is an erased value, with what it may answer
+/// ([`ErasedArrays`]), sorted by name. `tests/runtime_signatures.rs` checks
+/// it against every `NtsValue`-returning declaration in the header, so a new
+/// helper fails there until it is answered. A helper missing here, or any
+/// other external, may make an array.
+const ERASED_ANSWERS: &[(&str, ErasedArrays)] = &[
+    ("nts_array_at_element", ErasedArrays::NeverMakes),
+    ("nts_array_at_value", ErasedArrays::NeverMakes),
+    ("nts_array_element", ErasedArrays::NeverMakes),
+    ("nts_array_pop_value", ErasedArrays::NeverMakes),
+    ("nts_array_shift_value", ErasedArrays::NeverMakes),
+    // An unhandled rejection's reason lands here too (`nts_promise_reason`).
+    ("nts_landing_thrown", ErasedArrays::MayMake),
+    ("nts_map_entry_get", ErasedArrays::NeverMakes),
+    ("nts_map_get", ErasedArrays::NeverMakes),
+    ("nts_map_key_at", ErasedArrays::NeverMakes),
+    ("nts_map_value_at", ErasedArrays::NeverMakes),
+    // A rejection's reason may be any value a host or a combinator rejects with.
+    ("nts_promise_reason", ErasedArrays::MayMake),
+    // `Promise.all` and `allSettled` settle with an array the runtime makes.
+    ("nts_promise_value", ErasedArrays::MayMake),
+    // Only compiled code calls `nts_raise`, with a value it holds.
+    ("nts_raise_take", ErasedArrays::NeverMakes),
+    ("nts_value_load", ErasedArrays::NeverMakes),
+    ("nts_value_of_boolean", ErasedArrays::NeverMakes),
+    ("nts_value_of_handle", ErasedArrays::MayMake),
+    ("nts_value_of_null", ErasedArrays::NeverMakes),
+    ("nts_value_of_number", ErasedArrays::NeverMakes),
+    // Erases whatever reference it is handed, an array's included.
+    ("nts_value_of_reference", ErasedArrays::MayMake),
+    ("nts_value_of_undefined", ErasedArrays::NeverMakes),
+    ("nts_winrt_unbox", ErasedArrays::MayMake),
+];
+
+/// What an erased-answering helper may answer ([`ErasedArrays`]); `None` for
+/// a helper not answered, which a reader takes as [`ErasedArrays::MayMake`].
+#[must_use]
+pub fn erased_arrays(name: &str) -> Option<ErasedArrays> {
+    ERASED_ANSWERS
+        .binary_search_by(|(known, _)| (*known).cmp(name))
+        .ok()
+        .map(|at| ERASED_ANSWERS[at].1)
+}
+
+/// Every helper [`erased_arrays`] answers, in its sorted order.
+pub fn erased_answer_names() -> impl Iterator<Item = &'static str> {
+    ERASED_ANSWERS.iter().map(|it| it.0)
+}
+
 /// The helper's explicit language-level raising contract. `None` is an
 /// unknown external contract, never permission to erase an exceptional edge.
 #[must_use]

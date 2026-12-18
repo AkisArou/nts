@@ -481,3 +481,78 @@ fn a_settlement_reader_stores_nothing_without_becoming_pure() {
     }
     assert!(runtime::reads_only("nts_promise_is_rejected"));
 }
+
+/// The helpers a header declares to answer an `NtsValue`, through a return
+/// type and name split across lines by clang-format.
+fn erased_answering_helpers(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("NtsValue") {
+        let preceded = rest[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        rest = &rest[at + "NtsValue".len()..];
+        if preceded || !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let after = rest.trim_start();
+        let name: String = after
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if name.starts_with("nts_") && after[name.len()..].trim_start().starts_with('(') {
+            found.push(name);
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+#[test]
+fn erased_answer_declarations_are_read_through_wrapping() {
+    assert_eq!(
+        erased_answering_helpers(
+            "NtsValue nts_a(void);\nstatic inline NtsValue\nnts_b(double v) {\n  NtsValue v = nts_c(1);\n}\nMyNtsValue nts_d(void);"
+        ),
+        ["nts_a", "nts_b"]
+    );
+}
+
+/// Every helper the header declares to answer an erased value says whether it
+/// may make an erased array (`runtime::erased_arrays`), and the table names no
+/// other. `String(value)` of an erased value drops its test of the runtime's
+/// refusal only in a program that cannot make an erased array, and a helper
+/// that answers one without saying so would make that answer wrong silently:
+/// the array's text would wrap past the string limit.
+#[test]
+fn every_erased_answering_helper_says_whether_it_makes_an_array() {
+    let declared = erased_answering_helpers(include_str!("../../../runtime/c/nts_runtime.h"));
+    assert!(
+        declared.len() > 10,
+        "the header read found {} NtsValue-returning helpers; the reader is broken",
+        declared.len()
+    );
+    for name in &declared {
+        assert!(
+            runtime::erased_arrays(name).is_some(),
+            "`{name}` answers an NtsValue and `runtime::erased_arrays` does not say \
+             whether it may make an erased array: add it to ERASED_ANSWERS"
+        );
+    }
+    let answered: Vec<&str> = runtime::erased_answer_names().collect();
+    let mut sorted = answered.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(
+        answered, sorted,
+        "ERASED_ANSWERS must be sorted with no repeats"
+    );
+    for name in answered {
+        assert!(
+            declared.iter().any(|it| it == name),
+            "`{name}` is in ERASED_ANSWERS and the header declares no NtsValue-returning `{name}`"
+        );
+    }
+}

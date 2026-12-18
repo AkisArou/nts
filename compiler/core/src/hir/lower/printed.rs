@@ -712,12 +712,15 @@ fn direct_form(
 /// Whether converting `operand` to a string may print an array's text, which
 /// the runtime refuses past the string limit whatever the program's printers
 /// do (`string_limit::settle`). What the value was before it was erased says:
-/// an erased value may be anything, an array or a template object is one, and
-/// an object whose type is not a class may be an array that satisfies it. A
-/// primitive, a class's instance and the runtime's other objects are not.
+/// an array or a template object is one, and an object whose type is not a
+/// class may be an array that satisfies it. A primitive, a class's instance
+/// and the runtime's other objects are not. An erased value is an array only
+/// in a program that can make an erased array (`erased_arrays`, from
+/// [`may_erase_an_array`]).
 pub(in crate::hir) fn may_print_an_array(
     snapshot: &SemanticSnapshot,
     hierarchy: &Hierarchy,
+    erased_arrays: bool,
     func: &Func,
     operand: ValueId,
 ) -> bool {
@@ -726,8 +729,119 @@ pub(in crate::hir) fn may_print_an_array(
         represented = value;
     }
     match &func.values[represented.0 as usize].ty {
-        HirType::Erased | HirType::Managed(ManagedType::Array(_) | ManagedType::Template) => true,
+        HirType::Erased => erased_arrays,
+        ty => may_be_an_array(snapshot, hierarchy, ty),
+    }
+}
+
+/// Whether a value of a type that is not erased may be an array: an array or
+/// a template object is one, and an object whose type is not a class may be
+/// one that satisfies it.
+fn may_be_an_array(snapshot: &SemanticSnapshot, hierarchy: &Hierarchy, ty: &HirType) -> bool {
+    match ty {
+        HirType::Managed(ManagedType::Array(_) | ManagedType::Template) => true,
         HirType::Managed(ManagedType::Object(ty)) => !is_a_class(snapshot, hierarchy, *ty),
+        HirType::PossiblyUndefined(inner) => may_be_an_array(snapshot, hierarchy, inner),
+        _ => false,
+    }
+}
+
+/// Whether the program can make an erased value that is an array, once for
+/// the whole program: what `String(value)` of an erased value asks before it
+/// keeps its test of the runtime's refusal ([`may_print_an_array`]).
+///
+/// An erased value is made in one of three places, and every other operation
+/// only moves one the program already holds (a load, a block parameter, a
+/// call of the program's own function). It can be an array when
+/// - the program erases a value that may be an array ([`may_be_an_array`]);
+/// - a call outside the program answers one: a runtime helper answers erased
+///   values it made unless its table says it never makes an array
+///   (`runtime::erased_arrays`), and any other external, a native call or an
+///   operation not known to move values may too;
+/// - a host fills a parameter of a function it calls: a root, or a callback
+///   the runtime was handed (`reachable::outside_callers`,
+///   `reachable::callback_names`), unless the parameter is a class's
+///   instance, which holds only what the program wrote into it.
+///
+/// It fails closed: an operation it does not know to move a value, that
+/// answers an erased value or an object that may hold one, may make an array.
+pub(in crate::hir) fn may_erase_an_array(
+    snapshot: &SemanticSnapshot,
+    hierarchy: &Hierarchy,
+    program: &Program,
+) -> bool {
+    let outside: rustc_hash::FxHashSet<&str> = crate::hir::reachable::outside_callers(program)
+        .into_iter()
+        .chain(crate::hir::reachable::callback_names(program))
+        .collect();
+    program.funcs.iter().any(|func| {
+        let from_a_host = outside.contains(func.name.as_str());
+        func.values.iter().any(|op| match &op.kind {
+            OpKind::Erase { value, .. } => {
+                may_be_an_array(snapshot, hierarchy, &func.values[value.0 as usize].ty)
+            }
+            OpKind::Call {
+                callee: super::Callee::External(name),
+                ..
+            } => {
+                may_hold_erased(&op.ty)
+                    && crate::hir::runtime::erased_arrays(name)
+                        != Some(crate::hir::runtime::ErasedArrays::NeverMakes)
+            }
+            // A class's instance holds only what the program's own code
+            // wrote into it: a printer's or a method's receiver the runtime
+            // hands back brings no erased value the program did not make.
+            OpKind::Param(_) => {
+                from_a_host
+                    && may_hold_erased(&op.ty)
+                    && !matches!(&op.ty, HirType::Managed(ManagedType::Object(ty)) if is_a_class(snapshot, hierarchy, *ty))
+            }
+            OpKind::Call {
+                callee:
+                    super::Callee::Direct(_)
+                    | super::Callee::Virtual { .. }
+                    | super::Callee::Closure { .. },
+                ..
+            }
+            | OpKind::BlockParam(_)
+            | OpKind::ArrayGet { .. }
+            | OpKind::ArrayNew { .. }
+            | OpKind::FieldGet { .. }
+            | OpKind::SharedFieldGet { .. }
+            | OpKind::OpenFieldGet { .. }
+            | OpKind::GlobalGet(_)
+            | OpKind::Retain(_)
+            | OpKind::Unerase { .. }
+            | OpKind::Convert(_)
+            | OpKind::FieldView { .. }
+            | OpKind::Optional { .. }
+            | OpKind::OptionalPayload(_)
+            | OpKind::ObjectNew { .. }
+            | OpKind::ClosureStatic
+            | OpKind::ConstNull
+            | OpKind::ConstUndefined => false,
+            _ => may_hold_erased(&op.ty),
+        })
+    })
+}
+
+/// Whether a value of a type may be, or hold, an erased value: an object's
+/// fields are not read here, so any object may.
+fn may_hold_erased(ty: &HirType) -> bool {
+    match ty {
+        HirType::Erased => true,
+        HirType::PossiblyUndefined(inner) => may_hold_erased(inner),
+        HirType::Managed(managed) => match managed {
+            ManagedType::Object(_) => true,
+            ManagedType::Array(element)
+            | ManagedType::Promise(element)
+            | ManagedType::Set(element)
+            | ManagedType::View(element) => may_hold_erased(element),
+            ManagedType::Map(key, value) | ManagedType::Table(key, value) => {
+                may_hold_erased(key) || may_hold_erased(value)
+            }
+            _ => false,
+        },
         _ => false,
     }
 }

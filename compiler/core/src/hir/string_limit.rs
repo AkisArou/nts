@@ -218,11 +218,21 @@ pub fn untested(program: &super::Program) -> Vec<(usize, ValueId)> {
 /// **A conversion that may print an array keeps its test** whatever the
 /// printers do: the runtime's own array text (`nts_array_to_string`, the JVM's
 /// `arrayText`) refuses past the limit. `prints_an_array(func, operand)` says
-/// whether the converted value may be one: an erased value, an array or a
-/// template object, or an object whose type is not a class, which an array
-/// can satisfy (`lower::printed::may_print_an_array`). A primitive, a class's
-/// instance and the runtime's other objects (a map, a view, a date) never
-/// print an array's text.
+/// whether the converted value may be one: an array or a template object, an
+/// object whose type is not a class, which an array can satisfy, or an erased
+/// value in a program that can make an erased array
+/// (`lower::printed::may_print_an_array`). A primitive, a class's instance
+/// and the runtime's other objects (a map, a view, a date) never print an
+/// array's text.
+///
+/// Whether a program can make an erased array is one fact for the whole
+/// program (`lower::printed::may_erase_an_array`), and it fails closed: it
+/// holds where the program erases a value that may be an array, where a call
+/// outside the program answers an erased value or an object that may hold
+/// one (a runtime helper unless its table answers that it never makes one,
+/// `runtime::erased_arrays`), or where a host fills an erased parameter of a
+/// root or a callback. It applies only to an erased operand; an array, a
+/// template object or such an object keeps its test in every program.
 pub(super) fn settle(
     program: &mut super::Program,
     prints_an_array: impl Fn(&Func, ValueId) -> bool,
