@@ -70,7 +70,7 @@ import { candidateExitReceipt } from "../landing/candidate-environment.ts";
 import { launcherEnvironment } from "../landing/run.ts";
 import { HostStateError } from "../gate/host-state.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
-import { admitLive, alive, gib, jobCharge, jobGrowth, leaveStarted, LINE_DIR, LINE_ENV, lineWait, nestedRunForecast, processIdentity, readStarted, writeStarted, type LineWait, type NestedForecast, type ProcessIdentity } from "../gate/live-admission.ts";
+import { admitLive, alive, gib, jobCharge, jobGrowth, leaveStarted, LINE_DIR, LINE_ENV, lineWait, nestedRunForecaster, processIdentity, readStarted, writeStarted, type LineWait, type NestedForecast, type ProcessIdentity } from "../gate/live-admission.ts";
 import { keyForecast, recordJobPeak, samplePeak, startedEntry } from "../gate/job-admission.ts";
 import { historyFile, KEY, shareHistory } from "../gate/step-scheduling.ts";
 import { placeForOom, PRIORITIES, rankOfSlice, type Priority } from "../gate/ranks.ts";
@@ -357,6 +357,7 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   // line counts (see the header): republished when it moves by 64 MiB, or
   // when the figure that decides it changes.
   let nested: NestedForecast | undefined;
+  const forecastNested = nestedRunForecaster(entry.peakBytes);
   const publishNested = () => {
     if (!registered || own === line) return;
     let next: NestedForecast;
@@ -366,9 +367,8 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
         try { charge = jobCharge(job.measure, host); } catch { /* gone as it was read: its whole forecast counts */ }
         return { growth: jobGrowth(job, charge), run: job.key === null, waiting: job.waiting };
       });
-      // Refuted by the most it has held (its sampler's high-water mark), not only by what it holds now.
-      const charge = host.cgroupCharge(group);
-      next = nestedRunForecast(inner, entry.peakBytes, charge, Math.max(charge, sampler?.current() ?? 0));
+      // Refuted by the most it has been seen to hold, by these readings or its sampler's, not only by what it holds now.
+      next = forecastNested(inner, host.cgroupCharge(group), sampler?.current() ?? 0);
     } catch (error) { next = { toCome: null, sumBytes: null, envelopeBytes: null, decided: "key", why: `its own line or slice cannot be read: ${String(error)}` }; }
     const moved = nested === undefined || next.decided !== nested.decided || (next.toCome !== null && nested.toCome !== null && Math.abs(next.toCome - nested.toCome) >= 64 * 2 ** 20);
     if (!moved) return;

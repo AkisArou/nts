@@ -3075,9 +3075,9 @@ the tooling strict checker owns the source's type checking.
     run's own line counts (`nestedRunForecast`): its started jobs' growth and
     the step its gate run waits to start, bounded by the key's peak less what
     the run holds, the same smaller-of-sum-and-envelope as a landing's. The
-    key's peak is refuted once the run has held more at any sample (its
-    sampler's high-water mark), and stays refuted when its charge falls
-    back. The key's figure stands
+    key's peak is refuted once the run has been seen to hold more, by the
+    controller's own readings or its sampler's high-water mark, and stays
+    refuted when its charge falls back. The key's figure stands
     alone while no gate run is registered in the run's line, while its gate
     run publishes no waiting step (a runner from before it), and while that
     step was never measured: a step waiting unseen in the run's line would

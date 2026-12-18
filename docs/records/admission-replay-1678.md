@@ -56,42 +56,53 @@ production `stepForecast`, each run forecast only from the runs before it.
   counted forecast is the one its start record in the run's line names (the
   summary's `measured_peak_bytes` is the runaway bound's, which differs for
   the Rust tests), else the summary's.
-- **The control is the log itself:** the logged figures through
-  `decideStart`, which must refuse what the line refused.
+- **Every logged size is an interval.** The log prints each size to its
+  last digit, so the room the line saw is the intersection of the printed
+  room's interval, the interval its available, kept and growth figures give,
+  and the refusal itself: every message says the room was below the floor,
+  including one whose room prints as the floor. The current forecast changes
+  that room by the share counted then less the share counted now, each
+  published within a publish step (64 MiB) of its steps' growth.
+- **The control is the counted figure:** it leaves the room as the line saw
+  it, so it starts a wait only where the logged figures contradict their own
+  refusal.
 - **Charges were never logged,** so the gate run's logged share of the growth
   fixes only their sum. The replay searches every split of charges, each step
-  at most its recorded peak, that gives the logged share within its rounding,
-  and counts a wait as started only when the current forecast starts it at
-  every split. A wait it starts at some splits only is unclassifiable; a state
-  no split explains is not replayed.
+  at most its recorded peak, that gives the logged share within its rounding.
+  A wait is started only when the current forecast starts it at the least
+  room every interval and split allows; one it starts at the most room only
+  is unclassifiable. A state no split explains is not replayed.
+- **The pressure check is not in the log**, since a room refusal is decided
+  first: the replay takes pressure as low. No wait in the window was logged
+  for pressure, and all 1,265 wait messages in it are room refusals the
+  replay parses (`unparsed-out.txt`).
 - **Tokens at the peak were not kept before this change,** only the most an
   elastic step held at any time; the replay qualifies those rows by it, the
   forecast's evidence at its most favourable. Runs from this change on record
   the tokens at the peak (`memory.peak_tokens`).
 
-222 runs, 2,822 step starts, 972 waits for memory (156,576 s).
+223 runs, 2,824 step starts, 972 waits for memory (156,576 s).
 
-| figure | waits started | seconds saved | waits started at some charge splits only | starts below recorded peaks |
+| figure | waits started | seconds saved | waits started at the most room only | starts below recorded peaks |
 | --- | ---: | ---: | ---: | ---: |
-| counted then (logged control) | 7 | – | – | 193 |
-| stepForecast | 326 | 18,104 | 51 | 153 (63 where the counted figure was not) |
+| counted then (control) | 0 | – | – | 193 |
+| stepForecast | 324 | 17,651 | 93 | 153 (63 where the counted figure was not) |
 
-1,184 wait states were replayed. 18 waited with room above the floor
-(pressure or a higher rank held them) and 39 had a logged share no split of
-charges up to the steps' recorded peaks reaches; neither is replayed. The
-control's 7 starts are all states logged at 3.9 GiB of room whose rounded
-figures give 4.0 GiB (`control-out.txt`): the log's own rounding, not the
-replay's. The whole-peak forecast starts below the recorded peaks less often
-than the counted figure. Its 63 new cases are steps whose run exceeded all
-five kept peaks, which no forecast from history sees. No step of these runs
-was killed. Of the 326 waits started, 2 could have left under 2 GiB had the
-run then reached its running steps' and the starter's recorded peaks at once;
-the timeline each run now records is what measures that.
+1,202 wait states were replayed; 39 had a logged share no split of charges
+up to the steps' recorded peaks reaches and are not. No state's figures
+contradict its refusal. The whole-peak forecast starts below the recorded
+peaks less often than the counted figure. Its 63 new cases are steps whose
+run exceeded all five kept peaks, which no forecast from history sees. No
+step of these runs was killed. Of the 324 waits started, 2 could have left
+under 2 GiB had the run then reached its running steps' and the starter's
+recorded peaks at once; the timeline each run now records is what measures
+that.
 
-The first version of this replay (before review) clamped the run's held
-memory at zero where the logged growth exceeded its steps' forecasts, read
-the runaway bound's forecast for the Rust tests and assumed one split of
-charges. It reported 360 waits admitted; those figures are withdrawn.
+Earlier versions of this replay are withdrawn. The first clamped the run's
+held memory at zero where the logged growth exceeded its steps' forecasts,
+read the runaway bound's forecast for the Rust tests and assumed one split of
+charges (360 waits). The second held the printed figures exact and skipped
+refusals whose room printed as the floor (326 waits, 51 unclassifiable).
 
 ## Alternatives measured (exploration scripts)
 
@@ -132,8 +143,9 @@ Kept in `~/.cache/nts-scratch/1678/` unless named otherwise:
 
 | file | SHA-256 |
 | --- | --- |
-| `replay-report3.md` (the committed tool's output) | `c63a469e3953d70e7d4ee86202295157557bc4c4b79628fff2eeae90b6dae029` |
-| `control-out.txt` (the control's starts and their logged figures) | `124b4becce5f20d4efe605c32d49123abadb19b6659aed1f98432c8008e5a8f0` |
+| `replay-report4.md` (the committed tool's output) | `7291c25f4d37d6f42db1e97ade0b2de4263470745b85a7ab3519afd7bfbac7cf` |
+| `unparsed-out.txt` (wait messages in the window, and those the replay parses) | `820b469fc343ccd428dbd40d35dc00aa0294f3e697da121676b25f4b956310c1` |
+| `replay-report3.md` (the withdrawn second version's output) | `c63a469e3953d70e7d4ee86202295157557bc4c4b79628fff2eeae90b6dae029` |
 | `replay-report.md` (the withdrawn first version's table) | `4b82647527738c9769ff23d66f1e6709b30e9beb3130c9d491b2a5d77d1fb3ad` |
 | `runs.jsonl` (per-run step intervals, peaks, tokens) | `27cd8932fb6a98749c7c5833491797e115ca716be437c7c19fbbdd19e5141aca` |
 | `waits.jsonl` (each logged wait's states) | `37734bfe37029e9eb98f9a2dc1878952ae4076fef824dcb953d9b08e89bbd46c` |

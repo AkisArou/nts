@@ -15,7 +15,7 @@ import { randomUUID } from "node:crypto";
 import {
   admitLive, alive, decideStart, enterLine, jobGrowth, landingHeadroom, landingP90, landingPeaks, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
   readLine, readStarted, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, JOB_ENV, LOG_DIR, STARTED_VERSION, startedGrowth, startedJobCoversProcess, rankGroup, rankParentGroup,
-  appendLog, countedGrowth, gib, landingForecast, describeLandingForecast, LANDING_MIN_SAMPLES, LANDING_PEAK_SAMPLES, nestedRunForecast, publishRunGrowth, startedProblem, recentRustTestForecastMisses, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type LandingPeaks, type JointAdmission, type StartedJob, type Waiter,
+  appendLog, countedGrowth, gib, landingForecast, describeLandingForecast, LANDING_MIN_SAMPLES, LANDING_PEAK_SAMPLES, nestedRunForecast, nestedRunForecaster, publishRunGrowth, startedProblem, recentRustTestForecastMisses, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type LandingPeaks, type JointAdmission, type StartedJob, type Waiter,
 } from "./live-admission.ts";
 import { parseShown, rankSliceProperties, reconcileRankSlices, sliceChanges } from "./rank-slices.ts";
 import { rankMemoryLowDropIns } from "./rank-slice-drop-ins.ts";
@@ -1746,6 +1746,14 @@ test("a full-check run in the machine's line counts the smaller of its key's pea
   assert.equal(decideStart(agent, [agent], overran(fellBack.toCome!)).start, false, "8 GiB still to come leaves 2 GiB of 10: the agent waits");
   assert.equal(decideStart(agent, [agent], overran(nestedRunForecast([{ growth: 7 * GiB, run: true, waiting: GiB }], 22 * GiB, 18 * GiB).toCome!)).start, true,
     "the control: refuted by what it holds now alone, the stale 4 GiB envelope would have let the agent start");
+  // The controller and the worker sample independently: a controller reading of 24 GiB the worker missed (it saw 20 GiB) still refutes the key after the run falls to 18 GiB.
+  const forecaster = nestedRunForecaster(22 * GiB), due = [{ growth: 7 * GiB, run: true, waiting: GiB }];
+  assert.equal(forecaster(due, 20 * GiB, 20 * GiB).decided, "envelope", "under its key: 2 GiB is the smaller");
+  assert.equal(forecaster(due, 24 * GiB, 20 * GiB).why, "it has held more than its key's peak");
+  const after = forecaster(due, 18 * GiB, 20 * GiB);
+  assert.deepEqual([after.toCome, after.decided], [8 * GiB, "sum"], "the controller's own 24 GiB reading is kept across its samples");
+  assert.equal(nestedRunForecaster(22 * GiB)(due, 18 * GiB, 20 * GiB).toCome, 4 * GiB, "the control: a forecaster that never saw the 24 GiB reading caps it at 4 GiB");
+  assert.equal(decideStart(agent, [agent], overran(after.toCome!)).start, false);
   // Without what its gate run waits to start, its key's figure stands: a step waiting unseen would let lower ranks take its room.
   for (const [jobs, why] of [[[], "no gate run is registered in its own line"], [[{ growth: GiB, run: true, waiting: undefined }], "its gate run publishes no waiting step"],
     [[{ growth: GiB, run: true, waiting: null }], "its gate run waits to start a step never measured"]] as const) {

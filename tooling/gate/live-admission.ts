@@ -647,6 +647,17 @@ export function nestedRunForecast(inner: readonly { growth: number; run: boolean
     : { toCome: sumBytes, sumBytes, envelopeBytes, decided: "sum", why: "what its own line counts is the smaller" };
 }
 
+/**
+ * A controller's `nestedRunForecast` across its samples: the key's peak stays
+ * refuted by the most the run has been seen to hold, by the controller's own
+ * charge readings and by its sampler's high-water mark alike. The two sample
+ * independently, so either may be the only one to see an overrun.
+ */
+export function nestedRunForecaster(peakBytes: number | null): (inner: Parameters<typeof nestedRunForecast>[0], charge: number, sampled: number) => NestedForecast {
+  let most = 0;
+  return (inner, charge, sampled) => { most = Math.max(most, charge, sampled); return nestedRunForecast(inner, peakBytes, charge, most); };
+}
+
 /** Every live started job's growth still to come in `dir`. A job whose charge cannot be read counts its whole peak. */
 export function startedGrowth(dir: string, host: Pick<HostObservations, "cgroupCharge" | "processCharge">,
   isAlive: (owner: ProcessIdentity) => boolean = alive): AdmittedGrowth[] {
