@@ -498,6 +498,19 @@ export function errorInAnArrayText(over: boolean): string {
   }
 }
 
+/** An array's own text, which the runtime prints (`Array.prototype.toString`
+ * of erased elements): two parts and a separator pass the limit, and the
+ * runtime refuses before it copies, so the conversion throws. */
+export function arrayText(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  const parts: unknown[] = [part, part];
+  try {
+    return String(String(parts).length);
+  } catch (error) {
+    return describe(error);
+  }
+}
+
 /** A console line, which joins its arguments before it writes them. */
 export function consoleLine(over: boolean): string {
   const part = over ? halfPlusTwo() : units(3);

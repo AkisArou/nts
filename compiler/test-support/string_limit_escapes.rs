@@ -115,6 +115,8 @@ errorText false 8
 errorText true Invalid string length
 errorInAnArrayText false 8
 errorInAnArrayText true Invalid string length
+arrayText false 7
+arrayText true Invalid string length
 consoleLine false written
 consoleLine true Invalid string length";
 
