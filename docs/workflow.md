@@ -2905,7 +2905,7 @@ the tooling strict checker owns the source's type checking.
   and what) and the unattributed rest. A last figure is what is not available
   outside every row. A job's measure arrives as parts, each in the cgroup
   that holds it, and each part counts once, in the deepest row that contains
-  it. `--json` prints the same in a `kind: "memory"` envelope at version 6.
+  it. `--json` prints the same in a `kind: "memory"` envelope at version 7.
   Readers check the version before reading the payload and name the received
   and expected versions when they differ. Adding, removing or retyping a
   serialized field requires a version bump. Charges and the one-level listing
@@ -2919,9 +2919,8 @@ the tooling strict checker owns the source's type checking.
   - The line is one file per waiter, ordered by rank and then arrival; a dead
     waiter's file is dropped. The head starts when MemAvailable less the
     growth still to come from started jobs at its rank or higher meets the
-    start floor, and memory PSI `full` avg10 is under its threshold. A landing
-    start counts the forecast growth of started landing jobs. Other ranks
-    account for a running or waiting landing through its headroom: the
+    start floor, and memory PSI `full` avg10 is under its threshold. Other
+    ranks account for a running or waiting landing through its headroom: the
     landing's protection less what the landing slice holds. The protection
     is one figure read in two places, and the larger counts, never their
     sum: the landing slice's `memory.low`, which the landing service sets
@@ -2935,6 +2934,18 @@ the tooling strict checker owns the source's type checking.
     through `HostObservations`, whose fixture capability owns it, so the
     host's landing never holds a fixture's line. The kernel reclaims from
     lower ranks first.
+  - A landing start counts the forecast growth of started landing jobs,
+    bounded by the headroom's figure: the landing is forecast by its
+    measured envelope, the p90 of its whole-landing peaks, less what its
+    slice holds. A sum of each step's own peak is no forecast of the joint
+    peak of steps that do not peak together, so the envelope bounds it. The
+    sum counts whole when it is the smaller, when the log holds fewer
+    whole-landing peaks than a p90 needs, and once the slice holds more than
+    the envelope, which refutes it. A landing that grows past its envelope
+    takes its memory from lower ranks, in their reclaim and OOM order: that
+    overrun falls on them, never on the landing's bound. The start record,
+    the wait reason and `admit.ts --status` (`landing_forecast`) name the
+    sum, the envelope and which decided.
   - A started job is registered in the line's `started/` folder until it
     ends; a dead owner's entry is dropped. The start is decided again under
     the line's lock, and the job's entry is written before its waiter leaves

@@ -15,7 +15,7 @@ import { randomUUID } from "node:crypto";
 import {
   admitLive, alive, decideStart, enterLine, jobGrowth, landingHeadroom, landingP90, landingPeaks, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
   readLine, readStarted, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, JOB_ENV, LOG_DIR, STARTED_VERSION, startedGrowth, startedJobCoversProcess, rankGroup, rankParentGroup,
-  appendLog, countedGrowth, publishRunGrowth, recentRustTestForecastMisses, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type JointAdmission, type StartedJob, type Waiter,
+  appendLog, countedGrowth, gib, landingForecast, describeLandingForecast, LANDING_MIN_SAMPLES, LANDING_PEAK_SAMPLES, publishRunGrowth, recentRustTestForecastMisses, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type JointAdmission, type StartedJob, type Waiter,
 } from "./live-admission.ts";
 import { parseShown, rankSliceProperties, reconcileRankSlices, sliceChanges } from "./rank-slices.ts";
 import { rankMemoryLowDropIns } from "./rank-slice-drop-ins.ts";
@@ -51,7 +51,7 @@ const GiB = 2 ** 30;
 const me = processIdentity(process.pid)!;
 const waiter = (id: string, rank: Waiter["rank"], arrived: number, fields: Partial<Waiter> = {}): Waiter => ({ id, rank, arrived, ...me, what: id, ...fields });
 const machine = (fields: Partial<AdmissionObservation> = {}): AdmissionObservation =>
-  ({ availableBytes: 16 * GiB, memoryFullAvg10: 0, landingChargeBytes: null, landingP90Bytes: 10 * GiB, landingProtectionBytes: 0, growth: [], ...fields });
+  ({ availableBytes: 16 * GiB, memoryFullAvg10: 0, landingChargeBytes: null, landingP90Bytes: 10 * GiB, landingPeakSamples: LANDING_PEAK_SAMPLES, landingProtectionBytes: 0, growth: [], ...fields });
 
 test("a job starts at the start floor and not below it; nothing knows its size", () => {
   const self = waiter("self", "agent", 1);
@@ -524,6 +524,114 @@ test("the December 1 landing holds its OOM tooling start and admits the healthy 
   });
   assert.equal(decideStart(tooling, [], retry).roomBytes, 6_841_560_128);
   assert.equal(decideStart(tooling, [], retry).start, true, "admit even before tests receive any of the charge");
+});
+
+// The 2026-12-17T12:14:58Z `admit.ts --status` (scratch coordinator/admit-status-1217T1215.txt,
+// SHA-256 ecaf183a...c3): the landing's `records` step at the head for 541 s with 21.7 GiB
+// available, behind its own run's 20.8 GiB of summed step forecasts (tests and tooling).
+const SNAPSHOT_1217 = {
+  availableBytes: Math.round(21.7 * GiB), protection: Math.round(14.3 * GiB), landingSlice: Math.round(1.7 * GiB),
+  landingRun: Math.round(20.8 * GiB), agent1511: Math.round(5.1 * GiB), fullCheckCore: Math.round(20.9 * GiB),
+};
+function snapshot1217(fields: Partial<AdmissionObservation> = {}) {
+  const at = SNAPSHOT_1217;
+  const observation = machine({
+    availableBytes: at.availableBytes, landingChargeBytes: at.landingSlice, landingP90Bytes: at.protection, landingProtectionBytes: at.protection,
+    growth: [growing("gate run c22990477936-1797509016699", "landing", at.landingRun), growing("1511 typescript records", "agent", at.agent1511),
+      growing("full check run core-2ed9160a746b", "full-check", at.fullCheckCore)],
+    ...fields,
+  });
+  const records = waiter("records", "landing", 1);
+  const waiting = [records, waiter("1478-round2-core", "agent", 2), waiter("typescript-c", "agent", 3), waiter("1661 reviewed compiler pin", "agent", 4),
+    waiter("record-oracles", "full-check", 5), waiter("hourly count", "full-check", 6)];
+  return { observation, records, waiting };
+}
+
+test("the December 17 snapshot: the landing's records step starts within its envelope, and no lower-rank decision changes", () => {
+  const { observation, records, waiting } = snapshot1217();
+  const at = SNAPSHOT_1217;
+  const started = decideStart(records, waiting, observation);
+  assert.equal(started.start, true);
+  assert.equal(started.growthBytes, at.protection - at.landingSlice, "the envelope less what the slice holds");
+  assert.equal(started.roomBytes, at.availableBytes - (at.protection - at.landingSlice));
+  assert.equal(gib(started.roomBytes), "9.1 GiB");
+  assert.deepEqual(started.landing, { sumBytes: at.landingRun, envelopeBytes: at.protection, noEnvelope: null, chargeBytes: at.landingSlice,
+    countedBytes: at.protection - at.landingSlice, decided: "envelope", samples: LANDING_PEAK_SAMPLES });
+  // The counterfactual: the same reading without an envelope is the 541 s wait.
+  const unbounded = { ...observation, landingPeakSamples: 0 };
+  const waited = decideStart(records, waiting, unbounded);
+  assert.equal(waited.start, false);
+  assert.equal(gib(waited.roomBytes), "921.6 MiB");
+  assert.match(waited.reason!, /20\.8 GiB still to come for 1 started job, most for gate run c22990477936-1797509016699 \(20\.8 GiB\); no landing envelope \(0 whole-landing peaks, fewer than the 5 an envelope needs\)\) is below the 4\.0 GiB start floor/);
+  // Every lower-rank waiter decides exactly as it did: the envelope is a landing start's alone.
+  for (const self of waiting.slice(1)) {
+    assert.deepEqual(decideStart(self, waiting, observation), decideStart(self, waiting, unbounded), self.what);
+    assert.equal(decideStart(self, waiting, observation).landing, null);
+  }
+  // With the landing step started, its run's growth takes the step's forecast; the line behind it still holds.
+  const after = { ...observation, growth: [...observation.growth.slice(1), growing("gate run c22990477936-1797509016699", "landing", at.landingRun + Math.round(1.5 * GiB))] };
+  const behind = waiting.slice(1);
+  const agent = decideStart(behind[1]!, behind, after);
+  assert.equal(agent.start, false, "an agent job is still held");
+  assert.match(agent.reason!, /^1 ahead of it, first 1478-round2-core \(agent\)$/);
+  const background = decideStart(behind[3]!, behind, after);
+  assert.equal(background.start, false);
+  assert.equal(background.headroomBytes, at.protection - at.landingSlice, "other ranks keep the same landing figure as headroom");
+  assert.equal(background.growthBytes, at.agent1511 + at.fullCheckCore, "lower ranks count their own and higher ranks' growth, as before");
+  for (const self of behind) assert.deepEqual(decideStart(self, behind, after), decideStart(self, behind, { ...after, landingPeakSamples: 0 }), self.what);
+});
+
+test("a landing start counts no envelope until the log holds enough whole-landing peaks for a p90", () => {
+  const { observation, records, waiting } = snapshot1217();
+  const short = decideStart(records, waiting, { ...observation, landingPeakSamples: LANDING_MIN_SAMPLES - 1 });
+  assert.equal(short.start, false);
+  assert.equal(short.growthBytes, SNAPSHOT_1217.landingRun, "one peak short of the minimum: the full sum");
+  assert.equal(short.landing?.decided, "sum");
+  assert.match(short.landing!.noEnvelope!, /^4 whole-landing peaks, fewer than the 5 an envelope needs$/);
+  const enough = decideStart(records, waiting, { ...observation, landingPeakSamples: LANDING_MIN_SAMPLES });
+  assert.deepEqual([enough.start, enough.landing?.decided], [true, "envelope"]);
+  const unprotected = decideStart(records, waiting, { ...observation, landingP90Bytes: 0, landingProtectionBytes: 0 });
+  assert.deepEqual([unprotected.start, unprotected.growthBytes, unprotected.landing?.noEnvelope], [false, SNAPSHOT_1217.landingRun, "no landing protection"]);
+});
+
+test("a landing start's envelope bounds only growth still to come: never below nothing, and refuted once the slice passes it", () => {
+  const self = waiter("step", "landing", 1), envelope = 14 * GiB;
+  const at = (landingChargeBytes: number, run: number) => decideStart(self, [], machine({ availableBytes: 8 * GiB, landingChargeBytes,
+    landingP90Bytes: envelope, landingProtectionBytes: envelope, growth: [growing("landing-run", "landing", run)] }));
+  const near = at(envelope - GiB / 2, 6 * GiB);
+  assert.deepEqual([near.growthBytes, near.landing?.decided, near.start], [GiB / 2, "envelope", true], "min(sum, envelope less charge)");
+  const full = at(envelope, 6 * GiB);
+  assert.deepEqual([full.growthBytes, full.landing?.decided, full.roomBytes], [0, "envelope", 8 * GiB], "an envelope met to the byte leaves nothing to come");
+  const past = at(envelope + 1, 6 * GiB);
+  assert.deepEqual([past.growthBytes, past.landing?.decided, past.start], [6 * GiB, "sum", false], "a slice past its envelope has refuted it: the sum counts");
+  assert.match(past.landing!.noEnvelope!, /^the landing holds 14\.0 GiB, past its 14\.0 GiB envelope$/);
+  const within = at(GiB, 3 * GiB);
+  assert.deepEqual([within.growthBytes, within.landing?.decided], [3 * GiB, "sum"], "a sum inside the envelope counts whole: the same rank's forecast is never dropped");
+  assert.equal(describeLandingForecast(within.landing!), "3.0 GiB to come by the sum of its started jobs' forecasts; its envelope 14.0 GiB (p90 of 20 whole landings) less the 1.0 GiB it holds");
+  assert.equal(describeLandingForecast(near.landing!), "512.0 MiB to come by its envelope 14.0 GiB (p90 of 20 whole landings) less the 13.5 GiB it holds, below the 6.0 GiB its started jobs' forecasts sum to");
+});
+
+test("a landing within its envelope still waits while what is available is below the floor", () => {
+  const { observation, records, waiting } = snapshot1217();
+  const counted = SNAPSHOT_1217.protection - SNAPSHOT_1217.landingSlice;
+  const below = decideStart(records, waiting, { ...observation, availableBytes: counted + START_FLOOR_BYTES - 1 });
+  assert.equal(below.start, false);
+  assert.equal(below.landing?.decided, "envelope");
+  assert.equal(below.roomBytes, START_FLOOR_BYTES - 1);
+  assert.match(below.reason!, /still to come for the landing by its envelope 14\.3 GiB less the 1\.7 GiB it holds, below the 20\.8 GiB its 1 started job forecast, most for gate run c22990477936-1797509016699 \(20\.8 GiB\)\) is below the 4\.0 GiB start floor$/);
+  assert.equal(decideStart(records, waiting, { ...observation, availableBytes: counted + START_FLOOR_BYTES }).start, true, "exactly the floor starts");
+  assert.equal(decideStart(records, waiting, { ...observation, memoryFullAvg10: PRESSURE_FULL_MAX }).start, false, "pressure still holds it");
+});
+
+test("a landing forecast reads its envelope's samples from the line's log", t => {
+  const dir = testScratch(t, "landing-envelope-samples");
+  const observe = () => liveObservation(hostObservations(ownMemory(join(dir, "memory"))), dir, () => [growing("landing-run", "landing", 20 * GiB)]);
+  for (let n = 0; n < LANDING_MIN_SAMPLES - 1; n++) recordRunPeak(dir, "landing", `landing ${n}`, 14 * GiB, null, () => {}, true);
+  assert.deepEqual([observe().landingPeakSamples, landingForecast(observe()).decided], [LANDING_MIN_SAMPLES - 1, "sum"]);
+  recordRunPeak(dir, "landing", "landing 4", 14 * GiB, null, () => {}, true);
+  recordRunPeak(dir, "landing", "a partial run", 30 * GiB, null, () => {}, false);
+  assert.equal(observe().landingPeakSamples, LANDING_MIN_SAMPLES, "only whole landings are samples");
+  assert.deepEqual([landingForecast(observe()).envelopeBytes, landingForecast(observe()).decided], [14 * GiB, "envelope"]);
 });
 
 test("the machine line counts Rust forecast misses over the last day", t => {
@@ -1427,11 +1535,15 @@ test("the December 5 tooling start, replayed with the full check's history: its 
   assert.deepEqual(forecast, { peakBytes: 799_344_348 * TOOLING_WIDTH, borrowed: [fullCheck] });
   assert.ok(forecast.peakBytes! >= DECEMBER_5.toolingPeak, "the borrowed forecast covers the peak tooling reached");
   assert.deepEqual(record.forecast, { peak_bytes: forecast.peakBytes, borrowed: [fullCheck] }, "the start record names where its forecast came from");
-  assert.equal(next.growthBytes, DECEMBER_5.runToCome + forecast.peakBytes!);
+  assert.equal(next.landing?.sumBytes, DECEMBER_5.runToCome + forecast.peakBytes!);
+  assert.equal(next.growthBytes, DECEMBER_5.protection - DECEMBER_5.next.landingChargeBytes, "the sum passes the landing's envelope, which bounds it");
   assert.equal(next.start, false, "example-refusals waits for tooling's growth");
-  assert.match(next.reason!, /still to come for 1 started job, most for gate run e01ce058d5eb-1796462948491 .* below the 4\.0 GiB start floor/);
+  assert.match(next.reason!, /still to come for the landing by its envelope 17\.0 GiB less the 892\.7 MiB it holds, below the 21\.6 GiB its 1 started job forecast, most for gate run e01ce058d5eb-1796462948491 .* below the 4\.0 GiB start floor/);
   assert.deepEqual(next.largestGrowth?.borrowed, { tooling: [fullCheck] }, "what holds it names the history");
   assert.deepEqual(status.started.map(row => [row.what, row.borrowed]), [["gate run e01ce058d5eb-1796462948491", { tooling: [fullCheck] }]], "--status names it");
+  assert.ok(!("unavailable" in status.landing_forecast), JSON.stringify(status.landing_forecast));
+  assert.deepEqual([status.landing_forecast.sumBytes, status.landing_forecast.decided, status.landing_forecast.noEnvelope],
+    [DECEMBER_5.runToCome + forecast.peakBytes!, "sum", "0 whole-landing peaks, fewer than the 5 an envelope needs"], "--status names the landing's forecast and what decided it");
 });
 
 test("the December 5 tooling start, replayed with no history anywhere: the quarter rule, as the ledger recorded it", async t => {
@@ -1440,6 +1552,7 @@ test("the December 5 tooling start, replayed with no history anywhere: the quart
   assert.deepEqual(forecast, { peakBytes: null, borrowed: [] });
   assert.deepEqual(record.forecast, { peak_bytes: null, borrowed: [] });
   assert.equal(next.growthBytes, DECEMBER_5.runToCome, "a quarter of tooling's charge of nothing: the ledger's unchanged figure");
+  assert.equal(next.landing?.decided, "sum", "within the envelope, the sum counts whole");
   assert.equal(next.roomBytes, DECEMBER_5.next.room, "line 7428's room, to the byte");
   assert.equal(next.start, true);
   assert.equal(next.largestGrowth?.borrowed, undefined);

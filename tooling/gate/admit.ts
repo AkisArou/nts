@@ -52,9 +52,10 @@ import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { prepareCommandExec, registerCommandCloser, runAsCommand } from "../differential/command-entry/main.ts";
-import { hostObservations, type HostObservations } from "./host-observations.ts";
-import { admitLive, alive, appendLog, gib, JOB_ENV, jobCharge, jobGrowth, landingKernelProtection, leaveStarted, lineDir, lockLine, parseBytes, readLine, readStarted, recentOomRetries,
-  recentRustTestForecastMisses, LINE_DIR, protectedGroups, writeStarted, type JointAdmission } from "./live-admission.ts";
+import { HostObservationError, hostObservations, type HostObservations } from "./host-observations.ts";
+import { admitLive, alive, appendLog, describeLandingForecast, gib, JOB_ENV, jobCharge, jobGrowth, landingForecast, landingKernelProtection, leaveStarted, lineDir, liveObservation, lockLine,
+  parseBytes, readLine, readStarted, recentOomRetries, recentRustTestForecastMisses, LINE_DIR, protectedGroups, writeStarted, type JointAdmission,
+  type LandingForecast } from "./live-admission.ts";
 import { LANDING_HOME } from "../landing/layout.ts";
 import { lastReleaseWake, type ReleaseWake } from "../landing/release-wake.ts";
 import { describeLayer, landingProtectionLayers, userManagerShow, type ManagerShow, type ProtectionLayer } from "./landing-protection.ts";
@@ -397,7 +398,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
 // ---------------------------------------------------------------------------
 
 // Bump this version whenever a serialized field is added, removed or retyped.
-const LINE_STATUS_VERSION = 6;
+const LINE_STATUS_VERSION = 7;
 
 export type LineStatus = {
   version: typeof LINE_STATUS_VERSION; kind: "memory"; at: string; line_dir: string;
@@ -423,6 +424,13 @@ export type LineStatus = {
    */
   landing_protection: { bytes: number | null; checking: boolean | null; stale: boolean; unread: string | null;
     raised?: ProtectionLayer[]; layers_unread?: string; last_wake?: ReleaseWake };
+  /**
+   * The landing's growth still to come as a landing start counts it now
+   * (live-admission.ts's `landingForecast`): its started jobs' summed
+   * forecast, its envelope less what its slice holds, and which of them
+   * decided; or why the machine could not be read. Version 7 added it.
+   */
+  landing_forecast: LandingForecast | { unavailable: string };
   holders: MemoryHolders | { unavailable: string };
 };
 
@@ -492,7 +500,16 @@ export function lineStatus(env: NodeJS.ProcessEnv = process.env, landingHome: st
     oom_retries: recentOomRetries(dir, lastDay),
     rust_test_forecast_misses: recentRustTestForecastMisses(dir, lastDay),
     landing_protection: landingProtectionStatus(host, landingHome, env, userManagerShow),
+    landing_forecast: landingForecastStatus(host, dir),
     holders };
+}
+
+function landingForecastStatus(host: HostObservations, dir: string): LineStatus["landing_forecast"] {
+  try { return landingForecast(liveObservation(host, dir)); }
+  catch (error) {
+    if (!(error instanceof HostObservationError)) throw error;
+    return { unavailable: error.message };
+  }
 }
 
 export function describeProtection(protection: LineStatus["landing_protection"]): string {
@@ -524,6 +541,7 @@ function describeStatus(status: LineStatus): string {
     ...status.oom_retries.map(row => `    ${String(row.at).slice(0, 19)}  run ${String(row.run)}  ${row.retried ? "ran again" : "not run again"}  status ${String(row.status)}  ${String(row.what)}`),
     `  Rust test forecast misses in the last day: ${status.rust_test_forecast_misses}`,
     describeProtection(status.landing_protection),
+    `  landing forecast: ${"unavailable" in status.landing_forecast ? `unavailable: ${status.landing_forecast.unavailable}` : describeLandingForecast(status.landing_forecast)}`,
     ...("unavailable" in status.holders ? [`  held now: unavailable: ${status.holders.unavailable}`] : describeHolderRows(status.holders)),
   ];
   return lines.join("\n") + "\n";
