@@ -90,9 +90,9 @@ const CHECKER_UNKNOWN = new Set(values("sc")
 // node stops accepting one.
 const NODE_ONLY = new Set(["\\p{WSpace}"]);
 
-function probe(literals: string[]): string {
+function probe(literals: string[], flags: string): string {
   const lines = literals.map((escape) =>
-    `out.push(${JSON.stringify(escape)} + " " + (census(/${escape}/gu, text) >>> 0).toString(16));`);
+    `out.push(${JSON.stringify(escape)} + " " + (census(/${escape}/${flags}, text) >>> 0).toString(16));`);
   return `
 function census(pattern: RegExp, text: string): number {
   let h = 0x811c9dc5 | 0;
@@ -150,9 +150,9 @@ function project(dir: string, source: string): string {
   return join(dir, "tsconfig.json");
 }
 
-function census(family: string, literals: string[]): void {
+function census(family: string, literals: string[], flags = "gu"): void {
   assert.ok(existsSync(bin), `build nts or set NTS_BIN before running this test: ${bin}`);
-  const source = probe(literals);
+  const source = probe(literals, flags);
   const dir = mkdtempSync(join(tmpdir(), "nts-regexp-census-"));
   try {
     writeFileSync(join(dir, "probe.ts"), source);
@@ -166,11 +166,25 @@ function census(family: string, literals: string[]): void {
     const compiled = run(join(out, "run"), [], dir, `RegExp census, ${family}`).split("\n");
     assert.equal(compiled.length, literals.length);
     const differ = compiled.filter((line, index) => line !== expected[index]);
-    assert.deepEqual(differ, [], "compiled property escapes differ from node's; compiler/unicode and node's tables have drifted (D2)");
+    assert.deepEqual(differ, [], `compiled sets under /${flags} differ from node in ${family}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test("folded property escapes and their complements match node's code points", () => {
+  const properties = ["Ll", "Lu", "Lt", "ASCII", "Changes_When_Casefolded", "Script=Greek"];
+  const literals = properties.flatMap(property => [
+    `\\p{${property}}`, `\\P{${property}}`, `[^\\p{${property}}]`,
+  ]);
+  census("folded Unicode properties", literals, "giu");
+});
+
+test("legacy and Unicode folded classes match node's code units and code points", () => {
+  const classes = ["[a-z]", "[^a-z]", "[Σσςİıßẞ]", "\\w", "\\W", "[\\Wk]", "[^\\Wk]"];
+  census("legacy folded classes", classes, "gi");
+  census("Unicode folded classes", [...classes, "[𐐀-𐐧]"], "giu");
+});
 
 const FAMILIES = families();
 // The fewest spellings each family can have and still hold its source:

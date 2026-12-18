@@ -259,6 +259,79 @@ fn property_escapes_name_the_unicode_crates_sets() {
 }
 
 #[test]
+fn ignore_case_closes_the_consumed_set_before_building_the_prefilter() {
+    let token = JsText::from("/[a-z]x/iu");
+    let matcher = regexp::literal(&token).unwrap();
+    assert_eq!(
+        matcher.first.as_ref().unwrap().ranges(),
+        &[(0x41, 0x5B), (0x61, 0x7B), (0x17F, 0x180), (0x212A, 0x212B)]
+    );
+    assert_eq!(
+        matcher.required.as_ref().unwrap().ranges(),
+        &[(0x58, 0x59), (0x78, 0x79)]
+    );
+    assert_eq!(consumed("/[a-z]/i"), vec![vec![(0x41, 0x5B), (0x61, 0x7B)]]);
+    assert_eq!(
+        consumed(r"/\u{10400}/iu"),
+        vec![vec![(0x1_0400, 0x1_0401), (0x1_0428, 0x1_0429)]]
+    );
+    for token in ["/k/iu", r"/\W/iu", r"/[\Wk]/iu", "/[^a]/i"] {
+        let matcher = regexp::literal(&JsText::from(token)).unwrap();
+        assert!(matcher.unicode_data, "{token}");
+    }
+    for token in ["/ß/i", r"/[\d\s]\w/i", "/1(?:ß){0}/iu", "/./iu"] {
+        let matcher = regexp::literal(&JsText::from(token)).unwrap();
+        assert!(!matcher.unicode_data, "{token}");
+    }
+}
+
+#[test]
+fn ignore_case_respects_the_three_kinds_of_set_negation() {
+    let has = |token, point| {
+        consumed(token)[0]
+            .iter()
+            .any(|&(start, end)| (start..end).contains(&point))
+    };
+    for point in ['k', 'K', '\u{212A}', 's', 'S', '\u{017F}'].map(u32::from) {
+        assert!(has(r"/\w/iu", point));
+        assert!(!has(r"/\W/iu", point));
+        assert!(!has(r"/[^\w]/iu", point));
+        assert!(!has("/[^a-z]/iu", point));
+    }
+    let kelvin = 0x212A;
+    assert!(has(r"/\W/i", kelvin));
+    assert!(has(r"/[\Wk]/iu", kelvin));
+    assert!(!has(r"/[^\Wk]/iu", kelvin));
+    for point in ['a', 'A'].map(u32::from) {
+        assert!(has(r"/\P{Ll}/iu", point));
+        assert!(!has(r"/[^\p{Ll}]/iu", point));
+        assert!(has(r"/\p{Ll}/iu", point));
+    }
+}
+
+#[test]
+fn ignore_case_keeps_unsupported_comparisons_refused() {
+    for (token, construct) in [
+        (r"/(.)\1/i", "a backreference or legacy decimal escape"),
+        (
+            r"/\k<name>(?<name>.)/iu",
+            "a backreference or legacy decimal escape",
+        ),
+        ("/(?<=a)b/i", "a lookbehind assertion"),
+        ("/(?=a)a/i", "a lookahead assertion"),
+        ("/(?<name>a)/i", "a named capture group"),
+        ("/(?-i:a)/i", "a scoped flag group"),
+        (r"/\b/iu", "a word-boundary assertion"),
+    ] {
+        assert_eq!(
+            regexp::literal(&JsText::from(token)),
+            Err(regexp::Error::Unsupported(construct)),
+            "{token}"
+        );
+    }
+}
+
+#[test]
 fn unicode_prefilters_search_the_units_a_character_begins_with() {
     let matcher = regexp::literal(&JsText::from(r"/[\u{10400}-\u{1044F}é]x/u")).unwrap();
     // Deseret's lead surrogate stands for its whole block.

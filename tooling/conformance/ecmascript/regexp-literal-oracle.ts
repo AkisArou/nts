@@ -10,22 +10,43 @@ import {
   ALTERNATIVE, CAPTURE, DOT, EMPTY, END, REPEAT, SEQUENCE, SET, START,
   parsePattern, type PatternNode,
 } from "../../../runtime/ecmascript/src/regexp/parser.ts";
+import { IGNORE_CASE } from "../../../runtime/ecmascript/src/regexp/flags.ts";
+import { contains, type Folding } from "../../../runtime/ecmascript/src/regexp/sets.ts";
 
 class LiteralTokenizer extends Parser {
   validateRegExpFlags(): void {}
   validateRegExpPattern(): void {}
 }
 
-function shape(node: PatternNode): unknown {
-  const children = node.children.map(shape);
+function inputRanges(node: PatternNode, folding: Folding): number[] {
+  const end = 0x10000;
+  const ranges = node.set.ranges;
+  if ((node.flags & IGNORE_CASE) === 0) {
+    return Array.from(ranges)
+      .filter((_, index) => ranges[index & ~1]! < end)
+      .map(bound => Math.min(bound, end));
+  }
+  // The interpreter stores canonical characters and folds each subject
+  // character during matching. Compare the BMP inputs it actually accepts.
+  const bounds: number[] = [];
+  let inside = false;
+  for (let point = 0; point < end; point++) {
+    const accepted = contains(ranges, folding.canonical(point));
+    if (accepted !== inside) bounds.push(point);
+    inside = accepted;
+  }
+  if (inside) bounds.push(end);
+  return bounds;
+}
+
+function shape(node: PatternNode, folding: Folding): unknown {
+  const children = node.children.map(child => shape(child, folding));
   switch (node.kind) {
     case EMPTY: return ["empty"];
     case SEQUENCE: return children.length === 0 ? ["empty"] :
       children.length === 1 ? children[0] : ["sequence", ...children];
     case ALTERNATIVE: return ["alternatives", ...children];
-    case SET: return ["set", ...Array.from(node.set.ranges)
-      .filter((_, index, ranges) => ranges[index & ~1]! < 65536)
-      .map(bound => Math.min(bound, 65536))];
+    case SET: return ["set", ...inputRanges(node, folding)];
     case DOT: return ["set", 0, 10, 11, 13, 14, 8232, 8234, 65536];
     case START: return ["start"];
     case END: return ["end"];
@@ -66,7 +87,7 @@ for (const file of readdirSync(corpus, { recursive: true, withFileTypes: true })
       try {
         const parsed = parsePattern(pattern, flags);
         if (nodeError !== undefined) throw new Error(`${path}: the TypeScript parser accepted ${literal}`);
-        rows.set(literal, { token: literal, path, ast: shape(parsed.root) });
+        rows.set(literal, { token: literal, path, ast: shape(parsed.root, parsed.folding) });
       } catch (error) {
         if (!(error instanceof SyntaxError)) throw error;
         if (nodeError !== error.name) throw new Error(`${path}: the TypeScript parser rejected ${literal}`, { cause: error });

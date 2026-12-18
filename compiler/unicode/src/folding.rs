@@ -2,6 +2,8 @@
 //! `Canonicalize` under its two rules, and the closure of a character set
 //! under it, generated from the vendored UCD by `build.rs`.
 
+use std::collections::HashSet;
+
 use crate::properties::generated;
 
 /// Which `Canonicalize` a pattern uses.
@@ -42,38 +44,45 @@ pub fn canonicalize(rule: Canonicalization, cp: u32) -> u32 {
 }
 
 /// The characters whose canonical value is that of some member of `set`:
-/// what a case-insensitive `CharacterSetMatcher` accepts for `set`. Both
-/// the input and the result are sorted, merged inclusive ranges.
+/// what a case-insensitive `CharacterSetMatcher` accepts for `set`. Input
+/// and output are sorted, merged half-open ranges. An unchanged set has no
+/// replacement.
 #[must_use]
-pub fn case_closure(rule: Canonicalization, set: &[(u32, u32)]) -> Vec<(u32, u32)> {
-    let (orbits, _) = tables(rule);
-    let contains = |cp: u32| {
-        set.binary_search_by(|&(lo, hi)| {
-            if hi < cp {
-                std::cmp::Ordering::Less
-            } else if lo > cp {
-                std::cmp::Ordering::Greater
-            } else {
-                std::cmp::Ordering::Equal
+pub fn case_closure(rule: Canonicalization, set: &[(u32, u32)]) -> Option<Vec<(u32, u32)>> {
+    let (orbits, mut members) = tables(rule);
+    let mut seen = HashSet::new();
+    let mut ranges = Vec::new();
+    for &(start, end) in set {
+        // Jump directly to the folding members inside this range. Uncased
+        // points and orbits disjoint from the set need no work.
+        let first = members.partition_point(|&(cp, _)| cp < start);
+        members = &members[first..];
+        let past = members.partition_point(|&(cp, _)| cp < end);
+        for &(_, orbit) in &members[..past] {
+            if seen.insert(orbit) {
+                for &cp in orbits[usize::from(orbit)] {
+                    let range = set.partition_point(|&(_, end)| end <= cp);
+                    if set.get(range).is_none_or(|&(start, _)| cp < start) {
+                        ranges.push((cp, cp + 1));
+                    }
+                }
             }
-        })
-        .is_ok()
-    };
-    let mut ranges = set.to_vec();
-    for orbit in orbits {
-        if orbit.iter().any(|&cp| contains(cp)) {
-            ranges.extend(orbit.iter().map(|&cp| (cp, cp)));
         }
+        members = &members[past..];
     }
+    if ranges.is_empty() {
+        return None;
+    }
+    ranges.extend_from_slice(set);
     ranges.sort_unstable();
     let mut out: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
     for (lo, hi) in ranges {
         match out.last_mut() {
-            Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
             _ => out.push((lo, hi)),
         }
     }
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -109,21 +118,28 @@ mod tests {
 
     #[test]
     fn closure_adds_whole_orbits() {
-        let closed = case_closure(SimpleFolding, &[(0x61, 0x7A)]);
+        let closed = case_closure(SimpleFolding, &[(0x61, 0x7B)]);
         assert_eq!(
             closed,
-            vec![(0x41, 0x5A), (0x61, 0x7A), (0x17F, 0x17F), (0x212A, 0x212A)]
+            Some(vec![
+                (0x41, 0x5B),
+                (0x61, 0x7B),
+                (0x17F, 0x180),
+                (0x212A, 0x212B)
+            ])
         );
-        let closed = case_closure(Legacy, &[(0x61, 0x7A)]);
-        assert_eq!(closed, vec![(0x41, 0x5A), (0x61, 0x7A)]);
+        let closed = case_closure(Legacy, &[(0x61, 0x7B)]);
+        assert_eq!(closed, Some(vec![(0x41, 0x5B), (0x61, 0x7B)]));
         // Sigma's three forms are one class under both rules.
         assert_eq!(
-            case_closure(SimpleFolding, &[(0x3C2, 0x3C2)]),
-            vec![(0x3A3, 0x3A3), (0x3C2, 0x3C3)]
+            case_closure(SimpleFolding, &[(0x3C2, 0x3C3)]),
+            Some(vec![(0x3A3, 0x3A4), (0x3C2, 0x3C4)])
         );
         assert_eq!(
-            case_closure(Legacy, &[(0x3C2, 0x3C2)]),
-            vec![(0x3A3, 0x3A3), (0x3C2, 0x3C3)]
+            case_closure(Legacy, &[(0x3A3, 0x3A4), (0x3C3, 0x3C4)]),
+            Some(vec![(0x3A3, 0x3A4), (0x3C2, 0x3C4)])
         );
+        assert_eq!(case_closure(SimpleFolding, &[(0, 0x11_0000)]), None);
+        assert_eq!(case_closure(Legacy, &[(0xDF, 0xE0)]), None);
     }
 }

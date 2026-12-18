@@ -63,12 +63,19 @@ fn outputs(project: &Path) -> [(&'static str, PathBuf); 2] {
 }
 
 #[test]
-fn a_property_escape_carries_the_unicode_data_notice_on_both_routes() {
+fn a_unicode_derived_set_carries_the_data_notice_on_both_routes() {
     let root = scratch::StdScratchDir::in_std_target("regexp-notice");
     for (name, source, notice) in [
         ("property", r#"console.log(/\p{L}/u.test("𐐀"));"#, true),
         ("class", r#"console.log(/[a-z]/u.test("𐐀"));"#, false),
         ("dropped", r#"console.log(/\p{L}{0}/u.test("𐐀"));"#, false),
+        ("folded", r#"console.log(/k/iu.test("\u212A"));"#, true),
+        ("unchanged", r#"console.log(/ß/i.test("ẞ"));"#, false),
+        (
+            "folded-dropped",
+            r#"console.log(/k{0}/iu.test("\u212A"));"#,
+            false,
+        ),
     ] {
         let project = project(&root, name, source);
         for (route, out) in outputs(&project) {

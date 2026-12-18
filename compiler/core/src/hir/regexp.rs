@@ -1,10 +1,13 @@
 //! Compile-time plans for ECMAScript `RegExp` literals. The native backends turn
 //! continuations into branches. The runner receives the resulting function.
 
+use nts_unicode::{Canonicalization, case_closure};
+
 use super::JsText;
 
 pub const GLOBAL: u8 = 1;
 pub const STICKY: u8 = 2;
+const IGNORE_CASE: u8 = 8;
 /// `u`: the pattern and the subject are read as code points.
 pub const UNICODE: u8 = 64;
 pub(super) const SYNTAX_DIAGNOSTIC: &str = "NTS1010";
@@ -167,10 +170,9 @@ pub struct Matcher {
     pub first: Option<CharacterSet>,
     /// Code units every match contains one of.
     pub required: Option<CharacterSet>,
-    /// Whether a step consumes a set read from the Unicode Character
-    /// Database (a property escape): the program then prints UCD-derived
-    /// data into its matcher, and carries the data's license notice. A
-    /// property the graph drops (`\p{L}{0}`) prints nothing.
+    /// Whether a retained step consumes a set derived from the Unicode
+    /// Character Database through a property escape or case closure. The
+    /// program then carries the data's license notice.
     pub unicode_data: bool,
 }
 
@@ -213,7 +215,7 @@ pub enum Expr {
     Empty,
     Consume {
         set: CharacterSet,
-        /// Whether the atom read a property escape, so `set` is UCD data.
+        /// Whether the atom used a property escape or added case-folded characters.
         unicode_data: bool,
     },
     Assert {
@@ -321,9 +323,9 @@ struct Parser<'a> {
     at: usize,
     captures: u32,
     unicode: bool,
-    /// How many property escapes were read: an atom whose reading raised it
-    /// consumes UCD data.
-    properties: usize,
+    canonicalization: Option<Canonicalization>,
+    /// An atom whose parsing raises this count consumes UCD-derived data.
+    unicode_sets: usize,
 }
 
 impl Parser<'_> {
@@ -432,13 +434,17 @@ impl Parser<'_> {
                 end: unit == u16::from(b'$'),
             }),
             Ok(b'[') => {
-                let read = self.properties;
+                let read = self.unicode_sets;
                 let set = self.class()?;
                 Ok(self.consume(set, read))
             }
             Ok(b'\\') => {
-                let read = self.properties;
-                let set = self.escape(false)?.into_set();
+                let read = self.unicode_sets;
+                let set = match self.escape(false)? {
+                    ClassAtom::Point(point) => self.close_case(CharacterSet::point(point)),
+                    ClassAtom::Set(set) => self.close_case(set),
+                    ClassAtom::ClosedSet(set) => set,
+                };
                 Ok(self.consume(set, read))
             }
             Ok(b'.') => Ok(Expr::Consume {
@@ -449,18 +455,31 @@ impl Parser<'_> {
             Ok(b'*' | b'+' | b'?') => Err(Error::Syntax("nothing to repeat")),
             // Annex B reads these as text only without `u`.
             Ok(b'{' | b'}' | b']') if self.unicode => Err(Error::Syntax("lone quantifier bracket")),
-            _ => Ok(Expr::Consume {
-                set: CharacterSet::point(self.point(unit)),
-                unicode_data: false,
-            }),
+            _ => {
+                let read = self.unicode_sets;
+                let point = self.point(unit);
+                let set = self.close_case(CharacterSet::point(point));
+                Ok(self.consume(set, read))
+            }
         }
     }
 
-    /// An atom's set, UCD data when a property escape was read since `read`.
+    /// An atom's set, with the provenance gathered while parsing it.
     const fn consume(&self, set: CharacterSet, read: usize) -> Expr {
         Expr::Consume {
             set,
-            unicode_data: self.properties > read,
+            unicode_data: self.unicode_sets > read,
+        }
+    }
+
+    fn close_case(&mut self, set: CharacterSet) -> CharacterSet {
+        if let Some(rule) = self.canonicalization
+            && let Some(ranges) = case_closure(rule, set.ranges())
+        {
+            self.unicode_sets += 1;
+            CharacterSet(ranges)
+        } else {
+            set
         }
     }
 
@@ -586,8 +605,9 @@ impl Parser<'_> {
             return Err(INVALID);
         }
         let ranges = nts_unicode::property_escape(&name, value.as_deref()).ok_or(INVALID)?;
-        self.properties += 1;
+        self.unicode_sets += 1;
         let set = CharacterSet::from_ranges(ranges.iter().map(|&(lo, hi)| (lo, hi + 1)).collect());
+        // Under `u`, \P takes the complement before case closure.
         Ok(if negate {
             set.complement(POINT_END)
         } else {
@@ -613,7 +633,6 @@ impl Parser<'_> {
         let unit = self.next().ok_or(Error::Syntax("trailing backslash"))?;
         let domain = self.domain();
         let digit = || CharacterSet::range(48, 58);
-        let word = || CharacterSet::from_ranges(vec![(48, 58), (65, 91), (95, 96), (97, 123)]);
         // ECMAScript WhiteSpace and LineTerminator, a fixed language set.
         let space = || {
             CharacterSet::from_ranges(vec![
@@ -630,12 +649,25 @@ impl Parser<'_> {
             ])
         };
         let atom = match u8::try_from(unit) {
-            Ok(b'd') => ClassAtom::Set(digit()),
-            Ok(b'D') => ClassAtom::Set(digit().complement(domain)),
-            Ok(b'w') => ClassAtom::Set(word()),
-            Ok(b'W') => ClassAtom::Set(word().complement(domain)),
-            Ok(b's') => ClassAtom::Set(space()),
-            Ok(b'S') => ClassAtom::Set(space().complement(domain)),
+            Ok(b'd') => ClassAtom::ClosedSet(digit()),
+            Ok(b'D') => ClassAtom::ClosedSet(digit().complement(domain)),
+            Ok(b'w' | b'W') => {
+                // WordCharacters includes ASCII word characters' case
+                // equivalents, then \W complements that set.
+                let word = self.close_case(CharacterSet::from_ranges(vec![
+                    (48, 58),
+                    (65, 91),
+                    (95, 96),
+                    (97, 123),
+                ]));
+                ClassAtom::ClosedSet(if unit == u16::from(b'W') {
+                    word.complement(domain)
+                } else {
+                    word
+                })
+            }
+            Ok(b's') => ClassAtom::ClosedSet(space()),
+            Ok(b'S') => ClassAtom::ClosedSet(space().complement(domain)),
             Ok(b'p' | b'P') if self.unicode => {
                 ClassAtom::Set(self.property(unit == u16::from(b'P'))?)
             }
@@ -689,6 +721,7 @@ impl Parser<'_> {
     fn class(&mut self) -> Result<CharacterSet, Error> {
         let negate = self.eat(b'^');
         let mut ranges = Vec::new();
+        let mut closed = Vec::new();
         while !self.eat(b']') {
             let left = self.class_atom()?;
             if self.peek() == Some(u16::from(b'-'))
@@ -708,10 +741,18 @@ impl Parser<'_> {
                 }
                 ranges.push((start, end + 1));
             } else {
-                ranges.extend(left.into_set().0);
+                match left {
+                    ClassAtom::Point(point) => ranges.push((point, point + 1)),
+                    ClassAtom::Set(set) => ranges.extend(set.0),
+                    ClassAtom::ClosedSet(set) => closed.extend(set.0),
+                }
             }
         }
-        let set = CharacterSet::from_ranges(ranges);
+        let mut set = self.close_case(CharacterSet::from_ranges(ranges));
+        if !closed.is_empty() {
+            closed.extend(set.0);
+            set = CharacterSet::from_ranges(closed);
+        }
         Ok(if negate {
             set.complement(self.domain())
         } else {
@@ -723,15 +764,8 @@ impl Parser<'_> {
 enum ClassAtom {
     Point(u32),
     Set(CharacterSet),
-}
-
-impl ClassAtom {
-    fn into_set(self) -> CharacterSet {
-        match self {
-            Self::Point(point) => CharacterSet::point(point),
-            Self::Set(set) => set,
-        }
-    }
+    /// A class escape whose set already respects canonicalization.
+    ClosedSet(CharacterSet),
 }
 
 struct Graph {
@@ -854,12 +888,12 @@ pub fn parse_literal(token: &JsText) -> Result<ParsedLiteral, Error> {
         let bit = match flag {
             'g' => GLOBAL,
             'y' => STICKY,
+            'i' => IGNORE_CASE,
             'u' => UNICODE,
-            'd' | 'i' | 'm' | 's' | 'v' => {
+            'd' | 'm' | 's' | 'v' => {
                 unsupported.get_or_insert(flag);
                 match flag {
                     'd' => 4,
-                    'i' => 8,
                     'm' => 16,
                     's' => 32,
                     _ => 128,
@@ -879,12 +913,18 @@ pub fn parse_literal(token: &JsText) -> Result<ParsedLiteral, Error> {
         return Err(Error::Flag(flag));
     }
     let pattern = &token[1..end];
+    let unicode = flags & UNICODE != 0;
     let mut parser = Parser {
         units: pattern,
         at: 0,
         captures: 1,
-        unicode: flags & UNICODE != 0,
-        properties: 0,
+        unicode,
+        canonicalization: (flags & IGNORE_CASE != 0).then_some(if unicode {
+            Canonicalization::SimpleFolding
+        } else {
+            Canonicalization::Legacy
+        }),
+        unicode_sets: 0,
     };
     let expr = parser.alternatives(0)?;
     if parser.peek().is_some() {

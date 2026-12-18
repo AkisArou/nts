@@ -65,6 +65,11 @@ const JVM_PROGRAM_DISAGREEMENTS: typeof PROGRAM_DISAGREEMENTS = Object.freeze({
     failures: jvmRegExpDeclines("matches", ["subject", "finiteRepeats", "priorityAndProgress", "identity",
       "utf16", "nestedRepeat", "erasedMatcher"]),
   }),
+  "regexp-case-folding": Object.freeze({
+    reason: "NTS4001: RegExp operations are declined on the JVM until its generated matchers land (`nts_regexp_test` and each literal's `RegExpMatcher`); owned by #1541",
+    failures: jvmRegExpDeclines("matches", ["legacy", "unicode", "legacyClasses", "unicodeClasses",
+      "properties", "searches"]),
+  }),
   "regexp-unicode-property-escapes": Object.freeze({
     reason: "NTS4001: RegExp operations are declined on the JVM until its generated matchers land (`nts_regexp_test` and each literal's `RegExpMatcher`); owned by #1541",
     failures: jvmRegExpDeclines("matches", ["letters", "lettersControl", "negated", "aliases", "pairs",

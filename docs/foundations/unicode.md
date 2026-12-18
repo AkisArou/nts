@@ -81,11 +81,13 @@ checker's lag recorded as known gaps.
    JavaScript method to a runtime helper; the helpers a program calls are the
    graph's roots, and constant arguments prune it. The graph must be complete,
    because the obvious shortcuts are wrong:
-   - A RegExp literal's character sets are compiled into its matcher, but a
-     case-insensitive **backreference** still compares text captured at run
-     time: `/^(.)\1$/iu.test("KK")` is `true` (K and the Kelvin sign).
-     So such a matcher keeps the folding table: simple folding under `u`/`v`,
-     the legacy canonicalization otherwise.
+   - On C and LLVM, a RegExp literal's character sets are compiled into its
+     matcher. Under `i`, the compiler closes the sets over Unicode simple
+     folding in `u` mode and over the legacy uppercase canonicalization
+     otherwise. Both modes use the same set representation as case-sensitive
+     literals. A case-insensitive **backreference** requires a comparison of
+     captured text at run time, so a matcher that supports it needs the folding
+     table. The literal matcher currently refuses backreferences.
    - A dynamic `new RegExp(...)` without `u`, `v` or `i` still parses group
      names with Unicode identifier rules: `new RegExp("(?<π>x)")` is valid.
    - `normalize("NFKC")` needs the canonical data too (decomposition,
@@ -94,7 +96,7 @@ checker's lag recorded as known gaps.
    The generator encodes these edges, and a fixture per edge holds them.
    UCD-derived data in a program's output brings the Unicode License V3
    notice with it: the case and normalization tables, and the sets a
-   `\p{…}` matcher prints into the program.
+   literal matcher prints from property escapes or case closure.
 3. **The runtime keeps small hand-written algorithms:** case mapping (with
    Final_Sigma and the four locale rules V8 applies: `az`/`tr`, `lt`, `el`),
    normalization, grapheme breaking, RegExp folding, East Asian width. The
