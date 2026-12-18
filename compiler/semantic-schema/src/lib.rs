@@ -24,6 +24,7 @@
 pub mod binding;
 pub mod children;
 pub mod declaration;
+pub mod implementations;
 pub mod keys;
 pub mod origin;
 pub mod protocol;
