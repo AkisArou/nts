@@ -55,8 +55,8 @@ function stepLog(run: string, step: string): string {
   try { return run ? readFileSync(join(run, `${step}.log`), "utf8") : ""; } catch { return ""; }
 }
 
-/** The examples runner prints a counted, contiguous section of partial fixtures. */
-function partialExamples(text: string): Set<string> | undefined {
+/** Historical example probes printed a counted, contiguous section of partial fixtures. */
+function legacyPartialExamples(text: string): Set<string> | undefined {
   const headings = [...text.matchAll(/^  (\d+) compared only part of their cases:\n((?:    [^\n]*\n)*)/gm)];
   if (!headings.length && /^  \^ lower the partial ceiling in tooling\/gate\/all\.sh to 0$/m.test(text)) return new Set();
   if (headings.length !== 1) return;
@@ -72,15 +72,15 @@ function stepRecords(step: string, proof: RevertProof, failures: readonly string
   const hold = (reason: string) => ({ reason: `${reason} (${evidence})` });
   if (!PROGRAM_STEPS.has(step)) return hold("no fixture oracle mapping for this step");
   const failure = {step, evidence, backend: step === "examples" || step === "rc" ? "c" : step === "llvm-rc" ? "llvm" : step};
-  // Named rows were already narrowed by the culprit proof. A ceiling failure
-  // has no frame, so its fixture identities come from the two step logs.
+  // Named rows (including partial coverage losses) were narrowed by the culprit proof.
+  // Historical ceiling failures had no frame: recover their identities from both logs.
   if (failures?.length) return {fixtures: failures.map(row => (JSON.parse(row) as string[])[1] ?? ""), failure};
   const red = stepLog(redRun, step);
   if (!red) return hold("culprit proof log unavailable");
   const ceiling = /^  \^ (\d+) example\(s\) compared only part of their cases, ceiling is (\d+)$/m;
   if (/^  \^ .*example\(s\) compared only part of their cases, ceiling is/m.test(red)) {
     const green = stepLog(greenRun, step);
-    const excess = ceiling.exec(red), after = partialExamples(red), before = partialExamples(green);
+    const excess = ceiling.exec(red), after = legacyPartialExamples(red), before = legacyPartialExamples(green);
     const limit = Number(excess?.[2]);
     if (!excess || !after || after.size !== Number(excess[1]) || after.size <= limit)
       return hold("culprit partial ceiling report unreadable");

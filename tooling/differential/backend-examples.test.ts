@@ -10,7 +10,8 @@ import {framedFailureIdentity} from "../gate/failure-identity.ts";
 const agrees = decodeCheck("legacy", 0, "checked 29 cases across 1 function(s)\nagreed on every case");
 const run = (rows: [string, DecodedCheck][]) => {
   const stdout: string[] = [], stderr: string[] = [];
-  const result = backendExamples([["control", agrees], ...rows], {backend: "jvm", floor: 1, ceiling: 0, label: "control"},
+  const result = backendExamples([["control", agrees], ...rows], {backend: "jvm", floor: 1, label: "control",
+    limits: new Map(), sourceRoots: new Map()},
     line => stdout.push(line), line => stderr.push(line));
   return {...result, stdout: stdout.join("\n"), stderr: stderr.join("\n")};
 };
@@ -23,6 +24,49 @@ const declined = (refusals: CheckRefusal[]): DecodedCheck => ({
   ...agrees, outcome: Outcome.BACKEND_DECLINED, checked: 0, refusals,
   report: {version: 4, status: "error", counts: null, oracle: null, refusals, disagreements: [], aborts: [],
     error: {kind: "backend_declined", source: null, message: `the backend declined ${refusals.length} function(s)`}},
+});
+
+test("registered source refusals account for pending and recorded partials on LLVM and JVM", () => {
+  const name = "a-member-read-through-a-bracket";
+  const root = {code: "NTS1001", message: "a member decided at run time"};
+  const cascade = {stage: "lowering", code: "NTS1003", message: "calls the member that refused"} as const;
+  const refusals = [{...root, stage: "lowering"} as const, cascade];
+  const limits = new Map([[name, 1]]), sourceRoots = new Map([[name, [root]]]);
+  const population = {functions: 2, expected: 58, unavailable: 29, runtime_declined: 0, timeouts: 0};
+  for (const [backend, label] of [["llvm", "LLVM"], ["llvm", "LLVM-RC"], ["jvm", "JVM"]] as const) {
+    const classify = (observed: CheckRefusal[], pending: boolean, runtime_declined = 0, limit = 1) => {
+      const report = {version: 5, refusals: observed, disagreements: [], aborts: [], incomplete: [], error: null};
+      const record = decodeCheck("json-v1", 0, JSON.stringify(pending
+        ? {...report, status: "pending", counts: null, oracle: null, compiled: {...population, runtime_declined}}
+        : {...report, status: "partial", compiled: null, counts: {...population, compared: 29 - runtime_declined, runtime_declined,
+          programs: 0, approximated: 0, disagreements: 0, aborts: 0}, oracle: {expected: 58, received: 58, complete: true}}));
+      const stdout: string[] = [], stderr: string[] = [];
+      const result = backendExamples([["control", agrees], [name, record]], {backend, label, floor: 1,
+        limits: limit === 1 ? limits : new Map([[name, limit]]), sourceRoots},
+      line => stdout.push(line), line => stderr.push(line));
+      return {...result, stdout: stdout.join("\n"), stderr: stderr.join("\n")};
+    };
+    for (const pending of [true, false]) {
+      const accepted = classify(refusals, pending);
+      assert.equal(accepted.status, 0, accepted.stderr);
+      assert.match(accepted.stdout, /1 prepared refusal roots match/);
+      assert.match(accepted.stdout, pending ? /1 of 1 examples agree/ : /2 of 2 examples agree/);
+      assert.match(classify(refusals, pending, 0, 2).stdout, /lower the count/);
+      const excess = classify([...refusals, {...root, stage: "lowering"}], pending);
+      assert.equal(excess.status, 1);
+      assert.deepEqual(excess.failures?.[0]?.slice(0, 4), ["partial-coverage", `tests/programs/${name}`, backend, "refusal-roots"]);
+      // The backend's own diagnostic cannot replace the registered source root.
+      const replacement = classify([{stage: "backend", code: "NTS4001", message: "another refusal"}], pending);
+      assert.equal(replacement.status, 1);
+      assert.match(replacement.stderr, /1 prepared refusal roots, registered limit 1, 0 match the source/);
+      const withExtra = classify([...refusals, {stage: "backend", code: "NTS4001", message: "another refusal"}], pending, 0, 2);
+      assert.equal(withExtra.status, 1);
+      assert.match(withExtra.stderr, /2 prepared refusal roots, registered limit 2, 1 match the source/);
+      const runtime = classify(refusals, pending, 1);
+      assert.equal(runtime.status, 1);
+      assert.deepEqual(runtime.failures, [["partial-coverage", `tests/programs/${name}`, backend, "runtime_declined", "1"]]);
+    }
+  }
 });
 
 /** The refusals a scoped allowance names, as the check that made them reported them. */

@@ -1239,9 +1239,10 @@ in two ways:
   withdrawn. Ordinary task commits retain their fixture and record edits.
 - **A proved core regression in a records commit is repaired by shard.**
   For program oracle shards, the full check uses the culprit and green
-  parent's observations to identify the rows responsible. For a partial
-  ceiling, new partials take the remaining room in fixture-path order and
-  must fit every affected backend's ceiling. The full check restores the
+  parent's observations to identify the rows responsible. A partial coverage
+  loss names the affected fixture in its failure identity. Historical probes
+  that measured an aggregate ceiling assign its remaining room in fixture-path
+  order across the affected backends. The full check restores the
   parent versions of the shards that fail and leaves the other records
   applied. If the observations cannot attribute every failed step, or a
   selected shard has changed on main, it holds the revert and names the
@@ -1251,7 +1252,7 @@ in two ways:
   across restarts and filters the recorder's immutable delta until a row
   qualifies as a replacement. The controller writes a full-check task line
   for each withheld shard with its fixture, exact shard path, owner, failed
-  backends, any breached ceiling and proof logs. Status also lists the hold's
+  backends and proof logs. Status also lists the hold's
   age. The latest source change's sole named issue owns the row. When that
   change has no unique issue, the coordinator assigns one by answering the
   full-check task line with `--issue`. The controller comments once on the owner issue and
@@ -1332,19 +1333,21 @@ as a recorded run's stop is (`decodeCheck` in
 `TIMEOUT` verdict, red as a recorded timeout is, and any other supervisor stop
 (`hung`, `tooling-setup`) is an instrument hold, not run rather than judged. The
 llvm, llvm-rc and jvm examples steps judge the rest as they judge a recorded
-run's (`exampleVerdict` in `tooling/differential/backend-examples.ts`): a
-fixture whose compiled run declined a case counts toward the step's partial
-ceiling, and an abort fails unless it is allowed by name. The C examples and
+run's (`exampleVerdict` in `tooling/differential/backend-examples.ts`). An abort
+fails unless it is allowed by name. A partial fixture's missing bindings can
+be covered by matching prepared refusal roots within the fixture's limit in
+`tooling/gate/example-refusals`, shared with C. Other partial coverage has
+allowances by fixture, kind and bound in `tooling/gate/verdict-policy.ts`.
+Losses outside those allowances carry the failing fixture's identity into
+culprit proof. A smaller loss prompts a registry or policy update. The C examples and
 rc steps, besides those stops, fail a pending fixture when every case declined
 or its compiled run aborted, including an abort after every answer. A completed
 abort has the same failure identity as the same abort with a record. A pending
-fixture with no such fact stays pending, and
-none counts toward the agreement floor before its record. So a fixture whose
-declines take a step's partial count past its ceiling is red at the landing
-that adds it, or at the full check's core on its own commit when the landing's
-cost estimate defers the step, never first at the records commit after it. A
-fixture that declines within the ceiling's room lands, and is listed with the
-other partial fixtures.
+fixture with no such fact stays pending, and none counts toward the agreement
+floor before its record. The partial verdict applies as soon as the compiled
+run reports its declines, including when the landing's cost estimate defers
+the examples step to the full check. Registered and unregistered partials are
+visible in the log.
 
 The landing tree check `benchmark-identities` uses the compile recorder's
 `--check-identities` mode. It computes each benchmark's resolved options,
@@ -3191,15 +3194,18 @@ the first node task.
   ([log](records/notebooks/decisions-log.md#a-pending-whole-program-declines-at-its-own-landing-11-23)).
 
 - **A pending fixture's compiled run is judged at its own landing.** A calls
-  fixture with no oracle row still runs its compiled side. Its declines and
-  unbound calls count toward the llvm, llvm-rc and jvm partial ceilings, its
-  aborts are held to their allowances, a case past its CPU allowance is a
-  timeout verdict, and any other stop is an instrument hold; only the
-  comparison with node waits for its record
+  fixture with no oracle row still runs its compiled side. Its declines,
+  unbound calls and aborts use the same fixture allowances as recorded runs.
+  A case past its CPU allowance is a timeout verdict. Any other stop is an
+  instrument hold. Comparison with node waits for its record
   ([log](records/notebooks/decisions-log.md#a-pending-fixtures-compiled-run-is-judged-at-its-own-landing-12-12)).
 
-- **A core records regression withholds the proved oracle shards.** New
-  partials take available room in fixture-path order. The controller keeps
+- **Partial example coverage is judged by fixture.** A partial's prepared
+  roots must match the source refusal registry, or its loss must fit a
+  named policy allowance. Failures name the fixture for culprit proof.
+  ([log](records/notebooks/decisions-log.md#account-for-partial-example-coverage-by-fixture-12-18)).
+
+- **A core records regression withholds the proved oracle shards.** The controller keeps
   the owner and evidence, applies unrelated rows, and holds when attribution
   or replay is unsafe. Each withheld shard has a full-check task line with
   its owner and proof. A current fixture or generator identity change, or a

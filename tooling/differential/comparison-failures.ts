@@ -23,9 +23,8 @@ function failureRows({fixture, record}: FailedCheck, backend: string): FailureRo
   if (record.timeout?.stage === "compile") return [row("timeout", "compile")];
   if (!report || incompleteComparison(record)) return;
   if (record.timeout?.stage === "run") return report.incomplete?.map(stop => row("timeout", "run", String(stop.case_index)));
-  // A pending source has an identity only for what its compiled run found
-  // alone: an abort (below). A decline before its record is a ceiling breach,
-  // which has no per-fixture identity.
+  // A pending source can report an abort before its record. The example
+  // runner supplies its own identity when it finds a partial coverage loss.
   if (report.status === "not_measured" || (report.status === "pending" && !report.aborts.length)) return;
   if (report.error) {
     const {kind, message, budget} = report.error;

@@ -898,7 +898,7 @@ jobs=${NTS_GATE_JOBS:-$( [ "$cores" -lt "$crowded" ] && echo "$cores" || echo "$
 #
 backend_examples() {
   NTS_AGREE_JOBS=$jobs node "$root/tooling/differential/agree.mjs" \
-    "${NTS_BIN:-$root/target/release/nts}" --gate-floor="$1" --gate-label="$2" --gate-partial-ceiling="$3"
+    "${NTS_BIN:-$root/target/release/nts}" --gate-floor="$1" --gate-label="$2"
 }
 
 # 80 of 89 for the same reason its sibling below was: six examples that compare
@@ -974,10 +974,7 @@ llvm_rc() { ( NTS_BACKEND=llvm NTS_RC=1; export NTS_BACKEND NTS_RC
   # 392 -> 393, no allowance, on 2026-10-07: `this-in-a-field-initializer`
   # agrees under counting since a kept parameter is released where it dies
   # (a2), so the counting floor equals its sibling's again.
-  # The source-plan audit revealed 13 partial subjects whose refused exports
-  # were previously omitted. The same 10 existing partials kept their comparisons.
-  # +2: normalize-forms and normalize-canonical each compare only part of their cases until #1296 (out-of-range indexed reads); #1296 lowers this back to 23.
-  backend_examples 393 "through the LLVM backend, counting" 25 ); }
+  backend_examples 393 "through the LLVM backend, counting" ); }
 
 # The floor was 80 of 89 until six examples that *compare nothing* stopped being
 # counted as agreements -- `advanced`, `calls`, `classes`, `jsx`,
@@ -1036,9 +1033,7 @@ llvm() { ( NTS_BACKEND=llvm; export NTS_BACKEND
   # 393 -> 663, 2026-10-21: the official LLVM step in landing gate
   # b535ed908510 measured 663 of 663, the same ten partials.
   # Evidence: ~/.cache/nts-scratch/jvm/floors-b535ed908/llvm.log.
-  # The 23 partials are the original 10 plus 13 exposed by the source-plan audit.
-  # +2: normalize-forms and normalize-canonical each compare only part of their cases until #1296 (out-of-range indexed reads); #1296 lowers this back to 23.
-  backend_examples 676 "through the LLVM backend" 25 ); }
+  backend_examples 676 "through the LLVM backend" ); }
 # The third backend, against the same oracle and with the same ratchet.
 #
 # No `jvm-rc` sibling: TypeScript objects live in the platform collector's
@@ -1352,9 +1347,7 @@ jvm() { ( NTS_BACKEND=jvm; export NTS_BACKEND
   # 622 -> 663, 2026-10-21: the official JVM step in landing gate
   # b535ed908510 measured 663 of 663, the same ten partials.
   # Evidence: ~/.cache/nts-scratch/jvm/floors-b535ed908/jvm.log.
-  # The 23 partials are the original 10 plus 13 exposed by the source-plan audit.
-  # +2: normalize-forms and normalize-canonical each compare only part of their cases until #1296 (out-of-range indexed reads); #1296 lowers this back to 23.
-  backend_examples 676 "through the JVM backend" 25 ); }
+  backend_examples 676 "through the JVM backend" ); }
 # Everything it writes goes into the run's folder, or the tree's own target/
 # for a run by hand: the tree under check is only read (#1182).
 corpus() {
@@ -2236,7 +2229,7 @@ step "benches"  ./tooling/gate/benches.sh
 # NTS_COUNT_PROTOCOL=1. A controller that predates it gets an accepted,
 # visible skip. A declaration without a base holds.
 step "native-counts" node tooling/bench/native-counts.ts
-step "example-refusals" node tooling/gate/example-refusals.ts "$jobs"
+step "example-refusals" node tooling/gate/example-refusals-step.ts "$jobs"
 
 # `nts.config.ts` against the type package that defines it, plus the fixture's
 # own program.

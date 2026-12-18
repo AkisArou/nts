@@ -77,6 +77,32 @@ export function programDisagreements(backend: string): typeof PROGRAM_DISAGREEME
   return backend === "jvm" ? JVM_PROGRAM_DISAGREEMENTS : PROGRAM_DISAGREEMENTS;
 }
 
+type ProgramPartial = {
+  readonly kind: "unavailable" | "runtime_declined";
+  readonly count: number;
+  readonly reason: string;
+  readonly task: number;
+};
+
+/** Existing LLVM, LLVM-RC and JVM coverage gaps outside the source refusal registry. */
+export const PROGRAM_PARTIALS: ReadonlyMap<string, ProgramPartial> = new Map([
+  ["a-generic-interface-whose-member-returns-its-type-parameter", {kind: "unavailable", count: 5, reason: "generic interface result calls have no compiled binding", task: 1682}],
+  ["a-local-const-in-every-kind-of-function", {kind: "unavailable", count: 58, reason: "two source call populations have no compiled binding", task: 1682}],
+  ["module-evaluation", {kind: "unavailable", count: 1, reason: "one source call has no compiled binding", task: 1682}],
+  ["module-functions", {kind: "unavailable", count: 29, reason: "one source function's calls have no compiled binding", task: 1682}],
+  ["a-length-read-through-a-field", {kind: "runtime_declined", count: 29, reason: "the compiled field-length fixture declines calls at runtime", task: 1683}],
+  ["array-from", {kind: "runtime_declined", count: 10, reason: "the compiled Array.from fixture declines calls at runtime", task: 1683}],
+  ["arrays", {kind: "runtime_declined", count: 39, reason: "the compiled arrays fixture declines calls at runtime", task: 1683}],
+  ["data-view", {kind: "runtime_declined", count: 3, reason: "the compiled DataView fixture declines calls at runtime", task: 1683}],
+  ["growable", {kind: "runtime_declined", count: 16, reason: "the compiled growable buffer fixture declines calls at runtime", task: 1683}],
+  ["number-conversions", {kind: "runtime_declined", count: 1, reason: "the compiled number conversion fixture declines a call at runtime", task: 1683}],
+  ["number-tostring-radix", {kind: "runtime_declined", count: 72, reason: "the compiled radix conversion fixture declines calls at runtime", task: 1683}],
+  ["strings", {kind: "runtime_declined", count: 9, reason: "the compiled strings fixture declines calls at runtime", task: 1683}],
+  ["super-on-a-typed-array", {kind: "runtime_declined", count: 12, reason: "the compiled typed array superclass fixture declines calls at runtime", task: 1683}],
+  ["normalize-canonical", {kind: "runtime_declined", count: 7, reason: "out-of-range indexed reads in generated calls", task: 1296}],
+  ["normalize-forms", {kind: "runtime_declined", count: 7, reason: "out-of-range indexed reads in generated calls", task: 1296}],
+]);
+
 /** The refusal a listed launch row must still decline with: its diagnostic's code and the start of its message, and the task that removes it. */
 export type LaunchDecline = { readonly code: string; readonly refusal: string; readonly task: number };
 

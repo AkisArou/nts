@@ -607,7 +607,8 @@ for (const step of ["rc", "llvm-rc", "examples", "llvm", "jvm"] as const) {
         ["subject", failing], ["typed-array-aliasing", differentialCheck([{compiled: passing, node: "allowed"}])],
         [passing, differentialCheck([])],
       ];
-      const result = backendExamples(rows, {backend, floor: 1, ceiling: 23, label: "control"}, () => {}, () => {});
+      const result = backendExamples(rows, {backend, floor: 1, label: "control", limits: new Map(), sourceRoots: new Map()},
+        () => {}, () => {});
       return failureIdentityFrame(step, result.failures!);
     };
     const original = frame(answers, "old-pass");
@@ -634,7 +635,8 @@ test("a new floor breach holds the search even when the earlier wrong answer per
       ["a", index >= 5 ? bare : agrees], ["b", agrees], ["c", agrees], ["x", disagrees ? wrong : bare],
     ];
     if (base === pendingAdded) examples.push(["new", pending]);
-    const result = backendExamples(examples, {backend: step, floor: 3, ceiling: 23, label: "control"}, () => {}, () => {});
+    const result = backendExamples(examples, {backend: step, floor: 3, label: "control", limits: new Map(), sourceRoots: new Map()},
+      () => {}, () => {});
     const log = result.failures ? failureIdentityFrame(step, result.failures) : "";
     return {...p, verdict: result.status ? "red" : "green", failed: result.status ? [step] : [],
       failures: readFailureIdentities("fixture", steps, () => log)};
@@ -661,7 +663,7 @@ test("a new floor breach holds the search even when the earlier wrong answer per
 
 test("example-refusals attributes a new refusal across changes to passing projects", t => {
   const step = "example-refusals", root = testScratch(t, step);
-  const entry = fixtureInput(new URL("../gate/example-refusals.ts", import.meta.url), {
+  const entry = fixtureInput(new URL("../gate/example-refusals-step.ts", import.meta.url), {
     dataNamespaces: {"tests/programs": "example refusal cases"},
   });
   for (const name of ["known", "subject", "invalid", "unsupported"]) {
@@ -691,7 +693,7 @@ done
 `, {mode: 0o755});
   const env = fixtureEnvironment(t, {NTS_BIN: bin});
   const run = (subject: number, known: string, status: number) => {
-    const result = spawnTest(process.execPath, [join(root, "tooling/gate/example-refusals.ts"), "2"], {
+    const result = spawnTest(process.execPath, [join(root, "tooling/gate/example-refusals-step.ts"), "2"], {
       cwd: root, encoding: "utf8", env: {...env, SUBJECT: String(subject), KNOWN: known},
     });
     assert.equal(result.status, status, result.stdout + result.stderr);

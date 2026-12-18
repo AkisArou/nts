@@ -6393,3 +6393,13 @@ line joins with tests, and a program's own call of a refusing runtime helper is 
 `string_limit::untested` rejects a lowered program in which a string that may
 be refused reaches anything but a test, a carrier or a tested answer.
 [Strings](../../foundations/strings.md#decisions)
+
+## Account for partial example coverage by fixture (12-18)
+
+The coordinator approved sharing C's example refusal registry with the
+LLVM, LLVM-RC and JVM examples steps in #1680. The aggregate ceiling rejected
+#1661's registered module cuts and let an unrelated fixture lose coverage
+within the unused room. Missing bindings have to match the fixture's
+registered roots. The remaining coverage gaps have named limits and owners
+in the verdict policy, and a new loss supplies the fixture identity to
+culprit proof. [Records](../../workflow.md#records)

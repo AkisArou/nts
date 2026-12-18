@@ -62,7 +62,7 @@ import type {StepResult} from './measure.ts';
 import {durableBytes, durableRecord} from '../gate/durable-record.ts';
 import { versionedRecord } from "../gate/state-file.ts";
 import { fixtureContract } from "../gate/verdict-contract-fixture.ts";
-import { failureIdentityFrame } from "../gate/failure-identity.ts";
+import { failureIdentityFrame, type FailureRow } from "../gate/failure-identity.ts";
 import { recordLandingFixture } from "../landing/verdict-fixture.ts";
 import { measureWithLanding } from "./landing-verdict.ts";
 import { answerOf, landingQueue, type LandingQueue } from "./queue.ts";
@@ -1758,12 +1758,13 @@ test("the core runs on the newest main, and verified moves and is pushed on gree
 /** After a green commit: a -> b (breaks typescript-c) -> c -> d. */
 const redHistoryParent = (repo: Repository, commit: string) => repo.git.run(["rev-parse", `${commit}^`]);
 
-for (const mode of ["partial ceiling", "partial ceiling at tip", "fixture-path prefix order", "named failures", "aimed named failures",
+for (const mode of ["partial ceiling", "partial ceiling at tip", "named partial coverage", "fixture-path prefix order", "named failures", "aimed named failures",
   "unreadable parent", "parent over ceiling", "unmapped step", "changed shard at tip"] as const) {
   test(`a core records culprit uses its proof rows for ${mode}`, async t => {
     const repo = diskRepository(t);
     const aimed = mode === "aimed named failures";
-    const named = aimed || mode === "named failures";
+    const coverage = mode === "named partial coverage";
+    const named = aimed || coverage || mode === "named failures";
     const branches = aimed ? ["llvm"] : ["llvm", "llvm-rc", "jvm"];
     const gate = fakeGate(repo, { all: branches, wide: [] });
     const [firstFixture, secondFixture] = mode === "fixture-path prefix order"
@@ -1786,13 +1787,16 @@ for (const mode of ["partial ceiling", "partial ceiling at tip", "fixture-path p
       ];
       const partial = ["existing-partial", ...newlyPartial];
       for (const step of steps) {
-        const failures = newlyPartial.map(name => ["disagrees", `tests/programs/${name}`, step] as const);
+        const failures: FailureRow[] = coverage
+          ? newlyPartial.filter(name => name === secondFixture)
+            .map(name => ["partial-coverage", `tests/programs/${name}`, step === "llvm-rc" ? "llvm" : step, "runtime_declined", "8"] as const)
+          : newlyPartial.map(name => ["disagrees", `tests/programs/${name}`, step] as const);
         if (aimed && shown(commit, arrays).status === 0) failures.push(standingRow);
         const red = named ? failures.length > 0 : partial.length > 2;
         const detail = `  ${partial.length} compared only part of their cases:\n` +
           partial.map(name => `    ${name}  7 runtime declines, 51 of 58 compared\n`).join("");
         const log = step === "jvm" && mode === "unmapped step" ? "no fixture evidence\n"
-          : red && named ? failureIdentityFrame(step, failures)
+          : red && named ? detail + failureIdentityFrame(step, failures)
           : red ? detail + `  ^ ${partial.length} example(s) compared only part of their cases, ceiling is 2\n`
           : mode === "unreadable parent" ? "  2 compared only part of their cases:\n"
           : mode === "parent over ceiling" ? "  3 compared only part of their cases:\n    a  partial\n    b  partial\n    c  partial\n"
@@ -1824,7 +1828,7 @@ for (const mode of ["partial ceiling", "partial ceiling at tip", "fixture-path p
     assert.equal(await cycle(fx), "core");
     const message = (commit: string) => repo.git.run(["log", "-1", "--format=%B", commit]);
     const paths = (base: string, commit: string) => repo.git.run(["diff", "--name-only", base, commit]).split("\n");
-    const expected = aimed ? [canonical] : named ? [canonical, forms] : [forms];
+    const expected = aimed ? [canonical] : named && !coverage ? [canonical, forms] : [forms];
     const whole = [memory, other, canonical, forms].sort();
     if (mode === "unreadable parent" || mode === "parent over ceiling" || mode === "unmapped step" || mode === "changed shard at tip") {
       assert.deepEqual(queue.waiting(), []);
@@ -1843,8 +1847,8 @@ for (const mode of ["partial ceiling", "partial ceiling at tip", "fixture-path p
 
     const assertScope = (base: string, revert: string) => {
       assert.deepEqual(paths(base, revert), expected);
-      if (named) assert.notEqual(shown(revert, canonical).status, 0, "an added shard returns to pending");
-      else assert.equal(shown(revert, canonical).stdout, "added\n", "the earlier fixture takes the available room");
+      if (named && !coverage) assert.notEqual(shown(revert, canonical).status, 0, "an added shard returns to pending");
+      else assert.equal(shown(revert, canonical).stdout, "added\n", coverage ? "the accounted partial keeps its shard" : "the earlier fixture takes the available room");
       assert.equal(shown(revert, forms).stdout, aimed ? "updated\n" : "previous\n");
       assert.equal(shown(revert, other).stdout, "unrelated\n");
       assert.equal(shown(revert, memory).stdout, "current\n");

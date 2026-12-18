@@ -106,7 +106,7 @@ test("the production backend wrapper retains typed answers for named failures", 
   const source = readFileSync(new URL("./all.sh", import.meta.url), "utf8");
   const start = source.indexOf("backend_examples() {"), end = source.indexOf("\n}\n", start) + 2;
   assert.ok(start >= 0 && end > start);
-  const args = ["-c", `set -eu\nroot=$PWD\njobs=1\n${source.slice(start, end)}\nbackend_examples 1 control 23`];
+  const args = ["-c", `set -eu\nroot=$PWD\njobs=1\n${source.slice(start, end)}\nbackend_examples 1 control`];
   const run = (step: string, backend: string, extra: NodeJS.ProcessEnv = {}) => {
     const env = {...f.env};
     assignTestValues(env, {NTS_BIN: f.after, NTS_BACKEND: backend, NTS_GATE_STEP: step,

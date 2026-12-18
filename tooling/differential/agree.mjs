@@ -99,6 +99,7 @@ import {runCheck} from "./check-command.ts";
 import {reportCheckFailure,checkFailurePolicy,decodeCheck,Outcome} from "./check-report.ts";
 import {backendExamples, exampleVerdict} from "./backend-examples.ts";
 import {failureIdentityFrame} from "../gate/failure-identity.ts";
+import {observeExampleRefusals, readExampleRefusals} from "../gate/example-refusals.ts";
 export { Outcome } from "./check-report.ts";
 import { pendingContradiction } from "./oracle-records.ts";
 import { exitAfterOutput } from "../differential/command-entry/main.ts";
@@ -250,14 +251,16 @@ const only = args.find((a) => a.startsWith("--only="))?.slice("--only=".length).
 const comparisonBase = args.find((a) => a.startsWith("--base="))?.slice("--base=".length);
 const binaries = args.filter((a) => !a.startsWith("--"));
 const gateFloor = args.find(a => a.startsWith("--gate-floor="))?.slice("--gate-floor=".length);
-const gateCeiling = args.find(a => a.startsWith("--gate-partial-ceiling="))?.slice("--gate-partial-ceiling=".length);
 const gateLabel = args.find(a => a.startsWith("--gate-label="))?.slice("--gate-label=".length);
-const gate = gateFloor !== undefined || gateCeiling !== undefined || gateLabel !== undefined;
+const gate = gateFloor !== undefined || gateLabel !== undefined;
 if (gate && (binaries.length !== 1 || only || !gateLabel || !/^\d+$/.test(gateFloor ?? "") ||
-  !/^\d+$/.test(gateCeiling ?? "") || !Number.isSafeInteger(Number(gateFloor)) || !Number.isSafeInteger(Number(gateCeiling)))) {
-  console.error("backend examples gate requires one binary, a floor, a partial ceiling, and a label");
+  !Number.isSafeInteger(Number(gateFloor)))) {
+  console.error("backend examples gate requires one binary, a floor and a label");
   exitCommand(2);
 }
+const refusalLimits = gate ? readExampleRefusals() : new Map();
+/** @type {Map<string, import("../gate/example-refusals.ts").RefusalDiagnostic[]>} */
+const sourceRoots = new Map();
 /** @type {string | undefined} */
 let gateFrame;
 if (gate) registerCommandCloser("backend examples failure identity", {
@@ -403,11 +406,22 @@ const check = async (pinned, example) => {
   delete checkEnv.NTS_GATE_STEP_RESULT;
   try {
     // A case past its bound is a recorded timeout, and the next example runs.
-    const {record, incomplete} = await runCheck(pinned.pinned, join("tests/programs", example, "tsconfig.json"), {
+    const project = join("tests/programs", example, "tsconfig.json");
+    const {record, incomplete} = await runCheck(pinned.pinned, project, {
       cwd: ROOT, env: checkEnv, timeoutOutcome: true,
     });
     const contradiction = record.outcome === Outcome.PENDING ? pendingContradiction(ROOT, `tests/programs/${example}`) : null;
     if (contradiction) return unmeasuredRecord(null, new Error(contradiction));
+    if (refusalLimits.has(example)) {
+      const verdict = exampleVerdict(example, record);
+      if (verdict.kind === "partial" && verdict.declines.unavailable > 0) {
+        const observed = await observeExampleRefusals(project, pinned.pinned, ROOT);
+        if (!("roots" in observed)) {
+          return unmeasuredRecord(null, new Error(`${example}: source refusal roots unavailable: ${"panic" in observed ? observed.panic : observed.unmeasured}`));
+        }
+        sourceRoots.set(example, observed.roots);
+      }
+    }
     return {...record, incomplete};
   } catch (error) {if(isCommandExit(error))throw error; return unmeasuredRecord(null, error); }
 };
@@ -487,8 +501,8 @@ if (pins.length === 1) {
   const all = examples.map((e) => /** @type {const} */ ([e, runs.get(e)[0]]));
   if (gate) {
     const {status, failures, completedFailures} = backendExamples(all, {
-      backend: process.env.NTS_BACKEND ?? "c", floor: Number(gateFloor), ceiling: Number(gateCeiling),
-      label: gateLabel ?? "",
+      backend: process.env.NTS_BACKEND ?? "c", floor: Number(gateFloor), label: gateLabel ?? "",
+      limits: refusalLimits, sourceRoots,
     }, console.log, console.error);
     const step = process.env.NTS_GATE_STEP;
     if (step && failures?.length) gateFrame = failureIdentityFrame(step, failures);

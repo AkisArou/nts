@@ -9,7 +9,7 @@ const unavailable = {...agrees, outcome: Outcome.UNAVAILABLE, checked: 0, expect
 const partial = {...agrees, outcome: Outcome.PARTIAL, checked: 28, expected: 29, declined: 1};
 const run = (rows: [string, DecodedCheck][], floor = 1) => {
   const stdout: string[] = [], stderr: string[] = [];
-  const result = backendExamples(rows, {backend: "llvm", floor, ceiling: 23, label: "control"},
+  const result = backendExamples(rows, {backend: "llvm", floor, label: "control", limits: new Map(), sourceRoots: new Map()},
     line => stdout.push(line), line => stderr.push(line));
   return {...result, stdout: stdout.join("\n"), stderr: stderr.join("\n")};
 };
@@ -32,13 +32,17 @@ test("backend policy separates named unavailable populations from defects and pa
   const held = run([["control", agrees], ["calls", {...unavailable, outcome: Outcome.NOT_MEASURED}]]);
   assert.equal(held.status, 1);
   assert.match(held.stdout, /could not be measured/);
-  const partials = (count: number): [string, DecodedCheck][] => Array.from({length: count}, (_, at) => [`p${at}`, partial]);
-  assert.equal(run(partials(23)).status, 0);
-  const exceeded = run(partials(24));
+  const existing: [string, DecodedCheck][] = [["normalize-forms", partial]];
+  const improved = run(existing);
+  assert.equal(improved.status, 0);
+  assert.match(improved.stdout, /normalize-forms.*remove or lower its entry/);
+  const fixed = run([["normalize-forms", agrees]]);
+  assert.equal(fixed.status, 0);
+  assert.match(fixed.stdout, /normalize-forms compares every case now.*remove or lower its entry/);
+  const exceeded = run([...existing, ["unexpected", partial]]);
   assert.equal(exceeded.status, 1);
-  assert.match(exceeded.stderr, /24 example\(s\).*ceiling is 23/);
-  assert.match(exceeded.stderr, /ceiling catches lost coverage/);
-  assert.equal(exceeded.failures, undefined);
+  assert.match(exceeded.stderr, /unexpected lost coverage: 1 runtime declines; no matching allowance/);
+  assert.deepEqual(exceeded.failures, [["partial-coverage", "tests/programs/unexpected", "llvm", "runtime_declined", "1"]]);
 });
 
 test("a recorded timeout has an identity when the aggregate guards pass", () => {
@@ -52,7 +56,10 @@ test("a recorded timeout has an identity when the aggregate guards pass", () => 
   assert.equal(shortfall.status, 1);
   assert.match(shortfall.stderr, /fell from 2 to 1/);
   assert.equal(shortfall.failures, undefined);
-  assert.equal(run([...partialsForBreach(), ["timed", timedOut]]).failures, undefined);
+  assert.deepEqual(run([...rows, ["new", partial]]).failures, [
+    ["timeout", "tests/programs/timed", "llvm", "compile"],
+    ["partial-coverage", "tests/programs/new", "llvm", "runtime_declined", "1"],
+  ]);
   assert.equal(run([["control", agrees], ["typed-array-aliasing", timedOut]]).failures, undefined);
 });
 
@@ -72,6 +79,9 @@ test("a newly compared wrong answer cannot account for a separate floor breach",
   assert.equal(run([...prior, ["x", bare]], 3).status, 0);
   assert.equal(first.status, 1);
   assert.deepEqual(first.failures, [mismatch]);
+  assert.deepEqual(run([...prior, ["x", wrong], ["new", partial]], 3).failures, [
+    mismatch, ["partial-coverage", "tests/programs/new", "llvm", "runtime_declined", "1"],
+  ]);
   assert.equal(combined.status, 1);
   assert.equal(combined.completedFailures, 1);
   assert.match(combined.stderr, /fell from 3 to 2/);
@@ -81,10 +91,6 @@ test("a newly compared wrong answer cannot account for a separate floor breach",
   assert.match(reverted.stderr, /fell from 3 to 2/);
   assert.equal(reverted.failures, undefined);
 });
-
-function partialsForBreach(): [string, DecodedCheck][] {
-  return Array.from({length: 24}, (_, at) => [`p${at}`, partial]);
-}
 
 // A pending fixture (no oracle record yet) reports what its compiled run
 // decided alone, at report version 5.
@@ -96,17 +102,17 @@ function pendingFixture(runtime_declined: number, extra: {aborts?: string[]; tim
   }));
 }
 
-test("a pending fixture's runtime declines count toward the partial ceiling at the landing that adds it", () => {
-  const partials = (count: number): [string, DecodedCheck][] => Array.from({length: count}, (_, at) => [`p${at}`, partial]);
-  const refused = run([...partials(23), ["normalize-forms", pendingFixture(7)]], 23);
+test("a pending fixture's runtime declines obey the same named bound as a recorded fixture", () => {
+  const control = ["control", agrees] as const;
+  assert.equal(run([[...control], ["normalize-forms", pendingFixture(7)]]).status, 0);
+  const refused = run([[...control], ["normalize-forms", pendingFixture(8)]]);
   assert.equal(refused.status, 1);
-  assert.match(refused.stderr, /24 example\(s\).*ceiling is 23/);
-  assert.match(refused.stderr, /before its oracle record: normalize-forms/);
-  assert.match(refused.stdout, /normalize-forms {2}7 runtime declines of 58 compiled cases; not compared with node until recorded/);
-  // The control differs only in its declines: still pending, and green.
-  const control = run([...partials(23), ["normalize-forms", pendingFixture(0)]], 23);
-  assert.equal(control.status, 0, control.stderr);
-  assert.match(control.stdout, /1 not compared until the full check records them/);
+  assert.match(refused.stderr, /normalize-forms lost coverage before its oracle record: 8 runtime declines; #1296 allows 7/);
+  assert.match(refused.stdout, /normalize-forms {2}8 runtime declines of 58 compiled cases; not compared with node until recorded/);
+  assert.deepEqual(refused.failures, [["partial-coverage", "tests/programs/normalize-forms", "llvm", "runtime_declined", "8"]]);
+  const pending = run([[...control], ["normalize-forms", pendingFixture(0)]]);
+  assert.equal(pending.status, 0, pending.stderr);
+  assert.match(pending.stdout, /1 not compared until the full check records them/);
   // Judged before its record, it never counts toward the agreement floor.
   assert.match(run([["control", agrees], ["new", pendingFixture(7)]]).stdout, /1 of 1 examples agree/);
 });
