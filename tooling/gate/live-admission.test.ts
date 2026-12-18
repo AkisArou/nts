@@ -676,6 +676,24 @@ test("the legacy rows that floor a short whole-landing history count as the enve
   assert.equal(decideStart(records, waiting, { ...observation, landingPeaks: four.landingPeaks }).start, false);
 });
 
+test("a legacy-only history's reading names the legacy estimate alone: the November 28 landing selection", t => {
+  // The landing peaks before live/2026-11-28.jsonl:2502's 22:06:16.785Z landing selection, oldest
+  // first: five unmarked rows and no whole landing.
+  const legacy = [16_126_390_272, 15_636_168_704, 14_474_280_960, 16_209_379_328, 3_578_224_640];
+  const dir = testScratch(t, "landing-envelope-november-28"), log = join(dir, LOG_DIR);
+  mkdirSync(log, { recursive: true });
+  writeFileSync(join(log, "2026-11-28.jsonl"), legacy.map(peak => JSON.stringify({
+    version: 1, kind: "run-peak", rank: "landing", basis: RUN_PEAK_BASIS, peak_bytes: peak, at: "2026-11-28T13:22:54.000Z",
+  })).join("\n") + "\n");
+  const read = liveObservation(hostObservations(ownMemory(join(dir, "memory"))), dir, () => [growing("landing-run", "landing", 20 * GiB)]);
+  assert.deepEqual([read.landingP90Bytes, read.landingPeaks], [16_209_379_328, logPeaks(0, 0, 5, 16_209_379_328)], "the log estimate the start recorded");
+  const forecast = landingForecast(read);
+  assert.deepEqual([forecast.envelopeBytes, forecast.eligiblePeaks], [16_209_379_328, 5]);
+  const text = describeLandingForecast(forecast);
+  assert.match(text, /its envelope 15\.1 GiB \(the log's p90 of 5 legacy peaks; 5 peaks in all make it eligible\)/);
+  assert.doesNotMatch(text, /whole-landing/, "no estimate is named for a population with no peaks");
+});
+
 test("a short history's reading names the estimate that supplied it, not the p90 of both populations: the November 29 landing selection", t => {
   // The landing peaks before live/2026-11-29.jsonl:17734's landing selection, oldest first: twenty
   // unmarked rows and four whole landings.

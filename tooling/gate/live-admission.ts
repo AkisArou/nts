@@ -287,6 +287,8 @@ function describeLogEstimate(peaks: LandingPeaks): string {
   const whole = of(peaks.whole, "whole-landing");
   if (peaks.whole >= LANDING_MIN_SAMPLES || peaks.legacy === 0) return whole;
   const legacy = of(peaks.legacy, "legacy");
+  // An empty population has no estimate: its zero is no reading to set beside the other.
+  if (peaks.whole === 0) return `${legacy}; ${peaks.legacy} peaks in all make it eligible`;
   const [chosen, other, otherBytes] = peaks.wholeBytes >= peaks.legacyBytes ? [whole, legacy, peaks.legacyBytes] : [legacy, whole, peaks.wholeBytes];
   return `${chosen}, above the ${other} at ${gib(otherBytes)}; ${peaks.whole + peaks.legacy} peaks in all make it eligible`;
 }
