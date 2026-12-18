@@ -44,5 +44,8 @@ export function work(n: number): number {
     bump(config);
     total = total + held.text;
   }
-  return total;
+  // The slot is read, so the store that publishes the config is real: a
+  // module-level slot nothing reads is not emitted, and the config would then
+  // never leave this call.
+  return kept === config ? total : -1;
 }
