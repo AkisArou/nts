@@ -709,6 +709,29 @@ fn direct_form(
     }
 }
 
+/// Whether converting `operand` to a string may print an array's text, which
+/// the runtime refuses past the string limit whatever the program's printers
+/// do (`string_limit::settle`). What the value was before it was erased says:
+/// an erased value may be anything, an array or a template object is one, and
+/// an object whose type is not a class may be an array that satisfies it. A
+/// primitive, a class's instance and the runtime's other objects are not.
+pub(in crate::hir) fn may_print_an_array(
+    snapshot: &SemanticSnapshot,
+    hierarchy: &Hierarchy,
+    func: &Func,
+    operand: ValueId,
+) -> bool {
+    let mut represented = operand;
+    while let OpKind::Erase { value, .. } = func.values[represented.0 as usize].kind {
+        represented = value;
+    }
+    match &func.values[represented.0 as usize].ty {
+        HirType::Erased | HirType::Managed(ManagedType::Array(_) | ManagedType::Template) => true,
+        HirType::Managed(ManagedType::Object(ty)) => !is_a_class(snapshot, hierarchy, *ty),
+        _ => false,
+    }
+}
+
 /// Whether a type is a class: what a value of it can be is the class and what
 /// extends it, which a base chain answers. A provided error is one; an
 /// interface or an object literal's type is not, being any object of its shape.

@@ -969,7 +969,8 @@ fn a_json_tape_is_read_as_node_reads_its_text() {
 /// The appends that write a number, a unit or a slice into the string they
 /// extend, on five receivers -- in place with room, a grown copy, shared, hashed
 /// by a lookup, a table's key -- their non-consuming twins, which write none of
-/// them, and each against its method's own rules.
+/// them, and each against its method's own rules; and an array's text past the
+/// limit refused from its lengths alone, where node throws.
 #[test]
 fn an_append_writes_in_place_only_into_a_grown_string_nobody_else_holds() {
     let report = run_suite(
@@ -983,7 +984,7 @@ fn an_append_writes_in_place_only_into_a_grown_string_nobody_else_holds() {
         ],
     );
     assert!(report.contains("string append checks passed"), "{report}");
-    assert_eq!(checks(&report), 98, "{report}");
+    assert_eq!(checks(&report), 106, "{report}");
 }
 
 #[test]

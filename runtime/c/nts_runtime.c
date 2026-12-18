@@ -6996,10 +6996,17 @@ NtsString *nts_array_join_str(const NtsArray *a, const NtsString *sep) {
 
 /* `Array.prototype.toString`: the elements joined by `","`, `null` and
  * `undefined` contributing nothing and everything else its own text, so an
- * array inside an array is joined in turn. An element's refused text (its
- * printer's past the limit) makes the array's text the refused string. Each
- * element is read as an erased value (`nts_array_element`), the one reader that
- * knows every element kind and refuses one it does not.
+ * array inside an array is joined in turn. Each element is read as an erased
+ * value (`nts_array_element`), the one reader that knows every element kind
+ * and refuses one it does not.
+ *
+ * **A text past the limit is the refused string** (`NTS_STRING_LIMIT`), which
+ * the conversion that asked for it throws on, and nothing is copied before
+ * the total is known to fit. The total is counted in 64 bits, so no number of
+ * long parts wraps it. Node tests it where it adds a part with text, its
+ * separators included, and once at the end: a part with no text defers the
+ * test, so the next element's printer still runs. An element's own refused
+ * text (its printer's past the limit) refuses the array's at once.
  *
  * **An array that contains itself prints the inner occurrence as empty**, as
  * node does: its join keeps the arrays it is inside of on a stack, and this
@@ -7007,6 +7014,15 @@ NtsString *nts_array_join_str(const NtsArray *a, const NtsString *sep) {
 #define NTS_JOIN_DEPTH 64u
 static _Thread_local const NtsHeader *nts_joining[NTS_JOIN_DEPTH];
 static _Thread_local uint32_t nts_joining_depth;
+
+/* Give back the texts of the first `done` parts and leave the join. */
+static void nts_array_text_abandon(NtsString **parts, uint32_t done) {
+  for (uint32_t at = 0; at < done; at++) {
+    nts_release((NtsHeader *)parts[at]);
+  }
+  nts_heap_free(parts);
+  nts_joining[--nts_joining_depth] = NULL;
+}
 
 NtsString *nts_array_to_string(NtsHeader *object) {
   for (uint32_t at = 0; at < nts_joining_depth; at++) {
@@ -7030,7 +7046,8 @@ NtsString *nts_array_to_string(NtsHeader *object) {
     fprintf(stderr, NTS_REFUSED "out of memory joining an array\n");
     abort();
   }
-  uint32_t total = count > 1u ? count - 1u : 0u;
+  /* The parts' units so far; the separators are counted where tested. */
+  uint64_t units = 0u;
   int wide = 0;
   for (uint32_t at = 0; at < count; at++) {
     /* Either absence joins as nothing, so which one a null slot is does not
@@ -7046,28 +7063,26 @@ NtsString *nts_array_to_string(NtsHeader *object) {
        * placeholder must never be read, and the outer language boundary owns
        * the pending payload. A foreign release during cleanup has its own
        * pending state through nts_call_foreign_release. */
-      for (uint32_t done = 0; done < at; done++) {
-        nts_release((NtsHeader *)parts[done]);
-      }
-      nts_heap_free(parts);
-      nts_joining[--nts_joining_depth] = NULL;
+      nts_array_text_abandon(parts, at);
       return NULL;
     }
-    /* An element whose printer built a text past the limit answered the
-     * refused string: the array's text is refused too, and the conversion
-     * that asked for it throws. */
-    if (parts[at] == NTS_REFUSED_STRING) {
-      for (uint32_t done = 0; done < at; done++) {
-        nts_release((NtsHeader *)parts[done]);
-      }
-      nts_heap_free(parts);
-      nts_joining[--nts_joining_depth] = NULL;
+    /* The refused string's length is one past the limit, so an element's
+     * refusal passes it here too; it is immortal, and giving it back is
+     * nothing. */
+    units += parts[at]->length;
+    if (parts[at]->length != 0u && units + at > NTS_STRING_LIMIT) {
+      nts_array_text_abandon(parts, at + 1u);
       return NTS_REFUSED_STRING;
     }
-    total += parts[at]->length;
     wide |= (parts[at]->flags & NTS_TWO_BYTE) != 0;
   }
-  NtsString *out = nts_str_build(NULL, total, wide);
+  /* The separators after the last part with text, which node adds last. */
+  uint64_t total = units + (count > 1u ? count - 1u : 0u);
+  if (total > NTS_STRING_LIMIT) {
+    nts_array_text_abandon(parts, count);
+    return NTS_REFUSED_STRING;
+  }
+  NtsString *out = nts_str_build(NULL, (uint32_t)total, wide);
   uint32_t written = 0;
   for (uint32_t at = 0; at < count; at++) {
     if (at != 0) {

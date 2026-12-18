@@ -247,8 +247,12 @@ public final class NtsValue {
      * uses, which is the point; it was a separate one until 2026-09-12 and
      * spelled `1.5` as `1.50000`.
      */
-    /** An argument of {@code console.log}: {@code String(v)}, except that negative zero is {@code -0}. */
-    public static String valueInspect(NtsValue value) {
+    /**
+     * An argument of {@code console.log}: {@code String(v)}, except that
+     * negative zero is {@code -0}. Given the limit the program is built for,
+     * as {@link #valueToString} is.
+     */
+    public static String valueInspect(NtsValue value, int limit) {
         if (value != null && value.tag == NUMBER && value.num == 0.0 && 1.0 / value.num < 0.0) {
             return "-0";
         }
@@ -256,7 +260,7 @@ public final class NtsValue {
         if (value != null && value.tag == BIGINT) {
             return NtsBigInt.toText((NtsBigInt) value.ref) + "n";
         }
-        return valueToString(value);
+        return valueToString(value, limit);
     }
     /**
      * Forward a printer's string, or its null placeholder and pending language
@@ -264,12 +268,31 @@ public final class NtsValue {
      * tests the flag before consuming the string and takes the payload once;
      * this runtime path never takes or clears it. A null with no raise pending
      * is a printer's refusal of a text past the string limit, which the
-     * compiled caller tests for next.
+     * compiled caller tests for next: an error's printer, or the array text
+     * here, past {@code limit}, the limit the program is built for. The
+     * runtime holds no limit of its own.
      */
-    public static String valueToString(NtsValue value) {
+    public static String valueToString(NtsValue value, int limit) {
         if (value == null) {
             throw new NtsRefusal("String() on a value that is not there");
         }
+        switch (value.tag) {
+            case OBJECT:
+                return objectText(value.ref, limit);
+            case FUNCTION:
+                // A closure or a class token is a generated object like any
+                // other, and its class says how it prints: a function's text,
+                // `function () { [native code] }`, since node's -- the source
+                // -- is not kept. Asked of the object, so the tag and a closure
+                // read back out of an array tagged `OBJECT` agree.
+                return objectText(value.ref, limit);
+            default:
+                return primitiveText(value);
+        }
+    }
+
+    /** {@code String(v)} of a primitive, which runs no printer. */
+    private static String primitiveText(NtsValue value) {
         switch (value.tag) {
             case UNDEFINED:
                 return "undefined";
@@ -281,8 +304,6 @@ public final class NtsValue {
                 return NtsRuntime.numberText(value.num);
             case STRING:
                 return (String) value.ref;
-            case OBJECT:
-                return objectText(value.ref);
             case SYMBOL:
                 // `SymbolDescriptiveString`, and **`NtsSymbol.describe` rather
                 // than a second copy of it**: `String(sym)` on a typed symbol
@@ -292,13 +313,6 @@ public final class NtsValue {
                 // `Symbol()` with no description -- which prints `Symbol()` and
                 // whose `.description` is `undefined`, not `""`.
                 return NtsSymbol.describe((NtsSymbol) value.ref);
-            case FUNCTION:
-                // A closure or a class token is a generated object like any
-                // other, and its class says how it prints: a function's text,
-                // `function () { [native code] }`, since node's -- the source
-                // -- is not kept. Asked of the object, so the tag and a closure
-                // read back out of an array tagged `OBJECT` agree.
-                return objectText(value.ref);
             case BIGINT:
                 return NtsBigInt.toText((NtsBigInt) value.ref);
             default:
@@ -329,7 +343,7 @@ public final class NtsValue {
             case NUMBER:
             case STRING:
             case BIGINT:
-                return valueToString(key);
+                return primitiveText(key);
             case SYMBOL:
                 return NtsSymbol.describeAbbreviated((NtsSymbol) key.ref);
             default:
@@ -348,7 +362,7 @@ public final class NtsValue {
      * <p>Like {@link #valueToString}, forward a program printer's null/pending
      * result directly; only the compiled conversion boundary takes the raise.
      */
-    private static String objectText(Object ref) {
+    private static String objectText(Object ref, int limit) {
         if (ref == null) {
             return "null";
         }
@@ -364,7 +378,7 @@ public final class NtsValue {
         }
         if (ref.getClass().isArray() || ref instanceof NtsArrayD || ref instanceof NtsArrayL
             || ref instanceof NtsArrayZ || ref instanceof NtsTemplate) {
-            return arrayText(ref);
+            return arrayText(ref, limit);
         }
         // The runtime's own objects, as `Object.prototype.toString` names
         // them. A dictionary before the `Map` it extends.
@@ -492,19 +506,22 @@ public final class NtsValue {
         return ref;
     }
 
-    private static String arrayText(Object ref) {
-        if (ref instanceof NtsTemplate) {
-            NtsTemplate template = (NtsTemplate) ref;
-            StringBuilder text = new StringBuilder();
-            for (int at = 0; at < NtsTemplate.count(template); at++) {
-                if (at > 0) text.append(',');
-                text.append(NtsTemplate.get(template, at));
-            }
-            return text.toString();
-        }
+    /**
+     * `Array.prototype.toString`, as `runtime/c`'s `nts_array_to_string`: the
+     * elements' texts joined by `","`. **Past {@code limit} the text is
+     * refused** (null), at the element where node throws, and nothing is
+     * copied before the total is known to fit: the texts are held, counted in
+     * a `long`, and joined once at their final size. Node tests the total
+     * where it adds a part with text, its separators included, and once at
+     * the end, so a part with no text defers the test past the next element's
+     * printer.
+     */
+    private static String arrayText(Object ref, int limit) {
         // `join` reads the length once and each element as it reaches it.
         int count;
-        if (ref instanceof NtsArrayD) {
+        if (ref instanceof NtsTemplate) {
+            count = NtsTemplate.count((NtsTemplate) ref);
+        } else if (ref instanceof NtsArrayD) {
             count = NtsArrayD.count((NtsArrayD) ref);
         } else if (ref instanceof NtsArrayL) {
             count = NtsArrayL.count((NtsArrayL) ref);
@@ -523,21 +540,27 @@ public final class NtsValue {
         }
         JOINING.add(ref);
         try {
-            StringBuilder text = new StringBuilder();
+            String[] pieces = new String[count];
+            long units = 0;
             for (int at = 0; at < count; at++) {
-                String piece = elementText(joinedElement(ref, at));
+                String piece = elementText(joinedElement(ref, at), limit);
                 // A raise pending, or an element whose printer refused a text
                 // past the string limit: null either way, which the compiled
                 // conversion tells apart by the raise flag.
                 if (NtsRuntime.raising() != 0 || piece == null) {
                     return null;
                 }
-                if (at > 0) {
-                    text.append(',');
+                units += piece.length();
+                if (piece.length() != 0 && units + at > limit) {
+                    return null;
                 }
-                text.append(piece);
+                pieces[at] = piece;
             }
-            return text.toString();
+            // The separators after the last part with text, which node adds last.
+            if (units + Math.max(0, count - 1) > limit) {
+                return null;
+            }
+            return String.join(",", pieces);
         } finally {
             // Index removal invokes no program code. Nested joins each pop
             // their own frame without taking or replacing a pending payload.
@@ -552,6 +575,9 @@ public final class NtsValue {
      * the current length reads as absent, which `join` prints as empty.
      */
     private static Object joinedElement(Object ref, int at) {
+        if (ref instanceof NtsTemplate) {
+            return NtsTemplate.get((NtsTemplate) ref, at);
+        }
         if (ref instanceof NtsArrayD) {
             NtsArrayD xs = (NtsArrayD) ref;
             return at < NtsArrayD.count(xs) ? (Object) xs.items[at] : null;
@@ -571,7 +597,7 @@ public final class NtsValue {
     private static final java.util.ArrayList<Object> JOINING = new java.util.ArrayList<>();
 
     /** One element of a joined array, by the rules `Array.prototype.join` uses. */
-    private static String elementText(Object element) {
+    private static String elementText(Object element, int limit) {
         if (element == null) {
             return "";
         }
@@ -579,7 +605,7 @@ public final class NtsValue {
             NtsValue held = (NtsValue) element;
             // `join` renders `null` and `undefined` as the empty string, which
             // is the one place it differs from `String()` of the same value.
-            return held.tag == NULL || held.tag == UNDEFINED ? "" : valueToString(held);
+            return held.tag == NULL || held.tag == UNDEFINED ? "" : valueToString(held, limit);
         }
         if (element instanceof String) {
             return (String) element;
@@ -593,7 +619,7 @@ public final class NtsValue {
         if (element instanceof Number) {
             return NtsRuntime.numberText(((Number) element).doubleValue());
         }
-        return objectText(element);
+        return objectText(element, limit);
     }
 
     /** `instanceof ArrayBuffer`, which is one class here and one descriptor there. */

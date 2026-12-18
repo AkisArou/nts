@@ -558,30 +558,40 @@ export function written(parts: string[]): string { return JSON.stringify(parts);
     assert_eq!(refusal_tests(written).len(), 1, "the answer's test");
 }
 
+/// How many of `name`'s refusal tests test a conversion's text.
+fn conversion_tests(program: &hir::Program, name: &str) -> usize {
+    let func = named(program, name);
+    refusal_tests(func)
+        .into_iter()
+        .filter(|test| {
+            let built = hir::string_limit::refused(func, &func.values[test.0 as usize]).unwrap();
+            matches!(kind(func, built), OpKind::Call { callee: Callee::External(name), .. } if name == "nts_value_to_string")
+        })
+        .count()
+}
+
 /// A conversion tests what the runtime forwards from a printer where an
 /// error's printer can build `name: message` past the limit: here an error's
-/// message is the caller's string. The controls convert a number, which no
-/// printer formats, a class whose own printer is called directly and answers
-/// no refusal, and the same conversion in a program whose only errors carry
-/// the compiler's own short messages (`printed::errors_can_refuse`).
+/// message is the caller's string. The value is a class's instance, which
+/// two printers can format, so the conversion stays the runtime's. The
+/// controls convert a number, which no printer formats, a class whose own
+/// printer is called directly and answers no refusal, and the same conversion
+/// in a program whose only errors carry the compiler's own short messages
+/// (`printed::errors_can_refuse`).
 #[test]
 fn a_conversion_tests_what_a_printer_answers() {
     let source = r#"
 class Quiet { toString(): string { return "quiet"; } }
-export function converted(value: unknown): string { return String(value); }
+class Base { toString(): string { return "base"; } }
+class Derived extends Base { toString(): string { return "derived"; } }
+export function converted(value: Base): string { return String(value); }
 export function counted(value: number): string { return String(value); }
 export function own(): string { return String(new Quiet()); }
+export function made(derived: boolean): string { return converted(derived ? new Derived() : new Base()); }
 "#;
     let forwarded = |program: &hir::Program| {
         assert_eq!(hir::string_limit::untested(program), Vec::new());
-        let func = named(program, "converted");
-        refusal_tests(func)
-            .into_iter()
-            .filter(|test| {
-                let built = hir::string_limit::refused(func, &func.values[test.0 as usize]).unwrap();
-                matches!(kind(func, built), OpKind::Call { callee: Callee::External(name), .. } if name == "nts_value_to_string")
-            })
-            .count()
+        conversion_tests(program, "converted")
     };
     let errors = prepared(&format!(
         "{source}export function failed(message: string): string {{ return new Error(message).message; }}\n"
@@ -628,5 +638,37 @@ export function text(): string { return String(failure); }
         refusal_tests(named(&long, "text")).len(),
         1,
         "a message of any length"
+    );
+}
+
+/// A conversion whose value may be an array keeps its test where no printer
+/// can refuse: the runtime's own array text refuses past the limit
+/// (`nts_array_to_string`), so `string_limit::settle` keeps the test of an
+/// erased value, an array whose text the runtime prints and an object whose
+/// type an array can satisfy. A class's instance is never an array, and its
+/// conversion's test still goes (`a_conversion_tests_what_a_printer_answers`).
+#[test]
+fn a_conversion_that_may_print_an_array_keeps_its_test() {
+    let program = prepared(
+        r#"
+interface Measured { length: number }
+class Base { toString(): string { return "base"; } }
+class Derived extends Base { toString(): string { return "derived"; } }
+export function erased(value: unknown): string { return String(value); }
+export function nested(parts: string[][]): string { return String(parts); }
+export function mixed(parts: (string | number)[]): string { return "" + parts; }
+export function shaped(value: Measured): string { return `${value}`; }
+export function instance(value: Base): string { return String(value); }
+export function made(derived: boolean): string { return instance(derived ? new Derived() : new Base()); }
+"#,
+    );
+    assert_eq!(hir::string_limit::untested(&program), Vec::new());
+    for name in ["erased", "nested", "mixed", "shaped"] {
+        assert_eq!(conversion_tests(&program, name), 1, "{name}");
+    }
+    assert_eq!(
+        conversion_tests(&program, "instance"),
+        0,
+        "a class's instance"
     );
 }

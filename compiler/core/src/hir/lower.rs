@@ -1485,8 +1485,11 @@ pub fn lower_within(
     settle_printer_checks(&mut lowered);
     printed::devirtualize(snapshot, hierarchy, &mut lowered.program);
     // A conversion that became a direct call or a constant, or whose printer
-    // cannot answer a refusal, keeps no test of one.
-    crate::hir::string_limit::settle(&mut lowered.program);
+    // cannot answer a refusal and that cannot print an array, keeps no test
+    // of one.
+    crate::hir::string_limit::settle(&mut lowered.program, |func, operand| {
+        printed::may_print_an_array(snapshot, hierarchy, func, operand)
+    });
     function_names::decide(snapshot, &closures, &mut lowered.program);
     // After every step that makes a function or publishes one: the interface
     // adapters and bridges `finish_dispatch_tables` writes move values across

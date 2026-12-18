@@ -284,9 +284,10 @@ fn authored_and_inherited_protocol_lookalikes_keep_their_facades() {
                  System.out.println(nts.gen.Program.check());\n\
                  System.out.println(nts.gen.Program.printed());\n\
                  System.out.println(nts.rt.NtsValue.valueToString(\
-                 nts.rt.NtsValue.ofObject(nts.gen.Program.make())));\n\
+                 nts.rt.NtsValue.ofObject(nts.gen.Program.make()), {}));\n\
                  System.out.println(nts.gen.Program.make().{}());\n\
                  }} }}\n",
+                nts_core::hir::string_limit::MAX_STRING_LENGTH,
                 nts_codegen_common::symbols::jvm_member_name(nts_codegen_jvm::types::PRINT),
             ),
         )

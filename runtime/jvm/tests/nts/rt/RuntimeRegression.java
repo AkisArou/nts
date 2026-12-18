@@ -13,6 +13,8 @@ import java.util.Random;
 /** Deterministic, dependency-free tests. Run with assertions enabled or disabled. */
 public final class RuntimeRegression {
     private static long checks;
+    /** The string limit a program built by default passes: the language's. */
+    private static final int LIMIT = 536870888;
     private static final BigInteger TWO64 = BigInteger.ONE.shiftLeft(64);
     private static final BigInteger TWO128 = BigInteger.ONE.shiftLeft(128);
     private static final BigInteger MASK128 = TWO128.subtract(BigInteger.ONE);
@@ -168,8 +170,8 @@ public final class RuntimeRegression {
         NtsValue zero = NtsValue.ofBigInt(NtsBigInt.sub(five, five));
         check(a.tag == NtsValue.BIGINT && NtsValue.BIGINT == 16, "an erased bigint is tag 16");
         equal(NtsValue.tagName(a.tag), "bigint", "typeof 5n");
-        equal(NtsValue.valueToString(a), "5", "String(5n)");
-        equal(NtsValue.valueInspect(a), "5n", "console.log(5n)");
+        equal(NtsValue.valueToString(a, LIMIT), "5", "String(5n)");
+        equal(NtsValue.valueInspect(a, LIMIT), "5n", "console.log(5n)");
         check(NtsValue.truthy(a), "5n is truthy");
         check(!NtsValue.truthy(zero), "0n is falsy");
         check(a.ref != b.ref && NtsValue.strictEq(a, b), "two separately computed 5n are ===");
@@ -955,60 +957,60 @@ public final class RuntimeRegression {
      * printed by `node` and copied.
      */
     private static void testValueToString() {
-        equal(NtsValue.valueToString(NtsValue.UNDEFINED_VALUE), "undefined", "undefined");
-        equal(NtsValue.valueToString(NtsValue.NULL_VALUE), "null", "null");
-        equal(NtsValue.valueToString(NtsValue.ofBoolean(true)), "true", "true");
-        equal(NtsValue.valueToString(NtsValue.ofBoolean(false)), "false", "false");
-        equal(NtsValue.valueToString(NtsValue.ofString("hi")), "hi", "string");
+        equal(NtsValue.valueToString(NtsValue.UNDEFINED_VALUE, LIMIT), "undefined", "undefined");
+        equal(NtsValue.valueToString(NtsValue.NULL_VALUE, LIMIT), "null", "null");
+        equal(NtsValue.valueToString(NtsValue.ofBoolean(true), LIMIT), "true", "true");
+        equal(NtsValue.valueToString(NtsValue.ofBoolean(false), LIMIT), "false", "false");
+        equal(NtsValue.valueToString(NtsValue.ofString("hi"), LIMIT), "hi", "string");
 
         // The number goes through the same converter the typed path uses. `%g`
         // spelled the first of these `1.50000` until 2026-09-12.
-        equal(NtsValue.valueToString(NtsValue.ofNumber(1.5)), "1.5", "1.5");
-        equal(NtsValue.valueToString(NtsValue.ofNumber(2)), "2", "2");
-        equal(NtsValue.valueToString(NtsValue.ofNumber(0.1)), "0.1", "0.1");
-        equal(NtsValue.valueToString(NtsValue.ofNumber(1e21)), "1e+21", "1e21");
-        equal(NtsValue.valueToString(NtsValue.ofNumber(-0.0)), "0", "negative zero");
-        equal(NtsValue.valueToString(NtsValue.ofNumber(1.0 / 3)), "0.3333333333333333", "third");
-        equal(NtsValue.valueToString(NtsValue.ofNumber(Double.NaN)), "NaN", "NaN");
+        equal(NtsValue.valueToString(NtsValue.ofNumber(1.5), LIMIT), "1.5", "1.5");
+        equal(NtsValue.valueToString(NtsValue.ofNumber(2), LIMIT), "2", "2");
+        equal(NtsValue.valueToString(NtsValue.ofNumber(0.1), LIMIT), "0.1", "0.1");
+        equal(NtsValue.valueToString(NtsValue.ofNumber(1e21), LIMIT), "1e+21", "1e21");
+        equal(NtsValue.valueToString(NtsValue.ofNumber(-0.0), LIMIT), "0", "negative zero");
+        equal(NtsValue.valueToString(NtsValue.ofNumber(1.0 / 3), LIMIT), "0.3333333333333333", "third");
+        equal(NtsValue.valueToString(NtsValue.ofNumber(Double.NaN), LIMIT), "NaN", "NaN");
 
         // An object that declares `toString`, and one that does not. The second
         // is the case a JVM class cannot answer for itself: `Object.toString`
         // would give an identity hash where node gives `[object Object]`.
-        equal(NtsValue.valueToString(NtsValue.ofObject(new Labelled(7))), "L7", "declared toString");
-        equal(NtsValue.valueToString(NtsValue.ofObject(new Plain(7))), "[object Object]", "no toString");
+        equal(NtsValue.valueToString(NtsValue.ofObject(new Labelled(7)), LIMIT), "L7", "declared toString");
+        equal(NtsValue.valueToString(NtsValue.ofObject(new Plain(7)), LIMIT), "[object Object]", "no toString");
 
         // Every array storage the element analysis can pick, because a chain
         // that covers the ones existing today goes stale on the first new one.
-        equal(NtsValue.valueToString(NtsValue.ofObject(new double[] {1, 2, 3})), "1,2,3", "double[]");
-        equal(NtsValue.valueToString(NtsValue.ofObject(new int[] {1, 2, 3})), "1,2,3", "int[]");
-        equal(NtsValue.valueToString(NtsValue.ofObject(new long[] {1, 2, 3})), "1,2,3", "long[]");
-        equal(NtsValue.valueToString(NtsValue.ofObject(new boolean[] {true, false})),
+        equal(NtsValue.valueToString(NtsValue.ofObject(new double[] {1, 2, 3}), LIMIT), "1,2,3", "double[]");
+        equal(NtsValue.valueToString(NtsValue.ofObject(new int[] {1, 2, 3}), LIMIT), "1,2,3", "int[]");
+        equal(NtsValue.valueToString(NtsValue.ofObject(new long[] {1, 2, 3}), LIMIT), "1,2,3", "long[]");
+        equal(NtsValue.valueToString(NtsValue.ofObject(new boolean[] {true, false}), LIMIT),
             "true,false", "boolean[]");
-        equal(NtsValue.valueToString(NtsValue.ofObject(new Object[] {"a", "b"})), "a,b", "Object[]");
-        equal(NtsValue.valueToString(NtsValue.ofObject(new double[] {})), "", "empty array");
-        equal(NtsValue.valueToString(NtsValue.ofObject(new double[] {1.5})), "1.5", "fractional element");
+        equal(NtsValue.valueToString(NtsValue.ofObject(new Object[] {"a", "b"}), LIMIT), "a,b", "Object[]");
+        equal(NtsValue.valueToString(NtsValue.ofObject(new double[] {}), LIMIT), "", "empty array");
+        equal(NtsValue.valueToString(NtsValue.ofObject(new double[] {1.5}), LIMIT), "1.5", "fractional element");
 
         // `join` renders an absent element as the empty string, which is the one
         // place it differs from `String()` of the same value.
         equal(NtsValue.valueToString(NtsValue.ofObject(
-            new Object[] {NtsValue.NULL_VALUE, "x", NtsValue.UNDEFINED_VALUE})), ",x,", "absences join empty");
+            new Object[] {NtsValue.NULL_VALUE, "x", NtsValue.UNDEFINED_VALUE}), LIMIT), ",x,", "absences join empty");
         equal(NtsValue.valueToString(NtsValue.ofObject(
-            new Object[] {new double[] {2, 3}, "z"})), "2,3,z", "nested array recurses");
+            new Object[] {new double[] {2, 3}, "z"}), LIMIT), "2,3,z", "nested array recurses");
 
         // A tuple answers true to `Array.isArray` and has named fields rather
         // than a run of elements, so it refuses rather than being joined.
         boolean refusedTuple = false;
-        try { NtsValue.valueToString(NtsValue.ofObject(new Pair())); }
+        try { NtsValue.valueToString(NtsValue.ofObject(new Pair()), LIMIT); }
         catch (NtsRefusal expected) { refusedTuple = true; }
         check(refusedTuple, "a tuple refuses rather than answering");
 
         // A function prints as its class says, whichever tag it carries.
-        equal(NtsValue.valueToString(NtsValue.ofTagged(NtsValue.FUNCTION, new Closure())),
+        equal(NtsValue.valueToString(NtsValue.ofTagged(NtsValue.FUNCTION, new Closure()), LIMIT),
             "function () { [native code] }", "a function's text");
 
         // The runtime's own objects, and a dictionary that is not a `Map`.
-        equal(NtsValue.valueToString(NtsValue.ofObject(NtsMap.newMap(0))), "[object Map]", "Map");
-        equal(NtsValue.valueToString(NtsValue.ofObject(NtsMap.newTable(0))), "[object Object]",
+        equal(NtsValue.valueToString(NtsValue.ofObject(NtsMap.newMap(0)), LIMIT), "[object Map]", "Map");
+        equal(NtsValue.valueToString(NtsValue.ofObject(NtsMap.newTable(0)), LIMIT), "[object Object]",
             "a dictionary");
         check(!NtsValue.isMap(NtsValue.ofObject(NtsMap.newTable(0))), "a dictionary is not a Map");
         NtsValue memberKey = NtsValue.ofString("key");
@@ -1026,13 +1028,39 @@ public final class RuntimeRegression {
         NtsMap.set(numberDictionary, memberKey, NtsValue.ofNumber(0));
         equal(NtsValue.tableMembership(NtsValue.ofObject(numberDictionary), memberKey), 1,
             "membership does not read a number value column");
-        equal(NtsValue.valueToString(NtsValue.ofObject(NtsSet.newSet(0))), "[object Set]", "Set");
+        equal(NtsValue.valueToString(NtsValue.ofObject(NtsSet.newSet(0)), LIMIT), "[object Set]", "Set");
 
         // An array holding itself prints the inner occurrence as empty, as node's join does.
         Object[] self = new Object[2];
         self[0] = "a";
         self[1] = self;
-        equal(NtsValue.valueToString(NtsValue.ofObject(self)), "a,", "an array holding itself");
+        equal(NtsValue.valueToString(NtsValue.ofObject(self), LIMIT), "a,", "an array holding itself");
+
+        // An array's text past the limit the program passes is refused (null),
+        // where node throws: after a part with text, separators included, and
+        // at the end. An empty part defers the test past the next printer.
+        Object[] pair = {"abcd", "efgh"};
+        equal(NtsValue.valueToString(NtsValue.ofObject(pair), 9), "abcd,efgh", "an array text at the limit");
+        equal(NtsValue.valueToString(NtsValue.ofObject(pair), 8), null, "an array text one past the limit");
+        Silent.printed = 0;
+        Object[] thenPrinter = {"abcd", "efgh", new Silent()};
+        equal(NtsValue.valueToString(NtsValue.ofObject(thenPrinter), 8), null, "refused before a later element");
+        equal(Silent.printed, 0, "no element after the refusal prints");
+        Object[] deferred = {"abcd", "efg", null, null, new Silent()};
+        equal(NtsValue.valueToString(NtsValue.ofObject(deferred), 9), null, "trailing separators refuse at the end");
+        equal(Silent.printed, 1, "an empty part defers the test past the next printer");
+        Object[] trailing = {"abcd", "efg", null};
+        equal(NtsValue.valueToString(NtsValue.ofObject(trailing), 9), "abcd,efg,", "a trailing separator at the limit");
+        equal(NtsValue.valueToString(NtsValue.ofObject(new Object[] {pair, pair}), 18), null,
+            "a nested array's text counts toward the outer limit");
+        equal(NtsValue.valueToString(NtsValue.ofObject(new Object[] {pair, pair}), 19), "abcd,efgh,abcd,efgh",
+            "a nested array's text within the limit");
+    }
+
+    /** A printer whose text is empty, counting how often it runs. */
+    private static final class Silent implements NtsPrintable {
+        static int printed;
+        @Override public String ¢nts$print() { printed++; return ""; }
     }
 
     /** A compiled printer uses the pending-value protocol, not a Java throw. */
@@ -1093,7 +1121,7 @@ public final class RuntimeRegression {
             StringBuilder calls = new StringBuilder();
             PrinterProbe direct = new PrinterProbe("t", calls, payload);
             direct.fails = true;
-            takePrinterRaise(NtsValue.valueToString(NtsValue.ofObject(direct)), payload);
+            takePrinterRaise(NtsValue.valueToString(NtsValue.ofObject(direct), LIMIT), payload);
             equal(calls.toString(), "t", "the object forwarder calls the printer once");
 
             for (int storage = 0; storage < 4; storage++) {
@@ -1111,7 +1139,7 @@ public final class RuntimeRegression {
                         }, (storage + 1) % 4);
                     }
                     NtsValue value = NtsValue.ofObject(array);
-                    String result = NtsValue.valueToString(value);
+                    String result = NtsValue.valueToString(value, LIMIT);
                     equal(calls.toString(), nested == 0 ? "pt" : "opt",
                         "a throwing middle printer stops both its array and outer arrays");
                     takePrinterRaise(result, payload);
@@ -1120,7 +1148,7 @@ public final class RuntimeRegression {
                     // JOINING frame would make this conversion return empty.
                     failing.fails = false;
                     calls.setLength(0);
-                    equal(NtsValue.valueToString(value), nested == 0 ? "p,t,l" : "o,p,t,l,z",
+                    equal(NtsValue.valueToString(value, LIMIT), nested == 0 ? "p,t,l" : "o,p,t,l,z",
                         "every join frame is removed before the caller catches");
                     equal(calls.toString(), nested == 0 ? "ptl" : "optlz",
                         "recovery invokes every printer once and in order");
@@ -1569,7 +1597,7 @@ public final class RuntimeRegression {
             Object[] foreign = {"a", resizer, "c", "d"};
             NtsArrayL adopted = NtsArrayL.adopt(foreign);
             resizer.target = adopted;
-            equal(NtsValue.valueToString(NtsValue.ofObject(adopted)), grow ? "a,p,C,d" : "a,p,C,",
+            equal(NtsValue.valueToString(NtsValue.ofObject(adopted), LIMIT), grow ? "a,p,C,d" : "a,p,C,",
                 grow ? "join after growth" : "join after a detaching pop");
             equal(foreign[3], "d", "the Java array keeps its elements");
         }

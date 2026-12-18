@@ -214,7 +214,19 @@ pub fn untested(program: &super::Program) -> Vec<(usize, ValueId)> {
 ///
 /// What may be refused is [`untested`]'s search, which here also follows a
 /// printer's answer through the runtime to every conversion that forwards it.
-pub(super) fn settle(program: &mut super::Program) {
+///
+/// **A conversion that may print an array keeps its test** whatever the
+/// printers do: the runtime's own array text (`nts_array_to_string`, the JVM's
+/// `arrayText`) refuses past the limit. `prints_an_array(func, operand)` says
+/// whether the converted value may be one: an erased value, an array or a
+/// template object, or an object whose type is not a class, which an array
+/// can satisfy (`lower::printed::may_print_an_array`). A primitive, a class's
+/// instance and the runtime's other objects (a map, a view, a date) never
+/// print an array's text.
+pub(super) fn settle(
+    program: &mut super::Program,
+    prints_an_array: impl Fn(&Func, ValueId) -> bool,
+) {
     let refusable = {
         let mut search = Untested::new(program, true);
         search.run();
@@ -235,6 +247,13 @@ pub(super) fn settle(program: &mut super::Program) {
                     matches!(func.value(rhs).kind, OpKind::RefusedString)
                         && !refusable[at].contains(&lhs)
                         && match &func.value(lhs).kind {
+                            OpKind::Call {
+                                callee: super::Callee::External(name),
+                                args,
+                                ..
+                            } if name == "nts_value_to_string" => {
+                                !args.iter().any(|&operand| prints_an_array(func, operand))
+                            }
                             OpKind::Call {
                                 callee: super::Callee::External(name),
                                 ..

@@ -605,10 +605,12 @@ fn value_external(name: &str) -> Option<(&'static str, &'static str, &'static st
             "(Ljava/lang/Object;)Ljava/lang/Object;",
         ),
         "nts_array_length" => (types::VALUE, "arrayLength", "(Lnts/rt/NtsValue;)I"),
+        // Given the limit the program is built for (`limited_conversion`): an
+        // array's text past it is refused.
         "nts_value_to_string" => (
             types::VALUE,
             "valueToString",
-            "(Lnts/rt/NtsValue;)Ljava/lang/String;",
+            "(Lnts/rt/NtsValue;I)Ljava/lang/String;",
         ),
         // Null, which the lowering tests for, when the key is an object.
         "nts_access_key_description" => (
@@ -624,7 +626,7 @@ fn value_external(name: &str) -> Option<(&'static str, &'static str, &'static st
         "nts_value_inspect" => (
             types::VALUE,
             "valueInspect",
-            "(Lnts/rt/NtsValue;)Ljava/lang/String;",
+            "(Lnts/rt/NtsValue;I)Ljava/lang/String;",
         ),
         // `Number(v)` on an erased union of primitives, and `+v` since unary
         // plus became the same operation. The helper has existed for as long as
@@ -8225,10 +8227,43 @@ impl Emitter<'_> {
         member: &'static str,
         descriptor: &'static str,
     ) {
+        self.within_on(code, pool, origin, (RUNTIME, member, descriptor));
+    }
+
+    /// The same for a refusing helper of any runtime class.
+    fn within_on(
+        &self,
+        code: &mut Code,
+        pool: &mut Pool,
+        origin: &nts_semantic_schema::Origin,
+        (owner, member, descriptor): (&'static str, &'static str, &'static str),
+    ) {
         let limit = i32::try_from(self.program.string_limit.units())
             .expect("a string limit fits an int: it is at most the language's");
         code.const_int(origin, pool, limit);
-        code.invoke_static(origin, pool, RUNTIME, member, descriptor);
+        code.invoke_static(origin, pool, owner, member, descriptor);
+    }
+
+    /// A conversion of an erased value (`String(v)`, a `console.log`
+    /// argument), which may print an array's text: the runtime refuses that
+    /// text past the limit the program passes it, as `runtime/c` refuses past
+    /// the limit it is compiled for, and the program tests the answer
+    /// (`hir::string_limit::settle`). The runtime holds no limit of its own.
+    fn limited_conversion(
+        &mut self,
+        code: &mut Code,
+        pool: &mut Pool,
+        name: &str,
+        args: &[ValueId],
+        origin: &nts_semantic_schema::Origin,
+    ) -> Result<bool, Diagnostic> {
+        let ([operand], "nts_value_to_string" | "nts_value_inspect") = (args, name) else {
+            return Ok(false);
+        };
+        let method = value_external(name).expect("a conversion has its runtime row");
+        self.load(code, pool, *operand)?;
+        self.within_on(code, pool, origin, method);
+        Ok(true)
     }
 
     fn runtime_call(
@@ -8256,6 +8291,9 @@ impl Emitter<'_> {
                 "concatWithin",
                 STRING_STRING_LIMIT_TO_STRING,
             );
+            return Ok(Placed::OnStack);
+        }
+        if self.limited_conversion(code, pool, name, args, origin)? {
             return Ok(Placed::OnStack);
         }
         let result = &self.ty(value).clone();

@@ -472,6 +472,99 @@ static void refusal_carries(void) {
   check("a refusal leaves nothing alive", nts_live_count() == live);
 }
 
+/* An array's text (`nts_array_to_string`) past the limit is refused from the
+ * lengths alone, where node throws, and never wraps a total. Its parts claim
+ * half the limit each with one real unit behind them, so the sanitizer reports
+ * any copy. `printed` counts the element printers that ran: node tests the
+ * total where it adds a part with text, so an empty part defers the test past
+ * the next element's printer. */
+static const char claimed_unit = 'x';
+static unsigned printed;
+
+static NtsString *print_nothing(NtsHeader *object) {
+  (void)object;
+  printed++;
+  return exact("");
+}
+
+static const NtsDescriptor printing_nothing = {
+    .kind = NTS_KIND_OBJECT,
+    .size = sizeof(NtsHeader),
+    .name = "PrintsNothing",
+    .to_string = print_nothing,
+};
+
+static NtsInlineString claiming(uint32_t length) {
+  return (NtsInlineString){
+      {&nts_desc_string1, NTS_IMMORTAL, NTS_STRING_STATIC, length},
+      &claimed_unit,
+      0u};
+}
+
+/* The text of an array of `count` references: `parts[i]`, or a null slot. */
+static NtsString *array_text(NtsHeader *const *parts, uint32_t count) {
+  NtsArray *array = nts_array_new(&nts_desc_ref, count);
+  for (uint32_t at = 0; at < count; at++) {
+    if (parts[at]) {
+      nts_retain(parts[at]);
+    }
+    NTS_ITEMS(array, NtsHeader *)[at] = parts[at];
+  }
+  printed = 0;
+  NtsString *text = nts_array_to_string((NtsHeader *)array);
+  nts_release((NtsHeader *)array);
+  return text;
+}
+
+static void array_text_past_the_limit(void) {
+  const size_t live = nts_live_count();
+  const uint32_t half = NTS_STRING_LIMIT / 2u;
+  NtsInlineString half_text = claiming(half);
+  NtsInlineString shorter_text = claiming(half - 2u);
+  NtsHeader *h = &half_text.header;
+  NtsHeader *shorter = &shorter_text.header;
+  NtsHeader *nothing = nts_object_new(&printing_nothing);
+
+  NtsHeader *wraps[17];
+  for (uint32_t at = 0; at < 17u; at++) {
+    wraps[at] = h;
+  }
+  check("seventeen half-limit parts, whose 32-bit total wraps, are refused",
+        array_text(wraps, 17u) == NTS_REFUSED_STRING);
+  NtsHeader *const pair[] = {h, h};
+  check("two half-limit parts and a separator, one past the limit, are "
+        "refused",
+        array_text(pair, 2u) == NTS_REFUSED_STRING);
+  NtsHeader *const then_printer[] = {h, h, nothing};
+  check("no element after the part that passes the limit is printed",
+        array_text(then_printer, 3u) == NTS_REFUSED_STRING && printed == 0u);
+  NtsHeader *const deferred[] = {h, shorter, NULL, NULL, nothing};
+  check("separators before empty parts are tested after the next element "
+        "prints, as node tests them",
+        array_text(deferred, 5u) == NTS_REFUSED_STRING && printed == 1u);
+  NtsHeader *const trailing[] = {h, shorter, NULL, NULL};
+  check("trailing separators that pass the limit refuse at the end",
+        array_text(trailing, 4u) == NTS_REFUSED_STRING);
+  NtsHeader *const refused_element[] = {(NtsHeader *)NTS_REFUSED_STRING,
+                                        nothing};
+  check("an element's refused text refuses the array's before the next "
+        "element prints",
+        array_text(refused_element, 2u) == NTS_REFUSED_STRING && printed == 0u);
+
+  NtsString *ab = exact("ab");
+  NtsString *c = exact("c");
+  NtsHeader *const small[] = {(NtsHeader *)ab, NULL, nothing, (NtsHeader *)c};
+  NtsString *text = array_text(small, 4u);
+  check("an array within the limit prints every part and separator",
+        says(text, "ab,,,c") && printed == 1u);
+  nts_release((NtsHeader *)text);
+  nts_release((NtsHeader *)ab);
+  nts_release((NtsHeader *)c);
+  nts_release(nothing);
+  check("an array's refused text leaves nothing alive",
+        nts_live_count() == live);
+}
+
 static bool concat_stops_at_bound(uint64_t length) {
   int err[2];
   if (pipe(err) != 0) {
@@ -705,6 +798,7 @@ int main(void) {
   pending_through_a_leaf_loop();
   exact_concat_parts();
   refusal_carries();
+  array_text_past_the_limit();
   check("a pair past the language's limit is refused, reading no unit",
         concat_refuses(NTS_STRING_LIMIT + 1u) &&
             concat_refuses((uint64_t)NTS_MAX_LENGTH + 1u) &&
