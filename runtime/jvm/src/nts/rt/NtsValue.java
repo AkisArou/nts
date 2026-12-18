@@ -561,7 +561,8 @@ public final class NtsValue {
             if (units + Math.max(0, count - 1) > limit) {
                 return null;
             }
-            return String.join(",", pieces);
+            // One part is the whole text: no copy.
+            return count == 1 ? pieces[0] : String.join(",", pieces);
         } finally {
             // Index removal invokes no program code. Nested joins each pop
             // their own frame without taking or replacing a pending payload.

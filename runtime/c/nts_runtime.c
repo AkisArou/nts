@@ -7082,6 +7082,13 @@ NtsString *nts_array_to_string(NtsHeader *object) {
     nts_array_text_abandon(parts, count);
     return NTS_REFUSED_STRING;
   }
+  /* One part is the whole text, owned already: no copy. */
+  if (count == 1u) {
+    NtsString *only = parts[0];
+    nts_heap_free(parts);
+    nts_joining[--nts_joining_depth] = NULL;
+    return only;
+  }
   NtsString *out = nts_str_build(NULL, (uint32_t)total, wide);
   uint32_t written = 0;
   for (uint32_t at = 0; at < count; at++) {

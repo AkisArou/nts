@@ -1054,6 +1054,9 @@ public final class RuntimeRegression {
             "a nested array's text counts toward the outer limit");
         equal(NtsValue.valueToString(NtsValue.ofObject(new Object[] {pair, pair}), 19), "abcd,efgh,abcd,efgh",
             "a nested array's text within the limit");
+        String alone = "abcd";
+        check(NtsValue.valueToString(NtsValue.ofObject(new Object[] {alone}), 4) == alone,
+            "one part is the array's text itself, uncopied");
     }
 
     /** A printer whose text is empty, counting how often it runs. */

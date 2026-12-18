@@ -542,6 +542,9 @@ static void array_text_past_the_limit(void) {
   check("separators before empty parts are tested after the next element "
         "prints, as node tests them",
         array_text(deferred, 5u) == NTS_REFUSED_STRING && printed == 1u);
+  NtsHeader *const alone[] = {h};
+  check("one part is the array's text itself, uncopied",
+        array_text(alone, 1u) == (NtsString *)h);
   NtsHeader *const trailing[] = {h, shorter, NULL, NULL};
   check("trailing separators that pass the limit refuse at the end",
         array_text(trailing, 4u) == NTS_REFUSED_STRING);
