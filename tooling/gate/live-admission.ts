@@ -464,6 +464,14 @@ export type StartedJob = {
   peakBytes: number | null;
   /** The growth its holder publishes (a gate run's, from its running steps), in place of peak less charge. */
   toCome: number | null;
+  /**
+   * A gate run's: what the step whose start waits in its line now is forecast
+   * to hold, zero while none waits, null while that step was never measured;
+   * absent from a runner that predates it. No decision in the run's own line
+   * counts it (the waiting step is the one deciding); a controller counting
+   * the run in another line does (`nestedRunForecast`).
+   */
+  waiting?: number | null;
   since: string;
   /**
    * The most it has held so far, as its own sampler publishes it beside the
@@ -484,20 +492,28 @@ const startedFile = (id: string) => `${id}.json`;
 /** Beside a started entry, the most its sampler has seen: written by the sampler's thread, which its holder may be blocked behind. */
 const sampledFile = (id: string) => `${id}.peak`;
 
-function validStarted(value: unknown): value is StartedJob {
+/** Why `value` is no started entry, by its first wrong field; null for a valid one. */
+export function startedProblem(value: unknown): string | null {
   const job = value as StartedJob;
-  if (typeof job !== "object" || job === null || job.version !== STARTED_VERSION || typeof job.id !== "string" || typeof job.what !== "string") return false;
-  if (!(PRIORITIES as readonly string[]).includes(job.rank) || typeof job.since !== "string") return false;
-  if (job.key !== null && typeof job.key !== "string") return false;
+  if (typeof job !== "object" || job === null) return "not an object";
+  if (job.version !== STARTED_VERSION) return `version ${JSON.stringify(job.version)} is not ${STARTED_VERSION}`;
+  if (typeof job.id !== "string" || typeof job.what !== "string") return "no id or what";
+  if (!(PRIORITIES as readonly string[]).includes(job.rank) || typeof job.since !== "string") return "no rank or since";
+  if (job.key !== null && typeof job.key !== "string") return "a key that is neither null nor a string";
   const owner = job.owner, measure = job.measure as Record<string, unknown>;
-  if (typeof owner !== "object" || owner === null || !Number.isSafeInteger(owner.pid) || typeof owner.boot !== "string" || typeof owner.start !== "string") return false;
-  if (typeof measure !== "object" || measure === null || !(typeof measure.cgroup === "string" || Number.isSafeInteger(measure.tree))) return false;
+  if (typeof owner !== "object" || owner === null || !Number.isSafeInteger(owner.pid) || typeof owner.boot !== "string" || typeof owner.start !== "string") return "no owner";
+  if (typeof measure !== "object" || measure === null || !(typeof measure.cgroup === "string" || Number.isSafeInteger(measure.tree))) return "no measure";
   const bytes = (n: unknown) => n === null || (Number.isSafeInteger(n) && (n as number) >= 0);
   const borrowed = job.borrowed as unknown;
   const sources = borrowed === undefined || (typeof borrowed === "object" && borrowed !== null && !Array.isArray(borrowed)
     && Object.values(borrowed).every(files => Array.isArray(files) && files.every(file => typeof file === "string")));
-  return bytes(job.peakBytes) && bytes(job.toCome) && (job.sampledPeak === undefined || bytes(job.sampledPeak)) && sources;
+  for (const field of ["peakBytes", "toCome"] as const) if (!bytes(job[field])) return `${field}: ${JSON.stringify(job[field])} is not a byte count`;
+  if (job.sampledPeak !== undefined && !bytes(job.sampledPeak)) return `sampledPeak: ${JSON.stringify(job.sampledPeak)} is not a byte count`;
+  if (job.waiting !== undefined && !bytes(job.waiting)) return `waiting: ${JSON.stringify(job.waiting)} is not a byte count`;
+  return sources ? null : "borrowed names no histories";
 }
+
+const validStarted = (value: unknown): value is StartedJob => startedProblem(value) === null;
 
 /** The started jobs in `dir` whose owners still run; a departed owner's entry is removed. */
 export function readStarted(dir: string, isAlive: (owner: ProcessIdentity) => boolean = alive): StartedJob[] {
@@ -599,6 +615,34 @@ export function jobGrowth(job: Pick<StartedJob, "peakBytes" | "toCome" | "sample
   const held = Math.max(charge, job.sampledPeak ?? 0);
   if (job.peakBytes !== null && held <= job.peakBytes) return Math.max(0, job.peakBytes - charge);
   return Math.max(held - charge, Math.ceil(UNMEASURED_GROWTH * charge));
+}
+
+/**
+ * What a job counted in one line as a whole (a full-check run, registered by
+ * its controller under its key) is still expected to take, from what the
+ * line its own run waits in counts (`inner`: each started job there, its
+ * growth still to come, and a gate run's `waiting`): the same min(sum,
+ * envelope) as a landing's (`landingForecast`). The sum is the inner jobs'
+ * growth and the step a gate run waits to start; the envelope is the job's
+ * key peak less what it holds (`charge`), and is refuted once it holds more.
+ * The key's figure stands alone (`toCome` null: `jobGrowth` counts it) while
+ * no gate run is registered there, or one is from a runner that publishes no
+ * `waiting`, or waits to start a step never measured: a step waiting unseen
+ * would otherwise let lower ranks start into the memory it waits for.
+ */
+export type NestedForecast = { toCome: number | null; sumBytes: number | null; envelopeBytes: number | null; decided: "key" | "sum" | "envelope"; why: string };
+export function nestedRunForecast(inner: readonly { growth: number; run: boolean; waiting: number | null | undefined }[],
+  peakBytes: number | null, charge: number): NestedForecast {
+  const runs = inner.filter(job => job.run);
+  const envelopeBytes = peakBytes !== null && charge <= peakBytes ? peakBytes - charge : null;
+  const key = (why: string): NestedForecast => ({ toCome: null, sumBytes: null, envelopeBytes, decided: "key", why });
+  if (runs.length === 0) return key("no gate run is registered in its own line");
+  if (runs.some(job => job.waiting === undefined)) return key("its gate run publishes no waiting step");
+  if (runs.some(job => job.waiting === null)) return key("its gate run waits to start a step never measured");
+  const sumBytes = inner.reduce((sum, job) => sum + job.growth + (job.run ? job.waiting! : 0), 0);
+  if (envelopeBytes === null) return { toCome: sumBytes, sumBytes, envelopeBytes, decided: "sum", why: peakBytes === null ? "its key was never measured" : "it holds more than its key's peak" };
+  return envelopeBytes < sumBytes ? { toCome: envelopeBytes, sumBytes, envelopeBytes, decided: "envelope", why: "its key's peak less what it holds is the smaller" }
+    : { toCome: sumBytes, sumBytes, envelopeBytes, decided: "sum", why: "what its own line counts is the smaller" };
 }
 
 /** Every live started job's growth still to come in `dir`. A job whose charge cannot be read counts its whole peak. */
@@ -746,13 +790,18 @@ export class RunPeakSampler {
   private readonly host: HostObservations;
   private readonly landing: boolean;
   private peak: number | null = null;
+  private held: number | null = null;
+  private sinceMark: number | null = null;
   private fullAvg10Max: number | null = null;
   constructor(host: HostObservations, rank: Priority, runGroup: string) {
     this.host = host; this.landing = rank === "landing";
     this.group = this.landing ? rankGroup(host, "landing") : runGroup;
   }
   sample(): void {
-    try { const held = parseUnreclaimed(this.host.cgroupText(this.group, "memory.stat")); this.peak = Math.max(this.peak ?? 0, held); }
+    try {
+      const held = parseUnreclaimed(this.host.cgroupText(this.group, "memory.stat"));
+      this.held = held; this.peak = Math.max(this.peak ?? 0, held); this.sinceMark = Math.max(this.sinceMark ?? 0, held);
+    }
     catch { /* the last reading stands */ }
     if (!this.landing) return;
     try { const full = this.host.cgroupPressure(this.group).resources.memory.full.avg10; this.fullAvg10Max = Math.max(this.fullAvg10Max ?? 0, full); }
@@ -760,6 +809,10 @@ export class RunPeakSampler {
   }
   /** The most it held, or null before any reading. */
   peakBytes(): number | null { return this.peak; }
+  /** What it held at its last reading, or null before any. */
+  heldBytes(): number | null { return this.held; }
+  /** The most it held since the last mark (or its first reading), or null with no reading since; the next mark counts from now. */
+  markPeak(): number | null { const peak = this.sinceMark; this.sinceMark = this.held; return peak; }
   /** A landing run's `landing-pressure` record for `phase`, in `dir`'s log; none for any other run. */
   pressure(dir: string, id: string, phase: "start" | "end", report?: (line: string) => void): void {
     if (!this.landing) return;

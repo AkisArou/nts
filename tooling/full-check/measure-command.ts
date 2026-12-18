@@ -42,7 +42,11 @@ import {registerCommandCloser,runAsCommand} from "../differential/command-entry/
 // started job under its kind's key (`full-check-<label>`), so the starts after
 // it count its growth still to come: the key's measured peak less what the
 // run holds, measured as the controller's process tree until the run's slice
-// exists and as that slice after. The run's peak joins the key's history when
+// exists and as that slice after. Once the run's own line holds a gate run
+// that says what it waits to start, the entry publishes the smaller of that
+// and what the run's own line counts still to come with the step it waits to
+// start (live-admission.ts's `nestedRunForecast`), so the line is not held
+// behind the peak of steps that have ended (`publishNested`). The run's peak joins the key's history when
 // it ends (job-admission.ts). The candidate's own line is its run folder's (`runLedger`,
 // set by measure.ts as an owned value, which no candidate's canonical
 // environment counts as an experiment): stale files of the machine's line can
@@ -66,7 +70,7 @@ import { candidateExitReceipt } from "../landing/candidate-environment.ts";
 import { launcherEnvironment } from "../landing/run.ts";
 import { HostStateError } from "../gate/host-state.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
-import { admitLive, alive, leaveStarted, LINE_DIR, LINE_ENV, lineWait, processIdentity, writeStarted, type LineWait, type ProcessIdentity } from "../gate/live-admission.ts";
+import { admitLive, alive, gib, jobCharge, jobGrowth, leaveStarted, LINE_DIR, LINE_ENV, lineWait, nestedRunForecast, processIdentity, readStarted, writeStarted, type LineWait, type NestedForecast, type ProcessIdentity } from "../gate/live-admission.ts";
 import { keyForecast, recordJobPeak, samplePeak, startedEntry } from "../gate/job-admission.ts";
 import { historyFile, KEY, shareHistory } from "../gate/step-scheduling.ts";
 import { placeForOom, PRIORITIES, rankOfSlice, type Priority } from "../gate/ranks.ts";
@@ -349,8 +353,31 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     const published = readRunLifecycle(run);
     return { events: published?.events ?? 0, running: published?.running.length ?? 0 };
   };
+  // What the machine's line counts the run still to take, from what its own
+  // line counts (see the header): republished when it moves by 64 MiB, or
+  // when the figure that decides it changes.
+  let nested: NestedForecast | undefined;
+  const publishNested = () => {
+    if (!registered || own === line) return;
+    let next: NestedForecast;
+    try {
+      const inner = readStarted(own).filter(job => job.id !== id).map(job => {
+        let charge = 0;
+        try { charge = jobCharge(job.measure, host); } catch { /* gone as it was read: its whole forecast counts */ }
+        return { growth: jobGrowth(job, charge), run: job.key === null, waiting: job.waiting };
+      });
+      next = nestedRunForecast(inner, entry.peakBytes, host.cgroupCharge(group));
+    } catch (error) { next = { toCome: null, sumBytes: null, envelopeBytes: null, decided: "key", why: `its own line or slice cannot be read: ${String(error)}` }; }
+    const moved = nested === undefined || next.decided !== nested.decided || (next.toCome !== null && nested.toCome !== null && Math.abs(next.toCome - nested.toCome) >= 64 * 2 ** 20);
+    if (!moved) return;
+    if (nested === undefined || (next.decided === "key") !== (nested.decided === "key")) console.error(`memory: the machine's line counts ${what} by ${next.decided === "key" ? "its key's peak" : `${gib(next.toCome!)} still to come`} (${next.why})`);
+    // A failed write keeps the last figure and is tried again at the next sample: admission is otherwise unchanged.
+    try { writeStarted(line, { ...entry, measure: { cgroup: group }, toCome: next.toCome }); nested = next; }
+    catch (error) { console.error(`memory: the machine's line keeps ${what}'s last figure: ${String(error)}`); }
+  };
   const sample = () => {
     if (!bound) return;
+    publishNested();
     const now = host.now();
     const reason = bound.observe({ now, wait: wait(), cpu: cpu(), steps: steps(), disk: diskWait(), wallNow: host.wallNow() });
     if (reason) expire(reason);

@@ -15,13 +15,13 @@ import { randomUUID } from "node:crypto";
 import {
   admitLive, alive, decideStart, enterLine, jobGrowth, landingHeadroom, landingP90, landingPeaks, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
   readLine, readStarted, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, JOB_ENV, LOG_DIR, STARTED_VERSION, startedGrowth, startedJobCoversProcess, rankGroup, rankParentGroup,
-  appendLog, countedGrowth, gib, landingForecast, describeLandingForecast, LANDING_MIN_SAMPLES, LANDING_PEAK_SAMPLES, publishRunGrowth, recentRustTestForecastMisses, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type LandingPeaks, type JointAdmission, type StartedJob, type Waiter,
+  appendLog, countedGrowth, gib, landingForecast, describeLandingForecast, LANDING_MIN_SAMPLES, LANDING_PEAK_SAMPLES, nestedRunForecast, publishRunGrowth, startedProblem, recentRustTestForecastMisses, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type LandingPeaks, type JointAdmission, type StartedJob, type Waiter,
 } from "./live-admission.ts";
 import { parseShown, rankSliceProperties, reconcileRankSlices, sliceChanges } from "./rank-slices.ts";
 import { rankMemoryLowDropIns } from "./rank-slice-drop-ins.ts";
 import { mkdirSync } from "node:fs";
 import type { HostObservationFixture, HostObservations } from "./host-observations.ts";
-import { COST_HISTORY_NAME, historyFile, machinePeaks, partsToCome, readCostHistory, shareHistory, writeCostHistory } from "./step-scheduling.ts";
+import { COST_HISTORY_NAME, historyFile, machinePeaks, partsToCome, readCostHistory, shareHistory, stepForecast, writeCostHistory } from "./step-scheduling.ts";
 import { lineStatus } from "./admit.ts";
 import { observedRun } from "../landing/run-observations-fixture.ts";
 import { FAIL_FAST_STOP } from "./fail-fast.ts";
@@ -428,7 +428,9 @@ test("a landing run samples its rank slice's most held and most stalled, and wri
     .filter(r => r.kind === "landing-pressure");
   assert.deepEqual(records.map(r => [r.id, r.phase, r.cgroup, r.slice.full_avg10, r.slice.full_total_usec, r.machine.full_avg10, r.slice_full_avg10_max]),
     [["run-1", "start", landing.group, 0.5, 500, 1.5, undefined], ["run-1", "end", landing.group, 2, 2000, 1.5, 7]]);
+  assert.equal(landing.heldBytes(), 4 * GiB, "what it held at its last good reading");
   const agent = new RunPeakSampler(host, "agent", "/the/run.slice");
+  assert.equal(agent.markPeak(), null, "no reading, no mark");
   assert.equal(agent.group, "/the/run.slice");
   agent.sample(); agent.pressure(dir, "run-2", "start", () => {});
   assert.equal(agent.peakBytes(), 3 * GiB + GiB);
@@ -1602,8 +1604,8 @@ async function replayDecember5(t: TestContext, history: "full-check" | "none") {
   const fullCheck = history === "full-check"
     ? tree("full-check", { steps: DECEMBER_5.fullCheckTooling.map(peak => ({ name: "tooling", memory: { unit: "token" as const, peak } })) }) : null;
   // What run.mjs's admissionForecast makes of tooling.
-  const found = machinePeaks(landing, readCostHistory(landing), dir).step("tooling", "token");
-  const forecast = { peakBytes: found === undefined ? null : found.peak * TOOLING_WIDTH, borrowed: found?.borrowed ?? [] };
+  const found = machinePeaks(landing, readCostHistory(landing), dir).step("tooling", { unit: "token", width: TOOLING_WIDTH });
+  const forecast = { peakBytes: found === undefined ? null : found.peak, borrowed: found?.borrowed ?? [] };
   // The landing's gate run, registered with its running steps' growth.
   const run: StartedJob = { version: STARTED_VERSION, id: "gate-run", rank: "landing", what: "gate run e01ce058d5eb-1796462948491", key: null,
     owner: me, measure: { cgroup: "/fixture/landing-run" }, peakBytes: null, toCome: DECEMBER_5.runToCome, since: "2026-12-05T09:30:42.429Z" };
@@ -1650,4 +1652,112 @@ test("the December 5 tooling start, replayed with no history anywhere: the quart
   assert.equal(next.start, true);
   assert.equal(next.largestGrowth?.borrowed, undefined);
   assert.deepEqual(status.started.map(row => row.borrowed), [null]);
+});
+
+// The core run core-b7eb6ecc434f-20261218T031742Z at 04:03:52Z (#1678): its
+// jvm step waited 62 s with 17.5 GiB available, the run's eleven running
+// elastic steps counted 14.3 GiB still to come. Each step's kept runs, whole
+// GiB at the tokens it held at most, oldest first, as the full check's runs
+// of 12-10..12-18 recorded them; and what each held at most in this run.
+const AT_0404 = {
+  availableBytes: 17.5 * GiB, width: { "test262-builtins-cases": 4 } as Record<string, number>,
+  kept: {
+    "test262-builtins-cases": [[0.51, 4], [0.59, 4], [0.51, 4], [0.54, 2], [0.60, 4]],
+    "test262-jvm": [[0.87, 8], [0.83, 6], [0.56, 6], [0.76, 3], [0.88, 8]],
+    "test262-llvm": [[1.38, 8], [1.45, 8], [1.44, 8], [1.45, 7], [1.50, 8]],
+    "typescript-jvm": [[1.49, 8], [1.39, 8], [1.50, 8], [1.33, 8], [1.53, 8]],
+    "c-compiles": [[3.43, 8], [3.44, 8], [3.34, 8], [3.30, 8], [3.88, 8]],
+    "jvm-verifies": [[3.00, 8], [3.27, 8], [3.47, 8], [2.43, 7], [3.49, 8]],
+    llvm: [[0.29, 8], [0.30, 7], [0.24, 4], [0.25, 4], [0.35, 8]],
+    "llvm-rc": [[0.30, 8], [0.29, 8], [0.24, 4], [0.26, 3], [0.29, 8]],
+    examples: [[0.42, 8], [0.30, 8], [0.33, 4], [0.28, 3], [0.33, 8]],
+    rc: [[0.32, 8], [0.28, 8], [0.25, 4], [0.27, 3], [0.37, 8]],
+    blockers: [[2.64, 8], [2.02, 5], [2.91, 8], [1.38, 3], [3.02, 8]],
+  } as Record<string, [number, number][]>,
+  recorded: { "test262-builtins-cases": 0.54, "test262-jvm": 0.60, "test262-llvm": 1.42, "typescript-jvm": 1.37, "c-compiles": 3.54, "jvm-verifies": 3.58,
+    llvm: 0.47, "llvm-rc": 0.25, examples: 0.25, rc: 0.26, blockers: 2.67 } as Record<string, number>,
+};
+
+/** The run's growth still to come at 04:03:52Z from a history of AT_0404's kept runs, with their tokens or (as a v9 history kept them) without. */
+function run0404(t: TestContext, withTokens: boolean) {
+  const file = join(testScratch(t, `run-0404-${withTokens}`), COST_HISTORY_NAME);
+  for (const [name, rows] of Object.entries(AT_0404.kept)) for (const [whole, tokens] of rows) {
+    assert.equal(writeCostHistory(file, { steps: [{ name, memory: { unit: "token", peak: Math.ceil(whole * GiB / tokens), ...(withTokens ? { tokens } : {}) } }] }), undefined);
+  }
+  const history = readCostHistory(file);
+  const forecasts = Object.keys(AT_0404.kept).map(name => stepForecast(history, name, { unit: "token", width: AT_0404.width[name] ?? 8 })!);
+  // What the steps held then, 5.7 GiB in all (the counted 20.0 GiB less the 14.3 GiB still to come), each in proportion to its recorded peak.
+  const recorded = Object.values(AT_0404.recorded).reduce((sum, bytes) => sum + bytes, 0);
+  const charges = Object.keys(AT_0404.kept).map(name => Math.round(AT_0404.recorded[name]! * 5.7 / recorded * GiB));
+  const charge = charges.reduce((sum, bytes) => sum + bytes, 0), level = forecasts.reduce((sum, bytes) => sum + bytes, 0);
+  return { toCome: partsToCome(forecasts.map((peak, index) => ({ peak, charge: charges[index]! }))), charge, level };
+}
+
+const RUN_0404 = "gate run /home/akisarou/.cache/nts-full-check/runs/core-b7eb6ecc434f-20261218T031742Z";
+const observe0404 = (toCome: number, availableBytes = AT_0404.availableBytes) =>
+  machine({ availableBytes, landingP90Bytes: 0, landingPeaks: logPeaks(0, 0), growth: [{ id: "run", what: RUN_0404, rank: "culprit-search", bytes: toCome }] });
+
+test("the 04:04 core run: jvm starts on its running steps' full-width forecasts, where per-token forecasts held it", t => {
+  const jvm = waiter("jvm", "culprit-search", 1);
+  const whole = run0404(t, true), perToken = run0404(t, false);
+  assert.equal(gib(perToken.level), "20.0 GiB", "a v9 history: each step's per-token peak times its width, as the line counted it");
+  assert.equal(gib(perToken.toCome), "14.3 GiB", "the wait's own figure");
+  const held = decideStart(jvm, [jvm], observe0404(perToken.toCome));
+  assert.equal(held.start, false);
+  assert.equal(gib(held.roomBytes), "3.2 GiB");
+  assert.equal(gib(whole.level), "16.3 GiB", "a run at full width is each step's evidence");
+  const started = decideStart(jvm, [jvm], observe0404(whole.toCome));
+  assert.equal(started.start, true);
+  assert.equal(gib(started.roomBytes), "6.9 GiB");
+});
+
+test("the 04:04 core run: a start whose running steps' recorded peaks would have breached the floor still waits", t => {
+  const jvm = waiter("jvm", "culprit-search", 1), whole = run0404(t, true);
+  const recorded = Object.values(AT_0404.recorded).reduce((sum, bytes) => sum + bytes * GiB, 0);
+  // Every running step at the most it held in this run at once, from what they held then.
+  const breaching = recorded - whole.charge + START_FLOOR_BYTES - GiB;
+  const decision = decideStart(jvm, [jvm], observe0404(whole.toCome, breaching));
+  assert.equal(decision.start, false, `${gib(breaching)} available is less than the recorded peaks' ${gib(recorded - whole.charge)} still to come and the floor`);
+  assert.ok(whole.level >= recorded, "the full-width forecasts cover the peaks this run recorded");
+});
+
+test("a full-check run in the machine's line counts the smaller of its key's peak less its charge and what its own line counts with the step it waits to start", t => {
+  // 04:04:45Z: the run holds 5.4 GiB of its key's 21.6 GiB peak; agents wait with 18.1 GiB available.
+  const whole = run0404(t, true), jvmForecast = Math.round(0.35 * GiB), keyPeak = Math.round(21.6 * GiB), held = Math.round(5.4 * GiB);
+  const inner = [{ growth: whole.toCome, run: true, waiting: jvmForecast }, { growth: 0, run: false, waiting: undefined }];
+  const nested = nestedRunForecast(inner, keyPeak, held);
+  assert.equal(nested.decided, "sum");
+  assert.equal(nested.toCome, whole.toCome + jvmForecast, "its own line's growth and the step it waits to start");
+  const agent = waiter("hir-compare runtime/node/console", "agent", 2);
+  const culprit = (toCome: number | null) => machine({ availableBytes: 18.1 * GiB, landingP90Bytes: 0, landingPeaks: logPeaks(0, 0),
+    growth: [{ id: "core", what: "full check run core-b7eb6ecc434f", rank: "culprit-search", bytes: jobGrowth({ peakBytes: keyPeak, toCome }, held) }] });
+  assert.equal(decideStart(agent, [agent], culprit(null)).start, false, "by its key's peak alone, as on 12-18");
+  assert.equal(decideStart(agent, [agent], culprit(nested.toCome)).start, true);
+  // The envelope bounds the sum, and is refuted once the run holds more than its key's peak.
+  assert.deepEqual(nestedRunForecast([{ growth: 20 * GiB, run: true, waiting: GiB }], keyPeak, held),
+    { toCome: keyPeak - held, sumBytes: 21 * GiB, envelopeBytes: keyPeak - held, decided: "envelope", why: "its key's peak less what it holds is the smaller" });
+  assert.equal(nestedRunForecast([{ growth: 3 * GiB, run: true, waiting: 0 }], keyPeak, 22 * GiB).toCome, 3 * GiB, "past its key's peak: its own line's figure");
+  assert.equal(nestedRunForecast([{ growth: 3 * GiB, run: true, waiting: 0 }], null, 2 * GiB).toCome, 3 * GiB, "a key never measured: its own line's figure");
+  // Without what its gate run waits to start, its key's figure stands: a step waiting unseen would let lower ranks take its room.
+  for (const [jobs, why] of [[[], "no gate run is registered in its own line"], [[{ growth: GiB, run: true, waiting: undefined }], "its gate run publishes no waiting step"],
+    [[{ growth: GiB, run: true, waiting: null }], "its gate run waits to start a step never measured"]] as const) {
+    const forecast = nestedRunForecast(jobs, keyPeak, held);
+    assert.deepEqual([forecast.toCome, forecast.decided, forecast.why], [null, "key", why]);
+  }
+});
+
+test("a started entry's waiting step is a byte count, null or absent; any other value names it, and the run's own line never counts it", t => {
+  const dir = testScratch(t, "started-waiting");
+  const entry: StartedJob = { version: STARTED_VERSION, id: "run", rank: "full-check", what: "gate run x", key: null, owner: me, measure: { cgroup: "/fixture/run" },
+    peakBytes: null, toCome: 2 * GiB, waiting: 3 * GiB, since: "2026-12-18T04:03:52Z" };
+  assert.equal(startedProblem(entry), null);
+  assert.equal(startedProblem({ ...entry, waiting: null }), null);
+  const { waiting: _, ...older } = entry;
+  assert.equal(startedProblem(older), null, "a runner that predates it");
+  assert.equal(startedProblem({ ...entry, waiting: -1 }), "waiting: -1 is not a byte count");
+  assert.equal(startedProblem({ ...entry, waiting: "3G" }), 'waiting: "3G" is not a byte count');
+  writeStarted(dir, { ...entry, waiting: -1 });
+  assert.deepEqual(readStarted(dir, () => true), [], "a malformed entry is no started job");
+  writeStarted(dir, entry);
+  assert.deepEqual(startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0 }, () => true).map(job => job.bytes), [2 * GiB], "its own line counts its toCome alone");
 });

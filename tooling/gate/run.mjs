@@ -102,7 +102,7 @@ import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
 import {ownUserManagerPeer} from "./user-manager.ts";
 import {admitLive,appendLog,gib,JOB_ENV,leaveStarted,lineDir,processIdentity,publishRunGrowth,recordRunPeak,RunPeakSampler,STARTED_VERSION,writeStarted} from "./live-admission.ts";
 import {rustTestSelection,wholeSteps} from "./narrowed-steps.ts";
-import {partsToCome, historyFile, inheritedStepWork, machinePeaks, orderStepStarts, readCostHistory, readPreviousStepCpu, rustTestAdmissionPeak, rustTestForecast, shareHistory, stepCpu, stepPeak, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
+import {partsToCome, historyFile, inheritedStepWork, machinePeaks, orderStepStarts, readCostHistory, readPreviousStepCpu, runawayBound as runawayLimit, rustTestAdmissionPeak, rustTestForecast, shareHistory, stepCpu, stepForecast, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {readRustTestObservations,RUST_TEST_PEAK_MEASURE} from './rust-test-measurement.ts';
 import {cargoRuntimeTargets} from './cargo-inputs.ts';
 import {readWorkspaceTestPin, workspaceTestCompiler, workspaceTestStep} from './test-profile.ts';
@@ -950,11 +950,12 @@ let pending = [];
 // **A step's slice bounds a runaway** (`runawayBound`). The supervisor and
 // workers have separate MemoryMax limits under one accounting root, so worker
 // pressure leaves the supervisor able to record it. Each is twice what the
-// step was measured to hold (step-scheduling.ts's `stepPeak`: the largest of
-// its last few peaks, per token for an elastic step at its full width), at
-// least a block, and never past what the machine could ever give the run;
-// a step never measured here is bounded at the widest step's share
-// (`unmeasuredLimit`). No swap and no MemoryHigh: nothing throttles a step,
+// step is forecast to hold (step-scheduling.ts's `stepForecast`: the largest
+// of its last few peaks; for an elastic step at its full width, the largest
+// whole peak of a run that held that width, else its per-token peak times
+// the width), at least a block, and never past what the machine could ever
+// give the run; a step never measured here is bounded at the widest step's
+// share (`unmeasuredLimit`). No swap and no MemoryHigh: nothing throttles a step,
 // since anonymous memory held at MemoryHigh without swap does not slow but
 // stops, and a stopped step's wall clock runs on. A step killed at its bound
 // is memory pressure -- held as an INSTRUMENT (a census requeues the case),
@@ -966,10 +967,21 @@ let pending = [];
 // **A step's peak is measured** every SAMPLE_MS on its slice (cgroupCharge:
 // what no other job can have, without the page cache the kernel gives back
 // first); a step that ran to its own end adds it, per unit, to the history
-// for its next run.
+// for its next run, an elastic step with the tokens it held at most.
+//
+// **The run's entry says what it is waiting to start** (`waiting`): the
+// forecast of the step whose start waits in the line now, zero while none
+// waits, null while that step was never measured. Its own line's decisions
+// count only `toCome`: the waiting step is the one deciding. A full-check
+// controller, which counts this run in the machine's line from outside,
+// reads both (measure-command.ts), so the step a run waits to start holds
+// the lower ranks behind it there as it would in one line.
+//
+// **The run's joint charge is recorded at each step's start and end**
+// (summary.memory.timeline): what the run held then, and the most it held
+// since the event before. Joint peaks by run phase are measured from it.
 // ---------------------------------------------------------------------------
 const GiB = 2 ** 30;
-const BLOCK = GiB;
 const SAMPLE_MS = 250;
 /** What the run holds on the landing p90's basis, sampled on the memory clock (live-admission.ts). @type {RunPeakSampler | undefined} */
 let runPeaks;
@@ -980,7 +992,15 @@ let capacity = 0;
 let runJob = null;
 /** The step whose start waits in the line now, with what it starts with. @type {{ step: typeof STEPS[number], slots: number, rider: boolean, elastic: boolean, controller: AbortController } | null} */
 let admitting = null;
-const memoryRecord = { peak_bytes: 0, waited_s: 0, starts_waited: 0, steps_killed: 0 };
+/** @type {{ peak_bytes: number, waited_s: number, starts_waited: number, steps_killed: number, timeline: { at: string, step: string, event: "start" | "end", held_bytes: number | null, peak_since_bytes: number | null }[] }} */
+const memoryRecord = { peak_bytes: 0, waited_s: 0, starts_waited: 0, steps_killed: 0, timeline: [] };
+// The run's joint charge as `step` starts or ends (see "Memory"): sampled now,
+// with the most it held since the event before.
+/** @param {string} step @param {"start" | "end"} event */
+function markTimeline(step, event) {
+  runPeaks?.sample();
+  memoryRecord.timeline.push({ at: new Date(host.wallNow()).toISOString(), step, event, held_bytes: runPeaks?.heldBytes() ?? null, peak_since_bytes: runPeaks?.markPeak() ?? null });
+}
 // What each step that ran to its own end held at most, per unit, for the history: name -> { unit, peak }.
 const observations = new Map();
 // ---------------------------------------------------------------------------
@@ -1072,15 +1092,16 @@ function releaseDisk(name) {
   finally { admission.lease.release(); }
 }
 // A step's measured peak at `slots`, whole: a fixed step's own, an elastic
-// step's per token times the tokens it can hold, the Rust tests' from their
-// units; undefined while it was never measured here.
+// step's at the tokens it can hold (step-scheduling.ts's `stepForecast`), the
+// Rust tests' from their units; undefined while it was never measured here.
 /** @param {number} slots */
 const testForecast = (slots) => rustTestForecast(HISTORY, rustTests ?? [], slots);
+/** How a step is measured: whole, or per token at the tokens it can hold. @param {typeof STEPS[number]} step @returns {import('./step-scheduling.ts').StepShape} */
+const shapeOf = (step) => step.elastic ? { unit: "token", width: width(step.name) } : { unit: "step" };
 /** @param {typeof STEPS[number]} step @param {number} [slots] */
 function forecast(step, slots = width(step.name)) {
   if (step.name === "tests" && rustTests) return testForecast(slots).peak;
-  const peak = stepPeak(HISTORY, step.name, step.elastic ? "token" : "step");
-  return peak === undefined ? undefined : step.elastic ? peak * width(step.name) : peak;
+  return stepForecast(HISTORY, step.name, shapeOf(step));
 }
 // What the line's growth still to come is forecast from: this tree's peaks,
 // else the largest any history the line names has measured (step-scheduling.ts's
@@ -1105,18 +1126,12 @@ function admissionForecast(step, slots = width(step.name)) {
     }
     return /** @type {StepForecast} */ (testAdmissionPeaks.get(slots));
   }
-  const found = view.step(step.name, step.elastic ? "token" : "step");
-  if (found === undefined) return { peak: undefined, borrowed: [] };
-  return { peak: step.elastic ? found.peak * width(step.name) : found.peak, borrowed: found.borrowed };
+  const found = view.step(step.name, shapeOf(step));
+  return found === undefined ? { peak: undefined, borrowed: [] } : { peak: found.peak, borrowed: found.borrowed };
 }
-const PAGE = 4096;
-const pages = (bytes) => Math.ceil(bytes / PAGE) * PAGE;
 // A step's MemoryMax (see "Memory"): only a runaway reaches it.
 /** @param {typeof STEPS[number]} step @param {number} [slots] */
-function runawayBound(step, slots) {
-  const peak = forecast(step, slots);
-  return Math.min(pages(capacity), peak === undefined ? pages(unmeasuredLimit(capacity)) : Math.max(BLOCK, pages(2 * peak)));
-}
+const runawayBound = (step, slots) => runawayLimit(forecast(step, slots), capacity);
 // What a step's tools size their workers by (NTS_GATE_STEP_MEMORY_BYTES): its
 // runaway bound, never below one census worker's own cap.
 /** @param {typeof STEPS[number]} step @param {number} [slots] */
@@ -1161,7 +1176,9 @@ function watchMemory() {
 const stepsToCome = (starting, slots) => partsToCome([...[...running.values()].map(r => ({ peak: r.chargeForecast, charge: r.charge ?? 0 })),
   ...(starting ? [{ peak: admissionForecast(starting, slots).peak, charge: 0 }] : [])]);
 // The run's entry in the register, naming the running steps (and one about to
-// start) whose forecast was borrowed from another tree's history.
+// start) whose forecast was borrowed from another tree's history, and what
+// the step whose start waits now is forecast to hold (`waiting`): none once
+// it is `starting`, null while that step was never measured.
 /** @param {typeof STEPS[number]} [starting] @param {number} [slots] */
 function runEntry(starting, slots) {
   if (!runJob) throw new Error("the run is not registered in the line");
@@ -1169,14 +1186,22 @@ function runEntry(starting, slots) {
   const borrowed = {};
   for (const [name, r] of running) if (r.borrowed.length) borrowed[name] = r.borrowed;
   if (starting) { const own = admissionForecast(starting, slots).borrowed; if (own.length) borrowed[starting.name] = own; }
-  return Object.keys(borrowed).length ? { ...runJob.entry, borrowed } : runJob.entry;
+  const waiting = starting || !admitting ? 0 : admissionForecast(admitting.step, admitting.slots).peak ?? null;
+  const entry = { ...runJob.entry, waiting };
+  return Object.keys(borrowed).length ? { ...entry, borrowed } : entry;
 }
-// The run batches sampled changes. A step drain updates its entry at once.
+// The run batches sampled changes. A step drain, and a change of the step
+// waiting to start, update its entry at once.
 let toComePublished = 0;
+/** @type {number | null} */
+let waitingPublished = 0;
 function publishToCome(drained = false) {
   if (!runJob || stopping || summaryWritten) return;
-  const toCome = stepsToCome();
-  try { if (publishRunGrowth(runJob.dir, runEntry(), toComePublished, toCome, drained)) toComePublished = toCome; }
+  const toCome = stepsToCome(), entry = runEntry();
+  try {
+    if (entry.waiting !== waitingPublished) { writeStarted(runJob.dir, { ...entry, toCome }); toComePublished = toCome; waitingPublished = entry.waiting; }
+    else if (publishRunGrowth(runJob.dir, entry, toComePublished, toCome, drained)) toComePublished = toCome;
+  }
   catch (error) { if (isCommandExit(error)) throw error; process.stderr.write(`run.mjs: the line keeps the run's last growth still to come: ${error.message}\n`); }
 }
 
@@ -1192,7 +1217,7 @@ function registerRun() {
   const dir = lineDir(env), id = randomUUID();
   /** @type {import('./live-admission.ts').StartedJob} */
   const entry = { version: STARTED_VERSION, id, rank: PRIORITY, what: `gate run ${RUN_DIR}`, key: null, owner, measure: { cgroup: scopes.group },
-    peakBytes: null, toCome: 0, since: new Date().toISOString() };
+    peakBytes: null, toCome: 0, waiting: 0, since: new Date().toISOString() };
   writeStarted(dir, entry);
   runJob = { dir, id, entry };
 }
@@ -1206,7 +1231,9 @@ function admitStart(step, slots, rider) {
   const controller = new AbortController();
   admitting = { step, slots, rider, elastic: Boolean(step.elastic && tokenAddr), controller };
   const asked = host.now();
-  const commit = () => { if (runJob) { const toCome = stepsToCome(step, slots); writeStarted(runJob.dir, { ...runEntry(step, slots), toCome }); toComePublished = toCome; } };
+  const commit = () => { if (runJob) { const toCome = stepsToCome(step, slots); writeStarted(runJob.dir, { ...runEntry(step, slots), toCome }); toComePublished = toCome; waitingPublished = 0; } };
+  // Its wait is published before it is decided: a controller outside the line holds lower ranks behind it.
+  publishToCome();
   const { peak, borrowed } = admissionForecast(step, slots);
   admitLive({ rank: PRIORITY, what: `${step.name} of gate run ${RUN_DIR}`, dir: runJob?.dir ?? lineDir(env), host, signal: controller.signal, commit,
     forecast: { peakBytes: peak ?? null, borrowed },
@@ -1218,6 +1245,7 @@ function admitStart(step, slots, rider) {
     schedule();
   }, error => {
     admitting = null;
+    publishToCome();
     if (controller.signal.aborted) {
       if (!results.has(step.name)) finish(step.name, "NOT RUN", interrupted ?? "stopped", { stopped: true });
       if (running.size === 0 && auditPending.size === 0) done();
@@ -1355,6 +1383,7 @@ function start(step, slots, rider = false) {
   const { peak: chargeForecast, borrowed } = admissionForecast(step, slots);
   const owned = { child, slots, started, rider, elastic, scope, draining: false, overBound: false, peakCharge: undefined, charge: 0, chargeForecast, borrowed };
   running.set(step.name, owned);
+  markTimeline(step.name, "start");
   lifecycle?.started(step.name);
   // **Past its bound the step is stopped through its own scope** and held: its
   // log stays, and it is neither a pass nor a red verdict about the change.
@@ -1444,6 +1473,7 @@ function start(step, slots, rider = false) {
       const {kind,message:reason}=fenceFailure;
       finish(step.name,"INSTRUMENT",reason,{exit:code,signal,log,instrument:{kind,verdict:"INSTRUMENT",reason}});
       running.delete(step.name);
+      markTimeline(step.name, "end");
       treeAudit?.ended(step.name);
       lifecycle?.finished(step.name);
       report(step.name);
@@ -1485,6 +1515,7 @@ function start(step, slots, rider = false) {
     let stepDiagnostics;
     try{stepDiagnostics=diagnostics?.endStep(step.name);}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);cleanupError=`step host observation failed: ${error}`;stop(cleanupError);}
     running.delete(step.name);
+    markTimeline(step.name, "end");
     publishToCome(true);
     // Drained: nothing of it can write the tree any more. The listing runs
     // while the rest of its end is recorded, and its verdict waits for it.
@@ -1595,7 +1626,7 @@ function start(step, slots, rider = false) {
     // holds; one stopped at its bound or with the run measured only a part.
     // A departed scope's peak is a part, its final counters unread: it adds nothing.
     if (peak > 0 && !owned.overBound && !cleanupError && !spawnError && !drained?.departed && results.get(step.name).verdict !== "NOT RUN") {
-      observations.set(step.name, { unit: step.elastic ? "token" : "step", peak: Math.ceil(peak / units) });
+      observations.set(step.name, step.elastic ? { unit: "token", peak: Math.ceil(peak / units), tokens: units } : { unit: "step", peak });
     }
     report(step.name);
     if (step.name === "build" && results.get("build").verdict === "PASS") identify();

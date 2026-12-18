@@ -6403,3 +6403,18 @@ within the unused room. Missing bindings have to match the fixture's
 registered roots. The remaining coverage gaps have named limits and owners
 in the verdict policy, and a new loss supplies the fixture identity to
 culprit proof. [Records](../../workflow.md#records)
+## A step is forecast by its whole peak at full width (12-18)
+
+The coordinator approved #1678's design. Its replay of the full check's runs
+from 12-10 to 12-18 found that most elastic steps hold nearly the same at two
+tokens as at eight, so a run that peaked at three tokens, scaled to eight,
+over-forecast them two to three times and held whole runs in their own line.
+An elastic step is now forecast by the largest whole peak of its kept runs
+once one held its full width (`stepForecast`), the history at v10. A
+full-check run in the machine's line is counted by the smaller of its key's
+peak less its charge and what its own line counts with the step it waits to
+start, the form #1669 gave the landing. A pooled cap on the token budget was
+rejected: below the recorded peaks at 836 of 2,666 starts. Runs record their
+joint charge at step boundaries, so a phase envelope can be measured before
+it is built. [Replay record](../admission-replay-1678.md),
+[workflow](../../workflow.md#decisions)

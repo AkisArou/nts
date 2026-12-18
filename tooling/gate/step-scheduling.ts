@@ -6,7 +6,7 @@ import {hasLegacyAggregate,RUST_TEST_COMMON,RUST_TEST_NATIVE} from './narrowed-s
 // Scheduling history is an optimization. Missing or corrupt history uses the
 // committed baseline; it never changes which checks run or their verdicts.
 //
-// **One history of what each step costs, per target**: `steps-v9.json` in
+// **One history of what each step costs, per target**: `steps-v10.json` in
 // <target>/gate-costs (NTS_GATE_COSTS_DIR, where a test's code names its own).
 // For each step, the CPU seconds its checks took when they last passed, and
 // the memory its last few runs held at most; beside the steps, by key, the
@@ -28,13 +28,22 @@ import {hasLegacyAggregate,RUST_TEST_COMMON,RUST_TEST_NATIVE} from './narrowed-s
 //
 // **Memory is measured, never reserved.** A peak is the most a step's slice
 // held, sampled per unit of the step: the whole step for a fixed step, one
-// token for an elastic one; a job keeps whole peaks. The last KEPT_PEAKS
-// observations are kept, and the largest of them is the key's measured peak
-// (`measuredPeak`). It has two readers: the line's growth still to come
-// (live-admission.ts: a started job's peak less what it holds now), and a
-// step's runaway cap (run.mjs: twice its measured peak). Nothing waits for
-// memory by it, and nothing is held for it. There is no declared number
-// anywhere: the step table names none.
+// token for an elastic one, with the tokens it held at most beside it; a job
+// keeps whole peaks. The last KEPT_PEAKS observations are kept, and the
+// largest of them is the key's measured peak (`measuredPeak`). A step's
+// forecast at the width it starts with is `stepForecast`: a fixed step's
+// measured peak; for an elastic step, the largest whole peak its kept runs
+// held when any of them held its full width, since a run at full width is
+// direct evidence, and its per-token peak times that width only without one.
+// An elastic step's workers all start at once, so most of what it holds does
+// not grow with its tokens: a run that peaked at three tokens, scaled to
+// eight, forecasts two to three times what eight held (docs/records, #1678).
+// A peak an older history kept without its tokens scales by the width. The
+// forecast has two readers: the line's growth still to come (live-admission.ts:
+// a started job's peak less what it holds now), and a step's runaway cap
+// (`runawayBound`: twice its forecast). Nothing waits for memory by it, and
+// nothing is held for it. There is no declared number anywhere: the step
+// table names none.
 //
 // **Admission falls back to the machine's histories** (`admissionPeaks`). A
 // tree that has never measured a key (a new pool tree's first run, a job key
@@ -94,8 +103,12 @@ export type StepSuccessors = Readonly<Record<string, { readonly steps: readonly 
 
 /** What a memory peak was measured over: a fixed step or one token of an elastic step. */
 export type MemoryUnit = "step" | "token";
-/** A key's last few measured peaks, oldest first, in bytes per unit. */
-export type Peaks = { readonly unit: MemoryUnit; readonly peaks: readonly number[] };
+/**
+ * A key's last few measured peaks, oldest first, in bytes per unit. A token
+ * row keeps, for each peak, the tokens its step held at most (`tokens`, null
+ * for a peak an older history kept without them).
+ */
+export type Peaks = { readonly unit: MemoryUnit; readonly peaks: readonly number[]; readonly tokens?: readonly (number | null)[] };
 export type StepCosts = { readonly cpu?: number; readonly memory?: Peaks };
 /** How older code sized a job; a row keeps it, and its samples are whole peaks either way. */
 export type JobBasis = "job" | "worker";
@@ -108,10 +121,10 @@ export type CostHistory = { readonly steps: ReadonlyMap<string, StepCosts>; read
   readonly rustTestArchiveSeeded?: true;
   readonly invalidHistory?: string;
   readonly unsupportedVersion?:FutureStateVersionError;readonly legacyJobs?:readonly string[];readonly legacyFile?:string };
-export const COST_HISTORY_VERSION=9;
-export const COST_HISTORY_NAME="steps-v9.json";
+export const COST_HISTORY_VERSION=10;
+export const COST_HISTORY_NAME="steps-v10.json";
 /** The namespaces a new history imports while it is absent, newest first. */
-const PREDECESSORS=["steps-v8.json","steps-v7.json","steps-v6.json","steps-v5.json","steps.json"];
+const PREDECESSORS=["steps-v9.json","steps-v8.json","steps-v7.json","steps-v6.json","steps-v5.json","steps.json"];
 const predecessor=(file:string)=>{
   if(basename(file)!==COST_HISTORY_NAME||existsSync(file))return file;
   return PREDECESSORS.map(name=>join(dirname(file),name)).find(existsSync)??file;
@@ -170,11 +183,14 @@ function parseRustTestHistory(value:unknown):RustTestHistory|null {
   return {units,widths};
 }
 
-function parsePeaks(value: unknown, units: readonly MemoryUnit[]): Peaks | null {
-  if (!record(value) || !keys(value, ["unit", "peaks"]) || !units.includes(value.unit as MemoryUnit)) return null;
-  const peaks = value.peaks;
+/** A row's peaks; from v10, a token row's tokens beside them, one per peak, null where an older history kept none. */
+function parsePeaks(value: unknown, units: readonly MemoryUnit[], withTokens: boolean): Peaks | null {
+  if (!record(value) || !keys(value, withTokens && value.unit === "token" ? ["unit", "peaks", "tokens"] : ["unit", "peaks"]) || !units.includes(value.unit as MemoryUnit)) return null;
+  const peaks = value.peaks, tokens = value.tokens;
   if (!Array.isArray(peaks) || peaks.length === 0 || peaks.length > KEPT_PEAKS || !peaks.every(bytes)) return null;
-  return { unit: value.unit as MemoryUnit, peaks };
+  if (tokens === undefined) return { unit: value.unit as MemoryUnit, peaks };
+  if (!Array.isArray(tokens) || tokens.length !== peaks.length || !tokens.every(count => count === null || bytes(count))) return null;
+  return { unit: value.unit as MemoryUnit, peaks, tokens };
 }
 
 /** Whether an older runner's phase peaks are well formed; they are read past. */
@@ -188,7 +204,7 @@ function validPhases(value: unknown): boolean {
  * older historical candidates continue writing their own file. */
 export function readCostHistory(file: string,report:(line:string)=>void=console.error): CostHistory {
   const input=predecessor(file);
-  const versioned = basename(input) === COST_HISTORY_NAME || basename(input) === "steps-v8.json";
+  const versioned = basename(input) === COST_HISTORY_NAME || basename(input) === "steps-v9.json" || basename(input) === "steps-v8.json";
   const invalid = () => {
     const invalidHistory = "invalid scheduling history in " + input;
     report(invalidHistory);
@@ -203,11 +219,11 @@ export function readCostHistory(file: string,report:(line:string)=>void=console.
   if(unsupportedVersion){report(unsupportedVersion.message);return {...empty(),unsupportedVersion};}
   if (!record(value)) return versioned ? invalid() : empty();
   if (value.version === 2 && !versioned) return empty(); // Legacy wait4 CPU cannot seed cgroup CPU history.
-  const bad = versioned || value.version === 8 || value.version === 9 ? invalid : empty;
+  const bad = versioned || value.version === 8 || value.version === 9 || value.version === 10 ? invalid : empty;
   const fields = ["version", "cpu_measure", "steps", "jobs"];
-  if (value.version === 8 || value.version === 9) fields.push("rustTests");
-  if (value.version === 9) fields.push("rustTestCharges", "rustTestArchiveSeeded");
-  if ((value.version!==3&&value.version!==4&&value.version!==5&&value.version!==6&&value.version!==7&&value.version!==8&&value.version!==9) ||
+  if (value.version === 8 || value.version === 9 || value.version === 10) fields.push("rustTests");
+  if (value.version === 9 || value.version === 10) fields.push("rustTestCharges", "rustTestArchiveSeeded");
+  if ((value.version!==3&&value.version!==4&&value.version!==5&&value.version!==6&&value.version!==7&&value.version!==8&&value.version!==9&&value.version!==10) ||
     !keys(value,fields) || !record(value.steps) || !record(value.jobs)) return bad();
   const steps = new Map<string, StepCosts>(), jobs = new Map<string, JobPeaks>();
   for (const [name, row] of Object.entries(value.steps)) {
@@ -216,7 +232,7 @@ export function readCostHistory(file: string,report:(line:string)=>void=console.
       value.version===6 ? ["cpu", "memory", "disk"] : ["cpu", "memory"];
     if (!KEY.test(name) || !record(row) || !keys(row, fields)) return bad();
     if (row.cpu !== undefined && !measured(row.cpu)) return bad();
-    const memory = row.memory === undefined ? undefined : parsePeaks(row.memory, ["step", "token"]);
+    const memory = row.memory === undefined ? undefined : parsePeaks(row.memory, ["step", "token"], value.version >= 10);
     // An old row's disk and phase peaks are read past: disk is admitted by statfs, and nothing is sized by phase.
     if (memory === null || (row.phases !== undefined && !validPhases(row.phases)) ||
       (row.cpu === undefined && memory === undefined && row.disk === undefined && row.phases === undefined)) return bad();
@@ -329,6 +345,39 @@ export function stepPeak(history: CostHistory, step: string, unit: MemoryUnit): 
   return own && own.unit === unit ? measuredPeak(own.peaks) : undefined;
 }
 
+/** How a step is measured and sized: a fixed step whole, an elastic step per token at the tokens it can hold at once (`usableWidth`). */
+export type StepShape = { readonly unit: "step" } | { readonly unit: "token"; readonly width: number };
+
+/**
+ * A step's whole forecast peak, as admission and its runaway bound read it;
+ * undefined when never measured on its unit. A fixed step's is its measured
+ * peak. An elastic step's, when any kept run held its full `width` of tokens,
+ * is the largest whole peak its kept runs held (per-token peak times the
+ * tokens held then; a peak kept without its tokens scales by the width);
+ * without such a run, its per-token peak times the width.
+ */
+export function stepForecast(history: CostHistory, step: string, shape: StepShape): number | undefined {
+  const own = history.steps.get(step)?.memory;
+  if (!own || own.unit !== shape.unit) return undefined;
+  if (shape.unit === "step") return measuredPeak(own.peaks);
+  const { width } = shape, tokens = own.tokens ?? own.peaks.map(() => null);
+  if (!tokens.some(count => count !== null && count >= width)) return measuredPeak(own.peaks) * width;
+  return Math.max(...own.peaks.map((peak, index) => peak * (tokens[index] ?? width)));
+}
+
+/** A block: the least runaway bound a measured step gets. */
+const RUNAWAY_BLOCK = 2 ** 30;
+
+/**
+ * A step's runaway MemoryMax, in whole pages, of the `capacityBytes` the
+ * machine could ever give a run: twice its forecast (`stepForecast`), at
+ * least a block; a step never measured is bounded by `unmeasuredLimit`.
+ */
+export function runawayBound(forecast: number | undefined, capacityBytes: number): number {
+  const pages = (bytes: number) => Math.ceil(bytes / 4096) * 4096;
+  return Math.min(pages(capacityBytes), forecast === undefined ? pages(unmeasuredLimit(capacityBytes)) : Math.max(RUNAWAY_BLOCK, pages(2 * forecast)));
+}
+
 /** A job key's measured peak: the largest whole peak its last few runs held; undefined when never measured. */
 export function jobPeak(history: CostHistory, key: string): number | undefined {
   const own = history.jobs.get(key);
@@ -431,7 +480,7 @@ export const registerLock = (line: string): string => `${join(line, HISTORIES_DI
 /**
  * Names history `file` in `line`'s register, so admission in another tree can
  * forecast from what it measured. It is named while it exists: the current
- * file, or a predecessor (`steps-v8.json`) it is read through. A history not
+ * file, or a predecessor (`steps-v9.json`) it is read through. A history not
  * written yet is not named, even when its directory exists (a cold full-check
  * target's launcher makes it first), and the write that makes it names it.
  * Naming one history again changes nothing. An
@@ -551,8 +600,8 @@ export type AdmissionPeak = { readonly peak: number; readonly borrowed: readonly
 
 /** What the line's growth still to come is forecast from: the tree's own peaks, else the machine's largest. */
 export type AdmissionPeaks = {
-  /** One unit of a step's peak (see `stepPeak`). */
-  step(name: string, unit: MemoryUnit): AdmissionPeak | undefined;
+  /** A step's whole forecast peak in its shape (see `stepForecast`). */
+  step(name: string, shape: StepShape): AdmissionPeak | undefined;
   /** A job key's whole peak (see `jobPeak`). */
   job(key: string): AdmissionPeak | undefined;
   /** The tree's history with each Rust test unit it never measured taken from the machine's largest, for `rustTestForecast`. */
@@ -588,7 +637,7 @@ export function admissionPeaks(own: CostHistory, shared: readonly SharedHistory[
   }
   const rustTests: CostHistory = borrowedUnits.size ? { ...own, rustTests: { units, widths: own.rustTests?.widths ?? new Map() } } : own;
   return {
-    step: (name, unit) => either(history => stepPeak(history, name, unit)),
+    step: (name, shape) => either(history => stepForecast(history, name, shape)),
     job: key => either(history => jobPeak(history, key)),
     rustTests,
     rustTestsBorrowed: targets => [...new Set([RUST_TEST_COMMON, ...targets, RUST_TEST_NATIVE].flatMap(name => borrowedUnits.get(name) ?? []))].sort(nameOrder),
@@ -632,14 +681,18 @@ export function snapshotCostHistory(source:string,destination:string):void{
 
 export type StepObservation = {
   name: string; verdict?: string; cpu?: number;cpu_measure?:string;
-  /** The most it held, per unit: present only for a step that ran to its own end. */
-  memory?: { unit: "step" | "token"; peak: number };
+  /** The most it held, per unit, and for a token row the tokens it held at most: present only for a step that ran to its own end. */
+  memory?: { unit: "step" | "token"; peak: number; tokens?: number };
 };
 /** A job's whole peak, from one run. */
 export type JobObservation = {key:string;peak:number};
 
-const appended = (kept: Peaks | undefined, unit: MemoryUnit, peak: number): Peaks =>
-  ({ unit, peaks: [...(kept?.unit === unit ? kept.peaks : []), peak].slice(-KEPT_PEAKS) });
+/** A row with `peak` joined to its last few; a token row keeps the tokens beside each, null where they are not known. */
+function appended(kept: Peaks | undefined, unit: MemoryUnit, peak: number, tokens: number | undefined): Peaks {
+  const same = kept?.unit === unit ? kept : undefined, peaks = [...(same?.peaks ?? []), peak].slice(-KEPT_PEAKS);
+  if (unit !== "token") return { unit, peaks };
+  return { unit, peaks, tokens: [...(same?.tokens ?? same?.peaks.map(() => null) ?? []), bytes(tokens) ? tokens : null].slice(-KEPT_PEAKS) };
+}
 
 /**
  * Adds what a run or a job measured to the history in `file`, under its lock,
@@ -670,7 +723,7 @@ export function writeCostHistory(file: string, observed: {
       if (row.name==='tests'||!KEY.test(row.name)) continue;
       const was = steps.get(row.name) ?? {};
       const cpu = row.verdict === "PASS" && measured(currentStepCpu(row)) ? row.cpu : was.cpu;
-      const memory = row.memory && bytes(row.memory.peak) ? appended(was.memory, row.memory.unit, row.memory.peak) : was.memory;
+      const memory = row.memory && bytes(row.memory.peak) ? appended(was.memory, row.memory.unit, row.memory.peak, row.memory.tokens) : was.memory;
       if (cpu !== undefined || memory !== undefined) steps.set(row.name, { ...(cpu !== undefined ? { cpu } : {}), ...(memory ? { memory } : {}) });
     }
     for (const row of observed.jobs ?? []) {

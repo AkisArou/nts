@@ -2504,14 +2504,25 @@ the tooling strict checker owns the source's type checking.
   paths.
 - **A key keeps its last few peaks.** A job's or step's row in the
   scheduling history keeps its last few measured peaks; its measured peak is
-  the largest of them. `steps-v9.json` imports its newest available
-  predecessor (`steps-v8.json`, `steps-v7.json`, `steps-v6.json`, `steps-v5.json` or
+  the largest of them. An elastic step's row keeps each peak per token with
+  the tokens the step held at most beside it, null for a peak an older
+  history kept without them. `steps-v10.json` imports its newest available
+  predecessor (`steps-v9.json`, `steps-v8.json`, `steps-v7.json`, `steps-v6.json`, `steps-v5.json` or
   `steps.json`) only while absent. Legacy `tests` and `tooling` aggregate rows
   lack selection provenance and are discarded. The previous-summary bootstrap
   also excludes both steps. Other step rows and job samples survive, whatever
   basis they were recorded on; a sample's width no longer divides it.
-  Historical writers retain their own namespace. A malformed v8 or v9
+  Historical writers retain their own namespace. A malformed v8, v9 or v10
   history is refused by name and its bytes are retained.
+- **A step is forecast whole at the width it starts with**
+  (`stepForecast`). A fixed step's forecast is its measured peak. An elastic
+  step's workers all start at once, so most of what it holds does not grow
+  with the tokens it is granted: its forecast is the largest whole peak of
+  its kept runs once any of them held its full width, and its per-token
+  peak times the width only without such a run. A kept peak without its
+  tokens scales by the width. Admission's growth still to come and the
+  step's runaway bound (twice the forecast, at least a block,
+  `runawayBound`) read the same forecast.
 - **Rust tests are sized by the units they run.** The workspace build and
   doctests, each binary replay keyed by Cargo target root, and the native C
   tests each retain their cgroup CPU work and kernel memory peak. A replay
@@ -3059,6 +3070,24 @@ the tooling strict checker owns the source's type checking.
     The run's peak joins that key's history when it ends. The run's own steps
     wait in a line in its run folder, which only its own steps read. A commit
     from before this line is admitted and registered by today's code.
+  - The controller republishes the run's growth still to come from what the
+    run's own line counts (`nestedRunForecast`): its started jobs' growth and
+    the step its gate run waits to start, bounded by the key's peak less what
+    the run holds, the same smaller-of-sum-and-envelope as a landing's. The
+    key's peak is refuted once the run holds more. The key's figure stands
+    alone while no gate run is registered in the run's line, while its gate
+    run publishes no waiting step (a runner from before it), and while that
+    step was never measured: a step waiting unseen in the run's line would
+    otherwise let lower ranks start into the memory it waits for.
+  - A gate run's entry names the step whose start waits in its line
+    (`waiting`: that step's forecast, zero while none waits, null while it
+    was never measured). The run's own line never counts it: the waiting step
+    is the one deciding. A malformed value makes the entry no started job,
+    and `startedProblem` names the field.
+  - A gate run records its joint charge as each step starts and ends, with
+    the most it held since the event before (`summary.json`'s
+    `memory.timeline`, sampled on the run peak's basis). It is the evidence
+    for joint peaks by run phase, which no per-step peak gives.
 - **CPUs 4 and 5 stay reserved for measurement;** heavy work runs at low
   priority; a process is stopped by its systemd unit, never by a PID found
   in `ps`.
@@ -4402,3 +4431,12 @@ death; an absent timestamp remains explicit after forced termination.
   selection, with its slow-list deferrals and scoped runner. Both proofs run
   at agent rank. The landing runs its own tooling step
   ([log](records/notebooks/decisions-log.md#tooling-changes-prove-their-owed-tests-before-landing-12-03)).
+
+- **A step is forecast by its whole peak at full width, and a nested run by
+  what its own line counts** (12-18). An elastic step's per-token peak times
+  its width over-forecast steps whose workers all start at once; a run at
+  full width is the evidence instead. A full-check run in the
+  machine's line counts the smaller of its key's peak less its charge and what
+  its own line counts with the step it waits to start. Joint peaks by run
+  phase wait for the run's recorded timeline
+  ([log](records/notebooks/decisions-log.md#a-step-is-forecast-by-its-whole-peak-at-full-width-12-18)).

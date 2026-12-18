@@ -24,7 +24,7 @@ import {spawnTestUnit} from "./test-unit.ts";
 import {createHash, randomUUID} from "node:crypto";
 import {startFixtureSlice} from "./tooling-slice-fixture.ts";
 import {admissionPeaks,COST_HISTORY_NAME,COST_HISTORY_VERSION,HISTORIES_DIR,LEGACY_HISTORIES_DIR,historyFile as schedulingHistoryFile, inheritedStepWork, jobPeak, KEPT_PEAKS, machinePeaks, measuredPeak, orderStepStarts, readCostHistory, readPreviousStepCpu, registerLock, stepCpu,
-  shareHistory, sharedHistories, snapshotCostHistory, stepPeak, rustTestAdmissionPeak, rustTestChargePad, rustTestForecast, unmeasuredLimit, usableWidth, writeCostHistory, type RustTestCharge} from "./step-scheduling.ts";
+  runawayBound, shareHistory, sharedHistories, snapshotCostHistory, stepForecast, stepPeak, rustTestAdmissionPeak, rustTestChargePad, rustTestForecast, unmeasuredLimit, usableWidth, writeCostHistory, type RustTestCharge} from "./step-scheduling.ts";
 import {admitJob, keyForecast, keyPeak, recordJobPeak, startedEntry} from "./job-admission.ts";
 import {spawn} from "node:child_process";
 import {testScratch, newTestScratch} from "./test-scratch.ts";
@@ -113,6 +113,54 @@ test("Rust admission forecasts joint charge at the chosen width and calibrates i
   assert.equal(readFileSync(v8, "utf8"), legacy, "an older runner's history is left intact");
 });
 
+// The #1678 shape: test262-jvm's workers all start at once, so what it holds
+// barely grows with its tokens. A run that peaked at three tokens (705 MiB,
+// 235 MiB a token) scaled to eight forecast 1.84 GiB; eight held 880 MiB.
+test("an elastic step forecasts its largest whole peak once a kept run held its full width, and per token times the width only without one", t => {
+  const dir = testScratch(t, "elastic-forecast"), file = join(dir, COST_HISTORY_NAME), MiB = 2 ** 20, GiB = 2 ** 30, width = 8;
+  const shape = { unit: "token", width } as const, run = (peak: number, tokens?: number) =>
+    assert.equal(writeCostHistory(file, { steps: [{ name: "test262-jvm", memory: { unit: "token", peak, ...(tokens === undefined ? {} : { tokens }) } }] }), undefined);
+  run(235 * MiB, 3);
+  assert.equal(stepForecast(readCostHistory(file), "test262-jvm", shape), 235 * MiB * width, "no run held eight: its per-token peak times eight, as before");
+  run(110 * MiB, 8);
+  const history = readCostHistory(file);
+  assert.deepEqual(history.steps.get("test262-jvm")?.memory, { unit: "token", peaks: [235 * MiB, 110 * MiB], tokens: [3, 8] });
+  assert.equal(stepForecast(history, "test262-jvm", shape), 880 * MiB, "a run at full width is direct evidence: the largest whole peak, 880 MiB over 705 MiB");
+  assert.equal(stepForecast(history, "test262-jvm", { unit: "token", width: 12 }), 235 * MiB * 12, "no run held twelve: scaled again");
+  assert.equal(stepForecast(history, "test262-jvm", { unit: "step" }), undefined, "peaks of another unit say nothing");
+  // The runaway bound reads the same forecast: twice the full-width whole peak, at least a block.
+  assert.equal(runawayBound(stepForecast(history, "test262-jvm", shape), 30 * GiB), 1760 * MiB);
+  assert.equal(runawayBound(stepForecast(readCostHistory(file), "test262-jvm", { unit: "token", width: 12 }), 30 * GiB), 2 * 235 * MiB * 12, "scaled: twice the scaled forecast, as before");
+  assert.equal(runawayBound(100 * MiB, 30 * GiB), GiB, "at least a block");
+  assert.equal(runawayBound(undefined, 30 * GiB), unmeasuredLimit(30 * GiB), "never measured: the widest step's share");
+  assert.equal(runawayBound(20 * GiB, 30 * GiB), 30 * GiB, "never past what the machine could give");
+});
+
+test("a v9 history reads as v10's predecessor and forecasts exactly as before; its file stays the older runners'", t => {
+  const dir = testScratch(t, "v9-history"), MiB = 2 ** 20, width = 8;
+  const v9 = join(dir, "steps-v9.json"), current = join(dir, COST_HISTORY_NAME);
+  const legacy = JSON.stringify({ version: 9, cpu_measure: STEP_CPU_MEASURE, steps: {
+    "test262-jvm": { memory: { unit: "token", peaks: [235 * MiB, 110 * MiB] } }, format: { cpu: 12, memory: { unit: "step", peaks: [GiBish(1)] } } }, jobs: {} }) + "\n";
+  writeFileSync(v9, legacy);
+  const before = readCostHistory(current);
+  assert.equal(stepForecast(before, "test262-jvm", { unit: "token", width }), stepPeak(before, "test262-jvm", "token")! * width,
+    "tokens it never kept: today's per-token peak times the width, exactly");
+  assert.equal(stepForecast(before, "format", { unit: "step" }), GiBish(1));
+  // One full-width run joins it: the older peaks, whose tokens are unknown, still scale by the width.
+  assert.equal(writeCostHistory(current, { steps: [{ name: "test262-jvm", memory: { unit: "token", peak: 100 * MiB, tokens: 8 } }] }), undefined);
+  const after = readCostHistory(current);
+  assert.deepEqual(after.steps.get("test262-jvm")?.memory?.tokens, [null, null, 8]);
+  assert.equal(stepForecast(after, "test262-jvm", { unit: "token", width }), 235 * MiB * width, "an older peak without its tokens is not shrunk");
+  assert.equal(JSON.parse(readFileSync(current, "utf8")).version, 10);
+  assert.equal(readFileSync(v9, "utf8"), legacy, "the v9 file is left to the runners that still write it");
+  // A v10 token row's tokens must stand beside its peaks, one each.
+  writeFileSync(current, JSON.stringify({ version: 10, cpu_measure: STEP_CPU_MEASURE, steps: { "test262-jvm": { memory: { unit: "token", peaks: [MiB, MiB], tokens: [8] } } }, jobs: {} }));
+  assert.equal(readCostHistory(current, () => {}).invalidHistory, "invalid scheduling history in " + current);
+  writeFileSync(current, JSON.stringify({ version: 10, cpu_measure: STEP_CPU_MEASURE, steps: { format: { memory: { unit: "step", peaks: [MiB], tokens: [8] } } }, jobs: {} }));
+  assert.equal(readCostHistory(current, () => {}).invalidHistory, "invalid scheduling history in " + current, "a whole step keeps no tokens");
+});
+const GiBish = (n: number) => n * 2 ** 30;
+
 test("a malformed v8 history names its file and cannot be overwritten by migration", t => {
   const dir = testScratch(t, "invalid-v8-costs");
   const v8 = join(dir, "steps-v8.json"), current = join(dir, COST_HISTORY_NAME);
@@ -176,7 +224,8 @@ test("a key's last few peaks are kept, per unit, and one small run does not lowe
   assert.equal(jobPeak(readCostHistory(file), "census"), 900 * MiB, "every sample is a whole peak, whatever width an older sizing recorded");
   // A step that changed unit (fixed, now elastic) starts its peaks again.
   assert.equal(writeCostHistory(file, { steps: [{ name: "format", memory: { unit: "token", peak: 64 * MiB } }] }), undefined);
-  assert.deepEqual(readCostHistory(file).steps.get("format"), { memory: { unit: "token", peaks: [64 * MiB] } });
+  assert.deepEqual(readCostHistory(file).steps.get("format"), { memory: { unit: "token", peaks: [64 * MiB], tokens: [null] } },
+    "a token row keeps the tokens beside each peak, null where they were not said");
   writeFileSync(file, JSON.stringify({ version: 3, steps: { format: { memory: { unit: "step", peaks: [] } } }, jobs: {} }));
   assert.equal(readCostHistory(file).steps.size, 0, "a key with no peaks is not a history");
 });
@@ -705,16 +754,16 @@ test("admission takes a key's peak from its own tree first, else the largest any
   const large = treeHistory(root, "full-check", { steps: [{ name: "tooling", memory: { unit: "token", peak: 700 * MiB } }, { name: "tooling", memory: { unit: "token", peak: 600 * MiB } }],
     jobs: [{ key: "census", peak: 3 * GiB }] }, line);
   const view = machinePeaks(own, readCostHistory(own), line);
-  assert.deepEqual(view.step("format", "step"), { peak: GiB, borrowed: [] }, "the tree's own peak, though another tree measured more");
+  assert.deepEqual(view.step("format", { unit: "step" }), { peak: GiB, borrowed: [] }, "the tree's own peak, though another tree measured more");
   assert.deepEqual(view.job("build"), { peak: GiB, borrowed: [] });
-  assert.deepEqual(view.step("tooling", "token"), { peak: 700 * MiB, borrowed: [large] }, "never measured here: the machine's largest, named");
+  assert.deepEqual(view.step("tooling", { unit: "token", width: 1 }), { peak: 700 * MiB, borrowed: [large] }, "never measured here: the machine's largest, named");
   assert.deepEqual(view.job("census"), { peak: 3 * GiB, borrowed: [large] });
-  assert.equal(view.step("tooling", "step"), undefined, "a peak of another unit says nothing");
-  assert.equal(view.step("records", "step"), undefined, "no history anywhere: none, and the line counts a quarter of its charge");
+  assert.equal(view.step("tooling", { unit: "step" }), undefined, "a peak of another unit says nothing");
+  assert.equal(view.step("records", { unit: "step" }), undefined, "no history anywhere: none, and the line counts a quarter of its charge");
   assert.equal(view.job("never-ran"), undefined);
   assert.equal(stepPeak(readCostHistory(own), "tooling", "token"), undefined, "the tree's own history, which the runaway bound reads, is unchanged");
   assert.deepEqual(sharedHistories(line, own).map(row => row.file).sort(), [large, small].sort(), "the tree's own history is not among the others");
-  assert.deepEqual(admissionPeaks(readCostHistory(own), []).step("tooling", "token"), undefined, "with nothing named, as before");
+  assert.deepEqual(admissionPeaks(readCostHistory(own), []).step("tooling", { unit: "token", width: 1 }), undefined, "with nothing named, as before");
   // A removed tree goes from the register; a history of another version stays named and unread.
   rmSync(join(root, "pool-1"), { recursive: true });
   writeFileSync(large, JSON.stringify({ version: COST_HISTORY_VERSION + 1 }) + "\n");
@@ -983,7 +1032,7 @@ test("the legacy register is borrowed from read-only: a gone history and one the
   const before = snapshot();
   const shared = sharedHistories(line, own);
   assert.deepEqual(shared.map(row => row.file), [twice, live], "the locked register first, then the legacy one; each history once, the tree's own and a gone one left out");
-  assert.deepEqual(machinePeaks(own, readCostHistory(own), line).step("tooling", "token"), { peak: 872_880_573, borrowed: [live] }, "a legacy history still lends its peak");
+  assert.deepEqual(machinePeaks(own, readCostHistory(own), line).step("tooling", { unit: "token", width: 1 }), { peak: 872_880_573, borrowed: [live] }, "a legacy history still lends its peak");
   assert.deepEqual(snapshot(), before, "the legacy register is untouched: the gone tree's entry is left for older revisions to clean");
   assert.deepEqual(readdirSync(join(line, HISTORIES_DIR)).length, 1);
 });
