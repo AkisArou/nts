@@ -639,12 +639,24 @@ export function nestedRunForecast(inner: readonly { growth: number; run: boolean
   const envelopeBytes = peakBytes !== null && Math.max(charge, mostHeld) <= peakBytes ? peakBytes - charge : null;
   const key = (why: string): NestedForecast => ({ toCome: null, sumBytes: null, envelopeBytes, decided: "key", why });
   if (runs.length === 0) return key("no gate run is registered in its own line");
-  if (runs.some(job => job.waiting === undefined)) return key("its gate run publishes no waiting step");
+  if (runs.some(job => job.waiting === undefined)) return key("its gate run publishes no waiting step (it still prepares, or predates it)");
   if (runs.some(job => job.waiting === null)) return key("its gate run waits to start a step never measured");
   const sumBytes = inner.reduce((sum, job) => sum + job.growth + (job.run ? job.waiting! : 0), 0);
   if (envelopeBytes === null) return { toCome: sumBytes, sumBytes, envelopeBytes, decided: "sum", why: peakBytes === null ? "its key was never measured" : "it has held more than its key's peak" };
   return envelopeBytes < sumBytes ? { toCome: envelopeBytes, sumBytes, envelopeBytes, decided: "envelope", why: "its key's peak less what it holds is the smaller" }
     : { toCome: sumBytes, sumBytes, envelopeBytes, decided: "sum", why: "what its own line counts is the smaller" };
+}
+
+/**
+ * What a gate run's entry says waits to start in its own line
+ * (`StartedJob.waiting`). Nothing while the run still prepares: its oracle
+ * capture and other setup can wait in that line before any step, unseen by
+ * the step forecast, so its key's figure must stand. Then zero while no step
+ * waits, or the waiting step's forecast, null when it was never measured.
+ */
+export function gateRunWaiting(preparing: boolean, waitingStep: { readonly forecast: number | undefined } | null): number | null | undefined {
+  if (preparing) return undefined;
+  return waitingStep === null ? 0 : waitingStep.forecast ?? null;
 }
 
 /**

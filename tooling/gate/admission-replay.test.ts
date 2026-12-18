@@ -38,6 +38,13 @@ test("a wait the counted figure held starts on the forecast the runs before it g
   assert.match(describeReplay(report), /\| stepForecast \| 1 \| 60 \| 0 \| 0 \(0 where the counted figure was not\) \|/);
 });
 
+test("a started wait's overlap is bounded by its steps' recorded peaks summed, never by the joint peak its original schedule kept", () => {
+  // jvm, started a minute earlier, would have held its 3.5 GiB beside test262-jvm's 0.9 GiB: 4.4 GiB at once, though the original run peaked at 3 GiB.
+  const run = second(6 * GiB), steps = run.steps.map(row => row.name === "jvm" ? { ...row, peak: 3.5 * GiB } : row);
+  const report = replayWaits([{ ...run, steps }, first]);
+  assert.deepEqual([report.forecast.waits, report.bounded], [1, 1], "3.45 GiB of room and 2.45 GiB counted, less 4.0 GiB still to take: under 2 GiB");
+});
+
 test("a start the printed figures give but their rounding does not is unclassifiable", () => {
   // Printed 4.6 GiB available, 2.5 GiB still to come, 2.1 GiB of room: at the printed figures the forecast leaves 4.1 GiB;
   // at 2.05 GiB of room, 2.45 GiB counted then, and 0.6 GiB counted now within a publish step, 3.8 GiB.

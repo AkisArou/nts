@@ -75,7 +75,7 @@ export type ReplayReport = {
   forecast: { waits: number; savedS: number; unclassifiable: number };
   /** Starts whose running steps' level is below the sum of their recorded peaks, by each figure, and by the forecast where the counted figure was not. */
   below: { counted: number; forecast: number; forecastOnly: number };
-  /** Started waits after which the run reaching its running steps' and the starter's recorded peaks at once (capped by its own peak) could have left under 2 GiB. */
+  /** Started waits after which the run reaching its running steps' and the starter's recorded peaks at once could have left under 2 GiB. */
   bounded: number;
   /** Steps whose counted forecast came from the line's start record, and those that fell back to the summary's. */
   forecastFrom: { line: number; summary: number };
@@ -186,7 +186,8 @@ export function replayWaits(runs: readonly ReplayRun[]): ReplayReport {
           admitted = true; report.forecast.waits++; report.forecast.savedS += start.waited - state.after;
           // What the run held then is at least its steps' counted forecasts less their share: each step's charge is at least its forecast less its growth.
           const held = Math.max(0, sum(steps.map(step => step.forecast ?? 0)) - share - tolerance);
-          const joint = Math.min(run.peakBytes ?? Infinity, sum(steps.map(step => step.peak ?? 0)) + (starter?.peak ?? 0));
+          // Not capped by the run's own peak: starting the step earlier overlaps peaks the original schedule kept apart.
+          const joint = sum(steps.map(step => step.peak ?? 0)) + (starter?.peak ?? 0);
           if (roomLow + share - state.roundingBytes - Math.max(0, joint - held) < SYSTEM_BYTES) report.bounded++;
         }
         if (startsAt(run.rank, state, others + Math.max(0, bounds.min - PUBLISH_STEP), best)) possible = true;

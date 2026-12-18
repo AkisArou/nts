@@ -100,7 +100,7 @@ import {ToolingInstrumentError, completedStep, failedParentCapture, readStepInst
 import {acceptsLegacyNativeCountsSkip} from "./verdict-policy.ts";
 import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
 import {ownUserManagerPeer} from "./user-manager.ts";
-import {admitLive,appendLog,gib,JOB_ENV,leaveStarted,lineDir,processIdentity,publishRunGrowth,recordRunPeak,RunPeakSampler,STARTED_VERSION,writeStarted} from "./live-admission.ts";
+import {admitLive,gateRunWaiting,appendLog,gib,JOB_ENV,leaveStarted,lineDir,processIdentity,publishRunGrowth,recordRunPeak,RunPeakSampler,STARTED_VERSION,writeStarted} from "./live-admission.ts";
 import {rustTestSelection,wholeSteps} from "./narrowed-steps.ts";
 import {partsToCome, historyFile, inheritedStepWork, machinePeaks, orderStepStarts, readCostHistory, readPreviousStepCpu, runawayBound as runawayLimit, rustTestAdmissionPeak, rustTestForecast, shareHistory, nextPeakSample, tokenPeakObservation, stepCpu, stepForecast, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {readRustTestObservations,RUST_TEST_PEAK_MEASURE} from './rust-test-measurement.ts';
@@ -971,7 +971,9 @@ let pending = [];
 //
 // **The run's entry says what it is waiting to start** (`waiting`): the
 // forecast of the step whose start waits in the line now, zero while none
-// waits, null while that step was never measured. Its own line's decisions
+// waits, null while that step was never measured, and absent while the run
+// still prepares, when its oracle capture can wait in the line unseen
+// (live-admission.ts's gateRunWaiting). Its own line's decisions
 // count only `toCome`: the waiting step is the one deciding. A full-check
 // controller, which counts this run in the machine's line from outside,
 // reads both (measure-command.ts), so the step a run waits to start holds
@@ -1182,7 +1184,8 @@ const stepsToCome = (starting, slots) => partsToCome([...[...running.values()].m
 // The run's entry in the register, naming the running steps (and one about to
 // start) whose forecast was borrowed from another tree's history, and what
 // the step whose start waits now is forecast to hold (`waiting`): none once
-// it is `starting`, null while that step was never measured.
+// it is `starting`, null while that step was never measured, absent while the
+// run prepares.
 /** @param {typeof STEPS[number]} [starting] @param {number} [slots] */
 function runEntry(starting, slots) {
   if (!runJob) throw new Error("the run is not registered in the line");
@@ -1190,15 +1193,15 @@ function runEntry(starting, slots) {
   const borrowed = {};
   for (const [name, r] of running) if (r.borrowed.length) borrowed[name] = r.borrowed;
   if (starting) { const own = admissionForecast(starting, slots).borrowed; if (own.length) borrowed[starting.name] = own; }
-  const waiting = starting || !admitting ? 0 : admissionForecast(admitting.step, admitting.slots).peak ?? null;
-  const entry = { ...runJob.entry, waiting };
+  const waiting = gateRunWaiting(preparing, starting || !admitting ? null : { forecast: admissionForecast(admitting.step, admitting.slots).peak });
+  const entry = waiting === undefined ? { ...runJob.entry } : { ...runJob.entry, waiting };
   return Object.keys(borrowed).length ? { ...entry, borrowed } : entry;
 }
 // The run batches sampled changes. A step drain, and a change of the step
 // waiting to start, update its entry at once.
 let toComePublished = 0;
-/** @type {number | null} */
-let waitingPublished = 0;
+/** @type {number | null | undefined} */
+let waitingPublished;
 function publishToCome(drained = false) {
   if (!runJob || stopping || summaryWritten) return;
   const toCome = stepsToCome(), entry = runEntry();
@@ -1221,7 +1224,7 @@ function registerRun() {
   const dir = lineDir(env), id = randomUUID();
   /** @type {import('./live-admission.ts').StartedJob} */
   const entry = { version: STARTED_VERSION, id, rank: PRIORITY, what: `gate run ${RUN_DIR}`, key: null, owner, measure: { cgroup: scopes.group },
-    peakBytes: null, toCome: 0, waiting: 0, since: new Date().toISOString() };
+    peakBytes: null, toCome: 0, since: new Date().toISOString() };
   writeStarted(dir, entry);
   runJob = { dir, id, entry };
 }
@@ -2249,6 +2252,8 @@ if (!stopping && !setupFailure && !dependencySealFailure) {
   await treeAudit.begin();
 }
 preparing = false;
+// The run now says what waits to start in its line: its key's figure no longer stands for it.
+publishToCome();
 process.stdout.write(
   `gate: ${plan.length} step(s), ${SLOTS} slots, starts in the machine's line at ${PRIORITY} rank, ${FRONTENDS} frontends; logs in ${RUN_DIR}\n` +
     `  nts ${ntsBin}${pinned.nts ? ` (run as ${pinned.nts})` : ""}\n` + settings() +

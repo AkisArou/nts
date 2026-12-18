@@ -6,7 +6,7 @@ peak while the machine had memory free.
 
 ## Question
 
-The full check's core runs and culprit probes waited 972 times for memory
+The full check's core runs and culprit probes waited 973 times for memory
 between 12-10 and 12-18. Would a forecast nearer each step's real peak have
 started those steps, and would it have started any into memory the run then
 used?
@@ -81,7 +81,7 @@ production `stepForecast`, each run forecast only from the runs before it.
   forecast's evidence at its most favourable. Runs from this change on record
   the tokens at the peak (`memory.peak_tokens`).
 
-223 runs, 2,824 step starts, 972 waits for memory (156,576 s).
+227 runs, 2,832 step starts, 973 waits for memory (156,591 s).
 
 | figure | waits started | seconds saved | waits started at the most room only | starts below recorded peaks |
 | --- | ---: | ---: | ---: | ---: |
@@ -93,10 +93,11 @@ up to the steps' recorded peaks reaches and are not. No state's figures
 contradict its refusal. The whole-peak forecast starts below the recorded
 peaks less often than the counted figure. Its 63 new cases are steps whose
 run exceeded all five kept peaks, which no forecast from history sees. No
-step of these runs was killed. Of the 324 waits started, 2 could have left
+step of these runs was killed. Of the 324 waits started, 3 could have left
 under 2 GiB had the run then reached its running steps' and the starter's
-recorded peaks at once; the timeline each run now records is what measures
-that.
+recorded peaks at once. That bound is their sum, not the run's own recorded
+peak: starting a step earlier overlaps peaks the original schedule kept
+apart. The timeline each run now records is what measures it.
 
 Earlier versions of this replay are withdrawn. The first clamped the run's
 held memory at zero where the logged growth exceeded its steps' forecasts,
@@ -143,7 +144,8 @@ Kept in `~/.cache/nts-scratch/1678/` unless named otherwise:
 
 | file | SHA-256 |
 | --- | --- |
-| `replay-report4.md` (the committed tool's output) | `7291c25f4d37d6f42db1e97ade0b2de4263470745b85a7ab3519afd7bfbac7cf` |
+| `replay-report5.md` (the committed tool's output) | `9b2cd3945530ec43137bf02e59b8d053d467fe675bda850d8cbd9d973a9fead9` |
+| `replay-report4.md` (the same before the overlap bound was uncapped) | `7291c25f4d37d6f42db1e97ade0b2de4263470745b85a7ab3519afd7bfbac7cf` |
 | `unparsed-out.txt` (wait messages in the window, and those the replay parses) | `820b469fc343ccd428dbd40d35dc00aa0294f3e697da121676b25f4b956310c1` |
 | `replay-report3.md` (the withdrawn second version's output) | `c63a469e3953d70e7d4ee86202295157557bc4c4b79628fff2eeae90b6dae029` |
 | `replay-report.md` (the withdrawn first version's table) | `4b82647527738c9769ff23d66f1e6709b30e9beb3130c9d491b2a5d77d1fb3ad` |

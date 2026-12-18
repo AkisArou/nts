@@ -3079,12 +3079,15 @@ the tooling strict checker owns the source's type checking.
     controller's own readings or its sampler's high-water mark, and stays
     refuted when its charge falls back. The key's figure stands
     alone while no gate run is registered in the run's line, while its gate
-    run publishes no waiting step (a runner from before it), and while that
+    run publishes no waiting step (a runner from before it, or one still
+    preparing, whose oracle capture can wait in its line before any step),
+    and while that
     step was never measured: a step waiting unseen in the run's line would
     otherwise let lower ranks start into the memory it waits for.
   - A gate run's entry names the step whose start waits in its line
     (`waiting`: that step's forecast, zero while none waits, null while it
-    was never measured). The run's own line never counts it: the waiting step
+    was never measured, absent while the run still prepares;
+    `gateRunWaiting`). The run's own line never counts it: the waiting step
     is the one deciding. A malformed value makes the entry no started job,
     and `startedProblem` names the field.
   - A gate run records its joint charge as each step starts and ends, with
