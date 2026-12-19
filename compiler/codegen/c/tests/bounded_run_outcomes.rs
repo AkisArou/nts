@@ -1,7 +1,8 @@
 //! The bound every compiled test program runs under (`bounded_run.rs`) names
 //! how a program ended: a spin by its CPU bound, a block by the hang guard, a
 //! failing exit by its status beside its report. And a program whose main
-//! thread waits on a busy thread or a busy child is not blocked.
+//! thread waits on a busy thread or a busy child is not blocked. Its whole
+//! process group ends with it, and a process it leaves behind is a failure.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -136,4 +137,257 @@ fn a_process_waiting_on_a_busy_child_is_not_blocked() {
         .hang_window(Duration::from_secs(1))
         .run();
     assert!(run.success(), "{}", run.report());
+}
+
+/// Whether the process `pid` is gone: no longer in `/proc`, a zombie its new
+/// parent has yet to reap, or its pid reused outside the group it led.
+fn gone(pid: u32, group: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            bounded_run::parse_stat(&stat).map(|stat| stat.state == 'Z' || stat.pgrp != group)
+        })
+        .unwrap_or(true)
+}
+
+/// The pid a program printed on the line `{label} <pid>`.
+fn printed_pid(run: &bounded_run::Run, label: &str) -> u32 {
+    run.stdout()
+        .lines()
+        .find_map(|line| line.strip_prefix(label)?.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no `{label}` line: {}", run.report()))
+}
+
+/// The root spins to its CPU bound while its forked child sleeps in
+/// `pause()` holding the stdout pipe. Before the group was killed, the run
+/// waited on that pipe forever.
+#[test]
+fn a_cpu_bound_root_takes_its_blocked_child_with_it() {
+    let (_dir, binary) = build(
+        "blocked_child",
+        &format!(
+            "{SPIN}#include <unistd.h>\n\
+             int main(void) {{ pid_t child = fork(); if (child == 0) {{ pause(); _exit(0); }} \
+             printf(\"child %d\\nroot %d\\n\", (int)child, (int)getpid()); fflush(stdout); \
+             spin(-1); return 0; }}\n"
+        ),
+    );
+    let run = bounded_run::command(&binary, 1).run();
+    assert_eq!(
+        run.ended,
+        Ended::CpuBound { seconds: 1 },
+        "{}",
+        run.report()
+    );
+    let child = printed_pid(&run, "child");
+    let root = printed_pid(&run, "root");
+    assert_eq!(
+        run.leftovers,
+        [bounded_run::Leftover {
+            pid: child,
+            comm: "blocked_child".into()
+        }],
+        "{}",
+        run.report()
+    );
+    assert!(
+        run.report()
+            .contains(&format!("survivors were killed: {child} (blocked_child)")),
+        "{}",
+        run.report()
+    );
+    assert!(gone(child, root), "the child {child} outlived the run");
+}
+
+/// Control: the child exits and is waited for before the root spins to its
+/// bound, so the group holds nothing else.
+#[test]
+fn a_cpu_bound_root_whose_child_exited_leaves_nothing() {
+    let (_dir, binary) = build(
+        "exited_child",
+        &format!(
+            "{SPIN}#include <sys/wait.h>\n#include <unistd.h>\n\
+             int main(void) {{ pid_t child = fork(); if (child == 0) _exit(0); \
+             waitpid(child, 0, 0); spin(-1); return 0; }}\n"
+        ),
+    );
+    let run = bounded_run::command(&binary, 1).run();
+    assert_eq!(
+        run.ended,
+        Ended::CpuBound { seconds: 1 },
+        "{}",
+        run.report()
+    );
+    assert!(run.leftovers.is_empty(), "{}", run.report());
+}
+
+/// A program that ignores `SIGXCPU` with `threads` threads spinning until
+/// the hard limit's `SIGKILL`.
+fn ignoring_sigxcpu(name: &str, threads: usize) -> bounded_run::Run {
+    let (_dir, binary) = build(
+        name,
+        &format!(
+            "{SPIN}#include <pthread.h>\n#include <signal.h>\n\
+             static void *work(void *unused) {{ (void)unused; spin(-1); return 0; }}\n\
+             int main(void) {{ signal(SIGXCPU, SIG_IGN); pthread_t t[{threads}]; \
+             for (int i = 0; i < {threads}; i++) pthread_create(&t[i], 0, work, 0); \
+             for (int i = 0; i < {threads}; i++) pthread_join(t[i], 0); return 0; }}\n"
+        ),
+    );
+    bounded_run::command(&binary, 1).run()
+}
+
+/// Eight threads cross from the soft limit to the hard one in an eighth of a
+/// second, between two of the guard's samples: the end is still read as the
+/// CPU bound, from the process's own CPU time.
+#[test]
+fn eight_spinning_threads_ignoring_sigxcpu_are_cpu_bound() {
+    let run = ignoring_sigxcpu("eight_threads", 8);
+    assert_eq!(
+        run.ended,
+        Ended::CpuBound { seconds: 1 },
+        "{}",
+        run.report()
+    );
+    assert!(
+        run.report()
+            .contains("SIGXCPU ignored, SIGKILL at the hard limit"),
+        "{}",
+        run.report()
+    );
+}
+
+/// Control: one thread, the same program otherwise.
+#[test]
+fn one_spinning_thread_ignoring_sigxcpu_is_cpu_bound() {
+    let run = ignoring_sigxcpu("one_thread", 1);
+    assert_eq!(
+        run.ended,
+        Ended::CpuBound { seconds: 1 },
+        "{}",
+        run.report()
+    );
+}
+
+/// A `SIGKILL` well short of the bound is not read as the bound.
+#[test]
+fn a_sigkill_short_of_the_bound_is_a_signal() {
+    let (_dir, binary) = build(
+        "killed",
+        "#include <signal.h>\nint main(void) { raise(SIGKILL); return 0; }\n",
+    );
+    let run = bounded_run::command(&binary, 60).run();
+    assert_eq!(run.ended, Ended::Signal(9), "{}", run.report());
+    assert!(
+        run.report().contains("short of its CPU bound"),
+        "{}",
+        run.report()
+    );
+}
+
+/// The root exits 0 and leaves its forked child asleep: the run fails,
+/// naming the child, and the child is gone.
+#[test]
+fn an_exit_that_leaves_a_process_behind_fails() {
+    let (_dir, binary) = build(
+        "leaves_child",
+        "#include <stdio.h>\n#include <unistd.h>\n\
+         int main(void) { pid_t child = fork(); if (child == 0) { pause(); _exit(0); } \
+         printf(\"child %d\\nroot %d\\n\", (int)child, (int)getpid()); return 0; }\n",
+    );
+    let run = bounded_run::command(&binary, 60).run();
+    assert_eq!(run.ended, Ended::Leftover { code: 0 }, "{}", run.report());
+    assert!(!run.success() && run.code().is_none());
+    let child = printed_pid(&run, "child");
+    let root = printed_pid(&run, "root");
+    assert!(
+        run.report().starts_with(&format!(
+            "FAILED: exited with status 0 but left processes of its group running, killed: \
+             {child} (leaves_child)"
+        )),
+        "{}",
+        run.report()
+    );
+    assert!(gone(child, root), "the child {child} outlived the run");
+}
+
+/// Control: the same child, ended and waited for before the root exits.
+#[test]
+fn an_exit_after_waiting_for_its_child_passes() {
+    let (_dir, binary) = build(
+        "waits_child",
+        "#include <signal.h>\n#include <sys/wait.h>\n#include <unistd.h>\n\
+         int main(void) { pid_t child = fork(); if (child == 0) { pause(); _exit(0); } \
+         kill(child, SIGKILL); waitpid(child, 0, 0); return 0; }\n",
+    );
+    let run = bounded_run::command(&binary, 60).run();
+    assert!(run.success(), "{}", run.report());
+    assert!(run.leftovers.is_empty(), "{}", run.report());
+}
+
+/// The program's CPU time is read from its own stat, which counts threads
+/// that already exited: four threads each spin a third of a CPU second,
+/// report their own thread clock and exit, and the reading covers their sum.
+#[test]
+fn the_cpu_reading_counts_exited_threads() {
+    let (_dir, binary) = build(
+        "exited_threads",
+        "#include <pthread.h>\n#include <stdio.h>\n#include <time.h>\n\
+         static double thread_cpu(void) { struct timespec t; \
+         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return t.tv_sec + t.tv_nsec / 1e9; }\n\
+         static void *work(void *out) { volatile unsigned long n = 0; \
+         while (thread_cpu() < 0.34) n++; *(double *)out = thread_cpu(); return 0; }\n\
+         int main(void) { pthread_t t[4]; double used[4]; \
+         for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, work, &used[i]); \
+         double sum = 0; for (int i = 0; i < 4; i++) { pthread_join(t[i], 0); sum += used[i]; } \
+         printf(\"threads %.0f\\n\", sum * 1000); return 0; }\n",
+    );
+    let run = bounded_run::command(&binary, 60).run();
+    assert!(run.success(), "{}", run.report());
+    let threads_ms: u64 = run
+        .stdout()
+        .strip_prefix("threads ")
+        .and_then(|ms| ms.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no thread total: {}", run.report()));
+    // Utime and stime are each cut to whole ticks.
+    let slack = Duration::from_millis(2 * 1000 / bounded_run::USER_HZ);
+    assert!(
+        run.cpu + slack >= Duration::from_millis(threads_ms),
+        "read {:?} of the program's CPU, its exited threads used {threads_ms} ms",
+        run.cpu
+    );
+}
+
+#[test]
+fn a_stat_line_parses_whatever_the_name_holds() {
+    let line = "4242 (a (b) c) S 1 4242 4242 0 -1 4194372 120 0 0 0 37 5 0 0 20 0 3 0 \
+                900 1000 50 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0\n";
+    assert_eq!(
+        bounded_run::parse_stat(line),
+        Some(bounded_run::Stat {
+            comm: "a (b) c",
+            state: 'S',
+            pgrp: 4242,
+            flags: 4_194_372,
+            cpu: 42,
+        })
+    );
+    assert_eq!(bounded_run::parse_stat("4242 (cut"), None);
+}
+
+/// `SIGKILL` pending to the task or to its process reads as pending. The
+/// blocked mask, which names `SIGKILL` here, is not a pending one.
+#[test]
+fn a_pending_sigkill_is_read_from_either_mask() {
+    const KILL: &str = "0000000000000100";
+    const NONE: &str = "0000000000000000";
+    let pending = |own: &str, shared: &str| {
+        bounded_run::kill_pending(&format!(
+            "Name:\tx\nSigPnd:\t{own}\nShdPnd:\t{shared}\nSigBlk:\t{KILL}\n"
+        ))
+    };
+    assert!(pending(KILL, NONE));
+    assert!(pending(NONE, "0000000000000101"));
+    assert!(!pending(NONE, NONE));
+    assert!(!pending("0000000000000080", NONE));
 }

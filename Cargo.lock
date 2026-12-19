@@ -439,6 +439,7 @@ name = "nts-codegen-c"
 version = "0.0.0"
 dependencies = [
  "camino",
+ "nix",
  "nts-build",
  "nts-codegen-common",
  "nts-core",
@@ -482,6 +483,7 @@ name = "nts-codegen-llvm"
 version = "0.0.0"
 dependencies = [
  "camino",
+ "nix",
  "nts-build",
  "nts-codegen-c",
  "nts-codegen-common",
