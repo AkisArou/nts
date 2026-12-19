@@ -16,7 +16,7 @@ import {removeOracleSnapshot} from './oracle-snapshot.ts';
 const KEYS=['NTS_ORACLE_DEPENDENCIES','NTS_GATE_ENV_CONTEXT'] as const;
 /** Run `body` with this process's capability and context as the gate hands them to `step`. */
 async function asStep<T>(step:string,body:()=>Promise<T>|T):Promise<T>{
-  const previous=KEYS.map(key=>process.env[key]),stepped=oracleStepEnvironment({...process.env},step,true);
+  const previous=KEYS.map(key=>process.env[key]),stepped=oracleStepEnvironment(Object.fromEntries(KEYS.map(key=>[key,process.env[key]])),step,true);
   try{for(const key of KEYS)process.env[key]=stepped[key];return await body();}
   finally{for(const [index,key] of KEYS.entries())if(previous[index]===undefined)delete process.env[key];else process.env[key]=previous[index];}
 }
