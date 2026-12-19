@@ -11229,14 +11229,60 @@ static uint32_t nts_hash_units(const NtsString *s) {
   return (uint32_t)hash | NTS_STRING_HASH_KEPT;
 }
 
-/* A string's hash, computed once and kept on the string.
+/* The program's literal hash table: a word per compiled literal, which the
+ * literal's own hash word indexes (`NTS_STRING_LITERAL`). Plain globals,
+ * written once by the program's constructor before any thread exists. */
+static uint32_t *nts_literal_hashes;
+#if defined(NTS_POISON) && NTS_POISON
+/* Its length, against which `NTS_POISON` checks each index. */
+static uint32_t nts_literal_hash_count;
+#endif
+
+void nts_literal_hashes_install(uint32_t *table, uint32_t count) {
+  if (nts_literal_hashes != NULL) {
+    fputs(NTS_REFUSED "a second program installed its literal hash table "
+                      "into one runtime\n",
+          stderr);
+    abort();
+  }
+  nts_literal_hashes = table;
+#if defined(NTS_POISON) && NTS_POISON
+  nts_literal_hash_count = count;
+#else
+  (void)count;
+#endif
+}
+
+/* Where a static string's hash is kept: a literal's table word, or the
+ * runtime's own static string's hash word. */
+static inline uint32_t *nts_static_hash_word(const NtsString *s) {
+  if ((s->flags & NTS_STRING_LITERAL) != 0) {
+    /* A literal's own word is constant: its index, never a hash. */
+    const uint32_t index = ((const NtsInlineString *)(const void *)s)->hash;
+#if defined(NTS_POISON) && NTS_POISON
+    if (nts_literal_hashes == NULL || index >= nts_literal_hash_count) {
+      fprintf(stderr,
+              NTS_REFUSED "literal %u is outside the program's literal hash "
+                          "table of %u\n",
+              index, nts_literal_hash_count);
+      abort();
+    }
+#endif
+    return &nts_literal_hashes[index];
+  }
+  return (uint32_t *)((unsigned char *)s + offsetof(NtsInlineString, hash));
+}
+
+/* A string's hash, computed once and kept.
  *
- * A dynamic string is settled by it (`NTS_HASHED`): a grown one gives up its
- * room, so no append writes into it. A static string -- a compiled literal or
- * one of the runtime's own -- keeps it in its writable hash word without
- * touching its flags, by whichever thread hashes it first; the word is zero
- * until then, and no hash is (`NTS_STRING_HASH_KEPT`). Another immortal, a
- * frame string or a region's, is hashed on demand without writing.
+ * A dynamic string keeps it in its hash word and is settled by it
+ * (`NTS_HASHED`): a grown one gives up its room, so no append writes into it.
+ * A static string keeps it without touching its flags, by whichever thread
+ * hashes it first: a compiled literal in its word of the program's literal
+ * table, the runtime's own in its writable hash word (`nts_static_hash_word`).
+ * That word is zero until then, and no hash is (`NTS_STRING_HASH_KEPT`).
+ * Another immortal, a frame string or a region's, is hashed on demand without
+ * writing.
  *
  * Under `NTS_POISON` (`NTS_POISON=1` asks the differential for that build) a
  * kept hash is checked against the text every time it is read. A write that
@@ -11244,15 +11290,30 @@ static uint32_t nts_hash_units(const NtsString *s) {
  * is not found -- an answer, not a crash. */
 static uint32_t nts_hash_string(const NtsString *s) {
   const uint32_t flags = s->flags;
-  if ((flags & (NTS_HASHED | NTS_STRING_STATIC)) != 0) {
+  if ((flags & NTS_HASHED) != 0) {
     const uint32_t kept = nts_str_word(s);
 #if defined(NTS_POISON) && NTS_POISON
-    if ((flags & NTS_STRING_STATIC) != 0
-            ? (flags & (NTS_HASHED | NTS_GROWN | NTS_STRING_PREFIX)) != 0
-            : (flags & (NTS_GROWN | NTS_STRING_PREFIX)) != 0 || kept == 0) {
-      fprintf(stderr, NTS_REFUSED "a hashed string is still growing, holds a "
-                                  "proved prefix in its hash word, or is "
-                                  "static and settled\n");
+    if ((flags & (NTS_STRING_STATIC | NTS_GROWN | NTS_STRING_PREFIX)) != 0 ||
+        kept == 0) {
+      fprintf(stderr,
+              NTS_REFUSED "a hashed string is static, still growing, "
+                          "or holds a proved prefix in its hash word\n");
+      abort();
+    }
+    if (kept != nts_hash_units(s)) {
+      fprintf(stderr, NTS_REFUSED "a string's kept hash is not its text's\n");
+      abort();
+    }
+#endif
+    return kept;
+  }
+  if ((flags & NTS_STRING_STATIC) != 0) {
+    uint32_t *const word = nts_static_hash_word(s);
+    const uint32_t kept = nts_hash_word_load(word);
+#if defined(NTS_POISON) && NTS_POISON
+    if ((flags & (NTS_GROWN | NTS_STRING_PREFIX)) != 0) {
+      fprintf(stderr, NTS_REFUSED "a static string is growing or holds a "
+                                  "proved prefix\n");
       abort();
     }
     if (kept != 0 && kept != nts_hash_units(s)) {
@@ -11264,7 +11325,7 @@ static uint32_t nts_hash_string(const NtsString *s) {
       return kept;
     }
     const uint32_t hash = nts_hash_units(s);
-    nts_str_set_word((NtsString *)s, hash);
+    nts_hash_word_store(word, hash);
     return hash;
   }
   uint32_t hash = nts_hash_units(s);

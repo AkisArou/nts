@@ -3665,11 +3665,16 @@ fn float_literal(value: f64) -> String {
 /// would need escaping rules that do not match JavaScript's, and would carry
 /// its own idea of what a byte means.
 ///
-/// Writable, with a zero hash word: the runtime hashes a literal under the
-/// process key the first time it is used as a key and keeps the hash in that
-/// word (`nts_hash_string`). Nothing is hashed at compile time.
+/// Constant, so that the C compiler folds work over a literal's text. A
+/// literal's hash word holds its index into the program's literal hash table
+/// (`NTS_STRING_LITERAL`), a `.bss` word per literal that the runtime fills
+/// under the process key the first time the literal is hashed
+/// (`nts_hash_string`); the table is installed by a constructor, after the key
+/// is drawn and before any program code runs. Nothing is hashed at compile
+/// time. An index rather than a pointer, which would cost each literal a load
+/// relocation and eight bytes.
 fn emit_literals(writer: &mut CodeWriter, origin: &Origin, literals: &[(usize, JsText)]) {
-    for (index, text) in literals {
+    for (slot, (index, text)) in literals.iter().enumerate() {
         let units: Vec<u16> = text.encode_utf16().collect();
         let name = format!("__nts_str_{index}");
         // One byte per code unit whenever every one fits, which for ordinary
@@ -3690,8 +3695,8 @@ fn emit_literals(writer: &mut CodeWriter, origin: &Origin, literals: &[(usize, J
         writer.line(
             origin,
             format!(
-                "static struct {{ NtsHeader __nts_header; const void *__nts_units; uint32_t __nts_hash; {element} __nts_data[{}]; }} \
-                 {name} = {{ {{ &{descriptor}, NTS_IMMORTAL, {width_flag}{facts}u, {} }}, {name}.__nts_data, 0u, {{ {} }} }};",
+                "static const struct {{ NtsHeader __nts_header; const void *__nts_units; uint32_t __nts_hash; {element} __nts_data[{}]; }} \
+                 {name} = {{ {{ &{descriptor}, NTS_IMMORTAL, {width_flag}{facts}u, {} }}, {name}.__nts_data, {slot}u, {{ {} }} }};",
                 data.len(),
                 units.len(),
                 data.join(", ")
@@ -3705,6 +3710,18 @@ fn emit_literals(writer: &mut CodeWriter, origin: &Origin, literals: &[(usize, J
         );
     }
     if !literals.is_empty() {
+        let count = literals.len();
+        writer.line(
+            origin,
+            format!("static uint32_t __nts_literal_hashes[{count}];"),
+        );
+        // Priority 103: after the CPU check (101) and the process key (102).
+        writer.line(
+            origin,
+            format!(
+                "__attribute__((constructor(103))) static void __nts_literal_hashes_install(void) {{ nts_literal_hashes_install(__nts_literal_hashes, {count}u); }}"
+            ),
+        );
         writer.blank(origin);
     }
 }
@@ -3879,6 +3896,7 @@ fn emit_header_constants(writer: &mut CodeWriter, origin: &Origin) {
             nts_core::hir::layout::STRING_TERMINATED,
         ),
         ("NTS_STRING_STATIC", nts_core::hir::layout::STRING_STATIC),
+        ("NTS_STRING_LITERAL", nts_core::hir::layout::STRING_LITERAL),
         (
             "NTS_STRING_NUL_FREE",
             nts_core::hir::layout::STRING_NUL_FREE,
@@ -7887,7 +7905,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn literals_are_writable_and_hashed_at_run_time() {
+    fn literals_are_constant_and_index_the_literal_hash_table() {
         use nts_diagnostics::{Location, SourceId, Span};
         let origin = Origin::source(Location {
             file: SourceId(0),
@@ -7905,13 +7923,17 @@ mod tests {
         .map(JsText::from)
         .collect();
         texts.push(JsText::from_utf16(vec![0xd800, 0, 0xdc00]));
+        // Pool indices with gaps, as a program that keeps only some literals
+        // has: a literal's table word is its place in the emitted list.
+        let pooled: Vec<(usize, JsText)> = texts
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(at, text)| (at * 3 + 1, text))
+            .collect();
         let mut writer = CodeWriter::new();
-        emit_literals(
-            &mut writer,
-            &origin,
-            &texts.iter().cloned().enumerate().collect::<Vec<_>>(),
-        );
-        for (index, text) in texts.iter().enumerate() {
+        emit_literals(&mut writer, &origin, &pooled);
+        for (slot, (index, text)) in pooled.iter().enumerate() {
             let units: Vec<u16> = text.encode_utf16().collect();
             let width = if units.iter().any(|&unit| unit > 255) {
                 "NTS_TWO_BYTE | "
@@ -7919,20 +7941,21 @@ mod tests {
                 ""
             };
             let facts = nts_core::hir::layout::string_literal_flags(&units);
+            assert_ne!(facts & nts_core::hir::layout::STRING_LITERAL, 0);
             let line = writer
                 .text()
                 .lines()
                 .find(|line| line.contains(&format!("__nts_str_{index} =")))
                 .expect("literal emitted");
-            // Writable static data whose flags say nothing of a hash, and whose
-            // hash word the runtime fills on first use.
-            assert!(line.starts_with("static struct {"), "{line}");
+            // Constant data whose flags say nothing of a hash, and whose hash
+            // word holds its index into the literal hash table.
+            assert!(line.starts_with("static const struct {"), "{line}");
             assert!(
                 line.contains(&format!("NTS_IMMORTAL, {width}{facts}u, {}", units.len())),
                 "{line}"
             );
             assert!(
-                line.contains(&format!("}}, __nts_str_{index}.__nts_data, 0u, {{")),
+                line.contains(&format!("}}, __nts_str_{index}.__nts_data, {slot}u, {{")),
                 "{line}"
             );
             // The unit after the text, which C borrows read as a terminator.
@@ -7942,6 +7965,19 @@ mod tests {
                 "{line}"
             );
         }
+        // One table word per literal, installed after the process key.
+        let count = pooled.len();
+        let text = writer.text();
+        assert!(
+            text.contains(&format!("static uint32_t __nts_literal_hashes[{count}];")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "__attribute__((constructor(103))) static void __nts_literal_hashes_install(void) {{ nts_literal_hashes_install(__nts_literal_hashes, {count}u); }}"
+            )),
+            "{text}"
+        );
     }
 
     #[test]

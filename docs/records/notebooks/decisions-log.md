@@ -6488,9 +6488,17 @@ hash is the generated keyed function over a domain tag and the value's
 `getrandom`, `arc4random_buf` or `BCryptGenRandom` before any program code
 runs; a refused draw stops the program. A BigInt hashes its whole value in
 order, and typed and erased tables agree, so widening keeps every hash.
-Literals and the runtime's static strings are writable, with a zero hash
-word filled on first use by relaxed atomic stores of identical bits: this
-replaces "per-thread metadata or a hash at startup" for a shared literal.
+A literal's hash is filled on first use by relaxed atomic stores of
+identical bits: this replaces "per-thread metadata or a hash at startup" for
+a shared literal. Compiled literals stay constant and their hash word holds
+an index into a program-wide `.bss` table of hash words, installed by a
+constructor after the key is drawn. Writable literals were built first and
+counted: clang stopped folding work over literal text, so `strings` ran
+15.8 times the instructions and `absences` 9.8 times. A pointer from each
+literal to its word was measured against the index on a program of 20,000
+literals: the pointer added 20,000 relative relocations and 40% to the
+binary, the index neither. The runtime's own static strings are writable and
+keep the hash in their own word.
 Objects keep address hashing, keyed: no header word is free for an identity
 token. `NTS_HASH_KEY` fixes the key for `nts-bench --count` only; the gate
 refuses a caller's. rapidhash v3 is the default until the A/B.

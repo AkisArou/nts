@@ -2,7 +2,9 @@
  *
  * In one process, under whatever key it drew: equal strings of both widths
  * hash alike, a literal hashes like a fresh equal string and keeps that hash
- * in its own word without touching its flags, a typed table and an erased one
+ * in its word of the program's literal hash table, and the runtime's own
+ * static string in its own word, neither touching its flags, a typed table
+ * and an erased one
  * agree on every key, and a bigint's halves keep their order. Across
  * processes, which this suite starts from itself: two draws differ, one
  * `NTS_HASH_KEY` repeats, a malformed one is refused, and a process the
@@ -51,24 +53,40 @@ static uint32_t stored_hash(NtsValue key, uint32_t kind) {
   return hash;
 }
 
-/* What the compilers emit for a literal: writable static data, its hash word
- * zero until the runtime hashes it. */
-#define LITERAL(name, bytes)                                                   \
-  static struct {                                                              \
+/* A static string of `flags` whose hash word starts as `word`. */
+#define STATIC_STRING(qualifier, name, flags, word, bytes)                     \
+  static qualifier struct {                                                    \
     NtsHeader header;                                                          \
     const void *data;                                                          \
     uint32_t hash;                                                             \
     unsigned char units[sizeof(bytes)];                                        \
-  } name = {                                                                   \
-      {&nts_desc_string1, NTS_IMMORTAL,                                        \
-       NTS_STRING_STATIC | NTS_STRING_TERMINATED | NTS_STRING_CONTENT_FACTS,   \
-       sizeof(bytes) - 1u},                                                    \
-      (name).units,                                                            \
-      0u,                                                                      \
-      bytes}
+  } name = {{&nts_desc_string1, NTS_IMMORTAL,                                  \
+             NTS_STRING_STATIC | NTS_STRING_TERMINATED |                       \
+                 NTS_STRING_CONTENT_FACTS | (flags),                           \
+             sizeof(bytes) - 1u},                                              \
+            (name).units,                                                      \
+            (word),                                                            \
+            bytes}
 
-LITERAL(word_literal, "keyed");
-LITERAL(raced_literal, "raced on two threads");
+/* What the compilers emit for a literal: constant data whose hash word is its
+ * index into the program's literal hash table, which a constructor hands the
+ * runtime after the process key is drawn. */
+#define LITERAL(name, slot, bytes)                                             \
+  STATIC_STRING(const, name, NTS_STRING_LITERAL, slot, bytes)
+
+LITERAL(word_literal, 0u, "keyed");
+LITERAL(raced_literal, 1u, "raced on two threads");
+static uint32_t literal_hashes[2];
+
+__attribute__((constructor(103))) static void install_literal_hashes(void) {
+  nts_literal_hashes_install(literal_hashes, 2u);
+}
+
+/* The runtime's own static strings are writable, and keep their hash in
+ * their own word, zero until then. */
+STATIC_STRING(, own_static, 0u, 0u, "owned");
+
+#define STRING(literal) ((NtsString *)(const void *)&(literal).header)
 
 static void both_widths_hash_alike(void) {
   /* A two-byte string holding only Latin-1 units: a slice of a wide one,
@@ -91,21 +109,34 @@ static void both_widths_hash_alike(void) {
   nts_release(other);
 }
 
-static void a_literal_hashes_lazily_into_its_own_word(void) {
-  NtsString *literal = &word_literal.header;
+static void a_literal_hashes_lazily_into_its_table_word(void) {
+  NtsString *literal = STRING(word_literal);
   const uint32_t flags = literal->flags;
-  ok("a literal starts unhashed", nts_str_word(literal) == 0u);
+  ok("a literal starts unhashed", nts_hash_word_load(&literal_hashes[0]) == 0u);
   NtsString *fresh = text("keyed");
   const uint32_t fresh_hash = stored_hash(string_value(fresh), NTS_KEY_STRING);
   const uint32_t literal_hash =
       stored_hash(string_value(literal), NTS_KEY_STRING);
   ok("a literal hashes like a fresh equal string", literal_hash == fresh_hash);
-  ok("and keeps that hash in its word",
-     nts_str_word(literal) == nts_str_word(fresh) &&
-         (nts_str_word(literal) & NTS_STRING_HASH_KEPT) != 0);
-  ok("without a write to its flags", literal->flags == flags);
+  ok("and keeps that hash in its word of the table",
+     nts_hash_word_load(&literal_hashes[0]) == nts_str_word(fresh) &&
+         (nts_hash_word_load(&literal_hashes[0]) & NTS_STRING_HASH_KEPT) != 0);
+  ok("without a write to itself",
+     literal->flags == flags && nts_str_word(literal) == 0u &&
+         nts_hash_word_load(&literal_hashes[1]) == 0u);
   ok("and hashes the same from its kept word",
      stored_hash(string_value(literal), NTS_KEY_STRING) == literal_hash);
+  NtsString *owned = STRING(own_static);
+  const uint32_t owned_flags = owned->flags;
+  NtsString *owned_fresh = text("owned");
+  ok("the runtime's own static string starts unhashed",
+     nts_str_word(owned) == 0u);
+  ok("and keeps the hash a fresh equal string has in its own word",
+     stored_hash(string_value(owned), NTS_KEY_STRING) ==
+             stored_hash(string_value(owned_fresh), NTS_KEY_STRING) &&
+         nts_str_word(owned) == nts_str_word(owned_fresh) &&
+         owned->flags == owned_flags);
+  nts_release(owned_fresh);
   nts_release(fresh);
 }
 
@@ -192,7 +223,7 @@ struct race {
 static void *race_one(void *argument) {
   struct race *race = argument;
   pthread_barrier_wait(race->start);
-  race->found = nts_map_has(race->map, string_value(&raced_literal.header),
+  race->found = nts_map_has(race->map, string_value(STRING(raced_literal)),
                             NTS_KEY_STRING);
   return NULL;
 }
@@ -221,7 +252,7 @@ static void a_literal_raced_on_two_threads_keeps_one_hash(void) {
   ok("a literal hashed on two threads at once is found by both",
      races[0].found && races[1].found);
   ok("and keeps the one hash its text has",
-     (nts_str_word(&raced_literal.header) | 0x80000000u) == expected);
+     nts_hash_word_load(&literal_hashes[1]) == expected);
   for (int at = 0; at < 2; at++) {
     nts_release(&races[at].map->header);
   }
@@ -342,7 +373,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   both_widths_hash_alike();
-  a_literal_hashes_lazily_into_its_own_word();
+  a_literal_hashes_lazily_into_its_table_word();
   typed_and_erased_tables_agree();
   a_bigint_hashes_in_order();
   a_literal_raced_on_two_threads_keeps_one_hash();

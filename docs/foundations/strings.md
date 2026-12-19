@@ -81,10 +81,12 @@ A flag means one of three things:
   becomes exact facts (below), and a shorter one is dropped, leaving the
   string plain. Hashing never settles an immortal header: a frame string
   keeps its prefix through every lookup and never reaches exact facts. A
-  static string (a literal, or the runtime's own) is writable data whose
-  flags are never written; its hash word, zero until then, takes its hash on
-  first use, by a relaxed atomic store of the same bits from any thread
-  ([hashing](hashing.md), design point 5).
+  static string's flags are never written. A compiled literal is constant
+  data (`NTS_STRING_LITERAL`) whose hash word is its index into the
+  program's literal hash table; the runtime's own static strings are
+  writable and keep the hash in their own word. Either word, zero until
+  then, takes the hash on first use, by a relaxed atomic store of the same
+  bits from any thread ([hashing](hashing.md), design point 5).
 - **With the exact flag (`NTS_STRING_EXACT`),** the four content flags are
   exact over the whole string, true and false alike, so a clear flag means
   known false. Only a string whose hash is cached (`NTS_HASHED`) carries it,

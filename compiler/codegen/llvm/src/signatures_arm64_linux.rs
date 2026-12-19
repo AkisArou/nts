@@ -1521,6 +1521,12 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_literal_hashes_install",
+        returns: "void",
+        params: &["ptr", "i32"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_live_bytes",
         returns: "i64",
         params: &[],

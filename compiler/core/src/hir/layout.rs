@@ -107,13 +107,20 @@ pub const STRING_WELL_FORMED: u32 = 1 << 10;
 pub const STRING_TERMINATED: u32 = 1 << 11;
 pub const STRING_STATIC: u32 = 1 << 13;
 pub const STRING_NUL_FREE: u32 = 1 << 14;
+/// A compiled literal: constant data whose hash word indexes the program's
+/// literal hash table rather than holding a hash.
+pub const STRING_LITERAL: u32 = 1 << 17;
 
 /// Facts known for native literal storage and its UTF-16 contents: exact, as
 /// the runtime trusts a static string's facts without scanning it.
 #[must_use]
 pub fn string_literal_flags(units: &[u16]) -> u32 {
-    let mut flags =
-        STRING_TERMINATED | STRING_STATIC | STRING_ASCII | STRING_JSON_CLEAN | STRING_NUL_FREE;
+    let mut flags = STRING_TERMINATED
+        | STRING_STATIC
+        | STRING_LITERAL
+        | STRING_ASCII
+        | STRING_JSON_CLEAN
+        | STRING_NUL_FREE;
     for &unit in units {
         if unit == 0 {
             flags &= !STRING_NUL_FREE;
@@ -564,10 +571,10 @@ mod tests {
     #[test]
     fn literal_facts_are_exact() {
         use super::{
-            STRING_ASCII, STRING_JSON_CLEAN, STRING_NUL_FREE, STRING_STATIC, STRING_TERMINATED,
-            STRING_WELL_FORMED, string_literal_flags,
+            STRING_ASCII, STRING_JSON_CLEAN, STRING_LITERAL, STRING_NUL_FREE, STRING_STATIC,
+            STRING_TERMINATED, STRING_WELL_FORMED, string_literal_flags,
         };
-        let storage = STRING_STATIC | STRING_TERMINATED;
+        let storage = STRING_STATIC | STRING_LITERAL | STRING_TERMINATED;
         let facts = |text: &[u16]| string_literal_flags(text) & !storage;
         let utf16 = |text: &str| text.encode_utf16().collect::<Vec<_>>();
         let all = STRING_ASCII | STRING_JSON_CLEAN | STRING_NUL_FREE | STRING_WELL_FORMED;

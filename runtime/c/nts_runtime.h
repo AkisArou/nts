@@ -1325,26 +1325,45 @@ _Static_assert(NTS_STRING_UNITS % _Alignof(uint16_t) == 0,
  * `map-entries-top-k`. Remembered (string design 2026-10-22 §4),
  * `str-map-keys` measured 13.2 -> 5.9 us and the word-count rows a third
  * faster. A dynamic string's word holds its hash while `NTS_HASHED` is set;
- * a static string's holds it once nonzero (`NTS_STRING_HASH_KEPT`). Every
- * reader asks the flags first, never the word alone.
+ * a runtime static string's holds it once nonzero (`NTS_STRING_HASH_KEPT`).
+ * A compiled literal (`NTS_STRING_LITERAL`) is constant data, so that the C
+ * compiler folds work over its text; its word holds instead its index into
+ * the program's literal hash table (`nts_literal_hashes_install`), and the
+ * table's word holds its hash once nonzero. Every reader asks the flags
+ * first, never the word alone.
  *
- * Every read and write of the word goes through this pair, as a relaxed
- * atomic access. A static string's word is written lazily by whichever thread
- * first hashes it, and may be read by any other; every writer stores the same
- * bits, because the process key is fixed before any program code runs, so a
- * relaxed access is all the race needs. On every target it is a plain load or
- * store. */
+ * Every read and write of a word a hash is kept in goes through this pair,
+ * as a relaxed atomic access. A static string's hash is written lazily by
+ * whichever thread first hashes it, and may be read by any other; every
+ * writer stores the same bits, because the process key is fixed before any
+ * program code runs, so a relaxed access is all the race needs. On every
+ * target it is a plain load or store. */
+static inline uint32_t nts_hash_word_load(const uint32_t *word) {
+  return __atomic_load_n(word, __ATOMIC_RELAXED);
+}
+
+static inline void nts_hash_word_store(uint32_t *word, uint32_t value) {
+  __atomic_store_n(word, value, __ATOMIC_RELAXED);
+}
+
+/* A string's own hash word. */
 static inline uint32_t nts_str_word(const NtsString *s) {
-  return __atomic_load_n((const uint32_t *)((const unsigned char *)s +
-                                            offsetof(NtsInlineString, hash)),
-                         __ATOMIC_RELAXED);
+  return nts_hash_word_load(
+      (const uint32_t *)((const unsigned char *)s +
+                         offsetof(NtsInlineString, hash)));
 }
 
 static inline void nts_str_set_word(NtsString *s, uint32_t word) {
-  __atomic_store_n(
-      (uint32_t *)((unsigned char *)s + offsetof(NtsInlineString, hash)), word,
-      __ATOMIC_RELAXED);
+  nts_hash_word_store(
+      (uint32_t *)((unsigned char *)s + offsetof(NtsInlineString, hash)), word);
 }
+
+/* Installs the program's literal hash table: `count` words, zero until each
+ * literal is first hashed, one per literal, which a literal's hash word
+ * indexes. The program's constructor calls it once, after the process key is
+ * drawn and before any program code runs; a second table aborts, since a
+ * runtime serves one program. */
+void nts_literal_hashes_install(uint32_t *table, uint32_t count);
 
 /* Every string hash has its top bit set, so a static string's zero word means
  * not yet hashed. The tables' entry tags set the same bit (`NTS_MAP_TAG`),
@@ -1397,10 +1416,11 @@ static inline void nts_str_set_word(NtsString *s, uint32_t word) {
  * 5.9 us). What it costs is a grown string's slack once it is hashed.
  *
  * Static strings (`NTS_STRING_STATIC`: compiled literals and the runtime's
- * own) never carry it: their flags are never written, and their hash word is
- * filled lazily instead (`nts_str_word`). Another immortal -- a frame string,
- * a region's -- hashes on demand without writing. Every dynamic constructor
- * sets `flags` whole, so a new string starts without it.
+ * own) never carry it: their flags are never written, and their hash is
+ * filled lazily instead, into the runtime's own string's hash word or a
+ * literal's table word (`NTS_STRING_LITERAL`). Another immortal -- a frame
+ * string, a region's -- hashes on demand without writing. Every dynamic
+ * constructor sets `flags` whole, so a new string starts without it.
  *
  * A string's own bit, in the range objects use for presence
  * (`NTS_PRESENCE_SHIFT`): a string has no optional properties, as an array has
@@ -1440,7 +1460,11 @@ static inline void nts_str_set_word(NtsString *s, uint32_t word) {
  * one: every inline allocation reserves the unit, and a borrow that needs the
  * zero writes it there (`nts_str_terminate`), so a string never lent to C
  * pays nothing. Set by that borrow on a string no append writes into, and
- * emitted on literals. */
+ * emitted on literals.
+ *
+ * `NTS_STRING_LITERAL`: a compiled literal, static and constant, whose hash
+ * word holds its index into the program's literal hash table
+ * (`nts_literal_hashes_install`) rather than a hash. */
 #define NTS_STRING_ASCII (1u << 8)
 #define NTS_STRING_JSON_CLEAN (1u << 9)
 #define NTS_STRING_WELL_FORMED (1u << 10)
@@ -1450,6 +1474,7 @@ static inline void nts_str_set_word(NtsString *s, uint32_t word) {
 #define NTS_STRING_NUL_FREE (1u << 14)
 #define NTS_STRING_PREFIX (1u << 15)
 #define NTS_STRING_EXACT (1u << 16)
+#define NTS_STRING_LITERAL (1u << 17)
 #define NTS_STRING_CONTENT_FACTS                                               \
   (NTS_STRING_ASCII | NTS_STRING_JSON_CLEAN | NTS_STRING_NUL_FREE |            \
    NTS_STRING_WELL_FORMED)

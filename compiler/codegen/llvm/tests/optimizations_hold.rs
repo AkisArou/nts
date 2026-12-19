@@ -85,7 +85,7 @@ fn throw_only_blocks_stay_out_of_their_caller() {
 }
 
 #[test]
-fn literals_are_writable_and_hashed_at_run_time() {
+fn literals_are_constant_and_index_the_literal_hash_table() {
     let (module, _) = rendered(
         "literal-hashes",
         r#"export function pick(i: number): string {
@@ -93,6 +93,7 @@ fn literals_are_writable_and_hashed_at_run_time() {
           return texts[i % texts.length];
         }"#,
     );
+    let mut slots = Vec::new();
     for text in [
         "",
         "ascii",
@@ -104,24 +105,62 @@ fn literals_are_writable_and_hashed_at_run_time() {
         let units: Vec<u16> = text.encode_utf16().collect();
         let wide = units.iter().any(|&unit| unit > 255);
         let flags = u32::from(wide) | hir::layout::string_literal_flags(&units);
-        assert!(
-            module.lines().any(|line| {
-                // Writable, and hashed by the runtime on first use: its hash
-                // word is zero and its flags say nothing of a hash.
-                let Some((name, _)) = line.split_once(" = internal global ") else {
-                    return false;
-                };
-                let element = if wide { "i16" } else { "i8" };
-                // The unit after the text, which C borrows read as a terminator.
-                name.starts_with("@nts_str_")
-                    && line.contains(&format!("i32 {flags}, i32 {} }},", units.len()))
-                    && line.contains(&format!("ptr {name}, i32 0, i32 3, i32 0), i32 0,"))
-                    && line.contains(&format!("[{} x {element}]", units.len() + 1))
-                    && line.ends_with(&format!("{element} 0] }}"))
-            }),
-            "missing writable, unhashed, terminated literal {text:?} with a pointer to its unit array"
-        );
+        let slot = module.lines().find_map(|line| {
+            // Constant, so that LLVM folds over its text; its flags say
+            // nothing of a hash, and its hash word is its index into the
+            // program's literal hash table.
+            let (name, _) = line.split_once(" = internal constant ")?;
+            let element = if wide { "i16" } else { "i8" };
+            let data = format!("ptr {name}, i32 0, i32 3, i32 0), i32 ");
+            let (_, after) = line.split_once(&data)?;
+            let (slot, _) = after.split_once(',')?;
+            // The unit after the text, which C borrows read as a terminator.
+            (name.starts_with("@nts_str_")
+                && line.contains(&format!("i32 {flags}, i32 {} }},", units.len()))
+                && line.contains(&format!("[{} x {element}]", units.len() + 1))
+                && line.ends_with(&format!("{element} 0] }}")))
+            .then(|| slot.parse::<usize>().ok())
+            .flatten()
+        });
+        let Some(slot) = slot else {
+            panic!("missing constant, terminated literal {text:?} indexing the hash table");
+        };
+        slots.push(slot);
     }
+    let count = module
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("@nts_literal_hashes = internal global [")?
+                .strip_suffix(" x i32] zeroinitializer")?
+                .parse::<usize>()
+                .ok()
+        })
+        .expect("the program's literal hash table, zeroed");
+    let mut distinct = slots.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(
+        distinct.len(),
+        slots.len(),
+        "one word per literal: {slots:?}"
+    );
+    assert!(
+        slots.iter().all(|&slot| slot < count),
+        "every index is inside the table of {count}: {slots:?}"
+    );
+    assert!(
+        module
+            .lines()
+            .any(|line| line.starts_with("@llvm.global_ctors")
+                && line.contains("{ i32 103, ptr @__nts_literal_hashes_install, ptr null }")),
+        "the table is installed by a constructor after the process key's (102)"
+    );
+    assert!(
+        module.contains(&format!(
+            "call void @nts_literal_hashes_install(ptr @nts_literal_hashes, i32 {count})"
+        )),
+        "the constructor hands the runtime the table and its length"
+    );
 }
 
 /// The LLVM module for one small program, and the HIR behind it.

@@ -598,8 +598,14 @@ pub fn emit_for_census<'a>(
     }
     let descriptors = descriptors(program, &pool, platform, &constructions, &mut diagnostics);
     let _ = writeln!(text, "{descriptors}");
-    let _ = writeln!(text, "{}", literals(program, &pool, &kept));
-    text.push_str(&entry_points(program, platform, &mut diagnostics));
+    let (literal_text, literal_count) = literals(program, &pool, &kept);
+    let _ = writeln!(text, "{literal_text}");
+    text.push_str(&entry_points(
+        program,
+        platform,
+        literal_count,
+        &mut diagnostics,
+    ));
     text.push_str(&bodies);
     let _ = writeln!(text, "\n{}", tbaa_tree(platform));
     Emitted { text, diagnostics }
@@ -1119,11 +1125,14 @@ const HEADER_TYPE: &str = "%NtsHeader = type { ptr, i64, i32, i32 }";
 /// free it. Emitted as code *units* rather than as an LLVM string constant for
 /// the reason the C backend gives: an escape rule that is not JavaScript's is a
 /// different string, and a wide literal is not bytes at all.
+///
+/// Returns the text and how many literals it defines, each with a word in
+/// `@nts_literal_hashes`.
 fn literals(
     program: &Program,
     pool: &LiteralPool,
     kept: &std::collections::BTreeSet<&str>,
-) -> String {
+) -> (String, usize) {
     // The %NtsHeader, pointer, and i32 hash precede the typed unit array.
     const _: () = assert!(nts_core::hir::layout::STRING_UNITS.is_multiple_of(2));
     let mut out = String::new();
@@ -1159,7 +1168,8 @@ fn literals(
         );
     }
     let templates = template_data(program, pool, &pool.templates(kept));
-    for (index, text) in pool.definitions(kept) {
+    let definitions = pool.definitions(kept);
+    for (slot, (index, text)) in definitions.iter().enumerate() {
         let units: Vec<u16> = text.encode_utf16().collect();
         let wide = units.iter().any(|unit| *unit > 0xFF);
         let (element, descriptor, width_flag) = if wide {
@@ -1167,8 +1177,10 @@ fn literals(
         } else {
             ("i8", "@nts_desc_string1", 0)
         };
-        // Writable, with a zero hash word that the runtime fills under the
-        // process key the first time the literal is hashed.
+        // Constant, so that LLVM folds work over the text; the hash word
+        // holds the literal's index into the program's literal hash table,
+        // whose word the runtime fills under the process key the first time
+        // the literal is hashed (the C backend's `emit_literals`).
         let flags = width_flag | nts_core::hir::layout::string_literal_flags(&units);
         // One more unit than the string holds, kept at zero, so a narrow one
         // can be handed to C directly.
@@ -1180,19 +1192,27 @@ fn literals(
         let shape = format!("{{ %NtsHeader, ptr, i32, [{} x {element}] }}", data.len());
         let _ = writeln!(
             out,
-            "@nts_str_{index} = internal global {shape} \
+            "@nts_str_{index} = internal constant {shape} \
              {{ %NtsHeader {{ ptr {descriptor}, i64 {immortal}, i32 {flags}, i32 {length} }}, \
              ptr getelementptr inbounds ({shape}, ptr @nts_str_{index}, i32 0, i32 3, i32 0), \
-             i32 0, [{count} x {element}] [{}] }}",
+             i32 {slot}, [{count} x {element}] [{}] }}",
             data.join(", "),
             count = data.len(),
             immortal = nts_core::hir::layout::IMMORTAL,
             length = units.len(),
         );
     }
+    if !definitions.is_empty() {
+        // A word per literal, which `entry_points` hands to the runtime.
+        let _ = writeln!(
+            out,
+            "@nts_literal_hashes = internal global [{} x i32] zeroinitializer",
+            definitions.len()
+        );
+    }
     out.push_str(&templates);
 
-    out
+    (out, definitions.len())
 }
 
 fn template_data(
@@ -3270,6 +3290,7 @@ fn bridge_argument(
 fn entry_points(
     program: &Emission<'_>,
     platform: Platform,
+    literal_count: usize,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> String {
     let mut text = String::new();
@@ -3293,7 +3314,32 @@ fn entry_points(
     // leaves undefined** -- so no registrar may depend on another family's
     // having run. A family that comes to need an order gets its own priority,
     // not a place in this list.
-    let mut constructors = Vec::new();
+    let mut constructors: Vec<(u32, &str)> = Vec::new();
+    if literal_count > 0 {
+        // The program's literal hash table, handed to the runtime after the
+        // CPU check (101) and the process key (102) and before any registrar
+        // or program code can hash a literal: the C backend's
+        // `__nts_literal_hashes_install`.
+        let name = "__nts_literal_hashes_install";
+        match runtime_call::call(
+            Site::synthetic(program, name),
+            platform,
+            "nts_literal_hashes_install",
+            &[
+                Operand::new("ptr", "@nts_literal_hashes"),
+                Operand::new("i32", literal_count.to_string()),
+            ],
+        ) {
+            Ok(call) => {
+                let _ = writeln!(
+                    text,
+                    "define internal void @{name}() {{\n  {call}\n  ret void\n}}"
+                );
+                constructors.push((103, name));
+            }
+            Err(diagnostic) => diagnostics.push(diagnostic),
+        }
+    }
     if program.census.is_some() {
         let name = "__nts_census_require_runtime";
         match runtime_call::call(
@@ -3307,7 +3353,7 @@ fn entry_points(
                     text,
                     "define internal void @{name}() {{\n  {call}\n  ret void\n}}"
                 );
-                constructors.push(name);
+                constructors.push((65535, name));
             }
             Err(diagnostic) => diagnostics.push(diagnostic),
         }
@@ -3316,7 +3362,7 @@ fn entry_points(
         match family(program, platform, &mut declared) {
             Ok((classes, constructor)) => {
                 text.push_str(&classes);
-                constructors.extend(constructor);
+                constructors.extend(constructor.map(|name| (65535, name)));
             }
             Err(diagnostic) => diagnostics.push(diagnostic),
         }
@@ -3330,7 +3376,9 @@ fn entry_points(
     if !constructors.is_empty() {
         let entries: Vec<String> = constructors
             .iter()
-            .map(|name| format!("{{ i32, ptr, ptr }} {{ i32 65535, ptr @{name}, ptr null }}"))
+            .map(|(priority, name)| {
+                format!("{{ i32, ptr, ptr }} {{ i32 {priority}, ptr @{name}, ptr null }}")
+            })
             .collect();
         let _ = writeln!(
             text,
@@ -4027,6 +4075,9 @@ pub const ALWAYS_DECLARED: &[&str] = &[
     // chain is emitted wherever a slot has several layouts and a call with no
     // declaration is an invalid module rather than a refusal.
     "nts_no_arm",
+    // Hands the program's literal hash table to the runtime, from a
+    // constructor the backend writes rather than from a call in the program.
+    "nts_literal_hashes_install",
     "nts_array_new",
     // Length of erased array storage is emitted directly from the operation.
     "nts_array_length",

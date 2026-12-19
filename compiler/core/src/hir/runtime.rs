@@ -1079,6 +1079,8 @@ static SIGNATURES: &[Declared] = &[
         Some(HirType::Bool),
         Raising::NoRaise,
     ),
+    ("nts_hash_word_load", None, None, Raising::NoRaise),
+    ("nts_hash_word_store", None, None, Raising::NoRaise),
     ("nts_host_activate", None, None, Raising::NoRaise),
     ("nts_host_checkpoint_end", None, None, Raising::NoRaise),
     ("nts_host_install", None, None, Raising::NoRaise),
@@ -1361,6 +1363,7 @@ static SIGNATURES: &[Declared] = &[
     ("nts_landing_push", None, None, Raising::NoRaise),
     ("nts_landing_thrown", None, None, Raising::NoRaise),
     ("nts_leave", None, None, Raising::MayRaise),
+    ("nts_literal_hashes_install", None, None, Raising::NoRaise),
     (
         "nts_live_bytes",
         Some(&[]),

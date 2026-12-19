@@ -81,19 +81,30 @@ collide, making every insert and lookup scan the whole table, so a `Map` or a
    - Comparing two strings costs their common prefix, so a lookup costs one
      hash plus O(log n) comparisons of that length. The switch runs once per
      table, so the bound is amortized.
-5. **Literal hashes are computed lazily, into writable metadata:** the first
-   use of a literal as a key hashes it and caches the result. A compile-time
-   digest keyed at run time is not safe: every collision of the unkeyed
-   digest survives any key. A static string (`NTS_STRING_STATIC`: a compiled
-   literal or one of the runtime's own) is writable data whose hash word
-   starts at zero; every string hash has its top bit set, so zero means not
-   yet hashed. The first hash stores the word and never touches the flags.
-   A literal shared between threads needs nothing more, because:
-   - the key is fixed before any program code runs;
-   - so every writer stores identical bits;
-   - and every read and write of a string's hash word is an atomic access
-     (relaxed: `nts_str_word` and `nts_str_set_word`), so the race is
-     well-defined and costs a plain load or store.
+5. **Literal hashes are computed lazily, into a table beside the literals:**
+   the first use of a literal as a key hashes it and caches the result. A
+   compile-time digest keyed at run time is not safe: every collision of the
+   unkeyed digest survives any key.
+   - A compiled literal stays constant data, so the C compiler and LLVM fold
+     work over its text. It carries `NTS_STRING_LITERAL`, and its hash word
+     holds its index into the program's literal hash table: one zeroed
+     `.bss` word per literal, which a constructor hands the runtime
+     (`nts_literal_hashes_install`) after the process key is drawn and
+     before any program code runs. An index rather than a pointer to the
+     word: a pointer costs every literal a load-time relocation and eight
+     bytes of relocated data, where the index costs neither.
+   - The runtime's own static strings (`NTS_STRING_STATIC` without
+     `NTS_STRING_LITERAL`) are writable, and keep the hash in their own word.
+   - Either word starts at zero; every string hash has its top bit set, so
+     zero means not yet hashed. The first hash stores the word and never
+     touches the string's flags. A literal shared between threads needs
+     nothing more, because:
+     - the key is fixed before any program code runs;
+     - so every writer stores identical bits;
+     - and every read and write of a hash word is an atomic access (relaxed:
+       `nts_hash_word_load` and `nts_hash_word_store`, which `nts_str_word`
+       and `nts_str_set_word` use for a string's own word), so the race is
+       well-defined and costs a plain load or store.
 6. **Numbers, references and BigInts are keyed too,** each in its own type
    domain: the message is the value's tag, then its payload as 16-bit units,
    low unit first. A BigInt hashes its full value in order, not its halves
@@ -142,9 +153,13 @@ Both are in the [log](../records/notebooks/decisions-log.md#objects-10-22).
 - **One keyed definition, a process key and lazy literal hashes.** Every
   table hash is the keyed function over a domain tag and payload units under
   one process key, drawn before any program code runs; a missing source
-  stops the program. A static string's hash is written lazily into its own
-  word by relaxed atomic stores of identical bits, so a shared literal needs
-  no per-thread metadata. Objects take no identity token: no header word is
+  stops the program. A static string's hash is written lazily by relaxed
+  atomic stores of identical bits, so a shared literal needs no per-thread
+  metadata: a compiled literal stays constant and indexes a word of the
+  program's literal hash table, since writable literals stopped the C
+  compiler and LLVM folding work over their text and a pointer to the word
+  would cost a relocation per literal; the runtime's own static strings keep
+  the hash in their own word. Objects take no identity token: no header word is
   free, and a keyed address is unpredictable without the key. rapidhash v3
   is the default candidate until step 4.
   [Decision log](../records/notebooks/decisions-log.md#one-keyed-hash-and-lazy-literal-hashes-12-19).

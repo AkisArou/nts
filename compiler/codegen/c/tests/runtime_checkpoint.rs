@@ -667,8 +667,9 @@ fn a_symbol_is_the_address_of_its_own_cell() {
 /// The suite starts itself again to see what a process draws: two draws differ,
 /// one `NTS_HASH_KEY` repeats, and a process denied `getrandom` by a seccomp
 /// filter says so and runs nothing. In one process: both widths hash alike, a
-/// literal hashes lazily into its own word like a fresh equal string, typed
-/// and erased tables agree, and a bigint's halves keep their order.
+/// literal hashes lazily into its word of the program's literal hash table
+/// like a fresh equal string, the runtime's own static string into its own
+/// word, typed and erased tables agree, and a bigint's halves keep their order.
 #[test]
 fn every_table_hash_is_keyed_by_the_process_key() {
     for candidate in [
@@ -687,14 +688,14 @@ fn every_table_hash_is_keyed_by_the_process_key() {
             ],
         );
         assert!(
-            checks(&report) >= 26,
-            "expected at least 26 hash key checks under {candidate}, saw {}:\n{report}",
+            checks(&report) >= 28,
+            "expected at least 28 hash key checks under {candidate}, saw {}:\n{report}",
             checks(&report)
         );
     }
 }
 
-/// Two threads hashing one literal at once write its hash word with the same
+/// Two threads hashing one literal at once write its table word with the same
 /// bits, as relaxed atomic stores: the thread sanitizer reports no race.
 #[test]
 fn a_literal_hashed_on_two_threads_is_race_free() {
