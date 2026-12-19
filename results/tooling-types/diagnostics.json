@@ -1097,6 +1097,8 @@
         "tooling/gate/rust-test-paths.test.ts",
         "tooling/gate/rust-test-paths.ts",
         "tooling/gate/rust-test-runner.ts",
+        "tooling/gate/rust-wall-bounds.test.ts",
+        "tooling/gate/rust-wall-bounds.ts",
         "tooling/gate/scopes/bound-slice.test.ts",
         "tooling/gate/scopes/bound-slice.ts",
         "tooling/gate/scopes/cpu-accounting.test.ts",
@@ -1575,7 +1577,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:65612b29874b21191c2a3c875c106780545b5f80b3762e21a183916e964d3269"
+      "source": "sha256:97116a970d5e19ffc8f52d12439dabf5a49847b6ca44d5570236a2301df93a96"
     }
   }
 }
