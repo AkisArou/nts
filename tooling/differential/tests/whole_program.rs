@@ -7,7 +7,9 @@
 //! refused by name. Its siblings differ from it in one thing each:
 //!
 //! - `prints` agrees on every backend: lines, a microtask and timers that
-//!   only a drained loop reaches.
+//!   only a drained loop reaches. The second timer is armed by the first, so
+//!   their order never depends on how long node took between two calls: two
+//!   timers armed back to back 15 ms apart swap under load (#1704).
 //! - `throws` ends with an uncaught throw: status 1 on both sides, an answer.
 //! - `reads-a-clock` reads `Date.now`, which the deterministic host cannot
 //!   run as the shipped program would: refused by name, never passed.
@@ -96,8 +98,10 @@ fn a_whole_program_agrees_on_every_backend_and_its_status_is_an_answer() {
         "console.log(\"hello, world\");\n\
          console.log([1, 2, 3].map((x) => x * 2).join(\",\"));\n\
          Promise.resolve(7).then((v) => console.log(\"then\", v));\n\
-         setTimeout(() => console.log(\"later\"), 20);\n\
-         setTimeout(() => console.log(\"sooner\"), 5);\n\
+         setTimeout(() => {\n\
+           console.log(\"sooner\");\n\
+           setTimeout(() => console.log(\"later\"), 15);\n\
+         }, 5);\n\
          console.log(\"end of module\");\n",
         false,
     );
