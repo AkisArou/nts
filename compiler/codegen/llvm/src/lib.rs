@@ -192,6 +192,19 @@ impl Platform {
     }
 }
 
+/// Who runs the module's evaluation (`module__init`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleEvaluation {
+    /// Its caller: an executable's entry point, or a host that loads the
+    /// module and calls it.
+    Called,
+    /// The module itself, when it loads: a library's, whose consumer has
+    /// no call to make (`docs/targets/native.md`). Its one constructor list
+    /// runs `nts_auto_init` at the default priority, after the runtime's own
+    /// constructors and beside the module's registrars.
+    AtLoad,
+}
+
 struct Emission<'a> {
     source: &'a Program,
     callback_abi: nts_codegen_common::callback_abi::Callbacks<'a>,
@@ -292,10 +305,18 @@ pub fn emit_with_source_symbols<'a>(
     symbols: std::rc::Rc<nts_codegen_common::source_symbols::SourceSymbols<'a>>,
     counting: nts_codegen_common::release::Counting,
 ) -> Emitted {
-    emit_for_census(program, platform, symbols, counting, None)
+    emit_for_census(
+        program,
+        platform,
+        symbols,
+        counting,
+        None,
+        ModuleEvaluation::Called,
+    )
 }
 
-/// Render with an explicitly requested memory census.
+/// Render with an explicitly requested memory census, for a module whose
+/// evaluation `evaluation` says who runs.
 #[must_use]
 #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
 pub fn emit_for_census<'a>(
@@ -304,6 +325,7 @@ pub fn emit_for_census<'a>(
     symbols: std::rc::Rc<nts_codegen_common::source_symbols::SourceSymbols<'a>>,
     counting: nts_codegen_common::release::Counting,
     census: Option<&'a nts_core::hir::memory::EmissionSites>,
+    evaluation: ModuleEvaluation,
 ) -> Emitted {
     let mut text = String::new();
     let mut diagnostics = Vec::new();
@@ -600,10 +622,18 @@ pub fn emit_for_census<'a>(
     let _ = writeln!(text, "{descriptors}");
     let (literal_text, literal_count) = literals(program, &pool, &kept);
     let _ = writeln!(text, "{literal_text}");
+    // Only an evaluation this module defines runs at load: a declined one is
+    // reported above, and a constructor naming it would be an undefined
+    // symbol at the link instead.
+    let at_load =
+        evaluation == ModuleEvaluation::AtLoad && kept.contains(nts_core::hir::lower::MODULE_INIT);
     text.push_str(&entry_points(
         program,
         platform,
-        literal_count,
+        Constructed {
+            literal_count,
+            at_load,
+        },
         &mut diagnostics,
     ));
     text.push_str(&bodies);
@@ -3287,37 +3317,29 @@ fn bridge_argument(
     Ok(format!("{to_ty} %p{at}"))
 }
 
-/// The functions foreign code calls into: the callback bridges, and the
-/// methods of the Objective-C classes the program declares, which share the
-/// two runtime calls around a callback and declare them once.
-fn entry_points(
+/// What the module's constructor list runs besides its registrars.
+struct Constructed {
+    /// The program's literals, whose hash table a constructor installs.
+    literal_count: usize,
+    /// Whether the module runs its own evaluation when it loads
+    /// ([`ModuleEvaluation::AtLoad`]), having defined it.
+    at_load: bool,
+}
+
+/// The constructors the module defines for itself, each a `void ()` around
+/// one call, written into `text`: the literal table's install, the census's
+/// runtime check, and a library's load-time evaluation.
+fn own_constructors(
     program: &Emission<'_>,
     platform: Platform,
-    literal_count: usize,
+    Constructed {
+        literal_count,
+        at_load,
+    }: Constructed,
+    text: &mut String,
     diagnostics: &mut Vec<Diagnostic>,
-) -> String {
-    let mut text = String::new();
-    let bridged = match bridges(program, platform) {
-        Ok(text_for_bridges) => {
-            let declared = text_for_bridges.contains("declare void @nts_callback_enter()");
-            text.push_str(&text_for_bridges);
-            declared
-        }
-        Err(diagnostic) => {
-            diagnostics.push(diagnostic);
-            false
-        }
-    };
-    let mut declared = bridged;
-    // Each family that registers its classes before `main` does so from one
-    // constructor, and a module has one `llvm.global_ctors` to list them in.
-    // The contract: a family returns its text and the name of a `void ()`
-    // registrar, or `None` when the program has no class of it. Every
-    // registrar runs before `main` at the same priority, **in an order LLVM
-    // leaves undefined** -- so no registrar may depend on another family's
-    // having run. A family that comes to need an order gets its own priority,
-    // not a place in this list.
-    let mut constructors: Vec<(u32, &str)> = Vec::new();
+) -> Vec<(u32, &'static str)> {
+    let mut constructors: Vec<(u32, &'static str)> = Vec::new();
     if literal_count > 0 {
         let count = nts_core::hir::layout::RUNTIME_STATIC_STRINGS as usize + literal_count;
         // The static-string hash table, handed to the runtime after the
@@ -3362,6 +3384,65 @@ fn entry_points(
             Err(diagnostic) => diagnostics.push(diagnostic),
         }
     }
+    if at_load {
+        // A library's module evaluation, before any consumer code: appended
+        // to the module that defines every exported function, so a consumer
+        // that links any of them links this too (`nts build`'s library path).
+        let name = "nts_auto_init";
+        let evaluation = nts_core::hir::lower::MODULE_INIT;
+        match DirectCallee::compiled(
+            Site::synthetic(program, name),
+            platform,
+            program,
+            evaluation,
+        ) {
+            Ok(callee) => {
+                let _ = writeln!(
+                    text,
+                    "; Runs module evaluation when the library loads.\n\
+                     define internal void @{name}() {{\n  {}\n  ret void\n}}",
+                    runtime_call::direct("void", &callee, "")
+                );
+                constructors.push((65535, name));
+            }
+            Err(diagnostic) => diagnostics.push(diagnostic),
+        }
+    }
+    constructors
+}
+
+/// The functions foreign code calls into: the callback bridges, and the
+/// methods of the Objective-C classes the program declares, which share the
+/// two runtime calls around a callback and declare them once. And the
+/// module's one constructor list, which runs everything else before `main`.
+fn entry_points(
+    program: &Emission<'_>,
+    platform: Platform,
+    constructed: Constructed,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> String {
+    let mut text = String::new();
+    let bridged = match bridges(program, platform) {
+        Ok(text_for_bridges) => {
+            let declared = text_for_bridges.contains("declare void @nts_callback_enter()");
+            text.push_str(&text_for_bridges);
+            declared
+        }
+        Err(diagnostic) => {
+            diagnostics.push(diagnostic);
+            false
+        }
+    };
+    let mut declared = bridged;
+    // Each family that registers its classes before `main` does so from one
+    // constructor, and a module has one `llvm.global_ctors` to list them in.
+    // The contract: a family returns its text and the name of a `void ()`
+    // registrar, or `None` when the program has no class of it. Every
+    // registrar runs before `main` at the same priority, **in an order LLVM
+    // leaves undefined** -- so no registrar may depend on another family's
+    // having run. A family that comes to need an order gets its own priority,
+    // not a place in this list.
+    let mut constructors = own_constructors(program, platform, constructed, &mut text, diagnostics);
     for family in [objc_classes, com::classes] {
         match family(program, platform, &mut declared) {
             Ok((classes, constructor)) => {
@@ -3380,66 +3461,20 @@ fn entry_points(
     if !constructors.is_empty() {
         let entries: Vec<String> = constructors
             .iter()
-            .map(|(priority, name)| constructor_entry(*priority, name))
+            .map(|(priority, name)| {
+                format!("{{ i32, ptr, ptr }} {{ i32 {priority}, ptr @{name}, ptr null }}")
+            })
             .collect();
-        let _ = writeln!(text, "{}", constructor_list(&entries));
+        // LLVM allows one `llvm.global_ctors` per module, so every
+        // constructor is in this one.
+        let _ = writeln!(
+            text,
+            "@llvm.global_ctors = appending global [{} x {{ i32, ptr, ptr }}] [{}]",
+            entries.len(),
+            entries.join(", ")
+        );
     }
     text
-}
-
-/// The start of a module's one constructor list: LLVM allows a single
-/// `llvm.global_ctors` per module, so every constructor goes in it.
-const CONSTRUCTORS: &str = "@llvm.global_ctors = appending global [";
-
-fn constructor_entry(priority: u32, name: &str) -> String {
-    format!("{{ i32, ptr, ptr }} {{ i32 {priority}, ptr @{name}, ptr null }}")
-}
-
-fn constructor_list(entries: &[String]) -> String {
-    format!(
-        "{CONSTRUCTORS}{} x {{ i32, ptr, ptr }}] [{}]",
-        entries.len(),
-        entries.join(", ")
-    )
-}
-
-/// Adds the constructor `name` at `priority` to a module this backend
-/// rendered: to its constructor list when it has one, which a second
-/// `llvm.global_ctors` would redefine, or as the module's list.
-///
-/// For a constructor the module's caller adds after rendering, such as a
-/// library's load-time module evaluation.
-///
-/// # Panics
-///
-/// If `module`'s constructor list is not one this backend wrote.
-pub fn add_constructor(module: &mut String, priority: u32, name: &str) {
-    let entry = constructor_entry(priority, name);
-    let Some(start) = module.find(CONSTRUCTORS) else {
-        module.push_str(&constructor_list(&[entry]));
-        module.push('\n');
-        return;
-    };
-    let end = module[start..]
-        .find('\n')
-        .map_or(module.len(), |at| start + at);
-    let line = &module[start..end];
-    // `[N x { i32, ptr, ptr }] [entries]`, as `constructor_list` writes it.
-    let (count, rest) = line[CONSTRUCTORS.len()..]
-        .split_once(" x ")
-        .expect("the constructor list is this backend's");
-    let entries = rest
-        .strip_prefix("{ i32, ptr, ptr }] [")
-        .and_then(|entries| entries.strip_suffix(']'))
-        .expect("the constructor list is this backend's");
-    let count: usize = count
-        .parse()
-        .expect("the constructor list is this backend's");
-    let list = format!(
-        "{CONSTRUCTORS}{} x {{ i32, ptr, ptr }}] [{entries}, {entry}]",
-        count + 1
-    );
-    module.replace_range(start..end, &list);
 }
 
 /// The Objective-C classes the program writes over a binding's, as the C

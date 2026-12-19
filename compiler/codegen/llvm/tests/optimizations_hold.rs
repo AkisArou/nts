@@ -173,38 +173,64 @@ fn literals_are_constant_and_index_the_static_string_hash_table() {
     );
 }
 
-/// A constructor added after rendering joins the module's one constructor
-/// list, which a second `llvm.global_ctors` would redefine, or starts it.
+/// A library's module evaluation runs at load from the module's one
+/// constructor list, beside the literal table's install, which a second
+/// `llvm.global_ctors` would redefine. Its control: the same program for a
+/// caller that runs the evaluation itself lists no such constructor.
 #[test]
-fn an_added_constructor_joins_the_modules_one_list() {
-    let (rendered, _) = rendered(
-        "added-constructor",
-        r#"export function pick(i: number): string {
-          return ["one", "two"][i & 1];
+fn a_librarys_evaluation_joins_the_modules_one_constructor_list() {
+    let (called, program) = rendered(
+        "library-evaluation",
+        r#"const words = ["one", "two"];
+        export function pick(i: number): string {
+          return words[i & 1];
         }"#,
     );
-    let mut module = rendered;
-    nts_codegen_llvm::add_constructor(&mut module, 65535, "nts_auto_init");
-    let lists: Vec<&str> = module
-        .lines()
-        .filter(|line| line.starts_with("@llvm.global_ctors"))
-        .collect();
+    let lists = |module: &str| -> Vec<String> {
+        module
+            .lines()
+            .filter(|line| line.starts_with("@llvm.global_ctors"))
+            .map(str::to_owned)
+            .collect()
+    };
     assert_eq!(
-        lists,
+        lists(&called),
+        [
+            "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] \
+          [{ i32, ptr, ptr } { i32 103, ptr @__nts_static_hashes_install, ptr null }]"
+        ],
+        "a module its caller evaluates lists only the table's install"
+    );
+    assert!(!called.contains("@nts_auto_init"), "{called}");
+    let program: &hir::Program = &program;
+    let symbols = std::rc::Rc::new(nts_codegen_common::source_symbols::SourceSymbols::new(
+        program,
+    ));
+    let initializer = symbols.function(hir::lower::MODULE_INIT);
+    let library = nts_codegen_llvm::emit_for_census(
+        program,
+        nts_codegen_llvm::Platform::SYSV_X86_64,
+        symbols,
+        nts_codegen_common::release::Counting::Off,
+        None,
+        nts_codegen_llvm::ModuleEvaluation::AtLoad,
+    );
+    assert!(library.diagnostics.is_empty(), "{:?}", library.diagnostics);
+    assert_eq!(
+        lists(&library.text),
         [
             "@llvm.global_ctors = appending global [2 x { i32, ptr, ptr }] \
           [{ i32, ptr, ptr } { i32 103, ptr @__nts_static_hashes_install, ptr null }, \
           { i32, ptr, ptr } { i32 65535, ptr @nts_auto_init, ptr null }]"
         ],
+        "a library's evaluation joins the one list, after the table's install"
     );
-    let mut bare = String::from("define void @f() {\n  ret void\n}\n");
-    nts_codegen_llvm::add_constructor(&mut bare, 65535, "f");
     assert!(
-        bare.ends_with(
-            "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] \
-             [{ i32, ptr, ptr } { i32 65535, ptr @f, ptr null }]\n"
-        ),
-        "{bare}"
+        library.text.contains(&format!(
+            "define internal void @nts_auto_init() {{\n  call void @{initializer}()\n  ret void\n}}"
+        )),
+        "the constructor runs the module's own evaluation: {}",
+        library.text
     );
 }
 
