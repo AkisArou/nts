@@ -78,7 +78,8 @@ use crate::origin::Origin;
 /// 59: `GeneratedReason::StackGuard`, the generated origin of a stack check.
 /// 60: `ambient_values` and `ambient_members` with `AmbientValue`, `AmbientAccess` and `AmbientMember`, and the erased-static-field modifier.
 /// 61: `value_transfers`, the checked suppliers at owned value sites.
-pub const SCHEMA_VERSION: u32 = 61;
+/// 62: `GeneratedReason::RaiseCheck`, the generated origin of an operation's raise test.
+pub const SCHEMA_VERSION: u32 = 62;
 
 /// A TypeScript symbol, as the checker resolved it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

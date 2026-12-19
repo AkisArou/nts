@@ -8390,9 +8390,17 @@ fn uncuttable(
     doomed: &rustc_hash::FxHashMap<ValueId, Doom>,
 ) -> Option<(ValueId, &'static str)> {
     for block in &func.blocks {
+        // The condition of an operation's own raise test goes with the
+        // operation; its arguments are carried values like any other.
+        let cut_condition = match &block.terminator {
+            Terminator::Branch { cond, .. } if raise_check_cut(func, block, doomed).is_some() => {
+                Some(*cond)
+            }
+            _ => None,
+        };
         if let Some(&value) = operands_of_terminator(&block.terminator)
             .iter()
-            .find(|value| doomed.contains_key(value))
+            .find(|value| Some(**value) != cut_condition && doomed.contains_key(value))
         {
             return Some((value, "control flow"));
         }
@@ -8419,6 +8427,43 @@ fn uncuttable(
     None
 }
 
+/// The jump that replaces `block`'s branch where the branch is a doomed
+/// operation's own raise test
+/// ([`nts_semantic_schema::GeneratedReason::RaiseCheck`]): cutting the
+/// operation cuts its test, so evaluation carries on along the else-arm, and
+/// the raise path goes with it. Only the condition position qualifies; the
+/// else-arm's arguments must still survive the cut ([`uncuttable`]), and a
+/// branch the source wrote is the statement's shape and is never taken here.
+///
+/// **Why the test is told apart by its origin.** A string-building operation
+/// tests its result against the string limit and branches to a throw-only
+/// block: `br exceeds, throw, done`. That is the shape of the source's
+/// `if (refused() > 0) { throw e } else { y = 1 }` too, where taking the
+/// else-arm would run `y = 1`, which cutting the statement does not. Only the
+/// lowering knows which one it made, so it says so on the condition.
+fn raise_check_cut(
+    func: &Func,
+    block: &Block,
+    doomed: &rustc_hash::FxHashMap<ValueId, Doom>,
+) -> Option<Terminator> {
+    let Terminator::Branch {
+        cond,
+        else_target,
+        else_args,
+        ..
+    } = &block.terminator
+    else {
+        return None;
+    };
+    (doomed.contains_key(cond)
+        && func.values[cond.0 as usize].origin.generated
+            == Some(nts_semantic_schema::GeneratedReason::RaiseCheck))
+    .then(|| Terminator::Jump {
+        target: *else_target,
+        args: else_args.clone(),
+    })
+}
+
 /// Take every doomed op out of its block, answering whether any was there.
 ///
 /// **Progress is what the callers loop on, so it is measured, not assumed.**
@@ -8432,6 +8477,16 @@ fn uncuttable(
 /// loudly.
 fn cut(func: &mut Func, doomed: &rustc_hash::FxHashMap<ValueId, Doom>) -> bool {
     let mut removed = false;
+    let carried_on: Vec<(usize, Terminator)> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| Some((index, raise_check_cut(func, block, doomed)?)))
+        .collect();
+    for (index, terminator) in carried_on {
+        func.blocks[index].terminator = terminator;
+        removed = true;
+    }
     for block in &mut func.blocks {
         let held = block.ops.len();
         block.ops.retain(|value| !doomed.contains_key(value));

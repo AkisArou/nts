@@ -3913,3 +3913,103 @@ fn a_discarded_binding_reads_builtin_data_properties_and_runs_getters() {
         }
     }
 }
+
+/// Whether any function of `prepared` still raises the string limit's
+/// `RangeError`: a kept test's throw, wherever preparation moved it.
+fn raises_the_string_limit(prepared: &hir::Prepared) -> bool {
+    prepared.program.funcs.iter().any(|func| {
+        func.blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .any(|value| matches!(
+                &func.values[value.0 as usize].kind,
+                hir::OpKind::ConstString(text) if text.as_utf8() == Some("Invalid string length")
+            ))
+    })
+}
+
+/// A string the source builds at module scope tests its length against the
+/// string limit and raises past it. That test is the building operation's own
+/// (`GeneratedReason::RaiseCheck`), so a statement that builds a string from
+/// a refused call is cut with its tests and the rest of evaluation still runs
+/// (#1709). The tests of one function share one throw block: cutting one
+/// statement takes only its own branches, and the block stays while any other
+/// statement's test reaches it. A branch the source wrote that decides a
+/// statement's shape still drops evaluation whole, as before the string
+/// limit was tested.
+#[test]
+fn a_cut_takes_a_string_limit_test_with_its_statement() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-raise-check");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    // (statements, whether evaluation survives, whether a test still raises)
+    for (body, survives, raises) in [
+        // Two tests in the cut statement and a third in a kept one, all
+        // sharing the throw block.
+        (
+            r#"console.log(describe() + " " + kept);
+               console.log(kept + kept);"#,
+            true,
+            true,
+        ),
+        // The cut statement's tests were the only ones.
+        (
+            r#"console.log(kept + describe());
+               console.log("after");"#,
+            true,
+            false,
+        ),
+        // The control: a throw the source wrote, under a condition read from
+        // the refused call.
+        (
+            r#"if (describe().length > 0) { throw new Error("long"); } else { kept = "y"; }
+               console.log(kept + kept);"#,
+            false,
+            false,
+        ),
+    ] {
+        std::fs::write(
+            root.join("main.ts"),
+            format!(
+                "function describe(): string {{
+                   const p = new Proxy({{ a: 1 }}, {{}});
+                   return String(p.a);
+                 }}
+                 let kept = 'k';
+                 {body}
+                 export function read() {{ return kept; }}"
+            ),
+        )
+        .unwrap();
+        for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+            let prepared = prepare_config_for(&config, backend);
+            let said = |text: &str| {
+                prepared
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.message.contains(text))
+            };
+            let context = format!("{backend:?}: {body}: {:?}", prepared.diagnostics);
+            assert_eq!(
+                has(&prepared, hir::lower::MODULE_INIT),
+                survives,
+                "{context}"
+            );
+            assert_eq!(
+                said("module evaluation was dropped whole rather than cut here"),
+                !survives,
+                "{context}"
+            );
+            assert_eq!(
+                said("this module-scope statement was dropped because it calls `describe`"),
+                survives,
+                "{context}"
+            );
+            assert_eq!(raises_the_string_limit(&prepared), raises, "{context}");
+        }
+    }
+}

@@ -90,6 +90,13 @@ pub enum GeneratedReason {
     ExceptionCleanup,
     AbiProjection,
     StackGuard,
+    /// An operation's own test before it raises, such as a string-building
+    /// operation's test of the string limit. A branch on this value enters the
+    /// operation's raise path on its then-arm and carries on along its
+    /// else-arm, so cutting the operation takes the else-arm: module
+    /// evaluation's excision cuts such a test with the statement it belongs
+    /// to, where a branch the source wrote decides the statement's shape.
+    RaiseCheck,
 }
 
 #[cfg(test)]

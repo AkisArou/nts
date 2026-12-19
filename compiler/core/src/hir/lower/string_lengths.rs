@@ -5,6 +5,7 @@ use super::{
     syntax,
 };
 use crate::hir::{BlockId, Origin, UnOp, ValueId};
+use nts_semantic_schema::GeneratedReason;
 
 const STRING: HirType = HirType::Managed(ManagedType::String);
 const LENGTH: HirType = HirType::Int {
@@ -300,7 +301,7 @@ impl FuncBuilder<'_> {
         let exceeds = self.length_test(BinOp::Ge, target, limit, &origin);
         let check_pad = self.new_block();
         let done = self.new_block();
-        self.branch_on_string_length(exceeds, check_pad, done);
+        self.raise_check(exceeds, check_pad, done);
         self.switch_to(check_pad);
         let units = match crate::hir::memory::storage::string_span_of(&self.values, pad) {
             // String spans have integral bounds no greater than u32::MAX.
@@ -329,12 +330,17 @@ impl FuncBuilder<'_> {
         )
     }
 
-    fn branch_on_string_length(
+    /// Branch to the operation's raise path where `cond`, and carry on where
+    /// not. The test is the operation's own ([`GeneratedReason::RaiseCheck`]):
+    /// cutting the operation from module evaluation cuts it too, and takes
+    /// `else_target`.
+    fn raise_check(
         &mut self,
         cond: ValueId,
         then_target: crate::hir::BlockId,
         else_target: crate::hir::BlockId,
     ) {
+        self.values[cond.0 as usize].origin.generated = Some(GeneratedReason::RaiseCheck);
         self.terminate(Terminator::Branch {
             cond,
             then_target,
@@ -358,10 +364,10 @@ impl FuncBuilder<'_> {
         let done = self.new_block();
         if self.exits.is_empty() {
             let throwing = self.string_length_throw(at)?;
-            self.branch_on_string_length(exceeds, throwing, done);
+            self.raise_check(exceeds, throwing, done);
         } else {
             let throwing = self.new_block();
-            self.branch_on_string_length(exceeds, throwing, done);
+            self.raise_check(exceeds, throwing, done);
             self.switch_to(throwing);
             self.lower_arm(|this| {
                 this.throw_provided_error(at, "RangeError", "Invalid string length")
