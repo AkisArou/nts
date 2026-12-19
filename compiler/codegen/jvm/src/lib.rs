@@ -3450,7 +3450,6 @@ fn dispatch_forwarders(
     pool: &mut Pool,
 ) -> Result<(), Diagnostic> {
     let origin = program_origin(program);
-    let base = crate::hierarchy::jvm_base(program, layout).and_then(|at| program.layouts.get(at));
     // **One JVM method per name and descriptor, whatever number of slots
     // reach it.** A class implementing an interface can hold one function in
     // two slots -- its own and the interface's -- and the JVM dispatches both
@@ -3594,18 +3593,21 @@ fn dispatch_forwarders(
             ));
         }
         forwarded.insert((member.clone(), descriptor.clone()), target);
+        // The class this one inherits the slot from: the nearest above it that
+        // declares the slot, not only its immediate base (`declaring_base`).
+        let declaring = hierarchy::declaring_base(program, layout, slot);
         // Emit only where the implementation differs from the inherited one,
         // after checking coherence across the complete table.
-        if base.and_then(|b| b.methods.get(slot)) == Some(entry) {
+        if declaring.is_some_and(|(_, inherited)| inherited == func_name) {
             continue;
         }
-        // What this forwarder overrides: the superclass where it declares the
+        // What this forwarder overrides: the superclass that declares the
         // slot, else an interface that does -- `Narrow implements Sink` takes
         // `take()` where `Sink` declares `take(D)D`, and with only the
         // superclass asked there was no base, no bridge and an
         // `AbstractMethodError` at the call.
-        let overridden = base
-            .filter(|b| b.methods.get(slot).is_some_and(Option::is_some))
+        let overridden = declaring
+            .map(|(base, _)| base)
             .or_else(|| hierarchy::declaring_interface(program, layout, slot));
         let bridge = bridge_for(
             package,

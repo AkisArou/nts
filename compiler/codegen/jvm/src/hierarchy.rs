@@ -594,18 +594,46 @@ fn authored_declared_member(
     {
         return Some(member_name(declared));
     }
-    // Up the chain while a base also declares this slot: the first declaration
-    // is the one the JVM resolved against.
-    while let Some(base) = jvm_base(program, at).and_then(|id| program.layouts.get(id)) {
-        match base.methods.get(slot).and_then(Option::as_ref) {
-            Some(inherited) => {
-                name = inherited;
-                at = base;
-            }
-            None => break,
-        }
+    // Up the chain while a class above also declares this slot: the first
+    // declaration is the one the JVM resolved against.
+    while let Some((base, inherited)) = declaring_base(program, at, slot) {
+        name = inherited;
+        at = base;
     }
     Some(member_name(name))
+}
+
+/// The nearest class above `layout` whose row declares `slot`, with the
+/// function its row names there: the one a method at that slot overrides,
+/// and inherits from where it has none.
+///
+/// **Not only the immediate base.** Reachability keeps a dispatch row only for
+/// a layout something makes (`reachable::dispatch`), so a class nothing makes
+/// can sit between a made class and the declaration it overrides with nothing
+/// at the slot: `Mid` under `Dot`, where only `Dot` is made and `Mid#describe`
+/// is an override no call can enter. The JVM still emits `Mid`, as `Dot`'s
+/// superclass, and resolves `Dot`'s method against the first class above it
+/// that declares the member. Asking only `Mid` gave `Dot` no bridge to
+/// `Shape`'s descriptor, an `AbstractMethodError` at every call through
+/// `Shape` (`a-made-class-under-an-unmade-override-with-fewer-parameters`).
+/// Slots are numbered base-first, so an entry further up at the same slot is
+/// the same slot.
+#[must_use]
+pub fn declaring_base<'a>(
+    program: &'a JvmProgram<'a>,
+    layout: &Layout,
+    slot: usize,
+) -> Option<(&'a Layout, &'a String)> {
+    let mut at = jvm_base(program, layout).and_then(|id| program.layouts.get(id));
+    // Bounded by the layout count, as `ancestry` is, against a cycle in `base`.
+    for _ in 0..program.layouts.len() {
+        let base = at?;
+        if let Some(entry) = base.methods.get(slot).and_then(Option::as_ref) {
+            return Some((base, entry));
+        }
+        at = jvm_base(program, base).and_then(|id| program.layouts.get(id));
+    }
+    None
 }
 
 /// The base-most layout above this one, which is where a field shared by a
