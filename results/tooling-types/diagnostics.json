@@ -137,7 +137,7 @@
       "counts": {
         "runtime/web-platform/test/wpt/harness.ts": 38
       },
-      "source": "sha256:40956e5e5515109dc89bf7727efb73f5c5dca47205702df0a01b9175c20603f1"
+      "source": "sha256:7da35cbac15c0ff4eb1644ff4ac4df4ac8f2ae436147627dec5cc6fcebce445d"
     },
     "tooling/conformance/ecmascript/icu-compiled/tsconfig.c.json": {
       "modules": [
@@ -1016,6 +1016,7 @@
         "tooling/gate/registry-inputs-fixture.ts",
         "tooling/gate/registry-inputs.test.ts",
         "tooling/gate/reject-live-test-effects.ts",
+        "tooling/gate/removable-tree.ts",
         "tooling/gate/repository-input-path.ts",
         "tooling/gate/reservation.test.ts",
         "tooling/gate/reservation.ts",
@@ -1577,7 +1578,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:7cb3a661136c8525133c15a018d6d6fb1be4d726dbfb743d8c382a69ff4c0d26"
+      "source": "sha256:b13fe8e63d3b58b26a8fb47907a7ad73977fd431ec74a1931d4f5eb3a0794c3f"
     }
   }
 }
