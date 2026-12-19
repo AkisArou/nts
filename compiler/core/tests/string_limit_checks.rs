@@ -675,9 +675,12 @@ export function made(derived: boolean): string { return instance(derived ? new D
 
 /// An erased value is an array only in a program that can make an erased
 /// array (`lower::printed::may_erase_an_array`): one that erases a value that
-/// may be an array, calls outside the program for an erased value, or has a
-/// host fill an erased parameter. Where it cannot, `String(value)` of an
-/// erased value keeps no test, and an array's own conversion keeps its test.
+/// may be an array, has a host or the runtime fill an erased parameter, or
+/// answers an erased value from an operation not known to move one (an
+/// `await`). Where it cannot, `String(value)` of an erased value keeps no
+/// test, and an array's own conversion keeps its test. The external-call arm,
+/// which no source program reaches alone, is tested on hand-built programs
+/// (`lower::printed::erased_arrays_tests`).
 #[test]
 fn an_erased_conversion_keeps_its_test_only_where_an_erased_array_can_be_made() {
     let shape = |extra: &str| {
@@ -732,16 +735,56 @@ export function work(n: number): number {{
     let nested =
         prepared("export function nested(parts: string[][]): string { return String(parts); }\n");
     assert_eq!(conversion_tests(&nested, "nested"), 1, "an array's text");
-    for (extra, what) in [
+    let open = prepared(&shape("values.push([n]);"));
+    assert_eq!(hir::string_limit::untested(&open), Vec::new());
+    assert!(conversions(&open) > 0);
+    assert_eq!(
+        work_tests(&open),
+        conversions(&open),
+        "an array erased into the list"
+    );
+    // Each program makes an erased array one way alone: a host fills an
+    // exported function's erased parameter; the runtime calls a reaction with
+    // what a promise settled with, here an array `Promise.all` made; an
+    // `await` answers an erased promise's value. Every conversion of an
+    // erased value keeps its test.
+    for (source, what) in [
         (
-            r#"values.push((JSON.parse('{"rows": [1, 2]}') as { rows: number[] }).rows);"#,
-            "a parsed array",
+            "export function erased(value: unknown): string { return String(value); }\n",
+            "a host-filled parameter",
         ),
-        ("values.push([n]);", "an erased array literal"),
+        (
+            r#"
+const settled: Promise<unknown> = Promise.all([Promise.resolve("a"), Promise.resolve("b")]);
+settled.then((value) => console.log(String(value).length));
+"#,
+            "a reaction's argument",
+        ),
+        (
+            r#"
+async function measured(settling: Promise<unknown>): Promise<number> {
+  const value = await settling;
+  return String(value).length;
+}
+export async function all(): Promise<number> {
+  return measured(Promise.all([Promise.resolve("a"), Promise.resolve("b")]));
+}
+export async function single(): Promise<number> {
+  return measured(Promise.resolve("c"));
+}
+"#,
+            "an awaited value",
+        ),
     ] {
-        let open = prepared(&shape(extra));
-        assert_eq!(hir::string_limit::untested(&open), Vec::new(), "{what}");
-        assert!(conversions(&open) > 0, "{what}");
-        assert_eq!(work_tests(&open), conversions(&open), "{what}");
+        let program = prepared(source);
+        assert_eq!(hir::string_limit::untested(&program), Vec::new(), "{what}");
+        let (converted, tested) = program.funcs.iter().fold((0, 0), |(converted, tested), func| {
+            let here = located(func)
+                .filter(|(_, _, op)| matches!(kind(func, *op), OpKind::Call { callee: Callee::External(name), .. } if name == "nts_value_to_string"))
+                .count();
+            (converted + here, tested + conversion_tests(&program, &func.name))
+        });
+        assert!(converted > 0, "{what}: converts through the runtime");
+        assert_eq!(tested, converted, "{what}");
     }
 }

@@ -1,12 +1,15 @@
 // `String(value)` of an erased value keeps its test of the runtime's refusal
-// only in a program that can make an erased array. The shape is the
-// `printer-erased` benchmark's: printers that may throw beside primitives in
-// an `any[]`. Its one erased array is one `JSON.parse` read, whose elements
-// the program then makes half the string limit long each, so its text passes
-// the limit and throws node's `RangeError`. The parse is typed: an untyped
-// `JSON.parse` is not provided yet (`docs/foundations/json.md`). The control
-// has no `JSON.parse`, can make no erased array, and its conversion keeps no
-// test.
+// only in a program that can make an erased array
+// (`lower::printed::may_erase_an_array`). The shape is the `printer-erased`
+// benchmark's: printers that may throw beside primitives in an `any[]`. Here
+// the program erases one array of its own into that list, whose two elements
+// are one string half the string limit long, so its text passes the limit
+// and throws node's `RangeError`. The control is the same list without the
+// array: it can make no erased array, and its conversion keeps no test.
+//
+// This guards the narrowing, not the runtime's refusal: a compiler that kept
+// every erased conversion's test passes it too
+// (`an-array-text-past-the-string-limit` guards the refusal).
 
 const limit = 536870888;
 
@@ -57,22 +60,16 @@ function texts(values: any[]): string {
   return out;
 }
 
-interface Parsed {
-  rows: string[];
-}
-
-/** A parsed array whose two elements are one string half the limit long:
+/** An erased array whose two elements are one string half the limit long:
  * its text passes it. One shared string keeps the case within the JVM's heap. */
-export function parsedPastTheLimit(): string {
-  const parsed = JSON.parse('{"rows": ["a", "b"]}') as Parsed;
+export function arrayPastTheLimit(): string {
   const part = half();
-  parsed.rows[0] = part;
-  parsed.rows[1] = part;
-  return texts([new LeftPrinter(1), new RightPrinter(2), 19, "plain", parsed.rows]);
+  const rows: string[] = [part, part];
+  return texts([new LeftPrinter(1), new RightPrinter(2), 19, "plain", rows]);
 }
 
-/** A parsed array whose text fits. */
-export function parsedWithin(): string {
-  const parsed = JSON.parse('{"rows": ["ab", "c"]}') as Parsed;
-  return texts([new LeftPrinter(1), new RightPrinter(2), 19, "plain", parsed.rows]);
+/** An erased array whose text fits. */
+export function arrayWithin(): string {
+  const rows: string[] = ["ab", "c"];
+  return texts([new LeftPrinter(1), new RightPrinter(2), 19, "plain", rows]);
 }

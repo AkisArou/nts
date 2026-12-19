@@ -40,6 +40,8 @@ use super::{
 use crate::hir::Printed;
 
 mod edges;
+#[cfg(test)]
+mod erased_arrays_tests;
 pub(super) use edges::{Plan, conversion_inputs};
 
 /// A potential poll, kept only while its descriptor can call one of these

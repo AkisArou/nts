@@ -1,7 +1,7 @@
-// The control of `a-parsed-erased-array-text-past-the-string-limit`: the same
-// printers and primitives in an `any[]`, with no `JSON.parse`. The program
-// makes no erased array, so `String(value)` of an erased value keeps no test
-// of the runtime's refusal (`lower::printed::may_erase_an_array`).
+// The control of `an-erased-array-text-past-the-string-limit-among-printers`:
+// the same printers and primitives in an `any[]`, without the array. The
+// program makes no erased array, so `String(value)` of an erased value keeps
+// no test of the runtime's refusal (`lower::printed::may_erase_an_array`).
 
 function describe(error: unknown): string {
   return error instanceof RangeError ? error.message : "unexpected exception";
@@ -44,8 +44,8 @@ function texts(values: any[]): string {
   return out;
 }
 
-/** Printers and primitives, every text short. */
-export function printedWithin(): string {
+/** The fixture's list without its array: every text short. */
+export function withoutTheArray(): string {
   return texts([new LeftPrinter(1), new RightPrinter(2), 19, "plain"]);
 }
 
