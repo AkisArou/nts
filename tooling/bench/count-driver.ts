@@ -27,6 +27,24 @@ const PROBE_GROWTH=16;
  * row as the instrument's; the program's own failure keeps its outcome.
  */
 export const COUNT_INSTRUMENT_EXIT=3;
+/**
+ * The process hash key every counted program runs under. A program with keyed
+ * table hashing draws a fresh secret key each run, and with it every table's
+ * probe placement, so a count of that work would move from run to run. Under
+ * one fixed key the same program does the same work every time. Only the
+ * counted bracket sets it: the gate refuses a caller's key, and nts-bench
+ * strips one from timed runs.
+ */
+export const COUNT_HASH_KEY='6e74732d636f756e';
+/**
+ * A counted program's whole environment. These are benchmark programs, not
+ * tooling children: only declared host tools, fixed ambient values, this
+ * counter's own temporary and the count's hash key cross over, the key last so
+ * that no caller's key reaches a count.
+ */
+export function countedEnvironment(launcher:NodeJS.ProcessEnv,folder:string):NodeJS.ProcessEnv{
+  return {...hostEnvironment(launcher),...FIXED_AMBIENT,TMPDIR:folder,NTS_HASH_KEY:COUNT_HASH_KEY};
+}
 /** The counted program itself failed: its outcome, never the instrument's. */
 export class CountedProgramFailed extends Error {}
 type Value={checksum:string;n:number;warmup:number;nsPerOp:number;[key:string]:unknown};
@@ -167,9 +185,7 @@ export async function countDriver(options:{program:string;args:string[];cwd:stri
 runAsCommand(import.meta.url,async()=>{
   const [cpu,folder,separator,program,...args]=process.argv.slice(2);
   assert.ok(cpu&&/^\d+$/.test(cpu)&&folder&&separator==='--'&&program,'usage: count-driver.ts <cpu> <folder> -- <program> [args...]');
-  // These are benchmark programs, not tooling children: only declared host
-  // tools, fixed ambient values and this counter's own temporary cross over.
-  const env={...hostEnvironment(process.env),...FIXED_AMBIENT,TMPDIR:folder};
+  const env=countedEnvironment(process.env,folder);
   try{
     const replay=replayRepetitions(process.env[COUNT_REPLAY_REQUEST],program);
     console.log(JSON.stringify(await countDriver({cpu:Number(cpu),folder,program,args,cwd:process.cwd(),env,replay})));

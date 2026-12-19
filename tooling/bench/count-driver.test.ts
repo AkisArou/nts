@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {COUNT_INSTRUMENT,COUNT_INSTRUMENT_EXIT,COUNT_TARGET_INSTRUCTIONS,CountFailure,countedRunFailure,instructionCount,netCount,replayRepetitions} from './count-driver.ts';
+import {COUNT_HASH_KEY,COUNT_INSTRUMENT,COUNT_INSTRUMENT_EXIT,COUNT_TARGET_INSTRUCTIONS,CountFailure,countedEnvironment,countedRunFailure,instructionCount,netCount,replayRepetitions} from './count-driver.ts';
 import {spawnSync} from 'node:child_process';
+import {readFileSync} from 'node:fs';
+import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {testScratch} from '../gate/test-scratch.ts';
 import {testEnvironment} from '../gate/test-environment.ts';
+import {cpuList,gateCpus,inheritedCpus} from '../gate/affinity.ts';
 
 test('the active pinned PMU must measure the whole instruction bracket',()=>{
   assert.equal(instructionCount('<not counted>,,cpu_atom/instructions/u,0,0.00,,\n319719383,,cpu_core/instructions/u,20645101,100.00,,\n'),319719383);
@@ -122,4 +125,30 @@ test('a counted run that fails is the program\'s only when perf ran it to its en
   assert.equal(countedRunFailure(status(128+9),ran),'instrument');
   // A wrapper ended by a signal says nothing of the program.
   assert.equal(countedRunFailure(status(null,'SIGKILL'),ran),'instrument');
+});
+
+// A keyed table's probe work depends on the process hash key, which a program
+// otherwise draws fresh each run: a count is repeatable only under one fixed
+// key, set where the counted program's environment is made, last.
+test('the counted environment holds the fixed hash key, whatever key its caller holds',()=>{
+  for(const caller of [{NTS_HASH_KEY:'0123456789abcdef'},{}])
+    assert.equal(countedEnvironment({PATH:'/usr/bin',...caller},'/count').NTS_HASH_KEY,COUNT_HASH_KEY);
+});
+
+test('the counted program receives the fixed hash key through perf and taskset',t=>{
+  const folder=testScratch(t,'count-driver-hash-key');
+  // Any CPU this test may use, never the measurement core.
+  const cpu=cpuList(gateCpus(inheritedCpus()))[0]!;
+  const driver=fileURLToPath(new URL('./count-driver.ts',import.meta.url));
+  for(const [name,caller] of [['caller','0123456789abcdef'],['none',undefined]] as const){
+    const report=join(folder,name+'.key'),env=testEnvironment();
+    if(caller===undefined)delete env.NTS_HASH_KEY;else env.NTS_HASH_KEY=caller;
+    // The program reports the key it received and fails, which ends the count
+    // as the program's own outcome once perf has run it to its end.
+    const ran=spawnSync(process.execPath,[driver,String(cpu),join(folder,name),'--',
+      '/bin/sh','-c','printf %s "${NTS_HASH_KEY-absent}" > "$1"; exit 7','sh',report],{encoding:'utf8',env});
+    assert.notEqual(ran.status,COUNT_INSTRUMENT_EXIT,'perf could not count the program here, so it never ran: '+ran.stderr);
+    assert.match(ran.stderr,/counted run failed \(status 7\)/);
+    assert.equal(readFileSync(report,'utf8'),COUNT_HASH_KEY,'the key the counted program received with caller key '+name);
+  }
 });

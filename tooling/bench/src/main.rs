@@ -3580,6 +3580,9 @@ fn measure_or_count(
     (column, label): (&str, &str),
     builds: &mut build::Recorder<'_>,
 ) -> Result<Measured> {
+    // A caller's hash key never reaches a timing; a count's driver sets its own
+    // fixed key (count-driver.ts, `COUNT_HASH_KEY`).
+    command.env_remove("NTS_HASH_KEY");
     match counting {
         // Timed for the row's phase record, outside the counted bracket.
         Some(counting) => builds.observe(column, "count", || count(command, counting, name, label)),

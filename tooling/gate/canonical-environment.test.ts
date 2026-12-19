@@ -266,13 +266,25 @@ test("different launcher ambients produce identical step environments",()=>{
 });
 
 test("land refuses every verdict override by name, without its value",()=>{
-  for (const name of ["NTS_RC_NAIVE","NTS_GATE_STEPS","NTS_JOBS","NTS_GATE_SLOTS","NTS_GATE_JOBS","NTS_DEX_METHOD_FLOOR","NTS_COREDUMPS","CARGO_PROFILE_DEV_DEBUG","CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS","RUSTFLAGS","RUSTUP_TOOLCHAIN",ENVIRONMENT_CONTEXT,ENVIRONMENT_EXPERIMENT,FIXTURE_DEPENDENCY_CACHE,
+  for (const name of ["NTS_RC_NAIVE","NTS_HASH_KEY","NTS_GATE_STEPS","NTS_JOBS","NTS_GATE_SLOTS","NTS_GATE_JOBS","NTS_DEX_METHOD_FLOOR","NTS_COREDUMPS","CARGO_PROFILE_DEV_DEBUG","CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS","RUSTFLAGS","RUSTUP_TOOLCHAIN",ENVIRONMENT_CONTEXT,ENVIRONMENT_EXPERIMENT,FIXTURE_DEPENDENCY_CACHE,
     "NTS_LAND_HOME","NTS_LAND_AUTHOR_BRANCH","NTS_LAND_AUTHOR_ADDRESS","NTS_LAND_TRAIN_MAX","NTS_LAND_LOCKED","NTS_LAND_ENTRY","NTS_LAND_FAST","NTS_LAND_SUBMISSION_UNIT","NTS_LAND_TRAIN_UNIT","NTS_LAND_TRAIN_DIRECTORY","NTS_LAND_TRAIN_TRACE"]) {
     assert.throws(()=>assertLandingEnvironment({[name]:"private-value"}),error=>{
       assert.match(String(error),new RegExp(name));assert.doesNotMatch(String(error),/private-value/);return true;
     });
   }
   assert.doesNotThrow(()=>assertLandingEnvironment({NTS_APPLE_SSH:"mac",NTS_TOOLING_SLICE:"step.slice",LANG:"C",NODE_OPTIONS:"--no-warnings"}));
+});
+
+// A fixed process hash key makes a program's probe work repeatable, which only
+// a count (nts-bench sets one inside its counted bracket) may ask for: a
+// verdict or a timing under a caller's key would be a different program's.
+test("a caller's hash key reaches no gate step, and no standalone run accepts it",()=>{
+  const {run,base,plan}=environmentFixture();
+  const step=plan({...base,NTS_HASH_KEY:"0123456789abcdef"},{run});
+  assert.equal(step.env.NTS_HASH_KEY,undefined);
+  assert.equal(plan(step.env,{run}).env.NTS_HASH_KEY,undefined);
+  assert.equal(step.report.canonical,true);
+  assert.throws(()=>plan({...base,NTS_HASH_KEY:"0123456789abcdef"},{run,standalone:true}),/unknown standalone policy override: NTS_HASH_KEY/);
 });
 
 test("source-owned values survive the handoff without becoming experiments",()=>{
