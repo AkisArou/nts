@@ -42,7 +42,12 @@ test("each owner runs once, cheap bounded owners first, and one owner's failure 
 
 function ownedPrefix(t: TestContext): string {
   const prefix = `nts-test-upkeep-${randomUUID().slice(0, 8)}`;
-  t.after(() => { for (const owner of UPKEEP_OWNERS) testUserManager("systemctl", ["stop", `${prefix}-${owner}.service`], { env: fixtureEnvironment(t) }); });
+  // A unit whose stop spared a process (the control this test is) is failed,
+  // not running: its leftovers are signalled by the unit's name, then it goes.
+  t.after(() => {
+    for (const owner of UPKEEP_OWNERS) for (const verb of ["kill", "stop", "reset-failed"])
+      testUserManager("systemctl", [verb, `${prefix}-${owner}.service`], { env: fixtureEnvironment(t), phase: "tooling-cleanup" });
+  });
   return prefix;
 }
 
