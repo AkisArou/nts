@@ -2561,6 +2561,7 @@ static SIGNATURES: &[Declared] = &[
     ("nts_str_replace", None, None, Raising::NoRaise),
     ("nts_str_replace_all", None, None, Raising::NoRaise),
     ("nts_str_scan_facts", None, None, Raising::NoRaise),
+    ("nts_str_set_word", None, None, Raising::NoRaise),
     (
         "nts_str_slice",
         Some(&[
@@ -2678,6 +2679,7 @@ static SIGNATURES: &[Declared] = &[
     ("nts_str_trim", None, None, Raising::NoRaise),
     ("nts_str_trim_end", None, None, Raising::NoRaise),
     ("nts_str_trim_start", None, None, Raising::NoRaise),
+    ("nts_str_word", None, None, Raising::NoRaise),
     ("nts_string_cmp", None, None, Raising::NoRaise),
     ("nts_string_cmp_storage", None, None, Raising::NoRaise),
     ("nts_string_copy_hstring", None, None, Raising::NoRaise),

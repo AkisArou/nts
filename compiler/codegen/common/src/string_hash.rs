@@ -333,12 +333,15 @@ mod tests {
 
     const VECTORS: &str = include_str!("string_hash_vectors.tsv");
 
+    /// The candidates' source, which every probe includes as its own header,
+    /// as a reader of the definition that need not call every entry.
+    const PROBE_HEADER: &str = "string_hash_candidates.h";
+
     fn probe_prelude() -> String {
         format!(
             "#include <stdint.h>\n#include <stdio.h>\n\
              enum {{ NTS_TAG_STRING = {STRING_TAG} }};\n\
-             {}\n",
-            candidate_source()
+             #include \"{PROBE_HEADER}\"\n"
         )
     }
 
@@ -415,27 +418,18 @@ mod tests {
     /// The same definition read three ways: a string from either width, and a
     /// scalar through its own entry or as the units its message is made of.
     fn consistency_probe() -> String {
-        let mut corpus: Vec<Vec<u16>> = [
-            "",
-            "ASCII key",
-            "\0a\0",
-            "caf\u{e9}",
-            "\u{4e16}\u{754c}",
-            "\u{1f600}",
-        ]
-        .into_iter()
-        .map(|text| text.encode_utf16().collect())
-        .collect();
-        corpus.extend([
-            vec![0xd800],
-            vec![0xdc00],
-            vec![0xd800, 0x41, 0xdfff, 0xd83d, 0xde00],
-            (0u16..=255).collect(),
-            (0u16..=u16::MAX).collect(),
-            (0..8192)
-                .map(|at| u16::try_from(at % 251).expect("byte"))
-                .collect(),
-        ]);
+        // Strings a one-byte array can hold, since each is read from both
+        // widths: every byte, embedded zeros, and a run past every block size.
+        let corpus: Vec<Vec<u16>> = ["", "ASCII key", "\0a\0", "caf\u{e9}"]
+            .into_iter()
+            .map(|text| text.encode_utf16().collect())
+            .chain([
+                (0u16..=255).collect(),
+                (0..8192)
+                    .map(|at| u16::try_from(at % 251).expect("byte"))
+                    .collect(),
+            ])
+            .collect();
         let mut source = probe_prelude();
         source.push_str(
             "static NtsHashKey probe_key(void) {\n\
@@ -462,17 +456,15 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",");
             let data = if data.is_empty() { "0" } else { &data };
-            let _ = writeln!(source, "static const uint16_t wide{index}[] = {{{data}}};");
-            if units.iter().all(|&unit| unit <= 255) {
-                let _ = writeln!(
-                    source,
-                    "static const unsigned char narrow{index}[] = {{{data}}};\n\
-                     CHECK(\"narrow and wide hash alike\", \
-                     nts_keyed_hash_narrow(3, narrow{index}, {len}, &key) == \
-                     nts_keyed_hash_wide(3, wide{index}, {len}, &key));",
-                    len = units.len()
-                );
-            }
+            let _ = writeln!(
+                source,
+                "static const uint16_t wide{index}[] = {{{data}}};\n\
+                 static const unsigned char narrow{index}[] = {{{data}}};\n\
+                 CHECK(\"narrow and wide hash alike\", \
+                 nts_keyed_hash_narrow(3, narrow{index}, {len}, &key) == \
+                 nts_keyed_hash_wide(3, wide{index}, {len}, &key));",
+                len = units.len()
+            );
         }
         source.push_str(
             "static const uint64_t bits[] = {0, 1, 0x8000000000000000ULL, 0x7ff8000000000000ULL,\n\
@@ -535,6 +527,7 @@ mod tests {
         fs::create_dir_all(&dir).expect("create hash probe directory");
         let path = dir.join(format!("{name}.c"));
         fs::write(&path, source).expect("write hash probe");
+        fs::write(dir.join(PROBE_HEADER), candidate_source()).expect("write hash probe header");
         for algorithm in ALGORITHMS {
             build_and_run(&dir, &path, algorithm, emit_llvm);
         }

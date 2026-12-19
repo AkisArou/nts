@@ -8124,8 +8124,7 @@ fn link_c(
                     }
                     &mut command
                 }
-                // `BCryptGenRandom`, which draws the runtime's hash key.
-                ObjectFormat::Coff => command.args(["-Wl,--gc-sections", "-lm", "-lbcrypt"]),
+                ObjectFormat::Coff => command.args(["-Wl,--gc-sections", "-lm"]),
             };
             // **After our own objects and before `-o`.** A static archive is
             // consumed left to right by the linker, so a `-l` that precedes the

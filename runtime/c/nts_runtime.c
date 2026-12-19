@@ -47,9 +47,15 @@ extern int pthread_getattr_np(pthread_t, pthread_attr_t *);
 #include <mach-o/dyld.h>
 #endif
 
-/* `getrandom`, for the process's hash key (`nts_hash_key_draw`). */
+/* The `getrandom` system call, for the process's hash key
+ * (`nts_hash_key_draw`). Called by number: glibc declares its wrapper only
+ * from 2.25, and a Linux target may link an older one. `syscall` is declared
+ * here as every Linux libc defines it, because its header declares it only
+ * under feature macros that a program including this file after its own
+ * headers may not have set. */
 #if defined(__linux__)
-#include <sys/random.h>
+#include <sys/syscall.h>
+long syscall(long number, ...);
 #endif
 
 #include <errno.h>
@@ -11097,7 +11103,7 @@ static void nts_hash_secret_draw(void *secret, size_t length) {
 #if defined(__linux__)
   unsigned char *at = (unsigned char *)secret;
   while (length > 0) {
-    const ssize_t got = getrandom(at, length, 0);
+    const long got = syscall(SYS_getrandom, at, length, 0);
     if (got < 0) {
       if (errno == EINTR) {
         continue;
@@ -11110,8 +11116,25 @@ static void nts_hash_secret_draw(void *secret, size_t length) {
 #elif defined(__APPLE__)
   arc4random_buf(secret, length);
 #elif defined(_WIN32)
-  const NTSTATUS status = BCryptGenRandom(NULL, (PUCHAR)secret, (ULONG)length,
-                                          BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+  /* Loaded from the system directory rather than imported, so that no link
+   * line, the toolchain's or an addon's, has to name bcrypt's import library.
+   */
+  typedef NTSTATUS(WINAPI * NtsGenRandom)(BCRYPT_ALG_HANDLE, PUCHAR, ULONG,
+                                          ULONG);
+  const HMODULE bcrypt =
+      LoadLibraryExW(L"bcrypt.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!bcrypt) {
+    nts_hash_key_unavailable("BCryptGenRandom", "bcrypt.dll did not load");
+  }
+  const NtsGenRandom generate =
+      (NtsGenRandom)(void (*)(void))GetProcAddress(bcrypt, "BCryptGenRandom");
+  if (!generate) {
+    nts_hash_key_unavailable("BCryptGenRandom",
+                             "bcrypt.dll does not export it");
+  }
+  const NTSTATUS status = generate(NULL, (PUCHAR)secret, (ULONG)length,
+                                   BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+  FreeLibrary(bcrypt);
   if (!BCRYPT_SUCCESS(status)) {
     char why[32];
     snprintf(why, sizeof why, "status 0x%08lx", (unsigned long)status);

@@ -1334,13 +1334,13 @@ _Static_assert(NTS_STRING_UNITS % _Alignof(uint16_t) == 0,
  * bits, because the process key is fixed before any program code runs, so a
  * relaxed access is all the race needs. On every target it is a plain load or
  * store. */
-static inline uint32_t nts_str_word(const NtsHeader *s) {
+static inline uint32_t nts_str_word(const NtsString *s) {
   return __atomic_load_n((const uint32_t *)((const unsigned char *)s +
                                             offsetof(NtsInlineString, hash)),
                          __ATOMIC_RELAXED);
 }
 
-static inline void nts_str_set_word(NtsHeader *s, uint32_t word) {
+static inline void nts_str_set_word(NtsString *s, uint32_t word) {
   __atomic_store_n(
       (uint32_t *)((unsigned char *)s + offsetof(NtsInlineString, hash)), word,
       __ATOMIC_RELAXED);

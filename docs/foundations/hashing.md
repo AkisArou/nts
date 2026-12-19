@@ -34,9 +34,11 @@ collide, making every insert and lookup scan the whole table, so a `Map` or a
    (`compiler/codegen/common/src/string_hash.rs`), with known-answer vectors
    checked on every backend.
 2. **A secret key per process,** set before anything is hashed, from the
-   environment's secure randomness: `getrandom` on Linux and Android,
-   `arc4random_buf` on Apple's platforms, `BCryptGenRandom` on Windows, and a
-   build error on any other target. A load-time constructor draws it before
+   environment's secure randomness: the `getrandom` system call on Linux and
+   Android (by number, since glibc before 2.25 has no wrapper),
+   `arc4random_buf` on Apple's platforms, `BCryptGenRandom` on Windows (loaded
+   from the system directory, so no link line names bcrypt), and a build error
+   on any other target. A load-time constructor draws it before
    every program, host and addon constructor (only the CPU check comes
    earlier). If the system refuses, the program says so and stops rather than
    running unkeyed. The key is drawn once and never again, across `fork` too,
