@@ -1,0 +1,351 @@
+/* Every table hash is keyed by the process key (`docs/foundations/hashing.md`).
+ *
+ * In one process, under whatever key it drew: equal strings of both widths
+ * hash alike, a literal hashes like a fresh equal string and keeps that hash
+ * in its own word without touching its flags, a typed table and an erased one
+ * agree on every key, and a bigint's halves keep their order. Across
+ * processes, which this suite starts from itself: two draws differ, one
+ * `NTS_HASH_KEY` repeats, a malformed one is refused, and a process the
+ * system denies randomness says so and stops rather than running unkeyed. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
+
+#include "nts_runtime.h"
+
+static int failures;
+
+static void ok(const char *what, int holds) {
+  printf("%s %s\n", holds ? "ok" : "FAIL", what);
+  failures += !holds;
+}
+
+static NtsString *text(const char *bytes) {
+  return nts_string_from_utf8(bytes, strlen(bytes));
+}
+
+static NtsValue string_value(NtsString *s) {
+  return nts_value_of_reference(s, NTS_TAG_STRING);
+}
+
+/* The hash a fresh table keeps for `key`, by the kind it is written with. */
+static uint32_t stored_hash(NtsValue key, uint32_t kind) {
+  NtsMap *map = nts_map_new(kind);
+  map = nts_map_set(map, key, nts_value_of_undefined(), kind);
+  const uint32_t hash = map->hashes[map->used - 1u];
+  nts_release(&map->header);
+  return hash;
+}
+
+/* What the compilers emit for a literal: writable static data, its hash word
+ * zero until the runtime hashes it. */
+#define LITERAL(name, bytes)                                                   \
+  static struct {                                                              \
+    NtsHeader header;                                                          \
+    const void *data;                                                          \
+    uint32_t hash;                                                             \
+    unsigned char units[sizeof(bytes)];                                        \
+  } name = {                                                                   \
+      {&nts_desc_string1, NTS_IMMORTAL,                                        \
+       NTS_STRING_STATIC | NTS_STRING_TERMINATED | NTS_STRING_CONTENT_FACTS,   \
+       sizeof(bytes) - 1u},                                                    \
+      (name).units,                                                            \
+      0u,                                                                      \
+      bytes}
+
+LITERAL(word_literal, "keyed");
+LITERAL(raced_literal, "raced on two threads");
+
+static void both_widths_hash_alike(void) {
+  /* A two-byte string holding only Latin-1 units: a slice of a wide one,
+   * long enough to be a slice rather than a copy. */
+  NtsString *wide_source = text("a key long enough to slice\xe4\xb8\x96");
+  NtsString *wide = nts_str_slice(wide_source, 0, 26);
+  NtsString *narrow = text("a key long enough to slice");
+  NtsString *other = text("a key long enough to slicf");
+  ok("the wide arm is two-byte and the narrow arm one-byte",
+     (wide->flags & NTS_TWO_BYTE) != 0 && (narrow->flags & NTS_TWO_BYTE) == 0);
+  ok("equal strings of both widths hash alike",
+     stored_hash(string_value(wide), NTS_KEY_STRING) ==
+         stored_hash(string_value(narrow), NTS_KEY_STRING));
+  ok("a different string hashes apart",
+     stored_hash(string_value(other), NTS_KEY_STRING) !=
+         stored_hash(string_value(narrow), NTS_KEY_STRING));
+  nts_release(wide);
+  nts_release(wide_source);
+  nts_release(narrow);
+  nts_release(other);
+}
+
+static void a_literal_hashes_lazily_into_its_own_word(void) {
+  NtsString *literal = &word_literal.header;
+  const uint32_t flags = literal->flags;
+  ok("a literal starts unhashed", nts_str_word(literal) == 0u);
+  NtsString *fresh = text("keyed");
+  const uint32_t fresh_hash = stored_hash(string_value(fresh), NTS_KEY_STRING);
+  const uint32_t literal_hash =
+      stored_hash(string_value(literal), NTS_KEY_STRING);
+  ok("a literal hashes like a fresh equal string", literal_hash == fresh_hash);
+  ok("and keeps that hash in its word",
+     nts_str_word(literal) == nts_str_word(fresh) &&
+         (nts_str_word(literal) & NTS_STRING_HASH_KEPT) != 0);
+  ok("without a write to its flags", literal->flags == flags);
+  ok("and hashes the same from its kept word",
+     stored_hash(string_value(literal), NTS_KEY_STRING) == literal_hash);
+  nts_release(fresh);
+}
+
+static void typed_and_erased_tables_agree(void) {
+  NtsString *s = text("both");
+  NtsHeader *object = (NtsHeader *)nts_map_new(NTS_KEY_ERASED);
+  NtsSymbol *symbol = nts_symbol_new(NULL);
+  const struct {
+    const char *what;
+    NtsValue key;
+    uint32_t kind;
+  } keys[] = {
+      {"a string", string_value(s), NTS_KEY_STRING},
+      {"a number", nts_value_of_number(1.5), NTS_KEY_NUMBER},
+      {"a reference", nts_value_of_reference(object, NTS_TAG_OBJECT),
+       NTS_KEY_REFERENCE},
+      {"a symbol", nts_value_of_reference((NtsHeader *)symbol, NTS_TAG_SYMBOL),
+       NTS_KEY_SYMBOL},
+  };
+  for (size_t at = 0; at < sizeof keys / sizeof *keys; at++) {
+    char what[96];
+    snprintf(what, sizeof what,
+             "%s hashes alike in a typed and an erased table", keys[at].what);
+    ok(what, stored_hash(keys[at].key, keys[at].kind) ==
+                 stored_hash(keys[at].key, NTS_KEY_ERASED));
+  }
+  ok("-0 and +0 are one key",
+     stored_hash(nts_value_of_number(-0.0), NTS_KEY_NUMBER) ==
+         stored_hash(nts_value_of_number(0.0), NTS_KEY_NUMBER));
+  NtsString *three = text("3");
+  ok("the number 3 and the string \"3\" hash apart",
+     stored_hash(nts_value_of_number(3), NTS_KEY_ERASED) !=
+         stored_hash(string_value(three), NTS_KEY_ERASED));
+  nts_release(three);
+  ok("null and undefined hash apart",
+     stored_hash(nts_value_of_null(), NTS_KEY_ERASED) !=
+         stored_hash(nts_value_of_undefined(), NTS_KEY_ERASED));
+
+  /* Widening keeps every entry's hash, so the keys written before it are
+   * still found after it (`NTS_POISON` checks each hash as it widens). */
+  NtsMap *map = nts_map_new(NTS_KEY_STRING);
+  map =
+      nts_map_set(map, string_value(s), nts_value_of_number(1), NTS_KEY_STRING);
+  map = nts_map_set(map, nts_value_of_number(2), nts_value_of_number(2),
+                    NTS_KEY_ERASED);
+  NtsString *again = text("both");
+  ok("a key written before a table widens is found after",
+     nts_map_has(map, string_value(again), NTS_KEY_ERASED) &&
+         nts_map_has(map, nts_value_of_number(2), NTS_KEY_ERASED));
+  nts_release(again);
+  nts_release(&map->header);
+  nts_release(s);
+  nts_release(object);
+  nts_release((NtsHeader *)symbol);
+}
+
+static uint32_t bigint_hash(unsigned __int128 value) {
+  NtsBigIntBox *box = nts_bigint_box((__int128)value);
+  const uint32_t hash = stored_hash(
+      nts_value_of_reference(&box->header, NTS_TAG_BIGINT), NTS_KEY_ERASED);
+  nts_release(&box->header);
+  return hash;
+}
+
+static void a_bigint_hashes_in_order(void) {
+  const unsigned __int128 low = 0x0123456789abcdefULL;
+  const unsigned __int128 high = 0xfedcba9876543210ULL;
+  ok("a bigint's halves keep their order",
+     bigint_hash(high << 64 | low) != bigint_hash(low << 64 | high));
+  ok("equal halves do not cancel",
+     bigint_hash(low << 64 | low) != bigint_hash(0) &&
+         bigint_hash(high << 64 | high) != bigint_hash(low << 64 | low));
+}
+
+/* Two threads hash one literal at once: both see one word, and a race
+ * detector sees two relaxed atomic stores of the same bits. Each thread reads
+ * its own table, made before either starts. */
+struct race {
+  pthread_barrier_t *start;
+  NtsMap *map;
+  bool found;
+};
+
+static void *race_one(void *argument) {
+  struct race *race = argument;
+  pthread_barrier_wait(race->start);
+  race->found = nts_map_has(race->map, string_value(&raced_literal.header),
+                            NTS_KEY_STRING);
+  return NULL;
+}
+
+static void a_literal_raced_on_two_threads_keeps_one_hash(void) {
+  NtsString *equal = text("raced on two threads");
+  const uint32_t expected = stored_hash(string_value(equal), NTS_KEY_STRING);
+  pthread_barrier_t start;
+  pthread_barrier_init(&start, NULL, 2);
+  struct race races[2];
+  pthread_t threads[2];
+  for (int at = 0; at < 2; at++) {
+    races[at].start = &start;
+    races[at].map =
+        nts_map_set(nts_map_new(NTS_KEY_STRING), string_value(equal),
+                    nts_value_of_undefined(), NTS_KEY_STRING);
+    races[at].found = false;
+  }
+  for (int at = 0; at < 2; at++) {
+    pthread_create(&threads[at], NULL, race_one, &races[at]);
+  }
+  for (int at = 0; at < 2; at++) {
+    pthread_join(threads[at], NULL);
+  }
+  pthread_barrier_destroy(&start);
+  ok("a literal hashed on two threads at once is found by both",
+     races[0].found && races[1].found);
+  ok("and keeps the one hash its text has",
+     (nts_str_word(&raced_literal.header) | 0x80000000u) == expected);
+  for (int at = 0; at < 2; at++) {
+    nts_release(&races[at].map->header);
+  }
+  nts_release(equal);
+}
+
+/* --- across processes: this suite started again with `--print` ---------- */
+
+struct child {
+  int status;
+  char out[128];
+  char err[256];
+};
+
+static void read_all(int fd, char *into, size_t cap) {
+  size_t used = 0;
+  for (;;) {
+    const ssize_t got = read(fd, into + used, cap - 1u - used);
+    if (got <= 0) {
+      break;
+    }
+    used += (size_t)got;
+  }
+  into[used] = 0;
+  close(fd);
+}
+
+#if defined(__linux__)
+/* `getrandom` fails with ENOSYS, as on a kernel or a sandbox without it. */
+static void deny_getrandom(void) {
+  struct sock_filter filter[] = {
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getrandom, 0, 1),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  };
+  struct sock_fprog program = {sizeof filter / sizeof *filter, filter};
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+      prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) {
+    perror("seccomp");
+    _exit(97);
+  }
+}
+#endif
+
+static struct child run_child(const char *key, bool without_randomness) {
+  struct child child = {0};
+  int out[2], err[2];
+  if (pipe(out) != 0 || pipe(err) != 0) {
+    perror("pipe");
+    exit(2);
+  }
+  const pid_t pid = fork();
+  if (pid == 0) {
+    dup2(out[1], 1);
+    dup2(err[1], 2);
+    close(out[0]);
+    close(err[0]);
+    if (key) {
+      setenv("NTS_HASH_KEY", key, 1);
+    } else {
+      unsetenv("NTS_HASH_KEY");
+    }
+    if (without_randomness) {
+#if defined(__linux__)
+      deny_getrandom();
+#endif
+    }
+    char *const argv[] = {"hash_keys", "--print", NULL};
+    execv("/proc/self/exe", argv);
+    _exit(98);
+  }
+  close(out[1]);
+  close(err[1]);
+  read_all(out[0], child.out, sizeof child.out);
+  read_all(err[0], child.err, sizeof child.err);
+  waitpid(pid, &child.status, 0);
+  return child;
+}
+
+static bool exited(const struct child *child, int code) {
+  return WIFEXITED(child->status) && WEXITSTATUS(child->status) == code;
+}
+
+static void each_process_draws_its_own_key(void) {
+  const struct child a = run_child(NULL, false);
+  const struct child b = run_child(NULL, false);
+  ok("a process prints its hashes", exited(&a, 0) && a.out[0] != 0);
+  ok("two processes draw different keys",
+     exited(&b, 0) && strcmp(a.out, b.out) != 0);
+  const struct child fixed = run_child("0123456789abcdef", false);
+  const struct child again = run_child("0123456789ABCDEF", false);
+  const struct child other = run_child("0123456789abcdee", false);
+  ok("one NTS_HASH_KEY gives one key", exited(&fixed, 0) && exited(&again, 0) &&
+                                           strcmp(fixed.out, again.out) == 0);
+  ok("and another gives another",
+     exited(&other, 0) && strcmp(fixed.out, other.out) != 0);
+  const struct child malformed = run_child("0123456789abcdefg", false);
+  ok("a malformed NTS_HASH_KEY is refused",
+     exited(&malformed, 1) &&
+         strstr(malformed.err, "NTS_HASH_KEY must be sixteen hexadecimal") &&
+         malformed.out[0] == 0);
+#if defined(__linux__)
+  const struct child denied = run_child(NULL, true);
+  ok("a process denied randomness says so and runs nothing",
+     exited(&denied, 1) && denied.out[0] == 0 &&
+         strstr(denied.err,
+                "nts: no secure randomness for the hash key (getrandom: "));
+#endif
+}
+
+int main(int argc, char **argv) {
+  if (argc > 1 && strcmp(argv[1], "--print") == 0) {
+    NtsString *keyed = text("keyed");
+    printf("%08x %08x\n", stored_hash(string_value(keyed), NTS_KEY_STRING),
+           stored_hash(nts_value_of_number(1.5), NTS_KEY_NUMBER));
+    nts_release(keyed);
+    return 0;
+  }
+  both_widths_hash_alike();
+  a_literal_hashes_lazily_into_its_own_word();
+  typed_and_erased_tables_agree();
+  a_bigint_hashes_in_order();
+  a_literal_raced_on_two_threads_keeps_one_hash();
+  each_process_draws_its_own_key();
+  return failures != 0;
+}

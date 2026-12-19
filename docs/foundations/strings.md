@@ -19,7 +19,7 @@ Wasm's representation is decided when Wasm resumes
 | 0 | the microbenchmark rows: `str-append-loop`, `str-append-length`, `str-slice-keep`, `str-index-read`, `str-to-number`, `json-quote`, and others | yes |
 | A | one fast number formatter (zmij) behind every sink | yes |
 | B | a string only appended is built where it is appended (destination passing); helpers append numbers, units and slices without a temporary | yes |
-| — | in-place append when the string is uniquely owned; a cached hash; precomputed literal hashes; SIMD JSON quoting | yes |
+| — | in-place append when the string is uniquely owned; a cached hash; literal hashes cached on first use; SIMD JSON quoting | yes |
 | C | allocation: now part of [memory](memory.md) | see there |
 | D | a data pointer, retained slices, and proved content and termination flags | yes |
 
@@ -79,9 +79,12 @@ A flag means one of three things:
   per doubling. Caching a string's hash settles it and ends the prefix,
   since the hash takes the word: a prefix that covered the whole string
   becomes exact facts (below), and a shorter one is dropped, leaving the
-  string plain. Hashing never caches into an immortal header (a frame
-  string, or static data), so a frame string keeps its prefix through every
-  lookup and never reaches exact facts.
+  string plain. Hashing never settles an immortal header: a frame string
+  keeps its prefix through every lookup and never reaches exact facts. A
+  static string (a literal, or the runtime's own) is writable data whose
+  flags are never written; its hash word, zero until then, takes its hash on
+  first use, by a relaxed atomic store of the same bits from any thread
+  ([hashing](hashing.md), design point 5).
 - **With the exact flag (`NTS_STRING_EXACT`),** the four content flags are
   exact over the whole string, true and false alike, so a clear flag means
   known false. Only a string whose hash is cached (`NTS_HASHED`) carries it,

@@ -1,8 +1,10 @@
 # Hashing and hash tables
 
-**Status:** designed, not built. Keyed, seeded hashing with the table's tree
-fallback is the user's decision, adopted once the A/B (step 4) shows its cost;
-the function is chosen by the rows below.
+**Status:** steps 1 and 2 built on native: one keyed definition, the process
+key and lazy literal hashes. The probe budget, the tree fallback, the A/B and
+the JVM are not. Keyed, seeded hashing with the table's tree fallback is the
+user's decision, adopted once the A/B (step 4) shows its cost; the function is
+chosen by the rows below.
 
 `Map`, `Set` and objects used as dictionaries hash their keys. Two things
 matter: speed on the short keys real programs use (property names, words,
@@ -14,10 +16,9 @@ collide, making every insert and lookup scan the whole table, so a `Map` or a
 
 | | today | problem |
 |---|---|---|
-| strings, native | FNV-1a over UTF-16 code units, one unit at a time, plus a 64-bit mixer; cached in the string; literal hashes fixed at compile time | **unseeded**, so colliding keys can be precomputed; one dependent multiply per unit makes long keys slow |
-| numbers, object references | the same mixer, unseeded | the same |
-| symbols, native | the same mixer applied to a creation sequence, with the symbol tag and cached in the cell | unseeded until the process key is installed |
-| BigInt keys | `mix(low) ^ mix(high) ^ tag` (`runtime/c/nts_runtime.c`, the `NTS_TAG_BIGINT` case) | **swapping the halves gives the same hash, and equal halves cancel**: structural collisions, whatever the seed |
+| strings, native | the keyed function (below) over the string tag and the UTF-16 code units, cached in the string; a literal's hash is taken on first use under the process key | — |
+| numbers, references, symbols, BigInts, booleans, `undefined`, `null` | the keyed function over each domain's tag and payload: canonical number bits, an address, a symbol's creation ordinal (hashed once, at creation), a BigInt's full value in order | — |
+| Objective-C keys | the keyed function over the host's own `-hash` | collisions of the host's `-hash` survive any key, since `-isEqual:` decides equality |
 | JVM tables | `String.hashCode` times a constant, then a shift (`runtime/jvm/src/nts/rt/NtsTable.java`, `hashString`) | Java's string hash collides trivially (`"Aa"` and `"BB"`), and a mixer cannot separate keys that already collide: **the JVM table can be flooded** |
 | Wasm | nothing built; the first implementation's 32-bit FNV-1a is the Binaryen backend's starting evidence | unseeded, and a different definition from native |
 | the table | insertion-ordered entries plus an open-addressing index holding each entry's hash; growth rebuilds from the cached hashes | rebuilding from cached hashes cannot separate full collisions |
@@ -33,9 +34,20 @@ collide, making every insert and lookup scan the whole table, so a `Map` or a
    (`compiler/codegen/common/src/string_hash.rs`), with known-answer vectors
    checked on every backend.
 2. **A secret key per process,** set before anything is hashed, from the
-   environment's secure randomness. If none is available, the program says so
-   rather than running unkeyed. The key never changes while hashes made under
-   it are alive.
+   environment's secure randomness: `getrandom` on Linux and Android,
+   `arc4random_buf` on Apple's platforms, `BCryptGenRandom` on Windows, and a
+   build error on any other target. A load-time constructor draws it before
+   every program, host and addon constructor (only the CPU check comes
+   earlier). If the system refuses, the program says so and stops rather than
+   running unkeyed. The key is drawn once and never again, across `fork` too,
+   so every hash made under it stays valid; every environment in the process
+   shares it. The secret is prepared once (SipHash's initial state,
+   rapidhash's mixed seed), so no hash pays for that. `NTS_HASH_KEY`, sixteen
+   hexadecimal digits, replaces the draw with that seed's SplitMix64
+   expansion: the process is still keyed, by a key its launcher knows. Only
+   `nts-bench --count` sets it, inside its counted bracket, so a count does
+   the same probe work every run; the gate refuses it from a caller, and
+   timed runs never see one.
 3. **The function:** both candidates are measured on our rows, then one is
    chosen.
    - **rapidhash v3 with randomized secret constants:** the fastest published
@@ -70,11 +82,23 @@ collide, making every insert and lookup scan the whole table, so a `Map` or a
 5. **Literal hashes are computed lazily, into writable metadata:** the first
    use of a literal as a key hashes it and caches the result. A compile-time
    digest keyed at run time is not safe: every collision of the unkeyed
-   digest survives any key. With future workers, a literal shared between
-   threads gets per-thread metadata or its hash at startup, never an
-   unsynchronized lazy write.
+   digest survives any key. A static string (`NTS_STRING_STATIC`: a compiled
+   literal or one of the runtime's own) is writable data whose hash word
+   starts at zero; every string hash has its top bit set, so zero means not
+   yet hashed. The first hash stores the word and never touches the flags.
+   A literal shared between threads needs nothing more, because:
+   - the key is fixed before any program code runs;
+   - so every writer stores identical bits;
+   - and every read and write of a string's hash word is an atomic access
+     (relaxed: `nts_str_word` and `nts_str_set_word`), so the race is
+     well-defined and costs a plain load or store.
 6. **Numbers, references and BigInts are keyed too,** each in its own type
-   domain. A BigInt hashes its full value in order, not its halves XORed.
+   domain: the message is the value's tag, then its payload as 16-bit units,
+   low unit first. A BigInt hashes its full value in order, not its halves
+   XORed. Every reference (object, function, handle) is one identity domain
+   hashed by its address; a symbol hashes its creation ordinal. Because each
+   domain carries its tag, a typed table's hash for a key is the erased
+   table's, and a table that widens keeps every hash.
    Number canonicalization stays: `-0` equals `+0`, every NaN is one key, and
    a number stored as an integer hashes as the same number stored as a double.
    No key path is unkeyed: integer keys, strings that look like array indices
@@ -112,6 +136,16 @@ Both are in the [log](../records/notebooks/decisions-log.md#objects-10-22).
   is deterministic for a given symbol creation sequence and hash key. Native
   count runs use a fixed process key when keyed hashing is enabled.
   [Decision log](../records/notebooks/decisions-log.md#cache-native-symbol-hashes-at-creation-12-14).
+
+- **One keyed definition, a process key and lazy literal hashes.** Every
+  table hash is the keyed function over a domain tag and payload units under
+  one process key, drawn before any program code runs; a missing source
+  stops the program. A static string's hash is written lazily into its own
+  word by relaxed atomic stores of identical bits, so a shared literal needs
+  no per-thread metadata. Objects take no identity token: no header word is
+  free, and a keyed address is unpredictable without the key. rapidhash v3
+  is the default candidate until step 4.
+  [Decision log](../records/notebooks/decisions-log.md#one-keyed-hash-and-lazy-literal-hashes-12-19).
 
 - **Keyed, seeded hashing with the tree fallback** is adopted once its pending
   A/B shows the cost; on the JVM, J2 of

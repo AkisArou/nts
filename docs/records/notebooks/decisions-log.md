@@ -6480,3 +6480,18 @@ retains the last deep findings with their age. This supersedes the
 [hourly admission decision of 12-06](#hourly-upkeep-precedes-count-admission-12-06).
 [Workflow](../../workflow.md#after-landing-the-full-check)
 
+## One keyed hash and lazy literal hashes (12-19)
+
+The coordinator approved #1524's design, hashing's step 2. Every native table
+hash is the generated keyed function over a domain tag and the value's
+16-bit units, under one process key that a load-time constructor draws from
+`getrandom`, `arc4random_buf` or `BCryptGenRandom` before any program code
+runs; a refused draw stops the program. A BigInt hashes its whole value in
+order, and typed and erased tables agree, so widening keeps every hash.
+Literals and the runtime's static strings are writable, with a zero hash
+word filled on first use by relaxed atomic stores of identical bits: this
+replaces "per-thread metadata or a hash at startup" for a shared literal.
+Objects keep address hashing, keyed: no header word is free for an identity
+token. `NTS_HASH_KEY` fixes the key for `nts-bench --count` only; the gate
+refuses a caller's. rapidhash v3 is the default until the A/B.
+[Hashing](../../foundations/hashing.md#decisions)

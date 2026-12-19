@@ -3664,14 +3664,11 @@ fn float_literal(value: f64) -> String {
 /// Emitted as numeric code units rather than as C string literals: a C literal
 /// would need escaping rules that do not match JavaScript's, and would carry
 /// its own idea of what a byte means.
+///
+/// Writable, with a zero hash word: the runtime hashes a literal under the
+/// process key the first time it is used as a key and keeps the hash in that
+/// word (`nts_hash_string`). Nothing is hashed at compile time.
 fn emit_literals(writer: &mut CodeWriter, origin: &Origin, literals: &[(usize, JsText)]) {
-    writer.line(
-        origin,
-        format!(
-            "_Static_assert(NTS_HASHED == {}u, \"literal hash flag differs\");",
-            nts_codegen_common::string_hash::HASHED
-        ),
-    );
     for (index, text) in literals {
         let units: Vec<u16> = text.encode_utf16().collect();
         let name = format!("__nts_str_{index}");
@@ -3684,7 +3681,6 @@ fn emit_literals(writer: &mut CodeWriter, origin: &Origin, literals: &[(usize, J
         } else {
             ("unsigned char", "nts_desc_string1", "")
         };
-        let hash = nts_codegen_common::string_hash::hash_units(&units);
         let facts = nts_core::hir::layout::string_literal_flags(&units);
         let data: Vec<String> = units
             .iter()
@@ -3694,8 +3690,8 @@ fn emit_literals(writer: &mut CodeWriter, origin: &Origin, literals: &[(usize, J
         writer.line(
             origin,
             format!(
-                "static const struct {{ NtsHeader __nts_header; const void *__nts_units; uint32_t __nts_hash; {element} __nts_data[{}]; }} \
-                 {name} = {{ {{ &{descriptor}, NTS_IMMORTAL, {width_flag}NTS_HASHED | {facts}u, {} }}, {name}.__nts_data, {hash}u, {{ {} }} }};",
+                "static struct {{ NtsHeader __nts_header; const void *__nts_units; uint32_t __nts_hash; {element} __nts_data[{}]; }} \
+                 {name} = {{ {{ &{descriptor}, NTS_IMMORTAL, {width_flag}{facts}u, {} }}, {name}.__nts_data, 0u, {{ {} }} }};",
                 data.len(),
                 units.len(),
                 data.join(", ")
@@ -7891,7 +7887,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn literal_hashes_are_settled_before_read_only_storage_is_used() {
+    fn literals_are_writable_and_hashed_at_run_time() {
         use nts_diagnostics::{Location, SourceId, Span};
         let origin = Origin::source(Location {
             file: SourceId(0),
@@ -7917,10 +7913,10 @@ mod tests {
         );
         for (index, text) in texts.iter().enumerate() {
             let units: Vec<u16> = text.encode_utf16().collect();
-            let flags = if units.iter().any(|&unit| unit > 255) {
-                "NTS_TWO_BYTE | NTS_HASHED"
+            let width = if units.iter().any(|&unit| unit > 255) {
+                "NTS_TWO_BYTE | "
             } else {
-                "NTS_HASHED"
+                ""
             };
             let facts = nts_core::hir::layout::string_literal_flags(&units);
             let line = writer
@@ -7928,18 +7924,15 @@ mod tests {
                 .lines()
                 .find(|line| line.contains(&format!("__nts_str_{index} =")))
                 .expect("literal emitted");
+            // Writable static data whose flags say nothing of a hash, and whose
+            // hash word the runtime fills on first use.
+            assert!(line.starts_with("static struct {"), "{line}");
             assert!(
-                line.contains(&format!(
-                    "NTS_IMMORTAL, {flags} | {facts}u, {}",
-                    units.len()
-                )),
+                line.contains(&format!("NTS_IMMORTAL, {width}{facts}u, {}", units.len())),
                 "{line}"
             );
             assert!(
-                line.contains(&format!(
-                    "}}, __nts_str_{index}.__nts_data, {}u, {{",
-                    nts_codegen_common::string_hash::hash_units(&units)
-                )),
+                line.contains(&format!("}}, __nts_str_{index}.__nts_data, 0u, {{")),
                 "{line}"
             );
             // The unit after the text, which C borrows read as a terminator.

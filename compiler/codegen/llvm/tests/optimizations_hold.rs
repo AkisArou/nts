@@ -85,7 +85,7 @@ fn throw_only_blocks_stay_out_of_their_caller() {
 }
 
 #[test]
-fn read_only_literals_carry_settled_native_hashes() {
+fn literals_are_writable_and_hashed_at_run_time() {
     let (module, _) = rendered(
         "literal-hashes",
         r#"export function pick(i: number): string {
@@ -103,24 +103,23 @@ fn read_only_literals_carry_settled_native_hashes() {
     ] {
         let units: Vec<u16> = text.encode_utf16().collect();
         let wide = units.iter().any(|&unit| unit > 255);
-        let flags = nts_codegen_common::string_hash::HASHED
-            | u32::from(wide)
-            | hir::layout::string_literal_flags(&units);
-        let hash = nts_codegen_common::string_hash::hash_units(&units);
+        let flags = u32::from(wide) | hir::layout::string_literal_flags(&units);
         assert!(
             module.lines().any(|line| {
-                let Some((name, _)) = line.split_once(" = internal constant ") else {
+                // Writable, and hashed by the runtime on first use: its hash
+                // word is zero and its flags say nothing of a hash.
+                let Some((name, _)) = line.split_once(" = internal global ") else {
                     return false;
                 };
                 let element = if wide { "i16" } else { "i8" };
                 // The unit after the text, which C borrows read as a terminator.
                 name.starts_with("@nts_str_")
                     && line.contains(&format!("i32 {flags}, i32 {} }},", units.len()))
-                    && line.contains(&format!("ptr {name}, i32 0, i32 3, i32 0), i32 {hash},"))
+                    && line.contains(&format!("ptr {name}, i32 0, i32 3, i32 0), i32 0,"))
                     && line.contains(&format!("[{} x {element}]", units.len() + 1))
                     && line.ends_with(&format!("{element} 0] }}"))
             }),
-            "missing prehashed, terminated literal {text:?} with a pointer to its unit array"
+            "missing writable, unhashed, terminated literal {text:?} with a pointer to its unit array"
         );
     }
 }

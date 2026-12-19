@@ -662,6 +662,49 @@ fn a_symbol_is_the_address_of_its_own_cell() {
     );
 }
 
+/// Every table hash is keyed by the process key, under each hash candidate.
+///
+/// The suite starts itself again to see what a process draws: two draws differ,
+/// one `NTS_HASH_KEY` repeats, and a process denied `getrandom` by a seccomp
+/// filter says so and runs nothing. In one process: both widths hash alike, a
+/// literal hashes lazily into its own word like a fresh equal string, typed
+/// and erased tables agree, and a bigint's halves keep their order.
+#[test]
+fn every_table_hash_is_keyed_by_the_process_key() {
+    for candidate in [
+        "-DNTS_STRING_HASH_CANDIDATE=NTS_STRING_HASH_RAPIDHASH_V3",
+        "-DNTS_STRING_HASH_CANDIDATE=NTS_STRING_HASH_SIPHASH_13",
+    ] {
+        let report = run_suite(
+            "hash_keys",
+            &[
+                candidate,
+                "-pthread",
+                "-DNTS_PROVIDER_RC",
+                "-DNTS_POISON=1",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+            ],
+        );
+        assert!(
+            checks(&report) >= 26,
+            "expected at least 26 hash key checks under {candidate}, saw {}:\n{report}",
+            checks(&report)
+        );
+    }
+}
+
+/// Two threads hashing one literal at once write its hash word with the same
+/// bits, as relaxed atomic stores: ThreadSanitizer reports no race.
+#[test]
+fn a_literal_hashed_on_two_threads_is_race_free() {
+    let report = run_suite("hash_keys", &["-pthread", "-fsanitize=thread"]);
+    assert!(
+        report.contains("ok a literal hashed on two threads at once is found by both"),
+        "{report}"
+    );
+}
+
 #[test]
 fn the_map_table_agrees_with_node() {
     // Reference counting: half the suite is what the table retains and gives

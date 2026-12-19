@@ -5989,6 +5989,7 @@ fn a_windows_executable_links_the_lane_libuv_and_only_system_dlls() {
                     "ole32.dll",
                     "shell32.dll",
                     "psapi.dll",
+                    "bcrypt.dll",
                 ]
                 .contains(&dll.as_str())
         })

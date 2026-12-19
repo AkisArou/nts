@@ -23,7 +23,7 @@ static void check_lookup_header(NtsMap *map, NtsString *s, bool record,
   }
 
   const uint32_t after = s->flags & mask;
-  const uint32_t word_after = NTS_STRING_HASH(s);
+  const uint32_t word_after = nts_str_word(s);
   const volatile uint32_t *observed_word =
       (const volatile uint32_t *)((const unsigned char *)s +
                                   offsetof(NtsInlineString, hash));

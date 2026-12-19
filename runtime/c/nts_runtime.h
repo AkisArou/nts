@@ -1316,18 +1316,40 @@ typedef struct NtsInlineString {
 _Static_assert(NTS_STRING_UNITS % _Alignof(uint16_t) == 0,
                "inline string storage must align UTF-16 code units");
 
-/* A string's cached hash.
+/* A string's hash word: its cached hash, or before it is hashed its proved
+ * prefix (`NTS_STRING_PREFIX`).
  *
- * Kept on the string because the same strings are looked up again and again:
- * a word-count loop hashes the same vocabulary on every `get` and `set`, and a
- * hash recomputed each time was the largest share of `map-entries-top-k`.
- * Remembered (string design 2026-10-22 §4), `str-map-keys` measured 13.2 ->
- * 5.9 us and the word-count rows a third faster. Valid while `NTS_HASHED` is
- * set; see there for who sets and clears it. Before a string is hashed the
- * same word may hold its proved prefix (`NTS_STRING_PREFIX`); every reader
- * asks the flag, never the word. */
-#define NTS_STRING_HASH(s)                                                     \
-  (*(uint32_t *)((unsigned char *)(s) + offsetof(NtsInlineString, hash)))
+ * The hash is kept on the string because the same strings are looked up again
+ * and again: a word-count loop hashes the same vocabulary on every `get` and
+ * `set`, and a hash recomputed each time was the largest share of
+ * `map-entries-top-k`. Remembered (string design 2026-10-22 §4),
+ * `str-map-keys` measured 13.2 -> 5.9 us and the word-count rows a third
+ * faster. A dynamic string's word holds its hash while `NTS_HASHED` is set;
+ * a static string's holds it once nonzero (`NTS_STRING_HASH_KEPT`). Every
+ * reader asks the flags first, never the word alone.
+ *
+ * Every read and write of the word goes through this pair, as a relaxed
+ * atomic access. A static string's word is written lazily by whichever thread
+ * first hashes it, and may be read by any other; every writer stores the same
+ * bits, because the process key is fixed before any program code runs, so a
+ * relaxed access is all the race needs. On every target it is a plain load or
+ * store. */
+static inline uint32_t nts_str_word(const NtsHeader *s) {
+  return __atomic_load_n((const uint32_t *)((const unsigned char *)s +
+                                            offsetof(NtsInlineString, hash)),
+                         __ATOMIC_RELAXED);
+}
+
+static inline void nts_str_set_word(NtsHeader *s, uint32_t word) {
+  __atomic_store_n(
+      (uint32_t *)((unsigned char *)s + offsetof(NtsInlineString, hash)), word,
+      __ATOMIC_RELAXED);
+}
+
+/* Every string hash has its top bit set, so a static string's zero word means
+ * not yet hashed. The tables' entry tags set the same bit (`NTS_MAP_TAG`),
+ * so it costs them no hash bit. */
+#define NTS_STRING_HASH_KEPT 0x80000000u
 #define NTS_STRING_DATA(s)                                                     \
   (*(const void **)((unsigned char *)(s) + offsetof(NtsInlineString, data)))
 #define NTS_ELEMENTS(s, T) ((T *)NTS_STRING_DATA(s))
@@ -1373,10 +1395,11 @@ _Static_assert(NTS_STRING_UNITS % _Alignof(uint16_t) == 0,
  * `+=` and then used as a key keeps its hash, which is `str-map-keys` (13.2 ->
  * 5.9 us). What it costs is a grown string's slack once it is hashed.
  *
- * Compiled literals carry a precomputed hash and this flag in read-only
- * storage. An immortal without it still hashes on demand without writing:
- * lifetime alone cannot say whether its storage is writable. Every dynamic
- * constructor sets `flags` whole, so a new string starts without it.
+ * Static strings (`NTS_STRING_STATIC`: compiled literals and the runtime's
+ * own) never carry it: their flags are never written, and their hash word is
+ * filled lazily instead (`nts_str_word`). Another immortal -- a frame string,
+ * a region's -- hashes on demand without writing. Every dynamic constructor
+ * sets `flags` whole, so a new string starts without it.
  *
  * A string's own bit, in the range objects use for presence
  * (`NTS_PRESENCE_SHIFT`): a string has no optional properties, as an array has
@@ -1431,8 +1454,7 @@ _Static_assert(NTS_STRING_UNITS % _Alignof(uint16_t) == 0,
    NTS_STRING_WELL_FORMED)
 
 /* The proved prefix's length, under `NTS_STRING_PREFIX` only. */
-#define NTS_STRING_PROVED(s)                                                   \
-  (*(uint32_t *)((unsigned char *)(s) + offsetof(NtsInlineString, hash)))
+#define NTS_STRING_PROVED(s) nts_str_word(s)
 
 /* What a string's width proves on its own: a one-byte unit is never a
  * surrogate, so a one-byte string is well-formed whether or not the bit is

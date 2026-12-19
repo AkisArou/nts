@@ -1167,10 +1167,9 @@ fn literals(
         } else {
             ("i8", "@nts_desc_string1", 0)
         };
-        let flags = width_flag
-            | nts_codegen_common::string_hash::HASHED
-            | nts_core::hir::layout::string_literal_flags(&units);
-        let hash = nts_codegen_common::string_hash::hash_units(&units);
+        // Writable, with a zero hash word that the runtime fills under the
+        // process key the first time the literal is hashed.
+        let flags = width_flag | nts_core::hir::layout::string_literal_flags(&units);
         // One more unit than the string holds, kept at zero, so a narrow one
         // can be handed to C directly.
         let mut data: Vec<String> = units
@@ -1181,10 +1180,10 @@ fn literals(
         let shape = format!("{{ %NtsHeader, ptr, i32, [{} x {element}] }}", data.len());
         let _ = writeln!(
             out,
-            "@nts_str_{index} = internal constant {shape} \
+            "@nts_str_{index} = internal global {shape} \
              {{ %NtsHeader {{ ptr {descriptor}, i64 {immortal}, i32 {flags}, i32 {length} }}, \
              ptr getelementptr inbounds ({shape}, ptr @nts_str_{index}, i32 0, i32 3, i32 0), \
-             i32 {hash}, [{count} x {element}] [{}] }}",
+             i32 0, [{count} x {element}] [{}] }}",
             data.join(", "),
             count = data.len(),
             immortal = nts_core::hir::layout::IMMORTAL,
