@@ -273,6 +273,9 @@ impl FuncBuilder<'_> {
             block,
             values: self.values.len(),
         });
+        // The entry keeps the blocks before the cut: a body guard throws
+        // from a block of its own function.
+        self.string_length_throw = None;
         Ok(())
     }
 

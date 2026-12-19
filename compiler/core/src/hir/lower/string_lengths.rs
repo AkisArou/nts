@@ -4,7 +4,7 @@ use super::{
     BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Terminator, TypeKind,
     syntax,
 };
-use crate::hir::{Origin, UnOp, ValueId};
+use crate::hir::{BlockId, Origin, UnOp, ValueId};
 
 const STRING: HirType = HirType::Managed(ManagedType::String);
 const LENGTH: HirType = HirType::Int {
@@ -344,17 +344,47 @@ impl FuncBuilder<'_> {
         });
     }
 
+    /// Throw where `exceeds`, then carry on.
+    ///
+    /// A guard with no exit frame between it and its function's exit (no
+    /// `catch`, `finally` or iterator to close) throws exactly as every other
+    /// such guard of the function does, so they share one throwing block: a
+    /// guard costs its branch and the block that carries on, where a throw of
+    /// its own cost a block and the error's construction at every string the
+    /// function builds. A guard under a frame keeps an arm of its own: its
+    /// edge carries its own bindings, and its `finally` assigns only on its
+    /// arm, never on the path that carries on.
     fn guard_string_length(&mut self, at: NodeId, exceeds: ValueId) -> Result<(), Diagnostic> {
-        let throwing = self.new_block();
         let done = self.new_block();
-        self.branch_on_string_length(exceeds, throwing, done);
-        self.switch_to(throwing);
-        // An arm of its own: a `finally` the throw runs on its way out
-        // assigns only on this arm, never on the path that carries on.
+        if self.exits.is_empty() {
+            let throwing = self.string_length_throw(at)?;
+            self.branch_on_string_length(exceeds, throwing, done);
+        } else {
+            let throwing = self.new_block();
+            self.branch_on_string_length(exceeds, throwing, done);
+            self.switch_to(throwing);
+            self.lower_arm(|this| {
+                this.throw_provided_error(at, "RangeError", "Invalid string length")
+            })?;
+        }
+        self.switch_to(done);
+        Ok(())
+    }
+
+    /// The function's shared string-length throw, made at the first guard
+    /// that needs it.
+    fn string_length_throw(&mut self, at: NodeId) -> Result<BlockId, Diagnostic> {
+        if let Some(block) = self.string_length_throw {
+            return Ok(block);
+        }
+        let resume = self.current;
+        let block = self.new_block();
+        self.switch_to(block);
         self.lower_arm(|this| {
             this.throw_provided_error(at, "RangeError", "Invalid string length")
         })?;
-        self.switch_to(done);
-        Ok(())
+        self.switch_to(resume);
+        self.string_length_throw = Some(block);
+        Ok(block)
     }
 }

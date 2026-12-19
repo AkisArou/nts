@@ -1891,6 +1891,10 @@ struct FuncBuilder<'a> {
     caller_filled_defaults: Vec<parameter_entries::CallerFilledDefault>,
     parameter_types: std::collections::BTreeMap<u32, parameter_entries::PublicInput>,
     parameter_cut: Option<parameter_entries::Cut>,
+    /// The block every string-length guard with no exit frame to unwind
+    /// throws from ([`Self::guard_string_length`]), once the first such guard
+    /// has made it.
+    string_length_throw: Option<BlockId>,
     /// Body function bindings which parameter expressions separate from the
     /// parameter of the same name, even when the checker merges their symbol.
     parameter_body_functions: std::collections::BTreeMap<u32, NodeId>,
@@ -2165,6 +2169,7 @@ impl<'a> FuncBuilder<'a> {
             caller_filled_defaults: Vec::new(),
             parameter_types: std::collections::BTreeMap::new(),
             parameter_cut: None,
+            string_length_throw: None,
             parameter_body_functions: std::collections::BTreeMap::new(),
             pending_parameter_properties: Vec::new(),
             read_from: rustc_hash::FxHashMap::default(),
