@@ -3557,10 +3557,11 @@ function production(options: { schedule: Schedule }, selection: ControllerSelect
 function countEffects(layout: Layout): CountEffects {
   return {
     count: () => {
+      const readHeld = () => recordingPins(readState(layout.state,true));
       let held: string[] | {error:string};
-      try{held=recordingPins(readState(layout.state,true));}
+      try{held=readHeld();}
       catch(error){held={error:message(error)};}
-      return countMachine({ ...gather(ROOT), held });
+      return countMachine({ ...gather(ROOT, undefined, undefined, readHeld), held });
     },
     sweep: removable => sweepLeftovers(removable, join(homedir(), ".cache")),
     stopSlices: stoppable => stopCountedSlices(stoppable),

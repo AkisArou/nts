@@ -44,6 +44,8 @@ export type Layout = {
   issueScratchReceipts: string;
   /** Latest daily holder sizes, published atomically for the hourly count. */
   diskCensus: string;
+  /** The hourly count's index of the pins open issues' scratch cites (agent-pins.ts). */
+  pinCitations: string;
   /**
    * The native-count snapshots, one directory per accepted revision
    * (counts.ts): what the `native-counts` step compares each new main with.
@@ -72,6 +74,7 @@ export function layout(cache = join(homedir(), ".cache")): Layout {
     upkeep: join(home, "upkeep"),
     issueScratchReceipts: join(home, "issue-scratch-receipts"),
     diskCensus: join(home, "disk-census.json"),
+    pinCitations: join(home, "pin-citations.json"),
     counts: join(home, "counts"),
     lock: join(home, "service.lock"),
   };

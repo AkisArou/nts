@@ -43,7 +43,7 @@ import {rebuildIndexArguments} from "../gate/worktree-index.ts";
 
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -69,6 +69,18 @@ export function isRecordedBinary(binary, sha) {
   if (!existsSync(binary)) return false;
   const record = provenanceOf(binary);
   return record?.sha === sha && record.binary_sha256 === sha256(readFileSync(binary));
+}
+
+/**
+ * Hand out a cached pin again, if its bytes are still the recorded ones: its
+ * folder's time becomes now. The hourly sweep removes an agent's pin three
+ * days after its folder's time (tooling/full-check/agent-pins.ts), so a pin
+ * ages from its last use, not from its build.
+ */
+export function reuse(binary: string, sha: string, now: Date = new Date()): boolean {
+  if (!isRecordedBinary(binary, sha)) return false;
+  utimesSync(dirname(binary), now, now);
+  return true;
 }
 
 /** One line for a report: the commit, what was applied, and the frontend. */
@@ -189,7 +201,7 @@ export function pin(rev, opts = {}) {
   const dir = join(PINS, keyOf(sha, applied));
   const binary = join(dir, "nts");
   // The complete native compiler travels in one binary. Verify its bytes on reuse.
-  const cached = () => isRecordedBinary(binary, sha);
+  const cached = () => reuse(binary, sha);
   if (cached()) return binary;
   mkdirSync(PINS, { recursive: true });
   // Re-checked inside: a waiter's key may have been built by the holder.
@@ -300,6 +312,9 @@ function selfTest() {
     writeFileSync(binary, "a complete native compiler");
     writeFileSync(join(artifact, "provenance.json"), JSON.stringify({ sha: a.sha, applied: null, binary_sha256: sha256(readFileSync(binary)) }));
     if (!isRecordedBinary(binary, a.sha)) return "an unchanged artifact was not reusable";
+    const built = new Date(Date.now() - 4 * 86_400_000);
+    utimesSync(artifact, built, built);
+    if (!reuse(binary, a.sha) || Date.now() - lstatSync(artifact).mtimeMs > 60_000) return "a reused pin did not record its use";
     writeFileSync(binary, "changed bytes");
     if (isRecordedBinary(binary, a.sha)) return "a changed artifact retained its recorded identity";
   } finally {

@@ -6,7 +6,7 @@ import {fixtureEnvironment} from "../gate/test-environment.ts";
 // fixture worktrees and a fixture ~/.cache, and its keep list against this
 // tree: every tool it names still writes the folder it keeps.
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {fileURLToPath} from 'node:url';
@@ -20,9 +20,12 @@ import { removeTestScratch, testScratch } from "../gate/test-scratch.ts";
 import { removable as makeRemovable } from "../gate/removable-tree.ts";
 import { settled, UnreadableEntry } from "./settled.ts";
 import { bindsToProperties } from "../gate/scopes/bound-slice.ts";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { OWNER_MARK } from "../conformance/node-environment.ts";
+import {reuse} from '../conformance/pin.ts';
+import {citationIndexPass,fileMentions,liveAgentPins,liveUses,type AgentPinObservations} from './agent-pins.ts';
+import {readOpenIssueTexts,type OpenIssueText} from './open-issues.ts';
 
 import {CgroupObservations,CgroupDeparted,HostObservationError,diskMount,hostObservations,type CgroupFiles} from '../gate/host-observations.ts';
 import {DiskCapacity} from '../gate/disk-capacity.ts';
@@ -1061,4 +1064,326 @@ test("a walk without a closed-folder collector names the closed folder it cannot
   const cache = cacheFixture(t), run = closedLeftover(cache, "named-run");
   assert.throws(() => settled(run, closedAt(join(run, "tmp/unreadable")) + DAY), (error: unknown) =>
     error instanceof UnreadableEntry && error.path === join(run, "tmp/unreadable") && /a folder closed to its owner: .*tmp\/unreadable \(EACCES\)/.test(error.message));
+});
+
+// ---------------------------------------------------------------------------
+// Agents' pins (agent-pins.ts): removed three days after their last use when
+// nothing cites them; every citation source, held pin, live use and unreadable
+// record keeps them.
+// ---------------------------------------------------------------------------
+const PIN_SHA = "4c1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c", PIN = PIN_SHA.slice(0, 12);
+/** An agent's pin as pin.ts publishes it, every entry `ageMs` old by the fixture's clock. */
+function agentPin(cache: string, ageMs: number, { sha = PIN_SHA, name = sha.slice(0, 12), provenance }: { sha?: string; name?: string; provenance?: string | null } = {}): string {
+  const dir = join(cache, "nts-pins", name), when = new Date(NOW - ageMs);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "nts"), "a native compiler");
+  if (provenance !== null) writeFileSync(join(dir, "provenance.json"), provenance ?? JSON.stringify({ sha, applied: null, binary_sha256: createHash("sha256").update("a native compiler").digest("hex") }));
+  for (const file of ["nts", "provenance.json"]) if (existsSync(join(dir, file))) utimesSync(join(dir, file), when, when);
+  utimesSync(dir, when, when);
+  return dir;
+}
+/** Observations that find nothing anywhere, overridden by each control. */
+const quiet = (over: Partial<AgentPinObservations> = {}): AgentPinObservations => ({
+  main: () => new Map(), branches: () => new Map(), files: () => ({ complete: true, cited: new Map() }),
+  refs: () => ({ main: MAIN, verified: VERIFIED, held: [] }), uses: () => new Map(), assertUnused: () => {}, ...over });
+const texts = (...rows: OpenIssueText[]) => () => rows;
+const pinInput = (t: TestContext, cache: string, over: Partial<CountInput> = {}) =>
+  input(t, { cache, agentPins: quiet(), readOpenIssues: texts({ number: 512, text: "an open task" }), ...over });
+const pinLine = (result: ReturnType<typeof count>, name = PIN) => result.red.find(line => line.startsWith(`~/.cache/nts-pins/${name}: `)) ?? "";
+const removes = (result: ReturnType<typeof count>, name = PIN) => result.removable.some(one => one.path.endsWith(`/nts-pins/${name}`));
+const OLD = 3 * DAY + 1;
+
+/** GitHub's open issues as gh answers: issue 512's body names nothing, a comment may name the pin. */
+const ghIssues = (comment: string) => () => readOpenIssueTexts(() => JSON.stringify({ data: { repository: { issues: {
+  pageInfo: { hasNextPage: false, endCursor: null },
+  nodes: [{ number: 512, body: "a body that names no pin", comments: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ body: "first comment" }, { body: comment }] } }],
+} } } }));
+
+test("counterexample: an agent's pin cited only in an open issue's comment stays; uncited, it is removed", t => {
+  const cache = cacheFixture(t);
+  agentPin(cache, 4 * DAY);
+  const cited = count(pinInput(t, cache, { readOpenIssues: ghIssues(`control: NTS_BIN=~/.cache/nts-pins/${PIN}/nts`) }), KEEP);
+  assert.equal(removes(cited), false);
+  assert.match(pinLine(cited), /kept: cited by open issue #512$/);
+  const uncited = count(pinInput(t, cache, { readOpenIssues: ghIssues("a comment that names no pin") }), KEEP);
+  assert.equal(removes(uncited), true);
+  assert.match(pinLine(uncited), /the sweep removes it$/);
+  assert.deepEqual(sweep(uncited.removable.filter(one => one.path.endsWith(PIN)), cache).map(line => line.replace(/ \([0-9.]+ MiB\)/, "")),
+    [`swept ~/.cache/nts-pins/${PIN}: an agent's pin, unchanged and unused for 3 days, cited by no open issue, file on main, open issue's branch or scratch, or run; at removal: uncited, unused and unchanged; neither main's, verified's nor held`]);
+  assert.equal(existsSync(join(cache, "nts-pins", PIN)), false);
+});
+
+test("an agent's pin goes only past three days, by its folder and everything inside it", t => {
+  const cache = cacheFixture(t);
+  agentPin(cache, 3 * DAY - 1, { sha: "1".repeat(40) });
+  agentPin(cache, 3 * DAY, { sha: "2".repeat(40) });
+  agentPin(cache, OLD, { sha: "3".repeat(40) });
+  const inner = agentPin(cache, OLD, { sha: "4".repeat(40) });
+  utimesSync(join(inner, "nts"), new Date(NOW - 3 * DAY + 1), new Date(NOW - 3 * DAY + 1));
+  const result = count(pinInput(t, cache), KEEP);
+  assert.deepEqual(["1", "2", "3", "4"].map(c => removes(result, c.repeat(12))), [false, false, true, false]);
+  assert.match(pinLine(result, "1".repeat(12)), /kept: used or built within 3 days$/);
+  assert.match(pinLine(result, "4".repeat(12)), /kept: an entry changed within 3 days$/);
+});
+
+test("pin.ts's use stamp counts: a four-day-old pin handed out today stays", t => {
+  const cache = cacheFixture(t), dir = agentPin(cache, 4 * DAY);
+  assert.equal(removes(count(pinInput(t, cache), KEEP)), true);
+  assert.equal(reuse(join(dir, "nts"), PIN_SHA, new Date(NOW - 60_000)), true);
+  const result = count(pinInput(t, cache), KEEP);
+  assert.equal(removes(result), false);
+  assert.match(pinLine(result), /kept: used or built within 3 days$/);
+  // A pin whose bytes changed is not handed out, and not stamped.
+  writeFileSync(join(dir, "nts"), "other bytes");
+  assert.equal(reuse(join(dir, "nts"), PIN_SHA, new Date(NOW)), false);
+});
+
+test("each citation source keeps an agent's pin by its sha12, and only its own", t => {
+  const cache = cacheFixture(t), at = (sha12: string) => (set: ReadonlySet<string>) => new Map(set.has(sha12) ? [[sha12, `found ${sha12}`]] : []);
+  const shas = { main: "5".repeat(40), branches: "6".repeat(40), files: "8".repeat(40), issue: "9".repeat(40), none: "0".repeat(40) };
+  for (const sha of Object.values(shas)) agentPin(cache, 4 * DAY, { sha });
+  const sha12 = (sha: string) => sha.slice(0, 12);
+  const result = count(pinInput(t, cache, {
+    readOpenIssues: texts({ number: 512, text: `see ${shas.issue}` }),
+    agentPins: quiet({ main: at(sha12(shas.main)), branches: (_, set) => at(sha12(shas.branches))(set),
+      files: () => ({ complete: true, cited: new Map([[sha12(shas.files), "found in scratch"]]) }) }),
+  }), KEEP);
+  assert.deepEqual(Object.entries(shas).filter(([, sha]) => removes(result, sha12(sha))).map(([source]) => source), ["none"]);
+  assert.match(pinLine(result, sha12(shas.issue)), /kept: cited by open issue #512$/);
+  assert.match(pinLine(result, sha12(shas.files)), /kept: found in scratch$/);
+  // A hex run that only contains the sha12 does not name it.
+  const embedded = count(pinInput(t, cache, { readOpenIssues: texts({ number: 512, text: `sha256 ab${sha12(shas.none)}` }) }), KEEP);
+  assert.equal(removes(embedded, sha12(shas.none)), true);
+});
+
+test("main, an open issue's branch, its own commits and its changed files cite pins through Git", t => {
+  const repo = scratchRepo(t, "agent-pins"), cache = cacheFixture(t);
+  const onMain = "a1".repeat(20), onBranch = "b2".repeat(20), merged = "c3".repeat(20), closedBranch = "d4".repeat(20);
+  repo.commit({ "docs/records/proof.md": `control pin ~/.cache/nts-pins/${onMain.slice(0, 12)}/nts\n` }, "a record on main");
+  repo.git(["checkout", "-q", "-b", "512-open-task"]);
+  const own = repo.commit({ "notes.md": `compared with ${onBranch.slice(0, 12)}\n` }, "an open task's work");
+  repo.git(["checkout", "-q", "-b", "513-closed-task", "main"]);
+  repo.commit({ "notes.md": `compared with ${closedBranch.slice(0, 12)}\n` }, "a closed task's work");
+  repo.git(["checkout", "-q", "main"]);
+  repo.git(["merge", "-q", "--no-ff", "-m", "merged", "512-open-task"]);
+  repo.git(["checkout", "-q", "-b", "512-open-task-2"]);
+  const live = liveAgentPins(repo.root, cache, () => []);
+  const sha12s = new Set([onMain, onBranch, merged, closedBranch, own].map(sha => sha.slice(0, 12)));
+  assert.deepEqual([...live.main(sha12s)], [[onMain.slice(0, 12), "cited on main by docs/records/proof.md"], [onBranch.slice(0, 12), "cited on main by notes.md"]]);
+  // A branch's own commits and changed files: 512 is open, 513 is not; 512's merged branch owns nothing now.
+  repo.git(["checkout", "-q", "512-open-task-2"]);
+  const wip = repo.commit({ "wip.md": `pin ${merged}\n` }, "more work");
+  const branches = live.branches([512], new Set([...sha12s, wip.slice(0, 12)]));
+  assert.deepEqual([...branches].sort(), [
+    [merged.slice(0, 12), "cited by branch 512-open-task-2 of open issue #512 in wip.md"],
+    [wip.slice(0, 12), "a commit of branch 512-open-task-2 of open issue #512"],
+  ].sort());
+});
+
+test("a gate run's summary keeps the pin it ran while the run exists", t => {
+  const cache = cacheFixture(t), index = join(cache, "nts-full-check/pin-citations.json");
+  agentPin(cache, 4 * DAY);
+  const run = join(cache, "nts-gate/runs/20261101T000000-1");
+  mkdirSync(run, { recursive: true });
+  writeFileSync(join(run, "summary.json"), JSON.stringify({ identities: { commit: PIN_SHA, nts: { path: join(cache, "nts-pins", PIN, "nts") } } }));
+  writeFileSync(join(run, "gate.log"), `NTS_BIN=${"e".repeat(12)}\n`); // logs are never read
+  const pass = (commits: readonly string[], at = index) => citationIndexPass([], { cache, index: at, commits: () => new Set(commits), expired: () => false });
+  const observe = quiet({ files: () => pass([PIN]) });
+  const kept = count(pinInput(t, cache, { agentPins: observe }), KEEP);
+  assert.match(pinLine(kept), /kept: cited by run summary ~\/\.cache\/nts-gate\/runs\/20261101T000000-1\/summary\.json$/);
+  const logs = pass(["e".repeat(12)], join(cache, "nts-full-check/logs-control.json"));
+  assert.ok(logs.complete);
+  assert.equal(logs.cited.size, 0, "a run's logs are not read");
+  rmSync(run, { recursive: true });
+  assert.equal(removes(count(pinInput(t, cache, { agentPins: observe }), KEEP)), true);
+});
+
+test("open issues' scratch cites a pin by a file's text, a name or a link; a closed issue's does not", t => {
+  const cache = cacheFixture(t), index = join(cache, "nts-full-check/pin-citations.json");
+  const shas = ["1a", "2b", "3c", "4d"].map(two => two.repeat(20)), sha12s = shas.map(sha => sha.slice(0, 12));
+  mkdirSync(join(cache, "nts-scratch/512/runs"), { recursive: true });
+  mkdirSync(join(cache, "nts-scratch/513"), { recursive: true });
+  writeFileSync(join(cache, "nts-scratch/512/runs/proof.sh"), `NTS_BIN=$HOME/.cache/nts-pins/${sha12s[0]}/nts node run.mjs\n`);
+  writeFileSync(join(cache, `nts-scratch/512/runs/arm-${sha12s[1]}.json`), "{}");
+  symlinkSync(join(cache, "nts-pins", sha12s[2]!, "nts"), join(cache, "nts-scratch/512/control"));
+  writeFileSync(join(cache, "nts-scratch/513/proof.sh"), `NTS_BIN=${sha12s[3]}\n`);
+  writeFileSync(join(cache, "nts-scratch/512/binary"), Buffer.concat([Buffer.from([0]), Buffer.from(sha12s[3]!)]));
+  const pass = () => citationIndexPass([512], { cache, index, commits: () => new Set(sha12s), expired: () => false });
+  const first = pass();
+  assert.ok(first.complete);
+  assert.deepEqual([...first.cited.keys()].filter(sha12 => sha12s.includes(sha12)).sort(), sha12s.slice(0, 3).sort());
+  assert.equal(first.cited.get(sha12s[0]!), "cited in open issue scratch by ~/.cache/nts-scratch/512/runs/proof.sh");
+});
+
+test("a file's sha12s are read in chunks: a run cut by a chunk's end counts once, a long run costs one pass", t => {
+  const cache = cacheFixture(t), file = join(cache, "nts-scratch/512/long.txt"), CHUNK = 1 << 22;
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, "z".repeat(CHUNK - 6) + "0123456789ab " + "f".repeat(2 * CHUNK + 3) + " x" + "1".repeat(11) + "\n" + "abcdefabcdef");
+  assert.deepEqual([...fileMentions(file)!].sort(), ["0123456789ab", "abcdefabcdef", "ffffffffffff"]);
+  writeFileSync(file, "q".repeat(CHUNK - 3) + "123456789abcdef0");
+  assert.deepEqual([...fileMentions(file)!], ["123456789abc"]);
+  writeFileSync(file, Buffer.concat([Buffer.from("text "), Buffer.from([0]), Buffer.from("0123456789ab")]));
+  assert.equal(fileMentions(file), null, "a binary file is skipped");
+});
+
+test("the scratch index rereads only changed files, drops deleted ones after a complete walk, and a damaged index keeps every agent pin until it is rebuilt", t => {
+  const cache = cacheFixture(t), index = join(cache, "nts-full-check/pin-citations.json"), notes = join(cache, "nts-scratch/512/notes.md");
+  const [a, b] = ["5e".repeat(6), "6f".repeat(6)];
+  mkdirSync(dirname(notes), { recursive: true });
+  writeFileSync(notes, `pin ${a}\n`);
+  writeFileSync(join(cache, "nts-scratch/512/kept.md"), "nothing\n");
+  let expire = false;
+  const reads: string[] = [];
+  const pass = () => citationIndexPass([512], { cache, index, commits: () => new Set([a, b]), expired: () => expire,
+    read: path => { reads.push(path.slice(cache.length + 1)); return fileMentions(path); } });
+  const first = pass();
+  assert.ok(first.complete);
+  assert.deepEqual([...first.cited.keys()], [a]);
+  assert.deepEqual(reads.splice(0).sort(), ["nts-scratch/512/kept.md", "nts-scratch/512/notes.md"]);
+  // An unchanged file is not read again: it cites from its entry.
+  const again = pass();
+  assert.ok(again.complete);
+  assert.deepEqual([[...again.cited.keys()], reads.splice(0)], [[a], []]);
+  // The same size and mtime, other bytes: ctime moves, and the file is read again.
+  const { mtime } = lstatSync(notes);
+  writeFileSync(notes, `pin ${b}\n`);
+  utimesSync(notes, mtime, mtime);
+  const changed = pass();
+  assert.ok(changed.complete);
+  assert.deepEqual([[...changed.cited.keys()], reads.splice(0)], [[b], ["nts-scratch/512/notes.md"]]);
+  // Deleted, its entry goes after a complete walk.
+  rmSync(notes);
+  const after = pass();
+  assert.ok(after.complete);
+  assert.deepEqual([...after.cited.keys()], []);
+  assert.equal(Object.values((JSON.parse(readFileSync(index, "utf8")) as { entries: Record<string, unknown> }).entries).filter(Boolean).length, 0);
+  // A damaged index is rebuilt from empty; a rebuild its deadline cuts short is no answer.
+  agentPin(cache, 4 * DAY);
+  for (const damage of ["{\"version\":1,\"entr", "{\"version\":99,\"entries\":{}}"]) {
+    writeFileSync(index, damage);
+    expire = true;
+    const observe = quiet({ files: open => citationIndexPass(open, { cache, index, commits: () => new Set([a, b]), expired: () => expire }) });
+    const result = count(pinInput(t, cache, { agentPins: observe }), KEEP);
+    assert.equal(removes(result), false);
+    assert.match(pinLine(result), /kept: open issues' scratch and runs' summaries not read whole \(index (unreadable|version 99 unknown), rebuilt from empty; its deadline came first; it goes on next pass\)$/);
+    assert.ok(result.notes.some(line => line.startsWith("agent pins not judged")));
+    expire = false;
+    assert.equal(removes(count(pinInput(t, cache, { agentPins: observe }), KEEP)), true, "a complete rebuild answers");
+  }
+});
+
+test("an unreadable file keeps every agent pin, and the walk still goes on past it", t => {
+  const cache = cacheFixture(t), index = join(cache, "nts-full-check/pin-citations.json"), locked = join(cache, "nts-scratch/512/a-locked.md");
+  const b = "6f".repeat(6);
+  mkdirSync(dirname(locked), { recursive: true });
+  writeFileSync(locked, "nothing\n");
+  chmodSync(locked, 0);
+  writeFileSync(join(cache, "nts-scratch/512/z.md"), `pin ${b}\n`);
+  agentPin(cache, 4 * DAY);
+  const reads: string[] = [];
+  const pass = (open: readonly number[]) => citationIndexPass(open, { cache, index, commits: () => new Set([b]), expired: () => false,
+    read: path => { reads.push(path.slice(cache.length + 1)); return fileMentions(path); } });
+  const blocked = count(pinInput(t, cache, { agentPins: quiet({ files: pass }) }), KEEP);
+  assert.equal(removes(blocked), false);
+  assert.match(pinLine(blocked), /kept: open issues' scratch and runs' summaries not read whole \(index missing, rebuilt from empty; unreadable: ~\/\.cache\/nts-scratch\/512\/a-locked\.md \(EACCES\)\)$/);
+  assert.deepEqual(reads.splice(0), ["nts-scratch/512/a-locked.md", "nts-scratch/512/z.md"], "the file after it is read");
+  chmodSync(locked, 0o644);
+  const readable = pass([512]);
+  assert.ok(readable.complete);
+  assert.deepEqual([[...readable.cited.keys()], reads.splice(0)], [[b], ["nts-scratch/512/a-locked.md"]]);
+});
+
+test("every unavailable source, live use, a held pin and an untrusted record keep agent pins", t => {
+  const cache = cacheFixture(t);
+  agentPin(cache, 4 * DAY);
+  const failing = (what: string) => () => { throw Error(`${what} unreadable`); };
+  for (const [over, why] of [
+    [{ agentPins: quiet({ main: failing("main") }) }, /kept: citations unavailable \(main unreadable\)$/],
+    [{ agentPins: quiet({ branches: failing("branches") }) }, /kept: citations unavailable \(branches unreadable\)$/],
+    [{ agentPins: quiet({ files: failing("files") }) }, /kept: citations unavailable \(files unreadable\)$/],
+    [{ agentPins: quiet({ files: () => ({ complete: false, why: "unreadable: x (EACCES)" }) }) }, /kept: open issues' scratch and runs' summaries not read whole \(unreadable: x \(EACCES\)\)$/],
+    [{ readOpenIssues: failing("open issue texts") }, /kept: citations unavailable \(open issue texts unreadable\)$/],
+    [{ issues: { error: "gh down" } }, /kept: open issues unavailable \(gh down\)$/],
+    [{ agentPins: undefined }, /kept: agent pin observations unavailable$/],
+    [{ agentPins: quiet({ uses: paths => new Map(paths.map(path => [path, "process 42 owns cwd in " + path])) }) }, /kept: process 42 owns cwd in \S+$/],
+    [{ agentPins: quiet({ uses: failing("processes") }) }, /kept: live use unknown \(processes unreadable\)$/],
+  ] as const) {
+    const result = count(pinInput(t, cache, over as Partial<CountInput>), KEEP);
+    assert.equal(removes(result), false, String(why));
+    assert.match(pinLine(result), why);
+  }
+  // Held by a records run, main's or verified's: not an agent's leftover at all.
+  for (const over of [{ held: [PIN] }, { main: PIN_SHA }, { verified: PIN_SHA }]) {
+    const result = count(pinInput(t, cache, over), KEEP);
+    assert.equal(pinLine(result), "");
+    assert.equal(removes(result), false);
+  }
+  // Records it cannot trust: missing, unreadable, naming another commit. A folder that is no pin is only named.
+  agentPin(cache, 4 * DAY, { sha: "e".repeat(40), provenance: null });
+  agentPin(cache, 4 * DAY, { sha: "f".repeat(40), provenance: "{\"sha\":" });
+  agentPin(cache, 4 * DAY, { name: "abababababab", sha: "cd".repeat(20) });
+  agentPin(cache, 4 * DAY, { name: "not-a-pin" });
+  const result = count(pinInput(t, cache), KEEP);
+  assert.match(pinLine(result, "e".repeat(12)), /kept: provenance unreadable \(ENOENT\)$/);
+  assert.match(pinLine(result, "f".repeat(12)), /kept: provenance unreadable \(SyntaxError|kept: provenance unreadable/);
+  assert.match(pinLine(result, "abababababab"), /kept: provenance names commit cdcdcdcdcdcd, not its folder's$/);
+  assert.match(pinLine(result, "not-a-pin"), /a pin main does not use \(it uses the pins of main and verified\)$/);
+  assert.deepEqual(result.removable.filter(one => one.path.includes("nts-pins")).map(one => one.path.split("/").at(-1)), [PIN]);
+});
+
+test("live use, read once for every pin: a process's working directory or a unit's command keeps only its own pin", async t => {
+  const cache = cacheFixture(t), [cwd, named, free] = ["1", "2", "3"].map(c => agentPin(cache, 4 * DAY, { sha: c.repeat(40) }));
+  const tag = randomUUID().slice(0, 8), scope = `nts-count-agent-pin-${tag}.scope`, service = `nts-count-agent-pin-${tag}.service`;
+  const ctl = (...args: string[]) => testUserManager("systemctl", args, { once: true });
+  const inPin = startTestUnit(["--scope", "--collect", "--quiet", `--unit=${scope}`, "tail", "-f", "/dev/null"], { env: fixtureEnvironment(t), cwd: cwd! });
+  t.after(async () => { ctl("stop", scope); await inPin.ended; });
+  const byUnit = startTestUnit(["--collect", "--quiet", `--unit=${service}`, "sh", "-c", "exec tail -f /dev/null", `${named!}/nts`], { env: fixtureEnvironment(t) });
+  t.after(async () => { ctl("stop", service); await byUnit.ended; });
+  // The mount rule is assertUnusedFolder's own; a fixture's host observations need not know this folder's device.
+  const noMount = () => undefined;
+  // A process in the middle of its exec cannot be read for that moment, and liveUses fails closed on it.
+  let uses = new Map<string, string>() as ReadonlyMap<string, string>;
+  const observed = () => {
+    try { uses = liveUses([cwd!, named!, free!], noMount); }
+    catch (error) { if (String(error).includes("EACCES")) return false; throw error; }
+    return uses.has(cwd!) && uses.has(named!);
+  };
+  await waitFor("the scope's process and the unit observed", observed, { stopped: inPin.stopped });
+  const shown = JSON.stringify([...uses]);
+  assert.match(uses.get(cwd!) ?? "", /^process \d+ owns cwd in /, shown);
+  assert.match(uses.get(named!) ?? "", new RegExp(`^unit ${service} owns ExecStart argument `), shown);
+  assert.equal(uses.has(free!), false, shown);
+  assert.equal(liveUses([free!], path => `a mount at ${path}`).get(free!), `a mount at ${free!}`);
+});
+
+test("a staged pin goes like any agent's pin once past three days, never within a day", t => {
+  const cache = cacheFixture(t);
+  agentPin(cache, 12 * 3_600_000, { name: `${PIN}.partial-4242`, provenance: null });
+  agentPin(cache, 4 * DAY, { name: `${"9".repeat(12)}+${"8".repeat(12)}.partial-17`, sha: "9".repeat(40), provenance: null });
+  const result = count(pinInput(t, cache), KEEP);
+  assert.equal(pinLine(result, `${PIN}.partial-4242`), "");
+  assert.equal(removes(result, `${"9".repeat(12)}+${"8".repeat(12)}.partial-17`), true);
+});
+
+test("the sweep reads every guard again: a new comment, verified moving onto it, a records run or a replaced folder keeps it", t => {
+  const cache = cacheFixture(t);
+  const cases: [string, (state: { texts: OpenIssueText[]; refs: { main: string; verified: string; held: string[] } }) => void, RegExp][] = [
+    ["comment", state => { state.texts.push({ number: 512, text: `now cited: ${PIN}` }); }, /cited by open issue #512/],
+    ["verified", state => { state.refs.verified = PIN_SHA; }, /now the pin of main or verified/],
+    ["held", state => { state.refs.held = [PIN]; }, /a records run holds it now/],
+    // Moved aside, not removed: a removed folder's inode can be reused at once.
+    ["replaced", () => { renameSync(join(cache, "nts-pins", PIN), join(cache, "nts-pins-moved-aside")); agentPin(cache, 4 * DAY); }, /folder changed since count/],
+  ];
+  for (const [, change, kept] of cases) {
+    agentPin(cache, 4 * DAY);
+    const state = { texts: [{ number: 512, text: "an open task" }] as OpenIssueText[], refs: { main: MAIN, verified: VERIFIED, held: [] as string[] } };
+    const result = count(pinInput(t, cache, { readOpenIssues: () => [...state.texts], agentPins: quiet({ refs: () => state.refs }) }), KEEP);
+    const rows = result.removable.filter(one => one.path.endsWith(PIN));
+    assert.equal(rows.length, 1);
+    change(state);
+    const [line] = sweep(rows, cache);
+    assert.match(line!, /^kept ~\/\.cache\/nts-pins\/4c1a2b3c4d5e: /);
+    assert.match(line!, kept);
+    assert.equal(existsSync(join(cache, "nts-pins", PIN)), true);
+  }
 });

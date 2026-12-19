@@ -13,13 +13,15 @@ import {binaryPinDiagnostics,type PinOwnerObservation} from '../gate/binary-pins
 import {listedCgroupPopulated} from '../gate/host-observations.ts';
 import {rankHierarchySlice} from '../gate/scopes/bound-slice.ts';
 import {gitArguments} from "../gate/git-arguments/main.ts";
+import {classifyPin,judgeAgentPins,liveAgentPins,type AgentPin,type AgentPinObservations} from './agent-pins.ts';
 // The count step (docs/workflow.md, The machine: "the full check counts
 // them"). Red when a branch is named by no open issue nor docs/plan.md, a worktree is
 // outside the pool, or ~/.cache holds an nts folder no entry of keep.json
 // keeps, or a node test root a stopped runner left (n<pid in base 36>), or
 // an empty nts slice is bound to no active unit. Each red line names the
 // item and why. The full check removes aged scratch from stopped runs,
-// its own unused compiler pins, aged gate logs, full-check run folders past
+// its own unused compiler pins, workers' pins three days unused that nothing
+// cites (agent-pins.ts), aged gate logs, full-check run folders past
 // their declared age, and issue scratch three days after its issue closed
 // when nothing cites it (issue-scratch.ts). It stops an empty nts slice
 // bound to no active unit by name.
@@ -114,6 +116,8 @@ export type CountInput = {
   verified: string | null;
   /** The pins the full check's records units record with now (service.ts's recordingPins), by folder name. */
   held?: string[] | Unavailable;
+  /** What the agent-pin kind reads (agent-pins.ts); absent keeps every agent pin. */
+  agentPins?: AgentPinObservations;
   fullCheckRuns?: RunRetention;
   /** The user manager's loaded slices, or why they could not be read. */
   slices: Slice[] | Unavailable;
@@ -273,7 +277,7 @@ function folders(dir: string, stat: FolderStat = lstatSync): Entry[] {
  */
 
 export type Context = { cache: string; main: string | null; verified: string | null; held: readonly string[] | Unavailable; now: number; root: string; plan: string; folderStat?: FolderStat;
-  issues:CountInput['issues'];fullCheckRuns?:RunRetention;
+  issues:CountInput['issues'];fullCheckRuns?:RunRetention;agentPins?:AgentPinObservations;
   /** This count's one read of the open issues' texts, and a fresh read for the sweep. */
   openIssues:()=>readonly OpenIssueText[];readOpenIssues:()=>readonly OpenIssueText[];
   /** The issue folders found, judged together once the walk ends. */
@@ -428,14 +432,29 @@ function judgeFolder(entry: Entry, keep: Keep, context: Context, removable: Remo
       // verified move past that run: the pin is in use until the unit ends.
       if(unavailable(context.held)){notes.push(`${display(entry.path,context)}: controller pin references unavailable (${context.held.error})`);break;}
       const used = new Set(["tree", "target", "build.lock", ...[context.main, context.verified].flatMap(sha => sha ? [sha.slice(0, 12)] : []), ...context.held]);
+      const unused = (child: Entry) => `${display(child.path, context)}: a pin main does not use (it uses the pins of main${context.verified ? " and verified" : ""})`;
+      const agents: AgentPin[] = [];
       for (const child of children) {
         if (used.has(child.name) || (child.name.includes(".partial-") && context.now - child.mtimeMs < DAY)) continue;
-        lines.push(`${display(child.path, context)}: a pin main does not use (it uses the pins of main${context.verified ? " and verified" : ""})`);
-        // Only the full check's own, a day old, and named by no task: an
-        // agent's pin is a peer's evidence and stays a line.
-        if (fullCheckPin(child.path) && context.now - child.mtimeMs > DAY && !context.plan.includes(child.name)) {
-          removable.push({ path: child.path, why: `the full check's pin of ${child.name}, neither main's nor verified's` });
+        // The full check's own, a day old, and named by no task.
+        if (fullCheckPin(child.path)) {
+          lines.push(unused(child));
+          if (context.now - child.mtimeMs > DAY && !context.plan.includes(child.name))
+            removable.push({ path: child.path, why: `the full check's pin of ${child.name}, neither main's nor verified's` });
+          continue;
         }
+        // An agent's pin is a peer's evidence: it goes only when nothing cites it (agent-pins.ts).
+        const entry = classifyPin(child.path, child.name, child.mtimeMs);
+        if (entry.kind === "agent") agents.push(entry.pin);
+        else lines.push(entry.kind === "kept" ? `${unused(child)}; kept: ${entry.why}` : unused(child));
+      }
+      const judged = judgeAgentPins(agents, { now: context.now, display: path => display(path, context), open: context.issues,
+        openIssues: context.openIssues, readOpenIssues: context.readOpenIssues, ...(context.agentPins ? { observe: context.agentPins } : {}) });
+      notes.push(...judged.notes);
+      for (const pin of agents) {
+        const verdict = judged.verdicts.get(pin.path)!;
+        lines.push(`${display(pin.path, context)}: an agent's pin main does not use; ${verdict.line}`);
+        if (verdict.removable) removable.push({ path: pin.path, ...verdict.removable });
       }
       break;
     }
@@ -576,7 +595,7 @@ function incrementalLines(input: CountInput, keep: Record<string, Keep>, context
 function cacheLines(input: CountInput, keep: Record<string, Keep>, red: string[], removable: Removable[],notes:string[],notices:string[]): void {
   const readOpenIssues=input.readOpenIssues??(()=>{throw Error('open issue citations unavailable (not observed)');});
   const context: Context = { cache: input.cache, main: input.main, verified: input.verified, held: input.held ?? [], now: input.now, root: input.root, plan: input.plan, folderStat: input.folderStat,
-    issues:input.issues,fullCheckRuns:input.fullCheckRuns,openIssues:once(readOpenIssues),readOpenIssues,issueFolders:[] };
+    issues:input.issues,fullCheckRuns:input.fullCheckRuns,...(input.agentPins?{agentPins:input.agentPins}:{}),openIssues:once(readOpenIssues),readOpenIssues,issueFolders:[] };
   for (const entry of folders(input.cache, input.folderStat).filter(entry => ntsCacheName(entry.name))) {
     const legacy=/^nts-([1-9][0-9]*)-scratch$/.exec(entry.name);
     if(legacy){issueScratch(entry,Number(legacy[1]),context);continue;}
@@ -882,7 +901,9 @@ function readSlices(repo: string): { slices: Slice[]; activeUnits: string[]; mea
   }
 }
 
-export function gather(repo: string, cache = join(homedir(), ".cache"), now = Date.now()): CountInput {
+/** `readHeld` reads the records runs' pins again before the sweep removes an agent's pin (service.ts's recordingPins). */
+export function gather(repo: string, cache = join(homedir(), ".cache"), now = Date.now(),
+  readHeld: () => readonly string[] = () => { throw Error("records runs' pins not observed"); }): CountInput {
   const git = (args: string[]) => {
     const r = read("git",gitArguments( args), repo);
     if (!r.ok) throw new Error(`git ${args.join(" ")}: ${r.error}`);
@@ -911,6 +932,7 @@ export function gather(repo: string, cache = join(homedir(), ".cache"), now = Da
     }),
     issueScratch:liveIssueScratch(repo),
     fullCheckRuns:liveRunRetention(repo,fullCheckLayout(cache)),
+    agentPins:liveAgentPins(repo,cache,readHeld),
     worktrees: parseWorktrees(git(["worktree", "list", "--porcelain"])),
     shared: dirname(git(["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim()),
     cache,

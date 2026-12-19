@@ -2365,6 +2365,45 @@ the tooling strict checker owns the source's type checking.
   it counts. It removes scratch left by stopped runs past the root's age in
   `keep.json` once everything inside has settled for that long. It removes
   its day-old pins of commits outside `main` and `verified` that no task names.
+  It removes a worker's pin (`tooling/full-check/agent-pins.ts`) once
+  all of these hold:
+  - its commit is neither `main`'s nor `verified`'s, and no records run holds it;
+  - its folder and everything inside are more than three days old. pin.ts
+    stamps the folder whenever it hands a cached pin out, so the three days
+    count from its last use;
+  - no live process or unit uses it;
+  - nothing cites it.
+  - **A citation** is the pin's sha12 (its commit's first twelve hex digits)
+    not preceded by a hex digit. The path `nts-pins/<key>`, the bare key and
+    the full sha all count. The sources are:
+    - an open issue's body or comments;
+    - any committed file on main;
+    - a commit an open issue's local branch owns, or a file that branch
+      changed;
+    - the `summary.json` of a run under `~/.cache/nts-gate/runs`,
+      `nts-landing/runs` or `nts-full-check/runs`, while the run exists;
+    - a file under an open issue's scratch: its text, its name or a link's
+      target.
+  - **The scratch and the runs' summaries are read through an index**
+    (`~/.cache/nts-full-check/pin-citations.json`, versioned and written
+    atomically). It keys each file by its path, inode, size, mtime and
+    ctime, so each pass rereads only changed files. A file with a NUL in
+    its first 8 KiB is binary and is skipped. A pass has its own deadline:
+    one cut short keeps its progress for the next pass, and only a walk
+    that reaches its end drops the entries of files that are gone. The walk
+    goes on past an unreadable file, which still keeps every agent pin.
+  - **Every source fails closed.** A source that cannot be read whole keeps
+    every agent pin and is a note, and so does a damaged index until a
+    complete walk has rebuilt it. Each pin is kept, and named with its
+    reason, when its record cannot be trusted: a missing or unreadable
+    `provenance.json`, or one that names another commit. A folder that is
+    plainly no pin is only named. A staged `.partial-*` pin is skipped for
+    a day, then judged like any agent pin.
+  - **Before each removal** the sweep reads the open issues' texts again,
+    with main and the branches; the index stands from the count. It also
+    reads main, `verified`, the records runs' pins, the folder's identity,
+    its age and its live use.
+  To keep a pin you still need, cite it in your issue.
   It removes hand-run gate logs (`~/.cache/nts-gate/runs`) and inner run logs
   (`~/.cache/nts-inner`) past three days if nothing inside changed in that
   time. It removes full-check run folders past their declared age in
@@ -3959,8 +3998,10 @@ death; an absent timestamp remains explicit after forced termination.
   landing, tasks that land within a day, agents per task, and the fresh start
   ([log](records/notebooks/decisions-log.md#fresh-start-11-06)).
 - **The full check sweeps approved leftovers** (11-08, 11-09, 11-10,
-  11-29): stopped runs' scratch past its age by `keep.json`'s rule, its own
-  pins of commits that are neither `main` nor `verified`, the logs of gates
+  11-29, 12-19): stopped runs' scratch past its age by `keep.json`'s rule, its own
+  pins of commits that are neither `main` nor `verified`, workers' pins
+  three days after their last use that nothing cites (the owner's standing
+  rule of 12-19), the logs of gates
   run by hand past three days, full-check run folders past their declared
   age with the hourly sweep's retention guards, and an empty nts slice
   bound to no active unit and older than the count's hour, stopped
@@ -3968,7 +4009,8 @@ death; an absent timestamp remains explicit after forced termination.
   ([log](records/notebooks/decisions-log.md#the-full-check-sweeps-11-08),
   [log](records/notebooks/decisions-log.md#hand-run-gate-logs-are-swept-11-09),
   [log](records/notebooks/decisions-log.md#the-full-check-stops-empty-unbound-nts-slices-11-10),
-  [log](records/notebooks/decisions-log.md#full-check-run-folders-are-swept-11-29)).
+  [log](records/notebooks/decisions-log.md#full-check-run-folders-are-swept-11-29),
+  [log](records/notebooks/decisions-log.md#uncited-agent-pins-are-swept-12-19)).
 - **Streams, groups and tasks** (11-10): a stream holds foundation and theme
   groups; a group names its design and rows or executable contracts and
   holds independently landable tasks. Only a ready leaf carries `task`.

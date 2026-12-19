@@ -6439,3 +6439,23 @@ costs, so raw events are evidence only while someone may debug the failure.
 ordered ages; the ledger records each summary's facts and the policy ages them, and
 every removal still re-reads the summary and rechecks its digest.
 [Workflow](../../workflow.md#decisions)
+
+## Uncited agent pins are swept (12-19)
+
+The owner approved a standing sweep kind on 12-19 (#1716): the hourly sweep
+removes a worker's compiler pin under `~/.cache/nts-pins` once all of these
+hold. Its commit is neither main's nor verified's. It has not been used for
+three days. Nothing uses it. Nothing cites it: no open issue's text or
+comments, no open issue's branch, no file on main, no file under an open
+issue's scratch, and no run summary. The pins held 749 folders and 51 GB
+that were neither main's nor verified's, and only the full check's own pins
+were ever removed. Citation decides, not age, because on 10-15 an age-only
+delete removed a bisect pin a lane was still citing. A pin can be rebuilt
+from its commit with `tooling/conformance/pin.ts`.
+
+The design reads the open issues' scratch (127 GB, 1.2M files on 12-19)
+through a per-file index. A full grep of it took four and a half minutes
+inside an hourly count that was already near its 30-minute bound. pin.ts
+stamps a pin when it hands it out again, so the three days count from its
+last use. [Workflow](../../workflow.md#decisions)
+
