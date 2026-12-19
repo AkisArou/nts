@@ -39,8 +39,10 @@ test(`a snapshot captured by ${producer} loads in ${consumer}, and a changed ima
   // Control: the same consumer step, its capability naming another revision.
   const {root:other,prepared:control}=await captured(t,producer);
   const refused=await asStep(consumer,()=>{
-    const cap=JSON.parse(process.env.NTS_ORACLE_DEPENDENCIES!);cap.sourceRevision='0'.repeat(40);
-    process.env.NTS_ORACLE_DEPENDENCIES=JSON.stringify(cap);
+    // The capability and the context that owns it name it alike, as a handoff does.
+    const raw=JSON.stringify({...JSON.parse(process.env.NTS_ORACLE_DEPENDENCIES!),sourceRevision:'0'.repeat(40)}),context=JSON.parse(process.env.NTS_GATE_ENV_CONTEXT!);
+    context.owned.NTS_ORACLE_DEPENDENCIES=raw;context.report.host.NTS_ORACLE_DEPENDENCIES=raw;
+    process.env.NTS_ORACLE_DEPENDENCIES=raw;process.env.NTS_GATE_ENV_CONTEXT=JSON.stringify(context);
     return execute(other,control);
   });
   assert.notEqual(refused.status,0);assert.match(refused.stderr,/oracle dependency snapshot identity mismatch/);
