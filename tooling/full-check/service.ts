@@ -3574,10 +3574,13 @@ function countEffects(layout: Layout): CountEffects {
  * deadline and removes nothing; the hourly one stops reading at its deadline. */
 function upkeepEffects(inventoryOnly: boolean): UpkeepEffects {
   return {
-    prunePool: () => pruneLines(new Pool(POOL_HOME, { root: sharedCheckout(ROOT) }).prune({
-      phase: name => { stamp(`pool: ${name} starts`); const started = performance.now();
-        return () => stamp(`pool: ${name} took ${((performance.now() - started) / 1000).toFixed(1)} s`); },
-    })),
+    prunePool: () => {
+      const host = hostObservations();
+      return pruneLines(new Pool(POOL_HOME, { root: sharedCheckout(ROOT) }).prune({
+        phase: name => { stamp(`pool: ${name} starts`); const started = host.now();
+          return () => stamp(`pool: ${name} took ${((host.now() - started) / 1000).toFixed(1)} s`); },
+      }));
+    },
     pruneNodeCache: () => pruneNodeCompileCache(),
     pruneCosts: () => {
       const host = hostObservations();
@@ -3592,9 +3595,9 @@ function upkeepEffects(inventoryOnly: boolean): UpkeepEffects {
  * it. Each owner's own bound stops its unit, so a wedged owner leaves time
  * for the others and for the count. */
 function runBoundedUpkeep(layout: Layout): Promise<void> {
-  const units = systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank));
-  return runUpkeepOwners((owner, boundS) => upkeepUnit(owner, boundS, { units, dir: layout.upkeep, cwd: ROOT,
-    command: [process.execPath, fileURLToPath(import.meta.url), "--count-upkeep", owner] }), stamp);
+  const units = systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank)), clock = hostObservations().now;
+  return runUpkeepOwners((owner, boundS) => upkeepUnit(owner, boundS, { units, dir: layout.upkeep, cwd: ROOT, clock,
+    command: [process.execPath, fileURLToPath(import.meta.url), "--count-upkeep", owner] }), stamp, clock);
 }
 
 /** The hourly unit's activation bounds the wait as well as the count. */

@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { closeSync, constants, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gateCpus, inheritedCpus } from "../gate/affinity.ts";
+import { hostObservations } from "../gate/host-observations.ts";
+import { ownMemory } from "../gate/test-memory.ts";
 import { generatedJavaScript } from "../gate/generated-javascript.ts";
 import { fixtureEnvironment } from "../gate/test-environment.ts";
 import { testScratch } from "../gate/test-scratch.ts";
@@ -43,37 +46,47 @@ function ownedPrefix(t: TestContext): string {
   return prefix;
 }
 
-// An owner's work, as its unit runs it: it says what it is doing, then either
-// writes its outcome as its last act or blocks with a child of its own that
-// beats a heartbeat file.
+// An owner's work, as its unit runs it: it says what it is doing, then
+// either writes its outcome as its last act, or blocks with a child of its
+// own. The child holds the write end of a FIFO the test reads, and stays
+// alive on a pipe from its parent that is never closed.
 const OUTCOME = new URL("./background.ts", import.meta.url).href;
-const work = (blocks: boolean, heartbeat: string) => generatedJavaScript(`
+const CHILD = "const fs=require('node:fs');const fd=fs.openSync(process.argv[1],'w');fs.writeSync(fd,'alive\\n');process.stdout.write('ready\\n');process.stdin.resume();";
+const work = (blocks: boolean, fifo: string) => generatedJavaScript(`
 const {spawn}=require("node:child_process");
 const outcome=process.argv.find(arg=>arg.startsWith("--outcome=")).slice(10);
 console.log("raw costs: reading summaries");
 if(${blocks}){
-  spawn(process.execPath,["-e","setInterval(()=>require('node:fs').writeFileSync(process.argv[1],String(Date.now())),50)",${JSON.stringify(heartbeat)}],{stdio:"ignore",detached:true}).unref();
-  setInterval(()=>{},1000);
+  const child=spawn(process.execPath,["-e",${JSON.stringify(CHILD)},${JSON.stringify(fifo)}],{stdio:["pipe","pipe","inherit"]});
+  child.stdout.once("data",()=>console.log("raw costs: a child of its own runs"));
 }else import(${JSON.stringify(OUTCOME)}).then(({writeOutcome})=>writeOutcome(outcome,{status:0}));`);
 
 test("an owner blocked past its bound is stopped with its whole cgroup and named, and the owners after it still run", async t => {
-  const dir = testScratch(t, "upkeep-units"), prefix = ownedPrefix(t), heartbeat = join(dir, "grandchild-heartbeat");
+  const dir = testScratch(t, "upkeep-units"), prefix = ownedPrefix(t), fifo = join(dir, "child-holds");
+  const made = spawnSync("mkfifo", [fifo], { encoding: "utf8" });
+  assert.equal(made.status, 0, made.stderr);
+  // Opened before the owner starts, so the child's open for writing never waits.
+  const reader = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+  t.after(() => closeSync(reader));
   const units = systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank));
+  // This control's subject is a unit's real lifetime, so its clock is live.
+  const clock = hostObservations(ownMemory(join(dir, "observations"), { clock: { kind: "live" } })).now;
   const printed: string[] = [], lines: string[] = [];
-  await assert.rejects(runUpkeepOwners((owner, bound) => upkeepUnit(owner, owner === "raw-costs" ? 2 : bound, {
-    units, prefix, dir: join(dir, "upkeep"), cwd: dir, print: text => printed.push(text),
-    command: [process.execPath, "-e", work(owner === "raw-costs", heartbeat), "--"],
-    wait: () => new Promise(resolve => setTimeout(resolve, 100)),
-  }), line => lines.push(line)), { message: "raw-costs timed out after 2 s, its unit stopped" });
+  await assert.rejects(runUpkeepOwners((owner, bound) => upkeepUnit(owner, owner === "raw-costs" ? 5 : bound, {
+    units, prefix, dir: join(dir, "upkeep"), cwd: dir, clock, print: text => printed.push(text),
+    command: [process.execPath, "-e", work(owner === "raw-costs", fifo), "--"],
+  }), line => lines.push(line), clock), { message: "raw-costs timed out after 5 s, its unit stopped" });
   assert.deepEqual(lines.filter(line => !line.includes("starts")).map(line => line.replace(/ in [\d.]+ s$|, after [\d.]+ s$/, "")), [
     "upkeep node-cache: PASS",
-    "upkeep raw-costs: INSTRUMENT -- timed out after 2 s, its unit stopped",
+    "upkeep raw-costs: INSTRUMENT -- timed out after 5 s, its unit stopped",
     "upkeep pool: PASS",
   ]);
-  assert.deepEqual(printed.map(text => text.trim()), Array(3).fill("raw costs: reading summaries"), "each owner's own lines reach the journal, the stopped one's too");
-  // The blocked owner's own child was stopped with its unit.
-  assert.ok(existsSync(heartbeat), "the grandchild ran");
-  const beat = readFileSync(heartbeat, "utf8"), at = statSync(heartbeat).mtimeMs;
-  await new Promise(resolve => setTimeout(resolve, 500));
-  assert.deepEqual([readFileSync(heartbeat, "utf8"), statSync(heartbeat).mtimeMs], [beat, at], "no process of the stopped unit survives it");
+  assert.deepEqual(printed.map(text => text.trim()), ["raw costs: reading summaries",
+    "raw costs: reading summaries\nraw costs: a child of its own runs", "raw costs: reading summaries"],
+    "each owner's own lines reach the journal, the stopped one's too");
+  // The child wrote once; end of file then says no writer is left: the
+  // unit's stop took its child too. A surviving child reads as EAGAIN.
+  const buffer = Buffer.alloc(64);
+  assert.equal(buffer.toString("utf8", 0, readSync(reader, buffer)), "alive\n");
+  assert.equal(readSync(reader, buffer), 0, "no process of the stopped unit survives it");
 });

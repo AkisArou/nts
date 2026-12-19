@@ -73,7 +73,7 @@ export type OwnerRun = { state: "PASS" } | { state: "INSTRUMENT"; why: string };
 /** Run every owner, each bounded on its own, in order; one's failure or
  * timeout never stops the next. Throws naming each owner that did not pass. */
 export async function runUpkeepOwners(run: (owner: UpkeepOwner, boundS: number) => Promise<OwnerRun>, log: (line: string) => void,
-  clock: () => number = () => performance.now()): Promise<void> {
+  clock: () => number): Promise<void> {
   const failed: string[] = [];
   for (const owner of UPKEEP_OWNERS) {
     const bound = UPKEEP_BOUNDS_S[owner], started = clock();
@@ -101,7 +101,8 @@ export type UpkeepUnitOptions = {
   /** The owner's lines, once its unit is gone: the hourly journal's copy. */
   print?: (text: string) => void;
   wait?: () => Promise<void>;
-  clock?: () => number;
+  /** A monotonic clock in milliseconds (HostObservations' now). */
+  clock: () => number;
 };
 
 /**
@@ -111,7 +112,7 @@ export type UpkeepUnitOptions = {
  * One name per owner: a second cannot start while the first runs.
  */
 export async function upkeepUnit(owner: UpkeepOwner, boundS: number, options: UpkeepUnitOptions): Promise<OwnerRun> {
-  const { units, dir, clock = () => performance.now() } = options;
+  const { units, dir, clock } = options;
   const wait = options.wait ?? (() => new Promise<void>(resolve => setTimeout(resolve, 1_000)));
   const name = `${options.prefix ?? UPKEEP_UNIT_PREFIX}-${owner}`, log = join(dir, `${owner}.log`), outcome = join(dir, `${owner}.outcome.json`);
   mkdirSync(dir, { recursive: true });
