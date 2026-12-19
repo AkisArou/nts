@@ -20,17 +20,18 @@ import {MEASUREMENT_HOLD,MEASUREMENT_INTERRUPTION,MEASUREMENT_PROGRESS} from './
 import {proofAttempts,proofGateDirectory,proofVerdictDirectory} from '../landing/worker-proof-archive.ts';
 
 export const RAW_COST_COMPLETED_RUNS=3;
-/** How long past a run's recorded end each reason keeps its raw costs (the
- * owner's decision on #1699). A run held for several keeps the longest. */
-export const RAW_COST_KEEP_DAYS={
+/** How long past a run's recorded end its raw costs are kept, by why (the
+ * owner's decision on #1699). The owner's table classified each run by the
+ * first of these reasons it has, so the first that applies sets the age. */
+export const RAW_COST_KEEP_DAYS=[
   /** The run's own verdict is red. */
-  red:7,
+  {reason:'red',days:7},
   /** A hand-run or unknown environment: its summary never enters records. */
-  noncanonical:3,
+  {reason:'noncanonical',days:3},
   /** case_costs is missing or has reader errors. */
-  unmaterialized:14,
-} as const;
-export type RawCostKeep=keyof typeof RAW_COST_KEEP_DAYS;
+  {reason:'unmaterialized',days:14},
+] as const;
+export type RawCostKeep=(typeof RAW_COST_KEEP_DAYS)[number]['reason'];
 /** Version 2 records each summary's facts; the policy above reads them. */
 export const COST_LEDGER_VERSION=2;
 /** Each root's ledger sits beside its collector lock and is written only under it. */
@@ -40,7 +41,7 @@ export const costLedger=(root:string)=>root+'.cost-retention-ledger.json';
  * and why an unusable ledger was rebuilt. */
 export type CostInventory={root:string;parsed:number;ledgered:number;unread:number;deferredRemovals:number;rebuilt?:string};
 /** A removal, or under inventoryOnly a run that would be removed: its bytes,
- * and the keeps that had held it and have expired. */
+ * and the reasons whose ages released it (each summary's first reason). */
 export type CostRelease={run:string;allocatedBytes:number;expired:RawCostKeep[]};
 export type CostRetention={removed:CostRelease[];eligible:CostRelease[];kept:{run:string;reason:string;routine:boolean}[];inventory:CostInventory[]};
 type Options={roots:readonly string[];onlyRun?:string;host?:HostObservations;ownership?:ReclaimOwnership;removePayload?:(path:string,remove:()=>void)=>void;inventoryOnly?:boolean;
@@ -124,24 +125,29 @@ function decide(file:string):Decision{
   if(!completed&&verdict==='green')throw Error('interrupted or incomplete green cleanup');
   return {kind:'terminal',verdict,completed,canonical,materialized,summaryDigest:summary.digest,finished};
 }
-/** The keeps one summary's facts hold. The verdict counts for the run's own
- * summary; a proof attempt's summary contributes only its own facts. */
+/** The reasons one summary's facts hold, in RAW_COST_KEEP_DAYS's order. The
+ * verdict counts for the run's own summary; a proof attempt's summary
+ * contributes only its own facts. */
 function runKeeps(verdict:'green'|'red'|null,facts:{canonical:boolean;materialized:boolean}):RawCostKeep[]{
-  return [...verdict==='red'?['red' as const]:[],...facts.canonical?[]:['noncanonical' as const],...facts.materialized?[]:['unmaterialized' as const]];
+  const holds:Record<RawCostKeep,boolean>={red:verdict==='red',noncanonical:!facts.canonical,unmaterialized:!facts.materialized};
+  return RAW_COST_KEEP_DAYS.filter(keep=>holds[keep.reason]).map(keep=>keep.reason);
 }
 const DAY_MS=86_400_000;
 const described=(keeps:readonly RawCostKeep[])=>keeps.map(keep=>keep==='red'?'non-green run':keep==='noncanonical'?'noncanonical or unknown environment':
   'case_costs not materialized without reader errors').join(', ');
-/** Throws a routine keep until every keep's age past the run's end has
- * passed on the wall clock. An end later than the clock never expires. */
-function expire(keeps:readonly RawCostKeep[],finished:number,wallNow:()=>number,completed=true):void{
-  if(!keeps.length)return;
+/** Throws a routine keep until the first reason's age past the run's end has
+ * passed on the wall clock, and returns that reason. An end later than the
+ * clock never expires. */
+function expire(keeps:readonly RawCostKeep[],finished:number,wallNow:()=>number,completed=true):RawCostKeep|null{
+  const first=RAW_COST_KEEP_DAYS.find(keep=>keep.reason===keeps[0]);
+  if(!first)return null;
   const now=wallNow();
-  const days=Math.max(...keeps.map(keep=>RAW_COST_KEEP_DAYS[keep])),what=described(keeps)+(completed?'':' without completion facts');
+  const days=first.days,what=described(keeps)+(completed?'':' without completion facts');
   if(!Number.isFinite(now))throw new RoutineKeep(`${what}: the wall clock is not a time`);
   if(finished>now)throw new RoutineKeep(`${what}: its recorded end ${new Date(finished).toISOString()} is after the wall clock`);
   const until=finished+days*DAY_MS;
-  if(now<until)throw new RoutineKeep(`${what}: raw costs kept ${days} days, until ${new Date(until).toISOString()}`);
+  if(now<until)throw new RoutineKeep(`${what}: raw costs kept ${days} days (${first.reason}), until ${new Date(until).toISOString()}`);
+  return first.reason;
 }
 class RoutineKeep extends Error{}
 /** The pass's deadline left this summary unread; its run waits for the next pass. */
@@ -316,19 +322,17 @@ export function pruneRawCosts(options:Options):CostRetention{
         try{
           if(options.onlyRun!==undefined&&resolve(run)!==resolve(options.onlyRun))throw new RoutineKeep('outside selected candidate');
           if(place<RAW_COST_COMPLETED_RUNS)throw new RoutineKeep('newest three completed runs');
-          const runHeld=runKeeps(decision.verdict,decision);
-          expire(runHeld,decision.finished,now,decision.completed);
+          const released=expire(runKeeps(decision.verdict,decision),decision.finished,now,decision.completed);
           decisions.confirm(row.summary,decision);
-          const expired=new Set(runHeld);
+          const expired=new Set(released?[released]:[]);
           let removedBytes:number|undefined;
           for(const measurement of row.payloads)try{
             const measurementIdentity=directory(measurement);
             const evidenceFile=join(measurement,'summary.json');
             const evidence=evidenceFile===row.summary?row.terminal:terminal(measurement,evidenceFile,decisions);
             if(evidence!==row.terminal){
-              const held=runKeeps(null,evidence.decision);
-              expire(held,evidence.finished,now);
-              for(const keep of held)expired.add(keep);
+              const attempt=expire(runKeeps(null,evidence.decision),evidence.finished,now);
+              if(attempt)expired.add(attempt);
             }
             decisions.confirm(evidenceFile,evidence.decision);
             const receipt=join(measurement,'.cost-retention.json');
@@ -366,7 +370,7 @@ export function pruneRawCosts(options:Options):CostRetention{
             removedBytes=(removedBytes??0)+allocatedBytes;
           }catch(error){keep(run,error);}
           if(removedBytes!==undefined)(options.inventoryOnly?result.eligible:result.removed)
-            .push({run,allocatedBytes:removedBytes,expired:Object.keys(RAW_COST_KEEP_DAYS).filter(keep=>expired.has(keep as RawCostKeep)) as RawCostKeep[]});
+            .push({run,allocatedBytes:removedBytes,expired:RAW_COST_KEEP_DAYS.map(keep=>keep.reason).filter(reason=>expired.has(reason))});
         }catch(error){keep(run,error);}
       }
       ledger.forgetMissing();

@@ -2635,16 +2635,19 @@ the tooling strict checker owns the source's type checking.
   in each declared run root and every held, unfinished or unknown run. Older
   runs keep raw costs for a fixed time past the end their summary records
   (`started` plus `wall_s`), by why they are kept; `RAW_COST_KEEP_DAYS` in
-  `tooling/full-check/cost-retention.ts` owns the ages:
+  `tooling/full-check/cost-retention.ts` owns the ages, as an ordered list:
 
-  | Kept because | Raw costs kept past the run's end |
+  | Kept because, first that applies | Raw costs kept past the run's end |
   |---|---|
   | the run's verdict is red, completed or not | 7 days |
   | a noncanonical or unknown environment (a gate run by hand) | 3 days |
   | `case_costs` missing or with reader errors | 14 days |
 
-  A run held for several reasons keeps the longest. A proof attempt's own
-  summary adds its environment and `case_costs` reasons, not its verdict. Partial
+  The first reason a run has sets its age, never a longer later one: the
+  owner chose the ages over a table that classified each run by its first
+  reason, so a red hand run keeps 7 days and a hand run whose case costs
+  failed keeps 3. A proof attempt's own summary is aged the same way by its
+  environment and `case_costs`, not its verdict. Partial
   coverage remains in its summary and does not by itself retain raw. A
   reason whose age cannot be computed (no valid `started` or `wall_s`, or an
   end later than the wall clock) keeps raw costs as a routine keep naming the
@@ -2654,8 +2657,8 @@ the tooling strict checker owns the source's type checking.
   lock and absent process/unit holders authorize every removal. A durable
   identity receipt allows an interrupted detachment to resume. Only `costs/`
   is removed: summaries and logs keep their existing retention. The journal
-  names each removal with the reasons that expired and the bytes the pass
-  released.
+  names each removal with the reason whose age released it and the bytes the
+  pass released.
 - **Census phase CPU explains the retained step total.** TypeScript and
   test262 backend steps publish disjoint materialization, native capture and
   checking, lowering and preparation, emission, host compilation and linking,
@@ -3197,8 +3200,8 @@ the first node task.
 - **Gate disk reclamation follows declared writers.** Older green raw costs
   can go only after a known materialized summary with zero reader errors,
   beyond the newest three completed runs. Red, hand-run and unmaterialized
-  runs keep raw costs 7, 3 and 14 days past their recorded end, the longest
-  applying (`RAW_COST_KEEP_DAYS`;
+  runs keep raw costs 7, 3 and 14 days past their recorded end, the first
+  reason a run has setting its age (`RAW_COST_KEEP_DAYS`;
   [log](records/notebooks/decisions-log.md#raw-costs-expire-by-why-they-are-kept-12-19)).
   Only declared gate-run roots are
   inventoried; routine non-runs and known red policy keeps stay quiet.

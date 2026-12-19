@@ -6426,12 +6426,16 @@ it is built. [Replay record](../admission-replay-1678.md),
 The owner answered #1699 on 12-19: raw `costs/` of a red run are kept 7 days,
 of a gate run by hand (noncanonical or unknown environment) 3 days, and of a
 run whose case costs did not materialize 14 days, each counted from the end
-its summary records. Before, every such run kept its raw events forever,
+its summary records. The question's table classified each run by its first
+reason (red, then environment, then case costs), so the first reason a run
+has sets its age: most hand runs also carry case-cost reader errors, and a
+longest-wins rule would have held 49 of them (6.2 GB) 14 days instead of 3.
+Before, every such run kept its raw events forever,
 32.6 GB over the three declared run roots on 12-19
 (`~/.cache/nts-scratch/1632/reasons.tsv`), while the disk fell under its
 floor twice on 12-18. The summaries already hold the materialized case
 costs, so raw events are evidence only while someone may debug the failure.
 `RAW_COST_KEEP_DAYS` in `tooling/full-check/cost-retention.ts` holds the
-ages; the ledger records each summary's facts and the policy ages them, and
+ordered ages; the ledger records each summary's facts and the policy ages them, and
 every removal still re-reads the summary and rechecks its digest.
 [Workflow](../../workflow.md#decisions)

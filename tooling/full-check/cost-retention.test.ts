@@ -362,7 +362,8 @@ test('rows of summaries that are gone leave the ledger',t=>{
 
 
 // The owner's ages (#1699). Each keep ages from the run's recorded end,
-// started + wall_s, on the host's wall clock; the longest applicable keep wins.
+// started + wall_s, on the host's wall clock; the first reason that applies,
+// in RAW_COST_KEEP_DAYS's order, sets the age.
 const DAY=86_400_000,YEAR=365*DAY;
 const edit=(run:string,change:(summary:Record<string,any>)=>void)=>{
   const file=join(run,'summary.json'),summary=JSON.parse(readFileSync(file,'utf8'));change(summary);writeFileSync(file,JSON.stringify(summary));
@@ -464,17 +465,20 @@ const kinds:{name:string;verdict?:string;change?:(s:Record<string,any>)=>void;da
   {name:'red without completion facts',verdict:'red',change:s=>{s.interrupted='signal SIGTERM';s.scope_cleanup.state='error';},days:7,expired:['red']},
   {name:'hand-run (noncanonical) green',change:s=>{s.environment.canonical=false;},days:3,expired:['noncanonical']},
   {name:'unknown environment green',change:s=>{delete s.environment;},days:3,expired:['noncanonical']},
-  {name:'hand-run red',verdict:'red',change:s=>{s.environment.canonical=false;},days:7,expired:['red','noncanonical']},
   {name:'unmaterialized green',change:unmaterialized,days:14,expired:['unmaterialized']},
   {name:'green without case_costs',change:s=>{delete s.case_costs;},days:14,expired:['unmaterialized']},
-  {name:'unmaterialized hand-run red',verdict:'red',change:s=>{unmaterialized(s);s.environment.canonical=false;},days:14,expired:['red','noncanonical','unmaterialized']},
+  // Combined kinds: the first reason sets the age, never a longer later one.
+  {name:'hand-run red',verdict:'red',change:s=>{s.environment.canonical=false;},days:7,expired:['red']},
+  {name:'unmaterialized red',verdict:'red',change:unmaterialized,days:7,expired:['red']},
+  {name:'unmaterialized hand-run green',change:s=>{unmaterialized(s);s.environment.canonical=false;},days:3,expired:['noncanonical']},
+  {name:'unmaterialized hand-run red',verdict:'red',change:s=>{unmaterialized(s);s.environment.canonical=false;},days:7,expired:['red']},
 ];
 for(const kind of kinds)test(`${kind.name}: raw costs kept ${kind.days} days past the run's end, then removed`,t=>{
   const f=fixture(t),run=f.make('1',kind.verdict);f.newer();if(kind.change)edit(run,kind.change);
   f.at('1',kind.days*DAY-1);
   const before=pruneRawCosts(f.options),row=before.kept.find(row=>row.run===run);
   assert.deepEqual(before.removed,[]);assert.ok(existsSync(join(run,'costs/events.jsonl')));
-  assert.ok(row?.routine,JSON.stringify(row));assert.match(row.reason,new RegExp(`kept ${kind.days} days, until`));
+  assert.ok(row?.routine,JSON.stringify(row));assert.match(row.reason,new RegExp(`kept ${kind.days} days \\(${kind.expired[0]}\\), until`));
   const files=outsideCosts(run);
   f.at('1',kind.days*DAY+1);
   const after=pruneRawCosts(f.options);
