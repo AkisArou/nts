@@ -1383,7 +1383,8 @@ static inline void nts_str_set_word(NtsHeader *s, uint32_t word) {
  * pays is the slack every growable buffer pays. */
 #define NTS_GROWN 2u
 
-/* `NTS_STRING_HASH` holds this string's hash, and the string is settled.
+/* The hash word (`nts_str_word`) holds this string's hash, and the string is
+ * settled.
  *
  * A string is being built or settled, never both. Built: `NTS_GROWN`, with
  * room that `nts_str_append` writes into in place. Settled: hashed, and never

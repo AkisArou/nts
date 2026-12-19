@@ -10,7 +10,7 @@ and builtins. Each environment has a page of its own, listed at the end.
 
 | environment | backend | memory | strings | builtins and globals | JSON | Unicode, Intl | Map, Set | event loop | status |
 |---|---|---|---|---|---|---|---|---|---|
-| **[Native](native.md)** (Linux, macOS, Windows) | C, LLVM | ● counting, cycle collector, stack frames, call regions · ◐ one placement analysis, per-site regions, reuse, mimalloc trial ([memory](../foundations/memory.md)) | ● 1 or 2 bytes per unit, inline, cached hash · ◐ data pointer, flags ([strings](../foundations/strings.md)) | ● a fixed list lowered to `runtime/c` · ◐ providers per target ([builtins](../foundations/builtins.md)) | ● typed `stringify` · `parse` R · ◐ typed `parse`, simdjson ([JSON](../foundations/json.md)) | ● own tables (D1) for case mapping and `normalize` · ◐ ICU4C for Intl (D3) ([Unicode](../foundations/unicode.md)) | ● FNV-1a, unseeded · ◐ keyed, tree fallback ([hashing](../foundations/hashing.md)) | ● libuv | ● gated on Linux x86-64 |
+| **[Native](native.md)** (Linux, macOS, Windows) | C, LLVM | ● counting, cycle collector, stack frames, call regions · ◐ one placement analysis, per-site regions, reuse, mimalloc trial ([memory](../foundations/memory.md)) | ● 1 or 2 bytes per unit, inline, cached hash · ◐ data pointer, flags ([strings](../foundations/strings.md)) | ● a fixed list lowered to `runtime/c` · ◐ providers per target ([builtins](../foundations/builtins.md)) | ● typed `stringify` · `parse` R · ◐ typed `parse`, simdjson ([JSON](../foundations/json.md)) | ● own tables (D1) for case mapping and `normalize` · ◐ ICU4C for Intl (D3) ([Unicode](../foundations/unicode.md)) | ● keyed per process, literals hashed on first use · ◐ tree fallback ([hashing](../foundations/hashing.md)) | ● libuv | ● gated on Linux x86-64 |
 | **[GTK](gtk.md)** | = | = · ● cycles through GObjects collected | = · UTF-8 at the C boundary | = · GIR bindings | = | = | = | ● GLib's loop drives libuv | ● built; interop tests in the full run |
 | **[Apple](apple.md)** (macOS, iOS) | = | = · retain/release, autorelease pools · ○ cycles through blocks leak | = · `NSString` at the boundary | = · `objc:` bindings | = | = | = · ObjC keys by `-hash` | ● CFRunLoop drives libuv | ● built; has run on x86_64 VMs only, no Mac now |
 | **[Windows UI](windows.md)** (Win32, WinRT, WinUI 3) | = | = · COM `AddRef`/`Release` · ○ handler cycles leak until unsubscribed | = · HSTRING lent | = · `.winmd` bindings | = | = | = | ● libuv on IOCP plus a message window | ● Win32, WinRT and WinUI 3 built; run on a VM only |
@@ -34,8 +34,8 @@ and builtins. Each environment has a page of its own, listed at the end.
   The rule is decided: such a read gives `undefined`
   ([types](../language/types.md#when-a-types-claim-is-false-at-run-time));
   the proposed representation is X1.
-- **Map hashing** is unseeded everywhere; [hashing](../foundations/hashing.md)
-  has the design.
+- **Map hashing** is keyed per process on native only; the JVM's and Wasm's
+  tables are unseeded, and [hashing](../foundations/hashing.md) has the design.
 - **Builtins are a fixed list in the compiler,** and anything else is refused.
   The mechanism that declares a provider per target has its product decisions
   ([log](../records/notebooks/decisions-log.md#builtins-and-runtimes-10-22))

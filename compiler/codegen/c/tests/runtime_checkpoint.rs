@@ -695,7 +695,7 @@ fn every_table_hash_is_keyed_by_the_process_key() {
 }
 
 /// Two threads hashing one literal at once write its hash word with the same
-/// bits, as relaxed atomic stores: ThreadSanitizer reports no race.
+/// bits, as relaxed atomic stores: the thread sanitizer reports no race.
 #[test]
 fn a_literal_hashed_on_two_threads_is_race_free() {
     let report = run_suite("hash_keys", &["-pthread", "-fsanitize=thread"]);
