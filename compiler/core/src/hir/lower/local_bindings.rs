@@ -202,6 +202,9 @@ impl FuncBuilder<'_> {
                 }
                 None => self.unwritten(name, declaration)?,
             };
+            if self.probing_cut_writes() && self.is_terminated() {
+                return Ok(());
+            }
             // `const { a, b } = o` and `const [a, b] = xs`: one initializer,
             // several names. Lowered as the reads it stands for -- a field per
             // name, or an element per position.

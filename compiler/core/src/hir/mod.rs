@@ -5614,7 +5614,7 @@ pub(super) struct Written<'a> {
 /// representation. A known closure identity proves the receiver, not its
 /// arguments. In particular an unchecked Unerase cannot discharge admission.
 fn written_arguments(
-    func: &Func,
+    values: &[Op],
     args: &[ValueId],
     params: &[Param],
     takes_this: bool,
@@ -5629,12 +5629,12 @@ fn written_arguments(
         if parameter.shape == ParamShape::Rest {
             return None;
         }
-        let source = &func.values[raw.0 as usize];
+        let source = &values[raw.0 as usize];
         let (value, absent, erased) = match source.kind {
             OpKind::Erase { value, absent, .. } => (value, absent, true),
             _ => (*raw, Absent::Impossible, false),
         };
-        let actual = &func.values[value.0 as usize];
+        let actual = &values[value.0 as usize];
         let absence = matches!(actual.kind, OpKind::ConstUndefined | OpKind::ConstNull);
         // A defaulted erased input still needs the implementation prefix when
         // its value might be undefined. Concrete values with no absence prove
@@ -5825,7 +5825,7 @@ pub(super) fn call_directly(
         return false;
     };
     let (mut args, read_backs) = if uniform {
-        if let Some(direct) = written_arguments(func, args, params, takes_this) {
+        if let Some(direct) = written_arguments(&func.values, args, params, takes_this) {
             (direct, Vec::new())
         } else if let Some(references) = reference_arguments(func, index, args, params, takes_this)
         {

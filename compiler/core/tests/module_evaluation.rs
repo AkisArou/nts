@@ -2790,6 +2790,345 @@ fn a_cut_reflection_write_must_be_reachable() {
 }
 
 #[test]
+fn module_cut_replays_only_reachable_writes() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-reachable-writes");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    let write = r#"Object.defineProperty(C, "field", { value: 7 });"#;
+    let conflict = r#"Object.defineProperty(C, "field", { value: 7, get: () => 9 });"#;
+    let member = "static write(flag) { if (flag) WRITE }";
+    let call_lexical = "try { write(); } catch {}";
+    let async_write = "async function write() { try { await INPUT; } catch { WRITE } }";
+    let cases = [
+        ("", "", "while (0) { WRITE break; }", "", false),
+        ("", "", "while (1) { WRITE break; }", "", true),
+        ("", "", "if ('') { WRITE }", "", false),
+        ("", "", "if ('x') { WRITE }", "", true),
+        ("", "", "try { CONFLICT } catch {}", "", false),
+        ("", "", "try { WRITE } catch {}", "", true),
+        ("", "", "try { CONFLICT_OPERAND } catch {}", "", true),
+        ("", "", "try { CONFLICT } catch { WRITE }", "", true),
+        ("", "", "try { CONFLICT WRITE } catch {}", "", false),
+        (member, "", "C.write(false);", "", false),
+        (member, "", "C.write(true);", "", true),
+        (member, "", "C.write(false); C.write(true);", "", true),
+        ("", "function* write() { WRITE }", "write();", "", false),
+        ("", "function write() { WRITE }", "write();", "", true),
+        (
+            "",
+            "function* write(x = (C.field = 7)) {}",
+            "write();",
+            "",
+            true,
+        ),
+        ("", async_write, "write();", "0", false),
+        ("", async_write, "write();", "Promise.resolve(0)", false),
+        ("", async_write, "write();", "Promise.reject(0)", true),
+        (
+            "",
+            "let write;",
+            call_lexical,
+            "write = () => { WRITE };",
+            false,
+        ),
+        (
+            "",
+            "let write; write = () => { WRITE };",
+            call_lexical,
+            "",
+            true,
+        ),
+    ];
+    for (members, start, cut, end, writes) in cases {
+        let members = members.replace("WRITE", write);
+        let (start, end) = if start == async_write {
+            (start.replace("INPUT", end), "")
+        } else {
+            (start.to_owned(), end)
+        };
+        let start = start.replace("WRITE", write);
+        let end = end.replace("WRITE", write);
+        let cut = cut
+            .replace(
+                "CONFLICT_OPERAND",
+                &conflict.replace("value: 7", "value: (C.field = 7)"),
+            )
+            .replace("CONFLICT", conflict)
+            .replace("WRITE", write);
+        let name = format!("{members} {start} {cut} {end}");
+        std::fs::write(
+            root.join("main.js"),
+            format!(
+                "class C {{ static field = 1; {members} }}\n\
+                 {start}\n\
+                 {{ {cut} new Boolean(true); }}\n\
+                 {end}\n\
+                 console.log(42);\n\
+                 export function read() {{ return C.field; }}\n"
+            ),
+        )
+        .unwrap();
+        assert_replayed_reader(&config, &name, writes);
+    }
+}
+#[test]
+fn module_cut_respects_execution_and_completion_boundaries() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-execution-boundaries");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    let conflict = r#"Object.defineProperty(C, "field", { value: 7, get: () => 9 })"#;
+    let valid = r#"Object.defineProperty(C, "field", { value: 1 })"#;
+    let write = r#"Object.defineProperty(C, "field", { value: 7 })"#;
+    let deferred = "class D { value = class { static { write(); } }; }";
+    let store = "write = () => { C.field = 7; };";
+    for (setup, statement, writes) in [
+        (
+            format!("let write; {deferred} {store}"),
+            "new D();".into(),
+            true,
+        ),
+        (
+            format!("let write; {store} {deferred}"),
+            "new D();".into(),
+            true,
+        ),
+        (
+            String::new(),
+            format!("try {{ ({conflict}, {write}); }} catch {{}}"),
+            false,
+        ),
+        (
+            String::new(),
+            format!("try {{ ({valid}, {write}); }} catch {{}}"),
+            true,
+        ),
+        (
+            String::new(),
+            format!("try {{ ((0, {conflict}), (0, {write})); }} catch {{}}"),
+            false,
+        ),
+        (
+            String::new(),
+            format!(
+                r#"try {{ Object.defineProperty(C, "field", {{value: ({conflict}, 7)}}); }} catch {{}}"#
+            ),
+            false,
+        ),
+    ] {
+        std::fs::write(
+            root.join("main.js"),
+            format!(
+                "class C {{ static field = 1; }}
+                 {setup}
+                 {{ {statement} new Boolean(true); }}
+                 export function read() {{ return C.field; }}
+"
+            ),
+        )
+        .unwrap();
+        assert_replayed_reader(&config, &format!("{setup} {statement}"), writes);
+    }
+}
+
+#[test]
+fn module_cut_orders_eager_sibling_statements() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-sibling-order");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    let call = "try { write(); } catch {}";
+    let assign = "write = () => { C.field = 7; };";
+    for (statement, writes) in [
+        (format!("{call} {assign}"), false),
+        (format!("{assign} {call}"), true),
+        (
+            format!("for (let i = 0; i < 2; i++) {{ {call} {assign} }}"),
+            true,
+        ),
+        (
+            format!("for (let i = 0; i < 2; i++) {{ {call} }} {assign}"),
+            false,
+        ),
+    ] {
+        std::fs::write(
+            root.join("main.js"),
+            format!(
+                "class C {{ static field = 1; }}
+                 let write;
+                 {{ {statement} new Boolean(true); }}
+                 export function read() {{ return C.field; }}"
+            ),
+        )
+        .unwrap();
+        assert_replayed_reader(&config, &statement, writes);
+    }
+}
+
+#[test]
+fn module_cut_replays_value_used_definitions_before_their_consumers() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-reflection-result");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    for (descriptor, binding, handler, writes) in [
+        ("value: 7, get: () => 9", "DEFINE", "", false),
+        ("value: 7", "DEFINE", "", true),
+        ("value: 7, get: () => 9", "(0, DEFINE)", "", false),
+        (
+            "value: 7, get: () => 9",
+            "DEFINE, skipped = (C.field = 7)",
+            "",
+            false,
+        ),
+        ("value: 7, get: () => 9", "DEFINE", "C.field = 7;", true),
+    ] {
+        let binding = binding.replace(
+            "DEFINE",
+            &format!(r#"Object.defineProperty(C, "field", {{ {descriptor} }})"#),
+        );
+        std::fs::write(
+            root.join("main.js"),
+            format!(
+                "class C {{ static field = 1; }}
+                 {{ try {{ const changed = {binding}; if (changed === C) C.field = 7; }}
+                    catch {{ {handler} }} new Boolean(true); }}
+                 export function read() {{ return C.field; }}"
+            ),
+        )
+        .unwrap();
+        assert_replayed_reader(&config, &format!("{binding} catch {{ {handler} }}"), writes);
+    }
+}
+
+#[test]
+fn module_cut_stops_a_definition_when_its_key_throws() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-throwing-reflection-key");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    for (key, writes) in [
+        (
+            r#"Object.defineProperty(C, "field", { value: 1, get: () => 9 })"#,
+            false,
+        ),
+        (r#""field""#, true),
+    ] {
+        std::fs::write(
+            root.join("main.js"),
+            format!(
+                "class C {{ static field = 1; }}
+                 {{ try {{ Object.defineProperty(C, {key}, {{ value: 7 }}); }}
+                    catch {{}} new Boolean(true); }}
+                 export function read() {{ return C.field; }}"
+            ),
+        )
+        .unwrap();
+        assert_replayed_reader(&config, key, writes);
+    }
+}
+
+#[test]
+fn module_cut_replays_closure_inputs_receiver_throws_and_awaits() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-placed-operands");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    let closure =
+        r#"const write = flag => { if (flag) Object.defineProperty(C, "field", { value: 7 }); };"#;
+    let throwing_receiver = r#"Object.defineProperty(C, "field", { value: 1, get: () => 9 })"#;
+    let awaiting = "/** @param {boolean|Promise<number>} value */
+        async function write(value) { try { await value; } catch { C.field = 7; } }";
+    for (setup, statement, writes) in [
+        ("", format!("{closure} write(false);"), false),
+        ("", format!("{closure} write(true);"), true),
+        ("", format!("{closure} write(false); write(true);"), true),
+        (
+            "",
+            format!(
+                r#"try {{ Object.defineProperty({throwing_receiver}, "field", {{ value: 7 }}); }} catch {{}}"#
+            ),
+            false,
+        ),
+        (
+            "",
+            r#"try { Object.defineProperty(C, "field", { value: 7 }); } catch {}"#.into(),
+            true,
+        ),
+        (awaiting, "write(false);".into(), false),
+        (awaiting, "write(Promise.reject(0));".into(), true),
+        (awaiting, "write(false); write(true);".into(), false),
+        (
+            awaiting,
+            "write(false); write(Promise.reject(0));".into(),
+            true,
+        ),
+    ] {
+        std::fs::write(
+            root.join("main.js"),
+            format!(
+                "class C {{ static field = 1; }}
+                 {setup}
+                 {{ {statement} new Boolean(true); }}
+                 export function read() {{ return C.field; }}"
+            ),
+        )
+        .unwrap();
+        assert_replayed_reader(&config, &statement, writes);
+    }
+}
+
+fn assert_replayed_reader(config: &Utf8Path, name: &str, writes: bool) {
+    for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+        let prepared = prepare_config_for(config, backend);
+        let diagnostics = &prepared.diagnostics;
+        assert!(
+            !prepared.program.module_evaluation_cuts.is_empty(),
+            "{backend:?}: {name}: {diagnostics:?}"
+        );
+        assert_eq!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == "NTS1003" && d.message.contains("reads `C.field`")),
+            writes,
+            "{backend:?}: {name}: {diagnostics:?}"
+        );
+        let read = prepared.program.funcs.iter().find(|f| f.name == "read");
+        if writes {
+            assert!(read.is_none(), "{backend:?}: {name}");
+        } else {
+            let read = read.unwrap_or_else(|| panic!("{backend:?}: {name}: {diagnostics:?}"));
+            assert!(
+                read.blocks.iter().any(|block| {
+                    matches!(block.terminator, hir::Terminator::Return(Some(value))
+                    if matches!(read.value(value).kind, hir::OpKind::ConstFloat(1.0)))
+                }),
+                "{backend:?}: {name}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_cut_class_accounts_for_writes_to_another_static_field() {
     let root = crate::scratch::ScratchDir::in_target("class-static-cut-property");
     let config = root.join("tsconfig.json");

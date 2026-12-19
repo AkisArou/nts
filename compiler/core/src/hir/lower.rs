@@ -2300,6 +2300,13 @@ impl<'a> FuncBuilder<'a> {
 
     fn push(&mut self, kind: OpKind, ty: HirType, origin: Origin) -> ValueId {
         let id = ValueId(u32::try_from(self.values.len()).unwrap_or(u32::MAX));
+        if self.probing_cut_writes() && self.is_terminated() {
+            // A value-producing operand can throw while the replay is
+            // still lowering its enclosing expression. Its consumers have
+            // no operation on the path that led to the throw.
+            self.values.push(Op { kind, ty, origin });
+            return id;
+        }
         let mut probe_exception = None;
         if matches!(
             &kind,

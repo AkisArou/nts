@@ -437,7 +437,7 @@ fn head_source_of(probe: &FuncBuilder, declaration: NodeId) -> Option<NodeId> {
 /// Syntactic: a promise executor is a body of its own here, which is what the
 /// direct lexical accesses below ask about. Where a *builder's* scope is the
 /// question, ask [`lowered_owner`].
-fn execution_owner(probe: &FuncBuilder, at: NodeId) -> Option<NodeId> {
+pub(super) fn execution_owner(probe: &FuncBuilder, at: NodeId) -> Option<NodeId> {
     owner_of(probe, at, false)
 }
 

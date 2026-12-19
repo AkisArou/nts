@@ -17,7 +17,7 @@ use super::{
 
 #[derive(Debug, Clone)]
 pub(super) struct Cut {
-    block: BlockId,
+    pub(super) block: BlockId,
     values: usize,
 }
 

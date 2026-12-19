@@ -1643,6 +1643,9 @@ impl FuncBuilder<'_> {
     /// after the call. Split out for the forwarding body of a wrapper, whose only
     /// statement is a call it was never given a node for.
     pub(super) fn emit_the_raise_test(&mut self, origin: &Origin) {
+        if self.probing_cut_writes() && self.is_terminated() {
+            return;
+        }
         let origin = origin.clone();
         let flag = self.runtime_call(
             "nts_raising",

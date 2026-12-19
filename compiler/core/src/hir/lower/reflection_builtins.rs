@@ -30,6 +30,15 @@ impl OrdinaryReflection {
     }
 }
 
+fn descriptor_has_conflicting_keys(properties: &[(String, NodeId)]) -> bool {
+    let has = |names: &[&str]| {
+        properties
+            .iter()
+            .any(|(key, _)| names.contains(&key.as_str()))
+    };
+    has(&["get", "set"]) && has(&["value", "writable"])
+}
+
 impl FuncBuilder<'_> {
     /// A source function with its ordinary prototype chain takes a plain
     /// property write without dispatch. Check changes that could give that
@@ -313,7 +322,12 @@ impl FuncBuilder<'_> {
         if let Some(result) = self.ordinary_prototype_member_read(at, true) {
             return result.map(|()| None);
         }
-        Err(self.unsupported(at, "reflection on a receiver of unresolved identity"))
+        self.lower_for_its_effects(at)?;
+        if self.is_terminated() {
+            Ok(None)
+        } else {
+            Err(self.unsupported(at, "reflection on a receiver of unresolved identity"))
+        }
     }
 
     fn well_known_reflection_key(
@@ -340,6 +354,10 @@ impl FuncBuilder<'_> {
             return self.evaluate_selected_member_key(at);
         }
         let value = self.lower_expression(at)?;
+        // A throwing key expression transfers control before ToPropertyKey.
+        if self.is_terminated() {
+            return Ok(());
+        }
         match self.values[value.0 as usize].ty {
             HirType::Managed(ManagedType::String | ManagedType::Symbol)
             | HirType::Bool
@@ -350,14 +368,22 @@ impl FuncBuilder<'_> {
         }
     }
 
-    fn ordinary_descriptor(&mut self, at: NodeId) -> Result<Vec<CutEffect>, Diagnostic> {
+    fn ordinary_descriptor(&mut self, at: NodeId) -> Result<Option<Vec<CutEffect>>, Diagnostic> {
         let literal = self.through_assertions(at);
         let mut effects = Vec::new();
+        if self.is_terminated() {
+            return Ok(Some(effects));
+        }
         if let Some(properties) = self.ordinary_descriptor_properties(literal) {
+            let conflicts = descriptor_has_conflicting_keys(&properties);
             for (key, property) in properties {
+                if self.is_terminated() {
+                    break;
+                }
                 match self.children(property).as_slice() {
                     [_, value] if self.kind_of(property) == Some(syntax::PROPERTY_ASSIGNMENT) => {
-                        if matches!(key.as_str(), "get" | "set")
+                        if !conflicts
+                            && matches!(key.as_str(), "get" | "set")
                             && !self.is_the_undefined_literal(*value)
                         {
                             effects.push(CutEffect::Register(self.cut_callback(*value, None)?));
@@ -367,7 +393,7 @@ impl FuncBuilder<'_> {
                     }
                     [_] if self.kind_of(property)
                         == Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT)
-                        && !matches!(key.as_str(), "get" | "set") =>
+                        && (conflicts || !matches!(key.as_str(), "get" | "set")) =>
                     {
                         self.property_parts(property, None)?;
                     }
@@ -379,6 +405,9 @@ impl FuncBuilder<'_> {
                     }
                 }
             }
+            if conflicts {
+                return Ok(None);
+            }
         } else if self.probed_descriptor_reference(at) {
             self.lower_for_its_effects(at)?;
         } else if let Some(reference) = self.unchanged_data_descriptor(at) {
@@ -386,7 +415,7 @@ impl FuncBuilder<'_> {
         } else {
             return Err(self.unsupported(at, "a property descriptor with unresolved reads"));
         }
-        Ok(effects)
+        Ok(Some(effects))
     }
 
     fn ordinary_descriptor_properties(&self, literal: NodeId) -> Option<Vec<(String, NodeId)>> {
@@ -430,6 +459,9 @@ impl FuncBuilder<'_> {
         let properties = self.ordinary_descriptor_properties(at)?;
         Some((|| {
             for (_, property) in properties {
+                if self.is_terminated() {
+                    break;
+                }
                 match self.children(property).as_slice() {
                     [_, value] if self.kind_of(property) == Some(syntax::PROPERTY_ASSIGNMENT) => {
                         self.lower_for_its_effects(*value)?;
@@ -825,12 +857,27 @@ impl FuncBuilder<'_> {
             }
             (OrdinaryReflection::OwnDescriptor, [receiver, key]) => {
                 self.ordinary_reflection_receiver(*receiver)?;
-                self.ordinary_reflection_key(*key)
+                if !self.is_terminated() {
+                    self.ordinary_reflection_key(*key)?;
+                }
+                Ok(())
             }
             (OrdinaryReflection::Define, [receiver, key, descriptor]) => {
                 let constructor = self.ordinary_reflection_receiver(*receiver)?;
+                if self.is_terminated() {
+                    return Ok(());
+                }
                 self.ordinary_reflection_key(*key)?;
-                let mut effects = self.ordinary_descriptor(*descriptor)?;
+                let effects = self.ordinary_descriptor(*descriptor)?;
+                if self.is_terminated() {
+                    return Ok(());
+                }
+                let Some(mut effects) = effects else {
+                    // ToPropertyDescriptor rejects an accessor/data conflict
+                    // after evaluating the arguments and before defining anything.
+                    let error = self.unknown_cut_value(at, HirType::Erased);
+                    return self.throw_erased(at, error);
+                };
                 if let Some(class) = constructor {
                     self.reflected_static_field_writes(class, *key, |global| {
                         effects.push(CutEffect::Write(global));
@@ -843,7 +890,10 @@ impl FuncBuilder<'_> {
                 if self.ordinary_reflection_receiver(*receiver)?.is_some() {
                     return Err(self.unsupported(at, "reflection changing the class inheritance"));
                 }
-                self.reflection_prototype_operand(*prototype)
+                if !self.is_terminated() {
+                    self.reflection_prototype_operand(*prototype)?;
+                }
+                Ok(())
             }
             _ => Err(self.unsupported(at, "reflection with unresolved operands")),
         }
@@ -920,17 +970,23 @@ impl FuncBuilder<'_> {
         at: NodeId,
     ) -> Option<Result<(), Diagnostic>> {
         let (site, global, op) = self.object_reflection(at)?;
-        Some((|| {
-            self.check_global_reference_initialized(site.callee, &global)?;
-            self.prove_ordinary_reflection(at, op, &site.arguments(self))?;
-            // These operations can throw without calling authored code. Keep
-            // the handler when a surrounding try would receive that throw.
-            if self.a_handler_in_this_function_would_catch() {
-                let origin = self.origin(at);
-                self.emit_the_raise_test(&origin);
-            }
-            Ok(())
-        })())
+        Some(self.replay_ordinary_reflection(site, &global, op))
+    }
+
+    fn replay_ordinary_reflection(
+        &mut self,
+        site: CallSite,
+        global: &CheckedGlobalReference,
+        op: OrdinaryReflection,
+    ) -> Result<(), Diagnostic> {
+        self.check_global_reference_initialized(site.callee, global)?;
+        self.prove_ordinary_reflection(site.id, op, &site.arguments(self))?;
+        // Even a valid descriptor may raise on an ordinary receiver. Keep
+        // the handler edge if the operation could complete normally.
+        if !self.is_terminated() && self.a_handler_in_this_function_would_catch() {
+            self.emit_the_raise_test(&self.origin(site.id));
+        }
+        Ok(())
     }
 
     /// Only the isolated probe sees these unknown values. Their types describe
@@ -939,29 +995,34 @@ impl FuncBuilder<'_> {
     pub(super) fn probe_reflection_result(
         &mut self,
         at: NodeId,
-        namespace: &str,
-        member: &str,
-        arguments: &[NodeId],
     ) -> Option<Result<ValueId, Diagnostic>> {
-        if namespace != "Object" || !self.probing_cut_writes() {
+        if !self.probing_cut_writes() {
             return None;
         }
-        let op = OrdinaryReflection::for_member(member)?;
+        let (site, global, op) = self.object_reflection(at)?;
         let ty = match op {
             OrdinaryReflection::OwnNames => HirType::Managed(ManagedType::Array(Box::new(
                 HirType::Managed(ManagedType::String),
             ))),
             OrdinaryReflection::OwnDescriptor => HirType::Erased,
-            OrdinaryReflection::Define | OrdinaryReflection::SetPrototype => return None,
+            OrdinaryReflection::Define => {
+                // A successful definition returns the receiver itself. Only
+                // replay the value use when the ordinary descriptor proves
+                // that there can be no result carrying that identity.
+                let [_, _, descriptor] = site.arguments(self).as_slice().try_into().ok()?;
+                let properties =
+                    self.ordinary_descriptor_properties(self.through_assertions(descriptor))?;
+                if !descriptor_has_conflicting_keys(&properties) {
+                    return None;
+                }
+                self.type_of(at).unwrap_or(HirType::Erased)
+            }
+            OrdinaryReflection::SetPrototype => return None,
         };
         Some((|| {
-            self.prove_ordinary_reflection(at, op, arguments)?;
-            if op == OrdinaryReflection::OwnDescriptor {
+            self.replay_ordinary_reflection(site, &global, op)?;
+            if op == OrdinaryReflection::OwnDescriptor && !self.is_terminated() {
                 self.probed_descriptors.insert(at);
-            }
-            let origin = self.origin(at);
-            if self.a_handler_in_this_function_would_catch() {
-                self.emit_the_raise_test(&origin);
             }
             Ok(self.unknown_cut_value(at, ty))
         })())

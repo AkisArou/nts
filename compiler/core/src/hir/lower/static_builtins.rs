@@ -231,15 +231,13 @@ impl FuncBuilder<'_> {
         callee: NodeId,
         arguments: &[NodeId],
     ) -> Option<Result<ValueId, Diagnostic>> {
+        if let Some(result) = self.probe_reflection_result(id) {
+            return Some(result);
+        }
         if self.kind_of(callee) != Some(syntax::PROPERTY_ACCESS_EXPRESSION) {
             return None;
         }
         let (global, name) = self.builtin_global_member(callee)?;
-        if global.library == nts_semantic_schema::Library::Es
-            && let Some(result) = self.probe_reflection_result(id, &global.name, &name, arguments)
-        {
-            return Some(result);
-        }
 
         match (global.name.as_str(), name.as_str(), arguments) {
             ("Array", "isArray", [argument]) => Some(self.decide_is_array(id, *argument)),

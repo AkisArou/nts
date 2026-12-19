@@ -4,9 +4,9 @@ use nts_semantic_schema::VariableKind;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::source_facts::{
-    actual_construction, array_items, conditional_parts, is_async, iteration_suppliers,
-    lexical_supplier, literal_index, literal_supplier, nullish, numeric_key, ordinary_array,
-    pattern_key, private_brand, region_primitive, source_receivers, weak_ref_value,
+    actual_construction, array_items, conditional_parts, is_async, is_generator,
+    iteration_suppliers, lexical_supplier, literal_index, literal_supplier, nullish, numeric_key,
+    ordinary_array, pattern_key, private_brand, region_primitive, source_receivers, weak_ref_value,
 };
 use super::{ClosureSource, CutProbe, Effects, ReferenceUse, RegisteredCallback, replay_type_only};
 use crate::hir::lower::{
@@ -75,6 +75,32 @@ impl<'shared> Effects<'shared> {
         }
         let mut context = self.region_context(probe);
         self.walk_region(&mut context, roots)
+    }
+
+    pub(super) fn visit_generator_entry(
+        &mut self,
+        probe: &FuncBuilder,
+        declaration: NodeId,
+    ) -> Option<()> {
+        if !self
+            .generator_entries
+            .insert((declaration, probe.suffix.clone()))
+        {
+            return Some(());
+        }
+        let mut context = self.region_context(probe);
+        self.walk_region(
+            &mut context,
+            crate::hir::lower::parameters_of(probe, declaration),
+        )
+    }
+
+    fn visit_suspending_entry(&mut self, probe: &FuncBuilder, declaration: NodeId) -> Option<()> {
+        if is_generator(probe, declaration) {
+            self.visit_generator_entry(probe, declaration)
+        } else {
+            self.visit_authored_region(probe, declaration)
+        }
     }
 
     fn unknown_region(
@@ -505,8 +531,8 @@ impl<'shared> Effects<'shared> {
 
     fn region_closure(&mut self, probe: &FuncBuilder, index: usize) -> Option<()> {
         let declaration = self.shared.closures.get(index)?.node;
-        if is_async(probe, declaration) {
-            return self.visit_authored_region(probe, declaration);
+        if is_generator(probe, declaration) || is_async(probe, declaration) {
+            return self.visit_suspending_entry(probe, declaration);
         }
         self.closure(
             probe,
@@ -515,6 +541,7 @@ impl<'shared> Effects<'shared> {
                 registry: None,
             },
             false,
+            None,
         )
     }
 
@@ -614,8 +641,8 @@ impl<'shared> Effects<'shared> {
             && let Some(name) = probe.name_node(target)
             && !reassigned_anywhere(probe, name)
         {
-            if is_async(probe, target) {
-                return self.visit_authored_region(probe, target);
+            if is_generator(probe, target) || is_async(probe, target) {
+                return self.visit_suspending_entry(probe, target);
             }
             let emitted = probe.emitted_callee_name(Some(target), expression).ok()?;
             let callee = Callee::Direct(emitted);
@@ -635,8 +662,8 @@ impl<'shared> Effects<'shared> {
             && !probe.added_keys.assigned.contains(&name)
             && !probe.added_keys.deleted.contains(&name)
         {
-            if is_async(probe, target) {
-                return self.visit_authored_region(probe, target);
+            if is_generator(probe, target) || is_async(probe, target) {
+                return self.visit_suspending_entry(probe, target);
             }
             let (_, emitted) = probe.emitted_member_name(owner, target, None).ok()?;
             return self.call_from_region(probe, at, &Callee::Direct(emitted));
@@ -678,9 +705,9 @@ impl<'shared> Effects<'shared> {
         for ty in types {
             if let Some((_, key)) = probe.member_access_key(access)
                 && let Some(declaration) = probe.member_declaration(ty, &key)
-                && is_async(probe, declaration)
+                && (is_generator(probe, declaration) || is_async(probe, declaration))
             {
-                self.visit_authored_region(probe, declaration)?;
+                self.visit_suspending_entry(probe, declaration)?;
                 continue;
             }
             let callee = match probe.callee_for(site, ty, name) {

@@ -932,6 +932,9 @@ impl FuncBuilder<'_> {
                 } else {
                     self.lower_for_its_effects(argument)?;
                 }
+                if self.is_terminated() {
+                    return Ok(());
+                }
             }
             self.place_cut_effects(at, effects);
             if can_throw && self.a_handler_in_this_function_would_catch() {

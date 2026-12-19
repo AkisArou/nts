@@ -8,7 +8,8 @@ mod promises;
 mod reachable;
 mod region;
 mod source_facts;
-use reachable::{Literal, Reachable};
+use reachable::{Fact, Reachable};
+use source_facts::is_generator;
 pub(super) use source_facts::{ReferenceUse, replay_type_only};
 
 use super::capture_discovery::ClosureSource;
@@ -19,7 +20,7 @@ use super::{
     Callee, Copy, Diagnostic, Func, FuncBuilder, HirType, Lowered, ManagedType, NodeId, OpKind,
     Shared, TypeId, closure_index, closure_names, initialization, is_static_member_symbol, syntax,
 };
-use crate::hir::{Op, ValueId, is_closure_type, runtime};
+use crate::hir::{Block, Op, UNIFORM_THIS, ValueId, is_closure_type, runtime, written_arguments};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CutProbe {
@@ -179,14 +180,67 @@ impl CutWrites {
 struct Effects<'a> {
     shared: &'a Shared,
     lowered: &'a Lowered,
-    calls: FxHashMap<String, Vec<Option<Literal>>>,
-    refused_bodies: FxHashSet<String>,
-    closures: FxHashSet<(RegisteredCallback, bool)>,
+    calls: FxHashMap<String, Vec<Fact>>,
+    closures: FxHashMap<(RegisteredCallback, bool), Vec<Fact>>,
     written: FxHashSet<u32>,
     labels: Vec<nts_diagnostics::Label>,
     fallback: bool,
     regions: FxHashSet<(NodeId, String)>,
+    generator_entries: FxHashSet<(NodeId, String)>,
     foreign_counts: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+struct ReplayBody<'a> {
+    name: Option<&'a str>,
+    values: &'a [Op],
+    blocks: &'a [Block],
+}
+
+#[derive(Clone, Copy)]
+struct PlacedCall<'a> {
+    reachable: &'a Reachable,
+    values: &'a [Op],
+    args: &'a [ValueId],
+    fixed_uniform: bool,
+}
+
+impl<'a> PlacedCall<'a> {
+    fn receiver_type(self) -> Option<&'a HirType> {
+        self.args.first().map(|arg| &self.values[arg.0 as usize].ty)
+    }
+
+    fn inputs(self) -> Vec<Fact> {
+        self.args
+            .iter()
+            .map(|&arg| self.reachable.value(arg))
+            .collect()
+    }
+
+    fn closure_inputs(self, callee: &Callee, function: &Func, reads_this: bool) -> Vec<Fact> {
+        match callee {
+            Callee::Direct(name) => {
+                let mut inputs = self.inputs();
+                if reads_this
+                    && super::without_the_raising_suffix(name).0
+                        != super::without_the_raising_suffix(&function.name).0
+                    && inputs.len() + 1 == function.params.len()
+                {
+                    // The plain entry supplies the missing this argument.
+                    inputs.insert(UNIFORM_THIS, Fact::Unknown);
+                }
+                inputs
+            }
+            Callee::Closure { .. } if self.fixed_uniform => {
+                written_arguments(self.values, self.args, &function.params, reads_this)
+                    .into_iter()
+                    .flatten()
+                    .map(|arg| self.reachable.value(arg))
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 impl<'a> Effects<'a> {
@@ -195,12 +249,12 @@ impl<'a> Effects<'a> {
             shared,
             lowered,
             calls: FxHashMap::default(),
-            refused_bodies: FxHashSet::default(),
-            closures: FxHashSet::default(),
+            closures: FxHashMap::default(),
             written: FxHashSet::default(),
             labels: Vec::new(),
             fallback: false,
             regions: FxHashSet::default(),
+            generator_entries: FxHashSet::default(),
             foreign_counts: None,
         }
     }
@@ -240,9 +294,13 @@ impl<'a> Effects<'a> {
                 probe.location(declaration),
                 format!("opaque replay reached refused authored body {name}"),
             );
-            return self.visit_authored_region(&context, declaration);
+            return if is_generator(&context, declaration) {
+                self.visit_generator_entry(&context, declaration)
+            } else {
+                self.visit_authored_region(&context, declaration)
+            };
         }
-        if self.call(probe, callee, None, std::iter::empty()).is_some() {
+        if self.call(probe, callee, None).is_some() {
             Some(())
         } else {
             self.unresolved(
@@ -284,13 +342,28 @@ impl<'a> Effects<'a> {
     fn body(
         &mut self,
         probe: &FuncBuilder,
-        values: &[Op],
-        blocks: &[crate::hir::Block],
-        arguments: &[Option<Literal>],
+        body: ReplayBody<'_>,
+        arguments: &[Fact],
         placed_effects: Option<&FxHashMap<ValueId, Vec<CutEffect>>>,
+        stop_at: Option<crate::hir::BlockId>,
     ) -> Option<()> {
-        let reachable = Reachable::analyze(values, blocks, arguments);
-        let private_promises = promises::unexposed(values, blocks);
+        let ReplayBody {
+            name,
+            values,
+            blocks,
+        } = body;
+        let arrivals = if placed_effects.is_some() {
+            &probe.arrivals
+        } else {
+            &self.lowered.arrivals
+        };
+        let sites = if name.is_some() {
+            &arrivals.uniform_sites
+        } else {
+            &arrivals.pending_sites
+        };
+        let promises = promises::analyze(values, blocks);
+        let reachable = Reachable::analyze(values, blocks, arguments, &promises, stop_at);
         for value in reachable.placed(blocks) {
             if let Some(effects) = placed_effects.and_then(|effects| effects.get(&value)) {
                 for effect in effects {
@@ -298,7 +371,9 @@ impl<'a> Effects<'a> {
                         CutEffect::Write(global) => {
                             self.written.insert(global);
                         }
-                        CutEffect::Register(callback) => self.closure(probe, callback, false)?,
+                        CutEffect::Register(callback) => {
+                            self.closure(probe, callback, false, None)?;
+                        }
                         CutEffect::Region(statement) => self.visit_opaque(probe, statement)?,
                     }
                 }
@@ -315,14 +390,15 @@ impl<'a> Effects<'a> {
                 } if runtime::settles_private_promise(name)
                     && args
                         .first()
-                        .is_some_and(|result| private_promises.contains(result)) => {}
+                        .is_some_and(|result| promises.private.contains(result)) => {}
                 OpKind::Call { callee, args, .. } => {
-                    if self.call(
-                        probe,
-                        callee,
-                        args.first().map(|arg| &values[arg.0 as usize].ty),
-                        args.iter().map(|&arg| reachable.value(arg)),
-                    ).is_none() {
+                    let fixed_uniform = matches!(callee, Callee::Closure { .. })
+                        && sites.iter().any(|site| {
+                            site.function == name.unwrap_or_default() && site.answered == value
+                                && site.spread.is_none() && site.bound_prefix.is_none()
+                        });
+                    let call = PlacedCall { reachable: &reachable, values, args, fixed_uniform };
+                    if self.call(probe, callee, Some(call)).is_none() {
                         return self.unresolved(op.origin.location, format_args!("unresolved call to {callee:?}"));
                     }
                 }
@@ -356,10 +432,10 @@ impl<'a> Effects<'a> {
         &mut self,
         probe: &FuncBuilder,
         callee: &Callee,
-        receiver: Option<&HirType>,
-        arguments: impl Iterator<Item = Option<Literal>>,
+        placed: Option<PlacedCall<'_>>,
     ) -> Option<()> {
-        let closure = match receiver {
+        let arguments = || placed.map_or_else(Vec::new, PlacedCall::inputs);
+        let closure = match placed.and_then(PlacedCall::receiver_type) {
             Some(HirType::Managed(ManagedType::Object(ty))) if is_closure_type(*ty) => {
                 Some(closure_index(*ty))
             }
@@ -377,15 +453,19 @@ impl<'a> Effects<'a> {
                     .iter()
                     .find(|func| &func.name == name)
                 {
-                    if let Some(arguments) = self.new_call_inputs(name, func, arguments) {
+                    if let Some(arguments) =
+                        Self::new_call_inputs(self.calls.entry(name.clone()), arguments())
+                    {
                         self.function(probe, func, &arguments, None)?;
                     }
                     return Some(());
                 }
                 if let Some(source) = self.lowered.refused_bodies.get(name) {
                     let source = source.as_ref()?;
-                    if self.refused_bodies.insert(name.clone()) {
-                        self.refused_body(probe, source)?;
+                    if let Some(arguments) =
+                        Self::new_call_inputs(self.calls.entry(name.clone()), arguments())
+                    {
+                        self.refused_body(probe, source, &arguments)?;
                     }
                     return Some(());
                 }
@@ -404,6 +484,7 @@ impl<'a> Effects<'a> {
                         registry: None,
                     },
                     !raises.is_empty(),
+                    placed.map(|site| (callee, site)),
                 )
             }
             Callee::Closure { slot }
@@ -417,6 +498,7 @@ impl<'a> Effects<'a> {
                         registry: None,
                     },
                     Some(*slot) == probe.hierarchy.raising_call_slot,
+                    placed.map(|site| (callee, site)),
                 )
             }
             // A refusal stub is a missing source operation, even though its
@@ -440,33 +522,28 @@ impl<'a> Effects<'a> {
     }
 
     fn new_call_inputs(
-        &mut self,
-        name: &str,
-        function: &Func,
-        arguments: impl Iterator<Item = Option<Literal>>,
-    ) -> Option<Vec<Option<Literal>>> {
-        let arguments: Vec<_> = arguments.collect();
-        let arguments = if arguments.len() == function.params.len() {
-            arguments
-        } else {
-            vec![None; function.params.len()]
-        };
-        match self.calls.entry(name.to_owned()) {
+        entry: std::collections::hash_map::Entry<'_, impl Eq + std::hash::Hash, Vec<Fact>>,
+        arguments: Vec<Fact>,
+    ) -> Option<Vec<Fact>> {
+        match entry {
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(arguments.clone());
                 Some(arguments)
             }
             std::collections::hash_map::Entry::Occupied(mut slot) => {
                 // A recursive or second call can widen the effect context.
-                // Publish the join before visiting the body so each position
-                // widens at most once, even across a cycle of calls.
+                // Publish the join before visiting the body. A position can
+                // lose precision only along Exact -> Primitive -> Unknown.
                 let known = slot.get_mut();
+                let known_arity_matches = known.len() == arguments.len();
                 let mut changed = false;
-                for (earlier, argument) in known.iter_mut().zip(arguments) {
-                    if earlier.is_some() && *earlier != argument {
-                        *earlier = None;
-                        changed = true;
-                    }
+                for (index, earlier) in known.iter_mut().enumerate() {
+                    let argument = if known_arity_matches {
+                        arguments[index]
+                    } else {
+                        Fact::Unknown
+                    };
+                    changed |= earlier.join(argument);
                 }
                 changed.then(|| known.clone())
             }
@@ -477,22 +554,60 @@ impl<'a> Effects<'a> {
         &mut self,
         probe: &FuncBuilder,
         func: &Func,
-        arguments: &[Option<Literal>],
+        arguments: &[Fact],
         placed_effects: Option<&FxHashMap<ValueId, Vec<CutEffect>>>,
     ) -> Option<()> {
         if func.blocks.is_empty() {
             return None;
         }
-        self.body(probe, &func.values, &func.blocks, arguments, placed_effects)
+        let stop_at = if func.frame.is_some() {
+            // Module replay precedes the parameter split. Follow any eagerly
+            // evaluated parameter expressions up to the recorded body entry.
+            let entries = if placed_effects.is_some() {
+                &probe.arrivals.parameter_entries
+            } else {
+                &self.lowered.arrivals.parameter_entries
+            };
+            let Some(entry) = entries.iter().find(|entry| entry.name == func.name) else {
+                return Some(());
+            };
+            Some(entry.cut.block)
+        } else {
+            None
+        };
+        let arguments = if arguments.len() == func.params.len() {
+            arguments
+        } else {
+            &[]
+        };
+        self.body(
+            probe,
+            ReplayBody {
+                name: Some(&func.name),
+                values: &func.values,
+                blocks: &func.blocks,
+            },
+            arguments,
+            placed_effects,
+            stop_at,
+        )
     }
 
-    fn refused_body(&mut self, caller: &FuncBuilder, source: &RefusedBody) -> Option<()> {
+    fn refused_body(
+        &mut self,
+        caller: &FuncBuilder,
+        source: &RefusedBody,
+        arguments: &[Fact],
+    ) -> Option<()> {
         let declaration = source.body.declaration();
         let shared = self.shared;
         self.replay_authored(
             declaration,
             |mode| Self::refused_probe(shared, caller, source, mode),
             |probe| source.body.lower(probe),
+            |effects, probe, function| {
+                effects.function(probe, function, arguments, Some(&probe.probed_cut_effects))
+            },
         )
     }
 
@@ -514,8 +629,13 @@ impl<'a> Effects<'a> {
         caller: &FuncBuilder,
         callback: RegisteredCallback,
         raises: bool,
+        call: Option<(&Callee, PlacedCall<'_>)>,
     ) -> Option<()> {
-        if !self.closures.insert((callback, raises)) {
+        if self
+            .closures
+            .get(&(callback, raises))
+            .is_some_and(|known| known.iter().all(|fact| *fact == Fact::Unknown))
+        {
             return Some(());
         }
         let RegisteredCallback { index, registry } = callback;
@@ -527,6 +647,22 @@ impl<'a> Effects<'a> {
             return None;
         }
         let shared = self.shared;
+        let visit = |effects: &mut Self, probe: &FuncBuilder, function: &Func| {
+            let arguments = call.map_or_else(Vec::new, |(callee, inputs)| {
+                inputs.closure_inputs(callee, function, info.reads_this)
+            });
+            let arguments = if arguments.len() == function.params.len() {
+                arguments
+            } else {
+                Vec::new()
+            };
+            if let Some(arguments) =
+                Self::new_call_inputs(effects.closures.entry((callback, raises)), arguments)
+            {
+                effects.function(probe, function, &arguments, Some(&probe.probed_cut_effects))?;
+            }
+            Some(())
+        };
         if info.source.has_authored_captures() {
             return self.replay_authored(
                 info.node,
@@ -541,12 +677,13 @@ impl<'a> Effects<'a> {
                     probe
                 },
                 |probe| probe.lower_closure(index, info),
+                visit,
             );
         }
         let mut probe = shared.builder(caller.snapshot, caller.foreign, closure_copy(info, raises));
         probe.cut_probe = CutProbe::Collect;
         match probe.lower_closure(index, info) {
-            Ok(function) => self.function(&probe, &function, &[], Some(&probe.probed_cut_effects)),
+            Ok(function) => visit(self, &probe, &function),
             Err(error) => self.unresolved(error.primary, error.message),
         }
     }
@@ -559,12 +696,11 @@ impl<'a> Effects<'a> {
         declaration: NodeId,
         build: impl Fn(CutProbe) -> FuncBuilder<'b>,
         lower: impl Fn(&mut FuncBuilder<'b>) -> Result<Func, Diagnostic>,
+        visit: impl FnOnce(&mut Self, &FuncBuilder<'b>, &Func) -> Option<()>,
     ) -> Option<()> {
         let mut probe = build(CutProbe::Collect);
         let error = match lower(&mut probe) {
-            Ok(function) => {
-                return self.function(&probe, &function, &[], Some(&probe.probed_cut_effects));
-            }
+            Ok(function) => return visit(self, &probe, &function),
             Err(error) => error,
         };
         if let Some(statement) = probe.terminal_cut_statement(declaration) {
@@ -574,7 +710,7 @@ impl<'a> Effects<'a> {
                     probe.location(statement),
                     format!("opaque replay statement: {}", error.message),
                 );
-                return self.function(&retry, &function, &[], Some(&retry.probed_cut_effects));
+                return visit(self, &retry, &function);
             }
         }
         self.label(
@@ -585,7 +721,11 @@ impl<'a> Effects<'a> {
             ),
         );
         let region = build(CutProbe::Collect);
-        self.visit_authored_region(&region, declaration)
+        if is_generator(&region, declaration) {
+            self.visit_generator_entry(&region, declaration)
+        } else {
+            self.visit_authored_region(&region, declaration)
+        }
     }
 }
 
@@ -623,7 +763,8 @@ impl FuncBuilder<'_> {
             .iter()
             .copied()
             .filter(|&usage| usage != name && self.writes_value_at(usage));
-        let assignment = self.through_assertions(self.assigned_value(writes.next()?)?);
+        let target = writes.next()?;
+        let assignment = self.through_assertions(self.assigned_value(target)?);
         if writes.next().is_some()
             || !matches!(
                 self.kind_of(assignment),
@@ -631,6 +772,20 @@ impl FuncBuilder<'_> {
             )
         {
             return None;
+        }
+        if source_facts::module_evaluates_before(self, site.id, target) {
+            return Some((|| {
+                self.check_initialized(site.callee, symbol.0)?;
+                for argument in site.arguments(self) {
+                    self.lower_for_its_effects(argument)?;
+                    if self.is_terminated() {
+                        return Ok(self.unknown_cut_value(site.id, HirType::Erased));
+                    }
+                }
+                let thrown = self.unknown_cut_value(site.id, HirType::Erased);
+                self.throw_erased(site.id, thrown)?;
+                Ok(thrown)
+            })());
         }
         let index = self.capture_index(assignment, ClosureSource::has_authored_captures)?;
         let arguments = site.arguments(self);
@@ -653,6 +808,9 @@ impl FuncBuilder<'_> {
             self.check_initialized(site.callee, symbol.0)?;
             for argument in arguments {
                 self.lower_for_its_effects(argument)?;
+                if self.is_terminated() {
+                    return Ok(self.unknown_cut_value(site.id, HirType::Erased));
+                }
             }
             let ty = HirType::Managed(ManagedType::Object(super::closure_type(index)));
             let closure = self.unknown_cut_value(site.callee, ty);
@@ -1084,10 +1242,14 @@ impl FuncBuilder<'_> {
             .collect();
         let result = effects.body(
             self,
-            &self.values,
-            &blocks,
+            ReplayBody {
+                name: None,
+                values: &self.values,
+                blocks: &blocks,
+            },
             &[],
             Some(&self.probed_cut_effects),
+            None,
         );
         effects.finish(result)
     }

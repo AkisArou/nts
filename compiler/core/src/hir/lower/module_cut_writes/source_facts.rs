@@ -1,7 +1,9 @@
 //! Value origins for effects that depend on the source's runtime value.
 
 use nts_semantic_schema::{DeclarationModifiers, Library, SymbolId, VariableKind, walk};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::hir::{HirType, ManagedType, Op, OpKind, tags};
 
 use super::super::{
     FuncBuilder, MemberKey, NodeId, PropertyKey, TypeId, class_members::InlinedConstruction,
@@ -153,6 +155,119 @@ pub(super) fn is_async(probe: &FuncBuilder, declaration: NodeId) -> bool {
         .node(declaration)
         .modifiers
         .contains(DeclarationModifiers::ASYNC)
+}
+
+pub(super) fn is_generator(probe: &FuncBuilder, declaration: NodeId) -> bool {
+    probe
+        .node(declaration)
+        .modifiers
+        .contains(DeclarationModifiers::GENERATOR)
+}
+
+/// A module executes distinct statements in a shared statement list in order.
+/// A later statement in a loop can precede an earlier one on its next
+/// iteration. A callable body or instance initializer has its own timing.
+pub(super) fn module_evaluates_before(probe: &FuncBuilder, first: NodeId, second: NodeId) -> bool {
+    use super::super::initialization::execution_owner;
+
+    if execution_owner(probe, first).is_some() || execution_owner(probe, second).is_some() {
+        return false;
+    }
+
+    let enclosing = |at| {
+        std::iter::successors(Some(at), |&at| probe.syntactic_parent(at))
+            .filter_map(|child| probe.syntactic_parent(child).map(|parent| (parent, child)))
+    };
+    let mut statements = FxHashMap::default();
+    for (parent, child) in enclosing(first) {
+        match probe.kind_of(parent) {
+            Some(syntax::SOURCE_FILE | syntax::BLOCK) => {
+                statements.insert(parent, child);
+            }
+            Some(
+                syntax::FOR_STATEMENT
+                | syntax::FOR_IN_STATEMENT
+                | syntax::FOR_OF_STATEMENT
+                | syntax::WHILE_STATEMENT
+                | syntax::DO_STATEMENT,
+            ) => statements.clear(),
+            _ => {}
+        }
+    }
+    enclosing(second).any(|(parent, second)| {
+        statements.get(&parent).is_some_and(|&first| {
+            first != second && probe.location(first).span.end <= probe.location(second).span.start
+        })
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Literal {
+    Null,
+    Undefined,
+    Boolean(bool),
+    TypeofName(tags::TagTest),
+    Truthiness(bool),
+}
+
+impl Literal {
+    pub(super) fn of(op: &Op) -> Option<Self> {
+        Some(match &op.kind {
+            OpKind::ConstNull => Self::Null,
+            OpKind::ConstUndefined => Self::Undefined,
+            OpKind::ConstBool(value) => Self::Boolean(*value),
+            OpKind::ConstInt(value) => match op.ty {
+                HirType::Int { bits, .. } => {
+                    Self::Truthiness(value.trailing_zeros() < u32::from(bits))
+                }
+                HirType::BigInt => Self::Truthiness(*value != 0),
+                _ => return None,
+            },
+            OpKind::ConstFloat(value) => match op.ty {
+                HirType::Float { bits: 64 } => Self::Truthiness(*value != 0.0 && !value.is_nan()),
+                _ => return None,
+            },
+            OpKind::ConstString(value) => value
+                .as_utf8()
+                .and_then(tags::of_spelling)
+                .map_or_else(|| Self::Truthiness(!value.is_empty()), Self::TypeofName),
+            _ => return None,
+        })
+    }
+
+    pub(super) fn truthy(self) -> bool {
+        match self {
+            Self::Null | Self::Undefined => false,
+            Self::Boolean(value) | Self::Truthiness(value) => value,
+            Self::TypeofName(_) => true,
+        }
+    }
+
+    pub(super) fn equal(self, other: Self, ty: &HirType) -> Option<bool> {
+        if matches!(self, Self::Truthiness(_)) || matches!(other, Self::Truthiness(_)) {
+            return None;
+        }
+        Some(
+            self == other
+                || matches!(ty, HirType::Managed(_))
+                    && matches!(self, Self::Null | Self::Undefined)
+                    && matches!(other, Self::Null | Self::Undefined),
+        )
+    }
+}
+
+/// These representations cannot carry a thenable, even through a nullable
+/// reference. An erased value needs a proof from its producer.
+pub(super) fn primitive_representation(ty: &HirType) -> bool {
+    matches!(
+        ty,
+        HirType::Bool
+            | HirType::Int { .. }
+            | HirType::Float { .. }
+            | HirType::BigInt
+            | HirType::Void
+            | HirType::Managed(ManagedType::String)
+    )
 }
 
 pub(super) fn literal_supplier(probe: &FuncBuilder, at: NodeId) -> Option<NodeId> {

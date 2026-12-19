@@ -674,10 +674,15 @@ impl FuncBuilder<'_> {
     /// something expects it.
     pub(super) fn lower_for_its_effects(&mut self, id: NodeId) -> Result<(), Diagnostic> {
         let operand = self.through_parentheses(id);
-        if self.probing_cut_writes()
-            && let Some(result) = self.probe_discarded_cut_expression(operand)
-        {
-            return result;
+        if self.probing_cut_writes() {
+            // A discarded operand can already have transferred control to
+            // a handler. Subsequent operands need a normal continuation.
+            if self.is_terminated() {
+                return Ok(());
+            }
+            if let Some(result) = self.probe_discarded_cut_expression(operand) {
+                return result;
+            }
         }
         if self.lower_function_reference_effects(operand)?
             || self.lower_discarded_bind(operand)?
@@ -1165,6 +1170,10 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn lower_expression(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
+        if self.probing_cut_writes() && self.is_terminated() {
+            let ty = self.type_of(id).unwrap_or(HirType::Erased);
+            return Ok(self.unknown_cut_value(id, ty));
+        }
         if let Some(site) = self.invocation(id).filter(|site| site.construct) {
             self.check_class_binding(site.callee)?;
         }
