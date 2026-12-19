@@ -7,6 +7,12 @@ mod published_consuming;
 #[path = "../../../test-support/scratch.rs"]
 mod scratch;
 
+#[path = "../../../test-support/bounded_run.rs"]
+mod bounded_run;
+
+#[path = "bounded_run_outcomes.rs"]
+mod bounded_run_outcomes;
+
 #[path = "support/node_deps.rs"]
 mod node_deps;
 

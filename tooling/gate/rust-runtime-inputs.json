@@ -2900,6 +2900,13 @@
       }
     },
     {
+      "source": "compiler/codegen/c/tests/bounded_run_outcomes.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/c/tests/runtime_checkpoint.rs",
       "declarations": {
         "imports": [],
@@ -14601,6 +14608,13 @@
     },
     {
       "source": "compiler/test-support/self_test.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/test-support/bounded_run.rs",
       "declarations": {
         "imports": [],
         "assets": []

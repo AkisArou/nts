@@ -275,17 +275,13 @@ fn run_native(
         "{input}: {}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let run = Command::new("timeout")
-        .arg("120")
-        .arg(&binary)
-        .output()
-        .unwrap();
+    let bounded = crate::bounded_run::command(&binary, 120).run();
     assert!(
-        run.status.code() == Some(expected_exit),
-        "{input}: expected exit {expected_exit}, got {:?}: {}",
-        run.status,
-        String::from_utf8_lossy(&run.stderr)
+        bounded.code() == Some(expected_exit),
+        "{input}: expected exit {expected_exit}: {}",
+        bounded.report()
     );
+    let run = bounded.output;
     if let Some(report) = expected_report {
         assert_eq!(run.stderr, report.as_bytes(), "{input}");
     } else if matches!(expected_exit, 3 | 6) {

@@ -162,19 +162,17 @@ fn compile(dir: &Utf8Path, program: &hir::Program, llvm: bool, label: &str) -> c
 }
 
 fn execute(binary: &Utf8Path, maximum: Option<usize>, expected: &[u8], status: i32) -> usize {
-    let mut run = Command::new("timeout");
-    run.arg("120").arg(binary);
+    let mut run = crate::bounded_run::command(binary, 120);
     if let Some(maximum) = maximum {
         run.arg(maximum.to_string());
     }
-    let output = run.output().unwrap();
-    assert_eq!(
-        output.status.code(),
-        Some(status),
-        "{binary}: {}",
-        String::from_utf8_lossy(&output.stderr)
+    let run = run.run();
+    assert!(
+        run.code() == Some(status) && run.output.stderr.is_empty(),
+        "{binary}: expected status {status}: {}",
+        run.report()
     );
-    assert!(output.stderr.is_empty(), "{binary}: {:?}", output.stderr);
+    let output = run.output;
     let text = String::from_utf8(output.stdout).unwrap();
     let (answers, count) = text
         .rsplit_once("conversions ")

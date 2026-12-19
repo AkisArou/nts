@@ -83,7 +83,8 @@ fn optional_pairs_preserve_bits_absence_null_and_conditional_ownership() {
             ]);
         }
         checked(build.args(["program.c", "nts_runtime.c", "main.c", "-lm", "-o", "run"]));
-        checked(Command::new("timeout").arg("60").arg(scratch.join("run")));
+        let run = crate::bounded_run::command(scratch.join("run"), 60).run();
+        assert!(run.success(), "{}", run.report());
         if !rc {
             assert_presence_mutation(&scratch, emitted.writer.text());
         }
@@ -111,13 +112,10 @@ fn assert_presence_mutation(dir: &Utf8Path, source: &str) {
         "-o",
         "broken",
     ]));
-    let out = Command::new("timeout")
-        .arg("60")
-        .arg(dir.join("broken"))
-        .output()
-        .expect("mutated transport");
+    let out = crate::bounded_run::command(dir.join("broken"), 60).run();
     assert!(
-        out.status.code().is_some_and(|code| code != 0),
-        "the independent caller must detect a lost defined component"
+        out.code().is_some_and(|code| code != 0),
+        "the independent caller must detect a lost defined component: {}",
+        out.report()
     );
 }

@@ -215,7 +215,9 @@ fn native_sort_case(source: &str, driver: &str, expected_script: &str, numeric_o
                     .arg(&binary),
             );
             assert_eq!(
-                checked(Command::new("timeout").arg("120").arg(&binary)),
+                crate::bounded_run::command(&binary, 120)
+                    .run()
+                    .clean_stdout(&binary),
                 expected,
                 "{input} {provider:?}"
             );

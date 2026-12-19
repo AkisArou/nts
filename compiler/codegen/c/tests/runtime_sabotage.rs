@@ -176,16 +176,13 @@ fn survives(sabotage: &Sabotage) -> bool {
 
     // Bounded, because a sabotage can make the suite *hang* rather than fail:
     // freeing a payload something still points at sends the allocator round a
-    // loop. A timeout is a caught sabotage, not an inconclusive one.
-    let run = std::process::Command::new("timeout")
-        .arg("60")
-        .arg(&binary)
-        .output()
-        .expect("the suite should run");
+    // loop. Reaching the CPU bound or the hang guard is a caught sabotage, not
+    // an inconclusive one; only a pass is not.
+    let run = crate::bounded_run::command(&binary, 60).run();
 
     let _ = std::fs::remove_dir_all(&out);
     // Success means the suite passed against a runtime that is wrong.
-    run.status.success()
+    run.success()
 }
 
 #[test]

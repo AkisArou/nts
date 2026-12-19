@@ -119,18 +119,16 @@ fn run_source_suite(
     // retain into a no-op frees a payload something still points at, and the
     // allocator then loops rather than crashing -- so the strongest sabotage of
     // the three produced no output, no failing exit, and no end. A harness that
-    // waits forever cannot report that.
-    let run = std::process::Command::new("timeout")
-        .arg("120")
-        .arg(&binary)
-        .output()
-        .expect("the suite should run");
-    let report = String::from_utf8_lossy(&run.stdout).into_owned();
+    // waits forever cannot report that. The bound is the suite's own CPU time:
+    // a wall bound killed a six-CPU-second suite beside a loaded gate and
+    // reported the empty output as a disagreement.
+    let run = crate::bounded_run::command(&binary, 120).run();
     assert!(
-        run.status.success(),
-        "the {name} suite disagrees with node:\n{report}\n{}",
-        String::from_utf8_lossy(&run.stderr)
+        run.success(),
+        "the {name} suite did not pass: {}",
+        run.report()
     );
+    let report = run.stdout();
     // Removed once it passed, and kept when it did not, since the binary is
     // what a person reads next. Every run made one, per process, and none was
     // removed: 16,108 of them filled /tmp until javac reported "Disk quota
@@ -801,16 +799,20 @@ fn invalid_runtime_contracts_abort() {
         ("nul-utf16-slice", "U+0000 at index 1"),
         ("inline-release-slice", "NTS_STRING_SLICE"),
     ] {
-        let run = std::process::Command::new("timeout")
-            .args(["120"])
-            .arg(&binary)
-            .arg(mode)
-            .output()
-            .expect("the suite should run");
-        let said = String::from_utf8_lossy(&run.stderr);
+        let mut run = crate::bounded_run::command(&binary, 120);
+        run.arg(mode);
+        let run = run.run();
+        // Refused by the runtime itself: a bound or a hang is no refusal.
         assert!(
-            !run.status.success() && said.contains(expected),
-            "{mode} must refuse with {expected}:\n{said}"
+            !run.success()
+                && !matches!(
+                    run.ended,
+                    crate::bounded_run::Ended::CpuBound { .. }
+                        | crate::bounded_run::Ended::Blocked { .. }
+                )
+                && run.stderr().contains(expected),
+            "{mode} must refuse with {expected}: {}",
+            run.report()
         );
     }
     // Only once both assertions held, as `run_suite_with` keeps a failing
@@ -1082,19 +1084,13 @@ fn native_node_io_activates_the_standalone_host() {
             "node {case}: {}",
             String::from_utf8_lossy(&expected.stderr)
         );
-        let actual = std::process::Command::new("timeout")
-            .arg("120")
-            .arg(&binary)
+        let mut actual = crate::bounded_run::command(&binary, 120);
+        actual
             .env("NTS_NATIVE_LOOP_CASE", case)
-            .env("NTS_NATIVE_LOOP_FILE", &fixture)
-            .output()
-            .expect("native fixture should run");
-        assert!(
-            actual.status.success(),
-            "native {case}: {}",
-            String::from_utf8_lossy(&actual.stderr)
-        );
-        assert_eq!(actual.stdout, expected.stdout, "native {case}");
+            .env("NTS_NATIVE_LOOP_FILE", &fixture);
+        let actual = actual.run();
+        assert!(actual.success(), "native {case}: {}", actual.report());
+        assert_eq!(actual.output.stdout, expected.stdout, "native {case}");
     }
     let _ = std::fs::remove_dir_all(&out);
 }
