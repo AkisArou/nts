@@ -16,7 +16,9 @@ import { count, declaredTargets, targetInventory, poolWorktree, populated, parse
 import {declaredRunRoots,scratchRecordCitations} from './keep.ts';
 import {costLedger} from './cost-retention.ts';
 import { waitFor } from "../gate/test-wait.ts";
-import { testScratch } from "../gate/test-scratch.ts";
+import { removeTestScratch, testScratch } from "../gate/test-scratch.ts";
+import { removable as makeRemovable } from "../gate/removable-tree.ts";
+import { settled, UnreadableEntry } from "./settled.ts";
 import { bindsToProperties } from "../gate/scopes/bound-slice.ts";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -92,7 +94,7 @@ function rootFixture(t: TestContext): string {
 
 function cacheFixture(t: TestContext): string {
   const cache = mkdtempSync(join(tmpdir(), "full-check-cache-"));
-  t.after(() => rmSync(cache, { recursive: true, force: true }));
+  t.after(() => removeTestScratch(cache));
   const folder = (path: string, ageDays = 0) => {
     const full = join(cache, path);
     mkdirSync(full, { recursive: true });
@@ -989,4 +991,74 @@ test('the interop scratch declaration names the hand-run build default',()=>{
 test('pin target declarations bind the writer mutex to its production owner',()=>{
   const pins=declaredTargets('/private/cache',{'nts-pins':readKeep()['nts-pins']!});
   assert.deepEqual(pins,[{target:'/private/cache/nts-pins/target',tree:'/private/cache/nts-pins/tree',lock:{path:'/private/cache/nts-pins/build.lock',owner:'tooling/conformance/pin-lock.ts'}}]);
+});
+
+// A stopped test's scratch with a mode-000 directory (#1631): the count names
+// the closed folder, keeps counting, and its own sweep reopens and removes it.
+// A ctime cannot be set back, so each count's time is taken from the closed
+// folder's own ctime: three days after it, or the moment it was closed.
+function closedLeftover(cache: string, name: string, closed = true): string {
+  const run = join(cache, "nts-messages", name), dir = join(run, "tmp/unreadable");
+  mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "input.ts"), "inaccessible");
+  if (closed) chmodSync(dir, 0);
+  return run;
+}
+const modeOf = (path: string) => lstatSync(path).mode & 0o777;
+const closedAt = (path: string) => lstatSync(path).ctimeMs;
+
+test("an aged leftover with a closed folder is one named line, still counted, and the sweep reopens and removes it; a readable one is the control", t => {
+  const cache = cacheFixture(t), outside = testScratch(t, "closed-outside");
+  const closedRun = closedLeftover(cache, "closed-run"), readableRun = closedLeftover(cache, "readable-run", false);
+  // Counterexample: a link inside the closed folder to a closed folder outside the root.
+  const target = join(outside, "target"); mkdirSync(target); writeFileSync(join(target, "kept"), "outside");
+  chmodSync(join(closedRun, "tmp/unreadable"), 0o700); symlinkSync(target, join(closedRun, "tmp/unreadable/link"));
+  // The outside scratch's own removal reopens the target if an assertion fails first.
+  chmodSync(join(closedRun, "tmp/unreadable"), 0); chmodSync(target, 0);
+  const later = closedAt(join(closedRun, "tmp/unreadable")) + 3 * DAY;
+  const result = count(input(t, { cache, now: later }), KEEP);
+  assert.notEqual(result.verdict, "INSTRUMENT");
+  const named = result.red.filter(line => line.includes("closed to their owner"));
+  assert.deepEqual(named, ["~/.cache/nts-messages/closed-run: 1 folder(s) closed to their owner (~/.cache/nts-messages/closed-run/tmp/unreadable); the sweep makes them removable"]);
+  const rows = result.removable.filter(one => one.path === closedRun || one.path === readableRun);
+  assert.deepEqual(rows.map(one => one.path).sort(), [closedRun, readableRun].sort(), "both are removable");
+  const swept = sweep(rows, cache);
+  assert.ok(swept.some(line => line.startsWith("swept ~/.cache/nts-messages/closed-run: ") && line.endsWith("; made removable: ~/.cache/nts-messages/closed-run/tmp/unreadable")), swept.join("\n"));
+  assert.ok(swept.some(line => /^swept ~\/\.cache\/nts-messages\/readable-run: left by tooling\/messages\.ts [0-9.]+ days ago$/.test(line)), swept.join("\n"));
+  assert.equal(existsSync(closedRun), false); assert.equal(existsSync(readableRun), false);
+  assert.equal(modeOf(target), 0, "the sweep never reopens what a link points to");
+  chmodSync(target, 0o700); assert.equal(readFileSync(join(target, "kept"), "utf8"), "outside");
+  const recount = count(input(t, { cache, now: later }), KEEP);
+  assert.deepEqual(recount.red.filter(line => line.includes("closed-run") || line.includes("readable-run")), []);
+});
+
+test("a closed folder younger than its kind's age, or closed within it, is neither removable nor reopened", t => {
+  const cache = cacheFixture(t);
+  const young = closedLeftover(cache, "young-run");
+  // Aged by its own times, but its mode was removed today: a run may still hold it.
+  const recent = closedLeftover(cache, "recently-closed"), old = new Date(closedAt(join(young, "tmp/unreadable")) - 3 * DAY);
+  for (const path of [join(recent, "tmp/unreadable"), join(recent, "tmp"), recent]) utimesSync(path, old, old);
+  const now = closedAt(join(recent, "tmp/unreadable"));
+  const result = count(input(t, { cache, now }), KEEP);
+  assert.notEqual(result.verdict, "INSTRUMENT");
+  assert.deepEqual(result.removable.filter(one => one.path === young || one.path === recent), []);
+  assert.equal(modeOf(join(young, "tmp/unreadable")), 0); assert.equal(modeOf(join(recent, "tmp/unreadable")), 0);
+  assert.ok(result.red.some(line => line.includes("nts-messages: ") && line.includes("recently-closed")), "the aged one is still a leftover line");
+});
+
+test("a sweep that cannot reopen a closed folder keeps it by name, and the recount names it again", t => {
+  const cache = cacheFixture(t), run = closedLeftover(cache, "unopenable-run"), later = closedAt(join(run, "tmp/unreadable")) + 3 * DAY;
+  const rows = count(input(t, { cache, now: later }), KEEP).removable.filter(one => one.path === run);
+  assert.equal(rows.length, 1);
+  const refused = (path: string) => makeRemovable(path, () => { throw Object.assign(new Error("EPERM: operation not permitted, chmod"), { code: "EPERM" }); });
+  assert.deepEqual(sweep(rows, cache, undefined, refused), ["kept ~/.cache/nts-messages/unopenable-run: EPERM: operation not permitted, chmod"]);
+  assert.equal(modeOf(join(run, "tmp/unreadable")), 0);
+  const recount = count(input(t, { cache, now: later }), KEEP);
+  assert.notEqual(recount.verdict, "INSTRUMENT");
+  assert.ok(recount.red.some(line => line.startsWith("~/.cache/nts-messages/unopenable-run: 1 folder(s) closed to their owner")), recount.red.join("\n"));
+});
+
+test("a walk without a closed-folder collector names the closed folder it cannot read", t => {
+  const cache = cacheFixture(t), run = closedLeftover(cache, "named-run");
+  assert.throws(() => settled(run, closedAt(join(run, "tmp/unreadable")) + DAY), (error: unknown) =>
+    error instanceof UnreadableEntry && error.path === join(run, "tmp/unreadable") && /a folder closed to its owner: .*tmp\/unreadable \(EACCES\)/.test(error.message));
 });

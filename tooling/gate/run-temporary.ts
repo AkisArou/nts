@@ -4,9 +4,10 @@ import {hostObservations,type HostObservations} from "./host-observations.ts";
 import {diskFloor} from "./disk-floors.ts";
 import {createHash,randomUUID} from "node:crypto";
 import {execFileSync} from "node:child_process";
-import {chmodSync,existsSync,lstatSync,mkdirSync,readdirSync,readFileSync,realpathSync,renameSync,rmSync,writeFileSync} from "node:fs";
+import {existsSync,lstatSync,mkdirSync,readdirSync,readFileSync,realpathSync,renameSync,rmSync,writeFileSync} from "node:fs";
 import {userInfo} from "node:os";
 import {basename,dirname,join,resolve,relative,isAbsolute} from "node:path";
+import {removable} from "./removable-tree.ts";
 import {assertNoObservedProcessUsers} from '../landing/tree-users.ts';
 
 export const FAILED_TEMP_MAX_BYTES=8*2**30;
@@ -86,21 +87,8 @@ export function assertRunTemporary(owned:RunTemporary,home:string,io=temporarySt
 
 export type PruneOptions={maxBytes?:number;minimumFreeBytes?:number;write?:(line:string)=>void;freeBytes?:()=>number;host?:HostObservations};
 // A run can own read-only captured inputs. Restore directory permissions only
-// after assertRunTemporary() authenticates this exact root; never traverse a link.
-// Names are walked as bytes: one that is not UTF-8, which a test writes on
-// purpose, decodes to U+FFFD and names nothing, so a walk by strings stopped
-// there and its folder was kept on every prune.
-const SLASH=Buffer.from("/");
-export function removable(root:string):void {
-  const walk=(path:Buffer)=>{
-    const info=lstatSync(path);
-    if(info.isSymbolicLink()||!info.isDirectory())return;
-    if(info.uid!==process.getuid?.())throw new Error("a folder another user owns: "+path.toString());
-    chmodSync(path,(info.mode&0o777)|0o700);
-    for(const name of readdirSync(path,{encoding:"buffer"}))walk(Buffer.concat([path,SLASH,name]));
-  };
-  walk(Buffer.from(root));
-}
+// after assertRunTemporary() authenticates this exact root (removable-tree.ts).
+export {removable};
 
 type DirectoryIdentity={path:string;dev:number;ino:number;uid:number};
 type OracleImageReceipt={version:1;kind:'oracle-dependency-image';temporary:RunTemporary;parent:DirectoryIdentity;image:DirectoryIdentity};

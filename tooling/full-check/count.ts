@@ -1,7 +1,7 @@
 import {readKeep,declaredTargets,FULL_CHECK_RUN_NAME,type Keep,type DeclaredTarget} from './keep.ts';
 import {judgeIssueScratch,liveIssueScratch,type IssueFolder,type IssueScratchObservations,type IssueScratchRemoval} from './issue-scratch.ts';
 import {once,readOpenIssueTexts,type OpenIssueText} from './open-issues.ts';
-import {settled} from './settled.ts';
+import {settled,UnreadableEntry} from './settled.ts';
 import {liveRunRetention,newestRun,type RunCitations,type RunRetention} from './run-retention.ts';
 export {readKeep,declaredTargets,KEEP_FILE,type Keep,type DeclaredTarget} from './keep.ts';
 import {DISK_TRASH,ProfileMarkerError,targetLeftovers,targetProfiles,type TargetProfile} from '../gate/disk-reclamation.ts';
@@ -358,6 +358,28 @@ function fullCheckLogLines(logs: string, days: number, context: Context, removab
   return lines;
 }
 
+/**
+ * Whether the sweep may remove an aged leftover: settled, its closed folders
+ * (a test's mode-000 diagnostic) included, which the sweep's removable() walk
+ * reopens. Returns those folders, or null when it is not removable. A closed
+ * folder is a line naming it; an entry the sweep cannot make removable is a
+ * line naming it, and the count goes on.
+ */
+function sweptSettled(path: string, since: number, context: Context, lines: string[]): string[] | null {
+  const closed: string[] = [];
+  try {
+    if (!settled(path, since, undefined, closed)) return null;
+  } catch (error) {
+    if (!(error instanceof UnreadableEntry)) throw error;
+    lines.push(`${display(path, context)}: not judged, the sweep cannot make it removable: ${error.message}`);
+    return null;
+  }
+  if (closed.length) lines.push(`${display(path, context)}: ${closed.length} folder(s) closed to their owner (${closed.slice(0, 3).map(one => display(one, context)).join(", ")}${closed.length > 3 ? ", ..." : ""}); the sweep makes them removable`);
+  return closed;
+}
+const reopened = (closed: readonly string[], context: Context) =>
+  closed.length ? `; made removable: ${closed.map(one => display(one, context)).join(", ")}` : "";
+
 /** A pin the full check built (records.ts's runPin), by its provenance. */
 function fullCheckPin(path: string): boolean {
   try { return (JSON.parse(readFileSync(join(path, "provenance.json"), "utf8")) as { built_by?: string }).built_by === "full-check"; }
@@ -395,7 +417,8 @@ function judgeFolder(entry: Entry, keep: Keep, context: Context, removable: Remo
       // inside them changed for those three days: a run may still be writing.
       if (keep.kind === "logs") {
         for (const run of old) {
-          if (settled(run.path, context.now - 3 * DAY)) removable.push({ path: run.path, why: `logs of ${keep.who}, ${days(context.now - run.mtimeMs)} days old; logs are kept three days` });
+          const closed = sweptSettled(run.path, context.now - 3 * DAY, context, lines);
+          if (closed) removable.push({ path: run.path, why: `logs of ${keep.who}, ${days(context.now - run.mtimeMs)} days old; logs are kept three days${reopened(closed, context)}` });
         }
       }
       break;
@@ -420,7 +443,8 @@ function judgeFolder(entry: Entry, keep: Keep, context: Context, removable: Remo
       const age = (keep.days ?? 1) * DAY, left = children.filter(child => context.now - child.mtimeMs > age);
       if (left.length) lines.push(`${display(entry.path, context)}: ${aged(left, context)} left by ${keep.writer}; a run removes its own folder`);
       for (const child of left) {
-        if (settled(child.path, context.now - age)) removable.push({ path: child.path, why: `left by ${keep.writer} ${days(context.now - child.mtimeMs)} days ago` });
+        const closed = sweptSettled(child.path, context.now - age, context, lines);
+        if (closed) removable.push({ path: child.path, why: `left by ${keep.writer} ${days(context.now - child.mtimeMs)} days ago${reopened(closed, context)}` });
       }
       break;
     }
@@ -717,7 +741,7 @@ function beginIssueScratchRemoval(cache: string, path: string, checked: IssueScr
  * Issue scratch publishes a durable receipt, then checks the folder again.
  * Returns a line per folder, removed or kept with the reason.
  */
-export function sweep(removable: readonly Removable[], cache: string, publishReceipt = durableRecord): string[] {
+export function sweep(removable: readonly Removable[], cache: string, publishReceipt = durableRecord, reopen: (path: string) => void = makeRemovable): string[] {
   const guards = new Map<PrepareSweep, (path: string) => void>();
   const reads = new Map<() => unknown, () => unknown>();
   const shared: SweepShared = <T>(read: () => T): T => {
@@ -743,7 +767,7 @@ export function sweep(removable: readonly Removable[], cache: string, publishRec
       const issue = typeof observed === "object" ? observed : undefined;
       const finish = issue ? beginIssueScratchRemoval(cache, path, issue, publishReceipt) : undefined;
       issue?.assertFolder();
-      makeRemovable(path);
+      reopen(path);
       rmSync(path, { recursive: true });
       const reason = typeof observed === "string" ? observed : issue?.reason;
       return `swept ${shown}${size}: ${why}${reason === undefined ? "" : `; at removal: ${reason}`}${finish?.() ?? ""}`;

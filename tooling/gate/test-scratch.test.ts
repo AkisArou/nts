@@ -57,3 +57,23 @@ test('compile-time target scratch is reachable only through its shared owner',()
     .filter(path=>bypassesScratchOwner(readFileSync(join(root,path),'utf8')));
   assert.deepEqual(bad,[],`use the shared scratch owner: ${bad.join(', ')}`);
 });
+
+// A real node:test run whose test removes a directory's modes, then fails
+// before restoring them, or passes as the control: its scratch goes either way.
+for(const outcome of ['fails','passes'] as const)test(`a test that leaves a mode-000 directory and ${outcome} leaves no scratch`,()=>fixture(parent=>{
+  const body=join(parent,'mode-zero.test.ts'),owner=new URL('./test-scratch.ts',import.meta.url).href;
+  writeFileSync(body,`import {chmodSync,mkdirSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {test} from 'node:test';
+import {testScratch} from ${JSON.stringify(owner)};
+test('unreadable',t=>{
+  const home=testScratch(t,'mode-zero'),dir=join(home,'run/tmp/unreadable');
+  mkdirSync(dir,{recursive:true});writeFileSync(join(dir,'input.ts'),'inaccessible');
+  ${outcome==='fails'?"chmodSync(dir,0);throw Error('forced failure before the mode is restored');":"chmodSync(dir,0o700);"}
+});
+`);
+  const run=spawnSync(process.execPath,['--test',body],{env:{...hostEnvironment(process.env),...FIXED_AMBIENT,TMPDIR:parent},encoding:'utf8'});
+  assert.equal(run.status,outcome==='fails'?1:0,run.stdout+run.stderr);
+  if(outcome==='fails')assert.match(run.stdout,/forced failure before the mode is restored/);
+  assert.deepEqual(readdirSync(parent).filter(name=>name.startsWith('mode-zero-')),[],'the scratch home is removed, its mode-000 directory included');
+}));

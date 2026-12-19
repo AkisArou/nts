@@ -12,6 +12,7 @@ import { lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } 
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import {hostObservations} from './host-observations.ts';
+import {removable} from './removable-tree.ts';
 
 export type TestScratchReceipt={path:string;dev:string;ino:string;uid:string;createdAt:number;empty:true};
 /** The creator witnesses emptiness before handing the namespace to any test. */
@@ -44,10 +45,24 @@ export function newTestScratch(name: string): string {
   return mkdtempSync(join(base, `${name}-`));
 }
 
+/**
+ * Remove a test's scratch folder, whatever the test left in it: a test that
+ * removes a folder's modes (a mode-000 diagnostic, a read-only input) may
+ * fail before it restores them, and node:test runs after hooks in the order
+ * they were added, so this removal, added first, runs before any later one.
+ * The folder's own walk restores them on every path (removable-tree.ts).
+ */
+export function removeTestScratch(dir: string): void {
+  try { lstatSync(dir); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+  removable(dir);
+  rmSync(dir, { recursive: true, force: true });
+}
+
 /** A fresh folder `<name>-XXXXXX`, removed when test `t` ends. */
 export function testScratch(t: { after(fn: () => void): void }, name: string): string {
   const dir = newTestScratch(name);
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => removeTestScratch(dir));
   return dir;
 }
 
@@ -72,7 +87,7 @@ export class TestScratch {
     try {
       return readdirSync(this.path).sort().map(name=>join(this.path,name));
     } finally {
-      rmSync(this.path,{recursive:true,force:true});
+      removeTestScratch(this.path);
     }
   }
 }
