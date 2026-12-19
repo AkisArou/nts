@@ -1127,7 +1127,7 @@ const HEADER_TYPE: &str = "%NtsHeader = type { ptr, i64, i32, i32 }";
 /// different string, and a wide literal is not bytes at all.
 ///
 /// Returns the text and how many literals it defines, each with a word in
-/// `@nts_literal_hashes`.
+/// `@nts_static_hashes` after the runtime's own.
 fn literals(
     program: &Program,
     pool: &LiteralPool,
@@ -1169,7 +1169,9 @@ fn literals(
     }
     let templates = template_data(program, pool, &pool.templates(kept));
     let definitions = pool.definitions(kept);
-    for (slot, (index, text)) in definitions.iter().enumerate() {
+    let first = nts_core::hir::layout::RUNTIME_STATIC_STRINGS as usize;
+    for (at, (index, text)) in definitions.iter().enumerate() {
+        let slot = first + at;
         let units: Vec<u16> = text.encode_utf16().collect();
         let wide = units.iter().any(|unit| *unit > 0xFF);
         let (element, descriptor, width_flag) = if wide {
@@ -1178,7 +1180,7 @@ fn literals(
             ("i8", "@nts_desc_string1", 0)
         };
         // Constant, so that LLVM folds work over the text; the hash word
-        // holds the literal's index into the program's literal hash table,
+        // holds the literal's index into the static-string hash table,
         // whose word the runtime fills under the process key the first time
         // the literal is hashed (the C backend's `emit_literals`).
         let flags = width_flag | nts_core::hir::layout::string_literal_flags(&units);
@@ -1203,11 +1205,12 @@ fn literals(
         );
     }
     if !definitions.is_empty() {
-        // A word per literal, which `entry_points` hands to the runtime.
+        // The runtime's words and one per literal, which `entry_points`
+        // hands to the runtime.
         let _ = writeln!(
             out,
-            "@nts_literal_hashes = internal global [{} x i32] zeroinitializer",
-            definitions.len()
+            "@nts_static_hashes = internal global [{} x i32] zeroinitializer",
+            first + definitions.len()
         );
     }
     out.push_str(&templates);
@@ -3316,18 +3319,19 @@ fn entry_points(
     // not a place in this list.
     let mut constructors: Vec<(u32, &str)> = Vec::new();
     if literal_count > 0 {
-        // The program's literal hash table, handed to the runtime after the
+        let count = nts_core::hir::layout::RUNTIME_STATIC_STRINGS as usize + literal_count;
+        // The static-string hash table, handed to the runtime after the
         // CPU check (101) and the process key (102) and before any registrar
         // or program code can hash a literal: the C backend's
-        // `__nts_literal_hashes_install`.
-        let name = "__nts_literal_hashes_install";
+        // `__nts_static_hashes_install`.
+        let name = "__nts_static_hashes_install";
         match runtime_call::call(
             Site::synthetic(program, name),
             platform,
-            "nts_literal_hashes_install",
+            "nts_static_hashes_install",
             &[
-                Operand::new("ptr", "@nts_literal_hashes"),
-                Operand::new("i32", literal_count.to_string()),
+                Operand::new("ptr", "@nts_static_hashes"),
+                Operand::new("i32", count.to_string()),
             ],
         ) {
             Ok(call) => {
@@ -3376,18 +3380,66 @@ fn entry_points(
     if !constructors.is_empty() {
         let entries: Vec<String> = constructors
             .iter()
-            .map(|(priority, name)| {
-                format!("{{ i32, ptr, ptr }} {{ i32 {priority}, ptr @{name}, ptr null }}")
-            })
+            .map(|(priority, name)| constructor_entry(*priority, name))
             .collect();
-        let _ = writeln!(
-            text,
-            "@llvm.global_ctors = appending global [{} x {{ i32, ptr, ptr }}] [{}]",
-            entries.len(),
-            entries.join(", ")
-        );
+        let _ = writeln!(text, "{}", constructor_list(&entries));
     }
     text
+}
+
+/// The start of a module's one constructor list: LLVM allows a single
+/// `llvm.global_ctors` per module, so every constructor goes in it.
+const CONSTRUCTORS: &str = "@llvm.global_ctors = appending global [";
+
+fn constructor_entry(priority: u32, name: &str) -> String {
+    format!("{{ i32, ptr, ptr }} {{ i32 {priority}, ptr @{name}, ptr null }}")
+}
+
+fn constructor_list(entries: &[String]) -> String {
+    format!(
+        "{CONSTRUCTORS}{} x {{ i32, ptr, ptr }}] [{}]",
+        entries.len(),
+        entries.join(", ")
+    )
+}
+
+/// Adds the constructor `name` at `priority` to a module this backend
+/// rendered: to its constructor list when it has one, which a second
+/// `llvm.global_ctors` would redefine, or as the module's list.
+///
+/// For a constructor the module's caller adds after rendering, such as a
+/// library's load-time module evaluation.
+///
+/// # Panics
+///
+/// If `module`'s constructor list is not one this backend wrote.
+pub fn add_constructor(module: &mut String, priority: u32, name: &str) {
+    let entry = constructor_entry(priority, name);
+    let Some(start) = module.find(CONSTRUCTORS) else {
+        module.push_str(&constructor_list(&[entry]));
+        module.push('\n');
+        return;
+    };
+    let end = module[start..]
+        .find('\n')
+        .map_or(module.len(), |at| start + at);
+    let line = &module[start..end];
+    // `[N x { i32, ptr, ptr }] [entries]`, as `constructor_list` writes it.
+    let (count, rest) = line[CONSTRUCTORS.len()..]
+        .split_once(" x ")
+        .expect("the constructor list is this backend's");
+    let entries = rest
+        .strip_prefix("{ i32, ptr, ptr }] [")
+        .and_then(|entries| entries.strip_suffix(']'))
+        .expect("the constructor list is this backend's");
+    let count: usize = count
+        .parse()
+        .expect("the constructor list is this backend's");
+    let list = format!(
+        "{CONSTRUCTORS}{} x {{ i32, ptr, ptr }}] [{entries}, {entry}]",
+        count + 1
+    );
+    module.replace_range(start..end, &list);
 }
 
 /// The Objective-C classes the program writes over a binding's, as the C
@@ -4075,9 +4127,9 @@ pub const ALWAYS_DECLARED: &[&str] = &[
     // chain is emitted wherever a slot has several layouts and a call with no
     // declaration is an invalid module rather than a refusal.
     "nts_no_arm",
-    // Hands the program's literal hash table to the runtime, from a
+    // Hands the static-string hash table to the runtime, from a
     // constructor the backend writes rather than from a call in the program.
-    "nts_literal_hashes_install",
+    "nts_static_hashes_install",
     "nts_array_new",
     // Length of erased array storage is emitted directly from the operation.
     "nts_array_length",

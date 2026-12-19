@@ -151,6 +151,89 @@ fn no_runtime_source_exports_a_symbol() {
     );
 }
 
+/// Two products loaded into one process keep their own runtimes, and with them
+/// their own static-string hash tables: each installs its table into its own
+/// runtime and finds its literal by its own key. The control links both
+/// programs to one runtime, which refuses the second table rather than letting
+/// one program's literals index the other's words.
+#[test]
+fn two_products_in_one_process_keep_their_own_static_hash_tables() {
+    let out = crate::scratch::StdScratchDir::in_std_target("two-products");
+    let fixture = crate::repo_input::directory("runtime/c/tests/two_products");
+    let fixture = fixture.as_path();
+    let compile = |args: &[&str], sources: &[PathBuf], libraries: &[&str], output: &Path| {
+        let compiled = Command::new("clang")
+            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-fPIC"])
+            .args(["-D_GNU_SOURCE", "-I"])
+            .arg(runtime())
+            .args(args)
+            .args(sources)
+            .args(libraries)
+            .arg("-o")
+            .arg(output)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{} did not build:\n{}",
+            output.display(),
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+    };
+    let runtime_sources = [
+        runtime().join("nts_runtime.c"),
+        runtime().join("nts_test_host.c"),
+    ];
+    let host = out.join("host");
+    compile(&[], &[fixture.join("host.c")], &["-ldl"], &host);
+    let mut products = Vec::new();
+    for name in ["a", "b"] {
+        let library = out.join(format!("lib{name}.so"));
+        let mut sources = vec![fixture.join("product.c")];
+        sources.extend(runtime_sources.iter().cloned());
+        compile(&["-shared"], &sources, &["-lm"], &library);
+        products.push(library);
+    }
+    let run = Command::new(&host).args(&products).output().unwrap();
+    let report = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && report.matches("ok product").count() == 2,
+        "two products in one process:\n{report}\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // Both programs in one product, sharing its runtime.
+    let first = out.join("first.o");
+    let second = out.join("second.o");
+    compile(&["-c"], &[fixture.join("product.c")], &[], &first);
+    compile(
+        &["-c", "-Dproduct_keeps_its_literal=second_keeps_its_literal"],
+        &[fixture.join("product.c")],
+        &[],
+        &second,
+    );
+    let both = out.join("libboth.so");
+    let mut sources = vec![first, second];
+    sources.extend(runtime_sources.iter().cloned());
+    compile(&["-shared"], &sources, &["-lm"], &both);
+    // It aborts on purpose: without a core dump.
+    let shared = Command::new("sh")
+        .args(["-c", "ulimit -c 0; exec \"$0\" \"$1\""])
+        .arg(&host)
+        .arg(&both)
+        .output()
+        .unwrap();
+    assert!(
+        !shared.status.success()
+            && String::from_utf8_lossy(&shared.stderr).contains(
+                "a second program installed its static-string hash table into one runtime"
+            ),
+        "one runtime took a second program's table:\n{}\n{}",
+        String::from_utf8_lossy(&shared.stdout),
+        String::from_utf8_lossy(&shared.stderr)
+    );
+}
+
 fn include_flags(needs: Needs) -> Option<Vec<String>> {
     match needs {
         Needs::Nothing => Some(Vec::new()),

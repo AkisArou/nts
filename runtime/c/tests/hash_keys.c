@@ -2,10 +2,10 @@
  *
  * In one process, under whatever key it drew: equal strings of both widths
  * hash alike, a literal hashes like a fresh equal string and keeps that hash
- * in its word of the program's literal hash table, and the runtime's own
- * static string in its own word, neither touching its flags, a typed table
- * and an erased one
- * agree on every key, and a bigint's halves keep their order. Across
+ * in its word of the static-string hash table, as does the runtime's own
+ * static string, neither written itself, even from the first code a program
+ * can run; a typed table and an erased one agree on every key, and a
+ * bigint's halves keep their order. Across
  * processes, which this suite starts from itself: two draws differ, one
  * `NTS_HASH_KEY` repeats, a malformed one is refused, and a process the
  * system denies randomness says so and stops rather than running unkeyed. */
@@ -53,40 +53,44 @@ static uint32_t stored_hash(NtsValue key, uint32_t kind) {
   return hash;
 }
 
-/* A static string of `flags` whose hash word starts as `word`. */
-#define STATIC_STRING(qualifier, name, flags, word, bytes)                     \
-  static qualifier struct {                                                    \
+/* What the compilers emit for a literal: constant data whose hash word is its
+ * index into the static-string hash table, after the runtime's own words. */
+#define LITERAL(name, slot, bytes)                                             \
+  static const struct {                                                        \
     NtsHeader header;                                                          \
     const void *data;                                                          \
     uint32_t hash;                                                             \
     unsigned char units[sizeof(bytes)];                                        \
-  } name = {{&nts_desc_string1, NTS_IMMORTAL,                                  \
-             NTS_STRING_STATIC | NTS_STRING_TERMINATED |                       \
-                 NTS_STRING_CONTENT_FACTS | (flags),                           \
-             sizeof(bytes) - 1u},                                              \
-            (name).units,                                                      \
-            (word),                                                            \
-            bytes}
+  } name = {                                                                   \
+      {&nts_desc_string1, NTS_IMMORTAL,                                        \
+       NTS_STRING_STATIC | NTS_STRING_TERMINATED | NTS_STRING_CONTENT_FACTS,   \
+       sizeof(bytes) - 1u},                                                    \
+      (name).units,                                                            \
+      NTS_RUNTIME_STATIC_STRINGS + (slot),                                     \
+      bytes}
 
-/* What the compilers emit for a literal: constant data whose hash word is its
- * index into the program's literal hash table, which a constructor hands the
- * runtime after the process key is drawn. */
-#define LITERAL(name, slot, bytes)                                             \
-  STATIC_STRING(const, name, NTS_STRING_LITERAL, slot, bytes)
-
-LITERAL(word_literal, 0u, "keyed");
-LITERAL(raced_literal, 1u, "raced on two threads");
-static uint32_t literal_hashes[2];
-
-__attribute__((constructor(103))) static void install_literal_hashes(void) {
-  nts_literal_hashes_install(literal_hashes, 2u);
-}
-
-/* The runtime's own static strings are writable, and keep their hash in
- * their own word, zero until then. */
-STATIC_STRING(, own_static, 0u, 0u, "owned");
+LITERAL(early_literal, 0u, "hashed before main");
+LITERAL(word_literal, 1u, "keyed");
+LITERAL(raced_literal, 2u, "raced on two threads");
+#define LITERALS 3u
+static uint32_t static_hashes[NTS_RUNTIME_STATIC_STRINGS + LITERALS];
+#define TABLE_WORD(slot)                                                       \
+  nts_hash_word_load(&static_hashes[NTS_RUNTIME_STATIC_STRINGS + (slot)])
 
 #define STRING(literal) ((NtsString *)(const void *)&(literal).header)
+
+/* The table, installed as the compilers' constructor installs it: after the
+ * process key is drawn (102), before any program code. */
+__attribute__((constructor(103))) static void install_static_hashes(void) {
+  nts_static_hashes_install(static_hashes,
+                            NTS_RUNTIME_STATIC_STRINGS + LITERALS);
+}
+
+/* The first code a program runs after it: a literal is hashed at once. */
+static uint32_t early_hash;
+__attribute__((constructor(104))) static void hash_a_literal_early(void) {
+  early_hash = stored_hash(string_value(STRING(early_literal)), NTS_KEY_STRING);
+}
 
 static void both_widths_hash_alike(void) {
   /* A two-byte string holding only Latin-1 units: a slice of a wide one,
@@ -110,33 +114,44 @@ static void both_widths_hash_alike(void) {
 }
 
 static void a_literal_hashes_lazily_into_its_table_word(void) {
+  NtsString *early = text("hashed before main");
+  ok("a literal hashed before main hashes like a fresh equal string",
+     early_hash == stored_hash(string_value(early), NTS_KEY_STRING) &&
+         TABLE_WORD(0) == nts_str_word(early));
+  nts_release(early);
   NtsString *literal = STRING(word_literal);
   const uint32_t flags = literal->flags;
-  ok("a literal starts unhashed", nts_hash_word_load(&literal_hashes[0]) == 0u);
+  ok("a literal starts unhashed", TABLE_WORD(1) == 0u);
   NtsString *fresh = text("keyed");
   const uint32_t fresh_hash = stored_hash(string_value(fresh), NTS_KEY_STRING);
   const uint32_t literal_hash =
       stored_hash(string_value(literal), NTS_KEY_STRING);
   ok("a literal hashes like a fresh equal string", literal_hash == fresh_hash);
   ok("and keeps that hash in its word of the table",
-     nts_hash_word_load(&literal_hashes[0]) == nts_str_word(fresh) &&
-         (nts_hash_word_load(&literal_hashes[0]) & NTS_STRING_HASH_KEPT) != 0);
+     TABLE_WORD(1) == nts_str_word(fresh) &&
+         (TABLE_WORD(1) & NTS_STRING_HASH_KEPT) != 0);
   ok("without a write to itself",
-     literal->flags == flags && nts_str_word(literal) == 0u &&
-         nts_hash_word_load(&literal_hashes[1]) == 0u);
+     literal->flags == flags &&
+         nts_str_word(literal) == NTS_RUNTIME_STATIC_STRINGS + 1u &&
+         TABLE_WORD(2) == 0u);
   ok("and hashes the same from its kept word",
      stored_hash(string_value(literal), NTS_KEY_STRING) == literal_hash);
-  NtsString *owned = STRING(own_static);
+  /* A one-unit slice is the runtime's own static string for that unit. */
+  NtsString *owned_source = text("owned");
+  NtsString *owned = nts_str_slice(owned_source, 0, 1);
+  NtsString *owned_fresh = text("o");
   const uint32_t owned_flags = owned->flags;
-  NtsString *owned_fresh = text("owned");
-  ok("the runtime's own static string starts unhashed",
-     nts_str_word(owned) == 0u);
-  ok("and keeps the hash a fresh equal string has in its own word",
+  ok("the runtime's own static string indexes the table's head, unhashed",
+     (owned_flags & NTS_STRING_STATIC) != 0 && nts_str_word(owned) == 'o' &&
+         nts_hash_word_load(&static_hashes['o']) == 0u);
+  ok("and keeps the hash a fresh equal string has in its word of the table",
      stored_hash(string_value(owned), NTS_KEY_STRING) ==
              stored_hash(string_value(owned_fresh), NTS_KEY_STRING) &&
-         nts_str_word(owned) == nts_str_word(owned_fresh) &&
-         owned->flags == owned_flags);
+         nts_hash_word_load(&static_hashes['o']) == nts_str_word(owned_fresh) &&
+         owned->flags == owned_flags && nts_str_word(owned) == 'o');
   nts_release(owned_fresh);
+  nts_release(owned);
+  nts_release(owned_source);
   nts_release(fresh);
 }
 
@@ -251,8 +266,7 @@ static void a_literal_raced_on_two_threads_keeps_one_hash(void) {
   pthread_barrier_destroy(&start);
   ok("a literal hashed on two threads at once is found by both",
      races[0].found && races[1].found);
-  ok("and keeps the one hash its text has",
-     nts_hash_word_load(&literal_hashes[1]) == expected);
+  ok("and keeps the one hash its text has", TABLE_WORD(2) == expected);
   for (int at = 0; at < 2; at++) {
     nts_release(&races[at].map->header);
   }

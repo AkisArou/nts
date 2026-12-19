@@ -12795,6 +12795,18 @@
       }
     },
     {
+      "source": "compiler/core/tests/runtime_static_strings.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "file",
+            "path": "../../../runtime/c/nts_runtime.h"
+          }
+        ]
+      }
+    },
+    {
       "source": "compiler/core/tests/settled_awaits.rs",
       "declarations": {
         "imports": [],

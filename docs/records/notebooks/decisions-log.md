@@ -6497,8 +6497,15 @@ counted: clang stopped folding work over literal text, so `strings` ran
 15.8 times the instructions and `absences` 9.8 times. A pointer from each
 literal to its word was measured against the index on a program of 20,000
 literals: the pointer added 20,000 relative relocations and 40% to the
-binary, the index neither. The runtime's own static strings are writable and
-keep the hash in their own word.
+binary, the index neither. The runtime's own static strings were first left
+writable with the hash in their own word; choosing between the two places
+cost every literal-key lookup a flag test (`map-literal-keys` 902,144 against
+836,592 instructions per call without it, base 754,657), so they take the
+table's first 258 words instead and are constant again. What remains on a
+literal key, an index load and a zero test, is the price of a hash that is
+no longer a compile-time constant. Testing the static flag before the hashed
+one saved a literal key two more instructions but cost dynamic keys more
+(`map-word-counts` +3.5k per call), so the hashed flag stays first.
 Objects keep address hashing, keyed: no header word is free for an identity
 token. `NTS_HASH_KEY` fixes the key for `nts-bench --count` only; the gate
 refuses a caller's. rapidhash v3 is the default until the A/B.

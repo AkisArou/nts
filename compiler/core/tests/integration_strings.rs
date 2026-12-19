@@ -19,6 +19,9 @@ mod json_quote_appends;
 #[path = "repeat_count.rs"]
 mod repeat_count;
 
+#[path = "runtime_static_strings.rs"]
+mod runtime_static_strings;
+
 #[path = "settled_string_reads.rs"]
 mod settled_string_reads;
 

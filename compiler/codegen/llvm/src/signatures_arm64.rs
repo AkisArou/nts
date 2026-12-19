@@ -1555,12 +1555,6 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
-        name: "nts_literal_hashes_install",
-        returns: "void",
-        params: &["ptr", "i32"],
-        attributes: &[],
-    },
-    Signature {
         name: "nts_live_bytes",
         returns: "i64",
         params: &[],
@@ -2494,6 +2488,12 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
         name: "nts_stack_exhausted",
         returns: "zeroext i1",
         params: &[],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_static_hashes_install",
+        returns: "void",
+        params: &["ptr", "i32"],
         attributes: &[],
     },
     Signature {

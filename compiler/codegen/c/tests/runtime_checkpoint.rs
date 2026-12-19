@@ -667,9 +667,10 @@ fn a_symbol_is_the_address_of_its_own_cell() {
 /// The suite starts itself again to see what a process draws: two draws differ,
 /// one `NTS_HASH_KEY` repeats, and a process denied `getrandom` by a seccomp
 /// filter says so and runs nothing. In one process: both widths hash alike, a
-/// literal hashes lazily into its word of the program's literal hash table
-/// like a fresh equal string, the runtime's own static string into its own
-/// word, typed and erased tables agree, and a bigint's halves keep their order.
+/// literal hashes lazily into its word of the static-string hash table like a
+/// fresh equal string, even from a constructor right after the table's, as
+/// the runtime's own static string does into the table's head, typed and
+/// erased tables agree, and a bigint's halves keep their order.
 #[test]
 fn every_table_hash_is_keyed_by_the_process_key() {
     for candidate in [
@@ -688,8 +689,8 @@ fn every_table_hash_is_keyed_by_the_process_key() {
             ],
         );
         assert!(
-            checks(&report) >= 28,
-            "expected at least 28 hash key checks under {candidate}, saw {}:\n{report}",
+            checks(&report) >= 29,
+            "expected at least 29 hash key checks under {candidate}, saw {}:\n{report}",
             checks(&report)
         );
     }

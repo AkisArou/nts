@@ -200,10 +200,14 @@ const READS_ONLY_SOURCES: [&str; 4] = [
 const OUTSIDE_THE_GRAPH: [&str; 1] = ["nts_gobject_is_boxed"];
 
 /// The readers that memoize into a string's header: the content facts and
-/// proved prefix, the hash, and the terminator. The check must find each of
-/// them by both of its signals, or it is no longer looking.
-const STRING_HEADER_MEMOS: [&str; 3] =
-    ["nts_str_scan_facts", "nts_hash_string", "nts_str_terminate"];
+/// proved prefix, the hash (computed and kept by `nts_hash_string_first`, which
+/// `nts_hash_string` calls on a first hash), and the terminator. The check must
+/// find each of them by both of its signals, or it is no longer looking.
+const STRING_HEADER_MEMOS: [&str; 3] = [
+    "nts_str_scan_facts",
+    "nts_hash_string_first",
+    "nts_str_terminate",
+];
 
 /// Clang's AST dump of `source`, a runtime file or `-` for `input`.
 fn ast_dump(generated: &Path, source: &str, definitions: &[&str], input: Option<&str>) -> String {

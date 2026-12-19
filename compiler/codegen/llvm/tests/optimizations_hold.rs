@@ -85,7 +85,7 @@ fn throw_only_blocks_stay_out_of_their_caller() {
 }
 
 #[test]
-fn literals_are_constant_and_index_the_literal_hash_table() {
+fn literals_are_constant_and_index_the_static_string_hash_table() {
     let (module, _) = rendered(
         "literal-hashes",
         r#"export function pick(i: number): string {
@@ -108,17 +108,26 @@ fn literals_are_constant_and_index_the_literal_hash_table() {
         let slot = module.lines().find_map(|line| {
             // Constant, so that LLVM folds over its text; its flags say
             // nothing of a hash, and its hash word is its index into the
-            // program's literal hash table.
+            // static-string hash table, after the runtime's own words.
             let (name, _) = line.split_once(" = internal constant ")?;
             let element = if wide { "i16" } else { "i8" };
             let data = format!("ptr {name}, i32 0, i32 3, i32 0), i32 ");
             let (_, after) = line.split_once(&data)?;
             let (slot, _) = after.split_once(',')?;
-            // The unit after the text, which C borrows read as a terminator.
+            // Its own units, and the one after the text, which C borrows read
+            // as a terminator.
+            let data: Vec<String> = units
+                .iter()
+                .chain(std::iter::once(&0))
+                .map(|unit| format!("{element} {unit}"))
+                .collect();
             (name.starts_with("@nts_str_")
                 && line.contains(&format!("i32 {flags}, i32 {} }},", units.len()))
-                && line.contains(&format!("[{} x {element}]", units.len() + 1))
-                && line.ends_with(&format!("{element} 0] }}")))
+                && line.ends_with(&format!(
+                    "[{} x {element}] [{}] }}",
+                    units.len() + 1,
+                    data.join(", ")
+                )))
             .then(|| slot.parse::<usize>().ok())
             .flatten()
         });
@@ -130,12 +139,12 @@ fn literals_are_constant_and_index_the_literal_hash_table() {
     let count = module
         .lines()
         .find_map(|line| {
-            line.strip_prefix("@nts_literal_hashes = internal global [")?
+            line.strip_prefix("@nts_static_hashes = internal global [")?
                 .strip_suffix(" x i32] zeroinitializer")?
                 .parse::<usize>()
                 .ok()
         })
-        .expect("the program's literal hash table, zeroed");
+        .expect("the static-string hash table, zeroed");
     let mut distinct = slots.clone();
     distinct.sort_unstable();
     distinct.dedup();
@@ -144,22 +153,58 @@ fn literals_are_constant_and_index_the_literal_hash_table() {
         slots.len(),
         "one word per literal: {slots:?}"
     );
+    let first = hir::layout::RUNTIME_STATIC_STRINGS as usize;
     assert!(
-        slots.iter().all(|&slot| slot < count),
-        "every index is inside the table of {count}: {slots:?}"
+        slots.iter().all(|&slot| (first..count).contains(&slot)),
+        "every index is past the runtime's {first} words, inside the table of {count}: {slots:?}"
     );
     assert!(
         module
             .lines()
             .any(|line| line.starts_with("@llvm.global_ctors")
-                && line.contains("{ i32 103, ptr @__nts_literal_hashes_install, ptr null }")),
+                && line.contains("{ i32 103, ptr @__nts_static_hashes_install, ptr null }")),
         "the table is installed by a constructor after the process key's (102)"
     );
     assert!(
         module.contains(&format!(
-            "call void @nts_literal_hashes_install(ptr @nts_literal_hashes, i32 {count})"
+            "call void @nts_static_hashes_install(ptr @nts_static_hashes, i32 {count})"
         )),
         "the constructor hands the runtime the table and its length"
+    );
+}
+
+/// A constructor added after rendering joins the module's one constructor
+/// list, which a second `llvm.global_ctors` would redefine, or starts it.
+#[test]
+fn an_added_constructor_joins_the_modules_one_list() {
+    let (rendered, _) = rendered(
+        "added-constructor",
+        r#"export function pick(i: number): string {
+          return ["one", "two"][i & 1];
+        }"#,
+    );
+    let mut module = rendered;
+    nts_codegen_llvm::add_constructor(&mut module, 65535, "nts_auto_init");
+    let lists: Vec<&str> = module
+        .lines()
+        .filter(|line| line.starts_with("@llvm.global_ctors"))
+        .collect();
+    assert_eq!(
+        lists,
+        [
+            "@llvm.global_ctors = appending global [2 x { i32, ptr, ptr }] \
+          [{ i32, ptr, ptr } { i32 103, ptr @__nts_static_hashes_install, ptr null }, \
+          { i32, ptr, ptr } { i32 65535, ptr @nts_auto_init, ptr null }]"
+        ],
+    );
+    let mut bare = String::from("define void @f() {\n  ret void\n}\n");
+    nts_codegen_llvm::add_constructor(&mut bare, 65535, "f");
+    assert!(
+        bare.ends_with(
+            "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] \
+             [{ i32, ptr, ptr } { i32 65535, ptr @f, ptr null }]\n"
+        ),
+        "{bare}"
     );
 }
 
