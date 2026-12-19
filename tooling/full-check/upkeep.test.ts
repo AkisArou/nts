@@ -57,13 +57,14 @@ function ownedPrefix(t: TestContext): string {
 // alive on a listening socket of its own, whatever becomes of its parent.
 const OUTCOME = new URL("./background.ts", import.meta.url).href;
 const CHILD = "const fs=require('node:fs');const fd=fs.openSync(process.argv[1],'w');fs.writeSync(fd,'alive\\n');"
-  + "require('node:net').createServer().listen(process.argv[2],()=>process.stdout.write('ready\\n'));";
-const work = (blocks: boolean, fifo: string, socket: string) => generatedJavaScript(`
+  // An abstract socket: a run's scratch path can pass the 108-byte socket path limit.
+  + "require('node:net').createServer().listen('\\0'+process.argv[2],()=>process.stdout.write('ready\\n'));";
+const work = (blocks: boolean, fifo: string, socketName: string) => generatedJavaScript(`
 const {spawn}=require("node:child_process");
 const outcome=process.argv.find(arg=>arg.startsWith("--outcome=")).slice(10);
 console.log("raw costs: reading summaries");
 if(${blocks}){
-  const child=spawn(process.execPath,["-e",${JSON.stringify(CHILD)},${JSON.stringify(fifo)},${JSON.stringify(socket)}],{stdio:["ignore","pipe","inherit"]});
+  const child=spawn(process.execPath,["-e",${JSON.stringify(CHILD)},${JSON.stringify(fifo)},${JSON.stringify(socketName)}],{stdio:["ignore","pipe","inherit"]});
   child.stdout.once("data",()=>console.log("raw costs: a child of its own runs"));
 }else import(${JSON.stringify(OUTCOME)}).then(({writeOutcome})=>writeOutcome(outcome,{status:0}));`);
 
@@ -80,7 +81,7 @@ test("an owner blocked past its bound is stopped with its whole cgroup and named
   const printed: string[] = [], lines: string[] = [];
   await assert.rejects(runUpkeepOwners((owner, bound) => upkeepUnit(owner, owner === "raw-costs" ? 5 : bound, {
     units, prefix, dir: join(dir, "upkeep"), cwd: dir, clock, print: text => printed.push(text),
-    command: [process.execPath, "-e", work(owner === "raw-costs", fifo, join(dir, "child.sock")), "--"],
+    command: [process.execPath, "-e", work(owner === "raw-costs", fifo, `${prefix}-child`), "--"],
   }), line => lines.push(line), clock), { message: "raw-costs timed out after 5 s, its unit stopped" });
   assert.deepEqual(lines.filter(line => !line.includes("starts")).map(line => line.replace(/ in [\d.]+ s$|, after [\d.]+ s$/, "")), [
     "upkeep node-cache: PASS",
