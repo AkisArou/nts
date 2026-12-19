@@ -432,6 +432,54 @@
       "sha256": "e7b0d54208a7e980f0d4b4d97977123ae00915193abe0e7ef767e0571a933b77",
       "decision": "counts-1478-string-limit-rises on #1478 (2026-12-17). Owner asked to accept the 23 rises from testing built strings against the string length limit; string-sort-control LLVM 2119 -> 2131 (+52.02 bp).",
       "issue": 1478
+    },
+    {
+      "path": "benchmarks/cases/node-utf8",
+      "backend": "c",
+      "perOp": 944705,
+      "source": "fb775ef4deb986d94e0c6ee99b866e0495c28d41c89dfc3d136a22ad28547753",
+      "driver": "73773f455c72f3cc231774d12abc56a6823deb343413897322493ab6fd2a6e86",
+      "commit": "8561eb61dd20e09b4ef19e802f92aa75e50b5224",
+      "evidence": "~/.cache/nts-scratch/1693/evidence/count-rises.md",
+      "sha256": "923fde0729414c3e46a124de6cec2ed25d18c4de05d5d22caa906c197b572747",
+      "decision": "1693-shared-string-length-throw on #1693 (2026-12-19). Owner asked to accept the rises from sharing one string-length throw per function; node-utf8 C 943614 -> 944705 per op against the parent (+11.6 bp): clang tail-merges the shared refusal branch into one hot-path jmp.",
+      "issue": 1693
+    },
+    {
+      "path": "benchmarks/cases/node-utf8",
+      "backend": "llvm",
+      "perOp": 994954,
+      "source": "fb775ef4deb986d94e0c6ee99b866e0495c28d41c89dfc3d136a22ad28547753",
+      "driver": "73773f455c72f3cc231774d12abc56a6823deb343413897322493ab6fd2a6e86",
+      "commit": "8561eb61dd20e09b4ef19e802f92aa75e50b5224",
+      "evidence": "~/.cache/nts-scratch/1693/evidence/count-rises.md",
+      "sha256": "923fde0729414c3e46a124de6cec2ed25d18c4de05d5d22caa906c197b572747",
+      "decision": "1693-shared-string-length-throw on #1693 (2026-12-19). Owner asked to accept the rises from sharing one string-length throw per function; node-utf8 LLVM 993930 -> 994954 per op against the parent (+10.3 bp): the shared refusal branch adds one hot-path jump.",
+      "issue": 1693
+    },
+    {
+      "path": "benchmarks/cases/regexp-property-letters",
+      "backend": "c",
+      "perOp": 719061,
+      "source": "9af1a8fb63f94dd149b05d216368b9a7c084841e7aa396374dafd267bb3a6499",
+      "driver": "73773f455c72f3cc231774d12abc56a6823deb343413897322493ab6fd2a6e86",
+      "commit": "8561eb61dd20e09b4ef19e802f92aa75e50b5224",
+      "evidence": "~/.cache/nts-scratch/1693/evidence/count-rises.md",
+      "sha256": "923fde0729414c3e46a124de6cec2ed25d18c4de05d5d22caa906c197b572747",
+      "decision": "1693-shared-string-length-throw on #1693 (2026-12-19). Owner asked to accept the rises from sharing one string-length throw per function; regexp-property-letters C 718603 -> 719061 (+6.37 bp): rc adds a retain and edge releases at the join into the shared throw; follow-up #1698 retires it.",
+      "issue": 1693
+    },
+    {
+      "path": "benchmarks/cases/regexp-property-letters",
+      "backend": "llvm",
+      "perOp": 733903,
+      "source": "9af1a8fb63f94dd149b05d216368b9a7c084841e7aa396374dafd267bb3a6499",
+      "driver": "73773f455c72f3cc231774d12abc56a6823deb343413897322493ab6fd2a6e86",
+      "commit": "8561eb61dd20e09b4ef19e802f92aa75e50b5224",
+      "evidence": "~/.cache/nts-scratch/1693/evidence/count-rises.md",
+      "sha256": "923fde0729414c3e46a124de6cec2ed25d18c4de05d5d22caa906c197b572747",
+      "decision": "1693-shared-string-length-throw on #1693 (2026-12-19). Owner asked to accept the rises from sharing one string-length throw per function; regexp-property-letters LLVM 733582 -> 733903 (+4.37 bp): rc adds a retain and edge releases at the join into the shared throw; follow-up #1698 retires it.",
+      "issue": 1693
     }
   ]
 }
