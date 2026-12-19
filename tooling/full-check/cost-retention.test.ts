@@ -403,6 +403,14 @@ test('a ledger decision the summary no longer agrees with removes nothing at any
   }
 });
 
+for(const verdict of ['green','red'])test(`an unknown case_costs version keeps a ${verdict} run's raw costs at any age, as a logged refusal`,t=>{
+  const f=fixture(t),run=f.make('1',verdict);f.newer();f.at('1',YEAR);
+  edit(run,summary=>{summary.case_costs.version=99;});
+  const report=pruneRawCosts(f.options),row=report.kept.find(row=>row.run===run);
+  assert.deepEqual(report.removed,[]);assert.ok(existsSync(join(run,'costs/events.jsonl')));
+  assert.ok(row&&!row.routine,JSON.stringify(row));assert.match(row.reason,/unknown case_costs version/);
+});
+
 test('a summary rewritten as the removal starts keeps raw costs at any age',t=>{
   const f=fixture(t),run=f.make('1','red');f.newer();f.at('1',YEAR);
   const report=pruneRawCosts({...f.options,ownership:()=>edit(run,summary=>{summary.verdict='green';})});
