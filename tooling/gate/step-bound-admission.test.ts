@@ -31,7 +31,7 @@ import {startFixtureSlice} from "./tooling-slice-fixture.ts";
 
 const ALL_SH=fileInput(new URL("./all.sh",import.meta.url));
 const CENSUS="test262-census-c", GiB=2**30;
-type Observation={now:number;sample:number;waiting:BoundWait|null;starting:boolean;used_s:number;startup_s:number;waited_s:Partial<Record<BoundWait,number>>;expired:string|null};
+type Observation={now:number;sample:number;sampled_at:number|null;waiting:BoundWait|null;starting:boolean;used_s:number;startup_s:number;waited_s:Partial<Record<BoundWait,number>>;expired:string|null};
 type EntryReceipt={scope:string;lease:string};
 type EntryMode="release-entry"|"wedge-entry"|"mixed-entry"|"interrupt-entry"|"interrupt-runtime-entry";
 
@@ -89,7 +89,7 @@ test('fixture membership never re-reads a replacement cgroup',()=>{
   assert.equal(listings,1);
 });
 
-function fixture(t:TestContext,mode:"active"|EntryMode) {
+function fixture(t:TestContext,mode:"active"|"held-grant"|EntryMode) {
   const owner=requireOwnUnit();
   const own=newTestScratch("bound-admission"),root=join(own,"repo"),gate=join(root,"tooling/gate");
   const {slice}=startFixtureSlice(),unit=`nts-test-bound-admission-${randomUUID()}.service`;
@@ -137,13 +137,25 @@ fi
     writeFileSync(join(gate,"tooling-runner.ts"),'');
   }
   const clock=join(own,"clock"),observed=join(own,"observed");
-  const ready=join(own,"ready"),go=join(own,"go"),entered=join(own,"entered");
+  const ready=join(own,"ready"),go=join(own,"go"),entered=join(own,"entered"),heldGrant=join(own,"held-grant");
   const attached=join(own,"attached"),ack=join(own,"ack"),runningListing=join(own,"running-listing"),runningScope=join(own,"running-scope");
   const counterFile=counted?join(own,"counters","runtime-node-fs.perf"):undefined;
   const launcherPaused=join(own,"launcher-paused"),resumeLauncher=join(own,"resume-launcher");
   writeFileSync(clock,"0");
+  const waitModule=JSON.stringify(new URL("./test-wait.ts",import.meta.url).href);
+  // The control holds the runner's first bound observation after a grant's
+  // go, in the token transition that follows it, until the test advances the
+  // clock: the ordering a preempted runner gives that transition under load.
+  const clockBarrier=`
+import {readFileSync} from "node:fs";
+import {waitFor} from ${waitModule};
+await waitFor("the test to advance the held observation's clock",()=>readFileSync(${JSON.stringify(clock)},"utf8").trim()!=="0");
+`;
   // Only this runner reads the controlled clock. Record its actual bound
   // observations before allowing the test to advance beyond an admission wait.
+  // `sampled_at` is the clock of the bound's last CPU-sampled observation:
+  // only a sample divides the undeclared time since the one before it, while
+  // a token transition between samples marks a wait boundary (step-bound.ts).
   writeFileSync(join(gate,"entry.mjs"),`
 import fs,{readFileSync} from "node:fs";
 import {durableRecord} from ${JSON.stringify(new URL("./durable-record.ts",import.meta.url).href)};
@@ -152,14 +164,29 @@ import {syncBuiltinESMExports} from "node:module";
 const read=fs.readFileSync;
 fs.readFileSync=(path,...args)=>{if(/^\\/proc\\/(meminfo|vmstat)$/.test(String(path)))throw Error("fixture reached host "+path);return read(path,...args);};
 fs.statfsSync=()=>{throw Error("fixture reached host disk");};
+${mode==="held-grant"?`
+import net from "node:net";
+import {spawnTest} from ${waitModule};
+let granted=false,held=false;
+const send=net.Socket.prototype.write;
+net.Socket.prototype.write=function(chunk,...rest){if(chunk==="go\\n")granted=true;return send.call(this,chunk,...rest);};
+const readClock=fs.readFileSync;
+fs.readFileSync=(path,...args)=>{
+  if(granted&&!held&&String(path)===${JSON.stringify(clock)}&&new Error().stack.includes("observeStepBounds")){
+    held=true;durableRecord(${JSON.stringify(heldGrant)},{held:true});
+    const barrier=spawnTest(process.execPath,["--input-type=module","-e",${JSON.stringify(clockBarrier)}],{env:${testEnvironmentHandoff()},encoding:"utf8"},"grant observation hold");
+    if(barrier.status!==0)throw Error(barrier.stderr||"grant observation hold failed");
+  }
+  return readClock(path,...args);
+};`:""}
 syncBuiltinESMExports();
 import {ProgressBound} from "./step-bound.ts";
 const observe=ProgressBound.prototype.observe;
-let sample=0;
+let sample=0,sampledAt=null;
 ProgressBound.prototype.observe=function(now,waiting,cpu,steps,starting=false){
   const result=observe.call(this,now,waiting,cpu,steps,starting);
-  if(cpu)sample++;
-  durableRecord(${JSON.stringify(observed)},{now,sample,waiting:waiting??null,starting,...result,expired:result.expired??null});
+  if(cpu){sample++;sampledAt=now;}
+  durableRecord(${JSON.stringify(observed)},{now,sample,sampled_at:sampledAt,waiting:waiting??null,starting,...result,expired:result.expired??null});
   return result;
 };
 ${delayedEntry?`
@@ -183,7 +210,6 @@ CaseMemoryBroker.prototype.attach=async function(request,worker){
 `);
   // Hold the counted caller after it creates the real bounded child, before
   // spawn returns to cputime. The runner and the child can still progress.
-  const waitModule=JSON.stringify(new URL("./test-wait.ts",import.meta.url).href);
   const launcherBarrier=`
 import {existsSync,writeFileSync} from "node:fs";
 import {waitFor} from ${waitModule};
@@ -243,7 +269,7 @@ ${delayedEntry?delayedPayload:`
 const release=await acquireToken({project:"bound-control"});
 writeFileSync(${JSON.stringify(entered)},"entered");
 console.log("case entered");
-${mode==="active"
+${mode==="active"||mode==="held-grant"
   ?`await new Promise(()=>{watch(${JSON.stringify(own)},()=>{});});`
   :'release();console.log("case complete");'}
 `}
@@ -297,7 +323,7 @@ ${mode==="active"
     await finish();
   };
   const startupRoot=join(planned.temporary.path,"worker-startup",step);
-  return {run,step,go,entered,memory,wait,observation,evidence,finish,log,ack,attached,runningListing,runningScope,counterFile,startupRoot,
+  return {heldGrant,run,step,go,entered,memory,wait,observation,evidence,finish,log,ack,attached,runningListing,runningScope,counterFile,startupRoot,
     launcherPaused,resumeLauncher,
     interrupt:()=>{
       const sent=testUserManager("systemctl",["kill","--kill-whom=main","--signal=SIGTERM",unit],{env:launcherEnv});
@@ -305,12 +331,12 @@ ${mode==="active"
     },
     start:async()=>{
       await wait("the paused payload's ready event",()=>existsSync(ready));
-      await wait("the runner's initial bound observation",()=>observation()?.now===0);
+      await wait("the bound's initial sample",()=>observation()?.sampled_at===0);
       assert.equal(observation()?.used_s,0);
     },
     advance:async(now:number)=>{
       writeFileSync(clock+".next",String(now));renameSync(clock+".next",clock);
-      await wait("the runner to observe its advanced clock",()=>observation()?.now===now);
+      await wait("the bound to sample its advanced clock",()=>observation()?.sampled_at===now);
       return observation()!;
     }};
 }
@@ -419,16 +445,29 @@ for(const [mode,title] of entryCases)test(title,async t=>{
   assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
 });
 
-test("a census holding a case still reaches its bound",async t=>{
-  const f=fixture(t,"active");await f.start();writeFileSync(f.go,"go");
-  await f.wait("the case's entered event",()=>existsSync(f.entered));
+async function reachesBound(f:ReturnType<typeof fixture>){
   const elapsed=await f.advance(4000);
-  assert.equal(elapsed.expired,"execution_s");
+  assert.equal(elapsed.expired,"execution_s",f.evidence());
   assert.equal(elapsed.used_s,4);
   assert.deepEqual(await f.finish(),[1,null],f.evidence());
   const row=JSON.parse(readFileSync(join(f.run,"summary.json"),"utf8")).steps[0];
   assert.equal(row.verdict,"INSTRUMENT",f.evidence());assert.equal(row.instrument.kind,"step-bound");
   assert.match(row.reason,/step exceeded its bound of 3 s/);
   assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
+}
+
+test("a census holding a case still reaches its bound",async t=>{
+  const f=fixture(t,"active");await f.start();writeFileSync(f.go,"go");
+  await f.wait("the case's entered event",()=>existsSync(f.entered));
+  await reachesBound(f);
+});
+
+// The grant's trailing token transition reads the advanced clock: it marks no
+// CPU sample, so the bound divides the advanced time only at its next sample.
+test("a census reaches its bound when its grant's trailing observation reads the advanced clock",async t=>{
+  const f=fixture(t,"held-grant");await f.start();writeFileSync(f.go,"go");
+  await f.wait("the runner to hold its grant's trailing observation",()=>existsSync(f.heldGrant));
+  await f.wait("the case's entered event",()=>existsSync(f.entered));
+  await reachesBound(f);
 });
 
