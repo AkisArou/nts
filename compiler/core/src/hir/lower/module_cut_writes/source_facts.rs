@@ -1,6 +1,6 @@
 //! Value origins for effects that depend on the source's runtime value.
 
-use nts_semantic_schema::{DeclarationModifiers, SymbolId, VariableKind, walk};
+use nts_semantic_schema::{DeclarationModifiers, Library, SymbolId, VariableKind, walk};
 use rustc_hash::FxHashSet;
 
 use super::super::{
@@ -565,7 +565,7 @@ pub(super) fn array_items(probe: &FuncBuilder, at: NodeId) -> Option<Vec<NodeId>
     if !*probe
         .module
         .cut_array_intrinsics
-        .get_or_init(|| probe.cut_unpublished_array_intrinsics())
+        .get_or_init(|| array_intrinsics_are_closed(probe))
     {
         return None;
     }
@@ -659,6 +659,56 @@ pub(super) fn array_items(probe: &FuncBuilder, at: NodeId) -> Option<Vec<NodeId>
 
 pub(super) fn ordinary_array(probe: &FuncBuilder, at: NodeId) -> bool {
     array_items(probe, at).is_some()
+}
+
+/// A fresh array cannot acquire an observable iterator through an escaped
+/// constructor. Uses of Array's own static operations do not publish it.
+fn array_intrinsics_are_closed(probe: &FuncBuilder) -> bool {
+    probe
+        .snapshot
+        .symbols
+        .iter()
+        .enumerate()
+        .all(|(index, symbol)| {
+            if !symbol.name.is_name("Array") || symbol.value_library() != Some(&Library::Es) {
+                return true;
+            }
+            let Ok(index) = u32::try_from(index) else {
+                return false;
+            };
+            probe
+                .snapshot
+                .mentions_of(SymbolId(index))
+                .iter()
+                .all(|&use_site| {
+                    let Some(parent) = probe.syntactic_parent(use_site) else {
+                        return false;
+                    };
+                    if !crate::hir::lower::reads_a_name(probe, use_site)
+                        || probe.kind_of(parent).is_some_and(replay_type_only)
+                    {
+                        return true;
+                    }
+                    if !matches!(probe.replay_reference_use(use_site), ReferenceUse::Read) {
+                        return false;
+                    }
+                    if probe
+                        .invocation(parent)
+                        .is_some_and(|call| call.callee == use_site)
+                    {
+                        return true;
+                    }
+                    probe
+                        .member_access_key(parent)
+                        .is_some_and(|(receiver, key)| {
+                            receiver == use_site
+                                && matches!(
+                                    key.public_name(),
+                                    Some("isArray" | "from" | "fromAsync" | "of")
+                                )
+                        })
+                })
+        })
 }
 
 pub(super) fn weak_ref_value(

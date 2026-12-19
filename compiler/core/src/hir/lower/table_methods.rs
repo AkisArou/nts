@@ -104,23 +104,6 @@ pub(super) fn table_entry(table: &HirType) -> Option<&HirType> {
     }
 }
 
-/// The checked contents of a provided table or its iterator. An empty
-/// slice means the checker could not supply all of its payload contracts.
-pub(super) fn table_payload_types(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<&[TypeId]> {
-    let payloads = match super::provided(snapshot, ty)? {
-        "Map" | "ReadonlyMap" => 2,
-        "Set" | "ReadonlySet" | "MapIterator" | "SetIterator" => 1,
-        _ => return None,
-    };
-    Some(
-        snapshot
-            .type_arguments
-            .get(&ty)
-            .and_then(|arguments| arguments.get(..payloads))
-            .unwrap_or_default(),
-    )
-}
-
 /// The helper that copies a table's keys (`nts_map_key_at`'s walk) or values
 /// (`nts_map_value_at`'s) into an array whose element is the type the table
 /// stores them as, or none where the element is any other type. A Set's
@@ -142,103 +125,7 @@ pub(super) fn table_fill(table: &HirType, read: &str, element: &HirType) -> Opti
     (stored.as_ref() == element).then_some(fill)
 }
 
-pub(super) fn table_constructor_key(ty: &HirType) -> Option<&HirType> {
-    match ty {
-        HirType::Managed(ManagedType::Map(key, _) | ManagedType::Set(key)) => Some(key),
-        _ => None,
-    }
-}
-
-fn table_contents_element(ty: &HirType) -> Option<&HirType> {
-    match ty {
-        HirType::Managed(ManagedType::Array(element)) => Some(element),
-        _ => None,
-    }
-}
-
 impl FuncBuilder<'_> {
-    /// The indexed constructor stores the elements of a proved ordinary array.
-    pub(super) fn table_constructor_does_not_publish(
-        &self,
-        at: NodeId,
-        arguments: &[NodeId],
-        ordinary_array: impl FnOnce(NodeId) -> bool,
-    ) -> bool {
-        let provided = self
-            .snapshot
-            .node_types
-            .get(&at)
-            .and_then(|&ty| super::provided(self.snapshot, ty));
-        if !matches!(provided, Some("Map" | "Set"))
-            || self
-                .type_of(at)
-                .as_ref()
-                .and_then(table_constructor_key)
-                .is_none()
-        {
-            return false;
-        }
-        match arguments {
-            [] => true,
-            [contents] => {
-                self.type_of(*contents)
-                    .as_ref()
-                    .and_then(table_contents_element)
-                    .is_some()
-                    && ordinary_array(*contents)
-            }
-            _ => false,
-        }
-    }
-
-    /// A provided table's synchronous operation can keep an operand in the
-    /// table, but it does not hand the value to a host. Its placed operations
-    /// still account for any callbacks that run during the call.
-    pub(super) fn table_call_does_not_publish(
-        &self,
-        at: NodeId,
-        receiver: NodeId,
-        member: NodeId,
-        arguments: &[NodeId],
-    ) -> bool {
-        let Some(&checked) = self.snapshot.node_types.get(&receiver) else {
-            return false;
-        };
-        let Some(map) = super::provided(self.snapshot, checked).and_then(|name| match name {
-            "Map" | "ReadonlyMap" => Some(true),
-            "Set" | "ReadonlySet" => Some(false),
-            _ => None,
-        }) else {
-            return false;
-        };
-        let Some(table) = self.type_of(receiver) else {
-            return false;
-        };
-        if !matches!(
-            (&table, map),
-            (HirType::Managed(ManagedType::Map(_, _)), true)
-                | (HirType::Managed(ManagedType::Set(_)), false)
-        ) {
-            return false;
-        }
-        let Some(name) = self.literal_name(member) else {
-            return false;
-        };
-        self.inline_table_callback(&name, arguments).is_some()
-            || TableMethod::select(&name, map)
-                .is_some_and(|method| arguments.len() == method.runtime(&table).1)
-            || (arguments.is_empty()
-                && nts_semantic_schema::value_transfers::checked_table_view(self.snapshot, at)
-                    .is_some())
-    }
-
-    fn inline_table_callback(&self, name: &str, arguments: &[NodeId]) -> Option<NodeId> {
-        let [callback] = arguments else {
-            return None;
-        };
-        (name == "forEach" && self.inlines_as_a_callback(*callback)).then_some(*callback)
-    }
-
     fn cut_private_table(&self, receiver: NodeId) -> Option<PrivateTable> {
         let receiver = self.through_assertions(receiver);
         let access = self.member_reference(receiver)?;
@@ -417,39 +304,16 @@ impl FuncBuilder<'_> {
     /// can use its identity without publishing it.
     pub(super) fn cut_unpublished_intrinsic(&self, at: NodeId) -> Option<String> {
         let global = self.checked_global_reference(at)?;
-        self.cut_unpublished_global(&global).then_some(global.name)
-    }
-
-    pub(super) fn cut_unpublished_global(&self, global: &CheckedGlobalReference) -> bool {
-        global.bindings.is_empty() && self.cut_unpublished_intrinsic_symbol(global.symbol)
-    }
-
-    pub(super) fn cut_unpublished_array_intrinsics(&self) -> bool {
-        self.snapshot
-            .symbols
-            .iter()
-            .enumerate()
-            .filter(|(_, symbol)| {
-                symbol.name.is_name("Array") && symbol.value_library() == Some(&Library::Es)
-            })
-            .all(|(index, _)| {
-                u32::try_from(index)
-                    .is_ok_and(|index| self.cut_unpublished_intrinsic_symbol(SymbolId(index)))
-            })
-    }
-
-    fn cut_unpublished_intrinsic_symbol(&self, symbol: SymbolId) -> bool {
-        self.cut_intrinsic_uses_are_closed(symbol, &mut FxHashSet::default())
-            .is_some()
+        self.cut_intrinsic_uses_are_closed(&global, &mut FxHashSet::default())?;
+        Some(global.name)
     }
 
     fn cut_intrinsic_uses_are_closed(
         &self,
-        symbol: SymbolId,
+        global: &CheckedGlobalReference,
         seen: &mut FxHashSet<SymbolId>,
     ) -> Option<()> {
-        let global = self.checked_global_identity(symbol)?;
-        if global.library != Library::Es {
+        if global.library != Library::Es || !global.bindings.is_empty() {
             return None;
         }
         if !seen.insert(global.symbol) {
@@ -474,31 +338,17 @@ impl FuncBuilder<'_> {
             }
             if matches!(self.replay_reference_use(usage), ReferenceUse::Read)
                 && (kind == Some(syntax::TYPE_OF_EXPRESSION)
-                    || self.invocation(parent).is_some_and(|site| {
-                        site.callee == usage && (site.construct || global.name == "Array")
-                    })
+                    || self
+                        .invocation(parent)
+                        .is_some_and(|site| site.construct && site.callee == usage)
                     || (self.kind_of(parent) == Some(syntax::BINARY_EXPRESSION)
                         && matches!(self.children(parent).as_slice(), [_, op, value]
                         if *value == usage && self.kind_of(*op) == Some(syntax::INSTANCEOF_KEYWORD))))
             {
                 continue;
             }
-            if global.name == "Array"
-                && self
-                    .member_access_key(parent)
-                    .is_some_and(|(receiver, key)| {
-                        receiver == usage
-                            && matches!(
-                                key.public_name(),
-                                Some("isArray" | "from" | "fromAsync" | "of")
-                            )
-                    })
-                && matches!(self.replay_reference_use(parent), ReferenceUse::Read)
-            {
-                continue;
-            }
             let set = self.cut_membership_set(parent)?;
-            self.cut_intrinsic_uses_are_closed(set, seen)?;
+            self.cut_intrinsic_uses_are_closed(&set, seen)?;
         }
         Some(())
     }
@@ -506,7 +356,7 @@ impl FuncBuilder<'_> {
     /// The literal array is consumed directly by a fresh Set, and the Set's
     /// only consumer is the provided membership method. A returned container
     /// or an iterator over it could expose the constructors it holds.
-    fn cut_membership_set(&self, array: NodeId) -> Option<SymbolId> {
+    fn cut_membership_set(&self, array: NodeId) -> Option<CheckedGlobalReference> {
         if self.kind_of(array) != Some(syntax::ARRAY_LITERAL_EXPRESSION)
             || self
                 .children(array)
@@ -520,7 +370,6 @@ impl FuncBuilder<'_> {
         if !allocation.construct
             || global.library != Library::Es
             || global.name != "Set"
-            || !global.bindings.is_empty()
             || allocation.arguments(self).as_slice() != [array]
         {
             return None;
@@ -565,7 +414,7 @@ impl FuncBuilder<'_> {
                 return None;
             }
         }
-        Some(global.symbol)
+        Some(global)
     }
 
     /// `map.forEach(cb)` and `set.forEach(cb)`, as the walk they are.
@@ -1250,7 +1099,8 @@ impl FuncBuilder<'_> {
             Some(wanted) => self.lower_expecting(contents, wanted)?,
             None => self.lower_expression(contents)?,
         };
-        let Some(element_ty) = table_contents_element(&self.values[source.0 as usize].ty).cloned()
+        let HirType::Managed(ManagedType::Array(element)) =
+            self.values[source.0 as usize].ty.clone()
         else {
             return Err(self.unsupported(
                 contents,
@@ -1258,6 +1108,7 @@ impl FuncBuilder<'_> {
                  iteration protocol",
             ));
         };
+        let element_ty = (*element).clone();
         let pair = is_a_map
             .then(|| self.pair_shape(contents, &element_ty))
             .transpose()?;
@@ -1355,8 +1206,11 @@ impl FuncBuilder<'_> {
         let is_a_map = matches!(table, HirType::Managed(ManagedType::Map(_, _)));
         let what = if is_a_map { "Map" } else { "Set" };
 
-        if let Some(callback) = self.inline_table_callback(&name, arguments) {
-            return self.lower_table_for_each(id, receiver, table, callback);
+        if name == "forEach"
+            && let [callback] = arguments
+            && self.inlines_as_a_callback(*callback)
+        {
+            return self.lower_table_for_each(id, receiver, table, *callback);
         }
         if matches!(name.as_str(), "keys" | "values" | "entries" | "forEach") {
             return Err(self.unsupported(

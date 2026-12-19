@@ -508,16 +508,14 @@ impl<'shared> Effects<'shared> {
         if is_async(probe, declaration) {
             return self.visit_authored_region(probe, declaration);
         }
-        let result = self.closure(
+        self.closure(
             probe,
             RegisteredCallback {
                 index,
                 registry: None,
             },
             false,
-            probe.location(declaration),
-        );
-        self.note_region_result(result)
+        )
     }
 
     fn region_construct(

@@ -1,8 +1,9 @@
-//! Concrete layout suppliers follow checked transfer sites.
+//! Concrete suppliers follow value transfers, not coincident member names.
 //!
-//! The compatibility graph retains the layouts a coercion could encounter.
+//! This graph carries source layout identities through coercion contexts.
 //! Nested contracts transfer their payloads separately from their containers.
-//! Erased source contracts and whole unions retain all incoming layouts. Each owner fact crosses an
+//! Erased source contracts retain all incoming layouts; an assertion cannot discard
+//! a supplier's actual representation or absence. Each owner fact crosses an
 //! edge once, using a worklist rather than rescanning the graph to convergence.
 //!
 //! The native JS boundary does not inject managed records: object and
@@ -18,7 +19,6 @@
 
 use std::collections::VecDeque;
 
-use nts_semantic_schema::value_transfers::{self, Transfer, TransferContext};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{FuncBuilder, Hierarchy, NodeId, TypeId, TypeKind, interfaces, syntax};
@@ -27,13 +27,13 @@ use super::{FuncBuilder, Hierarchy, NodeId, TypeId, TypeKind, interfaces, syntax
 /// a lookup, so no caller has to know in advance which types it will ask about
 /// -- an instantiation such as `Box<number>` is its own type and its own entry.
 #[derive(Debug, Clone, Default)]
-pub(super) struct LayoutCompatibility {
+pub(super) struct Bound {
     actual: FxHashSet<TypeId>,
     /// Indexed by [`Graph::index`]: the owners whose values reach that type.
     suppliers: Vec<FxHashSet<TypeId>>,
 }
 
-impl LayoutCompatibility {
+impl Bound {
     pub(super) fn collect(
         probe: &FuncBuilder<'_>,
         hierarchy: &Hierarchy,
@@ -85,26 +85,14 @@ impl LayoutCompatibility {
             .iter()
             .flat_map(|(owner, sites)| sites.iter().map(|site| (*site, *owner)))
             .collect();
-        let context = LayoutSite {
-            probe,
-            literals: &literal_owner,
-        };
         let reached = reachable_sites(probe);
-        let mut raw = Vec::new();
-        for (index, _) in (0..=u32::MAX).zip(&probe.snapshot.nodes) {
+        for index in 0..probe.snapshot.nodes.len() {
+            let Ok(index) = u32::try_from(index) else {
+                continue;
+            };
             let at = NodeId(index);
             if reached.contains(at) {
-                value_transfers::at_site(probe.snapshot, &context, at, &mut raw);
-                for transfer in raw.drain(..) {
-                    if let Transfer::Value {
-                        source: Some(source),
-                        target,
-                        ..
-                    } = transfer
-                    {
-                        graph.connect(source, target);
-                    }
-                }
+                graph.site(at, &literal_owner);
             }
         }
         Self {
@@ -162,98 +150,6 @@ fn reachable_sites(probe: &FuncBuilder<'_>) -> nts_semantic_schema::reachability
     nts_semantic_schema::reachability::from_roots(probe.snapshot, roots, statements)
 }
 
-/// Layout planning supplies the owner chosen by object allocation.
-struct LayoutSite<'p, 's, 'l> {
-    probe: &'p FuncBuilder<'s>,
-    literals: &'l FxHashMap<NodeId, TypeId>,
-}
-
-impl TransferContext for LayoutSite<'_, '_, '_> {
-    fn snapshot(&self) -> &super::SemanticSnapshot {
-        self.probe.snapshot
-    }
-
-    fn literal_type(&self, at: NodeId) -> Option<TypeId> {
-        self.literals.get(&at).copied()
-    }
-
-    fn declared_result(&self, callable: NodeId) -> Option<TypeId> {
-        super::super::generics::declared_signature(self.probe.snapshot, callable)
-            .map(|signature| signature.return_type)
-    }
-
-    fn is_invocation(&self, at: NodeId) -> bool {
-        self.probe.invocation(at).is_some()
-    }
-
-    fn arguments_of(&self, at: NodeId) -> Vec<NodeId> {
-        self.probe.arguments_of(at)
-    }
-
-    fn property_key(&self, at: NodeId) -> Option<super::PropertyKey> {
-        self.probe.property_key(at)
-    }
-
-    fn property_type(&self, receiver: TypeId, key: &super::PropertyKey) -> Option<TypeId> {
-        interfaces::property(self.probe.snapshot, receiver, key).map(|property| property.ty)
-    }
-
-    fn stored_type(&self, at: NodeId) -> Option<TypeId> {
-        let probe = self.probe;
-        if let Some((receiver, member)) = probe.member_access_key(at) {
-            let receiver = probe.snapshot.node_types.get(&receiver)?;
-            return interfaces::property(probe.snapshot, *receiver, &member)
-                .map(|property| property.ty);
-        }
-        if probe.kind_of(at) == Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
-            let receiver = *probe.children(at).first()?;
-            let receiver = *probe.snapshot.node_types.get(&receiver)?;
-            return value_transfers::array_element(probe.snapshot, receiver);
-        }
-        None
-    }
-
-    fn indexed_receiver(&self, access: NodeId) -> Option<NodeId> {
-        let member = self.probe.member_reference(access)?;
-        member.indexed.then_some(member.receiver)
-    }
-
-    fn explicit_this(&self, at: NodeId) -> Option<(NodeId, TypeId)> {
-        let probe = self.probe;
-        let type_at = |at: NodeId| probe.snapshot.node_types.get(&at).copied();
-        // CallableFunction.call/apply/bind have their own library signature.
-        // The first argument is received by the underlying function's `this`
-        // contract, not by the library wrapper's callable receiver contract.
-        let function = probe.through_call_or_apply(at).or_else(|| {
-            let member = probe.call_site(at)?.member(probe)?;
-            let (function, name) = probe.member_access(member.access)?;
-            let ty = *probe.snapshot.node_types.get(&function)?;
-            (name == "bind" && probe.function_type_of_receiver(member.key, ty).is_some())
-                .then_some(function)
-        });
-        if let Some(function) = function
-            && let Some(ty) = type_at(function)
-            && let Some(TypeKind::Function(signature)) = probe
-                .snapshot
-                .types
-                .get(ty.0 as usize)
-                .map(|record| &record.kind)
-            && let Some(this_type) = probe.snapshot.signatures[signature.0 as usize].this_type
-            && let Some(receiver) = probe.arguments_of(at).first()
-        {
-            return Some((*receiver, this_type));
-        }
-        None
-    }
-
-    fn method_receiver(&self, at: NodeId) -> Option<NodeId> {
-        let site = self.probe.call_site(at)?;
-        self.probe
-            .member_access(site.callee)
-            .map(|(receiver, _)| receiver)
-    }
-}
-
 struct Graph<'p, 's> {
     probe: &'p FuncBuilder<'s>,
     edges: Vec<FxHashSet<usize>>,
@@ -287,6 +183,19 @@ impl<'p, 's> Graph<'p, 's> {
         }
     }
 
+    fn expression(&self, at: NodeId, literals: &FxHashMap<NodeId, TypeId>) -> Option<TypeId> {
+        literals
+            .get(&at)
+            .copied()
+            .or_else(|| self.probe.snapshot.node_types.get(&at).copied())
+    }
+
+    fn transfer(&mut self, source: Option<TypeId>, target: Option<TypeId>) {
+        if let (Some(source), Some(target)) = (source, target) {
+            self.connect(source, target);
+        }
+    }
+
     fn connect(&mut self, source: TypeId, target: TypeId) {
         let mut pending = vec![(source, target)];
         while let Some((source, target)) = pending.pop() {
@@ -299,11 +208,6 @@ impl<'p, 's> Graph<'p, 's> {
             ) else {
                 continue;
             };
-            if value_transfers::is_absence(&source_kind.kind)
-                || value_transfers::is_absence(&target_kind.kind)
-            {
-                continue;
-            }
             // Scalar payload conversion cannot transport an object identity.
             // Erased storage can: its tag still says which layout it holds.
             //
@@ -327,14 +231,380 @@ impl<'p, 's> Graph<'p, 's> {
                 (_, TypeKind::Union(items) | TypeKind::Intersection(items)) => {
                     pending.extend(items.iter().map(|item| (source, *item)));
                 }
-                _ => value_transfers::nested_contracts(
-                    self.probe.snapshot,
-                    source,
-                    target,
-                    &mut pending,
-                ),
+                (TypeKind::Array(one), TypeKind::Array(other)) => {
+                    pending.push((*one, *other));
+                }
+                (TypeKind::Tuple(one), TypeKind::Tuple(other)) => {
+                    pending.extend(
+                        one.elements
+                            .iter()
+                            .copied()
+                            .zip(other.elements.iter().copied()),
+                    );
+                }
+                (TypeKind::Tuple(items), TypeKind::Array(element)) => {
+                    pending.extend(items.elements.iter().map(|item| (*item, *element)));
+                }
+                (TypeKind::Array(element), TypeKind::Tuple(items)) => {
+                    pending.extend(items.elements.iter().map(|item| (*element, *item)));
+                }
+                (TypeKind::Object { properties: one }, TypeKind::Object { properties: other }) => {
+                    for wanted in other {
+                        if let Some(found) = one.iter().find(|found| found.name == wanted.name) {
+                            pending.push((found.ty, wanted.ty));
+                        }
+                    }
+                }
+                (TypeKind::Function(one), TypeKind::Function(other)) => {
+                    let one = &self.probe.snapshot.signatures[one.0 as usize];
+                    let other = &self.probe.snapshot.signatures[other.0 as usize];
+                    pending.push((one.return_type, other.return_type));
+                    // Arguments arrive from the receiving callable contract.
+                    if let (Some(contract), Some(implementation)) = (other.this_type, one.this_type)
+                    {
+                        pending.push((contract, implementation));
+                    }
+                    pending.extend(
+                        one.parameters
+                            .iter()
+                            .zip(&other.parameters)
+                            .map(|(implementation, contract)| (contract.ty, implementation.ty)),
+                    );
+                }
+                _ => {}
             }
         }
+    }
+
+    fn declared(&self, at: NodeId) -> Option<TypeId> {
+        let probe = self.probe;
+        let name = probe.children(at).into_iter().find(|child| {
+            matches!(
+                probe.kind_of(*child),
+                Some(
+                    syntax::IDENTIFIER
+                        | syntax::OBJECT_BINDING_PATTERN
+                        | syntax::ARRAY_BINDING_PATTERN
+                )
+            )
+        });
+        name.and_then(|name| probe.snapshot.node_types.get(&name).copied())
+            .or_else(|| probe.snapshot.node_types.get(&at).copied())
+    }
+
+    fn result(&self, callable: NodeId) -> Option<TypeId> {
+        if self.probe.kind_of(callable) == Some(syntax::GET_ACCESSOR) {
+            return self.probe.snapshot.node_types.get(&callable).copied();
+        }
+        super::super::generics::declared_signature(self.probe.snapshot, callable)
+            .map(|signature| signature.return_type)
+    }
+
+    fn site(&mut self, at: NodeId, literals: &FxHashMap<NodeId, TypeId>) {
+        let probe = self.probe;
+        let type_at = |at: NodeId| probe.snapshot.node_types.get(&at).copied();
+        match probe.kind_of(at) {
+            Some(
+                syntax::VARIABLE_DECLARATION | syntax::PROPERTY_DECLARATION | syntax::PARAMETER,
+            ) => {
+                let initializer = if probe.kind_of(at) == Some(syntax::PROPERTY_DECLARATION) {
+                    probe.child_slots::<5>(at).and_then(|slots| slots[4])
+                } else {
+                    probe.child_slots::<4>(at).and_then(|slots| slots[3])
+                };
+                if let Some(initializer) = initializer {
+                    self.transfer(self.expression(initializer, literals), self.declared(at));
+                }
+            }
+            Some(syntax::IDENTIFIER) => self.identifier(at),
+            Some(syntax::BINARY_EXPRESSION) => self.assignment(at, literals),
+            Some(syntax::CONDITIONAL_EXPRESSION) => {
+                if let Some([_, _, one, _, other]) = probe.child_slots::<5>(at) {
+                    for value in one.into_iter().chain(other) {
+                        self.transfer(self.expression(value, literals), type_at(at));
+                    }
+                }
+            }
+            Some(syntax::RETURN_STATEMENT) => {
+                if let Some(value) = probe.children(at).first()
+                    && let Some(callable) = probe.enclosing_callable(at)
+                {
+                    self.transfer(self.expression(*value, literals), self.result(callable));
+                }
+            }
+            Some(syntax::ARROW_FUNCTION) => {
+                if let Some(body) = probe.children(at).last()
+                    && probe.kind_of(*body) != Some(syntax::BLOCK)
+                {
+                    self.transfer(self.expression(*body, literals), self.result(at));
+                }
+            }
+            _ if self.probe.invocation(at).is_some() => self.call(at, literals),
+            Some(
+                syntax::AS_EXPRESSION
+                | syntax::TYPE_ASSERTION_EXPRESSION
+                | syntax::SATISFIES_EXPRESSION
+                | syntax::NON_NULL_EXPRESSION
+                | syntax::PARENTHESIZED_EXPRESSION,
+            ) => {
+                if let Some(value) = probe
+                    .children(at)
+                    .into_iter()
+                    .find(|child| !syntax::is_type_node(probe.kind_of(*child).unwrap_or(0)))
+                {
+                    self.transfer(self.expression(value, literals), type_at(at));
+                }
+            }
+            Some(syntax::OBJECT_LITERAL_EXPRESSION) => self.object_literal(at, literals),
+            Some(syntax::ARRAY_LITERAL_EXPRESSION) => {
+                let element = type_at(at).and_then(|ty| {
+                    match &probe.snapshot.types.get(ty.0 as usize)?.kind {
+                        TypeKind::Array(element) => Some(*element),
+                        #[expect(
+                            clippy::match_same_arms,
+                            reason = "keep audited semantic type variants explicit"
+                        )]
+                        TypeKind::NonPrimitive | TypeKind::UniqueSymbol => None,
+                        _ => None,
+                    }
+                });
+                for value in probe.children(at) {
+                    self.transfer(self.expression(value, literals), element);
+                }
+            }
+            Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION) => {
+                self.transfer(self.stored_type(at), type_at(at));
+            }
+            Some(syntax::BINDING_ELEMENT) => self.binding(at, literals),
+            Some(syntax::FOR_OF_STATEMENT) => {
+                if let Some([_, Some(binding), Some(iterable), _]) = probe.child_slots::<4>(at) {
+                    let element = type_at(iterable).and_then(|ty| self.array_element(ty));
+                    let declarations =
+                        if probe.kind_of(binding) == Some(syntax::VARIABLE_DECLARATION_LIST) {
+                            probe.children(binding)
+                        } else {
+                            vec![binding]
+                        };
+                    for declaration in declarations {
+                        self.transfer(
+                            element,
+                            self.declared(declaration).or_else(|| type_at(declaration)),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn identifier(&mut self, at: NodeId) {
+        let probe = self.probe;
+        let type_at = |at: NodeId| probe.snapshot.node_types.get(&at).copied();
+        if !super::snapshot_queries::names_a_member(probe.snapshot, at)
+            && let Some(declaration) = probe
+                .node(at)
+                .symbol
+                .and_then(|symbol| probe.snapshot.symbols.get(symbol.0 as usize))
+                .and_then(|symbol| symbol.declarations.first())
+                .copied()
+            && matches!(
+                probe.kind_of(declaration),
+                Some(syntax::VARIABLE_DECLARATION | syntax::PARAMETER | syntax::BINDING_ELEMENT)
+            )
+        {
+            self.transfer(self.declared(declaration), type_at(at));
+        }
+    }
+
+    fn assignment(&mut self, at: NodeId, literals: &FxHashMap<NodeId, TypeId>) {
+        let probe = self.probe;
+        let type_at = |at: NodeId| probe.snapshot.node_types.get(&at).copied();
+        if let [left, operator, right] = probe.children(at).as_slice() {
+            if matches!(
+                probe.kind_of(*operator),
+                Some(
+                    syntax::BAR_BAR_TOKEN
+                        | syntax::AMPERSAND_AMPERSAND_TOKEN
+                        | syntax::QUESTION_QUESTION_TOKEN
+                )
+            ) {
+                self.transfer(self.expression(*left, literals), type_at(at));
+                self.transfer(self.expression(*right, literals), type_at(at));
+            }
+            if probe.kind_of(*operator) != Some(syntax::EQUALS_TOKEN) {
+                return;
+            }
+            let wanted = self.stored_type(*left).or_else(|| type_at(*left));
+            self.transfer(self.expression(*right, literals), wanted);
+        }
+    }
+
+    fn call(&mut self, at: NodeId, literals: &FxHashMap<NodeId, TypeId>) {
+        let probe = self.probe;
+        let type_at = |at: NodeId| probe.snapshot.node_types.get(&at).copied();
+        // CallableFunction.call/apply/bind have their own library signature.
+        // The first argument is received by the underlying function's `this`
+        // contract, not by the library wrapper's callable receiver contract.
+        let function = probe.through_call_or_apply(at).or_else(|| {
+            let member = probe.call_site(at)?.member(probe)?;
+            let (function, name) = probe.member_access(member.access)?;
+            let ty = *probe.snapshot.node_types.get(&function)?;
+            (name == "bind" && probe.function_type_of_receiver(member.key, ty).is_some())
+                .then_some(function)
+        });
+        if let Some(function) = function
+            && let Some(ty) = type_at(function)
+            && let Some(TypeKind::Function(signature)) = probe
+                .snapshot
+                .types
+                .get(ty.0 as usize)
+                .map(|record| &record.kind)
+            && let Some(this_type) = probe.snapshot.signatures[signature.0 as usize].this_type
+            && let Some(receiver) = probe.arguments_of(at).first()
+        {
+            self.transfer(self.expression(*receiver, literals), Some(this_type));
+        }
+        if let Some(signature) = probe
+            .snapshot
+            .call_targets
+            .get(&at)
+            .and_then(|target| probe.snapshot.signatures.get(target.signature.0 as usize))
+        {
+            let mut first_spread = None;
+            for (index, argument) in probe.arguments_of(at).iter().enumerate() {
+                let spread = probe.kind_of(*argument) == Some(syntax::SPREAD_ELEMENT);
+                if spread {
+                    first_spread.get_or_insert(index);
+                }
+                let parameters: Vec<_> = if let Some(first) = first_spread {
+                    // A spread can change every later argument position. Keep
+                    // each possible receiving contract, including rest storage.
+                    signature.parameters.iter().skip(first).collect()
+                } else {
+                    signature
+                        .parameters
+                        .get(index)
+                        .or_else(|| {
+                            signature
+                                .parameters
+                                .last()
+                                .filter(|parameter| parameter.rest)
+                        })
+                        .into_iter()
+                        .collect()
+                };
+                for parameter in parameters {
+                    let target = if parameter.rest {
+                        self.array_element(parameter.ty).unwrap_or(parameter.ty)
+                    } else {
+                        parameter.ty
+                    };
+                    if spread {
+                        if let Some(source) = probe
+                            .children(*argument)
+                            .first()
+                            .and_then(|source| self.expression(*source, literals))
+                        {
+                            match &probe.snapshot.types[source.0 as usize].kind {
+                                TypeKind::Array(element) => {
+                                    self.transfer(Some(*element), Some(target));
+                                }
+                                TypeKind::Tuple(elements) => {
+                                    for element in &elements.elements {
+                                        self.transfer(Some(*element), Some(target));
+                                    }
+                                }
+                                _ => self.transfer(Some(source), Some(target)),
+                            }
+                        }
+                    } else {
+                        self.transfer(self.expression(*argument, literals), Some(target));
+                    }
+                }
+            }
+            if let Some(this_type) = signature.this_type
+                && let Some(site) = probe.call_site(at)
+                && let Some((receiver, _)) = probe.member_access(site.callee)
+            {
+                self.transfer(self.expression(receiver, literals), Some(this_type));
+            }
+            self.transfer(Some(signature.return_type), type_at(at));
+        }
+    }
+
+    fn object_literal(&mut self, at: NodeId, literals: &FxHashMap<NodeId, TypeId>) {
+        let probe = self.probe;
+        if let Some(owner) = literals.get(&at) {
+            for field in probe.children(at) {
+                if !matches!(
+                    probe.kind_of(field),
+                    Some(syntax::PROPERTY_ASSIGNMENT | syntax::SHORTHAND_PROPERTY_ASSIGNMENT)
+                ) {
+                    continue;
+                }
+                let children = probe.children(field);
+                let Some(name) = children.first().and_then(|name| probe.property_key(*name)) else {
+                    continue;
+                };
+                let Some(value) = children.last() else {
+                    continue;
+                };
+                let wanted =
+                    interfaces::property(probe.snapshot, *owner, &name).map(|property| property.ty);
+                self.transfer(self.expression(*value, literals), wanted);
+            }
+        }
+    }
+
+    fn binding(&mut self, at: NodeId, literals: &FxHashMap<NodeId, TypeId>) {
+        let probe = self.probe;
+        let type_at = |at: NodeId| probe.snapshot.node_types.get(&at).copied();
+        if let Some(pattern) = probe.node(at).parent {
+            let owner = type_at(pattern);
+            if let Some([_, property, name, initializer]) = probe.child_slots::<4>(at) {
+                let member = property.or(name).and_then(|name| probe.property_key(name));
+                let stored = owner.and_then(|owner| {
+                    member
+                        .as_ref()
+                        .and_then(|member| {
+                            interfaces::property(probe.snapshot, owner, member)
+                                .map(|property| property.ty)
+                        })
+                        .or_else(|| self.array_element(owner))
+                });
+                self.transfer(stored, self.declared(at));
+                if let Some(initializer) = initializer {
+                    self.transfer(self.expression(initializer, literals), self.declared(at));
+                }
+            }
+        }
+    }
+
+    fn array_element(&self, ty: TypeId) -> Option<TypeId> {
+        match &self.probe.snapshot.types.get(ty.0 as usize)?.kind {
+            TypeKind::Array(element) => Some(*element),
+            #[expect(
+                clippy::match_same_arms,
+                reason = "keep audited semantic type variants explicit"
+            )]
+            TypeKind::NonPrimitive | TypeKind::UniqueSymbol => None,
+            _ => None,
+        }
+    }
+
+    fn stored_type(&self, at: NodeId) -> Option<TypeId> {
+        let probe = self.probe;
+        if let Some((receiver, member)) = probe.member_access_key(at) {
+            let receiver = probe.snapshot.node_types.get(&receiver)?;
+            return interfaces::property(probe.snapshot, *receiver, &member)
+                .map(|property| property.ty);
+        }
+        if probe.kind_of(at) == Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
+            let receiver = *probe.children(at).first()?;
+            let receiver = *probe.snapshot.node_types.get(&receiver)?;
+            return self.array_element(receiver);
+        }
+        None
     }
 
     fn finish(mut self) -> Vec<FxHashSet<TypeId>> {
@@ -407,7 +677,7 @@ mod tests {
             for child in 1..=depth {
                 hierarchy.base.insert(TypeId(child), TypeId(child - 1));
             }
-            let bound = LayoutCompatibility::collect(
+            let bound = Bound::collect(
                 &probe,
                 &hierarchy,
                 &[TypeId(depth)],

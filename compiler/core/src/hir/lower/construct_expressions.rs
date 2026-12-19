@@ -922,10 +922,11 @@ impl FuncBuilder<'_> {
         id: NodeId,
         ty: &HirType,
     ) -> Option<Result<ValueId, Diagnostic>> {
-        if let Some(key) = super::table_methods::table_constructor_key(ty) {
-            return Some(self.lower_new_table(id, ty, key));
-        }
         match ty {
+            HirType::Managed(ManagedType::Map(key, _) | ManagedType::Set(key)) => {
+                let key = key.as_ref().clone();
+                Some(self.lower_new_table(id, ty, &key))
+            }
             HirType::Managed(ManagedType::Promise(payload)) => {
                 let payload = payload.as_ref().clone();
                 Some(self.lower_new_promise(id, ty, &payload))

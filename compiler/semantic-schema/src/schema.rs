@@ -79,7 +79,8 @@ use crate::origin::Origin;
 /// 60: `ambient_values` and `ambient_members` with `AmbientValue`, `AmbientAccess` and `AmbientMember`, and the erased-static-field modifier.
 /// 61: `value_transfers`, the checked suppliers at owned value sites.
 /// 62: `GeneratedReason::RaiseCheck`, the generated origin of an operation's raise test.
-pub const SCHEMA_VERSION: u32 = 62;
+/// 63: `value_transfers` removed again, with the module-cut supplier tracking that read it.
+pub const SCHEMA_VERSION: u32 = 63;
 
 /// A TypeScript symbol, as the checker resolved it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -266,9 +267,6 @@ pub struct SemanticSnapshot {
     /// queried, which is what keeps the frontend's round-trip count bounded by
     /// file count rather than node count.
     pub node_types: FxHashMap<NodeId, TypeId>,
-    /// Checked value suppliers, projected by the frontend while checker
-    /// assignability is still available.
-    pub value_transfers: Option<crate::value_transfers::ValueTransfers>,
     /// The signature a function-like declaration declares, where it is not the
     /// one its type's first call signature gives.
     ///
@@ -1924,10 +1922,6 @@ impl SemanticSnapshot {
             check(ty, "type", self.types.len())?;
         }
 
-        if let Some(transfers) = &self.value_transfers {
-            transfers.validate(self)?;
-        }
-
         for (&TypeId(used), &TypeId(bound)) in &self.bound_types {
             check(used, "type", self.types.len())?;
             check(bound, "type", self.types.len())?;
@@ -2019,7 +2013,6 @@ impl SemanticSnapshot {
             node_timers,
             diagnostics,
             node_types,
-            value_transfers,
             declared_signatures,
             bound_types,
         } = self;
@@ -2046,7 +2039,6 @@ impl SemanticSnapshot {
         encode(&mut bytes, &by_key(call_targets))?;
         encode(&mut bytes, node_timers)?;
         encode(&mut bytes, &by_key(node_types))?;
-        encode(&mut bytes, value_transfers)?;
         encode(&mut bytes, &by_key(declared_signatures))?;
         encode(&mut bytes, &by_key(bound_types))?;
         Ok(xxhash_rust::xxh3::xxh3_128(&bytes).to_le_bytes())

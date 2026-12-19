@@ -306,8 +306,6 @@ pub const HERITAGE_CLAUSE: u16 = 299;
 pub const CATCH_CLAUSE: u16 = 300;
 pub const ENUM_MEMBER: u16 = 306;
 pub const SOURCE_FILE: u16 = 307;
-/// `import Alias = Namespace.Member` or `import Alias = require("module")`.
-pub const IMPORT_EQUALS_DECLARATION: u16 = 272;
 /// `import ... from "..."`. Read off real output: a file with exactly two
 /// imports has exactly two children of this kind.
 pub const IMPORT_DECLARATION: u16 = 273;
@@ -322,8 +320,6 @@ pub const EXPORT_ASSIGNMENT: u16 = 278;
 /// another module; the rest resolve to nothing, which is what distinguishes
 /// them without needing a second kind.
 pub const EXPORT_DECLARATION: u16 = 279;
-/// `* as ns` in `export * as ns from "…"`.
-pub const NAMESPACE_EXPORT: u16 = 281;
 /// `{ x }` in `export { x }` and `export { x } from "..."`: the identifier
 /// under it publishes a name and is not a read of it. Read off real output:
 /// the parent of `ntsChromiumDomProgram` in `export { ntsChromiumDomProgram }

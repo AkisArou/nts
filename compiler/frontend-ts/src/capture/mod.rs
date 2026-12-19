@@ -168,24 +168,14 @@ impl<'p, 'r> Capture<'p, 'r> {
     }
 
     pub(crate) fn finish(mut self) -> Result<SemanticSnapshot, SnapshotError> {
-        let shorthand_sources = self.resolve_symbols()?;
+        self.resolve_symbols()?;
         crate::link::modules(&mut self.snapshot);
         self.capture_node_types()?;
         self.capture_calls_and_constants()?;
-        let reached = nts_semantic_schema::reachability::for_frontend(&self.snapshot);
-        self.expand_types(reached.seeds())?;
+        let seeds = nts_semantic_schema::reachability::for_frontend(&self.snapshot).seeds();
+        self.expand_types(seeds)?;
         self.resolve_symbol_edges()?;
         self.snapshot.bound_types = crate::bindings::bound_types(&self.snapshot);
-        self.snapshot.value_transfers = Some(nts_semantic_schema::value_transfers::checked(
-            &self.snapshot,
-            &reached,
-            |node| shorthand_sources.get(&node).copied(),
-            |source, target| {
-                let source = self.type_work.get(source.0 as usize)?;
-                let target = self.type_work.get(target.0 as usize)?;
-                Some(source.assignable_to(*target))
-            },
-        ));
         self.snapshot.validate()?;
         Ok(self.snapshot)
     }

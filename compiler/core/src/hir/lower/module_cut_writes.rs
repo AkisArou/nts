@@ -1,10 +1,9 @@
 //! Module writes that may be lost when a source statement is cut.
 
-use nts_diagnostics::Location;
 use nts_semantic_schema::{Library, PropertyKey, SymbolId, VariableKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-pub(super) mod host_reach;
+mod host_reach;
 mod promises;
 mod reachable;
 mod region;
@@ -29,7 +28,7 @@ pub(super) enum CutProbe {
     Opaque(NodeId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct RegisteredCallback {
     index: usize,
     registry: Option<NodeId>,
@@ -39,7 +38,6 @@ pub(super) enum CutEffect {
     Write(u32),
     Register(RegisteredCallback),
     Region(NodeId),
-    Host(host_reach::Call),
 }
 
 pub(super) struct FinalizerInput {
@@ -157,30 +155,6 @@ pub(super) struct CutWrites {
     labels: Vec<nts_diagnostics::Label>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct HostWrite {
-    call: Location,
-    callable: Location,
-    write: Location,
-}
-
-#[derive(Clone, Debug)]
-struct Fallback {
-    site: Location,
-    rule: String,
-}
-
-impl Fallback {
-    fn new(site: Location, rule: impl Into<String>) -> Self {
-        Self {
-            site,
-            rule: rule.into(),
-        }
-    }
-}
-
-type EffectResult = Result<(), Fallback>;
-
 impl CutWrites {
     pub(super) fn include(
         self,
@@ -208,15 +182,9 @@ struct Effects<'a> {
     calls: FxHashMap<String, Vec<Option<Literal>>>,
     refused_bodies: FxHashSet<String>,
     closures: FxHashSet<(RegisteredCallback, bool)>,
-    host_bodies: FxHashSet<host_reach::Callable>,
-    escaped_host_bodies: bool,
-    widened_host_bodies: bool,
-    replaying_host_summary: bool,
-    host_context: Option<(Location, Location)>,
-    host_writes: FxHashMap<u32, HostWrite>,
     written: FxHashSet<u32>,
     labels: Vec<nts_diagnostics::Label>,
-    fallback: Option<Fallback>,
+    fallback: bool,
     regions: FxHashSet<(NodeId, String)>,
     foreign_counts: Option<bool>,
 }
@@ -229,57 +197,23 @@ impl<'a> Effects<'a> {
             calls: FxHashMap::default(),
             refused_bodies: FxHashSet::default(),
             closures: FxHashSet::default(),
-            host_bodies: FxHashSet::default(),
-            escaped_host_bodies: false,
-            widened_host_bodies: false,
-            replaying_host_summary: false,
-            host_context: None,
-            host_writes: FxHashMap::default(),
             written: FxHashSet::default(),
             labels: Vec::new(),
-            fallback: None,
+            fallback: false,
             regions: FxHashSet::default(),
             foreign_counts: None,
         }
     }
 
-    fn finish(mut self, result: EffectResult) -> CutWrites {
-        match result {
-            Ok(()) => {
-                let mut writes: Vec<_> =
-                    std::mem::take(&mut self.host_writes).into_iter().collect();
-                writes.sort_unstable_by_key(|&(global, _)| global);
-                for (global, witness) in writes {
-                    if let Some(binding) = self.lowered.program.globals.get(global as usize) {
-                        self.label(witness.call, "this host edge can invoke authored code");
-                        self.label(
-                            witness.callable,
-                            "authored callable reachable from the host",
-                        );
-                        self.label(witness.write, format!("writes `{}`", binding.name));
-                    }
-                }
-            }
-            Err(ref fallback) => self.label(
-                fallback.site,
-                format!("full binding-write set: {}", fallback.rule),
-            ),
-        }
+    fn finish(self, result: Option<()>) -> CutWrites {
         CutWrites {
-            written: result.ok().map(|()| self.written),
+            written: result.map(|()| self.written),
             labels: self.labels,
         }
     }
 
-    fn write(&mut self, global: u32, at: Location) {
+    fn write(&mut self, global: u32, _at: nts_diagnostics::Location) {
         self.written.insert(global);
-        if let Some((call, callable)) = self.host_context {
-            self.host_writes.entry(global).or_insert(HostWrite {
-                call,
-                callable,
-                write: at,
-            });
-        }
     }
 
     fn call_from_region(&mut self, probe: &FuncBuilder, at: NodeId, callee: &Callee) -> Option<()> {
@@ -308,8 +242,14 @@ impl<'a> Effects<'a> {
             );
             return self.visit_authored_region(&context, declaration);
         }
-        let result = self.call(probe, callee, probe.location(at), None, std::iter::empty());
-        self.note_region_result(result)
+        if self.call(probe, callee, None, std::iter::empty()).is_some() {
+            Some(())
+        } else {
+            self.unresolved(
+                probe.location(at),
+                format_args!("unresolved call to {callee:?}"),
+            )
+        }
     }
 
     fn label(&mut self, location: nts_diagnostics::Location, message: impl Into<String>) {
@@ -324,27 +264,11 @@ impl<'a> Effects<'a> {
         at: nts_diagnostics::Location,
         reason: impl std::fmt::Display,
     ) -> Option<()> {
-        self.fallback
-            .get_or_insert_with(|| Fallback::new(at, reason.to_string()));
-        None
-    }
-
-    fn note_region_result(&mut self, result: EffectResult) -> Option<()> {
-        match result {
-            Ok(()) => Some(()),
-            Err(why) => {
-                self.fallback.get_or_insert(why);
-                None
-            }
+        if !self.fallback {
+            self.fallback = true;
+            self.label(at, format!("full binding-write set: {reason}"));
         }
-    }
-
-    fn region_result(&mut self, result: Option<()>, at: Location) -> EffectResult {
-        result.ok_or_else(|| {
-            self.fallback
-                .take()
-                .unwrap_or_else(|| Fallback::new(at, "unresolved opaque region"))
-        })
+        None
     }
 
     fn writes_only_array_storage(&mut self, probe: &FuncBuilder, name: &str) -> bool {
@@ -364,31 +288,25 @@ impl<'a> Effects<'a> {
         blocks: &[crate::hir::Block],
         arguments: &[Option<Literal>],
         placed_effects: Option<&FxHashMap<ValueId, Vec<CutEffect>>>,
-    ) -> EffectResult {
+    ) -> Option<()> {
         let reachable = Reachable::analyze(values, blocks, arguments);
         let private_promises = promises::unexposed(values, blocks);
         for value in reachable.placed(blocks) {
-            let op = &values[value.0 as usize];
             if let Some(effects) = placed_effects.and_then(|effects| effects.get(&value)) {
                 for effect in effects {
-                    match effect {
+                    match *effect {
                         CutEffect::Write(global) => {
-                            self.write(*global, op.origin.location);
+                            self.written.insert(global);
                         }
-                        CutEffect::Register(callback) => {
-                            self.closure(probe, *callback, false, op.origin.location)?;
-                        }
-                        CutEffect::Region(statement) => {
-                            let result = self.visit_opaque(probe, *statement);
-                            self.region_result(result, probe.location(*statement))?;
-                        }
-                        CutEffect::Host(call) => self.host_call(probe, call)?,
+                        CutEffect::Register(callback) => self.closure(probe, callback, false)?,
+                        CutEffect::Region(statement) => self.visit_opaque(probe, statement)?,
                     }
                 }
             }
+            let op = &values[value.0 as usize];
             match &op.kind {
                 OpKind::GlobalSet { global, .. } => {
-                    self.write(*global, op.origin.location);
+                    self.written.insert(*global);
                 }
                 OpKind::Call {
                     callee: Callee::External(name),
@@ -399,19 +317,20 @@ impl<'a> Effects<'a> {
                         .first()
                         .is_some_and(|result| private_promises.contains(result)) => {}
                 OpKind::Call { callee, args, .. } => {
-                    self.call(
+                    if self.call(
                         probe,
                         callee,
-                        op.origin.location,
                         args.first().map(|arg| &values[arg.0 as usize].ty),
                         args.iter().map(|&arg| reachable.value(arg)),
-                    )?;
+                    ).is_none() {
+                        return self.unresolved(op.origin.location, format_args!("unresolved call to {callee:?}"));
+                    }
                 }
                 OpKind::Yield { .. }
                 | OpKind::Suspend { .. }
                 | OpKind::PromiseSubscribe { .. }
                 | OpKind::DelegateInvoke { .. } => {
-                    return Err(Fallback::new(op.origin.location, "an invocation that can suspend or delegate"));
+                    return self.unresolved(op.origin.location, "an invocation that can suspend or delegate");
                 }
                 // The driver observes the module after microtasks have run.
                 // The unsplit HIR keeps await success in this block and
@@ -427,27 +346,28 @@ impl<'a> Effects<'a> {
                 | OpKind::ViewOfClass { .. }
                 | OpKind::CellReady { .. } => {}
                 _ if !crate::hir::dce::has_effects(op) => {}
-                _ => return Err(Fallback::new(op.origin.location, format!("unclassified operation {:?}", op.kind))),
+                _ => return self.unresolved(op.origin.location, format_args!("unclassified operation {:?}", op.kind)),
             }
         }
-        Ok(())
+        Some(())
     }
 
     fn call(
         &mut self,
         probe: &FuncBuilder,
         callee: &Callee,
-        site: Location,
         receiver: Option<&HirType>,
         arguments: impl Iterator<Item = Option<Literal>>,
-    ) -> EffectResult {
+    ) -> Option<()> {
         let closure = match receiver {
             Some(HirType::Managed(ManagedType::Object(ty))) if is_closure_type(*ty) => {
                 Some(closure_index(*ty))
             }
             _ => None,
         };
-        let unresolved = || Fallback::new(site, format!("unresolved replay dispatch {callee:?}"));
+        if host_reach::unresolved_dispatch(callee, closure) {
+            return Some(());
+        }
         match callee {
             Callee::Direct(name) => {
                 if let Some(func) = self
@@ -460,22 +380,22 @@ impl<'a> Effects<'a> {
                     if let Some(arguments) = self.new_call_inputs(name, func, arguments) {
                         self.function(probe, func, &arguments, None)?;
                     }
-                    return Ok(());
+                    return Some(());
                 }
                 if let Some(source) = self.lowered.refused_bodies.get(name) {
-                    let source = source.as_ref().ok_or_else(unresolved)?;
+                    let source = source.as_ref()?;
                     if self.refused_bodies.insert(name.clone()) {
                         self.refused_body(probe, source)?;
                     }
-                    return Ok(());
+                    return Some(());
                 }
-                let index = closure.ok_or_else(unresolved)?;
-                let info = self.shared.closures.get(index).ok_or_else(unresolved)?;
+                let index = closure?;
+                let info = self.shared.closures.get(index)?;
                 let (entry, raises) = super::without_the_raising_suffix(name);
                 if entry != closure_body_name(index, info.reads_this)
                     && entry != closure_names(index).1
                 {
-                    return Err(unresolved());
+                    return None;
                 }
                 self.closure(
                     probe,
@@ -484,27 +404,24 @@ impl<'a> Effects<'a> {
                         registry: None,
                     },
                     !raises.is_empty(),
-                    site,
                 )
             }
             Callee::Closure { slot }
-                if closure.is_some()
-                    && (Some(*slot) == probe.hierarchy.erased_call_slot
-                        || Some(*slot) == probe.hierarchy.raising_call_slot) =>
+                if Some(*slot) == probe.hierarchy.erased_call_slot
+                    || Some(*slot) == probe.hierarchy.raising_call_slot =>
             {
                 self.closure(
                     probe,
                     RegisteredCallback {
-                        index: closure.ok_or_else(unresolved)?,
+                        index: closure?,
                         registry: None,
                     },
                     Some(*slot) == probe.hierarchy.raising_call_slot,
-                    site,
                 )
             }
             // A refusal stub is a missing source operation, even though its
             // implementation does not write program storage.
-            Callee::External(name) if name == "nts_refused" => Err(unresolved()),
+            Callee::External(name) if name == "nts_refused" => None,
             // Pending-raise plumbing and the terminal lowering of a source
             // throw do not write module bindings. The probe separately places
             // the handler that would receive the throw from the ordinary call.
@@ -513,13 +430,12 @@ impl<'a> Effects<'a> {
                     || crate::hir::dce::unused_runtime_result_is_inert(name)
                     || self.writes_only_array_storage(probe, name) =>
             {
-                Ok(())
+                Some(())
             }
-            Callee::Native(_) => self.native_host_call(probe, site),
-            Callee::Closure { .. } if closure.is_none() => self.typed_closure_call(probe, site),
-            Callee::Closure { .. } | Callee::External(_) | Callee::Virtual { .. } => {
-                Err(unresolved())
-            }
+            Callee::Closure { .. }
+            | Callee::External(_)
+            | Callee::Native(_)
+            | Callee::Virtual { .. } => None,
         }
     }
 
@@ -563,17 +479,14 @@ impl<'a> Effects<'a> {
         func: &Func,
         arguments: &[Option<Literal>],
         placed_effects: Option<&FxHashMap<ValueId, Vec<CutEffect>>>,
-    ) -> EffectResult {
+    ) -> Option<()> {
         if func.blocks.is_empty() {
-            return Err(Fallback::new(
-                func.origin.location,
-                "replay target has no body",
-            ));
+            return None;
         }
         self.body(probe, &func.values, &func.blocks, arguments, placed_effects)
     }
 
-    fn refused_body(&mut self, caller: &FuncBuilder, source: &RefusedBody) -> EffectResult {
+    fn refused_body(&mut self, caller: &FuncBuilder, source: &RefusedBody) -> Option<()> {
         let declaration = source.body.declaration();
         let shared = self.shared;
         self.replay_authored(
@@ -601,25 +514,17 @@ impl<'a> Effects<'a> {
         caller: &FuncBuilder,
         callback: RegisteredCallback,
         raises: bool,
-        site: Location,
-    ) -> EffectResult {
+    ) -> Option<()> {
         if !self.closures.insert((callback, raises)) {
-            return Ok(());
+            return Some(());
         }
         let RegisteredCallback { index, registry } = callback;
-        let info = self
-            .shared
-            .closures
-            .get(index)
-            .ok_or_else(|| Fallback::new(site, "unresolved callback index"))?;
+        let info = self.shared.closures.get(index)?;
         // A function or method used as a value has a forwarding body. Lower
         // that call and resolve its target through the same walk as a call
         // written in an authored body.
         if !(info.source.has_authored_captures() || info.source.wraps()) {
-            return Err(Fallback::new(
-                caller.location(info.node),
-                "unresolved synthesized callback",
-            ));
+            return None;
         }
         let shared = self.shared;
         if info.source.has_authored_captures() {
@@ -642,7 +547,7 @@ impl<'a> Effects<'a> {
         probe.cut_probe = CutProbe::Collect;
         match probe.lower_closure(index, info) {
             Ok(function) => self.function(&probe, &function, &[], Some(&probe.probed_cut_effects)),
-            Err(error) => Err(Fallback::new(error.primary, error.message)),
+            Err(error) => self.unresolved(error.primary, error.message),
         }
     }
 
@@ -654,7 +559,7 @@ impl<'a> Effects<'a> {
         declaration: NodeId,
         build: impl Fn(CutProbe) -> FuncBuilder<'b>,
         lower: impl Fn(&mut FuncBuilder<'b>) -> Result<Func, Diagnostic>,
-    ) -> EffectResult {
+    ) -> Option<()> {
         let mut probe = build(CutProbe::Collect);
         let error = match lower(&mut probe) {
             Ok(function) => {
@@ -680,8 +585,7 @@ impl<'a> Effects<'a> {
             ),
         );
         let region = build(CutProbe::Collect);
-        let result = self.visit_authored_region(&region, declaration);
-        self.region_result(result, probe.location(declaration))
+        self.visit_authored_region(&region, declaration)
     }
 }
 
@@ -1201,7 +1105,6 @@ impl FuncBuilder<'_> {
             format!("opaque replay module statement: {}", error.message),
         );
         let result = effects.visit_opaque(self, statement);
-        let result = effects.region_result(result, self.location(statement));
         effects.finish(result)
     }
 

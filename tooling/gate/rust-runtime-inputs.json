@@ -14469,13 +14469,6 @@
       }
     },
     {
-      "source": "compiler/semantic-schema/src/implementations.rs",
-      "declarations": {
-        "imports": [],
-        "assets": []
-      }
-    },
-    {
       "source": "compiler/semantic-schema/src/keys.rs",
       "declarations": {
         "imports": [],
@@ -14519,41 +14512,6 @@
     },
     {
       "source": "compiler/semantic-schema/src/text.rs",
-      "declarations": {
-        "imports": [],
-        "assets": []
-      }
-    },
-    {
-      "source": "compiler/semantic-schema/src/value_transfers.rs",
-      "declarations": {
-        "imports": [],
-        "assets": []
-      }
-    },
-    {
-      "source": "compiler/semantic-schema/src/value_transfers/checked.rs",
-      "declarations": {
-        "imports": [],
-        "assets": []
-      }
-    },
-    {
-      "source": "compiler/semantic-schema/src/value_transfers/occurrence.rs",
-      "declarations": {
-        "imports": [],
-        "assets": []
-      }
-    },
-    {
-      "source": "compiler/semantic-schema/src/value_transfers/projection.rs",
-      "declarations": {
-        "imports": [],
-        "assets": []
-      }
-    },
-    {
-      "source": "compiler/semantic-schema/src/value_transfers/property_index.rs",
       "declarations": {
         "imports": [],
         "assets": []
