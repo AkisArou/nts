@@ -743,11 +743,13 @@ export function work(n: number): number {{
         conversions(&open),
         "an array erased into the list"
     );
-    // Each program makes an erased array one way alone: a host fills an
-    // exported function's erased parameter; the runtime calls a reaction with
-    // what a promise settled with, here an array `Promise.all` made; an
-    // `await` answers an erased promise's value. Every conversion of an
-    // erased value keeps its test.
+    // A host fills an exported function's erased parameter (the parameter
+    // arm alone); the runtime calls a reaction with what a promise settled
+    // with, here an array `Promise.all` made (the parameter arm, for the
+    // callback it was handed, and `nts_promise_value`'s answer); an `await`
+    // answers an erased promise's value (the arm for an operation not known
+    // to move one, alone). Every conversion of an erased value keeps its
+    // test.
     for (source, what) in [
         (
             "export function erased(value: unknown): string { return String(value); }\n",
