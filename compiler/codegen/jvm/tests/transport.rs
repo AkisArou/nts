@@ -91,24 +91,24 @@ fn the_reference_transport_delivers_on_the_owner_lane() {
     let dir = crate::scratch::StdScratchDir::path_in_std_target("nts-socket");
     std::fs::create_dir_all(&dir).unwrap();
     compile(&javac, &jar, &dir, "SocketTest");
-    let ran = nts_codegen_jvm::toolchain::command(&java)
+    let mut command = crate::common::bounded_java(&java);
+    command
         .arg("-Xverify:all")
         .arg("-cp")
         .arg(format!("{}:{}", jar.display(), dir.display()))
-        .arg("SocketTest")
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&ran.stdout).trim().to_owned();
+        .arg("SocketTest");
+    let ran = command.run();
+    let said = ran.stdout().trim().to_owned();
     assert!(
-        ran.status.success(),
-        "the transport test failed:\n{said}\n{}",
-        String::from_utf8_lossy(&ran.stderr)
+        ran.success(),
+        "the transport test failed:\n{}",
+        ran.report()
     );
     // The **count**, not only the zero. A suite that stopped running half its
     // cases reports no failures perfectly well, which is the assertion
     // `android.rs` already makes about `PASS: 11` and the one every other
     // driver here was missing.
-    assert!(said.ends_with("56 checks, 0 failures"), "{said}");
+    assert!(said.ends_with("55 checks, 0 failures"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -132,18 +132,18 @@ fn a_full_io_queue_refuses_at_submission_and_gives_the_credit_back() {
     let dir = crate::scratch::StdScratchDir::path_in_std_target("nts-saturate");
     std::fs::create_dir_all(&dir).unwrap();
     compile(&javac, &jar, &dir, "SaturateTest");
-    let ran = nts_codegen_jvm::toolchain::command(&java)
+    let mut command = crate::common::bounded_java(&java);
+    command
         .arg("-Xverify:all")
         .arg("-cp")
         .arg(format!("{}:{}", jar.display(), dir.display()))
-        .arg("SaturateTest")
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&ran.stdout).trim().to_owned();
+        .arg("SaturateTest");
+    let ran = command.run();
+    let said = ran.stdout().trim().to_owned();
     assert!(
-        ran.status.success(),
-        "the saturation test failed:\n{said}\n{}",
-        String::from_utf8_lossy(&ran.stderr)
+        ran.success(),
+        "the saturation test failed:\n{}",
+        ran.report()
     );
     assert!(said.ends_with("422 checks, 0 failures"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -321,7 +321,8 @@ fn dropping_endpoint_identification_lets_a_wrong_name_through() {
         String::from_utf8_lossy(&built.stderr)
     );
 
-    let ran = nts_codegen_jvm::toolchain::command(&java)
+    let mut command = crate::common::bounded_java(&java);
+    command
         .arg(format!("-Djavax.net.ssl.keyStore={}", server.display()))
         .arg("-Djavax.net.ssl.keyStorePassword=changeit")
         .arg("-Djavax.net.ssl.keyStoreType=PKCS12")
@@ -330,16 +331,15 @@ fn dropping_endpoint_identification_lets_a_wrong_name_through() {
         .arg("-Djavax.net.ssl.trustStoreType=PKCS12")
         .arg("-cp")
         .arg(&classes)
-        .arg("TlsTest")
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&ran.stdout);
+        .arg("TlsTest");
+    let ran = command.run();
+    let said = ran.stdout();
     let failed: Vec<&str> = said.lines().filter(|it| it.starts_with("FAIL")).collect();
     assert!(
         !failed.is_empty(),
         "without endpoint identification a wrong-name certificate should be accepted, and \
-         `TlsTest` should notice; it did not:\n{said}\n{}",
-        String::from_utf8_lossy(&ran.stderr)
+         `TlsTest` should notice; it did not:\n{}",
+        ran.report()
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -364,7 +364,8 @@ fn a_tunnel_carries_bytes_and_keeps_the_targets_name() {
     std::fs::create_dir_all(&dir).unwrap();
     let (server, trust) = keystores(&keytool, &dir);
     compile(&javac, &jar, &dir, "ProxyTest");
-    let ran = nts_codegen_jvm::toolchain::command(&java)
+    let mut command = crate::common::bounded_java(&java);
+    command
         .arg("-Xverify:all")
         .arg(format!("-Djavax.net.ssl.keyStore={}", server.display()))
         .arg("-Djavax.net.ssl.keyStorePassword=changeit")
@@ -374,15 +375,10 @@ fn a_tunnel_carries_bytes_and_keeps_the_targets_name() {
         .arg("-Djavax.net.ssl.trustStoreType=PKCS12")
         .arg("-cp")
         .arg(format!("{}:{}", jar.display(), dir.display()))
-        .arg("ProxyTest")
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&ran.stdout).trim().to_owned();
-    assert!(
-        ran.status.success(),
-        "{said}\n{}",
-        String::from_utf8_lossy(&ran.stderr)
-    );
+        .arg("ProxyTest");
+    let ran = command.run();
+    let said = ran.stdout().trim().to_owned();
+    assert!(ran.success(), "{}", ran.report());
     // The **count**, not only the zero. A suite that stopped running half its
     // cases reports no failures perfectly well, which is the assertion
     // `android.rs` already makes about `PASS: 11` and the one every other
@@ -403,7 +399,8 @@ fn tls_refuses_a_certificate_that_names_another_host() {
     let (server, trust) = keystores(&keytool, &dir);
 
     compile(&javac, &jar, &dir, "TlsTest");
-    let ran = nts_codegen_jvm::toolchain::command(&java)
+    let mut command = crate::common::bounded_java(&java);
+    command
         .arg("-Xverify:all")
         .arg(format!("-Djavax.net.ssl.keyStore={}", server.display()))
         .arg("-Djavax.net.ssl.keyStorePassword=changeit")
@@ -413,15 +410,10 @@ fn tls_refuses_a_certificate_that_names_another_host() {
         .arg("-Djavax.net.ssl.trustStoreType=PKCS12")
         .arg("-cp")
         .arg(format!("{}:{}", jar.display(), dir.display()))
-        .arg("TlsTest")
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&ran.stdout).trim().to_owned();
-    assert!(
-        ran.status.success(),
-        "the TLS test failed:\n{said}\n{}",
-        String::from_utf8_lossy(&ran.stderr)
-    );
+        .arg("TlsTest");
+    let ran = command.run();
+    let said = ran.stdout().trim().to_owned();
+    assert!(ran.success(), "the TLS test failed:\n{}", ran.report());
     // The **count**, not only the zero. A suite that stopped running half its
     // cases reports no failures perfectly well, which is the assertion
     // `android.rs` already makes about `PASS: 11` and the one every other
@@ -448,7 +440,8 @@ fn alpn_negotiates_and_the_servers_order_is_the_one_that_counts() {
     let (server, trust) = keystores(&keytool, &dir);
 
     compile(&javac, &jar, &dir, "AlpnTest");
-    let ran = nts_codegen_jvm::toolchain::command(&java)
+    let mut command = crate::common::bounded_java(&java);
+    command
         .arg("-Xverify:all")
         .arg(format!("-Djavax.net.ssl.keyStore={}", server.display()))
         .arg("-Djavax.net.ssl.keyStorePassword=changeit")
@@ -458,15 +451,10 @@ fn alpn_negotiates_and_the_servers_order_is_the_one_that_counts() {
         .arg("-Djavax.net.ssl.trustStoreType=PKCS12")
         .arg("-cp")
         .arg(format!("{}:{}", jar.display(), dir.display()))
-        .arg("AlpnTest")
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&ran.stdout).trim().to_owned();
-    assert!(
-        ran.status.success(),
-        "the ALPN test failed:\n{said}\n{}",
-        String::from_utf8_lossy(&ran.stderr)
-    );
+        .arg("AlpnTest");
+    let ran = command.run();
+    let said = ran.stdout().trim().to_owned();
+    assert!(ran.success(), "the ALPN test failed:\n{}", ran.report());
     // The count as well as the zero, for the reason the drivers above give.
     assert!(said.ends_with("11 checks, 0 failures"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -494,18 +482,18 @@ fn a_gzip_response_survives_the_socket_and_keeps_its_headers() {
     let dir = crate::scratch::StdScratchDir::path_in_std_target("nts-httpgzip");
     std::fs::create_dir_all(&dir).unwrap();
     compile(&javac, &jar, &dir, "HttpGzipTest");
-    let ran = nts_codegen_jvm::toolchain::command(&java)
+    let mut command = crate::common::bounded_java(&java);
+    command
         .arg("-Xverify:all")
         .arg("-cp")
         .arg(format!("{}:{}", jar.display(), dir.display()))
-        .arg("HttpGzipTest")
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&ran.stdout).trim().to_owned();
+        .arg("HttpGzipTest");
+    let ran = command.run();
+    let said = ran.stdout().trim().to_owned();
     assert!(
-        ran.status.success(),
-        "the HTTP/gzip integration failed:\n{said}\n{}",
-        String::from_utf8_lossy(&ran.stderr)
+        ran.success(),
+        "the HTTP/gzip integration failed:\n{}",
+        ran.report()
     );
     assert!(said.ends_with("6 checks, 0 failures"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);

@@ -1,6 +1,5 @@
 // Generated from a member-templates source by generate-members.ts. Do not edit.
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import nts.rt.NtsEnv;
@@ -8,7 +7,15 @@ import nts.rt.NtsInbox;
 import nts.rt.NtsRefusal;
 import nts.rt.NtsResumable;
 
-/** A delayed completion is live work, not a leaked credit. */
+/**
+ * A delayed completion is live work, not a leaked credit.
+ *
+ * <p>Every wait here is the event itself, with no wall deadline: a deadline
+ * measures the machine's load, and under load it turned slowness into a
+ * failure. A real hang is bounded by the harness that runs this driver
+ * (`compiler/test-support/bounded_run.rs`): a spin reaches its CPU bound, and
+ * a block, every thread parked with no CPU used, fires its hang guard.
+ */
 public final class CloseDelayTest {
     static int checks;
     static int failures;
@@ -54,7 +61,7 @@ public final class CloseDelayTest {
         }, "close-delay-owner");
         owner.setDaemon(true);
         owner.start();
-        if (!ready.await(10, TimeUnit.SECONDS)) { throw new AssertionError("owner never started"); }
+        ready.await();
         Thread producer = new Thread(new Runnable() {
             @Override public void run() {
                 try { settle.await(); }
@@ -73,23 +80,18 @@ public final class CloseDelayTest {
             close.countDown();
         } else {
             close.countDown();
-            long watchdog = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-            while (!NtsInbox.isClosed(NtsEnv.inbox(environment.get()))) {
-                if (System.nanoTime() > watchdog) { throw new AssertionError("close never started"); }
-                Thread.yield();
-            }
+            while (!NtsInbox.isClosed(NtsEnv.inbox(environment.get()))) { Thread.yield(); }
             // Start the delay only after reclaim has closed the inbox. It
             // cannot be consumed by JVM startup or the owner's scheduling.
             Thread.sleep(2200);
             check(returned.getCount() == 1, "close returned before the held completion settled");
             settle.countDown();
         }
-        producer.join(10_000);
-        owner.join(10_000);
+        producer.join();
+        owner.join();
         String label = joinFirst ? "join-first control" : "forced delayed settlement";
         System.out.println(label + ": close returned " + creditsAtReturn.get() + " of 26 credits; "
             + outstandingAtReturn.get() + " outstanding; " + failure.get());
-        check(!owner.isAlive() && !producer.isAlive(), label + " did not finish after settlement");
         check(failure.get() == null, label + " reported " + failure.get());
         check(creditsAtReturn.get() == 26, "close returned " + creditsAtReturn.get() + " of 26 credits");
         check(outstandingAtReturn.get() == 0, label + " left " + outstandingAtReturn.get() + " outstanding");

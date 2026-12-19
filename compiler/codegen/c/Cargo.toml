@@ -22,7 +22,7 @@ workspace = true
 nts-build.workspace = true
 nts-frontend-ts.workspace = true
 camino.workspace = true
-nix = { workspace = true, features = ["process", "signal"] }
+nix = { workspace = true, features = ["process", "signal", "time"] }
 
 
 [[test]]

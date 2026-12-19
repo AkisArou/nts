@@ -27,6 +27,30 @@
 //!   the window, so load can never fire the guard. A main thread parked in
 //!   `waitpid` or `pthread_join` while its worker spins does not either. The
 //!   guard's firing is a failure like any other non-pass.
+//! - **A runtime's own threads:** a language runtime keeps service threads of
+//!   its own (a JVM's compilers, collector and periodic tasks) that wake now
+//!   and then whatever the program does. Under load each wakeup is runnable
+//!   for longer, and enough of them keep restarting the window that a blocked
+//!   program is never ended. A caller that runs such a runtime names its
+//!   service threads ([`RuntimeThread`], [`BoundedCommand::runtime_threads`]).
+//!   The window then asks every *other* thread of the program and its
+//!   descendants to be asleep at every sample, and the CPU compared is each
+//!   process's own, exited threads included, less what its named threads
+//!   alive now have run. A thread that worked and exited between two
+//!   samples moves it, so a short-lived thread is seen; a named thread that
+//!   exits moves it once too, which restarts the window once. Both are read
+//!   in nanoseconds, the process's from its CPU-time clock and each thread's
+//!   from its `schedstat`, the same scheduler counts, and the named threads
+//!   are read on both sides of the process so that none of them ran between:
+//!   `/proc` stat's ticks round each total separately, and a named thread's
+//!   own work then moved their difference. The difference is compared in
+//!   ticks, as the default compares the process's own, so a program thread
+//!   that wakes now and then for a moment still reads as asleep. A thread is
+//!   named by its `comm`, so a program thread that takes a service thread's
+//!   name is left out too (the rule's known limit), and a runtime that
+//!   renames a thread leaves it counted. With no names, the default, every
+//!   thread counts. The CPU bound and how an end is read below never leave a
+//!   thread out.
 //! - **The group:** the program leads a process group of its own, and every
 //!   descendant it forks joins that group. However the program ends, its
 //!   group is killed before its output is collected, so no descendant holding
@@ -53,12 +77,14 @@
 use std::ffi::OsStr;
 use std::ops::{Deref, DerefMut};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+use nix::time::{clock_getcpuclockid, clock_gettime};
 use nix::unistd::Pid;
 
 /// How long every thread may sleep with no CPU used before the guard fires.
@@ -79,6 +105,10 @@ const KILL_SEEN_WITHIN: u32 = 10;
 /// every Linux ABI.
 pub(crate) const USER_HZ: u64 = 100;
 
+/// How many times a sample reads a process's named threads around its CPU
+/// clock before taking their running for activity.
+const STABLE_READS: u32 = 3;
+
 /// `PF_EXITING` in a task's `/proc` stat flags: the task has begun to exit.
 const PF_EXITING: u64 = 0x4;
 
@@ -94,6 +124,29 @@ pub(crate) struct BoundedCommand {
     command: Command,
     cpu_seconds: u64,
     hang_window: Duration,
+    runtime_threads: &'static [RuntimeThread],
+}
+
+/// A service thread of the program's language runtime, by its `comm` (its
+/// name, cut to 15 bytes), which the hang guard leaves out of its window.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // Only the JVM harness names its runtime's threads.
+pub(crate) enum RuntimeThread {
+    /// A thread named exactly this.
+    Exact(&'static str),
+    /// A thread the runtime numbers: this prefix, then decimal digits only.
+    Numbered(&'static str),
+}
+
+impl RuntimeThread {
+    pub(crate) fn names(&self, comm: &str) -> bool {
+        match *self {
+            RuntimeThread::Exact(name) => comm == name,
+            RuntimeThread::Numbered(prefix) => comm.strip_prefix(prefix).is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            }),
+        }
+    }
 }
 
 /// The program at `program`, bounded at `cpu_seconds` of its own CPU time.
@@ -112,6 +165,7 @@ pub(crate) fn command(program: impl AsRef<OsStr>, cpu_seconds: u64) -> BoundedCo
         command,
         cpu_seconds,
         hang_window: HANG_WINDOW,
+        runtime_threads: &[],
     }
 }
 
@@ -140,7 +194,8 @@ pub(crate) enum Ended {
     /// bound, or `SIGKILL` at the hard limit for a program that ignored it.
     CpuBound { seconds: u64 },
     /// Every thread of it slept for the whole window with no CPU used, and
-    /// the hang guard killed it.
+    /// the hang guard killed it. Its runtime's named service threads are not
+    /// counted ([`RuntimeThread`]).
     Blocked { window: Duration },
     /// Another signal ended it: its own crash, an OOM kill or someone else's.
     Signal(i32),
@@ -163,6 +218,8 @@ pub(crate) struct Run {
     pub(crate) cpu: Duration,
     /// The processes of its group still alive when it ended, all killed.
     pub(crate) leftovers: Vec<Leftover>,
+    /// The hang guard left its runtime's named threads out.
+    runtime_threads: bool,
 }
 
 impl Run {
@@ -230,8 +287,13 @@ impl Run {
                 }
             ),
             Ended::Blocked { window } => format!(
-                "FAILED: killed by the hang guard: every thread slept for {} s with no CPU \
+                "FAILED: killed by the hang guard: every thread{} slept for {} s with no CPU \
                  used ({cpu:.1} CPU s used by the program)",
+                if self.runtime_threads {
+                    " but its runtime's own"
+                } else {
+                    ""
+                },
                 window.as_secs()
             ),
             Ended::Signal(SIGKILL) => format!(
@@ -274,10 +336,17 @@ fn names<'a>(leftovers: impl IntoIterator<Item = &'a Leftover>) -> String {
 }
 
 impl BoundedCommand {
-    /// The hang guard's window, for the helper's own tests.
-    #[allow(dead_code)] // Only the C harness tests the guard.
+    /// The hang guard's window, for tests of the guard itself.
+    #[allow(dead_code)] // The LLVM harness never sets it.
     pub(crate) fn hang_window(&mut self, window: Duration) -> &mut Self {
         self.hang_window = window;
+        self
+    }
+
+    /// The runtime's service threads, which the hang guard does not count.
+    #[allow(dead_code)] // Only the JVM harness names its runtime's threads.
+    pub(crate) fn runtime_threads(&mut self, threads: &'static [RuntimeThread]) -> &mut Self {
+        self.runtime_threads = threads;
         self
     }
 
@@ -331,6 +400,7 @@ impl BoundedCommand {
             ended,
             cpu,
             leftovers,
+            runtime_threads: !self.runtime_threads.is_empty(),
         }
     }
 
@@ -338,7 +408,7 @@ impl BoundedCommand {
     /// for the hang guard. `None` once it ended; the descendants of the last
     /// sample once the guard fired, with the program still alive.
     fn watch(&self, root: u32) -> Option<Vec<u32>> {
-        let mut last = Sample::take(root);
+        let mut last = Sample::take(root, self.runtime_threads);
         let mut quiet_since = Instant::now();
         let mut polls = 0u32;
         loop {
@@ -355,8 +425,8 @@ impl BoundedCommand {
             if !polls.is_multiple_of(SAMPLES_EVERY) {
                 continue;
             }
-            let sample = Sample::take(root);
-            if !sample.asleep || sample.cpu != last.cpu {
+            let sample = Sample::take(root, self.runtime_threads);
+            if !sample.asleep || !sample.settled || sample.cpu != last.cpu {
                 quiet_since = Instant::now();
             }
             last = sample;
@@ -514,36 +584,58 @@ fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> std::thread::Join
 
 /// One reading of the program's threads and those of its live descendants.
 struct Sample {
-    /// Every thread read was asleep or a zombie. A process that ended between
-    /// listing and reading it is skipped: its exit is the parent's to see.
+    /// Every thread read was asleep or a zombie, a named runtime thread left
+    /// out. A process that ended between listing and reading it is skipped:
+    /// its exit is the parent's to see.
     asleep: bool,
-    /// The processes' own CPU times, summed: compared between samples only.
+    /// The processes' own CPU times summed, exited threads included, less
+    /// what their named runtime threads alive now have run: compared between
+    /// samples only.
     cpu: Duration,
+    /// Every process's named threads read the same on both sides of its CPU
+    /// clock ([`program_cpu`]). When one kept running, or exited, it did not,
+    /// and the sample counts as activity.
+    settled: bool,
     descendants: Vec<u32>,
 }
 
 impl Sample {
-    fn take(root: u32) -> Self {
+    fn take(root: u32, runtime: &[RuntimeThread]) -> Self {
         let mut sample = Sample {
             asleep: true,
             cpu: Duration::ZERO,
+            settled: true,
             descendants: Vec::new(),
         };
+        // Once runtime threads are named: the program's own CPU, exactly.
+        let mut program = Duration::ZERO;
         let mut pending = vec![root];
         while let Some(process) = pending.pop() {
             if process != root {
                 sample.descendants.push(process);
             }
-            sample.cpu += process_cpu(process).unwrap_or_default();
+            if runtime.is_empty() {
+                sample.cpu += process_cpu(process).unwrap_or_default();
+            }
             let Ok(tasks) = std::fs::read_dir(format!("/proc/{process}/task")) else {
                 continue;
             };
+            // The named threads' run-time counters. One whose counter cannot
+            // be read is counted as the program's, which fails closed.
+            let mut named = Vec::new();
             for task in tasks.flatten() {
                 let path = task.path();
                 if let Ok(stat) = std::fs::read_to_string(path.join("stat"))
                     && let Some(stat) = parse_stat(&stat)
                 {
-                    sample.asleep &= matches!(stat.state, 'S' | 'Z');
+                    let counter = path.join("schedstat");
+                    if runtime.iter().any(|thread| thread.names(stat.comm))
+                        && run_time(&counter).is_some()
+                    {
+                        named.push(counter);
+                    } else {
+                        sample.asleep &= matches!(stat.state, 'S' | 'Z');
+                    }
                 }
                 if let Ok(children) = std::fs::read_to_string(path.join("children")) {
                     pending.extend(
@@ -553,9 +645,50 @@ impl Sample {
                     );
                 }
             }
+            if !runtime.is_empty() {
+                match program_cpu(process, &named) {
+                    Some(cpu) => program += cpu,
+                    None => sample.settled = false,
+                }
+            }
         }
+        // In whole ticks, the resolution the default compares.
+        let tick = Duration::from_millis(1000 / USER_HZ);
+        sample.cpu +=
+            tick * u32::try_from(program.as_nanos() / tick.as_nanos()).unwrap_or(u32::MAX);
         sample
     }
+}
+
+/// The process's own CPU time, every thread's, the exited ones included, less
+/// what its `named` threads have run, in nanoseconds. `None` when a named
+/// thread ran or exited between the two readings of it around the process's
+/// clock, every time, or when the process has ended.
+fn program_cpu(process: u32, named: &[PathBuf]) -> Option<Duration> {
+    let clock = clock_getcpuclockid(pid(process)).ok()?;
+    for _ in 0..STABLE_READS {
+        let before = named
+            .iter()
+            .map(|it| run_time(it))
+            .sum::<Option<Duration>>()?;
+        let own = Duration::from(clock_gettime(clock).ok()?);
+        let after = named
+            .iter()
+            .map(|it| run_time(it))
+            .sum::<Option<Duration>>()?;
+        if before == after {
+            return Some(own.saturating_sub(before));
+        }
+    }
+    None
+}
+
+/// A task's time on a CPU, from its `schedstat`: the scheduler's count, in
+/// nanoseconds, that the process's CPU clock sums.
+fn run_time(schedstat: &Path) -> Option<Duration> {
+    let text = std::fs::read_to_string(schedstat).ok()?;
+    let nanos = text.split_whitespace().next()?.parse().ok()?;
+    Some(Duration::from_nanos(nanos))
 }
 
 /// The fields of a `/proc` stat line the bound reads.

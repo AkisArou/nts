@@ -1649,7 +1649,7 @@
       "file": "compiler/codegen/jvm/tests/sabotage.rs",
       "kind": "repository-path",
       "expression": ".join(\"compiler/codegen/jvm/tests\")",
-      "count": 2
+      "count": 1
     },
     {
       "file": "compiler/codegen/jvm/tests/store.rs",
