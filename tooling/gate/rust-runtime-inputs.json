@@ -8483,6 +8483,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/lower/printed/erased_arrays_tests.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/lower/project_semantics.rs",
       "declarations": {
         "imports": [],
