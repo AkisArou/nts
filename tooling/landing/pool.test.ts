@@ -826,7 +826,10 @@ test("the upkeep removes free trees idle past the limit, cold ones first, keeps 
   chmodSync(join(p.dir, "2", "target/nts-dev/sealed/inner"), 0o555); chmodSync(join(p.dir, "2", "target/nts-dev/sealed"), 0o555);
   assert.deepEqual(names(p), ["1 held fix/held", "2 free", "3 free", "4 free", "5 free", "6 dirty"]);
 
-  const pruned = p.prune({ now: NOW });
+  const phases: string[] = [];
+  const pruned = p.prune({ now: NOW, phase: name => { phases.push(`${name} starts`); return () => phases.push(`${name} ends`); } });
+  assert.deepEqual(phases, ["landed tree resets", "worker presence migration", "landed branch cleanup", "disk reclamation"]
+    .flatMap(name => [`${name} starts`, `${name} ends`]), "each phase is named as it starts and ends, so a hang names its phase");
   assert.deepEqual(pruned.removed.map(r => r.tree.name), ["3"], "the unbuilt checkout goes through Git");
   assert.deepEqual(pruned.reclamation?.removed.map(row=>row.kind),['unbuilt-checkout','free-build-output']);
   assert.ok(existsSync(join(p.dir,'2')), 'a built checkout survives output eviction');

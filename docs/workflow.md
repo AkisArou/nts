@@ -2597,17 +2597,31 @@ the tooling strict checker owns the source's type checking.
   a supplied broken channel never falls back.
   A failed process output disables every session sharing it.
   Only `runs` rules and log rules explicitly marked as gate-run roots in
-  `keep.json` supply raw-cost inventory roots. The hourly unit runs pool
-  upkeep, raw-cost retention and Node cache retention before it joins the
-  machine's line. The selected controller tree stays shared-locked across
-  upkeep and the count. Upkeep has an eight-minute deadline with ten seconds
-  of kill grace. The count requests admission at full-check rank even after
-  an upkeep failure. The count, its approved leftover sweep and its recount
-  share that job. The unit journals upkeep and count outcomes independently.
-  Its 30-minute activation bound covers lock acquisition, upkeep, admission
-  and counting. Raw-cost retention skips summaries without raw costs or
-  a detach receipt, validates JSON in bounded chunks retaining only decision
-  facts, and rechecks the original byte digest before deletion. Ranking only
+  `keep.json` supply raw-cost inventory roots. The hourly unit runs Node
+  cache retention, raw-cost retention and pool upkeep, in that order, before
+  it joins the machine's line (`tooling/full-check/upkeep.ts`). Each owner
+  runs in a unit of its own with its own `RuntimeMaxSec`, which stops the
+  unit's whole cgroup; the three bounds sum to eight minutes. Each owner
+  journals its start, its outcome and duration, and its own lines; a timeout
+  or failure names that owner and the next owner still runs. Pool upkeep
+  journals each of its phases as it starts and ends. The selected controller
+  tree stays shared-locked across upkeep and the count. The count requests
+  admission at full-check rank even after an upkeep failure. The count, its
+  approved leftover sweep and its recount share that job. The unit journals
+  upkeep and count outcomes independently. Its 30-minute activation bound
+  covers lock acquisition, upkeep, admission and counting. Raw-cost retention
+  skips summaries without raw costs or a detach receipt, validates JSON in
+  bounded chunks retaining only decision facts, and rechecks the original
+  byte digest before deletion. Each summary is read in full once: its
+  decision facts and digest go to the root's ledger beside its collector
+  lock, keyed by the summary's full lstat identity, written as each is
+  learned. A pass takes an unchanged summary's decision from the ledger; a
+  removal reads its summary again and requires the same decision. An
+  unreadable or unknown-version ledger is rebuilt by reading. The hourly pass
+  stops reading at a deadline inside its bound; a root with an unread summary
+  removes nothing that pass, and the next pass resumes from the ledger.
+  `service.ts --count-upkeep raw-costs --inventory-only` fills the ledgers
+  with no deadline and removes nothing. Ranking only
   payload-bearing runs conservatively preserves at least the newest three
   completed runs overall. Non-run files and directories without summaries
   are routine. Known red summaries are routine non-green keeps even when
@@ -3169,8 +3183,9 @@ the first node task.
   inventoried; routine non-runs and known red policy keeps stay quiet.
   Interrupted/cleanup-failed reds stay outside the completed window; invalid
   green completion and unknown/lifecycle/hold refusals remain visible.
-  Summary validation streams bounded decision facts. Hourly pool and cache
-  upkeep precedes the count's memory admission. Pressure reclamation runs in
+  Summary validation streams bounded decision facts, once per summary
+  identity. Hourly pool and cache upkeep precedes the count's memory
+  admission, each owner in its own bounded unit. Pressure reclamation runs in
   `DiskCapacity`. Cargo
   `target/tmp` is metadata, outside legacy scratch retirement. Pin waits and
   pidless-lock grace use the shared monotonic clock capability. Every declared target uses its own generation for obsolete profiles;

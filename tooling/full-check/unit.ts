@@ -98,7 +98,7 @@ export function unitText(options: UnitOptions): string {
 
 /**
  * The hourly service holds the controller tree lock shared across upkeep
- * and count. The upkeep child has its own shorter deadline. The 30-minute
+ * and count. Each upkeep owner's unit has its own shorter bound. The 30-minute
  * oneshot bound covers lock acquisition and both phases, so even a wedged
  * count ends before the next hourly activation.
  */

@@ -1,7 +1,13 @@
 // Raw events are evidence until a completed green run has a cost summary.
 // This owner removes only costs/, under its own collector lock. It never
 // discovers historical temporaries or changes a summary or a run log.
-import {lstatSync,readFileSync,readdirSync,realpathSync,renameSync,rmSync,unlinkSync,type Stats} from 'node:fs';
+//
+// A summary is decided once. Its decision facts and digest are kept in the
+// root's ledger, keyed by the summary's full lstat identity, so a pass reads
+// only summaries that are new or changed. The ledger only spares the reading
+// of a summary whose run is kept: a removal reads its summary again and
+// requires the same decision, and the final guard hashes it once more.
+import {lstatSync,readFileSync,readdirSync,realpathSync,renameSync,rmSync,unlinkSync,type BigIntStats,type Stats} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
 import {durableRecord} from '../gate/durable-record.ts';
@@ -13,8 +19,24 @@ import {MEASUREMENT_HOLD,MEASUREMENT_INTERRUPTION,MEASUREMENT_PROGRESS} from './
 import {proofAttempts,proofGateDirectory,proofVerdictDirectory} from '../landing/worker-proof-archive.ts';
 
 export const RAW_COST_COMPLETED_RUNS=3;
-export type CostRetention={removed:{run:string;allocatedBytes:number}[];kept:{run:string;reason:string;routine:boolean}[]};
-type Options={roots:readonly string[];onlyRun?:string;host?:HostObservations;ownership?:ReclaimOwnership;removePayload?:(path:string,remove:()=>void)=>void;inventoryOnly?:boolean};
+export const COST_LEDGER_VERSION=1;
+/** Each root's ledger sits beside its collector lock and is written only under it. */
+export const costLedger=(root:string)=>root+'.cost-retention-ledger.json';
+/** What one root's pass read: summaries parsed now, decisions taken from the
+ * ledger, summaries left unread at the deadline, removals the deadline put off,
+ * and why an unusable ledger was rebuilt. */
+export type CostInventory={root:string;parsed:number;ledgered:number;unread:number;deferredRemovals:number;rebuilt?:string};
+export type CostRetention={removed:{run:string;allocatedBytes:number}[];kept:{run:string;reason:string;routine:boolean}[];inventory:CostInventory[]};
+type Options={roots:readonly string[];onlyRun?:string;host?:HostObservations;ownership?:ReclaimOwnership;removePayload?:(path:string,remove:()=>void)=>void;inventoryOnly?:boolean;
+  /** On the host's monotonic clock: past it no summary is read, and the pass ends with what it knows. */
+  deadline?:number;
+  /** The ledger's path for a root; costLedger unless a proof keeps a private one. */
+  ledger?:(root:string)=>string;
+  /** Observes each summary read in full, for tests. */
+  onRead?:(file:string)=>void};
+type Decision={kind:'terminal';verdict:'green'|'red';reason:string|null;summaryDigest:string;finished:number}|{kind:'keep';routine:boolean;reason:string};
+type Identity={dev:string;ino:string;uid:number;size:string;mtimeNs:string;ctimeNs:string};
+type LedgerRow={identity:Identity;decision:Decision};
 const same=(a:Stats,b:Stats)=>a.dev===b.dev&&a.ino===b.ino&&a.uid===b.uid;
 function directory(path:string):Stats{
   const info=lstatSync(path);
@@ -49,8 +71,9 @@ function terminalState(run:string){
   return {lifecycleDigest:createHash('sha256').update(lifecycleText).digest('hex'),
     progressDigest:progressText===null?null:createHash('sha256').update(progressText).digest('hex')};
 }
-function terminal(run:string,file=join(run,'summary.json')){
-  const state=terminalState(run),summary=readSummaryFacts(file);
+/** The summary's own decision facts: a pure function of its bytes. */
+function decide(file:string):Decision{
+  const summary=readSummaryFacts(file);
   const scalar=(path:string)=>{const fact=summary.facts.get(path);return fact?.kind==='scalar'?fact.value:undefined;};
   if(scalar('schema')!==1)throw Error('unknown summary schema');
   const verdict=scalar('verdict');
@@ -75,9 +98,113 @@ function terminal(run:string,file=join(run,'summary.json')){
     scalar('case_costs.error_count')!==0||errors?.kind!=='array'||!errors.empty||summary.facts.get('case_costs.steps')?.kind!=='object';
   const reason=scalar('environment.canonical')!==true?'noncanonical or unknown environment':
     costFailure?'case_costs not materialized without reader errors':null;
-  return {verdict,reason,...state,summaryDigest:summary.digest,finished};
+  return {kind:'terminal',verdict,reason,summaryDigest:summary.digest,finished};
 }
 class RoutineKeep extends Error{}
+/** The pass's deadline left this summary unread; its run waits for the next pass. */
+class Unread extends RoutineKeep{}
+
+function summaryIdentity(file:string):Identity|null{
+  let info:BigIntStats;
+  try{info=lstatSync(file,{bigint:true});}catch{return null;}
+  if(!info.isFile())return null;
+  return {dev:String(info.dev),ino:String(info.ino),uid:Number(info.uid),size:String(info.size),mtimeNs:String(info.mtimeNs),ctimeNs:String(info.ctimeNs)};
+}
+const sameIdentity=(a:Identity,b:Identity)=>a.dev===b.dev&&a.ino===b.ino&&a.uid===b.uid&&a.size===b.size&&a.mtimeNs===b.mtimeNs&&a.ctimeNs===b.ctimeNs;
+const sameDecision=(a:Decision,b:Decision)=>JSON.stringify(a)===JSON.stringify(b);
+const text=(value:unknown)=>typeof value==='string';
+
+function ledgerRow(value:unknown):LedgerRow|null{
+  const row=value as {identity?:Record<string,unknown>;decision?:Record<string,unknown>}|null;
+  const identity=row?.identity,decision=row?.decision;
+  if(!identity||!decision||!['dev','ino','size','mtimeNs','ctimeNs'].every(key=>text(identity[key]))||!Number.isSafeInteger(identity.uid))return null;
+  if(decision.kind==='keep'&&typeof decision.routine==='boolean'&&text(decision.reason))return row as LedgerRow;
+  if(decision.kind==='terminal'&&(decision.verdict==='green'||decision.verdict==='red')&&(decision.reason===null||text(decision.reason))&&
+    text(decision.summaryDigest)&&Number.isFinite(decision.finished))return row as LedgerRow;
+  return null;
+}
+
+/** One root's ledger, read once and written after every summary it learns. */
+class Ledger{
+  readonly rows=new Map<string,LedgerRow>();
+  readonly rebuilt:string|undefined;
+  readonly path:string;
+  constructor(path:string){
+    this.path=path;
+    let value:unknown;
+    try{value=JSON.parse(readFileSync(path,'utf8'));}
+    catch(error){
+      if((error as NodeJS.ErrnoException).code==='ENOENT')return;
+      this.rebuilt=String(error);return;
+    }
+    const ledger=value as {version?:unknown;rows?:unknown}|null;
+    if(ledger?.version!==COST_LEDGER_VERSION||!ledger.rows||typeof ledger.rows!=='object'||Array.isArray(ledger.rows)){
+      this.rebuilt='unknown ledger version or shape';return;
+    }
+    for(const [file,row] of Object.entries(ledger.rows)){const known=ledgerRow(row);if(known)this.rows.set(file,known);}
+  }
+  set(file:string,row:LedgerRow|null):void{
+    if(row)this.rows.set(file,row);else if(!this.rows.delete(file))return;
+    this.write();
+  }
+  /** Rows whose summaries are gone leave with them. */
+  forgetMissing():void{
+    let changed=false;
+    for(const file of this.rows.keys())if(!summaryIdentity(file)){this.rows.delete(file);changed=true;}
+    if(changed)this.write();
+  }
+  private write():void{durableRecord(this.path,{version:COST_LEDGER_VERSION,rows:Object.fromEntries(this.rows)},{compact:true});}
+}
+
+/** The decisions of one root's pass: from the ledger when the summary's
+ * identity is unchanged, else read in full and recorded. */
+class Decisions{
+  parsed=0;ledgered=0;unread=0;deferredRemovals=0;
+  private readonly fresh=new Set<string>();
+  private readonly ledger:Ledger;private readonly options:Options;private readonly host:HostObservations;
+  constructor(ledger:Ledger,options:Options,host:HostObservations){this.ledger=ledger;this.options=options;this.host=host;}
+  private expired():boolean{return this.options.deadline!==undefined&&this.host.now()>=this.options.deadline;}
+  private read(file:string):{decision:Decision;identity:Identity|null}{
+    const before=summaryIdentity(file);
+    this.options.onRead?.(file);this.parsed++;
+    let decision:Decision;
+    try{decision=decide(file);}
+    catch(error){
+      // An I/O refusal says nothing about the bytes; only a decision the
+      // bytes made is recorded.
+      if((error as NodeJS.ErrnoException).code!==undefined||!(error instanceof Error))throw error;
+      decision={kind:'keep',routine:error instanceof RoutineKeep,reason:error.message};
+    }
+    const after=summaryIdentity(file),stable=before&&after&&sameIdentity(before,after)?after:null;
+    this.fresh.add(file);
+    this.ledger.set(file,stable&&{identity:stable,decision});
+    return {decision,identity:stable};
+  }
+  /** The summary's decision; a refusal or routine keep is thrown as the reader threw it. */
+  decision(file:string):Decision&{kind:'terminal'}{
+    const identity=summaryIdentity(file),row=identity&&this.ledger.rows.get(file);
+    let decision:Decision;
+    if(row&&sameIdentity(row.identity,identity)){decision=row.decision;this.ledgered++;}
+    else{
+      if(this.expired()){this.unread++;throw new Unread('raw-cost inventory continues next pass');}
+      decision=this.read(file).decision;
+    }
+    if(decision.kind==='keep')throw decision.routine?new RoutineKeep(decision.reason):Error(decision.reason);
+    return decision;
+  }
+  /** Before a removal: the summary read in full this pass, with the decision the ledger gave. */
+  confirm(file:string,expected:Decision):void{
+    if(this.fresh.has(file))return;
+    if(this.expired()){this.deferredRemovals++;throw new Unread('raw-cost removal deferred to the next pass');}
+    const {decision}=this.read(file);
+    if(!sameDecision(decision,expected))throw Error('terminal record changed: the ledger disagrees with the summary');
+  }
+}
+
+function terminal(run:string,file:string,decisions:Decisions){
+  const state=terminalState(run),decision=decisions.decision(file);
+  return {verdict:decision.verdict,reason:decision.reason,...state,summaryDigest:decision.summaryDigest,finished:decision.finished,decision};
+}
 
 function checkTerminal(run:string,file:string,expected:ReturnType<typeof terminal>):void{
   const current=terminalState(run);
@@ -90,7 +217,7 @@ function hasRawCosts(run:string):boolean{
 }
 
 export function pruneRawCosts(options:Options):CostRetention{
-  const result:CostRetention={removed:[],kept:[]};
+  const result:CostRetention={removed:[],kept:[],inventory:[]};
   const keep=(run:string,error:unknown,routine=error instanceof RoutineKeep)=>result.kept.push({run,reason:String(error),routine});
   const host=options.host??hostObservations(),ownership=options.ownership??liveReclaimOwnership;
   for(const root of options.roots){
@@ -100,6 +227,7 @@ export function pruneRawCosts(options:Options):CostRetention{
       try{rootIdentity=directory(root);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')continue;throw error;}
       lock=GateResource.tryAcquire(root+'.cost-retention.lock');
       if(!lock){keep(root,'raw-cost collector lock held');continue;}
+      const ledger=new Ledger((options.ledger??costLedger)(root)),decisions=new Decisions(ledger,options,host);
       const completed:{run:string;identity:Stats;summary:string;summaryDir:Stats;gate:string;payloads:string[];terminal:ReturnType<typeof terminal>}[]=[];
       for(const name of readdirSync(root)){
         if(name.startsWith('.'))continue;
@@ -122,9 +250,12 @@ export function pruneRawCosts(options:Options):CostRetention{
             if(!payloads.length)throw new RoutineKeep('no raw costs or detach receipt');
           }
           if(!lstatExists(summary))throw new RoutineKeep('no summary.json');
-          completed.push({run,identity,summary,summaryDir,gate,payloads,terminal:terminal(gate,summary)});
+          completed.push({run,identity,summary,summaryDir,gate,payloads,terminal:terminal(gate,summary,decisions)});
         }catch(error){keep(run,error);}
       }
+      // Ranking needs every completed run's finish: while one is unread, the
+      // root removes nothing and its pass resumes from the ledger next time.
+      if(decisions.unread)completed.length=0;
       // Runs with no raw payload cannot lose evidence. Ranking the remaining
       // completed runs conservatively retains at least the newest three overall.
       completed.sort((a,b)=>b.terminal.finished-a.terminal.finished||b.run.localeCompare(a.run));
@@ -135,12 +266,14 @@ export function pruneRawCosts(options:Options):CostRetention{
           if(index<RAW_COST_COMPLETED_RUNS)throw new RoutineKeep('newest three completed runs');
           if(row.terminal.verdict!=='green')throw new RoutineKeep('non-green run');
           if(row.terminal.reason)throw Error(row.terminal.reason);
+          decisions.confirm(row.summary,row.terminal.decision);
           let removedBytes:number|undefined;
           for(const measurement of row.payloads)try{
             const measurementIdentity=directory(measurement);
             const evidenceFile=join(measurement,'summary.json');
-            const evidence=evidenceFile===row.summary?row.terminal:terminal(measurement);
+            const evidence=evidenceFile===row.summary?row.terminal:terminal(measurement,evidenceFile,decisions);
             if(evidence.reason)throw Error(evidence.reason);
+            decisions.confirm(evidenceFile,evidence.decision);
             const receipt=join(measurement,'.cost-retention.json');
             type Detach={version:1;name:string;dev:number;ino:number;uid:number;summary:string};
             let parked:Detach|null=null;
@@ -178,6 +311,9 @@ export function pruneRawCosts(options:Options):CostRetention{
           if(removedBytes!==undefined)result.removed.push({run,allocatedBytes:removedBytes});
         }catch(error){keep(run,error);}
       }
+      ledger.forgetMissing();
+      const {parsed,ledgered,unread,deferredRemovals}=decisions;
+      result.inventory.push({root,parsed,ledgered,unread,deferredRemovals,...ledger.rebuilt===undefined?{}:{rebuilt:ledger.rebuilt}});
     }catch(error){keep(root,error);}
     finally{lock?.close();}
   }

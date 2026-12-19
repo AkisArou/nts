@@ -6,7 +6,7 @@ import {testScratch} from '../gate/test-scratch.ts';
 import {ownMemory} from '../gate/test-memory.ts';
 import {hostObservations} from '../gate/host-observations.ts';
 import {GateResource} from '../gate/gate-resource.ts';
-import {pruneRawCosts} from './cost-retention.ts';
+import {COST_LEDGER_VERSION,costLedger,pruneRawCosts} from './cost-retention.ts';
 import {MEASUREMENT_INTERRUPTION,MEASUREMENT_PROGRESS} from './measure-command.ts';
 import {declaredRunRoots,readKeep} from './keep.ts';
 import {proofGateDirectory,proofVerdictDirectory} from '../landing/worker-proof-archive.ts';
@@ -250,4 +250,101 @@ test('a normally completed red still counts toward the newest three completed ru
   const report=pruneRawCosts(f.options);
   assert.deepEqual(report.removed.map(row=>row.run),[old]);assert.ok(existsSync(join(red,'costs/events.jsonl')));
   assert.ok(report.kept.find(row=>row.run===red)?.routine);
+});
+
+
+// The ledger: each summary is read in full once, and only a keep is ever
+// decided from it. Every removal reads its summary again.
+function reading(f:ReturnType<typeof fixture>){
+  const reads:string[]=[];
+  return {reads,options:{...f.options,onRead:(file:string)=>reads.push(file)}};
+}
+const ledgerRows=(runs:string)=>JSON.parse(readFileSync(costLedger(runs),'utf8')) as {version:number;rows:Record<string,{decision:Record<string,unknown>}>};
+
+test('a second pass over unchanged runs reads no summary, and a changed summary is read again',t=>{
+  const f=fixture(t);f.newer();const red=f.make('5','red'),r=reading(f);
+  const first=pruneRawCosts(r.options);
+  assert.equal(r.reads.length,4);assert.deepEqual(first.removed,[]);
+  assert.deepEqual(first.inventory,[{root:f.runs,parsed:4,ledgered:0,unread:0,deferredRemovals:0}]);
+  assert.equal(ledgerRows(f.runs).version,COST_LEDGER_VERSION);
+  r.reads.length=0;
+  const second=pruneRawCosts(r.options);
+  assert.deepEqual(r.reads,[]);assert.deepEqual(second.kept,first.kept);
+  assert.deepEqual(second.inventory,[{root:f.runs,parsed:0,ledgered:4,unread:0,deferredRemovals:0}]);
+  const file=join(red,'summary.json');writeFileSync(file,readFileSync(file,'utf8').replace('"red"','"green"'));
+  const third=pruneRawCosts(r.options);
+  assert.deepEqual(r.reads,[file],'only the changed summary is read');
+  assert.deepEqual(third.removed.map(row=>row.run),[red],'and its new decision is the one used');
+});
+
+test('a removal reads its summary again: a ledger that disagrees with an unchanged summary removes nothing',t=>{
+  for(const wrong of ['summaryDigest','verdict'] as const){
+    const f=fixture(t),old=f.make('1',wrong==='verdict'?'red':'green');f.newer();
+    const file=join(old,'summary.json');
+    pruneRawCosts({...f.options,inventoryOnly:true});
+    const ledger=ledgerRows(f.runs),row=ledger.rows[file]!;
+    assert.equal(row.decision.verdict,wrong==='verdict'?'red':'green');
+    row.decision[wrong]=wrong==='verdict'?'green':'0'.repeat(64);
+    writeFileSync(costLedger(f.runs),JSON.stringify(ledger));
+    const r=reading(f),report=pruneRawCosts(r.options);
+    assert.deepEqual(report.removed,[],wrong);assert.ok(existsSync(join(old,'costs/events.jsonl')),wrong);
+    assert.deepEqual(r.reads,[file],'only the removal candidate is read again: '+wrong);
+    assert.ok(report.kept.some(row=>row.run===old&&!row.routine&&/ledger disagrees with the summary/.test(row.reason)),JSON.stringify(report.kept));
+    // The reread replaced the wrong row.
+    const healed=pruneRawCosts(f.options);
+    if(wrong==='summaryDigest')assert.deepEqual(healed.removed.map(row=>row.run),[old]);
+    else{assert.deepEqual(healed.removed,[]);assert.ok(healed.kept.some(row=>row.run===old&&row.routine&&/non-green/.test(row.reason)));}
+  }
+});
+
+test('past its deadline a pass reads nothing more, removes nothing in that root, and the next pass completes it',t=>{
+  const f=fixture(t),old=f.make('1');f.newer();
+  let clock=0;const host={...f.options.host,now:()=>clock},r=reading(f);
+  const cut=pruneRawCosts({...r.options,host,deadline:0});
+  assert.deepEqual(r.reads,[]);assert.deepEqual(cut.removed,[]);
+  assert.deepEqual(cut.inventory,[{root:f.runs,parsed:0,ledgered:0,unread:4,deferredRemovals:0}]);
+  assert.ok(cut.kept.every(row=>row.routine),'an unread summary is routine, not a refusal');
+  // A deadline met partway: two summaries are learned and kept for the next pass.
+  r.reads.length=0;
+  const partial=pruneRawCosts({...r.options,host:{...host,now:()=>r.reads.length>=2?1:0},deadline:1});
+  assert.equal(r.reads.length,2);assert.deepEqual(partial.removed,[]);assert.equal(partial.inventory[0]!.unread,2);
+  assert.ok(existsSync(join(old,'costs/events.jsonl')));
+  r.reads.length=0;
+  const done=pruneRawCosts({...r.options,host,deadline:++clock+1});
+  assert.equal(r.reads.length,3,'two unread summaries, then the removal candidate read again');
+  assert.deepEqual(done.removed.map(row=>row.run),[old]);
+});
+
+test('a removal the deadline reaches is deferred, not refused',t=>{
+  const f=fixture(t),old=f.make('1');f.newer();
+  pruneRawCosts({...f.options,inventoryOnly:true});
+  const r=reading(f),report=pruneRawCosts({...r.options,host:{...f.options.host,now:()=>1},deadline:1});
+  assert.deepEqual(r.reads,[]);assert.deepEqual(report.removed,[]);
+  assert.equal(report.inventory[0]!.deferredRemovals,1);
+  assert.ok(report.kept.some(row=>row.run===old&&row.routine&&/deferred/.test(row.reason)));
+});
+
+test('each summary learned is durable before the next is read, so a killed pass keeps its progress',t=>{
+  const f=fixture(t);f.newer();f.make('1');
+  const seen:number[]=[];
+  pruneRawCosts({...f.options,onRead:()=>{seen.push(existsSync(costLedger(f.runs))?Object.keys(ledgerRows(f.runs).rows).length:0);}});
+  assert.deepEqual(seen,[0,1,2,3]);
+});
+
+for(const ledger of ['corrupt','future version','wrong row shape'])test('an unusable ledger is rebuilt by reading: '+ledger,t=>{
+  const f=fixture(t),old=f.make('1');f.newer();
+  const file=join(old,'summary.json');
+  writeFileSync(costLedger(f.runs),ledger==='corrupt'?'{':JSON.stringify(ledger==='future version'?{version:99,rows:{}}:
+    {version:COST_LEDGER_VERSION,rows:{[file]:{identity:{},decision:{kind:'terminal',verdict:'green'}}}}));
+  const r=reading(f),report=pruneRawCosts(r.options);
+  assert.equal(r.reads.length,4);assert.deepEqual(report.removed.map(row=>row.run),[old]);
+  assert.equal(report.inventory[0]!.rebuilt!==undefined,ledger!=='wrong row shape');
+  assert.equal(ledgerRows(f.runs).version,COST_LEDGER_VERSION);
+});
+
+test('rows of summaries that are gone leave the ledger',t=>{
+  const f=fixture(t),gone=f.make('1','red');f.newer();
+  pruneRawCosts(f.options);assert.ok(ledgerRows(f.runs).rows[join(gone,'summary.json')]);
+  rmSync(gone,{recursive:true});pruneRawCosts(f.options);
+  assert.equal(ledgerRows(f.runs).rows[join(gone,'summary.json')],undefined);
 });

@@ -13,7 +13,8 @@ import {fileURLToPath} from 'node:url';
 import { test, type TestContext } from "node:test";
 import {CARGO_PROFILE_LOCKS,retainIncremental} from '../gate/incremental-retention.ts';
 import { count, declaredTargets, targetInventory, poolWorktree, populated, parseWorktrees, planNames, readKeep, stopSlices, sweep, writerNames, type CountInput, type Keep, type Slice } from "./count.ts";
-import {scratchRecordCitations} from './keep.ts';
+import {declaredRunRoots,scratchRecordCitations} from './keep.ts';
+import {costLedger} from './cost-retention.ts';
 import { waitFor } from "../gate/test-wait.ts";
 import { testScratch } from "../gate/test-scratch.ts";
 import { bindsToProperties } from "../gate/scopes/bound-slice.ts";
@@ -270,6 +271,26 @@ test("the count names every branch, worktree and cache folder outside its rules,
   lacks(/^~\/\.cache\/(?:n2zz|nvim|node)\b/); // fresh, or another tool's
   lacks(new RegExp(`nts-pins/(${MAIN.slice(0, 12)}|${VERIFIED.slice(0, 12)}|tree|target)`));
   assert.equal(red.length, 21, red.join("\n"));
+});
+
+test("each run root's raw-cost lock and ledger beside it are the collector's own, never a leftover", t => {
+  const cache = mkdtempSync(join(tmpdir(), "full-check-cache-"));
+  t.after(() => rmSync(cache, { recursive: true, force: true }));
+  mkdirSync(join(cache, "nts-pool/1"), { recursive: true });
+  const keep: Record<string, Keep> = { ...KEEP, "nts-gate": { kind: "folders", why: "the gate's", folders: {
+    "runs": { kind: "logs", gateRunRoot: true, who: "gates run by hand", writer: "tooling/run.mjs", why: "their logs" } } } };
+  const roots = declaredRunRoots(cache, keep);
+  assert.deepEqual(roots.map(root => root.slice(cache.length + 1)).sort(), ["nts-full-check/runs", "nts-gate/runs", "nts-landing/runs"]);
+  for (const root of roots) {
+    mkdirSync(join(root, "today"), { recursive: true });
+    writeFileSync(root + ".cost-retention.lock", "");
+    writeFileSync(costLedger(root), JSON.stringify({ version: 1, rows: {} }));
+  }
+  const clean: Partial<CountInput> = {
+    cache, local: ["main"], remote: ["main", "verified"], pulls: [],
+    worktrees: [{ path: "/home/u/Projects/nts", branch: "refs/heads/main" }, { path: join(cache, "nts-pool/1"), head: MAIN }],
+  };
+  assert.deepEqual(count(input(t, clean), keep), { verdict: "PASS", red: [], notes: [], removable: [], stoppable: [] });
 });
 
 test("a machine within the rules is green; one the count could not read is not", t => {

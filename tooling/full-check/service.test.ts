@@ -32,7 +32,8 @@ const observedGit=(tree:string)=>new Git(tree,{});
 const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(options,observedGit);
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
 import type { Applier, Recorder } from "./records.ts";
-import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, admitHourlyCount, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_SILENCE_MS, RECORDS_UNIT_LOG, recordsUnit, recordsWallGuard, runHourlyCount, statusText, TEST262_NEW_FAILS, upkeepOnce, waitForControllerCycle, type CountEffects, type Effects, type UpkeepEffects} from "./service.ts";
+import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, admitHourlyCount, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_SILENCE_MS, RECORDS_UNIT_LOG, recordsUnit, recordsWallGuard, runHourlyCount, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
+import {UPKEEP_OWNERS, upkeepOwner, type UpkeepEffects} from "./upkeep.ts";
 import {aimedAt,countInstrumentAt,countInstrumentKey,countProbeKey,reachesAny,searchAsync,type Reach} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
 import { expireMeasurementBudget, readMeasurementUnit, recoverSession, SESSION_JOURNAL, SESSION_UNIT } from "./bench-session.ts";
@@ -5208,8 +5209,15 @@ test("a records unit's command is the job its own tree's service.ts parses, and 
   assert.throws(() => parseOptions(["--record=core", "--commit=abc"]), /--commit takes a full commit name/);
   assert.throws(() => parseOptions(["--run=relative/run"]), /--run takes an absolute path/);
   assert.throws(() => parseOptions(["--count", "--once"]), /each a command of its own/);
-  assert.throws(() => parseOptions(["--count-upkeep", "--count"]), /each a command of its own/);
-  assert.deepEqual([parseOptions(["--count"]).count, parseOptions(["--count-upkeep"]).count, parseOptions([]).count], ["hourly", "upkeep", null]);
+  assert.throws(() => parseOptions(["--count-upkeep", "pool", "--count"]), /each a command of its own/);
+  assert.deepEqual([parseOptions(["--count"]).count, parseOptions(["--count-upkeep", "pool"]).count, parseOptions([]).count], ["hourly", "upkeep", null]);
+  assert.deepEqual(parseOptions(["--count-upkeep", "raw-costs"]).upkeep, { owner: "raw-costs", inventoryOnly: false });
+  assert.deepEqual(parseOptions(["--count-upkeep", "raw-costs", "--inventory-only"]).upkeep, { owner: "raw-costs", inventoryOnly: true });
+  assert.equal(parseOptions(["--count"]).upkeep, null);
+  assert.throws(() => parseOptions(["--count-upkeep"]), /--count-upkeep takes one owner: node-cache, raw-costs, pool/);
+  assert.throws(() => parseOptions(["--count-upkeep", "everything"]), /takes one owner/);
+  assert.throws(() => parseOptions(["--count-upkeep", "pool", "--inventory-only"]), /--inventory-only is for --count-upkeep raw-costs/);
+  assert.throws(() => parseOptions(["--inventory-only"]), /--inventory-only is for --count-upkeep raw-costs/);
 });
 
 test("the wide steps follow verified when idle, without waiting for a clock slot", async t => {
@@ -7253,7 +7261,7 @@ function counting(repo: Pick<Repository, "layout">, options: Partial<CountEffect
     sweep: () => [],
     stopSlices: () => [],
     prunePool: () => [],
-    pruneCosts: () => ({removed:[],kept:[]}),
+    pruneCosts: () => ({removed:[],kept:[],inventory:[]}),
     pruneNodeCache: () => ({root:"private fixture",state:"missing",removed:0,removedBytes:0,kept:0,keptBytes:0,changed:0,skipped:0,errors:[]}),
     file: repo.layout.count,
     now: () => new Date(2026, 10, 6, 12, 0),
@@ -7322,7 +7330,7 @@ for (const legacy of [false, true]) test(legacy
     },
     sweep: removable => { for (const { path } of removable) rmSync(path); return []; },
   });
-  const upkeep = () => assert.equal(upkeepOnce(fx), true);
+  const upkeep = () => assert.deepEqual(UPKEEP_OWNERS.map(owner => upkeepOwner(owner, fx)), [true, true, true]);
   const cancelled = Error("fixture ends the count wait");
   const admit = () => admitHourlyCount(env, fx.log, async (request, options) => {
     assert.equal(request.key, "full-check-count");
@@ -7406,7 +7414,7 @@ test("the hourly count runs the pool's upkeep first and writes what it found to 
   });
   const counted = { at: fx.now().toISOString(), verdict: "FAIL", lines: ["branch x (on the machine): named by no open issue", "not counted: GitHub's branches"] };
   const run = () => runHourlyCount(fx, () => {
-    if (!upkeepOnce(fx)) throw Error("upkeep failed");
+    if (!upkeepOwner("pool", fx)) throw Error("upkeep failed");
   }, async () => ({ release() {}, closed: Promise.resolve() }));
   assert.deepEqual(await run(), counted);
   assert.deepEqual(order, ["pool", "count"]);
@@ -7470,13 +7478,13 @@ test("cache upkeep reports warnings independently of the count's verdict", t => 
     calls++;
     return {root:"private fixture",state:"warning",removed:2,removedBytes:17,kept:1,keptBytes:9,changed:0,skipped:0,errors:["private cache control"]};
   } });
-  assert.equal(upkeepOnce(fx), false);
+  assert.equal(upkeepOwner("node-cache", fx), false);
   assert.equal(countOnce(fx).verdict, "PASS");
   assert.equal(calls, 1);
   assert.ok(fx.lines.some(line => line.includes("removed 2 entries / 17 bytes")));
   assert.ok(fx.lines.some(line => line.includes("private cache control")));
   fx.pruneNodeCache = () => { calls++; throw new Error("unreadable private cache"); };
-  assert.equal(upkeepOnce(fx), false);
+  assert.equal(upkeepOwner("node-cache", fx), false);
   assert.equal(countOnce(fx).verdict, "PASS");
   assert.equal(calls, 2);
   assert.equal(readCount(repo.layout.count)?.verdict, "PASS");
@@ -8269,9 +8277,9 @@ test('the hourly raw-cost log omits non-runs but names a held collector lock',t=
   writeFileSync(join(runs,'service.log'),'not a run');mkdirSync(join(runs,'probe/costs'),{recursive:true});
   const host=suppliedHost({});
   const fx=counting(repo,{pruneCosts:()=>pruneRawCosts({roots:[runs],host,ownership:()=>{}})});
-  upkeepOnce(fx);assert.ok(!fx.lines.some(line=>line.includes('raw costs')),fx.lines.join('\n'));
+  upkeepOwner('raw-costs',fx);assert.ok(!fx.lines.some(line=>line.includes('raw costs')),fx.lines.join('\n'));
   const lock=GateResource.tryAcquire(runs+'.cost-retention.lock');assert.ok(lock);
-  try{upkeepOnce(fx);assert.ok(fx.lines.some(line=>line.includes('collector lock held')),fx.lines.join('\n'));}
+  try{upkeepOwner('raw-costs',fx);assert.ok(fx.lines.some(line=>line.includes('collector lock held')),fx.lines.join('\n'));}
   finally{lock.close();}
 });
 
@@ -8289,9 +8297,10 @@ test('the hourly raw-cost log keeps a stopped red run quiet and names incomplete
   const red=make('red','red'),green=make('green','green');
   const host=suppliedHost({});
   const fx=counting(repo,{pruneCosts:()=>pruneRawCosts({roots:[runs],host,ownership:()=>{}})});
-  upkeepOnce(fx);
-  const lines=fx.lines.filter(line=>line.startsWith('raw costs:'));
+  upkeepOwner('raw-costs',fx);
+  const lines=fx.lines.filter(line=>line.startsWith('raw costs: kept'));
   assert.equal(lines.length,1,lines.join('\n'));
+  assert.ok(fx.lines.includes(`raw costs: ${runs}: read 2 summaries in full, 0 decided from its ledger`),fx.lines.join('\n'));
   assert.ok(lines[0]!.includes(green)&&lines[0]!.includes('green cleanup'),lines.join('\n'));
   for(const run of [red,green])assert.equal(readFileSync(join(run,'costs/events.jsonl'),'utf8'),'raw evidence');
 });

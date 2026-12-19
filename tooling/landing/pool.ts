@@ -776,33 +776,38 @@ export class Pool {
    * `keep` trees are free. Pending worker detaches complete under the same
    * ownership guards, without changing their held branch or task work.
    * Each operation uses a nonwaiting owner; the shared pool lock never spans
-   * a reset, scan or removal.
+   * a reset, scan or removal. `phase` is told as each phase starts and is
+   * called back when it ends, so the hourly journal names a hang's phase.
    */
-  prune({ idleMs = IDLE_LIMIT_MS, keep = WARM_MINIMUM, now = this.effects.clock() }: { idleMs?: number; keep?: number; now?: number } = {}): Pruned {
+  prune({ idleMs = IDLE_LIMIT_MS, keep = WARM_MINIMUM, now = this.effects.clock(), phase = () => () => {} }:
+    { idleMs?: number; keep?: number; now?: number; phase?: (name: string) => () => void } = {}): Pruned {
     if(keep<WARM_MINIMUM)throw Error('pool upkeep must keep at least two warm targets');
     const out: Pruned = { released: [], waiting: [], branchCleanups: [], removed: [], kept: [], free: 0,reclamation:null,migrated:[],detachWaiting:[] };
     if (!this.effects.exists(this.dir)) return out;
-    for (const name of this.locked(() => this.inventory().filter(t => t.state === "landed").map(t => t.name))) {
-      this.locked(() => {
-        const tree = this.inventory([name])[0]!, landed = tree.branch ? this.landed().get(tree.branch) : undefined;
-        if (landed === undefined) return;
-        const settled = this.settle(tree, landed);
-        if (settled && "why" in settled) out.waiting.push({ tree, why: settled.why });
-        else if (settled) out.released.push({ tree: this.inventory([name])[0]!, branch: tree.branch!, outcome: settled.outcome });
-      });
-    }
-    Object.assign(out, this.migratePresence());
+    const timed = <T>(name: string, work: () => T): T => { const ended = phase(name), value = work(); ended(); return value; };
+    timed("landed tree resets", () => {
+      for (const name of this.locked(() => this.inventory().filter(t => t.state === "landed").map(t => t.name))) {
+        this.locked(() => {
+          const tree = this.inventory([name])[0]!, landed = tree.branch ? this.landed().get(tree.branch) : undefined;
+          if (landed === undefined) return;
+          const settled = this.settle(tree, landed);
+          if (settled && "why" in settled) out.waiting.push({ tree, why: settled.why });
+          else if (settled) out.released.push({ tree: this.inventory([name])[0]!, branch: tree.branch!, outcome: settled.outcome });
+        });
+      }
+    });
+    timed("worker presence migration", () => Object.assign(out, this.migratePresence()));
     // A mark survives checkout reset until local cleanup settles the branch.
-    this.locked(() => {
+    timed("landed branch cleanup", () => this.locked(() => {
       const held=new Set(this.checkouts(this.names()).map(taskOf));
       const attempted=new Set(out.released.map(row=>row.branch));
       for(const [branch,landed] of this.landed()){
         if(this.branchTip(branch)!==landed)this.forgetLanded(branch,landed);
         else if(!held.has(branch)&&!attempted.has(branch))out.branchCleanups.push({branch,outcome:this.deleteLandedBranch(branch,landed)});
       }
-    });
+    }));
     const trees=this.inventory();
-    out.reclamation=this.capacity.upkeep({before:now-idleMs,keep});
+    out.reclamation=timed("disk reclamation", () => this.capacity.upkeep({before:now-idleMs,keep}));
     this.locked(()=>{
       for(const removal of out.reclamation?.removed??[]){
         const tree=trees.find(row=>row.path===removal.root);
