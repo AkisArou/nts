@@ -53,9 +53,19 @@ public final class nts.gen.Program {
   public static int negated(int);
   public static nts.rt.NtsValue ¢nts$body$Closure0$23$erased_call(nts.gen.Closure0, nts.rt.NtsValue, nts.rt.NtsValue);
   public static void ¢nts$body$Closure0$23$call(nts.gen.Closure0, double);
+  public static java.lang.String ¢nts$body$RangeError$40$toString(nts.gen.RangeError);
   public static void ¢nts$body$eachUpTo$23$Closure0(double, nts.gen.Closure0);
   public static void ¢nts$body$eachUpTo$23$whole(int, nts.gen.erased.Callable);
   public static void eachUpTo(double, nts.rt.NtsNumberCallback);
+}
+Compiled from "nts"
+public final class nts.gen.RangeError implements nts.rt.NtsPrintable,nts.rt.NtsThrownMessage {
+  java.lang.String ¢nts$field$n$3a$message$payload;
+  java.lang.String ¢nts$field$n$3a$name$payload;
+  nts.rt.NtsValue ¢nts$field$n$3a$cause$payload;
+  public java.lang.String ¢nts$print();
+  public java.lang.String ¢nts$thrownMessage();
+  public nts.gen.RangeError();
 }
 Compiled from "nts"
 public final class nts.gen.Session implements nts.rt.NtsPrintable {
