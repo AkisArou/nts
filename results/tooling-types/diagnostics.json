@@ -604,6 +604,7 @@
         "tooling/differential/oracle-batch.test.ts",
         "tooling/differential/oracle-batch.ts",
         "tooling/differential/oracle-budget.ts",
+        "tooling/differential/oracle-capture-identity.test.ts",
         "tooling/differential/oracle-child-bootstrap.ts",
         "tooling/differential/oracle-dependencies.test.ts",
         "tooling/differential/oracle-dependencies.ts",
@@ -1572,7 +1573,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:e208d0a5d352648a982c96ee13675c3544ba75224134f74614fdb2a5a3207c89"
+      "source": "sha256:e2a18a75f146d5bc9f2e74f7f5d9267e55b067a6f37f1e1afeec19d65ad03861"
     }
   }
 }
