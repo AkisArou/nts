@@ -47,9 +47,10 @@ collide, making every insert and lookup scan the whole table, so a `Map` or a
    rapidhash's mixed seed), so no hash pays for that. `NTS_HASH_KEY`, sixteen
    hexadecimal digits, replaces the draw with that seed's SplitMix64
    expansion: the process is still keyed, by a key its launcher knows. Only
-   `nts-bench --count` sets it, inside its counted bracket, so a count does
-   the same probe work every run; the gate refuses it from a caller, and
-   timed runs never see one.
+   the count driver (`tooling/bench/count-driver.ts`) sets it, for every
+   program `nts-bench --count` counts, so a count does the same probe work
+   every run; the gate refuses it from a caller, and timed runs never see
+   one.
 3. **The function:** both candidates are measured on our rows, then one is
    chosen.
    - **rapidhash v3 with randomized secret constants:** the fastest published

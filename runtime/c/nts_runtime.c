@@ -11083,9 +11083,9 @@ static inline __attribute__((always_inline)) uint64_t nts_keyed_hash_words(
  *
  * `NTS_HASH_KEY`, sixteen hexadecimal digits, draws the key from that seed
  * instead, so that a count of the same program does the same probe work every
- * run (`nts-bench --count` sets it). The process is still keyed, never
- * unkeyed: what it changes is only that the key is known to whoever set it,
- * as Python's `PYTHONHASHSEED` does. The gate refuses it from a caller. */
+ * run (`tooling/bench/count-driver.ts` sets it). The process is still keyed,
+ * never unkeyed: what it changes is only that the key is known to whoever set
+ * it, as Python's `PYTHONHASHSEED` does. The gate refuses it from a caller. */
 static NtsHashKey nts_hash_process_key;
 #if defined(NTS_POISON) && NTS_POISON
 static bool nts_hash_key_drawn;
