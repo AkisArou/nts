@@ -98,7 +98,7 @@ export type CheckerImportRelation={file:string;specifier:string;pos:number;end:n
 export function checkerImportIdentity(relation:CheckerImportRelation):string{
   return createHash('sha256').update(JSON.stringify([relation.file,relation.specifier,relation.pos,relation.end,relation.target,relation.sourceSha256])).digest('hex');
 }
-export {dependencySealIdentity,dependencySealReady,dependencySealError,ownsDependencyRun,DEPENDENCY_SEAL_FIELDS} from './oracle-seal/main.ts';
+export {dependencyCaptureIdentity,dependencySealIdentity,dependencySealReady,dependencySealError,ownsDependencyRun,DEPENDENCY_SEAL_FIELDS} from './oracle-seal/main.ts';
 export type {DependencySealIdentity,DependencyRunSeal} from './oracle-seal/main.ts';
 
 /** A parent-pinned metadata file. Its path is relative to one snapshot. */

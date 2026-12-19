@@ -6,7 +6,7 @@ import {
   protectDependencyImage,ToolingInstrumentError,
   type DependencyCaptureIO,type DependencyImage,
 } from './oracle-dependencies.ts';
-import {dependencySealIdentity} from './oracle-seal/main.ts';
+import {dependencySealIdentity,dependencyCaptureIdentity,DEPENDENCY_CAPABILITY_FIELDS} from './oracle-seal/main.ts';
 import {oracleLegacyMainQueries} from './oracle-runtime.ts';
 import {assertOracleProducerSource} from './oracle-workspace-fixture.ts';
 import {observed,requiredObservation} from './oracle-test-observations.ts';
@@ -283,4 +283,31 @@ test('every run seal identity and declared handoff is checked before reuse',asyn
   await assert.rejects(f.cold(cap,undefined,invalid),/oracle dependency seal changed/);
   const wrongVersion=structuredClone(cap);wrongVersion.seal!.nodeVersion='25.0.0';
   await assert.rejects(f.cold(wrongVersion),/oracle dependency seal changed/);
+});
+
+// A snapshot binds the image its capability names, never the step or run that
+// owns its telemetry: the gate rewrites those per step (#1695).
+test('a capture identity binds every image field, no attribution field, and refuses an unclassified one',async()=>{
+  const f=fixture(),cap=f.cap('identity');await f.cold(cap);
+  const sealed=await f.seal(cap),parent={...cap,parentImage:sealed};
+  for(const subject of [cap,sealed,parent]){
+    const raw=JSON.stringify(subject),identity=dependencyCaptureIdentity(raw);
+    assert.deepEqual(Object.keys(subject).filter(field=>!Object.hasOwn(DEPENDENCY_CAPABILITY_FIELDS,field)),[],'every field of a real capability is classified');
+    // Key order is not identity: the gate and a nested environment spread the capability.
+    assert.equal(dependencyCaptureIdentity(JSON.stringify(Object.fromEntries(Object.entries(subject).reverse()))),identity);
+    for(const [field,kind] of Object.entries(DEPENDENCY_CAPABILITY_FIELDS)){
+      const changed=JSON.stringify({...subject,[field]:field==='parentImage'?{...sealed,source:'/changed'}:{changed:field}});
+      if(kind==='attribution')assert.equal(dependencyCaptureIdentity(changed),identity,field+' is attribution');
+      else assert.notEqual(dependencyCaptureIdentity(changed),identity,field+' is image');
+    }
+    assert.equal(dependencyCaptureIdentity(JSON.stringify({...subject,ownerStep:'jvm'})),dependencyCaptureIdentity(JSON.stringify({...subject,ownerStep:'program-oracles'})));
+    assert.throws(()=>dependencyCaptureIdentity(JSON.stringify({...subject,heapBytes:1})),/capability field is not classified as image or attribution: heapBytes/);
+  }
+  // The parent image is projected in turn: its own attribution is not bound either.
+  assert.equal(dependencyCaptureIdentity(JSON.stringify({...parent,parentImage:{...sealed,ownerStep:'jvm',admission:{kind:'gate'}}})),dependencyCaptureIdentity(JSON.stringify(parent)));
+  assert.notEqual(dependencyCaptureIdentity(JSON.stringify({...parent,parentImage:{...sealed,sourceRevision:'0'.repeat(40)}})),dependencyCaptureIdentity(JSON.stringify(parent)));
+  assert.throws(()=>dependencyCaptureIdentity(JSON.stringify({...parent,parentImage:{...sealed,heapBytes:1}})),/not classified as image or attribution: heapBytes/);
+  // No capability is its own identity, distinct from any capability's.
+  assert.equal(dependencyCaptureIdentity(undefined),dependencyCaptureIdentity(''));
+  assert.notEqual(dependencyCaptureIdentity(undefined),dependencyCaptureIdentity(JSON.stringify(cap)));
 });

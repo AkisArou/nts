@@ -1,5 +1,6 @@
 // Immutable oracle run seals. This leaf imports only Node builtins so Cargo
 // test entry points can validate preparation without importing the launchers.
+import {createHash} from 'node:crypto';
 import {appendFileSync,lstatSync} from 'node:fs';
 import {dirname,isAbsolute,join} from 'node:path';
 
@@ -38,9 +39,65 @@ export function ownsDependencyRun(cap:{seal?:DependencyRunSeal},env:NodeJS.Proce
     return true;
   }catch{throw dependencySealError(cap.seal?.record??'invalid canonical handoff');}
 }
+/** Every field of an oracle dependency capability (oracle-dependencies.ts's
+ * DependencyCapability), classified once. An image field decides what a
+ * captured snapshot's Node runs, so the snapshot binds it. An attribution field
+ * is run-local ownership or telemetry, which the gate rewrites without changing
+ * the image, so a snapshot never binds it: one snapshot then serves every step
+ * of its run (a program-oracles capture, a jvm window replay). A field this
+ * table does not name refuses by name rather than being bound or dropped. */
+export const DEPENDENCY_CAPABILITY_FIELDS={
+  version:'image',
+  source:'image',
+  sourceRevision:'image',
+  lockfileSha256:'image',
+  helperSha256:'image',
+  producerSha256:'image',
+  // Where the image's tree is: the snapshot's dependency root.
+  directory:'image',
+  // The pinned ready record, its stat identity and the image's semantic hash.
+  seal:'image',
+  // An unsealed capability's borrowed image, itself projected the same way.
+  parentImage:'image',
+  // The step its telemetry rows name; oracleStepEnvironment rewrites it per step.
+  ownerStep:'attribution',
+  // Whose run temporary holds the telemetry ledger and owns cleanup (kind and
+  // temporary.parent). A nested gate environment recomputes it from its own
+  // context (canonical-environment.ts gateEnvironment); the image is directory's.
+  admission:'attribution',
+  // The run temporary and home a capture's scratch belongs to, not the image.
+  temporary:'attribution',
+} as const;
+export type DependencyCapabilityField=keyof typeof DEPENDENCY_CAPABILITY_FIELDS;
+type DependencyImageField={[K in DependencyCapabilityField]:typeof DEPENDENCY_CAPABILITY_FIELDS[K] extends 'image'?K:never}[DependencyCapabilityField];
+/** True when two key sets are the same: a type a classified shape is checked with. */
+export type SameKeys<A,B>=[A] extends [B]?[B] extends [A]?true:false:false;
+/** A capability's image fields, the ones a snapshot binds. */
+export type DependencyCaptureImage={version:number;source:string;sourceRevision:string;lockfileSha256:string;helperSha256:string;producerSha256:string;directory:string;seal?:DependencyRunSeal;parentImage?:unknown};
+true satisfies SameKeys<keyof DependencyCaptureImage,DependencyImageField>;
+const canonicalJson=(value:unknown):string=>value&&typeof value==='object'&&!Array.isArray(value)
+  ?'{'+Object.keys(value).sort().map(key=>JSON.stringify(key)+':'+canonicalJson((value as Record<string,unknown>)[key])).join(',')+'}'
+  :Array.isArray(value)?'['+value.map(canonicalJson).join(',')+']':JSON.stringify(value);
+/** The image fields of a capability, refusing a field the classification does not name. */
+export function dependencyCaptureImage(cap:unknown):Partial<DependencyCaptureImage>{
+  if(!cap||typeof cap!=='object'||Array.isArray(cap))throw Error('oracle dependency capability is not an object');
+  const image:Record<string,unknown>={};
+  for(const [field,value] of Object.entries(cap)){
+    if(!Object.hasOwn(DEPENDENCY_CAPABILITY_FIELDS,field))throw Error('oracle dependency capability field is not classified as image or attribution: '+field);
+    if(DEPENDENCY_CAPABILITY_FIELDS[field as DependencyCapabilityField]==='image')image[field]=field==='parentImage'&&value!==undefined?dependencyCaptureImage(value):value;
+  }
+  return image as Partial<DependencyCaptureImage>;
+}
+/** What a captured snapshot binds of the capability it was captured under
+ * (NTS_ORACLE_DEPENDENCIES, absent when none): the SHA-256 of its image
+ * fields' canonical JSON, so a snapshot loads under any attribution. */
+export function dependencyCaptureIdentity(raw:string|undefined):string{
+  const text=raw===undefined||raw===''?'':canonicalJson(dependencyCaptureImage(JSON.parse(raw)));
+  return createHash('sha256').update(text).digest('hex');
+}
 /** Image validation is shared by a run seal and its owned preparation candidate.
  * This checks immutable image identity; canonical ownership is its caller's fence. */
-export function dependencyImageReady(cap:{version:number;source:string;sourceRevision:string;directory:string;seal?:DependencyRunSeal},nodeVersion=process.versions.node,inspect=liveSealIO.inspect):string{
+export function dependencyImageReady(cap:Pick<DependencyCaptureImage,'version'|'source'|'sourceRevision'|'directory'|'seal'>,nodeVersion=process.versions.node,inspect=liveSealIO.inspect):string{
   const seal=cap.seal,record=join(cap.directory,'node-'+nodeVersion,'ready.json');
   if(!seal)throw dependencySealError(record);
   if(seal.version!==2){const error=dependencySealError(record);error.message='unsupported oracle dependency seal version '+String(seal.version)+'; expected 2: '+record;throw error;}
@@ -56,7 +113,7 @@ export function dependencyImageReady(cap:{version:number;source:string;sourceRev
   return record;
 }
 /** One lstat and compare; no source, package, Git or helper-process work. */
-export function dependencySealReady(cap:{version:number;source:string;sourceRevision:string;directory:string;ownerStep?:string|null;admission?:{kind:string;temporary?:{parent:string}};seal?:DependencyRunSeal},env:NodeJS.ProcessEnv=process.env,nodeVersion=process.versions.node,io=liveSealIO):string|null{
+export function dependencySealReady(cap:Parameters<typeof dependencyImageReady>[0]&{ownerStep?:string|null;admission?:{kind:string;temporary?:{parent:string}}},env:NodeJS.ProcessEnv=process.env,nodeVersion=process.versions.node,io=liveSealIO):string|null{
   if(!ownsDependencyRun(cap,env))return null;
   const began=io.now(),record=dependencyImageReady(cap,nodeVersion,io.inspect);
   // Telemetry never changes product authority and never fsyncs a hit.

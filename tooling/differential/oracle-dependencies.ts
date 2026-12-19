@@ -5,7 +5,7 @@ import {registerCommandCloser,runAsCommand} from "./command-entry/main.ts";
 // owns registry integrity; an application installation is never a fallback.
 import {createHash} from 'node:crypto';
 import {dependencySealIdentity,dependencySealReady,ownsDependencyRun,capturedPackageMetadata,type DependencyRunSeal} from './oracle-filesystem.ts';
-import {dependencyImageReady,liveSealIO,type DependencySealIO} from './oracle-seal/main.ts';
+import {dependencyImageReady,liveSealIO,type DependencySealIO,type DependencyCapabilityField,type SameKeys} from './oracle-seal/main.ts';
 import {execFileSync} from 'node:child_process';
 import {chmodSync,existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,renameSync,rmSync,writeFileSync} from 'node:fs';
 import {dirname,isAbsolute,join,relative,resolve,sep} from 'node:path';
@@ -31,6 +31,8 @@ export {CaseBudgetError,ToolingInstrumentError};
 const hash=(bytes:Buffer|string)=>createHash('sha256').update(bytes).digest('hex');
 const inside=(root:string,path:string)=>{const part=relative(root,path);return !isAbsolute(part)&&part!=='..'&&!part.startsWith('..'+sep);};
 export type DependencyCapability={seal?:DependencyRunSeal;parentImage?:DependencyCapability;temporary?:{owned:RunTemporary;home:string};version:1;source:string;sourceRevision:string;lockfileSha256:string;helperSha256:string;producerSha256:string;directory:string;admission:TemporaryAdmissionContext;ownerStep:string|null};
+// Every field is classified as image or attribution where a snapshot binds it (oracle-seal/main.ts).
+true satisfies SameKeys<keyof DependencyCapability,DependencyCapabilityField>;
 import {dependencyInventory,dependencyPackageInventory,dependencyImageMode,type DependencyEntry as Entry} from '../inputs/dependency-inventory.ts';
 export {dependencyInventory,dependencyPackageInventory} from '../inputs/dependency-inventory.ts';
 type InstallInputs={version:1;identity:Identity;paths:string[];selectionPaths:string[];treeRows:string[];treeSha256:string};

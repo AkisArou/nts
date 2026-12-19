@@ -4,7 +4,7 @@ import {captureToolchain,type Capture,type TypeScriptIdentity} from './oracle-to
 export type {TypeScriptIdentity} from './oracle-toolchain.ts';
 import {runAsCommand} from "./command-entry/main.ts";
 import {lockDescriptorSync} from './file-lock.ts';
-import {assertSealedOracleRun} from './oracle-seal/main.ts';
+import {assertSealedOracleRun,dependencyCaptureIdentity} from './oracle-seal/main.ts';
 // One pinned public TypeScript Program authority checks and emits every TS oracle.
 import {compileRuntimeModules,type RuntimeParser,type RuntimeModules} from './oracle-runtime-modules.ts';
 import type {API,Program,RawCompilerOptions,CompilerOptions,Diagnostic} from 'typescript/sync';
@@ -912,7 +912,7 @@ async function publishRuntimeSnapshot(directory:string,stored:OracleManifest,ind
     dependencies={root,roots:[...new OraclePathPrefixes(semantic.packages.filter(item=>item.kind==='directory').map(item=>resolve(root,item.path))).paths],source:dependency.source,sourceRevision:dependency.sourceRevision,semanticSha256:dependency.sha256,nodeVersion:process.versions.node};
   }
   for(const [path,value] of nodes)records.set('path\0'+path,value);
-  const descriptor:OracleRuntimeDescriptor={version:1,captureSha256:hash(process.env.NTS_ORACLE_DEPENDENCIES??''),identity:stored.identity,entry:stored.entry,trees,preloads:stored.preloads??[],...(dependencies?{dependencies}:{}),...(stored.identity.declarationsSha256?{declarationsSha256:stored.identity.declarationsSha256}:{})};
+  const descriptor:OracleRuntimeDescriptor={version:1,captureSha256:dependencyCaptureIdentity(process.env.NTS_ORACLE_DEPENDENCIES),identity:stored.identity,entry:stored.entry,trees,preloads:stored.preloads??[],...(dependencies?{dependencies}:{}),...(stored.identity.declarationsSha256?{declarationsSha256:stored.identity.declarationsSha256}:{})};
   const driver=stored.declarations&&JSON.parse(stored.declarations).descriptor?.drivers?.commonjsWorker;
   if(driver){
     const source=join(dirname(stored.entry),'run-cjs-worker.mjs'),application=trees.find(tree=>relative(directory,tree.root)==='tree/application');

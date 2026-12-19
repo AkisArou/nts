@@ -10,7 +10,7 @@ import {runtimeAssets} from './runtime-paths/main.ts';
 import {ORACLE_EXECUTION_FILES,oracleRuntimeNow} from './oracle-runtime.ts';
 export * as oracleNodeHarness from './oracle-node-harness.ts';
 import {observeOracleAssets} from './oracle-assets.ts';
-import {dependencySealReady,dependencySealError,validateRuntimeObservations as validateHostObservations,parseOracleLoaderEvents,checkNodeResolutionSession,nodeResolutionOptions,OracleResolutionDomain,OraclePathPrefixes,ORACLE_NODE_RESOLUTION_RECIPE,oracleModuleHooks,oracleRuntimeQueryFacts,oracleBootstrapURL,oraclePlainNodeInputs,qualifiesAuthoredCommonJS,oracleModuleProducerSource,verifiedOwnerImportRoutes,oracleCapturedRuntimeFile,oracleHarnessConsumer,assertOracleBootstrapIdentity,oracleExecutionDriver,checkedOracleRuntimeSourceRoutes,capturedModuleIdentity,readOracleSnapshotIndex,V8_HEAP_FLAG,type CapturedRuntimeRoute,type CheckerImportRelation,type HostObservation} from './oracle-runtime.ts';
+import {dependencyCaptureIdentity,dependencySealReady,dependencySealError,validateRuntimeObservations as validateHostObservations,parseOracleLoaderEvents,checkNodeResolutionSession,nodeResolutionOptions,OracleResolutionDomain,OraclePathPrefixes,ORACLE_NODE_RESOLUTION_RECIPE,oracleModuleHooks,oracleRuntimeQueryFacts,oracleBootstrapURL,oraclePlainNodeInputs,qualifiesAuthoredCommonJS,oracleModuleProducerSource,verifiedOwnerImportRoutes,oracleCapturedRuntimeFile,oracleHarnessConsumer,assertOracleBootstrapIdentity,oracleExecutionDriver,checkedOracleRuntimeSourceRoutes,capturedModuleIdentity,readOracleSnapshotIndex,V8_HEAP_FLAG,type CapturedRuntimeRoute,type CheckerImportRelation,type HostObservation} from './oracle-runtime.ts';
 import type {OracleSnapshotIdentity,OracleRuntimeNode,OracleRuntimeDescriptor,OracleRuntimeRoute,OwnerImportRoute} from './oracle-emit.ts';
 
 let originalPath:(file:string)=>string=()=>{throw Error('oracle loader has not completed bootstrap');};
@@ -124,7 +124,7 @@ const trees=new Map(descriptor.trees.map(tree=>{
 }));
 const treeFor=(file:string)=>[...trees.values()].find(tree=>file.startsWith(tree.root+sep));
 const dependencyRoot=descriptor.dependencies?.root,dependencySource=descriptor.dependencies?.source;
-if(typeof descriptor.captureSha256!=='string'||descriptor.captureSha256!==hash(Buffer.from(dependencyCapability??'')))throw Error('oracle dependency snapshot identity mismatch');
+if(typeof descriptor.captureSha256!=='string'||descriptor.captureSha256!==dependencyCaptureIdentity(dependencyCapability))throw Error('oracle dependency snapshot identity mismatch');
 if(descriptor.dependencies){
   const cap=JSON.parse(dependencyCapability??'null'),dependency=descriptor.dependencies;
   if(!cap||cap.version!==1||dependency.nodeVersion!==process.versions.node||dependency.source!==cap.source||dependency.sourceRevision!==cap.sourceRevision||dependency.root!==join(cap.directory,'node-'+process.versions.node,'tree')||identity.dependencyRecipeSha256!==hash(Buffer.from(JSON.stringify([cap.lockfileSha256,cap.producerSha256]))))throw Error('oracle dependency snapshot identity mismatch');
