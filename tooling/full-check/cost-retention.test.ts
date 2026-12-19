@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test,type TestContext} from 'node:test';
-import {existsSync,mkdirSync,readFileSync,renameSync,symlinkSync,writeFileSync,rmSync} from 'node:fs';
+import {existsSync,mkdirSync,readFileSync,readdirSync,renameSync,symlinkSync,writeFileSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {testScratch} from '../gate/test-scratch.ts';
 import {ownMemory} from '../gate/test-memory.ts';
@@ -11,14 +11,17 @@ import {MEASUREMENT_INTERRUPTION,MEASUREMENT_PROGRESS} from './measure-command.t
 import {declaredRunRoots,readKeep} from './keep.ts';
 import {proofGateDirectory,proofVerdictDirectory} from '../landing/worker-proof-archive.ts';
 
+const STARTED='2026-11-25T00:00:00Z';
 function fixture(t:TestContext){
   const root=testScratch(t,'cost-retention'),runs=join(root,'runs');mkdirSync(runs);
-  const observations=hostObservations(ownMemory(join(root,'observations')));
+  // The wall clock stands half a day after the fixture runs end unless a test moves it.
+  const clock=(now:number)=>ownMemory(join(root,'observations'),{wallClock:{kind:'fixed',now}});
+  const observations=hostObservations(clock(Date.parse(STARTED)+12*3600_000));
   const host={...observations,allocatedBytes:()=>4096};
   const make=(name:string,verdict='green')=>{
     const run=join(runs,name);mkdirSync(join(run,'costs'),{recursive:true});
     writeFileSync(join(run,'costs','events.jsonl'),'raw events\n');writeFileSync(join(run,'step.log'),'kept log\n');
-    writeFileSync(join(run,'summary.json'),JSON.stringify({schema:1,started:'2026-11-25T00:00:00Z',wall_s:Number(name),
+    writeFileSync(join(run,'summary.json'),JSON.stringify({schema:1,started:STARTED,wall_s:Number(name),
       verdict,environment:{canonical:true},interrupted:null,scope_cleanup:{state:'complete'},case_costs:{version:1,status:'complete',error_count:0,errors:[],steps:{example:{checks:3}}}}));
     writeFileSync(join(run,'run-lifecycle.json'),JSON.stringify({version:1,events:2,running:[]}));
     return run;
@@ -39,7 +42,9 @@ function fixture(t:TestContext){
     return {run,gate,retry};
   };
   const options={roots:[runs],host,ownership:()=>{}};
-  return {root,runs,make,newer,proof,options};
+  /** Moves the wall clock to `ms` past the end of the run named `name`. */
+  const at=(name:string,ms:number)=>{clock(Date.parse(STARTED)+Number(name)*1000+ms);};
+  return {root,runs,make,newer,proof,options,at};
 }
 
 test('the fourth completed green run loses raw bytes, keeping summaries and logs byte for byte',t=>{
@@ -58,7 +63,7 @@ test('hourly upkeep prunes both cost payloads of an older completed worker proof
   const files=[join(old.run,'summary.json'),join(old.gate,'summary.json'),join(old.retry,'summary.json'),join(old.retry,'step.log')];
   const evidence=files.map(file=>readFileSync(file));
   const report=pruneRawCosts(f.options);
-  assert.deepEqual(report.removed,[{run:old.run,allocatedBytes:8192}]);
+  assert.deepEqual(report.removed,[{run:old.run,allocatedBytes:8192,expired:[]}]);
   for(const attempt of [old.gate,old.retry])assert.equal(existsSync(join(attempt,'costs')),false);
   for(const attempt of [held.gate,held.retry])assert.ok(existsSync(join(attempt,'costs/events.jsonl')));
   for(const name of ['10','11','12'])assert.ok(existsSync(join(f.runs,name,'costs/events.jsonl')));
@@ -189,6 +194,7 @@ test('inventory-only exercises final guards without detaching or removing eviden
   assert.deepEqual(report.removed,[]);assert.ok(existsSync(join(run,'costs/events.jsonl')));
   assert.equal(existsSync(join(run,'.cost-retention.json')),false);
   assert.ok(report.kept.some(row=>row.run===run&&row.reason.includes('inventory only')));
+  assert.deepEqual(report.eligible,[{run,allocatedBytes:4096,expired:[]}]);
 });
 
 test('malformed ignored case population retains the only raw evidence',t=>{
@@ -336,10 +342,15 @@ for(const ledger of ['corrupt','future version','wrong row shape'])test('an unus
   const file=join(old,'summary.json');
   writeFileSync(costLedger(f.runs),ledger==='corrupt'?'{':JSON.stringify(ledger==='future version'?{version:99,rows:{}}:
     {version:COST_LEDGER_VERSION,rows:{[file]:{identity:{},decision:{kind:'terminal',verdict:'green'}}}}));
-  const r=reading(f),report=pruneRawCosts(r.options);
-  assert.equal(r.reads.length,4);assert.deepEqual(report.removed.map(row=>row.run),[old]);
-  assert.equal(report.inventory[0]!.rebuilt!==undefined,ledger!=='wrong row shape');
+  const r=reading(f),report=pruneRawCosts(r.options),rebuilt=ledger!=='wrong row shape';
+  assert.equal(r.reads.length,4);assert.equal(report.inventory[0]!.rebuilt!==undefined,rebuilt);
+  // A rebuilt ledger's pass is an inventory; a dropped row is only read again.
+  assert.deepEqual(report.removed.map(row=>row.run),rebuilt?[]:[old]);
   assert.equal(ledgerRows(f.runs).version,COST_LEDGER_VERSION);
+  if(rebuilt){
+    assert.ok(report.kept.some(row=>row.run===old&&row.routine&&/ledger rebuilt/.test(row.reason)),JSON.stringify(report.kept));
+    assert.deepEqual(pruneRawCosts(f.options).removed.map(row=>row.run),[old]);
+  }
 });
 
 test('rows of summaries that are gone leave the ledger',t=>{
@@ -347,4 +358,157 @@ test('rows of summaries that are gone leave the ledger',t=>{
   pruneRawCosts(f.options);assert.ok(ledgerRows(f.runs).rows[join(gone,'summary.json')]);
   rmSync(gone,{recursive:true});pruneRawCosts(f.options);
   assert.equal(ledgerRows(f.runs).rows[join(gone,'summary.json')],undefined);
+});
+
+
+// The owner's ages (#1699). Each keep ages from the run's recorded end,
+// started + wall_s, on the host's wall clock; the longest applicable keep wins.
+const DAY=86_400_000,YEAR=365*DAY;
+const edit=(run:string,change:(summary:Record<string,any>)=>void)=>{
+  const file=join(run,'summary.json'),summary=JSON.parse(readFileSync(file,'utf8'));change(summary);writeFileSync(file,JSON.stringify(summary));
+};
+const unmaterialized=(summary:Record<string,any>)=>{summary.case_costs={...summary.case_costs,status:'partial',error_count:1,errors:['check telemetry']};};
+/** Every file of a run outside its raw-cost directories, with its bytes. */
+function outsideCosts(run:string):Map<string,Buffer>{
+  const files=new Map<string,Buffer>();
+  const walk=(dir:string)=>{for(const entry of readdirSync(dir,{withFileTypes:true})){
+    const path=join(dir,entry.name);
+    if(entry.isDirectory()){if(entry.name!=='costs')walk(path);}else files.set(path,readFileSync(path));
+  }};
+  walk(run);return files;
+}
+
+// Counterexamples first: inputs a wrong policy would accept stay kept at any age.
+test('a run still writing its summary keeps raw costs at any age',t=>{
+  const f=fixture(t),run=f.make('1','red');f.newer();rmSync(join(run,'summary.json'));f.at('1',YEAR);
+  const report=pruneRawCosts(f.options);
+  assert.deepEqual(report.removed,[]);assert.ok(existsSync(join(run,'costs/events.jsonl')));
+  assert.match(report.kept.find(row=>row.run===run)?.reason??'',/no summary.json/);
+});
+
+test('a ledger decision the summary no longer agrees with removes nothing at any age',t=>{
+  for(const wrong of ['verdict','finished','summaryDigest'] as const){
+    const f=fixture(t),run=f.make('1','red');f.newer();
+    // The summary: a red a day past its end, so kept, except for the digest
+    // case, where it has expired and only the digest is wrong.
+    f.at('1',wrong==='summaryDigest'?YEAR:DAY);
+    pruneRawCosts({...f.options,inventoryOnly:true});
+    const file=join(run,'summary.json'),ledger=ledgerRows(f.runs),row=ledger.rows[file]!;
+    row.decision[wrong]=wrong==='verdict'?'green':wrong==='finished'?0:'0'.repeat(64);
+    writeFileSync(costLedger(f.runs),JSON.stringify(ledger));
+    const report=pruneRawCosts(f.options);
+    assert.deepEqual(report.removed,[],wrong);assert.ok(existsSync(join(run,'costs/events.jsonl')),wrong);
+    assert.ok(report.kept.some(row=>row.run===run&&!row.routine&&/ledger disagrees/.test(row.reason)),wrong+JSON.stringify(report.kept));
+  }
+});
+
+test('a summary rewritten as the removal starts keeps raw costs at any age',t=>{
+  const f=fixture(t),run=f.make('1','red');f.newer();f.at('1',YEAR);
+  const report=pruneRawCosts({...f.options,ownership:()=>edit(run,summary=>{summary.verdict='green';})});
+  assert.deepEqual(report.removed,[]);assert.ok(existsSync(join(run,'costs/events.jsonl')));
+  assert.ok(report.kept.some(row=>row.run===run&&!row.routine&&/terminal record changed/.test(row.reason)),JSON.stringify(report.kept));
+});
+
+test('an expired older red goes while the newest three completed greens stay at any age',t=>{
+  const f=fixture(t),red=f.make('1','red');f.newer();f.at('1',YEAR);
+  const report=pruneRawCosts(f.options);
+  assert.deepEqual(report.removed,[{run:red,allocatedBytes:4096,expired:['red']}]);
+  for(const name of ['10','11','12']){
+    assert.ok(existsSync(join(f.runs,name,'costs/events.jsonl')));
+    assert.ok(report.kept.some(row=>row.run===join(f.runs,name)&&row.routine&&/newest three/.test(row.reason)));
+  }
+});
+
+test('an unreadable proof attempt summary keeps that attempt\'s raw costs at any age',t=>{
+  const f=fixture(t),old=f.proof('1');f.newer();f.at('2',YEAR);
+  rmSync(join(old.retry,'summary.json'));mkdirSync(join(old.retry,'summary.json'));
+  const report=pruneRawCosts(f.options);
+  assert.ok(existsSync(join(old.retry,'costs/events.jsonl')));
+  assert.ok(report.kept.some(row=>row.run===old.run&&!row.routine&&/regular record/.test(row.reason)),JSON.stringify(report.kept));
+});
+
+// Fail closed on time: a keep whose age cannot be computed never expires.
+for(const [fault,change,named] of [
+  ['started missing',(s:Record<string,any>)=>{delete s.started;},/started is missing/],
+  ['started unparsable',(s:Record<string,any>)=>{s.started='yesterday-ish';},/started is not a time/],
+  ['wall_s missing',(s:Record<string,any>)=>{delete s.wall_s;},/wall_s is missing/],
+  ['wall_s not a number',(s:Record<string,any>)=>{s.wall_s='12';},/wall_s is not a number/],
+  ['wall_s negative',(s:Record<string,any>)=>{s.wall_s=-1;},/wall_s is negative/],
+] as const)for(const kind of ['red','noncanonical','unmaterialized'])test(`a ${kind} keep with ${fault} is a routine keep naming the fact`,t=>{
+  const f=fixture(t),run=f.make('1',kind==='red'?'red':'green');f.newer();f.at('1',YEAR);
+  edit(run,summary=>{change(summary);if(kind==='noncanonical')summary.environment.canonical=false;if(kind==='unmaterialized')unmaterialized(summary);});
+  const report=pruneRawCosts(f.options),row=report.kept.find(row=>row.run===run);
+  assert.deepEqual(report.removed,[]);assert.ok(existsSync(join(run,'costs/events.jsonl')));
+  assert.ok(row?.routine,JSON.stringify(row));assert.match(row.reason,named);assert.match(row.reason,/without a recorded end/);
+});
+
+test('a green run with nothing to age and no recorded end remains a refusal',t=>{
+  const f=fixture(t),run=f.make('1');f.newer();edit(run,summary=>{delete summary.started;});
+  const row=pruneRawCosts(f.options).kept.find(row=>row.run===run);
+  assert.ok(row&&!row.routine,JSON.stringify(row));assert.match(row.reason,/terminal timestamp/);
+});
+
+test('a recorded end later than the wall clock never expires',t=>{
+  for(const kind of ['red','noncanonical','unmaterialized']){
+    const f=fixture(t),run=f.make('1',kind==='red'?'red':'green');f.newer();
+    edit(run,summary=>{if(kind==='noncanonical')summary.environment.canonical=false;if(kind==='unmaterialized')unmaterialized(summary);});
+    f.at('1',-1);
+    const report=pruneRawCosts(f.options),row=report.kept.find(row=>row.run===run);
+    assert.deepEqual(report.removed,[],kind);assert.ok(row?.routine,kind);assert.match(row!.reason,/after the wall clock/);
+  }
+});
+
+// Each keep: kept a millisecond before its age past the run's end, removed a millisecond after.
+const kinds:{name:string;verdict?:string;change?:(s:Record<string,any>)=>void;days:number;expired:string[]}[]=[
+  {name:'red',verdict:'red',days:7,expired:['red']},
+  {name:'red without completion facts',verdict:'red',change:s=>{s.interrupted='signal SIGTERM';s.scope_cleanup.state='error';},days:7,expired:['red']},
+  {name:'hand-run (noncanonical) green',change:s=>{s.environment.canonical=false;},days:3,expired:['noncanonical']},
+  {name:'unknown environment green',change:s=>{delete s.environment;},days:3,expired:['noncanonical']},
+  {name:'hand-run red',verdict:'red',change:s=>{s.environment.canonical=false;},days:7,expired:['red','noncanonical']},
+  {name:'unmaterialized green',change:unmaterialized,days:14,expired:['unmaterialized']},
+  {name:'green without case_costs',change:s=>{delete s.case_costs;},days:14,expired:['unmaterialized']},
+  {name:'unmaterialized hand-run red',verdict:'red',change:s=>{unmaterialized(s);s.environment.canonical=false;},days:14,expired:['red','noncanonical','unmaterialized']},
+];
+for(const kind of kinds)test(`${kind.name}: raw costs kept ${kind.days} days past the run's end, then removed`,t=>{
+  const f=fixture(t),run=f.make('1',kind.verdict);f.newer();if(kind.change)edit(run,kind.change);
+  f.at('1',kind.days*DAY-1);
+  const before=pruneRawCosts(f.options),row=before.kept.find(row=>row.run===run);
+  assert.deepEqual(before.removed,[]);assert.ok(existsSync(join(run,'costs/events.jsonl')));
+  assert.ok(row?.routine,JSON.stringify(row));assert.match(row.reason,new RegExp(`kept ${kind.days} days, until`));
+  const files=outsideCosts(run);
+  f.at('1',kind.days*DAY+1);
+  const after=pruneRawCosts(f.options);
+  assert.deepEqual(after.removed,[{run,allocatedBytes:4096,expired:kind.expired}]);
+  assert.equal(existsSync(join(run,'costs')),false);
+  // Only costs/ goes: summary.json, logs and every other file stay byte for byte.
+  assert.deepEqual(outsideCosts(run),files);
+  for(const name of ['10','11','12'])assert.ok(existsSync(join(f.runs,name,'costs/events.jsonl')));
+});
+
+test('a proof attempt whose case costs did not materialize keeps them 14 days past its own end',t=>{
+  const f=fixture(t),old=f.proof('1');f.newer();edit(old.retry,unmaterialized);
+  f.at('2',14*DAY-1);
+  const before=pruneRawCosts(f.options);
+  assert.ok(existsSync(join(old.retry,'costs/events.jsonl')));
+  assert.ok(before.kept.some(row=>row.run===old.run&&row.routine&&/kept 14 days/.test(row.reason)),JSON.stringify(before.kept));
+  const files=outsideCosts(old.run);
+  f.at('2',14*DAY+1);
+  const after=pruneRawCosts(f.options);
+  assert.equal(existsSync(join(old.retry,'costs')),false);
+  assert.deepEqual(after.removed,[{run:old.run,allocatedBytes:4096,expired:['unmaterialized']}]);
+  assert.deepEqual(outsideCosts(old.run),files);
+});
+
+test('a version-1 ledger is rebuilt in a pass that removes nothing, and the next pass releases the expired keeps',t=>{
+  const f=fixture(t),red=f.make('1','red'),green=f.make('2');f.newer();f.at('1',YEAR);
+  writeFileSync(costLedger(f.runs),JSON.stringify({version:1,rows:{[join(red,'summary.json')]:{identity:{dev:'1',ino:'1',uid:0,size:'1',mtimeNs:'1',ctimeNs:'1'},
+    decision:{kind:'terminal',verdict:'green',reason:null,summaryDigest:'0'.repeat(64),finished:0}}}}));
+  const r=reading(f),rebuild=pruneRawCosts(r.options);
+  assert.equal(r.reads.length,5);assert.match(rebuild.inventory[0]!.rebuilt??'',/unknown ledger version/);
+  assert.deepEqual(rebuild.removed,[]);
+  for(const run of [red,green])assert.ok(rebuild.kept.some(row=>row.run===run&&row.routine&&/ledger rebuilt/.test(row.reason)));
+  for(const run of [red,green,...['10','11','12'].map(name=>join(f.runs,name))])assert.ok(existsSync(join(run,'costs/events.jsonl')));
+  assert.equal(ledgerRows(f.runs).version,COST_LEDGER_VERSION);
+  const next=pruneRawCosts(f.options);
+  assert.deepEqual(next.removed.map(row=>row.run).sort(),[red,green].sort());
 });

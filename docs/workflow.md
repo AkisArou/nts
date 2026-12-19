@@ -2617,28 +2617,45 @@ the tooling strict checker owns the source's type checking.
   lock, keyed by the summary's full lstat identity, written as each is
   learned. A pass takes an unchanged summary's decision from the ledger; a
   removal reads its summary again and requires the same decision. An
-  unreadable or unknown-version ledger is rebuilt by reading. The hourly pass
+  unreadable or unknown-version ledger is rebuilt by reading, and the pass
+  that rebuilds it removes nothing in that root. The hourly pass
   stops reading at a deadline inside its bound; a root with an unread summary
   removes nothing that pass, and the next pass resumes from the ledger.
   `service.ts --count-upkeep raw-costs --inventory-only` fills the ledgers
-  with no deadline and removes nothing. Ranking only
+  with no deadline and removes nothing; it journals what the pass would
+  release. Ranking only
   payload-bearing runs conservatively preserves at least the newest three
   completed runs overall. Non-run files and directories without summaries
-  are routine. Known red summaries are routine non-green keeps even when
-  interrupted or cleanup failed; these runs do not occupy the completed-run
-  window. Only normally completed reds with valid timestamps count toward it.
+  are routine. Interrupted or cleanup-failed reds do not occupy the
+  completed-run window; only normally completed reds count toward it.
   Unknown/unreadable verdicts, invalid green
-  completion facts, and lock, identity, lifecycle, hold and reader refusals
-  remain logged.
+  completion facts, an unknown `case_costs` version, and lock, identity,
+  lifecycle, hold and reader refusals remain logged.
   The hourly upkeep retains raw `costs/` for the newest three completed runs
-  in each declared run root and every red, held, unfinished or unknown run.
-  An older green run loses raw events only after known `case_costs` is materialized with zero reader errors.
-  Partial coverage remains in its summary and does not by itself retain raw;
-  a parse/read failure does. Known terminal schemas, closed lifecycle and any outer
+  in each declared run root and every held, unfinished or unknown run. Older
+  runs keep raw costs for a fixed time past the end their summary records
+  (`started` plus `wall_s`), by why they are kept; `RAW_COST_KEEP_DAYS` in
+  `tooling/full-check/cost-retention.ts` owns the ages:
+
+  | Kept because | Raw costs kept past the run's end |
+  |---|---|
+  | the run's verdict is red, completed or not | 7 days |
+  | a noncanonical or unknown environment (a gate run by hand) | 3 days |
+  | `case_costs` missing or with reader errors | 14 days |
+
+  A run held for several reasons keeps the longest. A proof attempt's own
+  summary adds its environment and `case_costs` reasons, not its verdict. Partial
+  coverage remains in its summary and does not by itself retain raw. A
+  reason whose age cannot be computed (no valid `started` or `wall_s`, or an
+  end later than the wall clock) keeps raw costs as a routine keep naming the
+  missing fact. An older green canonical run with materialized `case_costs`
+  loses raw events at once. Known terminal schemas, closed lifecycle and any outer
   measurement state, unchanged records and physical identities, a collector
-  lock and absent process/unit holders authorize that removal. A durable
-  identity receipt allows an interrupted detachment to resume. Summaries and
-  logs keep their existing retention.
+  lock and absent process/unit holders authorize every removal. A durable
+  identity receipt allows an interrupted detachment to resume. Only `costs/`
+  is removed: summaries and logs keep their existing retention. The journal
+  names each removal with the reasons that expired and the bytes the pass
+  released.
 - **Census phase CPU explains the retained step total.** TypeScript and
   test262 backend steps publish disjoint materialization, native capture and
   checking, lowering and preparation, emission, host compilation and linking,
@@ -3179,7 +3196,11 @@ the first node task.
 
 - **Gate disk reclamation follows declared writers.** Older green raw costs
   can go only after a known materialized summary with zero reader errors,
-  beyond the newest three completed runs. Only declared gate-run roots are
+  beyond the newest three completed runs. Red, hand-run and unmaterialized
+  runs keep raw costs 7, 3 and 14 days past their recorded end, the longest
+  applying (`RAW_COST_KEEP_DAYS`;
+  [log](records/notebooks/decisions-log.md#raw-costs-expire-by-why-they-are-kept-12-19)).
+  Only declared gate-run roots are
   inventoried; routine non-runs and known red policy keeps stay quiet.
   Interrupted/cleanup-failed reds stay outside the completed window; invalid
   green completion and unknown/lifecycle/hold refusals remain visible.

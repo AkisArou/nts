@@ -7261,7 +7261,7 @@ function counting(repo: Pick<Repository, "layout">, options: Partial<CountEffect
     sweep: () => [],
     stopSlices: () => [],
     prunePool: () => [],
-    pruneCosts: () => ({removed:[],kept:[],inventory:[]}),
+    pruneCosts: () => ({removed:[],eligible:[],kept:[],inventory:[]}),
     pruneNodeCache: () => ({root:"private fixture",state:"missing",removed:0,removedBytes:0,kept:0,keptBytes:0,changed:0,skipped:0,errors:[]}),
     file: repo.layout.count,
     now: () => new Date(2026, 10, 6, 12, 0),
@@ -8295,7 +8295,8 @@ test('the hourly raw-cost log keeps a stopped red run quiet and names incomplete
     return run;
   };
   const red=make('red','red'),green=make('green','green');
-  const host=suppliedHost({});
+  // A day past the runs' end: the red's keep has not expired.
+  const host=suppliedHost({wallNow:()=>Date.parse('2026-11-26T00:00:00Z')});
   const fx=counting(repo,{pruneCosts:()=>pruneRawCosts({roots:[runs],host,ownership:()=>{}})});
   upkeepOwner('raw-costs',fx);
   const lines=fx.lines.filter(line=>line.startsWith('raw costs: kept'));

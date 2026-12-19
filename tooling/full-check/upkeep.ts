@@ -8,7 +8,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { look, newJob, start, type Units } from "./background.ts";
-import type { CostRetention } from "./cost-retention.ts";
+import { RAW_COST_KEEP_DAYS, type CostRelease, type CostRetention, type RawCostKeep } from "./cost-retention.ts";
 import type { NodeCacheRetention } from "./node-cache-retention.ts";
 
 export const UPKEEP_OWNERS = ["node-cache", "raw-costs", "pool"] as const;
@@ -53,7 +53,17 @@ export function upkeepOwner(owner: UpkeepOwner, fx: UpkeepEffects): boolean {
 }
 
 function costLines(costs: CostRetention, log: (line: string) => void): boolean {
-  for (const row of costs.removed) log(`raw costs: removed ${row.run}/costs, ${row.allocatedBytes} allocated bytes`);
+  const expired = (row: CostRelease) => row.expired.length ? ` (${row.expired.join(", ")} keep expired)` : "";
+  for (const row of costs.removed) log(`raw costs: removed ${row.run}/costs, ${row.allocatedBytes} allocated bytes${expired(row)}`);
+  for (const [verb, rows] of [["released", costs.removed], ["would release", costs.eligible]] as const) {
+    if (!rows.length) continue;
+    const bytes = rows.reduce((sum, row) => sum + row.allocatedBytes, 0);
+    const byKeep = Object.keys(RAW_COST_KEEP_DAYS).map(keep => {
+      const held = rows.filter(row => row.expired.includes(keep as RawCostKeep));
+      return held.length ? [`${keep} ${held.length} runs, ${held.reduce((sum, row) => sum + row.allocatedBytes, 0)} bytes`] : [];
+    }).flat();
+    log(`raw costs: ${verb} ${bytes} allocated bytes from ${rows.length} run${rows.length === 1 ? "" : "s"}${byKeep.length ? `; expired keeps: ${byKeep.join("; ")}` : ""}`);
+  }
   for (const row of costs.kept) if (!row.routine) log(`raw costs: kept ${row.run}: ${row.reason}`);
   for (const row of costs.inventory) {
     const said = [

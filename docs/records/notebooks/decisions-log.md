@@ -6420,3 +6420,18 @@ rejected: below the recorded peaks at 836 of 2,666 starts. Runs record their
 joint charge at step boundaries, so a phase envelope can be measured before
 it is built. [Replay record](../admission-replay-1678.md),
 [workflow](../../workflow.md#decisions)
+
+## Raw costs expire by why they are kept (12-19)
+
+The owner answered #1699 on 12-19: raw `costs/` of a red run are kept 7 days,
+of a gate run by hand (noncanonical or unknown environment) 3 days, and of a
+run whose case costs did not materialize 14 days, each counted from the end
+its summary records. Before, every such run kept its raw events forever,
+32.6 GB over the three declared run roots on 12-19
+(`~/.cache/nts-scratch/1632/reasons.tsv`), while the disk fell under its
+floor twice on 12-18. The summaries already hold the materialized case
+costs, so raw events are evidence only while someone may debug the failure.
+`RAW_COST_KEEP_DAYS` in `tooling/full-check/cost-retention.ts` holds the
+ages; the ledger records each summary's facts and the policy ages them, and
+every removal still re-reads the summary and rechecks its digest.
+[Workflow](../../workflow.md#decisions)
