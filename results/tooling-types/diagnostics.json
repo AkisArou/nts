@@ -728,6 +728,8 @@
         "tooling/full-check/summary-facts.ts",
         "tooling/full-check/unit.test.ts",
         "tooling/full-check/unit.ts",
+        "tooling/full-check/upkeep.test.ts",
+        "tooling/full-check/upkeep.ts",
         "tooling/full-check/withheld-records.ts",
         "tooling/gate/accepted-revision-data.test.ts",
         "tooling/gate/accepted-revision-data.ts",
@@ -1573,7 +1575,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:e2a18a75f146d5bc9f2e74f7f5d9267e55b067a6f37f1e1afeec19d65ad03861"
+      "source": "sha256:65612b29874b21191c2a3c875c106780545b5f80b3762e21a183916e964d3269"
     }
   }
 }
