@@ -735,6 +735,8 @@
         "tooling/gate/active-command.ts",
         "tooling/gate/active-process.ts",
         "tooling/gate/addon-build-log.test.ts",
+        "tooling/gate/admission-replay.test.ts",
+        "tooling/gate/admission-replay.ts",
         "tooling/gate/admission.test.ts",
         "tooling/gate/admission.ts",
         "tooling/gate/admit-oom.test.ts",
@@ -1544,7 +1546,7 @@
         "tooling/gate/owed.mjs": 162,
         "tooling/gate/owed.test.mjs": 82,
         "tooling/gate/precise-changes.test.ts": 1,
-        "tooling/gate/run.mjs": 105,
+        "tooling/gate/run.mjs": 104,
         "tooling/gate/step-bound.ts": 1,
         "tooling/gate/step-result.test.ts": 1,
         "tooling/gate/step-table.mjs": 8,
@@ -1570,7 +1572,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:32ae3920f24e213c433b35a843df7580515a0af069f54c43af15225b8b99e8fb"
+      "source": "sha256:e208d0a5d352648a982c96ee13675c3544ba75224134f74614fdb2a5a3207c89"
     }
   }
 }
