@@ -150,8 +150,9 @@ pub fn analyze_assuming(
     let written = flow::Written::of(program);
     let storage = super::fields::StorageGroups::build(program);
     let exposed = super::exposure::analyze(&storage, &outward);
+    let shaped = Shaped::of(program, growable);
     let mut analyses = settle(
-        &storage, &exposed, &in_slot, &outward, &written, &caps, growable,
+        &storage, &exposed, &in_slot, &outward, &written, &caps, &shaped,
     );
 
     for _ in 0..FEEDBACK_CAP {
@@ -167,10 +168,33 @@ pub fn analyze_assuming(
         }
         caps = next;
         analyses = settle(
-            &storage, &exposed, &in_slot, &outward, &written, &caps, growable,
+            &storage, &exposed, &in_slot, &outward, &written, &caps, &shaped,
         );
     }
     analyses
+}
+
+/// Every function's [`flow::Shape`], for one `growable`: what no round of
+/// the fixpoint changes, built once for all of them. The shapes borrow the
+/// program for the whole of [`analyze_assuming`], so no round can change a
+/// function under its shape, and every context solved over them takes its
+/// `growable` from here.
+struct Shaped<'p> {
+    shapes: Vec<flow::Shape<'p>>,
+    growable: bool,
+}
+
+impl<'p> Shaped<'p> {
+    fn of(program: &'p Program, growable: bool) -> Self {
+        Self {
+            shapes: program
+                .funcs
+                .iter()
+                .map(|func| flow::Shape::of(func, growable))
+                .collect(),
+            growable,
+        }
+    }
 }
 
 /// The caps the next round assumes: what this round counted, narrowed by what
@@ -209,9 +233,10 @@ fn settle(
     outward: &rustc_hash::FxHashSet<&str>,
     written: &flow::Written,
     caps: &[FxHashMap<ValueId, Facts>],
-    growable: bool,
+    shaped: &Shaped<'_>,
 ) -> Vec<Analysis> {
     let program = storage.program;
+    let growable = shaped.growable;
     let by_name: FxHashMap<&str, usize> = program
         .funcs
         .iter()
@@ -249,7 +274,7 @@ fn settle(
     let cyclic = on_a_call_cycle(program, &by_name, in_slot);
 
     for _ in 0..ROUND_CAP {
-        let analyses = analyze_all(program, &crossing, written, caps);
+        let analyses = analyze_all(shaped, &crossing, written, caps);
 
         let params = widened_slots(
             &mut changes.params,
@@ -314,12 +339,7 @@ fn settle(
             whole,
         };
     }
-    analyze_all(
-        program,
-        &Crossing::nothing(program, growable),
-        written,
-        caps,
-    )
+    analyze_all(shaped, &Crossing::nothing(program, growable), written, caps)
 }
 
 impl Crossing {
@@ -607,7 +627,7 @@ pub(super) fn targets_of(
 
 /// Analyze every function once, given what crosses into it.
 fn analyze_all(
-    program: &Program,
+    shaped: &Shaped<'_>,
     crossing: &Crossing,
     written: &flow::Written,
     caps: &[FxHashMap<ValueId, Facts>],
@@ -616,13 +636,13 @@ fn analyze_all(
     // making an empty map, which is the same allocation `Context` used to make
     // for every function in the program on every round.
     let nothing = FxHashMap::default();
-    program
-        .funcs
+    shaped
+        .shapes
         .iter()
         .enumerate()
-        .map(|(index, func)| {
-            flow::analyze_with(
-                func,
+        .map(|(index, shape)| {
+            flow::analyze_shaped(
+                shape,
                 &Context {
                     params: &crossing.params[index],
                     param_lengths: &crossing.param_lengths[index],

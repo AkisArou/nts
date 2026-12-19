@@ -362,7 +362,7 @@ struct HeaderFact {
 /// Test-only counters for work that used to grow quadratically in joins and
 /// edge construction. The production type is zero-sized and all increments
 /// compile away.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct WorkCounts {
     #[cfg(any(test, flow_measure))]
     parameter_index_entries: usize,
@@ -990,13 +990,127 @@ pub fn analyze(func: &Func) -> Analysis {
 /// Compute what is provable, given what the rest of the program contributes.
 #[must_use]
 pub fn analyze_with(func: &Func, context: &Context) -> Analysis {
-    solve(func, context).0
+    analyze_shaped(&Shape::of(func, context.whole.growable), context)
+}
+
+/// [`analyze_with`] over a function's [`Shape`], which a caller solving the
+/// same function under several contexts builds once, for the `growable` of
+/// those contexts' [`Whole`].
+#[must_use]
+pub fn analyze_shaped(shape: &Shape<'_>, context: &Context) -> Analysis {
+    solve_shaped(shape, context, ROUND_CAP, WIDEN_AFTER).0
 }
 
 /// The epoch count is retained for solver controls; consumers receive only the
 /// completed analysis (or the conservative exhaustion result).
+#[cfg(test)]
 fn solve(func: &Func, context: &Context) -> (Analysis, u32) {
     solve_with_limits(func, context, ROUND_CAP, WIDEN_AFTER)
+}
+
+/// What the solver reads of a function that no context changes: its
+/// liveness, the blocks that read each value, its block order and edges, and
+/// the loops it widens at.
+///
+/// The interprocedural fixpoint solves every function once a round under the
+/// round's context ([`super::interprocedural`]); the function itself does not
+/// change between rounds, so neither does its shape. The shape borrows the
+/// function for as long as it lives, so nothing can change the function
+/// under it. It is built for one `growable`: whether arrays can grow decides
+/// which lengths a checked access queries, and so what is live.
+pub struct Shape<'f> {
+    func: &'f Func,
+    tuples: LocalTuples,
+    arrays: super::ArrayReaders,
+    parameter_positions: Vec<FxHashMap<ValueId, usize>>,
+    live_in: Vec<rustc_hash::FxHashSet<ValueId>>,
+    /// The blocks that read each value before the solve adds the blocks
+    /// whose transfer reads it through a global fallback.
+    readers: Vec<rustc_hash::FxHashSet<BlockId>>,
+    edge_targets: Vec<Vec<BlockId>>,
+    order: Vec<BlockId>,
+    rank: Vec<usize>,
+    incoming: Vec<Vec<(BlockId, usize)>>,
+    headers: rustc_hash::FxHashSet<BlockId>,
+    /// The counted work of building the shape, which each solve's report
+    /// starts from.
+    setup_work: WorkCounts,
+}
+
+impl std::fmt::Debug for Shape<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shape")
+            .field("func", &self.func.name)
+            .field("blocks", &self.order.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'f> Shape<'f> {
+    /// `func`'s shape, for a program whose arrays can grow when `growable`.
+    #[must_use]
+    pub fn of(func: &'f Func, growable: bool) -> Self {
+        let tuples = local_tuples(func);
+        // Read once: every `.length` transfer asks it, every round.
+        let arrays = super::ArrayReaders::new();
+        let mut setup_work = WorkCounts::default();
+        let parameter_positions = parameter_positions(func, &mut setup_work);
+        let query_uses = analysis_query_inputs(func, &arrays, growable, &mut setup_work);
+        let liveness = super::liveness::analyze_with_additional_uses(func, &query_uses)
+            .expect("complete flow liveness");
+        let live_in: Vec<_> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| {
+                let mut live = liveness
+                    .live_in(BlockId(u32::try_from(index).unwrap_or(0)))
+                    .clone();
+                live.extend(block.params.iter().copied());
+                live
+            })
+            .collect();
+
+        // Requeue blocks whose live input or local operations read a changed
+        // global fact. The liveness edge cases and operation operands are both
+        // included: a value may be passed through several blocks before its next
+        // operation use.
+        let readers = value_readers(func, &live_in);
+
+        let edge_targets: Vec<Vec<BlockId>> = func
+            .blocks
+            .iter()
+            .map(|block| block.terminator.successors())
+            .collect();
+        let order = reverse_postorder(func);
+        let mut rank = vec![0; func.blocks.len()];
+        for (at, block) in order.iter().enumerate() {
+            rank[block.0 as usize] = at;
+        }
+        let mut incoming = vec![Vec::<(BlockId, usize)>::new(); func.blocks.len()];
+        for (source, targets) in edge_targets.iter().enumerate() {
+            for (slot, target) in targets.iter().copied().enumerate() {
+                incoming[target.0 as usize].push((
+                    BlockId(u32::try_from(source).expect("function block count fits BlockId")),
+                    slot,
+                ));
+            }
+        }
+        Self {
+            func,
+            tuples,
+            arrays,
+            parameter_positions,
+            live_in,
+            readers,
+            edge_targets,
+            order,
+            rank,
+            incoming,
+            headers: loop_headers(func),
+            setup_work,
+        }
+    }
 }
 
 #[cfg(flow_measure)]
@@ -1044,62 +1158,51 @@ fn report_work_stats(
     clippy::too_many_lines,
     reason = "the epoch scheduler and its convergence fallback form one solver invariant"
 )]
+#[cfg(test)]
 fn solve_with_limits(
     func: &Func,
     context: &Context,
     round_cap: u32,
     widen_after: u32,
 ) -> (Analysis, u32) {
-    let tuples = local_tuples(func);
-    // Read once: every `.length` transfer asks it, every round.
-    let arrays = super::ArrayReaders::new();
-    let mut work_counts = WorkCounts::default();
-    let parameter_positions = parameter_positions(func, &mut work_counts);
-    let query_uses = analysis_query_inputs(func, &arrays, context.whole.growable, &mut work_counts);
-    let liveness = super::liveness::analyze_with_additional_uses(func, &query_uses)
-        .expect("complete flow liveness");
-    let live_in: Vec<_> = func
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(index, block)| {
-            let mut live = liveness
-                .live_in(BlockId(u32::try_from(index).unwrap_or(0)))
-                .clone();
-            live.extend(block.params.iter().copied());
-            live
-        })
-        .collect();
+    solve_shaped(
+        &Shape::of(func, context.whole.growable),
+        context,
+        round_cap,
+        widen_after,
+    )
+}
 
-    // Requeue blocks whose live input or local operations read a changed
-    // global fact. The liveness edge cases and operation operands are both
-    // included: a value may be passed through several blocks before its next
-    // operation use.
-    let mut readers = value_readers(func, &live_in);
-    // Transfer-time global fallbacks are dependencies even when they are
-    // reached indirectly through a value's definition (for example, the
-    // operands of a comparison used by a later branch). Remember each once.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the epoch scheduler and its convergence fallback form one solver invariant"
+)]
+fn solve_shaped(
+    shape: &Shape<'_>,
+    context: &Context,
+    round_cap: u32,
+    widen_after: u32,
+) -> (Analysis, u32) {
+    let Shape {
+        func,
+        tuples,
+        arrays,
+        parameter_positions,
+        live_in,
+        readers,
+        edge_targets,
+        order,
+        rank,
+        incoming,
+        headers,
+        ..
+    } = shape;
+    let func: &Func = func;
+    let mut work_counts = shape.setup_work.clone();
+    // The blocks a transfer found reading a value through a global fallback,
+    // beyond the value's readers in the shape. Remember each once.
+    let mut global_readers = FxHashMap::<ValueId, Vec<BlockId>>::default();
     let mut block_global_reads = vec![rustc_hash::FxHashSet::default(); func.blocks.len()];
-
-    let edge_targets: Vec<Vec<BlockId>> = func
-        .blocks
-        .iter()
-        .map(|block| block.terminator.successors())
-        .collect();
-    let order = reverse_postorder(func);
-    let mut rank = vec![0; func.blocks.len()];
-    for (at, block) in order.iter().enumerate() {
-        rank[block.0 as usize] = at;
-    }
-    let mut incoming = vec![Vec::<(BlockId, usize)>::new(); func.blocks.len()];
-    for (source, targets) in edge_targets.iter().enumerate() {
-        for (slot, target) in targets.iter().copied().enumerate() {
-            incoming[target.0 as usize].push((
-                BlockId(u32::try_from(source).expect("function block count fits BlockId")),
-                slot,
-            ));
-        }
-    }
 
     // Start at BOTTOM and grow. A value's fact only ever widens as more paths
     // are discovered, so the fixpoint is the least one.
@@ -1128,7 +1231,6 @@ fn solve_with_limits(
     // Keep both the last raw join and the effective widened fact so replacing
     // an edge can never erase the loop's convergence state.
     let mut header_previous: Vec<Option<Vec<HeaderFact>>> = vec![None; func.blocks.len()];
-    let headers = loop_headers(func);
     // The fields each block is entered knowing, and what was observed of them.
     let mut fields: Vec<Option<Fields>> = vec![None; func.blocks.len()];
     fields[0] = Some(Fields::default());
@@ -1158,7 +1260,7 @@ fn solve_with_limits(
             recompute_entry_recorded(
                 func,
                 block,
-                &incoming,
+                incoming,
                 &edges,
                 context.caps,
                 &parameter_positions[index],
@@ -1190,33 +1292,36 @@ fn solve_with_limits(
         // nor a global value changed.
         transfer_block(
             func,
-            (context, &tuples, &arrays),
+            (context, tuples, arrays),
             block,
             &refinements_now,
             &mut values,
             &mut edges,
-            &live_in,
-            &parameter_positions,
+            live_in,
+            parameter_positions,
             &mut work_counts,
-            (&mut fields, &mut observed, &headers),
+            (&mut fields, &mut observed, headers),
             &mut result,
         );
 
         for value in result.global_reads.iter().copied() {
-            if block_global_reads[index].insert(value) {
-                readers[value.0 as usize].insert(block);
+            if block_global_reads[index].insert(value)
+                && !readers[value.0 as usize].contains(&block)
+            {
+                global_readers.entry(value).or_default().push(block);
             }
         }
         for change in result.changed_values {
             let value = change.value;
-            for reader in &readers[value.0 as usize] {
+            let found = global_readers.get(&value).map_or(&[][..], Vec::as_slice);
+            for reader in readers[value.0 as usize].iter().chain(found) {
                 if *reader != block || change.read_before_change {
-                    enqueue(*reader, block, epoch, &rank, &mut work, &mut scheduled);
+                    enqueue(*reader, block, epoch, rank, &mut work, &mut scheduled);
                 }
             }
         }
         for target in result.changed_blocks {
-            enqueue(target, block, epoch, &rank, &mut work, &mut scheduled);
+            enqueue(target, block, epoch, rank, &mut work, &mut scheduled);
         }
     }
 
@@ -1225,7 +1330,7 @@ fn solve_with_limits(
     // a bounds-check removal or a storage width in any consumer.
     if !converged {
         #[cfg(flow_measure)]
-        report_work_stats(func, &work_counts, &live_in, &entry, &edges, rounds, false);
+        report_work_stats(func, &work_counts, live_in, &entry, &edges, rounds, false);
         return (unknown(func, context, observed), rounds);
     }
 
@@ -1233,14 +1338,14 @@ fn solve_with_limits(
     assert_one_full_sweep_is_stable(
         func,
         context,
-        &tuples,
-        &arrays,
+        tuples,
+        arrays,
         widen_after,
-        &order,
-        &incoming,
-        &live_in,
-        &parameter_positions,
-        &headers,
+        order,
+        incoming,
+        live_in,
+        parameter_positions,
+        headers,
         &values,
         &entry,
         &edges,
@@ -1261,7 +1366,7 @@ fn solve_with_limits(
     }
 
     #[cfg(flow_measure)]
-    report_work_stats(func, &work_counts, &live_in, &entry, &edges, rounds, true);
+    report_work_stats(func, &work_counts, live_in, &entry, &edges, rounds, true);
 
     let less_than = relations(func, &entry);
     (
