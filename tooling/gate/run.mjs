@@ -100,9 +100,9 @@ import {ToolingInstrumentError, completedStep, failedParentCapture, readStepInst
 import {acceptsLegacyNativeCountsSkip} from "./verdict-policy.ts";
 import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
 import {ownUserManagerPeer} from "./user-manager.ts";
-import {admitLive,gateRunWaiting,appendLog,gib,JOB_ENV,leaveStarted,lineDir,processIdentity,publishRunGrowth,recordRunPeak,RunPeakSampler,STARTED_VERSION,writeStarted} from "./live-admission.ts";
+import {admitLive,gateRunEntry,gateRunWaiting,appendLog,gib,JOB_ENV,leaveStarted,lineDir,processIdentity,publishRunGrowth,recordRunPeak,RunPeakSampler,STARTED_VERSION,writeStarted} from "./live-admission.ts";
 import {rustTestSelection,wholeSteps} from "./narrowed-steps.ts";
-import {partsToCome, historyFile, inheritedStepWork, machinePeaks, orderStepStarts, readCostHistory, readPreviousStepCpu, runawayBound as runawayLimit, rustTestAdmissionPeak, rustTestForecast, shareHistory, nextPeakSample, tokenPeakObservation, stepCpu, stepForecast, usableWidth, writeCostHistory} from "./step-scheduling.ts";
+import {stepsGrowth, historyFile, inheritedStepWork, machinePeaks, orderStepStarts, readCostHistory, readPreviousStepCpu, runawayBound as runawayLimit, rustTestAdmissionPeak, rustTestForecast, shareHistory, nextPeakSample, tokenPeakObservation, stepCpu, stepForecast, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {readRustTestObservations,RUST_TEST_PEAK_MEASURE} from './rust-test-measurement.ts';
 import {cargoRuntimeTargets} from './cargo-inputs.ts';
 import {readWorkspaceTestPin, workspaceTestCompiler, workspaceTestStep} from './test-profile.ts';
@@ -940,7 +940,8 @@ let pending = [];
 // growth still to come from its running steps (`publishToCome`): each
 // step's measured peak less what its slice holds now, or for a step no
 // history on the machine has measured a quarter of what it holds
-// (step-scheduling.ts's `partsToCome`). A step this tree never measured takes
+// (step-scheduling.ts's `stepsGrowth`), and each step's part of it
+// (`parts`), which a wait behind the run names. A step this tree never measured takes
 // the largest peak another history the line names holds for it
 // (`admissionForecast`; step-scheduling.ts's `admissionPeaks`). The run's
 // entry names those histories by step (`borrowed`), and its history is named
@@ -1177,37 +1178,39 @@ function watchMemory() {
   publishToCome();
 }
 // The run's growth still to come from its running steps, and a step about to
-// start (step-scheduling.ts's partsToCome).
+// start, by step (step-scheduling.ts's stepsGrowth).
 /** @param {typeof STEPS[number]} [starting] @param {number} [slots] */
-const stepsToCome = (starting, slots) => partsToCome([...[...running.values()].map(r => ({ peak: r.chargeForecast, charge: r.charge ?? 0 })),
-  ...(starting ? [{ peak: admissionForecast(starting, slots).peak, charge: 0 }] : [])]);
-// The run's entry in the register, naming the running steps (and one about to
-// start) whose forecast was borrowed from another tree's history, and what
-// the step whose start waits now is forecast to hold (`waiting`): none once
-// it is `starting`, null while that step was never measured, absent while the
-// run prepares.
-/** @param {typeof STEPS[number]} [starting] @param {number} [slots] */
-function runEntry(starting, slots) {
+const runGrowth = (starting, slots) => stepsGrowth([...[...running].map(([name, r]) => ({ name, peak: r.chargeForecast, charge: r.charge ?? 0 })),
+  ...(starting ? [{ name: starting.name, peak: admissionForecast(starting, slots).peak, charge: 0 }] : [])]);
+// The run's entry in the register (live-admission.ts's gateRunEntry): its
+// growth still to come by step, the running steps (and one about to start)
+// whose forecast was borrowed from another tree's history, and what the step
+// whose start waits now is forecast to hold (`waiting`): none once it is
+// `starting`, null while that step was never measured, absent while the run
+// prepares.
+/** @param {ReturnType<typeof runGrowth>} growth @param {typeof STEPS[number]} [starting] @param {number} [slots] */
+function runEntry(growth, starting, slots) {
   if (!runJob) throw new Error("the run is not registered in the line");
   /** @type {Record<string, readonly string[]>} */
   const borrowed = {};
   for (const [name, r] of running) if (r.borrowed.length) borrowed[name] = r.borrowed;
   if (starting) { const own = admissionForecast(starting, slots).borrowed; if (own.length) borrowed[starting.name] = own; }
   const waiting = gateRunWaiting(preparing, starting || !admitting ? null : { forecast: admissionForecast(admitting.step, admitting.slots).peak });
-  const entry = waiting === undefined ? { ...runJob.entry } : { ...runJob.entry, waiting };
-  return Object.keys(borrowed).length ? { ...entry, borrowed } : entry;
+  return gateRunEntry(runJob.entry, growth, waiting, borrowed);
 }
-// The run batches sampled changes. A step drain, and a change of the step
-// waiting to start, update its entry at once.
-let toComePublished = 0;
+// The run batches sampled changes of its growth. A step drain and a change
+// of the step waiting to start update its entry at once; a change of its
+// largest step updates the step it names at once, at the published figure.
+/** @type {Pick<import('./live-admission.ts').StartedJob, "toCome" | "parts">} */
+let published = { toCome: 0 };
 /** @type {number | null | undefined} */
 let waitingPublished;
 function publishToCome(drained = false) {
   if (!runJob || stopping || summaryWritten) return;
-  const toCome = stepsToCome(), entry = runEntry();
+  const entry = runEntry(runGrowth());
   try {
-    if (entry.waiting !== waitingPublished) { writeStarted(runJob.dir, { ...entry, toCome }); toComePublished = toCome; waitingPublished = entry.waiting; }
-    else if (publishRunGrowth(runJob.dir, entry, toComePublished, toCome, drained)) toComePublished = toCome;
+    if (entry.waiting !== waitingPublished) { writeStarted(runJob.dir, entry); published = entry; waitingPublished = entry.waiting; }
+    else published = publishRunGrowth(runJob.dir, entry, published, drained) ?? published;
   }
   catch (error) { if (isCommandExit(error)) throw error; process.stderr.write(`run.mjs: the line keeps the run's last growth still to come: ${error.message}\n`); }
 }
@@ -1238,7 +1241,7 @@ function admitStart(step, slots, rider) {
   const controller = new AbortController();
   admitting = { step, slots, rider, elastic: Boolean(step.elastic && tokenAddr), controller };
   const asked = host.now();
-  const commit = () => { if (runJob) { const toCome = stepsToCome(step, slots); writeStarted(runJob.dir, { ...runEntry(step, slots), toCome }); toComePublished = toCome; waitingPublished = 0; } };
+  const commit = () => { if (runJob) { const growth = runGrowth(step, slots); const entry = runEntry(growth, step, slots); writeStarted(runJob.dir, entry); published = entry; waitingPublished = 0; } };
   // Its wait is published before it is decided: a controller outside the line holds lower ranks behind it.
   publishToCome();
   const { peak, borrowed } = admissionForecast(step, slots);

@@ -15,14 +15,14 @@ import { randomUUID } from "node:crypto";
 import {
   admitLive, alive, decideStart, enterLine, jobGrowth, landingHeadroom, landingP90, landingPeaks, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
   readLine, readStarted, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, JOB_ENV, LOG_DIR, STARTED_VERSION, startedGrowth, startedJobCoversProcess, rankGroup, rankParentGroup,
-  appendLog, countedGrowth, gib, landingForecast, describeLandingForecast, LANDING_MIN_SAMPLES, LANDING_PEAK_SAMPLES, gateRunWaiting, nestedRunForecast, nestedRunForecaster, publishRunGrowth, startedProblem, recentRustTestForecastMisses, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type LandingPeaks, type JointAdmission, type StartedJob, type Waiter,
+  appendLog, countedGrowth, gib, landingForecast, describeLandingForecast, LANDING_MIN_SAMPLES, LANDING_PEAK_SAMPLES, apportion, gateRunEntry, gateRunWaiting, largestPart, nestedRunForecast, nestedRunForecaster, publishRunGrowth, startedProblem, recentRustTestForecastMisses, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type LandingPeaks, type JointAdmission, type StartedJob, type Waiter,
 } from "./live-admission.ts";
 import { parseShown, rankSliceProperties, reconcileRankSlices, sliceChanges } from "./rank-slices.ts";
 import { rankMemoryLowDropIns } from "./rank-slice-drop-ins.ts";
 import { mkdirSync } from "node:fs";
 import type { HostObservationFixture, HostObservations } from "./host-observations.ts";
-import { COST_HISTORY_NAME, historyFile, machinePeaks, partsToCome, readCostHistory, shareHistory, stepForecast, writeCostHistory } from "./step-scheduling.ts";
-import { lineStatus } from "./admit.ts";
+import { COST_HISTORY_NAME, historyFile, machinePeaks, partsToCome, stepsGrowth, readCostHistory, shareHistory, stepForecast, writeCostHistory } from "./step-scheduling.ts";
+import { describeStatus, lineStatus } from "./admit.ts";
 import { observedRun } from "../landing/run-observations-fixture.ts";
 import { FAIL_FAST_STOP } from "./fail-fast.ts";
 import { releaseWaker } from "../landing/release-wake.ts";
@@ -753,15 +753,16 @@ test("a drained landing step clears even subthreshold growth at once and admits 
     availableBytes: START_FLOOR_BYTES, landingChargeBytes: GiB,
     growth: startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0 }, () => true),
   }));
-  assert.equal(publishRunGrowth(dir, run, 96 * MiB, 24 * MiB, false), true, "one large sampled change publishes");
-  assert.equal(publishRunGrowth(dir, run, 24 * MiB, 8 * MiB, false), false, "small samples stay batched");
-  assert.equal(publishRunGrowth(dir, run, 24 * MiB, 0, false), false, "a periodic sample still obeys the threshold");
+  const at = (toCome: number) => ({ ...run, toCome });
+  assert.equal(publishRunGrowth(dir, at(24 * MiB), at(96 * MiB), false) !== null, true, "one large sampled change publishes");
+  assert.equal(publishRunGrowth(dir, at(8 * MiB), at(24 * MiB), false) !== null, false, "small samples stay batched");
+  assert.equal(publishRunGrowth(dir, at(0), at(24 * MiB), false) !== null, false, "a periodic sample still obeys the threshold");
   assert.equal(decide().growthBytes, 24 * MiB);
   assert.equal(decide().start, false);
-  assert.equal(publishRunGrowth(dir, run, 24 * MiB, 0, true), true, "one write retires the drained step's growth");
+  assert.equal(publishRunGrowth(dir, at(0), at(24 * MiB), true) !== null, true, "one write retires the drained step's growth");
   assert.equal(readStarted(dir)[0]?.toCome, 0);
   assert.equal(decide().start, true);
-  assert.equal(publishRunGrowth(dir, run, 0, 0, true), false, "nothing is written when another drain leaves the total unchanged");
+  assert.equal(publishRunGrowth(dir, at(0), at(0), true) !== null, false, "nothing is written when another drain leaves the total unchanged");
   leaveStarted(dir, run.id);
   assert.equal(decide().start, true, "with no started landing job, the floor admits");
 });
@@ -1794,4 +1795,183 @@ test("a started entry's waiting step is a byte count, null or absent; any other 
   assert.deepEqual(readStarted(dir, () => true), [], "a malformed entry is no started job");
   writeStarted(dir, entry);
   assert.deepEqual(startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0 }, () => true).map(job => job.bytes), [2 * GiB], "its own line counts its toCome alone");
+});
+
+// The core run core-1267d9908184-20261220T143046Z at 14:41:36Z (#1728): its
+// native-counts start waited with 18.2 GiB available and 29.7 GiB still to
+// come for the run's running steps -- tests, program-oracles and tooling, which
+// had just started at its 15.8 GiB forecast (its ledger's start record). The
+// log printed only the run, which read as the run counting itself. The split
+// of the other 13.9 GiB between tests (forecast 11.1 GiB) and program-oracles
+// (4.1 GiB) is at charges no log kept; this one sums to the logged figure.
+const RUN_1267 = "gate run /home/akisarou/.cache/nts-full-check/runs/core-1267d9908184-20261220T143046Z";
+const AT_1441_STEPS = [{ name: "tests", peak: tenth(111), charge: tenth(10) }, { name: "program-oracles", peak: tenth(41), charge: tenth(3) },
+  { name: "tooling", peak: tenth(158), charge: 0 }];
+const noLanding = (fields: Partial<AdmissionObservation>) => machine({ landingP90Bytes: 0, landingPeaks: logPeaks(0, 0), ...fields });
+const runEntry1267 = (fields: Partial<StartedJob> = {}): StartedJob => ({ version: STARTED_VERSION, id: "core-1267d", rank: "culprit-search", what: RUN_1267, key: null,
+  owner: me, measure: { cgroup: "/fixture/core-1267d" }, peakBytes: null, toCome: 0, since: "2026-12-20T14:30:59.488Z", ...fields });
+const lineGrowth = (dir: string) => startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0 }, () => true);
+
+test("the 14:41:36 core-1267d wait names the sibling step it waits behind, by the run's entry as its runner publishes it", t => {
+  const dir = testScratch(t, "wait-names-step"), nativeCounts = waiter(`native-counts of ${RUN_1267}`, "culprit-search", 1);
+  const growth = stepsGrowth(AT_1441_STEPS);
+  assert.equal(gib(growth.toCome), "29.7 GiB", "the logged figure");
+  assert.deepEqual(Object.values(growth.parts).reduce((sum, bytes) => sum + bytes, 0), growth.toCome, "the parts sum to the run's figure");
+  writeStarted(dir, gateRunEntry(runEntry1267(), growth, null, {}));
+  const decision = decideStart(nativeCounts, [nativeCounts], noLanding({ availableBytes: tenth(182), growth: lineGrowth(dir) }));
+  assert.equal(decision.start, false, "the siblings' growth is real: tooling held 15.8 GiB in the run before");
+  assert.equal(decision.reason, `-11.5 GiB of room (18.2 GiB available, 29.7 GiB still to come for 1 started job, most for ${RUN_1267} (29.7 GiB; its largest step: tooling, 15.8 GiB)) is below the 4.0 GiB start floor`);
+  // The control: an entry from a runner that predates parts reads as the log printed it, and the decision's arithmetic is the same.
+  writeStarted(dir, { ...runEntry1267(), toCome: growth.toCome });
+  const older = decideStart(nativeCounts, [nativeCounts], noLanding({ availableBytes: tenth(182), growth: lineGrowth(dir) }));
+  assert.equal(older.reason, `-11.5 GiB of room (18.2 GiB available, 29.7 GiB still to come for 1 started job, most for ${RUN_1267} (29.7 GiB)) is below the 4.0 GiB start floor`);
+  assert.deepEqual([older.start, older.roomBytes, older.growthBytes], [decision.start, decision.roomBytes, decision.growthBytes], "parts only name; nothing counts them");
+});
+
+test("a gate run's entry carries its growth by step, what waits in its line and what it borrowed; a step at nothing still to come is no part", () => {
+  const growth = stepsGrowth([...AT_1441_STEPS, { name: "gate-inputs", peak: tenth(23), charge: tenth(25) }, { name: "clippy", peak: tenth(28), charge: tenth(28) }]);
+  assert.equal(growth.parts.clippy, undefined, "at its peak: nothing still to come");
+  assert.equal(growth.parts["gate-inputs"], Math.ceil(0.25 * tenth(25)), "past its peak: a quarter of what it holds, as jobGrowth counts it");
+  const entry = gateRunEntry(runEntry1267({ waiting: 5, parts: { old: 1 }, borrowed: { old: ["x"] } }), growth, 7, { tooling: ["/h"] });
+  assert.deepEqual([entry.toCome, entry.parts, entry.waiting, entry.borrowed], [growth.toCome, growth.parts, 7, { tooling: ["/h"] }]);
+  assert.equal(startedProblem(entry), null);
+  const preparing = gateRunEntry(runEntry1267({ waiting: 5 }), { toCome: 0, parts: {} }, undefined, {});
+  assert.deepEqual(["waiting" in preparing, "parts" in preparing, "borrowed" in preparing], [false, false, false], "absent while it prepares and holds nothing to come");
+  assert.deepEqual(largestPart(entry.parts), { name: "tooling", bytes: tenth(158) });
+  assert.deepEqual(largestPart({ b: GiB, a: GiB, c: 0 }), { name: "a", bytes: GiB }, "a tie goes to the first name");
+  assert.equal(largestPart({ a: 0 }), undefined);
+});
+
+test("a started entry's parts are step names with byte counts summing within its toCome, and its decided is a nested forecast's; anything else names it", t => {
+  const dir = testScratch(t, "started-parts"), entry = runEntry1267({ toCome: 3 * GiB, parts: { tooling: 2 * GiB, tests: GiB } });
+  assert.equal(startedProblem(entry), null);
+  const { parts: _, ...older } = entry;
+  assert.equal(startedProblem(older), null, "a runner that predates it");
+  for (const [parts, why] of [
+    [{ Tooling: GiB }, 'parts: "Tooling" is not a step name'], [{ "a_b": GiB }, 'parts: "a_b" is not a step name'], [{ "": GiB }, 'parts: "" is not a step name'],
+    [{ tooling: -1 }, "parts: tooling: -1 is not a byte count"], [{ tooling: 1.5 }, "parts: tooling: 1.5 is not a byte count"],
+    [{ tooling: "1G" }, 'parts: tooling: "1G" is not a byte count'], [{ tooling: Number.MAX_VALUE }, `parts: tooling: ${Number.MAX_VALUE} is not a byte count`],
+    [{ tooling: 2 * GiB, tests: 2 * GiB }, `parts: they sum to ${4 * GiB}, above the entry's toCome ${3 * GiB}`], [[GiB], "parts: not an object"],
+  ] as const) assert.equal(startedProblem({ ...entry, parts: parts as never }), why);
+  assert.equal(startedProblem({ ...entry, toCome: null }), "parts: they sum to 3221225472, above the entry's toCome null");
+  const nested = { ...runEntry1267({ key: "full-check-core", toCome: 22 * GiB }), decided: "envelope" as const };
+  assert.equal(startedProblem(nested), null);
+  assert.equal(startedProblem({ ...nested, toCome: null, decided: "key" }), null);
+  assert.equal(startedProblem({ ...nested, decided: "key" }), `decided: key with toCome ${22 * GiB}`);
+  assert.equal(startedProblem({ ...nested, toCome: null }), "decided: envelope with toCome null");
+  assert.equal(startedProblem({ ...nested, decided: "peak" as never }), 'decided: "peak" is none of key, sum, envelope');
+  writeStarted(dir, { ...entry, parts: { tooling: -1 } });
+  assert.deepEqual(readStarted(dir, () => true), [], "a malformed entry is no started job");
+});
+
+test("an agent held behind a full-check run bounded by its envelope is told the figure is its key's peak less what it holds", t => {
+  // 14:49Z: the culprit-search core held 2.4 GiB of its key's 24.6 GiB peak; its own line's sum was larger.
+  const dir = testScratch(t, "nested-envelope"), what = "full check run /home/akisarou/.cache/nts-full-check/runs/core-1267d9908184-20261220T143046Z";
+  const forecast = nestedRunForecast([{ growth: tenth(297), run: true, waiting: tenth(65) }], tenth(246), tenth(24));
+  assert.equal(forecast.decided, "envelope");
+  const agent = waiter("1663 C HIR runtime/node/querystring", "agent", 2);
+  const decide = (decided: StartedJob["decided"]) => {
+    writeStarted(dir, runEntry1267({ id: "controller", what, key: "full-check-core", measure: { tree: process.pid }, peakBytes: tenth(246), toCome: forecast.toCome, decided }));
+    return decideStart(agent, [agent], noLanding({ availableBytes: tenth(201), growth: lineGrowth(dir) }));
+  };
+  const envelope = decide("envelope");
+  assert.match(envelope.reason!, new RegExp(`most for ${what} \\(22\\.2 GiB: its key's peak less what it holds\\)\\) is below the 4\\.0 GiB start floor$`));
+  const summed = decide("sum");
+  assert.match(summed.reason!, new RegExp(`most for ${what} \\(22\\.2 GiB\\)\\) is below`), "the control: a sum names no envelope");
+  assert.equal(summed.roomBytes, envelope.roomBytes, "decided only names; the room is the same");
+});
+
+test("--status names a gate run's largest step and a nested run's deciding figure", t => {
+  const root = testScratch(t, "status-parts"), env = ownMemory(join(root, "memory")), dir = env.NTS_MEMORY_LEDGER;
+  writeStarted(dir, gateRunEntry(runEntry1267(), stepsGrowth(AT_1441_STEPS), 0, {}));
+  writeStarted(dir, runEntry1267({ id: "controller", what: "full check run core-1267d", key: "full-check-core", peakBytes: tenth(246), toCome: tenth(222), decided: "envelope",
+    since: "2026-12-20T14:30:59.000Z" }));
+  writeStarted(dir, runEntry1267({ id: "plain", what: "an older runner's gate run", toCome: GiB, since: "2026-12-20T14:31:00.000Z" }));
+  const status = lineStatus(env, null);
+  assert.deepEqual(status.started.map(row => [row.what, row.largest_part, row.decided]), [
+    ["full check run core-1267d", null, "envelope"], [RUN_1267, { name: "tooling", bytes: tenth(158) }, null], ["an older runner's gate run", null, null]]);
+  const text = describeStatus(status);
+  assert.match(text, /29\.7 GiB to come; its largest step: tooling, 15\.8 GiB {2}pid \d+ {2}since 14:30:59 {2}gate run \S+core-1267d9908184/);
+  assert.match(text, /22\.2 GiB to come: its key's peak less what it holds {2}pid \d+ {2}since 14:30:59 {2}full check run core-1267d/);
+  assert.match(text, /1\.0 GiB to come {2}pid \d+ {2}since 14:31:00 {2}an older runner's gate run/, "the control: an entry without them reads as before");
+});
+
+test("a change of the run's largest step names the new one at once, at the figure the batching published, so the start floor decides as before", t => {
+  // native-counts waits behind tooling and program-oracles with 5,120 MiB available, no landing and low pressure.
+  const dir = testScratch(t, "largest-moves"), MiB = 2 ** 20, nativeCounts = waiter(`native-counts of ${RUN_1267}`, "culprit-search", 1);
+  const sampled = (tooling: number, oracles: number) => gateRunEntry(runEntry1267(),
+    stepsGrowth([{ name: "tooling", peak: tooling * MiB, charge: 0 }, { name: "program-oracles", peak: oracles * MiB, charge: 0 }]), 0, {});
+  const decide = () => decideStart(nativeCounts, [nativeCounts], noLanding({ availableBytes: 5120 * MiB, growth: lineGrowth(dir) }));
+  const first = sampled(528, 512);
+  writeStarted(dir, first);
+  assert.match(decide().reason!, /its largest step: tooling, 528\.0 MiB\)\) is below/);
+  // 480/520 MiB: the largest step moves while the total falls 40 MiB, within a batch.
+  const moved = publishRunGrowth(dir, sampled(480, 520), first, false);
+  assert.ok(moved, "the largest step moved: written at once");
+  assert.equal(moved.toCome, 1040 * MiB, "at the published figure");
+  assert.deepEqual(moved.parts, { tooling: 480 * MiB, "program-oracles": 520 * MiB }, "the new split, within it");
+  assert.equal(startedProblem(moved), null);
+  const held = decide();
+  assert.equal(held.start, false, "1,040 MiB still counts: 4,080 MiB of room is below the floor, as the batching decided");
+  assert.equal(held.roomBytes, 4080 * MiB);
+  assert.match(held.reason!, /1\.0 GiB still to come for 1 started job, most for .* \(1\.0 GiB; its largest step: program-oracles, 520\.0 MiB\)\) is below the 4\.0 GiB start floor$/);
+  // The control at the floor: a sample past the batch publishes its total, and the same step starts.
+  const past = publishRunGrowth(dir, sampled(460, 515), moved, false);
+  assert.equal(past?.toCome, 975 * MiB, "65 MiB less: published as before");
+  assert.deepEqual([decide().start, decide().roomBytes], [true, 4145 * MiB]);
+  // A larger total within a batch: the parts are split within the published figure, in proportion, and keep their order.
+  const grown = publishRunGrowth(dir, sampled(500, 520), past!, false);
+  assert.equal(grown, null, "the same largest step and a small change stay batched");
+  const swapped = publishRunGrowth(dir, sampled(530, 500), past!, false)!;
+  assert.equal(swapped.toCome, 975 * MiB);
+  // program-oracles takes its share rounded down (500/1,030 of 975 MiB); tooling, the largest, the rest of the figure.
+  assert.deepEqual(swapped.parts, { tooling: 975 * MiB - 496_292_038, "program-oracles": 496_292_038 });
+  assert.equal(startedProblem(swapped), null, "within its toCome");
+  assert.deepEqual([decide().start, decide().roomBytes], [true, 4145 * MiB], "it still starts: the figure did not move");
+  assert.deepEqual(largestPart(readStarted(dir, () => true)[0]!.parts), { name: "tooling", bytes: 526_069_562 });
+});
+
+test("a split rounded within the published figure keeps the sampled largest step, and the same sample writes nothing again", t => {
+  // core-1267d's three siblings at their recorded peaks: program-oracles published alone at 6,295,552 bytes, then
+  // tooling 8 bytes above its two siblings, all within the 64 MiB batch. Scaled to the figure, every share rounds down
+  // to 2,098,517 bytes; the byte rounding leaves is tooling's, so the wait names it.
+  const dir = testScratch(t, "rounded-tie"), MiB = 2 ** 20, nativeCounts = waiter(`native-counts of ${RUN_1267}`, "culprit-search", 1);
+  const sampled = (tooling: number, oracles: number, tests: number) => gateRunEntry(runEntry1267(), stepsGrowth([
+    { name: "tooling", peak: tooling, charge: 0 }, { name: "program-oracles", peak: oracles, charge: 0 }, { name: "tests", peak: tests, charge: 0 },
+  ]), 0, {});
+  const decide = () => decideStart(nativeCounts, [nativeCounts], noLanding({ availableBytes: 4100 * MiB, growth: lineGrowth(dir) }));
+  const published = sampled(0, 6_295_552, 0);
+  assert.deepEqual([published.toCome, published.parts], [6_295_552, { "program-oracles": 6_295_552 }]);
+  writeStarted(dir, published);
+  const sample = sampled(20_971_528, 20_971_520, 20_971_520);
+  assert.ok(Math.abs(sample.toCome! - published.toCome!) < 64 * MiB, "within a batch");
+  const held = publishRunGrowth(dir, sample, published, false);
+  assert.ok(held, "the largest step moved: written at once");
+  assert.equal(held.toCome, 6_295_552, "at the published figure");
+  assert.deepEqual(held.parts, { tooling: 2_098_518, "program-oracles": 2_098_517, tests: 2_098_517 });
+  assert.equal(startedProblem(held), null);
+  assert.deepEqual(largestPart(readStarted(dir, () => true)[0]!.parts), { name: "tooling", bytes: 2_098_518 });
+  const decision = decide();
+  assert.equal(decision.start, false, "6,295,552 bytes still count: the room is below the floor");
+  assert.match(decision.reason!, /its largest step: tooling, 2\.0 MiB\)\) is below the 4\.0 GiB start floor$/);
+  // The same sample again, and one within the batch that keeps tooling largest: the entry already names it.
+  assert.equal(publishRunGrowth(dir, sample, held, false), null, "nothing to write");
+  assert.equal(publishRunGrowth(dir, sampled(20_971_530, 20_971_520, 20_971_520), held, false), null);
+  // Control: program-oracles largest again names it at once, at the same figure.
+  const back = publishRunGrowth(dir, sampled(20_971_520, 20_971_528, 20_971_520), held, false);
+  assert.deepEqual(largestPart(back?.parts), { name: "program-oracles", bytes: 2_098_518 });
+  assert.equal(back?.toCome, 6_295_552);
+  // At a published figure of nothing, the split it would write is empty, as published: nothing to write, sample after sample.
+  const drained = sampled(0, 0, 0);
+  writeStarted(dir, drained);
+  for (const _ of [1, 2]) assert.equal(publishRunGrowth(dir, sampled(MiB, 0, 0), drained, false), null);
+  assert.equal(readStarted(dir, () => true)[0]!.parts, undefined);
+});
+
+test("apportion keeps the largest part and the figure, and drops a part scaled to nothing", () => {
+  assert.deepEqual(apportion({ a: 3, b: 3, c: 3 }, 2), { a: 2 }, "a tie keeps the one largestPart names");
+  assert.deepEqual(apportion({ a: 10, b: 1 }, 5), { a: 5 });
+  assert.deepEqual(apportion({ a: 10, b: 1 }, 0), {});
+  assert.deepEqual(apportion({ a: 10, b: 1 }, 11), { a: 10, b: 1 }, "within the figure: unchanged");
+  assert.deepEqual(apportion({}, 5), {});
 });

@@ -3857,7 +3857,7 @@ const minutes = (seconds: number) => `${Math.round(seconds / 60)} min`;
 
 const recordOwner = (row: WithheldRecord) => row.issue === undefined ? `owner issue awaiting assignment (task ${row.task})` : `owner issue #${row.issue}`;
 
-/** The live measurement in a line: its progress against its bounds, and what of it waits in its own line. */
+/** The live measurement in a line: its progress against its bounds, what of it waits in its own line, and why it waits. */
 export function measurementText(m: NonNullable<FullCheckStatus["measurement"]>): string {
   const waits = Object.entries(m.waited_s).filter(([, value]) => value > 0).map(([kind, value]) => `${kind} ${Math.round(value)} s`);
   return `${m.run}${m.rank === undefined ? "" : ` (${m.rank} rank)`}: ran ${m.cpu_s.toFixed(0)}${m.bounds.cpu_s === null ? "" : ` of ${m.bounds.cpu_s}`} cpu-s in ${Math.round(m.wall_s)} s, `
@@ -3865,6 +3865,7 @@ export function measurementText(m: NonNullable<FullCheckStatus["measurement"]>):
     + `, lost ${Math.round(m.cpu_lost_s)} s to higher-ranked CPU work${waits.length ? `, waited ${waits.join(", ")}` : ""}`
     + `${!m.waiting ? "" : `; its ${m.waiting.what} (${m.waiting.id}) waits in its line`}`
     + `${m.waiting ? ` since ${m.waiting.observed_since}${m.waited_now_s === null ? "" : `, ${minutes(m.waited_now_s)}`}` : ""}`
+    + `${m.waiting?.reason ? `: ${m.waiting.reason}` : ""}`
     + `${m.disk ? `; ${describeDiskWait(m.disk)}, since ${m.disk.observed_since}` : ""}`;
 }
 

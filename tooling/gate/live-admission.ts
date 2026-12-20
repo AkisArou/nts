@@ -144,8 +144,16 @@ export const lineDir = (env: NodeJS.ProcessEnv = process.env) => env[LINE_ENV] |
 /** A job in the line. `arrived` is wall-clock milliseconds; `id` makes two waiters of one process distinct. */
 export type Waiter = { id: string; rank: Priority; arrived: number; pid: number; boot: string; start: string; what: string };
 
-/** One started job's growth still to come: what it is expected to take beyond what it holds now, at its rank. */
-export type AdmittedGrowth = { id: string; what: string; rank: Priority; bytes: number; borrowed?: StartedJob["borrowed"] };
+/**
+ * One started job's growth still to come: what it is expected to take beyond
+ * what it holds now, at its rank. A gate run's names its largest step's part
+ * of it (`part`), and a nested run's which figure decided it (`decided`), so
+ * a wait says what it waits behind (`describeGrowth`).
+ */
+export type AdmittedGrowth = { id: string; what: string; rank: Priority; bytes: number; borrowed?: StartedJob["borrowed"]; part?: GrowthPart; decided?: NestedDecision };
+
+/** One step's part of a gate run's growth still to come. */
+export type GrowthPart = { name: string; bytes: number };
 
 /**
  * The landing peaks in a line's log, as the protection reads them: the whole
@@ -329,8 +337,8 @@ export function decideStart(self: Waiter, waiters: readonly Waiter[], observatio
   if (roomBytes < START_FLOOR_BYTES) {
     const jobs = `${counted.length} started job${counted.length === 1 ? "" : "s"}`;
     const growing = largestGrowth === null ? ""
-      : landing?.decided === "envelope" ? `, ${gib(growthBytes)} still to come for the landing by ${describeEnvelope(landing)}, below the ${gib(landing.sumBytes)} its ${jobs} forecast, most for ${largestGrowth.what} (${gib(largestGrowth.bytes)})`
-      : `, ${gib(growthBytes)} still to come for ${jobs}, most for ${largestGrowth.what} (${gib(largestGrowth.bytes)})${landing === null ? "" : landing.envelopeBytes === null ? `; no landing envelope (${landing.noEnvelope})` : `; within the landing's ${describeEnvelope(landing).replace(/^its /, "")}`}`;
+      : landing?.decided === "envelope" ? `, ${gib(growthBytes)} still to come for the landing by ${describeEnvelope(landing)}, below the ${gib(landing.sumBytes)} its ${jobs} forecast, most for ${describeGrowth(largestGrowth)}`
+      : `, ${gib(growthBytes)} still to come for ${jobs}, most for ${describeGrowth(largestGrowth)}${landing === null ? "" : landing.envelopeBytes === null ? `; no landing envelope (${landing.noEnvelope})` : `; within the landing's ${describeEnvelope(landing).replace(/^its /, "")}`}`;
     return { start: false, reason: `${gib(roomBytes)} of room (${gib(observation.availableBytes)} available${headroomBytes ? `, ${gib(headroomBytes)} kept for the landing` : ""}${growing}) is below the ${gib(START_FLOOR_BYTES)} start floor`, ...common };
   }
   if (observation.memoryFullAvg10 >= PRESSURE_FULL_MAX) {
@@ -472,6 +480,15 @@ export type StartedJob = {
    * the run in another line does (`nestedRunForecast`).
    */
   waiting?: number | null;
+  /**
+   * A gate run's: its growth still to come by step, each running step's (and
+   * the one its start commits) that is above zero, summing to at most
+   * `toCome`; absent from a runner that predates it. Only what a wait says
+   * reads it (`describeGrowth`); no decision counts it.
+   */
+  parts?: Readonly<Record<string, number>>;
+  /** A nested run's (a full-check run's controller entry): which figure decided its `toCome` (`nestedRunForecast`). */
+  decided?: NestedDecision;
   since: string;
   /**
    * The most it has held so far, as its own sampler publishes it beside the
@@ -510,7 +527,52 @@ export function startedProblem(value: unknown): string | null {
   for (const field of ["peakBytes", "toCome"] as const) if (!bytes(job[field])) return `${field}: ${JSON.stringify(job[field])} is not a byte count`;
   if (job.sampledPeak !== undefined && !bytes(job.sampledPeak)) return `sampledPeak: ${JSON.stringify(job.sampledPeak)} is not a byte count`;
   if (job.waiting !== undefined && !bytes(job.waiting)) return `waiting: ${JSON.stringify(job.waiting)} is not a byte count`;
+  const parts = partsProblem(job.parts, job.toCome);
+  if (parts !== null) return `parts: ${parts}`;
+  if (job.decided !== undefined && !(NESTED_DECISIONS as readonly unknown[]).includes(job.decided)) return `decided: ${JSON.stringify(job.decided)} is none of ${NESTED_DECISIONS.join(", ")}`;
+  if (job.decided !== undefined && (job.decided === "key") !== (job.toCome === null)) return `decided: ${job.decided} with toCome ${JSON.stringify(job.toCome)}`;
   return sources ? null : "borrowed names no histories";
+}
+
+/** A gate step's name, as `all.sh --list` gives it. */
+export const STEP_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+/** Why `parts` are no gate run's growth by step within `toCome`; null when absent or valid. */
+function partsProblem(parts: unknown, toCome: number | null): string | null {
+  if (parts === undefined) return null;
+  if (typeof parts !== "object" || parts === null || Array.isArray(parts)) return "not an object";
+  let sum = 0;
+  for (const [name, bytes] of Object.entries(parts)) {
+    if (!STEP_NAME.test(name)) return `${JSON.stringify(name)} is not a step name`;
+    if (!Number.isSafeInteger(bytes) || (bytes as number) < 0) return `${name}: ${JSON.stringify(bytes)} is not a byte count`;
+    sum += bytes as number;
+  }
+  if (toCome === null || sum > toCome) return `they sum to ${sum}, above the entry's toCome ${JSON.stringify(toCome)}`;
+  return null;
+}
+
+/** The largest part above zero of a gate run's growth by step (ties by name), or undefined. */
+export function largestPart(parts: StartedJob["parts"]): GrowthPart | undefined {
+  let largest: GrowthPart | undefined;
+  for (const [name, bytes] of Object.entries(parts ?? {})) {
+    if (bytes > 0 && (largest === undefined || bytes > largest.bytes || (bytes === largest.bytes && name < largest.name))) largest = { name, bytes };
+  }
+  return largest;
+}
+
+/**
+ * A started job's growth as a wait names it: its size, and for a gate run
+ * its largest step's part, or for a nested run bounded by its envelope that
+ * the figure is its key's peak less what it holds.
+ */
+export function describeGrowth(job: Pick<AdmittedGrowth, "what" | "bytes" | "part" | "decided">): string {
+  return `${job.what} (${gib(job.bytes)}${growthDetail(job)})`;
+}
+
+/** What `describeGrowth` adds to a job's size: its largest step, or what its envelope is; empty for any other job. */
+export function growthDetail(job: Pick<AdmittedGrowth, "part" | "decided">): string {
+  return job.part ? `; its largest step: ${job.part.name}, ${gib(job.part.bytes)}`
+    : job.decided === "envelope" ? ": its key's peak less what it holds" : "";
 }
 
 const validStarted = (value: unknown): value is StartedJob => startedProblem(value) === null;
@@ -548,11 +610,49 @@ export function writeStarted(dir: string, job: StartedJob): void {
   writeWhole(join(dir, STARTED_DIR), startedFile(job.id), job);
 }
 
-/** Samples batch small changes. A drained step's growth leaves the register immediately. */
-export function publishRunGrowth(dir: string, job: StartedJob, previous: number, toCome: number, drained: boolean): boolean {
-  if (toCome === previous || (!drained && Math.abs(toCome - previous) < 64 * 2 ** 20)) return false;
-  writeStarted(dir, { ...job, toCome });
-  return true;
+/**
+ * Writes a gate run's sampled entry `job` (`gateRunEntry`) over the one it
+ * last `published`, when that changes what the line reads, and returns what
+ * it wrote (null when nothing). Samples batch small changes of its growth;
+ * a drained step's growth leaves the register immediately. A change of its
+ * largest step within a batch is written at once with the published figure
+ * kept, its parts the sampled split of that figure (`apportion`): the wait
+ * names the step that holds it now, and no decision counts a figure the
+ * batching would not have published. The step it names is compared as it
+ * would be written, so a sample that names the published step writes nothing.
+ */
+export function publishRunGrowth(dir: string, job: StartedJob, published: Pick<StartedJob, "toCome" | "parts">, drained: boolean): StartedJob | null {
+  const toCome = job.toCome ?? 0, previous = published.toCome ?? 0;
+  if (toCome !== previous && (drained || Math.abs(toCome - previous) >= 64 * 2 ** 20)) { writeStarted(dir, job); return job; }
+  const parts = apportion(job.parts ?? {}, previous);
+  if (largestPart(parts)?.name === largestPart(published.parts)?.name) return null;
+  const { parts: _parts, ...rest } = job;
+  const held: StartedJob = { ...rest, toCome: published.toCome, ...(Object.keys(parts).length ? { parts } : {}) };
+  writeStarted(dir, held);
+  return held;
+}
+
+/**
+ * `parts` as a split of `total` that keeps their largest (`largestPart`):
+ * unchanged when they sum to no more; else each scaled down in proportion
+ * and rounded down, with what rounding left given to the largest, so they
+ * sum to `total` and the largest stays the largest. Rounding leaves at
+ * least a byte whenever it would tie the largest with a smaller part. A part
+ * scaled to nothing is dropped.
+ */
+export function apportion(parts: Readonly<Record<string, number>>, total: number): Record<string, number> {
+  const sum = Object.values(parts).reduce((all, bytes) => all + bytes, 0), largest = largestPart(parts);
+  if (sum <= total || largest === undefined) return { ...parts };
+  const split: Record<string, number> = {};
+  let left = total;
+  for (const [name, bytes] of Object.entries(parts)) {
+    const share = Number(BigInt(bytes) * BigInt(total) / BigInt(sum));
+    split[name] = share;
+    left -= share;
+  }
+  split[largest.name]! += left;
+  for (const [name, bytes] of Object.entries(split)) if (bytes === 0) delete split[name];
+  return split;
 }
 
 /** Removes started job `id` from `dir`'s register. */
@@ -617,6 +717,10 @@ export function jobGrowth(job: Pick<StartedJob, "peakBytes" | "toCome" | "sample
   return Math.max(held - charge, Math.ceil(UNMEASURED_GROWTH * charge));
 }
 
+/** Which figure decides a nested run's growth still to come (`nestedRunForecast`). */
+export const NESTED_DECISIONS = ["key", "sum", "envelope"] as const;
+export type NestedDecision = typeof NESTED_DECISIONS[number];
+
 /**
  * What a job counted in one line as a whole (a full-check run, registered by
  * its controller under its key) is still expected to take, from what the
@@ -632,7 +736,7 @@ export function jobGrowth(job: Pick<StartedJob, "peakBytes" | "toCome" | "sample
  * `waiting`, or waits to start a step never measured: a step waiting unseen
  * would otherwise let lower ranks start into the memory it waits for.
  */
-export type NestedForecast = { toCome: number | null; sumBytes: number | null; envelopeBytes: number | null; decided: "key" | "sum" | "envelope"; why: string };
+export type NestedForecast = { toCome: number | null; sumBytes: number | null; envelopeBytes: number | null; decided: NestedDecision; why: string };
 export function nestedRunForecast(inner: readonly { growth: number; run: boolean; waiting: number | null | undefined }[],
   peakBytes: number | null, charge: number, mostHeld: number = charge): NestedForecast {
   const runs = inner.filter(job => job.run);
@@ -660,6 +764,19 @@ export function gateRunWaiting(preparing: boolean, waitingStep: { readonly forec
 }
 
 /**
+ * A gate run's entry as its runner publishes it: its registration with its
+ * growth still to come and that growth by step (`parts`), what waits to start
+ * in its line (`gateRunWaiting`; absent while it prepares), and the steps
+ * whose forecast was borrowed from another tree's history.
+ */
+export function gateRunEntry(entry: StartedJob, growth: { readonly toCome: number; readonly parts: Readonly<Record<string, number>> },
+  waiting: number | null | undefined, borrowed: Readonly<Record<string, readonly string[]>>): StartedJob {
+  const { waiting: _waiting, parts: _parts, borrowed: _borrowed, ...base } = entry;
+  return { ...base, toCome: growth.toCome, ...(Object.keys(growth.parts).length ? { parts: growth.parts } : {}),
+    ...(waiting === undefined ? {} : { waiting }), ...(Object.keys(borrowed).length ? { borrowed } : {}) };
+}
+
+/**
  * A controller's `nestedRunForecast` across its samples: the key's peak stays
  * refuted by the most the run has been seen to hold, by the controller's own
  * charge readings and by its sampler's high-water mark alike. The two sample
@@ -676,7 +793,9 @@ export function startedGrowth(dir: string, host: Pick<HostObservations, "cgroupC
   return readStarted(dir, isAlive).map(job => {
     let charge: number;
     try { charge = jobCharge(job.measure, host); } catch { charge = 0; }
-    return { id: job.id, what: job.what, rank: job.rank, bytes: jobGrowth(job, charge), ...(job.borrowed ? { borrowed: job.borrowed } : {}) };
+    const part = largestPart(job.parts);
+    return { id: job.id, what: job.what, rank: job.rank, bytes: jobGrowth(job, charge), ...(job.borrowed ? { borrowed: job.borrowed } : {}),
+      ...(part ? { part } : {}), ...(job.decided ? { decided: job.decided } : {}) };
   });
 }
 
@@ -1068,7 +1187,8 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
           kernel_bytes: decision.landing.kernelBytes, log_bytes: decision.landing.logBytes, source: decision.landing.source,
           log_peaks: { whole: decision.landing.peaks.whole, legacy: decision.landing.peaks.legacy, whole_bytes: decision.landing.peaks.wholeBytes, legacy_bytes: decision.landing.peaks.legacyBytes },
           eligible_peaks: decision.landing.eligiblePeaks } } : {}),
-        growth: countedGrowth(rank, observation.growth).map(job => ({ id: job.id, what: job.what, rank: job.rank, bytes: job.bytes, ...(job.borrowed ? { borrowed: job.borrowed } : {}) })),
+        growth: countedGrowth(rank, observation.growth).map(job => ({ id: job.id, what: job.what, rank: job.rank, bytes: job.bytes, ...(job.borrowed ? { borrowed: job.borrowed } : {}),
+          ...(job.part ? { part: job.part } : {}), ...(job.decided ? { decided: job.decided } : {}) })),
         available_bytes: observation.availableBytes, memory_full_avg10: observation.memoryFullAvg10, landing_charge_bytes: observation.landingChargeBytes,
         landing_p90_bytes: observation.landingP90Bytes, landing_protection_bytes: observation.landingProtectionBytes, ...(observation.landingUnread ? { landing_unread: observation.landingUnread } : {}),
         ...(options.forecast ? { forecast: { peak_bytes: options.forecast.peakBytes, borrowed: options.forecast.borrowed } } : {}) }, report);
@@ -1088,8 +1208,8 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
 /**
  * The wait in `dir`'s line of a process running in cgroup `group` (a measured
  * run's runner waiting for a step's start), or null: the full check's run
- * bound excuses it. `cgroupOf` reads a waiter's cgroup; a waiter that has
- * gone names nothing.
+ * bound excuses it. `cgroupOf` reads a waiter's cgroup, and `isAlive` whether
+ * its process still runs; a waiter that has gone names nothing.
  */
 export type LineWait = { id: string; what: string; rank: Priority; since: string };
 function processCgroup(pid: number): string | null {
@@ -1097,8 +1217,8 @@ function processCgroup(pid: number): string | null {
   catch { return null; }
 }
 
-export function lineWait(dir: string, group: string, cgroupOf = processCgroup): LineWait | null {
-  for (const waiter of readLine(dir, alive)) {
+export function lineWait(dir: string, group: string, cgroupOf = processCgroup, isAlive: (waiter: WaiterProcess) => boolean = alive): LineWait | null {
+  for (const waiter of readLine(dir, isAlive)) {
     const where = cgroupOf(waiter.pid);
     if (where !== null && (where === group || where.startsWith(`${group}/`))) return { id: waiter.id, what: waiter.what, rank: waiter.rank, since: new Date(waiter.arrived).toISOString() };
   }

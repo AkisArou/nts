@@ -53,9 +53,9 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { prepareCommandExec, registerCommandCloser, runAsCommand } from "../differential/command-entry/main.ts";
 import { HostObservationError, hostObservations, type HostObservations } from "./host-observations.ts";
-import { admitLive, alive, appendLog, describeLandingForecast, gib, JOB_ENV, jobCharge, jobGrowth, landingForecast, landingKernelProtection, leaveStarted, lineDir, liveObservation, lockLine,
+import { admitLive, alive, appendLog, describeLandingForecast, gib, growthDetail, JOB_ENV, jobCharge, jobGrowth, landingForecast, largestPart, landingKernelProtection, leaveStarted, lineDir, liveObservation, lockLine,
   parseBytes, readLine, readStarted, recentOomRetries, recentRustTestForecastMisses, LINE_DIR, protectedGroups, writeStarted, type JointAdmission,
-  type LandingForecast } from "./live-admission.ts";
+  type GrowthPart, type LandingForecast, type NestedDecision } from "./live-admission.ts";
 import { LANDING_HOME } from "../landing/layout.ts";
 import { lastReleaseWake, type ReleaseWake } from "../landing/release-wake.ts";
 import { describeLayer, landingProtectionLayers, userManagerShow, type ManagerShow, type ProtectionLayer } from "./landing-protection.ts";
@@ -398,7 +398,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
 // ---------------------------------------------------------------------------
 
 // Bump this version whenever a serialized field is added, removed or retyped.
-const LINE_STATUS_VERSION = 7;
+const LINE_STATUS_VERSION = 8;
 
 export type LineStatus = {
   version: typeof LINE_STATUS_VERSION; kind: "memory"; at: string; line_dir: string;
@@ -407,7 +407,13 @@ export type LineStatus = {
   started: { id: string; what: string; rank: Priority; key: string | null; owner_pid: number; since: string; charge_bytes: number | null; peak_bytes: number | null;
     sampled_peak_bytes: number | null; to_come_bytes: number;
     /** The keys whose peak came from another tree's history, by the histories it came from; null when every peak is its own. */
-    borrowed: Readonly<Record<string, readonly string[]>> | null }[];
+    borrowed: Readonly<Record<string, readonly string[]>> | null;
+    /**
+     * A gate run's largest step's part of its growth still to come, and a
+     * nested run's figure that decided it (live-admission.ts's `parts` and
+     * `decided`); null for any other job. Version 8 added both.
+     */
+    largest_part: GrowthPart | null; decided: NestedDecision | null }[];
   oom_retries: Record<string, unknown>[];
   rust_test_forecast_misses: number;
   /**
@@ -496,7 +502,7 @@ export function lineStatus(env: NodeJS.ProcessEnv = process.env, landingHome: st
     line: readLine(dir, alive).map(waiter => ({ id: waiter.id, what: waiter.what, rank: waiter.rank, pid: waiter.pid, waited_s: Math.max(0, (now - waiter.arrived) / 1000) })),
     started: started.map(({ job, charge }) => ({ id: job.id, what: job.what, rank: job.rank, key: job.key, owner_pid: job.owner.pid, since: job.since,
       charge_bytes: charge, peak_bytes: job.peakBytes, sampled_peak_bytes: job.sampledPeak ?? null, to_come_bytes: jobGrowth(job, charge ?? 0),
-      borrowed: job.borrowed ?? null })),
+      borrowed: job.borrowed ?? null, largest_part: largestPart(job.parts) ?? null, decided: job.decided ?? null })),
     oom_retries: recentOomRetries(dir, lastDay),
     rust_test_forecast_misses: recentRustTestForecastMisses(dir, lastDay),
     landing_protection: landingProtectionStatus(host, landingHome, env, userManagerShow),
@@ -525,7 +531,7 @@ export function describeProtection(protection: LineStatus["landing_protection"])
 }
 
 /** The status as a person reads it. */
-function describeStatus(status: LineStatus): string {
+export function describeStatus(status: LineStatus): string {
   const clock = (iso: string) => iso.slice(11, 19);
   const lines = [
     `machine line ${status.line_dir} at ${status.at}`,
@@ -535,7 +541,7 @@ function describeStatus(status: LineStatus): string {
     `  started (${status.started.length})${status.started.length ? ":" : ": none"}`,
     ...status.started.flatMap(job => [`    ${job.rank.padEnd(RANK_WIDTH)} holds ${job.charge_bytes === null ? "?" : gib(job.charge_bytes)}, `
       + `${job.peak_bytes === null ? "unmeasured" : `peak ${gib(job.peak_bytes)}`}${job.sampled_peak_bytes === null ? "" : `, held ${gib(job.sampled_peak_bytes)} at most so far`}, `
-      + `${gib(job.to_come_bytes)} to come  pid ${job.owner_pid}  since ${clock(job.since)}  ${job.what}`,
+      + `${gib(job.to_come_bytes)} to come${growthDetail({ ...(job.largest_part ? { part: job.largest_part } : {}), ...(job.decided ? { decided: job.decided } : {}) })}  pid ${job.owner_pid}  since ${clock(job.since)}  ${job.what}`,
       ...Object.entries(job.borrowed ?? {}).map(([key, files]) => `      ${key}: peak from ${files.join(", ")}`)]),
     `  OOM retries in the last day (${status.oom_retries.length})${status.oom_retries.length ? ":" : ": none"}`,
     ...status.oom_retries.map(row => `    ${String(row.at).slice(0, 19)}  run ${String(row.run)}  ${row.retried ? "ran again" : "not run again"}  status ${String(row.status)}  ${String(row.what)}`),

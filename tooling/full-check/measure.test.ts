@@ -15,10 +15,10 @@ import { toolingTimesReport } from "../gate/tooling-test-runner.ts";
 import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effects.ts";
 import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, interopFailureIdentity, interopUnmeasuredSubjects, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, withBlockerSubjects, type Gate, type MeasurementRequest } from "./measure.ts";
 import { aimedAt, type Probe } from "./culprit.ts";
-import { MeasurementBound,measurementFailure,measuring,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runKey, runLedger, type MeasurementProgress } from "./measure-command.ts";
-import { admitLive,enterLine, LINE_ENV, readLine } from "../gate/live-admission.ts";
+import { MeasurementBound,measurementFailure,measuring,runLineWait,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runKey, runLedger, type MeasurementProgress } from "./measure-command.ts";
+import { admitLive,enterLine,gateRunEntry, leaveLine, LINE_ENV, readLine, startedGrowth, STARTED_VERSION, writeStarted, type AdmissionObservation, type StartedJob } from "../gate/live-admission.ts";
 import { keyPeak, recordJobPeak } from "../gate/job-admission.ts";
-import { historyFile } from "../gate/step-scheduling.ts";
+import { historyFile, stepsGrowth } from "../gate/step-scheduling.ts";
 import { standalonePolicy } from "../gate/canonical-environment.ts";
 import { gitArguments } from "../gate/git-arguments/main.ts";
 import { fixtureContract } from "../gate/verdict-contract-fixture.ts";
@@ -290,6 +290,52 @@ test("a run whose step start waits in the line is not held, and the status names
     measurement:live,now:new Date(live.progress.updated_at)});
   assert.match(statusText(status),new RegExp(`^measuring: ${run} \\(full-check rank\\): ran 0 cpu-s in 5 s, stalled 0 of 3 s, lost 0 s to higher-ranked CPU work, waited memory 5 s; `
     +`its step start of the full check's gate run \\(own\\) waits in its line since \\S+, 0 min$`,"m"));
+});
+
+test("a run's wait in its own line says why it waits as its line decides it now, read anew at each sample, and a new wait replaces the old one",t=>{
+  // core-1267d9908184-20261220T143046Z at 14:41:36Z (#1728): native-counts behind its run's running steps, tooling the largest.
+  const {root}=observeFilesystem(t),own=join(root,"ledger"),group="/run-slice",GiB=2**30,me=identity;
+  const gate="gate run /runs/core-1267d",tenth=(tenths:number)=>Math.round(tenths*GiB/10);
+  const entry:StartedJob={version:STARTED_VERSION,id:"run",rank:"culprit-search",what:gate,key:null,owner:me,measure:{cgroup:group},peakBytes:null,toCome:0,since:"2026-12-20T14:30:59Z"};
+  const steps=(tooling:number)=>stepsGrowth([{name:"tests",peak:tenth(111),charge:tenth(10)},{name:"program-oracles",peak:tenth(41),charge:tenth(3)},{name:"tooling",peak:tenth(tooling),charge:0}]);
+  const inSlice=()=>group,live=()=>true;
+  // The line's own figures beside the machine's: available memory and the landing's kept headroom.
+  const seen=(available:number,kept=0)=>():AdmissionObservation=>({availableBytes:tenth(available),memoryFullAvg10:0,landingChargeBytes:null,landingP90Bytes:0,
+    landingPeaks:{whole:0,legacy:0,wholeBytes:0,legacyBytes:0},landingProtectionBytes:tenth(kept),growth:startedGrowth(own,{cgroupCharge:()=>0,processCharge:()=>0},live)});
+  assert.equal(runLineWait(own,group,seen(182),inSlice,live),null,"nothing waits");
+  const leave=enterLine(own,{id:"native-counts",rank:"culprit-search",arrived:1,...me,what:`native-counts of ${gate}`});
+  writeStarted(own,gateRunEntry(entry,steps(158),null,{}));
+  const first=runLineWait(own,group,seen(182),inSlice,live)!;
+  assert.deepEqual([first.id,first.reason],["native-counts",
+    `-11.5 GiB of room (18.2 GiB available, 29.7 GiB still to come for 1 started job, most for ${gate} (29.7 GiB; its largest step: tooling, 15.8 GiB)) is below the 4.0 GiB start floor`]);
+  assert.equal(runLineWait(own,"/another-slice",seen(182),inSlice,live),null,"a wait outside the run's slice is not its own");
+  assert.equal(runLineWait(own,group,seen(400),inSlice,live)?.reason,undefined,"a reading the decision would start it at names no reason");
+  const m=observedMeasurement(3600);
+  m.sample(0,{wait:first});
+  writeStarted(own,gateRunEntry(entry,steps(120),null,{}));
+  m.sample(5000,{wait:runLineWait(own,group,seen(182),inSlice,live)});
+  const progress=m.progress(true);
+  assert.equal(progress.waiting?.observed_since,new Date(0).toISOString(),"the same wait keeps when it was first seen");
+  const status=(waiting:MeasurementProgress)=>statusText(fullCheckStatus(readState(join(root,"absent")),{main:null,verified:null,unverified:null,landedAt:()=>"",controller:null,count:null,
+    measurement:{run:"/runs/core-1267d",progress:waiting},now:new Date(65_000)}));
+  assert.match(status(progress),new RegExp(`its native-counts of ${gate} \\(native-counts\\) waits in its line since 1970-01-01T00:00:00\\.000Z, 1 min: `
+    +`-7\\.7 GiB of room \\(18\\.2 GiB available, 25\\.9 GiB still to come for 1 started job, most for ${gate} \\(25\\.9 GiB; its largest step: tooling, 12\\.0 GiB\\)\\) is below the 4\\.0 GiB start floor$`,"m"),
+    "why it waits is the newest reading");
+  // Controls: a wait the machine or the landing's headroom holds alone says so.
+  // core-7dabfe3787f7-20261220T112238Z full-check.log:945: 2.6 GiB available, below the floor before any sibling is counted.
+  m.sample(6000,{wait:runLineWait(own,group,seen(26),inSlice,live)});
+  assert.match(status(m.progress(true)),/: -23\.3 GiB of room \(2\.6 GiB available, 25\.9 GiB still to come/);
+  // Line 1357: the landing's kept headroom alone took all 13.6 GiB available.
+  m.sample(7000,{wait:runLineWait(own,group,seen(136,159),inSlice,live)});
+  assert.match(status(m.progress(true)),/: -28\.2 GiB of room \(13\.6 GiB available, 15\.9 GiB kept for the landing, 25\.9 GiB still to come/);
+  writeStarted(own,{...entry,toCome:0});
+  m.sample(8000,{wait:runLineWait(own,group,seen(26),inSlice,live)});
+  assert.match(status(m.progress(true)),/1 min: 2\.6 GiB of room \(2\.6 GiB available\) is below the 4\.0 GiB start floor$/m,"with nothing still to come, the reason names no started job");
+  // The step starts and the next one waits: the receipt names the new wait from when it was seen.
+  leaveLine(leave);
+  enterLine(own,{id:"gjs-c",rank:"culprit-search",arrived:2,...me,what:`gjs-c of ${gate}`});
+  m.sample(10_000,{wait:runLineWait(own,group,seen(26),inSlice,live)});
+  assert.deepEqual([m.progress(true).waiting?.id,m.progress(true).waiting?.observed_since],["gjs-c",new Date(10_000).toISOString()]);
 });
 
 for (const lifecycle of [null, 12]) test(`the handoff diagnostic uses the live measurement's ${lifecycle === null ? "stall" : "lifecycle"} bound`, () => {

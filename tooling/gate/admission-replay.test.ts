@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { describeReplay, growthBounds, readRun, replayWaits, type ReplayRun, type ReplayState } from "./admission-replay.ts";
 import { testScratch } from "./test-scratch.ts";
 
@@ -111,4 +111,43 @@ test("a run's log is read as the line printed it: a room that prints as the floo
   assert.deepEqual(read.states.map(row => [row.after, mib(row.roomBytes), mib(row.roomRoundingBytes), mib(row.availableBytes), mib(row.keptBytes), mib(row.growthBytes),
     mib(row.figuresRoundingBytes), row.gateGrowthBytes === null ? null : mib(row.gateGrowthBytes), mib(row.roundingBytes)]),
   [[0, 4096, 51, 19968, 0, 15872, 102, 15872, 51], [5, 3686, 51, 17408, 1229, 12493, 154, 10240, 51]]);
+});
+
+// core-1267d9908184-20261220T143046Z (#1728): native-counts waited 543 s from
+// 14:41:36Z behind its run's running steps, the two states its log printed
+// (full-check.log lines 607 and 625) verbatim, and as a runner that names its
+// largest step prints them.
+const RUN_1267 = "core-1267d9908184-20261220T143046Z", GATE_1267 = `/home/akisarou/.cache/nts-full-check/runs/${RUN_1267}`;
+const WAITS_1267 = [
+  `  memory: native-counts of gate run ${GATE_1267} waits (culprit-search): -11.5 GiB of room (18.2 GiB available, 29.7 GiB still to come for 1 started job, most for gate run ${GATE_1267} (29.7 GiB)) is below the 4.0 GiB start floor`,
+  `  memory: native-counts of gate run ${GATE_1267} still waits after 300 s (culprit-search): 659.9 MiB of room (9.3 GiB available, 8.6 GiB still to come for 1 started job, most for gate run ${GATE_1267} (8.6 GiB)) is below the 4.0 GiB start floor`];
+const NAMED_1267 = [WAITS_1267[0]!.replace("(29.7 GiB))", "(29.7 GiB; its largest step: tooling, 15.8 GiB))"),
+  WAITS_1267[1]!.replace("(8.6 GiB))", "(8.6 GiB; its largest step: tooling, 5.0 GiB))")];
+
+function run1267(t: TestContext, log: readonly string[], name: string) {
+  const dir = testScratch(t, name);
+  mkdirSync(join(dir, "ledger", "live"), { recursive: true });
+  const at = (clock: string) => `2026-12-20T${clock}Z`;
+  writeFileSync(join(dir, "summary.json"), JSON.stringify({ started: at("14:30:46"), memory: { priority: "culprit-search", peak_bytes: 24.6 * GiB },
+    steps: [["program-oracles", "14:33:14", 1044, 3.9], ["tests", "14:34:02", 585, 10.3], ["tooling", "14:41:35", 603, null], ["native-counts", "14:50:38", 61, null]]
+      .map(([name, started, wall, peak]) => ({ name, started_at: at(started as string), wall, slots: 8, elastic: false,
+        memory: { peak_bytes: peak === null ? null : (peak as number) * GiB, measured_peak_bytes: null } })) }));
+  // The run's own line's start records: what admission counted for each step, and how long its start waited.
+  writeFileSync(join(dir, "ledger", "live", "2026-12-20.jsonl"), [["program-oracles", "14:33:14", 0, 4.1], ["tests", "14:34:02", 0, 11.1], ["tooling", "14:41:35", 453, 15.8],
+    ["native-counts", "14:50:38", 543, 6.5]].map(([step, clock, waited, forecast]) => JSON.stringify({ kind: "start", what: `${step} of gate run ${GATE_1267}`,
+    at: at(clock as string), waited_s: waited, forecast: { peak_bytes: Math.round((forecast as number) * GiB) } })).join("\n") + "\n");
+  writeFileSync(join(dir, "full-check.log"), log.join("\n") + "\n");
+  return readRun(dir, RUN_1267)!;
+}
+
+test("the 14:41:36 core-1267d wait replays as the line decided it: its running steps' growth holds native-counts, printed with or without its largest step", t => {
+  const printed = run1267(t, WAITS_1267, "replay-1267-printed"), named = run1267(t, NAMED_1267, "replay-1267-named");
+  assert.deepEqual(named.states, printed.states, "a wait naming its largest step reads as the figures it printed before");
+  assert.deepEqual(printed.states.map(row => [row.after, mib(row.roomBytes), mib(row.availableBytes), mib(row.growthBytes), row.gateGrowthBytes === null ? null : mib(row.gateGrowthBytes)]),
+    [[0, -11776, 18637, 30413, 30413], [300, 660, 9523, 8806, 8806]], "the whole of what was still to come is the run's own steps'");
+  const report = replayWaits([printed]);
+  assert.deepEqual([report.waits, report.waitedS], [2, 453 + 543]);
+  assert.deepEqual(report.control, { waits: 0, states: 0 }, "the counted figures leave the room the line saw: nothing starts");
+  assert.deepEqual(report.states, { replayed: 2, unattributed: 0, unexplained: 0, searchExceeded: 0 }, "both states are the running steps' forecasts at charges up to their peaks");
+  assert.deepEqual(report.forecast, { waits: 0, savedS: 0, unclassifiable: 0 }, "native-counts waits at every split: its siblings' growth is still to come");
 });

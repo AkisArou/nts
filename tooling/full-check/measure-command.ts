@@ -63,14 +63,14 @@ import type { Readable, Writable } from "node:stream";
 import { requireOwnUnit, startBoundSlice } from "../gate/scopes/bound-slice.ts";
 import { cgroupDrainBudget, populated, waitForEmptyCgroup } from "../gate/scopes/step-scope.ts";
 import { settleToolingSliceDeparture, stopToolingSlice, toolingSlice, toolingSliceDeparture } from "../gate/tooling-slice.ts";
-import { HOST_OBSERVATIONS, hostObservations } from "../gate/host-observations.ts";
+import { HOST_OBSERVATIONS, HostObservationError, hostObservations } from "../gate/host-observations.ts";
 import { FIXTURE_ENVIRONMENT } from "../gate/cache-environment.ts";
 import { durableBytes } from "../gate/durable-record.ts";
 import { candidateExitReceipt } from "../landing/candidate-environment.ts";
 import { launcherEnvironment } from "../landing/run.ts";
 import { HostStateError } from "../gate/host-state.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
-import { admitLive, alive, gib, jobCharge, jobGrowth, leaveStarted, LINE_DIR, LINE_ENV, lineWait, nestedRunForecaster, processIdentity, readStarted, writeStarted, type LineWait, type NestedForecast, type ProcessIdentity } from "../gate/live-admission.ts";
+import { admitLive, alive, decideStart, gib, jobCharge, jobGrowth, leaveStarted, LINE_DIR, LINE_ENV, lineWait, liveObservation, nestedRunForecaster, processIdentity, readLine, readStarted, writeStarted, type AdmissionObservation, type LineWait, type NestedForecast, type ProcessIdentity } from "../gate/live-admission.ts";
 import { keyForecast, recordJobPeak, samplePeak, startedEntry } from "../gate/job-admission.ts";
 import { historyFile, KEY, shareHistory } from "../gate/step-scheduling.ts";
 import { placeForOom, PRIORITIES, rankOfSlice, type Priority } from "../gate/ranks.ts";
@@ -93,8 +93,35 @@ const READY_FD = 9;
 /** The line a measured run's own code waits in: one of its own, in its run folder (an older candidate's ledger). */
 export const runLedger = (run: string) => join(run, "ledger");
 
-/** A run's wait in its own line: a step start that waits for room. */
-export type RunWait = LineWait & { kind: "memory" };
+/**
+ * A run's wait in its own line (a step start that waits for room), with the
+ * reason that line's decision gives it now (`decideStart` on the waiting
+ * step): the available memory, the landing's kept headroom and the started
+ * jobs' growth it counts, naming the job counted most by its largest step.
+ * Absent when the decision would start it at this reading.
+ */
+export type RunWait = LineWait & { kind: "memory"; reason?: string };
+
+/**
+ * The wait in the run's own line `own` of a process in its slice `group`,
+ * and why it waits by `observe` (`RunWait`), or null. `cgroupOf` reads a
+ * waiter's cgroup, and `isAlive` whether a waiter's process still runs.
+ */
+export function runLineWait(own: string, group: string, observe: () => AdmissionObservation,
+  cgroupOf?: (pid: number) => string | null, isAlive: (who: ProcessIdentity) => boolean = alive): RunWait | null {
+  const found = lineWait(own, group, cgroupOf, isAlive);
+  if (!found) return null;
+  const line = readLine(own, isAlive), self = line.find(waiter => waiter.id === found.id);
+  let reason: string | null = null;
+  if (self) {
+    try { reason = decideStart(self, line, observe()).reason; }
+    catch (error) {
+      if (!(error instanceof HostObservationError)) throw error;
+      reason = `admission cannot read the machine: ${error.message}`;
+    }
+  }
+  return { ...found, kind: "memory", ...(reason ? { reason } : {}) };
+}
 
 /** A run's bounds: stalled seconds; seconds with no step progress, or null for
  * a runner that publishes no lifecycle; and CPU seconds, or null when no
@@ -182,7 +209,8 @@ export class MeasurementBound {
     // Like a line wait, the interval belongs to the disk wait at its start.
     if (this.#disk) this.#diskStalled += this.#state.stalled_s - stalledBefore;
     const previousWait = this.#waiting;
-    this.#waiting = wait === null ? null : previousWait?.id === wait.id ? previousWait : { ...wait, observed_since };
+    // The same wait keeps when it was first seen; why it waits is read anew.
+    this.#waiting = wait === null ? null : { ...wait, observed_since: previousWait?.id === wait.id ? previousWait.observed_since : observed_since };
     this.#disk = disk === null ? null : { ...disk, observed_since: this.#disk?.id === disk.id ? this.#disk.observed_since : observed_since };
     if (disk) this.#lastDisk = disk;
     return this.#state.expired
@@ -324,7 +352,7 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   // The wait named now holds until the next sample. A line that cannot be
   // read excuses nothing.
   const wait = (): RunWait | null => {
-    try { const found = lineWait(own, group); lineFailure = undefined; return found && { ...found, kind: "memory" }; }
+    try { const found = runLineWait(own, group, () => liveObservation(host, own)); lineFailure = undefined; return found; }
     catch (error) {
       const failure = `full check run bound cannot read its run's line: ${String(error)}`;
       if (failure !== lineFailure) console.error(failure);
@@ -374,7 +402,7 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     if (!moved) return;
     if (nested === undefined || (next.decided === "key") !== (nested.decided === "key")) console.error(`memory: the machine's line counts ${what} by ${next.decided === "key" ? "its key's peak" : `${gib(next.toCome!)} still to come`} (${next.why})`);
     // A failed write keeps the last figure and is tried again at the next sample: admission is otherwise unchanged.
-    try { writeStarted(line, { ...entry, measure: { cgroup: group }, toCome: next.toCome }); nested = next; }
+    try { writeStarted(line, { ...entry, measure: { cgroup: group }, toCome: next.toCome, decided: next.decided }); nested = next; }
     catch (error) { console.error(`memory: the machine's line keeps ${what}'s last figure: ${String(error)}`); }
   };
   const sample = () => {

@@ -590,8 +590,11 @@ There is no wall bound: every wait it excuses ends when the admitted work it
 waits on ends, and that work has its own bound. The run
 folder's `measurement-progress.json` is kept up to date while the run lasts.
 `service.ts --status` shows from it what the run has run, lost and stalled
-against its bounds, and its line wait (the step start of its own that waits)
-and since when, so a wait that never ends is seen while it lasts. The held
+against its bounds, and its line wait (the step start of its own that waits),
+since when, and why it waits: the reason its line's decision gives it at the
+last reading (available memory, the landing's kept headroom and the growth
+counted, `runLineWait`), so a wait that never ends is seen while it lasts,
+with what holds it. The held
 reason names the bound and the measured progress. The controller owns this bound, including for
 historical runners, and stops the measurement's whole slice when it expires. Tooling and measurement slices
 are created explicitly before their first member, with `BindsTo` and `After`
@@ -3012,7 +3015,7 @@ the tooling strict checker owns the source's type checking.
   and what) and the unattributed rest. A last figure is what is not available
   outside every row. A job's measure arrives as parts, each in the cgroup
   that holds it, and each part counts once, in the deepest row that contains
-  it. `--json` prints the same in a `kind: "memory"` envelope at version 7.
+  it. `--json` prints the same in a `kind: "memory"` envelope at version 8.
   Readers check the version before reading the payload and name the received
   and expected versions when they differ. Adding, removing or retyping a
   serialized field requires a version bump. Charges and the one-level listing
@@ -3082,7 +3085,7 @@ the tooling strict checker owns the source's type checking.
     peak: it counts as never measured, and never less than its most held
     less its charge. The start floor is the one margin. A gate run is one started
     job, measured as its run slice, and publishes its own figure from its
-    running steps (`partsToCome`): each step's measured peak less its charge,
+    running steps (`stepsGrowth`): each step's measured peak less its charge,
     or a quarter of its charge for a step no history has measured or one past its peak. The starting job's
     own size is never charged. A job started inside another
     (`NTS_MACHINE_JOB`: a gate step's tools, an `admit.ts` command, what a
@@ -3182,6 +3185,21 @@ the tooling strict checker owns the source's type checking.
     `gateRunWaiting`). The run's own line never counts it: the waiting step
     is the one deciding. A malformed value makes the entry no started job,
     and `startedProblem` names the field.
+  - A wait says what it waits behind. A gate run's entry carries its growth
+    still to come by step (`parts`: each running step's part above zero,
+    summing to at most its figure; `stepsGrowth`, `gateRunEntry`), and a
+    nested run's entry the figure that decided it (`decided`). The wait
+    reason (and so `service.ts --status`'s measuring line) and
+    `admit.ts --status` name the job counted most with its largest step, or,
+    for a nested run bounded by its envelope, that the figure is its key's
+    peak less what it holds (`describeGrowth`). A change of the run's
+    largest step is written at once at the figure last published, its parts
+    the new split of that figure with what rounding leaves given to the
+    sampled largest, so the wait names it (`publishRunGrowth`, `apportion`);
+    the batching of its total still decides what every start counts, and a
+    sample whose written split names the published step writes nothing. No
+    decision reads either field: an entry without them, from an older
+    runner, counts and reads as before.
   - A gate run records its joint charge as each step starts and ends, with
     the most it held since the event before (`summary.json`'s
     `memory.timeline`, sampled on the run peak's basis). It is the evidence

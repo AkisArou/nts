@@ -399,6 +399,22 @@ export function partsToCome(parts: Iterable<{ readonly peak: number | undefined;
 }
 
 /**
+ * A gate run's growth still to come (`partsToCome`) with each named step's
+ * part of it above zero (live-admission.ts's `parts`), so its entry can say
+ * which step a wait behind it waits for. The parts sum to `toCome`.
+ */
+export function stepsGrowth(steps: Iterable<{ readonly name: string; readonly peak: number | undefined; readonly charge: number }>): { toCome: number; parts: Record<string, number> } {
+  let toCome = 0;
+  const parts: Record<string, number> = {};
+  for (const { name, peak, charge } of steps) {
+    const bytes = jobGrowth({ peakBytes: peak ?? null, toCome: null }, charge);
+    toCome += bytes;
+    if (bytes > 0) parts[name] = (parts[name] ?? 0) + bytes;
+  }
+  return { toCome, parts };
+}
+
+/**
  * The Rust test step's measured work and peak from its units: the shared
  * fixed units and exactly the selected replays, `grants` of them at once.
  * Its peak is the largest of the common stage, the native stage and the

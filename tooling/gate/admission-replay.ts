@@ -9,7 +9,8 @@
 // for it (the summary's `measured_peak_bytes` is the runaway bound's, which
 // differs for the Rust tests); its run log gives each wait's states
 // (`waits`, `still waits after N s`: room, available, kept for the landing,
-// growth counted and the gate run's own share of it).
+// growth counted and the gate run's own share of it, which a newer runner
+// prints with its largest step's part: live-admission.ts's `describeGrowth`).
 //
 // The logged growth is the baseline both arms keep. The gate run's share was
 // its running steps' `jobGrowth` at charges no log recorded, so the replay
@@ -219,7 +220,7 @@ const SIZE = /(-?[\d.]+) ([MG])iB/;
 const bytesOf = (text: string) => { const match = SIZE.exec(text)!; return Math.round(Number(match[1]) * (match[2] === "G" ? GiB : MiB)); };
 /** Half the last printed digit of a logged size. */
 const roundingOf = (text: string) => { const match = SIZE.exec(text)!; const decimals = match[1]!.split(".")[1]?.length ?? 0; return (match[2] === "G" ? GiB : MiB) * 0.5 * 10 ** -decimals; };
-const WAIT = /memory: (\S+) of gate run (\S+) (?:waits|still waits after (\d+) s) \(([a-z-]+)\): (-?[\d.]+ [MG]iB) of room \(([\d.]+ [MG]iB) available(?:, ([\d.]+ [MG]iB) kept for the landing)?(?:, ([\d.]+ [MG]iB) still to come for (\d+) started jobs?, most for (.+?) \(([\d.]+ [MG]iB)\))?\) is below the /;
+const WAIT = /memory: (\S+) of gate run (\S+) (?:waits|still waits after (\d+) s) \(([a-z-]+)\): (-?[\d.]+ [MG]iB) of room \(([\d.]+ [MG]iB) available(?:, ([\d.]+ [MG]iB) kept for the landing)?(?:, ([\d.]+ [MG]iB) still to come for (\d+) started jobs?, most for (.+?) \(([\d.]+ [MG]iB)(?:; its largest step: [a-z0-9-]+, [\d.]+ [MG]iB|: its key's peak less what it holds)?\))?\) is below the /;
 
 /** A measured run folder as the replay reads it; null without its summary or line log. Without its run log its waits report no state. */
 export function readRun(dir: string, run: string): ReplayRun | null {
