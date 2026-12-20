@@ -11,15 +11,16 @@
 //! ELF and COFF across a whole link, Mach-O only within one object, where a
 //! consumer's link can place the runtime's object after the program's. So
 //! nothing a module needs from the runtime before its code runs rides on the
-//! runtime's priorities: the module asks for it (`nts_program_start`) from
-//! its first constructor when it has literals ([`PROGRAM_START`]), and a
-//! library's every export, its evaluation at load included, enters through the
-//! runtime's host entry (`nts_host_entry`, [`crate::product::Product`]).
+//! runtime's priorities: the module establishes it itself from its first
+//! constructor ([`PRODUCT_START`]), and a library's every export, its
+//! evaluation at load included, enters through the product's start when it
+//! has not run ([`crate::product::START`]).
 
-/// The program's start (`nts_program_start`) when it has literals: the
-/// process key, drawn unless the runtime already has, then the program's
-/// static-string hash table. First of the module's own constructors.
-pub const PROGRAM_START: u32 = 103;
+/// The product's start ([`crate::product::START`]): the process key, drawn
+/// unless the runtime already has, then the product's static-string hash
+/// table. First of the module's own constructors; a program lists it only
+/// when it has literals.
+pub const PRODUCT_START: u32 = 103;
 
 /// The registrars of the classes a program defines over a host's
 /// (Objective-C, COM). Before [`EVALUATION`], which can construct one.
@@ -31,4 +32,4 @@ pub const REGISTRARS: u32 = 65534;
 pub const EVALUATION: u32 = 65535;
 
 // The order the priorities exist to give.
-const _: () = assert!(PROGRAM_START < REGISTRARS && REGISTRARS < EVALUATION);
+const _: () = assert!(PRODUCT_START < REGISTRARS && REGISTRARS < EVALUATION);

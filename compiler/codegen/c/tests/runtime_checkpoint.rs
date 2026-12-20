@@ -667,10 +667,10 @@ fn a_symbol_is_the_address_of_its_own_cell() {
 /// The suite starts itself again to see what a process draws: two draws differ,
 /// one `NTS_HASH_KEY` repeats, and on Linux a process denied `getrandom` by a
 /// seccomp filter says so and runs nothing (Apple's `arc4random_buf` cannot
-/// fail, so that check is Linux's alone). A process that enters as a host
-/// enters a library, from a constructor before the runtime's, draws the key
-/// through its entry and keeps it; one that hashes with no entry at all before
-/// the key is drawn is refused by name. In one process: both widths hash
+/// fail, so that check is Linux's alone). A process that hashes with only part
+/// of a product's hash state is refused by name: before any start, or a
+/// literal after a start that drew the key and installed no table. In one
+/// process: both widths hash
 /// alike, a literal hashes lazily into its word of the static-string hash
 /// table like a fresh equal string, even from a program's first constructor
 /// before the runtime's, as the runtime's own static string does into the

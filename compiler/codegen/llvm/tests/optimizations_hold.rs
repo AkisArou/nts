@@ -162,7 +162,7 @@ fn literals_are_constant_and_index_the_static_string_hash_table() {
         module
             .lines()
             .any(|line| line.starts_with("@llvm.global_ctors")
-                && line.contains("{ i32 103, ptr @__nts_program_start, ptr null }")),
+                && line.contains("{ i32 103, ptr @__nts_product_start, ptr null }")),
         "the table is installed by the program's start, after the process key's (102)"
     );
     assert!(
@@ -173,16 +173,27 @@ fn literals_are_constant_and_index_the_static_string_hash_table() {
     );
 }
 
+/// A module's `llvm.global_ctors` lines: a module has at most one.
+fn constructor_lists(module: &str) -> Vec<String> {
+    module
+        .lines()
+        .filter(|line| line.starts_with("@llvm.global_ctors"))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// A library's exports are host entries: its consumer can call one from a
 /// constructor of its own before the library's constructors or the runtime's
 /// have run (Mach-O orders priorities only within one object), so each
-/// starts with the runtime's host entry, which draws the process hash key
-/// unless it is drawn. Its control: the same module built into a program,
-/// whose functions are entered only after load, reads no such flag, and one
-/// without literals lists no constructor, so it links without the runtime
-/// when it calls nothing of it.
+/// starts with the product's entry, which runs the product's start unless
+/// the product is ready. A library always has that start, here with no
+/// literals and so no table, once, from its first constructor too. Its
+/// control: the same module built into a program, whose functions are
+/// entered only after load, reads no such flag, and one without literals
+/// lists no constructor, so it links without the runtime when it calls
+/// nothing of it.
 #[test]
-fn a_librarys_exports_enter_through_the_host_entry() {
+fn a_librarys_exports_enter_through_the_products_start() {
     let (called, program) = rendered(
         "host-entry",
         "let calls = 0;
@@ -191,16 +202,10 @@ fn a_librarys_exports_enter_through_the_host_entry() {
           return n * 2 + calls;
         }",
     );
-    let lists = |module: &str| -> Vec<String> {
-        module
-            .lines()
-            .filter(|line| line.starts_with("@llvm.global_ctors"))
-            .map(str::to_owned)
-            .collect()
-    };
     assert!(!called.contains("@nts_static_hashes"), "{called}");
-    assert!(lists(&called).is_empty(), "{called}");
-    assert!(!called.contains("@nts_hash_key_ready"), "{called}");
+    assert!(constructor_lists(&called).is_empty(), "{called}");
+    assert!(!called.contains("@__nts_product_ready"), "{called}");
+    assert!(!called.contains("@__nts_product_start"), "{called}");
     assert!(!called.contains("call void @nts_program_start"), "{called}");
     let program: &hir::Program = &program;
     let symbols = std::rc::Rc::new(nts_codegen_common::source_symbols::SourceSymbols::new(
@@ -223,12 +228,31 @@ fn a_librarys_exports_enter_through_the_host_entry() {
     );
     assert!(library.diagnostics.is_empty(), "{:?}", library.diagnostics);
     assert_eq!(
-        lists(&library.text),
+        constructor_lists(&library.text),
         [
-            "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] \
-          [{ i32, ptr, ptr } { i32 65535, ptr @nts_auto_init, ptr null }]"
+            "@llvm.global_ctors = appending global [2 x { i32, ptr, ptr }] \
+          [{ i32, ptr, ptr } { i32 103, ptr @__nts_product_start, ptr null }, \
+          { i32, ptr, ptr } { i32 65535, ptr @nts_auto_init, ptr null }]"
         ],
         "{}",
+        library.text
+    );
+    assert!(
+        library
+            .text
+            .contains("@__nts_product_ready = internal global i8 0\n")
+            && library.text.contains(
+                "define internal void @__nts_product_start() cold noinline {\n  \
+             %ready.byte = load atomic i8, ptr @__nts_product_ready monotonic, align 1\n  \
+             %ready = icmp ne i8 %ready.byte, 0\n  \
+             br i1 %ready, label %started, label %start\n\
+             start:\n  \
+             call void @nts_program_start(ptr null, i32 0)\n  \
+             store atomic i8 1, ptr @__nts_product_ready release, align 1\n  \
+             br label %started\n\
+             started:\n  ret void\n}"
+            ),
+        "the library's start runs once and sets its readiness last: {}",
         library.text
     );
     let body = |symbol: &str| -> String {
@@ -247,23 +271,23 @@ fn a_librarys_exports_enter_through_the_host_entry() {
         let body = body(symbol);
         assert!(
             body.contains(
-                "  %host.byte = load atomic i8, ptr @nts_hash_key_ready monotonic, align 1\n  \
+                "  %host.byte = load atomic i8, ptr @__nts_product_ready monotonic, align 1\n  \
                  %host.ready = icmp ne i8 %host.byte, 0\n  \
                  %host.expected = call i1 @llvm.expect.i1(i1 %host.ready, i1 true)\n  \
                  br i1 %host.expected, label %host.entered, label %host.start\n\
                  host.start:\n  \
-                 call void @nts_program_start(ptr null, i32 0)\n  \
+                 call void @__nts_product_start()\n  \
                  br label %host.entered\n\
                  host.entered:"
             ),
-            "{symbol} enters through the host entry: {body}"
+            "{symbol} enters through the product's start: {body}"
         );
     }
     assert!(
         library.text.contains(&format!(
             "define internal void @nts_auto_init() {{\n  call void @{initializer}()\n  ret void\n}}"
         )),
-        "the evaluation, an export itself, enters through its own host entry: {}",
+        "the evaluation, an export itself, enters through the product's start: {}",
         library.text
     );
 }
@@ -281,18 +305,11 @@ fn a_librarys_evaluation_joins_the_modules_one_constructor_list() {
           return words[i & 1];
         }"#,
     );
-    let lists = |module: &str| -> Vec<String> {
-        module
-            .lines()
-            .filter(|line| line.starts_with("@llvm.global_ctors"))
-            .map(str::to_owned)
-            .collect()
-    };
     assert_eq!(
-        lists(&called),
+        constructor_lists(&called),
         [
             "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] \
-          [{ i32, ptr, ptr } { i32 103, ptr @__nts_program_start, ptr null }]"
+          [{ i32, ptr, ptr } { i32 103, ptr @__nts_product_start, ptr null }]"
         ],
         "a module its caller evaluates lists only the program's start"
     );
@@ -312,13 +329,27 @@ fn a_librarys_evaluation_joins_the_modules_one_constructor_list() {
     );
     assert!(library.diagnostics.is_empty(), "{:?}", library.diagnostics);
     assert_eq!(
-        lists(&library.text),
+        constructor_lists(&library.text),
         [
             "@llvm.global_ctors = appending global [2 x { i32, ptr, ptr }] \
-          [{ i32, ptr, ptr } { i32 103, ptr @__nts_program_start, ptr null }, \
+          [{ i32, ptr, ptr } { i32 103, ptr @__nts_product_start, ptr null }, \
           { i32, ptr, ptr } { i32 65535, ptr @nts_auto_init, ptr null }]"
         ],
-        "a library's evaluation joins the one list, after the program's start"
+        "a library's evaluation joins the one list, after the product's start"
+    );
+    // A library with literals establishes them with its key wherever it
+    // starts: the start installs its table, and no path starts it without.
+    assert!(
+        library
+            .text
+            .contains("start:\n  call void @nts_program_start(ptr @nts_static_hashes, i32 "),
+        "{}",
+        library.text
+    );
+    assert!(
+        !library.text.contains("@nts_program_start(ptr null"),
+        "a library with literals starts nowhere without its table: {}",
+        library.text
     );
     assert!(
         library.text.contains(&format!(

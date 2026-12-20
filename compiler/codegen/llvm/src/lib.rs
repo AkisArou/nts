@@ -306,7 +306,8 @@ pub fn emit_with_source_symbols<'a>(
 /// `nts_codegen_common::constructors::EVALUATION`, after the runtime's own
 /// constructors and the module's class registrars, since the evaluation can
 /// construct a registered class), and every function it exports enters
-/// through the runtime's host entry first (`nts_host_entry`).
+/// through the product's start first, when it has not run
+/// (`nts_codegen_common::product::START`).
 #[must_use]
 #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
 pub fn emit_for_census<'a>(
@@ -618,10 +619,12 @@ pub fn emit_for_census<'a>(
     // symbol at the link instead.
     let at_load = product == Product::Library && kept.contains(nts_core::hir::lower::MODULE_INIT);
     if product == Product::Library {
-        // What every export's host entry reads (`host_entry`).
+        // What every export's entry reads (`product_entry`), the product's
+        // own: the runtime's key alone is not the product's state.
         let _ = writeln!(
             text,
-            "@nts_hash_key_ready = external global i8\ndeclare i1 @llvm.expect.i1(i1, i1)"
+            "@{} = internal global i8 0\ndeclare i1 @llvm.expect.i1(i1, i1)",
+            nts_codegen_common::product::READY
         );
     }
     text.push_str(&entry_points(
@@ -3337,31 +3340,56 @@ fn own_constructors(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<(u32, &'static str)> {
     let mut constructors: Vec<(u32, &'static str)> = Vec::new();
-    if literal_count > 0 {
-        // The program's start, first of its constructors and before any of
-        // its code: the process key, which it draws itself where the
-        // runtime's own constructor has not yet run (Mach-O orders priorities
-        // only within one object), then the static-string hash table. A
-        // module without literals keeps the runtime's own table and lists no
-        // start, so one that calls nothing of the runtime links without it.
-        // The C backend's `__nts_program_start`.
-        let count = nts_core::hir::layout::RUNTIME_STATIC_STRINGS as usize + literal_count;
-        let name = "__nts_program_start";
+    // The product's start, first of its constructors and before any of its
+    // code: the process key, which it draws itself where the runtime's own
+    // constructor has not yet run (Mach-O orders priorities only within one
+    // object), then the static-string hash table, or the runtime's own when
+    // it has no literals. A library always has one, since its exports' entry
+    // calls it (`product_entry`); a program without literals lists none, so
+    // one that calls nothing of the runtime links without it. The C backend's
+    // start is the same function.
+    let library = program.product == Product::Library;
+    if literal_count > 0 || library {
+        let (table, count) = if literal_count > 0 {
+            let count = nts_core::hir::layout::RUNTIME_STATIC_STRINGS as usize + literal_count;
+            ("@nts_static_hashes", count)
+        } else {
+            ("null", 0)
+        };
+        let name = nts_codegen_common::product::START;
         match runtime_call::call(
             Site::synthetic(program, name),
             platform,
             "nts_program_start",
             &[
-                Operand::new("ptr", "@nts_static_hashes"),
+                Operand::new("ptr", table),
                 Operand::new("i32", count.to_string()),
             ],
         ) {
+            Ok(call) if library => {
+                // Once: an export may have started the product before this
+                // constructor runs, and the runtime refuses a second table.
+                // Readiness is set last, once all of the state is there.
+                let ready = nts_codegen_common::product::READY;
+                let _ = writeln!(
+                    text,
+                    "define internal void @{name}() cold noinline {{\n  \
+                     %ready.byte = load atomic i8, ptr @{ready} monotonic, align 1\n  \
+                     %ready = icmp ne i8 %ready.byte, 0\n  \
+                     br i1 %ready, label %started, label %start\n\
+                     start:\n  {call}\n  \
+                     store atomic i8 1, ptr @{ready} release, align 1\n  \
+                     br label %started\n\
+                     started:\n  ret void\n}}"
+                );
+                constructors.push((priority::PRODUCT_START, name));
+            }
             Ok(call) => {
                 let _ = writeln!(
                     text,
                     "define internal void @{name}() {{\n  {call}\n  ret void\n}}"
                 );
-                constructors.push((priority::PROGRAM_START, name));
+                constructors.push((priority::PRODUCT_START, name));
             }
             Err(diagnostic) => diagnostics.push(diagnostic),
         }
@@ -3390,9 +3418,8 @@ fn own_constructors(
         // that links any of them links this too (`nts build`'s library path).
         // Last, after the registrars, since it can construct their classes:
         // its own priority says so, as list order cannot. The evaluation is
-        // one of the library's exports, so it enters through the host entry
-        // like the others, which starts the runtime where the runtime's own
-        // constructor runs after this one.
+        // one of the library's exports, so it enters through the product's
+        // entry like the others.
         let name = "nts_auto_init";
         let evaluation = nts_core::hir::lower::MODULE_INIT;
         match DirectCallee::compiled(
@@ -4955,11 +4982,7 @@ fn function(
     let (linkage, defined, entry) = definition(program, func, platform);
     // A library's export is a host's entry: the host can call it before any
     // constructor of the library or the runtime has run.
-    let host_entry = if program.product == Product::Library && public {
-        Some(host_entry(func, platform)?)
-    } else {
-        None
-    };
+    let host_entry = (program.product == Product::Library && public).then(product_entry);
     let source = program.source_symbols.function(&func.name);
     concat::emit_wrappers(
         &mut out,
@@ -5159,28 +5182,27 @@ fn function(
 /// The label a library's export continues at once its host entry has passed.
 const HOST_ENTERED: &str = "host.entered";
 
-/// A library's export enters through the runtime's host entry, as the C
-/// backend's calls `nts_host_entry`: a relaxed load of whether the process
-/// hash key is drawn, a branch expected taken, and the runtime's start, which
-/// draws it, when it is not. After the entry block's allocas, which stay where
-/// LLVM promotes them; [`HOST_ENTERED`] is where the block's operations go on.
-fn host_entry(func: &Func, platform: Platform) -> Result<Vec<String>, Diagnostic> {
-    let start = runtime_call::call(
-        Site::function(func),
-        platform,
-        "nts_program_start",
-        &[Operand::new("ptr", "null"), Operand::new("i32", "0")],
-    )?;
-    Ok(vec![
-        "%host.byte = load atomic i8, ptr @nts_hash_key_ready monotonic, align 1".to_owned(),
+/// A library's export enters through its product's entry: a relaxed load of
+/// the product's readiness (`nts_codegen_common::product::READY`), a branch
+/// expected taken, and the product's start, which establishes the key and the
+/// literal table together, when it is not. After the entry block's allocas,
+/// which stay where LLVM promotes them; [`HOST_ENTERED`] is where the block's
+/// operations go on. The C backend's `__nts_product_entry`.
+fn product_entry() -> Vec<String> {
+    let ready = nts_codegen_common::product::READY;
+    // The product's start (`nts_codegen_common::product::START`) by its
+    // name, which the call audit reads as the module's own callee rather than
+    // an unchecked runtime helper.
+    vec![
+        format!("%host.byte = load atomic i8, ptr @{ready} monotonic, align 1"),
         "%host.ready = icmp ne i8 %host.byte, 0".to_owned(),
         "%host.expected = call i1 @llvm.expect.i1(i1 %host.ready, i1 true)".to_owned(),
         format!("br i1 %host.expected, label %{HOST_ENTERED}, label %host.start"),
         "host.start:".to_owned(),
-        start,
+        "call void @__nts_product_start()".to_owned(),
         format!("br label %{HOST_ENTERED}"),
         format!("{HOST_ENTERED}:"),
-    ])
+    ]
 }
 
 fn census_scope(func: &Func, platform: Platform, value: &str) -> Result<String, Diagnostic> {

@@ -1571,7 +1571,12 @@ pub fn emit_planned_for_census<'p>(
         };
     emit_descriptors(&mut data, &origin, &descriptors);
     emit_templates(&mut data, program, &literals, &literals.templates(&kept));
-    emit_literals(&mut writer, &origin, &literals.definitions(&kept));
+    emit_literals(
+        &mut writer,
+        &origin,
+        &literals.definitions(&kept),
+        program.product,
+    );
     writer.append(data);
     let mut published_values = rustc_hash::FxHashMap::default();
     if let Err(diagnostic) = emit_globals(&mut writer, program, &mut published_values) {
@@ -3680,7 +3685,12 @@ fn float_literal(value: f64) -> String {
 /// key is drawn and before any program code runs. Nothing is hashed at compile
 /// time. An index rather than a pointer, which would cost each literal a load
 /// relocation and eight bytes.
-fn emit_literals(writer: &mut CodeWriter, origin: &Origin, literals: &[(usize, JsText)]) {
+fn emit_literals(
+    writer: &mut CodeWriter,
+    origin: &Origin,
+    literals: &[(usize, JsText)],
+    product: Product,
+) {
     let first = nts_core::hir::layout::RUNTIME_STATIC_STRINGS as usize;
     for (at, (index, text)) in literals.iter().enumerate() {
         let slot = first + at;
@@ -3718,27 +3728,61 @@ fn emit_literals(writer: &mut CodeWriter, origin: &Origin, literals: &[(usize, J
             ),
         );
     }
-    // The program's start, first of its constructors and before any of its
+    // The product's start, first of its constructors and before any of its
     // code: the process key, which it draws itself where the runtime's own
-    // constructor has not yet run, then the static-string hash table. A
-    // program without literals keeps the runtime's own table and lists no
-    // start, so one that calls nothing of the runtime links without it; a
-    // library's evaluation at load starts the runtime itself.
-    if !literals.is_empty() {
+    // constructor has not yet run, then the static-string hash table, or the
+    // runtime's own when it has no literals. A library always has one, since
+    // its exports' entry calls it; a program without literals lists none, so
+    // one that calls nothing of the runtime links without it. The LLVM
+    // backend's start is the same function.
+    let library = product == Product::Library;
+    if literals.is_empty() && !library {
+        return;
+    }
+    let start = nts_codegen_common::product::START;
+    let ready = nts_codegen_common::product::READY;
+    let priority = nts_codegen_common::constructors::PRODUCT_START;
+    let install = if literals.is_empty() {
+        "nts_program_start(NULL, 0u);".to_owned()
+    } else {
         let count = first + literals.len();
         writer.line(
             origin,
             format!("static uint32_t __nts_static_hashes[{count}];"),
         );
+        format!("nts_program_start(__nts_static_hashes, {count}u);")
+    };
+    if library {
+        // Once: an export may have started the product before this
+        // constructor runs, and the runtime refuses a second table. Readiness
+        // is set last, once all of the state is there. Every export enters
+        // through `__nts_product_entry`: a relaxed load and a branch
+        // predicted taken, the start out of line.
+        writer.line(origin, format!("static uint8_t {ready};"));
         writer.line(
             origin,
             format!(
-                "__attribute__((constructor({}))) static void __nts_program_start(void) {{ nts_program_start(__nts_static_hashes, {count}u); }}",
-                nts_codegen_common::constructors::PROGRAM_START
+                "__attribute__((constructor({priority}), cold, noinline)) static void {start}(void) {{ \
+                 if (__atomic_load_n(&{ready}, __ATOMIC_RELAXED)) return; {install} \
+                 __atomic_store_n(&{ready}, 1, __ATOMIC_RELEASE); }}"
             ),
         );
-        writer.blank(origin);
+        writer.line(
+            origin,
+            format!(
+                "static inline void __nts_product_entry(void) {{ \
+                 if (__builtin_expect(!__atomic_load_n(&{ready}, __ATOMIC_RELAXED), 0)) {start}(); }}"
+            ),
+        );
+    } else {
+        writer.line(
+            origin,
+            format!(
+                "__attribute__((constructor({priority}))) static void {start}(void) {{ {install} }}"
+            ),
+        );
     }
+    writer.blank(origin);
 }
 
 /// Immutable arrays are static data. Their identity is the source site rather
@@ -5915,7 +5959,7 @@ fn emit_func(
         && context.program.source_symbols.is_public(func.name.as_str())
     {
         writer.indent();
-        writer.line(&func.origin, "nts_host_entry();");
+        writer.line(&func.origin, "__nts_product_entry();");
         writer.dedent();
     }
     emit_body(writer, func, context, &cold_copies)?;
@@ -7964,7 +8008,7 @@ mod tests {
             .map(|(at, text)| (at * 3 + 1, text))
             .collect();
         let mut writer = CodeWriter::new();
-        emit_literals(&mut writer, &origin, &pooled);
+        emit_literals(&mut writer, &origin, &pooled, Product::Program);
         let first = nts_core::hir::layout::RUNTIME_STATIC_STRINGS as usize;
         for (at, (index, text)) in pooled.iter().enumerate() {
             let slot = first + at;
@@ -8008,7 +8052,7 @@ mod tests {
         );
         assert!(
             text.contains(&format!(
-                "__attribute__((constructor(103))) static void __nts_program_start(void) {{ nts_program_start(__nts_static_hashes, {count}u); }}"
+                "__attribute__((constructor(103))) static void __nts_product_start(void) {{ nts_program_start(__nts_static_hashes, {count}u); }}"
             )),
             "{text}"
         );
@@ -8025,10 +8069,63 @@ mod tests {
             span: Span::new(0, 1),
         });
         let mut writer = CodeWriter::new();
-        emit_literals(&mut writer, &origin, &[]);
+        emit_literals(&mut writer, &origin, &[], Product::Program);
         let text = writer.text();
         assert!(!text.contains("__nts_static_hashes"), "{text}");
         assert!(!text.contains("nts_program_start"), "{text}");
+    }
+
+    /// A library always has its start, which its exports' entry calls: with
+    /// its literal table when it has literals, and with none when it has not.
+    /// Once, by its readiness, which it sets after the table is installed,
+    /// so an export's entry never sees half of the state.
+    #[test]
+    fn a_librarys_start_establishes_its_whole_state_once() {
+        use nts_diagnostics::{Location, SourceId, Span};
+
+        let origin = Origin::source(Location {
+            file: SourceId(0),
+            span: Span::new(0, 1),
+        });
+        let start = |literals: &[(usize, JsText)]| {
+            let mut writer = CodeWriter::new();
+            emit_literals(&mut writer, &origin, literals, Product::Library);
+            writer
+                .text()
+                .lines()
+                .find(|line| line.contains("static void __nts_product_start(void)"))
+                .map(str::to_owned)
+                .unwrap_or_default()
+        };
+        let first = nts_core::hir::layout::RUNTIME_STATIC_STRINGS;
+        assert_eq!(
+            start(&[(0, JsText::from("a"))]),
+            format!(
+                "__attribute__((constructor(103), cold, noinline)) static void __nts_product_start(void) {{ \
+                 if (__atomic_load_n(&__nts_product_ready, __ATOMIC_RELAXED)) return; \
+                 nts_program_start(__nts_static_hashes, {}u); \
+                 __atomic_store_n(&__nts_product_ready, 1, __ATOMIC_RELEASE); }}",
+                first + 1
+            )
+        );
+        assert_eq!(
+            start(&[]),
+            "__attribute__((constructor(103), cold, noinline)) static void __nts_product_start(void) { \
+             if (__atomic_load_n(&__nts_product_ready, __ATOMIC_RELAXED)) return; \
+             nts_program_start(NULL, 0u); \
+             __atomic_store_n(&__nts_product_ready, 1, __ATOMIC_RELEASE); }"
+        );
+        let mut writer = CodeWriter::new();
+        emit_literals(&mut writer, &origin, &[], Product::Library);
+        assert!(
+            writer.text().contains(
+                "static inline void __nts_product_entry(void) { \
+                 if (__builtin_expect(!__atomic_load_n(&__nts_product_ready, __ATOMIC_RELAXED), 0)) \
+                 __nts_product_start(); }"
+            ),
+            "{}",
+            writer.text()
+        );
     }
 
     #[test]

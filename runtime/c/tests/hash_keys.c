@@ -88,19 +88,18 @@ static uint32_t static_hashes[NTS_RUNTIME_STATIC_STRINGS + LITERALS];
  * draw the key itself; its first code then hashes a literal at once, and the
  * runtime's own constructor, after it, must keep that key. */
 static uint32_t early_hash;
-/* A relaunched process can first enter as a host enters a library, from a
- * constructor of its own before the runtime's (`NTS_HASH_KEYS_EARLY=entry`):
- * through `nts_host_entry`, which draws the key, then a number is hashed at
- * once. Or it can hash with no entry at all (`=none`), which `NTS_POISON`
- * refuses by name. */
-static uint32_t entry_hash;
+/* A relaunched process can instead reach a hash with only part of that state,
+ * which `NTS_POISON` refuses by name: a number hashed before any start
+ * (`NTS_HASH_KEYS_EARLY=none`), or a literal hashed after a start that drew
+ * the key and installed no table (`=key-only`), which is half of a product
+ * with literals. */
 __attribute__((constructor(101))) static void program_loads(void) {
   const char *early = getenv("NTS_HASH_KEYS_EARLY");
-  if (early && strcmp(early, "entry") == 0) {
-    nts_host_entry();
-    entry_hash = stored_hash(nts_value_of_number(19), NTS_KEY_NUMBER);
-  } else if (early && strcmp(early, "none") == 0) {
-    entry_hash = stored_hash(nts_value_of_number(19), NTS_KEY_NUMBER);
+  if (early && strcmp(early, "none") == 0) {
+    (void)stored_hash(nts_value_of_number(19), NTS_KEY_NUMBER);
+  } else if (early && strcmp(early, "key-only") == 0) {
+    nts_program_start(NULL, 0);
+    (void)stored_hash(string_value(STRING(early_literal)), NTS_KEY_STRING);
   }
   nts_program_start(static_hashes, NTS_RUNTIME_STATIC_STRINGS + LITERALS);
   early_hash = stored_hash(string_value(STRING(early_literal)), NTS_KEY_STRING);
@@ -406,21 +405,23 @@ static void each_process_draws_its_own_key(void) {
 #endif
 }
 
-/* A host that enters before the runtime's constructor, as a library's
- * consumer can from a constructor of its own: its entry draws the key, the
- * constructor after it keeps that key, and a number hashed at the entry is
- * found under it from `main`. A hash with no entry at all before the key is
- * drawn is a runtime defect, which `NTS_POISON` refuses by name. */
-static void a_host_entry_draws_the_key_first(void) {
-  const struct child entered = run_child(NULL, false, "entry");
-  ok("a host's entry before the runtime's constructor draws the key it keeps",
-     exited(&entered, 0) && strstr(entered.out, " entry kept") != NULL);
+/* A product's start establishes its whole hash state, the key and its
+ * literal table together (`program_loads`, before the runtime's constructor).
+ * A hash that finds only part of it is a defect, which `NTS_POISON` refuses by
+ * name: one before any start, and a literal's after a start that installed no
+ * table, where a release build would read past the runtime's own. */
+static void a_hash_before_the_products_start_is_refused(void) {
 #if defined(NTS_POISON) && NTS_POISON
-  const struct child unentered = run_child(NULL, false, "none");
-  ok("a hash with no entry before the key is drawn is refused",
-     WIFSIGNALED(unentered.status) &&
-         strstr(unentered.err,
+  const struct child unstarted = run_child(NULL, false, "none");
+  ok("a hash before any start is refused",
+     WIFSIGNALED(unstarted.status) &&
+         strstr(unstarted.err,
                 "a key was hashed before the process key was drawn") != NULL);
+  const struct child key_only = run_child(NULL, false, "key-only");
+  ok("a literal hashed after a start without its table is refused",
+     WIFSIGNALED(key_only.status) &&
+         strstr(key_only.err, "static string 258 is outside the static-string "
+                              "hash table of 258") != NULL);
 #endif
 }
 
@@ -428,12 +429,8 @@ int main(int argc, char **argv) {
   self = argv[0];
   if (argc > 1 && strcmp(argv[1], "--print") == 0) {
     NtsString *keyed = text("keyed");
-    printf("%08x %08x%s\n", stored_hash(string_value(keyed), NTS_KEY_STRING),
-           stored_hash(nts_value_of_number(1.5), NTS_KEY_NUMBER),
-           entry_hash == 0 ? ""
-           : entry_hash == stored_hash(nts_value_of_number(19), NTS_KEY_NUMBER)
-               ? " entry kept"
-               : " entry lost");
+    printf("%08x %08x\n", stored_hash(string_value(keyed), NTS_KEY_STRING),
+           stored_hash(nts_value_of_number(1.5), NTS_KEY_NUMBER));
     nts_release(keyed);
     return 0;
   }
@@ -443,6 +440,6 @@ int main(int argc, char **argv) {
   a_bigint_hashes_in_order();
   a_literal_raced_on_two_threads_keeps_one_hash();
   each_process_draws_its_own_key();
-  a_host_entry_draws_the_key_first();
+  a_hash_before_the_products_start_is_refused();
   return failures != 0;
 }

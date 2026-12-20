@@ -3324,6 +3324,9 @@ const char *nts_thrown_class(NtsValue value) {
   return object && object->descriptor ? object->descriptor->name : NULL;
 }
 
+/* The process key, drawn unless it is drawn (below). */
+static void nts_hash_key_draw(void);
+
 /* A callback bridge is entering compiled code. Paired with `nts_callback_leave`
    around the call and nothing else, so the count is the number of foreign
    frames between here and the outermost landing. */
@@ -3344,10 +3347,13 @@ const char *nts_thrown_class(NtsValue value) {
  * one here would be a second answer to a question the host already owns.
  * Stated rather than papered over. */
 void nts_callback_enter(void) {
-  /* A host's entry, as a library's export is (`nts_host_entry`): a host can
-   * call a method of a class the program registered, or a callback it was
-   * handed, from its own constructor. */
-  nts_host_entry();
+  /* A host can call a method of a class the product registered, or a
+   * callback it was handed, from its own constructor. Either exists only once
+   * the product's code or its registrars have run, and its start (103) runs
+   * before both in the same object, the key and the literal table together.
+   * Only a program without literals has no start; for it the key is the
+   * whole of its hash state, which this draws unless it is drawn. */
+  nts_hash_key_draw();
   if (!nts_is_owner_thread()) {
     fprintf(stderr, "nts: a callback entered compiled code from a thread this "
                     "environment does not own\n");
@@ -11091,8 +11097,8 @@ static inline __attribute__((always_inline)) uint64_t nts_keyed_hash_words(
  * never unkeyed: what it changes is only that the key is known to whoever set
  * it, as Python's `PYTHONHASHSEED` does. The gate refuses it from a caller. */
 static NtsHashKey nts_hash_process_key;
-/* Nonzero once it is drawn (`nts_host_entry`). */
-uint8_t nts_hash_key_ready;
+/* Nonzero once it is drawn. */
+static uint8_t nts_hash_key_ready;
 #if NTS_POISON || !defined(__OPTIMIZE__)
 /* The key as it was drawn, against which a later draw checks it never
  * changed. */
@@ -11202,9 +11208,9 @@ _Static_assert(sizeof(NtsHashSecret) % sizeof(uint64_t) == 0,
 
 /* Draws the key unless it is drawn: never twice, since a hash already kept
  * stays valid only under the key it was made with. Whoever reaches the
- * runtime first draws it -- the runtime's constructor, a program's start or a
- * host's entry (`nts_host_entry`) -- on the thread that entered, before the
- * runtime has handed anything to another. */
+ * runtime first draws it -- the runtime's constructor, a product's start
+ * (`nts_program_start`) or a callback's entry (`nts_callback_enter`) -- on the
+ * thread that entered, before the runtime has handed anything to another. */
 static void nts_hash_key_draw(void) {
   if (__atomic_load_n(&nts_hash_key_ready, __ATOMIC_RELAXED)) {
 #if NTS_POISON || !defined(__OPTIMIZE__)
@@ -11231,8 +11237,8 @@ static void nts_hash_key_draw(void) {
 /* Before every host and addon constructor the format orders after it: only
  * the CPU check, at 101, comes earlier. A loaded addon draws its own runtime's
  * key as it loads. Nothing relies on this order, which Mach-O keeps only
- * within one object: a program's start and a host's entry draw the key too
- * (`nts_program_start`, `nts_host_entry`). */
+ * within one object: a product's start draws the key too
+ * (`nts_program_start`). */
 __attribute__((constructor(102))) static void nts_hash_key_at_load(void) {
   nts_hash_key_draw();
 }
