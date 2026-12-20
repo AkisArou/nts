@@ -182,42 +182,11 @@ fn constructor_lists(module: &str) -> Vec<String> {
         .collect()
 }
 
-/// A library's exports are host entries: its consumer can call one from a
-/// constructor of its own before the library's constructors or the runtime's
-/// have run (Mach-O orders priorities only within one object), so each
-/// starts with the product's entry, which runs the product's start unless
-/// the product is ready. A library always has that start, here with no
-/// literals and so no table, once, from its first constructor too. Its
-/// control: the same module built into a program, whose functions are
-/// entered only after load, reads no such flag, and one without literals
-/// lists no constructor, so it links without the runtime when it calls
-/// nothing of it.
-#[test]
-fn a_librarys_exports_enter_through_the_products_start() {
-    let (called, program) = rendered(
-        "host-entry",
-        "let calls = 0;
-        export function twice(n: number): number {
-          calls = calls + 1;
-          return n * 2 + calls;
-        }",
-    );
-    assert!(!called.contains("@nts_static_hashes"), "{called}");
-    assert!(constructor_lists(&called).is_empty(), "{called}");
-    assert!(!called.contains("@__nts_product_ready"), "{called}");
-    assert!(!called.contains("@__nts_product_start"), "{called}");
-    assert!(!called.contains("call void @nts_program_start"), "{called}");
-    let program: &hir::Program = &program;
+/// `program`'s module emitted as a library.
+fn library_of(program: &hir::Program) -> nts_codegen_llvm::Emitted {
     let symbols = std::rc::Rc::new(nts_codegen_common::source_symbols::SourceSymbols::new(
         program,
     ));
-    let initializer = symbols.function(hir::lower::MODULE_INIT);
-    let twice = program
-        .funcs
-        .iter()
-        .find(|func| func.exported)
-        .map(|func| symbols.function(&func.name))
-        .expect("the exported function");
     let library = nts_codegen_llvm::emit_for_census(
         program,
         nts_codegen_llvm::Platform::SYSV_X86_64,
@@ -227,6 +196,61 @@ fn a_librarys_exports_enter_through_the_products_start() {
         nts_codegen_llvm::Product::Library,
     );
     assert!(library.diagnostics.is_empty(), "{:?}", library.diagnostics);
+    library
+}
+
+/// The text of `symbol`'s definition in `module`, up to its closing brace.
+fn body_of(module: &str, symbol: &str) -> String {
+    let at = module
+        .lines()
+        .position(|line| line.starts_with("define") && line.contains(&format!(" @{symbol}(")))
+        .unwrap_or_else(|| panic!("no definition of {symbol}: {module}"));
+    module
+        .lines()
+        .skip(at)
+        .take_while(|line| *line != "}")
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A library that calls the runtime enters each export through its start:
+/// its consumer can call one from a constructor of its own before the
+/// library's constructors or the runtime's have run (Mach-O orders priorities
+/// only within one object), from any thread, and the export may hash under
+/// the key. So each export starts with an acquire load of the runtime's
+/// readiness and a branch predicted taken, with a call to the start when it
+/// is clear; the start is a plain call, which the runtime runs once however
+/// many threads enter, here with no literals and so no table. Its control:
+/// the same module built into a program, whose functions are entered only
+/// after load, reads no such flag, and one without literals lists no start.
+#[test]
+fn a_librarys_exports_enter_through_the_products_start() {
+    let (called, program) = rendered(
+        "host-entry",
+        "let calls = 0;
+        export function counted(k: number): number {
+          const seen = new Map<number, number>();
+          seen.set(k, 1);
+          calls = calls + 1;
+          return seen.size + calls;
+        }",
+    );
+    assert!(!called.contains("@nts_static_hashes"), "{called}");
+    assert!(constructor_lists(&called).is_empty(), "{called}");
+    assert!(!called.contains("@nts_product_state"), "{called}");
+    assert!(!called.contains("@__nts_product_start"), "{called}");
+    assert!(!called.contains("call void @nts_program_start"), "{called}");
+    let program: &hir::Program = &program;
+    assert!(hir::runtime::uses_runtime_helper(program));
+    let symbols = nts_codegen_common::source_symbols::SourceSymbols::new(program);
+    let initializer = symbols.function(hir::lower::MODULE_INIT);
+    let counted = program
+        .funcs
+        .iter()
+        .find(|func| func.exported)
+        .map(|func| symbols.function(&func.name))
+        .expect("the exported function");
+    let library = library_of(program);
     assert_eq!(
         constructor_lists(&library.text),
         [
@@ -240,39 +264,20 @@ fn a_librarys_exports_enter_through_the_products_start() {
     assert!(
         library
             .text
-            .contains("@__nts_product_ready = internal global i8 0\n")
+            .contains("@nts_product_state = external global i8\n")
             && library.text.contains(
                 "define internal void @__nts_product_start() cold noinline {\n  \
-             %ready.byte = load atomic i8, ptr @__nts_product_ready monotonic, align 1\n  \
-             %ready = icmp ne i8 %ready.byte, 0\n  \
-             br i1 %ready, label %started, label %start\n\
-             start:\n  \
-             call void @nts_program_start(ptr null, i32 0)\n  \
-             store atomic i8 1, ptr @__nts_product_ready release, align 1\n  \
-             br label %started\n\
-             started:\n  ret void\n}"
+                 call void @nts_program_start(ptr null, i32 0)\n  ret void\n}"
             ),
-        "the library's start runs once and sets its readiness last: {}",
+        "the start is the runtime's once-only call: {}",
         library.text
     );
-    let body = |symbol: &str| -> String {
-        let text = &library.text;
-        let at = text
-            .lines()
-            .position(|line| line.starts_with("define") && line.contains(&format!(" @{symbol}(")))
-            .unwrap_or_else(|| panic!("no definition of {symbol}: {text}"));
-        text.lines()
-            .skip(at)
-            .take_while(|line| *line != "}")
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    for symbol in [twice.as_str(), initializer.as_str()] {
-        let body = body(symbol);
+    for symbol in [counted.as_str(), initializer.as_str()] {
+        let body = body_of(&library.text, symbol);
         assert!(
             body.contains(
-                "  %host.byte = load atomic i8, ptr @__nts_product_ready monotonic, align 1\n  \
-                 %host.ready = icmp ne i8 %host.byte, 0\n  \
+                "  %host.state = load atomic i8, ptr @nts_product_state acquire, align 1\n  \
+                 %host.ready = icmp eq i8 %host.state, 2\n  \
                  %host.expected = call i1 @llvm.expect.i1(i1 %host.ready, i1 true)\n  \
                  br i1 %host.expected, label %host.entered, label %host.start\n\
                  host.start:\n  \
@@ -290,6 +295,33 @@ fn a_librarys_exports_enter_through_the_products_start() {
         "the evaluation, an export itself, enters through the product's start: {}",
         library.text
     );
+}
+
+/// A library that calls nothing of the runtime and has no literals has no
+/// start and no entry: it hashes nothing, and names nothing of the runtime,
+/// so it links without it (`docs/targets/native.md`).
+#[test]
+fn a_library_that_calls_no_runtime_helper_has_no_start() {
+    let (_, program) = rendered(
+        "runtime-free",
+        "export function answer(): number {
+          return 42;
+        }",
+    );
+    let program: &hir::Program = &program;
+    assert!(!hir::runtime::uses_runtime_helper(program));
+    let library = library_of(program);
+    // The module declares every runtime helper, the start's included; only a
+    // call or a definition names one to the linker.
+    for name in [
+        "@nts_product_state",
+        "@__nts_product_start",
+        "call void @nts_program_start",
+        "@nts_static_hashes",
+    ] {
+        assert!(!library.text.contains(name), "{name}: {}", library.text);
+    }
+    assert!(!library.text.contains("%host."), "{}", library.text);
 }
 
 /// A library's module evaluation runs at load from the module's one
@@ -315,19 +347,9 @@ fn a_librarys_evaluation_joins_the_modules_one_constructor_list() {
     );
     assert!(!called.contains("@nts_auto_init"), "{called}");
     let program: &hir::Program = &program;
-    let symbols = std::rc::Rc::new(nts_codegen_common::source_symbols::SourceSymbols::new(
-        program,
-    ));
-    let initializer = symbols.function(hir::lower::MODULE_INIT);
-    let library = nts_codegen_llvm::emit_for_census(
-        program,
-        nts_codegen_llvm::Platform::SYSV_X86_64,
-        symbols,
-        nts_codegen_common::release::Counting::Off,
-        None,
-        nts_codegen_llvm::Product::Library,
-    );
-    assert!(library.diagnostics.is_empty(), "{:?}", library.diagnostics);
+    let initializer = nts_codegen_common::source_symbols::SourceSymbols::new(program)
+        .function(hir::lower::MODULE_INIT);
+    let library = library_of(program);
     assert_eq!(
         constructor_lists(&library.text),
         [
@@ -340,9 +362,9 @@ fn a_librarys_evaluation_joins_the_modules_one_constructor_list() {
     // A library with literals establishes them with its key wherever it
     // starts: the start installs its table, and no path starts it without.
     assert!(
-        library
-            .text
-            .contains("start:\n  call void @nts_program_start(ptr @nts_static_hashes, i32 "),
+        library.text.contains(
+            "cold noinline {\n  call void @nts_program_start(ptr @nts_static_hashes, i32 "
+        ),
         "{}",
         library.text
     );

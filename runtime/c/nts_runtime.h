@@ -1370,20 +1370,30 @@ static inline void nts_str_set_word(NtsString *s, uint32_t word) {
  * of its code runs: it draws the process key unless the runtime's own
  * constructor (102) already has, then installs the product's table of
  * `count` words, its literals included, or keeps the runtime's own when
- * `table` is null. Each product calls it from its one start
- * (`__nts_product_start`, which the compiler emits): a program from its first
- * constructor (priority 103) when it has literals, and a library always, from
- * that constructor and from every export when the product is not yet ready,
- * since a consumer's own constructor can call an export before the library's
- * constructors or the runtime's have run. The start passes its own table, so
- * whoever runs it establishes the key and the table together. Drawing the key
- * here rather than trusting the priority is what keeps the order where a
- * priority cannot: Mach-O orders constructors by priority only within one
- * object, and a consumer's link can place the runtime's object after the
- * product's. A second product's table aborts, since a runtime serves one
- * product; so does one too short for the runtime's own words. */
+ * `table` is null, and sets `nts_product_state` to `NTS_PRODUCT_READY` last.
+ * It does so once per process however many threads call it at once: the
+ * first runs it, and the others wait for it (the platform's once) and never
+ * install a second time; a start that ran twice would stop by name.
+ * Each product calls it from its one start (`__nts_product_start`, which the
+ * compiler emits): a program, when it has literals, from its first
+ * constructor (priority 103); a library, when it has literals or calls the
+ * runtime at all, from that constructor and from every export that does not
+ * find the product ready, with an acquire load, since a consumer's own
+ * constructor can call an export before the library's constructors or the
+ * runtime's have run, on as many threads as it likes. Drawing the key here
+ * rather than trusting the priority is what keeps the order where a priority
+ * cannot: Mach-O orders constructors by priority only within one object, and a
+ * consumer's link can place the runtime's object after the product's. A runtime
+ * serves one product, so a start offering a different table from the one
+ * installed aborts, as does a table too short for the runtime's own words. */
 #define NTS_RUNTIME_STATIC_STRINGS 258u
 void nts_program_start(uint32_t *table, uint32_t count);
+/* The state of the product this runtime serves (`nts_program_start`):
+ * unstarted, starting while its one start runs, then ready. */
+#define NTS_PRODUCT_UNSTARTED 0u
+#define NTS_PRODUCT_STARTING 1u
+#define NTS_PRODUCT_READY 2u
+extern uint8_t nts_product_state;
 
 /* Every string hash has its top bit set, so a static string's zero word means
  * not yet hashed. The tables' entry tags set the same bit (`NTS_MAP_TAG`),

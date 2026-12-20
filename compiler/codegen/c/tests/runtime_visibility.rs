@@ -226,7 +226,7 @@ fn two_products_in_one_process_keep_their_own_static_hash_tables() {
     assert!(
         !shared.status.success()
             && String::from_utf8_lossy(&shared.stderr).contains(
-                "a second program installed its static-string hash table into one runtime"
+                "a second program brought its own static-string hash table into one runtime"
             ),
         "one runtime took a second program's table:\n{}\n{}",
         String::from_utf8_lossy(&shared.stdout),

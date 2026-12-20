@@ -3466,6 +3466,33 @@ pub fn helper_names() -> impl Iterator<Item = &'static str> {
     SIGNATURES.iter().map(|it| it.0)
 }
 
+/// Whether any function of `program`, a nested one included, calls a helper
+/// of this catalog ([`helper_names`]).
+///
+/// Every hash the runtime takes -- a table key's, a symbol's, a static
+/// string's -- is taken inside such a helper, so a program that calls none
+/// hashes nothing, and links without the runtime when it builds nothing the
+/// runtime owns (`docs/targets/native.md`). A library that calls one has a
+/// start (`nts_codegen_common::product::START`), which draws the process key
+/// before an export can hash under it. Any helper counts, not only those that
+/// hash: a helper can hash inside itself, through the runtime's own internals,
+/// and a flag missed there would hash under no key, where a start too many
+/// costs a key draw at load and an acquire load in each export.
+#[must_use]
+pub fn uses_runtime_helper(program: &super::Program) -> bool {
+    program.funcs.iter().any(|func| {
+        func.blocks.iter().flat_map(|block| &block.ops).any(|&op| {
+            matches!(
+                &func.value(op).kind,
+                super::OpKind::Call {
+                    callee: super::Callee::External(name),
+                    ..
+                } if declared(name).is_some()
+            )
+        })
+    })
+}
+
 /// Whether a helper whose answer is an erased value (C's `NtsValue`) can hand
 /// the program an erased array it did not erase itself
 /// (`lower::printed::may_erase_an_array`).

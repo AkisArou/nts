@@ -103,30 +103,38 @@ collide, making every insert and lookup scan the whole table, so a `Map` or a
      its code runs. The start calls the runtime (`nts_program_start`), which
      draws the key unless the runtime's constructor (102) already has, then
      installs the product's table with its literals' words too, or keeps the
-     runtime's own when the product has no literals. A program with literals
-     starts from its first constructor, at priority 103, before every other
-     constructor of its own; one without lists no start, so one that calls
-     nothing of the runtime links without it. A library always has a start:
-     its consumer can call an export from a constructor of its own, before
-     any of the library's or the runtime's, so every function a library
-     exports, its evaluation at load included, enters through the product's
-     entry: a relaxed load of the product's own readiness and a branch
-     predicted taken, and the start when it is not ready. The start runs
-     once, from whichever comes first, and sets readiness only after the
-     table is installed, so no entry finds the key without the table. A
-     callback or class method a host can call exists only after its
-     product's start has run; its entry (`nts_callback_enter`) draws the key
-     unless it is drawn, which is the whole state of a program without
-     literals. A program's own functions, entered only after load, pay for
-     no entry, and no hash ever asks whether the key is drawn. The start
+     runtime's own when the product has no literals, and makes the product
+     ready last, with a release store (`nts_product_state`: unstarted,
+     starting, ready). The runtime does this once per process however many
+     threads call at once: the platform's own once (`pthread_once`,
+     `InitOnceExecuteOnce`) runs it on the first, and every other waits for
+     it and never installs a second time; the start claims the starting
+     state, so one that ran twice would stop by name. The key's
+     draw is its own once, since the runtime's constructor and a callback's
+     entry draw it too. A program with literals starts from its first
+     constructor, at priority 103, before every other constructor of its
+     own; one without lists no start. A library that calls a runtime helper
+     (`hir::runtime::uses_runtime_helper`) has a start, and so does one with
+     literals: its consumer can call an export from a constructor of its
+     own, before any of the library's or the runtime's, and from any thread,
+     so every function such a library exports, its evaluation at load
+     included, enters through the product's entry: an acquire load of the
+     runtime's product state and a branch predicted ready, and the start when
+     it is not. A thread that finds it ready reads the whole state. Every hash
+     is taken inside a runtime helper, so a library that calls none hashes
+     nothing; it has no start and no entry, names nothing of the runtime,
+     and links without it. A callback or class method a host can call exists
+     only after its product's start has run; its entry (`nts_callback_enter`)
+     draws the key unless it is drawn, which is the whole state of a program
+     without literals. A program's own functions, entered only after load,
+     pay for no entry, and no hash asks whether the key is drawn. The start
      draws the key rather than trust the priority because a priority orders
      constructors only as far as the object format keeps it: across a whole
      link on ELF and COFF, only within one object on Mach-O, where a
      consumer's link can place the runtime's object after the product's.
-     The key is drawn once, whichever comes first.
-     A runtime serves one product, so a second table is refused; each product
-     links its own runtime, with hidden symbols, so two addons in one process
-     each keep their own.
+     A runtime serves one product, so a start that offers a different table
+     from the one installed is refused; each product links its own runtime,
+     with hidden symbols, so two addons in one process each keep their own.
    - An index rather than a pointer to the word: a pointer costs every
      literal a load-time relocation and eight bytes of relocated data, where
      the index costs neither. One table for every static string rather than

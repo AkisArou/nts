@@ -735,6 +735,9 @@ struct Context<'a> {
     abi: NativeAbi,
     literals: &'a Literals,
     templates: bool,
+    /// Whether the product's exports enter through its start
+    /// ([`nts_codegen_common::product::Product::enters`]).
+    enters: bool,
     /// Values something in this function reads.
     ///
     /// A call whose result nobody wants still has to happen, so dead-code
@@ -1392,11 +1395,14 @@ pub fn emit_planned_for_census<'p>(
 
     let cycles = program.cycles();
     let typed = TypedReleases::plan(program, &cycles);
+    // Whether the product calls the runtime, which decides whether its
+    // exports enter through its start and whether it has one.
+    let uses_runtime_helper = nts_core::hir::runtime::uses_runtime_helper(program);
     let mut bodies = emit_bodies(
         program,
         abi,
         (&cycles, &typed),
-        &literals,
+        (&literals, program.product.enters(uses_runtime_helper)),
         &mut diagnostics,
         &mut refused,
     );
@@ -1575,7 +1581,7 @@ pub fn emit_planned_for_census<'p>(
         &mut writer,
         &origin,
         &literals.definitions(&kept),
-        program.product,
+        (program.product, uses_runtime_helper),
     );
     writer.append(data);
     let mut published_values = rustc_hash::FxHashMap::default();
@@ -2137,7 +2143,7 @@ fn emit_bodies<'a>(
     program: &'a Emission<'a>,
     abi: NativeAbi,
     (cycles, typed): (&nts_core::hir::Cycles, &TypedReleases),
-    literals: &Literals,
+    (literals, enters): (&Literals, bool),
     diagnostics: &mut Vec<Diagnostic>,
     refused: &mut Vec<String>,
 ) -> Vec<(String, CodeWriter, &'a Func, BodyUses)> {
@@ -2165,6 +2171,7 @@ fn emit_bodies<'a>(
             abi,
             literals: &body_literals,
             templates,
+            enters,
             read: values_read(func),
             uses: RefCell::default(),
         };
@@ -3681,7 +3688,7 @@ fn float_literal(value: f64) -> String {
 /// whose words after the runtime's own (`RUNTIME_STATIC_STRINGS`) are the
 /// program's literals, in this order: `.bss` words that the runtime fills
 /// under the process key the first time each literal is hashed
-/// (`nts_hash_string`). The table is installed by a constructor, after the
+/// (`nts_hash_string`). The product's start installs the table, after the
 /// key is drawn and before any program code runs. Nothing is hashed at compile
 /// time. An index rather than a pointer, which would cost each literal a load
 /// relocation and eight bytes.
@@ -3689,7 +3696,7 @@ fn emit_literals(
     writer: &mut CodeWriter,
     origin: &Origin,
     literals: &[(usize, JsText)],
-    product: Product,
+    (product, uses_runtime_helper): (Product, bool),
 ) {
     let first = nts_core::hir::layout::RUNTIME_STATIC_STRINGS as usize;
     for (at, (index, text)) in literals.iter().enumerate() {
@@ -3729,18 +3736,17 @@ fn emit_literals(
         );
     }
     // The product's start, first of its constructors and before any of its
-    // code: the process key, which it draws itself where the runtime's own
-    // constructor has not yet run, then the static-string hash table, or the
-    // runtime's own when it has no literals. A library always has one, since
-    // its exports' entry calls it; a program without literals lists none, so
-    // one that calls nothing of the runtime links without it. The LLVM
-    // backend's start is the same function.
-    let library = product == Product::Library;
-    if literals.is_empty() && !library {
+    // code, when it has one (`Product::starts`): a call to the runtime, which
+    // establishes the process key and the static-string hash table, or keeps
+    // the runtime's own when it has no literals, once however many threads
+    // ask. A library's exports call it too, through `__nts_product_entry`:
+    // an acquire load of the runtime's product state, which pairs with the
+    // release store that makes it ready, and a branch predicted ready, the
+    // start out of line. The LLVM backend's start and entry are the same.
+    if !product.starts(literals.len(), uses_runtime_helper) {
         return;
     }
     let start = nts_codegen_common::product::START;
-    let ready = nts_codegen_common::product::READY;
     let priority = nts_codegen_common::constructors::PRODUCT_START;
     let install = if literals.is_empty() {
         "nts_program_start(NULL, 0u);".to_owned()
@@ -3752,33 +3758,26 @@ fn emit_literals(
         );
         format!("nts_program_start(__nts_static_hashes, {count}u);")
     };
-    if library {
-        // Once: an export may have started the product before this
-        // constructor runs, and the runtime refuses a second table. Readiness
-        // is set last, once all of the state is there. Every export enters
-        // through `__nts_product_entry`: a relaxed load and a branch
-        // predicted taken, the start out of line.
-        writer.line(origin, format!("static uint8_t {ready};"));
+    writer.line(
+        origin,
+        format!(
+            "__attribute__((constructor({priority}), cold, noinline)) static void {start}(void) {{ {install} }}"
+        ),
+    );
+    if product.enters(uses_runtime_helper) {
+        let state = nts_codegen_common::product::STATE;
+        let ready = nts_codegen_common::product::READY;
         writer.line(
             origin,
             format!(
-                "__attribute__((constructor({priority}), cold, noinline)) static void {start}(void) {{ \
-                 if (__atomic_load_n(&{ready}, __ATOMIC_RELAXED)) return; {install} \
-                 __atomic_store_n(&{ready}, 1, __ATOMIC_RELEASE); }}"
+                "_Static_assert(NTS_PRODUCT_READY == {ready}u, \"the runtime's ready product differs\");"
             ),
         );
         writer.line(
             origin,
             format!(
                 "static inline void __nts_product_entry(void) {{ \
-                 if (__builtin_expect(!__atomic_load_n(&{ready}, __ATOMIC_RELAXED), 0)) {start}(); }}"
-            ),
-        );
-    } else {
-        writer.line(
-            origin,
-            format!(
-                "__attribute__((constructor({priority}))) static void {start}(void) {{ {install} }}"
+                 if (__builtin_expect(__atomic_load_n(&{state}, __ATOMIC_ACQUIRE) != {ready}u, 0)) {start}(); }}"
             ),
         );
     }
@@ -5954,10 +5953,8 @@ fn emit_func(
     concat::emit_wrappers(writer, func, context, &cold_copies);
     writer.line(&func.origin, format!("{signature} {{"));
     // A library's export is a host's entry: the host can call it before any
-    // constructor of the library or the runtime has run.
-    if context.program.product == Product::Library
-        && context.program.source_symbols.is_public(func.name.as_str())
-    {
+    // constructor of the library or the runtime has run, on any thread.
+    if context.enters && context.program.source_symbols.is_public(func.name.as_str()) {
         writer.indent();
         writer.line(&func.origin, "__nts_product_entry();");
         writer.dedent();
@@ -8008,7 +8005,7 @@ mod tests {
             .map(|(at, text)| (at * 3 + 1, text))
             .collect();
         let mut writer = CodeWriter::new();
-        emit_literals(&mut writer, &origin, &pooled, Product::Program);
+        emit_literals(&mut writer, &origin, &pooled, (Product::Program, false));
         let first = nts_core::hir::layout::RUNTIME_STATIC_STRINGS as usize;
         for (at, (index, text)) in pooled.iter().enumerate() {
             let slot = first + at;
@@ -8052,14 +8049,16 @@ mod tests {
         );
         assert!(
             text.contains(&format!(
-                "__attribute__((constructor(103))) static void __nts_product_start(void) {{ nts_program_start(__nts_static_hashes, {count}u); }}"
+                "__attribute__((constructor(103), cold, noinline)) static void __nts_product_start(void) {{ nts_program_start(__nts_static_hashes, {count}u); }}"
             )),
             "{text}"
         );
     }
 
-    /// A program without literals lists no start: it keeps the runtime's own
-    /// table, and one that calls nothing of the runtime links without it.
+    /// A program without literals lists no start, whatever it calls: it keeps
+    /// the runtime's own table, whose constructor draws the key before any of
+    /// its code runs, and one that calls nothing of the runtime links without
+    /// it.
     #[test]
     fn a_program_without_literals_lists_no_start() {
         use nts_diagnostics::{Location, SourceId, Span};
@@ -8068,64 +8067,94 @@ mod tests {
             file: SourceId(0),
             span: Span::new(0, 1),
         });
-        let mut writer = CodeWriter::new();
-        emit_literals(&mut writer, &origin, &[], Product::Program);
-        let text = writer.text();
-        assert!(!text.contains("__nts_static_hashes"), "{text}");
-        assert!(!text.contains("nts_program_start"), "{text}");
+        for uses_runtime_helper in [false, true] {
+            let mut writer = CodeWriter::new();
+            emit_literals(
+                &mut writer,
+                &origin,
+                &[],
+                (Product::Program, uses_runtime_helper),
+            );
+            let text = writer.text();
+            assert!(!text.contains("__nts_static_hashes"), "{text}");
+            assert!(!text.contains("nts_program_start"), "{text}");
+            assert!(!text.contains("nts_product_state"), "{text}");
+        }
     }
 
-    /// A library always has its start, which its exports' entry calls: with
-    /// its literal table when it has literals, and with none when it has not.
-    /// Once, by its readiness, which it sets after the table is installed,
-    /// so an export's entry never sees half of the state.
+    /// A library's start and its exports' entry follow what it calls and
+    /// what it holds (`Product::starts`, `Product::enters`): a library that
+    /// calls a runtime helper enters every export through the start, with an
+    /// acquire load of the runtime's product state; one with literals has a start
+    /// that installs their table; one with neither names nothing of the
+    /// runtime, so it links without it. The start is a plain call: the
+    /// runtime runs it once however many threads enter at once.
     #[test]
-    fn a_librarys_start_establishes_its_whole_state_once() {
+    fn a_librarys_start_follows_its_literals_and_its_runtime_calls() {
         use nts_diagnostics::{Location, SourceId, Span};
 
         let origin = Origin::source(Location {
             file: SourceId(0),
             span: Span::new(0, 1),
         });
-        let start = |literals: &[(usize, JsText)]| {
+        let emitted = |literals: &[(usize, JsText)], uses_runtime_helper: bool| {
             let mut writer = CodeWriter::new();
-            emit_literals(&mut writer, &origin, literals, Product::Library);
-            writer
-                .text()
-                .lines()
+            emit_literals(
+                &mut writer,
+                &origin,
+                literals,
+                (Product::Library, uses_runtime_helper),
+            );
+            writer.text().to_owned()
+        };
+        let start = |text: &str| {
+            text.lines()
                 .find(|line| line.contains("static void __nts_product_start(void)"))
                 .map(str::to_owned)
-                .unwrap_or_default()
         };
+        let entry = "static inline void __nts_product_entry(void) { \
+                     if (__builtin_expect(__atomic_load_n(&nts_product_state, __ATOMIC_ACQUIRE) != 2u, 0)) \
+                     __nts_product_start(); }";
         let first = nts_core::hir::layout::RUNTIME_STATIC_STRINGS;
-        assert_eq!(
-            start(&[(0, JsText::from("a"))]),
-            format!(
-                "__attribute__((constructor(103), cold, noinline)) static void __nts_product_start(void) {{ \
-                 if (__atomic_load_n(&__nts_product_ready, __ATOMIC_RELAXED)) return; \
-                 nts_program_start(__nts_static_hashes, {}u); \
-                 __atomic_store_n(&__nts_product_ready, 1, __ATOMIC_RELEASE); }}",
-                first + 1
-            )
+        let with_table = format!(
+            "__attribute__((constructor(103), cold, noinline)) static void __nts_product_start(void) {{ \
+             nts_program_start(__nts_static_hashes, {}u); }}",
+            first + 1
         );
+        let literal = [(0, JsText::from("a"))];
+
+        let both = emitted(&literal, true);
+        assert_eq!(start(&both).as_deref(), Some(with_table.as_str()), "{both}");
+        assert!(both.contains(entry), "{both}");
+
+        let helper_only = emitted(&[], true);
         assert_eq!(
-            start(&[]),
-            "__attribute__((constructor(103), cold, noinline)) static void __nts_product_start(void) { \
-             if (__atomic_load_n(&__nts_product_ready, __ATOMIC_RELAXED)) return; \
-             nts_program_start(NULL, 0u); \
-             __atomic_store_n(&__nts_product_ready, 1, __ATOMIC_RELEASE); }"
-        );
-        let mut writer = CodeWriter::new();
-        emit_literals(&mut writer, &origin, &[], Product::Library);
-        assert!(
-            writer.text().contains(
-                "static inline void __nts_product_entry(void) { \
-                 if (__builtin_expect(!__atomic_load_n(&__nts_product_ready, __ATOMIC_RELAXED), 0)) \
-                 __nts_product_start(); }"
+            start(&helper_only).as_deref(),
+            Some(
+                "__attribute__((constructor(103), cold, noinline)) static void __nts_product_start(void) { \
+                 nts_program_start(NULL, 0u); }"
             ),
-            "{}",
-            writer.text()
+            "{helper_only}"
         );
+        assert!(helper_only.contains(entry), "{helper_only}");
+
+        // Its literals' table is installed by the start, but an export that
+        // calls no helper hashes nothing, so it enters directly.
+        let literals_only = emitted(&literal, false);
+        assert_eq!(
+            start(&literals_only).as_deref(),
+            Some(with_table.as_str()),
+            "{literals_only}"
+        );
+        assert!(
+            !literals_only.contains("__nts_product_entry"),
+            "{literals_only}"
+        );
+
+        let neither = emitted(&[], false);
+        assert!(!neither.contains("nts_program_start"), "{neither}");
+        assert!(!neither.contains("nts_product_state"), "{neither}");
+        assert!(!neither.contains("__nts_product_"), "{neither}");
     }
 
     #[test]

@@ -3351,8 +3351,9 @@ void nts_callback_enter(void) {
    * callback it was handed, from its own constructor. Either exists only once
    * the product's code or its registrars have run, and its start (103) runs
    * before both in the same object, the key and the literal table together.
-   * Only a program without literals has no start; for it the key is the
-   * whole of its hash state, which this draws unless it is drawn. */
+   * Of the products that have callbacks, only a program without literals has
+   * no start; for it the key is the whole of its hash state, which this draws
+   * unless it is drawn. */
   nts_hash_key_draw();
   if (!nts_is_owner_thread()) {
     fprintf(stderr, "nts: a callback entered compiled code from a thread this "
@@ -11097,7 +11098,8 @@ static inline __attribute__((always_inline)) uint64_t nts_keyed_hash_words(
  * never unkeyed: what it changes is only that the key is known to whoever set
  * it, as Python's `PYTHONHASHSEED` does. The gate refuses it from a caller. */
 static NtsHashKey nts_hash_process_key;
-/* Nonzero once it is drawn. */
+/* Nonzero once it is drawn: set last by the one draw, with a release store,
+ * so that a thread reading it nonzero with an acquire load reads the key. */
 static uint8_t nts_hash_key_ready;
 #if NTS_POISON || !defined(__OPTIMIZE__)
 /* The key as it was drawn, against which a later draw checks it never
@@ -11206,23 +11208,45 @@ static bool nts_hash_secret_fixed(NtsHashSecret *secret) {
 _Static_assert(sizeof(NtsHashSecret) % sizeof(uint64_t) == 0,
                "a hash secret is whole words");
 
-/* Draws the key unless it is drawn: never twice, since a hash already kept
- * stays valid only under the key it was made with. Whoever reaches the
- * runtime first draws it -- the runtime's constructor, a product's start
- * (`nts_program_start`) or a callback's entry (`nts_callback_enter`) -- on the
- * thread that entered, before the runtime has handed anything to another. */
-static void nts_hash_key_draw(void) {
-  if (__atomic_load_n(&nts_hash_key_ready, __ATOMIC_RELAXED)) {
-#if NTS_POISON || !defined(__OPTIMIZE__)
-    if (memcmp(&nts_hash_process_key, &nts_hash_key_as_drawn,
-               sizeof nts_hash_process_key) != 0) {
-      fputs(NTS_REFUSED "the process hash key changed after it was drawn\n",
-            stderr);
-      abort();
-    }
-#endif
-    return;
+/* Runs `routine` once in the process however many threads ask at once: the
+ * first runs it, and every other waits until it has returned and then sees
+ * everything it wrote. The platform's own once (`pthread_once`,
+ * `InitOnceExecuteOnce`) rather than a spin of the runtime's: a waiter
+ * sleeps, and the platform has already settled the memory order. */
+#if defined(_WIN32)
+typedef INIT_ONCE NtsOnce;
+#define NTS_ONCE_INIT INIT_ONCE_STATIC_INIT
+/* A function pointer is not a `PVOID`, so the routine travels in a struct. */
+typedef struct {
+  void (*run)(void);
+} NtsOnceRoutine;
+static BOOL CALLBACK nts_once_run(PINIT_ONCE once, PVOID routine,
+                                  PVOID *context) {
+  (void)once;
+  (void)context;
+  ((const NtsOnceRoutine *)routine)->run();
+  return TRUE;
+}
+static void nts_once(NtsOnce *once, void (*routine)(void)) {
+  NtsOnceRoutine run = {routine};
+  if (!InitOnceExecuteOnce(once, nts_once_run, &run, NULL)) {
+    fputs("nts: the platform's once-only initialisation failed\n", stderr);
+    abort();
   }
+}
+#else
+typedef pthread_once_t NtsOnce;
+#define NTS_ONCE_INIT PTHREAD_ONCE_INIT
+static void nts_once(NtsOnce *once, void (*routine)(void)) {
+  if (pthread_once(once, routine) != 0) {
+    fputs("nts: the platform's once-only initialisation failed\n", stderr);
+    abort();
+  }
+}
+#endif
+
+/* The one draw (`nts_hash_key_draw`). */
+static void nts_hash_key_establish(void) {
   NtsHashSecret secret;
   if (!nts_hash_secret_fixed(&secret)) {
     nts_hash_secret_draw(&secret, sizeof secret);
@@ -11232,6 +11256,26 @@ static void nts_hash_key_draw(void) {
   nts_hash_key_as_drawn = nts_hash_process_key;
 #endif
   __atomic_store_n(&nts_hash_key_ready, 1, __ATOMIC_RELEASE);
+}
+static NtsOnce nts_hash_key_once = NTS_ONCE_INIT;
+
+/* Draws the key unless it is drawn: never twice, since a hash already kept
+ * stays valid only under the key it was made with. Whoever reaches the
+ * runtime first draws it -- the runtime's constructor, a product's start
+ * (`nts_program_start`) or a callback's entry (`nts_callback_enter`) -- and a
+ * thread arriving meanwhile waits for that draw rather than making its own. */
+static void nts_hash_key_draw(void) {
+  if (!__atomic_load_n(&nts_hash_key_ready, __ATOMIC_ACQUIRE)) {
+    nts_once(&nts_hash_key_once, nts_hash_key_establish);
+  }
+#if NTS_POISON || !defined(__OPTIMIZE__)
+  if (memcmp(&nts_hash_process_key, &nts_hash_key_as_drawn,
+             sizeof nts_hash_process_key) != 0) {
+    fputs(NTS_REFUSED "the process hash key changed after it was drawn\n",
+          stderr);
+    abort();
+  }
+#endif
 }
 
 /* Before every host and addon constructor the format orders after it: only
@@ -11246,7 +11290,7 @@ __attribute__((constructor(102))) static void nts_hash_key_at_load(void) {
 static inline __attribute__((always_inline)) const NtsHashKey *
 nts_process_key(void) {
 #if defined(NTS_POISON) && NTS_POISON
-  if (!nts_hash_key_ready) {
+  if (!__atomic_load_n(&nts_hash_key_ready, __ATOMIC_RELAXED)) {
     fputs(NTS_REFUSED "a key was hashed before the process key was drawn\n",
           stderr);
     abort();
@@ -11275,9 +11319,9 @@ static uint32_t nts_hash_units(const NtsString *s) {
 }
 
 /* The static-string hash table (`nts_program_start`): the runtime's own words
- * until a program installs its table. Plain globals, written once by the
- * program's start before any thread exists; only the table's words are
- * written later, each through `nts_hash_word_store`. */
+ * until a product's start installs its table. Plain globals, written once by
+ * that start, which every reader reaches after (`nts_product_state`); only
+ * the table's words are written later, each through `nts_hash_word_store`. */
 static uint32_t nts_runtime_static_hashes[NTS_RUNTIME_STATIC_STRINGS];
 static uint32_t *nts_static_hashes = nts_runtime_static_hashes;
 #if defined(NTS_POISON) && NTS_POISON
@@ -11285,30 +11329,62 @@ static uint32_t *nts_static_hashes = nts_runtime_static_hashes;
 static uint32_t nts_static_hash_count = NTS_RUNTIME_STATIC_STRINGS;
 #endif
 
-void nts_program_start(uint32_t *table, uint32_t count) {
-  nts_hash_key_draw();
-  if (!table) {
-    return;
+uint8_t nts_product_state = NTS_PRODUCT_UNSTARTED;
+static NtsOnce nts_product_once = NTS_ONCE_INIT;
+/* The table a start offers, on the thread offering it: the once's routine
+ * takes no argument, and runs on one of the threads that offered. */
+static _Thread_local uint32_t *nts_product_offered;
+static _Thread_local uint32_t nts_product_offered_count;
+
+/* The product's start, run once (`nts_program_start`): it claims the start,
+ * then draws the key, installs the table and sets the product ready, last and
+ * with a release store, so that an export's entry that reads it with an
+ * acquire load finds the whole state. The claim is what makes a second start
+ * a stop rather than a second install. */
+static void nts_product_establish(void) {
+  uint8_t unstarted = NTS_PRODUCT_UNSTARTED;
+  if (!__atomic_compare_exchange_n(&nts_product_state, &unstarted,
+                                   NTS_PRODUCT_STARTING, false,
+                                   __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    fputs(NTS_REFUSED "a product's start ran a second time\n", stderr);
+    abort();
   }
-  if (nts_static_hashes != nts_runtime_static_hashes) {
-    fputs(NTS_REFUSED "a second program installed its static-string hash "
+  nts_hash_key_draw();
+  uint32_t *const table = nts_product_offered;
+  const uint32_t count = nts_product_offered_count;
+  if (table) {
+    if (count < NTS_RUNTIME_STATIC_STRINGS) {
+      fprintf(stderr,
+              NTS_REFUSED "a static-string hash table of %u words has no "
+                          "room for the runtime's own %u\n",
+              count, NTS_RUNTIME_STATIC_STRINGS);
+      abort();
+    }
+    /* A word the runtime's own table kept is dropped, not copied: zero means
+     * not yet hashed, so the next use hashes the string again. */
+    nts_static_hashes = table;
+#if defined(NTS_POISON) && NTS_POISON
+    nts_static_hash_count = count;
+#endif
+  }
+  __atomic_store_n(&nts_product_state, NTS_PRODUCT_READY, __ATOMIC_RELEASE);
+}
+
+void nts_program_start(uint32_t *table, uint32_t count) {
+  if (__atomic_load_n(&nts_product_state, __ATOMIC_ACQUIRE) !=
+      NTS_PRODUCT_READY) {
+    nts_product_offered = table;
+    nts_product_offered_count = count;
+    nts_once(&nts_product_once, nts_product_establish);
+  }
+  /* Every start of one product offers the one table; a runtime serves one
+   * product, so a different table, or none beside one, is a second's. */
+  if ((table ? table : nts_runtime_static_hashes) != nts_static_hashes) {
+    fputs(NTS_REFUSED "a second program brought its own static-string hash "
                       "table into one runtime\n",
           stderr);
     abort();
   }
-  if (count < NTS_RUNTIME_STATIC_STRINGS) {
-    fprintf(stderr,
-            NTS_REFUSED "a static-string hash table of %u words has no room "
-                        "for the runtime's own %u\n",
-            count, NTS_RUNTIME_STATIC_STRINGS);
-    abort();
-  }
-  /* A word the runtime's own table kept is dropped, not copied: zero means
-   * not yet hashed, so the next use hashes the string again. */
-  nts_static_hashes = table;
-#if defined(NTS_POISON) && NTS_POISON
-  nts_static_hash_count = count;
-#endif
 }
 
 /* Where a static string's hash is kept: its word of the static-string hash

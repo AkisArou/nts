@@ -27,3 +27,6 @@ mod raw_preparation;
 
 #[path = "regexp_literals.rs"]
 mod regexp_literals;
+
+#[path = "runtime_helper_use.rs"]
+mod runtime_helper_use;

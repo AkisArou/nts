@@ -12789,6 +12789,13 @@
       }
     },
     {
+      "source": "compiler/core/tests/runtime_helper_use.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/tests/runtime_signatures.rs",
       "declarations": {
         "imports": [],

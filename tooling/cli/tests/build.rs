@@ -1424,6 +1424,32 @@ export default defineConfig({
     }
 }
 
+/// The consumer of `a_static_librarys_export_called_before_the_runtimes_constructors_draws_the_key`:
+/// its constructor at `HOST_PRIORITY` calls `product`'s numeric export, or
+/// its literal one (`LITERAL`), or the literal one on eight threads released
+/// together (`THREADS`), and `main` looks the result up.
+fn early_consumer(product: &str) -> String {
+    format!(
+        "#include \"program.h\"\n#if THREADS\n#include <pthread.h>\n#include <stdlib.h>\n\
+         static pthread_barrier_t entry;\nstatic int missed;\n\
+         static void *enter(void *unused) {{\n  (void)unused;\n  pthread_barrier_wait(&entry);\n\
+         \x20 void *own = {product}_named();\n\
+         \x20 if (!own || !{product}_hasNamed(own)) __atomic_store_n(&missed, 1, __ATOMIC_RELAXED);\n\
+         \x20 return NULL;\n}}\n\
+         __attribute__((constructor(HOST_PRIORITY))) static void before_main(void) {{\n\
+         \x20 enum {{ count = 8 }};\n  pthread_t threads[count];\n\
+         \x20 if (pthread_barrier_init(&entry, NULL, count) != 0) _Exit(2);\n\
+         \x20 for (int i = 0; i < count; ++i) if (pthread_create(&threads[i], NULL, enter, NULL) != 0) _Exit(3);\n\
+         \x20 for (int i = 0; i < count; ++i) if (pthread_join(threads[i], NULL) != 0) _Exit(4);\n}}\n\
+         int main(void) {{ return missed; }}\n#else\nstatic void *table;\n\
+         __attribute__((constructor(HOST_PRIORITY))) static void before_main(void) {{\n\
+         #if LITERAL\n  table = {product}_named();\n#else\n  table = {product}_make(19);\n#endif\n}}\n\
+         int main(void) {{\n\
+         #if LITERAL\n  return {product}_hasNamed(table) ? 0 : 1;\n\
+         #else\n  return {product}_lookup(table, 19) ? 0 : 1;\n#endif\n}}\n#endif\n"
+    )
+}
+
 /// A static library's exports are host entries: its consumer can call one
 /// from a constructor of its own before the library's constructors or the
 /// runtime's have run, as on Mach-O the link order decides. Each export then
@@ -1439,7 +1465,12 @@ export default defineConfig({
 /// runtime's table: `NTS_POISON` refused "static string 258 is outside the
 /// static-string hash table of 258" on both backends, and a release build
 /// took the out-of-range access silently. Without any entry the numeric
-/// early arm missed (exit 1).
+/// early arm missed (exit 1). The consumer's constructor at 101 also releases
+/// eight threads together, each calling the literal export, eight times over:
+/// the runtime runs the product's start once and every other thread waits
+/// for it. With a start that tested and set its own readiness, two threads
+/// both found it clear, and the second install was refused as "a second
+/// program" in 23 of 24 runs on C and 24 of 24 on LLVM.
 #[test]
 fn a_static_librarys_export_called_before_the_runtimes_constructors_draws_the_key() {
     if !available() {
@@ -1473,18 +1504,7 @@ export default defineConfig({
     assert!(run.ok, "the build failed:\n{}{}", run.stdout, run.stderr);
     for (product, program) in [("viaC", "program.c.o"), ("viaLlvm", "program.ll.o")] {
         let consumer = project.join(format!("consumer-{product}.c"));
-        std::fs::write(
-            &consumer,
-            format!(
-                "#include \"program.h\"\nstatic void *table;\n\
-                 __attribute__((constructor(HOST_PRIORITY))) static void before_main(void) {{\n\
-                 #if LITERAL\n  table = {product}_named();\n#else\n  table = {product}_make(19);\n#endif\n}}\n\
-                 int main(void) {{\n\
-                 #if LITERAL\n  return {product}_hasNamed(table) ? 0 : 1;\n\
-                 #else\n  return {product}_lookup(table, 19) ? 0 : 1;\n#endif\n}}\n"
-            ),
-        )
-        .expect("consumer");
+        std::fs::write(&consumer, early_consumer(product)).expect("consumer");
         let output = project.join(format!(".nts/build/{product}/linux-gnu-x86_64"));
         let archive = output.join(format!("lib{product}.a"));
         let poisoned = project.join(format!("poisoned-runtime-{product}.o"));
@@ -1506,36 +1526,142 @@ export default defineConfig({
         let release = [archive.clone()];
         let checked = [output.join(program), poisoned];
         for (build, objects) in [("release", &release[..]), ("poison", &checked[..])] {
-            for (export, literal) in [("numeric", 0), ("literal", 1)] {
-                for priority in [101, 102, 104] {
-                    let exe =
-                        project.join(format!("consumer-{product}-{build}-{export}-{priority}"));
-                    let linked = Command::new("clang")
-                        .arg(format!("-DHOST_PRIORITY={priority}"))
-                        .arg(format!("-DLITERAL={literal}"))
-                        .arg("-I")
-                        .arg(&output)
-                        .arg(&consumer)
-                        .args(objects)
-                        .args(["-lm", "-o"])
-                        .arg(&exe)
-                        .output()
-                        .expect("clang");
-                    assert!(
-                        linked.status.success(),
-                        "{product} {build} {export} {priority}: {}",
-                        String::from_utf8_lossy(&linked.stderr)
-                    );
+            // Each arm: its export, whether a literal, whether on eight
+            // threads, the constructor's priority, and how many runs.
+            let arms = [("numeric", 0, 0), ("literal", 1, 0)]
+                .into_iter()
+                .flat_map(|(export, literal, threads)| {
+                    [101, 102, 104].map(|priority| (export, literal, threads, priority, 1))
+                })
+                .chain([("threads", 1, 1, 101, 8), ("threads", 1, 1, 104, 1)]);
+            for (export, literal, threads, priority, runs) in arms {
+                let exe = project.join(format!("consumer-{product}-{build}-{export}-{priority}"));
+                let linked = Command::new("clang")
+                    .arg(format!("-DHOST_PRIORITY={priority}"))
+                    .arg(format!("-DLITERAL={literal}"))
+                    .arg(format!("-DTHREADS={threads}"))
+                    .arg("-I")
+                    .arg(&output)
+                    .arg(&consumer)
+                    .args(objects)
+                    .args(["-lm", "-lpthread", "-o"])
+                    .arg(&exe)
+                    .output()
+                    .expect("clang");
+                assert!(
+                    linked.status.success(),
+                    "{product} {build} {export} {priority}: {}",
+                    String::from_utf8_lossy(&linked.stderr)
+                );
+                for run in 0..runs {
                     let ran = Command::new(&exe).output().expect("running the consumer");
                     assert_eq!(
                         ran.status.code(),
                         Some(0),
                         "{product}, {build}, the {export} export from a consumer constructor at \
-                         {priority}: the product's state was not established before it hashed:\n{}",
+                         {priority}, run {run}: the product's state was not established once \
+                         before it hashed:\n{}",
                         String::from_utf8_lossy(&ran.stderr)
                     );
                 }
             }
+        }
+    }
+}
+
+/// A static library that calls nothing of the runtime has no start and names
+/// nothing of it, so its consumer links the program object alone, without the
+/// runtime (`docs/targets/native.md`): `answer` returns 42 on both backends.
+/// Its control: a library without literals whose only runtime use is an
+/// array, which hashes nothing, still has a start, which its object names,
+/// and runs against its archive. With a start in every library, both
+/// object-only links failed on an undefined `nts_program_start`.
+#[test]
+fn a_static_library_that_calls_no_runtime_helper_links_without_the_runtime() {
+    if !available() {
+        eprintln!("skipping: needs node, clang and nm");
+        return;
+    }
+    let config = r#"
+import { defineConfig, library, target } from "@nts/config";
+export default defineConfig({
+  products: {
+    viaC: library.staticNative({ targets: [target.linux({ backend: "c" })], entry: "./src/main.ts" }),
+    viaLlvm: library.staticNative({ targets: [target.linux({ backend: "llvm" })], entry: "./src/main.ts" }),
+  },
+});
+"#;
+    for (case, source, call, expected, starts) in [
+        (
+            "build-library-runtime-free",
+            "export function answer(): number {\n  return 42;\n}\n",
+            "answer()",
+            42,
+            false,
+        ),
+        (
+            "build-library-array-start",
+            "export function total(n: number): number {\n  const xs: number[] = [];\n\
+             \x20 for (let i = 0; i < n; i++) xs.push(i);\n  let sum = 0;\n\
+             \x20 for (const x of xs) sum += x;\n  return sum;\n}\n",
+            "total(5)",
+            10,
+            true,
+        ),
+    ] {
+        let project = fixture(case, config);
+        std::fs::write(project.join("src/main.ts"), source).expect("entry");
+        let run = build(&project, &[]);
+        assert!(
+            run.ok,
+            "{case}: the build failed:\n{}{}",
+            run.stdout, run.stderr
+        );
+        for (product, program) in [("viaC", "program.c.o"), ("viaLlvm", "program.ll.o")] {
+            let output = project.join(format!(".nts/build/{product}/linux-gnu-x86_64"));
+            let consumer = project.join(format!("consumer-{product}.c"));
+            std::fs::write(
+                &consumer,
+                format!(
+                    "#include \"program.h\"\nint main(void) {{ return (int){product}_{call}; }}\n"
+                ),
+            )
+            .expect("consumer");
+            let undefined = Command::new("nm")
+                .arg("-u")
+                .arg(output.join(program))
+                .output()
+                .expect("nm");
+            let undefined = String::from_utf8_lossy(&undefined.stdout);
+            assert_eq!(
+                undefined.contains("nts_program_start"),
+                starts,
+                "{case} {product}: whether the object names the runtime's start:\n{undefined}"
+            );
+            // The runtime-free library links its object alone; the control
+            // needs the runtime its archive carries.
+            let objects = if starts {
+                output.join(format!("lib{product}.a"))
+            } else {
+                output.join(program)
+            };
+            let exe = project.join(format!("consumer-{product}"));
+            let linked = Command::new("clang")
+                .arg("-I")
+                .arg(&output)
+                .arg(&consumer)
+                .arg(&objects)
+                .args(["-lm", "-o"])
+                .arg(&exe)
+                .output()
+                .expect("clang");
+            assert!(
+                linked.status.success(),
+                "{case} {product}: {}",
+                String::from_utf8_lossy(&linked.stderr)
+            );
+            let status = Command::new(&exe).status().expect("running the consumer");
+            assert_eq!(status.code(), Some(expected), "{case} {product}");
         }
     }
 }

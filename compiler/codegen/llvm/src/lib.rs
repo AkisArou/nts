@@ -578,11 +578,15 @@ pub fn emit_for_census<'a>(
         );
     }
     let templates = nts_core::hir::templates::present(program);
+    // Whether the product calls the runtime, which decides whether its
+    // exports enter through its start and whether it has one.
+    let uses_runtime_helper = nts_core::hir::runtime::uses_runtime_helper(program);
+    let enters = product.enters(uses_runtime_helper);
     let mut bodies = String::new();
     let mut kept = std::collections::BTreeSet::new();
     for func in program.native_funcs() {
         let body_pool = pool.for_body(&func.name);
-        match function(program, func, platform, templates, &body_pool) {
+        match function(program, func, platform, templates, enters, &body_pool) {
             Ok(rendered) => {
                 kept.insert(func.name.as_str());
                 let _ = writeln!(bodies, "\n{rendered}");
@@ -618,13 +622,13 @@ pub fn emit_for_census<'a>(
     // reported above, and a constructor naming it would be an undefined
     // symbol at the link instead.
     let at_load = product == Product::Library && kept.contains(nts_core::hir::lower::MODULE_INIT);
-    if product == Product::Library {
-        // What every export's entry reads (`product_entry`), the product's
-        // own: the runtime's key alone is not the product's state.
+    if enters {
+        // What every export's entry reads (`product_entry`): the runtime's,
+        // which its once-only start makes ready last.
         let _ = writeln!(
             text,
-            "@{} = internal global i8 0\ndeclare i1 @llvm.expect.i1(i1, i1)",
-            nts_codegen_common::product::READY
+            "@{} = external global i8\ndeclare i1 @llvm.expect.i1(i1, i1)",
+            nts_codegen_common::product::STATE
         );
     }
     text.push_str(&entry_points(
@@ -632,6 +636,7 @@ pub fn emit_for_census<'a>(
         platform,
         Constructed {
             literal_count,
+            starts: product.starts(literal_count, uses_runtime_helper),
             at_load,
         },
         &mut diagnostics,
@@ -3321,6 +3326,9 @@ fn bridge_argument(
 struct Constructed {
     /// The program's literals, whose hash table a constructor installs.
     literal_count: usize,
+    /// Whether the product has a start
+    /// ([`nts_codegen_common::product::Product::starts`]).
+    starts: bool,
     /// Whether the module runs its own evaluation when it loads
     /// (a [`Product::Library`]'s), having defined it.
     at_load: bool,
@@ -3334,6 +3342,7 @@ fn own_constructors(
     platform: Platform,
     Constructed {
         literal_count,
+        starts,
         at_load,
     }: Constructed,
     text: &mut String,
@@ -3341,15 +3350,14 @@ fn own_constructors(
 ) -> Vec<(u32, &'static str)> {
     let mut constructors: Vec<(u32, &'static str)> = Vec::new();
     // The product's start, first of its constructors and before any of its
-    // code: the process key, which it draws itself where the runtime's own
-    // constructor has not yet run (Mach-O orders priorities only within one
-    // object), then the static-string hash table, or the runtime's own when
-    // it has no literals. A library always has one, since its exports' entry
-    // calls it (`product_entry`); a program without literals lists none, so
-    // one that calls nothing of the runtime links without it. The C backend's
-    // start is the same function.
-    let library = program.product == Product::Library;
-    if literal_count > 0 || library {
+    // code, when it has one (`Product::starts`): a call to the runtime, which
+    // establishes the process key and the static-string hash table, or the
+    // runtime's own when it has no literals, once however many threads ask.
+    // Drawing the key there covers what a priority cannot: Mach-O orders
+    // priorities only within one object. A library's exports call it too
+    // (`product_entry`), so it stays out of line. The C backend's start is the
+    // same function.
+    if starts {
         let (table, count) = if literal_count > 0 {
             let count = nts_core::hir::layout::RUNTIME_STATIC_STRINGS as usize + literal_count;
             ("@nts_static_hashes", count)
@@ -3366,28 +3374,10 @@ fn own_constructors(
                 Operand::new("i32", count.to_string()),
             ],
         ) {
-            Ok(call) if library => {
-                // Once: an export may have started the product before this
-                // constructor runs, and the runtime refuses a second table.
-                // Readiness is set last, once all of the state is there.
-                let ready = nts_codegen_common::product::READY;
-                let _ = writeln!(
-                    text,
-                    "define internal void @{name}() cold noinline {{\n  \
-                     %ready.byte = load atomic i8, ptr @{ready} monotonic, align 1\n  \
-                     %ready = icmp ne i8 %ready.byte, 0\n  \
-                     br i1 %ready, label %started, label %start\n\
-                     start:\n  {call}\n  \
-                     store atomic i8 1, ptr @{ready} release, align 1\n  \
-                     br label %started\n\
-                     started:\n  ret void\n}}"
-                );
-                constructors.push((priority::PRODUCT_START, name));
-            }
             Ok(call) => {
                 let _ = writeln!(
                     text,
-                    "define internal void @{name}() {{\n  {call}\n  ret void\n}}"
+                    "define internal void @{name}() cold noinline {{\n  {call}\n  ret void\n}}"
                 );
                 constructors.push((priority::PRODUCT_START, name));
             }
@@ -4912,6 +4902,7 @@ fn function(
     func: &Func,
     platform: Platform,
     templates: bool,
+    enters: bool,
     pool: &LiteralPool,
 ) -> Result<String, Diagnostic> {
     let physical = entry_parameters::physical(program, func);
@@ -4981,8 +4972,8 @@ fn function(
     }
     let (linkage, defined, entry) = definition(program, func, platform);
     // A library's export is a host's entry: the host can call it before any
-    // constructor of the library or the runtime has run.
-    let host_entry = (program.product == Product::Library && public).then(product_entry);
+    // constructor of the library or the runtime has run, on any thread.
+    let host_entry = (enters && public).then(product_entry);
     let source = program.source_symbols.function(&func.name);
     concat::emit_wrappers(
         &mut out,
@@ -5182,20 +5173,23 @@ fn function(
 /// The label a library's export continues at once its host entry has passed.
 const HOST_ENTERED: &str = "host.entered";
 
-/// A library's export enters through its product's entry: a relaxed load of
-/// the product's readiness (`nts_codegen_common::product::READY`), a branch
-/// expected taken, and the product's start, which establishes the key and the
-/// literal table together, when it is not. After the entry block's allocas,
+/// A library's export enters through its product's entry: an acquire load of
+/// the runtime's product state (`nts_codegen_common::product::STATE`), a
+/// branch expected ready, and the product's start when it is not, whose runtime
+/// call establishes the key and the literal table once, however many threads
+/// enter at once. The acquire pairs with the runtime's release store, so a
+/// thread that finds it ready reads that whole state. After the entry block's allocas,
 /// which stay where LLVM promotes them; [`HOST_ENTERED`] is where the block's
 /// operations go on. The C backend's `__nts_product_entry`.
 fn product_entry() -> Vec<String> {
+    let state = nts_codegen_common::product::STATE;
     let ready = nts_codegen_common::product::READY;
     // The product's start (`nts_codegen_common::product::START`) by its
     // name, which the call audit reads as the module's own callee rather than
     // an unchecked runtime helper.
     vec![
-        format!("%host.byte = load atomic i8, ptr @{ready} monotonic, align 1"),
-        "%host.ready = icmp ne i8 %host.byte, 0".to_owned(),
+        format!("%host.state = load atomic i8, ptr @{state} acquire, align 1"),
+        format!("%host.ready = icmp eq i8 %host.state, {ready}"),
         "%host.expected = call i1 @llvm.expect.i1(i1 %host.ready, i1 true)".to_owned(),
         format!("br i1 %host.expected, label %{HOST_ENTERED}, label %host.start"),
         "host.start:".to_owned(),
