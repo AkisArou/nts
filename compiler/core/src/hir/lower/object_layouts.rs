@@ -459,10 +459,14 @@ pub(super) fn may_merge(one: &str, other: &str) -> bool {
 }
 
 pub(super) fn nominal_name(name: &str) -> bool {
+    // Namespace layouts own one static object per module. Merging empty rows
+    // across modules would alias those objects in C and LLVM, and merging into
+    // an ordinary layout would discard the JVM singleton's source owner.
     crate::hir::builtin::is_error(name)
         || is_signature_name(name)
         || crate::hir::builtin::is_constructor_name(name)
         || is_foreign_name(name)
+        || name.ends_with(super::module_namespaces::NAMESPACE_LAYOUT_SUFFIX)
 }
 
 /// Whether this layout stands for a class we did not lay out.

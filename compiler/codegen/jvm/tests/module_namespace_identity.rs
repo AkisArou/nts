@@ -12,6 +12,11 @@ use crate::common;
 const DYNAMIC: &str = "(await import(\"./value.ts\"))";
 const SOURCE: &str = r#"
 import * as ns from "./value.ts";
+// The declared method has no body. Empty and the namespace both have no
+// occupied dispatch slots, even though only one owns a module singleton.
+interface Empty { report(error: unknown): void; }
+class Empty {}
+const empty = new Empty();
 export async function read(n: number): Promise<number> {
   return RECEIVER.value + n;
 }

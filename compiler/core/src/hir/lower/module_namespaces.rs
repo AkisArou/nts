@@ -11,6 +11,8 @@ use super::{
     module_job_fields, probe_kind, syntax, through_parentheses,
 };
 
+pub(super) const NAMESPACE_LAYOUT_SUFFIX: &str = "#namespace";
+
 pub(super) fn module_jobs(
     snapshot: &SemanticSnapshot,
     roles: &ModuleRoles,
@@ -949,7 +951,7 @@ impl FuncBuilder<'_> {
     pub(super) fn namespace_layout(&mut self, module: usize, ty: TypeId) -> Layout {
         let layout = Layout {
             types: vec![ty],
-            name: format!("module{module}#namespace"),
+            name: format!("module{module}{NAMESPACE_LAYOUT_SUFFIX}"),
             interfaces: Vec::new(),
             fields: Vec::new(),
             methods: std::collections::BTreeMap::new(),
