@@ -3330,8 +3330,8 @@ struct Constructed {
 }
 
 /// The constructors the module defines for itself, each a `void ()` around
-/// one call, written into `text`: the literal table's install, the census's
-/// runtime check, and a library's load-time evaluation.
+/// one call, written into `text`: the program's start, the census's runtime
+/// check, and a library's load-time evaluation.
 fn own_constructors(
     program: &Emission<'_>,
     platform: Platform,
@@ -3344,16 +3344,19 @@ fn own_constructors(
 ) -> Vec<(u32, &'static str)> {
     let mut constructors: Vec<(u32, &'static str)> = Vec::new();
     if literal_count > 0 {
+        // The program's start, first of its constructors and before any of
+        // its code: the process key, which it draws itself where the
+        // runtime's own constructor has not yet run (Mach-O orders priorities
+        // only within one object), then the static-string hash table. A
+        // module without literals keeps the runtime's own table and lists no
+        // start, so one that calls nothing of the runtime links without it.
+        // The C backend's `__nts_program_start`.
         let count = nts_core::hir::layout::RUNTIME_STATIC_STRINGS as usize + literal_count;
-        // The static-string hash table, handed to the runtime after the
-        // CPU check (101) and the process key (102) and before any registrar
-        // or program code can hash a literal: the C backend's
-        // `__nts_static_hashes_install`.
-        let name = "__nts_static_hashes_install";
+        let name = "__nts_program_start";
         match runtime_call::call(
             Site::synthetic(program, name),
             platform,
-            "nts_static_hashes_install",
+            "nts_program_start",
             &[
                 Operand::new("ptr", "@nts_static_hashes"),
                 Operand::new("i32", count.to_string()),
@@ -3364,7 +3367,7 @@ fn own_constructors(
                     text,
                     "define internal void @{name}() {{\n  {call}\n  ret void\n}}"
                 );
-                constructors.push((priority::STATIC_HASHES, name));
+                constructors.push((priority::PROGRAM_START, name));
             }
             Err(diagnostic) => diagnostics.push(diagnostic),
         }
@@ -3392,20 +3395,31 @@ fn own_constructors(
         // to the module that defines every exported function, so a consumer
         // that links any of them links this too (`nts build`'s library path).
         // Last, after the registrars, since it can construct their classes:
-        // its own priority says so, as list order cannot.
+        // its own priority says so, as list order cannot. The only module
+        // code that runs at load, so it starts the runtime first: where the
+        // runtime's own constructor runs after it, that draws the process key
+        // before the evaluation hashes; with literals, the program's start
+        // already has, and this one does nothing.
         let name = "nts_auto_init";
         let evaluation = nts_core::hir::lower::MODULE_INIT;
-        match DirectCallee::compiled(
+        let start = runtime_call::call(
+            Site::synthetic(program, name),
+            platform,
+            "nts_program_start",
+            &[Operand::new("ptr", "null"), Operand::new("i32", "0")],
+        );
+        let callee = DirectCallee::compiled(
             Site::synthetic(program, name),
             platform,
             program,
             evaluation,
-        ) {
-            Ok(callee) => {
+        );
+        match start.and_then(|start| Ok((start, callee?))) {
+            Ok((start, callee)) => {
                 let _ = writeln!(
                     text,
                     "; Runs module evaluation when the library loads.\n\
-                     define internal void @{name}() {{\n  {}\n  ret void\n}}",
+                     define internal void @{name}() {{\n  {start}\n  {}\n  ret void\n}}",
                     runtime_call::direct("void", &callee, "")
                 );
                 constructors.push((priority::EVALUATION, name));
@@ -4168,9 +4182,9 @@ pub const ALWAYS_DECLARED: &[&str] = &[
     // chain is emitted wherever a slot has several layouts and a call with no
     // declaration is an invalid module rather than a refusal.
     "nts_no_arm",
-    // Hands the static-string hash table to the runtime, from a
-    // constructor the backend writes rather than from a call in the program.
-    "nts_static_hashes_install",
+    // Starts the runtime for the program, from a constructor the backend
+    // writes rather than from a call in the program.
+    "nts_program_start",
     "nts_array_new",
     // Length of erased array storage is emitted directly from the operation.
     "nts_array_length",

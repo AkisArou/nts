@@ -162,19 +162,79 @@ fn literals_are_constant_and_index_the_static_string_hash_table() {
         module
             .lines()
             .any(|line| line.starts_with("@llvm.global_ctors")
-                && line.contains("{ i32 103, ptr @__nts_static_hashes_install, ptr null }")),
-        "the table is installed by a constructor after the process key's (102)"
+                && line.contains("{ i32 103, ptr @__nts_program_start, ptr null }")),
+        "the table is installed by the program's start, after the process key's (102)"
     );
     assert!(
         module.contains(&format!(
-            "call void @nts_static_hashes_install(ptr @nts_static_hashes, i32 {count})"
+            "call void @nts_program_start(ptr @nts_static_hashes, i32 {count})"
         )),
-        "the constructor hands the runtime the table and its length"
+        "the program's start hands the runtime the table and its length"
+    );
+}
+
+/// A module without literals lists no start, so one that calls nothing of the
+/// runtime links without it; a library's evaluation, the only module code
+/// that runs at load, starts the runtime itself before it evaluates, which
+/// draws the process key where the runtime's own constructor runs later
+/// (Mach-O orders priorities only within one object). Its control: the same
+/// module for a caller that evaluates it calls no start at all.
+#[test]
+fn a_librarys_evaluation_starts_the_runtime_without_literals() {
+    let (called, program) = rendered(
+        "start-without-literals",
+        "let calls = 0;
+        export function twice(n: number): number {
+          calls = calls + 1;
+          return n * 2 + calls;
+        }",
+    );
+    let lists = |module: &str| -> Vec<String> {
+        module
+            .lines()
+            .filter(|line| line.starts_with("@llvm.global_ctors"))
+            .map(str::to_owned)
+            .collect()
+    };
+    assert!(!called.contains("@nts_static_hashes"), "{called}");
+    assert!(lists(&called).is_empty(), "{called}");
+    assert!(!called.contains("call void @nts_program_start"), "{called}");
+    let program: &hir::Program = &program;
+    let symbols = std::rc::Rc::new(nts_codegen_common::source_symbols::SourceSymbols::new(
+        program,
+    ));
+    let initializer = symbols.function(hir::lower::MODULE_INIT);
+    let library = nts_codegen_llvm::emit_for_census(
+        program,
+        nts_codegen_llvm::Platform::SYSV_X86_64,
+        symbols,
+        nts_codegen_common::release::Counting::Off,
+        None,
+        nts_codegen_llvm::ModuleEvaluation::AtLoad,
+    );
+    assert!(library.diagnostics.is_empty(), "{:?}", library.diagnostics);
+    assert_eq!(
+        lists(&library.text),
+        [
+            "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] \
+          [{ i32, ptr, ptr } { i32 65535, ptr @nts_auto_init, ptr null }]"
+        ],
+        "{}",
+        library.text
+    );
+    assert!(
+        library.text.contains(&format!(
+            "define internal void @nts_auto_init() {{\n  \
+             call void @nts_program_start(ptr null, i32 0)\n  \
+             call void @{initializer}()\n  ret void\n}}"
+        )),
+        "the evaluation starts the runtime before it runs: {}",
+        library.text
     );
 }
 
 /// A library's module evaluation runs at load from the module's one
-/// constructor list, beside the literal table's install, which a second
+/// constructor list, beside the program's start, which a second
 /// `llvm.global_ctors` would redefine. Its control: the same program for a
 /// caller that runs the evaluation itself lists no such constructor.
 #[test]
@@ -197,9 +257,9 @@ fn a_librarys_evaluation_joins_the_modules_one_constructor_list() {
         lists(&called),
         [
             "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] \
-          [{ i32, ptr, ptr } { i32 103, ptr @__nts_static_hashes_install, ptr null }]"
+          [{ i32, ptr, ptr } { i32 103, ptr @__nts_program_start, ptr null }]"
         ],
-        "a module its caller evaluates lists only the table's install"
+        "a module its caller evaluates lists only the program's start"
     );
     assert!(!called.contains("@nts_auto_init"), "{called}");
     let program: &hir::Program = &program;
@@ -220,14 +280,16 @@ fn a_librarys_evaluation_joins_the_modules_one_constructor_list() {
         lists(&library.text),
         [
             "@llvm.global_ctors = appending global [2 x { i32, ptr, ptr }] \
-          [{ i32, ptr, ptr } { i32 103, ptr @__nts_static_hashes_install, ptr null }, \
+          [{ i32, ptr, ptr } { i32 103, ptr @__nts_program_start, ptr null }, \
           { i32, ptr, ptr } { i32 65535, ptr @nts_auto_init, ptr null }]"
         ],
-        "a library's evaluation joins the one list, after the table's install"
+        "a library's evaluation joins the one list, after the program's start"
     );
     assert!(
         library.text.contains(&format!(
-            "define internal void @nts_auto_init() {{\n  call void @{initializer}()\n  ret void\n}}"
+            "define internal void @nts_auto_init() {{\n  \
+             call void @nts_program_start(ptr null, i32 0)\n  \
+             call void @{initializer}()\n  ret void\n}}"
         )),
         "the constructor runs the module's own evaluation: {}",
         library.text

@@ -1328,7 +1328,7 @@ _Static_assert(NTS_STRING_UNITS % _Alignof(uint16_t) == 0,
  * A static string (`NTS_STRING_STATIC`: a compiled literal or one of the
  * runtime's own) is constant data, so that the C compiler and LLVM fold work
  * over its text; its word holds instead its index into the static-string
- * hash table (`nts_static_hashes_install`), whose word holds its hash once
+ * hash table (`nts_program_start`), whose word holds its hash once
  * nonzero (`NTS_STRING_HASH_KEPT`). Every reader asks the flags first, never
  * the word alone.
  *
@@ -1364,14 +1364,22 @@ static inline void nts_str_set_word(NtsString *s, uint32_t word) {
  * own static strings take the first `NTS_RUNTIME_STATIC_STRINGS` words (its
  * one-unit strings by unit, then the empty string and the refused one), and
  * a program's literals the words after them, in the order it emits them. The
- * runtime starts with a table of its own words alone; a program with literals
- * installs one of `count` words, its own literals included, from a
- * constructor (priority 103) that runs after the process key is drawn (102)
- * and before any of its code. A second program's table aborts, since a
- * runtime serves one program; so does one too short for the runtime's own
- * words. */
+ * runtime starts with a table of its own words alone.
+ *
+ * `nts_program_start` is how a program starts its runtime before any of its
+ * code runs: it draws the process key unless the runtime's own constructor
+ * (102) already has, then installs the program's table of `count` words, its
+ * literals included, or keeps the runtime's own when `table` is null. A
+ * program with literals calls it from its first constructor (priority 103),
+ * and a library's evaluation at load, the only program code that runs before
+ * `main`, first of all, with a null table. Drawing the key here rather than
+ * trusting the priority is what keeps the order where a priority cannot:
+ * Mach-O orders constructors by priority only within one object, and a
+ * consumer's link can place the runtime's object after the program's. A
+ * second program's table aborts, since a runtime serves one program; so does
+ * one too short for the runtime's own words. */
 #define NTS_RUNTIME_STATIC_STRINGS 258u
-void nts_static_hashes_install(uint32_t *table, uint32_t count);
+void nts_program_start(uint32_t *table, uint32_t count);
 
 /* Every string hash has its top bit set, so a static string's zero word means
  * not yet hashed. The tables' entry tags set the same bit (`NTS_MAP_TAG`),
@@ -1426,7 +1434,7 @@ void nts_static_hashes_install(uint32_t *table, uint32_t count);
  * Static strings (`NTS_STRING_STATIC`: compiled literals and the runtime's
  * own) never carry it: their flags are never written, and their hash is
  * filled lazily instead, into their word of the static-string hash table
- * (`nts_static_hashes_install`). Another immortal -- a frame
+ * (`nts_program_start`). Another immortal -- a frame
  * string, a region's -- hashes on demand without writing. Every dynamic
  * constructor sets `flags` whole, so a new string starts without it.
  *

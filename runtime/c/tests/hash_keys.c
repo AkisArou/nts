@@ -80,16 +80,15 @@ static uint32_t static_hashes[NTS_RUNTIME_STATIC_STRINGS + LITERALS];
 
 #define STRING(literal) ((NtsString *)(const void *)&(literal).header)
 
-/* The table, installed as the compilers' constructor installs it: after the
- * process key is drawn (102), before any program code. */
-__attribute__((constructor(103))) static void install_static_hashes(void) {
-  nts_static_hashes_install(static_hashes,
-                            NTS_RUNTIME_STATIC_STRINGS + LITERALS);
-}
-
-/* The first code a program runs after it: a literal is hashed at once. */
+/* A program whose constructors run before the runtime's own, as a Mach-O
+ * consumer's link can order them (a priority orders constructors there only
+ * within one object): here at 101, before the runtime's process key (102) on
+ * every format. Its start comes first, as the compilers emit it, and must
+ * draw the key itself; its first code then hashes a literal at once, and the
+ * runtime's own constructor, after it, must keep that key. */
 static uint32_t early_hash;
-__attribute__((constructor(104))) static void hash_a_literal_early(void) {
+__attribute__((constructor(101))) static void program_loads(void) {
+  nts_program_start(static_hashes, NTS_RUNTIME_STATIC_STRINGS + LITERALS);
   early_hash = stored_hash(string_value(STRING(early_literal)), NTS_KEY_STRING);
 }
 

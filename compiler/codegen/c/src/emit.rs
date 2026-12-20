@@ -3712,20 +3712,23 @@ fn emit_literals(writer: &mut CodeWriter, origin: &Origin, literals: &[(usize, J
             ),
         );
     }
+    // The program's start, first of its constructors and before any of its
+    // code: the process key, which it draws itself where the runtime's own
+    // constructor has not yet run, then the static-string hash table. A
+    // program without literals keeps the runtime's own table and lists no
+    // start, so one that calls nothing of the runtime links without it; a
+    // library's evaluation at load starts the runtime itself.
     if !literals.is_empty() {
         let count = first + literals.len();
         writer.line(
             origin,
             format!("static uint32_t __nts_static_hashes[{count}];"),
         );
-        // Priority 103: after the CPU check (101) and the process key (102),
-        // before any program code; a program without literals keeps the
-        // runtime's own table.
         writer.line(
             origin,
             format!(
-                "__attribute__((constructor({}))) static void __nts_static_hashes_install(void) {{ nts_static_hashes_install(__nts_static_hashes, {count}u); }}",
-                nts_codegen_common::constructors::STATIC_HASHES
+                "__attribute__((constructor({}))) static void __nts_program_start(void) {{ nts_program_start(__nts_static_hashes, {count}u); }}",
+                nts_codegen_common::constructors::PROGRAM_START
             ),
         );
         writer.blank(origin);
@@ -7980,8 +7983,8 @@ mod tests {
                 "{line}"
             );
         }
-        // The runtime's words and one per literal, installed after the
-        // process key.
+        // The runtime's words and one per literal, which the program's start
+        // installs after it has the process key.
         let count = first + pooled.len();
         let text = writer.text();
         assert!(
@@ -7990,10 +7993,27 @@ mod tests {
         );
         assert!(
             text.contains(&format!(
-                "__attribute__((constructor(103))) static void __nts_static_hashes_install(void) {{ nts_static_hashes_install(__nts_static_hashes, {count}u); }}"
+                "__attribute__((constructor(103))) static void __nts_program_start(void) {{ nts_program_start(__nts_static_hashes, {count}u); }}"
             )),
             "{text}"
         );
+    }
+
+    /// A program without literals lists no start: it keeps the runtime's own
+    /// table, and one that calls nothing of the runtime links without it.
+    #[test]
+    fn a_program_without_literals_lists_no_start() {
+        use nts_diagnostics::{Location, SourceId, Span};
+
+        let origin = Origin::source(Location {
+            file: SourceId(0),
+            span: Span::new(0, 1),
+        });
+        let mut writer = CodeWriter::new();
+        emit_literals(&mut writer, &origin, &[]);
+        let text = writer.text();
+        assert!(!text.contains("__nts_static_hashes"), "{text}");
+        assert!(!text.contains("nts_program_start"), "{text}");
     }
 
     #[test]

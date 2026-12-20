@@ -4663,7 +4663,7 @@ nts_concat_fill(NtsString *out, NtsUnits a, NtsUnits b, bool wide) {
 }
 
 /* The runtime's own static strings' words of the static-string hash table
- * (`nts_static_hashes_install`): a one-unit string's is its unit, then the
+ * (`nts_program_start`): a one-unit string's is its unit, then the
  * empty string's and the refused one's. */
 #define NTS_STATIC_EMPTY_STRING 256u
 #define NTS_STATIC_REFUSED_STRING 257u
@@ -11087,9 +11087,10 @@ static inline __attribute__((always_inline)) uint64_t nts_keyed_hash_words(
  * never unkeyed: what it changes is only that the key is known to whoever set
  * it, as Python's `PYTHONHASHSEED` does. The gate refuses it from a caller. */
 static NtsHashKey nts_hash_process_key;
-#if defined(NTS_POISON) && NTS_POISON
+/* Whether it is drawn: the runtime's constructor and a program's start each
+ * draw it unless the other has (`nts_program_start`), both before any thread
+ * exists. */
 static bool nts_hash_key_drawn;
-#endif
 
 /* `arc4random_buf` cannot fail, so Apple's targets have no such sentence. */
 #if !defined(__APPLE__)
@@ -11192,18 +11193,27 @@ static bool nts_hash_secret_fixed(NtsHashSecret *secret) {
 _Static_assert(sizeof(NtsHashSecret) % sizeof(uint64_t) == 0,
                "a hash secret is whole words");
 
-/* Before every program, host and addon constructor: only the CPU check, at
- * 101, comes earlier. A loaded addon draws its own runtime's key as it loads.
- */
-__attribute__((constructor(102))) static void nts_hash_key_draw(void) {
+/* Draws the key unless it is drawn: never twice, since a hash already kept
+ * stays valid only under the key it was made with. */
+static void nts_hash_key_draw(void) {
+  if (nts_hash_key_drawn) {
+    return;
+  }
   NtsHashSecret secret;
   if (!nts_hash_secret_fixed(&secret)) {
     nts_hash_secret_draw(&secret, sizeof secret);
   }
   nts_hash_process_key = nts_hash_key_prepare(&secret);
-#if defined(NTS_POISON) && NTS_POISON
   nts_hash_key_drawn = true;
-#endif
+}
+
+/* Before every host and addon constructor the format orders after it: only
+ * the CPU check, at 101, comes earlier. A loaded addon draws its own runtime's
+ * key as it loads. A program does not rely on this order, which Mach-O keeps
+ * only within one object: its start draws the key too (`nts_program_start`).
+ */
+__attribute__((constructor(102))) static void nts_hash_key_at_load(void) {
+  nts_hash_key_draw();
 }
 
 static inline __attribute__((always_inline)) const NtsHashKey *
@@ -11237,10 +11247,10 @@ static uint32_t nts_hash_units(const NtsString *s) {
   return (uint32_t)hash | NTS_STRING_HASH_KEPT;
 }
 
-/* The static-string hash table (`nts_static_hashes_install`): the runtime's
- * own words until a program installs its table. Plain globals, written once
- * by the program's constructor before any thread exists; only the table's
- * words are written later, each through `nts_hash_word_store`. */
+/* The static-string hash table (`nts_program_start`): the runtime's own words
+ * until a program installs its table. Plain globals, written once by the
+ * program's start before any thread exists; only the table's words are
+ * written later, each through `nts_hash_word_store`. */
 static uint32_t nts_runtime_static_hashes[NTS_RUNTIME_STATIC_STRINGS];
 static uint32_t *nts_static_hashes = nts_runtime_static_hashes;
 #if defined(NTS_POISON) && NTS_POISON
@@ -11248,7 +11258,11 @@ static uint32_t *nts_static_hashes = nts_runtime_static_hashes;
 static uint32_t nts_static_hash_count = NTS_RUNTIME_STATIC_STRINGS;
 #endif
 
-void nts_static_hashes_install(uint32_t *table, uint32_t count) {
+void nts_program_start(uint32_t *table, uint32_t count) {
+  nts_hash_key_draw();
+  if (!table) {
+    return;
+  }
   if (nts_static_hashes != nts_runtime_static_hashes) {
     fputs(NTS_REFUSED "a second program installed its static-string hash "
                       "table into one runtime\n",

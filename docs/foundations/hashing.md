@@ -38,9 +38,10 @@ collide, making every insert and lookup scan the whole table, so a `Map` or a
    Android (by number, since glibc before 2.25 has no wrapper),
    `arc4random_buf` on Apple's platforms, `BCryptGenRandom` on Windows (loaded
    from the system directory, so no link line names bcrypt), and a build error
-   on any other target. A load-time constructor draws it before
-   every program, host and addon constructor (only the CPU check comes
-   earlier). If the system refuses, the program says so and stops rather than
+   on any other target. The runtime's load-time constructor draws it at
+   priority 102, after only the CPU check, and a program's start draws it
+   first where the format runs that constructor later (item 5). If the
+   system refuses, the program says so and stops rather than
    running unkeyed. The key is drawn once and never again, across `fork` too,
    so every hash made under it stays valid; every environment in the process
    shares it. The secret is prepared once (SipHash's initial state,
@@ -95,11 +96,20 @@ collide, making every insert and lookup scan the whole table, so a `Map` or a
      the refused string); a program's literals follow, in the order it emits
      them. One Rust constant (`layout::RUNTIME_STATIC_STRINGS`) says where
      both emitters start, and the C header's must equal it.
-   - The runtime starts with a table of its own words alone. A program with
-     literals installs one with its literals' words too
-     (`nts_static_hashes_install`), from a constructor at priority 103: after
-     the CPU check (101) and the process key (102), before every other
-     constructor and any program code, none of which hashes a string earlier.
+   - The runtime starts with a table of its own words alone. A program
+     starts its runtime (`nts_program_start`) before any of its code runs:
+     the start draws the process key unless the runtime's constructor (102)
+     already has, then installs a program's table with its literals' words
+     too. A program with literals starts from its first constructor, at
+     priority 103, before every other constructor of its own; a library's
+     evaluation at load, the only program code that runs before `main`,
+     starts first thing, with no table. A program with neither lists no
+     start, so one that calls nothing of the runtime links without it. The
+     start draws the key rather than trust the priority because a priority
+     orders constructors only as far as the object format keeps it: across a
+     whole link on ELF and COFF, only within one object on Mach-O, where a
+     consumer's link can place the runtime's object after the program's. The
+     key is drawn once, whichever comes first.
      A runtime serves one program, so a second table is refused; each product
      links its own runtime, with hidden symbols, so two addons in one process
      each keep their own.

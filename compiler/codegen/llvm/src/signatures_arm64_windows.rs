@@ -2234,6 +2234,12 @@ pub const SIGNATURES_ARM64_WINDOWS: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_program_start",
+        returns: "void",
+        params: &["ptr", "i32"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_promise_adopt",
         returns: "void",
         params: &["ptr", "ptr"],
@@ -2633,12 +2639,6 @@ pub const SIGNATURES_ARM64_WINDOWS: &[Signature] = &[
         name: "nts_stack_exhausted",
         returns: "i1",
         params: &[],
-        attributes: &[],
-    },
-    Signature {
-        name: "nts_static_hashes_install",
-        returns: "void",
-        params: &["ptr", "i32"],
         attributes: &[],
     },
     Signature {

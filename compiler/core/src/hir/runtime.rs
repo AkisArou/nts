@@ -1962,6 +1962,7 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     ("nts_process_start", None, None, Raising::NoRaise),
+    ("nts_program_start", None, None, Raising::NoRaise),
     ("nts_promise_adopt", None, None, Raising::MayRaise),
     ("nts_promise_all", None, None, Raising::MayRaise),
     (
@@ -2251,7 +2252,6 @@ static SIGNATURES: &[Declared] = &[
         Some(HirType::Bool),
         Raising::NoRaise,
     ),
-    ("nts_static_hashes_install", None, None, Raising::NoRaise),
     (
         "nts_stderr_is_tty",
         Some(&[]),

@@ -6,10 +6,20 @@
 //! promises (LLVM's `llvm.global_ctors` leaves it undefined). The runtime's
 //! own constructors come first: its CPU check at 101 and its process hash key
 //! at 102 (`runtime/c/nts_runtime.c`).
+//!
+//! A priority orders constructors only as far as the object format keeps it:
+//! ELF and COFF across a whole link, Mach-O only within one object, where a
+//! consumer's link can place the runtime's object after the program's. So
+//! nothing a module needs from the runtime before its code runs rides on the
+//! runtime's priorities: the module asks for it (`nts_program_start`), from
+//! its first constructor when it has literals ([`PROGRAM_START`]), and first
+//! thing in a library's evaluation at load ([`EVALUATION`]), the only module
+//! code that runs before `main`.
 
-/// The program's static-string hash table, handed to the runtime after the
-/// process key is drawn and before any code that can hash a literal.
-pub const STATIC_HASHES: u32 = 103;
+/// The program's start (`nts_program_start`) when it has literals: the
+/// process key, drawn unless the runtime already has, then the program's
+/// static-string hash table. First of the module's own constructors.
+pub const PROGRAM_START: u32 = 103;
 
 /// The registrars of the classes a program defines over a host's
 /// (Objective-C, COM). Before [`EVALUATION`], which can construct one.
@@ -21,4 +31,4 @@ pub const REGISTRARS: u32 = 65534;
 pub const EVALUATION: u32 = 65535;
 
 // The order the priorities exist to give.
-const _: () = assert!(STATIC_HASHES < REGISTRARS && REGISTRARS < EVALUATION);
+const _: () = assert!(PROGRAM_START < REGISTRARS && REGISTRARS < EVALUATION);

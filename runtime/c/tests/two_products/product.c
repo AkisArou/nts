@@ -1,6 +1,6 @@
 /* One product's program, as the compilers emit it: a literal whose hash word
- * indexes the static-string hash table, the table, and the constructor that
- * installs it (`nts_static_hashes_install`). Linked with its own copy of the
+ * indexes the static-string hash table, the table, and the program's start
+ * that installs it (`nts_program_start`). Linked with its own copy of the
  * runtime into a shared object, as an addon is; `host.c` loads two. */
 #include <string.h>
 
@@ -19,8 +19,8 @@ static const struct {
     "product"};
 static uint32_t static_hashes[NTS_RUNTIME_STATIC_STRINGS + 1u];
 
-__attribute__((constructor(103))) static void install(void) {
-  nts_static_hashes_install(static_hashes, NTS_RUNTIME_STATIC_STRINGS + 1u);
+__attribute__((constructor(103))) static void start(void) {
+  nts_program_start(static_hashes, NTS_RUNTIME_STATIC_STRINGS + 1u);
 }
 
 /* Whether this product's literal, used as a key, finds an equal fresh string
