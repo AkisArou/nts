@@ -559,8 +559,8 @@ export function answerTask(file: string, id: string, answer: TaskAnswer, now: Da
   });
 }
 
-/** What the hourly count found, and when (service.ts --count). */
-export type CountRecord = { at: string; verdict: string; lines: string[] };
+/** What a count found, and when. The hourly survey also records its first observation. */
+export type CountRecord = { at: string; first_at?: string; verdict: string; lines: string[] };
 
 /** The count's own file, as the last count wrote it; null before the first. */
 export function readCount(file: string): CountRecord | null {

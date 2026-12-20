@@ -34,8 +34,11 @@ import { DISK_CENSUS_UNIT } from "./layout.ts";
 export { DISK_CENSUS_UNIT, MEASUREMENT_UNIT } from "./layout.ts";
 
 export const UNIT = "nts-full-check";
-/** The hourly count's service, and the timer of that name that starts it (service.ts --count). */
+/** The hourly survey's service, and the timer of that name that starts it. */
 export const COUNT_UNIT = `${UNIT}-count`;
+export const COUNT_MAINTENANCE_UNIT = `${COUNT_UNIT}-maintenance`;
+export const COUNT_DISPATCH_UNIT = `${COUNT_MAINTENANCE_UNIT}-dispatch`;
+export const COUNT_LOCK_FD = 8;
 /** A part's records unit (service.ts): one name for each part, so a second cannot start while one runs. */
 export const recordsUnitName = (part: Part) => `${UNIT}-records-${part}`;
 /** The nightly benchmarks' unit (service.ts, bench.ts): one at a time. */
@@ -96,24 +99,22 @@ export function unitText(options: UnitOptions): string {
   ].join("\n");
 }
 
-/**
- * The hourly service holds the controller tree lock shared across upkeep
- * and count. Each upkeep owner's unit has its own shorter bound. The 30-minute
- * oneshot bound covers lock acquisition and both phases, so even a wedged
- * count ends before the next hourly activation.
- */
 type TimedServiceOptions = Pick<UnitOptions, "node" | "layout" | "env"> & { flock: string };
 
-function timedServiceText(options:TimedServiceOptions,description:string,entry:string,args:string[],limits:string[]):string {
+type TimedServiceSettings = { limits: readonly string[]; unit?: readonly string[]; workingDirectory?: string };
+
+function timedServiceText(options: TimedServiceOptions, description: string, entry: string, args: string[],
+  { limits, unit = [], workingDirectory = options.layout.controller }: TimedServiceSettings): string {
   const { layout } = options;
   const exec = [executable("flock", options.flock), "--shared", layout.controllerLock, executable("node", options.node), join(layout.controller, "tooling/full-check", entry), ...args];
   return [
     "[Unit]",
     `Description=nts full check: ${description}`,
+    ...unit,
     "",
     "[Service]",
     "Type=oneshot",
-    `WorkingDirectory=${layout.controller.replaceAll("%", "%%")}`,
+    `WorkingDirectory=${workingDirectory.replaceAll("%", "%%")}`,
     `ExecStart=${exec.map(argument).join(" ")}`,
     UNIT_SLICE,
     ...lowPriority(),
@@ -124,13 +125,45 @@ function timedServiceText(options:TimedServiceOptions,description:string,entry:s
 }
 
 export function countServiceText(options:TimedServiceOptions):string {
-  return timedServiceText(options,"hourly pool upkeep followed by the count of branches, worktrees and ~/.cache","service.ts",["--count"],
-    ["TimeoutStartSec=30min","KillMode=control-group"]);
+  const skip = 'if [ "$SERVICE_RESULT" != success ]; then printf "count: SKIP -- hourly survey unit %s (status %s)\\n" "$SERVICE_RESULT" "$EXIT_STATUS"; fi';
+  return timedServiceText(options, "hourly survey of branches, worktrees, cache roots, slices and disk", "service.ts", ["--count-survey"], {
+    // The survey command uses absolute paths. The reporter still starts when
+    // the controller checkout disappears or cannot be entered.
+    workingDirectory: "-" + options.layout.controller,
+    limits: ["TimeoutStartSec=10min", "TimeoutStopSec=15s", "KillMode=control-group",
+      `ExecStopPost=${["/bin/sh", "-c", skip].map(argument).join(" ")}`],
+    unit: [`Wants=${COUNT_MAINTENANCE_UNIT}.service`, "StartLimitIntervalSec=0"],
+  });
+}
+
+export function countMaintenanceServiceText(options: TimedServiceOptions): string {
+  const { layout } = options;
+  // Node loads the launcher under the lock, drops this inherited descriptor
+  // before admission, and takes a fresh lock to load the admitted command.
+  const bootstrap = `exec ${COUNT_LOCK_FD}>>"$1" || exit; "$2" --shared --wait 60 ${COUNT_LOCK_FD} || exit; shift 2; exec "$@"`;
+  const exec = ["/bin/sh", "-c", bootstrap, COUNT_MAINTENANCE_UNIT, layout.controllerLock, executable("flock", options.flock),
+    executable("node", options.node), join(layout.controller, "tooling/full-check/service.ts"), "--count-wait"];
+  return [
+    "[Unit]",
+    "Description=nts full check: admitted count maintenance",
+    "",
+    "[Service]",
+    "Type=exec",
+    `WorkingDirectory=${layout.controller.replaceAll("%", "%%")}`,
+    `ExecStart=${exec.map(argument).join(" ")}`,
+    UNIT_SLICE,
+    ...lowPriority(),
+    "TimeoutStartSec=infinity",
+    "KillMode=control-group",
+    ...environment(options.env),
+    "",
+  ].join("\n");
 }
 
 export function diskCensusServiceText(options:TimedServiceOptions):string {
-  return timedServiceText(options,"daily disk holder census","disk-census.ts",[options.layout.diskCensus],
-    ["TimeoutStartSec=30min","IOSchedulingClass=idle","IOAccounting=yes",`Environment=${PRIORITY_ENV}=full-check`]);
+  return timedServiceText(options, "daily disk holder census", "disk-census.ts", [options.layout.diskCensus], {
+    limits: ["TimeoutStartSec=30min", "IOSchedulingClass=idle", "IOAccounting=yes", `Environment=${PRIORITY_ENV}=full-check`],
+  });
 }
 
 /** The count's timer: hourly, and at once after an hour the machine was off or the timer stopped (Persistent). */
@@ -193,6 +226,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     const layout = defaultLayout(), unitOptions = { node: process.execPath, flock: hostTool("flock", process.env), layout, schedule: options.schedule, env: process.env };
     const files: [string, string][] = [
       [`${UNIT}.service`, unitText(unitOptions)], [`${COUNT_UNIT}.service`, countServiceText(unitOptions)], [`${COUNT_UNIT}.timer`, countTimerText()],
+      [`${COUNT_MAINTENANCE_UNIT}.service`, countMaintenanceServiceText(unitOptions)],
       [`${DISK_CENSUS_UNIT}.service`, diskCensusServiceText(unitOptions)], [`${DISK_CENSUS_UNIT}.timer`, diskCensusTimerText(options.schedule)],
     ];
     if (!options.install) process.stdout.write(files.map(([name, text]) => `# ${name}\n${text}`).join("\n"));

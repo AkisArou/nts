@@ -1,17 +1,19 @@
 // node --test tooling/full-check/unit.test.ts
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { BENCH_UNIT, COUNT_UNIT, DISK_CENSUS_UNIT, countServiceText, countTimerText, diskCensusServiceText, diskCensusTimerText, lowPriority, parseUnitOptions, recordsUnitName, UNIT, unitText } from "./unit.ts";
+import { randomUUID } from "node:crypto";
+import { test, type TestContext } from "node:test";
+import { BENCH_UNIT, COUNT_MAINTENANCE_UNIT, COUNT_UNIT, DISK_CENSUS_UNIT, countMaintenanceServiceText, countServiceText, countTimerText, diskCensusServiceText, diskCensusTimerText, lowPriority, parseUnitOptions, recordsUnitName, UNIT, unitText } from "./unit.ts";
 import { layout } from "./state.ts";
 import { CPU_WEIGHT, OOM_SCORES } from "../gate/ranks.ts";
 import { hostTool } from "../gate/toolchain.ts";
 import { infrastructureProbes } from "../gate/infrastructure-probe.ts";
 import { fixtureEnvironment } from "../gate/test-environment.ts";
 import { testScratch } from "../gate/test-scratch.ts";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnTest } from "../gate/test-wait.ts";
+import { spawnTestUnit, testUserManager } from "../gate/test-unit.ts";
 import { generatedJavaScript } from "../gate/generated-javascript.ts";
 
 const ENV = { PATH: "/usr/bin:/home/u/.cargo/bin", HOME: "/home/u", SSH_AUTH_SOCK: "/run/user/1000/ssh-%agent", NODE_OPTIONS: "--inspect", SECRET_TOKEN: "x" };
@@ -35,16 +37,90 @@ test("the unit runs the service from its controller at low priority, off the mea
   assert.doesNotMatch(text, /NODE_OPTIONS|SECRET_TOKEN/, "only the gate's host capabilities pass");
 });
 
-test("the hourly count is a service its own timer starts: once from the controller's tree, holding the tree's lock shared while it reads it", () => {
-  const service = countServiceText({ flock: "/opt/host tools/bin/flock", node: "/opt/node/bin/node", layout: layout("/home/u/.cache"), env: ENV });
+test("the hourly count starts maintenance without waiting for it and reports a skipped activation", () => {
+  const options = { flock: "/opt/host tools/bin/flock", node: "/opt/node/bin/node", layout: layout("/home/u/.cache"), env: ENV };
+  const service = countServiceText(options);
   const lines = service.split("\n");
-  assert.ok(lines.includes(`ExecStart="/opt/host tools/bin/flock" "--shared" "/home/u/.cache/nts-full-check/controller.lock" "/opt/node/bin/node" "/home/u/.cache/nts-full-check/controller/tooling/full-check/service.ts" "--count"`), service);
-  for (const setting of ["Type=oneshot", "WorkingDirectory=/home/u/.cache/nts-full-check/controller", "TimeoutStartSec=30min", "KillMode=control-group", ...lowPriority()]) assert.ok(lines.includes(setting), setting);
+  assert.ok(lines.includes(`ExecStart="/opt/host tools/bin/flock" "--shared" "/home/u/.cache/nts-full-check/controller.lock" "/opt/node/bin/node" "/home/u/.cache/nts-full-check/controller/tooling/full-check/service.ts" "--count-survey"`), service);
+  for (const setting of [`Wants=${COUNT_MAINTENANCE_UNIT}.service`, "StartLimitIntervalSec=0", "Type=oneshot", "WorkingDirectory=-/home/u/.cache/nts-full-check/controller", "TimeoutStartSec=10min", "KillMode=control-group", ...lowPriority()]) assert.ok(lines.includes(setting), setting);
+  assert.doesNotMatch(service, /^(Before|After|Requires)=/m);
+  assert.match(service, /^ExecStopPost=.*count: SKIP.*\$\$SERVICE_RESULT/m);
   assert.ok(lines.includes('Environment="TZ=UTC"'));
   assert.doesNotMatch(service, /NODE_OPTIONS|SECRET_TOKEN|Restart=|\[Install\]/, "the timer starts it, and only the gate's host capabilities pass");
   const timer = countTimerText().split("\n");
   for (const setting of ["OnCalendar=hourly", "Persistent=true", `Unit=${COUNT_UNIT}.service`, "WantedBy=timers.target"]) assert.ok(timer.includes(setting), setting);
   assert.equal(COUNT_UNIT, `${UNIT}-count`);
+  const maintenance = countMaintenanceServiceText(options);
+  assert.match(maintenance, /^ExecStart=.*"\/opt\/host tools\/bin\/flock".*"--count-wait"$/m);
+  assert.match(maintenance, /^Type=exec$/m);
+  assert.match(maintenance, /^TimeoutStartSec=infinity$/m);
+  const properties = maintenance.split("\n").map(setting => setting.split("=")[0]);
+  assert.ok(!properties.includes("RuntimeMaxSec"), "the service lifetime includes its admission wait");
+});
+
+function privateSurvey(t: TestContext, paths: ReturnType<typeof layout>, options: { limited?: boolean; mandatoryDirectory?: boolean } = {}) {
+  const env = fixtureEnvironment(t);
+  const unit = `nts-test-count-activation-${randomUUID().slice(0, 8)}.service`, log = join(paths.home, "survey.log");
+  const ctl = (...args: string[]) => testUserManager("systemctl", args, { env, once: true });
+  t.after(() => { ctl("stop", unit); ctl("reset-failed", unit); });
+
+  const rendered = countServiceText({ flock: hostTool("flock", env), node: process.execPath, layout: paths, env }).split("\n");
+  const exec = rendered.find(line => line.startsWith("ExecStart="))!;
+  const command: string[] = JSON.parse(`[${exec.match(/"(?:\\.|[^"\\])*"/g)!.join(",")}]`);
+  // The transient property already carries argv. Decode the unit file's
+  // escaped percent specifiers before passing it to systemd-run.
+  const reporter = rendered.find(line => line.startsWith("ExecStopPost="))!.replaceAll("%%", "%");
+  // Keep the five-start window open throughout the control. Its outcome is
+  // independent of how long the machine takes to schedule six manager jobs.
+  const inherited = "StartLimitIntervalSec=infinity";
+  const interval = options.limited ? inherited : rendered.find(line => line.startsWith("StartLimitIntervalSec=")) ?? inherited;
+  const directory = rendered.find(line => line.startsWith("WorkingDirectory="))!.replaceAll("%%", "%");
+  const workingDirectory = options.mandatoryDirectory ? directory.replace("WorkingDirectory=-", "WorkingDirectory=") : directory;
+  const first = spawnTestUnit(["--wait", "--quiet", `--unit=${unit}`, "--property=Type=oneshot", "--property=StartLimitBurst=5",
+    `--property=${interval}`, `--property=${reporter}`, `--property=StandardOutput=append:${log}`,
+    `--property=StandardError=append:${log}`, `--property=${workingDirectory}`, "--", ...command], { env });
+  assert.notEqual(first.status, 0);
+  return {
+    start: () => ctl("start", unit),
+    output: () => existsSync(log) ? readFileSync(log, "utf8") : "",
+    property: (name: string) => {
+      const result = ctl("show", unit, "-p", name, "--value");
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    },
+  };
+}
+
+for (const limited of [true, false]) test(limited
+  ? "the manager's start limiter rejects a sixth failed survey before the skip reporter runs"
+  : "the survey's unit policy preserves a named skip after five failed starts", t => {
+  const root = testScratch(t, "count-start-limit");
+  const paths = { ...layout(root), controllerLock: join(root, "unavailable", "controller.lock") };
+  mkdirSync(paths.controller, { recursive: true });
+  const survey = privateSurvey(t, paths, { limited });
+  for (let attempt = 2; attempt <= 6; attempt++) assert.notEqual(survey.start().status, 0);
+
+  const output = survey.output();
+  const skips = output.split("\n").filter(line => /^count: SKIP -- hourly survey unit exit-code \(status \d+\)$/.test(line));
+  assert.equal(skips.length, limited ? 5 : 6, output);
+  assert.equal(survey.property("Result"), limited ? "start-limit-hit" : "exit-code");
+});
+
+for (const mandatoryDirectory of [true, false]) test(mandatoryDirectory
+  ? "a mandatory controller directory prevents the skip reporter from starting"
+  : "the generated survey reports a named skip with its controller directory missing", t => {
+  const paths = layout(testScratch(t, "count-missing-controller"));
+  mkdirSync(paths.home, { recursive: true });
+  const survey = privateSurvey(t, paths, { mandatoryDirectory });
+  assert.equal(survey.property("Result"), "exit-code");
+  const output = survey.output();
+  if (mandatoryDirectory) {
+    assert.equal(survey.property("ExecMainStatus"), "200");
+    assert.doesNotMatch(output, /count: SKIP/);
+  } else {
+    assert.match(output, /^count: SKIP -- hourly survey unit exit-code \(status 1\)$/m, output);
+    assert.match(output, /Cannot find module .*controller\/tooling\/full-check\/service\.ts/, output);
+  }
 });
 
 test("the disk census has its own nightly timer and runs with idle I/O at background rank", () => {

@@ -1,6 +1,6 @@
-// The hourly upkeep before the count (docs/workflow.md, "After landing: the
-// full check"). Three owners reclaim what is theirs: Node's compile cache, the
-// raw cost events of completed runs, and the worktree pool. Each runs in a
+// The admitted count maintenance (docs/workflow.md, "After landing: the
+// full check"). The owners look after Node's compile cache, the raw cost
+// events of completed runs, the worktree pool, and the leftovers. Each runs in a
 // unit of its own with its own bound, cheap bounded owners first, so one
 // owner's hang or failure never starves the others and the journal names the
 // owner a bound stopped. A unit's bound stops its whole cgroup, children
@@ -13,6 +13,9 @@ import type { NodeCacheRetention } from "./node-cache-retention.ts";
 
 export const UPKEEP_OWNERS = ["node-cache", "raw-costs", "pool"] as const;
 export type UpkeepOwner = (typeof UPKEEP_OWNERS)[number];
+export const MAINTENANCE_OWNERS = [...UPKEEP_OWNERS, "leftovers"] as const;
+export type MaintenanceOwner = (typeof MAINTENANCE_OWNERS)[number];
+const LEFTOVER_BOUND_S = 30 * 60;
 /** Each owner's bound, in seconds. Together they are the hour's eight upkeep minutes. */
 export const UPKEEP_BOUNDS_S: Readonly<Record<UpkeepOwner, number>> = { "node-cache": 120, "raw-costs": 120, pool: 240 };
 /** Raw-cost retention stops reading summaries this long into its bound, so it
@@ -20,7 +23,7 @@ export const UPKEEP_BOUNDS_S: Readonly<Record<UpkeepOwner, number>> = { "node-ca
 export const RAW_COST_DEADLINE_S = 100;
 export const UPKEEP_UNIT_PREFIX = "nts-full-check-upkeep";
 
-export const isUpkeepOwner = (value: string): value is UpkeepOwner => (UPKEEP_OWNERS as readonly string[]).includes(value);
+export const isUpkeepOwner = (value: string): value is MaintenanceOwner => (MAINTENANCE_OWNERS as readonly string[]).includes(value);
 
 export type UpkeepEffects = {
   log: (line: string) => void;
@@ -82,11 +85,11 @@ export type OwnerRun = { state: "PASS" } | { state: "INSTRUMENT"; why: string };
 
 /** Run every owner, each bounded on its own, in order; one's failure or
  * timeout never stops the next. Throws naming each owner that did not pass. */
-export async function runUpkeepOwners(run: (owner: UpkeepOwner, boundS: number) => Promise<OwnerRun>, log: (line: string) => void,
-  clock: () => number): Promise<void> {
+export async function runUpkeepOwners(run: (owner: MaintenanceOwner, boundS: number) => Promise<OwnerRun>, log: (line: string) => void,
+  clock: () => number, owners: readonly MaintenanceOwner[] = UPKEEP_OWNERS): Promise<void> {
   const failed: string[] = [];
-  for (const owner of UPKEEP_OWNERS) {
-    const bound = UPKEEP_BOUNDS_S[owner], started = clock();
+  for (const owner of owners) {
+    const bound = owner === "leftovers" ? LEFTOVER_BOUND_S : UPKEEP_BOUNDS_S[owner], started = clock();
     log(`upkeep ${owner}: starts, bound ${bound} s`);
     let outcome: OwnerRun;
     try { outcome = await run(owner, bound); } catch (error) { outcome = { state: "INSTRUMENT", why: message(error) }; }
@@ -121,7 +124,7 @@ export type UpkeepUnitOptions = {
  * and a unit gone without the outcome its work writes last was stopped.
  * One name per owner: a second cannot start while the first runs.
  */
-export async function upkeepUnit(owner: UpkeepOwner, boundS: number, options: UpkeepUnitOptions): Promise<OwnerRun> {
+export async function upkeepUnit(owner: MaintenanceOwner, boundS: number, options: UpkeepUnitOptions): Promise<OwnerRun> {
   const { units, dir, clock } = options;
   const wait = options.wait ?? (() => new Promise<void>(resolve => setTimeout(resolve, 1_000)));
   const name = `${options.prefix ?? UPKEEP_UNIT_PREFIX}-${owner}`, log = join(dir, `${owner}.log`), outcome = join(dir, `${owner}.outcome.json`);

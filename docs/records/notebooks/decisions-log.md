@@ -6459,3 +6459,24 @@ inside an hourly count that was already near its 30-minute bound. pin.ts
 stamps a pin when it hands it out again, so the three days count from its
 last use. [Workflow](../../workflow.md#decisions)
 
+## The hourly survey runs outside the machine line (12-20)
+
+For #1633 the owner approved an hourly survey of branches, worktrees, cache
+roots, slices and disk outside memory admission. The population reads and
+published disk census took under one CPU second and peaked at 84 MiB.
+The full inventory alone, with a private pin citation index and no
+removals, took 167 CPU seconds and peaked at 2.55 GiB. Separate systemd
+accounting reported 3.5 GiB for pool upkeep and up to 4.2 GiB for raw-cost
+retention. The underlying output is `~/.cache/nts-scratch/1633/measurements.log`
+(SHA-256 `88f585b075a36ab157595450b06463e6ca38b2e10e1313e4053e8f39090cb56e`).
+The old oneshot expired at 30 minutes while
+waiting in the line, leaving no verdict. A separate Type=exec maintenance
+unit coalesces hourly requests, waits at full-check rank without the
+controller lock and runs the existing bounded owners plus the full count
+and sweep after admission. Hourly decisions name failed observations or
+skips. They report the last full count, last sweep and the queue blocker,
+and fail after six hours without a completed maintenance pass. Status
+retains the last deep findings with their age. This supersedes the
+[hourly admission decision of 12-06](#hourly-upkeep-precedes-count-admission-12-06).
+[Workflow](../../workflow.md#after-landing-the-full-check)
+

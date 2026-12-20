@@ -5210,7 +5210,9 @@ test("a records unit's command is the job its own tree's service.ts parses, and 
   assert.throws(() => parseOptions(["--run=relative/run"]), /--run takes an absolute path/);
   assert.throws(() => parseOptions(["--count", "--once"]), /each a command of its own/);
   assert.throws(() => parseOptions(["--count-upkeep", "pool", "--count"]), /each a command of its own/);
-  assert.deepEqual([parseOptions(["--count"]).count, parseOptions(["--count-upkeep", "pool"]).count, parseOptions([]).count], ["hourly", "upkeep", null]);
+  assert.deepEqual([parseOptions(["--count"]).count, parseOptions(["--count-survey"]).count, parseOptions(["--count-upkeep", "pool"]).count,
+    parseOptions(["--count-wait"]).count, parseOptions(["--count-maintenance"]).count, parseOptions([]).count],
+  ["legacy", "survey", "upkeep", "wait", "maintenance", null]);
   assert.deepEqual(parseOptions(["--count-upkeep", "raw-costs"]).upkeep, { owner: "raw-costs", inventoryOnly: false });
   assert.deepEqual(parseOptions(["--count-upkeep", "raw-costs", "--inventory-only"]).upkeep, { owner: "raw-costs", inventoryOnly: true });
   assert.equal(parseOptions(["--count"]).upkeep, null);
@@ -7433,7 +7435,7 @@ test("the count runs while a part runs, writing nothing of the controller's, and
   const run = gate.run.bind(gate), counted: CountRecord[] = [];
   gate.run = (at, steps, label) => {
     const before = readFileSync(repo.layout.state, "utf8");
-    counted.push(countOnce(counting(repo)));
+    counted.push(countOnce(counting(repo)).record);
     assert.equal(readFileSync(repo.layout.state, "utf8"), before, "the controller is its state's only writer");
     return run(at, steps, label);
   };
@@ -7479,13 +7481,13 @@ test("cache upkeep reports warnings independently of the count's verdict", t => 
     return {root:"private fixture",state:"warning",removed:2,removedBytes:17,kept:1,keptBytes:9,changed:0,skipped:0,errors:["private cache control"]};
   } });
   assert.equal(upkeepOwner("node-cache", fx), false);
-  assert.equal(countOnce(fx).verdict, "PASS");
+  assert.equal(countOnce(fx).record.verdict, "PASS");
   assert.equal(calls, 1);
   assert.ok(fx.lines.some(line => line.includes("removed 2 entries / 17 bytes")));
   assert.ok(fx.lines.some(line => line.includes("private cache control")));
   fx.pruneNodeCache = () => { calls++; throw new Error("unreadable private cache"); };
   assert.equal(upkeepOwner("node-cache", fx), false);
-  assert.equal(countOnce(fx).verdict, "PASS");
+  assert.equal(countOnce(fx).record.verdict, "PASS");
   assert.equal(calls, 2);
   assert.equal(readCount(repo.layout.count)?.verdict, "PASS");
   assert.ok(fx.lines.some(line => line.includes("unreadable private cache")));
@@ -7732,7 +7734,7 @@ test("the hourly count removes what it found removable, stops what it found stop
     sweep: removable => { swept.push(removable.map(one => one.path)); return [`swept ~/.cache/nts-messages/run-stopped: ${left.why}`]; },
     stopSlices: stoppable => { stopped.push(stoppable.map(one => one.unit)); return [`stopped ${slice.unit}: ${slice.why}`]; },
   });
-  assert.equal(countOnce(fx).verdict, "PASS");
+  assert.equal(countOnce(fx).record.verdict, "PASS");
   assert.deepEqual(swept, [[left.path]]);
   assert.deepEqual(stopped, [[slice.unit]]);
   assert.ok(fx.lines.includes(`stopped ${slice.unit}: ${slice.why}`), fx.lines.join("\n"));
@@ -7801,10 +7803,11 @@ test("the status model: what a live controller does, how far verified is behind 
     benchmarks_due: { since: "2026-11-09T03:00:05.000Z", until: "2026-11-10T03:00:00.000Z", waiting: `the core on main ${"m".repeat(12)} goes first` }, nightly: "2026-11-09T03:00:05.000Z" };
   state.core.last_green = { commit: "v".repeat(40), run: "/runs/core", verdict: "green", at: "2026-11-09T09:00:00.000Z", failed: [], listed: { pending: 3, accepted: 1 } };
   const count = { at: "2026-11-09T10:00:03.000Z", verdict: "FAIL", lines: ["branch x (on the machine): named by no open issue and not in docs/plan.md"] };
+  const lightCount = { at: "2026-11-09T10:50:00.000Z", verdict: "PASS", lines: [] };
   const inputs = {
     main: "m".repeat(40), verified: "v".repeat(40), unverified: ["a".repeat(40), "m".repeat(40)],
     landedAt: (commit: string) => commit.startsWith("a") ? "2026-11-09T10:30:00.000Z" : "2026-11-09T10:50:00.000Z",
-    controller: { pid: 42, alive: true }, count, now: new Date("2026-11-09T11:00:00.000Z"),
+    controller: { pid: 42, alive: true }, count, lightCount, now: new Date("2026-11-09T11:00:00.000Z"),
   };
   const s = fullCheckStatus(state, inputs);
   assert.equal(s.version, 2);
@@ -7833,9 +7836,10 @@ test("the status model: what a live controller does, how far verified is behind 
     job: { unit: "nts-full-check-bench", outcome: "/runs/bench/bench.outcome.json", at: "2026-11-09T03:40:00.000Z", starts: 1 } } } };
   assert.match(statusText(fullCheckStatus(measuring, inputs)), /^benchmarks: none; due until 2026-11-10T03:00:00\.000Z, measuring from 2026-11-09T03:40:00\.000Z in nts-full-check-bench$/m,
     "a run that measures says in which unit");
-  // The count is the count's own file's, in the shape the cycle's count had.
-  assert.deepEqual(s.count, count);
-  assert.match(text, /^count: FAIL at 2026-11-09T10:00:03\.000Z, 1 line\(s\)\n {2}branch x \(on the machine\): named by no open issue/m);
+  assert.deepEqual(s.count, { ...count, age_s: 3597 });
+  assert.deepEqual(s.light_count, { ...lightCount, age_s: 600 });
+  assert.match(text, /^hourly count: PASS at 2026-11-09T10:50:00\.000Z, 0 line\(s\), 10 min ago$/m);
+  assert.match(text, /^count: FAIL at 2026-11-09T10:00:03\.000Z, 1 line\(s\), 60 min ago\n {2}branch x \(on the machine\): named by no open issue/m);
   assert.equal(fullCheckStatus(state, { ...inputs, count: null }).count, null, "before the first count");
   assert.deepEqual(parseOptions(["--status", "--json"]).json, true);
   assert.throws(() => parseOptions(["--json"]), /--json is for --status/);

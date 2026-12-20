@@ -13,7 +13,7 @@ import { testScratch } from "../gate/test-scratch.ts";
 import { testUserManager } from "../gate/test-unit.ts";
 import { systemdUnits } from "./background.ts";
 import { lowPriority } from "./unit.ts";
-import { runUpkeepOwners, UPKEEP_BOUNDS_S, UPKEEP_OWNERS, upkeepUnit, type OwnerRun, type UpkeepOwner } from "./upkeep.ts";
+import { MAINTENANCE_OWNERS, runUpkeepOwners, UPKEEP_BOUNDS_S, UPKEEP_OWNERS, upkeepUnit, type MaintenanceOwner, type OwnerRun, type UpkeepOwner } from "./upkeep.ts";
 
 test("each owner runs once, cheap bounded owners first, and one owner's failure or timeout never stops the next", async () => {
   const ran: [UpkeepOwner, number][] = [], lines: string[] = [];
@@ -24,6 +24,7 @@ test("each owner runs once, cheap bounded owners first, and one owner's failure 
     pool: () => { throw Error("tree resource lock is held"); },
   };
   await assert.rejects(runUpkeepOwners(async (owner, bound) => {
+    assert.ok(owner !== "leftovers");
     ran.push([owner, bound]);
     clock += bound * 1000;
     return outcomes[owner]();
@@ -38,6 +39,15 @@ test("each owner runs once, cheap bounded owners first, and one owner's failure 
     "upkeep raw-costs: starts, bound 120 s", "upkeep raw-costs: INSTRUMENT -- timed out after 120 s, its unit stopped, after 120.0 s",
     "upkeep pool: starts, bound 240 s", "upkeep pool: INSTRUMENT -- tree resource lock is held, after 240.0 s",
   ]);
+});
+
+test("admitted maintenance bounds the full count and sweep separately from pool upkeep", async () => {
+  const ran: [MaintenanceOwner, number][] = [];
+  await assert.rejects(runUpkeepOwners(async (owner, bound) => {
+    ran.push([owner, bound]);
+    return owner === "pool" ? { state: "INSTRUMENT", why: "pool control failed" } : { state: "PASS" };
+  }, () => {}, () => 0, MAINTENANCE_OWNERS), { message: "pool pool control failed" });
+  assert.deepEqual(ran, [["node-cache", 120], ["raw-costs", 120], ["pool", 240], ["leftovers", 1800]]);
 });
 
 function ownedPrefix(t: TestContext): string {

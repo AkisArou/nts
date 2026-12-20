@@ -19,7 +19,7 @@ import { waitFor } from "../gate/test-wait.ts";
 import { childSlice, stopToolingSlice, toolingSlice, unitComponent } from "../gate/tooling-slice.ts";
 import { OOM_SCORE, RANK_SLICES } from "../gate/ranks.ts";
 import { requireOwnUnit, startBoundSlice } from "../gate/scopes/bound-slice.ts";
-import { look, newJob, readOutcome, start, startAgain, STARTS, systemdUnits, writeOutcome, type Units, type UnitSpec } from "./background.ts";
+import { boundBackground, look, newJob, readOutcome, start, startAgain, STARTS, systemdUnits, writeOutcome, type Units, type UnitSpec } from "./background.ts";
 import { stubUnits } from "./repository-fixture.ts";
 import { lowPriority } from "./unit.ts";
 
@@ -93,6 +93,20 @@ function ownedUnit(t: TestContext, what: string): string {
   t.after(() => { testUserManager("systemctl", ["stop", `${name}.service`], { env:fixtureEnvironment(t) }); });
   return name;
 }
+
+test("the waited background dispatcher runs inside its measured slice and receives the slice for its owners", t => {
+  const dir = scratch(t), output = join(dir, "dispatcher.json"), name = ownedUnit(t, "dispatcher");
+  const env = fixtureEnvironment(t, { NTS_TOOLING_SLICE: toolingSlice() });
+  const scope = boundBackground("full-check", env, rank => lowPriority(gateCpus(inheritedCpus()), rank));
+  t.after(() => scope.close());
+  const work = generatedJavaScript(`import {durableRecord} from ${JSON.stringify(new URL("../gate/durable-record.ts", import.meta.url).href)};
+import {fixtureCgroup} from ${JSON.stringify(new URL("../gate/test-cgroup-members.ts", import.meta.url).href)};
+durableRecord(process.argv[1], { cgroup: fixtureCgroup(), slice: process.env.NTS_TOOLING_SLICE });`);
+  assert.equal(scope.run({ name, cwd: dir, command: [process.execPath, "--input-type=module", "-e", work, output] }), null);
+  const seen = JSON.parse(readFileSync(output, "utf8")) as { cgroup: string; slice: string };
+  assert.equal(seen.cgroup, `${scope.cgroup}/${name}.service`);
+  assert.equal(seen.slice, scope.cgroup.split("/").at(-1));
+});
 
 test("a background service takes its requested OOM rank at the root and inherits the landing rank when nested", async t => {
   const dir = scratch(t);

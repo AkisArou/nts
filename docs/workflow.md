@@ -821,8 +821,24 @@ they cannot poison the reusable baseline for unchanged artifacts.
   (below) records in `nts-full-check-records-<part>`, in that part's records
   tree, and the nightly benchmarks measure in `nts-full-check-bench`, in a
   bench tree, while the core goes on running on each new `main`; the hourly
-  count runs from its own timer, `nts-full-check-count.timer`, whatever the
-  parts are doing. The controller names a unit in its state before the unit
+  survey runs from its own timer, `nts-full-check-count.timer`, whatever the
+  parts are doing. It checks branches, worktrees, cache roots, slices and disk
+  from live observations and the published disk census, outside the machine
+  line. Each activation journals its verdict or a named `count: SKIP` when it
+  cannot publish one. The survey disables systemd's start rate limit so a
+  burst of failed starts still reaches its skip reporter. Its optional working
+  directory lets the reporter start when the controller checkout is unavailable.
+  The timer also requests `nts-full-check-count-maintenance.service`.
+  That service starts as `Type=exec` with no start timeout and waits at
+  full-check rank. Further timer ticks coalesce with the service while it
+  waits or works. The controller tree lock is held while loading code and
+  during maintenance, and released during the admission wait so the
+  controller can hand off. Status shows the hourly verdict and the last
+  full count with their observation times and ages. The hourly verdict names
+  the maintenance wait, the last full count and the last completed sweep.
+  More than six hours without a completed maintenance pass is red, with the
+  admission line's named blocker when waiting.
+  The controller names a unit in its state before the unit
   starts, and a controller that restarts finds it by that name: it waits
   while the unit runs, lands what it made once it ends, and starts it once
   more, never beside a running one, when it ended without saying how.
@@ -2338,13 +2354,15 @@ the tooling strict checker owns the source's type checking.
   Links and sockets are never followed. Core dumps
   remain disabled. The normal owner requests backstop shutdown without waiting
   behind its own unit's stop; a closed receipt makes that later callback inert.
-- **The full check counts them.** Its hourly count
+- **The full check counts them.** Its hourly survey
   (`tooling/full-check/count.ts`) is red when a branch is named by no open
   issue and not in [`plan.md`](plan.md), a worktree is outside the pool and no task names its
   path, or `~/.cache` holds an nts folder that `tooling/full-check/keep.json`
   does not name with its reason. Issue-named scratch (`nts-scratch/<N>` and
   `nts-<N>-scratch`) needs no per-issue row: the sweep below keeps or removes
   it. Non-issue exceptions remain explicit.
+  The full count runs under maintenance and includes the deeper cache,
+  citation and target observations.
   If a historical gate probe recreates `~/.cache/nts-gate/bin`, the count
   reports the undeclared folder as a red line and leaves it in place.
   `keep.json` also declares each cargo target inside a rule's folder, with
@@ -2361,8 +2379,8 @@ the tooling strict checker owns the source's type checking.
   Rules alone let 1,364 branches, 185
   worktrees and 120 GB of evidence folders pile up by 11-06; a red step does
   not.
-- **The full check sweeps its approved leftovers** each hour before
-  it counts. It removes scratch left by stopped runs past the root's age in
+- **The full check sweeps its approved leftovers** in the admitted maintenance
+  pass, then publishes the full count. It removes scratch left by stopped runs past the root's age in
   `keep.json` once everything inside has settled for that long. It removes
   its day-old pins of commits outside `main` and `verified` that no task names.
   It removes a worker's pin (`tooling/full-check/agent-pins.ts`) once
@@ -2636,19 +2654,20 @@ the tooling strict checker owns the source's type checking.
   a supplied broken channel never falls back.
   A failed process output disables every session sharing it.
   Only `runs` rules and log rules explicitly marked as gate-run roots in
-  `keep.json` supply raw-cost inventory roots. The hourly unit runs Node
-  cache retention, raw-cost retention and pool upkeep, in that order, before
-  it joins the machine's line (`tooling/full-check/upkeep.ts`). Each owner
-  runs in a unit of its own with its own `RuntimeMaxSec`, which stops the
-  unit's whole cgroup; the three bounds sum to eight minutes. Each owner
+  `keep.json` supply raw-cost inventory roots. After admission the
+  maintenance unit runs Node cache retention, raw-cost retention, pool upkeep
+  and the full count with the guarded leftover sweep, in that order
+  (`tooling/full-check/upkeep.ts`). The admission measures the dispatcher and
+  its owner units in their shared scope.
+  Each owner runs in a unit of its own with its own `RuntimeMaxSec`, which stops the
+  unit's whole cgroup. The first three bounds sum to eight minutes. The
+  full count and sweep have a 30-minute bound after admission. Each owner
   journals its start, its outcome and duration, and its own lines; a timeout
   or failure names that owner and the next owner still runs. Pool upkeep
   journals each of its phases as it starts and ends. The selected controller
-  tree stays shared-locked across upkeep and the count. The count requests
-  admission at full-check rank even after an upkeep failure. The count, its
-  approved leftover sweep and its recount share that job. The unit journals
-  upkeep and count outcomes independently. Its 30-minute activation bound
-  covers lock acquisition, upkeep, admission and counting. Raw-cost retention
+  tree stays shared-locked across the admitted pass. A disk admission that
+  reaches its floor invokes pressure reclamation through `DiskCapacity`
+  independently of the scheduled pass. Raw-cost retention
   skips summaries without raw costs or a detach receipt, validates JSON in
   bounded chunks retaining only decision facts, and rechecks the original
   byte digest before deletion. Each summary is read in full once: its
@@ -3247,8 +3266,9 @@ the first node task.
   Interrupted/cleanup-failed reds stay outside the completed window; invalid
   green completion and unknown/lifecycle/hold refusals remain visible.
   Summary validation streams bounded decision facts, once per summary
-  identity. Hourly pool and cache upkeep precedes the count's memory
-  admission, each owner in its own bounded unit. Pressure reclamation runs in
+  identity. The hourly survey runs outside memory admission. Pool and cache
+  upkeep and the full count and sweep run in distinct bounded units inside
+  the coalesced maintenance job, after admission. Pressure reclamation runs in
   `DiskCapacity`. Cargo
   `target/tmp` is metadata, outside legacy scratch retirement. Pin waits and
   pidless-lock grace use the shared monotonic clock capability. Every declared target uses its own generation for obsolete profiles;
@@ -3256,7 +3276,7 @@ the first node task.
   free trees. Compiler tests and interop write into explicit scratch roots;
   only clean free trees offer those roots and the bounded legacy migration
   ([reclamation decision](records/notebooks/decisions-log.md#gate-disk-deletion-policies-11-25),
-  [hourly admission decision](records/notebooks/decisions-log.md#hourly-upkeep-precedes-count-admission-12-06)).
+  [hourly survey decision](records/notebooks/decisions-log.md#the-hourly-survey-runs-outside-the-machine-line-12-20)).
 
 
 - **Service incremental state is an LRU counted in builds.** No current-unit

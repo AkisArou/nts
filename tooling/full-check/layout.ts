@@ -36,8 +36,12 @@ export type Layout = {
   benchTarget: string;
   runs: string;
   state: string;
-  /** The hourly count's own result (service.ts --count). */
+  /** The full count after maintenance. */
   count: string;
+  /** The independent hourly survey's result and maintenance progress. */
+  lightCount: string;
+  countMaintenance: string;
+  countSweep: string;
   /** Each hourly upkeep owner's last log and outcome (upkeep.ts). */
   upkeep: string;
   /** Durable receipts for the sweep's issue scratch removals. */
@@ -71,6 +75,9 @@ export function layout(cache = join(homedir(), ".cache")): Layout {
     runs: join(home, "runs"),
     state: join(home, "state-v2.json"),
     count: join(home, "count.json"),
+    lightCount: join(home, "count-survey.json"),
+    countMaintenance: join(home, "count-maintenance.json"),
+    countSweep: join(home, "count-sweep.json"),
     upkeep: join(home, "upkeep"),
     issueScratchReceipts: join(home, "issue-scratch-receipts"),
     diskCensus: join(home, "disk-census.json"),

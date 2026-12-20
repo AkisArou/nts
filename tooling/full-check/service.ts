@@ -1,6 +1,7 @@
 import { coverageText, type OwnBestCoverage } from "../bench/own-best-coverage.ts";
 import {pruneRawCosts} from './cost-retention.ts';
-import {RAW_COST_DEADLINE_S,isUpkeepOwner,runUpkeepOwners,UPKEEP_OWNERS,upkeepOwner,upkeepUnit,type UpkeepEffects,type UpkeepOwner} from './upkeep.ts';
+import {RAW_COST_DEADLINE_S,isUpkeepOwner,runUpkeepOwners,MAINTENANCE_OWNERS,UPKEEP_OWNERS,upkeepOwner,upkeepUnit,type UpkeepEffects,type MaintenanceOwner,type UpkeepUnitOptions} from './upkeep.ts';
+import {runCountMaintenance,runLightCount} from './hourly-count.ts';
 import {hostObservations} from '../gate/host-observations.ts';
 import {declaredRunRoots,readKeep} from './keep.ts';
 // The full-check controller owns scheduling and state. Its independent units
@@ -9,7 +10,7 @@ import {declaredRunRoots,readKeep} from './keep.ts';
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { isLandingEntryId } from "../landing/queue.ts";
-import { withStateLock } from "../gate/state-file.ts";
+import { versionedRecord, withStateLock } from "../gate/state-file.ts";
 import {ToolingInstrumentError} from '../gate/step-result.ts';
 import {registerCommandCloser,runAsCommand} from '../differential/command-entry/main.ts';
 import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -25,14 +26,14 @@ import { durableRecord } from "../gate/durable-record.ts";
 import { admitJob, type JobAdmission } from "../gate/job-admission.ts";
 import { alive, lineDir, readLine } from "../gate/live-admission.ts";
 import type { Priority } from "../gate/ranks.ts";
-import {nodeToolchain} from '../gate/toolchain.ts';
+import { hostTool, nodeToolchain } from '../gate/toolchain.ts';
 import { CENSUS_RETIREMENTS_TRAILER, sharedCheckout } from "../landing/git.ts";
 import { Pool, POOL_HOME, pruneLines } from "../landing/pool.ts";
 import { prepareTree } from "../landing/service.ts";
-import { look, newJob, pinnedModuleChanges, readOutcome, start, startAgain, systemdUnits, writeOutcome, type Job, type Outcome, type Seen, type Units, type UnitSpec } from "./background.ts";
+import { boundBackground, look, newJob, pinnedModuleChanges, readOutcome, start, startAgain, systemdUnits, writeOutcome, type Job, type Outcome, type Seen, type Units, type UnitSpec, type WaitedUnitSpec } from "./background.ts";
 import { admitController, CONTROLLER_FAILURES, countWithController, prepareMeasurementCode, readControllerSelection, runSupervisor, type ControllerSelection } from "./controller.ts";
 import { pruneNodeCompileCache } from "./node-cache-retention.ts";
-import { count as countMachine, countLines, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountResult, type Removable, type Stoppable } from "./count.ts";
+import { count as countMachine, countLines, countSurvey, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountResult, type Removable, type Stoppable } from "./count.ts";
 import { aim, aimedAt, rejudge, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, reachesAny, searchAsync, type CountInstrument, type CountProbeIdentity, type GreenBoundary, type Probe, type Reach } from "./culprit.ts";
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {owedReach} from '../landing/selection.ts';
@@ -58,7 +59,7 @@ import { benchmarkVerdict, benchWithLock, measureJob, publishAt, publishRecord, 
 import { BENCH_SESSION_STOP_MS, expireMeasurementBudget, legacyMeasurementUnits, readMeasurementUnit, stopBenchmarkMeasurement } from "./bench-session.ts";
 import { DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, type Schedule } from "./schedule.ts";
 import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type Searching, type SearchTip, type State, type WidePassEvidence, type WithheldRecord } from "./state.ts";
-import { BENCH_UNIT, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
+import { BENCH_UNIT, COUNT_DISPATCH_UNIT, COUNT_LOCK_FD, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
 import { acceptCounts, countApprovalFault, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
 import { COUNT_BACKENDS, absorbedCountApprovals, checkCountAcceptances, countApprovalKey, readCountAcceptancesAt, readSnapshots } from "../records/native-counts.ts";
 
@@ -3157,34 +3158,40 @@ export type CountEffects = {
   stopSlices: (stoppable: readonly Stoppable[]) => string[];
   /** The count's own file (the layout's `count`). */
   file: string;
+  /** Records the inspected leftovers and slice sweep, before any recount. */
+  swept?: () => void;
   now: () => Date;
   log: (line: string) => void;
 };
 
 /**
- * The admitted count surveys the machine, sweeps approved leftovers and
- * counts again if it swept anything. It writes only the count's own file.
+ * The maintenance count surveys the machine, sweeps approved leftovers and
+ * counts again if it swept anything.
  */
-export function countOnce(fx: CountEffects): CountRecord {
+export function countOnce(fx: CountEffects): { record: CountRecord; completed: boolean } {
   let result: CountResult;
+  let completed = false;
   try {
     result = fx.count();
     // The kinds of leftover the full check removes itself; what is left is
     // counted again, so the count says what remains.
-    if (result.removable.length || result.stoppable.length) {
+    const swept = result.removable.length || result.stoppable.length;
+    if (swept) {
       for (const line of fx.sweep(result.removable)) fx.log(line);
       for (const line of fx.stopSlices(result.stoppable)) fx.log(line);
-      result = fx.count();
     }
+    fx.swept?.();
+    if (swept) result = fx.count();
+    completed = true;
   }
   catch (error) { result = { verdict: "INSTRUMENT", red: [], notes: [`not counted: ${message(error)}`], removable: [], stoppable: [] }; }
   const counted = { at: fx.now().toISOString(), verdict: result.verdict, lines: [...result.red, ...result.notes] };
   for (const line of countLines(result)) fx.log(line);
   writeCount(fx.file, counted);
-  return counted;
+  return { record: counted, completed };
 }
 
-/** Complete the bounded upkeep before putting the survey in the machine's line. */
+/** Compatibility for the installed unit until its unit files are refreshed. */
 export async function runHourlyCount(fx: CountEffects, upkeep: () => void | Promise<void>,
   admit: () => Promise<Pick<JobAdmission, "release" | "closed">>): Promise<CountRecord> {
   try {
@@ -3195,7 +3202,7 @@ export async function runHourlyCount(fx: CountEffects, upkeep: () => void | Prom
   }
   try {
     const job = await admit();
-    try { return countOnce(fx); }
+    try { return countOnce(fx).record; }
     finally { try { job.release(); } finally { await job.closed; } }
   } catch (error) {
     fx.log(`count: INSTRUMENT -- ${message(error)}`);
@@ -3553,8 +3560,9 @@ function production(options: { schedule: Schedule }, selection: ControllerSelect
   };
 }
 
-/** The count's effects on this machine: it reads the controller's state, and writes only the count's own file. */
+/** The full report and fresh observations used by the guarded sweep. */
 function countEffects(layout: Layout): CountEffects {
+  const now = () => new Date();
   return {
     count: () => {
       const readHeld = () => recordingPins(readState(layout.state,true));
@@ -3566,7 +3574,8 @@ function countEffects(layout: Layout): CountEffects {
     sweep: removable => sweepLeftovers(removable, join(homedir(), ".cache")),
     stopSlices: stoppable => stopCountedSlices(stoppable),
     file: layout.count,
-    now: () => new Date(),
+    swept: () => versionedRecord(layout.countSweep, 1, { version: 1, at: now().toISOString() }),
+    now,
     log: stamp,
   };
 }
@@ -3595,17 +3604,115 @@ function upkeepEffects(inventoryOnly: boolean): UpkeepEffects {
 /** The installed flock still owns the tree while each owner's unit runs from
  * it. Each owner's own bound stops its unit, so a wedged owner leaves time
  * for the others and for the count. */
-function runBoundedUpkeep(layout: Layout): Promise<void> {
-  const units = systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank)), clock = hostObservations().now;
-  return runUpkeepOwners((owner, boundS) => upkeepUnit(owner, boundS, { units, dir: layout.upkeep, cwd: ROOT, clock,
-    command: [process.execPath, fileURLToPath(import.meta.url), "--count-upkeep", owner] }), stamp, clock);
+function runBoundedUpkeep(fx: CountCommandEffects, owners: readonly MaintenanceOwner[]): Promise<void> {
+  const { clock } = fx.owners;
+  return runUpkeepOwners((owner, boundS) => upkeepUnit(owner, boundS, { ...fx.owners, dir: fx.layout.upkeep, cwd: fx.root,
+    command: [process.execPath, join(fx.root, "tooling/full-check/service.ts"), "--count-upkeep", owner] }), fx.log, clock, owners);
 }
 
-/** The hourly unit's activation bounds the wait as well as the count. */
+/** The old installed unit used this key for the survey and sweep. */
 export function admitHourlyCount(env: NodeJS.ProcessEnv, report: (line: string) => void, admit = admitJob): Promise<JobAdmission> {
   return admit({ key: "full-check-count", what: "hourly full-check count" }, {
     env: { ...env, NTS_MEMORY_PRIORITY: "full-check" }, report,
   });
+}
+
+/** Bootstrap code was loaded under the installed unit's lock. Only the
+ * admitted command needs to hold it again, at the then-current revision. */
+async function waitForCountMaintenance(fx: CountCommandEffects): Promise<void> {
+  const { layout } = fx;
+  fx.releaseBootstrapLock();
+  const env = { ...fx.env, NTS_MEMORY_PRIORITY: "full-check" };
+  const signal = new AbortController();
+  const unregister = registerCommandCloser("count maintenance admission", { cancel: () => signal.abort(), close: () => {} });
+  try {
+    const scope = fx.scope(env);
+    try {
+      await runCountMaintenance(layout.countMaintenance, fx.now, fx.log,
+        report => fx.admit({ key: "full-check-upkeep", what: "hourly count maintenance" },
+          { env, report, signal: signal.signal, measure: { cgroup: scope.cgroup } }),
+        async () => {
+          const error = await scope.run({ name: COUNT_DISPATCH_UNIT, cwd: layout.controller,
+            command: [fx.flock(env), "--shared", "--wait", "60", layout.controllerLock,
+              process.execPath, join(layout.controller, "tooling/full-check/service.ts"), "--count-maintenance"],
+          });
+          if (error !== null) throw Error(`admitted count maintenance: ${error}`);
+        });
+    } finally { scope.close(); }
+  } finally {
+    unregister();
+  }
+}
+
+export type CountCommandEffects = {
+  layout: Layout;
+  root: string;
+  env: NodeJS.ProcessEnv;
+  now: () => Date;
+  log: (line: string) => void;
+  survey: () => CountResult;
+  full: () => CountEffects;
+  upkeep: (inventoryOnly: boolean) => UpkeepEffects;
+  owners: Pick<UpkeepUnitOptions, "units" | "clock" | "wait" | "print">;
+  followController: (argv: readonly string[]) => number | null;
+  releaseBootstrapLock: () => void;
+  admit: typeof admitJob;
+  scope: (env: NodeJS.ProcessEnv) => {
+    cgroup: string;
+    run: (spec: WaitedUnitSpec) => string | null | Promise<string | null>;
+    close(): void;
+  };
+  flock: (env: NodeJS.ProcessEnv) => string;
+};
+
+function productionCountCommand(layout: Layout): CountCommandEffects {
+  const low = (rank: Priority) => lowPriority(gateCpus(inheritedCpus()), rank);
+  return {
+    layout, root: ROOT, env: { ...launcherEnvironment(), CARGO_TARGET_DIR: layout.target },
+    now: () => new Date(), log: stamp,
+    survey: () => countSurvey(gather(ROOT)),
+    full: () => countEffects(layout),
+    upkeep: upkeepEffects,
+    owners: { units: systemdUnits(low), clock: hostObservations().now },
+    followController: argv => countWithController(layout, argv),
+    releaseBootstrapLock: () => {
+      const held = fstatSync(COUNT_LOCK_FD), lock = statSync(layout.controllerLock);
+      if (held.dev !== lock.dev || held.ino !== lock.ino) throw Error("count maintenance did not inherit the controller-tree lock");
+      closeSync(COUNT_LOCK_FD);
+    },
+    admit: admitJob,
+    scope: env => boundBackground("full-check", env, low),
+    flock: env => hostTool("flock", env),
+  };
+}
+
+/** Dispatch the installed survey, maintenance launcher and each admitted command. */
+export async function dispatchCountCommand(argv: readonly string[], fx: CountCommandEffects, options = parseOptions(argv)): Promise<number> {
+  const { layout } = fx;
+  if (fx.root !== layout.controller && fx.root !== layout.controllerRun)
+    throw Error("the hourly count runs only in its installed controller trees");
+  if (options.count === "wait") {
+    await waitForCountMaintenance(fx);
+    return 0;
+  }
+  if (options.count === "upkeep") {
+    const { owner, inventoryOnly, outcome } = options.upkeep!;
+    const completed = owner === "leftovers" ? countOnce(fx.full()).completed : upkeepOwner(owner, fx.upkeep(inventoryOnly));
+    const status = completed ? 0 : 1;
+    // The outcome is the owner's last act: its unit gone without one was stopped.
+    if (outcome) writeOutcome(outcome, { status }, fx.now());
+    return status;
+  }
+  if (fx.root === layout.controller) {
+    const selected = fx.followController(argv);
+    if (selected !== null) return selected;
+  }
+  if (options.count === "survey") runLightCount(layout, fx.now, fx.survey, fx.log);
+  else if (options.count === "maintenance") await runBoundedUpkeep(fx, MAINTENANCE_OWNERS);
+  else if (options.count === "legacy")
+    await runHourlyCount(fx.full(), () => runBoundedUpkeep(fx, UPKEEP_OWNERS), () => admitHourlyCount(fx.env, fx.log, fx.admit));
+  else throw Error("no hourly count command was supplied");
+  return 0;
 }
 
 /** The process the service's lock names, and whether it still runs; null when the lock names none. */
@@ -3683,7 +3790,9 @@ export type FullCheckStatus = {
   /** The last attempt or night and how it ended, its slower rows, the night still due and what holds it, and when the nightly slot was last answered. */
   benchmarks: { last: State["bench"] | null; slower: string[]; coverage: OwnBestCoverage | null; due: State["benchmarks_due"] | null; slot: string | null; publication: BenchPublication | null };
   /** What the hourly count last found, from the count's own file. */
-  count: CountRecord | null;
+  light_count: (CountRecord & { age_s: number }) | null;
+  /** The last full count from the admitted maintenance pass. */
+  count: (CountRecord & { age_s: number }) | null;
   /** The native counts: verified's accepted snapshot, and what the last core run's step found (counts.ts); null when unread. */
   native_counts: NativeCountsStatus | null;
   tasks: State["tasks"];
@@ -3700,6 +3809,7 @@ export type StatusInputs = {
   selection?: ControllerSelection | null;
   /** The count's own file, as the last count wrote it. */
   count: CountRecord | null;
+  lightCount?: CountRecord | null;
   /** The native counts' snapshot store, read for verified and the last core run. */
   nativeCounts?: NativeCountsStatus | null;
   /** The live measurement's progress receipt and its run folder. */
@@ -3709,6 +3819,8 @@ export type StatusInputs = {
 
 export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckStatus {
   const now = inputs.now.getTime(), running = inputs.controller?.alive === true, work = currentWork(state);
+  const withAge = (count: CountRecord | null | undefined) => count
+    ? { ...count, age_s: Math.max(0, Math.floor((now - Date.parse(count.at)) / 1000)) } : null;
   const publication = state.bench_publication;
   const lastBench = publication && state.bench?.run === publication.run ? publication : state.bench;
   const part = (p: PartState): PartStatus => ({
@@ -3734,7 +3846,8 @@ export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckSt
     withheld_records: (state.withheld_records ?? []).map(row => ({...row, age_s: Math.max(0, Math.floor((now - Date.parse(row.at)) / 1000))})),
     benchmarks: { last: lastBench ?? null, slower: lastBench?.slower ?? [], coverage: lastBench?.coverage ?? null,
       due: state.benchmarks_due ?? null, slot: state.nightly ?? null, publication: publication ?? null },
-    count: inputs.count,
+    count: withAge(inputs.count),
+    light_count: withAge(inputs.lightCount),
     native_counts: inputs.nativeCounts ?? null,
     tasks: state.tasks.filter(task => !task.answer),
   };
@@ -3776,6 +3889,9 @@ export function liveMeasurement(runs: string, commit: string | undefined, active
 
 /** The status as `--status` prints it, from the same model `--json` prints. */
 export function statusText(s: FullCheckStatus): string {
+  const count = (name: string, report: FullCheckStatus["count"]) => report
+    ? [`${name}: ${report.verdict} at ${report.at}, ${report.lines.length} line(s), ${minutes(report.age_s)} ago`, ...report.lines.map(line => `  ${line}`)]
+    : [`${name}: never`];
   const run = (r: RunRecord | null) => {
     if (!r) return "none";
     if (r.verdict === "held" && r.interrupted) return `${r.reason ?? "interrupted"}; ${short(r.commit)} (${r.at}); ${r.run}`;
@@ -3824,8 +3940,8 @@ export function statusText(s: FullCheckStatus): string {
     `own-best coverage (minimum 80%): ${s.benchmarks.coverage ? coverageText(s.benchmarks.coverage)
       : s.benchmarks.last && s.benchmarks.last.coverage === undefined ? "not recorded for the last night" : "unavailable"}`,
     ...(s.native_counts ? nativeCountsText(s.native_counts) : []),
-    `count: ${s.count ? `${s.count.verdict} at ${s.count.at}, ${s.count.lines.length} line(s)` : "never"}`,
-    ...s.count?.lines.map(line => `  ${line}`) ?? [],
+    ...count("hourly count", s.light_count),
+    ...count("count", s.count),
     "tasks for an issue:", ...s.tasks.map(t => `  ${t.id} ${t.at} ${t.line}`),
   ].join("\n");
 }
@@ -3839,7 +3955,8 @@ export function machineStatus(layout: Layout, now = new Date()): FullCheckStatus
   const landedAt = (commit: string) => landed.get(commit) ?? new Date(git.run(["log", "-1", "--format=%cI", commit])).toISOString();
   const state = readState(layout.state);
   return fullCheckStatus(state, {
-    main, verified, unverified: main && verified ? firstParents(git, verified, main) : null, landedAt, controller: lockHolder(layout.lock), count: readCount(layout.count),
+    main, verified, unverified: main && verified ? firstParents(git, verified, main) : null, landedAt, controller: lockHolder(layout.lock),
+    count: readCount(layout.count), lightCount: readCount(layout.lightCount),
     landingStartFailure: new Queue(LANDING_HOME).startFailure(),
     selection: readControllerSelection(layout.controllerReceipt),
     nativeCounts: nativeCountsStatus(layout, verified, state.core.last_run?.run || null),
@@ -3848,9 +3965,9 @@ export function machineStatus(layout: Layout, now = new Date()): FullCheckStatus
 }
 
 export type Options = {
-  once: boolean; status: boolean; json: boolean; count: "hourly" | "upkeep" | null;
+  once: boolean; status: boolean; json: boolean; count: "legacy" | "survey" | "wait" | "maintenance" | "upkeep" | null;
   /** The one upkeep owner `--count-upkeep <owner>` runs, and whether by hand as an inventory only. */
-  upkeep: { owner: UpkeepOwner; inventoryOnly: boolean; outcome?: string } | null;
+  upkeep: { owner: MaintenanceOwner; inventoryOnly: boolean; outcome?: string } | null;
   answer: { id: string; answer: TaskAnswer } | null;
   /** A records unit's work (--record), or the benchmarks unit's (--benchmarks). */
   record: RecordJob | null; benchmarks: MeasureJob | null;
@@ -3859,6 +3976,10 @@ export type Options = {
 
 /** The values a unit's work is given on its command line. */
 const JOB_VALUES = ["commit", "run", "pin", "bench", "history", "outcome"] as const;
+const COUNT_COMMANDS = new Map<string, NonNullable<Options["count"]>>([
+  ["--count", "legacy"], ["--count-survey", "survey"], ["--count-wait", "wait"],
+  ["--count-maintenance", "maintenance"], ["--count-upkeep", "upkeep"],
+]);
 type JobValue = (typeof JOB_VALUES)[number];
 
 export function parseOptions(argv: readonly string[]): Options {
@@ -3892,12 +4013,12 @@ export function parseOptions(argv: readonly string[]): Options {
     if (arg === "--once") once = true;
     else if (arg === "--status") status = true;
     else if (arg === "--json") json = true;
-    else if (arg === "--count" || arg === "--count-upkeep") {
+    else if (COUNT_COMMANDS.has(arg)) {
       if (count) throw Error("--count and --count-upkeep are each a command of its own");
-      count = arg === "--count" ? "hourly" : "upkeep";
+      count = COUNT_COMMANDS.get(arg)!;
       if (count === "upkeep") {
         const owner = argv[++index];
-        if (!owner || !isUpkeepOwner(owner)) throw Error(`--count-upkeep takes one owner: ${UPKEEP_OWNERS.join(", ")}`);
+        if (!owner || !isUpkeepOwner(owner)) throw Error(`--count-upkeep takes one owner: ${MAINTENANCE_OWNERS.join(", ")}`);
         upkeep = { owner, inventoryOnly: false };
       }
     }
@@ -3984,24 +4105,7 @@ async function main(argv: readonly string[]): Promise<number> {
     measureJob(ROOT, options.benchmarks, benchWithLock(options.benchmarks.bench, options.benchmarks.history, BENCH_UNIT));
     return 0;
   }
-  // The hourly unit shares the controller tree lock and writes its own count file.
-  if (options.count) {
-    if (ROOT !== layout.controller && ROOT !== layout.controllerRun)
-      throw Error("the hourly count runs only in its installed controller trees");
-    if (options.count === "upkeep") {
-      const { owner, inventoryOnly, outcome } = options.upkeep!, status = upkeepOwner(owner, upkeepEffects(inventoryOnly)) ? 0 : 1;
-      // The outcome is the owner's last act: its unit gone without one was stopped.
-      if (outcome) writeOutcome(outcome, { status });
-      return status;
-    }
-    if (ROOT === layout.controller) {
-      const selected = countWithController(layout);
-      if (selected !== null) return selected;
-    }
-    const env = { ...launcherEnvironment(), CARGO_TARGET_DIR: layout.target };
-    await runHourlyCount(countEffects(layout), () => runBoundedUpkeep(layout), () => admitHourlyCount(env, stamp));
-    return 0;
-  }
+  if (options.count) return dispatchCountCommand(argv, productionCountCommand(layout), options);
   if (ROOT === layout.controller && !options.once) {
     await runSupervisor(layout, ROOT, argv, stamp);
     return 0;

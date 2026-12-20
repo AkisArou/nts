@@ -11,11 +11,17 @@ import { testScratch } from "../gate/test-scratch.ts";
 import { spawnTest } from "../gate/test-wait.ts";
 import { writeWorkerPresence } from "../landing/pool-presence.ts";
 import { scratchRepo } from "../landing/scratch-repo.ts";
-import { attachedWorkers, checkCitations, checkLegacyPool, citations, copyPayload, directoryCounts, reportSurvey,
+import { assertQuiescentUnits, attachedWorkers, checkCitations, checkLegacyPool, citations, copyPayload, directoryCounts, reportSurvey,
   scratchOmissions, seedData, stageData, verifyCopy } from "./move-data.ts";
 import type { IssueScratchObservations } from "./issue-scratch.ts";
 import { layout } from "./layout.ts";
 import { pinnedGate } from "./measure.ts";
+
+const countWriters = [
+  "nts-full-check-count-maintenance.service",
+  "nts-full-check-count-maintenance-dispatch.service",
+  "nts-full-check-upkeep-leftovers.service",
+];
 
 test("the survey reports three binds and a partial pool measurement without writing", t => {
   const root = testScratch(t, "move-data-survey");
@@ -33,7 +39,7 @@ test("the survey reports three binds and a partial pool measurement without writ
   const before = snapshot(), lines: string[] = [], calls: string[] = [];
   reportSurvey({
     cache, data, device: -1, target: join(root, "main/target"), mounts: [], targetUsers: "none", units: [
-      "nts-full-check-gate.service", "nts-900-capture.timer", "signalbox@nts.service",
+      "nts-full-check-gate.service", "nts-900-capture.timer", "signalbox@nts.service", ...countWriters,
     ],
     trees: [{ path: join(pool, "1"), branch: "900", head: "" }, { path: join(pool, "2"), branch: null, head: "" }],
     df: "Filesystem Avail Target\nroot 100000 /\ndata 200000 " + data,
@@ -48,6 +54,8 @@ test("the survey reports three binds and a partial pool measurement without writ
   assert.deepEqual(calls.slice(0, 2), [join(pool, "1"), join(pool, "2")]);
   assert.match(output, /Unreadable while measuring .*nts-pool\/1: vanished: .*nts-pool\/1\/gone/);
   assert.match(output, /Scratch root: drain attached or unconfirmed pool workers: #900 at /);
+  const scratchPlan = output.split("Scratch root: stop these exact units if active:\n")[1]!.split("Scratch root: drain")[0]!;
+  for (const writer of countWriters) assert.ok(scratchPlan.includes(`  ${writer} (active)`), scratchPlan);
   assert.match(output, /nts-900-capture\.timer \(active\)/);
   assert.match(output, /sweep omissions \d+ in 1 folders/);
   assert.match(output, /Scratch copy: 1 entries to seed after sweep omissions/);
@@ -57,6 +65,13 @@ test("the survey reports three binds and a partial pool measurement without writ
   for (const bind of binds) assert.ok(bind.endsWith(` none bind,nofail,x-systemd.requires-mounts-for=${data} 0 0`));
   assert.ok(binds.some(line => line.includes(`fstab: ${data}/nts-scratch ${cache}/nts-scratch none bind,`)));
   assert.doesNotMatch(output, /fstab: .*nts-scratch\/900/);
+});
+
+test("scratch cutover refuses every active count maintenance lifetime, even without a scratch user", () => {
+  const independent = ["nts-full-check.service", "nts-full-check-gate.service"];
+  assert.doesNotThrow(() => assertQuiescentUnits(independent, true));
+  for (const writer of countWriters)
+    assert.throws(() => assertQuiescentUnits([...independent, writer], true), { message: "quiesce these units first: " + writer });
 });
 
 test("rsync and the independent counts accept a verified copy and preserve links", t => {

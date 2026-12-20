@@ -592,12 +592,15 @@ function incrementalLines(input: CountInput, keep: Record<string, Keep>, context
   }
 }
 
+const legacyIssueFolder = (name: string) => /^nts-([1-9][0-9]*)-scratch$/.exec(name);
+const cacheRoots = (input: CountInput) => folders(input.cache, input.folderStat).filter(entry => ntsCacheName(entry.name));
+
 function cacheLines(input: CountInput, keep: Record<string, Keep>, red: string[], removable: Removable[],notes:string[],notices:string[]): void {
   const readOpenIssues=input.readOpenIssues??(()=>{throw Error('open issue citations unavailable (not observed)');});
   const context: Context = { cache: input.cache, main: input.main, verified: input.verified, held: input.held ?? [], now: input.now, root: input.root, plan: input.plan, folderStat: input.folderStat,
     issues:input.issues,fullCheckRuns:input.fullCheckRuns,...(input.agentPins?{agentPins:input.agentPins}:{}),openIssues:once(readOpenIssues),readOpenIssues,issueFolders:[] };
-  for (const entry of folders(input.cache, input.folderStat).filter(entry => ntsCacheName(entry.name))) {
-    const legacy=/^nts-([1-9][0-9]*)-scratch$/.exec(entry.name);
+  for (const entry of cacheRoots(input)) {
+    const legacy=legacyIssueFolder(entry.name);
     if(legacy){issueScratch(entry,Number(legacy[1]),context);continue;}
     const rule = keep[entry.name];
     if (!rule) red.push(`${display(entry.path, context)}: an nts folder no rule keeps`);
@@ -703,17 +706,30 @@ function sliceLines(input: CountInput, red: string[], notes: string[], stoppable
   }
 }
 
-export function count(input: CountInput, keep: Record<string, Keep> = readKeep()): CountResult {
+function survey(input: CountInput, addCacheLines: (red: string[], notes: string[], notices: string[], removable: Removable[]) => void): CountResult {
   const red: string[] = [], notes: string[] = [], notices: string[] = [], removable: Removable[] = [], stoppable: Stoppable[] = [];
   branchLines(input, red, notes);
   worktreeLines(input, red, notices);
-  cacheLines(input, keep, red, removable,notes,notices);
+  addCacheLines(red, notes, notices, removable);
   sliceLines(input, red, notes, stoppable);
   if (input.disk) {
     try { diskLines(input.disk, fullCheckLayout(input.cache).diskCensus, input.now, notes, notices); }
     catch (error) { notes.push(`disk inventory unavailable: ${error instanceof Error ? error.message : String(error)}`); }
   }
   return { verdict: red.length ? "FAIL" : notes.length ? "INSTRUMENT" : "PASS", red, notes, ...(notices.length?{notices}:{}), removable, stoppable };
+}
+
+export function count(input: CountInput, keep: Record<string, Keep> = readKeep()): CountResult {
+  return survey(input, (red, notes, notices, removable) => cacheLines(input, keep, red, removable, notes, notices));
+}
+
+/** The hourly observations require no citation search, recursive walk or removal. */
+export function countSurvey(input: CountInput, keep: Record<string, Keep> = readKeep()): CountResult {
+  return survey(input, red => {
+    for (const { name } of cacheRoots(input)) {
+      if (!keep[name] && !legacyIssueFolder(name)) red.push(`~/.cache/${name}: an nts folder no rule keeps`);
+    }
+  });
 }
 
 /** Count allocated blocks without following symbolic links. */

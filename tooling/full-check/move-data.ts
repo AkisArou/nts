@@ -21,6 +21,8 @@ import { SCRATCH_FOLDER_PATTERN } from "./keep.ts";
 import { layout } from "./layout.ts";
 import { once, readOpenIssueTexts } from "./open-issues.ts";
 import { assertUnusedFolder } from "./run-retention.ts";
+import { COUNT_DISPATCH_UNIT, COUNT_MAINTENANCE_UNIT, COUNT_UNIT, DISK_CENSUS_UNIT } from "./unit.ts";
+import { MAINTENANCE_OWNERS, UPKEEP_UNIT_PREFIX } from "./upkeep.ts";
 
 const DATA = "/mnt/nts-data";
 const cache = join(homedir(), ".cache");
@@ -29,13 +31,17 @@ const fullCheckPaths = [relative(cache, full.tree), relative(cache, full.target)
 const SCRATCH = "nts-scratch";
 const SLOT = /^[1-9][0-9]*$/;
 const slash = Buffer.from("/");
+const scratchReaders = [
+  `${COUNT_UNIT}.timer`, `${DISK_CENSUS_UNIT}.timer`,
+  `${COUNT_UNIT}.service`, `${DISK_CENSUS_UNIT}.service`,
+  `${COUNT_MAINTENANCE_UNIT}.service`, `${COUNT_DISPATCH_UNIT}.service`,
+  ...MAINTENANCE_OWNERS.map(owner => `${UPKEEP_UNIT_PREFIX}-${owner}.service`),
+];
 const fullCheckUnits = [
-  "nts-full-check-count.timer", "nts-full-check-disk-census.timer",
-  "nts-full-check.service", "nts-full-check-count.service", "nts-full-check-disk-census.service",
+  ...scratchReaders, "nts-full-check.service",
   "nts-full-check-gate.service", "nts-full-check-records-core.service",
   "nts-full-check-records-wide.service", "nts-full-check-bench.service",
 ];
-const scratchReaders = fullCheckUnits.filter(unit => /-(count|disk-census)\./.test(unit));
 const rsyncFlags = ["-aHAXSx"];
 
 const HELP = `Owner runbook for #1139
@@ -90,7 +96,8 @@ destination. A seed is only an input to staging.
 Use one quiet window for all scratch writers. Pause dispatch and have
 workers finish or detach normally. The dry run names attached or unconfirmed
 workers, the Signalbox services and agent scopes, the count and disk-census
-timers/services and active issue-named units. Stop each applicable timer
+timers/services, the count's maintenance service and owners, and active
+issue-named units. Stop each applicable timer
 before its service. Stop only these exact names, after workers drain.
   systemctl --user list-units 'nts-full-check*' 'nts-[0-9]*' 'signalbox*' --all --plain --no-legend
   systemctl --user stop nts-full-check-count.timer nts-full-check-disk-census.timer
@@ -278,6 +285,11 @@ function phaseUnits(units: readonly string[], scratch: boolean): string[] {
     ? scratchReaders.includes(unit) || /^nts-[1-9][0-9]*[-.]/.test(unit)
       || unit === "signalbox@nts.service" || unit === "signalbox-console.service" || /^signalbox-tmux-sb-agents-/.test(unit)
     : unit.startsWith("nts-full-check"));
+}
+
+export function assertQuiescentUnits(units: readonly string[], scratch: boolean): void {
+  const active = phaseUnits(units, scratch);
+  if (active.length) throw Error("quiesce these units first: " + active.join(" "));
 }
 
 type DuResult = { status: number | null; stdout: string; stderr: string; error?: Error };
@@ -666,8 +678,7 @@ function stage(repo: string, path: string, backup?: string): void {
   checkLegacyPool(cache, mountTargets());
   const { source, destination, fstab, counts } = stageData({ path, cache, data: DATA, device, backup }, {
     quiescent(source, scratch) {
-      const units = phaseUnits(activeUnits(), scratch);
-      if (units.length) throw Error("quiesce these units first: " + units.join(" "));
+      assertQuiescentUnits(activeUnits(), scratch);
       if (scratch) {
         const workers = attachedWorkers(worktrees({ root: repo }));
         if (workers.length) throw Error("drain attached or unconfirmed pool workers: " + workers.join(", "));

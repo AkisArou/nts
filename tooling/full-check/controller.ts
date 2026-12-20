@@ -424,11 +424,15 @@ export async function runSupervisor(layout: Layout, root: string, args: readonly
 }
 
 /** The count's installed unit already holds the controller-tree lock shared. */
-export function countWithController(layout: Layout): number | null {
+export function countWithController(layout: Layout, args: readonly string[] = ["--count"]): number | null {
   const state = readControllerSelection(layout.controllerReceipt);
-  if (!state?.ready || !state.commit || new Git(layout.controllerRun).commit("HEAD") !== state.commit) return null;
+  if (!state?.ready || !state.commit) return null;
+  const git = new Git(layout.controllerRun);
+  if (git.commit("HEAD") !== state.commit) return null;
+  // A verified fallback from before the split only understands --count.
+  if (args[0] !== "--count" && !git.ok(["cat-file", "-e", `${state.commit}:tooling/full-check/hourly-count.ts`])) return null;
   const {node, env} = nodeToolchain(nodePin(layout.controllerRun), process.env);
-  const count = spawnSync(node, [entryIn(layout.controllerRun), "--count"], {cwd: layout.controllerRun, env, stdio: "inherit"});
+  const count = spawnSync(node, [entryIn(layout.controllerRun), ...args], {cwd: layout.controllerRun, env, stdio: "inherit"});
   if (count.error || count.status === null) throw Error(`hourly count: ${count.error?.message ?? count.signal}`);
   return count.status;
 }
