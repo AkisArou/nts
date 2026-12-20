@@ -1330,7 +1330,9 @@ _Static_assert(NTS_STRING_UNITS % _Alignof(uint16_t) == 0,
  * over its text; its word holds instead its index into the static-string
  * hash table (`nts_program_start`), whose word holds its hash once
  * nonzero (`NTS_STRING_HASH_KEPT`). Every reader asks the flags first, never
- * the word alone.
+ * the word alone. The hash and the index are this runtime's: a string another
+ * runtime made never reaches them, since an export adopts it
+ * (`nts_string_adopt`).
  *
  * Every read and write of a word a hash is kept in goes through this pair,
  * as a relaxed atomic access. A static string's hash is written lazily by
@@ -2986,6 +2988,35 @@ NtsString *nts_str_raw(uint32_t length, int wide);
 NtsString *nts_str_alloc(const uint16_t *units, uint32_t length);
 
 NtsString *nts_string_from_utf8(const char *bytes, size_t length);
+
+/* A string a host hands an export, made this runtime's: NULL when `s` is
+ * NULL or already this runtime's own (its descriptor is one of this
+ * runtime's two), and otherwise a copy of its code units that this runtime
+ * owns, which the export releases on every way out.
+ *
+ * Each native library carries a runtime of its own, and a string crosses the
+ * C ABI as `NtsString *`, so a host can pass one library's string to
+ * another's export. A managed reference never crosses between two runtimes,
+ * any more than between two environments: what a string keeps is its
+ * runtime's -- its hash under that runtime's key, a literal's index into that
+ * runtime's static-string table -- and its count and its allocation are that
+ * runtime's to keep. Every export that takes a string asks here first.
+ *
+ * The test is inline, in the export: for its own runtime's string, which is
+ * the string an export is almost always handed, it is a null test, a load and
+ * two compares, and no call. Only another runtime's string calls out, to the
+ * cold copy (`nts_string_adopt_foreign`), as the LLVM backend's export does
+ * too. */
+NTS_NOINLINE __attribute__((cold)) NtsString *
+nts_string_adopt_foreign(const NtsString *s);
+static inline NtsString *nts_string_adopt(const NtsString *s) {
+  if (__builtin_expect(s == NULL || s->descriptor == &nts_desc_string1 ||
+                           s->descriptor == &nts_desc_string2,
+                       1)) {
+    return NULL;
+  }
+  return nts_string_adopt_foreign(s);
+}
 
 /* Swift's bridging at an Objective-C message: a string or an array copied to
  * the Foundation object a message takes, and back. Defined by the CF host

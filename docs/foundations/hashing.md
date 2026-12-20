@@ -150,6 +150,14 @@ collide, making every insert and lookup scan the whole table, so a `Map` or a
        `nts_hash_word_load` and `nts_hash_word_store`, which `nts_str_word`
        and `nts_str_set_word` use for a dynamic string's own word), so the
        race is well-defined and costs a plain load or store.
+   - A kept hash is bound to the runtime that kept it: to its key, and for a
+     static string to its table, in which another product's index names
+     another literal. So a string another runtime made never reaches this
+     runtime's hash path: each nts library carries its own runtime, and an
+     export adopts a string another library's runtime made, copying it into
+     its own ([native targets](../targets/native.md), `nts_string_adopt`).
+     The check is at that boundary, inline in the export and with no call for
+     its own runtime's string, rather than in every hash.
    - The kept hash is read inline wherever a key is looked up; computing a
      first hash is a call (`nts_hash_string_first`), so that the inliner's
      decision does not turn on the hash function's size.

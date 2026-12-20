@@ -8568,6 +8568,15 @@ NtsString *nts_bigint_to_string(__int128 value) {
   return nts_bigint_text(value, false);
 }
 
+NtsString *nts_string_adopt_foreign(const NtsString *s) {
+  const bool wide = (s->flags & NTS_TWO_BYTE) != 0;
+  const uint32_t length = s->length;
+  NtsString *copy = nts_str_raw(length, wide);
+  memcpy(NTS_ELEMENTS(copy, unsigned char), NTS_STRING_DATA(s),
+         (size_t)length * (wide ? 2u : 1u));
+  return copy;
+}
+
 NtsString *nts_string_from_utf8(const char *bytes, size_t length) {
   /* WHATWG's "UTF-8 decode", which is what `TextDecoder` and node do, so a
    * byte sequence decodes here to exactly the string it does there.

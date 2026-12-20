@@ -5942,6 +5942,19 @@ fn block_label(block: BlockId) -> String {
     format!("__nts_b{}", block.0)
 }
 
+/// The string parameters `func` adopts on entry, a library's export's
+/// (`nts_codegen_common::product::Product::adopted`).
+fn adopted(func: &Func, context: &Context<'_>) -> Vec<ValueId> {
+    let public = context.program.source_symbols.is_public(func.name.as_str());
+    context.program.product.adopted(func, public)
+}
+
+/// The copy an export made of string parameter `value`, NULL when the
+/// string was already its runtime's own.
+fn adopted_name(value: ValueId) -> String {
+    format!("__nts_adopted{}", value.0)
+}
+
 /// Emit one function, returning its signature so a declaration can be written.
 fn emit_func(
     writer: &mut CodeWriter,
@@ -5954,12 +5967,28 @@ fn emit_func(
     writer.line(&func.origin, format!("{signature} {{"));
     // A library's export is a host's entry: the host can call it before any
     // constructor of the library or the runtime has run, on any thread.
+    writer.indent();
     if context.enters && context.program.source_symbols.is_public(func.name.as_str()) {
-        writer.indent();
         writer.line(&func.origin, "__nts_product_entry();");
-        writer.dedent();
     }
-    emit_body(writer, func, context, &cold_copies)?;
+    // And a host can hand it a string another library's runtime made, which
+    // it makes its own runtime's (`Product::adopted`). The test is the
+    // runtime's inline `nts_string_adopt`: no call for its own string.
+    let adopted = adopted(func, context);
+    for &value in &adopted {
+        let (name, copy) = (value_name(value), adopted_name(value));
+        let adopt = nts_codegen_common::product::ADOPT;
+        writer.line(
+            &func.origin,
+            format!("NtsString *{copy} = {adopt}({name});"),
+        );
+        writer.line(
+            &func.origin,
+            format!("if (__builtin_expect({copy} != NULL, 0)) {name} = {copy};"),
+        );
+    }
+    writer.dedent();
+    emit_body(writer, func, context, (&cold_copies, &adopted))?;
     writer.line(&func.origin, "}");
     writer.blank(&func.origin);
     Ok(signature)
@@ -5970,7 +5999,7 @@ fn emit_body(
     writer: &mut CodeWriter,
     func: &Func,
     context: &Context<'_>,
-    cold_copies: &ColdCopies,
+    (cold_copies, adopted): (&ColdCopies, &[ValueId]),
 ) -> Result<(), Diagnostic> {
     let order = block_order(func);
 
@@ -6194,7 +6223,7 @@ fn emit_body(
             func,
             *block,
             next,
-            (targeted.contains(block), cold_copies),
+            (targeted.contains(block), cold_copies, adopted),
             context,
             &frames,
         )?;
@@ -6207,7 +6236,7 @@ fn emit_block(
     func: &Func,
     block: BlockId,
     next: Option<BlockId>,
-    (labelled, cold_copies): (bool, &ColdCopies),
+    (labelled, cold_copies, adopted): (bool, &ColdCopies, &[ValueId]),
     context: &Context<'_>,
     frames: &FrameSlots<'_>,
 ) -> Result<(), Diagnostic> {
@@ -6261,6 +6290,19 @@ fn emit_block(
     if let Some(views) = context.program.string_views.of(func) {
         for &at in views.at_end(block) {
             load_units(writer, func, context, views, at);
+        }
+    }
+    if matches!(record.terminator, Terminator::Return(_)) {
+        // Every way out of an export releases what it adopted on entry; a
+        // throw leaves through a return too, with the throw pending.
+        for &value in adopted {
+            let copy = adopted_name(value);
+            writer.line(
+                &origin,
+                format!(
+                    "if (__builtin_expect({copy} != NULL, 0)) nts_release((NtsHeader *){copy});"
+                ),
+            );
         }
     }
     if context.program.census.is_some() && matches!(record.terminator, Terminator::Return(_)) {

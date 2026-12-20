@@ -324,6 +324,133 @@ fn a_library_that_calls_no_runtime_helper_has_no_start() {
     assert!(!library.text.contains("%host."), "{}", library.text);
 }
 
+/// A library's export adopts each string a host hands it (`nts_string_adopt`),
+/// since another nts library's runtime may have made it, and releases the
+/// copy before every return; a number parameter is passed as it is. The test
+/// is inline: the export's own runtime's string -- a null test, then its
+/// descriptor against the runtime's two -- takes no call, and only another
+/// runtime's string reaches the cold copy (`nts_string_adopt_foreign`), in a
+/// block of its own. Its control: the same module built into a program, whose
+/// functions only its own code calls, adopts nothing.
+#[test]
+fn a_librarys_export_adopts_the_strings_a_host_hands_it() {
+    let (called, program) = rendered(
+        "adopted-strings",
+        "export function longer(key: string, n: number): number {
+          if (key.length > n) return 1;
+          return key.length + n;
+        }",
+    );
+    assert!(!called.contains("nts_string_adopt"), "{called}");
+    let program: &hir::Program = &program;
+    let symbols = nts_codegen_common::source_symbols::SourceSymbols::new(program);
+    let longer = program
+        .funcs
+        .iter()
+        .find(|func| func.exported)
+        .map(|func| symbols.function(&func.name))
+        .expect("the exported function");
+    let library = library_of(program);
+    let body = body_of(&library.text, &longer);
+    let define = body.lines().next().unwrap_or_default();
+    // The parameter as the host passes it, `<value>.host`.
+    let value = define
+        .split(['(', ',', ')'])
+        .map(str::trim)
+        .find_map(|param| param.strip_prefix("ptr ")?.strip_suffix(".host"))
+        .unwrap_or_else(|| panic!("no adopted parameter: {define}"));
+    let (host, bare) = (format!("{value}.host"), &value[1..]);
+    let blocks = blocks_of(&body);
+    let block = |label: &str| {
+        blocks.iter().find(|(name, _)| *name == label).map_or_else(
+            || panic!("no block {label}: {body}"),
+            |(_, lines)| lines.clone(),
+        )
+    };
+    // The own string's path: the block that tests for null (the entry's,
+    // or the host entry's last), then the test, then the join.
+    let null = format!("{value}.null = icmp eq ptr {host}, null");
+    let entry = blocks
+        .iter()
+        .find(|(_, lines)| lines.contains(&null.as_str()))
+        .map_or_else(
+            || panic!("no null test: {body}"),
+            |(_, lines)| lines.clone(),
+        );
+    assert_eq!(calls(&entry), Vec::<String>::new(), "{body}");
+    let test = block(&format!("{bare}.test"));
+    for line in [
+        format!("{value}.descriptor = load ptr, ptr {host}, align 8"),
+        format!("{value}.narrow = icmp eq ptr {value}.descriptor, @nts_desc_string1"),
+        format!("{value}.wide = icmp eq ptr {value}.descriptor, @nts_desc_string2"),
+        format!("{value}.expected = call i1 @llvm.expect.i1(i1 {value}.mine, i1 true)"),
+        format!("br i1 {value}.expected, label %{bare}.own, label %{bare}.foreign"),
+    ] {
+        assert!(test.contains(&line.as_str()), "{line}: {body}");
+    }
+    assert_eq!(calls(&test), Vec::<String>::new(), "{body}");
+    // The copy, only for another runtime's string, and only here.
+    let foreign = block(&format!("{bare}.foreign"));
+    assert_eq!(
+        calls(&foreign),
+        [format!(
+            "{value}.copy = call ptr @nts_string_adopt_foreign(ptr {host})"
+        )],
+        "{body}"
+    );
+    assert_eq!(
+        body.matches("@nts_string_adopt_foreign(").count(),
+        1,
+        "{body}"
+    );
+    assert!(!body.contains("@nts_string_adopt("), "{body}");
+    let returns = body
+        .lines()
+        .filter(|line| line.trim_start().starts_with("ret "))
+        .count();
+    let releases = body
+        .matches(&format!("call void @nts_release(ptr {value}.adopted)"))
+        .count();
+    assert!(
+        returns >= 1 && releases == returns,
+        "{returns} returns, {releases} releases: {body}"
+    );
+    assert!(
+        library
+            .text
+            .contains("declare ptr @nts_string_adopt_foreign(ptr) nounwind cold"),
+        "{}",
+        library.text
+    );
+    // And LLVM takes the module as written.
+    let _ = optimized("adopted-strings", &library.text);
+}
+
+/// The blocks of a function's text, by label, each with its trimmed lines.
+fn blocks_of(body: &str) -> Vec<(&str, Vec<&str>)> {
+    let mut blocks: Vec<(&str, Vec<&str>)> = Vec::new();
+    for line in body.lines().skip(1) {
+        match line.strip_suffix(':') {
+            Some(label) if !line.starts_with(' ') => blocks.push((label, Vec::new())),
+            _ => {
+                if let Some((_, lines)) = blocks.last_mut() {
+                    lines.push(line.trim());
+                }
+            }
+        }
+    }
+    blocks
+}
+
+/// The calls among `lines` other than a branch's expectation.
+fn calls(lines: &[&str]) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|line| line.contains("call ") && !line.contains("@llvm.expect.i1"))
+        .map(|line| (*line).to_owned())
+        .collect()
+}
+
 /// A library's module evaluation runs at load from the module's one
 /// constructor list, beside the program's start, which a second
 /// `llvm.global_ctors` would redefine. Its control: the same program for a

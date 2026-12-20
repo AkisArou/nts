@@ -76,6 +76,9 @@ mod foreign_window;
 #[path = "header.rs"]
 mod header;
 
+#[path = "library_adoption.rs"]
+mod library_adoption;
+
 #[path = "native.rs"]
 mod native;
 

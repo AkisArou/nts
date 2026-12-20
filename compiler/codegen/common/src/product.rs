@@ -26,9 +26,11 @@ impl Product {
     /// do when it calls a runtime helper
     /// (`nts_core::hir::runtime::uses_runtime_helper`). Every hash is taken
     /// inside a helper, so an export that can reach none needs neither the
-    /// key nor the table before the product's constructors have run, and a
-    /// library that calls none names nothing of the runtime and links
-    /// without it.
+    /// key nor the table before the product's constructors have run. Such a
+    /// library still needs the runtime if an export takes a `string`: its
+    /// entry names [`ADOPT`] (whose foreign path calls [`ADOPT_FOREIGN`]) and
+    /// its exits `nts_release`, neither of which hashes. A library that names
+    /// neither links without the runtime.
     #[must_use]
     pub fn enters(self, uses_runtime_helper: bool) -> bool {
         self == Product::Library && uses_runtime_helper
@@ -65,3 +67,46 @@ pub const STATE: &str = "nts_product_state";
 /// [`STATE`]'s ready value: the C header's `NTS_PRODUCT_READY`, which the C
 /// backend's entry asserts it equals.
 pub const READY: u8 = 2;
+
+/// The runtime's inline test an export applies to each string a host hands
+/// it (`nts_string_adopt`): nothing, and no call, for its own runtime's
+/// string, and for another's a copy its own runtime owns, made by the cold
+/// [`ADOPT_FOREIGN`]. Each native library carries a runtime of its
+/// own and a string crosses the C ABI as `NtsString *`, so a host can pass
+/// one library's string to another's export; what a string keeps -- its hash
+/// under its runtime's key, a literal's index into its runtime's table, its
+/// count -- is its own runtime's, and a managed reference never crosses
+/// between two runtimes.
+pub const ADOPT: &str = "nts_string_adopt";
+
+/// The cold, out-of-line half of [`ADOPT`]: the copy of another runtime's
+/// string. The C backend reaches it through the header's inline test; the
+/// LLVM backend emits that test (the descriptor against the runtime's two
+/// string descriptors) and calls this only when it fails.
+pub const ADOPT_FOREIGN: &str = "nts_string_adopt_foreign";
+
+impl Product {
+    /// The parameters `func` adopts ([`ADOPT`]) when it is `public`: in a
+    /// library, every `string` parameter its body names, by the value that
+    /// names it. The export releases each copy on every way out. A program's
+    /// functions are entered by its own code, and adopt nothing.
+    #[must_use]
+    pub fn adopted(self, func: &nts_core::hir::Func, public: bool) -> Vec<nts_core::hir::ValueId> {
+        use nts_core::hir::{HirType, ManagedType, OpKind, ValueId};
+        if self != Product::Library || !public {
+            return Vec::new();
+        }
+        func.params
+            .iter()
+            .enumerate()
+            .filter(|(_, param)| param.ty == HirType::Managed(ManagedType::String))
+            .filter_map(|(at, _)| {
+                func.values
+                    .iter()
+                    .position(|op| matches!(op.kind, OpKind::Param(slot) if slot as usize == at))
+                    .and_then(|index| u32::try_from(index).ok())
+                    .map(ValueId)
+            })
+            .collect()
+    }
+}

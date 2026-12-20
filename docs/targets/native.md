@@ -223,6 +223,15 @@ int main(void) {
   `nts_promise_join(p)` drives the host until `p` settles; it runs on the owner
   thread, between tasks, and answers `NTS_JOIN_REENTRANT` or
   `NTS_JOIN_WRONG_THREAD` otherwise.
+- **Between two nts libraries:** each carries its own runtime, with its own
+  hash key, literal table, counts and allocations, and a managed reference
+  never crosses between two runtimes. A string made by another nts library is
+  copied on entry: every export that takes a `string` adopts one whose
+  descriptor is not its runtime's own (`nts_string_adopt`), and releases the
+  copy on every way out. The test is inline in the export: its own runtime's
+  string costs a null test, a load and two compares, and no call; only
+  another runtime's string calls the cold copy. No other managed value may
+  cross between two nts libraries (#1733 enforces that).
 - **Generators:** `<export>_next` answers true for each yield and false once
   done; a yielded managed value is borrowed until the next step. An async
   generator is not stepped from C.

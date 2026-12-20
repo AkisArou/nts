@@ -1427,19 +1427,25 @@ export default defineConfig({
 /// The consumer of `a_static_librarys_export_called_before_the_runtimes_constructors_draws_the_key`:
 /// its constructor at `HOST_PRIORITY` calls `product`'s numeric export, or
 /// its literal one (`LITERAL`), or the literal one on eight threads released
-/// together (`THREADS`), and `main` looks the result up.
+/// together (`THREADS`), and `main` looks the result up. Each of the eight
+/// threads enters an environment of its own, made before any is released, so
+/// all they share is the product's start: in the one default environment,
+/// their maps' allocations raced on its counts whatever the start did.
 fn early_consumer(product: &str) -> String {
     format!(
         "#include \"program.h\"\n#if THREADS\n#include <pthread.h>\n#include <stdlib.h>\n\
-         static pthread_barrier_t entry;\nstatic int missed;\n\
-         static void *enter(void *unused) {{\n  (void)unused;\n  pthread_barrier_wait(&entry);\n\
+         static pthread_barrier_t entry;\nstatic int missed;\nstatic NtsEnvironment *environments[8];\n\
+         static void *enter(void *slot) {{\n\
+         \x20 NtsEnvironmentScope scope = nts_environment_enter(*(NtsEnvironment **)slot);\n\
+         \x20 pthread_barrier_wait(&entry);\n\
          \x20 void *own = {product}_named();\n\
          \x20 if (!own || !{product}_hasNamed(own)) __atomic_store_n(&missed, 1, __ATOMIC_RELAXED);\n\
-         \x20 return NULL;\n}}\n\
+         \x20 nts_environment_leave(&scope);\n  return NULL;\n}}\n\
          __attribute__((constructor(HOST_PRIORITY))) static void before_main(void) {{\n\
          \x20 enum {{ count = 8 }};\n  pthread_t threads[count];\n\
+         \x20 for (int i = 0; i < count; ++i) environments[i] = nts_environment_create();\n\
          \x20 if (pthread_barrier_init(&entry, NULL, count) != 0) _Exit(2);\n\
-         \x20 for (int i = 0; i < count; ++i) if (pthread_create(&threads[i], NULL, enter, NULL) != 0) _Exit(3);\n\
+         \x20 for (int i = 0; i < count; ++i) if (pthread_create(&threads[i], NULL, enter, &environments[i]) != 0) _Exit(3);\n\
          \x20 for (int i = 0; i < count; ++i) if (pthread_join(threads[i], NULL) != 0) _Exit(4);\n}}\n\
          int main(void) {{ return missed; }}\n#else\nstatic void *table;\n\
          __attribute__((constructor(HOST_PRIORITY))) static void before_main(void) {{\n\
@@ -1663,6 +1669,138 @@ export default defineConfig({
             let status = Command::new(&exe).status().expect("running the consumer");
             assert_eq!(status.code(), Some(expected), "{case} {product}");
         }
+    }
+}
+
+/// The products of `a_string_from_another_librarys_runtime_is_adopted_on_entry`:
+/// alpha a static library, whose runtime the host links and calls, and beta a
+/// shared one, which carries a runtime of its own.
+const TWO_RUNTIMES: &str = r#"
+import { defineConfig, library, target } from "@nts/config";
+export default defineConfig({
+  products: {
+    alphac: library.staticNative({ targets: [target.linux({ backend: "c" })], entry: "./src/alpha.ts" }),
+    betac: library.native({ targets: [target.linux({ backend: "c" })], entry: "./src/beta.ts" }),
+    alphallvm: library.staticNative({ targets: [target.linux({ backend: "llvm" })], entry: "./src/alpha.ts" }),
+    betallvm: library.native({ targets: [target.linux({ backend: "llvm" })], entry: "./src/beta.ts" }),
+  },
+});
+"#;
+
+/// Alpha's strings: a literal, a fresh one, and one it kept as a Map key.
+const ALPHA_STRINGS: &str = "export function foreign(): string { return \"123456\"; }\n\
+    export function foreignFresh(n: number): string { return String(n); }\n\
+    export function foreignKeyed(n: number): string {\n  const key = String(n);\n\
+    \x20 const table = new Map<string, number>();\n  table.set(key, 1);\n\
+    \x20 return table.has(key) ? key : \"\";\n}\n\
+    export function foreignMatches(key: string, probe: string): boolean {\n\
+    \x20 const table = new Map<string, number>();\n  table.set(key, 1);\n  return table.has(probe);\n}\n";
+
+/// Beta's: a literal in the same table slot as alpha's, its Map and Set, a
+/// Map it keeps past the call, and a throw it catches.
+const BETA_STRINGS: &str = "export function own(): string { return \"own-key\"; }\n\
+    export function fresh(n: number): string { return String(n); }\n\
+    export function matches(key: string, probe: string): boolean {\n\
+    \x20 const table = new Map<string, number>();\n  table.set(key, 1);\n  return table.has(probe);\n}\n\
+    export function inSet(key: string, probe: string): boolean {\n\
+    \x20 const set = new Set<string>();\n  set.add(key);\n  return set.has(probe);\n}\n\
+    const remembered = new Map<string, number>();\n\
+    export function remember(key: string): number {\n  remembered.set(key, 1);\n  return remembered.size;\n}\n\
+    export function recall(probe: string): boolean {\n  return remembered.has(probe);\n}\n\
+    function fail(key: string): number {\n  throw new Error(key);\n}\n\
+    export function guarded(key: string): number {\n\
+    \x20 try {\n    return fail(key);\n  } catch (e) {\n    return key.length;\n  }\n}\n";
+
+/// Hands alpha's strings to beta and one beta hashed back to alpha; exits
+/// with the number of arms that failed, and prints each. `ALPHA(name)` is
+/// alpha's export, prefixed as a static library's are.
+const TWO_RUNTIMES_HOST: &str = r#"
+#include "program.h"
+#include <stdio.h>
+NtsString *own(void), *fresh(double);
+bool matches(NtsString *, NtsString *), inSet(NtsString *, NtsString *), recall(NtsString *);
+double remember(NtsString *), guarded(NtsString *);
+int main(void) {
+    NtsString *local = own(), *hashed = ALPHA(foreignFresh)(123456);
+    NtsString *lent = ALPHA(foreignFresh)(654321), *kept = ALPHA(foreignFresh)(777777);
+    const uintptr_t count = kept->reserved;
+    const bool own_copy = remember(kept) == 1 && kept->reserved == count;
+    nts_release(kept); /* alpha's runtime frees it: beta holds its own copy */
+    const bool arms[] = {
+        matches(local, local),                          /* beta's literal takes its slot */
+        matches(fresh(123456), fresh(123456)),          /* the control: beta's own */
+        matches(ALPHA(foreign)(), fresh(123456)),       /* alpha's literal */
+        ALPHA(foreignMatches)(hashed, hashed) && matches(hashed, fresh(123456)),
+        matches(ALPHA(foreignKeyed)(123456), fresh(123456)), /* a key of alpha's Map */
+        inSet(ALPHA(foreignKeyed)(123456), fresh(123456)),   /* in beta's Set */
+        matches(lent, fresh(654321)) && ALPHA(foreignMatches)(lent, ALPHA(foreignFresh)(654321)),
+        own_copy && recall(fresh(777777)),              /* kept past the call */
+        guarded(ALPHA(foreignFresh)(42)) == 2,          /* a throw caught inside */
+    };
+    int missed = 0;
+    for (unsigned at = 0; at < sizeof arms / sizeof *arms; ++at) {
+        printf("%u=%d ", at, arms[at]);
+        missed += !arms[at];
+    }
+    return missed;
+}
+"#;
+
+/// A string crosses the C ABI as `NtsString *`, and each nts library carries
+/// its own runtime: its own process key, its own static-string table, in
+/// which a literal's index names another literal, and its own counts. An
+/// export adopts a string another runtime made: a copy its own runtime owns,
+/// released on every way out, so the hash it keeps, its count and its
+/// allocation are the runtime's own. When beta took alpha's strings as they
+/// were, it read its own "own-key" word for alpha's "123456" (both index
+/// 258), and alpha's kept hashes, of a fresh string and of a Map key, were
+/// under alpha's key: each of beta's lookups missed, as did alpha's of a
+/// string beta had hashed, on both backends, and the Map beta keeps counted
+/// alpha's string; beta's own control found its key.
+#[test]
+fn a_string_from_another_librarys_runtime_is_adopted_on_entry() {
+    if !cfg!(all(target_os = "linux", target_env = "gnu")) || !available() {
+        skip("Linux with glibc, node, clang and nm");
+        return;
+    }
+    let project = fixture("build-two-runtimes", TWO_RUNTIMES);
+    std::fs::write(project.join("src/alpha.ts"), ALPHA_STRINGS).expect("alpha");
+    std::fs::write(project.join("src/beta.ts"), BETA_STRINGS).expect("beta");
+    let run = build(&project, &[]);
+    assert!(run.ok, "the build failed:\n{}{}", run.stdout, run.stderr);
+    let host = project.join("host.c");
+    std::fs::write(&host, TWO_RUNTIMES_HOST).expect("host");
+    for backend in ["c", "llvm"] {
+        let alpha = project.join(format!(".nts/build/alpha{backend}/linux-gnu-x86_64"));
+        let beta = project.join(format!(".nts/build/beta{backend}/linux-gnu-x86_64"));
+        let exe = project.join(format!("host-{backend}"));
+        let linked = Command::new("clang")
+            .arg(format!("-DALPHA(name)=alpha{backend}_##name"))
+            .arg("-I")
+            .arg(&alpha)
+            .arg(&host)
+            .arg(alpha.join(format!("libalpha{backend}.a")))
+            .arg("-L")
+            .arg(&beta)
+            .arg(format!("-lbeta{backend}"))
+            .arg(format!("-Wl,-rpath,{}", beta.display()))
+            .args(["-lm", "-lpthread", "-o"])
+            .arg(&exe)
+            .output()
+            .expect("clang");
+        assert!(
+            linked.status.success(),
+            "{backend}: {}",
+            String::from_utf8_lossy(&linked.stderr)
+        );
+        let ran = Command::new(&exe).output().expect("running the host");
+        assert_eq!(
+            ran.status.code(),
+            Some(0),
+            "{backend}: a string from alpha's runtime was not beta's own: {}{}",
+            String::from_utf8_lossy(&ran.stdout),
+            String::from_utf8_lossy(&ran.stderr)
+        );
     }
 }
 

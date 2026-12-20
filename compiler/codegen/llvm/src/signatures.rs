@@ -2935,6 +2935,12 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_string_adopt_foreign",
+        returns: "ptr",
+        params: &["ptr"],
+        attributes: &["cold"],
+    },
+    Signature {
         name: "nts_string_cmp",
         returns: "i32",
         params: &["ptr", "ptr"],

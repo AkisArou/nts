@@ -627,9 +627,14 @@ pub fn emit_for_census<'a>(
         // which its once-only start makes ready last.
         let _ = writeln!(
             text,
-            "@{} = external global i8\ndeclare i1 @llvm.expect.i1(i1, i1)",
+            "@{} = external global i8",
             nts_codegen_common::product::STATE
         );
+    }
+    // The expected ready of that entry, and the expected own string of an
+    // export's adoption (`adopt`).
+    if enters || adopts(program) {
+        let _ = writeln!(text, "declare i1 @llvm.expect.i1(i1, i1)");
     }
     text.push_str(&entry_points(
         program,
@@ -4655,6 +4660,11 @@ fn unnamed_helpers(program: &Emission<'_>) -> Vec<&'static str> {
     {
         helpers.push(nts_codegen_common::release::ARRIVAL_COUNT);
     }
+    // A library's export adopts each string a host hands it and releases the
+    // copy on every way out (`adopt`), and no operation names either.
+    if adopts(program) {
+        helpers.extend([nts_codegen_common::product::ADOPT_FOREIGN, "nts_release"]);
+    }
     if !nts_codegen_common::objc::block_signatures(program).is_empty() {
         helpers.extend([
             "nts_is_owner_thread",
@@ -4974,6 +4984,13 @@ fn function(
     // A library's export is a host's entry: the host can call it before any
     // constructor of the library or the runtime has run, on any thread.
     let host_entry = (enters && public).then(product_entry);
+    // And a host can hand it a string another library's runtime made, which
+    // it makes its own runtime's (`Product::adopted`).
+    let adopted = program.product.adopted(func, public);
+    let entered = host_entry
+        .as_ref()
+        .map_or_else(|| label(BlockId(0)), |_| HOST_ENTERED.to_owned());
+    let (adoption, adopted_at) = adopt(func, platform, &adopted, &mut params, entered)?;
     let source = program.source_symbols.function(&func.name);
     concat::emit_wrappers(
         &mut out,
@@ -5101,11 +5118,14 @@ fn function(
                 })
                 .next_back()
                 .map_or_else(
-                    // The entry block's own operations follow the host entry,
-                    // whose last label they are in.
-                    || match (&host_entry, index) {
-                        (Some(_), 0) => HOST_ENTERED.to_owned(),
-                        _ => label(id),
+                    // The entry block's own operations follow the host entry
+                    // and the adoption, in whose last label they are.
+                    || {
+                        if index == 0 {
+                            adopted_at.clone()
+                        } else {
+                            label(id)
+                        }
                     },
                     str::to_owned,
                 )
@@ -5126,6 +5146,13 @@ fn function(
                     } else {
                         let _ = writeln!(out, "  {line}");
                     }
+                }
+            }
+            for line in &adoption {
+                if line.ends_with(':') {
+                    let _ = writeln!(out, "{line}");
+                } else {
+                    let _ = writeln!(out, "  {line}");
                 }
             }
         }
@@ -5153,6 +5180,15 @@ fn function(
             }
             let _ = writeln!(out, "  {}", census_scope(func, platform, "%census.scope")?);
         }
+        if matches!(block.terminator, Terminator::Return(_)) {
+            for line in release_adopted(func, platform, &adopted, id)? {
+                if line.ends_with(':') {
+                    let _ = writeln!(out, "{line}");
+                } else {
+                    let _ = writeln!(out, "  {line}");
+                }
+            }
+        }
         // Anything an outgoing edge has to convert, before the terminator that
         // carries it: a phi's incoming value must be available in the
         // predecessor, so this is the only place it can go.
@@ -5170,8 +5206,124 @@ fn function(
     })
 }
 
+/// Whether any export of `program` adopts a string parameter
+/// (`nts_codegen_common::product::Product::adopted`).
+fn adopts(program: &Emission<'_>) -> bool {
+    program.native_funcs().any(|func| {
+        !program
+            .product
+            .adopted(func, program.source_symbols.is_public(&func.name))
+            .is_empty()
+    })
+}
+
 /// The label a library's export continues at once its host entry has passed.
 const HOST_ENTERED: &str = "host.entered";
+
+/// The entry of an export that adopts its string parameters
+/// (`nts_codegen_common::product::Product::adopted`): each arrives as
+/// `<value>.host`, and the value the body names is the runtime's copy
+/// (`<value>.adopted`) when the runtime made one, the host's string when it
+/// is already the runtime's own. Renames each in `params`.
+///
+/// The C header's inline `nts_string_adopt`, spelled here: a null test and
+/// the descriptor against the runtime's two string descriptors, expected to
+/// match, so that the export's own string takes no call. Only another
+/// runtime's string calls the cold copy
+/// (`nts_codegen_common::product::ADOPT_FOREIGN`). Starts in block `entered`
+/// and answers the lines and the label the entry block goes on in.
+fn adopt(
+    func: &Func,
+    platform: Platform,
+    adopted: &[ValueId],
+    params: &mut [String],
+    entered: String,
+) -> Result<(Vec<String>, String), Diagnostic> {
+    let mut lines = Vec::new();
+    let mut from = entered;
+    for &value in adopted {
+        let value = name(value);
+        let bare = &value[1..];
+        let host = format!("{value}.host");
+        let param = params
+            .iter_mut()
+            .find(|param| **param == format!("ptr {value}"))
+            .ok_or_else(|| {
+                refuse(
+                    func,
+                    "an export's string parameter is not passed as a pointer",
+                )
+            })?;
+        *param = format!("ptr {host}");
+        let copy = runtime_call::call(
+            Site::function(func),
+            platform,
+            nts_codegen_common::product::ADOPT_FOREIGN,
+            &[Operand::new("ptr", host.as_str())],
+        )?;
+        lines.extend([
+            format!("{value}.null = icmp eq ptr {host}, null"),
+            format!("br i1 {value}.null, label %{bare}.own, label %{bare}.test"),
+            format!("{bare}.test:"),
+            format!("{value}.descriptor = load ptr, ptr {host}, align 8"),
+            format!("{value}.narrow = icmp eq ptr {value}.descriptor, @nts_desc_string1"),
+            format!("{value}.wide = icmp eq ptr {value}.descriptor, @nts_desc_string2"),
+            format!("{value}.mine = or i1 {value}.narrow, {value}.wide"),
+            format!("{value}.expected = call i1 @llvm.expect.i1(i1 {value}.mine, i1 true)"),
+            format!("br i1 {value}.expected, label %{bare}.own, label %{bare}.foreign"),
+            format!("{bare}.foreign:"),
+            format!("{value}.copy = {copy}"),
+            format!("br label %{bare}.own"),
+            format!("{bare}.own:"),
+            format!(
+                "{value}.adopted = phi ptr [ null, %{from} ], [ null, %{bare}.test ], \
+                 [ {value}.copy, %{bare}.foreign ]"
+            ),
+            format!(
+                "{value} = phi ptr [ {host}, %{from} ], [ {host}, %{bare}.test ], \
+                 [ {value}.copy, %{bare}.foreign ]"
+            ),
+        ]);
+        from = format!("{bare}.own");
+    }
+    Ok((lines, from))
+}
+
+/// Before a return of an export: the release of each copy it adopted
+/// ([`adopt`]), past a branch for the string that was already its own. A
+/// throw leaves through a return too, with the throw pending.
+fn release_adopted(
+    func: &Func,
+    platform: Platform,
+    adopted: &[ValueId],
+    block: BlockId,
+) -> Result<Vec<String>, Diagnostic> {
+    let mut lines = Vec::new();
+    for &value in adopted {
+        let value = name(value);
+        let label = format!("{}.release.{}", &value[1..], block.0);
+        let release = runtime_call::call(
+            Site::function(func),
+            platform,
+            "nts_release",
+            &[Operand::new("ptr", format!("{value}.adopted"))],
+        )?;
+        lines.push(format!(
+            "%{label}.copied = icmp ne ptr {value}.adopted, null"
+        ));
+        lines.push(format!(
+            "%{label}.expected = call i1 @llvm.expect.i1(i1 %{label}.copied, i1 false)"
+        ));
+        lines.push(format!(
+            "br i1 %{label}.expected, label %{label}, label %{label}.done"
+        ));
+        lines.push(format!("{label}:"));
+        lines.push(release);
+        lines.push(format!("br label %{label}.done"));
+        lines.push(format!("{label}.done:"));
+    }
+    Ok(lines)
+}
 
 /// A library's export enters through its product's entry: an acquire load of
 /// the runtime's product state (`nts_codegen_common::product::STATE`), a

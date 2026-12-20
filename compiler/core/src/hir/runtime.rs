@@ -2683,6 +2683,8 @@ static SIGNATURES: &[Declared] = &[
     ("nts_str_trim_end", None, None, Raising::NoRaise),
     ("nts_str_trim_start", None, None, Raising::NoRaise),
     ("nts_str_word", None, None, Raising::NoRaise),
+    ("nts_string_adopt", None, None, Raising::NoRaise),
+    ("nts_string_adopt_foreign", None, None, Raising::NoRaise),
     ("nts_string_cmp", None, None, Raising::NoRaise),
     ("nts_string_cmp_storage", None, None, Raising::NoRaise),
     ("nts_string_copy_hstring", None, None, Raising::NoRaise),
