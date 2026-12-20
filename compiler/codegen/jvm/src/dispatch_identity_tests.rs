@@ -85,7 +85,7 @@ fn function(name: &str, receiver: TypeId, calls: Option<&str>) -> Func {
 }
 
 fn fixture(reversed: bool) -> Program {
-    let mut methods = vec![Some(DIRECT.into()), Some(ADAPTER.into())];
+    let mut methods = [DIRECT, ADAPTER];
     if reversed {
         methods.reverse();
     }
@@ -101,7 +101,7 @@ fn fixture(reversed: bool) -> Program {
                 types: vec![TypeId(0)],
                 name: "Base".into(),
                 fields: Vec::new(),
-                methods: vec![Some("Base#step".into()), Some("Base#step".into())],
+                methods: [(0, "Base#step".into()), (1, "Base#step".into())].into(),
                 base: None,
                 interfaces: Vec::new(),
             },
@@ -109,7 +109,7 @@ fn fixture(reversed: bool) -> Program {
                 types: vec![TypeId(1)],
                 name: "Example".into(),
                 fields: Vec::new(),
-                methods,
+                methods: (0..).zip(methods.map(str::to_owned)).collect(),
                 base: Some(TypeId(0)),
                 interfaces: Vec::new(),
             },

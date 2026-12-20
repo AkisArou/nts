@@ -46,13 +46,12 @@ fn a_field_adapter_survives_preparation_and_cannot_be_omitted_as_identity() {
         );
         assert!(body.values.iter().any(|op| matches!(&op.kind, OpKind::Call { callee: Callee::Closure { slot, .. }, .. } if Some(*slot) == program.erased_call_slot)));
         assert!(!program.identity_projections.contains_key(&body.name));
-        assert!(program.layouts.iter().any(|layout| {
-            layout
-                .methods
+        assert!(
+            program
+                .layouts
                 .iter()
-                .flatten()
-                .any(|entry| entry == &body.name)
-        }));
+                .any(|layout| { layout.methods.values().any(|entry| entry == &body.name) })
+        );
     }
 }
 

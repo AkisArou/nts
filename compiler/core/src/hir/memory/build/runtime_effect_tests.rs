@@ -419,11 +419,10 @@ fn assert_published_jvm_entries(config: &str, closures: usize) {
     for layout in concrete {
         for slot in [program.closure_slot, program.erased_call_slot] {
             let name = slot
-                .and_then(|slot| layout.methods.get(slot as usize))
-                .and_then(Option::as_deref)
+                .and_then(|slot| layout.methods.get(&slot))
                 .unwrap_or_else(|| panic!("missing Java entry for {}", layout.name));
             assert!(
-                published.contains(name),
+                published.contains(name.as_str()),
                 "{config}: {name} must reach the host"
             );
         }
@@ -476,7 +475,7 @@ fn return_publication_reaches_an_array_inside_an_object_inside_an_array() {
             declared_by: None,
             readonly: true,
         }],
-        methods: Vec::new(),
+        methods: std::collections::BTreeMap::new(),
         interfaces: Vec::new(),
         base: None,
     });

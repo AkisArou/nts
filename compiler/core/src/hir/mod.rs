@@ -2439,6 +2439,10 @@ pub struct InterfaceIdentity {
     pub parents: std::collections::BTreeMap<TypeId, Vec<TypeId>>,
 }
 
+/// A layout's entries, in logical selector order. An absent key has no body
+/// in this layout, regardless of how many selectors the program declares.
+pub type DispatchMethods = std::collections::BTreeMap<u32, String>;
+
 /// How one object type is laid out.
 ///
 /// The compiler's answer to "where is this field", decided once and consumed by
@@ -2461,7 +2465,7 @@ pub struct Layout {
     ///
     /// Empty for a class in a hierarchy where nothing is overridden, which is
     /// most of them — and an empty table is no table at all in the emitted code.
-    pub methods: Vec<Option<String>>,
+    pub methods: DispatchMethods,
     /// The interfaces this class implements, transitively closed and sorted.
     ///
     /// Separate from [`Self::base`] for a structural reason rather than a
@@ -2569,6 +2573,14 @@ pub struct FieldArm {
 }
 
 impl Layout {
+    /// Width of an identity-indexed native row before native preparation.
+    #[must_use]
+    pub fn raw_method_span(&self) -> usize {
+        self.methods
+            .last_key_value()
+            .map_or(0, |(&slot, _)| slot as usize + 1)
+    }
+
     /// The fixed string field used to describe an uncaught object, if present.
     /// Every backend publishes this projection with the object's actual layout.
     #[must_use]
@@ -2599,7 +2611,7 @@ impl Layout {
     /// refused every callback bridge in a program with one `override`.
     #[must_use]
     pub fn closure_call(&self) -> Option<&str> {
-        self.methods.iter().flatten().next().map(String::as_str)
+        self.methods.values().next().map(String::as_str)
     }
 
     /// Whether two layouts are the same shape.
@@ -2621,7 +2633,7 @@ impl Layout {
     pub fn same_shape(
         &self,
         fields: &[Field],
-        methods: &[Option<String>],
+        methods: &DispatchMethods,
         base: Option<TypeId>,
     ) -> bool {
         // The base is a parameter rather than a comparison the callers make,
@@ -2632,7 +2644,7 @@ impl Layout {
             && self.fields.iter().zip(fields).all(|(mine, theirs)| {
                 mine.name == theirs.name && mine.ty == theirs.ty && mine.written == theirs.written
             })
-            && self.methods == methods
+            && &self.methods == methods
     }
 
     /// Which fields hold references, by name, in layout order.
@@ -4384,13 +4396,11 @@ impl Program {
 
         let mut targets: rustc_hash::FxHashMap<u32, Vec<usize>> = rustc_hash::FxHashMap::default();
         for layout in &self.layouts {
-            for (slot, method) in layout.methods.iter().enumerate() {
-                let Some(target) = method.as_deref().and_then(|name| by_name.get(name)) else {
+            for (&slot, method) in &layout.methods {
+                let Some(target) = by_name.get(method.as_str()) else {
                     continue;
                 };
-                let entry = targets
-                    .entry(u32::try_from(slot).unwrap_or(u32::MAX))
-                    .or_default();
+                let entry = targets.entry(slot).or_default();
                 if !entry.contains(target) {
                     entry.push(*target);
                 }
@@ -5541,8 +5551,7 @@ pub fn closure_call_slot(program: &Program) -> u32 {
         .layouts
         .iter()
         .filter(|layout| layout.types.iter().copied().any(is_closure_type))
-        .find_map(|layout| layout.methods.iter().position(Option::is_some))
-        .and_then(|slot| u32::try_from(slot).ok())
+        .find_map(|layout| layout.methods.keys().next().copied())
         .unwrap_or(0)
 }
 
@@ -5939,7 +5948,7 @@ pub(super) fn erased_entry_absent(program: &Program, class: TypeId) -> Absent {
         .layouts
         .iter()
         .find(|layout| layout.types.contains(&class))
-        .and_then(|layout| layout.methods.get(slot as usize).cloned().flatten())
+        .and_then(|layout| layout.methods.get(&slot).cloned())
         .and_then(|name| program.funcs.iter().find(|func| func.name == name));
     let Some(entry) = entry else {
         return Absent::Impossible;
@@ -7903,15 +7912,13 @@ fn uncallable_closures(
         // pointer, C is content, and the call reads through it.
         let lost = layout
             .methods
-            .iter()
-            .flatten()
+            .values()
             .find(|method| !present.contains(method.as_str()))
             .cloned()
             .or_else(|| {
                 layout
                     .methods
-                    .iter()
-                    .all(Option::is_none)
+                    .is_empty()
                     .then(|| format!("{}#call", layout.name))
             });
         let Some(lost) = lost else { continue };
@@ -8766,11 +8773,7 @@ fn retire_unavailable_fields(
         .funcs
         .retain(|func| !shells.contains(&func.name));
     for layout in &mut lowered.program.layouts {
-        for slot in &slots {
-            if let Some(entry) = layout.methods.get_mut(*slot as usize) {
-                *entry = None;
-            }
-        }
+        layout.methods.retain(|slot, _| !slots.contains(slot));
     }
 }
 
@@ -10442,7 +10445,7 @@ mod tests {
             name: name.to_owned(),
             interfaces: Vec::new(),
             fields,
-            methods: Vec::new(),
+            methods: std::collections::BTreeMap::new(),
             base: None,
         }
     }
@@ -10551,19 +10554,60 @@ mod tests {
             name: "Shape".to_owned(),
             interfaces: Vec::new(),
             fields: vec![field("size", HirType::NUMBER)],
-            methods: Vec::new(),
+            methods: std::collections::BTreeMap::new(),
             base: None,
         };
         let derived_fields = vec![field("size", HirType::NUMBER)];
 
         // Identical in every structural respect, and not the same class.
         assert!(
-            !shape.same_shape(&derived_fields, &[], Some(TypeId(1))),
+            !shape.same_shape(&derived_fields, &DispatchMethods::new(), Some(TypeId(1))),
             "an empty subclass must not merge into what it extends",
         );
         // And a type with the same base is still merged on shape, which is what
         // keeps two spellings of one anonymous type from becoming two layouts.
-        assert!(shape.same_shape(&derived_fields, &[], None));
+        assert!(shape.same_shape(&derived_fields, &DispatchMethods::new(), None));
+    }
+
+    /// A row is the entries it holds, not how many selectors the program had
+    /// numbered when the layout was made.
+    ///
+    /// A dense row carried its length: `[None, None]` and `[]` were two rows,
+    /// so two layouts of one shape and no entries stayed apart only because
+    /// one was made after more selectors existed (`runtime/node/assert`'s
+    /// `{ highWaterMark }` record and member environment). Sparse, they are one
+    /// row and share. An entry still separates them: one present selector, or
+    /// the same body at another selector.
+    #[test]
+    fn a_row_is_its_entries_not_its_length() {
+        let fields = vec![field("highWaterMark", HirType::NUMBER)];
+        let empty = Layout {
+            types: vec![TypeId(1)],
+            name: "Type1".to_owned(),
+            interfaces: Vec::new(),
+            fields: fields.clone(),
+            methods: DispatchMethods::new(),
+            base: None,
+        };
+        assert!(
+            empty.same_shape(&fields, &DispatchMethods::new(), None),
+            "two rows with no entries are one row, whenever each was made",
+        );
+        let one = DispatchMethods::from([(3, "Type1#get".to_owned())]);
+        assert!(
+            !empty.same_shape(&fields, &one, None),
+            "one present selector keeps the layouts apart",
+        );
+        let filled = Layout {
+            methods: one.clone(),
+            ..empty
+        };
+        assert!(filled.same_shape(&fields, &one, None));
+        let moved = DispatchMethods::from([(4, "Type1#get".to_owned())]);
+        assert!(
+            !filled.same_shape(&fields, &moved, None),
+            "the same body at another selector is another row",
+        );
     }
 
     /// A reorder moves each arm's index, and each arm's index is its own.

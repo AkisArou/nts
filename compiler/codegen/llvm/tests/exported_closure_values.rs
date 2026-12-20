@@ -42,9 +42,9 @@ fn check(fixture: &str, public: bool) {
             panic!("joiner must carry its actual closure type");
         };
         assert!(hir::has_a_closure_body(id));
-        let slot = program.closure_slot.expect("the closure has a typed slot") as usize;
+        let slot = program.closure_slot.expect("the closure has a typed slot");
         let layout = program.layout(id).unwrap();
-        let entry = layout.methods.get(slot).and_then(Option::as_deref);
+        let entry = layout.methods.get(&slot).map(String::as_str);
         assert_eq!(entry.is_some(), public, "{fixture} {provider:?}: {entry:?}");
         let c = nts_codegen_c::emit(program, hir::native::NativeAbi::LP64);
         let llvm = nts_codegen_llvm::emit(program, nts_codegen_llvm::Platform::SYSV_X86_64);
@@ -122,9 +122,12 @@ fn only_the_selected_library_surface_is_an_outside_caller() {
     let HirType::Managed(ManagedType::Object(id)) = global.ty else {
         panic!("closure type");
     };
-    let slot = original.closure_slot.unwrap() as usize;
-    let name = original.layout(id).unwrap().methods[slot]
-        .as_ref()
+    let slot = original.closure_slot.unwrap();
+    let name = original
+        .layout(id)
+        .unwrap()
+        .methods
+        .get(&slot)
         .unwrap()
         .clone();
     let selected = vec!["joiner".to_owned(), "lastSeen".to_owned()];

@@ -489,7 +489,7 @@ mod tests {
                 name: format!("layout-{at}"),
                 interfaces: Vec::new(),
                 fields: Vec::new(),
-                methods: vec![Some(name)],
+                methods: [(0, name)].into(),
                 base: None,
             });
         }

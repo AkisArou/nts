@@ -261,8 +261,8 @@ fn walk<'p>(
             if layout.types.iter().copied().any(has_a_closure_body) {
                 for (entry, slot) in entries[index].iter_mut().zip(slots) {
                     if let Some(function) = slot
-                        .and_then(|slot| layout.methods.get(slot as usize))
-                        .and_then(Option::as_deref)
+                        .and_then(|slot| layout.methods.get(&slot))
+                        .map(String::as_str)
                         .and_then(|name| by_name.get(name))
                         .copied()
                         && seen_entries.insert(function)
@@ -302,7 +302,7 @@ fn keep_jvm_callback_faces<'p>(
             if !types.contains(ty) || face.params.iter().any(|param| param.rest) {
                 return None;
             }
-            layout.methods.get(slot as usize)?.as_deref()
+            layout.methods.get(&slot).map(String::as_str)
         })
         .peekable();
     if positional.peek().is_some() {

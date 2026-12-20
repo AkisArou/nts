@@ -5850,7 +5850,7 @@ mod frame_tests {
                 readonly: false,
             })
             .collect(),
-            methods: Vec::new(),
+            methods: std::collections::BTreeMap::new(),
             interfaces: Vec::new(),
             base: None,
         };

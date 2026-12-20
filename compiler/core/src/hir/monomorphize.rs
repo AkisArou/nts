@@ -136,8 +136,8 @@ pub fn monomorphize(program: &mut Program) -> usize {
                                 .layouts
                                 .iter()
                                 .find(|layout| layout.types.contains(&request.concrete))
-                                .and_then(|layout| layout.methods.get(slot as usize))
-                                .and_then(Clone::clone)
+                                .and_then(|layout| layout.methods.get(&slot))
+                                .cloned()
                         }),
                     )
                 })
@@ -154,9 +154,8 @@ pub fn monomorphize(program: &mut Program) -> usize {
                     layout
                         .methods
                         .iter()
-                        .position(|method| method.as_deref() == Some(target.as_str()))
+                        .find_map(|(&slot, method)| (method == target).then_some(slot))
                 })
-                .and_then(|slot| u32::try_from(slot).ok())
         });
         if let Some(written) = written {
             retype_parameter(

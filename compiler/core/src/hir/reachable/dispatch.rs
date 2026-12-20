@@ -122,13 +122,8 @@ impl<'p> Dispatch<'p> {
                 .types
                 .iter()
                 .any(|ty| crate::hir::has_a_closure_body(*ty));
-            for (slot, name) in layout.methods.iter().enumerate() {
-                let Some(name) = name.as_deref() else {
-                    continue;
-                };
-                let Ok(slot) = u32::try_from(slot) else {
-                    continue;
-                };
+            for (&slot, name) in &layout.methods {
+                let name = name.as_str();
                 rows.entry(slot).or_default().push((at, name));
                 if closure {
                     entries.entry(name).or_default().push(at);
@@ -187,12 +182,8 @@ impl<'p> Dispatch<'p> {
         self.program.layouts[at]
             .methods
             .iter()
-            .enumerate()
-            .filter(|(slot, _)| {
-                self.slots == Slots::Held
-                    || u32::try_from(*slot).is_ok_and(|slot| self.used.contains(&slot))
-            })
-            .filter_map(|(_, name)| name.as_deref())
+            .filter(|(slot, _)| self.slots == Slots::Held || self.used.contains(slot))
+            .map(|(_, name)| name.as_str())
             .collect()
     }
 
@@ -248,7 +239,7 @@ mod tests {
             name: name.to_owned(),
             types: vec![TypeId(ty)],
             fields: Vec::new(),
-            methods: vec![Some(ordinary.to_owned()), Some(raises.to_owned())],
+            methods: [(0, ordinary.to_owned()), (1, raises.to_owned())].into(),
             interfaces: Vec::new(),
             base: None,
         };

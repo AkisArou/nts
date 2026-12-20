@@ -169,11 +169,7 @@ fn members(program: &Program, signature: &str, slot: u32) -> Option<Vec<usize>> 
         .iter()
         .position(|layout| layout.name == signature)?;
     let entry = |layout: usize| -> Option<usize> {
-        let name = program.layouts[layout]
-            .methods
-            .get(slot as usize)
-            .cloned()
-            .flatten()?;
+        let name = program.layouts[layout].methods.get(&slot).cloned()?;
         program.funcs.iter().position(|func| func.name == name)
     };
     let mut group = vec![entry(at)?];
@@ -417,9 +413,8 @@ pub fn expected(program: &Program) -> Expected {
                 let layout = &program.layouts[layout];
                 let Some(params) = layout
                     .methods
-                    .get(slot as usize)
+                    .get(&slot)
                     .cloned()
-                    .flatten()
                     .and_then(|entry| by_name.get(&entry).cloned())
                 else {
                     continue;

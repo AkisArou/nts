@@ -1761,7 +1761,7 @@ fn dump_layouts(tsconfig: &CompilationProject) -> Result<()> {
         }
         // One complete name per row: targets can be free functions, and
         // member names such as `set value` can themselves contain spaces.
-        for method in layout.methods.iter().flatten() {
+        for method in layout.methods.values() {
             println!("  methods {method}");
         }
     }

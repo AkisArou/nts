@@ -3016,7 +3016,7 @@ impl Emitter<'_> {
             _ => None,
         }
         .is_some_and(|layout| {
-            layout.methods.iter().flatten().any(|name| {
+            layout.methods.values().any(|name| {
                 crate::hierarchy::member_name(name) == "call"
                     && self
                         .shape
@@ -8676,7 +8676,7 @@ impl Emitter<'_> {
                         "a closure whose layout this program does not carry",
                     ));
                 };
-                let Some(Some(declared)) = layout.methods.get(slot as usize) else {
+                let Some(declared) = layout.methods.get(&slot) else {
                     return Err(refuse(
                         self.func,
                         "a closure call through a slot its type declares nothing for",

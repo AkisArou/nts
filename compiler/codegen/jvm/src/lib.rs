@@ -1193,7 +1193,7 @@ fn uniform_entries_with_slots(
 ) -> Vec<(u32, String, String)> {
     let entry_at = |slot: u32| {
         program.layouts.iter().find_map(|layout| {
-            let name = layout.methods.get(slot as usize)?.as_ref()?;
+            let name = layout.methods.get(&slot)?;
             let func = program.funcs.iter().find(|f| &f.name == name)?;
             let member = hierarchy::declared_member(program, layout, slot as usize)
                 .ok()?
@@ -1328,7 +1328,7 @@ fn typed_entry(
         .into_iter()
         .skip(1)
         .find(|at| types::is_typed_signature(program, at))?;
-    let name = signature.methods.get(slot)?.as_ref()?;
+    let name = hierarchy::method_at(signature, slot)?;
     let func = program.funcs.iter().find(|f| &f.name == name)?;
     let descriptor = instance_descriptor(package, program, func)?;
     let shape = types::Shape::packaged(program, package);
@@ -1420,7 +1420,7 @@ fn reaction_resume(
 ) -> Result<(), Diagnostic> {
     let entry = |slot: Option<u32>| {
         let slot = slot? as usize;
-        let name = layout.methods.get(slot)?.as_ref()?;
+        let name = hierarchy::method_at(layout, slot)?;
         let func = program.funcs.iter().find(|f| &f.name == name)?;
         let member = hierarchy::declared_member(program, layout, slot)
             .ok()?
@@ -2242,7 +2242,7 @@ fn callback_interfaces(
     if let Some(face) = face::of(package, program, layout) {
         found.push(face.interface);
     }
-    for name in layout.methods.iter().flatten() {
+    for name in layout.methods.values() {
         if hierarchy::member_name(name) != "call" {
             continue;
         }
@@ -3471,10 +3471,10 @@ fn dispatch_forwarders(
         );
     }
     let mut planned = Vec::new();
-    for (slot, entry) in layout.methods.iter().enumerate() {
+    for (&slot, func_name) in &layout.methods {
+        let slot = slot as usize;
         let selector =
             u32::try_from(slot).is_ok_and(|slot| program.interface_access.contains_selector(slot));
-        let Some(func_name) = entry else { continue };
         let Some(target) = program.funcs.iter().find(|f| &f.name == func_name) else {
             // A slot naming a function the program does not carry is a fact
             // about the IR, not about this backend, so it is reported rather
@@ -4140,8 +4140,7 @@ fn bridge_for(
     origin: &nts_semantic_schema::Origin,
 ) -> Result<Option<Bridge>, Diagnostic> {
     let Some((overridden, inherited)) = base
-        .and_then(|b| b.methods.get(slot))
-        .and_then(|m| m.as_ref())
+        .and_then(|b| hierarchy::method_at(b, slot))
         .and_then(|name| program.funcs.iter().find(|f| &f.name == name))
         .and_then(|f| Some((f, instance_descriptor(package, program, f)?)))
         .filter(|(_, inherited)| inherited != descriptor)

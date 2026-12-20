@@ -4190,8 +4190,7 @@ fn a_closure_with_nothing_to_call(
     // a body that was never emitted -- and only the second was loud.
     let callable = layout
         .methods
-        .iter()
-        .flatten()
+        .values()
         .any(|name| defined.contains(&program.function(name)));
     if !is_a_closure || callable {
         return None;
@@ -7982,7 +7981,7 @@ mod tests {
                 readonly: false,
             })
             .collect(),
-            methods: Vec::new(),
+            methods: std::collections::BTreeMap::new(),
             interfaces: Vec::new(),
             base: None,
         };
@@ -8521,7 +8520,7 @@ mod tests {
             fields: Vec::<Field>::new(),
             // A slot naming a body that is not in `defined`: the backend-refusal
             // half, which used to emit `(void *)Closure9__call` and not link.
-            methods: vec![Some("Closure9#call".to_owned())],
+            methods: [(0, "Closure9#call".to_owned())].into(),
             interfaces: Vec::new(),
             base: None,
         };

@@ -582,13 +582,7 @@ fn anonymous_schema_reservations_do_not_depend_on_declaration_order() {
                 1,
                 "{fixture}: anonymous schema must alias its face"
             );
-            rows.push(
-                records[0]
-                    .methods
-                    .iter()
-                    .filter(|entry| entry.is_some())
-                    .count(),
-            );
+            rows.push(records[0].methods.len());
         }
         shapes.push(rows);
     }
@@ -611,13 +605,19 @@ fn default_getter_roles_survive_prepare_and_only_default_targets_share() {
     let mut shared = 0;
     for layout in &program.layouts {
         let row = program.native_methods(layout).expect("native row");
-        for (slot, logical) in layout.methods.iter().enumerate() {
-            let Some(column) = program.native_column(u32::try_from(slot).unwrap()) else {
+        let columns = &program
+            .native_dispatch
+            .as_ref()
+            .expect("prepared columns")
+            .columns;
+        for (slot, column) in (0u32..).zip(columns) {
+            let logical = layout.methods.get(&slot);
+            let Some(column) = column else {
                 continue;
             };
-            let target = row.get(column as usize).copied().flatten();
-            if logical.as_deref() != target {
-                let logical = logical.as_ref().expect("null cannot acquire a body");
+            let target = row.get(*column as usize).copied().flatten();
+            if logical.map(String::as_str) != target {
+                let logical = logical.expect("null cannot acquire a body");
                 let target = target.expect("a live default cannot disappear");
                 assert_eq!(defaults.get(logical), defaults.get(target));
                 assert!(defaults.contains_key(logical));
@@ -807,9 +807,7 @@ fn assert_storage_rows(program: &hir::Program, function: &str, member: &str, wri
             .iter()
             .find(|layout| layout.name == name)
             .unwrap();
-        let target = layout.methods[slot as usize]
-            .as_ref()
-            .expect("complete coverage");
+        let target = layout.methods.get(&slot).expect("complete coverage");
         let body = program
             .funcs
             .iter()
@@ -880,7 +878,8 @@ fn accessor_coverage_and_storage_permissions_are_verified() {
         .iter_mut()
         .find(|layout| layout.name == "Green")
         .unwrap()
-        .methods[getter.slot as usize] = None;
+        .methods
+        .remove(&getter.slot);
     assert!(
         hir::verify::verify(&missing)
             .unwrap_err()
@@ -897,8 +896,8 @@ fn accessor_coverage_and_storage_permissions_are_verified() {
         .iter()
         .find(|layout| layout.name == "Green")
         .unwrap()
-        .methods[getter.slot as usize]
-        .as_ref()
+        .methods
+        .get(&getter.slot)
         .unwrap()
         .clone();
     wrong_abi
@@ -948,15 +947,14 @@ fn raising_accessor_rows_require_complete_coverage() {
         .iter()
         .find(|family| family.member == "value".into() && !family.raising.is_empty())
         .unwrap();
-    let slot = family.raising[0].slot as usize;
+    let slot = family.raising[0].slot;
     let owners = family.owners.clone();
     let layout = program
         .layouts
         .iter_mut()
         .find(|layout| layout.types.iter().any(|owner| owners.contains(owner)))
         .unwrap();
-    assert!(layout.methods[slot].is_some());
-    layout.methods[slot] = None;
+    assert!(layout.methods.remove(&slot).is_some());
     assert!(
         hir::verify::verify(&program)
             .unwrap_err()
@@ -1027,7 +1025,7 @@ fn a_prefix_class_is_read_at_the_faces_own_position() {
             .iter()
             .find(|layout| layout.types.iter().any(|ty| class.types.contains(ty)))
             .unwrap_or_else(|| panic!("{name} is laid out"));
-        let Some(Some(row)) = layout.methods.get(slot as usize) else {
+        let Some(row) = layout.methods.get(&slot) else {
             continue;
         };
         let body = program

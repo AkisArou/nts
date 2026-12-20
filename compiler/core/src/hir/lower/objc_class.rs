@@ -791,7 +791,7 @@ impl FuncBuilder<'_> {
             interfaces: Vec::new(),
             fields,
             // Not a class of this program's: nothing dispatches on it.
-            methods: vec![None; self.hierarchy.table_size()],
+            methods: std::collections::BTreeMap::new(),
             base,
         };
         self.layouts.push(layout.clone());

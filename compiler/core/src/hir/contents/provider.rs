@@ -826,7 +826,7 @@ mod tests {
                         declared_by: None,
                         readonly: false,
                     }],
-                    methods: Vec::new(),
+                    methods: std::collections::BTreeMap::new(),
                     interfaces: Vec::new(),
                     base: None,
                 }],

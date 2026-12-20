@@ -65,7 +65,7 @@ impl<'a> Callbacks<'a> {
                 program
                     .layouts
                     .iter()
-                    .map(|layout| layout.methods.len())
+                    .map(Layout::raw_method_span)
                     .max()
                     .unwrap_or(0)
             },
@@ -102,8 +102,8 @@ impl<'a> Callbacks<'a> {
             let layout = &program.layouts[at];
             let Some(function) = layout
                 .methods
-                .get(slot as usize)
-                .and_then(Option::as_deref)
+                .get(&slot)
+                .map(String::as_str)
                 .and_then(|name| functions.get(name))
                 .copied()
             else {
@@ -314,8 +314,8 @@ fn omitted_call<'a>(
     }
     let entry = program
         .erased_call_slot
-        .and_then(|slot| layout.methods.get(slot as usize))
-        .and_then(Option::as_deref)
+        .and_then(|slot| layout.methods.get(&slot))
+        .map(String::as_str)
         .and_then(|name| functions.get(name))
         .copied()?;
     (entry.return_type == HirType::Erased

@@ -40,7 +40,7 @@ fn run(name: &str, source: &str, drive: &str, expected: &str, unused: bool) {
                 .layouts
                 .iter()
                 .filter(|layout| layout.types.iter().any(|ty| hir::has_a_closure_body(*ty)))
-                .all(|layout| layout.methods.iter().all(Option::is_none)),
+                .all(|layout| layout.methods.is_empty()),
             "unused callback bodies must remain pruned"
         );
     }
@@ -84,7 +84,7 @@ fn run(name: &str, source: &str, drive: &str, expected: &str, unused: bool) {
         let member = program
             .layouts
             .iter()
-            .find_map(|layout| layout.methods.get(slot as usize).and_then(Option::as_ref))
+            .find_map(|layout| layout.methods.get(&slot))
             .map(|name| name.rsplit('#').next().unwrap().replace('@', "$"));
         let Some(member) = member else {
             continue;
@@ -94,11 +94,7 @@ fn run(name: &str, source: &str, drive: &str, expected: &str, unused: bool) {
             .iter()
             .filter(|layout| layout.types.iter().any(|ty| hir::has_a_closure_body(*ty)))
         {
-            if layout
-                .methods
-                .get(slot as usize)
-                .is_none_or(Option::is_none)
-            {
+            if !layout.methods.contains_key(&slot) {
                 missing.push(format!(
                     "new String[] {{\"nts.gen.{}\", \"{member}\"}}",
                     layout.name

@@ -334,7 +334,7 @@ impl FuncBuilder<'_> {
             name: format!("Tuple{}", ty.0),
             interfaces: Vec::new(),
             fields,
-            methods: Vec::new(),
+            methods: std::collections::BTreeMap::new(),
             // A tuple has no declaration to extend.
             base: None,
         };

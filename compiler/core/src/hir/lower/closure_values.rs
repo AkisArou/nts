@@ -276,7 +276,7 @@ impl FuncBuilder<'_> {
             name: cell_name(index),
             interfaces: Vec::new(),
             fields,
-            methods: vec![None; self.hierarchy.table_size()],
+            methods: std::collections::BTreeMap::new(),
             // A cell is storage a closure shares, not a class.
             base: None,
         }
@@ -514,12 +514,12 @@ impl FuncBuilder<'_> {
     /// The class a closure allocates, with its one method in the shared slot.
     pub(super) fn closure_layout(&self, index: usize, fields: Vec<Field>) -> Layout {
         let (class, method) = closure_names(index);
-        let mut methods = vec![None; self.hierarchy.table_size()];
+        let mut methods = crate::hir::DispatchMethods::new();
         if let Some(slot) = self.hierarchy.closure_slot {
-            methods[slot as usize] = Some(method);
+            methods.insert(slot, method);
         }
         if let Some(slot) = self.hierarchy.erased_call_slot {
-            methods[slot as usize] = Some(erased_call_name(index));
+            methods.insert(slot, erased_call_name(index));
         }
         Layout {
             types: vec![closure_type(index)],

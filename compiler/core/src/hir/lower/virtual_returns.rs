@@ -163,7 +163,7 @@ pub(super) fn bridge(
                 bridge_name,
             );
             for &layout in table.get(name).into_iter().flatten() {
-                program.layouts[layout].methods[slot as usize] = Some(bridge.clone());
+                program.layouts[layout].methods.insert(slot, bridge.clone());
             }
             bridges.insert(name.as_str(), bridge);
         }
@@ -287,10 +287,7 @@ fn virtual_calls(program: &Program) -> FxHashMap<u32, Vec<(usize, ValueId)>> {
 fn slot_tables(program: &Program) -> FxHashMap<u32, BTreeMap<String, Vec<usize>>> {
     let mut tables: FxHashMap<u32, BTreeMap<String, Vec<usize>>> = FxHashMap::default();
     for (at, layout) in program.layouts.iter().enumerate() {
-        for (slot, entry) in layout.methods.iter().enumerate() {
-            let (Some(entry), Ok(slot)) = (entry, u32::try_from(slot)) else {
-                continue;
-            };
+        for (&slot, entry) in &layout.methods {
             tables
                 .entry(slot)
                 .or_default()
@@ -631,7 +628,9 @@ fn adapt_interfaces(
                 format!("{name}@{owner}"),
             );
             for &layout in holders {
-                program.layouts[layout].methods[*slot as usize] = Some(bridge.clone());
+                program.layouts[layout]
+                    .methods
+                    .insert(*slot, bridge.clone());
             }
         }
     }
@@ -654,7 +653,7 @@ fn refuse_optional_projection(
         name.push('$');
     }
     for &layout in holders {
-        program.layouts[layout].methods[slot as usize] = Some(name.clone());
+        program.layouts[layout].methods.insert(slot, name.clone());
     }
     program.uncompiled.push(crate::hir::Uncompiled::refused(name.clone(), format!(
         "the optional tail of `{target}` has no matching owned written implementation contract for `{owner}`"

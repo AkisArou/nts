@@ -65,11 +65,9 @@ export function run(n:number):number {
         .iter()
         .filter(|layout| layout.types.iter().any(|ty| hir::has_a_closure_body(*ty)))
         .find_map(|layout| {
-            layout.methods.iter().enumerate().find_map(|(slot, _)| {
-                let entry = entries
-                    .dispatch(layout, u32::try_from(slot).unwrap())
-                    .unwrap()?;
-                Some((layout, u32::try_from(slot).unwrap(), entry))
+            layout.methods.keys().find_map(|&slot| {
+                let entry = entries.dispatch(layout, slot).unwrap()?;
+                Some((layout, slot, entry))
             })
         })
         .expect("a published closure slot");

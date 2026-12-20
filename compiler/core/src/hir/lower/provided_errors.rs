@@ -355,7 +355,7 @@ impl FuncBuilder<'_> {
             types: vec![ty],
             interfaces: Vec::new(),
             fields: crate::hir::builtin::error_fields(name),
-            methods: vec![None; self.hierarchy.table_size()],
+            methods: std::collections::BTreeMap::new(),
             base,
             name: name.to_owned(),
         };

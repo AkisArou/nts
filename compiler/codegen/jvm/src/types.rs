@@ -130,12 +130,9 @@ pub fn is_callable(program: &JvmProgram<'_>, layout: &Layout) -> bool {
     // and prune drops what nothing calls -- and asking only the erased slot
     // made it not callable: no `Callable` root, so storing it where its
     // signature is declared was refused (2026-10-02, `run(() => fail())`).
-    program.uniform_call_slots().any(|slot| {
-        layout
-            .methods
-            .get(slot as usize)
-            .is_some_and(Option::is_some)
-    })
+    program
+        .uniform_call_slots()
+        .any(|slot| layout.methods.contains_key(&slot))
 }
 
 /// A function value's storage identity survives removal of its unused entries.
@@ -198,12 +195,10 @@ pub fn root_typed(program: &JvmProgram<'_>, id: nts_semantic_schema::TypeId) -> 
     };
     !nts_core::hir::runtime::is_foreign_layout_name(&layout.name)
         && layout.fields.is_empty()
-        && layout.methods.iter().enumerate().all(|(slot, entry)| {
-            entry.as_deref().is_none_or(|body| {
-                program
-                    .selector_receiver(slot, body)
-                    .is_some_and(|receiver| receiver != id && layout.types.contains(&receiver))
-            })
+        && layout.methods.iter().all(|(&slot, body)| {
+            program
+                .selector_receiver(slot as usize, body)
+                .is_some_and(|receiver| receiver != id && layout.types.contains(&receiver))
         })
         && !crate::hierarchy::extended_by_a_base(program, layout)
         && crate::hierarchy::identity_of(program, id).is_none()
@@ -1262,7 +1257,7 @@ mod tests {
             types: vec![TypeId(7)],
             name: "Fn__forged".to_owned(),
             fields: Vec::new(),
-            methods: Vec::new(),
+            methods: std::collections::BTreeMap::new(),
             interfaces: Vec::new(),
             base: None,
         };

@@ -51,7 +51,7 @@ fn layout(name: &str, ty: u32, field: &str) -> Layout {
             declared_by: None,
             readonly: false,
         }],
-        methods: Vec::new(),
+        methods: std::collections::BTreeMap::new(),
         base: None,
         interfaces: Vec::new(),
     }
@@ -209,9 +209,11 @@ impl Random {
                 readonly: self.next(2) == 0,
             })
             .collect();
-        row.methods = (0..self.next(3))
-            .map(|_| (self.next(3) != 0).then(|| format!("call{}", self.next(3))))
-            .collect();
+        for slot in 0..self.next(3) {
+            if self.next(3) != 0 {
+                row.methods.insert(slot, format!("call{}", self.next(3)));
+            }
+        }
         row.interfaces = (0..self.next(3)).map(|_| TypeId(self.next(4))).collect();
         row
     }

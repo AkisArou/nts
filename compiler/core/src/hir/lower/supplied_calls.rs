@@ -264,13 +264,13 @@ fn closure_class(program: &Program, at: usize) -> Option<TypeId> {
 fn body_shapes(
     program: &Program,
     by_name: &FxHashMap<String, usize>,
-    slot: usize,
+    slot: u32,
 ) -> Vec<Option<BodyShape>> {
     program
         .layouts
         .iter()
         .map(|layout| {
-            let name = layout.methods.get(slot)?.as_ref()?;
+            let name = layout.methods.get(&slot)?;
             Some(shape_of(&program.funcs[*by_name.get(name)?]))
         })
         .collect()
@@ -336,7 +336,7 @@ fn bound_entries(
     }
     if let (Some(slot), Some(raising)) = (program.erased_call_slot, program.raising_call_slot) {
         for (at, layout) in program.layouts.iter().enumerate() {
-            if layout.methods.get(slot as usize) == layout.methods.get(raising as usize)
+            if layout.methods.get(&slot) == layout.methods.get(&raising)
                 && let Some(ordinary) = bound.get(&(at, slot)).cloned()
             {
                 bound.insert((at, raising), ordinary);
@@ -461,7 +461,7 @@ impl PositionalSpreads {
         }
         let layout = &program.layouts[signature];
         let name = format!("{}##positional_spread{next}", layout.name);
-        let entry = &program.funcs[*by_name.get(layout.methods.get(slot as usize)?.as_ref()?)?];
+        let entry = &program.funcs[*by_name.get(layout.methods.get(&slot)?)?];
         let width = entry.params.len().saturating_sub(UNIFORM_ARGUMENTS);
         let mut builder = FuncBuilder::probe(snapshot);
         let fixed = key.1.widest().min(width);
@@ -482,8 +482,9 @@ pub(super) fn select(
     arrivals: &Arrivals,
     entries: &[SignatureEntry],
     program: &mut Program,
+    first_slot: usize,
 ) -> BTreeSet<usize> {
-    let Some(written_slot) = program.closure_slot.map(|slot| slot as usize) else {
+    let Some(written_slot) = program.closure_slot else {
         return BTreeSet::new();
     };
     let by_name: FxHashMap<_, _> = program
@@ -569,12 +570,6 @@ pub(super) fn select(
                 .then_some(at)
         })
         .collect();
-    let first_slot = program
-        .layouts
-        .iter()
-        .map(|layout| layout.methods.len())
-        .max()
-        .unwrap_or(0);
     let mut variants = Variants {
         first_slot,
         indices: FxHashMap::default(),
@@ -853,8 +848,7 @@ fn publish(
         let layout = &mut program.layouts[at];
         let Some(entry) = layout
             .methods
-            .get(variant.original as usize)
-            .and_then(Option::as_ref)
+            .get(&variant.original)
             .and_then(|name| by_name.get(name))
             .map(|&at| &program.funcs[at])
         else {
@@ -882,11 +876,7 @@ fn publish(
             builder.supplied_entry(name.clone(), entry, (fixed, rest), &variant.shape, None)
         };
         if let Some(function) = function {
-            let slot = variant.slot as usize;
-            layout
-                .methods
-                .resize(layout.methods.len().max(slot + 1), None);
-            layout.methods[slot] = Some(name);
+            layout.methods.insert(variant.slot, name);
             program.funcs.push(function);
         }
     }

@@ -168,7 +168,7 @@ fn an_unallocated_family_face_declares_the_catalogued_member() {
                 .find(|family| face.types.contains(&family.face))
                 .unwrap();
             let slot = family.getter.slot as usize;
-            assert!(face.methods.get(slot).is_none_or(Option::is_none));
+            assert!(!face.methods.contains_key(&family.getter.slot));
             let member = nts_codegen_jvm::JvmProgram::new(&prepared.program)
                 .dispatch_name(slot)
                 .unwrap();

@@ -209,14 +209,11 @@ fn print_tables(program: &Program, owners: &[&str], members: &[&str]) {
             "actual layout {} types={:?} base={:?} interfaces={:?}",
             layout.name, layout.types, layout.base, layout.interfaces
         );
-        for (slot, entry) in layout.methods.iter().enumerate() {
-            if entry
-                .as_ref()
-                .is_some_and(|name| members.iter().any(|member| name.contains(member)))
-            {
+        for (slot, entry) in &layout.methods {
+            if members.iter().any(|member| entry.contains(member)) {
                 println!(
                     "  slot {slot}: {entry:?}; raising={:?}",
-                    program.raising_members.get(&u32::try_from(slot).unwrap())
+                    program.raising_members.get(slot)
                 );
             }
         }

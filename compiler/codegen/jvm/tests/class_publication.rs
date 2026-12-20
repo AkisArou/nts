@@ -216,7 +216,7 @@ fn fixture(different: bool, distinct: bool) -> Program {
             .into(),
             types: vec![TypeId(id)],
             fields: Vec::new(),
-            methods: Vec::new(),
+            methods: std::collections::BTreeMap::new(),
             interfaces: Vec::new(),
             base: None,
         })

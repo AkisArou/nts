@@ -586,7 +586,9 @@ fn fill(
     let key = body_key(context.snapshot, family, supply, writes, raising);
     let entry = entry(context.hierarchy, family, writes, raising);
     if let Some(name) = context.bodies.get(&key) {
-        program.layouts[owner].methods[entry.slot as usize] = Some(name.clone());
+        program.layouts[owner]
+            .methods
+            .insert(entry.slot, name.clone());
         return;
     }
     let ordinary = self::entry(context.hierarchy, family, writes, false);
@@ -601,7 +603,9 @@ fn fill(
         supply,
         (&name, owner, writes, raising),
     );
-    program.layouts[owner].methods[entry.slot as usize] = Some(name.clone());
+    program.layouts[owner]
+        .methods
+        .insert(entry.slot, name.clone());
     context.bodies.insert(key, name.clone());
     let Some(function) = function else {
         // Keep the unavailable target until the existing family dependency
