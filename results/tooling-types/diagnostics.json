@@ -688,6 +688,8 @@
         "tooling/full-check/git.test.ts",
         "tooling/full-check/git.ts",
         "tooling/full-check/historical-disk-admission.test.ts",
+        "tooling/full-check/hourly-count.test.ts",
+        "tooling/full-check/hourly-count.ts",
         "tooling/full-check/issue-scratch.test.ts",
         "tooling/full-check/issue-scratch.ts",
         "tooling/full-check/keep.ts",
@@ -1579,7 +1581,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:9b66e8f6f96432341d67228108d8b9a70da56707c6e4bcaa2c26bb6706ff77d3"
+      "source": "sha256:96cd2385405e660198b3246591170585af5b4a5bb2cc4646e7af2b142defb685"
     }
   }
 }
