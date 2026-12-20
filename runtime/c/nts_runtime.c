@@ -3344,6 +3344,10 @@ const char *nts_thrown_class(NtsValue value) {
  * one here would be a second answer to a question the host already owns.
  * Stated rather than papered over. */
 void nts_callback_enter(void) {
+  /* A host's entry, as a library's export is (`nts_host_entry`): a host can
+   * call a method of a class the program registered, or a callback it was
+   * handed, from its own constructor. */
+  nts_host_entry();
   if (!nts_is_owner_thread()) {
     fprintf(stderr, "nts: a callback entered compiled code from a thread this "
                     "environment does not own\n");
@@ -11087,10 +11091,13 @@ static inline __attribute__((always_inline)) uint64_t nts_keyed_hash_words(
  * never unkeyed: what it changes is only that the key is known to whoever set
  * it, as Python's `PYTHONHASHSEED` does. The gate refuses it from a caller. */
 static NtsHashKey nts_hash_process_key;
-/* Whether it is drawn: the runtime's constructor and a program's start each
- * draw it unless the other has (`nts_program_start`), both before any thread
- * exists. */
-static bool nts_hash_key_drawn;
+/* Nonzero once it is drawn (`nts_host_entry`). */
+uint8_t nts_hash_key_ready;
+#if NTS_POISON || !defined(__OPTIMIZE__)
+/* The key as it was drawn, against which a later draw checks it never
+ * changed. */
+static NtsHashKey nts_hash_key_as_drawn;
+#endif
 
 /* `arc4random_buf` cannot fail, so Apple's targets have no such sentence. */
 #if !defined(__APPLE__)
@@ -11194,9 +11201,20 @@ _Static_assert(sizeof(NtsHashSecret) % sizeof(uint64_t) == 0,
                "a hash secret is whole words");
 
 /* Draws the key unless it is drawn: never twice, since a hash already kept
- * stays valid only under the key it was made with. */
+ * stays valid only under the key it was made with. Whoever reaches the
+ * runtime first draws it -- the runtime's constructor, a program's start or a
+ * host's entry (`nts_host_entry`) -- on the thread that entered, before the
+ * runtime has handed anything to another. */
 static void nts_hash_key_draw(void) {
-  if (nts_hash_key_drawn) {
+  if (__atomic_load_n(&nts_hash_key_ready, __ATOMIC_RELAXED)) {
+#if NTS_POISON || !defined(__OPTIMIZE__)
+    if (memcmp(&nts_hash_process_key, &nts_hash_key_as_drawn,
+               sizeof nts_hash_process_key) != 0) {
+      fputs(NTS_REFUSED "the process hash key changed after it was drawn\n",
+            stderr);
+      abort();
+    }
+#endif
     return;
   }
   NtsHashSecret secret;
@@ -11204,14 +11222,17 @@ static void nts_hash_key_draw(void) {
     nts_hash_secret_draw(&secret, sizeof secret);
   }
   nts_hash_process_key = nts_hash_key_prepare(&secret);
-  nts_hash_key_drawn = true;
+#if NTS_POISON || !defined(__OPTIMIZE__)
+  nts_hash_key_as_drawn = nts_hash_process_key;
+#endif
+  __atomic_store_n(&nts_hash_key_ready, 1, __ATOMIC_RELEASE);
 }
 
 /* Before every host and addon constructor the format orders after it: only
  * the CPU check, at 101, comes earlier. A loaded addon draws its own runtime's
- * key as it loads. A program does not rely on this order, which Mach-O keeps
- * only within one object: its start draws the key too (`nts_program_start`).
- */
+ * key as it loads. Nothing relies on this order, which Mach-O keeps only
+ * within one object: a program's start and a host's entry draw the key too
+ * (`nts_program_start`, `nts_host_entry`). */
 __attribute__((constructor(102))) static void nts_hash_key_at_load(void) {
   nts_hash_key_draw();
 }
@@ -11219,7 +11240,7 @@ __attribute__((constructor(102))) static void nts_hash_key_at_load(void) {
 static inline __attribute__((always_inline)) const NtsHashKey *
 nts_process_key(void) {
 #if defined(NTS_POISON) && NTS_POISON
-  if (!nts_hash_key_drawn) {
+  if (!nts_hash_key_ready) {
     fputs(NTS_REFUSED "a key was hashed before the process key was drawn\n",
           stderr);
     abort();

@@ -1800,13 +1800,13 @@ fn a_librarys_evaluation_runs_after_the_registrar_of_a_class_it_constructs() {
         "{{ i32 {}, ptr @nts_auto_init, ptr null }}",
         nts_codegen_common::constructors::EVALUATION
     );
-    let library = render(nts_codegen_llvm::ModuleEvaluation::AtLoad);
+    let library = render(nts_codegen_llvm::Product::Library);
     assert_eq!(library.len(), 1, "one constructor list: {library:?}");
     assert!(
         library[0].contains(&registrar) && library[0].contains(&evaluation),
         "{library:?}"
     );
-    let called = render(nts_codegen_llvm::ModuleEvaluation::Called);
+    let called = render(nts_codegen_llvm::Product::Program);
     assert_eq!(called.len(), 1, "{called:?}");
     assert!(
         called[0].contains(&registrar) && !called[0].contains("@nts_auto_init"),

@@ -1371,15 +1371,35 @@ static inline void nts_str_set_word(NtsString *s, uint32_t word) {
  * (102) already has, then installs the program's table of `count` words, its
  * literals included, or keeps the runtime's own when `table` is null. A
  * program with literals calls it from its first constructor (priority 103),
- * and a library's evaluation at load, the only program code that runs before
- * `main`, first of all, with a null table. Drawing the key here rather than
- * trusting the priority is what keeps the order where a priority cannot:
+ * and a host's entry with a null table (`nts_host_entry`, below). Drawing the
+ * key here rather than trusting the priority is what keeps the order where a
+ * priority cannot:
  * Mach-O orders constructors by priority only within one object, and a
  * consumer's link can place the runtime's object after the program's. A
  * second program's table aborts, since a runtime serves one program; so does
  * one too short for the runtime's own words. */
 #define NTS_RUNTIME_STATIC_STRINGS 258u
 void nts_program_start(uint32_t *table, uint32_t count);
+
+/* The process hash key is drawn once, by whoever reaches the runtime first:
+ * the runtime's own constructor (priority 102), a program's start, or a
+ * host's entry. `nts_hash_key_ready` is nonzero once it is drawn.
+ *
+ * `nts_host_entry` is a host's way in, first thing in every function a
+ * library exports and in every callback and class method a host can call
+ * (`nts_callback_enter`): a consumer's own constructor can call a library
+ * before the library's constructors, or the runtime's, have run, which on
+ * Mach-O the link order decides. A relaxed load and a branch predicted taken;
+ * the start that draws the key is out of line. Never per hash: a program's
+ * own functions are entered only after its runtime's constructors, or through
+ * an entry. */
+extern uint8_t nts_hash_key_ready;
+static inline void nts_host_entry(void) {
+  if (__builtin_expect(!__atomic_load_n(&nts_hash_key_ready, __ATOMIC_RELAXED),
+                       0)) {
+    nts_program_start(NULL, 0);
+  }
+}
 
 /* Every string hash has its top bit set, so a static string's zero word means
  * not yet hashed. The tables' entry tags set the same bit (`NTS_MAP_TAG`),

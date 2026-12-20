@@ -11,10 +11,10 @@
 //! ELF and COFF across a whole link, Mach-O only within one object, where a
 //! consumer's link can place the runtime's object after the program's. So
 //! nothing a module needs from the runtime before its code runs rides on the
-//! runtime's priorities: the module asks for it (`nts_program_start`), from
-//! its first constructor when it has literals ([`PROGRAM_START`]), and first
-//! thing in a library's evaluation at load ([`EVALUATION`]), the only module
-//! code that runs before `main`.
+//! runtime's priorities: the module asks for it (`nts_program_start`) from
+//! its first constructor when it has literals ([`PROGRAM_START`]), and a
+//! library's every export, its evaluation at load included, enters through the
+//! runtime's host entry (`nts_host_entry`, [`crate::product::Product`]).
 
 /// The program's start (`nts_program_start`) when it has literals: the
 /// process key, drawn unless the runtime already has, then the program's

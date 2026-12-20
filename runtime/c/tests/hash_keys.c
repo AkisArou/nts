@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -87,7 +88,20 @@ static uint32_t static_hashes[NTS_RUNTIME_STATIC_STRINGS + LITERALS];
  * draw the key itself; its first code then hashes a literal at once, and the
  * runtime's own constructor, after it, must keep that key. */
 static uint32_t early_hash;
+/* A relaunched process can first enter as a host enters a library, from a
+ * constructor of its own before the runtime's (`NTS_HASH_KEYS_EARLY=entry`):
+ * through `nts_host_entry`, which draws the key, then a number is hashed at
+ * once. Or it can hash with no entry at all (`=none`), which `NTS_POISON`
+ * refuses by name. */
+static uint32_t entry_hash;
 __attribute__((constructor(101))) static void program_loads(void) {
+  const char *early = getenv("NTS_HASH_KEYS_EARLY");
+  if (early && strcmp(early, "entry") == 0) {
+    nts_host_entry();
+    entry_hash = stored_hash(nts_value_of_number(19), NTS_KEY_NUMBER);
+  } else if (early && strcmp(early, "none") == 0) {
+    entry_hash = stored_hash(nts_value_of_number(19), NTS_KEY_NUMBER);
+  }
   nts_program_start(static_hashes, NTS_RUNTIME_STATIC_STRINGS + LITERALS);
   early_hash = stored_hash(string_value(STRING(early_literal)), NTS_KEY_STRING);
 }
@@ -317,7 +331,8 @@ static void deny_getrandom(void) {
 }
 #endif
 
-static struct child run_child(const char *key, bool without_randomness) {
+static struct child run_child(const char *key, bool without_randomness,
+                              const char *early) {
   struct child child = {0};
   int out[2], err[2];
   if (pipe(out) != 0 || pipe(err) != 0) {
@@ -340,6 +355,14 @@ static struct child run_child(const char *key, bool without_randomness) {
       deny_getrandom();
 #endif
     }
+    if (early) {
+      setenv("NTS_HASH_KEYS_EARLY", early, 1);
+      /* An arm that aborts on purpose leaves no core behind. */
+      const struct rlimit none = {0, 0};
+      setrlimit(RLIMIT_CORE, &none);
+    } else {
+      unsetenv("NTS_HASH_KEYS_EARLY");
+    }
     char *const argv[] = {"hash_keys", "--print", NULL};
     execv(self, argv);
     _exit(98);
@@ -357,25 +380,25 @@ static bool exited(const struct child *child, int code) {
 }
 
 static void each_process_draws_its_own_key(void) {
-  const struct child a = run_child(NULL, false);
-  const struct child b = run_child(NULL, false);
+  const struct child a = run_child(NULL, false, NULL);
+  const struct child b = run_child(NULL, false, NULL);
   ok("a process prints its hashes", exited(&a, 0) && a.out[0] != 0);
   ok("two processes draw different keys",
      exited(&b, 0) && strcmp(a.out, b.out) != 0);
-  const struct child fixed = run_child("0123456789abcdef", false);
-  const struct child again = run_child("0123456789ABCDEF", false);
-  const struct child other = run_child("0123456789abcdee", false);
+  const struct child fixed = run_child("0123456789abcdef", false, NULL);
+  const struct child again = run_child("0123456789ABCDEF", false, NULL);
+  const struct child other = run_child("0123456789abcdee", false, NULL);
   ok("one NTS_HASH_KEY gives one key", exited(&fixed, 0) && exited(&again, 0) &&
                                            strcmp(fixed.out, again.out) == 0);
   ok("and another gives another",
      exited(&other, 0) && strcmp(fixed.out, other.out) != 0);
-  const struct child malformed = run_child("0123456789abcdefg", false);
+  const struct child malformed = run_child("0123456789abcdefg", false, NULL);
   ok("a malformed NTS_HASH_KEY is refused",
      exited(&malformed, 1) &&
          strstr(malformed.err, "NTS_HASH_KEY must be sixteen hexadecimal") &&
          malformed.out[0] == 0);
 #if defined(__linux__)
-  const struct child denied = run_child(NULL, true);
+  const struct child denied = run_child(NULL, true, NULL);
   ok("a process denied randomness says so and runs nothing",
      exited(&denied, 1) && denied.out[0] == 0 &&
          strstr(denied.err,
@@ -383,12 +406,34 @@ static void each_process_draws_its_own_key(void) {
 #endif
 }
 
+/* A host that enters before the runtime's constructor, as a library's
+ * consumer can from a constructor of its own: its entry draws the key, the
+ * constructor after it keeps that key, and a number hashed at the entry is
+ * found under it from `main`. A hash with no entry at all before the key is
+ * drawn is a runtime defect, which `NTS_POISON` refuses by name. */
+static void a_host_entry_draws_the_key_first(void) {
+  const struct child entered = run_child(NULL, false, "entry");
+  ok("a host's entry before the runtime's constructor draws the key it keeps",
+     exited(&entered, 0) && strstr(entered.out, " entry kept") != NULL);
+#if defined(NTS_POISON) && NTS_POISON
+  const struct child unentered = run_child(NULL, false, "none");
+  ok("a hash with no entry before the key is drawn is refused",
+     WIFSIGNALED(unentered.status) &&
+         strstr(unentered.err,
+                "a key was hashed before the process key was drawn") != NULL);
+#endif
+}
+
 int main(int argc, char **argv) {
   self = argv[0];
   if (argc > 1 && strcmp(argv[1], "--print") == 0) {
     NtsString *keyed = text("keyed");
-    printf("%08x %08x\n", stored_hash(string_value(keyed), NTS_KEY_STRING),
-           stored_hash(nts_value_of_number(1.5), NTS_KEY_NUMBER));
+    printf("%08x %08x%s\n", stored_hash(string_value(keyed), NTS_KEY_STRING),
+           stored_hash(nts_value_of_number(1.5), NTS_KEY_NUMBER),
+           entry_hash == 0 ? ""
+           : entry_hash == stored_hash(nts_value_of_number(19), NTS_KEY_NUMBER)
+               ? " entry kept"
+               : " entry lost");
     nts_release(keyed);
     return 0;
   }
@@ -398,5 +443,6 @@ int main(int argc, char **argv) {
   a_bigint_hashes_in_order();
   a_literal_raced_on_two_threads_keeps_one_hash();
   each_process_draws_its_own_key();
+  a_host_entry_draws_the_key_first();
   return failures != 0;
 }

@@ -74,6 +74,7 @@ pub mod signatures_win64;
 
 use nts_codegen_common::constructors as priority;
 use nts_codegen_common::literals::Pool as LiteralPool;
+pub use nts_codegen_common::product::Product;
 use nts_codegen_common::release::Action;
 use nts_codegen_common::string_concat::ColdCopies;
 use nts_core::hir::JsText;
@@ -193,21 +194,6 @@ impl Platform {
     }
 }
 
-/// Who runs the module's evaluation (`module__init`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModuleEvaluation {
-    /// Its caller: an executable's entry point, or a host that loads the
-    /// module and calls it.
-    Called,
-    /// The module itself, when it loads: a library's, whose consumer has
-    /// no call to make (`docs/targets/native.md`). Its one constructor list
-    /// runs `nts_auto_init` at the default priority
-    /// (`nts_codegen_common::constructors::EVALUATION`), after the runtime's
-    /// own constructors and the module's class registrars, since the
-    /// evaluation can construct a registered class.
-    AtLoad,
-}
-
 struct Emission<'a> {
     source: &'a Program,
     callback_abi: nts_codegen_common::callback_abi::Callbacks<'a>,
@@ -224,6 +210,8 @@ struct Emission<'a> {
     /// releases count their arrival, and it defines the counting guard.
     counting: nts_codegen_common::release::Counting,
     census: Option<&'a nts_core::hir::memory::EmissionSites>,
+    /// What the module is built into: a library's exports are host entries.
+    product: Product,
 }
 
 impl<'program> Emission<'program> {
@@ -245,6 +233,7 @@ impl<'program> Emission<'program> {
             typed,
             counting,
             census: None,
+            product: Product::Program,
         }
     }
 
@@ -308,18 +297,16 @@ pub fn emit_with_source_symbols<'a>(
     symbols: std::rc::Rc<nts_codegen_common::source_symbols::SourceSymbols<'a>>,
     counting: nts_codegen_common::release::Counting,
 ) -> Emitted {
-    emit_for_census(
-        program,
-        platform,
-        symbols,
-        counting,
-        None,
-        ModuleEvaluation::Called,
-    )
+    emit_for_census(program, platform, symbols, counting, None, Product::Program)
 }
 
-/// Render with an explicitly requested memory census, for a module whose
-/// evaluation `evaluation` says who runs.
+/// Render with an explicitly requested memory census, for a module built into
+/// `product`. A library's evaluation runs at load from the module's one
+/// constructor list (`nts_auto_init`, at
+/// `nts_codegen_common::constructors::EVALUATION`, after the runtime's own
+/// constructors and the module's class registrars, since the evaluation can
+/// construct a registered class), and every function it exports enters
+/// through the runtime's host entry first (`nts_host_entry`).
 #[must_use]
 #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
 pub fn emit_for_census<'a>(
@@ -328,7 +315,7 @@ pub fn emit_for_census<'a>(
     symbols: std::rc::Rc<nts_codegen_common::source_symbols::SourceSymbols<'a>>,
     counting: nts_codegen_common::release::Counting,
     census: Option<&'a nts_core::hir::memory::EmissionSites>,
-    evaluation: ModuleEvaluation,
+    product: Product,
 ) -> Emitted {
     let mut text = String::new();
     let mut diagnostics = Vec::new();
@@ -353,6 +340,7 @@ pub fn emit_for_census<'a>(
     }
     let mut emission = Emission::new(program, symbols, counting);
     emission.census = census;
+    emission.product = product;
     let program = &emission;
     let public_errors = program.source_symbols.reserved_public_names();
     if !public_errors.is_empty() {
@@ -628,8 +616,14 @@ pub fn emit_for_census<'a>(
     // Only an evaluation this module defines runs at load: a declined one is
     // reported above, and a constructor naming it would be an undefined
     // symbol at the link instead.
-    let at_load =
-        evaluation == ModuleEvaluation::AtLoad && kept.contains(nts_core::hir::lower::MODULE_INIT);
+    let at_load = product == Product::Library && kept.contains(nts_core::hir::lower::MODULE_INIT);
+    if product == Product::Library {
+        // What every export's host entry reads (`host_entry`).
+        let _ = writeln!(
+            text,
+            "@nts_hash_key_ready = external global i8\ndeclare i1 @llvm.expect.i1(i1, i1)"
+        );
+    }
     text.push_str(&entry_points(
         program,
         platform,
@@ -3325,7 +3319,7 @@ struct Constructed {
     /// The program's literals, whose hash table a constructor installs.
     literal_count: usize,
     /// Whether the module runs its own evaluation when it loads
-    /// ([`ModuleEvaluation::AtLoad`]), having defined it.
+    /// (a [`Product::Library`]'s), having defined it.
     at_load: bool,
 }
 
@@ -3395,31 +3389,23 @@ fn own_constructors(
         // to the module that defines every exported function, so a consumer
         // that links any of them links this too (`nts build`'s library path).
         // Last, after the registrars, since it can construct their classes:
-        // its own priority says so, as list order cannot. The only module
-        // code that runs at load, so it starts the runtime first: where the
-        // runtime's own constructor runs after it, that draws the process key
-        // before the evaluation hashes; with literals, the program's start
-        // already has, and this one does nothing.
+        // its own priority says so, as list order cannot. The evaluation is
+        // one of the library's exports, so it enters through the host entry
+        // like the others, which starts the runtime where the runtime's own
+        // constructor runs after this one.
         let name = "nts_auto_init";
         let evaluation = nts_core::hir::lower::MODULE_INIT;
-        let start = runtime_call::call(
-            Site::synthetic(program, name),
-            platform,
-            "nts_program_start",
-            &[Operand::new("ptr", "null"), Operand::new("i32", "0")],
-        );
-        let callee = DirectCallee::compiled(
+        match DirectCallee::compiled(
             Site::synthetic(program, name),
             platform,
             program,
             evaluation,
-        );
-        match start.and_then(|start| Ok((start, callee?))) {
-            Ok((start, callee)) => {
+        ) {
+            Ok(callee) => {
                 let _ = writeln!(
                     text,
                     "; Runs module evaluation when the library loads.\n\
-                     define internal void @{name}() {{\n  {start}\n  {}\n  ret void\n}}",
+                     define internal void @{name}() {{\n  {}\n  ret void\n}}",
                     runtime_call::direct("void", &callee, "")
                 );
                 constructors.push((priority::EVALUATION, name));
@@ -4967,6 +4953,13 @@ fn function(
             .map_or(Ok(()), |why| Err(refuse(func, why)))?;
     }
     let (linkage, defined, entry) = definition(program, func, platform);
+    // A library's export is a host's entry: the host can call it before any
+    // constructor of the library or the runtime has run.
+    let host_entry = if program.product == Product::Library && public {
+        Some(host_entry(func, platform)?)
+    } else {
+        None
+    };
     let source = program.source_symbols.function(&func.name);
     concat::emit_wrappers(
         &mut out,
@@ -5093,7 +5086,15 @@ fn function(
                     })
                 })
                 .next_back()
-                .map_or_else(|| label(id), str::to_owned)
+                .map_or_else(
+                    // The entry block's own operations follow the host entry,
+                    // whose last label they are in.
+                    || match (&host_entry, index) {
+                        (Some(_), 0) => HOST_ENTERED.to_owned(),
+                        _ => label(id),
+                    },
+                    str::to_owned,
+                )
         })
         .collect();
 
@@ -5103,6 +5104,15 @@ fn function(
         if index == 0 {
             for line in &prologue {
                 let _ = writeln!(out, "  {line}");
+            }
+            if let Some(lines) = &host_entry {
+                for line in lines {
+                    if line.ends_with(':') {
+                        let _ = writeln!(out, "{line}");
+                    } else {
+                        let _ = writeln!(out, "  {line}");
+                    }
+                }
             }
         }
         // Block parameters become `phi`, one incoming per predecessor edge.
@@ -5144,6 +5154,33 @@ fn function(
     } else {
         out
     })
+}
+
+/// The label a library's export continues at once its host entry has passed.
+const HOST_ENTERED: &str = "host.entered";
+
+/// A library's export enters through the runtime's host entry, as the C
+/// backend's calls `nts_host_entry`: a relaxed load of whether the process
+/// hash key is drawn, a branch expected taken, and the runtime's start, which
+/// draws it, when it is not. After the entry block's allocas, which stay where
+/// LLVM promotes them; [`HOST_ENTERED`] is where the block's operations go on.
+fn host_entry(func: &Func, platform: Platform) -> Result<Vec<String>, Diagnostic> {
+    let start = runtime_call::call(
+        Site::function(func),
+        platform,
+        "nts_program_start",
+        &[Operand::new("ptr", "null"), Operand::new("i32", "0")],
+    )?;
+    Ok(vec![
+        "%host.byte = load atomic i8, ptr @nts_hash_key_ready monotonic, align 1".to_owned(),
+        "%host.ready = icmp ne i8 %host.byte, 0".to_owned(),
+        "%host.expected = call i1 @llvm.expect.i1(i1 %host.ready, i1 true)".to_owned(),
+        format!("br i1 %host.expected, label %{HOST_ENTERED}, label %host.start"),
+        "host.start:".to_owned(),
+        start,
+        format!("br label %{HOST_ENTERED}"),
+        format!("{HOST_ENTERED}:"),
+    ])
 }
 
 fn census_scope(func: &Func, platform: Platform, value: &str) -> Result<String, Diagnostic> {

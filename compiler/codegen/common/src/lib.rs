@@ -37,6 +37,7 @@ pub mod native;
 pub mod native_symbols;
 pub mod objc;
 pub mod optional;
+pub mod product;
 pub mod provider;
 pub mod publication;
 pub mod regexp;

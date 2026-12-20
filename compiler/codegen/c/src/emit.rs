@@ -13,6 +13,7 @@
 //! it (`drop_orphaned_bodies`). Rather than emit plausible C and pretend, the
 //! failure has to be visible.
 
+pub use nts_codegen_common::product::Product;
 use nts_codegen_common::publication::{
     ConstructionEntry, claim_construction_entries, construction_entries,
 };
@@ -611,6 +612,8 @@ pub(super) struct Emission<'a> {
     census: Option<&'a nts_core::hir::memory::EmissionSites>,
     /// The globals emitted code names ([`declared_globals`]).
     declared_globals: rustc_hash::FxHashSet<u32>,
+    /// What the program is built into: a library's exports are host entries.
+    product: Product,
 }
 
 impl<'a> Emission<'a> {
@@ -633,6 +636,7 @@ impl<'a> Emission<'a> {
             regexps: nts_codegen_common::regexp::Pool::new(plan.program()),
             census: None,
             declared_globals: declared_globals(plan.program()),
+            product: Product::Program,
         }
     }
 
@@ -1323,7 +1327,7 @@ pub fn emit(input: &Program, abi: NativeAbi) -> Emitted {
 /// owns its output; only a later publication view borrows the plan's Program.
 #[must_use]
 pub fn emit_planned(plan: &EntryAbi<'_>, abi: NativeAbi) -> Emitted {
-    emit_planned_for_census(plan, abi, None)
+    emit_planned_for_census(plan, abi, None, Product::Program)
 }
 
 /// Render with an explicitly requested memory census.
@@ -1336,9 +1340,11 @@ pub fn emit_planned_for_census<'p>(
     plan: &EntryAbi<'p>,
     abi: NativeAbi,
     census: Option<&'p nts_core::hir::memory::EmissionSites>,
+    product: Product,
 ) -> Emitted {
     let mut emission = Emission::planned(plan);
     emission.census = census;
+    emission.product = product;
     let program = &emission;
     let mut writer = CodeWriter::new();
     let mut diagnostics = program.reserved_public_names();
@@ -5903,6 +5909,15 @@ fn emit_func(
     let cold_copies = ColdCopies::new(func);
     concat::emit_wrappers(writer, func, context, &cold_copies);
     writer.line(&func.origin, format!("{signature} {{"));
+    // A library's export is a host's entry: the host can call it before any
+    // constructor of the library or the runtime has run.
+    if context.program.product == Product::Library
+        && context.program.source_symbols.is_public(func.name.as_str())
+    {
+        writer.indent();
+        writer.line(&func.origin, "nts_host_entry();");
+        writer.dedent();
+    }
     emit_body(writer, func, context, &cold_copies)?;
     writer.line(&func.origin, "}");
     writer.blank(&func.origin);

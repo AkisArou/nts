@@ -1424,6 +1424,86 @@ export default defineConfig({
     }
 }
 
+/// A static library's exports are host entries: its consumer can call one
+/// from a constructor of its own before the library's constructors or the
+/// runtime's have run, as on Mach-O the link order decides. The library
+/// hashes a number into a `Map` in `make` and looks it up in `lookup`, with
+/// no literal and no module evaluation, so nothing of its own runs at load:
+/// `make` reaches the table's hash first. The consumer calls `make` from a
+/// constructor at priority 101, before the runtime's process key (102), and
+/// `lookup` from `main`; the late arm, at 104, is the control. Without the
+/// exports' host entry the early arm hashed under a key not yet drawn and
+/// missed after it (exit 1) on both backends.
+#[test]
+fn a_static_librarys_export_called_before_the_runtimes_constructors_draws_the_key() {
+    if !available() {
+        eprintln!("skipping: needs node, clang and nm");
+        return;
+    }
+    let project = fixture(
+        "build-library-host-entry",
+        r#"
+import { defineConfig, library, target } from "@nts/config";
+export default defineConfig({
+  products: {
+    viaC: library.staticNative({ targets: [target.linux({ backend: "c" })], entry: "./src/main.ts" }),
+    viaLlvm: library.staticNative({ targets: [target.linux({ backend: "llvm" })], entry: "./src/main.ts" }),
+  },
+});
+"#,
+    );
+    std::fs::write(
+        project.join("src/main.ts"),
+        "export function make(k: number): Map<number, number> {\n  const table = new Map<number, number>();\n\
+         table.set(k, 1);\n  return table;\n}\n\
+         export function lookup(table: Map<number, number>, k: number): boolean {\n  return table.has(k);\n}\n",
+    )
+    .expect("entry");
+    let run = build(&project, &[]);
+    assert!(run.ok, "the build failed:\n{}{}", run.stdout, run.stderr);
+    for product in ["viaC", "viaLlvm"] {
+        let consumer = project.join(format!("consumer-{product}.c"));
+        std::fs::write(
+            &consumer,
+            format!(
+                "#include \"program.h\"\nstatic void *table;\n\
+                 __attribute__((constructor(HOST_PRIORITY))) static void before_main(void) {{\n\
+                 \x20 table = {product}_make(19);\n}}\n\
+                 int main(void) {{ return {product}_lookup(table, 19) ? 0 : 1; }}\n"
+            ),
+        )
+        .expect("consumer");
+        let archive = project.join(format!(
+            ".nts/build/{product}/linux-gnu-x86_64/lib{product}.a"
+        ));
+        for (arm, priority) in [("early", 101), ("late", 104)] {
+            let exe = project.join(format!("consumer-{product}-{arm}"));
+            let linked = Command::new("clang")
+                .arg(format!("-DHOST_PRIORITY={priority}"))
+                .arg("-I")
+                .arg(archive.parent().expect("output directory"))
+                .arg(&consumer)
+                .arg(&archive)
+                .args(["-lm", "-o"])
+                .arg(&exe)
+                .output()
+                .expect("clang");
+            assert!(
+                linked.status.success(),
+                "{product} {arm}: {}",
+                String::from_utf8_lossy(&linked.stderr)
+            );
+            let status = Command::new(&exe).status().expect("running the consumer");
+            assert_eq!(
+                status.code(),
+                Some(0),
+                "{product}, consumer constructor at {priority}: the key hashed in \
+                 `make` was not the key `lookup` hashed under"
+            );
+        }
+    }
+}
+
 /// Several products build by default; `--product` builds one.
 #[test]
 fn every_product_is_built_unless_one_is_named() {

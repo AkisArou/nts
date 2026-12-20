@@ -173,16 +173,18 @@ fn literals_are_constant_and_index_the_static_string_hash_table() {
     );
 }
 
-/// A module without literals lists no start, so one that calls nothing of the
-/// runtime links without it; a library's evaluation, the only module code
-/// that runs at load, starts the runtime itself before it evaluates, which
-/// draws the process key where the runtime's own constructor runs later
-/// (Mach-O orders priorities only within one object). Its control: the same
-/// module for a caller that evaluates it calls no start at all.
+/// A library's exports are host entries: its consumer can call one from a
+/// constructor of its own before the library's constructors or the runtime's
+/// have run (Mach-O orders priorities only within one object), so each
+/// starts with the runtime's host entry, which draws the process hash key
+/// unless it is drawn. Its control: the same module built into a program,
+/// whose functions are entered only after load, reads no such flag, and one
+/// without literals lists no constructor, so it links without the runtime
+/// when it calls nothing of it.
 #[test]
-fn a_librarys_evaluation_starts_the_runtime_without_literals() {
+fn a_librarys_exports_enter_through_the_host_entry() {
     let (called, program) = rendered(
-        "start-without-literals",
+        "host-entry",
         "let calls = 0;
         export function twice(n: number): number {
           calls = calls + 1;
@@ -198,19 +200,26 @@ fn a_librarys_evaluation_starts_the_runtime_without_literals() {
     };
     assert!(!called.contains("@nts_static_hashes"), "{called}");
     assert!(lists(&called).is_empty(), "{called}");
+    assert!(!called.contains("@nts_hash_key_ready"), "{called}");
     assert!(!called.contains("call void @nts_program_start"), "{called}");
     let program: &hir::Program = &program;
     let symbols = std::rc::Rc::new(nts_codegen_common::source_symbols::SourceSymbols::new(
         program,
     ));
     let initializer = symbols.function(hir::lower::MODULE_INIT);
+    let twice = program
+        .funcs
+        .iter()
+        .find(|func| func.exported)
+        .map(|func| symbols.function(&func.name))
+        .expect("the exported function");
     let library = nts_codegen_llvm::emit_for_census(
         program,
         nts_codegen_llvm::Platform::SYSV_X86_64,
         symbols,
         nts_codegen_common::release::Counting::Off,
         None,
-        nts_codegen_llvm::ModuleEvaluation::AtLoad,
+        nts_codegen_llvm::Product::Library,
     );
     assert!(library.diagnostics.is_empty(), "{:?}", library.diagnostics);
     assert_eq!(
@@ -222,13 +231,39 @@ fn a_librarys_evaluation_starts_the_runtime_without_literals() {
         "{}",
         library.text
     );
+    let body = |symbol: &str| -> String {
+        let text = &library.text;
+        let at = text
+            .lines()
+            .position(|line| line.starts_with("define") && line.contains(&format!(" @{symbol}(")))
+            .unwrap_or_else(|| panic!("no definition of {symbol}: {text}"));
+        text.lines()
+            .skip(at)
+            .take_while(|line| *line != "}")
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for symbol in [twice.as_str(), initializer.as_str()] {
+        let body = body(symbol);
+        assert!(
+            body.contains(
+                "  %host.byte = load atomic i8, ptr @nts_hash_key_ready monotonic, align 1\n  \
+                 %host.ready = icmp ne i8 %host.byte, 0\n  \
+                 %host.expected = call i1 @llvm.expect.i1(i1 %host.ready, i1 true)\n  \
+                 br i1 %host.expected, label %host.entered, label %host.start\n\
+                 host.start:\n  \
+                 call void @nts_program_start(ptr null, i32 0)\n  \
+                 br label %host.entered\n\
+                 host.entered:"
+            ),
+            "{symbol} enters through the host entry: {body}"
+        );
+    }
     assert!(
         library.text.contains(&format!(
-            "define internal void @nts_auto_init() {{\n  \
-             call void @nts_program_start(ptr null, i32 0)\n  \
-             call void @{initializer}()\n  ret void\n}}"
+            "define internal void @nts_auto_init() {{\n  call void @{initializer}()\n  ret void\n}}"
         )),
-        "the evaluation starts the runtime before it runs: {}",
+        "the evaluation, an export itself, enters through its own host entry: {}",
         library.text
     );
 }
@@ -273,7 +308,7 @@ fn a_librarys_evaluation_joins_the_modules_one_constructor_list() {
         symbols,
         nts_codegen_common::release::Counting::Off,
         None,
-        nts_codegen_llvm::ModuleEvaluation::AtLoad,
+        nts_codegen_llvm::Product::Library,
     );
     assert!(library.diagnostics.is_empty(), "{:?}", library.diagnostics);
     assert_eq!(
@@ -287,9 +322,7 @@ fn a_librarys_evaluation_joins_the_modules_one_constructor_list() {
     );
     assert!(
         library.text.contains(&format!(
-            "define internal void @nts_auto_init() {{\n  \
-             call void @nts_program_start(ptr null, i32 0)\n  \
-             call void @{initializer}()\n  ret void\n}}"
+            "define internal void @nts_auto_init() {{\n  call void @{initializer}()\n  ret void\n}}"
         )),
         "the constructor runs the module's own evaluation: {}",
         library.text

@@ -39,8 +39,9 @@ collide, making every insert and lookup scan the whole table, so a `Map` or a
    `arc4random_buf` on Apple's platforms, `BCryptGenRandom` on Windows (loaded
    from the system directory, so no link line names bcrypt), and a build error
    on any other target. The runtime's load-time constructor draws it at
-   priority 102, after only the CPU check, and a program's start draws it
-   first where the format runs that constructor later (item 5). If the
+   priority 102, after only the CPU check, and a program's start or a host's
+   entry into a library draws it first where the format runs that
+   constructor later (item 5). If the
    system refuses, the program says so and stops rather than
    running unkeyed. The key is drawn once and never again, across `fork` too,
    so every hash made under it stays valid; every environment in the process
@@ -101,10 +102,16 @@ collide, making every insert and lookup scan the whole table, so a `Map` or a
      the start draws the process key unless the runtime's constructor (102)
      already has, then installs a program's table with its literals' words
      too. A program with literals starts from its first constructor, at
-     priority 103, before every other constructor of its own; a library's
-     evaluation at load, the only program code that runs before `main`,
-     starts first thing, with no table. A program with neither lists no
-     start, so one that calls nothing of the runtime links without it. The
+     priority 103, before every other constructor of its own; one without
+     lists no start, so one that calls nothing of the runtime links without
+     it. A library's consumer can call an export from a constructor of its
+     own, before any of the library's or the runtime's, so every function a
+     library exports, its evaluation at load included, and every callback
+     and class method a host can call, enters through the runtime's host
+     entry (`nts_host_entry`): a relaxed load of whether the key is drawn and
+     a branch predicted taken, and the start when it is not. A program's own
+     functions, entered only after load, pay for no entry, and no hash ever
+     asks whether the key is drawn. The
      start draws the key rather than trust the priority because a priority
      orders constructors only as far as the object format keeps it: across a
      whole link on ELF and COFF, only within one object on Mach-O, where a
