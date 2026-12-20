@@ -131,7 +131,7 @@ fn disagreement(
 ) -> Option<String> {
     let through = by_name.get(declared)?;
     for layout in &program.layouts {
-        let Some(name) = layout.methods.get(&slot) else {
+        let Some(Some(name)) = layout.methods.get(slot as usize) else {
             continue;
         };
         if name == declared {

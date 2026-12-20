@@ -73,10 +73,13 @@ impl Families {
         // Index each actual row edge once. A function shared by several roles
         // joins those roles; it still receives one physical definition.
         for layout in &program.layouts {
-            for (&slot, name) in &layout.methods {
+            for (slot, name) in layout.methods.iter().enumerate() {
                 work.row_edges += 1;
+                let Ok(slot) = u32::try_from(slot) else {
+                    continue;
+                };
                 if live.contains(&slot)
-                    && let Some(&at) = by_name.get(name.as_str())
+                    && let Some(&at) = name.as_deref().and_then(|name| by_name.get(name))
                 {
                     add(slot, at);
                 }

@@ -41,8 +41,13 @@ impl Contracts {
         let mut out = Self::default();
         for (at, layout) in program.layouts.iter().enumerate() {
             if super::interface_surface(program, layout) {
-                out.physical
-                    .extend(layout.methods.keys().map(|&slot| slot as usize));
+                out.physical.extend(
+                    layout
+                        .methods
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, entry)| entry.is_some().then_some(slot)),
+                );
                 continue;
             }
             if !layout.types.iter().any(|ty| identities.contains_key(ty)) {
@@ -50,8 +55,10 @@ impl Contracts {
             }
             let owned = owned(program, layout, &identities, &nominal, &foreign);
             let inherited = inherited_receivers(program, layout);
-            for (&slot, entry) in &layout.methods {
-                let slot = slot as usize;
+            for (slot, entry) in layout.methods.iter().enumerate() {
+                let Some(entry) = entry else {
+                    continue;
+                };
                 let Some(func) = functions.get(entry.as_str()) else {
                     out.denied.insert(slot);
                     continue;

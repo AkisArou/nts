@@ -152,15 +152,15 @@ fn an_overridden_accessor_dispatches_at_its_own_slot() {
     // the index, because knowing it would stop it from noticing a renumbering.
     let slot = table("Base")
         .iter()
-        .find_map(|(&slot, held)| (held == "Base#get overridden@raises").then_some(slot))
+        .position(|held| held.as_deref() == Some("Base#get overridden@raises"))
         .expect("`Base`'s table should hold its raising copy");
     assert_eq!(
-        table("Derived").get(&slot).map(String::as_str),
+        table("Derived").get(slot).cloned().flatten().as_deref(),
         Some("Derived#get overridden"),
         "`Derived` fills that slot with its ordinary entry, which runs and never raises"
     );
     assert_eq!(
-        table("Counting").get(&slot).map(String::as_str),
+        table("Counting").get(slot).cloned().flatten().as_deref(),
         Some("Counting#get overridden@raises"),
         "and an override that can raise fills it with its copy"
     );

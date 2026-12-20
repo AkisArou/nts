@@ -128,7 +128,8 @@ fn default_owner(program: &JvmProgram<'_>, parents: &[Vec<usize>], slot: usize) 
     let mut roots = vec![None; parents.len()];
     let mut owner = None;
     for (at, face) in program.layouts.iter().enumerate() {
-        if !interface_surface(program, face) || hierarchy::method_at(face, slot).is_none() {
+        if !interface_surface(program, face) || !face.methods.get(slot).is_some_and(Option::is_some)
+        {
             continue;
         }
         default_root(program, parents, slot, at, &mut state, &mut roots)?;
@@ -165,7 +166,12 @@ fn default_root(
             root = Some(inherited);
         }
     }
-    if root.is_none() && hierarchy::method_at(&program.layouts[at], slot).is_some() {
+    if root.is_none()
+        && program.layouts[at]
+            .methods
+            .get(slot)
+            .is_some_and(Option::is_some)
+    {
         root = Some(at);
     }
     roots[at] = root;
@@ -196,9 +202,12 @@ fn conflicts<'a>(
     let mut conflicts = Vec::new();
     for layout in &program.layouts {
         let mut groups: BTreeMap<(String, String), Group<'_>> = BTreeMap::new();
-        for (&slot, entry) in &layout.methods {
-            let slot = slot as usize;
-            let Some(func) = functions.get(entry.as_str()).copied() else {
+        for (slot, entry) in layout.methods.iter().enumerate() {
+            let Some(func) = entry
+                .as_deref()
+                .and_then(|name| functions.get(name))
+                .copied()
+            else {
                 continue;
             };
             if func.abstract_declaration {
@@ -376,7 +385,7 @@ fn complete_family(
     let mut descriptor = None;
     let mut found_interface = false;
     for layout in &program.layouts {
-        let Some(entry) = hierarchy::method_at(layout, slot).map(String::as_str) else {
+        let Some(entry) = layout.methods.get(slot).and_then(Option::as_deref) else {
             continue;
         };
         if nts_core::hir::runtime::is_foreign_layout_name(&layout.name)
@@ -479,7 +488,7 @@ mod guarded_member_tests {
                 types: vec![nts_semantic_schema::TypeId(1)],
                 name: "Cycle".into(),
                 fields: Vec::new(),
-                methods: [(0, "Cycle#step".into())].into(),
+                methods: vec![Some("Cycle#step".into())],
                 base: None,
                 interfaces: Vec::new(),
             }],

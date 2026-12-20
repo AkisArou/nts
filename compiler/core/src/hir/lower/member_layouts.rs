@@ -863,7 +863,9 @@ impl FuncBuilder<'_> {
         ordered
     }
 
-    /// What `ty` does at each dispatch slot this class implements.
+    /// What `ty` does at each dispatch slot: the function that slot's member resolves
+    /// to for this class, and `None` at every slot this class takes no part in -- which
+    /// is all of them for most classes, since nothing in their hierarchy is overridden.
     ///
     /// **A raising slot is looked up by the member it copies.** `hierarchy.declares`
     /// holds the names the program wrote, so the suffixed key resolves through the plain
@@ -884,8 +886,8 @@ impl FuncBuilder<'_> {
         fields: &[Field],
         base: Option<TypeId>,
         name: &str,
-    ) -> crate::hir::DispatchMethods {
-        let mut methods = crate::hir::DispatchMethods::new();
+    ) -> Vec<Option<String>> {
+        let mut methods = vec![None; self.hierarchy.table_size()];
         let mut reserved = Vec::new();
         for ((root, member, raising), slot) in &self.hierarchy.slots {
             if let Some((family, writes)) = self.hierarchy.access_families.for_key(*root, member) {
@@ -893,18 +895,15 @@ impl FuncBuilder<'_> {
                 let supply = direct.or_else(|| self.field_reservation(ty, fields, family));
                 if let Some(supply) = supply {
                     if direct.is_none() {
-                        reserved.push(*slot);
+                        reserved.push(*slot as usize);
                     }
-                    methods.insert(
-                        *slot,
-                        access_family_functions::placeholder(
-                            self.hierarchy,
-                            family,
-                            supply,
-                            writes,
-                            *raising,
-                        ),
-                    );
+                    methods[*slot as usize] = Some(access_family_functions::placeholder(
+                        self.hierarchy,
+                        family,
+                        supply,
+                        writes,
+                        *raising,
+                    ));
                 }
                 continue;
             }
@@ -913,7 +912,7 @@ impl FuncBuilder<'_> {
             }
             if let Some(target) = literal_methods::target(self, ty, *root, member, *raising, fields)
             {
-                methods.insert(*slot, target.name(self));
+                methods[*slot as usize] = Some(target.name(self));
             }
         }
         // Anonymous schemas acquire reservations only as an alias of declared
@@ -928,7 +927,7 @@ impl FuncBuilder<'_> {
             })
         {
             for slot in reserved {
-                methods.remove(&slot);
+                methods[slot] = None;
             }
         }
         methods

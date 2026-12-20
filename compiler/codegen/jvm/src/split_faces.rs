@@ -161,10 +161,11 @@ pub(crate) fn can_be(program: &JvmProgram<'_>, face: &Layout, layout: &Layout) -
 /// HttpCacheBody`, as a holder of it in the seventeen modules that never call
 /// `open` -- and the store `MemoryHttpCacheWriter#commit` makes with it.
 fn fills(program: &JvmProgram<'_>, face: &Layout, layout: &Layout) -> bool {
-    face.methods.keys().all(|&slot| {
-        program.selector(slot as usize).is_some()
-            || !program.live(slot as usize)
-            || layout.methods.contains_key(&slot)
+    face.methods.iter().enumerate().all(|(slot, entry)| {
+        entry.is_none()
+            || program.selector(slot).is_some()
+            || !program.live(slot)
+            || layout.methods.get(slot).is_some_and(Option::is_some)
     })
 }
 
@@ -192,7 +193,10 @@ fn keeps(program: &JvmProgram<'_>, face: &Layout, layout: &Layout) -> bool {
             || program.interface_access.families.iter().any(|family| {
                 face.types.contains(&family.face)
                     && family.field == Some(at32)
-                    && layout.methods.contains_key(&family.getter.slot)
+                    && layout
+                        .methods
+                        .get(family.getter.slot as usize)
+                        .is_some_and(Option::is_some)
             })
     })
 }
@@ -332,16 +336,18 @@ pub(crate) fn members<'a>(
                 .chain(family.setter.iter())
                 .chain(family.raising.iter())
         })
-        .map(|entry| (entry.slot as usize, &entry.declared));
+        .map(|entry| (entry.slot as usize, Some(entry.declared.clone())));
     let own = face
         .methods
         .iter()
-        .map(|(&slot, entry)| (slot as usize, entry))
-        .filter(|(slot, _)| program.selector(*slot).is_none());
-    let mut slots: Vec<_> = own.chain(declared).collect();
+        .enumerate()
+        .filter(|(slot, _)| program.selector(*slot).is_none())
+        .map(|(slot, entry)| (slot, entry.clone()));
+    let mut slots: Vec<(usize, Option<String>)> = own.chain(declared).collect();
     slots.sort_by_key(|(slot, _)| *slot);
-    for (slot, name) in slots {
-        let Some(func) = program.funcs.iter().find(|f| &f.name == name) else {
+    for (slot, entry) in slots {
+        let Some(name) = entry else { continue };
+        let Some(func) = program.funcs.iter().find(|f| f.name == name) else {
             // A family accessor reachability removed is one no call names: a
             // face read and never written keeps its setter's entry and loses
             // its declaration.
@@ -360,7 +366,7 @@ pub(crate) fn members<'a>(
             ));
         };
         let member = hierarchy::declared_member(program, face, slot)?
-            .unwrap_or_else(|| hierarchy::member_name(name));
+            .unwrap_or_else(|| hierarchy::member_name(&name));
         let compatibility = program.guarded_member(slot).and_then(|_| {
             hierarchy::original_declared_member(program, face, slot)
                 .ok()
@@ -494,8 +500,10 @@ pub(crate) fn interface_class(
             if !program.guarded_default(face, slot) {
                 continue;
             }
-            let target = crate::hierarchy::method_at(face, slot)
-                .map(String::as_str)
+            let target = face
+                .methods
+                .get(slot)
+                .and_then(Option::as_deref)
                 .and_then(|name| program.funcs.iter().find(|func| func.name == name))
                 .ok_or_else(|| refused("an internal selector has no live declaration".into()))?;
             if !target.abstract_declaration {

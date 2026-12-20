@@ -131,9 +131,13 @@ impl<'p> ReadIndex<'p> {
         let mut rows: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
         let mut row_slots: FxHashMap<&'p str, Vec<u32>> = FxHashMap::default();
         for (at, layout) in program.layouts.iter().enumerate() {
-            for (&slot, row) in &layout.methods {
-                rows.entry(slot).or_default().push(at);
-                row_slots.entry(row.as_str()).or_default().push(slot);
+            for (slot, row) in layout.methods.iter().enumerate() {
+                if let Some(row) = row
+                    && let Ok(slot) = u32::try_from(slot)
+                {
+                    rows.entry(slot).or_default().push(at);
+                    row_slots.entry(row.as_str()).or_default().push(slot);
+                }
             }
         }
         for slots in row_slots.values_mut() {
@@ -430,7 +434,7 @@ fn answer_from_rows<'p>(
     };
     let mut tested: Vec<(Vec<TypeId>, String)> = Vec::new();
     for (at, layout) in rows {
-        let Some(row) = layout.methods.get(&slot).map(String::as_str) else {
+        let Some(row) = layout.methods.get(slot as usize).and_then(Option::as_deref) else {
             continue;
         };
         if positional.contains(&at) || row == default {
@@ -831,7 +835,7 @@ mod read_contract_tests {
         let removed = planned.tested[0].0.clone();
         for layout in &mut program.layouts {
             if layout.types.iter().any(|id| removed.contains(id)) {
-                layout.methods.remove(&family.getter.slot);
+                layout.methods[family.getter.slot as usize] = None;
             }
         }
         let func = &mut program.funcs[function];

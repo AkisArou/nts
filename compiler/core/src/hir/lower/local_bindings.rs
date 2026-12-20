@@ -1227,7 +1227,7 @@ impl FuncBuilder<'_> {
                 ),
                 interfaces: Vec::new(),
                 fields: Vec::new(),
-                methods: std::collections::BTreeMap::new(),
+                methods: Vec::new(),
                 base,
             });
             let ty = HirType::Managed(ManagedType::Object(ty));
@@ -1274,7 +1274,7 @@ impl FuncBuilder<'_> {
                 ),
                 interfaces: Vec::new(),
                 fields: Vec::new(),
-                methods: std::collections::BTreeMap::new(),
+                methods: Vec::new(),
                 base,
             });
             let ty = HirType::Managed(ManagedType::Object(ty));

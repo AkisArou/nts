@@ -676,7 +676,7 @@ fn layout(ty: TypeId, fields: Vec<Field>) -> Layout {
         ),
         interfaces: Vec::new(),
         fields,
-        methods: std::collections::BTreeMap::new(),
+        methods: Vec::new(),
         base: None,
     }
 }

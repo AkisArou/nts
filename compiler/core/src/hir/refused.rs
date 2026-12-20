@@ -109,8 +109,10 @@ pub(super) fn guard_slots(program: &mut Program) {
         let Some(receiver) = layout.types.first() else {
             continue;
         };
-        for (&slot, entry) in &layout.methods {
-            let method = entry.as_str();
+        for (slot, entry) in layout.methods.iter().enumerate() {
+            let Some(method) = entry.as_deref() else {
+                continue;
+            };
             let Some(reason) = reasons.get(method) else {
                 continue;
             };
@@ -156,7 +158,7 @@ pub(super) fn guard_slots(program: &mut Program) {
     }
     let GuardedEntries { bodies, proofs, .. } = guarded;
     for (owner, slot, name) in added {
-        program.layouts[owner].methods.insert(slot, name);
+        program.layouts[owner].methods[slot] = Some(name);
     }
     program.funcs.extend(bodies);
     program.guarded_dispatch.extend(proofs);
@@ -177,7 +179,7 @@ impl<'a> GuardedEntries<'a> {
         &mut self,
         key: (usize, &'a str, usize),
         receiver: (super::TypeId, &str),
-        slot: u32,
+        slot: usize,
         contract: &Func,
         reason: &str,
     ) -> &Func {
@@ -202,16 +204,18 @@ impl<'a> GuardedEntries<'a> {
             at
         };
         let func = &self.bodies[at];
-        self.proofs
-            .entry(func.name.clone())
-            .or_insert_with(|| super::GuardedDispatch {
-                original: key.1.to_owned(),
-                contract: contract.name.clone(),
-                receiver,
-                slots: std::collections::BTreeSet::new(),
-            })
-            .slots
-            .insert(slot);
+        if let Ok(slot) = u32::try_from(slot) {
+            self.proofs
+                .entry(func.name.clone())
+                .or_insert_with(|| super::GuardedDispatch {
+                    original: key.1.to_owned(),
+                    contract: contract.name.clone(),
+                    receiver,
+                    slots: std::collections::BTreeSet::new(),
+                })
+                .slots
+                .insert(slot);
+        }
         func
     }
 }
@@ -229,9 +233,12 @@ pub(super) fn retain_guarded(program: &mut Program) {
         .collect();
     let mut slots: FxHashMap<&str, FxHashSet<u32>> = FxHashMap::default();
     for layout in &program.layouts {
-        for (&slot, name) in &layout.methods {
-            if program.guarded_dispatch.contains_key(name) {
-                slots.entry(name.as_str()).or_default().insert(slot);
+        for (slot, name) in layout.methods.iter().enumerate() {
+            if let Some(name) = name.as_deref()
+                && program.guarded_dispatch.contains_key(name)
+                && let Ok(slot) = u32::try_from(slot)
+            {
+                slots.entry(name).or_default().insert(slot);
             }
         }
     }
@@ -255,7 +262,7 @@ mod entry_reuse_tests;
 fn fallback_contracts(
     program: &Program,
     by_name: &FxHashMap<&str, usize>,
-) -> FxHashMap<u32, usize> {
+) -> FxHashMap<usize, usize> {
     let mut contracts = FxHashMap::default();
     for func in &program.funcs {
         for op in func
@@ -270,13 +277,13 @@ fn fallback_contracts(
             } = &op.kind
                 && let Some(at) = by_name.get(declared.as_str())
             {
-                contracts.entry(*slot).or_insert(*at);
+                contracts.entry(*slot as usize).or_insert(*at);
             }
         }
     }
     for layout in &program.layouts {
-        for (&slot, entry) in &layout.methods {
-            if let Some(at) = by_name.get(entry.as_str()) {
+        for (slot, entry) in layout.methods.iter().enumerate() {
+            if let Some(at) = entry.as_deref().and_then(|name| by_name.get(name)) {
                 contracts.entry(slot).or_insert(*at);
             }
         }
@@ -290,9 +297,9 @@ fn contract_in_chain(
     program: &Program,
     layouts: &super::fields::LayoutIndex,
     by_name: &FxHashMap<&str, usize>,
-    contracts: &mut FxHashMap<(usize, u32), Option<usize>>,
+    contracts: &mut FxHashMap<(usize, usize), Option<usize>>,
     start: usize,
-    slot: u32,
+    slot: usize,
 ) -> Option<usize> {
     let mut at = Some(start);
     let mut path = Vec::new();
@@ -307,8 +314,9 @@ fn contract_in_chain(
         let layout = &program.layouts[owner];
         if let Some(at) = layout
             .methods
-            .get(&slot)
-            .and_then(|name| by_name.get(name.as_str()))
+            .get(slot)
+            .and_then(Option::as_deref)
+            .and_then(|name| by_name.get(name))
         {
             break Some(*at);
         }

@@ -1600,7 +1600,7 @@ mod tests {
                 declared_by: None,
                 written: None,
             }],
-            methods: std::collections::BTreeMap::new(),
+            methods: Vec::new(),
             base: None,
         }];
         let func = &mut program.funcs[0];
@@ -1676,7 +1676,7 @@ mod tests {
                 declared_by: None,
                 written: None,
             }],
-            methods: std::collections::BTreeMap::new(),
+            methods: Vec::new(),
             base: None,
         }];
         let func = &mut program.funcs[0];
@@ -2364,7 +2364,7 @@ mod tests {
                     declared_by: None,
                     written: None,
                 }],
-                methods: std::collections::BTreeMap::new(),
+                methods: Vec::new(),
                 base: None,
             }];
             let func = &mut program.funcs[0];
@@ -2461,7 +2461,7 @@ mod tests {
                     written: None,
                 },
             ],
-            methods: std::collections::BTreeMap::new(),
+            methods: Vec::new(),
             base: None,
         }];
         program.funcs[0].params[0].ty = cell;
@@ -2684,7 +2684,7 @@ mod tests {
                     written: None,
                 },
             ],
-            methods: std::collections::BTreeMap::new(),
+            methods: Vec::new(),
             base: None,
         });
         program

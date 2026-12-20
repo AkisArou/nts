@@ -83,7 +83,7 @@ fn program() -> hir::Program {
                 declared_by: None,
                 written: None,
             }],
-            methods: std::collections::BTreeMap::new(),
+            methods: Vec::new(),
             interfaces: Vec::new(),
             base: None,
         }],

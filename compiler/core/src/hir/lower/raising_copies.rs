@@ -1626,7 +1626,7 @@ pub(super) fn fill_raising_member_slots(program: &mut Program) {
     // `prune` removed it, and the backend said `NTS2006 no declaration for
     // `Sink#take@raises` to take a signature from`. Reading the layout's own entry is one
     // derivation, and it is the one the closure path has had since `ac1533ca4`.
-    let raising: Vec<(u32, u32)> = program
+    let raising: Vec<(usize, usize)> = program
         .member_origins
         .dispatch
         .iter()
@@ -1650,7 +1650,7 @@ pub(super) fn fill_raising_member_slots(program: &mut Program) {
                     ordinary_slot: row.ordinary_slot,
                 },
             );
-            Some((slot, row.ordinary_slot?))
+            Some((slot as usize, row.ordinary_slot? as usize))
         })
         .collect();
     if raising.is_empty() {
@@ -1661,44 +1661,42 @@ pub(super) fn fill_raising_member_slots(program: &mut Program) {
         .iter()
         .map(|func| (func.name.as_str(), func.abstract_declaration))
         .collect();
-    let mut fill: Vec<(usize, u32, String)> = Vec::new();
+    let mut fill: Vec<(usize, usize, String)> = Vec::new();
     // A contextual literal's own face layout has a concrete entry, even
     // though calls use the separately declared interface ABI. Use its slot
     // declaration for the call signature and its table entry for the body.
     let mut declare: Vec<String> = raising
         .iter()
         .filter_map(|&(_, ordinary_slot)| {
+            let slot = u32::try_from(ordinary_slot).ok()?;
             let ordinary = program
                 .member_origins
                 .contextual_dispatch_declarations
-                .get(&ordinary_slot)?;
+                .get(&slot)?;
             let name = format!("{ordinary}{RAISING_SUFFIX}");
             (!made.contains_key(name.as_str())).then_some(name)
         })
         .collect();
-    let mut by_ordinary = rustc_hash::FxHashMap::<u32, Vec<u32>>::default();
-    for (slot, ordinary) in raising {
-        by_ordinary.entry(ordinary).or_default().push(slot);
-    }
     for (at, layout) in program.layouts.iter().enumerate() {
-        for (ordinary_slot, ordinary) in &layout.methods {
-            let Some(slots) = by_ordinary.get(ordinary_slot) else {
+        for (slot, ordinary_slot) in &raising {
+            let Some(Some(ordinary)) = layout.methods.get(*ordinary_slot) else {
                 continue;
             };
             let with_suffix = format!("{ordinary}{RAISING_SUFFIX}");
-            let entry = match made.get(with_suffix.as_str()) {
-                Some(_) => &with_suffix,
+            match made.get(with_suffix.as_str()) {
+                Some(_) => fill.push((at, *slot, with_suffix)),
                 None if made.get(ordinary.as_str()) == Some(&true) => {
                     declare.push(with_suffix.clone());
-                    &with_suffix
+                    fill.push((at, *slot, with_suffix));
                 }
-                None => ordinary,
-            };
-            fill.extend(slots.iter().map(|&slot| (at, slot, entry.clone())));
+                None => fill.push((at, *slot, ordinary.clone())),
+            }
         }
     }
     for (at, slot, name) in fill {
-        program.layouts[at].methods.insert(slot, name);
+        if let Some(entry) = program.layouts[at].methods.get_mut(slot) {
+            *entry = Some(name);
+        }
     }
     // Sorted and deduplicated, so one compiler on one input declares them in one order.
     declare.sort();

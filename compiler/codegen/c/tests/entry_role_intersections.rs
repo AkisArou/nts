@@ -162,8 +162,8 @@ fn assert_normalized_roles(program: &hir::Program) {
         .find(|(_, _, ty)| *ty == hir::HirType::Managed(hir::ManagedType::String))
         .unwrap();
     let layout = program.layouts.iter().find(|l| l.name == "Both").unwrap();
-    let numeric_name = layout.methods.get(&numeric.0).map(String::as_str).unwrap();
-    let textual_name = layout.methods.get(&textual.0).map(String::as_str).unwrap();
+    let numeric_name = layout.methods[numeric.0 as usize].as_deref().unwrap();
+    let textual_name = layout.methods[textual.0 as usize].as_deref().unwrap();
     let numeric_body = program
         .funcs
         .iter()

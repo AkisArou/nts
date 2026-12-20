@@ -256,7 +256,7 @@ fn uncallable(name: &str, source: &str, raising: bool, entry: Entry) -> Option<S
         Entry::Typed => "m.getName().equals(\"call\")".to_owned(),
     };
     for layout in program.layouts.iter_mut().filter(|l| l.name == "Closure1") {
-        layout.methods.clear();
+        layout.methods.iter_mut().for_each(|m| *m = None);
     }
     let emitted = nts_codegen_jvm::emit(&program);
     let out = dir.join("out");

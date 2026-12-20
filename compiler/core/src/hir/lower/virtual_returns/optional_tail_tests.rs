@@ -511,7 +511,7 @@ fn rejected_tail_calls_take_the_existing_missing_direct_callee_boundary() {
         types: vec![TypeId(5)],
         name: "Parent".into(),
         fields: Vec::new(),
-        methods: [(0, "Parent#count".into())].into(),
+        methods: vec![Some("Parent#count".into())],
         interfaces: vec![TypeId(6)],
         base: None,
     };
@@ -532,7 +532,7 @@ fn rejected_tail_calls_take_the_existing_missing_direct_callee_boundary() {
         &mut program,
         &std::collections::BTreeMap::from([(0, refused.clone())]),
     );
-    assert_eq!(program.layouts[0].methods.get(&0), Some(&refused));
+    assert_eq!(program.layouts[0].methods[0].as_ref(), Some(&refused));
     assert_eq!(program.uncompiled.len(), 1);
     assert_eq!(program.uncompiled[0].name, refused);
     let OpKind::Call { callee, .. } = &program.funcs[0].values[0].kind else {
@@ -811,7 +811,7 @@ fn table_program(fixture: &Fixture) -> (Program, Hierarchy) {
         types: vec![TypeId(5)],
         name: "Parent".into(),
         fields: Vec::new(),
-        methods: [(0, implementation.name.clone()), (1, other.name.clone())].into(),
+        methods: vec![Some(implementation.name.clone()), Some(other.name.clone())],
         interfaces: vec![TypeId(6)],
         base: None,
     };
@@ -851,7 +851,7 @@ fn table_fixture() -> Fixture {
 
 fn assert_unrelated_slot(program: &Program) {
     assert_eq!(
-        program.layouts[0].methods.get(&1).map(String::as_str),
+        program.layouts[0].methods[1].as_deref(),
         Some("Parent#other")
     );
     let caller = program
@@ -880,7 +880,7 @@ fn actual_table_adaptation_rejects_unlicensed_tail_without_poisoning_other_slots
         "eligible baseline refused: {:?}",
         valid.uncompiled
     );
-    let entry = valid.layouts[0].methods.get(&0).unwrap();
+    let entry = valid.layouts[0].methods[0].as_ref().unwrap();
     assert_ne!(entry, "Parent#count");
     let adapter = valid.funcs.iter().find(|func| &func.name == entry).unwrap();
     assert_eq!(adapter.params.len(), 2);
@@ -916,7 +916,7 @@ fn actual_table_adaptation_rejects_unlicensed_tail_without_poisoning_other_slots
     assert_unrelated_slot(&rejected);
     assert_eq!(rejected.uncompiled.len(), 1);
     let refused = &rejected.uncompiled[0].name;
-    assert_eq!(rejected.layouts[0].methods.get(&0), Some(refused));
+    assert_eq!(rejected.layouts[0].methods[0].as_ref(), Some(refused));
     assert!(
         !rejected.funcs.iter().any(|func| &func.name == refused),
         "rejected slot unexpectedly published a body"

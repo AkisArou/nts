@@ -88,7 +88,7 @@ fn program(fields: usize) -> Program {
                     written: None,
                 })
                 .collect(),
-            methods: std::collections::BTreeMap::new(),
+            methods: vec![],
             base: None,
         }],
         ..Program::default()

@@ -575,9 +575,14 @@ impl FuncBuilder<'_> {
             .generator_slot
             .ok_or_else(|| self.unsupported(id, "a generator walked in a program with none"))?;
         let layout = self.layout_of(id, ty)?;
-        let declared = layout.methods.get(&slot).cloned().ok_or_else(|| {
-            self.unsupported(id, "a `for...of` over a value that is not a generator")
-        })?;
+        let declared = layout
+            .methods
+            .get(slot as usize)
+            .cloned()
+            .flatten()
+            .ok_or_else(|| {
+                self.unsupported(id, "a `for...of` over a value that is not a generator")
+            })?;
         Ok(Callee::Virtual { slot, declared })
     }
 
@@ -758,7 +763,7 @@ impl FuncBuilder<'_> {
                 name: format!("{}{}", crate::hir::builtin::ITERATOR_RESULT, ty.0),
                 interfaces: Vec::new(),
                 fields: crate::hir::builtin::iterator_result_fields(value),
-                methods: std::collections::BTreeMap::new(),
+                methods: vec![None; self.hierarchy.table_size()],
                 base: None,
             };
             self.layouts.push(layout.clone());

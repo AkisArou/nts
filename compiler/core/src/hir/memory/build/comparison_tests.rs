@@ -36,7 +36,7 @@ fn model(n: usize, recursive: bool) -> (Report, Program, rustc_hash::FxHashMap<S
             name: "Cell".to_owned(),
             interfaces: Vec::new(),
             fields: Vec::new(),
-            methods: std::collections::BTreeMap::new(),
+            methods: Vec::new(),
             base: None,
         }],
         ..Program::default()

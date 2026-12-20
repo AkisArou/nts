@@ -226,8 +226,9 @@ fn callee_of<'a>(
             };
             program.layouts[layout_of(program, *ty)?]
                 .methods
-                .get(slot)
-                .cloned()?
+                .get(*slot as usize)
+                .cloned()
+                .flatten()?
         }
         Callee::External(_) | Callee::Native(_) => return None,
     };
@@ -320,7 +321,7 @@ mod tests {
             types: vec![TypeId(id)],
             name: format!("Fn__{id}"),
             fields: Vec::new(),
-            methods: std::collections::BTreeMap::new(),
+            methods: Vec::new(),
             interfaces: Vec::new(),
             base: None,
         }

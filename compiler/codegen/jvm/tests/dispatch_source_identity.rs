@@ -142,7 +142,7 @@ fn an_async_generator_publishes_its_owned_resume_once() {
     let slot = program
         .member_origins
         .generator_resume
-        .expect("the actual generator slot");
+        .expect("the actual generator slot") as usize;
     let facts = nts_codegen_jvm::JvmProgram::new(program);
     let mut owners = std::collections::BTreeMap::new();
     for func in &program.funcs {
@@ -158,7 +158,7 @@ fn an_async_generator_publishes_its_owned_resume_once() {
                 continue;
             };
             let layout = facts.layout(id).unwrap();
-            let Some(target) = layout.methods.get(&slot) else {
+            let Some(Some(target)) = layout.methods.get(slot) else {
                 continue;
             };
             println!(
@@ -207,7 +207,7 @@ fn assert_conflicting_resume_is_refused(
     program: &nts_core::hir::Program,
     frame: nts_semantic_schema::TypeId,
     resume: &str,
-    slot: u32,
+    slot: usize,
 ) {
     let mut conflict = program.clone();
     let mut other = program
@@ -223,8 +223,7 @@ fn assert_conflicting_resume_is_refused(
         .iter_mut()
         .find(|layout| layout.types.contains(&frame))
         .unwrap()
-        .methods
-        .insert(slot, other.name.clone());
+        .methods[slot] = Some(other.name.clone());
     conflict.funcs.push(other);
     assert_eq!(nts_core::hir::verify::verify(&conflict), Ok(()));
     let facts = nts_codegen_jvm::JvmProgram::new(&conflict);

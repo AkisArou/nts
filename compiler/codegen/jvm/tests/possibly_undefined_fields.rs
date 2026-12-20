@@ -123,7 +123,7 @@ fn fixture() -> Program {
         types: vec![TypeId(1)],
         name: "OptionalBase".into(),
         fields,
-        methods: std::collections::BTreeMap::new(),
+        methods: vec![],
         interfaces: vec![TypeId(3)],
         base: None,
     };
@@ -131,7 +131,7 @@ fn fixture() -> Program {
         types: vec![TypeId(2)],
         name: "OptionalChild".into(),
         fields: base.fields.clone(),
-        methods: std::collections::BTreeMap::new(),
+        methods: vec![],
         interfaces: vec![TypeId(3)],
         base: Some(TypeId(1)),
     };
@@ -139,7 +139,7 @@ fn fixture() -> Program {
         types: vec![TypeId(3)],
         name: "OptionalFace".into(),
         fields: base.fields.clone(),
-        methods: std::collections::BTreeMap::new(),
+        methods: vec![],
         interfaces: vec![],
         base: None,
     };

@@ -211,8 +211,8 @@ fn with_coherent_good_stop(mut program: Program) -> Program {
     named_good_stop(&mut program, GOOD_STOP, "Good#step", &[0, 1]);
     for layout in &mut program.layouts {
         if ["Good", "GoodChild"].contains(&layout.name.as_str()) {
-            layout.methods.insert(0, GOOD_STOP.into());
-            layout.methods.insert(1, GOOD_STOP.into());
+            layout.methods[0] = Some(GOOD_STOP.into());
+            layout.methods[1] = Some(GOOD_STOP.into());
         }
     }
     program
@@ -233,7 +233,7 @@ fn assert_good_stop_is_certified(program: &Program) {
     );
     for layout in &mut probe.layouts {
         if ["Good", "GoodChild"].contains(&layout.name.as_str()) {
-            layout.methods.insert(1, "other-good-stop".into());
+            layout.methods[1] = Some("other-good-stop".into());
         }
     }
     assert!(

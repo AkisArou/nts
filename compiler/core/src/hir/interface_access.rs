@@ -262,8 +262,8 @@ impl Plan {
             for owner in &self.families[family].owners {
                 let target = layouts
                     .of_class(*owner)
-                    .and_then(|at| program.layouts[at].methods.get(&slot))
-                    .map(String::as_str);
+                    .and_then(|at| program.layouts[at].methods.get(slot as usize))
+                    .and_then(Option::as_deref);
                 if let Some(target) = target.filter(|name| !present.contains(name)) {
                     missing.insert(slot, target.to_owned());
                     break;
@@ -331,12 +331,12 @@ impl Plan {
         };
         let mut targets = vec![entry.declared.as_str()];
         targets.extend(self.default_for(entry.slot));
-        targets.extend(
-            program
-                .layouts
-                .iter()
-                .filter_map(|layout| layout.methods.get(&entry.slot).map(String::as_str)),
-        );
+        targets.extend(program.layouts.iter().filter_map(|layout| {
+            layout
+                .methods
+                .get(entry.slot as usize)
+                .and_then(Option::as_deref)
+        }));
         targets
     }
 }

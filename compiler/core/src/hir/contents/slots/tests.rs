@@ -994,7 +994,7 @@ fn only_the_last_read_in_a_block_can_give_up_a_foreign_holder() {
                 declared_by: None,
                 written: None,
             }],
-            methods: std::collections::BTreeMap::new(),
+            methods: Vec::new(),
             base: None,
         }];
         let releases = hir::Program {
@@ -1081,7 +1081,7 @@ fn every_read_that_can_be_a_holders_last_is_charged() {
                 ),
                 field("s", string.clone()),
             ],
-            methods: std::collections::BTreeMap::new(),
+            methods: Vec::new(),
             base: None,
         }];
         let releases = hir::Program {
@@ -1163,7 +1163,7 @@ fn holder_chain(chain: usize, holders: usize) -> (Func, Vec<hir::Layout>, Foreig
         name: "Holder".to_owned(),
         interfaces: Vec::new(),
         fields: vec![field("h", foreign_type()), field("s", string.clone())],
-        methods: std::collections::BTreeMap::new(),
+        methods: Vec::new(),
         base: None,
     }];
     let releases = hir::Program {

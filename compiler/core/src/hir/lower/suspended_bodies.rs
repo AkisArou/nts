@@ -673,7 +673,8 @@ impl FuncBuilder<'_> {
             .iter()
             .position(|other| *other == ty)?;
         let (class, method) = abstract_generator_names(index, kind);
-        let methods = [(slot, method)].into();
+        let mut methods = vec![None; self.hierarchy.table_size()];
+        methods[slot as usize] = Some(method);
         Some(Layout {
             types: vec![ty],
             name: class,

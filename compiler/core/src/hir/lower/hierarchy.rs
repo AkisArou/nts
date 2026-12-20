@@ -588,7 +588,7 @@ impl Hierarchy {
         // it fill every index: no hole is left either.
     }
 
-    /// The first unused program-wide dispatch selector.
+    /// How many slots a dispatch table has.
     pub(super) fn table_size(&self) -> usize {
         self.slots.len()
             + usize::from(self.closure_slot.is_some())

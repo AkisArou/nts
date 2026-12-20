@@ -713,8 +713,8 @@ fn check_typed_signature_calls(program: &Program, problems: &mut Vec<Invalid>) {
             let layout = &program.layouts[layout];
             let Some(entry) = layout
                 .methods
-                .get(&slot)
-                .map(String::as_str)
+                .get(slot as usize)
+                .and_then(|name| name.as_deref())
                 .and_then(|name| by_name.get(name))
             else {
                 continue;
@@ -837,8 +837,8 @@ fn check_interface_access(program: &Program, problems: &mut Vec<Invalid>) {
                 };
                 let target = layout
                     .methods
-                    .get(&entry.slot)
-                    .map(String::as_str)
+                    .get(entry.slot as usize)
+                    .and_then(Option::as_deref)
                     .and_then(|name| functions.get(name));
                 if target.is_none_or(|target| {
                     target.return_type != declared.return_type
@@ -1053,7 +1053,8 @@ fn check_subscriptions(program: &Program, problems: &mut Vec<Invalid>) {
                     .layouts
                     .iter()
                     .find(|layout| layout.types.contains(ty))
-                    .and_then(|layout| layout.methods.get(&slot)).is_some());
+                    .and_then(|layout| layout.methods.get(slot as usize))
+                    .is_some_and(Option::is_some));
             if !filled {
                 problems.push(Invalid::UnfilledReaction {
                     func: func.name.clone(),
@@ -3469,7 +3470,7 @@ mod tests {
                     declared_by: None,
                     readonly: false,
                 }],
-                methods: std::collections::BTreeMap::new(),
+                methods: vec![],
                 interfaces: vec![],
                 base: None,
             });
@@ -3570,7 +3571,7 @@ mod tests {
             types: vec![TypeId(1)],
             name: "VirtualOptional".into(),
             fields: vec![],
-            methods: [(0, "target".into())].into(),
+            methods: vec![Some("target".into())],
             interfaces: vec![],
             base: None,
         });
@@ -3809,7 +3810,7 @@ mod tests {
                 declared_by: None,
                 written: None,
             }],
-            methods: std::collections::BTreeMap::new(),
+            methods: Vec::new(),
             base: None,
         };
 
@@ -3901,7 +3902,7 @@ mod tests {
                 declared_by: None,
                 written: None,
             }],
-            methods: std::collections::BTreeMap::new(),
+            methods: Vec::new(),
             base: None,
         };
 
@@ -4297,7 +4298,7 @@ mod tests {
                 name: "Closure0".to_owned(),
                 interfaces: Vec::new(),
                 fields: Vec::new(),
-                methods: filled.then(|| (0, "f".to_owned())).into_iter().collect(),
+                methods: vec![filled.then(|| "f".to_owned())],
                 base: None,
             }];
             program
@@ -4348,7 +4349,7 @@ mod tests {
             name: name.to_owned(),
             interfaces: Vec::new(),
             fields,
-            methods: std::collections::BTreeMap::new(),
+            methods: Vec::new(),
             base: None,
         };
 
@@ -4468,7 +4469,7 @@ mod tests {
             name: name.to_owned(),
             interfaces: Vec::new(),
             fields,
-            methods: std::collections::BTreeMap::new(),
+            methods: Vec::new(),
             base,
         };
 

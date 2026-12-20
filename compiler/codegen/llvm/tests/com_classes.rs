@@ -1703,7 +1703,7 @@ fn a_com_reader_publishes_an_indirect_ignored_tail_before_its_call() {
         name: "AbiTail".to_owned(),
         types: Vec::new(),
         fields: Vec::new(),
-        methods: [(0, original.name.clone())].into(),
+        methods: vec![Some(original.name.clone())],
         interfaces: Vec::new(),
         base: None,
     });

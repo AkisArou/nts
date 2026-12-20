@@ -1449,8 +1449,8 @@ pub(super) fn declare_interface_methods(
         .collect();
     let mut bodies = rustc_hash::FxHashMap::default();
     for layout in layout_collector.layouts() {
-        for (&slot, entry) in &layout.methods {
-            if let Some(at) = by_name.get(entry.as_str())
+        for (slot, entry) in layout.methods.iter().enumerate() {
+            if let Some(at) = entry.as_deref().and_then(|name| by_name.get(name))
                 && !program.funcs[*at].abstract_declaration
             {
                 bodies.entry(slot).or_insert(*at);
@@ -1486,7 +1486,7 @@ pub(super) fn declare_interface_methods(
         {
             continue;
         }
-        let Some(body) = bodies.get(slot).map(|at| &program.funcs[*at]) else {
+        let Some(body) = bodies.get(&(*slot as usize)).map(|at| &program.funcs[*at]) else {
             // **Recorded, because the cascade cannot say it.** A call through
             // this interface lowers to a dispatch naming `Owner#member`, and
             // if nothing declares it the reader gets ``f` cannot be compiled
@@ -1584,7 +1584,7 @@ fn separate_contextual_suppliers(
     };
     (*layouts, ()) = std::mem::take(layouts).with_program(program, |program| {
         for layout in &mut program.layouts {
-            for entry in layout.methods.values_mut() {
+            for entry in layout.methods.iter_mut().flatten() {
                 rename(entry);
             }
         }

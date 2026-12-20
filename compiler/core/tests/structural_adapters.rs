@@ -53,7 +53,8 @@ fn class_and_interface_return_bridges_share_the_conversion_plan() {
         .unwrap();
     let entries: Vec<_> = child
         .methods
-        .values()
+        .iter()
+        .flatten()
         .filter(|name| name.starts_with("ChildReader#read@"))
         .collect();
     assert_eq!(
@@ -115,7 +116,8 @@ fn a_shared_projection_keeps_only_guarantees_from_both_faces() {
         .unwrap();
     let entries: Vec<_> = reader
         .methods
-        .values()
+        .iter()
+        .flatten()
         .filter(|name| name.starts_with("ValueReader#readValue@"))
         .collect();
     assert_eq!(entries.len(), 2);
@@ -239,7 +241,8 @@ fn the_interface_declares_its_own_signature_and_the_table_adapts_to_it() {
             .unwrap();
         let entry = layout
             .methods
-            .values()
+            .iter()
+            .flatten()
             .find(|name| name.contains("@Sink"))
             .unwrap();
         let adapter = program
@@ -288,7 +291,8 @@ fn equivalent_callable_faces_share_the_adapter() {
         .unwrap();
     let mut adapters: Vec<_> = listener
         .methods
-        .values()
+        .iter()
+        .flatten()
         .filter(|name| name.contains("#then@") && !name.contains("@raises"))
         .collect();
     assert_eq!(adapters.len(), 2, "both interface slots are filled");
@@ -413,7 +417,7 @@ fn a_named_literal_fills_the_row_and_allows_class_edges() {
             } = &op.kind
                 && declared == "Sink#take"
             {
-                Some(*slot)
+                Some(*slot as usize)
             } else {
                 None
             }
@@ -422,7 +426,7 @@ fn a_named_literal_fills_the_row_and_allows_class_edges() {
     assert!(
         program.layouts.iter().any(
             |layout| layout.types.iter().any(|ty| exact.types.contains(ty))
-                && layout.methods.contains_key(&slot)
+                && layout.methods.get(slot).is_some_and(Option::is_some)
         ),
         "Exact supplies the method actually called through Sink"
     );
@@ -435,7 +439,12 @@ fn a_named_literal_fills_the_row_and_allows_class_edges() {
         panic!("the literal method has an object receiver");
     };
     assert!(
-        program.layout(owner).unwrap().methods.contains_key(&slot),
+        program
+            .layout(owner)
+            .unwrap()
+            .methods
+            .get(slot)
+            .is_some_and(Option::is_some),
         "the literal supplies the same Sink slot as Exact"
     );
 }

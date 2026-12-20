@@ -49,7 +49,8 @@ fn captured_and_plain_nested_functions_both_reach_their_handler() {
                         prepared.program.layouts.iter().any(|layout| {
                             layout
                                 .methods
-                                .get(slot).map(String::as_str)
+                                .get(*slot as usize)
+                                .and_then(Option::as_deref)
                                 .is_some_and(|entry| prepared.program.funcs.iter().any(|target| target.name == entry && target.raises))
                         })
                     } else {

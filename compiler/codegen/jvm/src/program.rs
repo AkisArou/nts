@@ -238,9 +238,8 @@ impl<'a> JvmProgram<'a> {
         let protocol_slots = protocol_slots(program, selectors.keys().copied());
         let mut selector_receivers = FxHashMap::default();
         for layout in &program.layouts {
-            for (&slot, entry) in &layout.methods {
-                let slot = slot as usize;
-                let Some(func) = bodies.get(entry.as_str()) else {
+            for (slot, entry) in layout.methods.iter().enumerate() {
+                let Some(func) = entry.as_deref().and_then(|name| bodies.get(name)) else {
                     continue;
                 };
                 live.insert(slot);
@@ -1120,7 +1119,7 @@ mod member_contract_tests {
                 declared_by: Some(TypeId(10)),
                 readonly: false,
             }],
-            methods: std::collections::BTreeMap::new(),
+            methods: Vec::new(),
             interfaces: Vec::new(),
             base,
         };

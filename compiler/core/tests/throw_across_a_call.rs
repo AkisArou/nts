@@ -188,15 +188,15 @@ fn every_callee_this_try_reaches_now_has_a_raising_copy() {
     };
     let slot = table("Overridable")
         .iter()
-        .find_map(|(&slot, held)| (held == "Overridable#raise@raises").then_some(slot))
+        .position(|held| held.as_deref() == Some("Overridable#raise@raises"))
         .expect("`Overridable`'s table should hold its raising copy");
     assert_eq!(
-        table("Quietly").get(&slot).map(String::as_str),
+        table("Quietly").get(slot).cloned().flatten().as_deref(),
         Some("Quietly#raise"),
         "`Quietly` fills that slot with its ordinary entry"
     );
     assert_eq!(
-        table("Overrides").get(&slot).map(String::as_str),
+        table("Overrides").get(slot).cloned().flatten().as_deref(),
         Some("Overrides#raise@raises"),
         "and an override that can raise fills it with its copy"
     );

@@ -89,11 +89,13 @@ fn execute(case: &str, source: &str, provider: hir::Memory) -> Vec<String> {
         .collect();
     let mut dual = HashSet::new();
     for layout in &program.layouts {
-        for (&slot, name) in &layout.methods {
-            let name = name.as_str();
-            if tasks.contains(name) {
+        for (slot, name) in layout.methods.iter().enumerate() {
+            if let Some(name) = name.as_deref().filter(|name| tasks.contains(name)) {
                 let function = program.funcs.iter().find(|f| f.name == name).unwrap();
-                let Some(entry) = published.dispatch(layout, slot).unwrap() else {
+                let Some(entry) = published
+                    .dispatch(layout, u32::try_from(slot).unwrap())
+                    .unwrap()
+                else {
                     continue;
                 };
                 assert!(std::ptr::eq(entry.function, function));

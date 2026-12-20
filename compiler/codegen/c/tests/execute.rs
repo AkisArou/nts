@@ -212,7 +212,8 @@ fn counterfeit_closure_return(program: &mut hir::Program) {
         .layouts
         .iter()
         .find(|layout| layout.name.starts_with("Closure"))
-        .and_then(|layout| layout.methods.get(&slot))
+        .and_then(|layout| layout.methods.get(slot as usize))
+        .and_then(Option::as_ref)
         .expect("concrete uniform body")
         .clone();
     let func = program.funcs.iter_mut().find(|f| f.name == target).unwrap();

@@ -211,7 +211,7 @@ fn callback_layouts(
 }
 
 fn methods_of(layout: &super::Layout) -> impl Iterator<Item = &str> {
-    layout.methods.values().map(String::as_str)
+    layout.methods.iter().filter_map(Option::as_deref)
 }
 
 /// Whether an operation hands the runtime an erased value to print, which can
@@ -1047,7 +1047,11 @@ fn retain(program: &mut Program, keep: &FxHashSet<String>) -> usize {
     // through this slot -- and leaving the name would ask the linker for a
     // definition that no longer exists.
     for layout in &mut program.layouts {
-        layout.methods.retain(|_, name| keep.contains(name));
+        for method in &mut layout.methods {
+            if method.as_ref().is_some_and(|name| !keep.contains(name)) {
+                *method = None;
+            }
+        }
     }
     super::refused::retain_guarded(program);
     retain_printed(program, keep);

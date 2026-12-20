@@ -341,7 +341,7 @@ fn layout(name: &str, ty: u32, fields: &[&str]) -> Layout {
                 written: None,
             })
             .collect(),
-        methods: std::collections::BTreeMap::new(),
+        methods: Vec::new(),
         interfaces: Vec::new(),
         base: None,
     }
@@ -530,7 +530,7 @@ fn two_roots_of_one_name_declare_one_shell() {
         types: vec![TypeId(9)],
         name: "Impl".to_owned(),
         fields: Vec::new(),
-        methods: [(0, "Impl#write".to_owned()), (1, "Impl#write".to_owned())].into(),
+        methods: vec![Some("Impl#write".to_owned()); 2],
         interfaces: vec![TypeId(1), TypeId(2)],
         base: None,
     });

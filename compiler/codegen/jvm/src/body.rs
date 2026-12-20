@@ -1177,7 +1177,7 @@ mod tests {
                 types: vec![TypeId(id)],
                 name: name.to_owned(),
                 fields: fields.iter().map(|field| number(field)).collect(),
-                methods: std::collections::BTreeMap::new(),
+                methods: Vec::new(),
                 interfaces: Vec::new(),
                 base: None,
             };

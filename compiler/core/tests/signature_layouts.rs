@@ -141,7 +141,7 @@ fn the_signature_declares_what_closures_override() {
     let lowered = lowered("closures");
     let declaring: Vec<&Layout> = signature_layouts(&lowered)
         .into_iter()
-        .filter(|layout| !layout.methods.is_empty())
+        .filter(|layout| layout.methods.iter().any(Option::is_some))
         .collect();
     assert!(
         !declaring.is_empty(),
@@ -149,7 +149,7 @@ fn the_signature_declares_what_closures_override() {
     );
 
     for layout in declaring {
-        for name in layout.methods.values() {
+        for name in layout.methods.iter().flatten() {
             let func = lowered
                 .program
                 .funcs

@@ -127,7 +127,8 @@ fn published_entries_borrow_and_direct_calls_consume_the_single_body() {
         assert!(
             layout
                 .methods
-                .values()
+                .iter()
+                .flatten()
                 .all(|name| !name.starts_with("@consuming:"))
         );
     }

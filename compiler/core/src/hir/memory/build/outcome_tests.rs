@@ -90,7 +90,7 @@ fn transfer_program_for(transfers: bool, unwind: crate::hir::EntryUnwind) -> Pro
         types: vec![id],
         name: name.into(),
         fields,
-        methods: std::collections::BTreeMap::new(),
+        methods: Vec::new(),
         interfaces: Vec::new(),
         base: None,
     };

@@ -278,9 +278,12 @@ fn resolve_base(program: &JvmProgram<'_>, layout: &Layout) -> Option<usize> {
             .zip(&layout.fields)
             .all(|(theirs, mine)| theirs.name == mine.name && theirs.ty == mine.ty);
     let dispatches = |l: &Layout| {
-        l.methods
-            .keys()
-            .any(|&slot| !program.interface_access.contains_selector(slot))
+        l.methods.iter().enumerate().any(|(slot, method)| {
+            method.is_some()
+                && u32::try_from(slot)
+                    .ok()
+                    .is_none_or(|slot| !program.interface_access.contains_selector(slot))
+        })
     };
     (prefix && !dispatches(base) && !dispatches(layout) && !std::ptr::eq(base, layout))
         .then_some(at)
@@ -576,11 +579,6 @@ pub(crate) fn original_declared_member(
     })
 }
 
-/// JVM member indexes use usize; logical HIR selectors use u32.
-pub(super) fn method_at(layout: &Layout, slot: usize) -> Option<&String> {
-    layout.methods.get(&u32::try_from(slot).ok()?)
-}
-
 fn authored_declared_member(
     program: &JvmProgram<'_>,
     layout: &Layout,
@@ -590,9 +588,9 @@ fn authored_declared_member(
         return Some(member_name(declared));
     }
     let mut at = layout;
-    let mut name = method_at(at, slot)?;
+    let mut name = at.methods.get(slot)?.as_ref()?;
     if let Some(declared) =
-        declaring_interface(program, layout, slot).and_then(|i| method_at(i, slot))
+        declaring_interface(program, layout, slot).and_then(|i| i.methods.get(slot)?.as_ref())
     {
         return Some(member_name(declared));
     }
@@ -630,7 +628,7 @@ pub fn declaring_base<'a>(
     // Bounded by the layout count, as `ancestry` is, against a cycle in `base`.
     for _ in 0..program.layouts.len() {
         let base = at?;
-        if let Some(entry) = method_at(base, slot) {
+        if let Some(entry) = base.methods.get(slot).and_then(Option::as_ref) {
             return Some((base, entry));
         }
         at = jvm_base(program, base).and_then(|id| program.layouts.get(id));
@@ -892,7 +890,7 @@ pub fn uniform_member(program: &JvmProgram<'_>, slot: usize) -> Option<String> {
             program
                 .layouts
                 .iter()
-                .find_map(|layout| method_at(layout, slot))
+                .find_map(|layout| layout.methods.get(slot)?.as_ref())
         };
         filled(erased)
             .or_else(|| filled(raising_slot?))
@@ -911,10 +909,13 @@ pub fn uniform_member(program: &JvmProgram<'_>, slot: usize) -> Option<String> {
         // closure and on the root -- a Java-visible API change in
         // interop/ts-from-java for an entry nothing can reach (c58629073). The
         // slot then collapses into the ordinary method, as before.
-        let raises = program
-            .layouts
-            .iter()
-            .any(|layout| method_at(layout, slot).is_some_and(|name| name.ends_with("@raises")));
+        let raises = program.layouts.iter().any(|layout| {
+            layout
+                .methods
+                .get(slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|name| name.ends_with("@raises"))
+        });
         return if raises {
             ordinary().map(|_| crate::generated_members::RAISING_CALL.to_owned())
         } else {
@@ -935,7 +936,7 @@ pub fn declaring_interface<'a>(
 ) -> Option<&'a Layout> {
     program.layouts.iter().find(|interface| {
         !std::ptr::eq(*interface, layout)
-            && method_at(interface, slot).is_some()
+            && interface.methods.get(slot).is_some_and(Option::is_some)
             && interface
                 .types
                 .iter()
@@ -1062,14 +1063,14 @@ mod tests {
             types: vec![TypeId(7)],
             name: "Face".to_owned(),
             fields: Vec::new(),
-            methods: std::collections::BTreeMap::new(),
+            methods: vec![None; 7],
             interfaces: Vec::new(),
             base: None,
         };
         let mut allocated = face.clone();
         allocated.name = "AllocatedFace".to_owned();
-        allocated.methods.insert(4, "actual_getter_row".to_owned());
-        allocated.methods.insert(6, "actual_raising_row".to_owned());
+        allocated.methods[4] = Some("actual_getter_row".to_owned());
+        allocated.methods[6] = Some("actual_raising_row".to_owned());
         program.layouts = vec![face, allocated];
         crate::member_identity::synthetic_rows(
             &mut program,
@@ -1118,7 +1119,7 @@ mod tests {
             types: vec![TypeId(1)],
             name: "Metadata".to_owned(),
             fields: vec![field("status", 1)],
-            methods: std::collections::BTreeMap::new(),
+            methods: Vec::new(),
             interfaces: Vec::new(),
             base: None,
         };
@@ -1126,7 +1127,7 @@ mod tests {
             types: vec![TypeId(2)],
             name: "Entry".to_owned(),
             fields: vec![field("status", 1), field("body", 2)],
-            methods: [(0, "status_helper".to_owned())].into(),
+            methods: vec![Some("status_helper".to_owned())],
             interfaces: Vec::new(),
             base: None,
         };

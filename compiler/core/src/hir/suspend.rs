@@ -539,7 +539,7 @@ fn declare_resumptions(program: &mut Program) -> Vec<Diagnostic> {
         else {
             continue;
         };
-        let Some(name) = layout.methods.values().next().cloned() else {
+        let Some(name) = layout.methods.iter().find_map(Clone::clone) else {
             continue;
         };
         if program.funcs.iter().any(|func| func.name == name) {
@@ -553,7 +553,7 @@ fn declare_resumptions(program: &mut Program) -> Vec<Diagnostic> {
             .iter()
             .filter(|frame| frame.base == Some(declared))
             .find_map(|frame| {
-                let overrode = frame.methods.values().next()?;
+                let overrode = frame.methods.iter().find_map(|method| method.as_ref())?;
                 program.funcs.iter().find(|func| func.name == *overrode)
             })
         else {
@@ -864,12 +864,13 @@ fn rewrite(
     // layout rather than recomputed here, because it is numbered against the
     // class that declared it and two numberings would have to agree.
     let (base, methods) = generator.map_or_else(
-        || (None, super::DispatchMethods::new()),
+        || (None, Vec::new()),
         |frame| {
-            let methods = resume_slot(layouts, frame.declared)
-                .map(|slot| (slot, resume_name.clone()))
-                .into_iter()
-                .collect();
+            let (size, slot) = resume_slot(layouts, frame.declared);
+            let mut methods = vec![None; size];
+            if let Some(slot) = slot {
+                methods[slot] = Some(resume_name.clone());
+            }
             (Some(frame.declared), methods)
         },
     );
@@ -1163,7 +1164,8 @@ fn find_param(func: &Func, name: &str) -> ValueId {
     ValueId(0)
 }
 
-/// The abstract generator's resumption selector.
+/// Where the abstract generator declares its resumption, and how long a frame's
+/// dispatch table has to be to override it.
 ///
 /// Asked of the layout rather than of the hierarchy that numbered it, because
 /// this pass runs after lowering and the hierarchy is gone by then — and because
@@ -1171,11 +1173,16 @@ fn find_param(func: &Func, name: &str) -> ValueId {
 /// exactly what a layout is. A generator whose abstract layout is missing gets
 /// an empty table and no override, which leaves the frame dispatching nothing
 /// and the walk falling back to the direct call it would have made anyway.
-fn resume_slot(layouts: &[Layout], declared: super::TypeId) -> Option<u32> {
+fn resume_slot(layouts: &[Layout], declared: super::TypeId) -> (usize, Option<usize>) {
     layouts
         .iter()
         .find(|layout| layout.types.contains(&declared))
-        .and_then(|layout| layout.methods.keys().next().copied())
+        .map_or((0, None), |layout| {
+            (
+                layout.methods.len(),
+                layout.methods.iter().position(Option::is_some),
+            )
+        })
 }
 
 /// Which resumption point the body left off at.

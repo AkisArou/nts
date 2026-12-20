@@ -144,7 +144,7 @@ impl FuncBuilder<'_> {
                     declared_by: None,
                     written: None,
                 }],
-                methods: std::collections::BTreeMap::new(),
+                methods: vec![None; self.hierarchy.table_size()],
                 base: None,
             });
         }
@@ -205,7 +205,7 @@ impl FuncBuilder<'_> {
                         },
                     ),
                 ],
-                methods: std::collections::BTreeMap::new(),
+                methods: vec![None; self.hierarchy.table_size()],
                 base: None,
             });
         }

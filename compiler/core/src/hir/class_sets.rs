@@ -193,7 +193,7 @@ impl<'p> Facts<'p> {
             .chain(super::reachable::callback_names(program))
             .collect();
         for layout in &program.layouts {
-            open.extend(layout.methods.values().map(String::as_str));
+            open.extend(layout.methods.iter().flatten().map(String::as_str));
         }
         for (written, body) in &program.receiving {
             open.insert(written.as_str());
@@ -470,7 +470,7 @@ impl<'p> Facts<'p> {
             .layouts
             .iter()
             .find(|layout| layout.types.contains(&class))?;
-        let name = layout.methods.get(&slot).map(String::as_str)?;
+        let name = layout.methods.get(slot as usize)?.as_deref()?;
         self.by_name.contains_key(name).then_some(name)
     }
 
@@ -868,7 +868,7 @@ mod tests {
                 types: vec![TypeId(depth)],
                 name: format!("Class{depth}"),
                 fields: Vec::new(),
-                methods: std::collections::BTreeMap::new(),
+                methods: Vec::new(),
                 interfaces: Vec::new(),
                 base: depth.checked_sub(1).map(TypeId),
             });

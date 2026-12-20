@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{Field, HirType, Layout, Program, TypeId};
-use crate::hir::DispatchMethods;
 
 /// Exactly `Layout::same_shape`: owner and readonly are deliberately absent.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -16,7 +15,7 @@ struct Shape {
         HirType,
         Option<super::super::native::Scalar>,
     )>,
-    methods: DispatchMethods,
+    methods: Vec<Option<String>>,
 }
 
 impl From<&Layout> for Shape {
@@ -26,14 +25,14 @@ impl From<&Layout> for Shape {
 }
 
 impl Shape {
-    fn new(fields: &[Field], methods: &DispatchMethods, base: Option<TypeId>) -> Self {
+    fn new(fields: &[Field], methods: &[Option<String>], base: Option<TypeId>) -> Self {
         Self {
             base,
             fields: fields
                 .iter()
                 .map(|field| (field.name.clone(), field.ty.clone(), field.written))
                 .collect(),
-            methods: methods.clone(),
+            methods: methods.to_vec(),
         }
     }
 }
@@ -276,7 +275,7 @@ impl LayoutCollector {
         &self,
         name: &str,
         fields: &[Field],
-        methods: &DispatchMethods,
+        methods: &[Option<String>],
         base: Option<TypeId>,
     ) -> Option<usize> {
         self.by_shape
@@ -381,7 +380,7 @@ impl BuilderLayouts {
         &self,
         name: &str,
         fields: &[Field],
-        methods: &DispatchMethods,
+        methods: &[Option<String>],
         base: Option<TypeId>,
     ) -> Option<usize> {
         match self {

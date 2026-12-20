@@ -3276,7 +3276,9 @@ fn mutating(
         // implementation this round makes its callers mutating in the next one,
         // which is why the two cannot be computed one after the other.
         for layout in &program.layouts {
-            for (&slot, method) in &layout.methods {
+            for (slot, method) in layout.methods.iter().enumerate() {
+                let Some(method) = method else { continue };
+                let slot = u32::try_from(slot).unwrap_or(u32::MAX);
                 if mutates.contains(method) && slots.insert(slot) {
                     grew = true;
                 }
@@ -5479,7 +5481,7 @@ mod tests {
                     declared_by: None,
                     written: None,
                 }],
-                methods: [(0, "inert".to_owned()), (1, "writes".to_owned())].into(),
+                methods: vec![Some("inert".to_owned()), Some("writes".to_owned())],
                 interfaces: Vec::new(),
                 base: None,
             }],
@@ -5927,7 +5929,7 @@ mod tests {
                 1,
                 "Face",
                 vec![field("level", super::HirType::NUMBER)],
-                std::collections::BTreeMap::new(),
+                vec![],
                 vec![],
             ),
             layout(
@@ -5937,21 +5939,21 @@ mod tests {
                     field("extra", super::HirType::NUMBER),
                     field("level", super::HirType::NUMBER),
                 ],
-                std::collections::BTreeMap::new(),
+                vec![],
                 vec![TypeId(1)],
             ),
             layout(
                 3,
                 "Reader",
                 vec![field("face", summary_receiver(1))],
-                [(0, "read".to_owned()), (1, "write".to_owned())].into(),
+                vec![Some("read".to_owned()), Some("write".to_owned())],
                 vec![],
             ),
             layout(
                 4,
                 "Holder",
                 vec![field("subject", summary_receiver(3))],
-                std::collections::BTreeMap::new(),
+                vec![],
                 vec![],
             ),
         ]

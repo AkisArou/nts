@@ -77,7 +77,11 @@ impl Program {
                 layout
                     .methods
                     .iter()
-                    .map(|(&slot, body)| (slot, body.as_str()))
+                    .enumerate()
+                    .filter_map(|(slot, body)| {
+                        body.as_deref()
+                            .map(|body| (u32::try_from(slot).unwrap_or(u32::MAX), body))
+                    })
             })
             .chain(self.interface_access.defaults())
     }
@@ -110,11 +114,7 @@ impl Program {
         layout: &'a Layout,
     ) -> Result<Vec<Option<&'a str>>, String> {
         let Some(table) = &self.native_dispatch else {
-            let mut row = vec![None; layout.raw_method_span()];
-            for (&slot, name) in &layout.methods {
-                row[slot as usize] = Some(name.as_str());
-            }
-            return Ok(row);
+            return Ok(layout.methods.iter().map(Option::as_deref).collect());
         };
         let Some(index) = self.native_table_index(layout)? else {
             return Ok(Vec::new());
@@ -156,8 +156,8 @@ fn intern_rows(
     let mut distinct = BTreeSet::new();
     for layout in &program.layouts {
         let mut row = vec![None; width as usize];
-        for (&selector, body) in &layout.methods {
-            let Some(Some(column)) = columns.get(selector as usize) else {
+        for (selector, body) in layout.methods.iter().enumerate() {
+            let Some(Some(column)) = columns.get(selector) else {
                 continue;
             };
             let Some(entry) = row.get_mut(*column as usize) else {
@@ -165,10 +165,12 @@ fn intern_rows(
                     "native dispatch column {column} is outside its row"
                 ));
             };
-            if entry.is_some() {
+            if body.is_some() && entry.is_some() {
                 return Err(format!("two selectors occupy native column {column}"));
             }
-            *entry = Some(aliases.get(body).unwrap_or(body).clone());
+            *entry = body
+                .as_ref()
+                .map(|name| aliases.get(name).unwrap_or(name).clone());
         }
         if row.iter().any(Option::is_some) {
             distinct.insert(row.clone());
@@ -257,15 +259,14 @@ fn omitted_bodies(program: &Program, table: &NativeDispatch) -> FxHashSet<String
     let mut candidates = FxHashSet::default();
     let mut pending = Vec::new();
     for layout in &program.layouts {
-        for (&selector, body) in &layout.methods {
-            if table
-                .columns
-                .get(selector as usize)
-                .is_some_and(Option::is_some)
-            {
-                pending.push(body.as_str());
+        for (selector, body) in layout.methods.iter().enumerate() {
+            let Some(body) = body.as_deref() else {
+                continue;
+            };
+            if table.columns.get(selector).is_some_and(Option::is_some) {
+                pending.push(body);
             } else {
-                candidates.insert(body.as_str());
+                candidates.insert(body);
             }
         }
     }
@@ -438,11 +439,11 @@ mod tests {
         }
     }
 
-    fn row(name: &str, entries: &[(u32, &str)]) -> Layout {
-        let methods = entries
-            .iter()
-            .map(|&(slot, body)| (slot, body.to_owned()))
-            .collect();
+    fn row(name: &str, entries: &[(usize, &str)]) -> Layout {
+        let mut methods = vec![None; 10];
+        for (at, body) in entries {
+            methods[*at] = Some((*body).to_owned());
+        }
         Layout {
             name: name.to_owned(),
             types: vec![TypeId(1)],
@@ -498,10 +499,7 @@ mod tests {
             let native = program.native_methods(layout).expect("project");
             for selector in [0, 3, 7] {
                 let column = program.native_column(selector).expect("column") as usize;
-                assert_eq!(
-                    native[column],
-                    layout.methods.get(&selector).map(String::as_str)
-                );
+                assert_eq!(native[column], layout.methods[selector as usize].as_deref());
             }
         }
     }

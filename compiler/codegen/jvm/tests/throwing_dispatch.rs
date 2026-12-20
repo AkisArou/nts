@@ -71,7 +71,13 @@ fn assert_slot_names(
     let (raising, member) = program
         .raising_members
         .iter()
-        .find(|(slot, _)| child.methods.get(slot).map(String::as_str) == Some(raising_body))
+        .find(|(slot, _)| {
+            child
+                .methods
+                .get(usize::try_from(**slot).unwrap())
+                .and_then(Option::as_deref)
+                == Some(raising_body)
+        })
         .map(|(slot, member)| (usize::try_from(*slot).unwrap(), member))
         .unwrap();
     assert_eq!(member.member, "step");
@@ -82,13 +88,7 @@ fn assert_slot_names(
     )
     .unwrap();
     assert_ne!(raising, ordinary);
-    assert_eq!(
-        child
-            .methods
-            .get(&u32::try_from(ordinary).unwrap())
-            .map(String::as_str),
-        ordinary_body
-    );
+    assert_eq!(child.methods[ordinary].as_deref(), ordinary_body);
     // A receiver publishes a slot only where it holds an entry for it, and a
     // slot whose body pruning removed is published by no receiver.
     let expected = [
@@ -99,7 +99,7 @@ fn assert_slot_names(
         for (slot, member) in &expected {
             let declared =
                 nts_codegen_jvm::hierarchy::declared_member(&facts, receiver, *slot).unwrap();
-            match receiver.methods.get(&u32::try_from(*slot).unwrap()) {
+            match receiver.methods.get(*slot).and_then(Option::as_ref) {
                 Some(_) => assert_eq!(declared.as_deref(), Some(member.as_str())),
                 None => assert_eq!(declared, None, "{} holds no slot {slot}", receiver.name),
             }
@@ -239,18 +239,8 @@ fn the_throwing_override_and_its_throwing_base_control_both_emit() {
         None,
     );
     let base = layout(&prepared.program, "Base");
-    assert_eq!(
-        base.methods
-            .get(&u32::try_from(ordinary).unwrap())
-            .map(String::as_str),
-        None
-    );
-    assert_eq!(
-        base.methods
-            .get(&u32::try_from(raising).unwrap())
-            .map(String::as_str),
-        Some("Base#step@raises")
-    );
+    assert_eq!(base.methods[ordinary].as_deref(), None);
+    assert_eq!(base.methods[raising].as_deref(), Some("Base#step@raises"));
     assert!(
         written("Child"),
         "the actual subject class must not disappear: {:?}",
@@ -286,10 +276,7 @@ fn a_quiet_override_fills_both_of_its_slots_with_one_body() {
         Some("Quiet#step"),
     );
     let quiet = layout(&prepared.program, "Quiet");
-    assert_eq!(
-        quiet.methods.get(&u32::try_from(raising).unwrap()),
-        quiet.methods.get(&u32::try_from(ordinary).unwrap())
-    );
+    assert_eq!(quiet.methods[raising], quiet.methods[ordinary]);
     let emitted = nts_codegen_jvm::emit(&prepared.program);
     assert!(emitted.is_complete(), "{:?}", emitted.diagnostics);
     let raising_name = nts_codegen_jvm::JvmProgram::new(&prepared.program)

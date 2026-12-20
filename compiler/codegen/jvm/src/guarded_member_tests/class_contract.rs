@@ -130,24 +130,20 @@ fn remap(program: &mut Program) {
         ],
     );
     for layout in &mut program.layouts {
-        let mut old = std::mem::take(&mut layout.methods);
+        let old = std::mem::take(&mut layout.methods);
+        layout.methods = vec![None; CONTRACT + 1];
         // The original physical interface named this slot from Face#step.
         // A class contract does not provide that physical-interface fallback:
         // retain the already-proved original source step as the healthy row,
         // rather than using its adapter's distinct generated member spelling.
-        if let Some(entry) = old.remove(&0) {
-            let entry = program
+        layout.methods[CONTRACT] = old.first().cloned().flatten().map(|entry| {
+            program
                 .identity_projections
                 .get(&entry)
                 .cloned()
-                .unwrap_or(entry);
-            layout
-                .methods
-                .insert(u32::try_from(CONTRACT).unwrap(), entry);
-        }
-        if let Some(entry) = old.remove(&1) {
-            layout.methods.insert(u32::try_from(CLASS).unwrap(), entry);
-        }
+                .unwrap_or(entry)
+        });
+        layout.methods[CLASS] = old.get(1).cloned().flatten();
     }
     for proof in program.guarded_dispatch.values_mut() {
         proof.slots = proof
@@ -181,7 +177,7 @@ fn pair() -> (Program, Program) {
         types: vec![TypeId(20)],
         name: "Callback".into(),
         fields: Vec::new(),
-        methods: std::collections::BTreeMap::new(),
+        methods: Vec::new(),
         base: None,
         interfaces: Vec::new(),
     });
@@ -217,18 +213,8 @@ fn pair() -> (Program, Program) {
 
 fn assert_actual_conflict(facts: &JvmProgram<'_>) {
     let bad = facts.layout(TypeId(4)).unwrap();
-    assert_eq!(
-        bad.methods
-            .get(&u32::try_from(CONTRACT).unwrap())
-            .map(String::as_str),
-        Some(super::FACE_STOP)
-    );
-    assert_eq!(
-        bad.methods
-            .get(&u32::try_from(CLASS).unwrap())
-            .map(String::as_str),
-        Some(super::CLASS_STOP)
-    );
+    assert_eq!(bad.methods[CONTRACT].as_deref(), Some(super::FACE_STOP));
+    assert_eq!(bad.methods[CLASS].as_deref(), Some(super::CLASS_STOP));
     for slot in [CLASS, CONTRACT] {
         assert_eq!(
             hierarchy::original_declared_member(facts, bad, slot)
@@ -244,13 +230,7 @@ fn assert_actual_conflict(facts: &JvmProgram<'_>) {
         let target = facts
             .funcs
             .iter()
-            .find(|f| {
-                Some(f.name.as_str())
-                    == bad
-                        .methods
-                        .get(&u32::try_from(slot).unwrap())
-                        .map(String::as_str)
-            })
+            .find(|f| Some(f.name.as_str()) == bad.methods[slot].as_deref())
             .unwrap();
         assert_eq!(
             crate::instance_descriptor(types::DEFAULT_PACKAGE, facts, target).as_deref(),
@@ -258,21 +238,11 @@ fn assert_actual_conflict(facts: &JvmProgram<'_>) {
         );
     }
     assert_eq!(
-        facts
-            .layout(TypeId(0))
-            .unwrap()
-            .methods
-            .get(&u32::try_from(CONTRACT).unwrap())
-            .map(String::as_str),
+        facts.layout(TypeId(0)).unwrap().methods[CONTRACT].as_deref(),
         Some("Base#step")
     );
     assert_eq!(
-        facts
-            .layout(TypeId(3))
-            .unwrap()
-            .methods
-            .get(&u32::try_from(CONTRACT).unwrap())
-            .map(String::as_str),
+        facts.layout(TypeId(3)).unwrap().methods[CONTRACT].as_deref(),
         Some("Good#step")
     );
 }
@@ -418,7 +388,7 @@ fn cyclic_contract(original: &Program) -> Program {
         .clone();
     parent.name = "CycleParent".into();
     parent.types = vec![TypeId(21)];
-    parent.methods.clear();
+    parent.methods.fill(None);
     for (at, field) in parent.fields.iter_mut().enumerate() {
         field.name = PropertyKey::Name(format!("cycle_parent_state{at}"));
         field.declared_by = Some(TypeId(21));
@@ -508,10 +478,7 @@ fn class_contract_requires_unique_owned_abstract_interface_identity() {
         .clone();
     other.name = "OtherContract".into();
     other.types = vec![TypeId(21)];
-    other.methods.insert(
-        u32::try_from(CONTRACT).unwrap(),
-        "OtherContract#step".into(),
-    );
+    other.methods[CONTRACT] = Some("OtherContract#step".into());
     for field in &mut other.fields {
         field.declared_by = Some(TypeId(21));
     }
@@ -554,9 +521,7 @@ fn class_contract_keeps_mixed_roots_foreign_and_incomplete_families_closed() {
     direct.name = "DirectFace".into();
     direct.types = vec![TypeId(22)];
     direct.fields.clear();
-    direct
-        .methods
-        .insert(u32::try_from(CONTRACT).unwrap(), "DirectFace#step".into());
+    direct.methods[CONTRACT] = Some("DirectFace#step".into());
     mixed.layouts.push(direct);
     mixed
         .layouts

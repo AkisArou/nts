@@ -2073,10 +2073,7 @@ mod sealed_outcomes {
                     declared_by: None,
                 })
                 .collect(),
-            methods: (0..)
-                .zip(methods)
-                .filter_map(|(slot, name)| name.map(|name| (slot, name)))
-                .collect(),
+            methods,
             interfaces: Vec::new(),
             base: None,
         }
@@ -2878,7 +2875,7 @@ export function work(n: number) {{
     fn mutually_recursive_dispatches_propagate_an_escaping_body() {
         let mut program = fixture(Callee::Closure { slot: 0 });
         let receiver = object(RECEIVER);
-        program.layouts[0].methods.insert(1, "second".into());
+        program.layouts[0].methods.push(Some("second".into()));
         program.funcs[1] = body(
             "first",
             Some(receiver.clone()),

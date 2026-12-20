@@ -30,7 +30,7 @@ fn layout(types: Vec<TypeId>, fields: Vec<HirType>) -> Layout {
                 readonly: true,
             })
             .collect(),
-        methods: std::collections::BTreeMap::new(),
+        methods: Vec::new(),
         interfaces: Vec::new(),
         base: None,
     }
@@ -63,7 +63,7 @@ fn closure(program: &mut Program, index: u32, face: Option<TypeId>, return_type:
     let mut body = layout(vec![TypeId(SYNTHETIC_CLOSURES + index)], Vec::new());
     body.base = face;
     let name = format!("Closure{index}#call");
-    body.methods.insert(0, name.clone());
+    body.methods.push(Some(name.clone()));
     program.layouts.push(body);
     program.funcs.push(Func {
         name,

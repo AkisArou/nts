@@ -81,13 +81,7 @@ fn callback_layout(name: &str, ty: TypeId, base: Option<TypeId>, methods: &[&str
         fields: Vec::new(),
         methods: methods
             .iter()
-            .enumerate()
-            .map(|(slot, name)| {
-                (
-                    u32::try_from(slot).expect("a test row fits u32 slots"),
-                    (*name).to_owned(),
-                )
-            })
+            .map(|name| Some((*name).to_owned()))
             .collect(),
         interfaces: Vec::new(),
         base,
@@ -350,7 +344,7 @@ fn reached_factories_public_callbacks_and_nested_runtime_reactions_keep_their_bo
             callback_allocations += 1;
             let layout = program.layout(owner).unwrap();
             assert!(
-                layout.methods.values().any(|name| {
+                layout.methods.iter().flatten().any(|name| {
                     program
                         .funcs
                         .iter()

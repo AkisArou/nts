@@ -288,7 +288,7 @@ mod tests {
                 types,
                 name: String::new(),
                 fields: Vec::new(),
-                methods: std::collections::BTreeMap::new(),
+                methods: Vec::new(),
                 interfaces: Vec::new(),
                 base: None,
             }],

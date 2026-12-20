@@ -31,7 +31,7 @@ fn prepared(fixture: &str, provider: Memory) -> Program {
     .program
 }
 
-fn called_slot(program: &Program, caller: &str) -> u32 {
+fn called_slot(program: &Program, caller: &str) -> usize {
     program
         .funcs
         .iter()
@@ -43,7 +43,7 @@ fn called_slot(program: &Program, caller: &str) -> u32 {
             OpKind::Call {
                 callee: Callee::Virtual { slot, declared },
                 ..
-            } if declared.starts_with("Wakeable#then") => Some(*slot),
+            } if declared.starts_with("Wakeable#then") => Some(*slot as usize),
             _ => None,
         })
         .expect("the helper dispatches through Wakeable")
@@ -62,7 +62,7 @@ fn a_transitive_class_call_has_both_raising_and_nonraising_rows() {
             let adapter = program
                 .layouts
                 .iter()
-                .filter_map(|layout| layout.methods.get(&slot))
+                .filter_map(|layout| layout.methods.get(slot).and_then(Option::as_ref))
                 .find(|name| name.starts_with(target))
                 .and_then(|name| program.funcs.iter().find(|f| &f.name == name))
                 .expect("the raising family has the class's entry");
@@ -93,7 +93,7 @@ fn a_transitive_literal_call_reaches_the_uniform_raising_entry() {
         let target = program
             .layouts
             .iter()
-            .filter_map(|layout| layout.methods.get(&slot))
+            .filter_map(|layout| layout.methods.get(slot).and_then(Option::as_ref))
             .find(|target| target.contains("#then@field$") && target.ends_with("@raises"))
             .expect("the literal's raising field adapter fills the called slot");
         let adapter = program.funcs.iter().find(|f| &f.name == target).unwrap();
@@ -152,13 +152,13 @@ fn a_closure_gets_the_interface_implementers_raising_dispatch() {
                 OpKind::Call {
                     callee: Callee::Virtual { slot, declared },
                     ..
-                } if declared == "Sig#throwIfAborted@raises" => Some(*slot),
+                } if declared == "Sig#throwIfAborted@raises" => Some(*slot as usize),
                 _ => None,
             })
             .expect("the closure calls the interface raising slot");
         let class = program.layouts.iter().find(|l| l.name == "S").unwrap();
         assert_eq!(
-            class.methods.get(&slot).map(String::as_str),
+            class.methods[slot].as_deref(),
             Some("S#throwIfAborted@raises")
         );
         assert!(
@@ -266,7 +266,7 @@ fn a_program_client_keeps_its_raising_interface_dispatch() {
             OpKind::Call {
                 callee: Callee::Virtual { slot, declared },
                 ..
-            } if declared == "HttpClient#getStringAsync@raises" => Some(*slot),
+            } if declared == "HttpClient#getStringAsync@raises" => Some(*slot as usize),
             _ => None,
         })
         .expect("the closure uses the program interface raising slot");
@@ -276,7 +276,7 @@ fn a_program_client_keeps_its_raising_interface_dispatch() {
         .find(|l| l.name == "ProgramClient")
         .unwrap();
     assert_eq!(
-        layout.methods.get(&slot).map(String::as_str),
+        layout.methods[slot].as_deref(),
         Some("ProgramClient#getStringAsync@raises")
     );
 }
@@ -370,7 +370,8 @@ fn a_quiet_interface_family_needs_no_raising_slot() {
         !program
             .layouts
             .iter()
-            .flat_map(|l| l.methods.values())
+            .flat_map(|l| &l.methods)
+            .flatten()
             .any(|name| name.contains("#run") && name.ends_with("@raises"))
     );
     assert!(
@@ -408,14 +409,14 @@ fn an_unknown_literal_supplier_keeps_the_raising_slot() {
                 OpKind::Call {
                     callee: Callee::Virtual { slot, declared },
                     ..
-                } if declared == "Wakeable#then@raises" => Some(*slot),
+                } if declared == "Wakeable#then@raises" => Some(*slot as usize),
                 _ => None,
             })
             .expect("the closure retains the unknown supplier's raising slot");
         let adapter = program
             .layouts
             .iter()
-            .filter_map(|layout| layout.methods.get(&slot))
+            .filter_map(|layout| layout.methods.get(slot).and_then(Option::as_ref))
             .find(|target| target.contains("#then@field$") && target.ends_with("@raises"))
             .and_then(|target| program.funcs.iter().find(|body| &body.name == target))
             .expect("the stored literal supplier fills the raising slot");

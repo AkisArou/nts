@@ -93,8 +93,8 @@ fn selected_entry(raw: &hir::Program, prepared: &hir::Program, name: &str) -> St
                 .layouts
                 .iter()
                 .find(|layout| layout.types.contains(&class))
-                .and_then(|layout| layout.methods.get(slot))
-                .cloned()
+                .and_then(|layout| layout.methods.get(*slot as usize))
+                .and_then(Clone::clone)
         })
         .expect("the comparator has its selected entry")
 }
