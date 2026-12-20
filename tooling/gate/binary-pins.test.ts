@@ -157,6 +157,10 @@ fi
 [ "$1" = --call ] && [ "$2" = native-counts ] || exit 96
 exec node tooling/bench/native-counts.ts
 `);
+  // The fixture owns its count policy: the repository's approvals name real
+  // cases, and its symbol-keyed-map is another source under the same name.
+  const noApprovals='{"version":1,"acceptances":[]}\n';
+  writeFileSync(join(history,'tooling/records/native-count-acceptances.json'),noApprovals);
   old.git(['add','-A'],history);
   const previous=old.commit({
     '.gitignore':'/node_modules\n/target/\n',
@@ -177,6 +181,7 @@ exec node tooling/bench/native-counts.ts
   // The fixture links its own declared inputs and inherits the unit's affinity.
   for(const path of ['tooling/gate/affinity/main.ts','tooling/inputs/linker.ts'])
     overrideStagedModule(controller,path,staged=>generatedJavaScript(`export * from ${JSON.stringify(staged)};\n`));
+  writeFileSync(join(controller,'tooling/records/native-count-acceptances.json'),noApprovals);
   old.git(['add','-A'],controller);
   old.git(['commit','-qm','controller harness'],controller);
   const harness=old.git(['rev-parse','HEAD'],controller);

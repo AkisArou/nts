@@ -201,8 +201,10 @@ pub enum ModuleEvaluation {
     Called,
     /// The module itself, when it loads: a library's, whose consumer has
     /// no call to make (`docs/targets/native.md`). Its one constructor list
-    /// runs `nts_auto_init` at the default priority, after the runtime's own
-    /// constructors and beside the module's registrars.
+    /// runs `nts_auto_init` at the default priority
+    /// (`nts_codegen_common::constructors::EVALUATION`), after the runtime's
+    /// own constructors and the module's class registrars, since the
+    /// evaluation can construct a registered class.
     AtLoad,
 }
 
