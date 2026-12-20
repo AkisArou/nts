@@ -12,6 +12,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -228,16 +229,20 @@ static void a_bigint_hashes_in_order(void) {
 
 /* Two threads hash one literal at once: both see one word, and a race
  * detector sees two relaxed atomic stores of the same bits. Each thread reads
- * its own table, made before either starts. */
+ * its own table, made before either starts. They start together at a gate
+ * each one passes once both have arrived: POSIX barriers are optional, and
+ * Apple's C library has none. */
 struct race {
-  pthread_barrier_t *start;
+  atomic_int *arrived;
   NtsMap *map;
   bool found;
 };
 
 static void *race_one(void *argument) {
   struct race *race = argument;
-  pthread_barrier_wait(race->start);
+  atomic_fetch_add(race->arrived, 1);
+  while (atomic_load(race->arrived) < 2) {
+  }
   race->found = nts_map_has(race->map, string_value(STRING(raced_literal)),
                             NTS_KEY_STRING);
   return NULL;
@@ -246,12 +251,11 @@ static void *race_one(void *argument) {
 static void a_literal_raced_on_two_threads_keeps_one_hash(void) {
   NtsString *equal = text("raced on two threads");
   const uint32_t expected = stored_hash(string_value(equal), NTS_KEY_STRING);
-  pthread_barrier_t start;
-  pthread_barrier_init(&start, NULL, 2);
+  atomic_int arrived = 0;
   struct race races[2];
   pthread_t threads[2];
   for (int at = 0; at < 2; at++) {
-    races[at].start = &start;
+    races[at].arrived = &arrived;
     races[at].map =
         nts_map_set(nts_map_new(NTS_KEY_STRING), string_value(equal),
                     nts_value_of_undefined(), NTS_KEY_STRING);
@@ -263,7 +267,6 @@ static void a_literal_raced_on_two_threads_keeps_one_hash(void) {
   for (int at = 0; at < 2; at++) {
     pthread_join(threads[at], NULL);
   }
-  pthread_barrier_destroy(&start);
   ok("a literal hashed on two threads at once is found by both",
      races[0].found && races[1].found);
   ok("and keeps the one hash its text has", TABLE_WORD(2) == expected);
@@ -274,6 +277,9 @@ static void a_literal_raced_on_two_threads_keeps_one_hash(void) {
 }
 
 /* --- across processes: this suite started again with `--print` ---------- */
+
+/* This suite's own path, as it was started: what it starts again. */
+static const char *self;
 
 struct child {
   int status;
@@ -336,7 +342,7 @@ static struct child run_child(const char *key, bool without_randomness) {
 #endif
     }
     char *const argv[] = {"hash_keys", "--print", NULL};
-    execv("/proc/self/exe", argv);
+    execv(self, argv);
     _exit(98);
   }
   close(out[1]);
@@ -379,6 +385,7 @@ static void each_process_draws_its_own_key(void) {
 }
 
 int main(int argc, char **argv) {
+  self = argv[0];
   if (argc > 1 && strcmp(argv[1], "--print") == 0) {
     NtsString *keyed = text("keyed");
     printf("%08x %08x\n", stored_hash(string_value(keyed), NTS_KEY_STRING),

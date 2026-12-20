@@ -1750,3 +1750,66 @@ fn a_com_reader_publishes_an_indirect_ignored_tail_before_its_call() {
         String::from_utf8_lossy(&compiled.stderr)
     );
 }
+
+/// A library whose module evaluation constructs a class it defines over a
+/// host's runs its registrar first, by priority: the evaluation's lookup by
+/// name finds the class registered. A list's order within one priority is no
+/// order at all, so the two are at different priorities whatever their
+/// places in the list. Its control is the same program for a caller that
+/// runs the evaluation itself, which keeps the registrar and lists no
+/// evaluation.
+#[test]
+fn a_librarys_evaluation_runs_after_the_registrar_of_a_class_it_constructs() {
+    let source = format!(
+        "{PROGRAM}const app = new App();\nexport function made(): boolean {{\n  return app !== null;\n}}\n"
+    );
+    let (_dir, prepared) = prepare("library-evaluation", &source);
+    assert!(
+        prepared.diagnostics.is_empty(),
+        "{:?}",
+        prepared.diagnostics
+    );
+    let render = |evaluation| {
+        let rendered = nts_codegen_llvm::emit_for_census(
+            &prepared.program,
+            nts_codegen_llvm::Platform::WIN64_X86_64,
+            std::rc::Rc::new(nts_codegen_common::source_symbols::SourceSymbols::new(
+                &prepared.program,
+            )),
+            nts_codegen_common::release::Counting::Off,
+            None,
+            evaluation,
+        );
+        assert!(
+            rendered.diagnostics.is_empty(),
+            "{:?}",
+            rendered.diagnostics
+        );
+        rendered
+            .text
+            .lines()
+            .filter(|line| line.starts_with("@llvm.global_ctors"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let registrar = format!(
+        "{{ i32 {}, ptr @__nts_com_register_classes, ptr null }}",
+        nts_codegen_common::constructors::REGISTRARS
+    );
+    let evaluation = format!(
+        "{{ i32 {}, ptr @nts_auto_init, ptr null }}",
+        nts_codegen_common::constructors::EVALUATION
+    );
+    let library = render(nts_codegen_llvm::ModuleEvaluation::AtLoad);
+    assert_eq!(library.len(), 1, "one constructor list: {library:?}");
+    assert!(
+        library[0].contains(&registrar) && library[0].contains(&evaluation),
+        "{library:?}"
+    );
+    let called = render(nts_codegen_llvm::ModuleEvaluation::Called);
+    assert_eq!(called.len(), 1, "{called:?}");
+    assert!(
+        called[0].contains(&registrar) && !called[0].contains("@nts_auto_init"),
+        "{called:?}"
+    );
+}

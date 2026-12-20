@@ -72,6 +72,7 @@ pub mod signatures_arm64_linux;
 pub mod signatures_arm64_windows;
 pub mod signatures_win64;
 
+use nts_codegen_common::constructors as priority;
 use nts_codegen_common::literals::Pool as LiteralPool;
 use nts_codegen_common::release::Action;
 use nts_codegen_common::string_concat::ColdCopies;
@@ -3361,7 +3362,7 @@ fn own_constructors(
                     text,
                     "define internal void @{name}() {{\n  {call}\n  ret void\n}}"
                 );
-                constructors.push((103, name));
+                constructors.push((priority::STATIC_HASHES, name));
             }
             Err(diagnostic) => diagnostics.push(diagnostic),
         }
@@ -3379,7 +3380,7 @@ fn own_constructors(
                     text,
                     "define internal void @{name}() {{\n  {call}\n  ret void\n}}"
                 );
-                constructors.push((65535, name));
+                constructors.push((priority::EVALUATION, name));
             }
             Err(diagnostic) => diagnostics.push(diagnostic),
         }
@@ -3388,6 +3389,8 @@ fn own_constructors(
         // A library's module evaluation, before any consumer code: appended
         // to the module that defines every exported function, so a consumer
         // that links any of them links this too (`nts build`'s library path).
+        // Last, after the registrars, since it can construct their classes:
+        // its own priority says so, as list order cannot.
         let name = "nts_auto_init";
         let evaluation = nts_core::hir::lower::MODULE_INIT;
         match DirectCallee::compiled(
@@ -3403,7 +3406,7 @@ fn own_constructors(
                      define internal void @{name}() {{\n  {}\n  ret void\n}}",
                     runtime_call::direct("void", &callee, "")
                 );
-                constructors.push((65535, name));
+                constructors.push((priority::EVALUATION, name));
             }
             Err(diagnostic) => diagnostics.push(diagnostic),
         }
@@ -3438,16 +3441,17 @@ fn entry_points(
     // constructor, and a module has one `llvm.global_ctors` to list them in.
     // The contract: a family returns its text and the name of a `void ()`
     // registrar, or `None` when the program has no class of it. Every
-    // registrar runs before `main` at the same priority, **in an order LLVM
-    // leaves undefined** -- so no registrar may depend on another family's
-    // having run. A family that comes to need an order gets its own priority,
-    // not a place in this list.
+    // registrar runs before `main` at `priority::REGISTRARS`, **in an order
+    // LLVM leaves undefined** -- so no registrar may depend on another
+    // family's having run -- and before a library's module evaluation, which
+    // can construct a registered class. A family that comes to need an order
+    // gets its own priority, not a place in this list.
     let mut constructors = own_constructors(program, platform, constructed, &mut text, diagnostics);
     for family in [objc_classes, com::classes] {
         match family(program, platform, &mut declared) {
             Ok((classes, constructor)) => {
                 text.push_str(&classes);
-                constructors.extend(constructor.map(|name| (65535, name)));
+                constructors.extend(constructor.map(|name| (priority::REGISTRARS, name)));
             }
             Err(diagnostic) => diagnostics.push(diagnostic),
         }

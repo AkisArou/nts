@@ -3161,6 +3161,13 @@
       }
     },
     {
+      "source": "compiler/codegen/common/src/constructors.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/common/src/counting.rs",
       "declarations": {
         "imports": [],

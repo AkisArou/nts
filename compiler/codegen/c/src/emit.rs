@@ -3724,7 +3724,8 @@ fn emit_literals(writer: &mut CodeWriter, origin: &Origin, literals: &[(usize, J
         writer.line(
             origin,
             format!(
-                "__attribute__((constructor(103))) static void __nts_static_hashes_install(void) {{ nts_static_hashes_install(__nts_static_hashes, {count}u); }}"
+                "__attribute__((constructor({}))) static void __nts_static_hashes_install(void) {{ nts_static_hashes_install(__nts_static_hashes, {count}u); }}",
+                nts_codegen_common::constructors::STATIC_HASHES
             ),
         );
         writer.blank(origin);

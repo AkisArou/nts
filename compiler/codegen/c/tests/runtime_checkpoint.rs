@@ -665,14 +665,16 @@ fn a_symbol_is_the_address_of_its_own_cell() {
 /// Every table hash is keyed by the process key, under each hash candidate.
 ///
 /// The suite starts itself again to see what a process draws: two draws differ,
-/// one `NTS_HASH_KEY` repeats, and a process denied `getrandom` by a seccomp
-/// filter says so and runs nothing. In one process: both widths hash alike, a
+/// one `NTS_HASH_KEY` repeats, and on Linux a process denied `getrandom` by a
+/// seccomp filter says so and runs nothing (Apple's `arc4random_buf` cannot
+/// fail, so that check is Linux's alone). In one process: both widths hash alike, a
 /// literal hashes lazily into its word of the static-string hash table like a
 /// fresh equal string, even from a constructor right after the table's, as
 /// the runtime's own static string does into the table's head, typed and
 /// erased tables agree, and a bigint's halves keep their order.
 #[test]
 fn every_table_hash_is_keyed_by_the_process_key() {
+    let expected = if cfg!(target_os = "linux") { 29 } else { 28 };
     for candidate in [
         "-DNTS_STRING_HASH_CANDIDATE=NTS_STRING_HASH_RAPIDHASH_V3",
         "-DNTS_STRING_HASH_CANDIDATE=NTS_STRING_HASH_SIPHASH_13",
@@ -689,8 +691,8 @@ fn every_table_hash_is_keyed_by_the_process_key() {
             ],
         );
         assert!(
-            checks(&report) >= 29,
-            "expected at least 29 hash key checks under {candidate}, saw {}:\n{report}",
+            checks(&report) >= expected,
+            "expected at least {expected} hash key checks under {candidate}, saw {}:\n{report}",
             checks(&report)
         );
     }

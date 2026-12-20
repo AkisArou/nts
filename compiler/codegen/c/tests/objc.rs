@@ -819,7 +819,7 @@ fn a_class_extending_an_objective_c_class_is_registered_with_the_runtime() {
         // The selector Swift's `@objc` rule makes, with clang's encoding.
         "{ \"bump:\", (void (*)(void))__nts_imp_Counter_0, \"d24@0:8d16\" }",
         // Registered before `main`, under its own name, over its superclass.
-        "__attribute__((constructor)) static void __nts_objc_register_classes(void)",
+        "__attribute__((constructor(65534))) static void __nts_objc_register_classes(void)",
         // No fields, so nothing to make at `init`.
         "nts_objc_register_class(\"Counter\", \"NSObject\", __nts_objc_methods_Counter, 2u, 0);",
         // `new Counter()` is the runtime's class, found by that name.

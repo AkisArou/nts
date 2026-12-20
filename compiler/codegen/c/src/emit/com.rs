@@ -266,9 +266,13 @@ pub(super) fn classes(
             ),
         );
     }
+    // Before a library's module evaluation, which can construct one of them.
     writer.line(
         origin,
-        "__attribute__((constructor)) static void __nts_com_register_classes(void) {",
+        format!(
+            "__attribute__((constructor({}))) static void __nts_com_register_classes(void) {{",
+            nts_codegen_common::constructors::REGISTRARS
+        ),
     );
     for class in &classes {
         writer.line(
