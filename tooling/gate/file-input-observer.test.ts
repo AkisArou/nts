@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import {spawn,spawnSync,type StdioOptions} from 'node:child_process';
 import {mkdirSync,readFileSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
+import {constants as osConstants} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {test} from 'node:test';
 import {gzipSync,gunzipSync,constants} from 'node:zlib';
-import {byteFactText,fileObserverArguments,prepareFileObserver,readFileObservation,readObservationRow,MAX_OBSERVATION_ROW_BYTES,LEGACY_OBSERVATION_ROW_BYTES,readCompressedRecords,type ByteFact,type InputAttempt,type ObservationRow} from './file-input-observer.ts';
+import {byteFactText,fileObserverArguments,prepareFileObserver,retainedFileObserverReceipt,readFileObservation,readObservationRow,MAX_OBSERVATION_ROW_BYTES,LEGACY_OBSERVATION_ROW_BYTES,readCompressedRecords,type ByteFact,type InputAttempt,type ObservationRow} from './file-input-observer.ts';
 import {publishInputTrace,readInputTraceIndex,classifyInputOpen,type InputIndexObservation,type InputIndexProbe,type InputIndexExecRequest,type InputIndexExecution} from './rust-test-inputs.ts';
 import {authenticateRustInputTrace} from './rust-input-authentication.ts';
 import {runtimeSubjectValidator,validateRustInputCapture} from './rust-input-validation.ts';
@@ -19,6 +20,7 @@ import {newTestScratch} from './test-scratch.ts';
 import {spawnTest,waitFor} from './test-wait.ts';
 import {IMAGE_READER_COMPILER_DEFINITION,EXEC_VECTOR_BYTES,EXEC_STRING_PAGES,IMAGE_READER_REPLY_BYTES,IMAGE_READER_METADATA_BYTES,IMAGE_READER_FRAME_BYTES,OBSERVATION_VERSION,readImageReaderFrames} from './image-reader-protocol.ts';
 import {childLoaderReader} from './rust-child-loader.ts';
+import {OracleFilesystem} from '../differential/oracle-filesystem.ts';
 
 const source=fileURLToPath(new URL('./file-input-observer.c',import.meta.url));
 const subject=String.raw`
@@ -129,6 +131,205 @@ int main(int argc,char **argv){
   return 110;
 }
 `;
+
+const descriptorRaceSubject=String.raw`
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/openat2.h>
+#include <linux/stat.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+enum { watched_fd = 197, marker = 0x1718 };
+enum Change { KEEP, CLOSE, REUSE };
+struct Worker { enum Change change; int replacement; };
+
+static void *change_descriptor(void *argument) {
+  const struct Worker *worker = argument;
+  char release;
+  if (read(5, &release, 1) != 1)
+    return argument;
+  if (worker->change == CLOSE && close(watched_fd))
+    return argument;
+  if (worker->change == REUSE &&
+      (close(watched_fd) || dup2(worker->replacement, watched_fd) != watched_fd))
+    return argument;
+  return write(6, "x", 1) == 1 ? NULL : argument;
+}
+
+int main(int argc, char **argv) {
+  if (argc != 4 || chdir(argv[2]))
+    return 10;
+  const char *mode = argv[1];
+  bool reuse = !strcmp(mode, "reuse"), live = !strcmp(mode, "live");
+  bool relative = !strcmp(mode, "relative"), disappear = !strcmp(mode, "descriptor");
+  bool in_root = !strcmp(mode, "in-root"), beneath_live = !strcmp(mode, "beneath-live");
+  bool beneath = beneath_live || !strcmp(mode, "beneath-closed");
+  bool truncated = !strcmp(mode, "truncated");
+  bool directory = relative || in_root || beneath;
+  int original = open(directory ? "." : "original", O_RDONLY);
+  if (original < 0 || dup2(original, watched_fd) != watched_fd || close(original))
+    return 11;
+  struct Worker worker = {.change = KEEP, .replacement = -1};
+  if (reuse) {
+    worker.change = REUSE;
+    worker.replacement = open("replacement", O_RDONLY);
+    if (worker.replacement < 0)
+      return 12;
+  } else if (!live && !in_root && !beneath_live && !truncated) {
+    worker.change = CLOSE;
+  }
+  pthread_t thread;
+  if (pthread_create(&thread, NULL, change_descriptor, &worker))
+    return 13;
+
+  long result;
+  int expected_error = 0;
+  if (live || reuse || disappear) {
+    struct stat status;
+    result = syscall(SYS_fstat, watched_fd, &status, 0, 0, 0, marker);
+    if (disappear)
+      expected_error = EBADF;
+  } else if (!strcmp(mode, "absolute-statx")) {
+    struct statx status;
+    result = syscall(SYS_statx, watched_fd, argv[3], 0, STATX_BASIC_STATS, &status, marker);
+  } else {
+    char long_path[4097];
+    bool absolute_openat = !strcmp(mode, "absolute-openat");
+    const char *path = argv[3];
+    if (relative) {
+      path = "value";
+      expected_error = EBADF;
+    } else if (truncated) {
+      memset(long_path, 'x', sizeof(long_path) - 1);
+      long_path[sizeof(long_path) - 1] = 0;
+      path = long_path;
+      expected_error = ENAMETOOLONG;
+    }
+    if (absolute_openat || relative || truncated) {
+      result = syscall(SYS_openat, watched_fd, path, O_RDONLY, 0, 0, marker);
+    } else {
+      struct open_how how = {.flags = O_RDONLY, .resolve = in_root ? RESOLVE_IN_ROOT : beneath ? RESOLVE_BENEATH : 0};
+      if (in_root || beneath)
+        path = "/value";
+      if (beneath)
+        expected_error = EXDEV;
+      result = syscall(SYS_openat2, watched_fd, path, &how, sizeof(how), 0, marker);
+    }
+    if (result >= 0)
+      close((int)result);
+  }
+  int error = errno;
+  void *worker_result;
+  if (pthread_join(thread, &worker_result) || worker_result)
+    return 14;
+  return expected_error ? (result != -1 || error != expected_error) : result < 0;
+}
+`;
+
+test('attempt facts follow the descriptor table at capture time',async t=>{
+  const root=newTestScratch('file-observer-descriptor-race');t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const env=fixtureEnvironment(t),program=join(root,'subject'),input=join(root,'subject.c'),original=join(root,'original'),replacement=join(root,'replacement'),value=join(root,'value');
+  writeFileSync(input,descriptorRaceSubject);writeFileSync(original,'original');writeFileSync(replacement,'replacement');writeFileSync(value,'value');
+  const product=spawnTest('cc',['-O1','-Wall','-Wextra','-Werror','-pthread',input,'-o',program],{env,encoding:'utf8'});
+  assert.equal(product.status,0,product.stderr);
+  const native=readFileSync(source,'utf8'),read='  int fd = (int)raw;';
+  const watched=native.replace(read,read+'\n  if (fd == 197) fputs("fixture descriptor read\\n", stderr);');
+  const receive='      attempt_json(listener, request);';
+  const barrier=watched.replace(receive,String.raw`      if (request->data.args[5] == 0x1718) {
+        char release;
+        if (write(3, "x", 1) != 1 || read(4, &release, 1) != 1)
+          fatal("descriptor read barrier");
+      }
+`+receive);
+  assert.notEqual(watched,native);assert.notEqual(barrier,watched);
+  const staged=join(root,'observer.c'),observer=join(root,'observer');writeFileSync(staged,barrier);
+  const built=spawnTest('cc',[IMAGE_READER_COMPILER_DEFINITION,'-O1','-std=c11','-Wall','-Wextra','-Werror','-pthread',staged,'-lz','-o',observer],{env,encoding:'utf8'});
+  assert.equal(built.status,0,built.stderr);
+  const receipt=retainedFileObserverReceipt({observedPath:realpathSync(observer),artifactPath:observer,
+    sha256:createHash('sha256').update(readFileSync(observer)).digest('hex'),sourceSha256:createHash('sha256').update(barrier).digest('hex')});
+  const target={package:'fixture',name:'syscalls',kind:['test'],source:'fixture.rs'};
+  for(const name of ['absolute-openat','absolute-statx','absolute-openat2','descriptor','relative','live','reuse','in-root','beneath-live','beneath-closed','truncated']){
+    await t.test(name,async()=>{
+      const record=join(root,name+'.raw.gz'),child=spawn(observer,fileObserverArguments(record,program,[name,root,value]),{cwd:root,env,stdio:['ignore','pipe','pipe','pipe','pipe','pipe','pipe']});
+      let received='',changed='',stderr='',closed=false;
+      child.stdout!.resume();child.stderr!.on('data',part=>stderr+=part);
+      const [notification,observe,change,changedNotice]=child.stdio.slice(3);
+      assert.ok(notification&&'on' in notification&&observe&&'end' in observe&&change&&'end' in change&&changedNotice&&'on' in changedNotice);
+      notification.on('data',part=>received+=part);changedNotice.on('data',part=>changed+=part);
+      const done=new Promise<number|null>((resolve,reject)=>{
+        child.on('error',reject);child.on('close',status=>{closed=true;resolve(status);});
+      });
+      try{
+        const stopped=()=>closed?stderr||'observer closed before its descriptor capture':undefined;
+        await waitFor('received syscall notification',()=>received==='x',{stopped});
+        change.end('x');
+        await waitFor('descriptor table change',()=>changed==='x',{stopped});
+        observe.end('x');
+        const status=await done;
+        if(name==='truncated'){
+          assert.equal(status,2,stderr);
+          assert.match(stderr,/^file input observer: incomplete census \(root \d+, 1 fact errors, drain complete, exec errno 0\)$/m);
+          await assert.rejects(readFileObservation(record,()=>{}),{message:'file input observer: unreadable or truncated attempt facts'});
+          return;
+        }
+        assert.equal(status,0,stderr);
+        const attempts:InputAttempt[]=[];
+        const {terminal}=await readFileObservation(record,row=>{
+          if(row.kind==='attempt'&&row.args[5]==='1718')attempts.push(row);
+        });
+        assert.equal(terminal.errors,0);assert.equal(attempts.length,1);
+        const attempt=attempts[0]!;
+        assert.equal(attempt.outcome,'unknown');assert.equal(attempt.factsComplete,true);
+        const beneath=name.startsWith('beneath-');
+        if(name.startsWith('absolute-')||beneath){
+          assert.doesNotMatch(stderr,/^fixture descriptor read$/m);
+          assert.deepEqual(attempt.dirfds,[]);assert.equal(attempt.paths[0]?.dirfdArg,0);
+          assert.equal(byteFactText(attempt.paths[0]!.value,'absolute path'),beneath?'/value':value);
+          return;
+        }
+        assert.match(stderr,/^fixture descriptor read$/m);
+        const descriptor=attempt.dirfds[0]!;
+        assert.equal(descriptor.fd,197);
+        if(name==='live'||name==='reuse'||name==='in-root')
+          assert.equal(byteFactText(descriptor.target,'capture-time descriptor target'),name==='live'?original:name==='reuse'?replacement:root);
+        else assert.deepEqual(descriptor.target,{hex:'',error:osConstants.errno.ENOENT,truncated:false,null:false});
+        if(name!=='relative'&&name!=='descriptor'&&name!=='reuse')return;
+        const index=join(root,name+'.index.jsonl.gz'),observed:InputIndexObservation[]=[];
+        await publishInputTrace({raw:record,output:index,cwd:root,root,target,observer:receipt});
+        await readInputTraceIndex(index,row=>{if(row.kind==='observation'&&row.attempt.id===attempt.id)observed.push(row);});
+        assert.equal(observed.length,1);
+        const row=observed[0]!;
+        assert.equal(row.outcome,'unknown');
+        if(name!=='reuse'){
+          assert.deepEqual(row.subjects,[]);
+          assert.deepEqual(row.probes,[{probeKind:name==='relative'?'invalid-dirfd':'descriptor-probe',raw:name==='relative'?'76616c7565':'',error:osConstants.errno.ENOENT,fd:197}]);
+          return;
+        }
+        const subject=row.subjects[0]!;
+        assert.equal(subject.kind,'descriptor');assert.equal(subject.target,replacement);
+        const snapshot={files:['replacement'],ownedFiles:['replacement'],moduleFiles:[],hostFiles:[],placingFiles:[],stagingFiles:[],directories:[],optionalFiles:[],memberships:[],observations:[],projectMatches:[]};
+        if(receipt.abi==='linux-x86_64-v1'){
+          const assessed=runtimeSubjectValidator(root,snapshot,{capturedIdentities:true}).assess(row,subject,receipt);
+          assert.equal(assessed.state,'claimed');assert.equal(assessed.requirement.kind,'metadata');
+        }
+        // The metadata claim above comes from fstat. Replay the replacement's
+        // bytes through a separate content observation on that same pathname.
+        const filesystem=new OracleFilesystem();
+        assert.equal(filesystem.readFile(subject.target),'replacement');
+        const facts=filesystem.captured();
+        filesystem.validate(facts);
+        writeFileSync(replacement,'replacement edited');
+        assert.throws(()=>filesystem.validate(facts),/filesystem file changed: .*replacement/);
+      }finally{change.end();observe.end();await done;}
+    });
+  }
+});
 
 test('pathname components are captured at the stopped attempt and survive later alias replacement',async t=>{
   const root=newTestScratch('file-input-resolution');t.after(()=>rmSync(root,{recursive:true,force:true}));
@@ -446,10 +647,11 @@ test('the native observer retains actual images, attempted inputs and original p
   assert.notEqual(failedClose,original);writeFileSync(failedCloseSource,failedClose);
   const closeBuild=spawnTest('cc',[IMAGE_READER_COMPILER_DEFINITION,'-O1','-std=c11','-Wall','-Wextra','-Werror',failedCloseSource,'-lz','-o',failedCloseBinary],{env,encoding:'utf8'});
   assert.equal(closeBuild.status,0,closeBuild.stderr);
-  const failedRecord=join(root,'failed-close.gz');
+  const failedRecord=join(root,'failed-close.raw.gz');
   const closeResult=spawnTest(failedCloseBinary,fileObserverArguments(failedRecord,'sh',['-c','exit 0']),{env,encoding:'utf8'});
   assert.equal(closeResult.status,2,closeResult.stderr);assert.match(closeResult.stderr,/compressed artifact close failed/);
   await assert.rejects(readFileObservation(failedRecord,()=>{}),/ENOENT/,'a failed compression close cannot publish completion');
+  assert.ok(readFileSync(failedRecord+'.pending.'+closeResult.pid).length>0,'a failed compression close leaves the pending capture');
 
   for(const before of [true,false]){
     const queuedSource=join(root,'queued-'+before+'.c'),queuedBinary=join(root,'queued-'+before);

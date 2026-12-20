@@ -2,6 +2,7 @@
 // target source. Declarations and the selector use that same source identity.
 import {readFileSync,readdirSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
+import {constants as osConstants} from 'node:os';
 import {runAsCommand} from '../differential/command-entry/main.ts';
 import {basename,isAbsolute,relative,resolve,sep} from 'node:path';
 import {durableRecord,durableRecordStream} from './durable-record.ts';
@@ -249,7 +250,8 @@ export async function deriveInputTrace(options:InputTraceDerivation,emit:(row:In
         const fd=row.dirfds.find(fd=>fd.arg===path.dirfdArg);if(!fd)fail('missing path directory descriptor');
         if(fd.fd===-100)anchor={kind:'cwd',path:byteFactText(row.cwd,'actual cwd')};
         else{
-          if(fd.fd<0){probe('invalid-dirfd',path.value.hex,fd.target.error,fd.fd);continue;}
+          const absent=!row.canceled&&fd.target.error===osConstants.errno.ENOENT;
+          if(fd.fd<0||absent){probe('invalid-dirfd',path.value.hex,fd.target.error,fd.fd);continue;}
           const target=byteFactText(fd.target,'path directory descriptor');
           if(!isAbsolute(target)){probe('non-file-dirfd',fd.target.hex,0,fd.fd,path.value.hex);continue;}
           anchor={kind:'dirfd',fd:fd.fd,path:target,raw:fd.target.hex};

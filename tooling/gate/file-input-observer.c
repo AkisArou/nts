@@ -9,6 +9,7 @@
 #include <linux/filter.h>
 #include <linux/fs.h>
 #include <linux/magic.h>
+#include <linux/openat2.h>
 #include <linux/seccomp.h>
 #include <poll.h>
 #include <pthread.h>
@@ -960,6 +961,27 @@ static Bytes descriptor_target(pid_t tid, uint64_t raw,
   }
   return value;
 }
+static bool uses_dirfd(const struct seccomp_notif *request, const Bytes *path) {
+  if (!path || !good(path) || path->null || !path->size ||
+      path->data[0] != '/')
+    return true;
+#ifdef SYS_openat2
+  if (request->data.nr == SYS_openat2) {
+    uint64_t resolve, how = request->data.args[2];
+    size_t offset = offsetof(struct open_how, resolve);
+    // IN_ROOT uses the dirfd as the root of an absolute spelling.
+    // BENEATH alone rejects an absolute spelling before consulting the dirfd.
+    // An unreadable open_how cannot establish that the dirfd is ignored.
+    return request->data.args[3] < offset + sizeof(resolve) || !how ||
+           how > UINT64_MAX - offset ||
+           remote_pointer(request->pid, how + offset, &resolve) ||
+           (resolve & RESOLVE_IN_ROOT);
+  }
+#else
+  (void)request;
+#endif
+  return false;
+}
 typedef struct TaskImage {
   unsigned long pid;
   unsigned long long birth;
@@ -1142,20 +1164,34 @@ static void attempt_json(int listener, const struct seccomp_notif *request) {
     complete = complete && good(&paths[i]);
   }
   Bytes descriptors[2];
-  for (unsigned i = 0; i < (call->count ? call->count : 1); i++) {
-    if (call->dirfds[i] < 0)
+  bool descriptor_read[2] = {false};
+  unsigned descriptor_slots = call->count ? call->count : 1;
+  for (unsigned i = 0; i < descriptor_slots; i++) {
+    // An absolute path that ignores its dirfd has no descriptor target to
+    // observe, even if a sibling has closed or reused that number.
+    if (call->dirfds[i] < 0 ||
+        !uses_dirfd(request, call->count ? &paths[i] : NULL))
       continue;
-    int fd = (int)request->data.args[call->dirfds[i]];
+    descriptor_read[i] = true;
     descriptors[i] = descriptor_target(
         request->pid, request->data.args[call->dirfds[i]], descriptor_data[i]);
-    if (fd >= 0 || fd == AT_FDCWD)
-      complete = complete && good(&descriptors[i]);
   }
   bool canceled =
       ioctl(listener, SECCOMP_IOCTL_NOTIF_ID_VALID, &request->id) < 0;
   if (canceled && errno != ENOENT) {
     record_error("validate notification", errno);
     complete = false;
+  }
+  for (unsigned i = 0; i < descriptor_slots; i++) {
+    if (!descriptor_read[i])
+      continue;
+    int fd = (int)request->data.args[call->dirfds[i]];
+    // A sibling can close or replace an fd while the notifying thread waits.
+    // ENOENT is a negative descriptor observation only when the notification
+    // is still valid after the read. Other failed required reads are incomplete.
+    bool absent = fd >= 0 && !canceled && descriptors[i].error == ENOENT;
+    if (fd >= 0 || fd == AT_FDCWD)
+      complete = complete && (good(&descriptors[i]) || absent);
   }
   bool is_exec =
       !strcmp(call->name, "execve") || !strcmp(call->name, "execveat");
@@ -1277,7 +1313,7 @@ static void attempt_json(int listener, const struct seccomp_notif *request) {
             call->dirfds[i]);
     bytes_json(&paths[i]);
     const Bytes *anchor =
-        call->dirfds[i] < 0 ||
+        !descriptor_read[i] ||
                 (int)request->data.args[call->dirfds[i]] == AT_FDCWD
             ? &cwd
             : &descriptors[i];
@@ -1289,8 +1325,8 @@ static void attempt_json(int listener, const struct seccomp_notif *request) {
   }
   fputs("],\"dirfds\":[", output);
   bool comma = false;
-  for (unsigned i = 0; i < (call->count ? call->count : 1); i++)
-    if (call->dirfds[i] >= 0) {
+  for (unsigned i = 0; i < descriptor_slots; i++)
+    if (descriptor_read[i]) {
       if (comma)
         fputc(',', output);
       comma = true;

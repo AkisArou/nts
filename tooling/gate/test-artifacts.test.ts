@@ -8,8 +8,8 @@ import {authenticateRustInputTrace} from './rust-input-authentication.ts';
 import {readFileObservation,retainedFileObserverReceipt,type InputAttempt,type ObservationEnd,type ObservationRow} from './file-input-observer.ts';
 import {readStepInstrument} from "./step-result.ts";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
-import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
 import { createRequire } from 'node:module';
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -69,8 +69,8 @@ function assertHelperOutcome(result: SpawnSyncReturns<string>, arm: string, stat
   return diagnostic;
 }
 
-function assertFailedReplay(result: SpawnSyncReturns<string>): void {
-  assertHelperOutcome(result, "failed product replay", "nonzero", /2 passed, 1 failed/);
+function assertFailedReplay(result: SpawnSyncReturns<string>): string {
+  return assertHelperOutcome(result, "failed product replay", "nonzero", /2 passed, 1 failed/);
 }
 
 test("the gate tests helper names a spawn failure before checking its outcome", () => {
@@ -113,7 +113,39 @@ test("the file input observer distinguishes an incomplete drain from unreadable 
   } finally { rmSync(root,{recursive:true,force:true}); }
 });
 
-test("the gate tests helper replays Cargo's environment from incremental nts-dev artifacts", async () => {
+function retainRawCaptures(root:string,scratch:string):string|undefined {
+  const captures=readdirSync(root,{withFileTypes:true}).filter(entry=>entry.isDirectory()).flatMap(entry=>
+    readdirSync(join(root,entry.name),{withFileTypes:true})
+      .filter(file=>file.isFile()&&/\.raw\.gz(?:\.pending\.[1-9]\d*)?$/.test(file.name))
+      .map(file=>({directory:entry.name,name:file.name})));
+  if(!captures.length)return;
+  mkdirSync(scratch,{recursive:true});
+  const kept=mkdtempSync(join(scratch,'failed-rust-input-'));
+  for(const {directory,name} of captures)copyFileSync(join(root,directory,name),join(kept,directory+'-'+name));
+  return kept;
+}
+
+test('raw capture retention preserves unpublished Cargo and replay artifacts',()=>{
+  const root=mkdtempSync(join(tmpdir(),'nts-retain-raw-trace-'));
+  try{
+    const traces=join(root,'traces'),cargo=join(traces,'cargo'),replay=join(traces,'replay'),scratch=join(root,'scratch');
+    mkdirSync(cargo,{recursive:true});mkdirSync(replay);
+    assert.equal(retainRawCaptures(traces,scratch),undefined);
+    writeFileSync(join(cargo,'cargo.raw.gz.pending.41'),'unpublished Cargo bytes');
+    writeFileSync(join(replay,'binary-0.raw.gz.pending.42'),'unpublished replay bytes');
+    writeFileSync(join(replay,'binary-1.raw.gz'),'published replay bytes');
+    writeFileSync(join(replay,'binary-0.index.jsonl.gz'),'index bytes');
+    const kept=retainRawCaptures(traces,scratch);
+    assert.ok(kept);
+    assert.deepEqual(readdirSync(kept).sort(),[
+      'cargo-cargo.raw.gz.pending.41','replay-binary-0.raw.gz.pending.42','replay-binary-1.raw.gz',
+    ]);
+    assert.equal(readFileSync(join(kept,'cargo-cargo.raw.gz.pending.41'),'utf8'),'unpublished Cargo bytes');
+    assert.equal(readFileSync(join(kept,'replay-binary-0.raw.gz.pending.42'),'utf8'),'unpublished replay bytes');
+  }finally{rmSync(root,{recursive:true,force:true});}
+});
+
+test("the gate tests helper replays Cargo's environment from incremental nts-dev artifacts", async t => {
   const root = mkdtempSync(join(tmpdir(), "nts-test-build-env-"));
   try {
     testsFixture(root);
@@ -166,7 +198,8 @@ test("the gate tests helper replays Cargo's environment from incremental nts-dev
     // A completed product failure remains a failure even with the same broken census.
     rmSync(stepResult);appendFileSync(join(root,'src/lib.rs'),'\n#[test] fn real_failure() { panic!("product-control"); }\n');
     const product = runTestsHelper(root, join(root, "failed-product-trace"), step);
-    assertFailedReplay(product);
+    const productDiagnostic=assertFailedReplay(product);
+    assert.match(product.stdout,/NOT MEASURED: Rust test inputs: Error: file input observer: incomplete census/,productDiagnostic);
     assert.equal(existsSync(stepResult),false);
     // Break the first pass census before replay. The child explains its early end on stderr.
     const incompleteDrain=before.replace(completion,'drained = false;\n  '+completion);
@@ -191,6 +224,13 @@ test("the gate tests helper replays Cargo's environment from incremental nts-dev
     assert.match(doctest.stdout,/test-profile workspace .* exited 101/, diagnostic);
     assert.match(doctest.stderr,/NOT MEASURED: Rust test inputs: Error: file input observer: incomplete census/, diagnostic);
     assert.equal(existsSync(stepResult),false);
+  } catch (error) {
+    const issue=process.env.NTS_RUST_INPUT_FAILURE_ISSUE;
+    if(issue&&/^[1-9]\d*$/.test(issue)){
+      const kept=retainRawCaptures(root,join(userInfo().homedir,'.cache','nts-scratch',issue));
+      if(kept)t.diagnostic('Retained unexpected Rust input captures in '+kept);
+    }
+    throw error;
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
