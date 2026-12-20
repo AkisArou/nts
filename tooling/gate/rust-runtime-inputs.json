@@ -9146,6 +9146,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/native_dispatch/colour.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/native_dispatch/default_getters.rs",
       "declarations": {
         "imports": [],

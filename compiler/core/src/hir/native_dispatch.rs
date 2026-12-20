@@ -1,17 +1,18 @@
 //! Project native tables onto their readers without changing logical dispatch.
 //!
-//! Every surviving selector keeps a distinct column. For every layout, its
-//! body or null keeps the logical table's behavior. Only unused-receiver
-//! constant getters may share a native body; complete identical rows share
-//! storage. In particular an
-//! erased or structural receiver missing a method cannot acquire another body.
-//! Co-filled selector sharing needs a stronger receiver proof and is deferred.
+//! Each surviving logical selector has one column. Selectors can share a
+//! column when no layout writes both and no reader can observe the other's
+//! body. Equal physical rows share storage, including their observable nulls.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{Callee, Func, HirType, Layout, ManagedType, OpKind, Program};
+
+use colour::Incidences;
+
+mod colour;
 
 mod default_getters;
 
@@ -20,13 +21,14 @@ mod default_getters;
 pub struct NativeDispatch {
     /// Logical selector to native column; `None` means no native reader.
     pub columns: Vec<Option<u32>>,
-    /// The width every nonempty native row has.
+    /// Number of assigned physical columns, including callback adapters.
     pub width: u32,
+    callback_columns: BTreeMap<u32, u32>,
     /// Bodies whose only references were in omitted table columns.
     omitted_bodies: FxHashSet<String>,
     /// Only proven table-only constant getters may change their native target.
     aliases: BTreeMap<String, String>,
-    /// Full rows are interned, including every absent entry.
+    /// Rows are interned through their last written or observable column.
     rows: Vec<Vec<Option<String>>>,
     layout_rows: BTreeMap<String, Option<usize>>,
 }
@@ -42,12 +44,21 @@ impl NativeDispatch {
             .filter(|column| *column < self.width)
     }
 
+    /// The runtime's void callback ABI has an entry distinct from a
+    /// selector's ordinary call ABI.
+    #[must_use]
+    pub fn callback_column(&self, selector: u32) -> Option<u32> {
+        self.callback_columns.get(&selector).copied()
+    }
+
     pub(super) fn validate_rows(&self, program: &Program) -> Result<(), String> {
+        let incidences = Incidences::collect(program);
+        incidences.validate(self)?;
         let aliases = default_getters::aliases(program, &self.columns);
         if aliases != self.aliases {
             return Err("native body aliases lack their prepared constant-getter proof".to_owned());
         }
-        let (rows, layouts) = intern_rows(program, &self.columns, self.width, &aliases)?;
+        let (rows, layouts) = intern_rows(program, self, &incidences)?;
         if rows != self.rows || layouts != self.layout_rows {
             return Err("native rows differ from their complete logical projection".to_owned());
         }
@@ -143,36 +154,51 @@ impl Program {
 type Rows = Vec<Vec<Option<String>>>;
 type LayoutRows = BTreeMap<String, Option<usize>>;
 
+/// The slot argument of helpers that invoke a timer or job with a void ABI.
+#[must_use]
+pub fn callback_slot_argument(callee: &Callee) -> Option<usize> {
+    match callee {
+        Callee::External(name)
+            if matches!(name.as_str(), "nts_set_timeout" | "nts_enqueue_job") =>
+        {
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
 fn intern_rows(
     program: &Program,
-    columns: &[Option<u32>],
-    width: u32,
-    aliases: &BTreeMap<String, String>,
+    table: &NativeDispatch,
+    incidences: &Incidences,
 ) -> Result<(Rows, LayoutRows), String> {
-    if width as usize > columns.len() {
-        return Err("native dispatch width exceeds its selector map".to_owned());
-    }
+    let global_span = incidences.global_span(table);
     let mut projected = BTreeMap::new();
     let mut distinct = BTreeSet::new();
-    for layout in &program.layouts {
-        let mut row = vec![None; width as usize];
-        for (&selector, body) in &layout.methods {
-            let Some(Some(column)) = columns.get(selector as usize) else {
-                continue;
-            };
-            let Some(entry) = row.get_mut(*column as usize) else {
+    for (layout, incidence) in program.layouts.iter().zip(&incidences.layouts) {
+        if incidence.writes.is_empty() {
+            projected.insert(layout.name.clone(), Vec::new());
+            continue;
+        }
+        let mut row = vec![None; global_span];
+        let mut owners = FxHashMap::default();
+        for &slot in &incidence.writes {
+            let column = table
+                .column(slot)
+                .ok_or_else(|| format!("no column for selector {slot}"))?;
+            if let Some(other) = owners.insert(column, slot) {
                 return Err(format!(
-                    "native dispatch column {column} is outside its row"
+                    "selectors {other} and {slot} both write native column {column}"
                 ));
-            };
-            if entry.is_some() {
-                return Err(format!("two selectors occupy native column {column}"));
             }
-            *entry = Some(aliases.get(body).unwrap_or(body).clone());
+            if row.len() <= column as usize {
+                row.resize(column as usize + 1, None);
+            }
+            let body = &layout.methods[&slot];
+            row[column as usize] = Some(table.aliases.get(body).unwrap_or(body).clone());
         }
-        if row.iter().any(Option::is_some) {
-            distinct.insert(row.clone());
-        }
+        incidence.observe(table, &mut row, &owners)?;
+        distinct.insert(row.clone());
         projected.insert(layout.name.clone(), row);
     }
     let indexes: BTreeMap<_, _> = distinct
@@ -182,68 +208,39 @@ fn intern_rows(
         .collect();
     let layouts = projected
         .into_iter()
-        .map(|(name, row)| {
-            let index = indexes.get(&row).copied();
-            (name, index)
-        })
+        .map(|(name, row)| (name, indexes.get(&row).copied()))
         .collect();
     let rows = indexes.into_keys().collect();
     Ok((rows, layouts))
 }
 
-/// After every pass that shapes functions or layouts. Sorting the readers
-/// makes the plan independent of function, layout and hash iteration order.
-///
-/// Public because the rows are a projection of the layouts, interned by
-/// function name: whatever rewrites the layouts' rows after preparation must
-/// project them again, or `verify` rightly reports the stale copy.
+/// Run after preparation has shaped functions and layouts. A caller that
+/// rewrites a prepared program must rebuild the projection before emission.
 pub fn plan(program: &mut Program) {
-    let mut readers = BTreeSet::from([super::closure_call_slot(program)]);
-    for func in &program.funcs {
-        for op in func
-            .blocks
-            .iter()
-            .flat_map(|block| &block.ops)
-            .map(|v| func.value(*v))
-        {
-            match &op.kind {
-                OpKind::Call {
-                    callee: Callee::Virtual { slot, .. } | Callee::Closure { slot },
-                    ..
-                }
-                | OpKind::PromiseSubscribe { slot, .. }
-                | OpKind::DispatchSlot(slot) => {
-                    readers.insert(*slot);
-                }
-                OpKind::NativeBridge { closure, .. } => {
-                    if let HirType::Managed(ManagedType::Object(ty)) = func.value(*closure).ty
-                        && let Some(layout) = program.layouts.iter().find(|l| l.types.contains(&ty))
-                        && let Some(slot) = super::bridged_through_table(program, layout)
-                    {
-                        readers.insert(slot);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let size = readers.last().map_or(0, |slot| *slot as usize + 1);
-    let mut columns = vec![None; size];
-    for (column, selector) in readers.iter().enumerate() {
-        columns[*selector as usize] = u32::try_from(column).ok();
-    }
-    let aliases = default_getters::aliases(program, &columns);
+    let start = std::env::var_os("NTS_NATIVE_DISPATCH_TRACE").map(|_| std::time::Instant::now());
+    let incidences = Incidences::collect(program);
     let mut table = NativeDispatch {
-        columns,
-        width: u32::try_from(readers.len()).unwrap_or(u32::MAX),
+        columns: vec![None; incidences.selector_span()],
+        width: 0,
+        callback_columns: BTreeMap::new(),
         omitted_bodies: FxHashSet::default(),
-        aliases,
+        aliases: BTreeMap::new(),
         rows: Vec::new(),
         layout_rows: BTreeMap::new(),
     };
-    if let Ok((rows, layouts)) = intern_rows(program, &table.columns, table.width, &table.aliases) {
+    let conflict_probes = if start.is_some() {
+        incidences.assign::<true>(&mut table)
+    } else {
+        incidences.assign::<false>(&mut table)
+    };
+    let colour_time = start.map(|start| start.elapsed());
+    table.aliases = default_getters::aliases(program, &table.columns);
+    if let Ok((rows, layouts)) = intern_rows(program, &table, &incidences) {
         table.rows = rows;
         table.layout_rows = layouts;
+    }
+    if let Some(elapsed) = colour_time {
+        incidences.trace(&table, conflict_probes, elapsed);
     }
     table.omitted_bodies = omitted_bodies(program, &table);
     program.native_dispatch = Some(table);
@@ -388,6 +385,7 @@ fn follow_calls<'p>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hir::interface_access::Receivers;
     use crate::hir::{Block, Func, Op, Printed, Terminator, ValueId};
     use nts_diagnostics::{Location, SourceId, Span};
     use nts_semantic_schema::{GeneratedReason, Origin, TypeId};
@@ -453,6 +451,152 @@ mod tests {
         }
     }
 
+    fn virtual_read(slot: u32, face: TypeId) -> Func {
+        let mut func = function(&format!("read{slot}"), &[slot]);
+        let ty = HirType::Managed(ManagedType::Object(face));
+        func.params.push(super::super::Param {
+            name: "receiver".to_owned(),
+            ty: ty.clone(),
+            origin: func.origin.clone(),
+            shape: super::super::ParamShape::Ordinary,
+            known: super::super::facts::Facts::TOP,
+            written: None,
+        });
+        func.values[0].kind = OpKind::Param(0);
+        func.values[0].ty = ty;
+        func.values.push(Op {
+            kind: OpKind::Call {
+                callee: Callee::Virtual {
+                    slot,
+                    declared: format!("member{slot}"),
+                },
+                args: vec![ValueId(0)],
+                frame: None,
+            },
+            ty: HirType::NUMBER,
+            origin: func.origin.clone(),
+        });
+        func.blocks[0].ops.push(ValueId(1));
+        func.blocks[0].terminator = Terminator::Return(Some(ValueId(1)));
+        func
+    }
+
+    #[test]
+    fn pairwise_cofilled_interfaces_need_one_column_per_selector() {
+        const CLIQUE: u32 = 12;
+        let mut program = Program::default();
+        for slot in 1..=CLIQUE + 1 {
+            let face = TypeId(slot);
+            let mut layout = row(&format!("Face{slot}"), &[]);
+            layout.types = vec![face];
+            program.layouts.push(layout);
+            program.funcs.push(virtual_read(slot, face));
+            program
+                .interface_access
+                .note_receivers(face, Receivers::default());
+        }
+        let mut next_type = CLIQUE + 2;
+        for left in 1..=CLIQUE {
+            for right in left + 1..=CLIQUE {
+                let mut pair = row(&format!("Pair{left}_{right}"), &[(left, "a"), (right, "b")]);
+                pair.types = vec![TypeId(next_type)];
+                pair.interfaces = vec![TypeId(left), TypeId(right)];
+                program.layouts.push(pair);
+                next_type += 1;
+            }
+        }
+        let mut disjoint = row("Disjoint", &[(CLIQUE + 1, "c")]);
+        disjoint.types = vec![TypeId(next_type)];
+        disjoint.interfaces = vec![TypeId(CLIQUE + 1)];
+        program.layouts.push(disjoint);
+        plan(&mut program);
+        let table = program.native_dispatch.as_ref().expect("plan");
+        assert_eq!(table.width, CLIQUE + 1);
+        assert_eq!(table.column(CLIQUE + 1), Some(1));
+        assert_eq!(
+            program
+                .native_methods(program.layouts.last().expect("disjoint"))
+                .expect("row"),
+            [None, Some("c")]
+        );
+        table.validate_rows(&program).expect("pairwise colouring");
+
+        let before = table.clone();
+        let mut traced = before.clone();
+        traced.columns.fill(None);
+        let probes = Incidences::collect(&program).assign::<true>(&mut traced);
+        // Each pair contributes two visits from each of its selectors.
+        // The disjoint layout contributes one visit to its own selector.
+        assert_eq!(probes, 2 * CLIQUE as usize * (CLIQUE as usize - 1) + 1);
+        assert_eq!(traced, before);
+
+        program.layouts.reverse();
+        plan(&mut program);
+        assert_eq!(program.native_dispatch.as_ref(), Some(&before));
+
+        // Keep the width and all assigned columns covered while corrupting a
+        // pair. Only the row's ownership check should reject it.
+        let table = program.native_dispatch.as_mut().expect("plan");
+        table.columns[2] = Some(1);
+        table.columns[(CLIQUE + 1) as usize] = Some(2);
+        let error = program
+            .native_dispatch
+            .as_ref()
+            .expect("corrupted plan")
+            .validate_rows(&program)
+            .expect_err("cofilled columns");
+        assert!(error.contains("both write native column"), "{error}");
+    }
+
+    #[test]
+    fn an_absent_read_conflicts_with_a_write_on_its_receiver() {
+        let mut owner = row("Owner", &[(1, "one")]);
+        owner.types = vec![TypeId(2)];
+        let mut other = row("Other", &[(2, "two")]);
+        other.types = vec![TypeId(3)];
+        let mut face = row("Face", &[]);
+        face.types = vec![TypeId(1)];
+        let mut program = Program {
+            layouts: vec![owner, other, face],
+            funcs: vec![
+                virtual_read(1, TypeId(2)),
+                virtual_read(2, TypeId(1)),
+                virtual_read(3, TypeId(3)),
+            ],
+            ..Program::default()
+        };
+        for ty in [2, 3] {
+            program
+                .interface_access
+                .note_receivers(TypeId(ty), Receivers::default());
+        }
+        program.interface_access.note_receivers(
+            TypeId(1),
+            Receivers {
+                prefix: vec![TypeId(2)],
+                other: vec![TypeId(3)],
+            },
+        );
+        plan(&mut program);
+        let table = program.native_dispatch.as_ref().expect("plan");
+        assert_eq!(table.column(1), table.column(3));
+        assert_ne!(table.column(1), table.column(2));
+        let owner = program.native_methods(&program.layouts[0]).expect("row");
+        assert_eq!(owner[table.column(2).expect("missing read") as usize], None);
+        table.validate_rows(&program).expect("read visibility");
+        let table = program.native_dispatch.as_mut().expect("plan");
+        table.columns.swap(2, 3);
+        // Slot 3 shares slot 1's column, so moving slot 2 there leaves all
+        // columns in use while making its missing read return slot 1's body.
+        let error = program
+            .native_dispatch
+            .as_ref()
+            .expect("corrupted plan")
+            .validate_rows(&program)
+            .expect_err("foreign body");
+        assert!(error.contains("observes selector"), "{error}");
+    }
+
     #[test]
     fn complete_dispatch_entries_preserve_target_order_and_duplicates() {
         let mut program = Program {
@@ -504,6 +648,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_closures_surviving_entry_gets_the_public_column() {
+        let mut closure = row("Closure11", &[(7, "Closure11#erased_call")]);
+        closure.types = vec![TypeId(super::super::SYNTHETIC_CLOSURES + 11)];
+        let mut program = Program {
+            closure_slot: Some(6),
+            erased_call_slot: Some(7),
+            layouts: vec![closure],
+            ..Program::default()
+        };
+        plan(&mut program);
+        assert_eq!(program.native_column(6), None);
+        assert_eq!(program.native_column(7), Some(0));
+        assert_eq!(
+            program.native_methods(&program.layouts[0]).expect("row"),
+            [Some("Closure11#erased_call")]
+        );
     }
 
     #[test]

@@ -19,6 +19,105 @@ fn require_moved_closure(program: &hir::Program) {
 }
 
 #[test]
+fn disjoint_readers_share_a_column_and_emitted_tables_ignore_layout_order() {
+    let source = r"
+export class Left { readLeft(): number { return 11; } }
+export class LeftChild extends Left { override readLeft(): number { return 12; } }
+export class Right { readRight(): number { return 21; } }
+export class RightChild extends Right { override readRight(): number { return 22; } }
+export function left(value: Left): number { return value.readLeft(); }
+export function right(value: Right): number { return value.readRight(); }
+export function closure(n: number): () => number { return () => n; }
+";
+    let (_, mut prepared) = prepare("shared-native-columns", source);
+    let program = &mut prepared.program;
+    let slot = |name| {
+        let reader = program
+            .funcs
+            .iter()
+            .find(|f| f.name == name)
+            .expect("reader");
+        reader
+            .blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .find_map(|&id| {
+                if let OpKind::Call {
+                    callee: Callee::Virtual { slot, .. },
+                    ..
+                } = reader.value(id).kind
+                {
+                    Some(slot)
+                } else {
+                    None
+                }
+            })
+            .expect("virtual selector")
+    };
+    let left = slot("left");
+    let right = slot("right");
+    assert_ne!(left, right);
+    assert_eq!(program.native_column(left), program.native_column(right));
+    let columns = program
+        .native_dispatch
+        .as_ref()
+        .expect("native plan")
+        .columns
+        .clone();
+    let tables = |program: &hir::Program| {
+        let plan = nts_codegen_c::EntryAbi::new(program);
+        let c = nts_codegen_c::emit_planned(&plan, hir::native::NativeAbi::LP64);
+        assert!(c.is_complete(), "{:?}", c.diagnostics);
+        let entries = c.published_entries(&plan).expect("C publication");
+        let left_layout = program
+            .layouts
+            .iter()
+            .find(|layout| layout.name == "Left")
+            .expect("Left");
+        assert!(
+            entries
+                .dispatch(left_layout, left)
+                .expect("published left entry")
+                .is_some()
+        );
+        assert!(
+            entries
+                .dispatch(left_layout, right)
+                .expect("logical row lookup")
+                .is_none()
+        );
+        let llvm = nts_codegen_llvm::emit(program, nts_codegen_llvm::Platform::SYSV_X86_64);
+        assert!(llvm.diagnostics.is_empty(), "{:?}", llvm.diagnostics);
+        let sorted = |source: &str, prefix: &str| {
+            let mut rows: Vec<_> = source
+                .lines()
+                .filter(|line| line.starts_with(prefix))
+                .map(str::to_owned)
+                .collect();
+            assert_ne!(rows, [] as [String; 0], "{prefix}");
+            rows.sort_unstable();
+            rows
+        };
+        (
+            sorted(c.writer.text(), "static void *const __nts_vtable"),
+            sorted(&llvm.text, "@__nts_vtable"),
+        )
+    };
+    let first = tables(program);
+    program.layouts.reverse();
+    hir::native_dispatch::plan(program);
+    assert_eq!(
+        program
+            .native_dispatch
+            .as_ref()
+            .expect("native plan")
+            .columns,
+        columns
+    );
+    assert_eq!(tables(program), first);
+}
+
+#[test]
 fn an_omitted_live_column_is_rejected_at_both_native_emitters() {
     let source = r"
 class Base { a(): number { return 3; } read(): number { return 1; } }

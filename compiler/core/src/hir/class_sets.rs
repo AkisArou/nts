@@ -97,8 +97,9 @@ impl Classes {
 }
 
 /// The program's facts this asks, built once.
-struct Facts<'p> {
+pub(super) struct Facts<'p> {
     program: &'p Program,
+    layouts: super::fields::LayoutIndex,
     by_name: FxHashMap<&'p str, usize>,
     /// Every direct call to a function, as `(caller, call)`.
     callers: FxHashMap<&'p str, Vec<(usize, ValueId)>>,
@@ -168,6 +169,45 @@ impl Shape {
 }
 
 impl<'p> Facts<'p> {
+    /// The native table proof also covers implicit entries synthesized late in
+    /// preparation and members the native host can call directly.
+    pub(super) fn for_native_dispatch(program: &'p Program) -> Self {
+        let mut facts = Self::build(program, super::reachable::Roots::EveryExport);
+        facts.open.extend(program.dispatch_targets());
+        let published: FxHashSet<_> = program
+            .public_api
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        for func in &program.funcs {
+            if func.exported
+                || func
+                    .name
+                    .split_once('#')
+                    .is_some_and(|(owner, _)| published.contains(owner))
+            {
+                facts.open.insert(func.name.as_str());
+            }
+            for value in func.blocks.iter().flat_map(|block| &block.ops) {
+                match &func.value(*value).kind {
+                    OpKind::Suspend { resume, .. } => {
+                        facts.open.insert(resume);
+                    }
+                    OpKind::NativeBridge { bridging, .. } => {
+                        facts.open.extend(
+                            bridging
+                                .converted
+                                .iter()
+                                .map(|entry| entry.function.as_str()),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        facts
+    }
+
     fn build(program: &'p Program, roots: super::reachable::Roots<'_>) -> Self {
         let by_name = program
             .funcs
@@ -218,6 +258,7 @@ impl<'p> Facts<'p> {
         }
         Self {
             program,
+            layouts: super::fields::LayoutIndex::build(program),
             by_name,
             callers,
             open,
@@ -448,13 +489,15 @@ impl<'p> Facts<'p> {
 
     /// How many bases stand above a class: a subclass is deeper than its base.
     fn depth(&self, class: TypeId) -> usize {
-        let layouts = &self.program.layouts;
-        let of = |ty: TypeId| layouts.iter().find(|layout| layout.types.contains(&ty));
         let mut depth = 0;
         let mut at = class;
         let mut seen = FxHashSet::default();
         while seen.insert(at) {
-            let Some(base) = of(at).and_then(|layout| layout.base) else {
+            let Some(base) = self
+                .layouts
+                .of_class(at)
+                .and_then(|at| self.program.layouts[at].base)
+            else {
                 break;
             };
             depth += 1;
@@ -466,10 +509,7 @@ impl<'p> Facts<'p> {
     /// The function a class's row in `slot` names, where the program has it.
     fn row(&self, class: TypeId, slot: u32) -> Option<&'p str> {
         let program = self.program;
-        let layout = program
-            .layouts
-            .iter()
-            .find(|layout| layout.types.contains(&class))?;
+        let layout = &program.layouts[self.layouts.of_class(class)?];
         let name = layout.methods.get(&slot).map(String::as_str)?;
         self.by_name.contains_key(name).then_some(name)
     }
@@ -478,7 +518,11 @@ impl<'p> Facts<'p> {
         let OpKind::Call { args, .. } = &self.program.funcs[at].value(call).kind else {
             return None;
         };
-        let Classes::Exactly(classes) = self.classes(at, *args.first()?) else {
+        self.receiver_classes(at, *args.first()?)
+    }
+
+    pub(super) fn receiver_classes(&mut self, at: usize, receiver: ValueId) -> Option<Vec<TypeId>> {
+        let Classes::Exactly(classes) = self.classes(at, receiver) else {
             return None;
         };
         (!classes.is_empty()).then_some(classes)

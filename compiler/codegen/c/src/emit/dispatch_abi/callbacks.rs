@@ -5,28 +5,22 @@ use nts_core::hir::Layout;
 use nts_diagnostics::Diagnostic;
 use rustc_hash::FxHashSet;
 
-pub(in super::super) fn append_row(
+pub(in super::super) fn fill_row(
     plan: &Callbacks<'_>,
     program: &Emission<'_>,
     layout: &Layout,
     defined: &FxHashSet<String>,
-    row: &mut Vec<String>,
-) -> bool {
-    if plan.slots().next().is_none() {
-        return false;
-    }
-    row.resize(plan.width(), "0".to_owned());
-    row.extend(plan.slots().map(|slot| {
-        let Some((function, adapter)) = plan.binding(layout, slot) else {
-            return "0".to_owned();
-        };
-        if !defined.contains(&program.function(&function.name)) {
-            return "0".to_owned();
+    row: &mut Vec<Option<String>>,
+) {
+    plan.fill_row(layout, row, |function, adapter| {
+        let symbol = program.function(&function.name);
+        if !defined.contains(&symbol) {
+            return None;
         }
-        let symbol = adapter.map_or_else(|| program.function(&function.name), str::to_owned);
-        format!("(void *){symbol}")
-    }));
-    true
+        let symbol =
+            adapter.map_or_else(|| symbol.as_str(), |at| plan.adapters()[at].name.as_str());
+        Some(format!("(void *){symbol}"))
+    });
 }
 
 pub(super) fn emit(

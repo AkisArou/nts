@@ -125,6 +125,11 @@ impl<'p> Plan<'p> {
         slot: u32,
         dispatch: &DispatchUses,
     ) -> Result<Option<PhysicalEntry<'p>>, Diagnostic> {
+        // A physical column can serve a different logical selector on this
+        // layout. External readers must establish logical membership first.
+        if !layout.methods.contains_key(&slot) {
+            return Ok(None);
+        }
         let Some(column) = self.program.native_column(slot) else {
             return Ok(None);
         };

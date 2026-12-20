@@ -17,7 +17,7 @@ type LayoutRows<'a> =
 mod callbacks;
 mod printers;
 mod publication;
-pub(super) use callbacks::append_row as append_callback_row;
+pub(super) use callbacks::fill_row as fill_callback_row;
 pub(super) use nts_codegen_common::callback_abi::slot_argument;
 pub(super) use publication::{DispatchUses, Published, ValueReader};
 pub use publication::{PhysicalEntry, PhysicalValue, PublishedEntries};

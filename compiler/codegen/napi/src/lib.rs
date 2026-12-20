@@ -151,14 +151,9 @@ fn elements_helper(inner: &Cross, layouts: &[hir::Layout]) -> String {
 /// rather than with an error. Better to have no wrapper than a wrapper that
 /// loses behaviour.
 ///
-/// `any(is_some)` rather than `!is_empty()`, and the difference is not pedantic:
-/// `Layout::methods` is one slot per *dispatch slot* and `None` is "this layout
-/// implements that slot" -- so a table can be six entries long and hold nothing.
-/// `path`'s `ParsedPath` is exactly that, `[None, None, None, None, None, None]`
-/// over five string fields and no methods of its own, and the length test
-/// refused it as though copying it would lose behaviour there is none of. That
-/// refusal was `parse` -- 26 of the 54 remaining divergences in `path`'s edge
-/// table, declined by a table of nulls.
+/// The sparse logical row answers whether the layout implements methods.
+/// A native row can have nulls needed by a reader or reuse a column assigned
+/// to a different selector on another layout.
 ///
 /// A **table** field is a plain object on the other side and so is no more
 /// nested than a string is: its entries are erased values and

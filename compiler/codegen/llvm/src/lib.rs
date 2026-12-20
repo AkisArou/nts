@@ -2677,35 +2677,22 @@ fn vtable(
     emitted_rows: &mut std::collections::BTreeSet<String>,
 ) -> Result<String, String> {
     let methods = program.native_methods(layout)?;
-    let mut entries: Vec<String> = methods
-        .iter()
-        .map(|method| {
-            method.map_or_else(
-                || "ptr null".to_owned(),
-                |name| format!("ptr {}", program.source_function(name)),
-            )
-        })
+    let mut entries: Vec<_> = methods
+        .into_iter()
+        .map(|method| method.map(|name| format!("ptr {}", program.source_function(name))))
         .collect();
     let callbacks = &program.callback_abi;
-    let callback_columns = callbacks.slots().next().is_some();
-    if callback_columns {
-        entries.resize(callbacks.width(), "ptr null".to_owned());
-        entries.extend(callbacks.slots().map(|slot| {
-            callbacks.binding(layout, slot).map_or_else(
-                || "ptr null".to_owned(),
-                |(function, adapter)| {
-                    format!(
-                        "ptr {}",
-                        adapter.map_or_else(|| program.source_function(&function.name), global)
-                    )
-                },
-            )
-        }));
-    }
-    if entries.iter().all(|entry| entry == "ptr null") {
+    callbacks.fill_row(layout, &mut entries, |function, adapter| {
+        let symbol = adapter.map_or_else(
+            || program.source_function(&function.name),
+            |at| global(&callbacks.adapters()[at].name),
+        );
+        Some(format!("ptr {symbol}"))
+    });
+    if entries.iter().all(Option::is_none) {
         return Ok("ptr null".to_owned());
     }
-    let table = if callback_columns {
+    let table = if callbacks.has_columns() {
         let at = callbacks
             .row_index(layout)
             .ok_or("a callback row has no planned identity")?;
@@ -2721,7 +2708,11 @@ fn vtable(
             out,
             "@{table} = internal constant [{} x ptr] [{}]",
             entries.len(),
-            entries.join(", ")
+            entries
+                .iter()
+                .map(|entry| entry.as_deref().unwrap_or("ptr null"))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
     Ok(format!("ptr @{table}"))

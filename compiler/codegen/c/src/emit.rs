@@ -4282,26 +4282,23 @@ fn emit_object_descriptors(
         let entry = |method: Option<&str>| {
             method
                 .filter(|name| defined.contains(&program.function(name)))
-                .map_or_else(
-                    || "0".to_owned(),
-                    |name| {
-                        let symbol = program.dispatch_abi.reference(program, name, &mut row_uses);
-                        format!("(void *){symbol}")
-                    },
-                )
+                .map(|name| {
+                    let symbol = program.dispatch_abi.reference(program, name, &mut row_uses);
+                    format!("(void *){symbol}")
+                })
         };
-        let mut entries: Vec<String> = projected.iter().copied().map(entry).collect();
-        let callback_columns = dispatch_abi::append_callback_row(
+        let mut entries: Vec<Option<String>> = projected.iter().copied().map(entry).collect();
+        dispatch_abi::fill_callback_row(
             &program.dispatch_abi.callbacks,
             program,
             layout,
             defined,
             &mut entries,
         );
-        let methods = if entries.iter().all(|entry| entry == "0") {
+        let methods = if entries.iter().all(Option::is_none) {
             "0".to_owned()
         } else {
-            let table = if callback_columns {
+            let table = if program.dispatch_abi.callbacks.has_columns() {
                 let at = program
                     .dispatch_abi
                     .callbacks
@@ -4324,7 +4321,11 @@ fn emit_object_descriptors(
                     origin,
                     format!(
                         "static void *const {table}[] = {{ {} }};",
-                        entries.join(", ")
+                        entries
+                            .iter()
+                            .map(|entry| entry.as_deref().unwrap_or("0"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ),
                 );
             }

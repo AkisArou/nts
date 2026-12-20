@@ -5543,15 +5543,17 @@ pub const UNIFORM_THIS: usize = 1;
 /// Where a uniform closure entry's arguments begin; see [`UNIFORM_THIS`].
 pub const UNIFORM_ARGUMENTS: usize = UNIFORM_THIS + 1;
 
-/// Slot published to C hosts that invoke managed closures. Every closure uses
-/// the same call method slot; the synthesized layouts are its authority.
+/// Slot published to C hosts that invoke managed closures. The synthesized
+/// layouts are its authority: preparation can remove the written entries and
+/// leave only their uniform companions.
 #[must_use]
 pub fn closure_call_slot(program: &Program) -> u32 {
     program
         .layouts
         .iter()
         .filter(|layout| layout.types.iter().copied().any(is_closure_type))
-        .find_map(|layout| layout.methods.keys().next().copied())
+        .filter_map(|layout| layout.methods.keys().next().copied())
+        .min()
         .unwrap_or(0)
 }
 

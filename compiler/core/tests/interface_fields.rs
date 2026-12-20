@@ -610,14 +610,12 @@ fn default_getter_roles_survive_prepare_and_only_default_targets_share() {
             .as_ref()
             .expect("prepared columns")
             .columns;
-        for (slot, column) in (0u32..).zip(columns) {
-            let logical = layout.methods.get(&slot);
-            let Some(column) = column else {
+        for (&slot, logical) in &layout.methods {
+            let Some(column) = columns.get(slot as usize).copied().flatten() else {
                 continue;
             };
-            let target = row.get(*column as usize).copied().flatten();
-            if logical.map(String::as_str) != target {
-                let logical = logical.expect("null cannot acquire a body");
+            let target = row.get(column as usize).copied().flatten();
+            if Some(logical.as_str()) != target {
                 let target = target.expect("a live default cannot disappear");
                 assert_eq!(defaults.get(logical), defaults.get(target));
                 assert!(defaults.contains_key(logical));

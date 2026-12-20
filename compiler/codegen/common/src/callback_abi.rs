@@ -1,5 +1,6 @@
 //! Void callback entries, only for layouts reaching a timer/reaction reader.
-use nts_core::hir::{Callee, Func, HirType, Layout, ManagedType, OpKind, Program, ValueId};
+pub use nts_core::hir::native_dispatch::callback_slot_argument as slot_argument;
+use nts_core::hir::{Func, HirType, Layout, ManagedType, OpKind, Program, ValueId};
 use nts_semantic_schema::Origin;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -29,26 +30,12 @@ enum Binding<'a> {
 
 #[derive(Debug)]
 pub struct Callbacks<'a> {
-    width: usize,
     columns: BTreeMap<u32, u32>,
-    entries: FxHashMap<(&'a str, u32), Binding<'a>>,
+    raw_span: usize,
+    entries: FxHashMap<&'a str, BTreeMap<u32, Binding<'a>>>,
     adapters: Vec<Adapter<'a>>,
     errors: Vec<(Origin, String)>,
     rows: FxHashMap<&'a str, usize>,
-}
-
-/// The fixed C runtime callback contract. An External is already a resolved
-/// runtime identity; a source-owned same-spelled Direct never enters this arm.
-#[must_use]
-pub fn slot_argument(callee: &Callee) -> Option<usize> {
-    match callee {
-        Callee::External(name)
-            if matches!(name.as_str(), "nts_set_timeout" | "nts_enqueue_job") =>
-        {
-            Some(1)
-        }
-        _ => None,
-    }
 }
 
 impl<'a> Callbacks<'a> {
@@ -60,29 +47,10 @@ impl<'a> Callbacks<'a> {
             .map(|function| (function.name.as_str(), function))
             .collect();
         let (children, roots) = callback_roots(program);
-        let width = program.native_dispatch.as_ref().map_or_else(
-            || {
-                program
-                    .layouts
-                    .iter()
-                    .map(Layout::raw_method_span)
-                    .max()
-                    .unwrap_or(0)
-            },
-            |plan| plan.width as usize,
-        );
-        let columns = roots
-            .keys()
-            .enumerate()
-            .filter_map(|(at, slot)| {
-                u32::try_from(width.checked_add(at)?)
-                    .ok()
-                    .map(|column| (*slot, column))
-            })
-            .collect();
+        let (columns, raw_span) = callback_columns(program, &roots);
         let mut result = Self {
-            width,
             columns,
+            raw_span,
             entries: FxHashMap::default(),
             adapters: Vec::new(),
             errors: Vec::new(),
@@ -90,16 +58,21 @@ impl<'a> Callbacks<'a> {
         };
         let mut seen = FxHashSet::default();
         let mut identities = FxHashMap::<(&str, bool), usize>::default();
-        let mut pending: VecDeque<_> = roots
+        let mut roots: Vec<_> = roots
             .into_iter()
             .flat_map(|(slot, roots)| roots.into_iter().map(move |root| (slot, root)))
             .collect();
+        roots.sort_unstable_by_key(|&(slot, at)| (slot, program.layouts[at].name.as_str()));
+        let mut pending = VecDeque::from(roots);
         while let Some((slot, at)) = pending.pop_front() {
             if !seen.insert((slot, at)) {
                 continue;
             }
             pending.extend(children[at].iter().map(|child| (slot, *child)));
             let layout = &program.layouts[at];
+            let Some(column) = result.column(slot) else {
+                continue;
+            };
             let Some(function) = layout
                 .methods
                 .get(&slot)
@@ -112,7 +85,9 @@ impl<'a> Callbacks<'a> {
             if function.params.len() == 1 && function.return_type == HirType::Void {
                 result
                     .entries
-                    .insert((layout.name.as_str(), slot), Binding::Direct(function));
+                    .entry(layout.name.as_str())
+                    .or_default()
+                    .insert(column, Binding::Direct(function));
                 continue;
             }
             let Some((called, uniform)) = omitted_call(program, layout, function, &functions)
@@ -152,7 +127,9 @@ impl<'a> Callbacks<'a> {
             // indexed separately so no readable symbol can impersonate it.
             result
                 .entries
-                .insert((layout.name.as_str(), slot), Binding::Adapter(index));
+                .entry(layout.name.as_str())
+                .or_default()
+                .insert(column, Binding::Adapter(index));
         }
         result.index_rows(program);
         result
@@ -172,15 +149,9 @@ impl<'a> Callbacks<'a> {
                 .into_iter()
                 .map(|name| name.map(Row::Source))
                 .collect();
-            row.resize(self.width, None);
-            row.extend(self.columns.keys().map(|slot| {
-                self.entries
-                    .get(&(layout.name.as_str(), *slot))
-                    .map(|binding| match binding {
-                        Binding::Direct(function) => Row::Source(function.name.as_str()),
-                        Binding::Adapter(at) => Row::Adapter(*at),
-                    })
-            }));
+            self.fill_row(layout, &mut row, |function, adapter| {
+                Some(adapter.map_or(Row::Source(function.name.as_str()), Row::Adapter))
+            });
             if row.iter().any(Option::is_some) {
                 distinct.insert(row.clone());
                 by_layout.push((layout.name.as_str(), row));
@@ -206,13 +177,31 @@ impl<'a> Callbacks<'a> {
         self.columns.get(&selector).copied()
     }
 
+    pub fn fill_row<T: Clone>(
+        &self,
+        layout: &Layout,
+        row: &mut Vec<Option<T>>,
+        mut entry: impl FnMut(&'a Func, Option<usize>) -> Option<T>,
+    ) {
+        if row.len() < self.raw_span {
+            row.resize(self.raw_span, None);
+        }
+        for (&column, &binding) in self.entries.get(layout.name.as_str()).into_iter().flatten() {
+            if row.len() <= column as usize {
+                row.resize(column as usize + 1, None);
+            }
+            row[column as usize] = match binding {
+                Binding::Direct(function) => entry(function, None),
+                Binding::Adapter(at) => entry(self.adapters[at].function, Some(at)),
+            };
+        }
+    }
+
     #[must_use]
-    pub fn width(&self) -> usize {
-        self.width
+    pub fn has_columns(&self) -> bool {
+        !self.columns.is_empty()
     }
-    pub fn slots(&self) -> impl Iterator<Item = u32> + '_ {
-        self.columns.keys().copied()
-    }
+
     #[must_use]
     pub fn adapters(&self) -> &[Adapter<'a>] {
         &self.adapters
@@ -229,16 +218,6 @@ impl<'a> Callbacks<'a> {
         self.errors
             .iter()
             .map(|(origin, reason)| (origin, reason.as_str()))
-    }
-    #[must_use]
-    pub fn binding(&self, layout: &Layout, slot: u32) -> Option<(&'a Func, Option<&str>)> {
-        match self.entries.get(&(layout.name.as_str(), slot))? {
-            Binding::Direct(function) => Some((*function, None)),
-            Binding::Adapter(at) => {
-                let adapter = &self.adapters[*at];
-                Some((adapter.function, Some(&adapter.name)))
-            }
-        }
     }
 }
 
@@ -263,6 +242,36 @@ fn callback_type(function: &Func, mut value: ValueId) -> Option<nts_semantic_sch
 
 type Roots = BTreeMap<u32, BTreeSet<usize>>;
 
+fn callback_columns(program: &Program, roots: &Roots) -> (BTreeMap<u32, u32>, usize) {
+    if let Some(plan) = &program.native_dispatch {
+        let columns = roots
+            .keys()
+            .filter_map(|&slot| plan.callback_column(slot).map(|column| (slot, column)))
+            .collect();
+        return (columns, 0);
+    }
+    // Raw HIR has no receiver certificate or reserved prefix. Preserve its
+    // full callback tail on that emission route.
+    let width = program
+        .layouts
+        .iter()
+        .map(Layout::raw_method_span)
+        .max()
+        .unwrap_or(0);
+    let columns: BTreeMap<_, _> = roots
+        .keys()
+        .enumerate()
+        .filter_map(|(at, &slot)| {
+            let column = u32::try_from(width.checked_add(at)?).ok()?;
+            Some((slot, column))
+        })
+        .collect();
+    let span = columns
+        .last_key_value()
+        .map_or(0, |(_, &column)| column as usize + 1);
+    (columns, span)
+}
+
 fn callback_roots(program: &Program) -> (Vec<Vec<usize>>, Roots) {
     let by_type: FxHashMap<_, _> = program
         .layouts
@@ -277,6 +286,9 @@ fn callback_roots(program: &Program) -> (Vec<Vec<usize>>, Roots) {
                 children[*parent].push(at);
             }
         }
+    }
+    for children in &mut children {
+        children.sort_unstable_by_key(|&at| program.layouts[at].name.as_str());
     }
     let mut roots = BTreeMap::<u32, BTreeSet<usize>>::new();
     for function in &program.funcs {

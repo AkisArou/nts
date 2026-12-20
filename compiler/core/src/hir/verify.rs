@@ -962,18 +962,6 @@ fn check_native_dispatch(program: &Program, problems: &mut Vec<Invalid>) {
     let Some(table) = &program.native_dispatch else {
         return;
     };
-    let mut columns: Vec<u32> = table.columns.iter().copied().flatten().collect();
-    columns.sort_unstable();
-    if columns.len() != table.width as usize
-        || columns
-            .iter()
-            .enumerate()
-            .any(|(at, column)| usize::try_from(*column).ok() != Some(at))
-    {
-        problems.push(Invalid::InvalidNativeDispatch {
-            reason: "native columns must be distinct and cover the row width".to_owned(),
-        });
-    }
     if let Err(reason) = table.validate_rows(program) {
         problems.push(Invalid::InvalidNativeDispatch { reason });
     }
