@@ -665,6 +665,7 @@
         "tooling/differential/record-oracles.test.ts",
         "tooling/differential/record-oracles.ts",
         "tooling/differential/runtime-paths/main.ts",
+        "tooling/full-check/agent-pins.ts",
         "tooling/full-check/background.test.ts",
         "tooling/full-check/background.ts",
         "tooling/full-check/bench-session.ts",
@@ -1495,7 +1496,7 @@
         "tooling/conformance/outcomes-verdict.test.ts": 5,
         "tooling/conformance/outcomes-verdict.ts": 5,
         "tooling/conformance/phantoms.mjs": 25,
-        "tooling/conformance/pin.ts": 33,
+        "tooling/conformance/pin.ts": 32,
         "tooling/conformance/refusal-census.mjs": 11,
         "tooling/conformance/refusal-diff.ts": 23,
         "tooling/conformance/run-cjs-worker.mjs": 2,
@@ -1578,7 +1579,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:7008bded1a6dd7edcedb4e7d4d38e6a24dbb0bbd4397ee9ce5d982c6c73ac908"
+      "source": "sha256:9b66e8f6f96432341d67228108d8b9a70da56707c6e4bcaa2c26bb6706ff77d3"
     }
   }
 }
