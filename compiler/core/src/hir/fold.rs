@@ -175,14 +175,14 @@ fn exactly_one_value(facts: Facts) -> bool {
 /// declaration, where `S` may perfectly well be a number. The fact only exists
 /// once a copy has substituted, which is after lowering.
 ///
-/// # Constants and integer identities
+/// # Constants and reflexive equality
 ///
 /// A float comparison has `NaN` and two zeroes in it, and the reasoning for those
 /// is [`exactly_one_value`]'s, over intervals the analysis proved. Nothing here
-/// needs it: `typeof` compares literals, and an integer equals itself regardless
-/// of its range. The latter becomes visible after signature narrowing: a NaN
-/// check that `Object.is` needed for a double is false for its integer result.
-/// Floats keep that check. See [`known_equality`].
+/// needs it: `typeof` compares literals, and a concrete value whose
+/// representation excludes NaN equals itself. This can become visible after
+/// signature narrowing: a NaN check that `Object.is` needed for a double is
+/// false for its integer result. See [`known_equality`].
 ///
 /// # Why here, before `dce::prune_unreachable_blocks`
 ///
@@ -253,18 +253,27 @@ fn decide(func: &mut Func) -> usize {
     decided
 }
 
-/// Whether equality is known from constants or an integer's identity.
+/// Whether equality is known from constants or the identity of one SSA value.
 ///
 /// `typeof` produces string constants; simplified erased tags are integer
-/// constants. An integer also equals itself without knowing its value: it
-/// cannot be NaN. Floating identities stay unknown here, since a double may
-/// be NaN; their facts belong to [`exactly_one_value`]'s interval reasoning.
+/// constants. A concrete reference or an exact scalar equals itself. Floats
+/// and erased values can contain NaN, and a presence wrapper requires its own
+/// definedness and payload proof.
 ///
 /// `None` for anything else, including two constants of *different* kinds: saying
 /// `false` for those would be a claim about coercion rather than a fact about the
 /// values.
 fn known_equality(func: &Func, lhs: ValueId, rhs: ValueId) -> Option<bool> {
-    if lhs == rhs && matches!(func.values[lhs.0 as usize].ty, super::HirType::Int { .. }) {
+    if lhs == rhs
+        && matches!(
+            func.value(lhs).ty,
+            HirType::Managed(_)
+                | HirType::NativePointer(_)
+                | HirType::Bool
+                | HirType::Int { .. }
+                | HirType::BigInt
+        )
+    {
         return Some(true);
     }
     match (
@@ -293,5 +302,102 @@ fn known_equality(func: &Func, lhs: ValueId, rhs: ValueId) -> Option<bool> {
             Some(true)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BinOp, Func, HirType, OpKind, ValueId, decide};
+    use crate::hir::{
+        Absent, Block, ManagedType, Op, Param, ParamShape, Terminator, native::Pointee,
+    };
+    use nts_diagnostics::{Location, SourceId, Span};
+    use nts_semantic_schema::{Origin, TypeId};
+
+    #[test]
+    fn self_equality_folds_only_for_reflexive_representations() {
+        let cases = [
+            (HirType::Managed(ManagedType::Object(TypeId(0))), true),
+            (HirType::Managed(ManagedType::String), true),
+            (HirType::Managed(ManagedType::Symbol), true),
+            (HirType::NativePointer(Pointee::Void), true),
+            (HirType::Bool, true),
+            (
+                HirType::Int {
+                    bits: 32,
+                    signed: true,
+                },
+                true,
+            ),
+            (HirType::BigInt, true),
+            (HirType::NUMBER, false),
+            (HirType::Erased, false),
+            (HirType::PossiblyUndefined(Box::new(HirType::NUMBER)), false),
+        ];
+        let origin = Origin::source(Location {
+            file: SourceId(0),
+            span: Span::new(0, 1),
+        });
+        let op = |kind, ty| Op {
+            kind,
+            ty,
+            origin: origin.clone(),
+        };
+        let compare = |op| OpKind::Binary {
+            op,
+            lhs: ValueId(0),
+            rhs: ValueId(0),
+        };
+        for (ty, reflexive) in cases {
+            let mut func = Func {
+                name: "compare_parameter".to_owned(),
+                params: vec![Param {
+                    name: "value".to_owned(),
+                    ty: ty.clone(),
+                    origin: origin.clone(),
+                    shape: ParamShape::Ordinary,
+                    known: super::Facts::TOP,
+                    written: None,
+                }],
+                return_type: HirType::Bool,
+                written_return: None,
+                written_return_elements: Vec::new(),
+                validation: None,
+                result_absent: Absent::Impossible,
+                values: vec![
+                    op(OpKind::Param(0), ty.clone()),
+                    op(compare(BinOp::Eq), HirType::Bool),
+                    op(compare(BinOp::Ne), HirType::Bool),
+                ],
+                blocks: vec![Block {
+                    params: Vec::new(),
+                    ops: vec![ValueId(0), ValueId(1), ValueId(2)],
+                    terminator: Terminator::Return(Some(ValueId(1))),
+                }],
+                origin: origin.clone(),
+                exported: true,
+                initializes_receiver: false,
+                raises: false,
+                abstract_declaration: false,
+                async_result: None,
+                frame: None,
+                obligations: Vec::new(),
+                exact: rustc_hash::FxHashMap::default(),
+            };
+
+            let folded = decide(&mut func);
+            for (id, bin, equal) in [
+                (ValueId(1), BinOp::Eq, true),
+                (ValueId(2), BinOp::Ne, false),
+            ] {
+                let expected = if reflexive {
+                    OpKind::ConstBool(equal)
+                } else {
+                    compare(bin)
+                };
+                assert_eq!(func.value(id).kind, expected, "{bin:?} on {ty:?}");
+            }
+            assert_eq!(folded, usize::from(reflexive) * 2, "{ty:?}");
+        }
     }
 }
