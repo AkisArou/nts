@@ -26,6 +26,11 @@
 //! helper that writes every slot (`fill`) or truncates to a constant 0
 //! completes the array ([`super::fills_every_slot`], [`super::sets_length`]).
 
+mod holey;
+
+pub use holey::holey_elements;
+pub(super) use holey::{HOLE_IS, HOLE_READ, settle};
+
 use super::{
     ArrayFill, BinOp, BlockId, Callee, Func, HirType, ManagedType, OpKind, Terminator, ValueId,
 };

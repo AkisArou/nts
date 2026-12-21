@@ -174,6 +174,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_dense",
+        returns: "void",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_element",
         returns: "void",
         params: &[
@@ -248,6 +254,30 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         name: "nts_array_handles",
         returns: "ptr",
         params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_hole_checked",
+        returns: "ptr",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_hole_is",
+        returns: "zeroext i1",
+        params: &["ptr"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_array_hole_read",
+        returns: "ptr",
+        params: &["ptr"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_array_holes_carried",
+        returns: "void",
+        params: &["ptr", "ptr"],
         attributes: &[],
     },
     Signature {

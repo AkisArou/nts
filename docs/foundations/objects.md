@@ -206,9 +206,43 @@ already and applies the permutation by cycles without another snapshot.
 - **A hole in an array of numbers reads as 0** on C and LLVM, a recorded wrong
   answer (`tests/outcomes/a-hole-in-an-array-of-numbers-reads-as-zero`). A
   reserved NaN marking holes is proposed (X1 in
-  [the JVM and Wasm](jvm-and-wasm.md)).
+  [the JVM and Wasm](jvm-and-wasm.md)). Growing such an array by `length`
+  stops by name.
+- **Holes in an array of references** are [their own section](#holes).
 - **Tuples** of mixed element types are laid out as structs, and
   `Array.isArray` is true of them.
+
+### Holes
+
+`a.length = n` with `n` above the length leaves holes: slots the array does
+not have, which read as `undefined`, which `forEach`, `some`, `every`,
+`filter` and a seeded `reduce` skip, and which `slice` and `concat` keep. An
+array of references (`string[]`, `C[]`, `(C | undefined)[]`) marks each with
+one immortal sentinel, `NTS_ARRAY_HOLE`, distinct from a stored `undefined`
+(the null pointer), and sets `NTS_ARRAY_HOLEY` in the array's header. Every
+other element kind still stops by name where it would grow by `length`.
+
+**Packed and holey, by proof** (`hir::holes::holey`). An element type is
+*holey* where a growth by `length` not proved to shrink (a constant 0 is
+proved) reaches an array of it, and *packed* otherwise; keyed by the element
+type, as [element kinds](#arrays) are. A packed type compiles as if holes did
+not exist. `nts stats` lists a program's holey element types and what holding
+them cost.
+
+| Where | Packed type | Holey type |
+| --- | --- | --- |
+| a read whose type admits `undefined` | the read | the sentinel reads as `undefined` |
+| any other element read | the read | stops by name on the sentinel |
+| `forEach`, `some`, `every`, `filter`, seeded `reduce` | every slot | the sentinel is skipped |
+| `slice`, `concat` | the copy | the copy carries `NTS_ARRAY_HOLEY` |
+| `push`, `length`, stores, identity | as written | as written |
+| any other operation | as written | stops by name where `NTS_ARRAY_HOLEY` is set |
+
+A read whose type excludes `undefined` stops, rather than answering it,
+because the lowering has already folded its uses on that type's word; it
+gives `undefined` once a read may be undefined despite its type, the same
+change that turns an out-of-range read into `undefined`. The JVM's arrays
+refuse to grow by `length`, so every type is packed there.
 
 Storing through a covariant array alias (a `Sub[]` seen as a `Base[]`) is
 decided: an array's narrow storage will need a proof that every writer stores
@@ -356,6 +390,11 @@ and [objects](../records/notebooks/studies/primitives-objects.md) studies.
   ([Reads and writes](#arrays); 10-29,
   [log](../records/notebooks/decisions-log.md#compiler-10-29),
   [ideas and census](../records/notebooks/bounds-check-placement.md)).
+- **Holes in an array of references are a sentinel, and holey by proof:** one
+  immortal `NTS_ARRAY_HOLE` per slot kind, and an element type pays for holes
+  only where a growth by `length` reaches it, as V8's packed and holey
+  elements kinds ([Holes](#holes);
+  [log](../records/notebooks/decisions-log.md#holes-in-an-array-of-references-12-21)).
 - **A typed-array subclass is its own class** with the view's
   representation: its own descriptor, a view test that reads the descriptor's
   kind, the view made with its class, and species through the receiver's

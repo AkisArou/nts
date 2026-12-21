@@ -555,6 +555,28 @@ impl FuncBuilder<'_> {
                 .flatten(),
         };
         let value = self.bind_step(receiver, element_ty, step_names, &origin);
+        // A hole is not an element to these walks: `forEach`, `some`, `every`,
+        // `filter` and a seeded `reduce` skip it. `map`, `find` and a seedless
+        // `reduce` read it, which stops by name in a holey type until such a
+        // read may be undefined. Asked of every array of references and
+        // folded to `false` for a type no growth reaches (`hir::holes`).
+        let skips_holes = match kind {
+            Iteration::ForEach | Iteration::Any | Iteration::All | Iteration::Filter => true,
+            Iteration::Reduce => !from_first,
+            Iteration::Map | Iteration::FindIndex | Iteration::Find => false,
+        };
+        if skips_holes
+            && crate::hir::tags::payload_is_a_reference(element_ty)
+            && element_ty.counting().is_none()
+        {
+            let hole = self.runtime_call(
+                crate::hir::holes::HOLE_IS,
+                vec![value],
+                HirType::Bool,
+                origin.clone(),
+            );
+            self.continue_if(&record, hole);
+        }
 
         let result =
             Self::iteration_delivery(kind, produced, accumulator, index, value, element_ty);

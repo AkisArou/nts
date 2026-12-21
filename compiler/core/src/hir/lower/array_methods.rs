@@ -396,6 +396,7 @@ impl FuncBuilder<'_> {
             ty.clone(),
             origin.clone(),
         );
+        let read = self.hole_read(id, array, read, &ty, &origin);
         // A typed array's element is narrower than the `number` every
         // expression around it is typed in -- TypeScript says `Uint8Array[i]`
         // is a `number`, and it is. Converting here keeps the HIR well typed
@@ -450,6 +451,40 @@ impl FuncBuilder<'_> {
             return Ok(self.push(OpKind::Convert(read), declared, origin));
         }
         Ok(read)
+    }
+
+    /// A read of an array of references whose type admits `undefined`, marked
+    /// so that a hole answers it (`hir::holes`): where the element type is
+    /// holey the mark maps the hole to the null pointer, which is this
+    /// type's `undefined`, and where it is packed the mark folds away before
+    /// anything else reads the program.
+    fn hole_read(
+        &mut self,
+        id: NodeId,
+        array: ValueId,
+        read: ValueId,
+        ty: &HirType,
+        origin: &Origin,
+    ) -> ValueId {
+        let arrays = matches!(
+            self.values[array.0 as usize].ty,
+            HirType::Managed(ManagedType::Array(_))
+        );
+        if !arrays || !crate::hir::tags::payload_is_a_reference(ty) || ty.counting().is_some() {
+            return read;
+        }
+        let Some(&checked) = self.snapshot.node_types.get(&id) else {
+            return read;
+        };
+        if self.absence_of_type(checked, ty, false) != Absent::Undefined {
+            return read;
+        }
+        self.runtime_call(
+            crate::hir::holes::HOLE_READ,
+            vec![read],
+            ty.clone(),
+            origin.clone(),
+        )
     }
 
     /// The array and index of an `xs[i]`, lowered in source order.

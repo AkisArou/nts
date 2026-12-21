@@ -153,6 +153,7 @@ static SIGNATURES: &[Declared] = &[
         None,
         Raising::NoRaise,
     ),
+    ("nts_array_dense", Some(&[None]), None, Raising::NoRaise),
     (
         "nts_array_element",
         Some(&[
@@ -219,6 +220,25 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     ("nts_array_handles", Some(&[None]), None, Raising::NoRaise),
+    (
+        "nts_array_hole_checked",
+        Some(&[None]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_hole_is",
+        Some(&[None]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
+    ("nts_array_hole_read", Some(&[None]), None, Raising::NoRaise),
+    (
+        "nts_array_holes_carried",
+        Some(&[None, None]),
+        None,
+        Raising::NoRaise,
+    ),
     (
         "nts_array_includes",
         Some(&[None, Some(HirType::Float { bits: 64 })]),
@@ -3996,6 +4016,9 @@ pub const READS_ONLY: &[&str] = &[
     "nts_array_at",
     // Not `nts_array_at_ref`: it retains the element it returns.
     "nts_array_at_value",
+    // A hole's two questions compare an address and retain nothing.
+    "nts_array_hole_is",
+    "nts_array_hole_read",
     "nts_array_includes",
     "nts_array_includes_ref",
     "nts_array_includes_str",
