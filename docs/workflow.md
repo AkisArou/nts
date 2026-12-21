@@ -789,8 +789,13 @@ they cannot poison the reusable baseline for unchanged artifacts.
   verified advancement retains its existing eligibility. The nightly run waits for idleness for
   at most two hours after the nightly slot, then enters normal full-check
   admission even while higher-ranked work waits. The line's ranks still
-  put landings and agents first. That deadline never overrides the benchmark
-  exclusion. Daytime runs remain idle-only.
+  put landings and agents first. When nightly benchmarks reach their start
+  deadline, an active wide culprit search finishes its current probe and
+  yields before starting another. A due culprit-search-ranked core keeps its
+  turn. The search keeps its probes across the benchmark run and controller
+  restarts, then resumes when measurement ends, including after a failed or
+  held attempt. Wide probes and nightly benchmark measurement run separately.
+  Daytime wide runs remain idle-only.
   A due core eligible for the stale-verified rank goes before a due wide
   run on the verified it would supersede. The owed wide yields once for that
   verified; if the core stays red or held and verified does not advance, the
@@ -1536,12 +1541,17 @@ locked session on CPU 4 and keep the wall-time floor below.
   whose reserved core another program used.
 - **Due from the nightly slot until they run.** The slot makes them due on
   the newest `verified`, regardless of daytime wide runs, until they run or the
-  next nightly slot replaces them; a slot that comes while a night's run
-  measures waits for it. When the previous slot ended without a measured
+  next nightly slot replaces them. A night waiting for a wide probe can carry
+  across one slot and share its attempt with that slot. If the probe still runs
+  at the following slot, that slot replaces the carried night and status names
+  the night that went unrun. A slot that comes while a night's run measures
+  waits for it. When the previous slot ended without a measured
   record, benchmarks on the newest `verified` start before the controller
   starts another core, wide or records run. A running run finishes; culprit
-  probes keep their rank. The overdue state survives restarts and unsuccessful
-  attempts, and clears only when a record is measured. A stored due slot after
+  probes keep their rank. At a wide search's probe boundary, a due
+  culprit-search-ranked core goes before the benchmark. The overdue state
+  survives restarts and unsuccessful attempts, and clears only when a record
+  is measured. A stored due slot after
   an unmeasured prior night derives a missing overdue marker on read; explicit
   markers are preserved. Controller start order changes no memory rank: landings never wait for benchmarks, and a stale
   core keeps its culprit-search rank. Once the benchmark unit starts, core
@@ -4075,6 +4085,13 @@ death; an absent timestamp remains explicit after forced termination.
   which a restarted controller adopts by name, and its record is published
   on the newest `main` by `main`'s own renderer and followed as records are
   ([log](records/notebooks/decisions-log.md#the-nightly-benchmarks-run-in-a-unit-and-land-on-the-newest-main-11-09)).
+- **A deadline benchmark takes a wide search's next probe boundary.** A
+  due culprit-search-ranked core starts first. Wide resumes from its saved
+  probes after the benchmark attempt. A due night waiting on a wide probe
+  carries across one slot, and one attempt serves both slots. If the probe
+  is still active at the following slot, the newest slot replaces the
+  carried night and the controller reports which night went unrun.
+  ([log](records/notebooks/decisions-log.md#a-wide-probe-can-carry-one-benchmark-night-12-21)).
 - **One line for the machine, and no reservations** (12-01): every heavy job
   waits in one line, in rank order (a landing's work, a culprit search's or
   stale-verified core's, agents' work, the full check's other runs), and

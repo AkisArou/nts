@@ -6510,3 +6510,16 @@ Objects keep address hashing, keyed: no header word is free for an identity
 token. `NTS_HASH_KEY` fixes the key for `nts-bench --count` only; the gate
 refuses a caller's. rapidhash v3 is the default until the A/B.
 [Hashing](../../foundations/hashing.md#decisions)
+## A wide probe can carry one benchmark night (12-21)
+
+For #1737 the coordinator approved a wide search yielding to a deadline
+benchmark at its next probe boundary. Back-to-back wide searches had
+held nightly measurements past rollover, leaving no nightly record.
+A due culprit-search-ranked core keeps the first turn at the boundary.
+The probe in flight finishes, the controller keeps its receipts across
+restarts, and wide resumes after the benchmark attempt. One due night
+can carry across a slot while the probe finishes. A single attempt serves
+both slots. If the next slot also arrives while the probe is still active,
+the newest slot replaces the carried night and the controller names the
+night that went unrun. [Workflow](../../workflow.md#benchmarks)
+

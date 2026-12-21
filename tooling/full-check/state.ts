@@ -268,13 +268,16 @@ export type Measuring = { commit: string; at: string; run: string; job?: Job };
 
 /**
  * The nightly benchmarks from their slot until they run on the newest
- * `verified`, or the next nightly slot (`until`) replaces them. `waiting` is
- * what holds them now, and `asked` when an attempt last did not start;
+ * `verified`, or a later nightly slot replaces them. `until` is the next
+ * slot, which a due night can cross while waiting for a wide probe. `waiting`
+ * is what holds them now, and `asked` when an attempt last did not start;
  * `measuring` is the attempt in flight, in its unit, which a controller that
  * restarts adopts by its name.
  */
 export type BenchmarksDue = {
   since: string; until: string; waiting?: string; asked?: string;
+  /** The wide search whose probe boundary this night is waiting for or has taken. */
+  wideSearch?: string;
   measuring?: Measuring;
   nestedDrain?: { unit: string; since: string; reported?: boolean; stopRequested?: boolean };
 };

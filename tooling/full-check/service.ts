@@ -157,6 +157,7 @@ export async function cycle(fx: Effects): Promise<Part | "records" | "benchmarks
         return active.owner;
       }
       const search = state.searching;
+      if (active.request.label === "wide-probe") await refreshNightlyDuringWideProbe(fx, state);
       const observed = finishProbe(fx, state, active.owner, active.request.steps, active.request.options, m, true);
       if (observed.verdict === "held" && search && state.searching !== search) return search.part;
     }
@@ -213,7 +214,8 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
   if (await followBenchmarks(fx, state)) return "benchmarks";
   const search = state.searching;
   if (search) {
-    const due = verifiedWorkDue(fx, state, fx.now());
+    const now = fx.now();
+    const due = verifiedWorkDue(fx, state, now);
     if (due) {
       fx.log(`wide culprit search at ${short(search.commit)} waits, its probes kept: ${due.why}`);
       if (due.kind === "search") {
@@ -226,6 +228,15 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
         });
       }
       return "core";
+    }
+    if (search.part === "wide") {
+      refreshNightly(fx, state, now);
+      const bench = wideSearchBenchmark(fx, state, now);
+      if (bench) {
+        state.benchmarks_due!.wideSearch = search.commit;
+        const started = startDueBenchmarks(fx, state, bench.verified, now, bench.reason);
+        if (started === "started" || started === "done") return "benchmarks";
+      }
     }
     const { part, commit, run } = search;
     const red = state[part].last_run;
@@ -408,8 +419,14 @@ function verifiedWorkDue(fx: Effects, state: State, now: Date):
 /** Thrown at a wide search's probe boundary; the search keeps its probes and resumes after the work. */
 class SearchYield extends Error {}
 function yieldAtProbeBoundary(fx: Effects, state: State): void {
-  const due = verifiedWorkDue(fx, state, fx.now());
-  if (due) throw new SearchYield(`wide culprit search at ${short(state.searching!.commit)} yields at its probe boundary: ${due.why}`);
+  const search = state.searching;
+  if (search?.part !== "wide") return;
+  const now = fx.now();
+  const due = verifiedWorkDue(fx, state, now);
+  const bench = wideSearchBenchmark(fx, state, now);
+  if (bench) state.benchmarks_due!.wideSearch = search.commit;
+  const why = due?.why ?? (bench && `nightly benchmarks go first (${bench.reason})`);
+  if (why) throw new SearchYield(`wide culprit search at ${short(search.commit)} yields at its probe boundary: ${why}`);
 }
 
 /**
@@ -488,9 +505,13 @@ async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["
   }
   const what = typeof owner === "string" ? owner : "probe";
   const worker = fx.measurement;
-  const saveWideTurn = owner === "wide" ? () => clearWidePostponement(state) : reserveWideTurn;
+  const saveWideTurn = () => {
+    if (owner === "wide") clearWidePostponement(state);
+    else reserveWideTurn?.();
+    if (probePart === "wide") delete state.wide.waiting;
+  };
   if (!worker) {
-    saveWideTurn?.();
+    saveWideTurn();
     const result = doing(fx, state, what, work.commit,
       () => fx.gate.run(work.commit, work.steps, work.label, work.lastGreen, work.options), at);
     if (probePart) await followBenchmarksDuringProbe(fx, state, probePart);
@@ -502,7 +523,7 @@ async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["
   beforeRun(fx);
   const spec = measurementUnit(source, active, node);
   const error = start(fx.units, spec, active.job, () => {
-    saveWideTurn?.();
+    saveWideTurn();
     state.measurement = active;
     state.now = measurementDoing(active);
     writeState(fx.layout.state, state);
@@ -512,7 +533,7 @@ async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["
   for (;;) {
     const result = measurementResult(active, fx.units, fx.now(), error ?? undefined);
     if (result) {
-      if (probePart === "wide") refreshNightly(fx, state);
+      if (probePart === "wide") await refreshNightlyDuringWideProbe(fx, state);
       return result;
     }
     beforeRun(fx);
@@ -2078,7 +2099,11 @@ function finishProbe(fx: Effects, state: State, owner: ProbeOwner, present: read
   const search = state.searching;
   // The turn lasts for one measured probe. A hold or interruption leaves
   // no conclusive receipt and the next attempt checks priority afresh.
-  if (search?.part === "wide") delete search.probeNext;
+  if (search?.part === "wide") {
+    delete search.probeNext;
+    const due = state.benchmarks_due;
+    if (due?.wideSearch === search.commit && due.waiting === benchmarkWaitsForWideProbe(search.commit, due.until)) delete due.waiting;
+  }
   const main = result.verdict === "held" && search && adopted ? fx.git.commit("refs/heads/main") : null;
   const decision = search?.decision === base;
   if (result.verdict === "held" && search && !decision && (!main || main === (search.start ?? search.commit))) {
@@ -2241,10 +2266,13 @@ export function recordsUnit(layout: Layout, part: Part, records: { commit: strin
  */
 function startRecords(fx: Effects, state: State, part: Part, records: RecordsRun & { run: string }, again = false): void {
   const tree = fx.layout.records[part], save = () => writeState(fx.layout.state, state);
-  const schedulingAt = fx.now();
-  refreshNightly(fx, state, schedulingAt);
-  const priority = state.benchmarks_overdue ? benchmarkStartPriority(state, schedulingAt) : null;
-  if (priority && !benchmarkBusy(fx, state)) startDueBenchmarks(fx, state, fx.git.commit("refs/heads/verified"), schedulingAt, priority.reason);
+  // The wide probe boundary settles publication and gives ranked core its turn.
+  if (state.searching?.part !== "wide") {
+    const now = fx.now();
+    refreshNightly(fx, state, now);
+    const priority = state.benchmarks_overdue ? benchmarkStartPriority(state, now) : null;
+    if (priority && !benchmarkBusy(fx, state)) startDueBenchmarks(fx, state, fx.git.commit("refs/heads/verified"), now, priority.reason);
+  }
   const guard = recordsGuardFor(fx.layout.runs, state);
   let spec: UnitSpec | null = null, error: string | null = null;
   try {
@@ -2672,17 +2700,32 @@ export function benchmarksUnit(layout: Layout, measuring: { commit: string; run:
 
 /**
  * The nightly slot, answered: the benchmarks are due on the newest verified
- * until the next nightly slot, unless nts-bench already measured it. A night
- * still due when the next one comes is replaced, and its end says what held
- * it. A slot that comes while a night's run measures is answered when it
- * ends (cycle).
+ * until the next nightly slot, unless nts-bench already measured it. A due
+ * night can cross one slot while waiting for a wide probe. A slot that comes
+ * while a night's run measures is answered when it ends (cycle).
  */
 function refreshNightly(fx: Effects, state: State, now = fx.now()): boolean {
   if (!state.nightly) { state.nightly = now.toISOString(); writeState(fx.layout.state, state); }
-  noteWideSearchBenchmarkRisk(fx, state, now);
   const night = dueNightly(fx.schedule, new Date(state.nightly), now);
-  if (!night || state.benchmarks_due?.measuring) return false;
-  answerNightly(fx, state, night, fx.git.commit("refs/heads/verified"), now);
+  const due = state.benchmarks_due;
+  if (due?.measuring || (!night && !due)) return false;
+  const probe = state.measurement?.request.label === "wide-probe" ? state.searching : undefined;
+  const verified = fx.git.commit("refs/heads/verified");
+  const carry = due && verified && !benchmarkStartHold(state, now)
+    && (due.wideSearch ?? (probe?.part === "wide" && benchmarkStartPriority(state, now)?.nearDeadline ? probe.commit : undefined));
+  // Give the probe one slot to finish. A second rollover replaces the carried
+  // night and gives the newest due night the same boundary, without a queue.
+  if (due && carry && (!night || night < nextNightly(fx.schedule, new Date(due.until)))) {
+    if (probe && due.wideSearch !== carry) {
+      const claim = wideProbeClaim(carry, due.until);
+      Object.assign(due, claim);
+      fx.log(claim.waiting);
+      writeState(fx.layout.state, state);
+    }
+    return false;
+  }
+  if (!night) return false;
+  answerNightly(fx, state, night, verified, now, probe && carry ? carry : undefined);
   return true;
 }
 
@@ -2711,22 +2754,30 @@ function benchmarkStartPriority(state: State, now: Date): { nearDeadline: boolea
   return { nearDeadline, reason: `${why}, deadline ${due.until}, expected duration ${(duration.milliseconds / 60_000).toFixed(1)} min (${duration.source})` };
 }
 
-function noteWideSearchBenchmarkRisk(fx: Effects, state: State, now: Date): void {
-  const due = state.benchmarks_due, search = state.searching;
-  if (search?.part !== "wide" || !due || !benchmarkStartPriority(state, now)?.nearDeadline) return;
-  const waiting = `wide culprit search at ${short(search.commit)} is still active; benchmark deadline ${due.until} is at risk`;
-  if (due.waiting === waiting) return;
-  due.waiting = waiting;
-  fx.log(waiting);
-  writeState(fx.layout.state, state);
+const benchmarkWaitsForWideProbe = (commit: string, deadline: string) =>
+  `nightly benchmarks due until ${deadline} wait for the probe boundary of the wide culprit search at ${short(commit)}`;
+
+const wideProbeClaim = (commit: string, deadline: string) => ({
+  wideSearch: commit, waiting: benchmarkWaitsForWideProbe(commit, deadline),
+});
+
+const wideSearchWaitsForBenchmark = (commit: string, deadline: string) =>
+  `wide culprit search at ${short(commit)} yielded at its probe boundary and waits for nightly benchmarks due until ${deadline}; its probes are kept`;
+
+/** A runnable deadline benchmark can take a wide search's next probe boundary. */
+function wideSearchBenchmark(fx: Effects, state: State, now: Date): { verified: string; reason: string } | undefined {
+  const priority = benchmarkStartPriority(state, now);
+  if (!priority || (!priority.nearDeadline && !state.benchmarks_due?.wideSearch) || benchmarkStartHold(state, now) || benchmarkBusy(fx, state)) return undefined;
+  const verified = fx.git.commit("refs/heads/verified");
+  return verified ? { verified, reason: priority.reason } : undefined;
 }
 
 /** A core probe has its own ranked unit before the controller builds the benchmark beside it. */
 async function followBenchmarksDuringProbe(fx: Effects, state: State, part: Part): Promise<void> {
+  if (part === "wide") return refreshNightlyDuringWideProbe(fx, state);
   // Settle terminal publications here. Leave retries to the main schedule.
-  if (part === "core") await followBenchmarks(fx, state, "settle-only");
+  await followBenchmarks(fx, state, "settle-only");
   refreshNightly(fx, state);
-  if (part === "wide") return;
   const now = fx.now(), priority = benchmarkStartPriority(state, now);
   if (priority && !benchmarkBusy(fx, state)) {
     beforeRun(fx);
@@ -2734,36 +2785,58 @@ async function followBenchmarksDuringProbe(fx: Effects, state: State, part: Part
   }
 }
 
+/** A publication that landed during a wide probe can free the night before rollover. */
+async function refreshNightlyDuringWideProbe(fx: Effects, state: State): Promise<void> {
+  await followBenchmarkPublication(fx, state, "settle-only");
+  refreshNightly(fx, state);
+}
+
+function benchmarkStartHold(state: State, now: Date): string | undefined {
+  const publication = state.bench_publication;
+  if (publication && !publication.settled) return publication.replacement?.failed_on ? publication.result
+    : `the run at ${short(publication.commit)} still waits to land (${publication.result})`;
+  const due = state.benchmarks_due;
+  if (due?.asked && now.getTime() - Date.parse(due.asked) < BENCH_ASK_AGAIN_MS) return due.waiting ?? "the benchmark retry is in cooldown";
+  return undefined;
+}
+
 /** One night's run in flight at a time, including publication. */
 function startDueBenchmarks(fx: Effects, state: State, verified: string | null, now: Date, priority?: string): "waiting" | "done" | "started" | null {
   const due = state.benchmarks_due;
-  if (!due || due.measuring || !verified || state.searching?.part === "wide") return null;
-  const publication = state.bench_publication;
-  if (publication && !publication.settled) {
-    const waiting = publication.replacement?.failed_on ? publication.result
-      : `the run at ${short(publication.commit)} still waits to land (${publication.result})`;
+  if (!due || due.measuring || !verified || state.measurement?.request.label === "wide-probe") return null;
+  const waiting = benchmarkStartHold(state, now);
+  if (waiting) {
     if (due.waiting !== waiting) { due.waiting = waiting; writeState(fx.layout.state, state); }
     return "waiting";
   }
-  if (due.asked && now.getTime() - Date.parse(due.asked) < BENCH_ASK_AGAIN_MS) return "waiting";
+  // One attempt serves both the carried night and the slot crossed while
+  // waiting for its probe. A failed attempt can give the search its turn back.
+  if (due.wideSearch && now >= new Date(due.until)) state.nightly = now.toISOString();
+  delete due.waiting;
+  if (due.wideSearch && state.searching?.commit === due.wideSearch) fx.log(wideSearchWaitsForBenchmark(due.wideSearch, due.until));
   if (priority) fx.log(`benchmarks at ${short(verified)} go first: ${priority}`);
   return startBenchmarks(fx, state, verified);
 }
 
-function answerNightly(fx: Effects, state: State, night: Date, verified: string | null, observedAt: Date): void {
+function answerNightly(fx: Effects, state: State, night: Date, verified: string | null, observedAt: Date, wideSearch?: string): void {
   const now = observedAt.toISOString(), left = state.benchmarks_due;
   const previousSlotEnd = nextNightly(fx.schedule, lastNightly(fx.schedule, new Date(state.nightly!)));
   if (left || (state.bench && !state.bench.measured) || night.getTime() > previousSlotEnd.getTime()) state.benchmarks_overdue = true;
   state.nightly = now;
   if (left) {
+    const search = left.wideSearch ?? wideSearch;
+    const waiting = search ? benchmarkWaitsForWideProbe(search, left.until) : left.waiting ?? "no cycle reached them";
     setNightResult(fx, state, { commit: verified ?? "", at: now, run: "", outcome: "not-run",
-      result: `not run: ${left.waiting ?? "no cycle reached them"}; the nightly slot at ${night.toISOString()} replaced the night` });
+      result: `not run: ${waiting}; the nightly slot at ${night.toISOString()} replaced the night` });
   }
   if (verified && state.bench?.measured && state.bench.commit === verified) fx.log(`benchmarks: nts-bench already measured verified ${short(verified)}`);
   else {
     const until = nextNightly(fx.schedule, night).toISOString();
-    state.benchmarks_due = { since: now, until };
+    // The slot and its claim on the current probe boundary survive together.
+    const claim = wideSearch ? wideProbeClaim(wideSearch, until) : undefined;
+    state.benchmarks_due = { since: now, until, ...claim };
     fx.log(`benchmarks due until ${until}: nts-bench measures the newest verified ${state.benchmarks_overdue ? "at the next available start (the previous night has no measured record)" : "once the core has nothing to do or the deadline requires a start"}, once the measurement lock admits it`);
+    if (claim) fx.log(claim.waiting);
   }
   writeState(fx.layout.state, state);
 }
@@ -2803,7 +2876,9 @@ function endNight(fx: Effects, state: State, bench: NightResult): "done" {
 
 /** The benchmarks stay due, asked again BENCH_ASK_AGAIN_MS later, and the status says what held this attempt. */
 function askLater(fx: Effects, state: State, commit: string, why: string): "waiting" {
-  Object.assign(state.benchmarks_due!, { waiting: why, asked: fx.now().toISOString() });
+  const due = state.benchmarks_due!;
+  delete due.wideSearch;
+  Object.assign(due, { waiting: why, asked: fx.now().toISOString() });
   fx.log(`benchmarks at ${short(commit)}: ${why}; still due, and asked again in ${BENCH_ASK_AGAIN_MS / 60_000} min`);
   writeState(fx.layout.state, state);
   return "waiting";
@@ -2990,6 +3065,10 @@ async function followBenchmarks(fx: Effects, state: State, publication: "all" | 
     }
     return measured(fx, state, measuring, outcome!);
   }
+  return followBenchmarkPublication(fx, state, publication);
+}
+
+async function followBenchmarkPublication(fx: Effects, state: State, mode: "all" | "settle-only"): Promise<boolean> {
   const bench = state.bench_publication;
   if (!bench || bench.settled) return false;
   return followLanding(fx, state, bench, {
@@ -3001,7 +3080,7 @@ async function followBenchmarks(fx: Effects, state: State, publication: "all" | 
     gone: `its record ${bench.record} is gone`,
     given: result => benchmarkPublicationTask(bench, result),
     remake: main => publishBenchmark(fx, state, bench, main),
-  }, publication);
+  }, mode);
 }
 
 /** Replay the withdrawal before rendering the reserved attempt on main. */
@@ -3828,6 +3907,10 @@ export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckSt
     ...(p.last_reverted && { last_reverted: p.last_reverted }),
   });
   const oldest = inputs.unverified?.length ? inputs.unverified.map(inputs.landedAt).sort()[0]! : null;
+  const due = state.benchmarks_due;
+  const search = state.searching;
+  const yielded = due && search?.part === "wide" && search.commit === due.wideSearch && state.measurement?.request.label !== "wide-probe"
+    ? wideSearchWaitsForBenchmark(search.commit, due.until) : null;
   return {
     version: 2, kind: "full-check", at: inputs.now.toISOString(),
     controller: { pid: inputs.controller?.pid ?? null, running, selection: inputs.selection ?? null },
@@ -3841,7 +3924,7 @@ export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckSt
     behind: inputs.unverified === null ? null
       : { commits: inputs.unverified.length, oldest_landed_at: oldest, delay_s: oldest === null ? null : Math.round((now - Date.parse(oldest)) / 1000) },
     core: { ...part(state.core), confirmation: state.core.confirmation ?? null },
-    wide: { ...part(state.wide), waiting: state.wide.waiting ?? null },
+    wide: { ...part(state.wide), waiting: yielded ?? state.wide.waiting ?? null },
     culprits: state.culprits,
     withheld_records: (state.withheld_records ?? []).map(row => ({...row, age_s: Math.max(0, Math.floor((now - Date.parse(row.at)) / 1000))})),
     benchmarks: { last: lastBench ?? null, slower: lastBench?.slower ?? [], coverage: lastBench?.coverage ?? null,

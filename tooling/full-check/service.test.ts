@@ -7005,47 +7005,6 @@ for (const verdict of ["landed", "withdrawn", "refused", "waiting"] as const) te
   assert.deepEqual(readsPerTick, [1, 1, 1, 1, 1, 0]);
 });
 
-test("a durable wide search can cross the benchmark deadline and gives the next night precedence", async t => {
-  const repo = repository(t), gate = fakeGate(repo), fx = harness(repo, gate);
-  let now = BEFORE;
-  fx.now = () => now;
-  const first = repo.commit({ "a.txt": "first" }, "green wide");
-  assert.equal(await cycle(fx), "core");
-  const red = repo.commit({ "RED/integrity": "" }, "red wide");
-  assert.equal(await cycle(fx), "core");
-  const state = readState(repo.layout.state), redRun = "red wide run";
-  state.wide.last_green = { commit: first, at: BEFORE.toISOString(), verdict: "green", failed: [], run: "green wide run" };
-  state.wide.last_run = { commit: red, at: SLOT_START.toISOString(), verdict: "red", failed: ["integrity"], run: redRun };
-  state.searching = { part: "wide", commit: red, run: redRun, start: red, probes: {} };
-  state.nightly = SLOT_START.toISOString();
-  state.benchmarks_due = { since: state.nightly, until: SLOT_END.toISOString() };
-  writeState(repo.layout.state, state);
-
-  const urgent = SLOT_END.getTime() - (3 * 60 + 90) * MINUTE;
-  now = new Date(urgent - MINUTE);
-  detached(fx, first);
-  const warning = `wide culprit search at ${red.slice(0, 12)} is still active; benchmark deadline ${SLOT_END.toISOString()} is at risk`;
-  let checks = 0;
-  fx.measurement!.wait = async () => {
-    assert.equal(fx.units.running(BENCH_UNIT), false, "wide owns the controller until the search finishes");
-    if (++checks === 1) {
-      assert.ok(!fx.lines.includes(warning));
-      now = new Date(urgent);
-      return;
-    }
-    assert.equal(fx.lines.filter(line => line === warning).length, 1);
-    now = SLOT_END;
-    const active = readState(repo.layout.state).measurement!;
-    fx.units.finish(TEST_MEASUREMENT, () => runMeasurementJob(active, first, gate));
-  };
-  assert.equal(await cycle(fx), "wide");
-  assert.equal(readState(repo.layout.state).searching, undefined);
-  assert.ok(fx.lines.some(line => line.includes(warning) && line.includes("replaced the night")));
-  repo.commit({ "later.txt": "new" }, "new core work");
-  assert.equal(await cycle(fx), "benchmarks", "the lost night gives the next benchmark precedence over core");
-  assert.equal(readState(repo.layout.state).benchmarks_due?.measuring?.commit, red);
-});
-
 test("a lost benchmark keeps its retry until a retained wide search finishes", async t => {
   const repo = repository(t), gate = fakeGate(repo), at = machine(repo, gate);
   const setup = harness(repo, gate, { now: BEFORE });
@@ -9177,6 +9136,270 @@ async function untilSearchEnds(f: YieldFixture, limit = 8): Promise<string[]> {
 
 const HOUR_MS = 3_600_000, STALE_MS = 2 * HOUR_MS;
 const probesOf = (rows: ReturnType<YieldFixture["rows"]>) => rows.filter(row => row.label === "wide-probe").map(row => row.commit);
+
+const BENCH_START_DEADLINE = SLOT_END.getTime() - (3 * 60 + 90) * MINUTE;
+type BenchmarkYieldFixture = YieldFixture & { units: StubUnits };
+
+async function benchmarkYieldFixture(t: TestContext): Promise<BenchmarkYieldFixture> {
+  const f = await yieldFixture(t, undefined);
+  const units = stubUnits();
+  f.fx.units = { ...units };
+  measuredInline(f.fx, f.red);
+  f.clock.now = new Date(BENCH_START_DEADLINE - MINUTE);
+  const state = readState(f.repo.layout.state);
+  state.nightly = SLOT_START.toISOString();
+  state.benchmarks_due = { since: state.nightly, until: SLOT_END.toISOString() };
+  writeState(f.repo.layout.state, state);
+  return { ...f, units };
+}
+
+function restartWideController(f: BenchmarkYieldFixture, bench?: Bench): Harness {
+  const fx = measuredInline(harness(f.repo, f.gate, { units: { ...f.units }, queue: f.fx.queue, bench, landedTimes: () => f.landed }), f.red);
+  fx.now = () => f.clock.now;
+  return fx;
+}
+
+async function startWideProbeAndHandoff(f: BenchmarkYieldFixture) {
+  f.fx.units = { ...f.units };
+  detached(f.fx, f.red);
+  let handoff = false;
+  f.fx.restartTarget = () => handoff ? f.next : null;
+  f.fx.measurement!.wait = async () => { handoff = true; };
+  assert.equal(await cycle(f.fx), "restart");
+  const active = readState(f.repo.layout.state).measurement!;
+  assert.equal(active.request.label, "wide-probe", "before the deadline the wide search takes the machine");
+  assert.equal(f.fx.units.running(BENCH_UNIT), false);
+  return active;
+}
+
+function wideYieldStatus(f: YieldFixture) {
+  return fullCheckStatus(readState(f.repo.layout.state), {
+    main: f.next, verified: verified(f.repo), unverified: [], landedAt: () => f.clock.now.toISOString(),
+    controller: { pid: 42, alive: true }, count: null, now: f.clock.now,
+  });
+}
+
+test("a live wide probe carries its deadline benchmark across the nightly slot and a controller restart", async t => {
+  const control = await benchmarkYieldFixture(t);
+  await untilSearchEnds(control);
+  const expected = probesOf(control.rows());
+  assert.ok(expected.length > 1, "the pre-deadline search completes several probes without a benchmark");
+  assert.ok(control.rows().every(row => row.label === "wide-probe"));
+
+  const f = await benchmarkYieldFixture(t);
+  const active = await startWideProbeAndHandoff(f);
+  const threshold = restartWideController(f);
+  f.clock.now = new Date(BENCH_START_DEADLINE);
+  assert.equal(await cycle(threshold), "idle");
+  f.clock.now = SLOT_END;
+  const rolledOver = restartWideController(f);
+  assert.equal(await cycle(rolledOver), "idle");
+  const pending = wideYieldStatus(f);
+  assert.equal(pending.benchmarks.due?.until, SLOT_END.toISOString(),
+    `the deadline night must survive the probe; last outcome: ${pending.benchmarks.last?.result ?? "none"}`);
+  const benchmarkWait = `nightly benchmarks due until ${SLOT_END.toISOString()} wait for the probe boundary of the wide culprit search at ${f.red.slice(0, 12)}`;
+  assert.equal(pending.benchmarks.due?.waiting, benchmarkWait);
+  assert.ok(statusText(pending).includes(benchmarkWait));
+  assert.ok(threshold.lines.includes(benchmarkWait));
+  assert.deepEqual(readState(f.repo.layout.state).measurement, active);
+  assert.ok(rolledOver.units.running(TEST_MEASUREMENT));
+  assert.equal(rolledOver.units.running(BENCH_UNIT), false, "the in-flight probe keeps running alone");
+
+  const build = rolledOver.buildBench;
+  rolledOver.buildBench = commit => {
+    assert.equal(rolledOver.units.running(TEST_MEASUREMENT), false, "the probe releases the gate before the benchmark build");
+    return build(commit);
+  };
+  rolledOver.units.finish(TEST_MEASUREMENT, () => runMeasurementJob(active, f.red, rolledOver.gate));
+  assert.equal(await cycle(rolledOver), "benchmarks", "the adopted probe's boundary starts the carried night");
+  assert.deepEqual(probesOf(f.rows()), expected.slice(0, 1));
+  const kept = readState(f.repo.layout.state).searching!.probes;
+  assert.equal(Object.keys(kept).length, 1);
+  assert.equal(rolledOver.units.running(TEST_MEASUREMENT), false);
+  assert.equal(rolledOver.units.running(BENCH_UNIT), true);
+
+  const measuring = restartWideController(f);
+  const wideWait = `wide culprit search at ${f.red.slice(0, 12)} yielded at its probe boundary and waits for nightly benchmarks due until ${SLOT_END.toISOString()}; its probes are kept`;
+  const running = wideYieldStatus(f);
+  assert.equal(running.wide.waiting, wideWait);
+  assert.ok(statusText(running).includes(wideWait));
+  assert.ok(rolledOver.lines.includes(wideWait));
+  assert.equal(running.benchmarks.due?.waiting, undefined, "measurement clears the expired probe wait from JSON");
+  assert.equal(await cycle(measuring), "idle", "a restarted controller leaves wide waiting while the benchmark unit runs");
+  const blocked = `benchmark measurement: ${BENCH_UNIT} blocks wide work`;
+  assert.equal(readState(f.repo.layout.state).wide.waiting, blocked, "the poll records the benchmark exclusion");
+  assert.deepEqual(readState(f.repo.layout.state).searching?.probes, kept);
+  measureIn(measuring);
+  assert.equal(await cycle(measuring), "benchmarks");
+  assert.equal(readState(f.repo.layout.state).bench_publication?.outcome, "submitted");
+  let resumed: ReturnType<typeof wideYieldStatus> | undefined;
+  const run = measuring.gate.run;
+  measuring.gate.run = (...args) => {
+    if (args[2] === "wide-probe") resumed ??= wideYieldStatus(f);
+    return run(...args);
+  };
+  await untilSearchEnds({ ...f, fx: measuring });
+  assert.ok(resumed);
+  assert.equal(resumed.now?.doing, "probe");
+  assert.equal(resumed.benchmarks.due, null);
+  assert.equal(resumed.wide.waiting, null, "the resumed probe clears the saved wait from JSON");
+  assert.ok(!statusText(resumed).includes(blocked), "the active probe's text status clears the saved wait");
+  assert.deepEqual(probesOf(f.rows()), expected, "the resumed search does not remeasure a kept probe");
+  assert.equal(measuring.units.specs.filter(spec => spec.name === BENCH_UNIT).length, 1);
+});
+
+for (const completed of [false, true]) test(`a landed benchmark publication frees a night at rollover with an ${completed ? "ended" : "active"} wide probe`, async t => {
+  const f = await benchmarkYieldFixture(t);
+  const active = await startWideProbeAndHandoff(f);
+  const fx = restartWideController(f);
+  const state = readState(f.repo.layout.state);
+  const previous = state.wide.last_green!.commit;
+  const run = join(f.repo.layout.runs, "previous-benchmark"), submitted = "b".repeat(40);
+  mkdirSync(run, { recursive: true });
+  const record = join(run, "previous.json");
+  writeFileSync(record, "{}\n");
+  writeOutcome(join(run, BENCH_OUTCOME), { status: 0 }, BEFORE);
+  state.bench = state.bench_publication = { commit: previous, at: new Date(+BEFORE - 3 * HOUR_MS).toISOString(), run, record,
+    result: "previous benchmark submitted", outcome: "submitted", submitted, attempts: 1, base: f.red, measured: true };
+  fx.queue.submit(submitted);
+  writeState(f.repo.layout.state, state);
+
+  f.clock.now = new Date(BENCH_START_DEADLINE);
+  assert.equal(await cycle(fx), "idle");
+  assert.equal(wideYieldStatus(f).benchmarks.due?.wideSearch, undefined, "the unsettled publication still holds the start");
+  fx.queue.answers.set(submitted, answer("landed", "fixture landed before rollover"));
+  f.clock.now = SLOT_END;
+  const finish = () => fx.units.finish(TEST_MEASUREMENT, () => runMeasurementJob(active, f.red, fx.gate));
+  if (completed) finish();
+  else {
+    assert.equal(await cycle(fx), "idle");
+    assert.equal(wideYieldStatus(f).benchmarks.publication?.outcome, "landed");
+    assert.equal(fx.units.running(BENCH_UNIT), false);
+    finish();
+  }
+  const turn = await cycle(fx);
+  const after = wideYieldStatus(f);
+  assert.equal(after.benchmarks.due?.until, SLOT_END.toISOString(), "the landed publication frees the original night at rollover");
+  assert.equal(turn, "benchmarks");
+  assert.equal(after.benchmarks.publication?.outcome, "landed");
+  assert.equal(after.benchmarks.due?.measuring?.commit, f.red);
+  assert.equal(probesOf(f.rows()).length, 1, "the benchmark starts before the next wide probe");
+});
+
+test("a wide probe still active at the second rollover replaces the carried benchmark night", async t => {
+  const second = new Date(SLOT_END.getFullYear(), SLOT_END.getMonth(), SLOT_END.getDate() + 1, 3);
+  for (const stop of ["before", "after"] as const) {
+    const f = await benchmarkYieldFixture(t);
+    const active = await startWideProbeAndHandoff(f);
+    const fx = restartWideController(f);
+    f.clock.now = SLOT_END;
+    assert.equal(await cycle(fx), "idle");
+    assert.equal(wideYieldStatus(f).benchmarks.due?.until, SLOT_END.toISOString());
+    f.clock.now = second;
+    // The cycle's opening save still owns the old night. The next decision
+    // that saves the replacement must also give it the current boundary.
+    const saves = await controllerSaves(t, fx, stop === "before" ? 1 : saved => saved.benchmarks_due?.since === second.toISOString());
+    const saved = saves.at(-1)!;
+    assert.deepEqual(saved.measurement, active);
+    assert.equal(saved.benchmarks_due?.since, (stop === "before" ? SLOT_START : second).toISOString());
+
+    const restarted = restartWideController(f);
+    assert.equal(await cycle(restarted), "idle");
+    const replaced = wideYieldStatus(f);
+    assert.equal(replaced.benchmarks.last?.outcome, "not-run");
+    assert.ok(replaced.benchmarks.last?.result.includes(`due until ${SLOT_END.toISOString()}`));
+    assert.ok(replaced.benchmarks.last?.result.includes(`slot at ${second.toISOString()} replaced the night`));
+    assert.ok(statusText(replaced).includes(replaced.benchmarks.last!.result));
+    assert.ok([...fx.lines, ...restarted.lines].some(line => line.includes(replaced.benchmarks.last!.result)));
+    assert.equal(replaced.benchmarks.due?.since, second.toISOString());
+    assert.notEqual(replaced.benchmarks.due?.until, SLOT_END.toISOString());
+    assert.equal(restarted.units.running(BENCH_UNIT), false);
+
+    restarted.units.finish(TEST_MEASUREMENT, () => runMeasurementJob(active, f.red, restarted.gate));
+    assert.equal(await cycle(restarted), "benchmarks", `the benchmark gets the boundary after a stop ${stop} the replacement save`);
+    assert.equal(saved.benchmarks_due?.wideSearch, f.red, "the durable night already owns the boundary at the stop");
+    assert.ok(saved.benchmarks_due?.waiting?.includes(saved.benchmarks_due.until), "the same save names that night's deadline");
+    assert.equal(probesOf(f.rows()).length, 1);
+    assert.equal(wideYieldStatus(f).benchmarks.due?.since, second.toISOString());
+    measureIn(restarted);
+    assert.equal(await cycle(restarted), "benchmarks");
+    await untilSearchEnds({ ...f, fx: restarted });
+    assert.equal(restarted.units.specs.filter(spec => spec.name === BENCH_UNIT).length, 1, "there is only one start after the probe");
+  }
+});
+
+for (const outcome of ["exits 1", "build is held"] as const) test(`a wide search resumes its kept probes when the deadline benchmark ${outcome}`, async t => {
+  const control = await benchmarkYieldFixture(t);
+  await untilSearchEnds(control);
+  const f = await benchmarkYieldFixture(t);
+  afterMeasured(f, "wide-probe", 1, () => { f.clock.now = SLOT_END; });
+  assert.equal(await cycle(f.fx), "wide", "the deadline yields at the boundary");
+  const yielded = readState(f.repo.layout.state), kept = yielded.searching!.probes;
+  assert.equal(yielded.benchmarks_due?.waiting, undefined, "the completed probe's receipt clears its wait reason");
+  assert.equal(Object.keys(kept).length, 1);
+  assert.ok(f.fx.lines.some(line => line.includes("yields at its probe boundary: nightly benchmarks go first")));
+
+  const fx = restartWideController(f, stubBench({ noRecord: true }));
+  if (outcome === "exits 1") {
+    assert.equal(await cycle(fx), "benchmarks", "the yielded turn survives a restart at the boundary");
+    assert.deepEqual(readState(f.repo.layout.state).searching?.probes, kept);
+    measureIn(fx);
+    assert.equal(await cycle(fx), "benchmarks");
+    assert.equal(wideYieldStatus(f).benchmarks.last?.exitStatus, 1);
+  } else {
+    fx.buildBench = commit => ({ commit, run: "held build", steps: { build: "HELD" }, reasons: { build: "fixture hold" }, verdict: "held" });
+    assert.equal(await cycle(fx), "wide", "a held attempt lets wide resume immediately");
+    assert.match(wideYieldStatus(f).benchmarks.due?.waiting ?? "", /fixture hold/);
+  }
+  await untilSearchEnds({ ...f, fx });
+  assert.deepEqual(probesOf(f.rows()), probesOf(control.rows()), "the resumed search measures only the remaining probes");
+  assert.equal(fx.units.specs.filter(spec => spec.name === BENCH_UNIT).length, outcome === "exits 1" ? 1 : 0);
+});
+
+test("a stale core due at the same wide probe boundary goes first, then the benchmark, then the next wide probe", async t => {
+  const f = await benchmarkYieldFixture(t);
+  f.landed.set(f.next, new Date(BENCH_START_DEADLINE - STALE_MS - 1).toISOString());
+  afterMeasured(f, "wide-probe", 1, () => { f.clock.now = new Date(BENCH_START_DEADLINE); });
+  assert.equal(await cycle(f.fx), "wide");
+  const kept = readState(f.repo.layout.state).searching!.probes;
+  assert.equal(Object.keys(kept).length, 1);
+  assert.equal(await cycle(f.fx), "core");
+  assert.equal(await cycle(f.fx), "benchmarks");
+  assert.deepEqual(f.rows().map(row => [row.label, row.rank]), [
+    ["wide-probe", "culprit-search"], ["core", "culprit-search"], ["bench-build", "full-check"],
+  ]);
+  assert.equal(wideYieldStatus(f).benchmarks.due?.measuring?.commit, f.next, "the benchmark uses the verified commit the core just advanced");
+  assert.deepEqual(readState(f.repo.layout.state).searching?.probes, kept);
+  measureIn(f.fx);
+  assert.equal(await cycle(f.fx), "benchmarks");
+  await untilSearchEnds(f);
+  assert.equal(f.rows()[3]?.label, "wide-probe");
+});
+
+test("an overdue benchmark cannot take the ranked core's turn through a records retry", async t => {
+  const f = await benchmarkYieldFixture(t);
+  const active = await startWideProbeAndHandoff(f);
+  const fx = restartWideController(f);
+  f.landed.set(f.next, new Date(BENCH_START_DEADLINE - STALE_MS - 1).toISOString());
+  const state = readState(f.repo.layout.state), unit = recordsUnitName("core");
+  const run = state.core.last_green!.run, at = f.clock.now.toISOString();
+  state.core.records = { run, at, commit: f.red, pin: join(f.repo.root, "pin"), submitted: null,
+    result: "recording", outcome: "recording", job: { unit, at, outcome: join(run, RECORDS_OUTCOME), starts: 1 } };
+  state.benchmarks_overdue = true;
+  writeState(f.repo.layout.state, state);
+
+  f.clock.now = new Date(BENCH_START_DEADLINE);
+  fx.units.finish(TEST_MEASUREMENT, () => runMeasurementJob(active, f.red, fx.gate));
+  assert.equal(await cycle(fx), "core");
+  const after = readState(f.repo.layout.state);
+  assert.equal(after.core.records?.job?.starts, 2);
+  assert.equal(fx.units.running(unit), true);
+  assert.deepEqual(f.rows().map(row => row.label), ["wide-probe", "core"], "the records retry leaves the ranked core the first turn");
+  assert.equal(fx.units.running(BENCH_UNIT), false);
+  assert.equal(await cycle(fx), "benchmarks");
+  assert.equal(wideYieldStatus(f).benchmarks.due?.measuring?.commit, f.next);
+  assert.deepEqual(readState(f.repo.layout.state).searching?.probes, after.searching?.probes);
+});
 
 test("a wide search yields at its next probe boundary to a stale core, then resumes at the same candidate", async t => {
   // Control: the landing stays an hour old, so the search runs through.
