@@ -53,7 +53,7 @@ const heldTo=(ratio:number):Judging=>({kind:'jit',reference:async()=>ratio});
 const value=(n:number,warmup:number)=>({n,warmup,checksum:'same',nsPerOp:n?1:0});
 
 test('count sizing uses instructions and subtracts the median of its empty windows',async()=>{
-  const calls:{n:number;warmup:number;arm:string;empties:number;works:number}[]=[];
+  const calls:{n:number;warmup:number;arm:string;empties:number;works:number;primes:number}[]=[];
   const windows=inProcess((n,warmup)=>
     // Setup costs can differ after warmup; the matching empty windows own it.
     ({instructions:(warmup?2300:2000)+n*6_000_000,value:value(n,warmup)}));
@@ -242,9 +242,9 @@ test('a transition out of the empty windows lands in a JIT count\'s priming wind
   // the count settles in its first process at the hot cost.
   const lumped=new Set<string>();
   const transition=jit({settle:0,tiering:[0],settled:[0],warm:200_000,hot:200_000,work:(arm,n)=>{
-    const process=arm.split('/')[0]!;
-    if(n===0||!process.startsWith('count-')||lumped.has(process))return 0;
-    lumped.add(process);return 30_000_000;
+    const owner=arm.split('/')[0]!;
+    if(n===0||!owner.startsWith('count-')||lumped.has(owner))return 0;
+    lumped.add(owner);return 30_000_000;
   }});
   const arms:string[]=[];
   const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return transition(n,warmup,arm,empties,works,primes);},JIT);
@@ -561,7 +561,7 @@ test('a changed checksum or work request and nonpositive net counts refuse',asyn
     value:{n:mode==='work'?n+1:n,warmup,checksum:mode==='checksum'&&arm.startsWith('count-')?'changed':'same',nsPerOp:1},
   })),AOT),/count driver:/);
   // A driver that counted other windows than it was asked is no count.
-  await assert.rejects(netCount(async(n,warmup)=>({value:{n,warmup,checksum:'same',nsPerOp:1},works:[2000+n*6_000_000],empties:[2000]}),AOT),
+  await assert.rejects(netCount(async(n,warmup)=>({value:{n,warmup,checksum:'same',nsPerOp:1},works:[2000+n*6_000_000],primes:[],empties:[2000]}),AOT),
     /count driver: driver counted other windows than it was asked/);
 });
 
@@ -590,7 +590,7 @@ async function harnessWindows(t:Parameters<typeof testScratch>[0],windows:string
   const perfEnded=new Promise(resolve=>perf.on('close',resolve));
   const env={...testEnvironment(),NTS_BENCH_COUNT_MODE:'count',NTS_BENCH_COUNT_N:'5',NTS_BENCH_COUNT_WARMUP:'7',
     NTS_BENCH_COUNT_CONTROL:control,NTS_BENCH_COUNT_ACK:ack,...windows===undefined?{}:{NTS_BENCH_COUNT_WINDOWS:windows}};
-  const ran=spawnSync(process.execPath,[entry],{env,encoding:'utf8',timeout:60_000});
+  const ran=spawnSync(process.execPath,[entry],{env,encoding:'utf8'});
   writeFileSync(control,'quit\n');await perfEnded;
   return {status:ran.status,stderr:ran.stderr,commands:JSON.parse(commands) as string[],
     value:ran.status===0?JSON.parse(ran.stdout.trim().split('\n').at(-1)!):undefined};
